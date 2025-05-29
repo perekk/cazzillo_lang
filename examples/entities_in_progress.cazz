@@ -8,7 +8,7 @@ struct Entity [
 ]
 
 start_random
-'N 100
+'N 50
 'mobs array N Entity
 
 'init_entities :[

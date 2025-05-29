@@ -1,2 +1,0 @@
-screencapture output.txt
-exit
