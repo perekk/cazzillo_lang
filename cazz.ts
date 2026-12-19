@@ -11264,7 +11264,11 @@ function labelNumbering(code: Assembly) {
 // fixed address (the WORD_ADDRESSING_SCHEME = "FIXED" allocation),
 // plus and comparisons of supported sub-expressions, consumed by
 // print/prin, by assignment to a fixed-address scalar variable and
-// as if/while conditions. The result
+// as if/while conditions, where a comparison condition branches
+// straight from the three-way compare without materialising the
+// boolean. Loop bodies compile through the same machinery, so
+// nested loops, assignments, if and inc (already a direct INC in
+// memory in the classic code) stay off the data stack. The result
 // of an expression compiled with compileExprToZpRegister ends up in
 // the given virtual register; sub-expressions use the following
 // ones, so the number of registers needed is known at compile time.
@@ -11351,6 +11355,38 @@ function zpCompareToBoolAsm(reg: number, type: TokenType): Assembly {
         `STA R${reg}`,
         "LDA #0",
         `STA R${reg}+1`,
+    ];
+}
+
+// The same three-way primitive, consumed by a branch instead of
+// a boolean value: each outcome jumps straight to the body or to
+// the end, selected by the same truth table, so if/while never
+// materialise 0/1 just to test it. Outcomes go through short
+// trampolines because the body can exceed the 6502 branch range;
+// the compare itself only branches a few instructions ahead.
+function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string): Assembly {
+    const truth = zpComparisonTruth(type)!;
+    const id = zpLabelIndex++;
+    const less = `zp_br_less_${id}`;
+    const equal = `zp_br_equal_${id}`;
+    const greater = `zp_br_greater_${id}`;
+    const outcome = (label: string, value: boolean) => [
+        `${label}:`,
+        `JMP ${(value !== negate) ? body : end}`,
+    ];
+    return [
+        `; zp: unsigned three-way compare R${reg} against R${reg + 1}, branch on ${negate ? "not " : ""}${type}`,
+        `LDA R${reg}+1`,
+        `CMP R${reg + 1}+1`,
+        `BCC ${less}`,
+        `BNE ${greater}`,
+        `LDA R${reg}`,
+        `CMP R${reg + 1}`,
+        `BCC ${less}`,
+        `BNE ${greater}`,
+        ...outcome(equal, truth.equal),
+        ...outcome(less, truth.less),
+        ...outcome(greater, truth.greater),
     ];
 }
 
@@ -11506,10 +11542,15 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     return ret;
 }
 
-// if/while with a register comparison as condition: evaluate the
-// condition into R0, branch on it directly, compile the body with
-// the normal machinery (which may itself use the register path).
-// No POP16 to test the condition, unlike the classic path.
+// if/while with a register condition. When the condition is a
+// comparison (or its negation, the derived not-equal) the branch
+// comes straight from the three-way compare, with no boolean
+// materialised in R0; any other supported boolean expression is
+// evaluated into R0 and tested. The body compiles with the normal
+// machinery, which may itself use the register path, so nested
+// loops and the assignments, prints and inc inside them stay off
+// the data stack. No POP16 to test the condition, unlike the
+// classic path.
 function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "if" && ast.type !== "while") return undefined;
     if (ast.childs.length !== 2) return undefined;
@@ -11520,17 +11561,34 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
     const start = `zp_loop_${id}`;
     const body = `zp_body_${id}`;
     const end = `zp_end_${id}`;
+    const condition = ast.childs[0];
+    const comparison = zpComparisonTruth(condition.type) !== undefined
+        ? { node: condition, negate: false }
+        : condition.type === "not" && condition.childs.length === 1
+            && zpComparisonTruth(condition.childs[0].type) !== undefined
+            ? { node: condition.childs[0], negate: true }
+            : undefined;
     const ret: Assembly = [
         `; zp-registers: ${ast.txt} condition in registers, no 16-bit stack`,
     ];
     if (ast.type === "while") ret.push(`${start}:`);
+    if (comparison !== undefined) {
+        ret.push(
+            ...compileExprToZpRegister(comparison.node.childs[0], 0),
+            ...compileExprToZpRegister(comparison.node.childs[1], 1),
+            ...zpCompareBranchAsm(0, comparison.node.type, comparison.negate, body, end),
+        );
+    } else {
+        ret.push(
+            ...compileExprToZpRegister(condition, 0),
+            "LDA R0",
+            // Branch over a jump, not straight to the end: loop
+            // bodies can exceed the 6502 branch range.
+            `BNE ${body}`,
+            `JMP ${end}`,
+        );
+    }
     ret.push(
-        ...compileExprToZpRegister(ast.childs[0], 0),
-        "LDA R0",
-        // Branch over a jump, not straight to the end: loop bodies
-        // can exceed the 6502 branch range.
-        `BNE ${body}`,
-        `JMP ${end}`,
         `${body}:`,
         ...compile(vocabulary, ast.childs[1], target),
     );

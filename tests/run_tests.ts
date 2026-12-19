@@ -32,6 +32,11 @@ type TestCase = {
     source: string; // path relative to the repository root
     zpRegisters?: boolean;
     expectScreen: string[];
+    // A benchmark case runs the same source twice, classic stack
+    // path and --zp-registers, checks both print the expected
+    // result line (expectScreen[0]) and reports the elapsed
+    // emulated time each version prints on the next line.
+    benchmark?: boolean;
     expectMemory?: MemoryExpectation[];
     limitCycles?: number;
     timeoutSeconds?: number;
@@ -136,7 +141,7 @@ function hex(bytes: ArrayLike<number>): string {
     return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join(" ");
 }
 
-type CaseResult = { name: string; ok: boolean; detail: string };
+type CaseResult = { name: string; ok: boolean; detail: string; screen?: string[] };
 
 async function runCase(testCase: TestCase, tools: { x64sc: string; xvfbRun: string | null }): Promise<CaseResult> {
     const fail = (detail: string): CaseResult => ({ name: testCase.name, ok: false, detail });
@@ -216,6 +221,17 @@ async function runCase(testCase: TestCase, tools: { x64sc: string; xvfbRun: stri
         if (memory.length !== 65536) return fail(`memory dump has ${memory.length} bytes, expected 65536`);
 
         const screen = decodeScreen(memory);
+        if (testCase.benchmark) {
+            // Result line must match exactly; the time line is
+            // parsed and compared by the benchmark runner, never
+            // asserted to an exact millisecond value.
+            if (screen[0] !== testCase.expectScreen[0] || !/^\d+$/.test(screen[1] ?? "")) {
+                return fail(
+                    `benchmark output mismatch\n  expected result: ${JSON.stringify(testCase.expectScreen[0])} then a time in ms\n  got:             ${JSON.stringify(screen)}`,
+                );
+            }
+            return { name: testCase.name, ok: true, detail: `screen ${JSON.stringify(screen)}`, screen };
+        }
         const expected = testCase.expectScreen;
         if (screen.length !== expected.length || screen.some((line, i) => line !== expected[i])) {
             return fail(
@@ -236,7 +252,7 @@ async function runCase(testCase: TestCase, tools: { x64sc: string; xvfbRun: stri
             }
         }
 
-        return { name: testCase.name, ok: true, detail: `screen ${JSON.stringify(screen)}` };
+        return { name: testCase.name, ok: true, detail: `screen ${JSON.stringify(screen)}`, screen };
     } finally {
         if (!env("CAZZ_TEST_KEEP_TMP")) {
             await Deno.remove(workDir, { recursive: true }).catch(() => {});
@@ -244,6 +260,32 @@ async function runCase(testCase: TestCase, tools: { x64sc: string; xvfbRun: stri
             console.log(`  (kept ${workDir})`);
         }
     }
+}
+
+// Comparative benchmark: same source, classic stack path versus
+// --zp-registers. The program prints its result, then the elapsed
+// time from profile (KERNAL jiffy clock, 1/60 s granularity, in
+// ms). Warp mode changes host wall-clock speed, not emulated
+// cycles, so jiffy time is deterministic emulated time and the
+// two versions are directly comparable. No exact time is asserted:
+// only that both results are correct and the register version is
+// not slower than the stack version.
+async function runBenchmark(
+    testCase: TestCase,
+    tools: { x64sc: string; xvfbRun: string | null },
+): Promise<CaseResult> {
+    const stack = await runCase({ ...testCase, zpRegisters: false }, tools);
+    if (!stack.ok) return { name: testCase.name, ok: false, detail: `stack version failed:\n${stack.detail}` };
+    const zp = await runCase({ ...testCase, zpRegisters: true }, tools);
+    if (!zp.ok) return { name: testCase.name, ok: false, detail: `zp-registers version failed:\n${zp.detail}` };
+    const stackMs = parseInt(stack.screen![1], 10);
+    const zpMs = parseInt(zp.screen![1], 10);
+    const ratio = zpMs > 0 ? (stackMs / zpMs).toFixed(2) : "inf";
+    const detail = `result ${stack.screen![0]}, stack ${stackMs} ms, zp-registers ${zpMs} ms, ratio ${ratio}x (emulated jiffy time)`;
+    if (zpMs > stackMs) {
+        return { name: testCase.name, ok: false, detail: `zp-registers slower than stack: ${detail}` };
+    }
+    return { name: testCase.name, ok: true, detail };
 }
 
 async function main() {
@@ -269,7 +311,9 @@ async function main() {
 
     let failures = 0;
     for (const testCase of selected) {
-        const result = await runCase(testCase, { x64sc, xvfbRun });
+        const result = testCase.benchmark
+            ? await runBenchmark(testCase, { x64sc, xvfbRun })
+            : await runCase(testCase, { x64sc, xvfbRun });
         if (result.ok) {
             console.log(`ok   ${result.name}  ${result.detail}`);
         } else {

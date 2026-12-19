@@ -1,0 +1,31 @@
+; Comparative benchmark for the test suite: the same loop program
+; compiled with the classic stack path and with --zp-registers.
+; Nested loops, comparisons, assignments and inc only, so both
+; versions run the same algorithm and must print the same result;
+; the second line is the elapsed time measured by profile (the
+; KERNAL jiffy clock, 1/60 s granularity, reported in ms). In VICE
+; warp mode the host runs as fast as it can, but emulated cycles
+; and therefore jiffies stay deterministic, so the two numbers
+; are comparable as emulated time, not wall-clock time.
+
+include "lib/c64.cazz"
+
+'acc 0
+'i 0
+'j 0
+
+'bench_time profile '[
+  i: 0
+  while i < 50 [
+    j: 0
+    while j < 100 [
+      acc: acc + i + j
+      if acc > 60000 [acc: 0]
+      inc j
+    ]
+    inc i
+  ]
+]
+
+print acc
+print bench_time

@@ -57,5 +57,23 @@
     "source": "examples/71_C64_zp_compare.cazz",
     "zpRegisters": false,
     "expectScreen": ["N", "Y", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "N", "111", "3"]
+  },
+  {
+    "name": "72-zp-loops",
+    "source": "examples/72_C64_zp_loop.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["5050", "101", "45", "90", "10"]
+  },
+  {
+    "name": "72-classic-stack-loops",
+    "source": "examples/72_C64_zp_loop.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["5050", "101", "45", "90", "10"]
+  },
+  {
+    "name": "bench-loop-zp-vs-stack",
+    "source": "tests/bench_loop.cazz",
+    "benchmark": true,
+    "expectScreen": ["9850"]
   }
 ]

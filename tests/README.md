@@ -89,13 +89,34 @@ Append an entry to `cases.json`:
 `zpRegisters` and `expectMemory` are optional. `expectScreen` lists
 the non-empty screen lines from the top, trailing spaces trimmed.
 
+## Benchmark case
+
+One case, `bench-loop-zp-vs-stack`, is comparative: the same source
+(`tests/bench_loop.cazz`, nested loops with comparisons,
+assignments and `inc`) is compiled and run twice, once with the
+classic stack path and once with `--zp-registers`. The program
+prints its result, then the elapsed time measured by `profile`,
+which reads the KERNAL jiffy clock (1/60 s granularity, reported
+in ms). Warp mode makes the host run as fast as it can, but it
+does not change how many emulated cycles the program executes, so
+jiffy time is deterministic *emulated* time: the two versions are
+directly comparable, and repeated runs give the same numbers. The
+suite checks that both versions print the correct result and that
+the register version is not slower; it never asserts an exact
+millisecond value, because the jiffy granularity is coarse
+(about 16 ms) and the absolute number is emulated time, not a
+promise about any particular real machine. The iteration count
+is chosen so both versions take many jiffies, keeping the ratio
+meaningful without slowing the suite down.
+
 ## Limits
 
-- This verifies behaviour (screen and memory contents), not timing.
-  Warp mode runs as fast as the host allows, so the numbers the
-  benchmark examples print under the harness are not comparable to
-  hardware; keep measuring 67/68 on a real machine or a normally
-  clocked emulator until cycle counting is validated here.
+- Screen and memory checks verify behaviour. Timing is covered
+  only by the benchmark case above, in emulated jiffy time; the
+  numbers examples 67/68 print under the harness are likewise
+  emulated time, useful for comparing code paths, while absolute
+  hardware timing still belongs on a real machine or a normally
+  clocked emulator.
 - Emulator fidelity is VICE's: excellent for CPU and screen RAM,
   which is all these tests look at, but it is still an emulator.
 - The breakpoint relies on the runtime's `END_PRG` idle loop. A

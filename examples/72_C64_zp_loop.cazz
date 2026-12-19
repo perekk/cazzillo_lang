@@ -1,0 +1,44 @@
+; Zero-page register backend, fourth step: loops.
+; With --zp-registers a while/if condition that is a comparison
+; branches straight from the three-way compare, without
+; materialising a boolean, and the loop body (assignments, inc,
+; nested while, if) stays off the 16-bit data stack. Without the
+; flag the same program uses the classic stack path and prints
+; the same results.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/72_C64_zp_loop.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/72_C64_zp_loop.cazz --zp-registers
+
+; sum 1..100 = 5050
+'sum 0
+'i 1
+while i <= 100 [
+  sum: sum + i
+  inc i
+]
+print sum
+print i
+
+; nested loops with an if inside: count pairs x < y, x,y in 0..9
+; = 45
+'count 0
+'x 0
+'y 0
+while x < 10 [
+  y: 0
+  while y < 10 [
+    if x < y [inc count]
+    inc y
+  ]
+  inc x
+]
+print count
+
+; not-equal condition, the derived [j = 10] ! : acc = 2*(0+..+9)
+'j 0
+'acc 0
+while [j = 10] ! [
+  acc: acc + j + j
+  inc j
+]
+print acc
+print j
