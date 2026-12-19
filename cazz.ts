@@ -168,6 +168,37 @@ function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfs
     exit();
 }
 
+// C64: scale the index on top of the 16-bit stack by the element size,
+// in place, leaving the stack shape unchanged (the caller then ADD16s it
+// to the array address below it). Element sizes 1, 2, 4, 8 and 16 need no
+// multiplication: 1 is the identity, the others are left shifts of the
+// 16-bit TOS (STACKBASE + 1,X = low byte, STACKBASE + 2,X = high byte).
+// Shifting is modulo 65536, exactly like the low 16 bits MUL16 returns,
+// so overflow and negative indexes behave as before. Any other size
+// keeps the generic path: push the size and call MUL16.
+function c64IndexTimesElementSizeAsm(sizeOfElement: number): Assembly {
+    if (sizeOfElement === 1) {
+        return [];
+    }
+    if (sizeOfElement === 2 || sizeOfElement === 4 || sizeOfElement === 8 || sizeOfElement === 16) {
+        const shifts = Math.log2(sizeOfElement);
+        const asm: Assembly = ["LDX SP16"];
+        for (let i = 0; i < shifts; i++) {
+            asm.push("ASL STACKBASE + 1,X");
+            asm.push("ROL STACKBASE + 2,X");
+        }
+        return asm;
+    }
+    return [
+        `LDA #<${sizeOfElement}`,
+        `STA STACKACCESS`,
+        `LDA #>${sizeOfElement}`,
+        `STA STACKACCESS + 1`,
+        "JSR PUSH16",               // len, address, index, sizeof(el)
+        "JSR MUL16",                // len, address, index * sizeof(el)
+    ];
+}
+
 function isABlock(token: Token): boolean {
     const type = token.type;
     return type === "block" ||
@@ -8405,12 +8436,7 @@ function createVocabulary(): Vocabulary {
                     if (target === "c64") {
                         return [
                             // len, address, index on the stack
-                            `LDA #<${sizeOfElement}`,
-                            `STA STACKACCESS`,
-                            `LDA #>${sizeOfElement}`,
-                            `STA STACKACCESS + 1`,
-                            "JSR PUSH16",               // len, address, index, sizeof(el)
-                            "JSR MUL16",                // len, address, index * sizeof(el)
+                            ...c64IndexTimesElementSizeAsm(sizeOfElement),
                             "JSR ADD16",                // len, address + index * sizeof(el)
 
                             "LDX SP16",
@@ -8561,12 +8587,7 @@ function createVocabulary(): Vocabulary {
                     if (target === "c64") {
                         return [
                             // len, address, index on the stack
-                            `LDA #<${sizeOfElement}`,
-                            `STA STACKACCESS`,
-                            `LDA #>${sizeOfElement}`,
-                            `STA STACKACCESS + 1`,
-                            "JSR PUSH16",               // len, address, index, sizeof(el)
-                            "JSR MUL16",                // len, address, index * sizeof(el)
+                            ...c64IndexTimesElementSizeAsm(sizeOfElement),
                             "JSR ADD16",                // len, address + index * sizeof(el)
                             "LDA STACKBASE + 1,X",
                             "STA STACKBASE + 3,X",
