@@ -1,0 +1,10 @@
+; Zero-page register backend, first step: print 1 + 2 without the
+; 16-bit data stack. With --zp-registers the literals are loaded
+; into virtual registers R0 and R1 in zero page ($84-$87), the
+; addition happens register to register, and print consumes R0.
+; No JSR PUSH16 / POP16 / ADD16 for this computation.
+; Without the flag the same program uses the classic stack path
+; (and 1 + 2 is constant folded by the parser).
+; Compile: deno run --allow-all cazz.ts c64 compile examples/69_C64_zp_print.cazz --zp-registers
+
+print 1 + 2

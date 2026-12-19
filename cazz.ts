@@ -3,6 +3,17 @@ const CTX_STACK_CAPACITY = 640 * 1024;
 const MEM_CAPACITY = 640 * 1024;
 const NO_PEEPHOLE_OPT_DIRECTIVE = ";no-peephole-opt";
 const CTX_PAGE = 3;
+
+// Zero-page register code generation (experimental, opt-in).
+// When enabled with the --zp-registers command line flag, a small
+// subset of c64 expressions is compiled into virtual registers in
+// zero page (R0..R13 at $84..$9F, TOS = STACKACCESS at $80-$81,
+// NOS at $82-$83) instead of going through the 16-bit data stack.
+// Everything not supported by the register path keeps using the
+// existing stack based generation, and with the flag off the
+// generated code is unchanged.
+let zpRegistersEnabled = false;
+const ZP_REGISTER_COUNT = 14;
 //const CTX_PAGE = 159; // 9F00 - 9FFF last page of basic
 
 type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print" | "prin" | "emit" | "nl" | "not" |
@@ -6296,6 +6307,26 @@ function createVocabulary(): Vocabulary {
                         "SP16 = $7F",
                         "STACKACCESS = $0080",
                         "STACKBASE = $0000",
+                        // Zero page map for the register backend:
+                        // $70-$7F runtime scratch (above), $80-$81 TOS,
+                        // $82-$83 NOS, $84-$9F virtual registers R0-R13.
+                        // $A0-$A2 stay untouched: KERNAL jiffy clock.
+                        "TOS = $0080",
+                        "NOS = $0082",
+                        "R0 = $84",
+                        "R1 = $86",
+                        "R2 = $88",
+                        "R3 = $8A",
+                        "R4 = $8C",
+                        "R5 = $8E",
+                        "R6 = $90",
+                        "R7 = $92",
+                        "R8 = $94",
+                        "R9 = $96",
+                        "R10 = $98",
+                        "R11 = $9A",
+                        "R12 = $9C",
+                        "R13 = $9E",
 
                         `CTX_STACKBASE = ${CTX_PAGE * 256}`,
 
@@ -10028,7 +10059,11 @@ function typeCheckArrayBlock(block: Token) {
 function optimize(token: Token) {
     switch (token.type) {
         case "plus":
-            if (token.childs[0].type === "literal" && token.childs[1].type === "literal") {
+            // With --zp-registers the plus is left unfolded on purpose:
+            // constant folding would hide the register code path that
+            // this experimental backend exists to exercise. Folding can
+            // come back once the register path covers real expressions.
+            if (!zpRegistersEnabled && token.childs[0].type === "literal" && token.childs[1].type === "literal") {
                 const result = (getNumberFromLiteral(token.childs[0].txt) + getNumberFromLiteral(token.childs[1].txt));
                 token.type = "literal";
                 token.txt = String(result);
@@ -11223,7 +11258,83 @@ function labelNumbering(code: Assembly) {
     labelIndex++;
 }
 
+// --- Zero-page register expression path (experimental) ---
+// Supported so far: numeric/byte literals and plus of supported
+// sub-expressions, consumed by print/prin. The result of an
+// expression compiled with compileExprToZpRegister ends up in the
+// given virtual register; sub-expressions use the following ones,
+// so the number of registers needed is known at compile time.
+
+function zpExprRegistersNeeded(ast: Token): number | undefined {
+    if (ast.type === "literal" && (ast.out === "number" || ast.out === "byte")) {
+        return 1;
+    }
+    if (ast.type === "plus" && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte")) {
+        const left = zpExprRegistersNeeded(ast.childs[0]);
+        const right = zpExprRegistersNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, 1 + right);
+    }
+    return undefined;
+}
+
+function compileExprToZpRegister(ast: Token, reg: number): Assembly {
+    if (ast.type === "literal") {
+        const number = getNumberFromLiteral(ast.txt);
+        const lsb = number & 255;
+        const msb = ast.out === "byte" ? 0 : (number >> 8) & 255;
+        return [
+            `; zp: load literal ${ast.txt} into R${reg}`,
+            `LDA #${lsb}`,
+            `STA R${reg}`,
+            `LDA #${msb}`,
+            `STA R${reg}+1`,
+        ];
+    }
+    // plus: left operand in R<reg>, right operand in R<reg+1>,
+    // result back in R<reg>. No data stack involved.
+    return [
+        ...compileExprToZpRegister(ast.childs[0], reg),
+        ...compileExprToZpRegister(ast.childs[1], reg + 1),
+        `; zp add R${reg} plus R${reg + 1} into R${reg}`,
+        "CLC",
+        `LDA R${reg}`,
+        `ADC R${reg + 1}`,
+        `STA R${reg}`,
+        `LDA R${reg}+1`,
+        `ADC R${reg + 1}+1`,
+        `STA R${reg}+1`,
+    ];
+}
+
+function compilePrintZpRegister(ast: Token): Assembly | undefined {
+    if (ast.type !== "print" && ast.type !== "prin") return undefined;
+    if (ast.childs.length !== 1) return undefined;
+    const needed = zpExprRegistersNeeded(ast.childs[0]);
+    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    const ret: Assembly = [
+        `; zp-registers: ${ast.txt} of a register expression, no 16-bit stack`,
+        ...compileExprToZpRegister(ast.childs[0], 0),
+        // PRINT_INT expects the value in STACKACCESS, which is TOS
+        "LDA R0",
+        "STA TOS",
+        "LDA R0+1",
+        "STA TOS+1",
+        "JSR PRINT_INT",
+    ];
+    if (ast.type === "print") {
+        ret.push("LDA #13");
+        ret.push("JSR EMIT");
+    }
+    return ret;
+}
+
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
+
+    if (zpRegistersEnabled && target === "c64") {
+        const zpAsm = compilePrintZpRegister(ast);
+        if (zpAsm !== undefined) return zpAsm;
+    }
 
     let ret: Assembly = [];
     const inst = vocabulary[ast.type];
@@ -11437,6 +11548,7 @@ function usage() {
     console.log("        <target> should be 'c64' or 'freebsd'");
     console.log("        <action> 'run' or 'compile'");
     console.log("        <filename> must have .cazz extension");
+    console.log("        [--zp-registers] experimental zero-page register code generation (c64)");
 }
 
 // SIM
@@ -11785,7 +11897,7 @@ const WORD_ADDRESSING_SCHEME: "STACK" | "FIXED" = "FIXED";
 
 async function main() {
 
-    if (Deno.args.length !== 3 && Deno.args.length !== 2) {
+    if (Deno.args.length !== 3 && Deno.args.length !== 2 && Deno.args.length !== 4) {
         usage();
         exit();
     }
@@ -11800,6 +11912,15 @@ async function main() {
         console.error(`ERROR: in the second parameter you need to specify the action 'run' or 'compile': ${Deno.args[1]} is not a valid argument`);
         usage();
         exit();
+    }
+
+    if (Deno.args.length === 4) {
+        if (Deno.args[3] !== "--zp-registers") {
+            console.error(`ERROR: unknown option '${Deno.args[3]}', the only supported option is '--zp-registers'`);
+            usage();
+            exit();
+        }
+        zpRegistersEnabled = true;
     }
 
     const target: Target = Deno.args[0] as Target;
