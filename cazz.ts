@@ -7,7 +7,7 @@ const CTX_PAGE = 3;
 // Zero-page register code generation (experimental, opt-in).
 // When enabled with the --zp-registers command line flag, a small
 // subset of c64 expressions (literals, fixed-address scalar
-// variables, plus) is compiled into virtual registers in
+// variables, plus, comparisons) is compiled into virtual registers in
 // zero page (R0..R13 at $84..$9F, TOS = STACKACCESS at $80-$81,
 // NOS at $82-$83) instead of going through the 16-bit data stack.
 // Everything not supported by the register path keeps using the
@@ -11261,9 +11261,10 @@ function labelNumbering(code: Assembly) {
 
 // --- Zero-page register expression path (experimental) ---
 // Supported so far: numeric/byte literals, scalar variables at a
-// fixed address (the WORD_ADDRESSING_SCHEME = "FIXED" allocation)
-// and plus of supported sub-expressions, consumed by print/prin
-// and by assignment to a fixed-address scalar variable. The result
+// fixed address (the WORD_ADDRESSING_SCHEME = "FIXED" allocation),
+// plus and comparisons of supported sub-expressions, consumed by
+// print/prin, by assignment to a fixed-address scalar variable and
+// as if/while conditions. The result
 // of an expression compiled with compileExprToZpRegister ends up in
 // the given virtual register; sub-expressions use the following
 // ones, so the number of registers needed is known at compile time.
@@ -11277,11 +11278,80 @@ function zpScalarVariable(ast: Token): { address: number, size: number } | undef
     if (ast.type === "word" && ast.childs.length !== 0) return undefined;
     const varDef = getWordDefinition(ast.context, ast.txt);
     if (varDef === undefined || varDef.type !== "value") return undefined;
-    if (varDef.internalType !== "number" && varDef.internalType !== "byte") return undefined;
+    if (varDef.internalType !== "number" && varDef.internalType !== "byte" && varDef.internalType !== "bool") return undefined;
     // For a read, the token type must match the stored type, so the
     // load below mirrors getAsmForGetWordFixed exactly.
     if (ast.type === "word" && ast.out !== varDef.internalType) return undefined;
-    return { address: varDef.address, size: varDef.internalType === "byte" ? 1 : 2 };
+    return { address: varDef.address, size: varDef.internalType === "number" ? 2 : 1 };
+}
+
+// --- Comparison primitive ---
+// The language does not need six comparison primitives. One
+// unsigned three-way comparison of two 16-bit values, with three
+// outcomes (less, equal, greater), is enough: every relational
+// operator is a selection over those outcomes, and "not equal" is
+// the negation of equal. This table is that selection, and it is
+// the shape a future macro definition would take: the compiler
+// provides the three-way compare, the operators are derived.
+//
+//   operator   less   equal   greater
+//   <          true   false   false
+//   <=         true   true    false
+//   =          false  true    false
+//   >          false  false   true
+//   >=         false  true    true
+//
+// Semantics match the classic c64 stack path exactly: unsigned
+// 16-bit comparison (the classic code branches on carry), byte
+// operands zero-extended. Note the freebsd path uses signed jumps
+// instead, an existing inconsistency this path does not change.
+function zpComparisonTruth(type: TokenType): { less: boolean, equal: boolean, greater: boolean } | undefined {
+    switch (type) {
+        case "lt": return { less: true, equal: false, greater: false };
+        case "lteq": return { less: true, equal: true, greater: false };
+        case "eq": return { less: false, equal: true, greater: false };
+        case "gt": return { less: false, equal: false, greater: true };
+        case "gteq": return { less: false, equal: true, greater: true };
+        default: return undefined;
+    }
+}
+
+let zpLabelIndex = 0;
+
+// The one primitive: unsigned three-way compare of R<reg> against
+// R<reg+1>, materialising the selected boolean (0 or 1) in R<reg>.
+// High byte first, like the classic stack code, so the common
+// case where the high bytes differ decides in a few cycles.
+function zpCompareToBoolAsm(reg: number, type: TokenType): Assembly {
+    const truth = zpComparisonTruth(type)!;
+    const id = zpLabelIndex++;
+    const less = `zp_cmp_less_${id}`;
+    const equal = `zp_cmp_equal_${id}`;
+    const greater = `zp_cmp_greater_${id}`;
+    const done = `zp_cmp_done_${id}`;
+    const outcome = (label: string, value: boolean) => [
+        `${label}:`,
+        `LDA #${value ? 1 : 0}`,
+        `JMP ${done}`,
+    ];
+    return [
+        `; zp: unsigned three-way compare R${reg} against R${reg + 1}, select ${type}`,
+        `LDA R${reg}+1`,
+        `CMP R${reg + 1}+1`,
+        `BCC ${less}`,
+        `BNE ${greater}`,
+        `LDA R${reg}`,
+        `CMP R${reg + 1}`,
+        `BCC ${less}`,
+        `BNE ${greater}`,
+        ...outcome(equal, truth.equal),
+        ...outcome(less, truth.less),
+        ...outcome(greater, truth.greater),
+        `${done}:`,
+        `STA R${reg}`,
+        "LDA #0",
+        `STA R${reg}+1`,
+    ];
 }
 
 function zpExprRegistersNeeded(ast: Token): number | undefined {
@@ -11296,6 +11366,18 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         const right = zpExprRegistersNeeded(ast.childs[1]);
         if (left === undefined || right === undefined) return undefined;
         return Math.max(left, 1 + right);
+    }
+    if (zpComparisonTruth(ast.type) !== undefined && ast.childs.length === 2 && ast.out === "bool") {
+        const left = zpExprRegistersNeeded(ast.childs[0]);
+        const right = zpExprRegistersNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, 1 + right);
+    }
+    if (ast.type === "not" && ast.childs.length === 1 && ast.out === "bool"
+        && zpComparisonTruth(ast.childs[0].type) !== undefined) {
+        // Logical negation of a comparison: the derived "not equal"
+        // is [a = b] !, no extra primitive needed.
+        return zpExprRegistersNeeded(ast.childs[0]);
     }
     return undefined;
 }
@@ -11325,6 +11407,24 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             `STA R${reg}+1`,
         ];
     }
+    if (zpComparisonTruth(ast.type) !== undefined) {
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            ...zpCompareToBoolAsm(reg, ast.type),
+        ];
+    }
+    if (ast.type === "not") {
+        // Negation of a comparison result, which is 0 or 1 by
+        // construction, so flipping the low bit is exact.
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            `; zp: negate boolean in R${reg}`,
+            `LDA R${reg}`,
+            "EOR #1",
+            `STA R${reg}`,
+        ];
+    }
     // plus: left operand in R<reg>, right operand in R<reg+1>,
     // result back in R<reg>. No data stack involved.
     return [
@@ -11349,13 +11449,30 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
     const ret: Assembly = [
         `; zp-registers: ${ast.txt} of a register expression, no 16-bit stack`,
         ...compileExprToZpRegister(ast.childs[0], 0),
-        // PRINT_INT expects the value in STACKACCESS, which is TOS
-        "LDA R0",
-        "STA TOS",
-        "LDA R0+1",
-        "STA TOS+1",
-        "JSR PRINT_INT",
     ];
+    if (ast.childs[0].out === "bool") {
+        // Booleans print as Y/N, exactly like the classic path.
+        const id = zpLabelIndex++;
+        ret.push(
+            "LDA R0",
+            `BNE zp_print_true_${id}`,
+            "LDA #78 ; 'N'",
+            `JMP zp_print_bool_${id}`,
+            `zp_print_true_${id}:`,
+            "LDA #89 ; 'Y'",
+            `zp_print_bool_${id}:`,
+            "JSR EMIT",
+        );
+    } else {
+        ret.push(
+            // PRINT_INT expects the value in STACKACCESS, which is TOS
+            "LDA R0",
+            "STA TOS",
+            "LDA R0+1",
+            "STA TOS+1",
+            "JSR PRINT_INT",
+        );
+    }
     if (ast.type === "print") {
         ret.push("LDA #13");
         ret.push("JSR EMIT");
@@ -11389,10 +11506,43 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     return ret;
 }
 
+// if/while with a register comparison as condition: evaluate the
+// condition into R0, branch on it directly, compile the body with
+// the normal machinery (which may itself use the register path).
+// No POP16 to test the condition, unlike the classic path.
+function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
+    if (ast.type !== "if" && ast.type !== "while") return undefined;
+    if (ast.childs.length !== 2) return undefined;
+    const needed = zpExprRegistersNeeded(ast.childs[0]);
+    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    if (ast.childs[0].out !== "bool") return undefined;
+    const id = zpLabelIndex++;
+    const start = `zp_loop_${id}`;
+    const body = `zp_body_${id}`;
+    const end = `zp_end_${id}`;
+    const ret: Assembly = [
+        `; zp-registers: ${ast.txt} condition in registers, no 16-bit stack`,
+    ];
+    if (ast.type === "while") ret.push(`${start}:`);
+    ret.push(
+        ...compileExprToZpRegister(ast.childs[0], 0),
+        "LDA R0",
+        // Branch over a jump, not straight to the end: loop bodies
+        // can exceed the 6502 branch range.
+        `BNE ${body}`,
+        `JMP ${end}`,
+        `${body}:`,
+        ...compile(vocabulary, ast.childs[1], target),
+    );
+    if (ast.type === "while") ret.push(`JMP ${start}`);
+    ret.push(`${end}:`);
+    return ret;
+}
+
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (zpRegistersEnabled && target === "c64") {
-        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast);
+        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
     }
 
