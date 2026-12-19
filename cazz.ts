@@ -17,6 +17,14 @@ const CTX_PAGE = 3;
 // generated code is unchanged.
 let zpRegistersEnabled = false;
 const ZP_REGISTER_COUNT = 14;
+
+// Allocation analysis report (opt-in, --alloc-report). Whole-program,
+// read-only: it inventories variables and contexts, builds the call
+// graph, works out which variables could share one address because
+// their lifetimes never overlap, and prints a report. It never
+// changes allocation or generated code; acting on the analysis is a
+// separate, later step.
+let allocReportEnabled = false;
 //const CTX_PAGE = 159; // 9F00 - 9FFF last page of basic
 
 type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print" | "prin" | "emit" | "nl" | "not" |
@@ -12181,6 +12189,459 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
 }
 
 
+// ------------------------------------------------------------------
+// Allocation analysis report (--alloc-report)
+//
+// Read-only whole-program analysis: which variables could share one
+// address because their lifetimes never overlap? Local variables
+// have fixed, progressively allocated addresses today, and recursion
+// is out of scope, so a local's lifetime is the activation of its
+// context. Two variables interfere when their contexts can be active
+// at the same time:
+//
+//   - globals (main context) are always live, they interfere with
+//     everything;
+//   - a function context interferes with itself, with every caller
+//     (transitively) and with every callee (transitively);
+//   - a nested block context inherits the activation of the function
+//     or main context that contains it;
+//   - sibling functions, neither of which can reach the other in the
+//     call graph, never coexist and may share.
+//
+// Conservative rules, chosen so the analysis never proposes a sharing
+// that could corrupt data at runtime:
+//   - only scalar number/byte/bool variables are shareable; arrays,
+//     strings, structs, addr and word slots hold pointers or heap
+//     data and are excluded;
+//   - a variable whose address escapes (!addr, reference from a word
+//     block, reference from inline asm) is excluded;
+//   - a context containing inline asm makes its variables
+//     non-shareable: asm can touch fixed addresses the analysis
+//     cannot see;
+//   - a function referenced as a value (word block, asm) may be
+//     called from anywhere: it interferes with every context;
+//   - macro contexts run at compile time, not runtime: their
+//     variables are listed separately and excluded from the totals;
+//   - unreachable functions and call-graph cycles (recursion) are
+//     reported and their variables are not proposed for sharing.
+//
+// The packing is greedy by decreasing size with byte/number
+// alignment. Nothing here changes allocation or generated code.
+// ------------------------------------------------------------------
+
+type AllocVar = {
+    name: string,
+    def: VarDefinitionValue,
+    context: Context,
+    contextLabel: string,
+    rootLabel: string,
+    typeLabel: string,
+    size: number,
+    address: number,
+    isGlobal: boolean,
+    isParameter: boolean,
+    shareable: boolean,
+    reason: string,
+    hotScore: number,
+    slot: number,
+};
+
+function printAllocReport(ast: Token, target: Target): void {
+    // ---- collect contexts and name them --------------------------
+    const contexts: Context[] = [];
+    const contextSeen = new Set<Context>();
+    const contextLabel = new Map<Context, string>();
+    // root: the main context, or the function context whose
+    // activation contains this context (nested blocks inherit it).
+    const contextRoot = new Map<Context, Context>();
+    const functionContexts = new Map<Context, { name: string, def: VarDefinitionFunction }>();
+    const macroContexts = new Set<Context>();
+
+    const collectContexts = (token: Token) => {
+        if (token.context !== undefined && !contextSeen.has(token.context)) {
+            contextSeen.add(token.context);
+            contexts.push(token.context);
+        }
+        for (const child of token.childs) collectContexts(child);
+    };
+    collectContexts(ast);
+
+    // Function definitions: each signature owns the context of its
+    // ref_block body.
+    for (const context of contexts) {
+        for (const [name, def] of Object.entries(context.varsDefinition)) {
+            if (def.type !== "function") continue;
+            for (const signature of def.signatures) {
+                const body = signature.token.childs[0];
+                if (body?.context !== undefined) {
+                    functionContexts.set(body.context, { name, def });
+                    if (def.isMacro) macroContexts.add(body.context);
+                }
+            }
+        }
+    }
+
+    const labelOf = (context: Context): string => {
+        const known = contextLabel.get(context);
+        if (known !== undefined) return known;
+        let label: string;
+        const fn = functionContexts.get(context);
+        if (context.parent === undefined) {
+            label = "main";
+        } else if (fn !== undefined) {
+            label = fn.name;
+        } else {
+            const element = context.element;
+            const where = element !== undefined
+                ? `${element.type}@${element.loc.filename.split("/").pop()}:${element.loc.row}`
+                : "block";
+            label = where;
+        }
+        contextLabel.set(context, label);
+        return label;
+    };
+
+    const rootOf = (context: Context): Context => {
+        const known = contextRoot.get(context);
+        if (known !== undefined) return known;
+        let root: Context;
+        if (context.parent === undefined || functionContexts.has(context)) {
+            root = context;
+        } else {
+            root = rootOf(context.parent);
+        }
+        contextRoot.set(context, root);
+        return root;
+    };
+
+    const mainContext = contexts.find(c => c.parent === undefined);
+
+    // ---- call graph between roots --------------------------------
+    // Edge callerRoot -> calleeRoot for every direct call to a
+    // non-macro user function. The caller root is the nearest
+    // enclosing function context of the call token, else main.
+    const callEdges = new Map<Context, Set<Context>>();
+    const indirectFunctions = new Set<Context>();
+    const escapedDefs = new Set<VarDefinitionValue>();
+    const asmRoots = new Set<Context>();
+    const hotScore = new Map<VarDefinitionValue, number>();
+
+    const addEdge = (from: Context, to: Context) => {
+        if (!callEdges.has(from)) callEdges.set(from, new Set());
+        callEdges.get(from)!.add(to);
+    };
+
+    const enclosingRoot = (token: Token): Context => {
+        let current: Token | undefined = token;
+        while (current !== undefined) {
+            if (current.type === "ref_block" && current.context !== undefined
+                && functionContexts.has(current.context)) {
+                return current.context;
+            }
+            current = current.parent;
+        }
+        return mainContext!;
+    };
+
+    const scanTokens = (token: Token, loopDepth: number) => {
+        const depth = token.type === "while" ? loopDepth + 1 : loopDepth;
+
+        if (token.type === "asm") {
+            asmRoots.add(enclosingRoot(token));
+            // References like &name or !name inside asm strings.
+            const text = token.childs.map(c => c.txt).join(" ");
+            for (const match of text.matchAll(/[&!](\w+)\b/g)) {
+                const def = getWordDefinition(token.context, match[1]);
+                if (def?.type === "value") escapedDefs.add(def);
+                if (def?.type === "function") {
+                    for (const signature of def.signatures) {
+                        const body = signature.token.childs[0];
+                        if (body?.context !== undefined) indirectFunctions.add(body.context);
+                    }
+                }
+            }
+        }
+
+        if (token.type === "addr" && token.childs[0]?.type === "word") {
+            const child = token.childs[0];
+            const def = getWordDefinition(child.context, child.txt);
+            if (def?.type === "value") escapedDefs.add(def);
+        }
+
+        if (token.type === "word_block") {
+            // Code as data: any name mentioned may be used later, in
+            // a context the analysis cannot see.
+            for (const child of token.childs) {
+                const def = getWordDefinition(token.context, child.txt);
+                if (def?.type === "value") escapedDefs.add(def);
+                if (def?.type === "function") {
+                    for (const signature of def.signatures) {
+                        const body = signature.token.childs[0];
+                        if (body?.context !== undefined) indirectFunctions.add(body.context);
+                    }
+                }
+            }
+        }
+
+        if (token.type === "word" || token.type === "set_word" || token.type === "inc") {
+            const nameToken = token.type === "inc" ? token.childs[0] : token;
+            if (nameToken !== undefined) {
+                const def = getWordDefinition(nameToken.context, nameToken.txt);
+                if (def?.type === "value") {
+                    const weight = Math.pow(10, Math.min(depth, 3));
+                    hotScore.set(def, (hotScore.get(def) ?? 0) + weight);
+                }
+                if (token.type === "word" && def?.type === "function" && !def.isMacro) {
+                    const caller = enclosingRoot(token);
+                    for (const signature of def.signatures) {
+                        if (signature.ins.length !== token.childs.length
+                            && def.signatures.length > 1) continue;
+                        const body = signature.token.childs[0];
+                        if (body?.context !== undefined) addEdge(caller, body.context);
+                    }
+                }
+            }
+        }
+
+        for (const child of token.childs) scanTokens(child, depth);
+    };
+    scanTokens(ast, 0);
+
+    // Reachability in the call graph (roots are few; Floyd-style
+    // transitive closure by repeated DFS is fine).
+    const roots = contexts.filter(c => rootOf(c) === c);
+    const reachable = new Map<Context, Set<Context>>();
+    for (const root of roots) {
+        const seen = new Set<Context>();
+        const stack = [...(callEdges.get(root) ?? [])];
+        while (stack.length > 0) {
+            const current = stack.pop()!;
+            if (seen.has(current)) continue;
+            seen.add(current);
+            for (const next of callEdges.get(current) ?? []) stack.push(next);
+        }
+        reachable.set(root, seen);
+    }
+    const reachableFromMain = mainContext !== undefined
+        ? new Set([mainContext, ...(reachable.get(mainContext) ?? [])])
+        : new Set<Context>();
+    const cyclicRoots = new Set(roots.filter(r => reachable.get(r)?.has(r)));
+
+    const isAncestorContext = (a: Context, b: Context): boolean => {
+        let current: Context | undefined = b.parent;
+        while (current !== undefined) {
+            if (current === a) return true;
+            current = current.parent;
+        }
+        return false;
+    };
+
+    // Interference between two variable contexts. Lexically nested
+    // contexts coexist; sibling blocks run sequentially and may
+    // share, even inside main or inside the same function. Function
+    // roots coexist when one can reach the other in the call graph.
+    const contextsInterfere = (a: Context, b: Context): string | undefined => {
+        if (a === b) return "same context";
+        if (mainContext !== undefined && (a === mainContext || b === mainContext)) {
+            return "global context is always live";
+        }
+        if (isAncestorContext(a, b) || isAncestorContext(b, a)) {
+            return "nested contexts";
+        }
+        const rootA = rootOf(a), rootB = rootOf(b);
+        if (indirectFunctions.has(rootA) || indirectFunctions.has(rootB)) {
+            return "function referenced as a value, may be called from anywhere";
+        }
+        if (rootA === rootB) return undefined; // sibling blocks, sequential
+        if (reachable.get(rootA)?.has(rootB)) return `${labelOf(rootA)} can call ${labelOf(rootB)}`;
+        if (reachable.get(rootB)?.has(rootA)) return `${labelOf(rootB)} can call ${labelOf(rootA)}`;
+        return undefined;
+    };
+
+    // ---- variable inventory --------------------------------------
+    const vars: AllocVar[] = [];
+    let functionSlotBytes = 0;
+    let macroVarCount = 0;
+    let macroVarBytes = 0;
+
+    const sortedContexts = [...contexts].sort((a, b) =>
+        labelOf(a).localeCompare(labelOf(b)));
+    for (const context of sortedContexts) {
+        const entries = Object.entries(context.varsDefinition)
+            .sort(([a], [b]) => a.localeCompare(b));
+        for (const [name, def] of entries) {
+            if (def.type === "function") {
+                functionSlotBytes += sizeOfValueType(context, "addr", target, true, 1)
+                    * def.signatures.length;
+                continue;
+            }
+            if (def.type !== "value") continue;
+            const size = sizeOfValueType(context, def.out, target, true, 1);
+            const root = rootOf(context);
+            if (macroContexts.has(root)) {
+                macroVarCount++;
+                macroVarBytes += size;
+                continue;
+            }
+            const isGlobal = def.global || context.parent === undefined;
+            const scalar = def.out === "number" || def.out === "byte" || def.out === "bool";
+            let reason = "";
+            if (isGlobal) reason = "global, always live";
+            else if (!scalar) reason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
+            else if (context.element?.type === "record") reason = "struct field";
+            else if (escapedDefs.has(def)) reason = "address escapes (!addr, word block or asm)";
+            else if (asmRoots.has(root)) reason = "context contains inline asm";
+            else if (!reachableFromMain.has(root)) reason = "unreachable function (dead code candidate)";
+            else if (cyclicRoots.has(root)) reason = "call-graph cycle (recursion)";
+            vars.push({
+                name,
+                def,
+                context,
+                contextLabel: labelOf(context),
+                rootLabel: labelOf(root),
+                typeLabel: humanReadableType(def.out),
+                size,
+                address: def.address,
+                isGlobal,
+                isParameter: isParameter(def.token),
+                shareable: reason === "",
+                reason,
+                hotScore: hotScore.get(def) ?? 0,
+                slot: -1,
+            });
+        }
+    }
+    vars.sort((a, b) => a.address - b.address || a.name.localeCompare(b.name));
+
+    // ---- greedy packing of shareable variables -------------------
+    type Slot = { size: number, vars: AllocVar[] };
+    const slots: Slot[] = [];
+    const shareable = vars.filter(v => v.shareable)
+        .sort((a, b) => b.size - a.size || a.address - b.address);
+    for (const variable of shareable) {
+        let placed = false;
+        for (let i = 0; i < slots.length; i++) {
+            const slot = slots[i];
+            if (variable.size > slot.size) continue;
+            const conflict = slot.vars.some(other =>
+                contextsInterfere(variable.context, other.context) !== undefined);
+            if (conflict) continue;
+            slot.vars.push(variable);
+            variable.slot = i;
+            placed = true;
+            break;
+        }
+        if (!placed) {
+            variable.slot = slots.length;
+            slots.push({ size: variable.size, vars: [variable] });
+        }
+    }
+    // Virtual offsets with alignment: a 2-byte slot starts even.
+    const slotOffsets: number[] = [];
+    let slotBytes = 0;
+    for (const slot of slots) {
+        if (slot.size === 2 && slotBytes % 2 === 1) slotBytes++;
+        slotOffsets.push(slotBytes);
+        slotBytes += slot.size;
+    }
+
+    const currentVarBytes = vars.reduce((sum, v) => sum + v.size, 0);
+    const nonShareableBytes = vars.filter(v => !v.shareable)
+        .reduce((sum, v) => sum + v.size, 0);
+    const shareableBytes = currentVarBytes - nonShareableBytes;
+    const sharedVarBytes = nonShareableBytes + slotBytes;
+
+    // ---- report ---------------------------------------------------
+    const lines: string[] = [];
+    lines.push("");
+    lines.push("=== allocation report (analysis only, allocation unchanged) ===");
+    lines.push("");
+    lines.push("-- variables --");
+    lines.push("name                 context              type                 size  addr   hot    sharing");
+    for (const v of vars) {
+        const sharing = v.shareable
+            ? `slot ${v.slot} (+${slotOffsets[v.slot]})`
+            : `no: ${v.reason}`;
+        lines.push(
+            `${v.name.padEnd(20)} ${v.contextLabel.padEnd(20)} ${v.typeLabel.padEnd(20)} `
+            + `${String(v.size).padStart(4)}  ${String(v.address).padStart(5)}  `
+            + `${String(v.hotScore).padStart(5)}  ${sharing}${v.isParameter ? " [parameter]" : ""}`);
+    }
+    if (macroVarCount > 0) {
+        lines.push(`(plus ${macroVarCount} compile-time macro variables, ${macroVarBytes} bytes, excluded)`);
+    }
+
+    lines.push("");
+    lines.push("-- call graph (runtime contexts) --");
+    const edgeLines: string[] = [];
+    for (const root of roots) {
+        if (macroContexts.has(root)) continue;
+        for (const callee of [...(callEdges.get(root) ?? [])]
+            .sort((a, b) => labelOf(a).localeCompare(labelOf(b)))) {
+            edgeLines.push(`${labelOf(root)} -> ${labelOf(callee)}`);
+        }
+    }
+    lines.push(...(edgeLines.length > 0 ? edgeLines.sort() : ["(no calls)"]));
+    if (indirectFunctions.size > 0) {
+        lines.push(`indirect (referenced as value): ${[...indirectFunctions].map(labelOf).sort().join(", ")}`);
+    }
+    if (cyclicRoots.size > 0) {
+        lines.push(`call-graph cycles: ${[...cyclicRoots].map(labelOf).sort().join(", ")}`);
+    }
+
+    lines.push("");
+    lines.push("-- proposed sharing slots --");
+    if (slots.length === 0) lines.push("(no shareable variables)");
+    slots.forEach((slot, i) => {
+        const members = slot.vars
+            .map(v => `${v.name} (${v.rootLabel})`).join(", ");
+        lines.push(`slot ${i} offset +${slotOffsets[i]} size ${slot.size}: ${members}`);
+    });
+
+    lines.push("");
+    lines.push("-- sharing refused between shareable variables --");
+    const refused: string[] = [];
+    for (let i = 0; i < shareable.length && refused.length < 20; i++) {
+        for (let j = i + 1; j < shareable.length && refused.length < 20; j++) {
+            const a = shareable[i], b = shareable[j];
+            if (a.slot === b.slot) continue;
+            const why = contextsInterfere(a.context, b.context);
+            if (why !== undefined) {
+                refused.push(`${a.name} (${a.rootLabel}) x ${b.name} (${b.rootLabel}): ${why}`);
+            }
+        }
+    }
+    lines.push(...(refused.length > 0 ? refused : ["(none)"]));
+
+    lines.push("");
+    lines.push("-- hot variables (loop-depth weighted accesses) --");
+    const hot = vars.filter(v => v.hotScore > 0)
+        .sort((a, b) => b.hotScore - a.hotScore || a.name.localeCompare(b.name))
+        .slice(0, 12);
+    if (hot.length === 0) lines.push("(none)");
+    for (const v of hot) {
+        lines.push(`${v.name} (${v.contextLabel}, ${v.typeLabel}, ${v.size} byte) score ${v.hotScore}`);
+    }
+    // Zero-page pool estimate: R8-R13 is 12 bytes. Count distinct
+    // slots (a shared slot is paid once) plus global hot variables,
+    // which cannot share and would need their own zero-page bytes.
+    const hotSlotBytes = new Set(hot.filter(v => v.shareable).map(v => v.slot));
+    const zpEstimate = [...hotSlotBytes].reduce((sum, i) => sum + slots[i].size, 0)
+        + hot.filter(v => v.isGlobal && v.size <= 2).reduce((sum, v) => sum + v.size, 0);
+    lines.push(`zero-page pool estimate for hot variables: ${zpEstimate} bytes (R8-R13 pool is 12 bytes)`);
+
+    lines.push("");
+    lines.push("-- totals --");
+    lines.push(`variables: ${vars.length} (${shareable.length} shareable, ${vars.length - shareable.length} not)`);
+    lines.push(`variable bytes today: ${currentVarBytes} (shareable ${shareableBytes}, not shareable ${nonShareableBytes})`);
+    lines.push(`variable bytes with sharing: ${sharedVarBytes} (saving ${currentVarBytes - sharedVarBytes})`);
+    lines.push(`function signature slots (unchanged): ${functionSlotBytes} bytes`);
+    lines.push(`static bytes today: ${currentVarBytes + functionSlotBytes}, with sharing: ${sharedVarBytes + functionSlotBytes}`);
+    lines.push("=== end allocation report ===");
+    lines.push("");
+    console.log(lines.join("\n"));
+}
+
 // brief help, show switches from command line
 function usage() {
     console.log("USAGE:");
@@ -12189,6 +12650,7 @@ function usage() {
     console.log("        <action> 'run' or 'compile'");
     console.log("        <filename> must have .cazz extension");
     console.log("        [--zp-registers] experimental zero-page register code generation (c64)");
+    console.log("        [--alloc-report] print variable sharing analysis (read-only)");
 }
 
 // SIM
@@ -12537,7 +12999,7 @@ const WORD_ADDRESSING_SCHEME: "STACK" | "FIXED" = "FIXED";
 
 async function main() {
 
-    if (Deno.args.length !== 3 && Deno.args.length !== 2 && Deno.args.length !== 4) {
+    if (Deno.args.length < 2 || Deno.args.length > 5) {
         usage();
         exit();
     }
@@ -12554,13 +13016,17 @@ async function main() {
         exit();
     }
 
-    if (Deno.args.length === 4) {
-        if (Deno.args[3] !== "--zp-registers") {
-            console.error(`ERROR: unknown option '${Deno.args[3]}', the only supported option is '--zp-registers'`);
+    const optionStart = (Deno.args[0] === "sim" || Deno.args[0] === "simdebug") ? 2 : 3;
+    for (const option of Deno.args.slice(optionStart)) {
+        if (option === "--zp-registers") {
+            zpRegistersEnabled = true;
+        } else if (option === "--alloc-report") {
+            allocReportEnabled = true;
+        } else {
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers' and '--alloc-report'`);
             usage();
             exit();
         }
-        zpRegistersEnabled = true;
     }
 
     const target: Target = Deno.args[0] as Target;
@@ -12579,6 +13045,7 @@ async function main() {
     checkForUnusedCode(astProgram);
     buildLinks(astProgram, undefined);
     assignAddressToLocalWords(astProgram, target);
+    if (allocReportEnabled) printAllocReport(astProgram, target);
     dumpAst(astProgram);
 
     console.log(tokenToString(astProgram));

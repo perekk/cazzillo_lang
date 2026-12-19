@@ -37,6 +37,10 @@ type TestCase = {
     // result line (expectScreen[0]) and reports the elapsed
     // emulated time each version prints on the next line.
     benchmark?: boolean;
+    // An alloc-report case only compiles the source with
+    // --alloc-report and checks that the printed analysis contains
+    // the expected substrings; it does not run the emulator.
+    allocReport?: string[];
     expectMemory?: MemoryExpectation[];
     limitCycles?: number;
     timeoutSeconds?: number;
@@ -288,6 +292,35 @@ async function runBenchmark(
     return { name: testCase.name, ok: true, detail };
 }
 
+// Allocation report case: compile with --alloc-report and check the
+// analysis output contains the expected key lines. Substrings, not
+// the whole formatting, so the case survives cosmetic report edits.
+async function runAllocReport(testCase: TestCase): Promise<CaseResult> {
+    const timeoutSeconds = testCase.timeoutSeconds ?? defaultTimeoutSeconds;
+    const workDir = await Deno.makeTempDir({ prefix: "cazz-test-" });
+    try {
+        const sourceName = testCase.source.split("/").pop()!;
+        await Deno.copyFile(`${repoRoot}/${testCase.source}`, `${workDir}/${sourceName}`);
+        const compile = await runWithTimeout(Deno.execPath(), [
+            "run", "--allow-all", `${repoRoot}/cazz.ts`,
+            "c64", "compile", `${workDir}/${sourceName}`, "--alloc-report",
+        ], { cwd: repoRoot, timeoutSeconds });
+        if (compile.timedOut) return { name: testCase.name, ok: false, detail: `compilation timed out after ${timeoutSeconds}s` };
+        if (compile.code !== 0) {
+            return { name: testCase.name, ok: false, detail: `compilation failed (exit ${compile.code}):\n${compile.output.split("\n").slice(-15).join("\n")}` };
+        }
+        const missing = (testCase.allocReport ?? []).filter(s => !compile.output.includes(s));
+        if (missing.length > 0) {
+            return { name: testCase.name, ok: false, detail: `alloc report missing expected lines:\n${missing.map(s => `  ${JSON.stringify(s)}`).join("\n")}` };
+        }
+        return { name: testCase.name, ok: true, detail: `alloc report contains ${testCase.allocReport!.length} expected lines` };
+    } finally {
+        if (!env("CAZZ_TEST_KEEP_TMP")) {
+            await Deno.remove(workDir, { recursive: true }).catch(() => {});
+        }
+    }
+}
+
 async function main() {
     const filter = Deno.args[0];
     const cases = JSON.parse(await Deno.readTextFile(casesPath)) as TestCase[];
@@ -311,7 +344,9 @@ async function main() {
 
     let failures = 0;
     for (const testCase of selected) {
-        const result = testCase.benchmark
+        const result = testCase.allocReport
+            ? await runAllocReport(testCase)
+            : testCase.benchmark
             ? await runBenchmark(testCase, { x64sc, xvfbRun })
             : await runCase(testCase, { x64sc, xvfbRun });
         if (result.ok) {

@@ -1,0 +1,16 @@
+; Allocation report fixture: sibling functions whose locals never
+; coexist, plus a caller whose local must not share with theirs.
+; Compile with --alloc-report to see the sharing analysis:
+;   deno run --allow-all cazz.ts c64 compile examples/77_C64_alloc_report.cazz --alloc-report
+; fa and fb are siblings, so x/y and local/other may share slots;
+; fc calls both, so z interferes with all of them. g is global.
+
+'g 10
+'fa :['x Number 'local 100 print x + local]
+'fb :['y Number 'other 200 print y + other]
+'fc :['z 300 fa 1 fb 2 print z]
+
+fa 1
+fb 2
+fc
+print g
