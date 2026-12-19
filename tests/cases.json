@@ -172,5 +172,17 @@
       "$98 size 2 global: acc (main, number, score 31)",
       "pool bytes used: 6 of 12"
     ]
+  },
+  {
+    "name": "79-zp-byte-index",
+    "source": "examples/79_C64_zp_byte_index.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0", "127", "128", "255", "1000", "1127", "1128", "1255", "201", "7777", "201", "128"]
+  },
+  {
+    "name": "79-classic-stack-byte-index",
+    "source": "examples/79_C64_zp_byte_index.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0", "127", "128", "255", "1000", "1127", "1128", "1255", "201", "7777", "201", "128"]
   }
 ]

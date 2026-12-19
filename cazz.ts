@@ -11348,7 +11348,10 @@ function labelNumbering(code: Assembly) {
 // promote likewise. Assigning a byte expression to a number
 // variable still needs the explicit !n cast, as in the classic
 // path; assigning a number to a byte variable truncates. An at/
-// change index may be byte: it is already zero-extended.
+// change index may be byte: it fits in Y by construction, so the
+// access is LDA/STA (base),Y with no element-address computation
+// (for number elements the doubled offset carries into the base
+// page from index 128 on).
 
 // A scalar variable the register path can load and store directly:
 // a value (not a function or struct) of type number or byte, whose
@@ -11414,6 +11417,46 @@ function zpElementPointerAsm(reg: number, arrayAddress: number): Assembly {
         `LDA ${arrayAddress + 1}`,
         `ADC R${reg}+1`,
         "STA TOS+1",
+    ];
+}
+
+// Byte index, general case: the index fits in Y by construction,
+// so the access is LDA (base),Y / STA (base),Y with the data
+// pointer in TOS and no element-address computation at all.
+// Element size 1: Y is the index itself. Element size 2: the
+// byte offset is 2*index, which passes 255 from index 128 on, so
+// the index is doubled in the accumulator, Y takes the low byte
+// of the offset and the carry (the index high bit) advances the
+// base by one page. Correct for every index 0..255: index 127
+// reads offsets 254/255, index 128 reads 256/257 as base+256
+// offsets 0/1, index 255 reads 510/511 as base+256 offsets
+// 254/255. Y and TOS are set up only after the index (and, for
+// change, the value) have been evaluated, so nested accesses in
+// those sub-expressions, which use Y and TOS themselves, cannot
+// clobber them.
+function zpByteIndexBaseAsm(reg: number, array: { address: number, elementSize: number }): Assembly {
+    const loadBase = [
+        `LDA ${array.address}`,
+        "STA TOS",
+        `LDA ${array.address + 1}`,
+        "STA TOS+1",
+    ];
+    if (array.elementSize === 1) {
+        return [
+            ...loadBase,
+            `LDY R${reg}`,
+        ];
+    }
+    const id = zpLabelIndex++;
+    const done = `zp_byte_index_${id}`;
+    return [
+        ...loadBase,
+        `LDA R${reg}`,
+        "ASL",
+        "TAY",
+        `BCC ${done}`,
+        "INC TOS+1",
+        `${done}:`,
     ];
 }
 
@@ -11686,6 +11729,20 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
     }
     if (ast.type === "at") {
         const array = zpArrayVariable(ast.childs[0])!;
+        if (zpIsByteExpr(ast.childs[1])) {
+            // Byte index: LDA (base),Y with the index in Y, no
+            // scaling and no element-address addition.
+            return [
+                ...compileExprToZpRegister(ast.childs[1], reg),
+                `; zp: ${ast.childs[0].txt} at byte index in R${reg}, element size ${array.elementSize}, LDA (TOS),Y`,
+                ...zpByteIndexBaseAsm(reg, array),
+                "LDA (TOS),Y",
+                `STA R${reg}`,
+                ...(array.elementSize === 2
+                    ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`]
+                    : ["LDA #0", `STA R${reg}+1`]),
+            ];
+        }
         return [
             ...compileExprToZpRegister(ast.childs[1], reg),
             `; zp: ${ast.childs[0].txt} at index in R${reg}, element size ${array.elementSize}, no len+address pair`,
@@ -11890,6 +11947,21 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
     const indexNeeded = zpExprRegistersNeeded(ast.childs[1]);
     if (valueNeeded === undefined || indexNeeded === undefined) return undefined;
     if (Math.max(valueNeeded, 1 + indexNeeded) > ZP_REGISTER_COUNT) return undefined;
+    if (zpIsByteExpr(ast.childs[1])) {
+        // Byte index: STA (base),Y. Value (R0) and index (R1) are
+        // evaluated first; Y and the TOS base are set up after
+        // both, so a nested access in either sub-expression
+        // cannot clobber them, and R0 survives the setup.
+        return [
+            `; zp-registers: change ${ast.childs[0].txt} element at byte index, STA (TOS),Y, no 16-bit stack`,
+            ...compileExprToZpRegister(ast.childs[2], 0),
+            ...compileExprToZpRegister(ast.childs[1], 1),
+            ...zpByteIndexBaseAsm(1, array),
+            "LDA R0",
+            "STA (TOS),Y",
+            ...(array.elementSize === 2 ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
+        ];
+    }
     return [
         `; zp-registers: change ${ast.childs[0].txt} element, no 16-bit stack`,
         ...compileExprToZpRegister(ast.childs[2], 0),
