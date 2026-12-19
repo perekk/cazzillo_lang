@@ -28,7 +28,7 @@ start_random
   ]  
 ]
 
-'display_entities :[  
+'display_entities :[
   loop 'i' N '[
     poke [mobs at i] -> pos [mobs at i] -> label !<
   ]
@@ -62,7 +62,7 @@ start_random
     if dir = 0 [return -40]
     if dir = 1 [return -1]
     if dir = 2 [return 1]
-    return  40    
+    return  40
 ]
 
 'move_entities :[

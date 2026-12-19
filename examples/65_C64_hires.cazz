@@ -1,0 +1,44 @@
+include "lib/c64.cazz"
+
+poke 53265 59 !<
+poke 53270 24 !<
+poke 53272 8 !<
+poke 53280 0 !<
+
+'erase_8_byte :[
+    'code ""
+    loop 'i' 8 [code: code . "poke i 0 !< inc i "]
+    code !word
+]
+'erase_one_line :[
+    '[
+        erase_8_byte
+        erase_8_byte
+        erase_8_byte
+        erase_8_byte
+        erase_8_byte
+        erase_8_byte
+        erase_8_byte
+        erase_8_byte
+        erase_8_byte
+        erase_8_byte        
+    ]
+]
+
+
+'clear_hires :[
+    'i 0x2000
+    while i < 0x3F3F [erase_one_line]
+]
+
+clear_hires
+
+start_random
+'i 0
+while i < 8 * 40 [
+    poke 0x2000 + i 255 !<
+    poke 0x2002 + i 255 !<
+    poke 0x2004 + i 255 !<
+    poke 0x2006 + i 255 !<
+    i: i + 8
+]

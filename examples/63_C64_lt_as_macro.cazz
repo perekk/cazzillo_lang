@@ -60,7 +60,7 @@ include "lib/c64.cazz"
 ] ]
 
 'lt_profiler :[
-    'lt_inst Word any    
+    'lt_inst Word any
     '[
         'k 0
         'i 0 !<        
