@@ -1,0 +1,44 @@
+; CAZZILLO PLASMA - a small C64 demo effect
+; Full-screen colour plasma: two sine waves interfere over the
+; 40x25 text screen, colour RAM does the painting.
+; Compile: deno run --allow-all cazz.ts c64 run examples/66_C64_demo.cazz
+
+include "lib/c64.cazz"
+
+; sine table, 64 steps, values 0..31
+'sine array [16 17 19 20 21 23 24 25 26 27 28 29 30 30 31 31 31 31 31 30 30 29 28 27 26 25 24 23 21 20 19 17 16 14 12 11 10 8 7 6 5 4 3 2 1 1 0 0 0 0 0 1 1 2 3 4 5 6 7 8 10 11 12 14]
+
+; colour ramp: black -> blue -> purple -> cyan -> green -> yellow -> red ...
+'palette array [0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5]
+
+; character ramp by intensity
+'chars array [32 46 58 42 81 160]
+
+'COLOR_START 55296
+'t 0
+
+cls
+poke 53280 0 !<   ; border black
+poke 53281 0 !<   ; background black
+
+while true [
+  'y 0
+  while y < 25 [
+    'x 0
+    while x < 40 [
+      ; plasma field: three interfering waves
+      'v sine at [x * 2 + t] % 64
+      v: v + sine at [y * 3 + t / 2] % 64
+      v: v + sine at [x + y + t] % 64
+      ; v is 0..93, fold it into the palette and the char ramp
+      'cell y * 40 + x
+      poke COLOR_START + cell palette at [v % 16] !<
+      poke SCREEN_START + cell chars at [v / 16] !<
+      inc x
+    ]
+    inc y
+  ]
+  inc t
+  ; cycle the border colour once per frame, demoscene style
+  poke 53280 palette at [t % 16] !<
+]
