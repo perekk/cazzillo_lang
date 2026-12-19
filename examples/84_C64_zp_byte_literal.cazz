@@ -1,0 +1,59 @@
+; Byte literal adaptation: an integer literal is a number by
+; default, and it only becomes a byte where a byte type is
+; already declared by somebody else. Included contexts: the
+; other operand of a plus/minus, assignment to a byte variable
+; or field, a function parameter declared Byte, and a return
+; path of a function that returns byte on another path. A
+; literal outside 0..255 in those contexts is a compile error,
+; never a silent truncation; the !< cast stays explicit.
+; Excluded on purpose: comparisons (promotion stays possible),
+; print and bare expressions, multiplication (its result is
+; number), change values and at indexes. A declaration like
+; 'z 40 still declares a number: the initializer decides the
+; type there, nobody declared byte. Output is identical with
+; and without --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/84_C64_zp_byte_literal.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+'x 255 !<
+print x + 1          ; 0, wraps modulo 256
+print 1 + x          ; 0
+print x - 1          ; 254
+print 1 - x          ; 2, wraps modulo 256
+
+'y 200 !<
+print y + 100        ; 44, literal adapted to byte
+y: 40                ; assignment to a byte variable
+print y              ; 40
+'w y + 2             ; w is byte, declared by the expression
+print w              ; 42
+
+'f :['b Byte b + 1]
+print f 40           ; 41, literal argument for a Byte parameter
+print f x            ; 0, wraps
+
+'g :['b Byte if b < 1 [return b] 40]
+print g 0            ; 0, early return of the byte parameter
+print g 9            ; 40, final literal adapts to the byte return
+
+struct Pair ['a Number 'b Byte]
+'p new Pair ['a 1000 'b 69]
+print p -> a         ; 1000
+print p -> b         ; 69, literal for a declared byte field
+p -> b: 70           ; assignment to a byte field
+print p -> b         ; 70
+
+; excluded contexts: the literal stays a number
+print x < 300        ; Y, comparison promotes
+print 40             ; 40, bare literal is number
+y: 200
+print y * 2          ; 400, multiplication result is number
+'z 40                ; z is number, nobody declared byte
+print z + 300        ; 340
+print 300 !<         ; 44, the cast still truncates explicitly
+
+'arr byte-array '[10 20]
+change arr 1 99 !<   ; change value keeps the explicit cast
+print arr at 1       ; 99
+print arr at 0       ; 10, index literal stays number

@@ -386,6 +386,12 @@ function findSuitableSignature(tokenChilds: Array<Token>, signatures: Array<Func
             const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
             if (areTypesEqual(currentSignatureType, childOuputType)) continue;
 
+            // a parameter declared Byte accepts an integer
+            // literal, elaborated as a byte (range checked when
+            // the signature is chosen, below). An exact Number
+            // signature, if one exists, already won above.
+            if (currentSignatureType === "byte" && isIntegerLiteral(tokenChilds[j])) continue;
+
             //if (currentParameter instanceof Array && currentParameter[0] === "word" && childTokenType === "word") {
             if (currentSignatureType instanceof Array) {
                 const [sign1, sign2] = currentSignatureType;
@@ -403,7 +409,14 @@ function findSuitableSignature(tokenChilds: Array<Token>, signatures: Array<Func
             currentSignatureOk = false;
             break;
         }
-        if (currentSignatureOk) return currentSignature;
+        if (currentSignatureOk) {
+            for (let j = 0; j < currentParameters.length; j++) {
+                if (currentParameters[j] === "byte") {
+                    adaptLiteralToByte(tokenChilds[j], `parameter ${j + 1} declared Byte`);
+                }
+            }
+            return currentSignature;
+        }
     }
 }
 
@@ -2505,6 +2518,46 @@ function getReturnTypeOfAWord(token: Token): ValueType {
     return token.out;
 }
 
+// Byte literal adaptation. An integer literal is a number by
+// default, and it only becomes a byte where a byte type is
+// already declared by somebody else: the other operand of a
+// plus/minus, the variable (or struct field) being assigned,
+// a function parameter declared Byte, or another return path
+// of the same function. It never decides on its own: print,
+// comparisons, multiplication/division/modulo, change and at
+// indexes keep the literal a number, and the !< cast stays the
+// explicit way to truncate a computed value. A literal outside
+// 0..255 in a byte context is a compile error, never a silent
+// truncation. This runs in the shared type checker, so it
+// applies to every target and to both code paths.
+function isIntegerLiteral(token: Token): boolean {
+    return token.type === "literal" && token.out === "number" &&
+        token.internalValueType === "number" &&
+        /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(token.txt);
+}
+
+function adaptLiteralToByte(token: Token, context: string): boolean {
+    if (!isIntegerLiteral(token)) return false;
+    const value = getNumberFromLiteral(token.txt);
+    if (value < 0 || value > 255) {
+        logError(token.loc, `the literal ${token.txt} does not fit in a byte (0..255) where ${context} expects a byte; use the !< cast if truncation is intended`);
+        exit();
+    }
+    token.out = "byte";
+    token.internalValueType = "byte";
+    return true;
+}
+
+// plus/minus with one byte operand and one integer literal:
+// the literal is elaborated as a byte, so the result is a
+// byte wrapping modulo 256 like byte op byte.
+function adaptByteLiteralOperands(token: Token) {
+    if (token.childs.length !== 2) return;
+    const [left, right] = token.childs;
+    if (getReturnTypeOfAWord(left) === "byte") adaptLiteralToByte(right, `'${token.txt}' with a byte operand`);
+    if (getReturnTypeOfAWord(right) === "byte") adaptLiteralToByte(left, `'${token.txt}' with a byte operand`);
+}
+
 type Spec = Array<["type", ValueType] | ["token", TokenType] | "any">
 
 function assertChildNumber(token: Token, spec: number | Spec) {
@@ -3485,6 +3538,7 @@ function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: token => {
                 console.assert(token.childs.length === 2, "The childs of a plus operand should be 2, compiler error");
+                adaptByteLiteralOperands(token);
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
                 if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
@@ -3494,6 +3548,7 @@ function createVocabulary(): Vocabulary {
             },
             out: token => {
                 console.assert(token.childs.length === 2, "The childs of a plus operand should be 2, compiler error");
+                adaptByteLiteralOperands(token);
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
                 if (type1 === "byte" && type2 === "byte") return "byte";
@@ -3512,8 +3567,9 @@ function createVocabulary(): Vocabulary {
                 console.log(`target system '${target}' unknown`);
                 exit();
             },
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push(stackPop(simEnv) + stackPop(simEnv));
+            sim: (simEnv, token) => {
+                const result = stackPop(simEnv) + stackPop(simEnv);
+                simEnv.dataStack.push(getReturnTypeOfAWord(token) === "byte" ? result & 255 : result);
             },
             generateAsm: (token, target) => {
                 console.assert(token.childs.length === 2, "The childs of a plus operand should be 2, compiler error");
@@ -3604,6 +3660,7 @@ function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: token => {
                 console.assert(token.childs.length === 2, "The childs of a minus operand should be 2, compiler error");
+                adaptByteLiteralOperands(token);
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
                 if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
@@ -3615,6 +3672,7 @@ function createVocabulary(): Vocabulary {
                 // Byte minus byte is a byte, wrapping modulo 256,
                 // exactly like byte plus byte. No promotion to
                 // number: that is what the !n cast is for.
+                adaptByteLiteralOperands(token);
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
                 if (type1 === "byte" && type2 === "byte") return "byte";
@@ -5281,6 +5339,7 @@ function createVocabulary(): Vocabulary {
                     exit();
                 }
                 const varDef = getValueDefinition(token);
+                if (varDef.out === "byte") adaptLiteralToByte(child, `the assignment to byte variable '${token.txt}'`);
                 return [varDef.out];
             },
             out: () => "void",
@@ -7879,6 +7938,7 @@ function createVocabulary(): Vocabulary {
                     exit();
                 }
 
+                if (type.internalType === "byte") adaptLiteralToByte(token.childs[2], `the assignment to byte field '${componentName}'`);
                 return [["usertype", structName], ["word", "any"], type.internalType];
             },
             out: () => {
@@ -10047,6 +10107,21 @@ function getReturnValueByRefBlock(block: Token): ValueType {
         exit();
     }
 
+    // A literal on one return path adapts to byte when another
+    // return path of the same function already returns a byte:
+    // the byte type is declared there, not by the literal.
+    if (returns.some(token => getReturnTypeOfAWord(token) === "byte")) {
+        for (const token of returns) {
+            const literal = token.type === "return" ? token.childs[0] : token;
+            if (literal && adaptLiteralToByte(literal, "a function returning byte on another path")) {
+                if (token.type === "return") {
+                    token.out = "byte";
+                    token.ins = ["byte"];
+                }
+            }
+        }
+    }
+
     const firstType = getReturnTypeOfAWord(returns[0]);
     for (let i = 1; i < returns.length; i++) {
         const currentReturnType = getReturnTypeOfAWord(returns[i]);
@@ -10356,6 +10431,15 @@ function typeCheck(token: Token, vocabulary: Vocabulary) {
             let found = false;
             for (let j = 0; j < varDefElements.length; j++) {
                 if (child.txt === varDefElements[j].name) {
+                    if (varDefElements[j].def.out === "byte" &&
+                        adaptLiteralToByte(child.childs[0], `the byte field '${child.txt}'`)) {
+                        child.ins = ["byte"];
+                        const recordVarDef = childRecord.context.varsDefinition[child.txt];
+                        if (recordVarDef?.type === "value") {
+                            recordVarDef.out = "byte";
+                            recordVarDef.internalType = "byte";
+                        }
+                    }
                     const childType = getReturnTypeOfAWord(child.childs[0]);
                     if (areTypesEqual(varDefElements[j].def.out, childType)) {
                         found = true;

@@ -16,7 +16,9 @@ print a % 64         ; 8
 print a / 2          ; 100
 print a < b          ; N
 print b < a          ; Y
-print a + 1000       ; 1200, byte with number promotes
+print a !n + 1000    ; 1200, explicit promotion: a bare literal
+                     ; next to a byte adapts to byte, and one
+                     ; outside 0..255 is a compile error
 
 'c a + b             ; c is byte, 44
 print c

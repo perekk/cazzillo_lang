@@ -227,5 +227,17 @@
     "source": "tests/bench_mult.cazz",
     "benchmark": true,
     "expectScreen": ["6404"]
+  },
+  {
+    "name": "84-zp-byte-literal",
+    "source": "examples/84_C64_zp_byte_literal.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0", "0", "254", "2", "44", "40", "42", "41", "0", "0", "40", "1000", "69", "70", "Y", "40", "400", "340", "44", "99", "10"]
+  },
+  {
+    "name": "84-classic-stack-byte-literal",
+    "source": "examples/84_C64_zp_byte_literal.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0", "0", "254", "2", "44", "40", "42", "41", "0", "0", "40", "1000", "69", "70", "Y", "40", "400", "340", "44", "99", "10"]
   }
 ]

@@ -8,6 +8,10 @@
 ; byte is a byte, wrapping modulo 256. t stays number on purpose: as a
 ; byte it would wrap at 256 and [t / 2] % 64 would change period, while
 ; % 64 and % 16 alone would not notice. ptr is an address, so number.
+; Integer literals adapt to byte where a byte type is already
+; declared (assignment to a byte variable, plus with a byte
+; operand), so those casts are gone; declarations, comparisons
+; and poke values keep the explicit !< cast.
 ; Compile: deno run --allow-all cazz.ts c64 run examples/68_C64_plasma_bench.cazz
 
 include "lib/c64.cazz"
@@ -39,28 +43,28 @@ while i < 1000 [
 ]
 
 'plasma_time profile '[
-  frame: 0 !<
+  frame: 0
   while frame < [10 !<] [
 
     ; build the column wave: sine[i1] + sine[i2] for x = 0..39
     i1: [t % 64] !<
     i2: [t % 64] !<
-    x: 0 !<
+    x: 0
     while x < [40 !<] [
       change col x [sine at i1] + [sine at i2]
-      i1: [i1 + 2 !<] % 64
-      i2: [i2 + 1 !<] % 64
+      i1: [i1 + 2] % 64
+      i2: [i2 + 1] % 64
       inc x
     ]
 
     ; render 25 rows into colour RAM at 55296 ($D800)
     rowidx: [[t / 2] % 64] !<
     ptr: 55296
-    y: 0 !<
+    y: 0
     while y < [25 !<] [
       rowval: sine at rowidx
-      rowidx: [rowidx + 3 !<] % 64
-      x: 0 !<
+      rowidx: [rowidx + 3] % 64
+      x: 0
       while x < [40 !<] [
         idx: [col at x] + rowval
         poke ptr fold at idx
