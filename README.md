@@ -1,3 +1,214 @@
-**Cazzillo Lang**
+# Cazzillo Lang
 
-A small compiler for C64, that produces dasm assembly code from a strange language.
+Cazzillo is an experimental programming language and compiler, inspired by
+REBOL's words and blocks and by Forth's extensible, machine-close vocabulary.
+
+It is mainly aimed at the Commodore 64: Cazzillo source is compiled to
+[dasm](https://dasm-assembler.github.io/) assembly and then to a `.prg` file.
+The compiler also has a built-in simulator and an x86-64 FreeBSD target.
+
+> **Status:** this is a personal research project. The language, its syntax
+> and its semantics are still evolving, and the examples double as both a
+> tour of the language and a regression corpus for the compiler. Expect rough
+> edges.
+
+## Why another language?
+
+Cazzillo explores a simple question: how far can a language built out of
+*words* go when it is statically typed and compiled all the way down to a
+6502?
+
+A few of the ideas being explored:
+
+- **Words, lit-words and blocks**, in the REBOL tradition: `'name` introduces
+  or refers to a word, `[...]` is a block, `:[...]` defines a function or
+  macro.
+- **Parsing by arity, position and priority.** Every word knows how many
+  arguments it takes, whether it is prefix, infix or postfix, and how tightly
+  it binds. User-defined words can declare all three.
+- **Static types**: `Number`, `Byte`, `Bool`, `String`, arrays, addresses,
+  word types and user-defined structs, checked at compile time.
+- **Polymorphic definitions**: the same word can be defined several times
+  with different signatures, and the compiler picks the matching one.
+- **Macros as ordinary definitions** that return a block of words, so new
+  syntax (loops, constants, string interpolation, ...) can be built in
+  Cazzillo itself, in the standard library.
+- **Typed inline assembly** as an escape hatch, with declared input and
+  output types, for the moments when only the 6502 will do.
+- **Lexical contexts**: blocks introduce scopes, and words can be local or
+  global, on the stack or at a fixed address.
+
+## A taste of the language
+
+Variables and expressions:
+
+```cazzillo
+'a "CAZZ"
+'b 209
+'c 211 + b
+'d 2 = 2
+
+print a
+print b
+print c
+print d
+```
+
+Conditionals are expressions, REBOL-style:
+
+```cazzillo
+if 1 < 2 [print "smaller"]
+
+print either 2 < 3 [69] [420]
+```
+
+Functions are words defined with a block; parameters are lit-words followed
+by their type:
+
+```cazzillo
+'const3 :[2 + 3 * 4]
+
+'log :[
+    print const3
+    prin "LOG "
+    print "FUNGE!"
+]
+
+log
+```
+
+A word can even be declared postfix:
+
+```cazzillo
+'fatt :[postfix 'n Number
+    'acc 1
+    while n > 1 [
+        acc: acc * n
+        n: n - 1
+    ]
+    acc
+]
+
+print 4 fatt
+```
+
+Structs are defined and instantiated with named components, in any order:
+
+```cazzillo
+struct Point [
+  'label String
+  'x Number
+  'y Number
+]
+
+'pt1 new Point [
+  'label "POINT 1"
+  'x 1
+  'y 2
+]
+
+print pt1
+```
+
+And macros let the language grow new syntax. This defines a postfix `++`
+word, in Cazzillo itself:
+
+```cazzillo
+'++ :[postfix '[ + 1] ]
+
+print 2 ++
+```
+
+See the [`examples/`](examples/) directory for much more: N-Queens, Game of
+Life on the C64, arrays of structs, polymorphic macros, scrolling, keyboard
+input, and a fair amount of glorious nonsense.
+
+## Getting started
+
+The compiler is a single TypeScript file, `cazz.ts`, run with
+[Deno](https://deno.com/). Clone the repository and run everything from its
+root, so that `include "lib/std.cazz"` and friends resolve.
+
+### Simulate (no hardware or emulator needed)
+
+```sh
+deno run --allow-all cazz.ts sim examples/18_func.cazz
+```
+
+Use `simdebug` instead of `sim` to trace execution word by word.
+
+### Commodore 64
+
+You will need [dasm](https://dasm-assembler.github.io/) to assemble the
+generated code, and [VICE](https://vice-emu.sourceforge.io/) (`x64`) to run
+the result:
+
+```sh
+# compile only: produces examples/30_C64_life.asm / .prg / .sym
+deno run --allow-all cazz.ts c64 compile examples/30_C64_life.cazz
+
+# compile and launch in VICE
+deno run --allow-all cazz.ts c64 run examples/30_C64_life.cazz
+```
+
+### FreeBSD x86-64
+
+You will need `nasm` and `ld` with the `elf_amd64_fbsd` emulation:
+
+```sh
+deno run --allow-all cazz.ts freebsd compile examples/24_freebsd_gol.cazz
+deno run --allow-all cazz.ts freebsd run examples/24_freebsd_gol.cazz
+```
+
+## How the compiler works
+
+`cazz.ts` is a single-file compiler of roughly 12,000 lines. In outline:
+
+1. **Tokenize** the source, tracking file, row and column for diagnostics.
+2. **Group** tokens into blocks and contexts, then group each sequence by
+   expected arity, word position (prefix/infix/postfix) and priority. This
+   is where user-defined syntax takes shape.
+3. **Type-check** the resulting tree, resolving polymorphic signatures and
+   expanding macros.
+4. **Generate code** per target from a vocabulary of instructions; each
+   instruction knows its signature, how to simulate itself, and how to emit
+   assembly for the C64 and FreeBSD.
+5. **Optimize** the emitted assembly with a small peephole pass (for example,
+   cancelling adjacent push/pop pairs on the C64).
+
+The simulator shares the same vocabulary, so a program can be run and
+debugged without an emulator before being compiled for real hardware.
+
+## Repository layout
+
+| Path | What is in it |
+| --- | --- |
+| `cazz.ts` | The compiler and simulator (TypeScript, run with Deno). |
+| `cazz.js` | Compiled JavaScript output of `cazz.ts`. |
+| `examples/` | Numbered example programs, from first sums to C64 demos. |
+| `lib/` | Libraries written in Cazzillo: `std.cazz`, `c64.cazz`, `freebsd.cazz`, `ansi.cazz`. |
+| `test.cazz`, `foo.cazz` | Scratch programs used while developing the compiler. |
+| `amiga/`, `cc65/`, `nasm/`, `wasm/`, `scrap_c/` | Experiments and reference material for other targets and toolchains. |
+
+A good reading order for the examples is roughly their numeric order:
+`01`–`07` for the basics, `18`–`21` for functions, `25`–`29` for structs
+and arrays, `33` for a complete N-Queens solver, `54` and `57`–`64` for
+macros and polymorphism, and the `C64` examples whenever you want to see
+the machine underneath.
+
+## Known limitations
+
+- The language is not yet specified independently of the compiler; when in
+  doubt, the examples and `cazz.ts` are the reference.
+- Parsing depends on the definitions in scope, so forward references and
+  some macro/overload combinations are still tricky (see
+  `examples/98_the_problem.cazz`).
+- Diagnostics exist but are uneven, and there is no automated test suite
+  or CI yet; the examples are checked by running them.
+- The FreeBSD target is FreeBSD-specific (syscalls and linker emulation);
+  there is no Linux target at the moment.
+
+## License
+
+No license has been specified yet. If you want to use or build on this code,
+please ask the author first.
