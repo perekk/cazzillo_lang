@@ -188,3 +188,4 @@ prin "ELAPSED: " print end - start
 ; 207 after introduction of static context
 ; 204 optimization of getAsmPutWordAddressOnTOS
 ; 148 after WORDADD = FIXED
+; 95 using zp registers
