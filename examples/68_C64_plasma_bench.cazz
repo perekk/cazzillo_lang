@@ -3,14 +3,15 @@
 ; per-frame rendering is plain Cazzillo: arrays, at, change and poke.
 ; Renders 10 frames and reports the measured time, so compiler work
 ; can be measured against a realistic hot loop instead of a guess.
+; Tables are byte arrays declared with the byte-array macro (lib/std.cazz).
 ; Compile: deno run --allow-all cazz.ts c64 run examples/68_C64_plasma_bench.cazz
 
 include "lib/c64.cazz"
 
-'sine array [16 17 19 20 21 23 24 25 26 27 28 29 30 30 31 31 31 31 31 30 30 29 28 27 26 25 24 23 21 20 19 17 16 14 12 11 10 8 7 6 5 4 3 2 1 1 0 0 0 0 0 1 1 2 3 4 5 6 7 8 10 11 12 14]
-'fold array [0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12]
-'palette array [0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5]
-'col array [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
+'sine byte-array '[16 17 19 20 21 23 24 25 26 27 28 29 30 30 31 31 31 31 31 30 30 29 28 27 26 25 24 23 21 20 19 17 16 14 12 11 10 8 7 6 5 4 3 2 1 1 0 0 0 0 0 1 1 2 3 4 5 6 7 8 10 11 12 14]
+'fold byte-array '[0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12]
+'palette byte-array '[0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5]
+'col byte-array '[0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
 't 0
 'frame 0
 'x 0
@@ -21,6 +22,7 @@ include "lib/c64.cazz"
 'rowidx 0
 'rowval 0
 'ptr 0
+'idx 0
 
 cls
 poke 53280 0 !<   ; border black
@@ -52,11 +54,12 @@ while i < 1000 [
     ptr: 55296
     y: 0
     while y < 25 [
-      rowval: sine at rowidx
+      rowval: [sine at rowidx] !n
       rowidx: [rowidx + 3] % 64
       x: 0
       while x < 40 [
-        poke ptr [fold at [col at x] + rowval] !<
+        idx: [col at x] !n + rowval
+        poke ptr [fold at idx] !<
         inc ptr
         inc x
       ]

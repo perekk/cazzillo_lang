@@ -143,3 +143,36 @@ struct Stack [
 'max :['x Number 'y Number 
   if x > y [return x] y
 ]
+
+; BYTE-ARRAY macro: declare an array of bytes from plain literals
+;   'arr byte-array '[1 2 3 4]
+; expands to
+;   'arr array [1 !< 2 !< 3 !< 4 !<]
+; Elements must be single numeric literals (no expressions): the macro
+; scans the quoted block at compile time, checks each literal is in
+; 0..255 and builds the expansion as a string converted back to words.
+; A literal out of range stops compilation with an error instead of
+; being silently truncated by the !< cast.
+'byte-array :['vals array Word any
+  'buffer "array ["
+  'i 0
+  while i < vals # [
+    's [vals at i] !str
+    'n 0
+    'j 0
+    while j < s # [
+      'cc s at j
+      n: n * 10 + [asc 'cc'] - 48
+      inc j
+    ]
+    if n > 255 [
+      print "ERROR byte-array: literal out of range 0..255"
+      print n
+      return "byte-array-literal-out-of-range" !word
+    ]
+    buffer: buffer . s . " !< "
+    inc i
+  ]
+  buffer: buffer . "]"
+  buffer !word
+]

@@ -1,0 +1,24 @@
+; BYTE-ARRAY MACRO - declare an array of bytes from plain literals
+; The byte-array macro in lib/std.cazz scans the quoted block at
+; compile time and expands
+;   'arr byte-array '[10 20 30 255]
+; into
+;   'arr array [10 !< 20 !< 30 !< 255 !<]
+; Elements must be single numeric literals in 0..255: an out of range
+; literal stops compilation with an error instead of truncating.
+; Compile: deno run --allow-all cazz.ts c64 run examples/75_C64_byte_array.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+'arr byte-array '[10 20 30 255]
+'sum 0
+'i 0
+while i < arr # [
+  sum: sum + [arr at i]
+  inc i
+]
+print sum
+print arr at 3
+change arr 0 200 !<
+print arr at 0
+print [arr at 0] + [arr at 1]

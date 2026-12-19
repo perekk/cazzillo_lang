@@ -11532,6 +11532,13 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "cast_byte" && ast.childs.length === 1 && ast.out === "byte") {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
+    if (ast.type === "cast_number" && ast.childs.length === 1 && ast.out === "number") {
+        // Byte to number: registers already hold the zero-extended
+        // value, so the cast is transparent. This is what lets a
+        // byte-array element feed a number context (an index, a
+        // number variable) without leaving the register path.
+        return zpExprRegistersNeeded(ast.childs[0]);
+    }
     if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2 && ast.out === "number"
         && zpPow2DivisorShift(ast.childs[1]) !== undefined) {
         // The divisor is a compile-time constant: only the
@@ -11634,6 +11641,11 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             "LDA #0",
             `STA R${reg}+1`,
         ];
+    }
+    if (ast.type === "cast_number") {
+        // Transparent: the register already holds the byte
+        // zero-extended to 16 bits.
+        return compileExprToZpRegister(ast.childs[0], reg);
     }
     if (ast.type === "cast_byte") {
         // Truncate to a byte, like the simulator's mask: the value
