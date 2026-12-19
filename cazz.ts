@@ -10,20 +10,26 @@ const CTX_PAGE = 3;
 // variables, plus, minus, division/modulo by a power-of-two
 // literal, comparisons, at/change/poke/peek on fixed-address
 // arrays) is compiled into virtual registers in
-// zero page (R0..R13 at $84..$9F, TOS = STACKACCESS at $80-$81,
-// NOS at $82-$83) instead of going through the 16-bit data stack.
+// zero page (expression temporaries R0..R7 at $84..$93, hot
+// variables allocated in R8..R13 at $94..$9F, TOS = STACKACCESS at
+// $80-$81, NOS at $82-$83) instead of going through the 16-bit
+// data stack.
 // Everything not supported by the register path keeps using the
 // existing stack based generation, and with the flag off the
 // generated code is unchanged.
 let zpRegistersEnabled = false;
-const ZP_REGISTER_COUNT = 14;
+const ZP_REGISTER_COUNT = 8; // expression temporaries R0..R7
+const ZP_HOT_POOL_START = 0x94; // R8
+const ZP_HOT_POOL_SIZE = 12; // R8..R13, $94..$9F
+const ZP_HOT_SCORE_THRESHOLD = 10; // at least one access inside a loop
+let zpAllocationComments: string[] = [];
 
-// Allocation analysis report (opt-in, --alloc-report). Whole-program,
-// read-only: it inventories variables and contexts, builds the call
-// graph, works out which variables could share one address because
-// their lifetimes never overlap, and prints a report. It never
-// changes allocation or generated code; acting on the analysis is a
-// separate, later step.
+// Allocation analysis (opt-in report, --alloc-report). Whole-program:
+// it inventories variables and contexts, builds the call graph and
+// works out which variables could share one address because their
+// lifetimes never overlap. The report itself is read-only; with
+// --zp-registers the same analysis drives the actual allocation of
+// hot variables into the R8..R13 zero-page pool.
 let allocReportEnabled = false;
 //const CTX_PAGE = 159; // 9F00 - 9FFF last page of basic
 
@@ -6366,7 +6372,7 @@ function createVocabulary(): Vocabulary {
                         "STACKBASE = $0000",
                         // Zero page map for the register backend:
                         // $70-$7F runtime scratch (above), $80-$81 TOS,
-                        // $82-$83 NOS, $84-$9F virtual registers R0-R13.
+                        // $82-$83 NOS, $84-$93 temporaries R0-R7, $94-$9F hot pool R8-R13.
                         // $A0-$A2 stay untouched: KERNAL jiffy clock.
                         "TOS = $0080",
                         "NOS = $0082",
@@ -12226,7 +12232,14 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
 //     reported and their variables are not proposed for sharing.
 //
 // The packing is greedy by decreasing size with byte/number
-// alignment. Nothing here changes allocation or generated code.
+// alignment. With --zp-registers, allocateHotVariables() below acts
+// on this analysis: shared slots containing hot variables first,
+// then hot global scalars by score, into the 12-byte R8..R13 pool.
+// Expression temporaries are limited to R0..R7 so the pool is never
+// clobbered by expression evaluation. A hot variable keeps its
+// identity in VarDefinitionValue.address, simply moved into zero
+// page before code generation, so every classic template that
+// touches it (load, store, inc) addresses the zero-page slot too.
 // ------------------------------------------------------------------
 
 type AllocVar = {
@@ -12244,9 +12257,20 @@ type AllocVar = {
     reason: string,
     hotScore: number,
     slot: number,
+    zpEligible: boolean,
+    zpReason: string,
+    zpAddress: number,
 };
 
-function printAllocReport(ast: Token, target: Target): void {
+type AllocSlot = { size: number, vars: AllocVar[] };
+type AllocAnalysis = {
+    vars: AllocVar[],
+    slots: AllocSlot[],
+    slotOffsets: number[],
+    lines: string[],
+};
+
+function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     // ---- collect contexts and name them --------------------------
     const contexts: Context[] = [];
     const contextSeen = new Set<Context>();
@@ -12493,6 +12517,16 @@ function printAllocReport(ast: Token, target: Target): void {
             else if (asmRoots.has(root)) reason = "context contains inline asm";
             else if (!reachableFromMain.has(root)) reason = "unreachable function (dead code candidate)";
             else if (cyclicRoots.has(root)) reason = "call-graph cycle (recursion)";
+            // Zero-page eligibility is wider than shareability only
+            // for globals: a global cannot share, but a hot scalar
+            // global can still own a pool slot. Every other
+            // exclusion from the sharing analysis stays excluded.
+            let zpReason = "";
+            if (!scalar || size > 2) zpReason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
+            else if (context.element?.type === "record") zpReason = "struct field";
+            else if (escapedDefs.has(def)) zpReason = "address escapes (!addr, word block or asm)";
+            else if (asmRoots.has(root)) zpReason = "context contains inline asm";
+            else if (!isGlobal && reason !== "") zpReason = reason;
             vars.push({
                 name,
                 def,
@@ -12508,14 +12542,16 @@ function printAllocReport(ast: Token, target: Target): void {
                 reason,
                 hotScore: hotScore.get(def) ?? 0,
                 slot: -1,
+                zpEligible: zpReason === "",
+                zpReason,
+                zpAddress: -1,
             });
         }
     }
     vars.sort((a, b) => a.address - b.address || a.name.localeCompare(b.name));
 
     // ---- greedy packing of shareable variables -------------------
-    type Slot = { size: number, vars: AllocVar[] };
-    const slots: Slot[] = [];
+    const slots: AllocSlot[] = [];
     const shareable = vars.filter(v => v.shareable)
         .sort((a, b) => b.size - a.size || a.address - b.address);
     for (const variable of shareable) {
@@ -12554,7 +12590,9 @@ function printAllocReport(ast: Token, target: Target): void {
     // ---- report ---------------------------------------------------
     const lines: string[] = [];
     lines.push("");
-    lines.push("=== allocation report (analysis only, allocation unchanged) ===");
+    lines.push(zpRegistersEnabled && target === "c64"
+        ? "=== allocation report (with actual zero-page hot allocation) ==="
+        : "=== allocation report (analysis only, allocation unchanged) ===");
     lines.push("");
     lines.push("-- variables --");
     lines.push("name                 context              type                 size  addr   hot    sharing");
@@ -12639,7 +12677,112 @@ function printAllocReport(ast: Token, target: Target): void {
     lines.push(`static bytes today: ${currentVarBytes + functionSlotBytes}, with sharing: ${sharedVarBytes + functionSlotBytes}`);
     lines.push("=== end allocation report ===");
     lines.push("");
-    console.log(lines.join("\n"));
+    return { vars, slots, slotOffsets, lines };
+}
+
+function printAllocReport(analysis: AllocAnalysis): void {
+    console.log(analysis.lines.join("\n"));
+}
+
+// Actual hot-variable allocation into the R8..R13 zero-page pool.
+// Order: shared slots containing a hot variable first (a shared
+// slot is paid once and serves every context in it), then hot
+// global scalars by decreasing score. First-fit over the pool with
+// 2-byte alignment for number slots; a candidate that does not fit
+// is skipped and smaller later candidates may still fit. Only
+// variables at or above the hot threshold (at least one access
+// inside a loop) are considered, so cold variables never evict the
+// pool. Mutating def.address before code generation is the whole
+// mechanism: zp and classic templates alike read the address from
+// the definition, so both address the zero-page slot.
+function allocateHotVariables(analysis: AllocAnalysis): void {
+    type Candidate = {
+        size: number,
+        score: number,
+        label: string,
+        vars: AllocVar[],
+    };
+    const slotCandidates: Candidate[] = analysis.slots
+        .map((slot, i) => ({
+            size: slot.size,
+            score: Math.max(...slot.vars.map(v => v.hotScore)),
+            label: `shared slot ${i}`,
+            vars: slot.vars,
+        }))
+        .filter(c => c.score >= ZP_HOT_SCORE_THRESHOLD
+            && c.vars.every(v => v.zpEligible))
+        .sort((a, b) => b.score - a.score || a.size - b.size
+            || a.label.localeCompare(b.label));
+    const globalCandidates: Candidate[] = analysis.vars
+        .filter(v => v.isGlobal && v.zpEligible
+            && v.hotScore >= ZP_HOT_SCORE_THRESHOLD)
+        .map(v => ({
+            size: v.size,
+            score: v.hotScore,
+            label: "global",
+            vars: [v],
+        }))
+        .sort((a, b) => b.score - a.score || a.size - b.size
+            || a.vars[0].address - b.vars[0].address);
+    const candidates = [...slotCandidates, ...globalCandidates];
+
+    const free: Array<{ start: number, end: number }> = [
+        { start: ZP_HOT_POOL_START, end: ZP_HOT_POOL_START + ZP_HOT_POOL_SIZE },
+    ];
+    const placed: Array<{ address: number, candidate: Candidate }> = [];
+    for (const candidate of candidates) {
+        let address = -1;
+        for (let i = 0; i < free.length; i++) {
+            const interval = free[i];
+            const aligned = candidate.size === 2
+                ? interval.start + (interval.start % 2)
+                : interval.start;
+            if (aligned + candidate.size > interval.end) continue;
+            address = aligned;
+            const rest: Array<{ start: number, end: number }> = [];
+            if (aligned > interval.start) rest.push({ start: interval.start, end: aligned });
+            if (aligned + candidate.size < interval.end) {
+                rest.push({ start: aligned + candidate.size, end: interval.end });
+            }
+            free.splice(i, 1, ...rest);
+            break;
+        }
+        if (address === -1) continue;
+        for (const variable of candidate.vars) {
+            variable.zpAddress = address;
+            variable.def.address = address;
+        }
+        placed.push({ address, candidate });
+    }
+    placed.sort((a, b) => a.address - b.address);
+
+    const hex = (n: number) => "$" + n.toString(16).toUpperCase().padStart(2, "0");
+    const describe = (candidate: Candidate) => candidate.vars
+        .map(v => `${v.name} (${v.rootLabel}, ${v.typeLabel}, score ${v.hotScore})`)
+        .join(", ");
+    zpAllocationComments = [
+        "; zp hot-variable allocation (R8-R13 pool, $94-$9F;",
+        "; expression temporaries limited to R0-R7):",
+        ...(placed.length > 0
+            ? placed.map(({ address, candidate }) =>
+                `;   ${hex(address)} ${candidate.label}: ${describe(candidate)}`)
+            : [";   (no hot variable allocated)"]),
+    ];
+
+    // Append the actual assignment to the report, before the end
+    // marker, so --alloc-report --zp-registers shows what happened
+    // rather than only the estimate.
+    const section = [
+        "",
+        "-- zero-page hot allocation (actual, R8-R13 pool) --",
+        ...(placed.length > 0
+            ? placed.map(({ address, candidate }) =>
+                `${hex(address)} size ${candidate.size} ${candidate.label}: ${describe(candidate)}`)
+            : ["(no hot variable allocated)"]),
+        `pool bytes used: ${placed.reduce((sum, p) => sum + p.candidate.size, 0)} of ${ZP_HOT_POOL_SIZE}`,
+    ];
+    const endIndex = analysis.lines.indexOf("=== end allocation report ===");
+    analysis.lines.splice(endIndex, 0, ...section);
 }
 
 // brief help, show switches from command line
@@ -13045,7 +13188,11 @@ async function main() {
     checkForUnusedCode(astProgram);
     buildLinks(astProgram, undefined);
     assignAddressToLocalWords(astProgram, target);
-    if (allocReportEnabled) printAllocReport(astProgram, target);
+    if (allocReportEnabled || (zpRegistersEnabled && target === "c64")) {
+        const analysis = analyzeAllocation(astProgram, target);
+        if (zpRegistersEnabled && target === "c64") allocateHotVariables(analysis);
+        if (allocReportEnabled) printAllocReport(analysis);
+    }
     dumpAst(astProgram);
 
     console.log(tokenToString(astProgram));
@@ -13060,6 +13207,7 @@ async function main() {
     }
 
     const asm = compile(vocabulary, astProgram, target);
+    if (zpAllocationComments.length > 0) asm.unshift(...zpAllocationComments);
     if (target === "c64") {
         optimizeAsm(asm, target);
         addIndent(asm);

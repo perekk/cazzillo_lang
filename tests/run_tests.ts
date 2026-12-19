@@ -38,8 +38,10 @@ type TestCase = {
     // emulated time each version prints on the next line.
     benchmark?: boolean;
     // An alloc-report case only compiles the source with
-    // --alloc-report and checks that the printed analysis contains
-    // the expected substrings; it does not run the emulator.
+    // --alloc-report (plus --zp-registers when zpRegisters is set,
+    // to check the actual hot-variable assignment) and checks that
+    // the printed analysis contains the expected substrings; it
+    // does not run the emulator.
     allocReport?: string[];
     expectMemory?: MemoryExpectation[];
     limitCycles?: number;
@@ -301,10 +303,12 @@ async function runAllocReport(testCase: TestCase): Promise<CaseResult> {
     try {
         const sourceName = testCase.source.split("/").pop()!;
         await Deno.copyFile(`${repoRoot}/${testCase.source}`, `${workDir}/${sourceName}`);
-        const compile = await runWithTimeout(Deno.execPath(), [
+        const compileArgs = [
             "run", "--allow-all", `${repoRoot}/cazz.ts`,
             "c64", "compile", `${workDir}/${sourceName}`, "--alloc-report",
-        ], { cwd: repoRoot, timeoutSeconds });
+        ];
+        if (testCase.zpRegisters) compileArgs.push("--zp-registers");
+        const compile = await runWithTimeout(Deno.execPath(), compileArgs, { cwd: repoRoot, timeoutSeconds });
         if (compile.timedOut) return { name: testCase.name, ok: false, detail: `compilation timed out after ${timeoutSeconds}s` };
         if (compile.code !== 0) {
             return { name: testCase.name, ok: false, detail: `compilation failed (exit ${compile.code}):\n${compile.output.split("\n").slice(-15).join("\n")}` };

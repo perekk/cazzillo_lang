@@ -88,6 +88,11 @@ Append an entry to `cases.json`:
 
 `zpRegisters` and `expectMemory` are optional. `expectScreen` lists
 the non-empty screen lines from the top, trailing spaces trimmed.
+An `allocReport` case instead compiles with `--alloc-report` (plus
+`--zp-registers` when `zpRegisters` is set, which also activates
+hot-variable allocation into the R8-R13 zero-page pool) and checks
+that the printed report contains the listed substrings; it does not
+run the emulator.
 
 ## Benchmark case
 

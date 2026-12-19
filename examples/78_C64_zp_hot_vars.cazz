@@ -1,0 +1,17 @@
+; Hot-variable zero-page allocation: sibling functions fa/fb have
+; locals that never coexist, so x/y and local/other can share
+; zero-page slots in the R8-R13 pool under --zp-registers. The
+; global acc is hot too and gets its own slot. The final acc * 3
+; goes through the classic stack path (multiplication is not in
+; the register subset), proving classic code addresses the same
+; zero-page slot. Output is identical with and without the flag.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/78_C64_zp_hot_vars.cazz --zp-registers --alloc-report
+
+'acc 0
+'fa :['x Number 'local 0 while local < 100 [x: x + local inc local] print x]
+'fb :['y Number 'other 0 while other < 100 [y: y + other inc other] print y]
+
+fa 10
+fb 20
+while acc < 50 [inc acc]
+print acc * 3
