@@ -3585,12 +3585,38 @@ function createVocabulary(): Vocabulary {
                 }
                 return ["number", "number"];
             },
-            out: () => "number",
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push(- stackPop(simEnv) + stackPop(simEnv));
+            out: token => {
+                // Byte minus byte is a byte, wrapping modulo 256,
+                // exactly like byte plus byte. No promotion to
+                // number: that is what the !n cast is for.
+                const type1 = getReturnTypeOfAWord(token.childs[0]);
+                const type2 = getReturnTypeOfAWord(token.childs[1]);
+                if (type1 === "byte" && type2 === "byte") return "byte";
+                return "number";
             },
-            generateAsm: (_token, target) => {
+            sim: (simEnv, token) => {
+                const result = - stackPop(simEnv) + stackPop(simEnv);
+                simEnv.dataStack.push(getReturnTypeOfAWord(token) === "byte" ? result & 255 : result);
+            },
+            generateAsm: (token, target) => {
                 if (target === "c64") {
+                    if (getReturnTypeOfAWord(token) === "byte") {
+                        return [
+                            "LDX SP16",
+                            "SEC",
+                            "LDA STACKBASE + 3,X",
+                            "SBC STACKBASE + 1,X",
+                            "STA STACKACCESS",
+                            "LDA #0",
+                            "STA STACKACCESS+1",
+                            "INX",
+                            "INX",
+                            "INX",
+                            "INX",
+                            "STX SP16",
+                            "JSR PUSH16",
+                        ];
+                    }
                     return ["JSR SUB16"];
                 }
                 if (target === "freebsd") {
@@ -3659,7 +3685,11 @@ function createVocabulary(): Vocabulary {
                 }
                 return ["number", "number"];
             },
-            out: () => "number",
+            out: token => {
+                // A byte dividend stays byte: the quotient can
+                // never exceed it. No promotion to number.
+                return getReturnTypeOfAWord(token.childs[0]) === "byte" ? "byte" : "number";
+            },
             sim: (simEnv, _token) => {
                 simEnv.dataStack.push(Math.floor(1 / stackPop(simEnv) * stackPop(simEnv)));
             },
@@ -3753,7 +3783,11 @@ function createVocabulary(): Vocabulary {
                 }
                 return ["number", "number"];
             },
-            out: () => "number",
+            out: token => {
+                // A byte dividend stays byte: the remainder can
+                // never exceed it. No promotion to number.
+                return getReturnTypeOfAWord(token.childs[0]) === "byte" ? "byte" : "number";
+            },
             sim: (simEnv, _token) => {
                 const divisor = stackPop(simEnv);
                 const dividend = stackPop(simEnv);
@@ -8467,7 +8501,7 @@ function createVocabulary(): Vocabulary {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array, it's a ${humanReadableType(arrayType)}`);
                     exit();
                 }
-                return [arrayType, "number", arrayType[1]]
+                return [arrayType, getReturnTypeOfAWord(token.childs[1]) === "byte" ? "byte" : "number", arrayType[1]]
             },
             out: () => "void",
             generateChildPreludeAsm: (token, n, target) => {
@@ -8571,7 +8605,7 @@ function createVocabulary(): Vocabulary {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array or string, it's a ${humanReadableType(childType)}`);
                     exit();
                 }
-                return [childType, "number"]
+                return [childType, getReturnTypeOfAWord(token.childs[1]) === "byte" ? "byte" : "number"]
             },
             out: token => {
                 assertChildNumber(token, 2);
@@ -11288,6 +11322,19 @@ function labelNumbering(code: Assembly) {
 // of an expression compiled with compileExprToZpRegister ends up in
 // the given virtual register; sub-expressions use the following
 // ones, so the number of registers needed is known at compile time.
+//
+// Byte arithmetic: byte op byte is a byte, wrapping modulo 256,
+// with no promotion to number (that is what the !n cast is for).
+// When both operands are byte, plus/minus/comparisons and div/mod
+// by a power of two are generated on the low byte alone; the high
+// byte of the register is kept zero, so every register result is
+// zero-extended and consumers (print, a number context through !n,
+// an at index) never need to know. Byte with number promotes to
+// number and uses the 16-bit forms; comparisons byte/number
+// promote likewise. Assigning a byte expression to a number
+// variable still needs the explicit !n cast, as in the classic
+// path; assigning a number to a byte variable truncates. An at/
+// change index may be byte: it is already zero-extended.
 
 // A scalar variable the register path can load and store directly:
 // a value (not a function or struct) of type number or byte, whose
@@ -11393,7 +11440,7 @@ let zpLabelIndex = 0;
 // R<reg+1>, materialising the selected boolean (0 or 1) in R<reg>.
 // High byte first, like the classic stack code, so the common
 // case where the high bytes differ decides in a few cycles.
-function zpCompareToBoolAsm(reg: number, type: TokenType): Assembly {
+function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false): Assembly {
     const truth = zpComparisonTruth(type)!;
     const id = zpLabelIndex++;
     const less = `zp_cmp_less_${id}`;
@@ -11406,11 +11453,13 @@ function zpCompareToBoolAsm(reg: number, type: TokenType): Assembly {
         `JMP ${done}`,
     ];
     return [
-        `; zp: unsigned three-way compare R${reg} against R${reg + 1}, select ${type}`,
-        `LDA R${reg}+1`,
-        `CMP R${reg + 1}+1`,
-        `BCC ${less}`,
-        `BNE ${greater}`,
+        `; zp: unsigned three-way compare R${reg} against R${reg + 1}${byteOperands ? " (byte operands)" : ""}, select ${type}`,
+        ...(byteOperands ? [] : [
+            `LDA R${reg}+1`,
+            `CMP R${reg + 1}+1`,
+            `BCC ${less}`,
+            `BNE ${greater}`,
+        ]),
         `LDA R${reg}`,
         `CMP R${reg + 1}`,
         `BCC ${less}`,
@@ -11431,7 +11480,7 @@ function zpCompareToBoolAsm(reg: number, type: TokenType): Assembly {
 // materialise 0/1 just to test it. Outcomes go through short
 // trampolines because the body can exceed the 6502 branch range;
 // the compare itself only branches a few instructions ahead.
-function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string): Assembly {
+function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false): Assembly {
     const truth = zpComparisonTruth(type)!;
     const id = zpLabelIndex++;
     const less = `zp_br_less_${id}`;
@@ -11442,11 +11491,13 @@ function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body:
         `JMP ${(value !== negate) ? body : end}`,
     ];
     return [
-        `; zp: unsigned three-way compare R${reg} against R${reg + 1}, branch on ${negate ? "not " : ""}${type}`,
-        `LDA R${reg}+1`,
-        `CMP R${reg + 1}+1`,
-        `BCC ${less}`,
-        `BNE ${greater}`,
+        `; zp: unsigned three-way compare R${reg} against R${reg + 1}${byteOperands ? " (byte operands)" : ""}, branch on ${negate ? "not " : ""}${type}`,
+        ...(byteOperands ? [] : [
+            `LDA R${reg}+1`,
+            `CMP R${reg + 1}+1`,
+            `BCC ${less}`,
+            `BNE ${greater}`,
+        ]),
         `LDA R${reg}`,
         `CMP R${reg + 1}`,
         `BCC ${less}`,
@@ -11509,6 +11560,13 @@ function zpMaskAsm(reg: number, shift: number): Assembly {
     return [`LDA R${reg}+1`, `AND #${(1 << (shift - 8)) - 1}`, `STA R${reg}+1`];
 }
 
+// A byte-typed sub-expression: its register result is a byte in
+// the low half, zero-extended. Blocks are transparent.
+function zpIsByteExpr(ast: Token): boolean {
+    if (ast.type === "block" && ast.childs.length === 1) return zpIsByteExpr(ast.childs[0]);
+    return ast.out === "byte";
+}
+
 function zpExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "block" && ast.childs.length === 1) {
         // A bracketed sub-expression, [tab at j]: transparent.
@@ -11539,7 +11597,7 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         // number variable) without leaving the register path.
         return zpExprRegistersNeeded(ast.childs[0]);
     }
-    if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2 && ast.out === "number"
+    if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte")
         && zpPow2DivisorShift(ast.childs[1]) !== undefined) {
         // The divisor is a compile-time constant: only the
         // dividend needs registers, the shift/mask is in place.
@@ -11598,7 +11656,7 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         return [
             ...compileExprToZpRegister(ast.childs[0], reg),
             ...compileExprToZpRegister(ast.childs[1], reg + 1),
-            ...zpCompareToBoolAsm(reg, ast.type),
+            ...zpCompareToBoolAsm(reg, ast.type, zpIsByteExpr(ast.childs[0]) && zpIsByteExpr(ast.childs[1])),
         ];
     }
     if (ast.type === "not") {
@@ -11657,6 +11715,22 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
     }
     if (ast.type === "div" || ast.type === "mod") {
         const shift = zpPow2DivisorShift(ast.childs[1])!;
+        if (zpIsByteExpr(ast.childs[0])) {
+            // Byte dividend: shift/mask the low byte alone. The
+            // high byte is already zero and stays zero.
+            const byteAsm: Assembly = ast.type === "mod"
+                ? (shift === 0 ? ["LDA #0", `STA R${reg}`]
+                    : shift >= 8 ? []
+                    : [`LDA R${reg}`, `AND #${(1 << shift) - 1}`, `STA R${reg}`])
+                : (shift === 0 ? []
+                    : shift >= 8 ? ["LDA #0", `STA R${reg}`]
+                    : Array.from({ length: shift }, () => `LSR R${reg}`));
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg),
+                `; zp: byte R${reg} ${ast.type === "div" ? "/" : "%"} ${1 << shift} by ${ast.type === "div" ? "shift right" : "mask"}, no DIV16/MOD16`,
+                ...byteAsm,
+            ];
+        }
         return [
             ...compileExprToZpRegister(ast.childs[0], reg),
             `; zp: R${reg} ${ast.type === "div" ? "/" : "%"} ${1 << shift} by ${ast.type === "div" ? "shift right" : "mask"}, no DIV16/MOD16`,
@@ -11664,6 +11738,21 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         ];
     }
     if (ast.type === "minus") {
+        if (ast.out === "byte") {
+            // Byte minus byte is a byte, wrapping modulo 256:
+            // subtract the low bytes, clear the high byte.
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg),
+                ...compileExprToZpRegister(ast.childs[1], reg + 1),
+                `; zp byte subtract R${reg + 1} from R${reg} into R${reg}, wrap modulo 256`,
+                "SEC",
+                `LDA R${reg}`,
+                `SBC R${reg + 1}`,
+                `STA R${reg}`,
+                "LDA #0",
+                `STA R${reg}+1`,
+            ];
+        }
         return [
             ...compileExprToZpRegister(ast.childs[0], reg),
             ...compileExprToZpRegister(ast.childs[1], reg + 1),
@@ -11678,7 +11767,22 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         ];
     }
     // plus: left operand in R<reg>, right operand in R<reg+1>,
-    // result back in R<reg>. No data stack involved.
+    // result back in R<reg>. No data stack involved. Byte plus
+    // byte is a byte, wrapping modulo 256: add the low bytes and
+    // clear the high byte, no promotion to number.
+    if (ast.out === "byte") {
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            `; zp byte add R${reg} plus R${reg + 1} into R${reg}, wrap modulo 256`,
+            "CLC",
+            `LDA R${reg}`,
+            `ADC R${reg + 1}`,
+            `STA R${reg}`,
+            "LDA #0",
+            `STA R${reg}+1`,
+        ];
+    }
     return [
         ...compileExprToZpRegister(ast.childs[0], reg),
         ...compileExprToZpRegister(ast.childs[1], reg + 1),
@@ -11843,7 +11947,8 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
         ret.push(
             ...compileExprToZpRegister(comparison.node.childs[0], 0),
             ...compileExprToZpRegister(comparison.node.childs[1], 1),
-            ...zpCompareBranchAsm(0, comparison.node.type, comparison.negate, body, end),
+            ...zpCompareBranchAsm(0, comparison.node.type, comparison.negate, body, end,
+                zpIsByteExpr(comparison.node.childs[0]) && zpIsByteExpr(comparison.node.childs[1])),
         );
     } else {
         ret.push(

@@ -1,0 +1,38 @@
+; Byte arithmetic: byte op byte is a byte, wrapping modulo 256.
+; No promotion to number, that is what the !n cast is for. Byte
+; with number promotes to number. With --zp-registers the byte
+; operations are generated on the low byte alone; the classic
+; stack path gives the same results.
+; Compile: deno run --allow-all cazz.ts c64 run examples/76_C64_zp_byte_arith.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+'a 200 !<
+'b 100 !<
+
+print a + b          ; 44, wraps modulo 256
+print b - a          ; 156, wraps modulo 256
+print a % 64         ; 8
+print a / 2          ; 100
+print a < b          ; N
+print b < a          ; Y
+print a + 1000       ; 1200, byte with number promotes
+
+'c a + b             ; c is byte, 44
+print c
+c: [c + b] % 64      ; byte assignment from byte modulo, 16
+print c
+
+'arr byte-array '[10 20 30 40]
+'x 2 !<
+print arr at x       ; 30, byte index, no cast needed
+change arr x a + b   ; store 44 at index 2
+print arr at x       ; 44
+
+'i 0 !<
+'sum 0 !<
+while i < [4 !<] [
+  sum: sum + [arr at i]
+  inc i
+]
+print sum            ; 10 + 20 + 44 + 40 = 114

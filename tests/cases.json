@@ -123,5 +123,17 @@
     "source": "examples/75_C64_byte_array.cazz",
     "zpRegisters": false,
     "expectScreen": ["315", "255", "200", "220"]
+  },
+  {
+    "name": "76-zp-byte-arith",
+    "source": "examples/76_C64_zp_byte_arith.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["44", "156", "8", "100", "N", "Y", "1200", "44", "16", "30", "44", "114"]
+  },
+  {
+    "name": "76-classic-stack-byte-arith",
+    "source": "examples/76_C64_zp_byte_arith.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["44", "156", "8", "100", "N", "Y", "1200", "44", "16", "30", "44", "114"]
   }
 ]
