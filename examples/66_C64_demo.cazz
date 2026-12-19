@@ -1,65 +1,123 @@
-; CAZZILLO PLASMA - a small C64 demo effect, optimised version
-; Full-screen colour plasma. The screen is filled once with solid
-; blocks; every frame only colour RAM is rewritten, the column wave
-; is precomputed once per frame, and a lookup table folds the plasma
-; value straight into a colour: no modulo or division in the hot loop.
+; CAZZILLO PLASMA - a small C64 demo effect
+; Full-screen colour plasma. Cazzillo sets everything up and owns the
+; main loop; the per-frame rendering is one inline asm block, because
+; a thousand cells per frame is exactly where a 6502 wants hand code.
+; Tables live at fixed addresses: sine $C000, fold $C100,
+; palette $C180, column wave $C200, scratch $C300.
 ; Compile: deno run --allow-all cazz.ts c64 run examples/66_C64_demo.cazz
 
 include "lib/c64.cazz"
 
-; sine table, 64 steps, values 0..31
 'sine array [16 17 19 20 21 23 24 25 26 27 28 29 30 30 31 31 31 31 31 30 30 29 28 27 26 25 24 23 21 20 19 17 16 14 12 11 10 8 7 6 5 4 3 2 1 1 0 0 0 0 0 1 1 2 3 4 5 6 7 8 10 11 12 14]
-
-; plasma value 0..93 -> colour, precomputed
 'fold array [0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12]
-
-; column wave for the current frame, rebuilt once per frame
-'colwave array [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
-
-'COLOR_START 55296
+'palette array [0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5]
 't 0
 
 cls
 poke 53280 0 !<   ; border black
 poke 53281 0 !<   ; background black
 
-; fill the screen once with solid blocks
-'cell 0
-while cell < 1000 [
-  poke SCREEN_START + cell 160 !<
-  inc cell
+; copy the tables to their fixed addresses, once
+'i 0
+while i < 64 [
+  poke 49152 + i sine at i !<
+  inc i
+]
+i: 0
+while i < 94 [
+  poke 49408 + i fold at i !<
+  inc i
+]
+i: 0
+while i < 16 [
+  poke 49536 + i palette at i !<
+  inc i
+]
+
+; fill the screen once with solid blocks; only colours change
+'i 0
+while i < 1000 [
+  poke SCREEN_START + i 160 !<
+  inc i
 ]
 
 while true [
-  ; precompute the column wave: two of the three sine waves
-  'x 0
-  'i1 t % 64
-  'i2 t % 64
-  while x < 40 [
-    change colwave x sine at i1 + sine at i2
-    i1: i1 + 2
-    if i1 >= 64 [i1: i1 - 64]
-    inc i2
-    if i2 >= 64 [i2: i2 - 64]
-    inc x
-  ]
+  asm [
+    "; build the column wave: sine[i1] + sine[i2] for x = 0..39"
+    "LDA &t"
+    "AND #63"
+    "STA $C300"
+    "STA $C301"
+    "LDX #0"
+    "colloop:"
+    "LDY $C300"
+    "LDA $C000,Y"
+    "STA $C305"
+    "LDY $C301"
+    "LDA $C000,Y"
+    "CLC"
+    "ADC $C305"
+    "STA $C200,X"
+    "LDA $C300"
+    "CLC"
+    "ADC #2"
+    "AND #63"
+    "STA $C300"
+    "INC $C301"
+    "LDA $C301"
+    "AND #63"
+    "STA $C301"
+    "INX"
+    "CPX #40"
+    "BNE colloop"
 
-  'ptr COLOR_START
-  'y 0
-  'i3 [t / 2] % 64
-  while y < 25 [
-    'rowv sine at i3
-    i3: i3 + 3
-    if i3 >= 64 [i3: i3 - 64]
-    'x 0
-    while x < 40 [
-      poke ptr fold at [colwave at x + rowv] !<
-      inc ptr
-      inc x
-    ]
-    inc y
-  ]
+    "; render 25 rows into colour RAM at $D800, pointer in $FB/$FC"
+    "LDA #0"
+    "STA $FB"
+    "LDA #$D8"
+    "STA $FC"
+    "LDA &t"
+    "LSR A"
+    "AND #63"
+    "STA $C302"
+    "LDA #25"
+    "STA $C304"
+    "rowloop:"
+    "LDY $C302"
+    "LDA $C000,Y"
+    "STA $C303"
+    "LDA $C302"
+    "CLC"
+    "ADC #3"
+    "AND #63"
+    "STA $C302"
+    "LDY #0"
+    "cellloop:"
+    "LDA $C200,Y"
+    "CLC"
+    "ADC $C303"
+    "TAX"
+    "LDA $C100,X"
+    "STA ($FB),Y"
+    "INY"
+    "CPY #40"
+    "BNE cellloop"
+    "LDA $FB"
+    "CLC"
+    "ADC #40"
+    "STA $FB"
+    "BCC ptrdone"
+    "INC $FC"
+    "ptrdone:"
+    "DEC $C304"
+    "BNE rowloop"
 
-  inc t
-  poke 53280 fold at [t % 94] !<
+    "; cycle the border colour, advance time"
+    "LDA &t"
+    "AND #15"
+    "TAX"
+    "LDA $C180,X"
+    "STA $D020"
+    "INC &t"
+  ]
 ]
