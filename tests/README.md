@@ -91,11 +91,13 @@ the non-empty screen lines from the top, trailing spaces trimmed.
 
 ## Benchmark case
 
-Two cases, `bench-loop-zp-vs-stack` and `bench-array-zp-vs-stack`,
-are comparative: the same source (`tests/bench_loop.cazz`, nested
-loops with comparisons, assignments and `inc`, and
-`tests/bench_array.cazz`, nested loops with `change`/`at` on
-fixed-address arrays) is compiled and run twice, once with the
+Three cases, `bench-loop-zp-vs-stack`, `bench-array-zp-vs-stack`
+and `bench-divmod-zp-vs-stack`, are comparative: the same source
+(`tests/bench_loop.cazz`, nested loops with comparisons,
+assignments and `inc`, `tests/bench_array.cazz`, nested loops
+with `change`/`at` on fixed-address arrays, and
+`tests/bench_divmod.cazz`, nested loops updating indexes with
+`% 64` and `/ 2`) is compiled and run twice, once with the
 classic stack path and once with `--zp-registers`. The program
 prints its result, then the elapsed time measured by `profile`,
 which reads the KERNAL jiffy clock (1/60 s granularity, reported

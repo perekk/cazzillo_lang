@@ -93,5 +93,23 @@
     "source": "tests/bench_array.cazz",
     "benchmark": true,
     "expectScreen": ["38773"]
+  },
+  {
+    "name": "74-zp-divmod",
+    "source": "examples/74_C64_zp_divmod.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["40", "500", "232", "3", "1000", "0", "63", "32767", "32767", "1", "0", "65535", "0", "0", "44", "999", "1001"]
+  },
+  {
+    "name": "74-classic-stack-divmod",
+    "source": "examples/74_C64_zp_divmod.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["40", "500", "232", "3", "1000", "0", "63", "32767", "32767", "1", "0", "65535", "0", "0", "44", "999", "1001"]
+  },
+  {
+    "name": "bench-divmod-zp-vs-stack",
+    "source": "tests/bench_divmod.cazz",
+    "benchmark": true,
+    "expectScreen": ["14636"]
   }
 ]

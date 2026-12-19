@@ -7,7 +7,8 @@ const CTX_PAGE = 3;
 // Zero-page register code generation (experimental, opt-in).
 // When enabled with the --zp-registers command line flag, a small
 // subset of c64 expressions (literals, fixed-address scalar
-// variables, plus, comparisons, at/change/poke/peek on fixed-address
+// variables, plus, minus, division/modulo by a power-of-two
+// literal, comparisons, at/change/poke/peek on fixed-address
 // arrays) is compiled into virtual registers in
 // zero page (R0..R13 at $84..$9F, TOS = STACKACCESS at $80-$81,
 // NOS at $82-$83) instead of going through the 16-bit data stack.
@@ -3681,6 +3682,18 @@ function createVocabulary(): Vocabulary {
                         }
                         if (divisorValue in powersOfTwo) {
                             const shiftValue = powersOfTwo[divisorValue];
+                            if (shiftValue === 0) {
+                                // Division by 1 is the identity: just
+                                // drop the divisor. (The shift loop
+                                // below with a 0 count would run 256
+                                // times and zero the dividend.)
+                                return [
+                                    "LDX SP16",
+                                    "INX",
+                                    "INX",
+                                    "STX SP16",
+                                ]
+                            }
                             if (shiftValue === 8) {
                                 return [
                                     "LDX SP16",
@@ -11263,7 +11276,8 @@ function labelNumbering(code: Assembly) {
 // --- Zero-page register expression path (experimental) ---
 // Supported so far: numeric/byte literals, scalar variables at a
 // fixed address (the WORD_ADDRESSING_SCHEME = "FIXED" allocation),
-// plus and comparisons of supported sub-expressions, at/change on
+// plus, minus, division/modulo by a power-of-two literal and
+// comparisons of supported sub-expressions, at/change on
 // fixed-address arrays of number/byte and poke/peek, consumed by
 // print/prin, by assignment to a fixed-address scalar variable and
 // as if/while conditions, where a comparison condition branches
@@ -11443,6 +11457,58 @@ function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body:
     ];
 }
 
+// --- Division and modulo by a constant ---
+// Constant specialisation, the same principle as the element-size
+// scaling in at/change: when the divisor is a literal power of
+// two, division is a logical shift right and modulo is a mask,
+// so no DIV16/MOD16 routine is needed at all. Any other divisor
+// falls back to the classic stack path; no generic register
+// division is introduced. Semantics match the classic c64 path:
+// unsigned 16-bit (DIV16WITHMOD is an unsigned shift/subtract
+// loop, and the classic div already shifts for powers of two up
+// to 256). Note the freebsd path uses signed idiv instead, an
+// existing inconsistency this path does not change. Returns the
+// shift count log2(K) for K = 1, 2, 4, ..., 32768, else undefined.
+function zpPow2DivisorShift(ast: Token): number | undefined {
+    if (ast.type !== "literal") return undefined;
+    const k = getNumberFromLiteral(ast.txt);
+    if (k < 1 || k > 32768 || (k & (k - 1)) !== 0) return undefined;
+    return Math.log2(k);
+}
+
+// R<reg> = R<reg> / 2^shift, unsigned: logical shift right of
+// the 16-bit pair. Shift 8 or more just moves the high byte down.
+function zpShiftRightAsm(reg: number, shift: number): Assembly {
+    if (shift === 0) return [];
+    if (shift === 8) {
+        return [`LDA R${reg}+1`, `STA R${reg}`, "LDA #0", `STA R${reg}+1`];
+    }
+    if (shift > 8) {
+        const asm: Assembly = [`LDA R${reg}+1`];
+        for (let i = 8; i < shift; i++) asm.push("LSR");
+        asm.push(`STA R${reg}`, "LDA #0", `STA R${reg}+1`);
+        return asm;
+    }
+    const asm: Assembly = [];
+    for (let i = 0; i < shift; i++) {
+        asm.push(`LSR R${reg}+1`);
+        asm.push(`ROR R${reg}`);
+    }
+    return asm;
+}
+
+// R<reg> = R<reg> % 2^shift: mask off everything above the low
+// shift bits. For shift <= 8 the high byte is cleared; above
+// that only the high byte needs masking, the low byte stays.
+function zpMaskAsm(reg: number, shift: number): Assembly {
+    if (shift === 0) return ["LDA #0", `STA R${reg}`, `STA R${reg}+1`];
+    if (shift < 8) {
+        return [`LDA R${reg}`, `AND #${(1 << shift) - 1}`, `STA R${reg}`, "LDA #0", `STA R${reg}+1`];
+    }
+    if (shift === 8) return ["LDA #0", `STA R${reg}+1`];
+    return [`LDA R${reg}+1`, `AND #${(1 << (shift - 8)) - 1}`, `STA R${reg}+1`];
+}
+
 function zpExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "block" && ast.childs.length === 1) {
         // A bracketed sub-expression, [tab at j]: transparent.
@@ -11466,7 +11532,13 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "cast_byte" && ast.childs.length === 1 && ast.out === "byte") {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
-    if (ast.type === "plus" && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte")) {
+    if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2 && ast.out === "number"
+        && zpPow2DivisorShift(ast.childs[1]) !== undefined) {
+        // The divisor is a compile-time constant: only the
+        // dividend needs registers, the shift/mask is in place.
+        return zpExprRegistersNeeded(ast.childs[0]);
+    }
+    if ((ast.type === "plus" || ast.type === "minus") && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte")) {
         const left = zpExprRegistersNeeded(ast.childs[0]);
         const right = zpExprRegistersNeeded(ast.childs[1]);
         if (left === undefined || right === undefined) return undefined;
@@ -11569,6 +11641,28 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         return [
             ...compileExprToZpRegister(ast.childs[0], reg),
             ...(ast.childs[0].out === "byte" ? [] : ["LDA #0", `STA R${reg}+1`]),
+        ];
+    }
+    if (ast.type === "div" || ast.type === "mod") {
+        const shift = zpPow2DivisorShift(ast.childs[1])!;
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            `; zp: R${reg} ${ast.type === "div" ? "/" : "%"} ${1 << shift} by ${ast.type === "div" ? "shift right" : "mask"}, no DIV16/MOD16`,
+            ...(ast.type === "div" ? zpShiftRightAsm(reg, shift) : zpMaskAsm(reg, shift)),
+        ];
+    }
+    if (ast.type === "minus") {
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            `; zp subtract R${reg + 1} from R${reg} into R${reg}`,
+            "SEC",
+            `LDA R${reg}`,
+            `SBC R${reg + 1}`,
+            `STA R${reg}`,
+            `LDA R${reg}+1`,
+            `SBC R${reg + 1}+1`,
+            `STA R${reg}+1`,
         ];
     }
     // plus: left operand in R<reg>, right operand in R<reg+1>,

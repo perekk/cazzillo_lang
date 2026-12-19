@@ -1,0 +1,39 @@
+; Comparative division/modulo benchmark for the test suite: the
+; same program compiled with the classic stack path and with
+; --zp-registers. Nested loops updating indexes with % 64 and
+; halving with / 2, the plasma pattern, so both versions run the
+; same algorithm and must print the same result; the second line
+; is the elapsed time measured by profile (the KERNAL jiffy
+; clock, 1/60 s granularity, reported in ms). In VICE warp mode
+; emulated cycles stay deterministic, so the two numbers are
+; comparable as emulated time, not wall-clock time.
+
+include "lib/c64.cazz"
+
+'acc 0
+'i 0
+'j 0
+'i1 0
+'i2 0
+'rowidx 0
+
+'bench_time profile '[
+  i: 0
+  while i < 50 [
+    i1: i % 64
+    i2: [i / 2] % 64
+    j: 0
+    while j < 100 [
+      i1: [i1 + 2] % 64
+      i2: [i2 + 1] % 64
+      rowidx: [i1 + i2] % 16
+      acc: acc + i1 + rowidx
+      if acc > 60000 [acc: acc - 60000]
+      inc j
+    ]
+    inc i
+  ]
+]
+
+print acc
+print bench_time
