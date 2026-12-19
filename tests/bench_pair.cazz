@@ -1,0 +1,30 @@
+; Comparative benchmark: a function returning a string, called
+; inside an expression in a nested loop, classic stack path
+; against --zp-registers (pair result address/length in R0/R1,
+; length consumed immediately, live accumulator temporary
+; spilled around the call). Same algorithm both ways; second
+; line is profile time in emulated ms, deterministic in VICE
+; warp mode.
+
+include "lib/c64.cazz"
+
+'greet :["HELLO"]
+
+'acc 0
+'i 0
+'j 0
+
+'bench_time profile '[
+  i: 0
+  while i < 50 [
+    j: 0
+    while j < 100 [
+      acc: acc + greet #
+      inc j
+    ]
+    inc i
+  ]
+]
+
+print acc
+print bench_time

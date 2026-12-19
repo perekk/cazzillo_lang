@@ -191,5 +191,23 @@
     "source": "tests/bench_call.cazz",
     "benchmark": true,
     "expectScreen": ["42320"]
+  },
+  {
+    "name": "82-zp-call-pair",
+    "source": "examples/82_C64_zp_call_pair.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["HELLO", "HELLO", "2", "10", "106", "5", "30", "100", "40", "1100", "5", "HELLO", "200", "ABCDE", "3"]
+  },
+  {
+    "name": "82-classic-stack-call-pair",
+    "source": "examples/82_C64_zp_call_pair.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["HELLO", "HELLO", "2", "10", "106", "5", "30", "100", "40", "1100", "5", "HELLO", "200", "ABCDE", "3"]
+  },
+  {
+    "name": "bench-pair-zp-vs-stack",
+    "source": "tests/bench_pair.cazz",
+    "benchmark": true,
+    "expectScreen": ["25000"]
   }
 ]

@@ -1,0 +1,39 @@
+; String/array parameters and results in zp function calls under
+; --zp-registers: a pair travels address in R0, length in R1 (or
+; the destination register pair), arguments are staged before any
+; parameter slot is written, and assignment stores both halves
+; into the variable slot, where the value stays. The classic
+; entry still pushes/pops the pair on the data stack, so the same
+; function can be called from both paths. Output is identical
+; with and without the flag.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/82_C64_zp_call_pair.cazz --zp-registers
+
+'tab array [10 20 30 40]
+'greet :["HELLO"]
+'echo :['s String s]
+'gettab :[tab]
+'pick :['a array Number 'i Number a at i]
+'sumarr :['a array Number 'n Number 'acc 0 'i 0 while i < n [acc: acc + [a at i] inc i] acc]
+'catlen :['a String 'b String [a #] + [b #]]
+'both :['a String 'b String 'n Number [a #] + [b #] + n]
+'join :['a String 'b String a . b]
+
+'msg greet
+print msg
+'msg2 echo greet
+print msg2
+print [echo "HI"] #
+print catlen greet [echo greet]
+print both greet [echo "X"] 100
+print catlen [echo "AA"] [echo "BBB"]
+'t2 gettab
+print t2 at 2
+print sumarr [gettab] 4
+print pick [gettab] 3
+print 1000 + sumarr tab 4
+print greet #
+print greet
+print [sumarr tab 4] * 2
+'joined join "AB" "CDE"
+print joined
+print [join "X" "YY"] #

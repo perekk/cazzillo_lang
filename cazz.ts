@@ -11399,6 +11399,29 @@ function zpArrayVariable(ast: Token): { address: number, elementSize: number } |
     return { address: varDef.address, elementSize: elementType === "number" ? 2 : 1 };
 }
 
+// String and array values are address+length pairs. The fixed
+// slot layout is the same for both: data address at address,
+// address+1, length at address+2, address+3 (the classic stack
+// convention pushes length first, then address, so popping stores
+// address first). String space is allocated and never returned
+// and a function result is stored in a variable and stays there,
+// so there is no ownership or lifetime to negotiate: the pair is
+// only transport. In registers a pair occupies two consecutive
+// virtual registers, address in R<reg>, length in R<reg+1>.
+function zpIsPairType(t: ValueType | undefined): boolean {
+    return t === "string" || (Array.isArray(t) && t[0] === "array");
+}
+
+function zpPairVariable(ast: Token): { address: number } | undefined {
+    if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
+    if (ast.type === "word" && ast.childs.length !== 0) return undefined;
+    const varDef = getWordDefinition(ast.context, ast.txt);
+    if (varDef === undefined || varDef.type !== "value") return undefined;
+    if (!zpIsPairType(varDef.internalType)) return undefined;
+    if (ast.type === "word" && (ast.out === undefined || !areTypesEqual(ast.out, varDef.internalType))) return undefined;
+    return { address: varDef.address };
+}
+
 // Scale the index in R<reg> by the element size, in place. Same
 // specialisation as the classic path (c64IndexTimesElementSizeAsm):
 // size 1 is the identity, 2/4/8/16 are left shifts. The register
@@ -11761,24 +11784,29 @@ function prepareZpFunctionCalls(ast: Token): void {
         }
     }
 
-    // A body can return its result in R0 to a register-path caller
-    // when the function is otherwise call-eligible (scalar
-    // parameters and result, not unsafe) and its final
-    // non-parameter child is a scalar expression the register
-    // path supports within R0..R7. Statements before it are
+    // A body can return its result in registers to a register-path
+    // caller when the function is otherwise call-eligible (scalar
+    // or string/array pair parameters and result, not unsafe) and
+    // its final non-parameter child is an expression the register
+    // path supports within R0..R7: a scalar into R0, a pair with
+    // address in R0 and length in R1. Statements before it are
     // compiled normally in the duplicated zp body (see
     // compileRefBlockZpRegister); anything else keeps the result
     // on the data stack exactly as before.
     const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
     for (const signature of allSignatures) {
         if (zpUnsafeSignatures.has(signature)) continue;
-        if (!scalar(signature.out) || !signature.ins.every(scalar)) continue;
+        if (!(scalar(signature.out) || zpIsPairType(signature.out))) continue;
+        if (!signature.ins.every(t => scalar(t) || zpIsPairType(t))) continue;
         const body = signature.token.childs[0];
         if (body?.type !== "ref_block" || body.context === undefined) continue;
         const nonParams = body.childs.filter(child => !isParameter(child));
         const finalExpr = nonParams[nonParams.length - 1];
-        if (finalExpr === undefined || finalExpr.out !== signature.out) continue;
-        const needed = zpExprRegistersNeeded(finalExpr);
+        if (finalExpr === undefined || finalExpr.out === undefined
+            || !areTypesEqual(finalExpr.out, signature.out)) continue;
+        const needed = zpIsPairType(signature.out)
+            ? zpPairExprRegistersNeeded(finalExpr)
+            : zpExprRegistersNeeded(finalExpr);
         if (needed === undefined || needed > ZP_REGISTER_COUNT) continue;
         // An early return leaves its value on the data stack and
         // returns straight from the body, bypassing the register
@@ -11795,16 +11823,21 @@ function prepareZpFunctionCalls(ast: Token): void {
 
 type ZpFunctionCall = {
     entryLabel: string,
+    // size is the slot size in bytes: 1 byte/bool, 2 number,
+    // 4 string/array pair (address then length).
     params: Array<{ name: string, address: number, size: number }>,
-    // True when the callee body leaves its result in R0 instead of
-    // on the data stack (see zpRegisterResultBodies).
+    // True when the callee body leaves its result in registers
+    // (R0, plus R1 for a pair) instead of on the data stack
+    // (see zpRegisterResultBodies).
     resultInRegister: boolean,
+    resultIsPair: boolean,
 };
 
 // A direct call the register path can emit: a non-macro user
-// function with scalar (number/byte/bool) parameters and scalar
-// result, not marked unsafe. Anything else returns undefined and
-// the whole expression falls back to the classic stack path.
+// function with scalar (number/byte/bool) or string/array pair
+// parameters and scalar or pair result, not marked unsafe.
+// Anything else returns undefined and the whole expression falls
+// back to the classic stack path.
 function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
     if (ast.type !== "word") return undefined;
     const def = getWordDefinition(ast.context, ast.txt);
@@ -11815,7 +11848,8 @@ function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         : findSuitableSignature(ast.childs, def.signatures);
     if (signature === undefined || zpUnsafeSignatures.has(signature)) return undefined;
     const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
-    if (!scalar(signature.out) || !signature.ins.every(scalar)) return undefined;
+    if (!(scalar(signature.out) || zpIsPairType(signature.out))) return undefined;
+    if (!signature.ins.every(t => scalar(t) || zpIsPairType(t))) return undefined;
     if (ast.childs.length !== signature.ins.length) return undefined;
     const body = signature.token.childs[0];
     if (body?.type !== "ref_block" || body.functionIndex === undefined
@@ -11828,18 +11862,71 @@ function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
     const params: ZpFunctionCall["params"] = [];
     for (let i = 0; i < paramTokens.length; i++) {
         const paramDef = body.context.varsDefinition[paramTokens[i].txt];
-        if (paramDef?.type !== "value" || !scalar(paramDef.internalType)) return undefined;
-        params.push({
-            name: paramTokens[i].txt,
-            address: paramDef.address,
-            size: paramDef.internalType === "number" ? 2 : 1,
-        });
+        if (paramDef?.type !== "value") return undefined;
+        if (!areTypesEqual(paramDef.internalType, signature.ins[i])) return undefined;
+        if (zpIsPairType(paramDef.internalType)) {
+            params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 4 });
+        } else if (scalar(paramDef.internalType)) {
+            params.push({
+                name: paramTokens[i].txt,
+                address: paramDef.address,
+                size: paramDef.internalType === "number" ? 2 : 1,
+            });
+        } else return undefined;
     }
     return {
         entryLabel: `ZPCALL_${body.functionIndex}`,
         params,
         resultInRegister: zpRegisterResultBodies.has(body),
+        resultIsPair: zpIsPairType(signature.out),
     };
+}
+
+// Registers needed to evaluate a zp call whose result lands at
+// the destination register: arguments are staged before any
+// parameter slot is written, in consecutive registers when the
+// total argument width (1 per scalar, 2 per pair) fits, else in
+// static slots with each argument evaluated at the destination
+// register. The result itself needs 1 register, 2 for a pair.
+// Live caller temporaries below the destination are spilled
+// around the call itself, not counted here.
+function zpCallRegistersNeeded(ast: Token, call: ZpFunctionCall): number | undefined {
+    const widths = call.params.map(p => p.size === 4 ? 2 : 1);
+    const totalWidth = widths.reduce((a, b) => a + b, 0);
+    let offset = 0;
+    let stagedNeeded = call.resultIsPair ? 2 : 1;
+    let staticNeeded = call.resultIsPair ? 2 : 1;
+    for (let i = 0; i < ast.childs.length; i++) {
+        const childNeeded = widths[i] === 2
+            ? zpPairExprRegistersNeeded(ast.childs[i])
+            : zpExprRegistersNeeded(ast.childs[i]);
+        if (childNeeded === undefined) return undefined;
+        stagedNeeded = Math.max(stagedNeeded, offset + childNeeded);
+        staticNeeded = Math.max(staticNeeded, childNeeded);
+        offset += widths[i];
+    }
+    // Register staging is used when it fits within R0..R7 from a
+    // zero base; at a nonzero destination the emitter may still
+    // choose static staging, whose need is the smaller bound
+    // already accounted by the caller's register arithmetic.
+    return stagedNeeded <= ZP_REGISTER_COUNT ? stagedNeeded : staticNeeded;
+}
+
+// Registers needed for a string/array pair expression, address
+// and length landing in two consecutive registers: a pair
+// variable, a string literal, or a call returning a pair.
+function zpPairExprRegistersNeeded(ast: Token): number | undefined {
+    if (ast.type === "block" && ast.childs.length === 1) {
+        return zpPairExprRegistersNeeded(ast.childs[0]);
+    }
+    if (!zpIsPairType(ast.out)) return undefined;
+    if (zpPairVariable(ast) !== undefined) return 2;
+    if (ast.type === "literal" && ast.out === "string") return 2;
+    const call = zpFunctionCall(ast);
+    if (call !== undefined && call.resultIsPair) {
+        return zpCallRegistersNeeded(ast, call);
+    }
+    return undefined;
 }
 
 function zpExprRegistersNeeded(ast: Token): number | undefined {
@@ -11896,21 +11983,210 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         // is [a = b] !, no extra primitive needed.
         return zpExprRegistersNeeded(ast.childs[0]);
     }
-    if (zpFunctionCall(ast) !== undefined) {
-        // Arguments are evaluated one at a time into the result
-        // register and stored into the parameter slots, so the
-        // call needs as many registers as its widest argument.
-        // Live caller temporaries below the result register are
-        // spilled around the call itself, not counted here.
-        let needed = 1;
-        for (const child of ast.childs) {
-            const childNeeded = zpExprRegistersNeeded(child);
-            if (childNeeded === undefined) return undefined;
-            needed = Math.max(needed, childNeeded);
-        }
-        return needed;
+    if (ast.type === "lenght" && ast.childs.length === 1 && ast.out === "number") {
+        // Length of a pair expression: the pair lands in the
+        // destination and the next register, length is the second.
+        return zpPairExprRegistersNeeded(ast.childs[0]);
+    }
+    const call = zpFunctionCall(ast);
+    if (call !== undefined && !call.resultIsPair) {
+        return zpCallRegistersNeeded(ast, call);
     }
     return undefined;
+}
+
+// Emit a zp call with result at R<reg> (scalar) or R<reg>/R<reg+1>
+// (string/array pair, address then length). Arguments, scalar or
+// pair in any order, are staged before any parameter slot is
+// written: evaluating a later argument may call the same function
+// (add2 [add2 x x] [add2 x x], echo [echo s] style), which would
+// overwrite a parameter slot written too early. Staging uses
+// consecutive registers when the whole evaluation fits, else
+// static slots private to this call site, each argument evaluated
+// at the destination register and copied out. Live caller
+// temporaries R0..R<reg-1> are spilled around the JSR; the result
+// is copied out of R0/R1 before the spill restore, which writes
+// R0..R<reg-1> and would overwrite it. A body that does not
+// return in registers leaves the result on the data stack as in
+// the classic convention (pair: address on top, length below,
+// popped in that order).
+function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly {
+    const widths = call.params.map(p => p.size === 4 ? 2 : 1);
+    const offsets: number[] = [];
+    let totalWidth = 0;
+    for (const w of widths) { offsets.push(totalWidth); totalWidth += w; }
+    const needed = zpCallRegistersNeeded(ast, call)!;
+    const stageInRegisters = ast.childs.length > 1
+        && reg + needed <= ZP_REGISTER_COUNT
+        && reg + totalWidth <= ZP_REGISTER_COUNT;
+    const asm: Assembly = [
+        `; zp: call ${ast.txt}, arguments into parameter slots, ${call.resultIsPair ? `pair result into R${reg}/R${reg + 1}` : `result into R${reg}`}`,
+    ];
+    let argsLabel = "";
+    if (ast.childs.length > 1 && !stageInRegisters) {
+        argsLabel = `ZP_ARGS_${zpLabelIndex++}`;
+        zpSpillSlotDefinitions.push(`${argsLabel} DS ${2 * totalWidth}`);
+    }
+    for (let i = 0; i < ast.childs.length; i++) {
+        const stageReg = stageInRegisters ? reg + offsets[i] : reg;
+        asm.push(...(widths[i] === 2
+            ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
+            : compileExprToZpRegister(ast.childs[i], stageReg)));
+        if (argsLabel !== "") {
+            asm.push(`; zp: stage argument ${i} in ${argsLabel}`);
+            for (let k = 0; k < widths[i]; k++) {
+                asm.push(
+                    `LDA R${reg + k}`,
+                    `STA ${argsLabel} + ${2 * (offsets[i] + k)}`,
+                    `LDA R${reg + k}+1`,
+                    `STA ${argsLabel} + ${2 * (offsets[i] + k) + 1}`,
+                );
+            }
+        }
+    }
+    for (let i = 0; i < ast.childs.length; i++) {
+        const param = call.params[i];
+        asm.push(`; zp: argument ${i} into parameter ${param.name} at ${param.address}`);
+        for (let k = 0; k < widths[i]; k++) {
+            const sourceReg = stageInRegisters ? reg + offsets[i] + k : reg + k;
+            const load = argsLabel !== ""
+                ? [`LDA ${argsLabel} + ${2 * (offsets[i] + k)}`, `LDA ${argsLabel} + ${2 * (offsets[i] + k) + 1}`]
+                : [`LDA R${sourceReg}`, `LDA R${sourceReg}+1`];
+            asm.push(
+                load[0],
+                `STA ${param.address + 2 * k}`,
+            );
+            if (param.size === 2 || param.size === 4) {
+                asm.push(load[1], `STA ${param.address + 2 * k + 1}`);
+            }
+        }
+    }
+    let spillLabel = "";
+    if (reg > 0) {
+        spillLabel = `ZP_SPILL_${zpLabelIndex++}`;
+        zpSpillSlotDefinitions.push(`${spillLabel} DS ${2 * reg}`);
+        asm.push(`; zp: spill live temporaries R0..R${reg - 1} to ${spillLabel}`);
+        for (let r = 0; r < reg; r++) {
+            asm.push(
+                `LDA R${r}`,
+                `STA ${spillLabel} + ${2 * r}`,
+                `LDA R${r}+1`,
+                `STA ${spillLabel} + ${2 * r + 1}`,
+            );
+        }
+    }
+    asm.push(`JSR ${call.entryLabel}`);
+    if (call.resultInRegister) {
+        if (call.resultIsPair) {
+            if (reg !== 0) {
+                // Copy length first when the destination overlaps
+                // R1 (reg === 1), so it is not overwritten by the
+                // address copy.
+                asm.push(
+                    "; zp: pair result in R0/R1, copy to destination registers",
+                    "LDA R1",
+                    `STA R${reg + 1}`,
+                    "LDA R1+1",
+                    `STA R${reg + 1}+1`,
+                    "LDA R0",
+                    `STA R${reg}`,
+                    "LDA R0+1",
+                    `STA R${reg}+1`,
+                );
+            }
+        } else if (reg !== 0) {
+            asm.push(
+                "; zp: result in R0, copy to destination register",
+                "LDA R0",
+                `STA R${reg}`,
+                "LDA R0+1",
+                `STA R${reg}+1`,
+            );
+        }
+    } else if (call.resultIsPair) {
+        asm.push(
+            "; zp: pair result on data stack, pop address then length",
+            "JSR POP16",
+            "LDA TOS",
+            `STA R${reg}`,
+            "LDA TOS+1",
+            `STA R${reg}+1`,
+            "JSR POP16",
+            "LDA TOS",
+            `STA R${reg + 1}`,
+            "LDA TOS+1",
+            `STA R${reg + 1}+1`,
+        );
+    } else {
+        asm.push("JSR POP16");
+    }
+    if (reg > 0) {
+        asm.push(`; zp: restore live temporaries R0..R${reg - 1} from ${spillLabel}`);
+        for (let r = 0; r < reg; r++) {
+            asm.push(
+                `LDA ${spillLabel} + ${2 * r}`,
+                `STA R${r}`,
+                `LDA ${spillLabel} + ${2 * r + 1}`,
+                `STA R${r}+1`,
+            );
+        }
+    }
+    if (!call.resultInRegister && !call.resultIsPair) {
+        asm.push(
+            "LDA TOS",
+            `STA R${reg}`,
+            ...(ast.out === "byte" || ast.out === "bool"
+                ? ["LDA #0"]
+                : ["LDA TOS+1"]),
+            `STA R${reg}+1`,
+        );
+    }
+    return asm;
+}
+
+// Evaluate a string/array pair expression into R<reg> (address)
+// and R<reg+1> (length): a pair variable loaded from its fixed
+// slot, a string literal, or a call returning a pair.
+function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
+    if (ast.type === "block" && ast.childs.length === 1) {
+        return compilePairExprToZpRegisters(ast.childs[0], reg);
+    }
+    const variable = zpPairVariable(ast);
+    if (variable !== undefined) {
+        return [
+            `; zp: load pair ${ast.txt} at ${variable.address} into R${reg}/R${reg + 1}`,
+            `LDA ${variable.address}`,
+            `STA R${reg}`,
+            `LDA ${variable.address + 1}`,
+            `STA R${reg}+1`,
+            `LDA ${variable.address + 2}`,
+            `STA R${reg + 1}`,
+            `LDA ${variable.address + 3}`,
+            `STA R${reg + 1}+1`,
+        ];
+    }
+    if (ast.type === "literal" && ast.out === "string") {
+        const labelIndex = stringTable.length;
+        stringTable.push(ast.txt);
+        return [
+            `; zp: load string literal "${ast.txt}" pair into R${reg}/R${reg + 1}`,
+            `LDA #<str${labelIndex}`,
+            `STA R${reg}`,
+            `LDA #>str${labelIndex}`,
+            `STA R${reg}+1`,
+            `LDA #<${ast.txt.length}`,
+            `STA R${reg + 1}`,
+            `LDA #>${ast.txt.length}`,
+            `STA R${reg + 1}+1`,
+        ];
+    }
+    const call = zpFunctionCall(ast);
+    if (call !== undefined && call.resultIsPair) {
+        return compileZpCall(ast, call, reg);
+    }
+    // Unreachable when zpPairExprRegistersNeeded accepted the
+    // expression; keep a loud marker instead of silent bad code.
+    return [`; zp: unsupported pair expression ${ast.txt}`];
 }
 
 function compileExprToZpRegister(ast: Token, reg: number): Assembly {
@@ -11930,108 +12206,18 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         ];
     }
     const call = zpFunctionCall(ast);
-    if (call !== undefined) {
-        const asm: Assembly = [
-            `; zp: call ${ast.txt}, arguments into parameter slots, result into R${reg}`,
+    if (call !== undefined && !call.resultIsPair) {
+        return compileZpCall(ast, call, reg);
+    }
+    if (ast.type === "lenght") {
+        return [
+            ...compilePairExprToZpRegisters(ast.childs[0], reg),
+            `; zp: length is the second half of the pair in R${reg + 1}`,
+            `LDA R${reg + 1}`,
+            `STA R${reg}`,
+            `LDA R${reg + 1}+1`,
+            `STA R${reg}+1`,
         ];
-        // Arguments are staged before any parameter slot is
-        // written: evaluating a later argument may call the same
-        // function (add2 [add2 x x] [add2 x x]), which would
-        // overwrite a parameter slot written too early. Staging
-        // uses consecutive registers when they fit, else static
-        // slots private to this call site.
-        const stageInRegisters = ast.childs.length > 1
-            && reg + ast.childs.length <= ZP_REGISTER_COUNT;
-        let argsLabel = "";
-        if (ast.childs.length > 1 && !stageInRegisters) {
-            argsLabel = `ZP_ARGS_${zpLabelIndex++}`;
-            zpSpillSlotDefinitions.push(`${argsLabel} DS ${2 * ast.childs.length}`);
-        }
-        for (let i = 0; i < ast.childs.length; i++) {
-            const stageReg = stageInRegisters ? reg + i : reg;
-            asm.push(...compileExprToZpRegister(ast.childs[i], stageReg));
-            if (argsLabel !== "") {
-                asm.push(
-                    `; zp: stage argument ${i} in ${argsLabel}`,
-                    `LDA R${reg}`,
-                    `STA ${argsLabel} + ${2 * i}`,
-                    `LDA R${reg}+1`,
-                    `STA ${argsLabel} + ${2 * i + 1}`,
-                );
-            }
-        }
-        for (let i = 0; i < ast.childs.length; i++) {
-            const param = call.params[i];
-            const source = argsLabel !== ""
-                ? [`LDA ${argsLabel} + ${2 * i}`]
-                : [`LDA R${stageInRegisters ? reg + i : reg}`];
-            const sourceHigh = argsLabel !== ""
-                ? [`LDA ${argsLabel} + ${2 * i + 1}`]
-                : [`LDA R${stageInRegisters ? reg + i : reg}+1`];
-            asm.push(
-                `; zp: argument ${i} into parameter ${param.name} at ${param.address}`,
-                ...source,
-                `STA ${param.address}`,
-                ...(param.size === 2 ? [...sourceHigh, `STA ${param.address + 1}`] : []),
-            );
-        }
-        // Spill live caller temporaries R0..R<reg-1> to a static
-        // slot private to this call site; the callee may clobber
-        // every expression register.
-        let spillLabel = "";
-        if (reg > 0) {
-            spillLabel = `ZP_SPILL_${zpLabelIndex++}`;
-            zpSpillSlotDefinitions.push(`${spillLabel} DS ${2 * reg}`);
-            asm.push(`; zp: spill live temporaries R0..R${reg - 1} to ${spillLabel}`);
-            for (let r = 0; r < reg; r++) {
-                asm.push(
-                    `LDA R${r}`,
-                    `STA ${spillLabel} + ${2 * r}`,
-                    `LDA R${r}+1`,
-                    `STA ${spillLabel} + ${2 * r + 1}`,
-                );
-            }
-        }
-        asm.push(`JSR ${call.entryLabel}`);
-        if (!call.resultInRegister) {
-            // The body leaves its scalar result on the data stack,
-            // as in the classic convention; pop it into TOS.
-            asm.push("JSR POP16");
-        } else if (reg !== 0) {
-            // Result in R0, zero-extended for byte/bool. Copy it to
-            // the destination register before restoring the spill:
-            // the restore writes R0..R<reg-1> and would overwrite
-            // the result still sitting in R0.
-            asm.push(
-                "; zp: result in R0, copy to destination register",
-                "LDA R0",
-                `STA R${reg}`,
-                "LDA R0+1",
-                `STA R${reg}+1`,
-            );
-        }
-        if (reg > 0) {
-            asm.push(`; zp: restore live temporaries R0..R${reg - 1} from ${spillLabel}`);
-            for (let r = 0; r < reg; r++) {
-                asm.push(
-                    `LDA ${spillLabel} + ${2 * r}`,
-                    `STA R${r}`,
-                    `LDA ${spillLabel} + ${2 * r + 1}`,
-                    `STA R${r}+1`,
-                );
-            }
-        }
-        if (!call.resultInRegister) {
-            asm.push(
-                "LDA TOS",
-                `STA R${reg}`,
-                ...(ast.out === "byte" || ast.out === "bool"
-                    ? ["LDA #0"]
-                    : ["LDA TOS+1"]),
-                `STA R${reg}+1`,
-            );
-        }
-        return asm;
     }
     if (ast.type === "literal") {
         const number = getNumberFromLiteral(ast.txt);
@@ -12251,6 +12437,28 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
 function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.childs.length !== 1) return undefined;
+    const pairVariable = zpPairVariable(ast);
+    if (pairVariable !== undefined) {
+        // Assignment of a pair expression (typically a call
+        // returning a string/array) to a pair variable: address
+        // and length from R0/R1 into both halves of the slot,
+        // where the value stays, as in the classic convention.
+        const pairNeeded = zpPairExprRegistersNeeded(ast.childs[0]);
+        if (pairNeeded === undefined || pairNeeded > ZP_REGISTER_COUNT) return undefined;
+        return [
+            `; zp-registers: assignment to pair ${ast.txt} from a register expression, no 16-bit stack`,
+            ...compilePairExprToZpRegisters(ast.childs[0], 0),
+            `; zp: store R0/R1 into pair variable ${ast.txt} at ${pairVariable.address}`,
+            "LDA R0",
+            `STA ${pairVariable.address}`,
+            "LDA R0+1",
+            `STA ${pairVariable.address + 1}`,
+            "LDA R1",
+            `STA ${pairVariable.address + 2}`,
+            "LDA R1+1",
+            `STA ${pairVariable.address + 3}`,
+        ];
+    }
     const variable = zpScalarVariable(ast);
     if (variable === undefined) return undefined;
     const needed = zpExprRegistersNeeded(ast.childs[0]);
@@ -12461,11 +12669,19 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
             if (isParameter(child) || child === finalExpr) continue;
             zpBody.push(...compile(vocabulary, child, target));
         }
-        zpBody.push(
-            "; zp: final expression into R0",
-            ...compileExprToZpRegister(finalExpr, 0),
-            "RTS",
-        );
+        if (zpIsPairType(finalExpr.out)) {
+            zpBody.push(
+                "; zp: final pair expression into R0/R1, address then length",
+                ...compilePairExprToZpRegisters(finalExpr, 0),
+                "RTS",
+            );
+        } else {
+            zpBody.push(
+                "; zp: final expression into R0",
+                ...compileExprToZpRegister(finalExpr, 0),
+                "RTS",
+            );
+        }
         labelNumbering(zpBody);
         const afterIndex = ret.indexOf(`AFTER_${ast.functionIndex}:`);
         if (afterIndex === -1) {
