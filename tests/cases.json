@@ -175,6 +175,18 @@
     "expectScreen": ["42", "6", "42", "12", "10", "1042", "55", "5", "777"]
   },
   {
+    "name": "81-zp-call-result",
+    "source": "examples/81_C64_zp_call_result.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "84", "1055", "42", "Y", "42", "1042", "12", "10", "5"]
+  },
+  {
+    "name": "81-classic-stack-call-result",
+    "source": "examples/81_C64_zp_call_result.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "84", "1055", "42", "Y", "42", "1042", "12", "10", "5"]
+  },
+  {
     "name": "bench-call-zp-vs-stack",
     "source": "tests/bench_call.cazz",
     "benchmark": true,

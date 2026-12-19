@@ -30,6 +30,10 @@ let zpAllocationComments: string[] = [];
 // spill slot definitions emitted with the runtime.
 let zpUnsafeSignatures = new Set<FunctionSignature>();
 let zpSpillSlotDefinitions: string[] = [];
+// Function bodies whose final expression the register path can
+// compile with the result left in R0, mapped to that final
+// expression token. Computed by prepareZpFunctionCalls().
+let zpRegisterResultBodies = new Map<Token, Token>();
 
 // Allocation analysis (opt-in report, --alloc-report). Whole-program:
 // it inventories variables and contexts, builds the call graph and
@@ -11641,10 +11645,12 @@ function zpIsByteExpr(ast: Token): boolean {
 // at a second entry point, ZPCALL_<n>, placed after the classic
 // parameter pops, so the classic entry (arguments on the data
 // stack, popped into the same slots) keeps working unchanged for
-// classic callers. The body is compiled by the normal machinery
-// (and may itself use the register path) and leaves its scalar
-// result on the data stack as today; the caller pops it into the
-// destination register. Caller temporaries live in R0..R<reg-1>
+// classic callers. When the body's final expression is supported
+// by the register path, ZPCALL enters a duplicated body whose
+// final expression is compiled into R0, so the caller takes the
+// result straight from the register with no POP16; otherwise the
+// body leaves its scalar result on the data stack as today and
+// the caller pops it into the destination register. Caller temporaries live in R0..R<reg-1>
 // across the call are spilled to a static slot private to this
 // call site (safe without sharing analysis: distinct sites get
 // distinct slots, and recursion/indirect calls fall back, so a
@@ -11657,6 +11663,7 @@ function zpIsByteExpr(ast: Token): boolean {
 function prepareZpFunctionCalls(ast: Token): void {
     zpUnsafeSignatures = new Set();
     zpSpillSlotDefinitions = [];
+    zpRegisterResultBodies = new Map();
     // Preassign function indices so a call site compiled before
     // the callee definition (a function calling a later-defined
     // one) already knows its ZPCALL label.
@@ -11687,6 +11694,7 @@ function prepareZpFunctionCalls(ast: Token): void {
     // Call graph between signatures, for cycle (recursion)
     // detection, plus the unsafe markings.
     const edges = new Map<FunctionSignature, Set<FunctionSignature>>();
+    const allSignatures = new Set<FunctionSignature>();
     const scan = (token: Token, enclosing: FunctionSignature | undefined) => {
         let current = enclosing;
         if (token.type === "ref_block") {
@@ -11694,7 +11702,10 @@ function prepareZpFunctionCalls(ast: Token): void {
             for (const def of Object.values(token.context?.parent?.varsDefinition ?? {})) {
                 if (def.type !== "function") continue;
                 for (const signature of def.signatures) {
-                    if (signature.token.childs[0] === token) current = signature;
+                    if (signature.token.childs[0] === token) {
+                        current = signature;
+                        allSignatures.add(signature);
+                    }
                 }
             }
             // Inline asm anywhere in the body can clobber registers
@@ -11749,11 +11760,45 @@ function prepareZpFunctionCalls(ast: Token): void {
             for (const next of edges.get(node) ?? []) stack.push(next);
         }
     }
+
+    // A body can return its result in R0 to a register-path caller
+    // when the function is otherwise call-eligible (scalar
+    // parameters and result, not unsafe) and its final
+    // non-parameter child is a scalar expression the register
+    // path supports within R0..R7. Statements before it are
+    // compiled normally in the duplicated zp body (see
+    // compileRefBlockZpRegister); anything else keeps the result
+    // on the data stack exactly as before.
+    const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
+    for (const signature of allSignatures) {
+        if (zpUnsafeSignatures.has(signature)) continue;
+        if (!scalar(signature.out) || !signature.ins.every(scalar)) continue;
+        const body = signature.token.childs[0];
+        if (body?.type !== "ref_block" || body.context === undefined) continue;
+        const nonParams = body.childs.filter(child => !isParameter(child));
+        const finalExpr = nonParams[nonParams.length - 1];
+        if (finalExpr === undefined || finalExpr.out !== signature.out) continue;
+        const needed = zpExprRegistersNeeded(finalExpr);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) continue;
+        // An early return leaves its value on the data stack and
+        // returns straight from the body, bypassing the register
+        // epilogue: such bodies keep the stack convention. A
+        // return inside a nested function belongs to that
+        // function, so the scan does not descend into ref_blocks.
+        const hasReturn = (t: Token): boolean =>
+            t.type === "return"
+            || (t.type !== "ref_block" && t.childs.some(hasReturn));
+        if (body.childs.some(hasReturn)) continue;
+        zpRegisterResultBodies.set(body, finalExpr);
+    }
 }
 
 type ZpFunctionCall = {
     entryLabel: string,
     params: Array<{ name: string, address: number, size: number }>,
+    // True when the callee body leaves its result in R0 instead of
+    // on the data stack (see zpRegisterResultBodies).
+    resultInRegister: boolean,
 };
 
 // A direct call the register path can emit: a non-macro user
@@ -11790,7 +11835,11 @@ function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
             size: paramDef.internalType === "number" ? 2 : 1,
         });
     }
-    return { entryLabel: `ZPCALL_${body.functionIndex}`, params };
+    return {
+        entryLabel: `ZPCALL_${body.functionIndex}`,
+        params,
+        resultInRegister: zpRegisterResultBodies.has(body),
+    };
 }
 
 function zpExprRegistersNeeded(ast: Token): number | undefined {
@@ -11943,12 +11992,24 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
                 );
             }
         }
-        asm.push(
-            `JSR ${call.entryLabel}`,
+        asm.push(`JSR ${call.entryLabel}`);
+        if (!call.resultInRegister) {
             // The body leaves its scalar result on the data stack,
             // as in the classic convention; pop it into TOS.
-            "JSR POP16",
-        );
+            asm.push("JSR POP16");
+        } else if (reg !== 0) {
+            // Result in R0, zero-extended for byte/bool. Copy it to
+            // the destination register before restoring the spill:
+            // the restore writes R0..R<reg-1> and would overwrite
+            // the result still sitting in R0.
+            asm.push(
+                "; zp: result in R0, copy to destination register",
+                "LDA R0",
+                `STA R${reg}`,
+                "LDA R0+1",
+                `STA R${reg}+1`,
+            );
+        }
         if (reg > 0) {
             asm.push(`; zp: restore live temporaries R0..R${reg - 1} from ${spillLabel}`);
             for (let r = 0; r < reg; r++) {
@@ -11960,14 +12021,16 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
                 );
             }
         }
-        asm.push(
-            "LDA TOS",
-            `STA R${reg}`,
-            ...(ast.out === "byte" || ast.out === "bool"
-                ? ["LDA #0"]
-                : ["LDA TOS+1"]),
-            `STA R${reg}+1`,
-        );
+        if (!call.resultInRegister) {
+            asm.push(
+                "LDA TOS",
+                `STA R${reg}`,
+                ...(ast.out === "byte" || ast.out === "bool"
+                    ? ["LDA #0"]
+                    : ["LDA TOS+1"]),
+                `STA R${reg}+1`,
+            );
+        }
         return asm;
     }
     if (ast.type === "literal") {
@@ -12330,13 +12393,26 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
 
 
 // Function definition under --zp-registers: identical to the
-// classic generation, plus a second entry point ZPCALL_<n> after
-// the parameter pops. A register-path caller writes the parameter
-// slots itself and enters there; a classic caller pushes the
-// arguments and enters at CALL_<n>, which pops them into the same
-// slots and falls through into the same body.
+// classic generation, plus a second entry point ZPCALL_<n>. A
+// register-path caller writes the parameter slots itself and
+// enters there; a classic caller pushes the arguments and enters
+// at CALL_<n>, which pops them into the same slots. When the
+// body's final expression can be compiled in registers
+// (zpRegisterResultBodies), ZPCALL enters a duplicated body:
+// statements compiled normally, final expression into R0, RTS,
+// so no result is pushed on the data stack and the caller needs
+// no POP16. The classic body is untouched and still leaves its
+// result on the stack, so both conventions coexist on the same
+// function; the cost is one extra copy of the body in code size,
+// only for eligible functions. A runtime convention flag was
+// rejected: a classic call made from inside a zp-called body
+// would see the flag set by the outer caller and wrongly expect
+// its result in R0. When the final expression is not supported,
+// ZPCALL sits after the classic parameter pops and falls through
+// into the shared body, result on the stack as before.
 function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     const inst = vocabulary[ast.type];
+    const finalExpr = zpRegisterResultBodies.get(ast);
     let ret: Assembly = [];
     if (inst.generatePreludeAsm) {
         ret.push("; Prelude for:");
@@ -12344,7 +12420,7 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
     }
     let entryEmitted = false;
     const emitEntry = () => {
-        if (entryEmitted) return;
+        if (entryEmitted || finalExpr !== undefined) return;
         entryEmitted = true;
         ret.push(
             "; zp: entry with parameter slots already written",
@@ -12373,6 +12449,31 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
     emitEntry();
     ret = ret.concat(inst.generateAsm(ast, target));
     labelNumbering(ret);
+    if (finalExpr !== undefined) {
+        // Duplicated zp body, placed after the classic RTS and
+        // before the AFTER_<n> definition-point code, so neither
+        // entry falls through into it.
+        const zpBody: Assembly = [
+            "; zp: entry with parameter slots already written, result in R0",
+            `ZPCALL_${ast.functionIndex}:`,
+        ];
+        for (const child of ast.childs) {
+            if (isParameter(child) || child === finalExpr) continue;
+            zpBody.push(...compile(vocabulary, child, target));
+        }
+        zpBody.push(
+            "; zp: final expression into R0",
+            ...compileExprToZpRegister(finalExpr, 0),
+            "RTS",
+        );
+        labelNumbering(zpBody);
+        const afterIndex = ret.indexOf(`AFTER_${ast.functionIndex}:`);
+        if (afterIndex === -1) {
+            ret = ret.concat(zpBody);
+        } else {
+            ret.splice(afterIndex, 0, ...zpBody);
+        }
+    }
     return ret;
 }
 
