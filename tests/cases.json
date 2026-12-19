@@ -75,5 +75,23 @@
     "source": "tests/bench_loop.cazz",
     "benchmark": true,
     "expectScreen": ["9850"]
+  },
+  {
+    "name": "73-zp-arrays",
+    "source": "examples/73_C64_zp_array.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10000", "2500", "44", "2500", "232"]
+  },
+  {
+    "name": "73-classic-stack-arrays",
+    "source": "examples/73_C64_zp_array.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10000", "2500", "44", "2500", "232"]
+  },
+  {
+    "name": "bench-array-zp-vs-stack",
+    "source": "tests/bench_array.cazz",
+    "benchmark": true,
+    "expectScreen": ["38773"]
   }
 ]

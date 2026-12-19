@@ -91,9 +91,11 @@ the non-empty screen lines from the top, trailing spaces trimmed.
 
 ## Benchmark case
 
-One case, `bench-loop-zp-vs-stack`, is comparative: the same source
-(`tests/bench_loop.cazz`, nested loops with comparisons,
-assignments and `inc`) is compiled and run twice, once with the
+Two cases, `bench-loop-zp-vs-stack` and `bench-array-zp-vs-stack`,
+are comparative: the same source (`tests/bench_loop.cazz`, nested
+loops with comparisons, assignments and `inc`, and
+`tests/bench_array.cazz`, nested loops with `change`/`at` on
+fixed-address arrays) is compiled and run twice, once with the
 classic stack path and once with `--zp-registers`. The program
 prints its result, then the elapsed time measured by `profile`,
 which reads the KERNAL jiffy clock (1/60 s granularity, reported
@@ -112,7 +114,7 @@ meaningful without slowing the suite down.
 ## Limits
 
 - Screen and memory checks verify behaviour. Timing is covered
-  only by the benchmark case above, in emulated jiffy time; the
+  only by the benchmark cases above, in emulated jiffy time; the
   numbers examples 67/68 print under the harness are likewise
   emulated time, useful for comparing code paths, while absolute
   hardware timing still belongs on a real machine or a normally

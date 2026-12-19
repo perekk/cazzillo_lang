@@ -1,0 +1,33 @@
+; Comparative array benchmark for the test suite: the same program
+; compiled with the classic stack path and with --zp-registers.
+; Nested loops with change/at on fixed-address arrays, so both
+; versions run the same algorithm and must print the same result;
+; the second line is the elapsed time measured by profile (the
+; KERNAL jiffy clock, 1/60 s granularity, reported in ms). In VICE
+; warp mode emulated cycles stay deterministic, so the two numbers
+; are comparable as emulated time, not wall-clock time.
+
+include "lib/c64.cazz"
+
+'tab array [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3]
+'col array [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
+'acc 0
+'i 0
+'j 0
+
+'bench_time profile '[
+  i: 0
+  while i < 50 [
+    j: 0
+    while j < 100 [
+      change col j [tab at j] + i
+      acc: acc + [col at j]
+      if acc > 60000 [acc: 0]
+      inc j
+    ]
+    inc i
+  ]
+]
+
+print acc
+print bench_time

@@ -7,7 +7,8 @@ const CTX_PAGE = 3;
 // Zero-page register code generation (experimental, opt-in).
 // When enabled with the --zp-registers command line flag, a small
 // subset of c64 expressions (literals, fixed-address scalar
-// variables, plus, comparisons) is compiled into virtual registers in
+// variables, plus, comparisons, at/change/poke/peek on fixed-address
+// arrays) is compiled into virtual registers in
 // zero page (R0..R13 at $84..$9F, TOS = STACKACCESS at $80-$81,
 // NOS at $82-$83) instead of going through the 16-bit data stack.
 // Everything not supported by the register path keeps using the
@@ -11262,7 +11263,8 @@ function labelNumbering(code: Assembly) {
 // --- Zero-page register expression path (experimental) ---
 // Supported so far: numeric/byte literals, scalar variables at a
 // fixed address (the WORD_ADDRESSING_SCHEME = "FIXED" allocation),
-// plus and comparisons of supported sub-expressions, consumed by
+// plus and comparisons of supported sub-expressions, at/change on
+// fixed-address arrays of number/byte and poke/peek, consumed by
 // print/prin, by assignment to a fixed-address scalar variable and
 // as if/while conditions, where a comparison condition branches
 // straight from the three-way compare without materialising the
@@ -11287,6 +11289,57 @@ function zpScalarVariable(ast: Token): { address: number, size: number } | undef
     // load below mirrors getAsmForGetWordFixed exactly.
     if (ast.type === "word" && ast.out !== varDef.internalType) return undefined;
     return { address: varDef.address, size: varDef.internalType === "number" ? 2 : 1 };
+}
+
+// An array variable the register path can index directly: a value
+// of type array of number/byte at a fixed address. The fixed slot
+// holds the data pointer at address, address+1 and the length at
+// address+2, address+3 (see getAsmForGetWordFixed, size 4 case:
+// length pushed first, then address). A consumer that wants only
+// an element never materialises the length+address pair: it loads
+// the data pointer alone. Anything else falls back to the stack.
+function zpArrayVariable(ast: Token): { address: number, elementSize: number } | undefined {
+    if (ast.type !== "word" || ast.childs.length !== 0) return undefined;
+    const varDef = getWordDefinition(ast.context, ast.txt);
+    if (varDef === undefined || varDef.type !== "value") return undefined;
+    const internalType = varDef.internalType;
+    if (typeof internalType === "string" || internalType[0] !== "array") return undefined;
+    const elementType = internalType[1];
+    if (elementType !== "number" && elementType !== "byte") return undefined;
+    return { address: varDef.address, elementSize: elementType === "number" ? 2 : 1 };
+}
+
+// Scale the index in R<reg> by the element size, in place. Same
+// specialisation as the classic path (c64IndexTimesElementSizeAsm):
+// size 1 is the identity, 2/4/8/16 are left shifts. The register
+// path only supports element sizes 1 and 2, so no generic
+// multiplication is ever needed here.
+function zpScaleIndexAsm(reg: number, elementSize: number): Assembly {
+    if (elementSize === 1) return [];
+    const asm: Assembly = [];
+    for (let i = 0; i < Math.log2(elementSize); i++) {
+        asm.push(`ASL R${reg}`);
+        asm.push(`ROL R${reg}+1`);
+    }
+    return asm;
+}
+
+// Turn the scaled index in R<reg> into the element pointer in TOS:
+// TOS = data pointer stored at the array slot + scaled index.
+// TOS doubles as the indirect pointer because no virtual register
+// value lives in TOS across a sub-expression: it is only the
+// delivery slot for print, so clobbering it inside at/change/poke/
+// peek is safe, and nested accesses use it strictly in sequence.
+function zpElementPointerAsm(reg: number, arrayAddress: number): Assembly {
+    return [
+        "CLC",
+        `LDA ${arrayAddress}`,
+        `ADC R${reg}`,
+        "STA TOS",
+        `LDA ${arrayAddress + 1}`,
+        `ADC R${reg}+1`,
+        "STA TOS+1",
+    ];
 }
 
 // --- Comparison primitive ---
@@ -11391,11 +11444,27 @@ function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body:
 }
 
 function zpExprRegistersNeeded(ast: Token): number | undefined {
+    if (ast.type === "block" && ast.childs.length === 1) {
+        // A bracketed sub-expression, [tab at j]: transparent.
+        return zpExprRegistersNeeded(ast.childs[0]);
+    }
     if (ast.type === "literal" && (ast.out === "number" || ast.out === "byte")) {
         return 1;
     }
     if (zpScalarVariable(ast) !== undefined) {
         return 1;
+    }
+    if (ast.type === "at" && ast.childs.length === 2
+        && (ast.out === "number" || ast.out === "byte")
+        && zpArrayVariable(ast.childs[0]) !== undefined) {
+        // Index evaluated into the result register itself.
+        return zpExprRegistersNeeded(ast.childs[1]);
+    }
+    if (ast.type === "peek" && ast.childs.length === 1 && ast.out === "byte") {
+        return zpExprRegistersNeeded(ast.childs[0]);
+    }
+    if (ast.type === "cast_byte" && ast.childs.length === 1 && ast.out === "byte") {
+        return zpExprRegistersNeeded(ast.childs[0]);
     }
     if (ast.type === "plus" && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte")) {
         const left = zpExprRegistersNeeded(ast.childs[0]);
@@ -11419,6 +11488,9 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
 }
 
 function compileExprToZpRegister(ast: Token, reg: number): Assembly {
+    if (ast.type === "block" && ast.childs.length === 1) {
+        return compileExprToZpRegister(ast.childs[0], reg);
+    }
     const variable = zpScalarVariable(ast);
     if (variable !== undefined) {
         // Direct load from the fixed address into the register,
@@ -11459,6 +11531,44 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             `LDA R${reg}`,
             "EOR #1",
             `STA R${reg}`,
+        ];
+    }
+    if (ast.type === "at") {
+        const array = zpArrayVariable(ast.childs[0])!;
+        return [
+            ...compileExprToZpRegister(ast.childs[1], reg),
+            `; zp: ${ast.childs[0].txt} at index in R${reg}, element size ${array.elementSize}, no len+address pair`,
+            ...zpScaleIndexAsm(reg, array.elementSize),
+            ...zpElementPointerAsm(reg, array.address),
+            "LDY #0",
+            "LDA (TOS),Y",
+            `STA R${reg}`,
+            ...(array.elementSize === 2
+                ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`]
+                : ["LDA #0", `STA R${reg}+1`]),
+        ];
+    }
+    if (ast.type === "peek") {
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            `; zp: peek address in R${reg} through TOS pointer`,
+            `LDA R${reg}`,
+            "STA TOS",
+            `LDA R${reg}+1`,
+            "STA TOS+1",
+            "LDY #0",
+            "LDA (TOS),Y",
+            `STA R${reg}`,
+            "LDA #0",
+            `STA R${reg}+1`,
+        ];
+    }
+    if (ast.type === "cast_byte") {
+        // Truncate to a byte, like the simulator's mask: the value
+        // is already in the register, only the high byte goes.
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            ...(ast.childs[0].out === "byte" ? [] : ["LDA #0", `STA R${reg}+1`]),
         ];
     }
     // plus: left operand in R<reg>, right operand in R<reg+1>,
@@ -11542,6 +11652,57 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     return ret;
 }
 
+// change on a fixed-address array: change tab i value. The value
+// is evaluated into R0 first, then the index into R1 (its
+// temporaries start at R2, so R0 survives), the element pointer
+// goes through TOS and the value is stored indirectly, truncating
+// to one byte for byte elements like the classic path. No length
+// is loaded and nothing touches the data stack.
+function compileChangeZpRegister(ast: Token): Assembly | undefined {
+    if (ast.type !== "change" || ast.childs.length !== 3) return undefined;
+    const array = zpArrayVariable(ast.childs[0]);
+    if (array === undefined) return undefined;
+    const valueNeeded = zpExprRegistersNeeded(ast.childs[2]);
+    const indexNeeded = zpExprRegistersNeeded(ast.childs[1]);
+    if (valueNeeded === undefined || indexNeeded === undefined) return undefined;
+    if (Math.max(valueNeeded, 1 + indexNeeded) > ZP_REGISTER_COUNT) return undefined;
+    return [
+        `; zp-registers: change ${ast.childs[0].txt} element, no 16-bit stack`,
+        ...compileExprToZpRegister(ast.childs[2], 0),
+        ...compileExprToZpRegister(ast.childs[1], 1),
+        ...zpScaleIndexAsm(1, array.elementSize),
+        ...zpElementPointerAsm(1, array.address),
+        "LDY #0",
+        "LDA R0",
+        "STA (TOS),Y",
+        ...(array.elementSize === 2 ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
+    ];
+}
+
+// poke address value: same shape as change. The value (usually
+// cast to byte with !<) goes into R0, the address into R1 and
+// then through the TOS pointer. This is the plasma inner loop's
+// output instruction, so it belongs in the register subset.
+function compilePokeZpRegister(ast: Token): Assembly | undefined {
+    if (ast.type !== "poke" || ast.childs.length !== 2) return undefined;
+    const valueNeeded = zpExprRegistersNeeded(ast.childs[1]);
+    const addressNeeded = zpExprRegistersNeeded(ast.childs[0]);
+    if (valueNeeded === undefined || addressNeeded === undefined) return undefined;
+    if (Math.max(valueNeeded, 1 + addressNeeded) > ZP_REGISTER_COUNT) return undefined;
+    return [
+        "; zp-registers: poke from register expressions, no 16-bit stack",
+        ...compileExprToZpRegister(ast.childs[1], 0),
+        ...compileExprToZpRegister(ast.childs[0], 1),
+        "LDA R1",
+        "STA TOS",
+        "LDA R1+1",
+        "STA TOS+1",
+        "LDY #0",
+        "LDA R0",
+        "STA (TOS),Y",
+    ];
+}
+
 // if/while with a register condition. When the condition is a
 // comparison (or its negation, the derived not-equal) the branch
 // comes straight from the three-way compare, with no boolean
@@ -11600,7 +11761,7 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (zpRegistersEnabled && target === "c64") {
-        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
+        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
     }
 
