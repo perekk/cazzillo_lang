@@ -209,5 +209,23 @@
     "source": "tests/bench_pair.cazz",
     "benchmark": true,
     "expectScreen": ["25000"]
+  },
+  {
+    "name": "83-zp-logic-mult",
+    "source": "examples/83_C64_zp_logic_mult.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["NYYNYNYYNYY", "57", "65530", "57", "Y", "0 7 14 21 35 42 70", "280 280 1785 1792 7000", "400", "600", "600", "144", "34464", "58392", "111", "222", "333", "2", "30", "60", "100", "5"]
+  },
+  {
+    "name": "83-classic-stack-logic-mult",
+    "source": "examples/83_C64_zp_logic_mult.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["NYYNYNYYNYY", "57", "65530", "57", "Y", "0 7 14 21 35 42 70", "280 280 1785 1792 7000", "400", "600", "600", "144", "34464", "58392", "111", "222", "333", "2", "30", "60", "100", "5"]
+  },
+  {
+    "name": "bench-mult-zp-vs-stack",
+    "source": "tests/bench_mult.cazz",
+    "benchmark": true,
+    "expectScreen": ["6404"]
   }
 ]

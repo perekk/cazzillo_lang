@@ -8,8 +8,9 @@ const CTX_PAGE = 3;
 // When enabled with the --zp-registers command line flag, a small
 // subset of c64 expressions (literals, fixed-address scalar
 // variables, plus, minus, division/modulo by a power-of-two
-// literal, comparisons, at/change/poke/peek on fixed-address
-// arrays) is compiled into virtual registers in
+// literal, multiplication by a literal, comparisons, and/or/not,
+// at/change/poke/peek on fixed-address arrays, function calls)
+// is compiled into virtual registers in
 // zero page (expression temporaries R0..R7 at $84..$93, hot
 // variables allocated in R8..R13 at $94..$9F, TOS = STACKACCESS at
 // $80-$81, NOS at $82-$83) instead of going through the 16-bit
@@ -11659,6 +11660,158 @@ function zpIsByteExpr(ast: Token): boolean {
     return ast.out === "byte";
 }
 
+// --- Multiplication by a constant ---
+// The other constant specialisation, next to div/mod by a power
+// of two: expr * K with K a literal is a shift/add/subtract
+// chain on the register, no MUL16 routine and no data stack.
+// K is factored as odd * 2^t: the odd part is built from signed
+// digits (binary digits or non-adjacent form, whichever the cost
+// model estimates cheaper: a shifted copy of the operand in the
+// next register, added to or subtracted from the accumulator),
+// then the result is shifted left t places. Semantics match the
+// classic path exactly: the result type is number (mult always
+// returns number, even for a byte operand, which is therefore
+// zero-extended first) and the product wraps modulo 65536, the
+// low 16 bits MUL16 returns. A constant whose chain is estimated
+// too expensive, and any non-literal multiplier, fall back to
+// the classic stack path; generic variable * variable is not
+// introduced. The cost model counts roughly 10 cycles per
+// 16-bit shift step, 22 per add/subtract term and 24 to copy the
+// operand and clear the accumulator, against a MUL16 call plus
+// two pushes at several hundred cycles; chains estimated above
+// 340 cycles stay classic.
+type ZpMultTerm = { shift: number, sign: 1 | -1 };
+type ZpMultPlan = {
+    k: number,
+    // In-place forms need no scratch register: multiply by 0, 1
+    // or a power of two is a clear, the identity or a shift.
+    inPlaceShift?: number,
+    terms: ZpMultTerm[],
+    finalShift: number,
+    estimatedCycles: number,
+};
+
+function zpConstantLiteral(ast: Token): number | undefined {
+    if (ast.type === "block" && ast.childs.length === 1) {
+        return zpConstantLiteral(ast.childs[0]);
+    }
+    if ((ast.type === "cast_byte" || ast.type === "cast_number") && ast.childs.length === 1) {
+        return zpConstantLiteral(ast.childs[0]);
+    }
+    if (ast.type !== "literal" || (ast.out !== "number" && ast.out !== "byte")) return undefined;
+    const value = getNumberFromLiteral(ast.txt);
+    if (!Number.isFinite(value)) return undefined;
+    return ((value % 65536) + 65536) % 65536;
+}
+
+function zpMultPlan(k: number): ZpMultPlan | undefined {
+    if (k === 0 || k === 1) {
+        return { k, inPlaceShift: 0, terms: [], finalShift: 0, estimatedCycles: 0 };
+    }
+    if ((k & (k - 1)) === 0) {
+        const shift = Math.log2(k);
+        return { k, inPlaceShift: shift, terms: [], finalShift: 0, estimatedCycles: 10 * Math.min(shift, 8) };
+    }
+    let odd = k;
+    let finalShift = 0;
+    while ((odd & 1) === 0) {
+        odd >>= 1;
+        finalShift++;
+    }
+    const binaryTerms: ZpMultTerm[] = [];
+    for (let shift = 0; (odd >> shift) > 0; shift++) {
+        if ((odd >> shift) & 1) binaryTerms.push({ shift, sign: 1 });
+    }
+    const nafTerms: ZpMultTerm[] = [];
+    let rest = odd;
+    for (let shift = 0; rest > 0; shift++) {
+        if (rest & 1) {
+            const sign = (rest % 4 === 1) ? 1 : -1;
+            nafTerms.push({ shift, sign: sign as 1 | -1 });
+            rest = (rest - sign) / 2;
+        } else {
+            rest >>= 1;
+        }
+    }
+    const estimate = (terms: ZpMultTerm[]) =>
+        24 + 10 * terms[terms.length - 1].shift + 22 * terms.length + 10 * finalShift;
+    const binaryCost = estimate(binaryTerms);
+    const nafCost = estimate(nafTerms);
+    const terms = nafCost < binaryCost ? nafTerms : binaryTerms;
+    const estimatedCycles = Math.min(binaryCost, nafCost);
+    if (estimatedCycles > 340) return undefined;
+    return { k, terms, finalShift, estimatedCycles };
+}
+
+function zpMultConstant(ast: Token): { plan: ZpMultPlan, operand: Token } | undefined {
+    if (ast.type !== "mult" || ast.childs.length !== 2 || ast.out !== "number") return undefined;
+    const leftK = zpConstantLiteral(ast.childs[0]);
+    const rightK = zpConstantLiteral(ast.childs[1]);
+    // Exactly one side constant: both literal is constant folded
+    // by the parser, neither is generic multiplication.
+    if ((leftK === undefined) === (rightK === undefined)) return undefined;
+    const plan = zpMultPlan((leftK ?? rightK)!);
+    if (plan === undefined) return undefined;
+    return { plan, operand: leftK === undefined ? ast.childs[0] : ast.childs[1] };
+}
+
+// R<reg> = R<reg> << shift, modulo 65536. Eight or more places
+// only move the low byte up, shifted, and clear the low byte.
+function zpShiftLeftAsm(reg: number, shift: number): Assembly {
+    if (shift === 0) return [];
+    if (shift >= 16) return ["LDA #0", `STA R${reg}`, `STA R${reg}+1`];
+    if (shift >= 8) {
+        const asm: Assembly = [`LDA R${reg}`];
+        for (let i = 8; i < shift; i++) asm.push("ASL");
+        asm.push(`STA R${reg}+1`, "LDA #0", `STA R${reg}`);
+        return asm;
+    }
+    const asm: Assembly = [];
+    for (let i = 0; i < shift; i++) {
+        asm.push(`ASL R${reg}`);
+        asm.push(`ROL R${reg}+1`);
+    }
+    return asm;
+}
+
+// --- Logical operators ---
+// The language has and, or and the postfix ! (not). There is no
+// xor, shift or negation word, so none is invented here. and/or
+// take bool operands and normalise the result to 0/1, exactly
+// like the classic stack code (AND/ORA then test for zero). !
+// takes bool, byte or number and returns the same type; the
+// classic code computes ~x + 2, which is 1 - x modulo the type
+// width: for a bool that is the negation, for a byte/number the
+// same arithmetic the classic path performs, reproduced here
+// with one subtraction instead of complement-and-add.
+//
+// In an if/while condition, a pure boolean expression (no calls,
+// no side effects: comparisons, and/or/not over them, bool
+// variables and literals) branches directly with short-circuit
+// evaluation, each comparison going through the three-way
+// primitive. Short-circuit is only safe when pure: the classic
+// path always evaluates both operands of and/or, so an operand
+// with a call in it must still run, and such conditions keep
+// the materialised form.
+function zpIsPureExpr(ast: Token): boolean {
+    if (ast.type === "block" && ast.childs.length === 1) return zpIsPureExpr(ast.childs[0]);
+    if (ast.type === "literal") return true;
+    if (zpScalarVariable(ast) !== undefined) return true;
+    if (ast.type === "at" || ast.type === "peek" || ast.type === "lenght"
+        || ast.type === "cast_byte" || ast.type === "cast_number" || ast.type === "not") {
+        return ast.childs.every(child => zpIsPureExpr(child)
+            || (ast.type === "at" && zpArrayVariable(child) !== undefined)
+            || (ast.type === "lenght" && zpPairVariable(child) !== undefined));
+    }
+    if (ast.type === "plus" || ast.type === "minus" || ast.type === "mult"
+        || ast.type === "div" || ast.type === "mod"
+        || ast.type === "and" || ast.type === "or"
+        || zpComparisonTruth(ast.type) !== undefined) {
+        return ast.childs.length === 2 && ast.childs.every(zpIsPureExpr);
+    }
+    return false;
+}
+
 
 // --- Function calls in register expressions ---
 // Conservative convention, no full register argument passing:
@@ -11934,7 +12087,7 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         // A bracketed sub-expression, [tab at j]: transparent.
         return zpExprRegistersNeeded(ast.childs[0]);
     }
-    if (ast.type === "literal" && (ast.out === "number" || ast.out === "byte")) {
+    if (ast.type === "literal" && (ast.out === "number" || ast.out === "byte" || ast.out === "bool")) {
         return 1;
     }
     if (zpScalarVariable(ast) !== undefined) {
@@ -11977,11 +12130,26 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         if (left === undefined || right === undefined) return undefined;
         return Math.max(left, 1 + right);
     }
-    if (ast.type === "not" && ast.childs.length === 1 && ast.out === "bool"
-        && zpComparisonTruth(ast.childs[0].type) !== undefined) {
-        // Logical negation of a comparison: the derived "not equal"
-        // is [a = b] !, no extra primitive needed.
+    if (ast.type === "not" && ast.childs.length === 1
+        && (ast.out === "bool" || ast.out === "byte" || ast.out === "number")) {
+        // Postfix ! on bool, byte or number, in place: 1 - x
+        // modulo the type width, as the classic path computes.
         return zpExprRegistersNeeded(ast.childs[0]);
+    }
+    if ((ast.type === "and" || ast.type === "or") && ast.childs.length === 2 && ast.out === "bool") {
+        const left = zpExprRegistersNeeded(ast.childs[0]);
+        const right = zpExprRegistersNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, 1 + right);
+    }
+    const mult = zpMultConstant(ast);
+    if (mult !== undefined) {
+        // Only the non-constant operand needs registers, plus
+        // one scratch register for the shifted copy unless the
+        // chain is an in-place clear, identity or shift.
+        const operand = zpExprRegistersNeeded(mult.operand);
+        if (operand === undefined) return undefined;
+        return mult.plan.inPlaceShift !== undefined ? operand : Math.max(operand, 2);
     }
     if (ast.type === "lenght" && ast.childs.length === 1 && ast.out === "number") {
         // Length of a pair expression: the pair lands in the
@@ -12220,9 +12388,9 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         ];
     }
     if (ast.type === "literal") {
-        const number = getNumberFromLiteral(ast.txt);
+        const number = ast.out === "bool" ? (ast.txt === "true" ? 1 : 0) : getNumberFromLiteral(ast.txt);
         const lsb = number & 255;
-        const msb = ast.out === "byte" ? 0 : (number >> 8) & 255;
+        const msb = ast.out === "number" ? (number >> 8) & 255 : 0;
         return [
             `; zp: load literal ${ast.txt} into R${reg}`,
             `LDA #${lsb}`,
@@ -12239,15 +12407,107 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         ];
     }
     if (ast.type === "not") {
-        // Negation of a comparison result, which is 0 or 1 by
-        // construction, so flipping the low bit is exact.
+        // Postfix ! is 1 - x modulo the type width, the value
+        // the classic complement-and-add-two computes: bool
+        // negation, and the same byte/number arithmetic.
+        if (ast.out === "number") {
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg),
+                `; zp: not R${reg} as 1 - R${reg}, wrap modulo 65536`,
+                "SEC",
+                "LDA #1",
+                `SBC R${reg}`,
+                `STA R${reg}`,
+                "LDA #0",
+                `SBC R${reg}+1`,
+                `STA R${reg}+1`,
+            ];
+        }
         return [
             ...compileExprToZpRegister(ast.childs[0], reg),
-            `; zp: negate boolean in R${reg}`,
-            `LDA R${reg}`,
-            "EOR #1",
+            `; zp: not R${reg} as 1 - R${reg}, wrap modulo 256`,
+            "SEC",
+            "LDA #1",
+            `SBC R${reg}`,
             `STA R${reg}`,
+            "LDA #0",
+            `STA R${reg}+1`,
         ];
+    }
+    if (ast.type === "and" || ast.type === "or") {
+        // Both operands evaluated, left then right, as in the
+        // classic path; the result is normalised to 0/1.
+        const id = zpLabelIndex++;
+        const zero = `zp_logic_zero_${id}`;
+        const done = `zp_logic_done_${id}`;
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            `; zp: R${reg} ${ast.type} R${reg + 1} into R${reg}, normalised to 0/1`,
+            `LDA R${reg}`,
+            `${ast.type === "and" ? "AND" : "ORA"} R${reg + 1}`,
+            `BEQ ${zero}`,
+            "LDA #1",
+            `JMP ${done}`,
+            `${zero}:`,
+            "LDA #0",
+            `${done}:`,
+            `STA R${reg}`,
+            "LDA #0",
+            `STA R${reg}+1`,
+        ];
+    }
+    const mult = zpMultConstant(ast);
+    if (mult !== undefined) {
+        const { plan, operand } = mult;
+        const head = compileExprToZpRegister(operand, reg);
+        if (plan.k === 0) {
+            return [
+                ...head,
+                `; zp: R${reg} * 0 into R${reg}`,
+                "LDA #0",
+                `STA R${reg}`,
+                `STA R${reg}+1`,
+            ];
+        }
+        if (plan.inPlaceShift !== undefined) {
+            return [
+                ...head,
+                `; zp: R${reg} * ${plan.k} by shift left ${plan.inPlaceShift}, wrap modulo 65536`,
+                ...zpShiftLeftAsm(reg, plan.inPlaceShift),
+            ];
+        }
+        // Shifted copy of the operand in R<reg+1>, accumulator in
+        // R<reg>: each signed digit adds or subtracts the copy,
+        // shifted progressively between digits, then the final
+        // power-of-two factor shifts the accumulator.
+        const asm: Assembly = [
+            ...head,
+            `; zp: R${reg} * ${plan.k} by shift/add/subtract chain, estimated ${plan.estimatedCycles} cycles, wrap modulo 65536`,
+            `LDA R${reg}`,
+            `STA R${reg + 1}`,
+            `LDA R${reg}+1`,
+            `STA R${reg + 1}+1`,
+            "LDA #0",
+            `STA R${reg}`,
+            `STA R${reg}+1`,
+        ];
+        let currentShift = 0;
+        for (const term of plan.terms) {
+            asm.push(...zpShiftLeftAsm(reg + 1, term.shift - currentShift));
+            currentShift = term.shift;
+            asm.push(
+                term.sign === 1 ? "CLC" : "SEC",
+                `LDA R${reg}`,
+                `${term.sign === 1 ? "ADC" : "SBC"} R${reg + 1}`,
+                `STA R${reg}`,
+                `LDA R${reg}+1`,
+                `${term.sign === 1 ? "ADC" : "SBC"} R${reg + 1}+1`,
+                `STA R${reg}+1`,
+            );
+        }
+        asm.push(...zpShiftLeftAsm(reg, plan.finalShift));
+        return asm;
     }
     if (ast.type === "at") {
         const array = zpArrayVariable(ast.childs[0])!;
@@ -12543,53 +12803,103 @@ function compilePokeZpRegister(ast: Token): Assembly | undefined {
     ];
 }
 
-// if/while with a register condition. When the condition is a
-// comparison (or its negation, the derived not-equal) the branch
-// comes straight from the three-way compare, with no boolean
-// materialised in R0; any other supported boolean expression is
-// evaluated into R0 and tested. The body compiles with the normal
-// machinery, which may itself use the register path, so nested
-// loops and the assignments, prints and inc inside them stay off
-// the data stack. No POP16 to test the condition, unlike the
-// classic path.
+// Registers a pure boolean condition needs when branched on
+// directly: operands are evaluated one at a time into R0, so
+// and/or need the larger side, not one register per side.
+function zpBoolBranchRegistersNeeded(ast: Token): number | undefined {
+    if (ast.type === "block" && ast.childs.length === 1) {
+        return zpBoolBranchRegistersNeeded(ast.childs[0]);
+    }
+    if ((ast.type === "and" || ast.type === "or") && ast.childs.length === 2) {
+        const left = zpBoolBranchRegistersNeeded(ast.childs[0]);
+        const right = zpBoolBranchRegistersNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, right);
+    }
+    if (ast.type === "not" && ast.childs.length === 1 && ast.out === "bool") {
+        return zpBoolBranchRegistersNeeded(ast.childs[0]);
+    }
+    return zpExprRegistersNeeded(ast);
+}
+
+// Branch straight to body or end on a boolean condition. Pure
+// and/or/not short-circuit, each comparison leaf branching from
+// the three-way primitive with no boolean materialised; anything
+// else is evaluated into R0 and tested. The caller checks purity
+// before short-circuiting: the classic path evaluates both
+// operands of and/or, so a side effect must never be skipped.
+function compileZpBoolBranch(condition: Token, body: string, end: string): Assembly {
+    if (condition.type === "block" && condition.childs.length === 1) {
+        return compileZpBoolBranch(condition.childs[0], body, end);
+    }
+    if (zpIsPureExpr(condition)) {
+        if ((condition.type === "and" || condition.type === "or") && condition.childs.length === 2) {
+            const mid = `zp_logic_mid_${zpLabelIndex++}`;
+            return condition.type === "and"
+                ? [
+                    ...compileZpBoolBranch(condition.childs[0], mid, end),
+                    `${mid}:`,
+                    ...compileZpBoolBranch(condition.childs[1], body, end),
+                ]
+                : [
+                    ...compileZpBoolBranch(condition.childs[0], body, mid),
+                    `${mid}:`,
+                    ...compileZpBoolBranch(condition.childs[1], body, end),
+                ];
+        }
+        if (condition.type === "not" && condition.childs.length === 1 && condition.out === "bool") {
+            return compileZpBoolBranch(condition.childs[0], end, body);
+        }
+        if (zpComparisonTruth(condition.type) !== undefined && condition.childs.length === 2) {
+            return [
+                ...compileExprToZpRegister(condition.childs[0], 0),
+                ...compileExprToZpRegister(condition.childs[1], 1),
+                ...zpCompareBranchAsm(0, condition.type, false, body, end,
+                    zpIsByteExpr(condition.childs[0]) && zpIsByteExpr(condition.childs[1])),
+            ];
+        }
+    }
+    const trampoline = `zp_logic_true_${zpLabelIndex++}`;
+    return [
+        ...compileExprToZpRegister(condition, 0),
+        "LDA R0",
+        // Branch over jumps, not straight to body or end: both
+        // can exceed the 6502 branch range (a not swaps them, an
+        // and/or mid label is near but the final targets are not).
+        `BNE ${trampoline}`,
+        `JMP ${end}`,
+        `${trampoline}:`,
+        `JMP ${body}`,
+    ];
+}
+
+// if/while with a register condition. A pure boolean condition
+// branches directly (comparisons from the three-way compare,
+// and/or/not short-circuiting), with no boolean materialised in
+// R0; any other supported boolean expression is evaluated into
+// R0 and tested. The body compiles with the normal machinery,
+// which may itself use the register path, so nested loops and
+// the assignments, prints and inc inside them stay off the data
+// stack. No POP16 to test the condition, unlike the classic path.
 function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "if" && ast.type !== "while") return undefined;
     if (ast.childs.length !== 2) return undefined;
-    const needed = zpExprRegistersNeeded(ast.childs[0]);
-    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     if (ast.childs[0].out !== "bool") return undefined;
+    const pure = zpIsPureExpr(ast.childs[0]);
+    const needed = pure
+        ? zpBoolBranchRegistersNeeded(ast.childs[0])
+        : zpExprRegistersNeeded(ast.childs[0]);
+    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     const id = zpLabelIndex++;
     const start = `zp_loop_${id}`;
     const body = `zp_body_${id}`;
     const end = `zp_end_${id}`;
     const condition = ast.childs[0];
-    const comparison = zpComparisonTruth(condition.type) !== undefined
-        ? { node: condition, negate: false }
-        : condition.type === "not" && condition.childs.length === 1
-            && zpComparisonTruth(condition.childs[0].type) !== undefined
-            ? { node: condition.childs[0], negate: true }
-            : undefined;
     const ret: Assembly = [
         `; zp-registers: ${ast.txt} condition in registers, no 16-bit stack`,
     ];
     if (ast.type === "while") ret.push(`${start}:`);
-    if (comparison !== undefined) {
-        ret.push(
-            ...compileExprToZpRegister(comparison.node.childs[0], 0),
-            ...compileExprToZpRegister(comparison.node.childs[1], 1),
-            ...zpCompareBranchAsm(0, comparison.node.type, comparison.negate, body, end,
-                zpIsByteExpr(comparison.node.childs[0]) && zpIsByteExpr(comparison.node.childs[1])),
-        );
-    } else {
-        ret.push(
-            ...compileExprToZpRegister(condition, 0),
-            "LDA R0",
-            // Branch over a jump, not straight to the end: loop
-            // bodies can exceed the 6502 branch range.
-            `BNE ${body}`,
-            `JMP ${end}`,
-        );
-    }
+    ret.push(...compileZpBoolBranch(condition, body, end));
     ret.push(
         `${body}:`,
         ...compile(vocabulary, ast.childs[1], target),
