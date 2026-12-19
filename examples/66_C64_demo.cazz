@@ -35,7 +35,7 @@ while i < 16 [
 ]
 
 ; fill the screen once with solid blocks; only colours change
-'i 0
+i: 0
 while i < 1000 [
   poke SCREEN_START + i 160 !<
   inc i
