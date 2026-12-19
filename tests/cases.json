@@ -3,16 +3,11 @@
     "name": "69-zp-print-literal-addition",
     "source": "examples/69_C64_zp_print.cazz",
     "zpRegisters": true,
-    "expectScreen": [
-      "3"
-    ],
+    "expectScreen": ["3"],
     "expectMemory": [
       {
         "addressHex": "0084",
-        "bytes": [
-          3,
-          0
-        ]
+        "bytes": [3, 0]
       }
     ]
   },
@@ -20,31 +15,19 @@
     "name": "70-zp-variables",
     "source": "examples/70_C64_zp_vars.cazz",
     "zpRegisters": true,
-    "expectScreen": [
-      "42",
-      "42",
-      "1040",
-      "84"
-    ]
+    "expectScreen": ["42", "42", "1040", "84"]
   },
   {
     "name": "70-classic-stack-variables",
     "source": "examples/70_C64_zp_vars.cazz",
     "zpRegisters": false,
-    "expectScreen": [
-      "42",
-      "42",
-      "1040",
-      "84"
-    ]
+    "expectScreen": ["42", "42", "1040", "84"]
   },
   {
     "name": "69-classic-stack-print",
     "source": "examples/69_C64_zp_print.cazz",
     "zpRegisters": false,
-    "expectScreen": [
-      "3"
-    ]
+    "expectScreen": ["3"]
   },
   {
     "name": "71-zp-comparisons",
@@ -140,20 +123,19 @@
     "name": "77-alloc-report-sharing",
     "source": "examples/77_C64_alloc_report.cazz",
     "expectScreen": [],
-    "allocReport": [
-      "slot 0 offset +0 size 2: x (fa), y (fb)",
-      "slot 1 offset +2 size 2: local (fa), other (fb)",
-      "x (fa) x z (fc): fc can call fa",
-      "variables: 6 (5 shareable, 1 not)",
-      "variable bytes with sharing: 8 (saving 4)"
-    ]
+    "allocReport": ["slot 0 offset +0 size 2: x (fa), y (fb)", "slot 1 offset +2 size 2: local (fa), other (fb)", "x (fa) x z (fc): fc can call fa", "variables: 6 (5 shareable, 1 not)", "variable bytes with sharing: 8 (saving 4)"]
   },
   {
     "name": "78-zp-hot-vars",
     "source": "examples/78_C64_zp_hot_vars.cazz",
     "zpRegisters": true,
     "expectScreen": ["4960", "4970", "150"],
-    "expectMemory": [{ "addressHex": "0098", "bytes": [50, 0] }]
+    "expectMemory": [
+      {
+        "addressHex": "0098",
+        "bytes": [50, 0]
+      }
+    ]
   },
   {
     "name": "78-classic-stack-hot-vars",
@@ -166,12 +148,7 @@
     "source": "examples/78_C64_zp_hot_vars.cazz",
     "zpRegisters": true,
     "expectScreen": [],
-    "allocReport": [
-      "$94 size 2 shared slot 1: local (fa, number, score 40), other (fb, number, score 40)",
-      "$96 size 2 shared slot 0: x (fa, number, score 21), y (fb, number, score 21)",
-      "$98 size 2 global: acc (main, number, score 31)",
-      "pool bytes used: 6 of 12"
-    ]
+    "allocReport": ["$94 size 2 shared slot 1: local (fa, number, score 40), other (fb, number, score 40)", "$96 size 2 shared slot 0: x (fa, number, score 21), y (fb, number, score 21)", "$98 size 2 global: acc (main, number, score 31)", "pool bytes used: 6 of 12"]
   },
   {
     "name": "79-zp-byte-index",
@@ -184,5 +161,23 @@
     "source": "examples/79_C64_zp_byte_index.cazz",
     "zpRegisters": false,
     "expectScreen": ["0", "127", "128", "255", "1000", "1127", "1128", "1255", "201", "7777", "201", "128"]
+  },
+  {
+    "name": "80-zp-call",
+    "source": "examples/80_C64_zp_call.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "6", "42", "12", "10", "1042", "55", "5", "777"]
+  },
+  {
+    "name": "80-classic-stack-call",
+    "source": "examples/80_C64_zp_call.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "6", "42", "12", "10", "1042", "55", "5", "777"]
+  },
+  {
+    "name": "bench-call-zp-vs-stack",
+    "source": "tests/bench_call.cazz",
+    "benchmark": true,
+    "expectScreen": ["42320"]
   }
 ]

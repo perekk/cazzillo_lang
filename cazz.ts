@@ -23,6 +23,13 @@ const ZP_HOT_POOL_START = 0x94; // R8
 const ZP_HOT_POOL_SIZE = 12; // R8..R13, $94..$9F
 const ZP_HOT_SCORE_THRESHOLD = 10; // at least one access inside a loop
 let zpAllocationComments: string[] = [];
+// Function-call support in the register path: signatures that must
+// stay on the classic path (referenced as a value, reassigned,
+// recursive/cyclic, or with inline asm in the body), computed by
+// prepareZpFunctionCalls() before code generation, and the static
+// spill slot definitions emitted with the runtime.
+let zpUnsafeSignatures = new Set<FunctionSignature>();
+let zpSpillSlotDefinitions: string[] = [];
 
 // Allocation analysis (opt-in report, --alloc-report). Whole-program:
 // it inventories variables and contexts, builds the call graph and
@@ -4902,7 +4909,7 @@ function createVocabulary(): Vocabulary {
                         }
                     ).join(", ");
 
-                token.functionIndex = getFunctionIndex();
+                if (token.functionIndex === undefined) token.functionIndex = getFunctionIndex();
                 const asmFunctionName = getFunctionName(token.functionIndex);
                 const asmAfterFunctionName = getAfterFunctionName(token.functionIndex);
 
@@ -6351,6 +6358,7 @@ function createVocabulary(): Vocabulary {
                     const lib = [
                         "END_PRG:",
                         "JMP END_PRG",
+                        ...zpSpillSlotDefinitions,
                         "BCD DS 3 ; USED IN BIN TO BCD",
                         "ASCIIBCD DS 6; USED IN NUM TO STR",
                         "HEAPSAVE DS 4 ; USED IN COPYSTRING",
@@ -11624,6 +11632,167 @@ function zpIsByteExpr(ast: Token): boolean {
     return ast.out === "byte";
 }
 
+
+// --- Function calls in register expressions ---
+// Conservative convention, no full register argument passing:
+// arguments are evaluated in registers and written straight into
+// the callee parameter slots (fixed addresses, known at compile
+// time, possibly zero-page hot slots), then the callee is entered
+// at a second entry point, ZPCALL_<n>, placed after the classic
+// parameter pops, so the classic entry (arguments on the data
+// stack, popped into the same slots) keeps working unchanged for
+// classic callers. The body is compiled by the normal machinery
+// (and may itself use the register path) and leaves its scalar
+// result on the data stack as today; the caller pops it into the
+// destination register. Caller temporaries live in R0..R<reg-1>
+// across the call are spilled to a static slot private to this
+// call site (safe without sharing analysis: distinct sites get
+// distinct slots, and recursion/indirect calls fall back, so a
+// site can never be re-entered while its spill is live) and
+// restored afterwards. TOS/NOS hold no live value across a
+// sub-expression, and expression temporaries never touch the
+// R8..R13 hot pool, so neither needs spilling; a hot local of the
+// caller cannot share a slot with a callee local, because the
+// allocation analysis sees the caller -> callee edge.
+function prepareZpFunctionCalls(ast: Token): void {
+    zpUnsafeSignatures = new Set();
+    zpSpillSlotDefinitions = [];
+    // Preassign function indices so a call site compiled before
+    // the callee definition (a function calling a later-defined
+    // one) already knows its ZPCALL label.
+    let nextIndex = 0;
+    const assignIndices = (token: Token) => {
+        if (token.type === "ref_block") token.functionIndex = nextIndex++;
+        for (const child of token.childs) assignIndices(child);
+    };
+    assignIndices(ast);
+    functionIndex = nextIndex;
+
+    const signatureOf = (token: Token): FunctionSignature | undefined => {
+        const def = getWordDefinition(token.context, token.txt);
+        if (def?.type !== "function" || def.isMacro) return undefined;
+        if (token.functionSignature !== undefined
+            && def.signatures.includes(token.functionSignature)) {
+            return token.functionSignature;
+        }
+        return findSuitableSignature(token.childs, def.signatures);
+    };
+    const markUnsafeByName = (context: Context | undefined, name: string) => {
+        const def = getWordDefinition(context, name);
+        if (def?.type === "function") {
+            for (const signature of def.signatures) zpUnsafeSignatures.add(signature);
+        }
+    };
+
+    // Call graph between signatures, for cycle (recursion)
+    // detection, plus the unsafe markings.
+    const edges = new Map<FunctionSignature, Set<FunctionSignature>>();
+    const scan = (token: Token, enclosing: FunctionSignature | undefined) => {
+        let current = enclosing;
+        if (token.type === "ref_block") {
+            // The signature owning this body, if any.
+            for (const def of Object.values(token.context?.parent?.varsDefinition ?? {})) {
+                if (def.type !== "function") continue;
+                for (const signature of def.signatures) {
+                    if (signature.token.childs[0] === token) current = signature;
+                }
+            }
+            // Inline asm anywhere in the body can clobber registers
+            // and hot slots invisibly: keep the whole function on
+            // the classic path when called from a register
+            // expression.
+            const hasAsm = (t: Token): boolean =>
+                t.type === "asm" || t.type === "syscall3" || t.type === "syscall4"
+                || t.childs.some(hasAsm);
+            if (current !== undefined && hasAsm(token)) {
+                zpUnsafeSignatures.add(current);
+            }
+        }
+        if (token.type === "word_block") {
+            for (const child of token.childs) markUnsafeByName(token.context, child.txt);
+        }
+        if (token.type === "asm") {
+            const text = token.childs.map(c => c.txt).join(" ");
+            for (const match of text.matchAll(/[&!](\w+)\b/g)) {
+                markUnsafeByName(token.context, match[1]);
+            }
+        }
+        if (token.type === "set_word") markUnsafeByName(token.context, token.txt);
+        if (token.type === "addr" && token.childs[0]?.type === "word") {
+            markUnsafeByName(token.childs[0].context, token.childs[0].txt);
+        }
+        if (token.type === "word" && current !== undefined) {
+            const callee = signatureOf(token);
+            if (callee !== undefined) {
+                if (!edges.has(current)) edges.set(current, new Set());
+                edges.get(current)!.add(callee);
+            }
+        }
+        for (const child of token.childs) scan(child, current);
+    };
+    scan(ast, undefined);
+
+    // A signature that can reach itself is recursive (directly or
+    // mutually): parameter slots and spill slots would be
+    // overwritten by the inner activation, so it falls back.
+    for (const start of edges.keys()) {
+        const seen = new Set<FunctionSignature>();
+        const stack = [...(edges.get(start) ?? [])];
+        while (stack.length > 0) {
+            const node = stack.pop()!;
+            if (node === start) {
+                zpUnsafeSignatures.add(start);
+                break;
+            }
+            if (seen.has(node)) continue;
+            seen.add(node);
+            for (const next of edges.get(node) ?? []) stack.push(next);
+        }
+    }
+}
+
+type ZpFunctionCall = {
+    entryLabel: string,
+    params: Array<{ name: string, address: number, size: number }>,
+};
+
+// A direct call the register path can emit: a non-macro user
+// function with scalar (number/byte/bool) parameters and scalar
+// result, not marked unsafe. Anything else returns undefined and
+// the whole expression falls back to the classic stack path.
+function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
+    if (ast.type !== "word") return undefined;
+    const def = getWordDefinition(ast.context, ast.txt);
+    if (def?.type !== "function" || def.isMacro) return undefined;
+    const signature = ast.functionSignature !== undefined
+        && def.signatures.includes(ast.functionSignature)
+        ? ast.functionSignature
+        : findSuitableSignature(ast.childs, def.signatures);
+    if (signature === undefined || zpUnsafeSignatures.has(signature)) return undefined;
+    const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
+    if (!scalar(signature.out) || !signature.ins.every(scalar)) return undefined;
+    if (ast.childs.length !== signature.ins.length) return undefined;
+    const body = signature.token.childs[0];
+    if (body?.type !== "ref_block" || body.functionIndex === undefined
+        || body.context === undefined) return undefined;
+    // Parameter tokens sit first in the body, reversed by
+    // buildLinks for the classic stack pops; reverse back to the
+    // declared order, matching signature.ins.
+    const paramTokens = body.childs.filter(isParameter).reverse();
+    if (paramTokens.length !== signature.ins.length) return undefined;
+    const params: ZpFunctionCall["params"] = [];
+    for (let i = 0; i < paramTokens.length; i++) {
+        const paramDef = body.context.varsDefinition[paramTokens[i].txt];
+        if (paramDef?.type !== "value" || !scalar(paramDef.internalType)) return undefined;
+        params.push({
+            name: paramTokens[i].txt,
+            address: paramDef.address,
+            size: paramDef.internalType === "number" ? 2 : 1,
+        });
+    }
+    return { entryLabel: `ZPCALL_${body.functionIndex}`, params };
+}
+
 function zpExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "block" && ast.childs.length === 1) {
         // A bracketed sub-expression, [tab at j]: transparent.
@@ -11678,6 +11847,20 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         // is [a = b] !, no extra primitive needed.
         return zpExprRegistersNeeded(ast.childs[0]);
     }
+    if (zpFunctionCall(ast) !== undefined) {
+        // Arguments are evaluated one at a time into the result
+        // register and stored into the parameter slots, so the
+        // call needs as many registers as its widest argument.
+        // Live caller temporaries below the result register are
+        // spilled around the call itself, not counted here.
+        let needed = 1;
+        for (const child of ast.childs) {
+            const childNeeded = zpExprRegistersNeeded(child);
+            if (childNeeded === undefined) return undefined;
+            needed = Math.max(needed, childNeeded);
+        }
+        return needed;
+    }
     return undefined;
 }
 
@@ -11696,6 +11879,96 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             variable.size === 2 ? `LDA ${variable.address + 1}` : "LDA #0",
             `STA R${reg}+1`,
         ];
+    }
+    const call = zpFunctionCall(ast);
+    if (call !== undefined) {
+        const asm: Assembly = [
+            `; zp: call ${ast.txt}, arguments into parameter slots, result into R${reg}`,
+        ];
+        // Arguments are staged before any parameter slot is
+        // written: evaluating a later argument may call the same
+        // function (add2 [add2 x x] [add2 x x]), which would
+        // overwrite a parameter slot written too early. Staging
+        // uses consecutive registers when they fit, else static
+        // slots private to this call site.
+        const stageInRegisters = ast.childs.length > 1
+            && reg + ast.childs.length <= ZP_REGISTER_COUNT;
+        let argsLabel = "";
+        if (ast.childs.length > 1 && !stageInRegisters) {
+            argsLabel = `ZP_ARGS_${zpLabelIndex++}`;
+            zpSpillSlotDefinitions.push(`${argsLabel} DS ${2 * ast.childs.length}`);
+        }
+        for (let i = 0; i < ast.childs.length; i++) {
+            const stageReg = stageInRegisters ? reg + i : reg;
+            asm.push(...compileExprToZpRegister(ast.childs[i], stageReg));
+            if (argsLabel !== "") {
+                asm.push(
+                    `; zp: stage argument ${i} in ${argsLabel}`,
+                    `LDA R${reg}`,
+                    `STA ${argsLabel} + ${2 * i}`,
+                    `LDA R${reg}+1`,
+                    `STA ${argsLabel} + ${2 * i + 1}`,
+                );
+            }
+        }
+        for (let i = 0; i < ast.childs.length; i++) {
+            const param = call.params[i];
+            const source = argsLabel !== ""
+                ? [`LDA ${argsLabel} + ${2 * i}`]
+                : [`LDA R${stageInRegisters ? reg + i : reg}`];
+            const sourceHigh = argsLabel !== ""
+                ? [`LDA ${argsLabel} + ${2 * i + 1}`]
+                : [`LDA R${stageInRegisters ? reg + i : reg}+1`];
+            asm.push(
+                `; zp: argument ${i} into parameter ${param.name} at ${param.address}`,
+                ...source,
+                `STA ${param.address}`,
+                ...(param.size === 2 ? [...sourceHigh, `STA ${param.address + 1}`] : []),
+            );
+        }
+        // Spill live caller temporaries R0..R<reg-1> to a static
+        // slot private to this call site; the callee may clobber
+        // every expression register.
+        let spillLabel = "";
+        if (reg > 0) {
+            spillLabel = `ZP_SPILL_${zpLabelIndex++}`;
+            zpSpillSlotDefinitions.push(`${spillLabel} DS ${2 * reg}`);
+            asm.push(`; zp: spill live temporaries R0..R${reg - 1} to ${spillLabel}`);
+            for (let r = 0; r < reg; r++) {
+                asm.push(
+                    `LDA R${r}`,
+                    `STA ${spillLabel} + ${2 * r}`,
+                    `LDA R${r}+1`,
+                    `STA ${spillLabel} + ${2 * r + 1}`,
+                );
+            }
+        }
+        asm.push(
+            `JSR ${call.entryLabel}`,
+            // The body leaves its scalar result on the data stack,
+            // as in the classic convention; pop it into TOS.
+            "JSR POP16",
+        );
+        if (reg > 0) {
+            asm.push(`; zp: restore live temporaries R0..R${reg - 1} from ${spillLabel}`);
+            for (let r = 0; r < reg; r++) {
+                asm.push(
+                    `LDA ${spillLabel} + ${2 * r}`,
+                    `STA R${r}`,
+                    `LDA ${spillLabel} + ${2 * r + 1}`,
+                    `STA R${r}+1`,
+                );
+            }
+        }
+        asm.push(
+            "LDA TOS",
+            `STA R${reg}`,
+            ...(ast.out === "byte" || ast.out === "bool"
+                ? ["LDA #0"]
+                : ["LDA TOS+1"]),
+            `STA R${reg}+1`,
+        );
+        return asm;
     }
     if (ast.type === "literal") {
         const number = getNumberFromLiteral(ast.txt);
@@ -12055,9 +12328,58 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
     return ret;
 }
 
+
+// Function definition under --zp-registers: identical to the
+// classic generation, plus a second entry point ZPCALL_<n> after
+// the parameter pops. A register-path caller writes the parameter
+// slots itself and enters there; a classic caller pushes the
+// arguments and enters at CALL_<n>, which pops them into the same
+// slots and falls through into the same body.
+function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
+    const inst = vocabulary[ast.type];
+    let ret: Assembly = [];
+    if (inst.generatePreludeAsm) {
+        ret.push("; Prelude for:");
+        ret = ret.concat(inst.generatePreludeAsm(ast, target));
+    }
+    let entryEmitted = false;
+    const emitEntry = () => {
+        if (entryEmitted) return;
+        entryEmitted = true;
+        ret.push(
+            "; zp: entry with parameter slots already written",
+            `ZPCALL_${ast.functionIndex}:`,
+        );
+    };
+    for (let i = 0; i < ast.childs.length; i++) {
+        if (!isParameter(ast.childs[i])) emitEntry();
+        let generateAssemblyChild = true;
+        if (inst.generateChildPreludeAsm) {
+            const childPrelude = inst.generateChildPreludeAsm(ast, i, target);
+            if (childPrelude !== undefined) {
+                ret = ret.concat(childPrelude);
+            } else {
+                ret = ret.concat([`; no child generation for '${ast.txt}'`]);
+                generateAssemblyChild = false;
+            }
+        }
+        if (generateAssemblyChild) ret = ret.concat(compile(vocabulary, ast.childs[i], target));
+        if (inst.generateChildEpilogueAsm) {
+            const childEpilogue = inst.generateChildEpilogueAsm(ast, i, target);
+            labelNumbering(childEpilogue);
+            ret = ret.concat(childEpilogue);
+        }
+    }
+    emitEntry();
+    ret = ret.concat(inst.generateAsm(ast, target));
+    labelNumbering(ret);
+    return ret;
+}
+
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (zpRegistersEnabled && target === "c64") {
+        if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
         const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
     }
@@ -13278,6 +13600,7 @@ async function main() {
         Deno.exit(0);
     }
 
+    if (zpRegistersEnabled && target === "c64") prepareZpFunctionCalls(astProgram);
     const asm = compile(vocabulary, astProgram, target);
     if (zpAllocationComments.length > 0) asm.unshift(...zpAllocationComments);
     if (target === "c64") {
