@@ -1,0 +1,284 @@
+// End-to-end tests for the C64 target.
+//
+// For every case in cases.json this harness:
+//   1. compiles the .cazz source with cazz.ts (target c64, optional
+//      --zp-registers), which also assembles it with dasm;
+//   2. runs the resulting .prg in VICE (x64sc) headless, in warp mode,
+//      with a breakpoint on END_PRG (the idle loop the runtime jumps
+//      to when the program is done) and a cycle limit as a safety net;
+//   3. dumps the full 64K of RAM through the VICE monitor (bsave) and
+//      checks the text on the screen (screen RAM at $0400, decoded
+//      from C64 screen codes) against the expected lines, plus any
+//      raw memory expectations the case declares.
+//
+// Usage (from the repository root):
+//   deno run --allow-all tests/run_tests.ts [case-name-substring]
+//
+// Prerequisites: deno, dasm and x64sc in PATH (override with the DASM
+// and X64SC environment variables). On a headless Linux box the Gtk3
+// build of VICE still wants a display: if DISPLAY is unset and
+// xvfb-run is available, the harness wraps x64sc with it. Set
+// CAZZ_VICE_DIRECTORY to pass an extra system-file search path to
+// VICE (for example where the C64 ROM images live). See README.md.
+
+type MemoryExpectation = {
+    address: number; // decimal, or use addressHex
+    addressHex?: string;
+    bytes: number[];
+};
+
+type TestCase = {
+    name: string;
+    source: string; // path relative to the repository root
+    zpRegisters?: boolean;
+    expectScreen: string[];
+    expectMemory?: MemoryExpectation[];
+    limitCycles?: number;
+    timeoutSeconds?: number;
+};
+
+const repoRoot = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
+const casesPath = `${repoRoot}/tests/cases.json`;
+const defaultLimitCycles = 100_000_000;
+const defaultTimeoutSeconds = 60;
+
+function env(name: string): string | undefined {
+    return Deno.env.get(name) || undefined;
+}
+
+async function which(cmd: string): Promise<string | null> {
+    try {
+        const out = await new Deno.Command("which", { args: [cmd], stdout: "piped", stderr: "null" }).output();
+        if (!out.success) return null;
+        const path = new TextDecoder().decode(out.stdout).trim();
+        return path || null;
+    } catch {
+        return null;
+    }
+}
+
+// Run a command with a hard timeout. Returns exit code and combined
+// output; on timeout the process is killed and timedOut is true.
+async function runWithTimeout(
+    cmd: string,
+    args: string[],
+    options: { cwd?: string; stdin?: string; timeoutSeconds: number },
+): Promise<{ code: number; output: string; timedOut: boolean }> {
+    const child = new Deno.Command(cmd, {
+        args,
+        cwd: options.cwd,
+        stdin: options.stdin !== undefined ? "piped" : "null",
+        stdout: "piped",
+        stderr: "piped",
+    }).spawn();
+
+    if (options.stdin !== undefined) {
+        const writer = child.stdin.getWriter();
+        await writer.write(new TextEncoder().encode(options.stdin));
+        await writer.close();
+    }
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+            child.kill("SIGKILL");
+        } catch {
+            // already gone
+        }
+    }, options.timeoutSeconds * 1000);
+
+    const [status, stdout, stderr] = await Promise.all([
+        child.status,
+        new Response(child.stdout).arrayBuffer(),
+        new Response(child.stderr).arrayBuffer(),
+    ]);
+    clearTimeout(timer);
+
+    const output = new TextDecoder().decode(stdout) + new TextDecoder().decode(stderr);
+    return { code: status.code, output, timedOut };
+}
+
+// C64 screen codes to text. Covers the printable range the runtime
+// emits; anything else is shown as a hex escape so failures stay
+// readable instead of silently matching.
+function screenCodeToChar(code: number): string {
+    if (code === 0x00) return "@";
+    if (code >= 0x01 && code <= 0x1a) return String.fromCharCode(0x40 + code); // A-Z
+    if (code === 0x20) return " ";
+    if (code >= 0x21 && code <= 0x3f) return String.fromCharCode(code); // ! " # ... digits ... ?
+    if (code >= 0x41 && code <= 0x5a) return String.fromCharCode(code + 0x20); // a-z (lowercase charset)
+    return `\\x${code.toString(16).padStart(2, "0")}`;
+}
+
+function decodeScreen(memory: Uint8Array): string[] {
+    const lines: string[] = [];
+    for (let row = 0; row < 25; row++) {
+        let line = "";
+        for (let col = 0; col < 40; col++) {
+            line += screenCodeToChar(memory[0x0400 + row * 40 + col]);
+        }
+        lines.push(line.replace(/\s+$/, ""));
+    }
+    while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    return lines;
+}
+
+function parseEndPrgAddress(symText: string): number | null {
+    for (const line of symText.split("\n")) {
+        const match = line.match(/^END_PRG\s+([0-9a-fA-F]{4})\b/);
+        if (match) return parseInt(match[1], 16);
+    }
+    return null;
+}
+
+function hex(bytes: ArrayLike<number>): string {
+    return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+}
+
+type CaseResult = { name: string; ok: boolean; detail: string };
+
+async function runCase(testCase: TestCase, tools: { x64sc: string; xvfbRun: string | null }): Promise<CaseResult> {
+    const fail = (detail: string): CaseResult => ({ name: testCase.name, ok: false, detail });
+    const timeoutSeconds = testCase.timeoutSeconds ?? defaultTimeoutSeconds;
+    const workDir = await Deno.makeTempDir({ prefix: "cazz-test-" });
+
+    try {
+        // Compile a copy of the source in the temp dir so the .asm/.prg
+        // artifacts never land in the repository. The compiler runs
+        // with the repository as cwd so include "lib/..." resolves.
+        const sourceName = testCase.source.split("/").pop()!;
+        const baseName = sourceName.replace(/\.cazz$/, "");
+        await Deno.copyFile(`${repoRoot}/${testCase.source}`, `${workDir}/${sourceName}`);
+
+        const compileArgs = [
+            "run", "--allow-all", `${repoRoot}/cazz.ts`,
+            "c64", "compile", `${workDir}/${sourceName}`,
+        ];
+        if (testCase.zpRegisters) compileArgs.push("--zp-registers");
+
+        const compile = await runWithTimeout(Deno.execPath(), compileArgs, {
+            cwd: repoRoot,
+            timeoutSeconds,
+        });
+        if (compile.timedOut) return fail(`compilation timed out after ${timeoutSeconds}s`);
+        if (compile.code !== 0) {
+            return fail(`compilation failed (exit ${compile.code}):\n${compile.output.split("\n").slice(-15).join("\n")}`);
+        }
+
+        const prgPath = `${workDir}/${baseName}.prg`;
+        const symPath = `${workDir}/${baseName}.sym`;
+        try {
+            await Deno.stat(prgPath);
+        } catch {
+            return fail(`compiler reported success but ${baseName}.prg was not produced:\n${compile.output.split("\n").slice(-15).join("\n")}`);
+        }
+
+        const endPrg = parseEndPrgAddress(await Deno.readTextFile(symPath));
+        if (endPrg === null) return fail("END_PRG not found in the dasm symbol file; cannot tell when the program is done");
+
+        const memPath = `${workDir}/memory.bin`;
+        const viceArgs = [
+            "-console",
+            "-nativemonitor",
+            "-warp",
+            "-sounddev", "dummy",
+            "-autostartprgmode", "1", // inject the .prg into RAM, no drive ROM needed
+            "-autostart", prgPath,
+            "-initbreak", `0x${endPrg.toString(16)}`,
+            "-limitcycles", String(testCase.limitCycles ?? defaultLimitCycles),
+        ];
+        const viceDirectory = env("CAZZ_VICE_DIRECTORY");
+        if (viceDirectory) viceArgs.push("-directory", viceDirectory);
+
+        // When the END_PRG breakpoint hits, the native monitor reads
+        // these commands from stdin: dump all of RAM, then quit. If
+        // the program never finishes, -limitcycles stops the emulator
+        // without a dump and the case fails below.
+        const monitorCommands = `bsave "${memPath}" 0 $0000 $ffff\nquit\n`;
+
+        const useXvfb = !env("DISPLAY") && tools.xvfbRun !== null;
+        const emu = await runWithTimeout(
+            useXvfb ? tools.xvfbRun! : tools.x64sc,
+            useXvfb ? ["-a", tools.x64sc, ...viceArgs] : viceArgs,
+            { cwd: workDir, stdin: monitorCommands, timeoutSeconds },
+        );
+        if (emu.timedOut) return fail(`emulator timed out after ${timeoutSeconds}s (program never reached END_PRG?)`);
+
+        let memory: Uint8Array;
+        try {
+            memory = await Deno.readFile(memPath);
+        } catch {
+            const tail = emu.output.split("\n").filter((l) => /error|autostart/i.test(l)).slice(-8).join("\n");
+            return fail(`no memory dump produced; the program probably never reached END_PRG ` +
+                `(cycle limit ${testCase.limitCycles ?? defaultLimitCycles}). Emulator said:\n${tail}`);
+        }
+        if (memory.length !== 65536) return fail(`memory dump has ${memory.length} bytes, expected 65536`);
+
+        const screen = decodeScreen(memory);
+        const expected = testCase.expectScreen;
+        if (screen.length !== expected.length || screen.some((line, i) => line !== expected[i])) {
+            return fail(
+                `screen mismatch\n  expected: ${JSON.stringify(expected)}\n  got:      ${JSON.stringify(screen)}`,
+            );
+        }
+
+        for (const expectation of testCase.expectMemory ?? []) {
+            const address = expectation.addressHex !== undefined
+                ? parseInt(expectation.addressHex, 16)
+                : expectation.address;
+            const got = memory.slice(address, address + expectation.bytes.length);
+            if (got.some((b, i) => b !== expectation.bytes[i])) {
+                return fail(
+                    `memory mismatch at $${address.toString(16).padStart(4, "0")}\n` +
+                    `  expected: ${hex(expectation.bytes)}\n  got:      ${hex(got)}`,
+                );
+            }
+        }
+
+        return { name: testCase.name, ok: true, detail: `screen ${JSON.stringify(screen)}` };
+    } finally {
+        if (!env("CAZZ_TEST_KEEP_TMP")) {
+            await Deno.remove(workDir, { recursive: true }).catch(() => {});
+        } else {
+            console.log(`  (kept ${workDir})`);
+        }
+    }
+}
+
+async function main() {
+    const filter = Deno.args[0];
+    const cases = JSON.parse(await Deno.readTextFile(casesPath)) as TestCase[];
+    const selected = filter ? cases.filter((c) => c.name.includes(filter)) : cases;
+    if (selected.length === 0) {
+        console.error(`no test case matches "${filter}"`);
+        Deno.exit(2);
+    }
+
+    const dasm = env("DASM") ?? await which("dasm");
+    const x64sc = env("X64SC") ?? await which("x64sc");
+    const xvfbRun = await which("xvfb-run");
+    if (!dasm) {
+        console.error("dasm not found in PATH (set DASM to its path); the compiler needs it to assemble");
+        Deno.exit(2);
+    }
+    if (!x64sc) {
+        console.error("x64sc not found in PATH (set X64SC to its path); install VICE to run the tests");
+        Deno.exit(2);
+    }
+
+    let failures = 0;
+    for (const testCase of selected) {
+        const result = await runCase(testCase, { x64sc, xvfbRun });
+        if (result.ok) {
+            console.log(`ok   ${result.name}  ${result.detail}`);
+        } else {
+            failures++;
+            console.log(`FAIL ${result.name}\n  ${result.detail.replace(/\n/g, "\n  ")}`);
+        }
+    }
+    console.log(`\n${selected.length - failures}/${selected.length} passed`);
+    Deno.exit(failures === 0 ? 0 : 1);
+}
+
+await main();
