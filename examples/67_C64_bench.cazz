@@ -1,0 +1,63 @@
+; Micro-benchmark: where do the cycles go in a hot loop?
+; Four loops with identical scaffolding, 20 x 100 = 2000 iterations each.
+; Subtract BASE from the others to get the cost of the operation itself.
+; Compile: deno run --allow-all cazz.ts c64 run examples/67_C64_bench.cazz
+
+include "lib/c64.cazz"
+
+'tab array [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]
+'acc 0
+
+'base_time profile '[
+    'j 0
+    while j < 20 [
+        'i 0
+        while i < 100 [
+            inc i
+        ]
+        inc j
+    ]
+]
+
+'poke_time profile '[
+    'j 0
+    while j < 20 [
+        'i 0
+        while i < 100 [
+            poke 1024 160 !<
+            inc i
+        ]
+        inc j
+    ]
+]
+
+'at_time profile '[
+    'j 0
+    while j < 20 [
+        'i 0
+        while i < 100 [
+            acc: [tab at i]
+            inc i
+        ]
+        inc j
+    ]
+]
+
+'at_add_time profile '[
+    'j 0
+    while j < 20 [
+        'i 0
+        while i < 100 [
+            acc: [tab at i] + acc
+            inc i
+        ]
+        inc j
+    ]
+]
+
+cls
+prin "BASE   " prin base_time print " MS"
+prin "POKE   " prin poke_time print " MS"
+prin "AT     " prin at_time print " MS"
+prin "AT+ADD " prin at_add_time print " MS"
+prin "ACC    " print acc
