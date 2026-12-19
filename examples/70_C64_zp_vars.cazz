@@ -1,0 +1,19 @@
+; Zero-page register backend, second step: variables without the
+; 16-bit data stack. With --zp-registers, scalar variables at a
+; fixed address are loaded straight into virtual registers R0, R1,
+; ... in zero page ($84-$9F), additions happen register to
+; register, assignment stores R0 back to the variable address and
+; print consumes R0. No JSR PUSH16 / POP16 / ADD16 for any of the
+; computations below. Without the flag the same program uses the
+; classic stack path and prints the same numbers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/70_C64_zp_vars.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/70_C64_zp_vars.cazz --zp-registers
+
+'a 40
+'b 2
+'c a + b
+print c
+print a + b
+print a + 1000
+c: c + a + b
+print c

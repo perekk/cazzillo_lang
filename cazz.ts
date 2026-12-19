@@ -6,7 +6,8 @@ const CTX_PAGE = 3;
 
 // Zero-page register code generation (experimental, opt-in).
 // When enabled with the --zp-registers command line flag, a small
-// subset of c64 expressions is compiled into virtual registers in
+// subset of c64 expressions (literals, fixed-address scalar
+// variables, plus) is compiled into virtual registers in
 // zero page (R0..R13 at $84..$9F, TOS = STACKACCESS at $80-$81,
 // NOS at $82-$83) instead of going through the 16-bit data stack.
 // Everything not supported by the register path keeps using the
@@ -11259,14 +11260,35 @@ function labelNumbering(code: Assembly) {
 }
 
 // --- Zero-page register expression path (experimental) ---
-// Supported so far: numeric/byte literals and plus of supported
-// sub-expressions, consumed by print/prin. The result of an
-// expression compiled with compileExprToZpRegister ends up in the
-// given virtual register; sub-expressions use the following ones,
-// so the number of registers needed is known at compile time.
+// Supported so far: numeric/byte literals, scalar variables at a
+// fixed address (the WORD_ADDRESSING_SCHEME = "FIXED" allocation)
+// and plus of supported sub-expressions, consumed by print/prin
+// and by assignment to a fixed-address scalar variable. The result
+// of an expression compiled with compileExprToZpRegister ends up in
+// the given virtual register; sub-expressions use the following
+// ones, so the number of registers needed is known at compile time.
+
+// A scalar variable the register path can load and store directly:
+// a value (not a function or struct) of type number or byte, whose
+// fixed address is already assigned. Returns undefined for anything
+// else, so the caller falls back to the stack based generation.
+function zpScalarVariable(ast: Token): { address: number, size: number } | undefined {
+    if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
+    if (ast.type === "word" && ast.childs.length !== 0) return undefined;
+    const varDef = getWordDefinition(ast.context, ast.txt);
+    if (varDef === undefined || varDef.type !== "value") return undefined;
+    if (varDef.internalType !== "number" && varDef.internalType !== "byte") return undefined;
+    // For a read, the token type must match the stored type, so the
+    // load below mirrors getAsmForGetWordFixed exactly.
+    if (ast.type === "word" && ast.out !== varDef.internalType) return undefined;
+    return { address: varDef.address, size: varDef.internalType === "byte" ? 1 : 2 };
+}
 
 function zpExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "literal" && (ast.out === "number" || ast.out === "byte")) {
+        return 1;
+    }
+    if (zpScalarVariable(ast) !== undefined) {
         return 1;
     }
     if (ast.type === "plus" && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte")) {
@@ -11279,6 +11301,18 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
 }
 
 function compileExprToZpRegister(ast: Token, reg: number): Assembly {
+    const variable = zpScalarVariable(ast);
+    if (variable !== undefined) {
+        // Direct load from the fixed address into the register,
+        // zero extending byte variables. No data stack involved.
+        return [
+            `; zp: load variable ${ast.txt} at ${variable.address} into R${reg}`,
+            `LDA ${variable.address}`,
+            `STA R${reg}`,
+            variable.size === 2 ? `LDA ${variable.address + 1}` : "LDA #0",
+            `STA R${reg}+1`,
+        ];
+    }
     if (ast.type === "literal") {
         const number = getNumberFromLiteral(ast.txt);
         const lsb = number & 255;
@@ -11329,10 +11363,36 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
     return ret;
 }
 
+// Assignment of a register expression to a fixed-address scalar
+// variable: c: a + b, and the declaration form 'c a + b. The
+// expression is evaluated into R0 and stored straight to the
+// variable address, truncating to one byte for byte variables,
+// exactly like getAsmForSetWordFixed does with the popped value.
+function compileSetWordZpRegister(ast: Token): Assembly | undefined {
+    if (ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
+    if (ast.childs.length !== 1) return undefined;
+    const variable = zpScalarVariable(ast);
+    if (variable === undefined) return undefined;
+    const needed = zpExprRegistersNeeded(ast.childs[0]);
+    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    const ret: Assembly = [
+        `; zp-registers: assignment to ${ast.txt} from a register expression, no 16-bit stack`,
+        ...compileExprToZpRegister(ast.childs[0], 0),
+        `; zp: store R0 into variable ${ast.txt} at ${variable.address}`,
+        "LDA R0",
+        `STA ${variable.address}`,
+    ];
+    if (variable.size === 2) {
+        ret.push("LDA R0+1");
+        ret.push(`STA ${variable.address + 1}`);
+    }
+    return ret;
+}
+
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (zpRegistersEnabled && target === "c64") {
-        const zpAsm = compilePrintZpRegister(ast);
+        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast);
         if (zpAsm !== undefined) return zpAsm;
     }
 
