@@ -10409,7 +10409,13 @@ function absoluteFileName(path: string): string {
     return "/" + parts.join("/");
 }
 
-async function readFile(filename: string): Promise<string> {
+// Synchronous on purpose: the whole parse pipeline below is sync, so a
+// compilation is one straight-line computation with no promise churn in
+// the hot recursion (groupFunctionToken/parseBlock run tens of thousands
+// of times per program, and per-call async overhead is far higher on
+// SpiderMonkey than on V8). The only real I/O is include files, read
+// synchronously here; the studio's virtual filesystem is in memory.
+function readFile(filename: string): string {
     if (hostVirtualFiles !== null) {
         const source = hostVirtualFiles.get(filename);
         if (source === undefined) {
@@ -10419,7 +10425,7 @@ async function readFile(filename: string): Promise<string> {
         sourceCode[filename] = source;
         return source;
     }
-    const source = await Deno.readTextFile(filename);
+    const source = Deno.readTextFileSync(filename);
     sourceCode[filename] = source;
     return source;
 }
@@ -10429,7 +10435,7 @@ async function readFile(filename: string): Promise<string> {
 // are tokenised piece by piece with their true provenance
 // filename, so the reserved-prefix ban needs an explicit
 // exemption instead of a pseudo-file name.
-async function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false): Promise<AST> {
+function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false): AST {
 
     let index = 0;
     let tokenStart = -1;
@@ -10547,8 +10553,8 @@ async function tokenizer(source: string, filename: string, vocabulary: Vocabular
                 if (previousToken?.type === "include" && currentToken.type === "literal" && currentToken.internalValueType === "string") {
                     //do include
                     const filename = absoluteFileName(currentToken.txt);
-                    const source = await readFile(filename);
-                    const included = await tokenizer(source, filename, vocabulary);
+                    const source = readFile(filename);
+                    const included = tokenizer(source, filename, vocabulary);
                     ret.pop(); // pop the string
                     ret.pop(); // ... and "include"
                     ret = ret.concat(included);
@@ -11009,7 +11015,7 @@ function renameTemplateBinders(tokens: AST, expansionId: number): Token[] {
     return freeReferences;
 }
 
-async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): Promise<AST> {
+function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
     // filter definitions and struct
     //const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "struct");
@@ -11042,10 +11048,10 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
             }
             definedNames.add(token.txt);
             const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
-            const tokens = await tokenizer(declareCode, token.loc.filename, vocabulary);
+            const tokens = tokenizer(declareCode, token.loc.filename, vocabulary);
             tokens.forEach(t => t.loc = token.loc);
             let definition = groupSequence(token.loc.filename, tokens, vocabulary);
-            await groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
+            groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
             definition.childs[0].context = token.context;
             completeCode[i] = definition.childs[0];
         }
@@ -11112,7 +11118,7 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
             }
         }
     }
-    await groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
+    groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
     typeCheckBlock(astProgram);
 
     // Captured/quoted arguments and word literals passed by the
@@ -11172,7 +11178,7 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     // tokens inherit that word's metadata.
     const flatTokens: AST = [];
     for (const word of returnedWords) {
-        const pieceTokens = await tokenizer(word.text, word.metadata.loc.filename, vocabulary, true);
+        const pieceTokens = tokenizer(word.text, word.metadata.loc.filename, vocabulary, true);
         if (pieceTokens.length === 0 && word.metadata.groupId !== undefined) {
             // Splice of an empty array Word: an empty group,
             // a no-op as statement and a void type error in
@@ -11421,7 +11427,7 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
 
 }
 
-async function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, sequence: AST): Promise<ReturnGroupFunctionToken> {
+function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, sequence: AST): ReturnGroupFunctionToken {
     const functionElement = ast[index];
     if (functionElement.type === "word") {
         const funcDef = getWordDefinition(functionElement.context, functionElement.txt);
@@ -11487,7 +11493,7 @@ async function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabular
 
             const lastParameterArity = getArity(lastChild, vocabulary);
             if (lastParameterArity > 0 && lastChild.childs.length !== lastParameterArity) {
-                const ret = await groupFunctionToken(ast, index + arity - 1, vocabulary, sequence);
+                const ret = groupFunctionToken(ast, index + arity - 1, vocabulary, sequence);
                 if (ret.macroExpansion) return ret;
             }
             if (arityNeeded !== childs.length) {
@@ -11523,7 +11529,7 @@ async function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabular
             }
             const lastParameterArity = getArity(lastChild, vocabulary);
             if (lastParameterArity > 0 && lastChild.childs.length !== lastParameterArity) {
-                const ret = await groupFunctionToken(ast, index + arity, vocabulary, sequence);
+                const ret = groupFunctionToken(ast, index + arity, vocabulary, sequence);
                 if (ret.macroExpansion) return ret;
                 childs = ast.slice(index + 1, index + 1 + arityNeeded);
             }
@@ -11547,7 +11553,7 @@ async function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabular
 
             changeMacroTokensBasedBySign(functionElement, wordDef);
 
-            const tokensExpanded = await doMacro(vocabulary, sequence, functionElement);
+            const tokensExpanded = doMacro(vocabulary, sequence, functionElement);
             ast.splice(startPos, childs.length + 1, ...tokensExpanded);
             return {
                 macroExpansion: true,
@@ -12282,7 +12288,7 @@ function getTokenPriority(token: Token): number {
     return token.priority;
 }
 
-async function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTypeCheck: boolean): Promise<ReturnParseBlock> {
+function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTypeCheck: boolean): ReturnParseBlock {
 
     const priorityList = [...new Set(
         ast.filter(element => element.priority !== undefined)
@@ -12312,7 +12318,7 @@ async function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTyp
                 exit();
             }
 
-            const group = await groupFunctionToken(ast, j, vocabulary, sequence);
+            const group = groupFunctionToken(ast, j, vocabulary, sequence);
             if (group.macroExpansion) {
                 return {
                     macroExpansion: true,
@@ -12411,7 +12417,7 @@ function getWordUsedButNotDefinedInABlock(token: Token): string[] {
     return freeWords;
 }
 
-async function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean) {
+function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean) {
     let childLeft = 0;
     let lastPointer = 0;
     let startingNewSequence = true;
@@ -12424,8 +12430,8 @@ async function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary
 
             // preprocess macro with no params
             if (wordDef?.type === "function" && wordDef.isMacro && wordDef.arity === 0) {
-                const tokensExpanded = await doMacro(vocabulary, definitions.concat(currentDefinitions), token);
-                // await groupByExpectedArityOutZero(tokensExpanded, vocabulary, sequence, true);
+                const tokensExpanded = doMacro(vocabulary, definitions.concat(currentDefinitions), token);
+                // groupByExpectedArityOutZero(tokensExpanded, vocabulary, sequence, true);
                 sequence.splice(j, 1, ...tokensExpanded);
                 token = sequence[j];
                 j--;
@@ -12441,7 +12447,7 @@ async function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary
             // splice register where the splice sits and stay
             // visible after it, so they join currentDefinitions
             // for a later macro call in this sequence.
-            await groupByExpectedArityOutZero(token.childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            groupByExpectedArityOutZero(token.childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
             typeCheckGroup(token);
             currentDefinitions.push(...token.childs);
         }
@@ -12456,12 +12462,12 @@ async function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary
 
         if (token.type === "ref_block" || token.type === "block" || token.type === "record") {
             const childs = token.childs;
-            await groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
             typeCheckBlock(token);
         }
         if (token.type === "array_block") {
             const childs = token.childs;
-            await groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
             typeCheckArrayBlock(token);
         }
         if (token.type === "either") out = (childLeft > 0 ? 1 : 0);
@@ -12561,7 +12567,7 @@ async function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary
                     j = lastPointer + toParse.length - 1;
                     lastPointer = lastPointer + toParse.length;
                 } else {
-                    const parseResult = await parseBlock(toParse, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+                    const parseResult = parseBlock(toParse, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
                     if (parseResult.macroExpansion) {
                         const flattenedTokens = flattenTokens(parseResult.result);
                         for (let i = 0; i < flattenedTokens.length; i++) {
@@ -12744,10 +12750,10 @@ function changeTokenTypeOnContext(vocabulary: Vocabulary, token: Token, ast: AST
     if (instr.preprocessTokens) instr.preprocessTokens(ast, vocabulary);
 }
 
-async function parse(vocabulary: Vocabulary, program: AST, filename: string): Promise<Token> {
+function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
 
     let astProgram = groupSequence(filename, program, vocabulary);
-    await groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
+    groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
     typeCheckBlock(astProgram);
     return astProgram;
 }
@@ -16675,9 +16681,9 @@ async function main() {
     if (compilerLogLevel !== "quiet") console.log("Cazzillo Lang: ", target);
 
     vocabulary = createVocabulary();
-    const source = await readFile(filename);
-    const program = await tokenizer(source, filename, vocabulary);
-    const astProgram = await parse(vocabulary, program, filename);
+    const source = readFile(filename);
+    const program = tokenizer(source, filename, vocabulary);
+    const astProgram = parse(vocabulary, program, filename);
     checkForUnusedCode(astProgram);
     buildLinks(astProgram, undefined);
     assignAddressToLocalWords(astProgram, target);
@@ -16824,10 +16830,10 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         const filename = absoluteFileName(options.entry);
         vocabulary = createVocabulary();
         reportProgress({ phase: "tokenizing" });
-        const source = await readFile(filename);
-        const program = await tokenizer(source, filename, vocabulary);
+        const source = readFile(filename);
+        const program = tokenizer(source, filename, vocabulary);
         reportProgress({ phase: "parsing", tokens: program.length, macrosExpanded: 0 });
-        const astProgram = await parse(vocabulary, program, filename);
+        const astProgram = parse(vocabulary, program, filename);
         reportProgress({ phase: "checking", macrosExpanded: macroExpansionIndex });
         checkForUnusedCode(astProgram);
         buildLinks(astProgram, undefined);
