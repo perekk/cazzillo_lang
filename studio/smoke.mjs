@@ -716,9 +716,15 @@ console.log("smoke: fast-load exception fallback ok");
 // ---- Layer 2b: emulator.html injection + fallback, fake core ----
 //
 // The shipped emulator.html script runs in a vm against a stub
-// EmulatorJS instance whose getState returns a synthetic VICE
-// snapshot (58-byte header, MAINCPU + C64MEM modules, RAM at
-// BASIC READY). Boot must capture that clean state and pause;
+// EmulatorJS instance whose getState returns the state format the
+// pinned core really produces: RetroArch's RASTATE container
+// ("RASTATE"+version, "MEM " block, "END " terminator, 8-byte
+// alignment) wrapping a VICE .vsf snapshot with native module
+// sizes measured from x64sc 3.7.1 (58-byte header, MAINCPU 113,
+// C64MEM 65577 = header + 4-byte prefix + 64K RAM + 15 suffix,
+// RAM at BASIC READY). The first injection build assumed a bare
+// .vsf and never injected live; this fixture is the regression
+// test for that. Boot must capture that clean state and pause;
 // loadProgram must then inject by patching the snapshot (program
 // body at its load address, BASIC pointers, RUN in the keyboard
 // buffer), loadState it, and verify bytes + drained buffer --
@@ -755,18 +761,32 @@ console.log("smoke: fast-load exception fallback ok");
         };
         const ram = new Uint8Array(65536);
         if (ramFill) ramFill(ram);
-        const c64memBody = new Uint8Array(4 + 65536 + 3);
+        const c64memBody = new Uint8Array(4 + 65536 + 15);
         c64memBody.set(ram, 4);
-        modules.push(module("MAINCPU", new Uint8Array(64)));
+        modules.push(module("MAINCPU", new Uint8Array(113 - 22)));
         modules.push(module("C64MEM", c64memBody));
+        modules.push(module("CIA1", new Uint8Array(74 - 22)));
         const header = new Uint8Array(58);
         const magic = "VICE Snapshot File\x1a";
         for (let i = 0; i < magic.length; i++) header[i] = magic.charCodeAt(i);
-        const total = 58 + modules.reduce((n, m) => n + m.length, 0);
-        const state = new Uint8Array(total);
-        state.set(header);
+        header[19] = 2; // snapshot major
+        header.set([0x43, 0x36, 0x34, 0x53, 0x43], 21); // "C64SC"
+        const vsfLength = 58 + modules.reduce((n, m) => n + m.length, 0);
+        const vsf = new Uint8Array(vsfLength);
+        vsf.set(header);
         let at = 58;
-        for (const m of modules) { state.set(m, at); at += m.length; }
+        for (const m of modules) { vsf.set(m, at); at += m.length; }
+        // RetroArch RASTATE container around the core payload.
+        const aligned = (vsfLength + 7) & ~7;
+        const state = new Uint8Array(8 + 8 + aligned + 8);
+        state.set([0x52, 0x41, 0x53, 0x54, 0x41, 0x54, 0x45, 1], 0); // RASTATE\x01
+        state.set([0x4d, 0x45, 0x4d, 0x20], 8); // "MEM "
+        state[12] = vsfLength & 0xff;
+        state[13] = (vsfLength >> 8) & 0xff;
+        state[14] = (vsfLength >> 16) & 0xff;
+        state[15] = (vsfLength >> 24) & 0xff;
+        state.set(vsf, 16);
+        state.set([0x45, 0x4e, 0x44, 0x20], 16 + aligned); // "END "
         return state;
     }
     const cleanRam = (ram) => {
@@ -776,8 +796,9 @@ console.log("smoke: fast-load exception fallback ok");
         ram.set(ready, 0x0400 + 120);
     };
     const ramOf = (state) => {
-        // MAINCPU module: 58 + 22 + 64, then C64MEM header + prefix.
-        const offset = 58 + 22 + 64 + 22 + 4;
+        // RASTATE header+MEM header (16) + VSF header (58) +
+        // MAINCPU module (113) + C64MEM header (22) + prefix (4).
+        const offset = 16 + 58 + 113 + 22 + 4;
         return state.subarray(offset, offset + 65536);
     };
 
@@ -787,7 +808,8 @@ console.log("smoke: fast-load exception fallback ok");
             location: { search: "?prewarm=1&prg=blob:x" },
             document: { body: {}, querySelectorAll: () => [] },
             MutationObserver: class { observe() {} },
-            parent: { postMessage: (msg) => calls.push(`post ${msg.type} clean=${msg.cleanState}`) },
+            parent: { postMessage: (msg) => calls.push(
+            `post ${msg.type} clean=${msg.cleanState} reason=${msg.cleanStateReason || "-"}`) },
         };
         sandbox.window = sandbox;
         sandbox.globalThis = sandbox;
@@ -835,7 +857,7 @@ console.log("smoke: fast-load exception fallback ok");
         for (let i = 0; i < 100 && !calls.some((c) => c.startsWith("post ")); i++) {
             await new Promise((r) => setTimeout(r, 10));
         }
-        if (!calls.includes("post cazzillo-emulator-started clean=true")) {
+        if (!calls.includes("post cazzillo-emulator-started clean=true reason=-")) {
             fail(`clean state not captured at idle boot; calls: ${calls.join(", ")}`);
         }
         if (!emulator.paused) fail("prewarmed emulator not paused after capture");
@@ -873,7 +895,7 @@ console.log("smoke: fast-load exception fallback ok");
             fail(`injection timings incomplete: ${JSON.stringify(t)}`);
         }
         console.log(
-            `smoke: emulator injection ok (clean snapshot captured, RAM patched, ` +
+            `smoke: emulator injection ok (RASTATE+VSF clean snapshot captured, RAM patched, ` +
             `RUN armed, verified in ${result.ms.toFixed(0)} ms, no restart/fast-forward)`,
         );
     }
@@ -918,12 +940,16 @@ console.log("smoke: fast-load exception fallback ok");
         for (let i = 0; i < 100 && !calls.some((c) => c.startsWith("post ")); i++) {
             await new Promise((r) => setTimeout(r, 10));
         }
-        if (!calls.includes("post cazzillo-emulator-started clean=false")) {
+        if (!calls.some((c) => c.startsWith(
+            "post cazzillo-emulator-started clean=false reason=no VICE snapshot"))) {
             fail(`non-snapshot state not reported clean=false; calls: ${calls.join(", ")}`);
         }
         const result = await sandbox.__cazzillo.loadProgram(prg);
         if (!result.verified || result.method !== "autostart") {
             fail(`autostart fallback not verified: ${JSON.stringify(result)}`);
+        }
+        if (!result.timings || !/no VICE snapshot/.test(result.timings.injectReason || "")) {
+            fail(`fallback reason not reported: ${JSON.stringify(result.timings)}`);
         }
         for (const expected of [
             "write /cazzillo program 4096",
@@ -945,7 +971,7 @@ console.log("smoke: fast-load exception fallback ok");
             fail(`fast-forward not enabled before restart; calls: ${calls.join(", ")}`);
         }
         console.log(
-            `smoke: emulator autostart fallback ok (non-VICE snapshot, ` +
+            `smoke: emulator autostart fallback ok (non-VICE snapshot, reason logged, ` +
             `fast-forward toggled on/off around restart, vsync restored)`,
         );
     }

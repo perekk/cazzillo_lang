@@ -470,6 +470,41 @@ idle-boot classic path and its last-resort program boot.
 Catalog still 51 entries, plasma .prg md5 unchanged, `cazz.ts`
 untouched.
 
+## 9. Injection never fired live: the state is RASTATE-wrapped
+
+Live desktop @ `cb74eeb`: every Run still `method autostart`
+(plasma loaded 2,001/1,479/1,593 ms, 154/152/154 frames;
+boxes/life 1,319/1,345 ms), Fast-Forward OSD gone, programs
+correct. Injection was silently unavailable and the debug line
+did not say why.
+
+Root cause: `gameManager.getState()` does not return a bare
+VICE snapshot. EmulatorJS 4.2.3 `GameManager.js` copies bytes
+out of the Emscripten heap via `save_state_info`, which is
+RetroArch's serialized-state container: 8-byte `RASTATE` +
+version, blocks of name(4) + size(u32LE) + content padded to
+8-byte alignment, core payload in the `MEM ` block, `END `
+terminator (RetroArch `tasks/task_save.c`,
+`content_write_serialized_state`). The capture walk expected
+`VICE Snapshot File\x1a` at offset 0, rejected every real state
+as "not a VICE snapshot", and fell back -- the compliant smoke
+stub returned a bare .vsf, so the gate stayed green.
+
+Fix: `snapshotRamInfo()` unwraps RASTATE (block walk to `MEM `,
+then the strict VSF module walk inside; bare .vsf still
+accepted), and every failure now carries a reason -- unknown
+header with first bytes, missing MEM/C64MEM, malformed module,
+READY/keyboard/TXTTAB check, loadState/verify outcome -- logged
+in the studio console (brief form always, full in `?debug=1`
+with the detected state format). Layout cross-checked against
+a real native snapshot: x64sc 3.7.1 idle-boot .vsf is 190,925
+bytes, MAINCPU 113 at offset 58, C64MEM 65,577, RAM at offset
+197 bare / 213 RASTATE-wrapped, READY checks pass. Smoke layer
+2b fixture is now that real format (RASTATE + native module
+sizes) and asserts the fallback reason is reported. Expected
+warm loaded once injection actually fires: patch + loadState +
+a few frames, target <300 ms; parent re-measures live.
+
 ## Sizes (minified, before gzip)
 
 | asset | bytes | gzip |
