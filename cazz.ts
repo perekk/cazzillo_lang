@@ -4282,7 +4282,7 @@ function createVocabulary(): Vocabulary {
             }
         },
         "lt": {
-            txt: "<",
+            txt: "__lt",
             expectedArity: 2,
             expectedArityOut: 1,
             grabFromStack: false,
@@ -4379,7 +4379,7 @@ function createVocabulary(): Vocabulary {
             }
         },
         "lteq": {
-            txt: "<=",
+            txt: "__lteq",
             expectedArity: 2,
             expectedArityOut: 1,
             grabFromStack: false,
@@ -4478,7 +4478,7 @@ function createVocabulary(): Vocabulary {
             }
         },
         "eq": {
-            txt: "=",
+            txt: "__eq",
             expectedArity: 2,
             expectedArityOut: 1,
             grabFromStack: false,
@@ -4628,7 +4628,7 @@ function createVocabulary(): Vocabulary {
             }
         },
         "gt": {
-            txt: ">",
+            txt: "__gt",
             expectedArity: 2,
             expectedArityOut: 1,
             grabFromStack: false,
@@ -4696,7 +4696,7 @@ function createVocabulary(): Vocabulary {
             }
         },
         "gteq": {
-            txt: ">=",
+            txt: "__gteq",
             expectedArity: 2,
             expectedArityOut: 1,
             grabFromStack: false,
@@ -4782,7 +4782,7 @@ function createVocabulary(): Vocabulary {
             }
         },
         "and": {
-            txt: "and",
+            txt: "__and",
             expectedArity: 2,
             expectedArityOut: 1,
             grabFromStack: false,
@@ -4829,11 +4829,13 @@ function createVocabulary(): Vocabulary {
                 exit();
             },
             sim: (simEnv, _token) => {
-                simEnv.dataStack.push(stackPop(simEnv) && stackPop(simEnv));
+                const b = stackPop(simEnv);
+                const a = stackPop(simEnv);
+                simEnv.dataStack.push(a && b ? 1 : 0);
             }
         },
         "or": {
-            txt: "or",
+            txt: "__or",
             expectedArity: 2,
             expectedArityOut: 1,
             grabFromStack: false,
@@ -4880,7 +4882,9 @@ function createVocabulary(): Vocabulary {
                 exit();
             },
             sim: (simEnv, _token) => {
-                simEnv.dataStack.push(stackPop(simEnv) || stackPop(simEnv));
+                const b = stackPop(simEnv);
+                const a = stackPop(simEnv);
+                simEnv.dataStack.push(a || b ? 1 : 0);
             }
         },
         "if": {
@@ -13808,7 +13812,11 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: num
     if (ast.type !== "while" || ast.childs.length !== 2) return undefined;
     const condition = ast.childs[0];
     if (condition.type !== "lt" || condition.childs.length !== 2) return undefined;
-    const varToken = condition.childs[0];
+    // Comparison macros splice operands bracketed, so the loop
+    // variable may arrive wrapped in a single-child block.
+    const varToken = condition.childs[0].type === "block" && condition.childs[0].childs.length === 1
+        ? condition.childs[0].childs[0]
+        : condition.childs[0];
     if (zpScalarVariable(varToken) === undefined) return undefined;
     if (varToken.out !== "number" && varToken.out !== "byte") return undefined;
     const limit = zpConstantLiteral(condition.childs[1]);
