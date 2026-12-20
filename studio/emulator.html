@@ -49,7 +49,23 @@
   // Warp during autostart loading: the program is a local .prg, so
   // there is no authentic disk-load wait worth preserving, and the
   // fast restart path depends on autostart completing quickly.
-  window.EJS_defaultOptions = { vice_autostart: "warp" };
+  // True drive emulation off + virtual device traps on: a .prg
+  // autostart then injects through the kernal traps instead of
+  // simulating a 1541 load.
+  window.EJS_defaultOptions = {
+    vice_autostart: "warp",
+    vice_drive_true_emulation: "disabled",
+    vice_virtual_device_traps: "enabled",
+  };
+  // EmulatorJS 4.2.3 getCoreSettings() drops defaultOptions
+  // entirely when localStorage exists but holds no saved settings
+  // yet (it returns "" instead of the defaults), so on a first
+  // visit vice_autostart=warp never reached the core and every
+  // restart autostarted at real speed -- the ~1.8 s fast load.
+  // Disabling localStorage makes getCoreSettings() return the
+  // defaults verbatim; studio settings do not need to persist.
+  window.EJS_disableLocalStorage = true;
+  window.EJS_gameID = 641280;
   // Cache the core after decompression so the fallback iframe
   // reload skips most of the decompression wait (the program itself
   // is a fresh Blob URL every Run and is tiny).
@@ -69,13 +85,15 @@
   }
 
   // Distinctive slices of the .prg body (past the load address and
-  // BASIC stub) to look for in a RAM snapshot. Several slices, any
-  // one matching counts: a program may legitimately overwrite part
-  // of itself once running.
+  // BASIC stub) to look for in a RAM snapshot. Early slices first:
+  // autostart injects the program in address order, so a slice near
+  // the start is in RAM long before one near the end. Any one
+  // matching counts: a program may legitimately overwrite part of
+  // itself once running.
   function programSlices(bytes) {
     const slices = [];
-    const length = 48;
-    for (const fraction of [0.05, 0.35, 0.65, 0.9]) {
+    const length = 32;
+    for (const fraction of [0.02, 0.1, 0.35, 0.65, 0.9]) {
       const start = Math.min(
         Math.max(16, Math.floor(bytes.length * fraction)),
         Math.max(16, bytes.length - length),
@@ -88,46 +106,162 @@
   }
 
   function containsSlice(haystack, needle) {
-    outer:
-    for (let i = 0; i + needle.length <= haystack.length; i++) {
-      for (let j = 0; j < needle.length; j++) {
-        if (haystack[i + j] !== needle[j]) continue outer;
+    // Candidate positions from the first byte only; the naive
+    // double loop over a multi-MB snapshot every poll was itself
+    // measurable on slow devices.
+    let from = 0;
+    while (true) {
+      const i = haystack.indexOf(needle[0], from);
+      if (i < 0 || i + needle.length > haystack.length) return false;
+      let match = true;
+      for (let j = 1; j < needle.length; j++) {
+        if (haystack[i + j] !== needle[j]) { match = false; break; }
       }
-      return true;
+      if (match) return true;
+      from = i + 1;
     }
-    return false;
   }
 
+  // Resume every audio context EmulatorJS/Emscripten created. On
+  // iOS Safari the context starts suspended (autoplay policy) and
+  // EmulatorJS shows a "Click to resume Emulator" popup whose
+  // button has no click handler at all in 4.2.3 -- checkStarted()
+  // only polls the context state. Wiring the button (below) and
+  // resuming here, from the Run gesture chain, unblocks it.
+  function resumeAudio() {
+    try {
+      const emulator = window.EJS_emulator;
+      const contexts = [];
+      if (emulator && emulator.Module && emulator.Module.AL) {
+        for (const ctx of emulator.Module.AL.currentCtx.sources) {
+          contexts.push(ctx.gain.context);
+        }
+      }
+      for (const ctx of contexts) {
+        if (ctx.state === "suspended") ctx.resume();
+      }
+    } catch (e) { /* audio is best-effort; video must not wait */ }
+  }
+
+  // Give the iOS "Click to resume" popup a working button.
+  new MutationObserver(() => {
+    for (const button of document.querySelectorAll("button")) {
+      if (/resume/i.test(button.textContent) && !button.__cazzilloWired) {
+        button.__cazzilloWired = true;
+        button.addEventListener("click", () => {
+          resumeAudio();
+          const emulator = window.EJS_emulator;
+          if (emulator && typeof emulator.play === "function") emulator.play();
+        });
+      }
+    }
+  }).observe(document.body, { childList: true, subtree: true });
+
   // Load a new program into the running instance. Resolves with
-  // { verified, ms } -- verified only once the new program's bytes
-  // are seen in C64 RAM -- and rejects on any structural problem
-  // (no live instance, filesystem/restart failure), so the caller
-  // can fall back to reloading this iframe.
+  // { verified, ms, timings } -- verified only once the new
+  // program's bytes are seen in C64 RAM -- and rejects on any
+  // structural problem (no live instance, filesystem/restart
+  // failure), so the caller can fall back to reloading this iframe.
+  //
+  // Speed: a core restart re-runs VICE autostart, which at real
+  // speed simulates the kernal boot + load + RUN typing for ~90
+  // PAL frames -- that, not core decompression, was the ~1.8 s.
+  // vice_autostart=warp (above) plus RetroArch fast-forward at an
+  // unlimited ratio with vsync off for the duration of the load
+  // collapse those frames into a few host frames. Fast-forward and
+  // vsync are restored before resolving, verified or not.
   async function loadProgram(bytes) {
     const emulator = liveEmulator();
     if (!emulator) throw new Error("emulator instance is not running yet");
     if (!bytes || bytes.length < 64) throw new Error("program too small to verify");
     const started = performance.now();
-    const path = "/" + emulator.fileName;
-    emulator.gameManager.FS.writeFile(path, bytes);
-    if (typeof emulator.play === "function") emulator.play();
-    emulator.gameManager.restart();
-
-    const slices = programSlices(bytes);
-    const deadline = started + 4000;
-    while (performance.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      let state = null;
+    const timings = { polls: 0, getStateMs: 0, getStateMaxMs: 0 };
+    const gm = emulator.gameManager;
+    const functions = gm.functions || {};
+    const frameNum = () => {
+      try { return functions.getFrameNum ? functions.getFrameNum() : null; }
+      catch (e) { return null; }
+    };
+    const startFrame = frameNum();
+    let fastForwardOn = false;
+    try {
+      const path = "/" + emulator.fileName;
+      const writeStarted = performance.now();
+      gm.FS.writeFile(path, bytes);
+      timings.writeMs = performance.now() - writeStarted;
+      // Belt and braces: also set the core options live, in case
+      // the options file was not (re)read for this restart.
       try {
-        state = emulator.gameManager.getState();
-      } catch (e) {
-        // Snapshot can fail mid-reset; keep polling until deadline.
+        if (gm.setVariable) {
+          gm.setVariable("vice_autostart", "warp");
+          gm.setVariable("vice_drive_true_emulation", "disabled");
+          gm.setVariable("vice_virtual_device_traps", "enabled");
+        }
+      } catch (e) { /* options file already carries them */ }
+      resumeAudio();
+      if (typeof emulator.play === "function") emulator.play();
+      try {
+        if (functions.setFastForwardRatio) functions.setFastForwardRatio(0);
+        if (functions.setVSync) functions.setVSync(0);
+        if (functions.toggleFastForward) {
+          functions.toggleFastForward(1);
+          fastForwardOn = true;
+        }
+      } catch (e) { /* warp autostart alone still helps */ }
+      const restartStarted = performance.now();
+      gm.restart();
+      timings.restartCallMs = performance.now() - restartStarted;
+
+      const slices = programSlices(bytes);
+      // iOS frame loops are slower and the audio-resume popup can
+      // stall the first seconds; give verification more room there
+      // instead of falling back to a multi-second iframe reload.
+      const deadline = started + 8000;
+      let firstFrameMs = null;
+      while (performance.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 16));
+        if (emulator.paused && typeof emulator.play === "function") {
+          resumeAudio();
+          emulator.play();
+        }
+        const frame = frameNum();
+        if (firstFrameMs === null && startFrame !== null &&
+            frame !== null && frame !== startFrame) {
+          firstFrameMs = performance.now() - started;
+          timings.firstFrameMs = firstFrameMs;
+          timings.framesAtFirstFrame = frame - startFrame;
+        }
+        let state = null;
+        const stateStarted = performance.now();
+        try {
+          state = gm.getState();
+        } catch (e) {
+          // Snapshot can fail mid-reset; keep polling until deadline.
+        }
+        const stateMs = performance.now() - stateStarted;
+        timings.polls++;
+        timings.getStateMs += stateMs;
+        timings.getStateMaxMs = Math.max(timings.getStateMaxMs, stateMs);
+        if (state && slices.some((slice) => containsSlice(state, slice))) {
+          timings.verifiedMs = performance.now() - started;
+          const frameNow = frameNum();
+          if (startFrame !== null && frameNow !== null) {
+            timings.framesToVerified = frameNow - startFrame;
+          }
+          return { verified: true, ms: timings.verifiedMs, timings };
+        }
       }
-      if (state && slices.some((slice) => containsSlice(state, slice))) {
-        return { verified: true, ms: performance.now() - started };
-      }
+      timings.verifiedMs = performance.now() - started;
+      return { verified: false, ms: timings.verifiedMs, timings };
+    } finally {
+      try {
+        if (fastForwardOn && functions.toggleFastForward) {
+          functions.toggleFastForward(0);
+        }
+        if (functions.setVSync) functions.setVSync(1);
+        if (functions.setFastForwardRatio) functions.setFastForwardRatio(3);
+      } catch (e) { /* restoring speed is best-effort */ }
     }
-    return { verified: false, ms: performance.now() - started };
   }
 
   window.__cazzillo = {
