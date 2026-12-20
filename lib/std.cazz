@@ -170,8 +170,9 @@ struct Stack [
 ; Elements must be single numeric literals (no expressions): the macro
 ; scans the quoted block at compile time, checks each literal is in
 ; 0..255 and builds the expansion as a string converted back to words.
-; A literal out of range stops compilation with an error instead of
-; being silently truncated by the !< cast.
+; A literal out of range stops compilation with a compile-error
+; (reported at the byte-array call site) instead of being silently
+; truncated by the !< cast.
 'byte-array :['vals array Word any
   'buffer "array ["
   'i 0
@@ -185,9 +186,7 @@ struct Stack [
       inc j
     ]
     if n > 255 [
-      print "ERROR byte-array: literal out of range 0..255"
-      print n
-      return "byte-array-literal-out-of-range" !word
+      compile-error "byte-array: literal " . s . " at index " . [i !str] . " out of range 0..255"
     ]
     buffer: buffer . s . " !< "
     inc i

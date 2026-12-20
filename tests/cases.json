@@ -371,5 +371,17 @@
     "source": "examples/93_C64_macro_either.cazz",
     "zpRegisters": false,
     "expectScreen": ["222", "111", "69", "small", "YES", "NO", "10", "30", "first", "1", "14", "42", "14", "140"]
+  },
+  {
+    "name": "94-zp-macro-compile-error",
+    "source": "examples/94_C64_macro_compile_error.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "20"]
+  },
+  {
+    "name": "94-classic-stack-macro-compile-error",
+    "source": "examples/94_C64_macro_compile_error.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "20"]
   }
 ]
