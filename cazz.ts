@@ -87,11 +87,31 @@ type Location = { row: number, col: number, filename: string };
 // (address, length) pair of the word string on the simulated
 // heap, and on tokens as `metadata` before materialisation.
 type WordOrigin = "source" | "template" | "gensym" | "synthetic";
+// A provenance segment inside one word value: the character
+// range [start, end) of the word text came from `metadata`.
+// Template materialisation (step 2) keeps one array element
+// per template token exactly as before, so template length
+// and `at` observability are unchanged, but an element like
+// "[{body}]" or "[ x + 1 ]" remembers which part is template
+// and which part was spliced in, so expansion output tokens
+// get true locations instead of a pseudo-file.
+type WordSegment = {
+    start: number,
+    end: number,
+    metadata: WordMetadata,
+};
 type WordMetadata = {
     loc: Location,
     origin: WordOrigin,
     expansionId: number,
     scope?: Context | undefined,
+    segments?: WordSegment[] | undefined,
+};
+// One word of a macro expansion as returned by the
+// compile-time simulator: text plus provenance.
+type MacroExpansionWord = {
+    text: string,
+    metadata: WordMetadata,
 };
 // What preprocessForeach() worked out about a foreach token: the
 // iterable and element types, the binder names ('_' index means
@@ -2730,174 +2750,114 @@ function getVarNamesInText(txt: string): Array<string> {
     return ret;
 }
 
-function simGetWordValue(simEnv: SimEnvironment, token: Token, context: Context): string {
+// Value of one {name} interpolation inside a template token,
+// with provenance. Array Word and Word values keep the
+// metadata of their elements (segments flattened with
+// offsets); scalar and string values are synthetic at the
+// macro call site. Returns undefined when the name is not
+// defined in the macro context: the interpolation then stays
+// literal, which is how a macro generating another macro
+// writes the inner macro's {e}.
+function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context: Context, varName: string): { text: string, metadata: WordMetadata, segments: WordSegment[] } | undefined {
+    const varDef = getWordDefinition(context, varName);
+    if (varDef === undefined) return undefined;
+    const varType = varDef.internalType;
+    const synthetic = syntheticWordMetadata(simEnv, token);
+    const plain = (text: string) => {
+        const segments = [{ start: 0, end: text.length, metadata: synthetic }];
+        return { text, metadata: { ...synthetic, segments }, segments };
+    };
 
-    let tokenText = token.txt;
-    const varNames = getVarNamesInText(tokenText);
-    for (let i = 0; i < varNames.length; i++) {
-        const varName = varNames[i];
-        const varDef = getWordDefinition(context, varName);
-        if (varDef === undefined) {
-            // if the interpolation is not defined return the original string
-            return token.sourceTxt;
-            // logError(token.loc, `${varName} is undefined in the context of '${tokenText}'`);
-            // exit();
+    // Read the variable slot: pair types (string, word, array)
+    // travel as address+length, scalars as one number.
+    let pair: [number, number] | undefined;
+    let scalar: number | undefined;
+    if (varDef.global) {
+        const addr = simEnv.vars[varName];
+        if (addr === undefined) {
+            logError(token.loc, `'${token.txt}' vars is undefined`);
+            exit();
         }
-        const varType = varDef.internalType;
-        let varValue: string;
-
-        if (varDef.global) {
-            switch (varType) {
-                case "number":
-                case "bool":
-                case "byte":
-                case "addr": {
-                    const addr = simEnv.vars[varName];
-                    if (addr === undefined) {
-                        logError(token.loc, `'${tokenText}' vars is undefined`);
-                        exit();
-                    }
-                    const num = readNumberFromHeap(simEnv, addr);
-                    varValue = varType === "bool" ? (num === 0 ? "false" : "true") : String(num);
-                } break;
-                case "string": {
-                    const addr = simEnv.vars[varName];
-                    if (addr === undefined) {
-                        logError(token.loc, `'${tokenText}' vars is undefined`);
-                        exit();
-                    }
-                    const length = readNumberFromHeap(simEnv, addr + 8);
-                    const address = readNumberFromHeap(simEnv, addr);
-                    varValue = readStringFromHeap(simEnv, address, length);
-                } break;
-                case "void":
-                case "record":
-                    logError(token.loc, `cannot sim retrieve value for '${tokenText}' of '${humanReadableType(varType)}' type`);
-                    exit();
-                default:
-                    if (varType[0] === "array") {
-                        if (varType[1] === "string" || (varType[1] instanceof Array && varType[1][0] === "word")) {
-                            const addr = simEnv.vars[varName];
-                            if (addr === undefined) {
-                                logError(token.loc, `'${tokenText}' vars is undefined`);
-                                exit();
-                            }
-                            const arrAddress = readNumberFromHeap(simEnv, addr);
-                            const arrLen = readNumberFromHeap(simEnv, addr + 8);
-
-                            const str: string[] = [];
-                            for (let i = 0; i < arrLen; i++) {
-                                const strAddr = readNumberFromHeap(simEnv, arrAddress + i * 16);
-                                const strLen = readNumberFromHeap(simEnv, arrAddress + i * 16 + 8);
-                                str.push(readStringFromHeap(simEnv, strAddr, strLen));
-                            }
-                            varValue = str.join(" ");
-                        } else {
-                            varValue = "[ARRAY...]";
-                        }
-                    } else if (varType[0] === "word") {
-                        const addr = simEnv.vars[varName];
-                        if (addr === undefined) {
-                            logError(token.loc, `'${tokenText}' vars is undefined`);
-                            exit();
-                        }
-                        const length = readNumberFromHeap(simEnv, addr + 8);
-                        const address = readNumberFromHeap(simEnv, addr);
-                        varValue = readStringFromHeap(simEnv, address, length);
-                    } else {
-                        const addr = simEnv.vars[varName];
-                        if (addr === undefined) {
-                            logError(token.loc, `'${tokenText}' vars is undefined`);
-                            exit();
-                        }
-                        varValue = String(readNumberFromHeap(simEnv, addr));
-                    }
-                    break;
-            }
+        if (varType === "string" || (varType instanceof Array && (varType[0] === "word" || varType[0] === "array"))) {
+            pair = [readNumberFromHeap(simEnv, addr), readNumberFromHeap(simEnv, addr + 8)];
         } else {
-            // const offset = getWordOffset(context, varName, "sim");
-            const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
-            const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
-            switch (varType) {
-                case "number":
-                case "bool":
-                case "byte":
-                case "addr":
-                    const valueToPush = simEnv.ctxStack.at(addressInStack);
-                    if (valueToPush === undefined) {
-                        logError(token.loc, `'${tokenText}' value in the context stack at position ${addressInStack} is undefined`);
-                        exit();
-                    }
-                    varValue = varType === "bool" ? (valueToPush === 0 ? "false" : "true") : String(valueToPush);
-                    break;
-                case "string":
-                    const address = simEnv.ctxStack.at(addressInStack);
-                    if (address === undefined) {
-                        logError(token.loc, `'${tokenText}' string address in the context stack at position ${addressInStack} is undefined`);
-                        exit();
-                    }
-                    const lenght = simEnv.ctxStack.at(addressInStack - 1);
-                    if (lenght === undefined) {
-                        logError(token.loc, `'${tokenText}' string lenght in the context stack at position ${addressInStack} is undefined`);
-                        exit();
-                    }
-                    varValue = readStringFromHeap(simEnv, address, lenght);
-                    break;
-                case "record":
-                case "void":
-                    logError(token.loc, `cannot get '${tokenText}' value of type ${humanReadableType(varType)}`);
-                    exit();
-
-                default:
-                    if (varType[0] === "array") {
-                        if (varType[1] === "string" || (varType[1] instanceof Array && varType[1][0] === "word")) {
-                            const address = simEnv.ctxStack.at(addressInStack);
-                            if (address === undefined) {
-                                logError(token.loc, `'${tokenText}' array address in the context stack at position ${addressInStack} is undefined`);
-                                exit();
-                            }
-                            const lenght = simEnv.ctxStack.at(addressInStack - 1);
-                            if (lenght === undefined) {
-                                logError(token.loc, `'${tokenText}' array lenght in the context stack at position ${addressInStack - 1} is undefined`);
-                                exit();
-                            }
-                            const str: string[] = [];
-                            for (let i = 0; i < lenght; i++) {
-                                const strAddr = readNumberFromHeap(simEnv, address + i * 16);
-                                const strLen = readNumberFromHeap(simEnv, address + i * 16 + 8);
-                                str.push(readStringFromHeap(simEnv, strAddr, strLen));
-                            }
-                            varValue = str.join(" ");
-                        } else {
-                            varValue = "[ARRAY...]";
-                        }
-                    } else if (varType[0] === "word") {
-                        const address = simEnv.ctxStack.at(addressInStack);
-                        if (address === undefined) {
-                            logError(token.loc, `'${tokenText}' string address in the context stack at position ${addressInStack} is undefined`);
-                            exit();
-                        }
-                        const lenght = simEnv.ctxStack.at(addressInStack - 1);
-                        if (lenght === undefined) {
-                            logError(token.loc, `'${tokenText}' string lenght in the context stack at position ${addressInStack} is undefined`);
-                            exit();
-                        }
-                        varValue = readStringFromHeap(simEnv, address, lenght);
-                    } else {
-                        const valueToPush = simEnv.ctxStack.at(addressInStack);
-                        if (valueToPush === undefined) {
-                            logError(token.loc, `'${tokenText}' value in the context stack at position ${addressInStack} is undefined`);
-                            exit();
-                        }
-                        varValue = String(valueToPush);
-                    }
-                    break;
+            scalar = readNumberFromHeap(simEnv, addr);
+        }
+    } else {
+        const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
+        const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
+        if (varType === "string" || (varType instanceof Array && (varType[0] === "word" || varType[0] === "array"))) {
+            const address = simEnv.ctxStack.at(addressInStack);
+            const length = simEnv.ctxStack.at(addressInStack - 1);
+            if (address === undefined || length === undefined) {
+                logError(token.loc, `'${token.txt}' value in the context stack at position ${addressInStack} is undefined`);
+                exit();
+            }
+            pair = [address, length];
+        } else {
+            scalar = simEnv.ctxStack.at(addressInStack);
+            if (scalar === undefined) {
+                logError(token.loc, `'${token.txt}' value in the context stack at position ${addressInStack} is undefined`);
+                exit();
             }
         }
-
-        tokenText = tokenText.replace("{" + varName + "}", varValue);
     }
 
+    if (varType === "number" || varType === "bool" || varType === "byte" || varType === "addr") {
+        return plain(varType === "bool" ? (scalar === 0 ? "false" : "true") : String(scalar));
+    }
+    if (varType === "void" || varType === "record" || varType === "never") {
+        logError(token.loc, `cannot sim retrieve value for '${token.txt}' of '${humanReadableType(varType)}' type`);
+        exit();
+    }
+    if (varType === "string") {
+        return plain(readStringFromHeap(simEnv, pair![0], pair![1]));
+    }
+    if (varType instanceof Array && varType[0] === "word") {
+        const [addr, len] = pair!;
+        const text = readStringFromHeap(simEnv, addr, len);
+        const metadata = lookupWordMetadata(simEnv, addr, len) ?? synthetic;
+        const segments = metadata.segments
+            ? metadata.segments.map(seg => ({ ...seg }))
+            : [{ start: 0, end: text.length, metadata }];
+        return { text, metadata: { ...metadata, segments }, segments };
+    }
+    if (varType instanceof Array && varType[0] === "array") {
+        const elemType = varType[1];
+        if (elemType !== "string" && !(elemType instanceof Array && elemType[0] === "word")) {
+            return plain("[ARRAY...]");
+        }
+        const [arrAddress, arrLen] = pair!;
+        let text = "";
+        const segments: WordSegment[] = [];
+        for (let i = 0; i < arrLen; i++) {
+            const elemAddr = readNumberFromHeap(simEnv, arrAddress + i * 16);
+            const elemLen = readNumberFromHeap(simEnv, arrAddress + i * 16 + 8);
+            const elemText = readStringFromHeap(simEnv, elemAddr, elemLen);
+            if (i > 0) text += " ";
+            const offset = text.length;
+            const elemMetadata = lookupWordMetadata(simEnv, elemAddr, elemLen) ?? synthetic;
+            if (elemMetadata.segments) {
+                for (const seg of elemMetadata.segments) {
+                    segments.push({ start: offset + seg.start, end: offset + seg.end, metadata: seg.metadata });
+                }
+            } else {
+                segments.push({ start: offset, end: offset + elemText.length, metadata: elemMetadata });
+            }
+            text += elemText;
+        }
+        return { text, metadata: { ...synthetic, segments }, segments };
+    }
+    return plain(String(scalar));
+}
+
+function simGetWordValue(simEnv: SimEnvironment, token: Token, context: Context): string {
+    let tokenText = token.txt;
+    for (const varName of getVarNamesInText(tokenText)) {
+        const value = simGetInterpolationValue(simEnv, token, context, varName);
+        if (value === undefined) return token.sourceTxt;
+        tokenText = tokenText.replace("{" + varName + "}", value.text);
+    }
     if (token.type === "lit_word") {
         tokenText = "'" + tokenText;
     } else if (token.type === "set_word") {
@@ -2909,8 +2869,117 @@ function simGetWordValue(simEnv: SimEnvironment, token: Token, context: Context)
             tokenText = '"' + tokenText + '"';
         }
     }
-
     return tokenText;
+}
+
+// Materialise one template token as a word value with
+// provenance segments (metadata design step 2). The text is
+// exactly what the old textual interpolation produced, and
+// one template token still becomes one array element; the
+// segments only remember where each character range came
+// from: template chunks keep the macro definition location,
+// spliced captured elements keep their source locations, a
+// single interpolation surrounded by punctuation ('{var},
+// '{v}', "{n}") inherits the interpolated provenance.
+function materializeTemplateToken(simEnv: SimEnvironment, token: Token, context: Context): { text: string, metadata: WordMetadata } {
+    const joinParts = (parts: { text: string, metadata: WordMetadata }[], separator: string) => {
+        let text = "";
+        const segments: WordSegment[] = [];
+        parts.forEach((part, i) => {
+            if (i > 0) text += separator;
+            const offset = text.length;
+            if (part.metadata.segments) {
+                for (const seg of part.metadata.segments) {
+                    segments.push({ start: offset + seg.start, end: offset + seg.end, metadata: seg.metadata });
+                }
+            } else if (part.text.length > 0) {
+                segments.push({ start: offset, end: offset + part.text.length, metadata: part.metadata });
+            }
+            text += part.text;
+        });
+        return { text, segments };
+    };
+    const born = bornWordMetadata(simEnv, token);
+    const literalPart = (text: string) => ({ text, metadata: born });
+
+    if (isABlock(token)) {
+        if (token.type === "prog") {
+            const joined = joinParts(token.childs.map(child => materializeTemplateToken(simEnv, child, context)), " ");
+            return { text: joined.text, metadata: { ...born, segments: joined.segments } };
+        }
+        const prefix = token.type === "ref_block" ? ":[" : token.type === "word_block" ? "'[" : "[";
+        // tokenToString puts no space after the prefix or
+        // before the closing bracket; rebuild exactly.
+        const inner = joinParts(token.childs.map(child => materializeTemplateToken(simEnv, child, context)), " ");
+        const segments: WordSegment[] = [
+            { start: 0, end: prefix.length, metadata: born },
+            ...inner.segments.map(seg => ({ start: seg.start + prefix.length, end: seg.end + prefix.length, metadata: seg.metadata })),
+            { start: prefix.length + inner.text.length, end: prefix.length + inner.text.length + 1, metadata: born },
+        ];
+        return { text: prefix + inner.text + "]", metadata: { ...born, segments } };
+    }
+    if (token.childs.length > 0) {
+        const childParts = token.childs.map(child => materializeTemplateToken(simEnv, child, context));
+        let parts: { text: string, metadata: WordMetadata }[];
+        if (token.position === "prefix") {
+            parts = [literalPart(token.sourceTxt), ...childParts];
+        } else if (token.position === "infix") {
+            parts = [childParts[0], literalPart(token.sourceTxt), ...childParts.slice(1)];
+        } else if (token.position === "postfix") {
+            parts = [...childParts, literalPart(token.sourceTxt)];
+        } else {
+            logError(token.loc, `'${token.txt}' Cannot determine the instruction position`);
+            exit();
+        }
+        const joined = joinParts(parts, " ");
+        return { text: joined.text, metadata: { ...born, segments: joined.segments } };
+    }
+
+    const varNames = getVarNamesInText(token.txt);
+    if (varNames.length === 0) {
+        const text = tokenToString(token);
+        return { text, metadata: { ...born, segments: [{ start: 0, end: text.length, metadata: born }] } };
+    }
+    const values = varNames.map(varName => simGetInterpolationValue(simEnv, token, context, varName));
+    if (values.some(value => value === undefined)) {
+        // Undefined interpolation stays literal (inner macro
+        // template): template provenance, definition loc.
+        const text = token.sourceTxt;
+        return { text, metadata: { ...born, segments: [{ start: 0, end: text.length, metadata: born }] } };
+    }
+    let prefix = "";
+    let suffix = "";
+    if (token.type === "lit_word") prefix = "'";
+    else if (token.type === "set_word") suffix = ":";
+    else if (token.type === "literal" && token.internalValueType instanceof Array && token.internalValueType[0] === "word") { prefix = "'"; suffix = "'"; }
+    else if (token.type === "literal" && token.internalValueType === "string") { prefix = '"'; suffix = '"'; }
+
+    // Split token.txt around the {name} placeholders.
+    const chunks: { text: string, metadata: WordMetadata, segments?: WordSegment[] }[] = [];
+    let rest = token.txt;
+    varNames.forEach((varName, i) => {
+        const placeholder = "{" + varName + "}";
+        const at = rest.indexOf(placeholder);
+        if (at > 0) chunks.push({ text: rest.substring(0, at), metadata: born });
+        chunks.push(values[i]!);
+        rest = rest.substring(at + placeholder.length);
+    });
+    if (rest.length > 0) chunks.push({ text: rest, metadata: born });
+
+    const joined = joinParts([
+        ...(prefix ? [literalPart(prefix)] : []),
+        ...chunks,
+        ...(suffix ? [literalPart(suffix)] : []),
+    ], "");
+    // One interpolation and only punctuation around it: the
+    // element inherits the interpolated provenance ('{var}
+    // is a definition of the caller's binder, source origin).
+    const onlyPunctuation = chunks.every(chunk =>
+        values.includes(chunk as never) || /^[^A-Za-z0-9_]*$/.test(chunk.text));
+    const metadata = varNames.length === 1 && onlyPunctuation
+        ? { ...values[0]!.metadata, segments: joined.segments }
+        : { ...syntheticWordMetadata(simEnv, token), segments: joined.segments };
+    return { text: joined.text, metadata };
 }
 
 function getReturnTypeOfAWord(token: Token): ValueType {
@@ -5726,20 +5795,28 @@ function createVocabulary(): Vocabulary {
                 simEnv.heapTop += totalSize;
                 for (let i = 0; i < token.childs.length; i++) {
                     const wordToken = token.childs[i];
-                    //const doInterpol = wordToken.txt.startsWith("{") && wordToken.txt.endsWith("}");
-                    const needToInterpolate = getVarNamesInText(wordToken.txt).length > 0;
-                    const tokenSource = needToInterpolate ? simGetWordValue(simEnv, wordToken, token.context) : tokenToString(wordToken);
-                    //console.log(i, tokenSource);
-                    const addr = storeStringOnHeap(simEnv, tokenSource);
-                    // Provenance of this element: captured tokens
-                    // carry source metadata (marked by doMacro),
-                    // template tokens are born template, and an
-                    // interpolated element is synthetic until
-                    // structural splice (step 4).
-                    registerWordMetadata(simEnv, addr, tokenSource.length,
-                        needToInterpolate && !wordToken.metadata
+                    // Compile-time macro execution materialises
+                    // each template token with provenance
+                    // segments (step 2): same text, same one
+                    // element per template token, so template
+                    // length and `at` observability are
+                    // unchanged. The simulator as target keeps
+                    // the legacy textual form.
+                    let tokenSource: string;
+                    let metadata: WordMetadata;
+                    if (simEnv.compileTimeMacro) {
+                        const materialized = materializeTemplateToken(simEnv, wordToken, token.context);
+                        tokenSource = materialized.text;
+                        metadata = materialized.metadata;
+                    } else {
+                        const needToInterpolate = getVarNamesInText(wordToken.txt).length > 0;
+                        tokenSource = needToInterpolate ? simGetWordValue(simEnv, wordToken, token.context) : tokenToString(wordToken);
+                        metadata = needToInterpolate && !wordToken.metadata
                             ? syntheticWordMetadata(simEnv, wordToken)
-                            : bornWordMetadata(simEnv, wordToken));
+                            : bornWordMetadata(simEnv, wordToken);
+                    }
+                    const addr = storeStringOnHeap(simEnv, tokenSource);
+                    registerWordMetadata(simEnv, addr, tokenSource.length, metadata);
                     storeNumberOnHeap(simEnv, addr, startArray + i * 16);
                     storeNumberOnHeap(simEnv, tokenSource.length, startArray + i * 16 + 8);
                 }
@@ -6451,7 +6528,18 @@ function createVocabulary(): Vocabulary {
             },
             sim: (simEnv, token) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (valueType === "string" || (valueType instanceof Array && valueType[0] === "word")) return;
+                if (valueType === "string") {
+                    // A word built from a string is synthetic
+                    // at the macro call site, even when the
+                    // string is a literal in the macro body.
+                    if (simEnv.compileTimeMacro) {
+                        const addr = simEnv.dataStack.at(-1)!;
+                        const len = simEnv.dataStack.at(-2)!;
+                        registerWordMetadata(simEnv, addr, len, syntheticWordMetadata(simEnv, token));
+                    }
+                    return;
+                }
+                if (valueType instanceof Array && valueType[0] === "word") return;
                 if (valueType instanceof Array || valueType === "record" || valueType === "void") {
                     logError(token.loc, `'${token.txt}' type is '${humanReadableType(valueType)}', cannot covert to a string`);
                     exit();
@@ -10078,7 +10166,12 @@ async function readFile(filename: string): Promise<string> {
     return source;
 }
 
-async function tokenizer(source: string, filename: string, vocabulary: Vocabulary): Promise<AST> {
+// exemptReservedWords is for macro expansion output pieces
+// (step 2): generated names (__either, gensym temporaries)
+// are tokenised piece by piece with their true provenance
+// filename, so the reserved-prefix ban needs an explicit
+// exemption instead of a pseudo-file name.
+async function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false): Promise<AST> {
 
     let index = 0;
     let tokenStart = -1;
@@ -10109,15 +10202,14 @@ async function tokenizer(source: string, filename: string, vocabulary: Vocabular
         // temporaries (__g1, ...) and compiler internals
         // (__either, __foreach_*) cannot be written, guessed
         // or captured by user code. Exempt are macro expansion
-        // pseudo-files (generated definitions and references
-        // pass through here) and lib/core.cazz, the system
-        // library file that legitimately mentions __either.
-        // String literals containing __ are not word mentions
-        // and stay legal.
+        // output pieces (exemptReservedWords, generated
+        // definitions and references pass through here) and
+        // lib/core.cazz, the system library file that
+        // legitimately mentions __either. String literals
+        // containing __ are not word mentions and stay legal.
         const isWordMention = token.type === "word" || token.type === "lit_word" || token.type === "set_word"
             || (token.type === "literal" && token.literalType?.[0] === "word");
-        const isExemptFile = filename.startsWith("macro_expanding_at_")
-            || filename.startsWith("macro_expanded_at_")
+        const isExemptFile = exemptReservedWords
             || filename.endsWith("/lib/core.cazz");
         if (isWordMention && txt.startsWith("__") && !isExemptFile) {
             logError(loc, `word '${txt}' starts with '__', which is reserved for compiler and macro-generated names`);
@@ -10481,9 +10573,9 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     console.log(tokenToString(astProgram));
 
     buildLinks(astProgram, undefined);
-    let returnedCode: string;
+    let returnedWords: MacroExpansionWord[];
     try {
-        returnedCode = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc);
+        returnedWords = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc);
     } catch (e) {
         if (e instanceof MacroCompileError) {
             // The macro rejected its input: report at the
@@ -10495,13 +10587,33 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
         throw e;
     }
 
-    const filename = `macro_expanded_at_${macroCall.loc.row}:${macroCall.loc.col}`;
-    sourceCode[filename] = returnedCode;
-    const tokens = await tokenizer(returnedCode, filename, vocabulary);
+    // Expansion output as word+metadata (step 2): each
+    // returned word is tokenised on its own and every token
+    // inherits the provenance of the segment it came from,
+    // so errors in the expansion point at true locations
+    // (template at the macro definition, captured tokens at
+    // the caller source, synthetic words at the call site)
+    // and no macro_expanded_at_... pseudo-file exists. A
+    // multi-token word is tokenised as one piece and its
+    // tokens inherit that word's metadata.
+    const tokens: AST = [];
+    for (const word of returnedWords) {
+        const pieceTokens = await tokenizer(word.text, word.metadata.loc.filename, vocabulary, true);
+        const lines = word.text.split("\n");
+        for (const token of pieceTokens) {
+            let offset = token.loc.col - 1;
+            for (let row = 1; row < token.loc.row; row++) offset += lines[row - 1].length + 1;
+            const segment = word.metadata.segments?.find(seg => offset >= seg.start && offset < seg.end);
+            const metadata = segment?.metadata ?? word.metadata;
+            token.loc = metadata.loc;
+            token.metadata = metadata;
+            tokens.push(token);
+        }
+    }
     const callStr = (macroCall.txt + " " + macroCall.childs.map(t => tokenToString(t)).join(" ")).trim();
-    const expandStr = tokens.map(token => tokenToString(token)).join(" ");
+    const expandStr = returnedWords.map(word => word.text).join(" ");
     console.log(`macro ${callStr} expanded as ${expandStr}`);
-    const ast = groupSequence(filename, tokens, vocabulary, macroCall.context);
+    const ast = groupSequence(macroCall.loc.filename, tokens, vocabulary, macroCall.context);
     return ast.childs;
 }
 
@@ -10585,7 +10697,12 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
                     // already quoted: '[expr]
                     child.out = currentSignatureType;
                 } else if (isABlock(child)) {
-                    child.childs = flattenTokens(structuredClone(child.childs) as AST);
+                    // cloneTokenTree, not structuredClone: tokens now
+                    // carry metadata whose scope references whole
+                    // context graphs, and structuredClone would
+                    // drag (and blow up) that graph. Contexts are
+                    // rebuilt by doMacro for captured tokens.
+                    child.childs = flattenTokens(child.childs.map(cloneTokenTree));
                     child.type = "word_block";
                     child.out = currentSignatureType;
                 } else {
@@ -10595,7 +10712,7 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
                         sourceTxt: "'[",
                         loc: child.loc,
                         context: child.context,
-                        childs: flattenTokens([structuredClone(child) as Token]),
+                        childs: flattenTokens([cloneTokenTree(child)]),
                         out: currentSignatureType,
                         position: "prefix",
                     } as Token;
@@ -15541,7 +15658,11 @@ function localizeToken(token: Token) {
 
 }
 
-function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location): string {
+// Returns the macro expansion as word+metadata when
+// returnOutput is set (metadata design step 2: the simulator
+// no longer returns a string to re-tokenise); an empty list
+// when running the program as target.
+function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location): MacroExpansionWord[] {
 
     const simEnv: SimEnvironment = simEnvironment ?? {
         addresses: [],
@@ -15683,19 +15804,31 @@ function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvir
         const blockAdd = stackPop(simEnv);
         const blockLen = stackPop(simEnv);
 
-        const ret: string[] = [];
+        const fallback: WordMetadata = {
+            loc: macroCallLoc ?? callElement.loc,
+            origin: "synthetic",
+            expansionId,
+            scope: callElement.context,
+        };
+        const ret: MacroExpansionWord[] = [];
         if (outType?.[0] === "word") {
-            ret.push(readStringFromHeap(simEnv, blockAdd, blockLen));
+            ret.push({
+                text: readStringFromHeap(simEnv, blockAdd, blockLen),
+                metadata: lookupWordMetadata(simEnv, blockAdd, blockLen) ?? fallback,
+            });
         } else {
             for (let i = 0; i < blockLen; i++) {
                 const tokenAdd = readNumberFromHeap(simEnv, blockAdd + i * 16);
                 const tokenLen = readNumberFromHeap(simEnv, blockAdd + i * 16 + 8);
-                ret.push(readStringFromHeap(simEnv, tokenAdd, tokenLen));
+                ret.push({
+                    text: readStringFromHeap(simEnv, tokenAdd, tokenLen),
+                    metadata: lookupWordMetadata(simEnv, tokenAdd, tokenLen) ?? fallback,
+                });
             }
         }
-        return ret.join(" ");
+        return ret;
     }
-    return "";
+    return [];
 }
 
 async function executeShellCommand(cmd: string, args: string[] = []) {
