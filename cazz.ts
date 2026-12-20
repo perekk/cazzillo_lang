@@ -92,6 +92,23 @@ let zpRegisterVoidBodies = new Set<Token>();
 // --zp-registers the same analysis drives the actual allocation of
 // hot variables into the R8..R13 zero-page pool.
 let allocReportEnabled = false;
+
+// Compiler log level. "verbose" is the historical behaviour: AST
+// dumps, macro-expansion tracing, address-assignment chatter and
+// simulator step tracing all go to console.log. "normal" keeps
+// user-facing lines (target banner, Done, simulator program
+// output) and drops the tracing. "quiet" drops everything except
+// diagnostics and explicitly requested reports (--alloc-report).
+// The tracing sites check the level BEFORE formatting anything
+// (tokenToString, stack dumps), so quiet/normal compilations do
+// not pay for output nobody reads. The CLI defaults to verbose
+// (unchanged); --quiet/--verbose select explicitly. Hosts using
+// compileCazzillo() default to normal; the studio asks for quiet.
+export type CompilerLogLevel = "quiet" | "normal" | "verbose";
+let compilerLogLevel: CompilerLogLevel = "verbose";
+function verboseLogging(): boolean {
+    return compilerLogLevel === "verbose";
+}
 //const CTX_PAGE = 159; // 9F00 - 9FFF last page of basic
 
 type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print" | "prin" | "emit" | "not" |
@@ -11097,8 +11114,10 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     block.childs.push(newCall);
     checkForUnusedCode(astProgram);
 
-    console.log("------------------------");
-    console.log(tokenToString(astProgram));
+    if (verboseLogging()) {
+        console.log("------------------------");
+        console.log(tokenToString(astProgram));
+    }
 
     buildLinks(astProgram, undefined);
     let returnedWords: MacroExpansionWord[];
@@ -11242,9 +11261,11 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
             token.sourceTxt = token.type === "set_word" ? alias + ":" : alias;
         }
     }
-    const callStr = (macroCall.txt + " " + macroCall.childs.map(t => tokenToString(t)).join(" ")).trim();
-    const expandStr = tokens.map(token => tokenToString(token)).join(" ");
-    console.log(`macro ${callStr} expanded as ${expandStr}`);
+    if (verboseLogging()) {
+        const callStr = (macroCall.txt + " " + macroCall.childs.map(t => tokenToString(t)).join(" ")).trim();
+        const expandStr = tokens.map(token => tokenToString(token)).join(" ");
+        console.log(`macro ${callStr} expanded as ${expandStr}`);
+    }
     const ast = groupSequence(macroCall.loc.filename, tokens, vocabulary, macroCall.context);
     return ast.childs;
 }
@@ -12210,7 +12231,7 @@ function setStructDefinition(token: Token) {
     };
     token.context.varsDefinition[name] = structDef;
     refreshDefinitionAliases(token.context, name);
-    console.log("created struct word " + name);
+    if (verboseLogging()) console.log("created struct word " + name);
 }
 
 type ReturnParseBlock = {
@@ -15429,6 +15450,7 @@ function addIndent(code: Assembly) {
 }
 
 function dumpProgram(program: AST) {
+    if (!verboseLogging()) return;
     console.log(`Token listing:`);
     for (let i = 0; i < program.length; i++) {
         const token = program[i];
@@ -15438,6 +15460,7 @@ function dumpProgram(program: AST) {
 }
 
 function dumpAst(ast: AST | Token, prefix = "") {
+    if (!verboseLogging()) return;
 
     // const getVarsInContext = (context: Context | undefined) => {
     //     if (context === undefined) return "Context undefined";
@@ -15501,18 +15524,18 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
             || token.type === "array_block"
             || token.type === "prog") {
 
-            console.log("Traversing " + token.sourceTxt);
+            if (verboseLogging()) console.log("Traversing " + token.sourceTxt);
             const varDefs = context.varsDefinition;
             for (const key of Object.keys(varDefs)) {
                 if (isDefinitionAlias(context, key)) continue;
                 const varDef = varDefs[key];
-                console.log(`${key}  ${varDef.type}`)
+                if (verboseLogging()) console.log(`${key}  ${varDef.type}`)
                 if (varDef.type === "function") {
                     const size = sizeOfValueType(context, "addr", target, true, 1);
                     for (let i = 0; i < varDef.signatures.length; i++) {
                         if (varDef.signatures[i].address === -1) {
                             varDef.signatures[i].address = address;
-                            console.log(`Computed the address of ${key}, size ${size} address: ${address}`);
+                            if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${address}`);
                             address += size;
                         }
                     }
@@ -15520,7 +15543,7 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
                     if (varDef.address === -1) {
                         varDef.address = address;
                         const size = sizeOfValueType(context, varDef.out, target, true, 1);
-                        console.log(`Computed the address of ${key}, size ${size} address: ${address}`);
+                        if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${address}`);
                         address += size;
                     }
                 }
@@ -16147,6 +16170,8 @@ function usage() {
     console.log("        <filename> must have .cazz extension");
     console.log("        [--zp-registers] experimental zero-page register code generation (c64)");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
+    console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
+    console.log("        [--verbose] full compiler tracing (the default)");
 }
 
 // SIM
@@ -16430,7 +16455,7 @@ function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvir
         //     console.log("vardef offset of i", vardef?.offset);
         // }
 
-        if (debug) console.log(`--- ${humanReadableToken(simEnv.pc.type)}  ${simEnv.pc.sourceTxt}`);
+        if (debug && verboseLogging()) console.log(`--- ${humanReadableToken(simEnv.pc.type)}  ${simEnv.pc.sourceTxt}`);
 
 
         if (!returnedFromChilds) {
@@ -16463,8 +16488,8 @@ function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvir
         // execute child only if the current instruction is not a literal (could be a word literal with childs)
         if (returnedFromChilds || simEnv.pc.childs.length === 0 || simEnv.pc.type === "literal") {
             const jumpInstruction = interpretToken(simEnv.pc);
-            console.log(`After executing ${humanReadableToken(simEnv.pc.type)} ${simEnv.pc.sourceTxt}`, "Stack", simEnv.dataStack);
-            if (debug) {
+            if (verboseLogging()) console.log(`After executing ${humanReadableToken(simEnv.pc.type)} ${simEnv.pc.sourceTxt}`, "Stack", simEnv.dataStack);
+            if (debug && verboseLogging()) {
                 console.log("CTX", simEnv.ctxStack, "len:" + simEnv.ctxStack.length);
                 console.log("DATA", simEnv.dataStack, "len:" + simEnv.dataStack.length);
                 for (let i = 0; i < simEnv.heapTop; i += 8) {
@@ -16489,7 +16514,7 @@ function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvir
                 returnedFromChilds = nextToken();
             }
         } else {
-            console.log(`  goto the child of ${simEnv.pc.sourceTxt} of type ${simEnv.pc.type}, which is ${simEnv.pc.childs[0].sourceTxt}`);
+            if (verboseLogging()) console.log(`  goto the child of ${simEnv.pc.sourceTxt} of type ${simEnv.pc.type}, which is ${simEnv.pc.childs[0].sourceTxt}`);
 
             simEnv.pc = simEnv.pc.childs[0];
         }
@@ -16547,7 +16572,7 @@ async function executeShellCommand(cmd: string, args: string[] = []) {
         stdout: "piped",
         stderr: "piped"
     });
-    console.log(cmd + " " + args.join(" "));
+    if (compilerLogLevel !== "quiet") console.log(cmd + " " + args.join(" "));
     const ret = await command.output();
     if (!ret.success) {
         // dasm writes its errors to stdout, not stderr: report
@@ -16592,8 +16617,12 @@ async function main() {
             zpRegistersEnabled = true;
         } else if (option === "--alloc-report") {
             allocReportEnabled = true;
+        } else if (option === "--quiet") {
+            compilerLogLevel = "quiet";
+        } else if (option === "--verbose") {
+            compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers' and '--alloc-report'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--alloc-report', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
@@ -16606,7 +16635,7 @@ async function main() {
     const basename = argFilename.substring(0, argFilename.lastIndexOf('.')) || argFilename;
     const filename = absoluteFileName(basename + ".cazz");
 
-    console.log("Cazzillo Lang: ", target);
+    if (compilerLogLevel !== "quiet") console.log("Cazzillo Lang: ", target);
 
     vocabulary = createVocabulary();
     const source = await readFile(filename);
@@ -16622,7 +16651,7 @@ async function main() {
     }
     dumpAst(astProgram);
 
-    console.log(tokenToString(astProgram));
+    if (verboseLogging()) console.log(tokenToString(astProgram));
 
     if (action === "sim" || action === "simdebug") {
         try {
@@ -16657,7 +16686,7 @@ async function main() {
         if (action === "run") {
             await executeShellCommand("x64", ["-silent", basename + ".prg"]);
         }
-        console.log("Done");
+        if (compilerLogLevel !== "quiet") console.log("Done");
     } else if (target === "freebsd") {
         const args = ["-f", "elf64", "-w-db-empty", basename + ".asm"];
         await executeShellCommand("nasm", args);
@@ -16695,6 +16724,7 @@ function resetCompilerState() {
     zpRegisterResultBodies = new Map<Token, Token>();
     zpRegisterVoidBodies = new Set<Token>();
     allocReportEnabled = false;
+    compilerLogLevel = "verbose";
     foreachSiteIndex = 0;
     gensymIndex = 0;
     macroExpansionIndex = 0;
@@ -16711,10 +16741,15 @@ export interface CompileCazzilloOptions {
     entry: string;
     target?: Target;
     zpRegisters?: boolean;
-    // The engine still has plenty of debug console.log calls (macro
-    // simulator tracing and friends). During a host compilation they are
-    // captured and forwarded here, one call per line; without onLog they
-    // are swallowed. Diagnostics proper come back as data either way.
+    // Compiler tracing level (default "normal"): at "verbose" the
+    // engine's AST dumps, macro-expansion tracing and simulator
+    // step tracing are emitted; below that they are not even
+    // formatted. The studio compiles at "quiet".
+    logLevel?: CompilerLogLevel;
+    // Whatever the engine still prints (simulator program output,
+    // error-ish notices) is captured and forwarded here, one call
+    // per line; without onLog it is swallowed. Diagnostics proper
+    // come back as data either way.
     onLog?: (line: string) => void;
 }
 
@@ -16726,6 +16761,7 @@ export interface CompileCazzilloResult {
 export async function compileCazzillo(options: CompileCazzilloOptions): Promise<CompileCazzilloResult> {
     const target: Target = options.target ?? "c64";
     resetCompilerState();
+    compilerLogLevel = options.logLevel ?? "normal";
     zpRegistersEnabled = options.zpRegisters ?? false;
     hostCwd = "";
     hostVirtualFiles = new Map();
@@ -16734,11 +16770,11 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     }
     hostDiagnostics = [];
     const savedConsole = { log: console.log, warn: console.warn, error: console.error };
-    const capture = (...args: unknown[]) => {
-        if (options.onLog) {
-            options.onLog(args.map(a => typeof a === "string" ? a : JSON.stringify(a) ?? String(a)).join(" "));
+    const capture = options.onLog
+        ? (...args: unknown[]) => {
+            options.onLog!(args.map(a => typeof a === "string" ? a : JSON.stringify(a) ?? String(a)).join(" "));
         }
-    };
+        : () => { };
     console.log = capture;
     console.warn = capture;
     console.error = capture;
