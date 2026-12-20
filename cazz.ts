@@ -24,6 +24,52 @@ const ZP_HOT_POOL_START = 0x94; // R8
 const ZP_HOT_POOL_SIZE = 12; // R8..R13, $94..$9F
 const ZP_HOT_SCORE_THRESHOLD = 10; // at least one access inside a loop
 let zpAllocationComments: string[] = [];
+// Zero-page EQU definitions for the C64 runtime. These are emitted in
+// the prelude, before any instruction that references them: if dasm
+// meets e.g. STA HEAPTOP before HEAPTOP is defined, it cannot tell the
+// operand is zero-page, sizes the instruction as absolute in the first
+// pass and as zero-page later, and every label after it shifts --
+// "Label mismatch" / "Branch out of range" on assemblers whose pass
+// iteration does not converge back (dasm 2.20.11, as in the browser
+// build, fails this way; 2.20.14 recovers). Defining them up front
+// makes the assembly single-pass-stable on any dasm version and does
+// not change the generated binary.
+const ZP_EQU_DEFINITIONS = [
+    "HEAPADD = $70", // USED IN ARRAY / STRUCT construction
+    "LEN = $72", // USED IN COPYMEM
+    "SAVE_X = $74", // used in EMIT
+    "SAVE_Y = $75", // used in EMIT and IN DIV
+    "CURX = $76",
+    "CURY = $77",
+    "CURSOR = $78",
+    "HEAPTOP = $7A",
+    "CTX_SP16 = $7C",
+    "AUX = $7D",
+    "SP16 = $7F",
+    "STACKACCESS = $0080",
+    "STACKBASE = $0000",
+    // Zero page map for the register backend:
+    // $70-$7F runtime scratch (above), $80-$81 TOS,
+    // $82-$83 NOS, $84-$93 temporaries R0-R7, $94-$9F hot pool R8-R13.
+    // $A0-$A2 stay untouched: KERNAL jiffy clock.
+    "TOS = $0080",
+    "NOS = $0082",
+    "R0 = $84",
+    "R1 = $86",
+    "R2 = $88",
+    "R3 = $8A",
+    "R4 = $8C",
+    "R5 = $8E",
+    "R6 = $90",
+    "R7 = $92",
+    "R8 = $94",
+    "R9 = $96",
+    "R10 = $98",
+    "R11 = $9A",
+    "R12 = $9C",
+    "R13 = $9E",
+    `CTX_STACKBASE = ${CTX_PAGE * 256}`,
+];
 // Function-call support in the register path: signatures that must
 // stay on the classic path (referenced as a value, reassigned,
 // recursive/cyclic, or with inline asm in the body), computed by
@@ -7025,41 +7071,8 @@ function createVocabulary(): Vocabulary {
                         "AUXMUL DS 2",
                         //"HEAPTOP DS 2",
                         "TEST_UPPER_BIT: BYTE $80",
-                        "HEAPADD = $70", // USED IN ARRAY / STRUCT construction
-                        "LEN = $72", // USED IN COPYMEM
-                        "SAVE_X = $74", // used in EMIT
-                        "SAVE_Y = $75", // used in EMIT and IN DIV
-                        "CURX = $76",
-                        "CURY = $77",
-                        "CURSOR = $78",
-                        "HEAPTOP = $7A",
-                        "CTX_SP16 = $7C",
-                        "AUX = $7D",
-                        "SP16 = $7F",
-                        "STACKACCESS = $0080",
-                        "STACKBASE = $0000",
-                        // Zero page map for the register backend:
-                        // $70-$7F runtime scratch (above), $80-$81 TOS,
-                        // $82-$83 NOS, $84-$93 temporaries R0-R7, $94-$9F hot pool R8-R13.
-                        // $A0-$A2 stay untouched: KERNAL jiffy clock.
-                        "TOS = $0080",
-                        "NOS = $0082",
-                        "R0 = $84",
-                        "R1 = $86",
-                        "R2 = $88",
-                        "R3 = $8A",
-                        "R4 = $8C",
-                        "R5 = $8E",
-                        "R6 = $90",
-                        "R7 = $92",
-                        "R8 = $94",
-                        "R9 = $96",
-                        "R10 = $98",
-                        "R11 = $9A",
-                        "R12 = $9C",
-                        "R13 = $9E",
-
-                        `CTX_STACKBASE = ${CTX_PAGE * 256}`,
+                        // Zero-page EQU definitions live in the prelude
+                        // (ZP_EQU_DEFINITIONS), before first use.
 
                         // FROMADD, TOADD, Y LENGHT
                         "COPYMEM:",
@@ -8065,6 +8078,7 @@ function createVocabulary(): Vocabulary {
             generatePreludeAsm: (_ast, target) => {
                 if (target === "c64") return [
                     "processor 6502 ; TEH BEAST",
+                    ...ZP_EQU_DEFINITIONS,
                     "ORG $0801 ; BASIC STARTS HERE",
                     "HEX 0C 08 0A 00 9E 20 32 30 36 34 00 00 00",
                     "ORG $0810 ; MY PROGRAM STARTS HERE",
@@ -9898,7 +9912,7 @@ function createVocabulary(): Vocabulary {
             out: () => "string",
             generateAsm: (token) => {
                 logError(token.loc, "typeof is  implemented only in sim mode");
-                Deno.exit();
+                exit();
             },
             sim: (simEnv, token) => {
                 const child = token.childs[0];
@@ -10107,7 +10121,48 @@ function createVocabulary(): Vocabulary {
     return voc;
 }
 
+// ---------------------------------------------------------------------------
+// Host interface (Cazzillo Studio spike)
+//
+// The compiler engine below is host-agnostic except for a handful of
+// touchpoints: reading source files (entry + includes), reporting errors,
+// and stopping on a fatal error. The Deno CLI (main, at the bottom) uses
+// the real filesystem and process exit. An embedding host (the browser
+// studio, running in a Web Worker) instead calls compileCazzillo() with
+// an in-memory virtual filesystem and receives diagnostics as data.
+//
+// While a host compilation is running, hostVirtualFiles/hostDiagnostics
+// are non-null and logError/exit/readFile/absoluteFileName route through
+// them. Outside a host compilation behaviour is exactly the CLI's.
+// ---------------------------------------------------------------------------
+
+export interface CazzilloDiagnostic {
+    filename: string;
+    row: number;
+    col: number;
+    message: string;
+    warning: boolean;
+}
+
+export class CazzilloCompileError extends Error {
+    diagnostics: CazzilloDiagnostic[];
+    constructor(diagnostics: CazzilloDiagnostic[]) {
+        const first = diagnostics.find(d => !d.warning);
+        super(first ? `${first.filename}:${first.row}:${first.col}: ${first.message}` : "compilation failed");
+        this.name = "CazzilloCompileError";
+        this.diagnostics = diagnostics;
+    }
+}
+
+let hostVirtualFiles: Map<string, string> | null = null;
+let hostDiagnostics: CazzilloDiagnostic[] | null = null;
+let hostCwd: string | null = null;
+
 function logError(loc: Location, msg: string, warning: boolean = false) {
+    if (hostDiagnostics !== null) {
+        hostDiagnostics.push({ filename: loc.filename, row: loc.row, col: loc.col, message: msg, warning });
+        return;
+    }
     const line = loc.filename in sourceCode ? sourceCode[loc.filename].split("\n")[loc.row - 1] : `<cannot retrieve the source line in file ${loc.filename}>`;
     console.log(line);
     console.log(" ".repeat(loc.col - 1) + `^ (row: ${loc.row} col: ${loc.col})`);
@@ -10119,6 +10174,9 @@ function logError(loc: Location, msg: string, warning: boolean = false) {
 }
 
 function exit(): never {
+    if (hostDiagnostics !== null) {
+        throw new CazzilloCompileError(hostDiagnostics);
+    }
     console.trace();
     Deno.exit(1);
 }
@@ -10148,7 +10206,10 @@ function identifyToken(vocabulary: Vocabulary, txt: string): { type: TokenType, 
 
 function absoluteFileName(path: string): string {
     path = path.trim();
-    if (path[0] !== "/") path = Deno.cwd() + "/" + path;
+    if (path[0] !== "/") {
+        const cwd = hostCwd ?? (typeof Deno !== "undefined" ? Deno.cwd() : "");
+        path = cwd + "/" + path;
+    }
 
     const parts = path.split("/").filter(part => part !== "" && part !== ".");
     for (let i = parts.length - 1; i >= 0; i--) {
@@ -10161,6 +10222,15 @@ function absoluteFileName(path: string): string {
 }
 
 async function readFile(filename: string): Promise<string> {
+    if (hostVirtualFiles !== null) {
+        const source = hostVirtualFiles.get(filename);
+        if (source === undefined) {
+            logError({ filename, row: 1, col: 1 }, `file not found in virtual filesystem: ${filename}`);
+            exit();
+        }
+        sourceCode[filename] = source;
+        return source;
+    }
     const source = await Deno.readTextFile(filename);
     sourceCode[filename] = source;
     return source;
@@ -16204,5 +16274,121 @@ async function main() {
     }
 }
 
-await main();
+// ---------------------------------------------------------------------------
+// Embedding API (Cazzillo Studio spike)
+//
+// compileCazzillo() runs the same pipeline as `cazz.ts c64 compile`, but
+// over an in-memory virtual filesystem: `files` maps paths ("/main.cazz",
+// "/lib/core.cazz", ...) to source text, `entry` is the program to compile
+// and include directives resolve against the same map, relative to the
+// virtual root. Returns the dasm assembly text plus any diagnostics
+// (warnings included); on a fatal error it throws CazzilloCompileError
+// carrying the diagnostics collected up to that point.
+//
+// The compiler keeps mutable global state (label/string/function indexes,
+// zp allocation, gensym and macro-expansion counters), so every call
+// resets it first. Callers that also need isolation from compile-time
+// macro execution (timeouts, crashes) should run each compilation in a
+// fresh worker/process, as the studio does.
+// ---------------------------------------------------------------------------
+
+function resetCompilerState() {
+    zpRegistersEnabled = false;
+    zpAllocationComments = [];
+    zpUnsafeSignatures = new Set<FunctionSignature>();
+    zpSpillSlotDefinitions = [];
+    zpRegisterResultBodies = new Map<Token, Token>();
+    zpRegisterVoidBodies = new Set<Token>();
+    allocReportEnabled = false;
+    foreachSiteIndex = 0;
+    gensymIndex = 0;
+    macroExpansionIndex = 0;
+    zpLabelIndex = 0;
+    foreachLabelIndex = 0;
+    labelIndex = 0;
+    stringTable = [];
+    functionIndex = 0;
+    sourceCode = {};
+}
+
+export interface CompileCazzilloOptions {
+    files: Record<string, string>;
+    entry: string;
+    target?: Target;
+    zpRegisters?: boolean;
+    // The engine still has plenty of debug console.log calls (macro
+    // simulator tracing and friends). During a host compilation they are
+    // captured and forwarded here, one call per line; without onLog they
+    // are swallowed. Diagnostics proper come back as data either way.
+    onLog?: (line: string) => void;
+}
+
+export interface CompileCazzilloResult {
+    asm: string;
+    diagnostics: CazzilloDiagnostic[];
+}
+
+export async function compileCazzillo(options: CompileCazzilloOptions): Promise<CompileCazzilloResult> {
+    const target: Target = options.target ?? "c64";
+    resetCompilerState();
+    zpRegistersEnabled = options.zpRegisters ?? false;
+    hostCwd = "";
+    hostVirtualFiles = new Map();
+    for (const [path, text] of Object.entries(options.files)) {
+        hostVirtualFiles.set(absoluteFileName(path), text);
+    }
+    hostDiagnostics = [];
+    const savedConsole = { log: console.log, warn: console.warn, error: console.error };
+    const capture = (...args: unknown[]) => {
+        if (options.onLog) {
+            options.onLog(args.map(a => typeof a === "string" ? a : JSON.stringify(a) ?? String(a)).join(" "));
+        }
+    };
+    console.log = capture;
+    console.warn = capture;
+    console.error = capture;
+    try {
+        const filename = absoluteFileName(options.entry);
+        vocabulary = createVocabulary();
+        const source = await readFile(filename);
+        const program = await tokenizer(source, filename, vocabulary);
+        const astProgram = await parse(vocabulary, program, filename);
+        checkForUnusedCode(astProgram);
+        buildLinks(astProgram, undefined);
+        assignAddressToLocalWords(astProgram, target);
+        if (zpRegistersEnabled && target === "c64") {
+            const analysis = analyzeAllocation(astProgram, target);
+            allocateHotVariables(analysis);
+            prepareZpFunctionCalls(astProgram);
+        }
+        const asm = compile(vocabulary, astProgram, target);
+        if (zpAllocationComments.length > 0) asm.unshift(...zpAllocationComments);
+        if (target === "c64") {
+            optimizeAsm(asm, target);
+            addIndent(asm);
+        }
+        return { asm: asm.join("\n"), diagnostics: hostDiagnostics };
+    } catch (e) {
+        if (e instanceof MacroCompileError) {
+            // Compile-time macro error / error word: report at its own
+            // location, like the CLI does for the simulator target.
+            logError(e.loc, e.message);
+            throw new CazzilloCompileError(hostDiagnostics);
+        }
+        throw e;
+    } finally {
+        console.log = savedConsole.log;
+        console.warn = savedConsole.warn;
+        console.error = savedConsole.error;
+        hostVirtualFiles = null;
+        hostDiagnostics = null;
+        hostCwd = null;
+    }
+}
+
+// Run the CLI only when executed directly under Deno; importing this
+// module (browser worker, tests) must not start main().
+if (typeof Deno !== "undefined" && import.meta.main) {
+    await main();
+}
 

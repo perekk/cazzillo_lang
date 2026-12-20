@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cazzillo Studio (spike)</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #1a1a2e; color: #e0e0e0; }
+  header { display: flex; gap: 1em; align-items: center; padding: 0.5em 1em; background: #16213e; }
+  header h1 { font-size: 1.1em; margin: 0; }
+  #version { color: #9db2d5; font-size: 0.85em; }
+  main { display: flex; gap: 0.5em; padding: 0.5em; align-items: flex-start; }
+  .left { flex: 1 1 55%; display: flex; flex-direction: column; gap: 0.5em; min-width: 0; }
+  .right { flex: 1 1 45%; }
+  textarea { width: 100%; height: 55vh; box-sizing: border-box; background: #0f0f1e; color: #d6e4ff;
+             border: 1px solid #334; font-family: ui-monospace, monospace; font-size: 13px; }
+  #console { background: #0a0a14; border: 1px solid #334; padding: 0.5em; height: 18vh; overflow: auto;
+             font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; margin: 0; }
+  #asm { max-height: 30vh; overflow: auto; font-size: 11px; background: #0a0a14; padding: 0.5em; }
+  iframe { width: 100%; aspect-ratio: 4 / 3; border: 1px solid #334; background: #000; }
+  button { font-size: 1em; padding: 0.3em 1.2em; cursor: pointer; }
+  a { color: #8ab4ff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cazzillo Studio</h1>
+  <span id="version">loading compiler info...</span>
+  <label><input type="checkbox" id="zp" checked> --zp-registers</label>
+  <button id="run">Run</button>
+  <a id="download" href="#" download="cazzillo.prg" hidden>download .prg</a>
+</header>
+<main>
+  <section class="left">
+    <textarea id="source" spellcheck="false"></textarea>
+    <pre id="console"></pre>
+    <details>
+      <summary>generated dasm assembly</summary>
+      <pre id="asm"></pre>
+    </details>
+  </section>
+  <section class="right">
+    <iframe id="emulator" title="Commodore 64 emulator (VICE x64sc via EmulatorJS)"
+            allow="autoplay; gamepad"></iframe>
+  </section>
+</main>
+<script type="module" src="main.js"></script>
+</body>
+</html>
