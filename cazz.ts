@@ -9923,6 +9923,25 @@ async function tokenizer(source: string, filename: string, vocabulary: Vocabular
         } else if (token.type === "lit_word") {
             txt = tokenText.substring(1);
         }
+        // Reserved __ prefix: user source may neither define
+        // nor reference a word starting with __, so gensym
+        // temporaries (__g1, ...) and compiler internals
+        // (__either, __foreach_*) cannot be written, guessed
+        // or captured by user code. Exempt are macro expansion
+        // pseudo-files (generated definitions and references
+        // pass through here) and lib/core.cazz, the system
+        // library file that legitimately mentions __either.
+        // String literals containing __ are not word mentions
+        // and stay legal.
+        const isWordMention = token.type === "word" || token.type === "lit_word" || token.type === "set_word"
+            || (token.type === "literal" && token.literalType?.[0] === "word");
+        const isExemptFile = filename.startsWith("macro_expanding_at_")
+            || filename.startsWith("macro_expanded_at_")
+            || filename.endsWith("/lib/core.cazz");
+        if (isWordMention && txt.startsWith("__") && !isExemptFile) {
+            logError(loc, `word '${txt}' starts with '__', which is reserved for compiler and macro-generated names`);
+            exit();
+        }
         const toPush = { type: token.type, txt, sourceTxt: tokenText, loc, internalValueType: token.literalType, childs: [] };
         ret.push(toPush);
         return toPush;
