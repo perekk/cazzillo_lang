@@ -694,6 +694,103 @@ console.log("smoke: fast-load exception fallback ok");
     );
 }
 
+// ---- Layer 2b: emulator.html fast load against a fake core ----
+//
+// The shipped emulator.html script runs in a vm with a stub
+// EmulatorJS instance that starts PAUSED (the iOS audio-resume
+// situation): loadProgram must resume it, enable unlimited
+// fast-forward + vsync off around the restart, restore both
+// afterwards, verify the program slice in a RAM snapshot, and
+// report the timing breakdown. The config assertions pin the
+// getCoreSettings workaround: without EJS_disableLocalStorage,
+// EmulatorJS 4.2.3 drops defaultOptions on a first visit and
+// vice_autostart=warp never reaches the core.
+{
+    const html = readFileSync(join(distDir, "emulator.html"), "utf8");
+    for (const needle of [
+        "EJS_disableLocalStorage = true",
+        'vice_autostart: "warp"',
+        "toggleFastForward",
+        "Click to resume",
+    ]) {
+        if (!html.includes(needle)) fail(`emulator.html missing ${needle}`);
+    }
+    const script = html.split("<script>")[1].split("</script>")[0];
+    const calls = [];
+    let frame = 100;
+    let polls = 0;
+    const prg = new Uint8Array(4096);
+    for (let i = 0; i < prg.length; i++) prg[i] = (i * 37 + 11) & 0xff;
+    const emulator = {
+        started: true,
+        paused: true,
+        fileName: "cazzillo program",
+        play() { calls.push("play"); this.paused = false; },
+        gameManager: {
+            FS: { writeFile(path, bytes) { calls.push(`write ${path} ${bytes.length}`); } },
+            setVariable(k, v) { calls.push(`setVariable ${k}=${v}`); },
+            restart() { calls.push("restart"); },
+            getState() {
+                polls++;
+                frame += 30;
+                // RAM snapshot: program appears from the 3rd poll.
+                const state = new Uint8Array(8192);
+                if (polls >= 3) state.set(prg.subarray(64, 512), 1000);
+                return state;
+            },
+            functions: {
+                getFrameNum: () => frame,
+                setFastForwardRatio: (r) => calls.push(`ffRatio ${r}`),
+                setVSync: (v) => calls.push(`vsync ${v}`),
+                toggleFastForward: (v) => calls.push(`ff ${v}`),
+            },
+        },
+    };
+    const sandbox = {
+        console, performance, setTimeout, clearTimeout, URLSearchParams,
+        location: { search: "?prewarm=1&prg=blob:x" },
+        document: {
+            body: {},
+            querySelectorAll: () => [],
+        },
+        MutationObserver: class { observe() {} },
+        parent: { postMessage() {} },
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(script, sandbox);
+    sandbox.EJS_emulator = emulator;
+    sandbox.EJS_onGameStart();
+    if (!sandbox.__cazzillo.ready) fail("emulator.html fast load not ready with stub core");
+    const result = await sandbox.__cazzillo.loadProgram(prg);
+    if (!result.verified) fail(`stub fast load not verified: ${JSON.stringify(result)}`);
+    for (const expected of [
+        "write /cazzillo program 4096",
+        "setVariable vice_autostart=warp",
+        "ffRatio 0", "vsync 0", "ff 1", "restart", "ff 0", "vsync 1",
+    ]) {
+        if (!calls.includes(expected)) {
+            fail(`stub fast load missing call ${expected}; calls: ${calls.join(", ")}`);
+        }
+    }
+    if (calls.indexOf("ff 1") > calls.indexOf("restart") ||
+        calls.indexOf("ff 0") < calls.indexOf("restart")) {
+        fail(`fast-forward not wrapped around restart: ${calls.join(", ")}`);
+    }
+    const t = result.timings || {};
+    if (!(t.polls >= 3) || t.writeMs === undefined ||
+        t.restartCallMs === undefined || t.verifiedMs === undefined ||
+        !(t.framesToVerified > 0)) {
+        fail(`stub fast load timings incomplete: ${JSON.stringify(t)}`);
+    }
+    console.log(
+        `smoke: emulator fast load ok (paused core resumed, unlimited ` +
+        `fast-forward around restart, verified in ${result.ms.toFixed(0)} ms, ` +
+        `${t.polls} polls, timings reported)`,
+    );
+}
+
 // ---- Layer 4: CodeMirror editor mounts in jsdom ----
 
 {

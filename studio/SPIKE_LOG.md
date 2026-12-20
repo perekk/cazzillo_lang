@@ -356,6 +356,64 @@ collapse persistence, Run auto-expanding the panel. Catalog still
 51 entries, plasma `.prg` md5 unchanged, `cazz.ts` untouched (no
 compiler suite needed).
 
+## 7. Fast load was not fast: diagnosis and fix
+
+Live desktop @ `5595944`: fast restart verified on every Run, no
+fallback, plasma/boxes/life sequence correct -- but loaded stayed
+1,787-1,895 ms warm, same as the old iframe reload. So the time
+was never (only) core decompression: it is VICE autostart itself.
+A restart power-cycles and autostarts at real speed: kernal boot,
+load and RUN typing are ~90 PAL frames, ~1.8 s of simulated time
+the host dutifully waits through.
+
+Why was `vice_autostart=warp` not helping? EmulatorJS 4.2.3
+`getCoreSettings()` drops `defaultOptions` entirely when
+localStorage exists but holds no saved settings yet (returns ""
+instead of the defaults), so on a first visit the warp option
+never reached the core. Fix: `EJS_disableLocalStorage = true`
+(defaults are then returned verbatim; studio settings do not need
+to persist), plus live `setVariable` calls before each restart,
+true drive emulation off / virtual device traps on so a .prg
+autostart injects through kernal traps, and RetroArch
+fast-forward at an unlimited ratio with vsync off wrapped around
+the restart, restored afterwards. Verification polls every 16 ms
+for early program slices (autostart injects in address order)
+with a first-byte candidate scan instead of a naive double loop
+over the snapshot. `loadProgram` now returns a timing breakdown
+(filesystem write, restart call, first frame, verified, polls,
+getState cost, frames to verified); `?debug=1` on the studio URL
+logs it per Run. Expected live desktop: loaded well under
+300 ms warm; the parent chat re-measures three consecutive Runs.
+
+iOS findings: fast load unverified there, classic fallback
+4.4-11.3 s, and the EmulatorJS "Click to resume Emulator" popup
+covering the screen. In 4.2.3 that popup's button has no click
+handler -- `checkStarted()` only polls the suspended audio
+context -- so tapping it could never resume anything.
+emulator.html now wires that button to resume the Emscripten
+audio contexts and play(), resumes audio from the Run chain, and
+re-plays a paused core while verifying, with the verify deadline
+raised to 8 s for slow iOS frame loops. Plasma with zp on died
+with "Out of memory" in the compiler worker on iPhone while
+classic compiled: the compiler heap measured locally is ~16 MB
+either way (plasma zp 1,353 ms / heapUsed 16.0 MB, classic
+1,532 ms / 14.0 MB, Deno), so the peak is whole-tab memory --
+CodeMirror + dasm + a resident prewarmed VICE core + worker.
+On iOS the emulator is therefore no longer prewarmed: the core
+loads on the first Run, after the compiler worker terminated;
+later Runs still take the fast path. A memory failure now also
+logs a clear suggestion to turn --zp-registers off. What remains
+to prove on the physical iPhone: fast load verified, resume
+popup dismissible, plasma zp compiling.
+
+Smoke gained layer 2b: the shipped emulator.html script runs
+against a stub core that starts paused (the iOS situation) and
+must resume it, wrap the restart in unlimited fast-forward,
+restore vsync/fast-forward, verify the slice and report timings;
+config assertions pin the disableLocalStorage workaround.
+Catalog still 51 entries, plasma .prg md5 unchanged, `cazz.ts`
+untouched.
+
 ## Sizes (minified, before gzip)
 
 | asset | bytes | gzip |
