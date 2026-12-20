@@ -323,5 +323,17 @@
     "source": "examples/89_C64_zp_unroll.cazz",
     "zpRegisters": false,
     "expectScreen": ["45", "10", "25", "3", "0", "780", "0 1 2 3 4 5 6"]
+  },
+  {
+    "name": "90-zp-byte-high",
+    "source": "examples/90_C64_zp_byte_high.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["44", "30", "1044", "Y", "N", "44", "99", "169"]
+  },
+  {
+    "name": "90-classic-stack-byte-high",
+    "source": "examples/90_C64_zp_byte_high.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["44", "30", "1044", "Y", "N", "44", "99", "169"]
   }
 ]

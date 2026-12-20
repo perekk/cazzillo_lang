@@ -12042,7 +12042,7 @@ let zpLabelIndex = 0;
 // R<reg+1>, materialising the selected boolean (0 or 1) in R<reg>.
 // High byte first, like the classic stack code, so the common
 // case where the high bytes differ decides in a few cycles.
-function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false): Assembly {
+function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, needHigh = true): Assembly {
     const truth = zpComparisonTruth(type)!;
     const id = zpLabelIndex++;
     const less = `zp_cmp_less_${id}`;
@@ -12071,8 +12071,7 @@ function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false):
         ...outcome(greater, truth.greater),
         `${done}:`,
         `STA R${reg}`,
-        "LDA #0",
-        `STA R${reg}+1`,
+        ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
     ];
 }
 
@@ -12757,7 +12756,7 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
 // return in registers leaves the result on the data stack as in
 // the classic convention (pair: address on top, length below,
 // popped in that order).
-function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly {
+function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh = true): Assembly {
     const widths = call.params.map(p => p.size === 4 ? 2 : 1);
     const offsets: number[] = [];
     let totalWidth = 0;
@@ -12780,7 +12779,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly 
             ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
             : call.params[i].kind === "struct"
                 ? compileStructExprToZpRegister(ast.childs[i], stageReg)
-                : compileExprToZpRegister(ast.childs[i], stageReg)));
+                : compileExprToZpRegister(ast.childs[i], stageReg, call.params[i].size === 2)));
         if (argsLabel !== "") {
             asm.push(`; zp: stage argument ${i} in ${argsLabel}`);
             for (let k = 0; k < widths[i]; k++) {
@@ -12851,8 +12850,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly 
                 "; zp: result in R0, copy to destination register",
                 "LDA R0",
                 `STA R${reg}`,
-                "LDA R0+1",
-                `STA R${reg}+1`,
+                ...(needHigh ? ["LDA R0+1", `STA R${reg}+1`] : []),
             );
         }
     } else if (call.resultIsPair) {
@@ -12883,7 +12881,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly 
             );
         }
     }
-    if (!call.resultInRegister && !call.resultIsPair && !call.resultIsVoid) {
+    if (!call.resultInRegister && !call.resultIsPair && !call.resultIsVoid && needHigh) {
         asm.push(
             "LDA TOS",
             `STA R${reg}`,
@@ -12892,6 +12890,8 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly 
                 : ["LDA TOS+1"]),
             `STA R${reg}+1`,
         );
+    } else if (!call.resultInRegister && !call.resultIsPair && !call.resultIsVoid) {
+        asm.push("LDA TOS", `STA R${reg}`);
     }
     return asm;
 }
@@ -12984,25 +12984,34 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
     return [`; zp: unsupported pair expression ${ast.txt}`];
 }
 
-function compileExprToZpRegister(ast: Token, reg: number): Assembly {
+// needHigh=false means the consumer only reads the low byte of
+// the result (a byte variable store, a byte index, a poke value,
+// a byte operand): the high byte of R<reg> may be left garbage,
+// so byte loads and byte arithmetic skip the LDA #0 / STA R+1
+// zero extension, and the demand propagates into sub-expressions
+// whose low byte is all that matters. With needHigh=true the
+// register always holds the full zero-extended value.
+function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Assembly {
     if (ast.type === "block" && ast.childs.length === 1) {
-        return compileExprToZpRegister(ast.childs[0], reg);
+        return compileExprToZpRegister(ast.childs[0], reg, needHigh);
     }
     const variable = zpScalarVariable(ast);
     if (variable !== undefined) {
         // Direct load from the fixed address into the register,
-        // zero extending byte variables. No data stack involved.
+        // zero extending byte variables when the high byte is
+        // wanted. No data stack involved.
         return [
             `; zp: load variable ${ast.txt} at ${variable.address} into R${reg}`,
             `LDA ${variable.address}`,
             `STA R${reg}`,
-            variable.size === 2 ? `LDA ${variable.address + 1}` : "LDA #0",
-            `STA R${reg}+1`,
+            ...(variable.size === 2
+                ? (needHigh ? [`LDA ${variable.address + 1}`, `STA R${reg}+1`] : [])
+                : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
         ];
     }
     const call = zpFunctionCall(ast);
     if (call !== undefined && !call.resultIsPair) {
-        return compileZpCall(ast, call, reg);
+        return compileZpCall(ast, call, reg, needHigh);
     }
     if (ast.type === "arrow") {
         const field = zpStructField(ast)!;
@@ -13018,8 +13027,8 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             "LDA (TOS),Y",
             `STA R${reg}`,
             ...(size === 2
-                ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`]
-                : ["LDA #0", `STA R${reg}+1`]),
+                ? (needHigh ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`] : [])
+                : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
         ];
     }
     if (ast.type === "lenght") {
@@ -13028,8 +13037,7 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             `; zp: length is the second half of the pair in R${reg + 1}`,
             `LDA R${reg + 1}`,
             `STA R${reg}`,
-            `LDA R${reg + 1}+1`,
-            `STA R${reg}+1`,
+            ...(needHigh ? [`LDA R${reg + 1}+1`, `STA R${reg}+1`] : []),
         ];
     }
     if (ast.type === "literal") {
@@ -13040,15 +13048,15 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             `; zp: load literal ${ast.txt} into R${reg}`,
             `LDA #${lsb}`,
             `STA R${reg}`,
-            `LDA #${msb}`,
-            `STA R${reg}+1`,
+            ...(needHigh ? [`LDA #${msb}`, `STA R${reg}+1`] : []),
         ];
     }
     if (zpComparisonTruth(ast.type) !== undefined) {
+        const byteOperands = zpIsByteExpr(ast.childs[0]) && zpIsByteExpr(ast.childs[1]);
         return [
-            ...compileExprToZpRegister(ast.childs[0], reg),
-            ...compileExprToZpRegister(ast.childs[1], reg + 1),
-            ...zpCompareToBoolAsm(reg, ast.type, zpIsByteExpr(ast.childs[0]) && zpIsByteExpr(ast.childs[1])),
+            ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1, !byteOperands),
+            ...zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh),
         ];
     }
     if (ast.type === "not") {
@@ -13057,26 +13065,23 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         // negation, and the same byte/number arithmetic.
         if (ast.out === "number") {
             return [
-                ...compileExprToZpRegister(ast.childs[0], reg),
+                ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
                 `; zp: not R${reg} as 1 - R${reg}, wrap modulo 65536`,
                 "SEC",
                 "LDA #1",
                 `SBC R${reg}`,
                 `STA R${reg}`,
-                "LDA #0",
-                `SBC R${reg}+1`,
-                `STA R${reg}+1`,
+                ...(needHigh ? ["LDA #0", `SBC R${reg}+1`, `STA R${reg}+1`] : []),
             ];
         }
         return [
-            ...compileExprToZpRegister(ast.childs[0], reg),
+            ...compileExprToZpRegister(ast.childs[0], reg, false),
             `; zp: not R${reg} as 1 - R${reg}, wrap modulo 256`,
             "SEC",
             "LDA #1",
             `SBC R${reg}`,
             `STA R${reg}`,
-            "LDA #0",
-            `STA R${reg}+1`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
     if (ast.type === "and" || ast.type === "or") {
@@ -13086,8 +13091,8 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         const zero = `zp_logic_zero_${id}`;
         const done = `zp_logic_done_${id}`;
         return [
-            ...compileExprToZpRegister(ast.childs[0], reg),
-            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            ...compileExprToZpRegister(ast.childs[0], reg, false),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1, false),
             `; zp: R${reg} ${ast.type} R${reg + 1} into R${reg}, normalised to 0/1`,
             `LDA R${reg}`,
             `${ast.type === "and" ? "AND" : "ORA"} R${reg + 1}`,
@@ -13098,8 +13103,7 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             "LDA #0",
             `${done}:`,
             `STA R${reg}`,
-            "LDA #0",
-            `STA R${reg}+1`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
     const mult = zpMultConstant(ast);
@@ -13160,14 +13164,14 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             // Byte index: LDA (base),Y with the index in Y, no
             // scaling and no element-address addition.
             return [
-                ...compileExprToZpRegister(ast.childs[1], reg),
+                ...compileExprToZpRegister(ast.childs[1], reg, false),
                 `; zp: ${ast.childs[0].txt} at byte index in R${reg}, element size ${array.elementSize}, LDA (TOS),Y`,
                 ...zpByteIndexBaseAsm(reg, array),
                 "LDA (TOS),Y",
                 `STA R${reg}`,
                 ...(array.elementSize === 2
-                    ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`]
-                    : ["LDA #0", `STA R${reg}+1`]),
+                    ? (needHigh ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`] : [])
+                    : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
             ];
         }
         return [
@@ -13179,8 +13183,8 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             "LDA (TOS),Y",
             `STA R${reg}`,
             ...(array.elementSize === 2
-                ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`]
-                : ["LDA #0", `STA R${reg}+1`]),
+                ? (needHigh ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`] : [])
+                : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
         ];
     }
     if (ast.type === "peek") {
@@ -13194,21 +13198,21 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             "LDY #0",
             "LDA (TOS),Y",
             `STA R${reg}`,
-            "LDA #0",
-            `STA R${reg}+1`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
     if (ast.type === "cast_number") {
         // Transparent: the register already holds the byte
-        // zero-extended to 16 bits.
-        return compileExprToZpRegister(ast.childs[0], reg);
+        // zero-extended to 16 bits when the high byte is wanted.
+        return compileExprToZpRegister(ast.childs[0], reg, needHigh);
     }
     if (ast.type === "cast_byte") {
-        // Truncate to a byte, like the simulator's mask: the value
-        // is already in the register, only the high byte goes.
+        // Truncate to a byte, like the simulator's mask: only the
+        // low byte of the operand matters, and the high byte is
+        // cleared only when a consumer wants it.
         return [
-            ...compileExprToZpRegister(ast.childs[0], reg),
-            ...(ast.childs[0].out === "byte" ? [] : ["LDA #0", `STA R${reg}+1`]),
+            ...compileExprToZpRegister(ast.childs[0], reg, false),
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
     if (ast.type === "div" || ast.type === "mod") {
@@ -13256,8 +13260,7 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
                         `; zp: remainder in R${reg + 2} is the result`,
                         `LDA R${reg + 2}`,
                         `STA R${reg}`,
-                        `LDA R${reg + 2}+1`,
-                        `STA R${reg}+1`,
+                        ...(needHigh ? [`LDA R${reg + 2}+1`, `STA R${reg}+1`] : []),
                     ]
                     : []),
             ];
@@ -13273,9 +13276,10 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
                     : shift >= 8 ? ["LDA #0", `STA R${reg}`]
                     : Array.from({ length: shift }, () => `LSR R${reg}`));
             return [
-                ...compileExprToZpRegister(ast.childs[0], reg),
+                ...compileExprToZpRegister(ast.childs[0], reg, false),
                 `; zp: byte R${reg} ${ast.type === "div" ? "/" : "%"} ${1 << shift} by ${ast.type === "div" ? "shift right" : "mask"}, no DIV16/MOD16`,
                 ...byteAsm,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
             ];
         }
         return [
@@ -13320,37 +13324,33 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             `BNE ${loop}`,
             `LDA R${reg + 2}`,
             `STA R${reg}`,
-            `LDA R${reg + 2}+1`,
-            `STA R${reg}+1`,
+            ...(needHigh ? [`LDA R${reg + 2}+1`, `STA R${reg}+1`] : []),
         ];
     }
     if (ast.type === "minus") {
         if (ast.out === "byte") {
             // Byte minus byte is a byte, wrapping modulo 256:
-            // subtract the low bytes, clear the high byte.
+            // subtract the low bytes only.
             return [
-                ...compileExprToZpRegister(ast.childs[0], reg),
-                ...compileExprToZpRegister(ast.childs[1], reg + 1),
+                ...compileExprToZpRegister(ast.childs[0], reg, false),
+                ...compileExprToZpRegister(ast.childs[1], reg + 1, false),
                 `; zp byte subtract R${reg + 1} from R${reg} into R${reg}, wrap modulo 256`,
                 "SEC",
                 `LDA R${reg}`,
                 `SBC R${reg + 1}`,
                 `STA R${reg}`,
-                "LDA #0",
-                `STA R${reg}+1`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
             ];
         }
         return [
-            ...compileExprToZpRegister(ast.childs[0], reg),
-            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1, needHigh),
             `; zp subtract R${reg + 1} from R${reg} into R${reg}`,
             "SEC",
             `LDA R${reg}`,
             `SBC R${reg + 1}`,
             `STA R${reg}`,
-            `LDA R${reg}+1`,
-            `SBC R${reg + 1}+1`,
-            `STA R${reg}+1`,
+            ...(needHigh ? [`LDA R${reg}+1`, `SBC R${reg + 1}+1`, `STA R${reg}+1`] : []),
         ];
     }
     // plus: left operand in R<reg>, right operand in R<reg+1>,
@@ -13359,28 +13359,25 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
     // clear the high byte, no promotion to number.
     if (ast.out === "byte") {
         return [
-            ...compileExprToZpRegister(ast.childs[0], reg),
-            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            ...compileExprToZpRegister(ast.childs[0], reg, false),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1, false),
             `; zp byte add R${reg} plus R${reg + 1} into R${reg}, wrap modulo 256`,
             "CLC",
             `LDA R${reg}`,
             `ADC R${reg + 1}`,
             `STA R${reg}`,
-            "LDA #0",
-            `STA R${reg}+1`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
     return [
-        ...compileExprToZpRegister(ast.childs[0], reg),
-        ...compileExprToZpRegister(ast.childs[1], reg + 1),
+        ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+        ...compileExprToZpRegister(ast.childs[1], reg + 1, needHigh),
         `; zp add R${reg} plus R${reg + 1} into R${reg}`,
         "CLC",
         `LDA R${reg}`,
         `ADC R${reg + 1}`,
         `STA R${reg}`,
-        `LDA R${reg}+1`,
-        `ADC R${reg + 1}+1`,
-        `STA R${reg}+1`,
+        ...(needHigh ? [`LDA R${reg}+1`, `ADC R${reg + 1}+1`, `STA R${reg}+1`] : []),
     ];
 }
 
@@ -13391,7 +13388,7 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     const ret: Assembly = [
         `; zp-registers: ${ast.txt} of a register expression, no 16-bit stack`,
-        ...compileExprToZpRegister(ast.childs[0], 0),
+        ...compileExprToZpRegister(ast.childs[0], 0, ast.childs[0].out !== "bool"),
     ];
     if (ast.childs[0].out === "bool") {
         // Booleans print as Y/N, exactly like the classic path.
@@ -13477,7 +13474,7 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     const ret: Assembly = [
         `; zp-registers: assignment to ${ast.txt} from a register expression, no 16-bit stack`,
-        ...compileExprToZpRegister(ast.childs[0], 0),
+        ...compileExprToZpRegister(ast.childs[0], 0, variable.size === 2),
         `; zp: store R0 into variable ${ast.txt} at ${variable.address}`,
         "LDA R0",
         `STA ${variable.address}`,
@@ -13510,8 +13507,8 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
         // cannot clobber them, and R0 survives the setup.
         return [
             `; zp-registers: change ${ast.childs[0].txt} element at byte index, STA (TOS),Y, no 16-bit stack`,
-            ...compileExprToZpRegister(ast.childs[2], 0),
-            ...compileExprToZpRegister(ast.childs[1], 1),
+            ...compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2),
+            ...compileExprToZpRegister(ast.childs[1], 1, false),
             ...zpByteIndexBaseAsm(1, array),
             "LDA R0",
             "STA (TOS),Y",
@@ -13520,7 +13517,7 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
     }
     return [
         `; zp-registers: change ${ast.childs[0].txt} element, no 16-bit stack`,
-        ...compileExprToZpRegister(ast.childs[2], 0),
+        ...compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2),
         ...compileExprToZpRegister(ast.childs[1], 1),
         ...zpScaleIndexAsm(1, array.elementSize),
         ...zpElementPointerAsm(1, array.address),
@@ -13543,7 +13540,7 @@ function compilePokeZpRegister(ast: Token): Assembly | undefined {
     if (Math.max(valueNeeded, 1 + addressNeeded) > ZP_REGISTER_COUNT) return undefined;
     return [
         "; zp-registers: poke from register expressions, no 16-bit stack",
-        ...compileExprToZpRegister(ast.childs[1], 0),
+        ...compileExprToZpRegister(ast.childs[1], 0, false),
         ...compileExprToZpRegister(ast.childs[0], 1),
         "LDA R1",
         "STA TOS",
@@ -13587,7 +13584,7 @@ function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     return [
         `; zp-registers: ${ast.childs[0].txt} -> ${ast.childs[1].txt}: from a register expression, no 16-bit stack`,
-        ...compileExprToZpRegister(ast.childs[2], 0),
+        ...compileExprToZpRegister(ast.childs[2], 0, field.type === "number"),
         `LDA ${structVariable.address}`,
         "STA TOS",
         `LDA ${structVariable.address + 1}`,
@@ -13647,9 +13644,10 @@ function compileZpBoolBranch(condition: Token, body: string, end: string): Assem
             return compileZpBoolBranch(condition.childs[0], end, body);
         }
         if (zpComparisonTruth(condition.type) !== undefined && condition.childs.length === 2) {
+            const byteOperands = zpIsByteExpr(condition.childs[0]) && zpIsByteExpr(condition.childs[1]);
             return [
-                ...compileExprToZpRegister(condition.childs[0], 0),
-                ...compileExprToZpRegister(condition.childs[1], 1),
+                ...compileExprToZpRegister(condition.childs[0], 0, !byteOperands),
+                ...compileExprToZpRegister(condition.childs[1], 1, !byteOperands),
                 ...zpCompareBranchAsm(0, condition.type, false, body, end,
                     zpIsByteExpr(condition.childs[0]) && zpIsByteExpr(condition.childs[1])),
             ];
@@ -13657,7 +13655,7 @@ function compileZpBoolBranch(condition: Token, body: string, end: string): Assem
     }
     const trampoline = `zp_logic_true_${zpLabelIndex++}`;
     return [
-        ...compileExprToZpRegister(condition, 0),
+        ...compileExprToZpRegister(condition, 0, false),
         "LDA R0",
         // Branch over jumps, not straight to body or end: both
         // can exceed the 6502 branch range (a not swaps them, an
@@ -13746,11 +13744,10 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
         const ret: Assembly = [
             `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} unrolled by ${unroll.factor}, remainder loop after`,
             `${start}:`,
-            ...compileExprToZpRegister(unroll.varToken, 0),
+            ...compileExprToZpRegister(unroll.varToken, 0, unroll.varToken.out !== "byte"),
             `LDA #${guard & 255}`,
             "STA R1",
-            `LDA #${(guard >> 8) & 255}`,
-            "STA R1+1",
+            ...(unroll.varToken.out === "byte" ? [] : [`LDA #${(guard >> 8) & 255}`, "STA R1+1"]),
             ...zpCompareBranchAsm(0, "lt", false, body, end, unroll.varToken.out === "byte"),
             `${body}:`,
         ];
