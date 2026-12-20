@@ -467,5 +467,17 @@
     "source": "examples/102_C64_macro_splice_phase3.cazz",
     "zpRegisters": false,
     "expectScreen": ["140", "140", "14", "41", "7", "3", "2", "1", "99", "11", "1", "2", "3"]
+  },
+  {
+    "name": "103-zp-macro-clamp",
+    "source": "examples/103_C64_macro_clamp.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "15", "20", "10", "1", "50", "999", "2"]
+  },
+  {
+    "name": "103-classic-stack-macro-clamp",
+    "source": "examples/103_C64_macro_clamp.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "15", "20", "10", "1", "50", "999", "2"]
   }
 ]

@@ -1,0 +1,44 @@
+; clamp as a macro: the showcase for typed capture.
+; The three operands arrive unevaluated (array Word Number)
+; and are typechecked in the caller context, so a non-Number
+; operand is a signature error at the call site. The template
+; binds each operand once to a plain temporary (tmp, a, b),
+; so every operand is evaluated exactly once even though the
+; value is compared twice. Phase-2 hygiene renames those
+; template temporaries per expansion: a caller variable with
+; the same name, even referenced inside a captured operand,
+; is untouched, and nested expansions get distinct
+; temporaries. The splices {v}, {lo}, {hi} are structural,
+; so a captured expression keeps its subtree boundary with
+; no defensive brackets.
+; Same output on the classic path, the --zp-registers
+; path and the simulator.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/103_C64_macro_clamp.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/103_C64_macro_clamp.cazz --zp-registers
+
+include "lib/core.cazz"
+
+'clamp :['v array Word Number 'lo array Word Number 'hi array Word Number
+  '[ [ 'tmp {v} 'a {lo} 'b {hi}
+       either tmp < a [a] [either tmp > b [b] [tmp]] ] ]
+]
+
+; below, inside and above the range
+print clamp 5 10 20
+print clamp 15 10 20
+print clamp 25 10 20
+
+; the value operand is evaluated exactly once
+'count 0
+'bump :[count: count + 1 count]
+print clamp bump 10 20
+print count
+
+; the caller tmp is not the template tmp, even when the
+; captured operand references it
+'tmp 999
+print clamp tmp + 1 0 50
+print tmp
+
+; nested expansions have distinct temporaries
+print clamp [clamp 5 0 3] 1 2
