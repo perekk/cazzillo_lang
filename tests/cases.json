@@ -395,5 +395,17 @@
     "source": "examples/95_C64_macro_gensym.cazz",
     "zpRegisters": false,
     "expectScreen": ["5", "1", "9", "12", "10", "30", "1", "1", "2", "69", "10", "30", "20"]
+  },
+  {
+    "name": "96-zp-macro-comparisons",
+    "source": "examples/96_C64_macro_comparisons.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["YNYNYNYNYN", "Y", "Y", "Y", "N", "10", "3", "2", "N", "Y", "N", "Y", "1", "N", "2", "Y", "3"]
+  },
+  {
+    "name": "96-classic-stack-macro-comparisons",
+    "source": "examples/96_C64_macro_comparisons.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["YNYNYNYNYN", "Y", "Y", "Y", "N", "10", "3", "2", "N", "Y", "N", "Y", "1", "N", "2", "Y", "3"]
   }
 ]
