@@ -211,6 +211,19 @@ was verified end to end in a real browser (plasma compiles in
   site resolution. Life stays out of the menu pending a compiler
   fix decision; a local-variable rewrite compiles in both modes
   but would only mask the bug.
+  Update 2: the compiler fix landed. Root cause was in doMacro:
+  the set-word counted as a definition when building the macro
+  expansion program, so the parameter's default declaration was
+  suppressed and the assignment carried into the expansion
+  referenced an undeclared name. A set-word assigns, it does not
+  define; excluding it from the defined-names set restores the
+  declaration. Life 30/41 compile+assemble unmodified in both
+  modes (30 zp prg byte-identical to the pre-breakage build),
+  the original Caves pattern still fails definition-site
+  resolution, and example 104 is the permanent regression case
+  (=, <, either and a user capture macro after a parameter
+  assignment, in the test suite both modes). Life 30 and its
+  inline-asm variant 41 are demos in the menu (15 demos).
   A full local scan compiled+assembled all 106 example files then present in
   both modes (fresh subprocess each): 95/106 ok with zp, 97/106
   without; every catalog entry is in the ok set for its flag
