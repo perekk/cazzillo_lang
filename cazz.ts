@@ -420,6 +420,26 @@ function findSuitableSignature(tokenChilds: Array<Token>, signatures: Array<Func
                     continue;
                 }
 
+                // Expression capture: a macro parameter declared
+                // `array Word T` (T a value type, not any) captures
+                // the call-site expression unevaluated, as an array
+                // of words the macro splices with {param}. The
+                // expression is grouped and typechecked in the
+                // caller context and must return T; a mismatch is
+                // a signature error. A quoted block is accepted
+                // too: its contents are the captured expression,
+                // typechecked when the expansion is regrouped.
+                // (An actual array Word T value matches exactly in
+                // the first pass above and is passed as a value.)
+                if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any") {
+                    if (areTypesEqual(sign2[1], childOuputType)) {
+                        continue;
+                    }
+                    if (tokenChilds[j].type === "word_block") {
+                        continue;
+                    }
+                }
+
                 const childTokenType = tokenChilds[j].type;
                 if (areTypesEqual(currentSignatureType, ["array", ["word", "any"]]) && childTokenType === "block") {
                     continue;
@@ -10159,12 +10179,39 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
         const childOuputType = getReturnTypeOfAWord(child);
 
         if (currentSignatureType instanceof Array) {
-            if (isABlock(child)) {
+            const [sign1, sign2] = currentSignatureType;
+            if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any"
+                && !areTypesEqual(currentSignatureType, childOuputType)) {
+                // Expression capture (see findSuitableSignature):
+                // wrap the unevaluated expression in a word_block
+                // so the macro receives it as an array of words
+                // and splices it with {param}; it is not executed
+                // in the expansion program. Tokens are flattened
+                // so the macro can also inspect them one by one.
+                if (child.type === "word_block") {
+                    // already quoted: '[expr]
+                    child.out = currentSignatureType;
+                } else if (isABlock(child)) {
+                    child.childs = flattenTokens(structuredClone(child.childs) as AST);
+                    child.type = "word_block";
+                    child.out = currentSignatureType;
+                } else {
+                    functionCall.childs[i] = {
+                        type: "word_block",
+                        txt: "",
+                        sourceTxt: "'[",
+                        loc: child.loc,
+                        context: child.context,
+                        childs: flattenTokens([structuredClone(child) as Token]),
+                        out: currentSignatureType,
+                        position: "prefix",
+                    } as Token;
+                }
+            } else if (isABlock(child)) {
                 if (areTypesEqual(currentSignatureType, ["array", ["word", "any"]])) {
                     functionCall.childs[i].type = "word_block";
                 }
             } else {
-                const [sign1, sign2] = currentSignatureType;
                 if (sign1 === "word" && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
                     functionCall.childs[i].type = "literal";
                     functionCall.childs[i].out = ["word", childOuputType];
