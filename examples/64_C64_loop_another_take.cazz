@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 'loop :['var Word any 'n Word Number 'body array Word any priority 8
   '[ [ '{var} 0 while {var} < {n} [{body} inc {var}] ]]
 ]

@@ -1,0 +1,15 @@
+; Core library: words that used to be compiler vocabulary and
+; are now defined in Cazzillo itself. This file is deliberately
+; minimal and side-effect free (no structs, no globals), so a
+; program can include it just to get these words back without
+; importing the whole standard library: including lib/std.cazz
+; in a program that defines its own loop or asc changes overload
+; resolution (examples 64 and 57 break or change output), while
+; including this file cannot. lib/std.cazz includes this file,
+; so existing std/c64 users get these words as before.
+
+; NL: newline. A zero-parameter macro expanding to printing an
+; empty string (printing an empty string prints just the
+; newline). It used to be a compiler vocabulary word emitting
+; the newline directly on each target.
+'nl :[ '[print ""] ]

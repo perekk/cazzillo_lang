@@ -335,5 +335,17 @@
     "source": "examples/90_C64_zp_byte_high.cazz",
     "zpRegisters": false,
     "expectScreen": ["44", "30", "1044", "Y", "N", "44", "99", "169"]
+  },
+  {
+    "name": "91-zp-macro-nl",
+    "source": "examples/91_C64_macro_nl.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["A", "B", "0", "1", "2", "C"]
+  },
+  {
+    "name": "91-classic-stack-macro-nl",
+    "source": "examples/91_C64_macro_nl.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["A", "B", "0", "1", "2", "C"]
   }
 ]

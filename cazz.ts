@@ -48,7 +48,7 @@ let zpRegisterVoidBodies = new Set<Token>();
 let allocReportEnabled = false;
 //const CTX_PAGE = 159; // 9F00 - 9FFF last page of basic
 
-type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print" | "prin" | "emit" | "nl" | "not" |
+type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print" | "prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
@@ -3793,35 +3793,6 @@ function createVocabulary(): Vocabulary {
             sim: (simEnv, _token) => {
                 emit(simEnv, stackPop(simEnv));
             }
-        },
-        "nl": {
-            txt: "nl",
-            expectedArity: 0,
-            expectedArityOut: 0,
-            grabFromStack: false,
-            position: "prefix",
-            priority: 10,
-            userFunction: false,
-            ins: (_token) => [],
-            out: () => "void",
-            sim: (simEnv, _token) => {
-                emit(simEnv, 10);
-            },
-            generateAsm: (_token, target) => {
-                if (target === "c64") {
-                    return [
-                        "LDA #13",
-                        "JSR EMIT",
-                    ];
-                }
-                if (target === "freebsd") {
-                    return [
-                        "call print_lf",
-                    ]
-                }
-                console.log(`target system '${target}' unknown`);
-                exit();
-            },
         },
         "plus": {
             txt: "+",
