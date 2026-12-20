@@ -31,8 +31,23 @@ self.onmessage = async (event) => {
     // updates at most every 100 ms.
     let lastPhase = null;
     let lastSentAt = 0;
+    // Per-phase wall time, reported with the result so ?debug=1 can
+    // show where compilation time goes on a given browser/engine
+    // (Firefox once compiled the pure plasma demo ~16x slower than
+    // Chrome while assembling/loading matched; the phase split is
+    // what makes that diagnosable from a pasted console log).
+    const phaseMs = {};
+    let phaseStartedAt = started;
+    let currentPhase = null;
     const onProgress = (progress) => {
         const now = performance.now();
+        if (progress.phase !== currentPhase) {
+            if (currentPhase) {
+                phaseMs[currentPhase] = (phaseMs[currentPhase] || 0) + (now - phaseStartedAt);
+            }
+            currentPhase = progress.phase;
+            phaseStartedAt = now;
+        }
         if (progress.phase !== lastPhase || now - lastSentAt >= 100) {
             lastPhase = progress.phase;
             lastSentAt = now;
@@ -48,9 +63,13 @@ self.onmessage = async (event) => {
             logLevel: "quiet",
             onProgress,
         });
+        if (currentPhase) {
+            phaseMs[currentPhase] = (phaseMs[currentPhase] || 0) + (performance.now() - phaseStartedAt);
+        }
         self.postMessage({
             type: "result",
             ok: true,
+            phaseMs,
             asm: result.asm,
             diagnostics: result.diagnostics,
             ms: performance.now() - started,

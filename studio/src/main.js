@@ -495,6 +495,11 @@ async function run() {
             return;
         }
         log(`compiled in ${compiled.ms.toFixed(0)} ms (${compiled.asm.length} bytes of assembly)`);
+        if (DEBUG && compiled.phaseMs) {
+            const parts = Object.entries(compiled.phaseMs)
+                .map(([phase, ms]) => `${phase} ${ms.toFixed(0)} ms`);
+            log(`compile phase timings: ${parts.join(", ")}`);
+        }
         els.asm.textContent = compiled.asm;
         lastAsmUrl = setDownload(
             els.downloadAsm, lastAsmUrl,
