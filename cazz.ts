@@ -53,7 +53,7 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
-    "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "drop" | "asm" | "debug" |
+    "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
     "typeof" | "any" | "postfix" | "infix" | "prefix" | "priority"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
@@ -9350,34 +9350,6 @@ function createVocabulary(): Vocabulary {
                         "pop rax",
                         "syscall",
                         "push rax"
-                    ]
-                }
-                console.log(`target system '${target}' unknown`);
-                exit();
-            }
-        },
-        "drop": {
-            txt: "drop",
-            expectedArity: 1,
-            expectedArityOut: 0,
-            grabFromStack: false,
-            position: "prefix",
-            priority: 5,
-            userFunction: false,
-            ins: (token) => {
-                assertChildNumber(token, 1);
-                return [getReturnTypeOfAWord(token.childs[0])];
-            },
-            out: () => "void",
-            generateAsm: (_token, target) => {
-                if (target === "c64") {
-                    return [
-                        "JSR POP16",
-                    ]
-                }
-                if (target === "freebsd") {
-                    return [
-                        "pop rax",
                     ]
                 }
                 console.log(`target system '${target}' unknown`);

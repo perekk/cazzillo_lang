@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 def SYS_ioctl     54
 def SYS_nanosleep	240
 

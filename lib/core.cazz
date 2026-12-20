@@ -13,3 +13,18 @@
 ; newline). It used to be a compiler vocabulary word emitting
 ; the newline directly on each target.
 'nl :[ '[print ""] ]
+
+; DROP: evaluate a value and discard it. It used to be a
+; compiler vocabulary word popping one 16-bit stack slot, which
+; was only correct for scalars: dropping a string or array pair
+; left half the pair on the stack. As library functions the
+; overloads receive the value through the normal parameter
+; machinery, so the String overload discards the whole
+; address+length pair. There is no generic array or struct
+; overload (a parameter type cannot say "array of anything"),
+; so drop does not accept array or struct values; assign them
+; to a variable instead. Typical use: drop syscall3 ...
+'drop :['x Number ]
+'drop :['x Byte ]
+'drop :['x Bool ]
+'drop :['x String ]

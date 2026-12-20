@@ -1,0 +1,29 @@
+; drop as library functions. It used to be a compiler
+; vocabulary word popping one 16-bit stack slot; now
+; lib/core.cazz defines drop overloads for Number, Byte, Bool
+; and String that receive the value as a parameter and discard
+; it, so dropping a string discards the whole address+length
+; pair (the old primitive left half of it on the stack).
+; Same output on the classic path, the --zp-registers path
+; and the simulator. Programs using drop now include
+; lib/core.cazz (lib/std.cazz, lib/c64.cazz and
+; lib/freebsd.cazz pull it in already).
+; Compile: deno run --allow-all cazz.ts c64 compile examples/92_C64_macro_drop.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/92_C64_macro_drop.cazz --zp-registers
+
+include "lib/core.cazz"
+
+drop 42
+print 1
+drop 7 !<
+print 2
+drop 1 = 1
+print 3
+drop "HELLO"
+print 4
+'s "WORLD"
+drop s
+print 5
+'f :['n Number n * 2]
+drop f 21
+print 6
