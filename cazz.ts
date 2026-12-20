@@ -6609,6 +6609,7 @@ function createVocabulary(): Vocabulary {
             sim: (simEnv, _token) => {
                 const value = stackPop(simEnv);
                 const addr = stackPop(simEnv);
+                if (addr >= 0 && addr < SIM_MEMORY_MAX) ensureSimMemory(simEnv, addr + 1);
                 simEnv.memory[addr] = value;
             },
         },
@@ -6623,7 +6624,9 @@ function createVocabulary(): Vocabulary {
             ins: () => ["number"],
             out: () => "byte",
             sim: (simEnv, _token) => {
-                simEnv.dataStack.push(simEnv.memory[stackPop(simEnv)]);
+                const addr = stackPop(simEnv);
+                if (addr >= 0 && addr < SIM_MEMORY_MAX) ensureSimMemory(simEnv, addr + 1);
+                simEnv.dataStack.push(simEnv.memory[addr]);
             },
             generateAsm: (_token, target) => {
                 if (target === "c64") {
@@ -8353,13 +8356,21 @@ function createVocabulary(): Vocabulary {
                 simEnv.dataStack = [];
                 simEnv.ctxStack = [];
                 simEnv.retStack = [];
-                simEnv.memory = new Uint8Array(640 * 1024 * 1024);
+                simEnv.memory = new Uint8Array(SIM_MEMORY_INITIAL);
                 simEnv.heapTop = 0;
                 simEnv.vars = {};
 
-                for (let i = 0; i < stringTable.length; i++) {
-                    const addr = storeStringOnHeap(simEnv, stringTable[i]);
-                    simEnv.vars["str" + i] = addr;
+                // The string table image is cached and copied
+                // in one go: storing every string char by char
+                // on every macro expansion was most of the
+                // simulator cost (the table only grows during
+                // a compilation). Heap layout is unchanged.
+                const image = stringTableHeapImage();
+                ensureSimMemory(simEnv, image.bytes.length);
+                simEnv.memory.set(image.bytes);
+                simEnv.heapTop = image.bytes.length;
+                for (let i = 0; i < image.offsets.length; i++) {
+                    simEnv.vars["str" + i] = image.offsets[i];
                 }
             },
             sim: (_simEnv, _token) => {
@@ -16646,43 +16657,99 @@ function buildLinks(token: Token, parent: Token | undefined) {
 
 }
 
+// Simulator memory used to be a fresh 640 MB array on every
+// macro expansion (and again in the prog prelude): allocation
+// and GC of those arrays, plus re-storing the whole string
+// table char by char, was most of the simulator cost in
+// compile-time macro execution. Memory now starts small and
+// grows on demand up to the same 640 MB cap, so heap layout
+// and the out-of-memory limit are unchanged.
+const SIM_MEMORY_INITIAL = 64 * 1024;
+const SIM_MEMORY_MAX = 640 * 1024 * 1024;
+function ensureSimMemory(simEnv: SimEnvironment, end: number) {
+    if (end <= simEnv.memory.length) return;
+    if (end > SIM_MEMORY_MAX) {
+        logError(simEnv.pc!.loc, `'${simEnv.pc!.txt}' out of memory!`);
+        exit();
+    }
+    let size = Math.max(simEnv.memory.length * 2, SIM_MEMORY_INITIAL);
+    while (size < end) size *= 2;
+    const memory = new Uint8Array(Math.min(size, SIM_MEMORY_MAX));
+    memory.set(simEnv.memory);
+    simEnv.memory = memory;
+}
+
+// Cached heap image of the string table (bytes + offset of
+// each string), extended incrementally: within a compilation
+// the table only grows by appends, and resetCompilerState
+// replaces the array, which invalidates the cache by
+// identity. Layout matches storing each string in order,
+// empty strings occupying one byte.
+let stringTableImageCache: {
+    table: string[], count: number, bytes: Uint8Array, offsets: number[],
+} | undefined;
+function stringTableHeapImage(): { bytes: Uint8Array, offsets: number[] } {
+    let cache = stringTableImageCache;
+    if (cache === undefined || cache.table !== stringTable || cache.count > stringTable.length) {
+        cache = { table: stringTable, count: 0, bytes: new Uint8Array(0), offsets: [] };
+        stringTableImageCache = cache;
+    }
+    if (cache.count < stringTable.length) {
+        let total = cache.bytes.length;
+        for (let i = cache.count; i < stringTable.length; i++) {
+            cache.offsets.push(total);
+            total += Math.max(stringTable[i].length, 1);
+        }
+        const bytes = new Uint8Array(total);
+        bytes.set(cache.bytes);
+        for (let i = cache.count; i < stringTable.length; i++) {
+            const str = stringTable[i];
+            const offset = cache.offsets[i];
+            for (let j = 0; j < str.length; j++) bytes[offset + j] = str.charCodeAt(j);
+        }
+        cache.bytes = bytes;
+        cache.count = stringTable.length;
+    }
+    return cache;
+}
+
 function storeStringOnHeap(simEnv: SimEnvironment, str: string) {
     const ret = simEnv.heapTop;
     // Allocate at least one byte even for the empty string, so
     // every registered word owns its (address, length) key and
     // successive empty words do not share an address.
-    if (str.length === 0) simEnv.heapTop++;
-    //console.log(`store '${str}' on heap at ${ret}`);
+    ensureSimMemory(simEnv, ret + Math.max(str.length, 1));
     for (let i = 0; i < str.length; i++) {
-        simEnv.memory[simEnv.heapTop] = str.charCodeAt(i);
-        simEnv.heapTop++;
-        if (simEnv.heapTop >= simEnv.memory.length) {
-            logError(simEnv.pc!.loc, `'${simEnv.pc!.txt}' out of memory!`);
-            exit();
-        }
+        simEnv.memory[ret + i] = str.charCodeAt(i);
     }
+    simEnv.heapTop = ret + Math.max(str.length, 1);
     return ret;
 }
 
 function readStringFromHeap(simEnv: SimEnvironment, addr: number, len: number) {
+    // Reading never-written heap reads zeros, as it did when
+    // the whole 640 MB was allocated up front.
+    if (addr >= 0 && addr < SIM_MEMORY_MAX) {
+        ensureSimMemory(simEnv, Math.min(addr + len, SIM_MEMORY_MAX));
+    }
     return String.fromCharCode(...simEnv.memory.slice(addr, addr + len));
 }
 
 function storeNumberOnHeap(simEnv: SimEnvironment, num: number, address: number | undefined): number {
     let addr = address ?? simEnv.heapTop;
+    ensureSimMemory(simEnv, addr + 8);
     for (let i = 0; i < 8; i++) {
         simEnv.memory[addr + i] = num & 255;
         num = num >> 8;
-        if (addr + i >= simEnv.memory.length) {
-            logError(simEnv.pc!.loc, `'${simEnv.pc!.txt}' out of memory!`);
-            exit();
-        }
     }
     if (address === undefined) simEnv.heapTop = addr + 8;
     return addr;
 }
 
 function readNumberFromHeap(simEnv: SimEnvironment, addr: number): number {
+    if (addr >= 0 && addr < SIM_MEMORY_MAX) {
+        ensureSimMemory(simEnv, Math.min(addr + 8, SIM_MEMORY_MAX));
+    }
     let ret = 0;
     for (let i = 7; i >= 0; i--) {
         ret = (ret << 8) + simEnv.memory[addr + i];
@@ -16784,7 +16851,7 @@ function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvir
         dataStack: [],
         ctxStack: [],
         retStack: [],
-        memory: new Uint8Array(640 * 1024 * 1024),
+        memory: new Uint8Array(SIM_MEMORY_INITIAL),
         heapTop: 0,
         vars: {},
         pc: ast,
