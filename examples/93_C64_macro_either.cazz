@@ -41,6 +41,18 @@ print count
 ; NOTE duplication: the macro splices {e} twice, so the
 ; captured expression is evaluated twice; that is the macro
 ; author's responsibility, as with C macros.
-'twice :['e array Word Number '[{e} + {e}]]
+; NOTE splice boundaries: always bracket a spliced captured
+; expression, [{e}], when it lands inside another expression.
+; The expansion is re-tokenized flat and regrouped by
+; priority, so an unbracketed splice loses the captured
+; subtree boundary (twice g 3 + 4 would regroup wrongly).
+; Capture extent is set by priority: operators group before
+; the macro (default priority 10), so twice y + 4 captures
+; the whole y + 4, and twice g 3 + 4 captures g [3 + 4].
+'twice :['e array Word Number '[ [{e}] + [{e}] ]]
 print twice [3 + 4]
 print twice 21
+'y 3
+print twice y + 4
+'g :['n Number n * 10]
+print twice g 3 + 4

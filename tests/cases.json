@@ -364,12 +364,12 @@
     "name": "93-zp-macro-either",
     "source": "examples/93_C64_macro_either.cazz",
     "zpRegisters": true,
-    "expectScreen": ["222", "111", "69", "small", "YES", "NO", "10", "30", "first", "1", "14", "42"]
+    "expectScreen": ["222", "111", "69", "small", "YES", "NO", "10", "30", "first", "1", "14", "42", "14", "140"]
   },
   {
     "name": "93-classic-stack-macro-either",
     "source": "examples/93_C64_macro_either.cazz",
     "zpRegisters": false,
-    "expectScreen": ["222", "111", "69", "small", "YES", "NO", "10", "30", "first", "1", "14", "42"]
+    "expectScreen": ["222", "111", "69", "small", "YES", "NO", "10", "30", "first", "1", "14", "42", "14", "140"]
   }
 ]
