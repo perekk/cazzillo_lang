@@ -302,6 +302,60 @@ asserted in layer 1, phase lines + overlay + simulated emulator
 start + compile-error negative (diagnostic shown, no hanging
 status line) in layer 2.
 
+## 6. Fast program loading + resizable layout
+
+Measured live @ `52265b8`, plasma, same session: Run 1 loaded in
+1,956 ms (2,594 total), Run 2 in 1,813 ms (2,468), Run 3 in
+1,822 ms (2,417). Compilation and assembly together are ~0.5 s;
+the iframe reload + EmulatorJS/VICE restart is ~75% of every Run,
+warm cache included.
+
+**Fast path** (`emulator.html`, `window.__cazzillo.loadProgram`):
+keep the EmulatorJS instance alive, overwrite the program file in
+the core's Emscripten filesystem (`"/" + EJS_emulator.fileName`,
+here `/cazzillo program` from `EJS_gameName`), and restart the
+core via `gameManager.restart()`. This relies on pinned-version
+internals, not a documented API: VICE's `retro_reset()` triggers
+`emu_reset(0)` -- power cycle, then `autostart_autodetect()` on
+the same path, re-reading whatever bytes are in the filesystem --
+and the core option `vice_autostart=warp` (set via
+`EJS_defaultOptions`) makes that load run at warp speed. Because
+the mechanism is undocumented, `loadProgram` verifies the result
+before claiming success: it polls save-state snapshots for slices
+of the new `.prg` in C64 RAM (4 s deadline) and only then reports
+`verified`. The page logs `program running (loaded in X ms, ...
+fast restart)` on a verified load; an unverified load, an
+exception or a timeout logs the reason in English and falls back
+to the classic iframe reload, watchdog included. Expected live:
+loaded well under 300 ms from the second Run on (restart + warp
+autostart + one snapshot poll), total Run ~0.6-0.8 s; the parent
+chat verifies with three consecutive Runs after deploy, including
+demo changes (plasma -> boxes -> life) to prove no stale program.
+
+**Prewarm**: at page open the iframe loads a tiny idle program
+(`10 SYS 2064`, `JMP $0810`) and pauses on start -- no audio, no
+CPU burn -- so even the first Run takes the fast path once the
+core is up (`emulator ready (VICE x64sc preloaded; press Run)`).
+A Run pressed before prewarm finishes, or after a failed preload
+(20 s watchdog, explained in the console), uses the classic path.
+
+**Resizable layout**: draggable divider between editor and
+emulator (pointer + arrow keys, 25-80%), Hide/Show emulator
+button collapsing the panel for programming sessions, both
+persisted in `localStorage`. Collapsing is CSS only -- the iframe
+stays in the DOM with its `src` untouched, so the running program
+is preserved (its frame loop may pause while hidden) and resumes
+on restore; CodeMirror re-measures via `editor.refresh()`. Run
+auto-expands a collapsed panel, since a hidden iframe's paused
+frame loop would stall fast-load verification.
+
+Smoke layer 2 extended: prewarm start, fast load with exact `.prg`
+bytes and untouched iframe, unverified and throwing fast loads
+falling back to the classic reload, layout restore/drag/keyboard/
+collapse persistence, Run auto-expanding the panel. Catalog still
+51 entries, plasma `.prg` md5 unchanged, `cazz.ts` untouched (no
+compiler suite needed).
+
 ## Sizes (minified, before gzip)
 
 | asset | bytes | gzip |

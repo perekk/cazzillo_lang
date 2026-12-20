@@ -11,10 +11,13 @@
 //    dist/main.js in a vm context with NO Node globals (no process,
 //    no Buffer, no require) and stubbed document/window/fetch/Worker,
 //    then verify init completes (version stamp set, demo in the
-//    editor, menus populated, "studio ready" logged), menu loading
-//    honours the unsaved-changes confirm, and a simulated Run click
-//    goes through compile -> assemble -> prg/asm download Blobs ->
-//    emulator iframe src, with .prg bytes identical to layer 1.
+//    editor, menus populated, "studio ready" logged, emulator
+//    prewarm started), menu loading honours the unsaved-changes
+//    confirm, and simulated Run clicks go through compile ->
+//    assemble -> prg/asm download Blobs -> fast in-place program
+//    load into the live emulator instance (bytes identical to
+//    layer 1, iframe untouched), with the classic iframe reload
+//    as fallback when the fast load is unverified or throws.
 //    The CodeMirror chunk is made to fail in this layer, proving the
 //    textarea fallback keeps the page usable. This layer exists
 //    because the first published page was dead on arrival: the npm
@@ -229,6 +232,7 @@ console.log(`smoke: compiler ${vfs.branch} @ ${vfs.commit}`);
 // ---- Layer 2: dist/main.js init + Run without Node globals ----
 
 function makeElement(id) {
+    const classes = new Set();
     return {
         id,
         textContent: id === "version" ? "loading compiler info..." : "",
@@ -243,17 +247,44 @@ function makeElement(id) {
         scrollHeight: 0,
         children: [],
         listeners: {},
+        attrs: {},
+        style: {
+            setProperty(name, value) { this[name] = value; },
+        },
+        classList: {
+            toggle(name, force) {
+                if (force === undefined ? !classes.has(name) : force) classes.add(name);
+                else classes.delete(name);
+            },
+            contains(name) { return classes.has(name); },
+        },
         appendChild(child) { this.children.push(child); return child; },
         addEventListener(type, fn) { this.listeners[type] = fn; },
+        removeEventListener(type, fn) {
+            if (this.listeners[type] === fn) delete this.listeners[type];
+        },
+        setAttribute(name, value) { this.attrs[name] = value; },
+        setPointerCapture() {},
+        getBoundingClientRect() { return { left: 0, width: 1000 }; },
     };
 }
 const els = {};
 for (const id of [
     "editor", "source", "run", "zp", "console", "asm", "emulator", "emulator-status",
     "download", "download-asm", "version", "demo-menu", "example-menu", "current",
+    "layout", "divider", "toggle-emulator",
 ]) {
     els[id] = makeElement(id);
 }
+const fakeBody = makeElement("body");
+const fakeStorage = new Map([
+    // A returning user: wide editor, emulator panel collapsed.
+    ["cazzillo-studio-layout", JSON.stringify({ editorPercent: 65, emulatorCollapsed: true })],
+]);
+const fakeLocalStorage = {
+    getItem: (key) => fakeStorage.has(key) ? fakeStorage.get(key) : null,
+    setItem: (key, value) => { fakeStorage.set(key, String(value)); },
+};
 // The menus start with their placeholder option in index.html.
 els["demo-menu"].children.push({ value: "", textContent: "Choose a demo..." });
 els["example-menu"].children.push({ value: "", textContent: "Choose an example..." });
@@ -301,9 +332,11 @@ const pageSandbox = {
         revokeObjectURL: () => {},
     },
     document: {
+        body: fakeBody,
         getElementById: (id) => els[id],
         createElement: () => makeElement(""),
     },
+    localStorage: fakeLocalStorage,
     fetch: async (url) => {
         if (url === "vfs.json") return { json: async () => vfs };
         if (url === "examples.json") return { json: async () => ({ entries: catalog }) };
@@ -378,13 +411,93 @@ if (els.source.hidden) {
 }
 console.log(`smoke: page init ok without Node globals (version stamp, ${demoCount} demos + ${exampleCount} examples in menus, textarea fallback)`);
 
+// Emulator prewarm: init points the iframe at the idle program and
+// shows the loading overlay; the start callback marks the live
+// instance ready for fast in-place loads, without claiming a
+// program is running.
+if (!els.emulator.src.startsWith("emulator.html?prewarm=1&prg=") ||
+    !decodeURIComponent(els.emulator.src.split("prg=")[1]).startsWith("blob:")) {
+    fail(`emulator prewarm src not set: ${JSON.stringify(els.emulator.src)}`);
+}
+if (els["emulator-status"].hidden || els["emulator-status"].textContent !== "Loading emulator...") {
+    fail("emulator prewarm overlay not shown");
+}
+if (capturedBlobs.length !== 1 || capturedBlobs[0].parts[0][0] !== 0x01 ||
+    capturedBlobs[0].parts[0][1] !== 0x08) {
+    fail("prewarm idle program Blob missing or not a .prg at $0801");
+}
+const prewarmSrc = els.emulator.src;
+els.emulator.contentWindow = {};
+pageListeners.message({
+    data: { type: "cazzillo-emulator-started", prewarm: true },
+    source: els.emulator.contentWindow,
+});
+if (!pageSandbox.__studio.emulatorReady ||
+    !els.console.textContent.includes("emulator ready (VICE x64sc preloaded")) {
+    fail(`prewarm start not recorded as emulator ready; console:\n${els.console.textContent}`);
+}
+if (!els["emulator-status"].hidden) {
+    fail("emulator overlay still visible after prewarm start");
+}
+console.log("smoke: emulator prewarm ok (idle program, ready for fast load)");
+
+// Resizable layout: persisted width/collapsed state restored at
+// init, divider drag and keyboard resize, collapse toggling that
+// never touches the iframe src or the live emulator instance.
+if (pageSandbox.__studio.editorPercent !== 65 ||
+    pageSandbox.__studio.emulatorCollapsed !== true ||
+    els.layout.style["--editor-width"] !== "65%" ||
+    !fakeBody.classList.contains("emulator-collapsed") ||
+    els["toggle-emulator"].textContent !== "Show emulator") {
+    fail("persisted layout not restored at init");
+}
+els.divider.listeners.pointerdown({
+    preventDefault() {}, pointerId: 1, clientX: 400,
+});
+els.divider.listeners.pointermove({ clientX: 420 });
+els.divider.listeners.pointerup({});
+if (pageSandbox.__studio.editorPercent !== 42 ||
+    els.layout.style["--editor-width"] !== "42%" ||
+    JSON.parse(fakeStorage.get("cazzillo-studio-layout")).editorPercent !== 42) {
+    fail("divider drag did not resize and persist the editor width");
+}
+els.divider.listeners.keydown({ key: "ArrowRight", preventDefault() {} });
+if (pageSandbox.__studio.editorPercent !== 44) {
+    fail("divider keyboard resize did not apply");
+}
+els["toggle-emulator"].listeners.click();
+if (pageSandbox.__studio.emulatorCollapsed !== false ||
+    fakeBody.classList.contains("emulator-collapsed") ||
+    els["toggle-emulator"].textContent !== "Hide emulator" ||
+    els.emulator.src !== prewarmSrc ||
+    !pageSandbox.__studio.emulatorReady) {
+    fail("expanding the emulator panel disturbed the live instance");
+}
+els["toggle-emulator"].listeners.click();
+if (pageSandbox.__studio.emulatorCollapsed !== true ||
+    els.emulator.src !== prewarmSrc ||
+    JSON.parse(fakeStorage.get("cazzillo-studio-layout")).emulatorCollapsed !== true) {
+    fail("collapsing the emulator panel touched the iframe or did not persist");
+}
+console.log("smoke: resizable layout ok (persisted restore, divider drag/keys, collapse keeps instance)");
+// The Run below must auto-expand the collapsed panel: a hidden
+// iframe may have its frame loop paused, stalling verification.
+
 // Simulated Run click: compile in the (fake) worker, assemble with
-// the page's dasm, load the .prg Blob into the emulator iframe.
+// the page's dasm, then fast-load the .prg into the live emulator
+// instance -- iframe untouched, verified load logged with timing.
+let fastLoadBytes = null;
+els.emulator.contentWindow.__cazzillo = {
+    loadProgram: async (bytes) => {
+        fastLoadBytes = bytes;
+        return { verified: true, ms: 42 };
+    },
+};
 await els.run.listeners.click();
 for (const expected of [
     "compiled in ", "bytes of assembly",
     "assembled in ", "bytes .prg",
-    "loading program into the emulator...",
+    "program running (loaded in ", "fast restart",
 ]) {
     if (!els.console.textContent.includes(expected)) {
         fail(`Run console missing phase line ${JSON.stringify(expected)}; console:\n${els.console.textContent}`);
@@ -393,25 +506,14 @@ for (const expected of [
 if (/debug log lines|After executing|macro .* expanded as/.test(els.console.textContent)) {
     fail(`compiler debug output leaked into the studio console:\n${els.console.textContent}`);
 }
-if (els["emulator-status"].hidden || els["emulator-status"].textContent !== "Loading program...") {
-    fail("emulator loading overlay not shown while the program loads");
+if (els.emulator.src !== prewarmSrc) {
+    fail(`fast load touched the emulator iframe src: ${JSON.stringify(els.emulator.src)}`);
 }
-// The emulator page reports the actual start; the loading phase
-// and overlay must end then, with the phase timing logged.
-els.emulator.contentWindow = {};
-pageListeners.message({
-    data: { type: "cazzillo-emulator-started" },
-    source: els.emulator.contentWindow,
-});
-if (!els.console.textContent.includes("program running (loaded in ")) {
-    fail(`emulator start not logged with load timing; console:\n${els.console.textContent}`);
+if (pageSandbox.__studio.emulatorCollapsed !== false) {
+    fail("Run did not auto-expand the collapsed emulator panel");
 }
 if (!els["emulator-status"].hidden) {
-    fail("emulator loading overlay still visible after program start");
-}
-if (!els.emulator.src.startsWith("emulator.html?prg=") ||
-    !decodeURIComponent(els.emulator.src.slice("emulator.html?prg=".length)).startsWith("blob:")) {
-    fail(`emulator iframe src not set to the prg Blob URL: ${JSON.stringify(els.emulator.src)}`);
+    fail("emulator loading overlay still visible after fast program start");
 }
 if (els.download.hidden || els["download-asm"].hidden) {
     fail("download links still hidden after a successful Run");
@@ -420,19 +522,52 @@ if (els.download.download !== "plasma.prg" || els["download-asm"].download !== "
     fail(`download names not derived from current program: ` +
         `${JSON.stringify(els.download.download)}, ${JSON.stringify(els["download-asm"].download)}`);
 }
-if (capturedBlobs.length !== 2) {
-    fail(`expected asm + prg Blobs, got ${capturedBlobs.length}`);
+if (capturedBlobs.length !== 3) {
+    fail(`expected idle + asm + prg Blobs, got ${capturedBlobs.length}`);
 }
-const pageAsm = capturedBlobs[0].parts.join("");
+const pageAsm = capturedBlobs[1].parts.join("");
 if (pageAsm !== els.asm.textContent || !pageAsm.includes("processor 6502")) {
     fail("asm download Blob does not contain the generated assembly");
 }
-const pagePrg = Buffer.concat(capturedBlobs[1].parts.map((p) => Buffer.from(p)));
+const pagePrg = Buffer.concat(capturedBlobs[2].parts.map((p) => Buffer.from(p)));
 const pagePrgMd5 = createHash("md5").update(pagePrg).digest("hex");
 if (pagePrgMd5 !== prgMd5) {
     fail(`page Run .prg differs from layer 1: ${pagePrg.length} bytes md5 ${pagePrgMd5} vs ${prgMd5}`);
 }
-console.log(`smoke: page Run ok (compile -> dasm -> asm/prg Blobs -> emulator iframe, md5 ${pagePrgMd5})`);
+if (!fastLoadBytes ||
+    createHash("md5").update(Buffer.from(fastLoadBytes)).digest("hex") !== prgMd5) {
+    fail("fast load did not receive the exact .prg bytes");
+}
+console.log(`smoke: page Run ok (compile -> dasm -> asm/prg Blobs -> fast in-place load, md5 ${pagePrgMd5})`);
+
+// Fallback: an unverified fast load reloads the iframe the classic
+// way, with the reason in the console and the overlay up until the
+// emulator page reports the actual start.
+els.emulator.contentWindow.__cazzillo = {
+    loadProgram: async () => ({ verified: false, ms: 4000 }),
+};
+await els.run.listeners.click();
+if (!els.console.textContent.includes("fast program load not verified; reloading the emulator")) {
+    fail(`unverified fast load not reported; console:\n${els.console.textContent}`);
+}
+if (!els.emulator.src.startsWith("emulator.html?prg=") ||
+    !decodeURIComponent(els.emulator.src.slice("emulator.html?prg=".length)).startsWith("blob:")) {
+    fail(`fallback iframe src not set to the prg Blob URL: ${JSON.stringify(els.emulator.src)}`);
+}
+if (els["emulator-status"].hidden || els["emulator-status"].textContent !== "Loading program...") {
+    fail("emulator loading overlay not shown during fallback reload");
+}
+if (pageSandbox.__studio.emulatorReady) {
+    fail("emulator still marked ready during classic reload");
+}
+pageListeners.message({
+    data: { type: "cazzillo-emulator-started", prewarm: false },
+    source: els.emulator.contentWindow,
+});
+if (!pageSandbox.__studio.emulatorReady || !els["emulator-status"].hidden) {
+    fail("classic reload start did not restore emulator ready state");
+}
+console.log("smoke: fast-load fallback ok (unverified -> classic iframe reload -> ready)");
 
 // Menu loading: unsaved changes + confirm "no" keeps the editor and
 // restores the menu; confirm "yes" loads the entry and its zp flag,
@@ -452,7 +587,7 @@ if (els.source.value !== nQueens.source || els.zp.checked !== nQueens.zpRegister
     pageSandbox.__studio.currentEntry.id !== "n-queens") {
     fail("menu load did not install the selected example and its zp flag");
 }
-if (pageSandbox.__studio.runCount !== 1) {
+if (pageSandbox.__studio.runCount !== 2) {
     fail("menu load auto-ran the program; loading must not run");
 }
 console.log("smoke: menu load ok (confirm guard, zp flag applied, no auto-run)");
@@ -469,6 +604,27 @@ if (els.console.textContent.trimEnd().endsWith("...")) {
     fail(`status line left hanging after compile error; console:\n${els.console.textContent}`);
 }
 console.log("smoke: compile error ok (diagnostic shown, no hanging status line)");
+
+// Fallback on exception: a throwing fast load also reloads the
+// iframe classically instead of leaving the old program running.
+els.source.value = vfs.example;
+els.emulator.contentWindow.__cazzillo = {
+    loadProgram: async () => { throw new Error("simulated core failure"); },
+};
+const srcBeforeThrow = els.emulator.src;
+await els.run.listeners.click();
+if (!els.console.textContent.includes("fast program load failed (simulated core failure); reloading the emulator")) {
+    fail(`throwing fast load not reported; console:\n${els.console.textContent}`);
+}
+if (els.emulator.src === srcBeforeThrow ||
+    !els.emulator.src.startsWith("emulator.html?prg=")) {
+    fail(`throwing fast load did not fall back to iframe reload: ${JSON.stringify(els.emulator.src)}`);
+}
+pageListeners.message({
+    data: { type: "cazzillo-emulator-started", prewarm: false },
+    source: els.emulator.contentWindow,
+});
+console.log("smoke: fast-load exception fallback ok");
 
 // ---- Layer 3: every catalog entry compiles + assembles ----
 

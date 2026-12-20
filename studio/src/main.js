@@ -7,9 +7,14 @@
 //     -> dasm assembly text
 //     -> dasm (Emscripten build, npm package "dasm") in this thread
 //     -> .prg bytes
-//     -> Blob URL loaded into the EmulatorJS (VICE x64sc) iframe.
-// A second Run repeats the whole pipeline and resets the iframe src,
-// so the new program starts without a page refresh.
+//     -> loaded into the EmulatorJS (VICE x64sc) iframe.
+// The emulator is prewarmed at page open with a tiny idle program
+// and paused, so a Run can usually take the fast path: overwrite
+// the program file inside the live core and restart it (see
+// emulator.html), ~1.8 s of iframe reload + core decompression
+// saved per Run. If the fast load cannot be verified, the Run
+// falls back to resetting the iframe src with a fresh Blob URL,
+// which restarts the machine from scratch without a page refresh.
 //
 // Robustness rules learned from the first published page:
 // - dasm is loaded lazily on the first Run, never at import time: the
@@ -42,7 +47,63 @@ const els = {
     demoMenu: document.getElementById("demo-menu"),
     exampleMenu: document.getElementById("example-menu"),
     current: document.getElementById("current"),
+    layout: document.getElementById("layout"),
+    divider: document.getElementById("divider"),
+    toggleEmulator: document.getElementById("toggle-emulator"),
 };
+
+// Resizable layout: draggable divider between editor and emulator
+// plus a collapsible emulator panel for programming sessions where
+// the emulator only takes space. Both are pure CSS/DOM state --
+// collapsing never removes the iframe or touches its src, so the
+// running program survives (its frame loop may pause while hidden
+// and resumes on restore). Width and collapsed state persist in
+// localStorage; storage failures (private mode) are non-fatal.
+const LAYOUT_STORAGE_KEY = "cazzillo-studio-layout";
+let editorPercent = 55;
+let emulatorCollapsed = false;
+
+function persistLayout() {
+    try {
+        localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({
+            editorPercent,
+            emulatorCollapsed,
+        }));
+    } catch (e) { /* layout persistence is best-effort */ }
+}
+
+function applyLayout() {
+    els.layout.style.setProperty("--editor-width", editorPercent + "%");
+    document.body.classList.toggle("emulator-collapsed", emulatorCollapsed);
+    els.toggleEmulator.textContent = emulatorCollapsed ? "Show emulator" : "Hide emulator";
+    els.toggleEmulator.setAttribute("aria-expanded", emulatorCollapsed ? "false" : "true");
+    if (editor && typeof editor.refresh === "function") editor.refresh();
+}
+
+function setEditorPercent(percent) {
+    editorPercent = Math.min(80, Math.max(25, Math.round(percent)));
+    applyLayout();
+    persistLayout();
+}
+
+function setEmulatorCollapsed(collapsed) {
+    emulatorCollapsed = collapsed;
+    applyLayout();
+    persistLayout();
+}
+
+function restoreLayout() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY) || "null");
+        if (saved) {
+            if (typeof saved.editorPercent === "number") {
+                editorPercent = Math.min(80, Math.max(25, saved.editorPercent));
+            }
+            emulatorCollapsed = saved.emulatorCollapsed === true;
+        }
+    } catch (e) { /* fall back to defaults */ }
+    applyLayout();
+}
 
 let vfs = null; // { files: {"/lib/core.cazz": "..."}, example, startupId, commit, branch }
 let catalog = []; // curated demos/examples from examples.json, sources embedded
@@ -208,32 +269,117 @@ function setDownload(link, previousUrl, blob, filename) {
     return url;
 }
 
-// Emulator start notification: emulator.html forwards the
-// EmulatorJS ready/start callbacks to this page, so the loading
-// phase ends when the program actually runs, not when the iframe
-// src is set. If the callback never arrives (CDN hiccup, browser
-// blocking autoplay until a click), the overlay and status line
-// say so instead of hanging forever.
+// Emulator state. The iframe is prewarmed at page open (tiny idle
+// program, then paused: no audio, no CPU burn) so the first Run
+// can already use the fast in-place load. emulatorReady means a
+// live instance is up and loadProgram may be attempted; a classic
+// iframe reload clears it until the start callback fires again.
+let emulatorReady = false;
+let emulatorPrewarming = false;
+let classicLoadPending = false;
 let emulatorStartedAt = 0;
 let emulatorLoadTimer = null;
 let runStartedAt = 0;
+
+function clearEmulatorLoadTimer() {
+    if (emulatorLoadTimer) {
+        clearTimeout(emulatorLoadTimer);
+        emulatorLoadTimer = null;
+    }
+}
+
+// Emulator start notification: emulator.html forwards the
+// EmulatorJS start callback to this page, so the loading phase
+// ends when the program actually runs, not when the iframe src is
+// set. If the callback never arrives (CDN hiccup, browser blocking
+// autoplay until a click), the overlay and status line say so
+// instead of hanging forever.
 window.addEventListener("message", (event) => {
     if (!event.data || event.source !== els.emulator.contentWindow) return;
-    if (event.data.type === "cazzillo-emulator-started") {
-        if (emulatorLoadTimer) {
-            clearTimeout(emulatorLoadTimer);
-            emulatorLoadTimer = null;
-        }
-        els.emulatorStatus.hidden = true;
-        const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
-        const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
-        log(`program running (loaded in ${loadMs.toFixed(0)} ms, ` +
-            `${totalMs.toFixed(0)} ms from Run; click the screen for keyboard/audio)`);
+    if (event.data.type !== "cazzillo-emulator-started") return;
+    clearEmulatorLoadTimer();
+    els.emulatorStatus.hidden = true;
+    emulatorReady = true;
+    if (event.data.prewarm && !classicLoadPending) {
+        emulatorPrewarming = false;
+        log("emulator ready (VICE x64sc preloaded; press Run)");
+        return;
     }
+    classicLoadPending = false;
+    emulatorPrewarming = false;
+    const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
+    const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
+    log(`program running (loaded in ${loadMs.toFixed(0)} ms, ` +
+        `${totalMs.toFixed(0)} ms from Run; click the screen for keyboard/audio)`);
 });
+
+// A minimal idle .prg for prewarming: 10 SYS 2064, then JMP $0810
+// forever. The machine sits at a READY prompt, paused, until the
+// first Run replaces the program in place.
+function idleProgramBytes() {
+    return new Uint8Array([
+        0x01, 0x08, // load address $0801
+        0x0b, 0x08, 0x0a, 0x00, 0x9e, 0x32, 0x30, 0x36, 0x34, 0x00, // 10 SYS2064
+        0x00, 0x00, // end of BASIC
+        0x00, 0x00, 0x00, // pad to $0810
+        0x4c, 0x10, 0x08, // JMP $0810
+    ]);
+}
+
+function prewarmEmulator() {
+    emulatorPrewarming = true;
+    els.emulatorStatus.textContent = "Loading emulator...";
+    els.emulatorStatus.hidden = false;
+    const url = URL.createObjectURL(
+        new Blob([idleProgramBytes()], { type: "application/octet-stream" }),
+    );
+    els.emulator.src = "emulator.html?prewarm=1&prg=" + encodeURIComponent(url);
+    clearEmulatorLoadTimer();
+    emulatorLoadTimer = setTimeout(() => {
+        emulatorLoadTimer = null;
+        if (emulatorPrewarming && !classicLoadPending) {
+            emulatorPrewarming = false;
+            els.emulatorStatus.hidden = true;
+            log("emulator preload did not finish; the first Run will load it");
+        }
+    }, 20000);
+}
+
+// Fast in-place load into the live emulator instance. Resolves
+// true only when emulator.html verified the new program in RAM;
+// any failure (no live instance, exception, timeout, unverified)
+// resolves false and the caller reloads the iframe the classic
+// way. The timeout here sits above emulator.html's own verify
+// deadline so its honest "not verified" wins the race.
+async function tryFastLoad(prgBytes) {
+    if (!emulatorReady) return false;
+    let loadProgram = null;
+    try {
+        const frame = els.emulator.contentWindow;
+        loadProgram = frame && frame.__cazzillo && frame.__cazzillo.loadProgram;
+    } catch (e) {
+        loadProgram = null;
+    }
+    if (typeof loadProgram !== "function") return false;
+    try {
+        const result = await Promise.race([
+            loadProgram(new Uint8Array(prgBytes)),
+            new Promise((resolve) => setTimeout(() => resolve(null), 6000)),
+        ]);
+        return !!(result && result.verified);
+    } catch (e) {
+        log("fast program load failed (" +
+            (e && e.message ? e.message : String(e)) + "); reloading the emulator");
+        return false;
+    }
+}
 
 async function run() {
     if (!vfs) return;
+    // Running means wanting to see the result, and a hidden iframe
+    // may have its frame loop paused, which would stall the fast
+    // load verification. Restore the panel first.
+    if (emulatorCollapsed) setEmulatorCollapsed(false);
     runCount++;
     els.run.disabled = true;
     clearDiagnostics();
@@ -277,18 +423,38 @@ async function run() {
             downloadName("prg"),
         );
 
-        // Resetting the iframe src restarts the emulator with the
-        // new program; the studio page itself is not refreshed.
-        // EmulatorJS has no documented API to swap the loaded
-        // program in a running instance (its restart only restarts
-        // the same program), so the iframe reload stays -- but the
-        // core is cached after decompression and our overlay says
-        // "loading program" while EmulatorJS decompresses.
         logStatus("loading program into the emulator...");
         els.emulatorStatus.textContent = "Loading program...";
         els.emulatorStatus.hidden = false;
         emulatorStartedAt = performance.now();
-        if (emulatorLoadTimer) clearTimeout(emulatorLoadTimer);
+
+        // Fast path: swap the program inside the live emulator
+        // instance and restart the core (see emulator.html). Only
+        // a verified load counts; anything else falls through to
+        // the classic iframe reload below.
+        if (await tryFastLoad(result.data)) {
+            els.emulatorStatus.hidden = true;
+            const loadMs = performance.now() - emulatorStartedAt;
+            const totalMs = performance.now() - runStartedAt;
+            log(`program running (loaded in ${loadMs.toFixed(0)} ms, ` +
+                `${totalMs.toFixed(0)} ms from Run; fast restart, ` +
+                "click the screen for keyboard/audio)");
+            return;
+        }
+        if (emulatorReady) {
+            log("fast program load not verified; reloading the emulator");
+        }
+
+        // Classic path: resetting the iframe src restarts the
+        // emulator with the new program; the studio page itself is
+        // not refreshed. The core is cached after decompression
+        // and our overlay says "loading program" while EmulatorJS
+        // decompresses.
+        emulatorReady = false;
+        emulatorPrewarming = false;
+        classicLoadPending = true;
+        emulatorStartedAt = performance.now();
+        clearEmulatorLoadTimer();
         emulatorLoadTimer = setTimeout(() => {
             emulatorLoadTimer = null;
             els.emulatorStatus.hidden = true;
@@ -366,6 +532,7 @@ async function mountEditor() {
 }
 
 async function init() {
+    restoreLayout();
     const [vfsResponse, catalogResponse] = await Promise.all([
         fetch("vfs.json"),
         fetch("examples.json"),
@@ -385,6 +552,9 @@ async function init() {
     els.version.textContent =
         `compiler: ${vfs.branch} @ ${vfs.commit} (experimental channel)`;
     log("studio ready. Edit the source and press Run.");
+    // Preload the emulator core in the background so the first Run
+    // can load in place instead of paying the full iframe reload.
+    prewarmEmulator();
     // Exposed for the headless end-to-end check.
     window.__studio = {
         run,
@@ -395,10 +565,44 @@ async function init() {
         get currentEntry() { return currentEntry; },
         get editor() { return editor; },
         get runCount() { return runCount; },
+        get emulatorReady() { return emulatorReady; },
+        get editorPercent() { return editorPercent; },
+        get emulatorCollapsed() { return emulatorCollapsed; },
     };
     await mountEditor();
 }
 
+els.toggleEmulator.addEventListener("click", () => {
+    setEmulatorCollapsed(!emulatorCollapsed);
+});
+els.divider.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    if (typeof els.divider.setPointerCapture === "function") {
+        els.divider.setPointerCapture(event.pointerId);
+    }
+    const rect = els.layout.getBoundingClientRect();
+    const onMove = (moveEvent) => {
+        if (rect.width > 0) {
+            setEditorPercent((moveEvent.clientX - rect.left) / rect.width * 100);
+        }
+    };
+    const onUp = () => {
+        els.divider.removeEventListener("pointermove", onMove);
+        els.divider.removeEventListener("pointerup", onUp);
+    };
+    els.divider.addEventListener("pointermove", onMove);
+    els.divider.addEventListener("pointerup", onUp);
+    onMove(event);
+});
+els.divider.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        setEditorPercent(editorPercent - 2);
+    } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        setEditorPercent(editorPercent + 2);
+    }
+});
 els.run.addEventListener("click", run);
 els.demoMenu.addEventListener("change", () => onMenuChange(els.demoMenu));
 els.exampleMenu.addEventListener("change", () => onMenuChange(els.exampleMenu));

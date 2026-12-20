@@ -215,6 +215,12 @@ export function createEditor(parent, initialDoc, { onRun, onChange } = {}) {
         focus() {
             view.focus();
         },
+        refresh() {
+            // After a layout change (divider drag, emulator panel
+            // collapse/restore) CodeMirror must re-measure; it also
+            // observes resizes itself, this just makes it immediate.
+            view.requestMeasure();
+        },
         destroy() {
             view.destroy();
         },
