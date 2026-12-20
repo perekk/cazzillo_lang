@@ -431,5 +431,17 @@
     "source": "examples/98_C64_error_never.cazz",
     "zpRegisters": false,
     "expectScreen": ["7", "8", "14"]
+  },
+  {
+    "name": "100-zp-struct-new-in-loop",
+    "source": "examples/100_C64_struct_new_in_loop.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1027", "100", "3", "YES", "49", "2000", "0", "NO"]
+  },
+  {
+    "name": "100-classic-stack-struct-new-in-loop",
+    "source": "examples/100_C64_struct_new_in_loop.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1027", "100", "3", "YES", "49", "2000", "0", "NO"]
   }
 ]

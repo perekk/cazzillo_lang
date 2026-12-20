@@ -1,0 +1,44 @@
+; Regression: new Entity inside a loop macro expansion.
+; The record fields used to be lost when the expansion was
+; flattened back into the sequence (flattenTokens emptied the
+; record), so every field was zero-filled and two missing
+; one-byte fields defined the same NO_CARRY label twice,
+; failing in dasm. entities_in_progress.cazz hit this.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/100_C64_struct_new_in_loop.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/100_C64_struct_new_in_loop.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+struct Entity [
+  'pos Number
+  'life Number
+  'label Byte
+  'active Bool
+]
+
+'mobs array 50 Entity
+
+'init_entities :[
+  loop 'i' 50 '[
+    change mobs i new Entity [
+        'pos 1024 + i
+        'life 100
+        'label i !<
+        'active true
+    ]
+  ]
+]
+
+init_entities
+print [mobs at 3] -> pos
+print [mobs at 3] -> life
+print [mobs at 3] -> label !n
+print either [mobs at 3] -> active ["YES"] ["NO"]
+print [mobs at 49] -> label !n
+
+; missing one-byte fields are zero-filled, each with its
+; own label: label and active omitted here
+'bare new Entity [ 'pos 2000 'life 5]
+print bare -> pos
+print bare -> label !n
+print either bare -> active ["YES"] ["NO"]
