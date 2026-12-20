@@ -54,7 +54,7 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
-    "typeof" | "compile_error" | "any" | "postfix" | "infix" | "prefix" | "priority"
+    "typeof" | "compile_error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
 
@@ -740,6 +740,12 @@ function removeWordsDefinition(token: Token) {
 // the body context itself does not in the simulator (it is
 // reserved and released every iteration).
 let foreachSiteIndex = 0;
+
+// Global gensym counter for the whole compilation. It is NOT
+// reset per macro invocation: each macro runs in a separate
+// expansion program, so a local counter would regenerate the
+// same __gN names and nested expansions would collide.
+let gensymIndex = 0;
 
 function foreachBinderName(token: Token, role: string, vocabulary: Vocabulary): string {
     if (token.type !== "literal" || token.internalValueType === undefined
@@ -9718,6 +9724,38 @@ function createVocabulary(): Vocabulary {
                 const addr = stackPop(simEnv);
                 const len = stackPop(simEnv);
                 throw new MacroCompileError(readStringFromHeap(simEnv, addr, len), token.loc);
+            },
+        },
+        "gensym": {
+            // gensym: usable inside a macro body at compile
+            // time; returns a Word (__g1, __g2, ...) unique
+            // across the whole compilation, so macro
+            // temporaries cannot collide with caller names or
+            // with nested expansions. The __ prefix is reserved:
+            // user source may neither define nor reference such
+            // names (see tokenizer), so a generated name cannot
+            // be written or guessed in user code. It never
+            // generates runtime code: reaching codegen is a
+            // compile error, like compile-error. In a plain
+            // simulator program it simply returns the unique
+            // word, which is harmless and useful for testing.
+            txt: "gensym",
+            expectedArity: 0,
+            expectedArityOut: 1,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 10,
+            userFunction: false,
+            ins: () => [],
+            out: () => ["word", "any"],
+            generateAsm: (token) => {
+                logError(token.loc, "gensym can only be used inside a macro at compile time");
+                exit();
+            },
+            sim: (simEnv, _token) => {
+                const name = `__g${++gensymIndex}`;
+                simEnv.dataStack.push(name.length);
+                simEnv.dataStack.push(storeStringOnHeap(simEnv, name));
             },
         },
         "any": {
