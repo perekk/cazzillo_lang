@@ -225,6 +225,11 @@ type Token = {
     functionSignature?: FunctionSignature,
     foreachInfo?: ForeachInfo,
     metadata?: WordMetadata,
+    // Marks the synthetic nested block that holds one context
+    // level of definitions in a macro expansion program (see
+    // the incremental expansion scope below), so appending a
+    // definition can tell it from a block statement.
+    expansionLevelBlock?: boolean,
 };
 
 type VarDefinitionBase = {
@@ -992,6 +997,79 @@ function definitionAliasName(ownerContext: Context, name: string): string {
         contextIds.set(ownerContext, id);
     }
     return `__d${id}_${name}`;
+}
+
+// Incremental expansion scope: the definitions in scope at a
+// macro call site, as one persistent structure that grows as
+// the parser accumulates definitions, instead of rebuilding
+// and re-grouping the whole expansion program on every macro
+// expansion (profiling showed that rebuild was ~76-90% of
+// compile time: expansions x scope size).
+//
+// The parser already accumulates the definitions in scope in
+// order (the `sequence` doMacro receives: outer definitions,
+// then the current sequence's statements so far). Each prefix
+// of that list is a node in a trie keyed by definition token
+// identity: entering a block or function extends the chain,
+// leaving it returns to the checkpoint node, sibling scopes
+// branch. A node caches its expansion-program template: the
+// parent node's template with the one new definition appended
+// at its context level and grouped once (path-copying only
+// the level containers, sharing definition subtrees). So each
+// definition is cloned, flattened, grouped and typechecked
+// once per scope path it appears on, not once per expansion.
+//
+// Appending definitions clones the ancestor template first
+// (cloneExpansionProgram, from a precomputed plan; tokens
+// and contexts are cloned, definition specs are shared).
+// Running an expansion uses the template directly and
+// restores it afterwards (snapshotExpansionProgram):
+// checkForUnusedCode splices unused definitions out of child
+// lists and replaces context definition tables, buildLinks
+// rewrites parent/sibling links and reorders ref_block
+// parameters, the simulator writes token caches. The
+// snapshot records child lists, definition tables and
+// parameter-reversed flags and puts them back, which is far
+// cheaper than cloning a library-sized program per
+// expansion. Token caches the simulator writes
+// (auxSimValue, functionIndex) need no restore: buildLinks
+// resets both on every token it traverses before the next
+// run. Definition spec reference/address fields are
+// likewise rewritten by checkForUnusedCode and the simulator
+// on each use.
+//
+// The root and the parameter-default cache are reset per
+// compilation (resetCompilerState), because a template also
+// depends on compilation-wide state such as the zp-registers
+// constant-folding switch in optimize().
+type ExpansionScopeNode = {
+    parent: ExpansionScopeNode | undefined,
+    definition: Token | undefined,
+    template: Token | undefined,
+    clonePlan: ExpansionClonePlan | undefined,
+    children: WeakMap<Token, ExpansionScopeNode>,
+};
+function newExpansionScopeNode(parent: ExpansionScopeNode | undefined, definition: Token | undefined): ExpansionScopeNode {
+    return { parent, definition, template: undefined, clonePlan: undefined, children: new WeakMap() };
+}
+let expansionScopeRoot = newExpansionScopeNode(undefined, undefined);
+// Default declaration for a function parameter in the
+// expansion program, cached per parameter token so the
+// completeCode list doMacro derives has stable token
+// identity for the trie (it used to be re-tokenized and
+// re-grouped on every expansion).
+let parameterDefaultCache = new WeakMap<Token, Token>();
+function expansionScopeNodeFor(completeCode: AST): ExpansionScopeNode {
+    let node = expansionScopeRoot;
+    for (const definition of completeCode) {
+        let child = node.children.get(definition);
+        if (child === undefined) {
+            child = newExpansionScopeNode(node, definition);
+            node.children.set(definition, child);
+        }
+        node = child;
+    }
+    return node;
 }
 
 function foreachBinderName(token: Token, role: string, vocabulary: Vocabulary): string {
@@ -10764,6 +10842,300 @@ function assignExpansionContexts(token: Token, parent: Context) {
     }
 }
 
+// Definition-site aliases must also resolve inside the
+// expansion program: definitions in scope are re-grouped
+// there, and a definition whose body contains an alias
+// reference (from an earlier expansion) would otherwise fail
+// with unknown word. Register each alias at the
+// expansion-program context of the owner's level, as a
+// placeholder pointing at the caller definition;
+// refreshDefinitionAliases repoints it at the fresh
+// definition when the original registers there. Called when
+// a template is built (before grouping the appended
+// definition) and again on each expansion's clone, so
+// aliases created after the template was built are present
+// too.
+function registerDefinitionAliasPlaceholders(astProgram: Token) {
+    if (definitionAliasRegistry.size === 0) return;
+    const rootContext = astProgram.context!;
+    const levelContexts = new Map<number, Context>([[0, rootContext]]);
+    const collectLevels = (token: Token) => {
+        if (token.context !== undefined && !levelContexts.has(token.context.level)) {
+            levelContexts.set(token.context.level, token.context);
+        }
+        token.childs.forEach(collectLevels);
+    };
+    astProgram.childs.forEach(collectLevels);
+    for (const [alias, info] of definitionAliasRegistry) {
+        const ctx = levelContexts.get(info.ownerContext.level) ?? rootContext;
+        if (ctx.varsDefinition[alias] === undefined) {
+            ctx.varsDefinition[alias] = info.ownerContext.varsDefinition[info.originalName];
+            let aliases = contextAliasNames.get(ctx);
+            if (aliases === undefined) {
+                aliases = new Set();
+                contextAliasNames.set(ctx, aliases);
+            }
+            aliases.add(alias);
+        }
+    }
+}
+
+// Precomputed clone plan for a template: flat token/context
+// lists with index links, so cloning is loops over arrays
+// instead of recursive walks with identity maps (a naive
+// deep clone of a library-sized template measured ~6.6 ms,
+// most of it context/spec remapping). Definition specs are
+// shared between template and clone: checkForUnusedCode
+// resets spec.reference on every use, the simulator
+// rewrites spec/signature addresses when a definition
+// executes, and registering a definition replaces an entry
+// in the clone's copied definition table. The one mutation
+// that must not leak back is appending an overload
+// signature, handled in buildExpansionScopeTemplate.
+type ExpansionClonePlan = {
+    tokens: Token[],
+    childIndices: number[][],
+    tokenContextIndex: number[],
+    contexts: Context[],
+    contextParentIndex: number[],
+    contextElementIndex: number[],
+};
+function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
+    const tokens: Token[] = [];
+    const childIndices: number[][] = [];
+    const tokenContextIndex: number[] = [];
+    const contexts: Context[] = [];
+    const contextIndex = new Map<Context, number>();
+    const tokenIndex = new Map<Token, number>();
+    const indexContext = (context: Context | undefined): number => {
+        if (context === undefined) return -1;
+        let index = contextIndex.get(context);
+        if (index === undefined) {
+            index = contexts.length;
+            contextIndex.set(context, index);
+            contexts.push(context);
+        }
+        return index;
+    };
+    const walk = (token: Token): number => {
+        const index = tokens.length;
+        tokens.push(token);
+        tokenIndex.set(token, index);
+        childIndices.push([]);
+        tokenContextIndex.push(indexContext(token.context));
+        childIndices[index] = token.childs.map(walk);
+        return index;
+    };
+    walk(template);
+    // Ancestor contexts not carried by any token.
+    for (let i = 0; i < contexts.length; i++) {
+        indexContext(contexts[i].parent);
+    }
+    return {
+        tokens,
+        childIndices,
+        tokenContextIndex,
+        contexts,
+        contextParentIndex: contexts.map(c => indexContext(c.parent)),
+        contextElementIndex: contexts.map(c =>
+            c.element === undefined ? -1 : tokenIndex.get(c.element) ?? -1),
+    };
+}
+function cloneExpansionProgram(node: ExpansionScopeNode, loc: Location): Token {
+    const plan = node.clonePlan!;
+    const contexts: Context[] = plan.contexts.map(context => ({
+        parent: undefined,
+        element: undefined,
+        varsDefinition: { ...context.varsDefinition },
+        level: context.level,
+    }));
+    for (let i = 0; i < contexts.length; i++) {
+        const parentIndex = plan.contextParentIndex[i];
+        if (parentIndex >= 0) contexts[i].parent = contexts[parentIndex];
+        const aliases = contextAliasNames.get(plan.contexts[i]);
+        if (aliases !== undefined) contextAliasNames.set(contexts[i], new Set(aliases));
+    }
+    const tokens: Token[] = plan.tokens.map(token => ({
+        ...token,
+        childs: [],
+        parent: undefined,
+        sibling: undefined,
+        index: undefined,
+        auxSimValue: undefined,
+    }));
+    for (let i = 0; i < tokens.length; i++) {
+        tokens[i].childs = plan.childIndices[i].map(j => tokens[j]);
+        const contextIndex = plan.tokenContextIndex[i];
+        tokens[i].context = contextIndex >= 0 ? contexts[contextIndex] : undefined;
+        if (tokens[i].expansionLevelBlock) tokens[i].loc = loc;
+    }
+    for (let i = 0; i < contexts.length; i++) {
+        const elementIndex = plan.contextElementIndex[i];
+        if (elementIndex >= 0) contexts[i].element = tokens[elementIndex];
+    }
+    tokens[0].loc = loc;
+    return tokens[0];
+}
+
+type ExpansionProgramSnapshot = {
+    childs: Array<[Token, Token[], boolean | undefined]>,
+    vars: Array<[Context, Record<string, VarDefinitionSpec>]>,
+};
+function snapshotExpansionProgram(astProgram: Token): ExpansionProgramSnapshot {
+    const childs: ExpansionProgramSnapshot["childs"] = [];
+    const vars: ExpansionProgramSnapshot["vars"] = [];
+    const seenContexts = new Set<Context>();
+    const walk = (token: Token) => {
+        childs.push([token, [...token.childs], token.parameterReversed]);
+        let context = token.context;
+        while (context !== undefined && !seenContexts.has(context)) {
+            seenContexts.add(context);
+            vars.push([context, context.varsDefinition]);
+            context = context.parent;
+        }
+        token.childs.forEach(walk);
+    };
+    walk(astProgram);
+    return { childs, vars };
+}
+function restoreExpansionProgram(snapshot: ExpansionProgramSnapshot) {
+    for (const [token, childs, parameterReversed] of snapshot.childs) {
+        token.childs = childs;
+        token.parameterReversed = parameterReversed;
+    }
+    for (const [context, varsDefinition] of snapshot.vars) {
+        context.varsDefinition = varsDefinition;
+    }
+}
+
+// Build (once) the expansion-program template for a scope
+// node: clone the nearest ancestor scope that already has a
+// template, then append every definition between there and
+// this node, grouping and typechecking each one once.
+// Batching the appends matters: grouping one definition is
+// cheap, cloning a library-sized template is not, so a scope
+// first reached 55 definitions deep costs one clone, not 55.
+// Intermediate scope nodes get no template until an
+// expansion actually asks for that exact scope (leaving a
+// block returns to a checkpoint node, which then builds from
+// its own nearest templated ancestor). Context levels become
+// nested blocks, as the old serialized form did with
+// brackets: a container's trailing expansionLevelBlock holds
+// the next level, and definitions are inserted before it.
+function buildExpansionScopeTemplate(
+    node: ExpansionScopeNode,
+    completeCode: AST,
+    vocabulary: Vocabulary,
+    loc: Location,
+): Token {
+    if (node.template !== undefined) return node.template;
+    if (node.parent === undefined) {
+        const rootContext = createNewContext(undefined);
+        const astProgram: Token = {
+            type: "prog", txt: "[PROG]", sourceTxt: "[PROG]", loc,
+            internalValueType: "void", ins: [], position: "prefix", priority: 0,
+            childs: [], context: rootContext,
+        } as Token;
+        typeCheckBlock(astProgram);
+        node.template = astProgram;
+        node.clonePlan = buildExpansionClonePlan(astProgram);
+        return astProgram;
+    }
+    // Nearest ancestor with a template (the root always
+    // builds immediately, so this terminates).
+    let ancestor = node.parent;
+    let ancestorDepth = completeCode.length - 1;
+    while (ancestor.template === undefined && ancestor.parent !== undefined) {
+        ancestor = ancestor.parent;
+        ancestorDepth--;
+    }
+    buildExpansionScopeTemplate(
+        ancestor, completeCode.slice(0, ancestorDepth), vocabulary, loc);
+    const astProgram = cloneExpansionProgram(ancestor, loc);
+
+    // Appending an overload pushes a signature into the
+    // shared function spec it finds; clone the function
+    // specs in the existing containers first so new
+    // signatures do not leak into the ancestor scope's
+    // template, where the overloads are not in scope yet.
+    // (A macro expansion inside an appended definition could
+    // also define an overload; cloning the container specs
+    // covers that too. Containers created during the batch
+    // start empty, and specs created during the batch belong
+    // to this template already.)
+    const cloneFunctionSpecs = (container: Token) => {
+        const vars = container.context!.varsDefinition;
+        for (const [name, spec] of Object.entries(vars)) {
+            if (spec.type === "function") {
+                vars[name] = { ...spec, signatures: [...spec.signatures] };
+            }
+        }
+    };
+    cloneFunctionSpecs(astProgram);
+    {
+        let container = astProgram;
+        while (container.childs.at(-1)?.expansionLevelBlock) {
+            container = container.childs.at(-1)!;
+            cloneFunctionSpecs(container);
+        }
+    }
+
+    const touchedContainers = new Set<Token>([astProgram]);
+    let aliasRegistrySize = -1;
+    for (let i = ancestorDepth; i < completeCode.length; i++) {
+        const definition = completeCode[i];
+        const level = definition.context?.level ?? 0;
+        // Navigate to (creating if needed) the container
+        // holding this context level's definitions.
+        let container = astProgram;
+        for (let l = 1; l <= level; l++) {
+            let nested = container.childs.at(-1);
+            if (nested === undefined || !nested.expansionLevelBlock) {
+                nested = {
+                    type: "block", txt: "[ ]", sourceTxt: "[ ]", loc,
+                    position: "prefix", priority: 10, ins: [], childs: [],
+                    expansionLevelBlock: true,
+                } as Token;
+                nested.context = createNewContext(container.context);
+                nested.context.element = nested;
+                container.childs.push(nested);
+            }
+            container = nested;
+            touchedContainers.add(container);
+        }
+
+        // Token input (metadata design step 1): the
+        // definition enters as cloned, flattened tokens, not
+        // serialized text, keeping its true source location.
+        const flattened = flattenTokens([cloneTokenTree(definition)]);
+        flattened.forEach(child => assignExpansionContexts(child, container.context!));
+        if (definitionAliasRegistry.size !== aliasRegistrySize) {
+            registerDefinitionAliasPlaceholders(astProgram);
+            aliasRegistrySize = definitionAliasRegistry.size;
+        }
+        // Group only the appended definition. The definitions
+        // argument is the scope prefix, so a macro call
+        // inside the new definition expands with the same
+        // scope the old whole-program regroup gave it
+        // (definitions before it, plus statements accumulated
+        // inside its own body).
+        groupByExpectedArityOutZero(flattened, vocabulary, completeCode.slice(0, i), true);
+        const insertAt = container.childs.at(-1)?.expansionLevelBlock
+            ? container.childs.length - 1
+            : container.childs.length;
+        container.childs.splice(insertAt, 0, ...flattened);
+    }
+    // Deepest container first: a container's type is its
+    // last child's, and the nested level block is that child.
+    for (const container of [...touchedContainers]
+        .sort((a, b) => (b.context?.level ?? 0) - (a.context?.level ?? 0))) {
+        typeCheckBlock(container);
+    }
+    node.template = astProgram;
+    node.clonePlan = buildExpansionClonePlan(astProgram);
+    return astProgram;
+}
+
 // Hygiene phase 2 (metadata design step 3): rename the
 // binders a macro template introduces, and the template
 // references to them, uniquely per expansion, before the
@@ -11047,79 +11419,36 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
                 continue;
             }
             definedNames.add(token.txt);
-            const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
-            const tokens = tokenizer(declareCode, token.loc.filename, vocabulary);
-            tokens.forEach(t => t.loc = token.loc);
-            let definition = groupSequence(token.loc.filename, tokens, vocabulary);
-            groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
-            definition.childs[0].context = token.context;
-            completeCode[i] = definition.childs[0];
+            let defaultDefinition = parameterDefaultCache.get(token);
+            if (defaultDefinition === undefined) {
+                const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
+                const tokens = tokenizer(declareCode, token.loc.filename, vocabulary);
+                tokens.forEach(t => t.loc = token.loc);
+                let definition = groupSequence(token.loc.filename, tokens, vocabulary);
+                groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
+                definition.childs[0].context = token.context;
+                defaultDefinition = definition.childs[0];
+                parameterDefaultCache.set(token, defaultDefinition);
+            }
+            completeCode[i] = defaultDefinition;
         }
     }
 
-    // Token input (metadata design step 1): definitions in
-    // scope enter the expansion program as cloned, flattened
-    // tokens, not as serialized text. Their loc stays the true
-    // source location, so errors inside a macro body point at
-    // the macro definition. Context levels become nested
-    // blocks, as the old serialized form did with brackets.
+    // Incremental expansion scope: the definitions in scope
+    // are one persistent structure growing with the parser
+    // (see ExpansionScopeNode). The template for this exact
+    // scope prefix was built by appending definitions one at
+    // a time, each grouped once; this expansion runs on
+    // the template and restores it. The expansion id
+    // is allocated before building, as before, so macro calls
+    // nested inside a definition being appended expand after
+    // their outer expansion.
     const expansionId = ++macroExpansionIndex;
     reportProgress({ phase: "parsing", macrosExpanded: macroExpansionIndex });
-    const lastContextLevel = completeCode.at(-1)?.context?.level! || 0;
-    const buildLevel = (level: number): AST => {
-        const tokens: AST = [];
-        for (const definition of completeCode.filter(token => token.context?.level === level)) {
-            tokens.push(...flattenTokens([cloneTokenTree(definition)]));
-        }
-        if (level < lastContextLevel) {
-            tokens.push({
-                type: "block", txt: "[ ]", sourceTxt: "[ ]", loc: macroCall.loc,
-                position: "prefix", priority: 10, ins: [], childs: buildLevel(level + 1),
-            } as Token);
-        }
-        return tokens;
-    };
-    const astProgram: Token = {
-        type: "prog", txt: "[PROG]", sourceTxt: "[PROG]", loc: macroCall.loc,
-        internalValueType: "void", ins: [], position: "prefix", priority: 0,
-        childs: buildLevel(0),
-    } as Token;
-    const rootContext = createNewContext(undefined);
-    astProgram.context = rootContext;
-    astProgram.childs.forEach(child => assignExpansionContexts(child, rootContext));
-    // Definition-site aliases must also resolve inside the
-    // expansion program: definitions in scope are re-grouped
-    // there, and a definition whose body contains an alias
-    // reference (from an earlier expansion) would otherwise
-    // fail with unknown word. Register each alias at the
-    // expansion-program context of the owner's level, as a
-    // placeholder pointing at the caller definition;
-    // refreshDefinitionAliases repoints it at the fresh
-    // definition when the original registers there.
-    if (definitionAliasRegistry.size > 0) {
-        const levelContexts = new Map<number, Context>([[0, rootContext]]);
-        const collectLevels = (token: Token) => {
-            if (token.context !== undefined && !levelContexts.has(token.context.level)) {
-                levelContexts.set(token.context.level, token.context);
-            }
-            token.childs.forEach(collectLevels);
-        };
-        astProgram.childs.forEach(collectLevels);
-        for (const [alias, info] of definitionAliasRegistry) {
-            const ctx = levelContexts.get(info.ownerContext.level) ?? rootContext;
-            if (ctx.varsDefinition[alias] === undefined) {
-                ctx.varsDefinition[alias] = info.ownerContext.varsDefinition[info.originalName];
-                let aliases = contextAliasNames.get(ctx);
-                if (aliases === undefined) {
-                    aliases = new Set();
-                    contextAliasNames.set(ctx, aliases);
-                }
-                aliases.add(alias);
-            }
-        }
-    }
-    groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
-    typeCheckBlock(astProgram);
+    const scopeNode = expansionScopeNodeFor(completeCode);
+    const astProgram = buildExpansionScopeTemplate(scopeNode, completeCode, vocabulary, macroCall.loc);
+    astProgram.loc = macroCall.loc;
+    registerDefinitionAliasPlaceholders(astProgram);
 
     // Captured/quoted arguments and word literals passed by the
     // caller carry source provenance into the expansion, so
@@ -11144,17 +11473,22 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         if (child.type === "word_block") assignExpansionContexts(child, block.context!);
     });
     typeCheck(newCall, vocabulary);
-    block.childs.push(newCall);
-    checkForUnusedCode(astProgram);
-
-    if (verboseLogging()) {
-        console.log("------------------------");
-        console.log(tokenToString(astProgram));
-    }
-
-    buildLinks(astProgram, undefined);
+    // Run on the shared template, restoring it afterwards:
+    // the call append, unused-definition removal, link
+    // building and simulator caches must not leak into the
+    // next expansion with this scope.
+    const snapshot = snapshotExpansionProgram(astProgram);
     let returnedWords: MacroExpansionWord[];
     try {
+        block.childs.push(newCall);
+        checkForUnusedCode(astProgram);
+
+        if (verboseLogging()) {
+            console.log("------------------------");
+            console.log(tokenToString(astProgram));
+        }
+
+        buildLinks(astProgram, undefined);
         returnedWords = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc);
     } catch (e) {
         if (e instanceof MacroCompileError) {
@@ -11165,6 +11499,8 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             exit();
         }
         throw e;
+    } finally {
+        restoreExpansionProgram(snapshot);
     }
 
     // Expansion output as word+metadata (step 2): each
@@ -16783,6 +17119,11 @@ function resetCompilerState() {
     // clearing: their entries die with the old contexts.
     definitionAliasRegistry.clear();
     contextIdIndex = 0;
+    // Incremental expansion scope templates are per
+    // compilation: they key on this compilation's definition
+    // tokens and bake in compilation-wide switches.
+    expansionScopeRoot = newExpansionScopeNode(undefined, undefined);
+    parameterDefaultCache = new WeakMap();
     zpLabelIndex = 0;
     foreachLabelIndex = 0;
     labelIndex = 0;
