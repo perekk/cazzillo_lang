@@ -9,11 +9,12 @@
 //     -> .prg bytes
 //     -> loaded into the EmulatorJS (VICE x64sc) iframe.
 // The emulator is prewarmed at page open with a tiny idle program
-// and paused, so a Run can usually take the fast path: overwrite
-// the program file inside the live core and restart it (see
-// emulator.html), ~1.8 s of iframe reload + core decompression
-// saved per Run. If the fast load cannot be verified, the Run
-// falls back to resetting the iframe src with a fresh Blob URL,
+// (desktop only; see IS_IOS below): emulator.html captures a
+// clean BASIC-READY machine snapshot and pauses, so a Run loads
+// by direct RAM injection into that snapshot -- no VICE autostart
+// (~154 frames, ~1.6 s warm even with warp/fast-forward), no
+// iframe reload. Fallbacks: autostart restart inside the live
+// instance, then resetting the iframe src with a fresh Blob URL,
 // which restarts the machine from scratch without a page refresh.
 //
 // Robustness rules learned from the first published page:
@@ -291,6 +292,11 @@ function setDownload(link, previousUrl, blob, filename) {
 let emulatorReady = false;
 let emulatorPrewarming = false;
 let classicLoadPending = false;
+// Program bytes waiting for a classic idle boot to finish, to be
+// injected once emulator.html reports its clean snapshot ready.
+let pendingProgram = null;
+let pendingProgramUrl = null;
+let lastLoadMethod = null;
 let emulatorStartedAt = 0;
 let emulatorLoadTimer = null;
 let runStartedAt = 0;
@@ -308,35 +314,78 @@ function clearEmulatorLoadTimer() {
 // set. If the callback never arrives (CDN hiccup, browser blocking
 // autoplay until a click), the overlay and status line say so
 // instead of hanging forever.
-window.addEventListener("message", (event) => {
+window.addEventListener("message", async (event) => {
     if (!event.data || event.source !== els.emulator.contentWindow) return;
     if (event.data.type !== "cazzillo-emulator-started") return;
     clearEmulatorLoadTimer();
-    els.emulatorStatus.hidden = true;
     emulatorReady = true;
     if (event.data.prewarm && !classicLoadPending) {
         emulatorPrewarming = false;
+        els.emulatorStatus.hidden = true;
         log("emulator ready (VICE x64sc preloaded; press Run)");
+        return;
+    }
+    if (pendingProgram) {
+        // Classic idle boot finished (first Run on iOS, or a
+        // fallback reload): inject the waiting program now. The
+        // loaded time honestly includes the boot on this path.
+        const bytes = pendingProgram;
+        const url = pendingProgramUrl;
+        pendingProgram = null;
+        pendingProgramUrl = null;
+        classicLoadPending = false;
+        emulatorPrewarming = false;
+        if (await tryFastLoad(bytes)) {
+            els.emulatorStatus.hidden = true;
+            const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
+            const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
+            log(`program running (loaded in ${loadMs.toFixed(0)} ms, ` +
+                `${totalMs.toFixed(0)} ms from Run; click the screen for keyboard/audio)`);
+            return;
+        }
+        log("fast program load not verified; reloading the emulator");
+        bootEmulatorWithProgram(url);
         return;
     }
     classicLoadPending = false;
     emulatorPrewarming = false;
+    els.emulatorStatus.hidden = true;
     const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
     const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
     log(`program running (loaded in ${loadMs.toFixed(0)} ms, ` +
         `${totalMs.toFixed(0)} ms from Run; click the screen for keyboard/audio)`);
 });
 
-// A minimal idle .prg for prewarming: 10 SYS 2064, then JMP $0810
-// forever. The machine sits at a READY prompt, paused, until the
-// first Run replaces the program in place.
+// Classic iframe boot with the program itself as the autostart
+// file: the last-resort path, ~1.8 s warm.
+function bootEmulatorWithProgram(prgUrl) {
+    emulatorReady = false;
+    emulatorPrewarming = false;
+    classicLoadPending = true;
+    pendingProgram = null;
+    pendingProgramUrl = null;
+    emulatorStartedAt = performance.now();
+    clearEmulatorLoadTimer();
+    emulatorLoadTimer = setTimeout(() => {
+        emulatorLoadTimer = null;
+        els.emulatorStatus.hidden = true;
+        log("the emulator is taking a while to start; " +
+            "click the screen to give it focus/audio");
+    }, 20000);
+    els.emulator.src = "emulator.html?prg=" + encodeURIComponent(prgUrl);
+}
+
+// A minimal idle .prg for prewarming: 10 SYS 2064, then RTS
+// straight back to a BASIC READY prompt. emulator.html captures
+// that clean machine snapshot for direct RAM injection, then
+// pauses until the first Run.
 function idleProgramBytes() {
     return new Uint8Array([
         0x01, 0x08, // load address $0801
         0x0b, 0x08, 0x0a, 0x00, 0x9e, 0x32, 0x30, 0x36, 0x34, 0x00, // 10 SYS2064
         0x00, 0x00, // end of BASIC
         0x00, 0x00, 0x00, // pad to $0810
-        0x4c, 0x10, 0x08, // JMP $0810
+        0x60, // RTS back to READY
     ]);
 }
 
@@ -383,7 +432,10 @@ async function tryFastLoad(prgBytes) {
         if (DEBUG && result && result.timings) {
             const t = result.timings;
             const fmt = (v) => v === undefined ? "-" : v.toFixed(0);
-            log(`fast load timings: write ${fmt(t.writeMs)} ms, ` +
+            log(`fast load timings: method ${result.method || "-"}, ` +
+                `patch ${fmt(t.patchMs)} ms, ` +
+                `loadState ${fmt(t.loadStateMs)} ms, ` +
+                `write ${fmt(t.writeMs)} ms, ` +
                 `restart call ${fmt(t.restartCallMs)} ms, ` +
                 `first frame ${fmt(t.firstFrameMs)} ms, ` +
                 `verified ${fmt(t.verifiedMs)} ms, ` +
@@ -391,6 +443,7 @@ async function tryFastLoad(prgBytes) {
                 `(max ${fmt(t.getStateMaxMs)}), ` +
                 `frames to verified ${t.framesToVerified ?? "-"}`);
         }
+        lastLoadMethod = result && result.method;
         return !!(result && result.verified);
     } catch (e) {
         log("fast program load failed (" +
@@ -468,7 +521,8 @@ async function run() {
             const loadMs = performance.now() - emulatorStartedAt;
             const totalMs = performance.now() - runStartedAt;
             log(`program running (loaded in ${loadMs.toFixed(0)} ms, ` +
-                `${totalMs.toFixed(0)} ms from Run; fast restart, ` +
+                `${totalMs.toFixed(0)} ms from Run; ` +
+                `${lastLoadMethod === "inject" ? "direct RAM injection" : "fast restart"}, ` +
                 "click the screen for keyboard/audio)");
             return;
         }
@@ -476,14 +530,17 @@ async function run() {
             log("fast program load not verified; reloading the emulator");
         }
 
-        // Classic path: resetting the iframe src restarts the
-        // emulator with the new program; the studio page itself is
-        // not refreshed. The core is cached after decompression
-        // and our overlay says "loading program" while EmulatorJS
-        // decompresses.
+        // Classic path: boot the idle program in a fresh iframe
+        // (core decompression + autostart to READY), capture the
+        // clean snapshot, then inject this program -- so even a
+        // cold first Run on iOS ends with injection available for
+        // every later Run. If injection then fails, the message
+        // handler falls back to booting the program file itself.
         emulatorReady = false;
         emulatorPrewarming = false;
         classicLoadPending = true;
+        pendingProgram = new Uint8Array(result.data);
+        pendingProgramUrl = lastPrgUrl;
         emulatorStartedAt = performance.now();
         clearEmulatorLoadTimer();
         emulatorLoadTimer = setTimeout(() => {
@@ -492,7 +549,11 @@ async function run() {
             log("the emulator is taking a while to start; " +
                 "click the screen to give it focus/audio");
         }, 20000);
-        els.emulator.src = "emulator.html?prg=" + encodeURIComponent(lastPrgUrl);
+        const idleUrl = URL.createObjectURL(
+            new Blob([idleProgramBytes()], { type: "application/octet-stream" }),
+        );
+        els.emulator.src = "emulator.html?prewarm=1&prg=" +
+            encodeURIComponent(idleUrl);
     } catch (e) {
         els.emulatorStatus.hidden = true;
         const message = e && e.message ? e.message : String(e);

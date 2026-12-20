@@ -22,21 +22,39 @@
   // download/decompression included, ~1.8 s even warm -- so that is
   // now only the fallback path.
   //
-  // Fast path (window.__cazzillo.loadProgram below): keep the
-  // EmulatorJS instance alive, overwrite the program file in the
-  // core's Emscripten filesystem, and restart the core. This relies
-  // on two behaviours of the pinned EmulatorJS 4.2.3 + VICE core:
-  //   - the loaded program lives at "/" + EJS_emulator.fileName in
-  //     gameManager.FS (here "/cazzillo program", from EJS_gameName);
-  //   - a core restart re-runs autostart on that path: VICE's
-  //     retro_reset() triggers emu_reset(0), a power cycle followed
-  //     by autostart_autodetect() on the same file, so it re-reads
-  //     whatever bytes are in the filesystem then. The core option
-  //     vice_autostart=warp makes that load run at warp speed.
-  // Neither is a documented EmulatorJS API, so loadProgram verifies
-  // the new program actually reached C64 RAM (searching a save-state
-  // snapshot for slices of the .prg) and reports failure honestly;
-  // the studio page then falls back to the classic iframe reload.
+  // Fast path (window.__cazzillo.loadProgram below): direct RAM
+  // injection, skipping VICE autostart entirely. Live measurement
+  // @31d09aa showed why autostart cannot be made fast enough here:
+  // a restart needs ~154 emulated frames (kernal boot, LOAD/RUN
+  // typing delays) before the program bytes reach RAM, and warp +
+  // RetroArch fast-forward only raised the host frame rate to
+  // ~86 fps (loaded 1,630-1,787 ms warm) -- they do not reduce the
+  // frame count, and the "Fast-Forward." OSD stayed up afterwards
+  // because toggle_fastforward(0) does not switch it off (the
+  // exported function acts on a truthy toggle press; see
+  // setFastForward below).
+  //
+  // Injection instead reuses a clean machine state captured once,
+  // when this page boots the tiny idle program and the machine
+  // sits at a BASIC READY prompt: a VICE snapshot (gameManager
+  // .getState()) whose C64MEM module holds the full 64K RAM.
+  // Each Run patches a copy of that snapshot -- .prg body at its
+  // load address, BASIC pointers, and "RUN\r" (or "SYS<entry>\r")
+  // in the kernal keyboard buffer -- and loads it back with
+  // gameManager.loadState(). The kernal consumes the buffer within
+  // a few frames and the program runs on a clean, fully
+  // initialised machine, at normal speed, with no fast-forward
+  // involved at all. Verification polls snapshots for the program
+  // bytes at their exact RAM address plus a drained keyboard
+  // buffer, so success is only claimed once RUN/SYS was consumed.
+  //
+  // Fallbacks, in order: overwrite the program file in the core's
+  // Emscripten filesystem and restart (VICE autostart re-reads
+  // "/" + EJS_emulator.fileName), then the studio page reloads
+  // this iframe classically. None of this is a documented
+  // EmulatorJS API; the pinned 4.2.3 internals used are
+  // gameManager.getState/loadState/restart/FS and
+  // gameManager.functions (frame count, fast-forward, vsync).
   const params = new URLSearchParams(location.search);
   const prewarm = params.get("prewarm") === "1";
   window.EJS_player = "#screen";
@@ -157,25 +175,266 @@
     }
   }).observe(document.body, { childList: true, subtree: true });
 
+  // ---- Clean-state snapshot + direct RAM injection ----
+  //
+  // VICE snapshot layout (the libretro core serializes the same
+  // .vsf format): 58-byte file header ("VICE Snapshot File\x1a",
+  // major/minor, 16-byte machine name, "VICE Version\x1a", 4
+  // version bytes, 4-byte SVN dword), then modules of
+  // name(16, NUL-padded) major(1) minor(1) size(u32LE, header
+  // included). The C64MEM module body is a 4-byte port/PLA prefix,
+  // the 65536-byte RAM array, then port read-back bytes. The walk
+  // is strict -- advance by each module's own size, refuse
+  // anything malformed -- because a rescan could lock onto a
+  // module-name string inside RAM and patch the wrong bytes.
+  function snapshotRamOffset(state) {
+    if (!state || state.length < 58 + 22) return -1;
+    const magic = "VICE Snapshot File\x1a";
+    for (let i = 0; i < magic.length; i++) {
+      if (state[i] !== magic.charCodeAt(i)) return -1;
+    }
+    let offset = 58;
+    while (offset + 22 <= state.length) {
+      let name = "";
+      for (let i = 0; i < 16 && state[offset + i] !== 0; i++) {
+        name += String.fromCharCode(state[offset + i]);
+      }
+      const size = (state[offset + 18] | (state[offset + 19] << 8) |
+        (state[offset + 20] << 16) | (state[offset + 21] << 24)) >>> 0;
+      if (size < 22 || offset + size > state.length) return -1;
+      if (name === "C64MEM") {
+        // Body must hold prefix + RAM + at least the 3 suffix bytes.
+        if (size - 22 < 4 + 65536 + 3) return -1;
+        return offset + 22 + 4;
+      }
+      offset += size;
+    }
+    return -1;
+  }
+
+  // A captured clean state: snapshot bytes + where RAM sits in
+  // them. Captured once per iframe boot of the idle program.
+  let cleanState = null;
+  let cleanStatePromise = null;
+
+  function looksLikeBasicReady(state, ramOffset) {
+    const ram = state.subarray(ramOffset, ramOffset + 65536);
+    if (ram[0x00c6] !== 0) return false; // keyboard buffer drained
+    if ((ram[0x002b] | (ram[0x002c] << 8)) !== 0x0801) return false;
+    // "READY" in screen codes somewhere on the text screen.
+    const ready = [18, 5, 1, 4, 25];
+    for (let i = 0x0400; i < 0x0400 + 1000 - ready.length; i++) {
+      let match = true;
+      for (let j = 0; j < ready.length; j++) {
+        if (ram[i + j] !== ready[j]) { match = false; break; }
+      }
+      if (match) return true;
+    }
+    return false;
+  }
+
+  // Poll snapshots until the idle boot reaches BASIC READY, then
+  // keep that state. Resolves true/false; never rejects -- a
+  // failed capture just means injection is unavailable and the
+  // autostart fallback takes over.
+  function captureCleanState() {
+    if (cleanState) return Promise.resolve(true);
+    if (cleanStatePromise) return cleanStatePromise;
+    cleanStatePromise = (async () => {
+      const emulator = liveEmulator();
+      if (!emulator) return false;
+      const gm = emulator.gameManager;
+      const deadline = performance.now() + 10000;
+      while (performance.now() < deadline) {
+        if (emulator.paused && typeof emulator.play === "function") {
+          resumeAudio();
+          emulator.play();
+        }
+        let state = null;
+        try { state = gm.getState(); } catch (e) { /* mid-boot */ }
+        if (state) {
+          const ramOffset = snapshotRamOffset(state);
+          if (ramOffset >= 0 && looksLikeBasicReady(state, ramOffset)) {
+            cleanState = { state: new Uint8Array(state), ramOffset };
+            return true;
+          }
+          if (ramOffset < 0) return false; // not a VICE snapshot
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return false;
+    })();
+    cleanStatePromise.catch(() => { cleanStatePromise = null; });
+    return cleanStatePromise;
+  }
+
+  // Entry point for a .prg without a BASIC stub: parse the SYS
+  // number out of a stub when there is one, else the load address.
+  function programEntry(bytes, loadAddress) {
+    if (loadAddress === 0x0801) {
+      // BASIC line: link(2) number(2) SYS(0x9e) digits... 0
+      for (let i = 2; i < Math.min(bytes.length, 40); i++) {
+        if (bytes[i] === 0x9e) {
+          let digits = "";
+          for (let j = i + 1; j < bytes.length; j++) {
+            const c = bytes[j];
+            if (c === 0x20) continue;
+            if (c < 0x30 || c > 0x39) break;
+            digits += String.fromCharCode(c);
+          }
+          const entry = parseInt(digits, 10);
+          if (digits && entry > 0 && entry < 65536) {
+            return { entry, basicStub: true };
+          }
+        }
+      }
+    }
+    return { entry: loadAddress, basicStub: false };
+  }
+
+  // Patch a copy of the clean snapshot with the new program and
+  // load it. Returns { verified, ms, timings, method } like the
+  // autostart path, or null when injection is not applicable
+  // (no clean state, program would overwrite the keyboard buffer
+  // or zero page, loadState missing) so the caller falls back.
+  async function loadProgramInjected(emulator, bytes, started, timings) {
+    const gm = emulator.gameManager;
+    if (typeof gm.loadState !== "function" ||
+        typeof gm.getState !== "function") return null;
+    if (!cleanState) {
+      const captured = await captureCleanState();
+      if (!captured || !cleanState) return null;
+    }
+    const loadAddress = bytes[0] | (bytes[1] << 8);
+    const body = bytes.subarray(2);
+    const endAddress = loadAddress + body.length;
+    // The keyboard buffer ($0277-$0280) and its count ($00c6) are
+    // how the program gets started; a body covering them (or
+    // wrapping past $ffff) cannot be injected this way.
+    if (endAddress > 65536 || loadAddress < 0x0400) return null;
+
+    const patchStarted = performance.now();
+    const patched = new Uint8Array(cleanState.state);
+    const ram = patched.subarray(
+      cleanState.ramOffset, cleanState.ramOffset + 65536);
+    ram.set(body, loadAddress);
+    const { entry, basicStub } = programEntry(bytes, loadAddress);
+    if (loadAddress === 0x0801) {
+      // BASIC pointers as a kernal LOAD would leave them:
+      // TXTTAB, VARTAB, ARYTAB, STREND.
+      const setWord = (addr, value) => {
+        ram[addr] = value & 0xff;
+        ram[addr + 1] = (value >> 8) & 0xff;
+      };
+      setWord(0x002b, 0x0801);
+      setWord(0x002d, endAddress);
+      setWord(0x002f, endAddress);
+      setWord(0x0031, endAddress);
+    }
+    const command = basicStub ? "RUN\r" : `SYS${entry}\r`;
+    for (let i = 0; i < command.length; i++) {
+      ram[0x0277 + i] = command.charCodeAt(i);
+    }
+    ram[0x00c6] = command.length;
+    timings.patchMs = performance.now() - patchStarted;
+
+    const functions = gm.functions || {};
+    const frameNum = () => {
+      try { return functions.getFrameNum ? functions.getFrameNum() : null; }
+      catch (e) { return null; }
+    };
+    const startFrame = frameNum();
+    resumeAudio();
+    if (typeof emulator.play === "function") emulator.play();
+    const loadStarted = performance.now();
+    gm.loadState(patched);
+    timings.loadStateMs = performance.now() - loadStarted;
+
+    // Verify honestly: program bytes at their exact RAM address
+    // in a fresh snapshot, keyboard buffer drained (RUN/SYS was
+    // consumed), and frames advancing. A program that exits
+    // straight back to READY still passes: it did run.
+    const slices = programSlices(bytes);
+    const sliceOffsets = slices.map(
+      (slice) => loadAddress + (slice.byteOffset - bytes.byteOffset) - 2);
+    const deadline = started + 4000;
+    let firstFrameMs = null;
+    while (performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 8));
+      if (emulator.paused && typeof emulator.play === "function") {
+        resumeAudio();
+        emulator.play();
+      }
+      const frame = frameNum();
+      if (firstFrameMs === null && startFrame !== null &&
+          frame !== null && frame !== startFrame) {
+        firstFrameMs = performance.now() - started;
+        timings.firstFrameMs = firstFrameMs;
+        timings.framesAtFirstFrame = frame - startFrame;
+      }
+      let state = null;
+      const stateStarted = performance.now();
+      try { state = gm.getState(); } catch (e) { /* mid-load */ }
+      const stateMs = performance.now() - stateStarted;
+      timings.polls++;
+      timings.getStateMs += stateMs;
+      timings.getStateMaxMs = Math.max(timings.getStateMaxMs, stateMs);
+      if (!state) continue;
+      const ramOffset = snapshotRamOffset(state);
+      if (ramOffset < 0) continue;
+      const liveRam = state.subarray(ramOffset, ramOffset + 65536);
+      const drained = liveRam[0x00c6] === 0;
+      const present = slices.some((slice, i) => {
+        const at = sliceOffsets[i];
+        if (at < 0 || at + slice.length > 65536) return false;
+        for (let j = 0; j < slice.length; j++) {
+          if (liveRam[at + j] !== slice[j]) return false;
+        }
+        return true;
+      });
+      const framesAdvanced = startFrame === null || frame === null ||
+        frame - startFrame >= 3;
+      if (drained && present && framesAdvanced) {
+        timings.verifiedMs = performance.now() - started;
+        if (startFrame !== null && frame !== null) {
+          timings.framesToVerified = frame - startFrame;
+        }
+        return { verified: true, ms: timings.verifiedMs, timings,
+                 method: "inject" };
+      }
+    }
+    timings.verifiedMs = performance.now() - started;
+    return { verified: false, ms: timings.verifiedMs, timings,
+             method: "inject" };
+  }
+
+  // RetroArch fast-forward through the pinned export:
+  // toggle_fastforward acts on a truthy toggle press and ignores
+  // 0 (live evidence: the "Fast-Forward." OSD stayed up 30 s
+  // after a toggleFastForward(0) restore). So switching is a
+  // press, tracked here, and restoring means pressing again.
+  let fastForwardOn = false;
+  function setFastForward(emulator, functions, on) {
+    if (fastForwardOn === on) return;
+    if (!functions.toggleFastForward) return;
+    functions.toggleFastForward(1);
+    fastForwardOn = on;
+    emulator.isFastForward = on;
+  }
+
   // Load a new program into the running instance. Resolves with
   // { verified, ms, timings } -- verified only once the new
   // program's bytes are seen in C64 RAM -- and rejects on any
   // structural problem (no live instance, filesystem/restart
   // failure), so the caller can fall back to reloading this iframe.
   //
-  // Speed: a core restart re-runs VICE autostart, which at real
-  // speed simulates the kernal boot + load + RUN typing for ~90
-  // PAL frames -- that, not core decompression, was the ~1.8 s.
-  // vice_autostart=warp (above) plus RetroArch fast-forward at an
-  // unlimited ratio with vsync off for the duration of the load
-  // collapse those frames into a few host frames. Fast-forward and
-  // vsync are restored before resolving, verified or not.
-  async function loadProgram(bytes) {
-    const emulator = liveEmulator();
-    if (!emulator) throw new Error("emulator instance is not running yet");
-    if (!bytes || bytes.length < 64) throw new Error("program too small to verify");
-    const started = performance.now();
-    const timings = { polls: 0, getStateMs: 0, getStateMaxMs: 0 };
+  // Fallback: a core restart re-runs VICE autostart (~154 frames
+  // of kernal boot + LOAD/RUN typing, measured live). Warp +
+  // fast-forward only raise the host frame rate, so this stays
+  // ~1.6 s warm -- acceptable as a fallback, not as the path.
+  // Fast-forward and vsync are restored before resolving,
+  // verified or not, via setFastForward's toggle-press semantics.
+  async function loadProgramAutostart(emulator, bytes, started, timings) {
     const gm = emulator.gameManager;
     const functions = gm.functions || {};
     const frameNum = () => {
@@ -183,7 +442,6 @@
       catch (e) { return null; }
     };
     const startFrame = frameNum();
-    let fastForwardOn = false;
     try {
       const path = "/" + emulator.fileName;
       const writeStarted = performance.now();
@@ -203,10 +461,7 @@
       try {
         if (functions.setFastForwardRatio) functions.setFastForwardRatio(0);
         if (functions.setVSync) functions.setVSync(0);
-        if (functions.toggleFastForward) {
-          functions.toggleFastForward(1);
-          fastForwardOn = true;
-        }
+        setFastForward(emulator, functions, true);
       } catch (e) { /* warp autostart alone still helps */ }
       const restartStarted = performance.now();
       gm.restart();
@@ -248,20 +503,44 @@
           if (startFrame !== null && frameNow !== null) {
             timings.framesToVerified = frameNow - startFrame;
           }
-          return { verified: true, ms: timings.verifiedMs, timings };
+          return { verified: true, ms: timings.verifiedMs, timings,
+                   method: "autostart" };
         }
       }
       timings.verifiedMs = performance.now() - started;
-      return { verified: false, ms: timings.verifiedMs, timings };
+      return { verified: false, ms: timings.verifiedMs, timings,
+               method: "autostart" };
     } finally {
       try {
-        if (fastForwardOn && functions.toggleFastForward) {
-          functions.toggleFastForward(0);
-        }
+        setFastForward(emulator, functions, false);
         if (functions.setVSync) functions.setVSync(1);
         if (functions.setFastForwardRatio) functions.setFastForwardRatio(3);
       } catch (e) { /* restoring speed is best-effort */ }
     }
+  }
+
+  // Entry point: direct RAM injection first (no autostart, no
+  // fast-forward, normal speed throughout); autostart restart
+  // only when injection is unavailable or unverified. An
+  // unverified injection may have left the machine at READY with
+  // the program in RAM, which the autostart restart cleanly
+  // replaces. Structural failures reject so the page can reload
+  // the iframe classically.
+  async function loadProgram(bytes) {
+    const emulator = liveEmulator();
+    if (!emulator) throw new Error("emulator instance is not running yet");
+    if (!bytes || bytes.length < 64) throw new Error("program too small to verify");
+    const started = performance.now();
+    const timings = { polls: 0, getStateMs: 0, getStateMaxMs: 0 };
+    try {
+      const injected = await loadProgramInjected(
+        emulator, bytes, started, timings);
+      if (injected && injected.verified) return injected;
+      if (injected) timings.injectUnverifiedMs = injected.ms;
+    } catch (e) {
+      timings.injectError = e && e.message ? e.message : String(e);
+    }
+    return loadProgramAutostart(emulator, bytes, started, timings);
   }
 
   window.__cazzillo = {
@@ -277,14 +556,30 @@
   // background; loadProgram resumes it.
   window.EJS_onGameStart = function () {
     emulatorStarted = true;
-    if (prewarm && window.EJS_emulator &&
-        typeof window.EJS_emulator.pause === "function") {
-      window.EJS_emulator.pause();
+    if (!prewarm) {
+      parent.postMessage(
+        { type: "cazzillo-emulator-started", prewarm },
+        "*",
+      );
+      return;
     }
-    parent.postMessage(
-      { type: "cazzillo-emulator-started", prewarm },
-      "*",
-    );
+    // Idle boot: let the machine reach BASIC READY, capture the
+    // clean snapshot injection needs, then pause so a prewarmed
+    // emulator burns no CPU in the background. The page is only
+    // told "ready" after the capture attempt, so a Run pressed
+    // meanwhile waits in loadProgram instead of racing it. A
+    // failed capture still reports ready: autostart fallback.
+    captureCleanState().then(() => {
+      if (window.EJS_emulator &&
+          typeof window.EJS_emulator.pause === "function") {
+        window.EJS_emulator.pause();
+      }
+      parent.postMessage(
+        { type: "cazzillo-emulator-started", prewarm,
+          cleanState: !!cleanState },
+        "*",
+      );
+    });
   };
   // Marker for the headless end-to-end check.
   window.__emulatorPage = { programUrl: window.EJS_gameUrl, loadedAt: Date.now() };
