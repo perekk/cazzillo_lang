@@ -10992,22 +10992,47 @@ type ExpansionProgramSnapshot = {
     childs: Array<[Token, Token[], boolean | undefined]>,
     vars: Array<[Context, Record<string, VarDefinitionSpec>]>,
 };
+// Which child lists an expansion run can mutate is fixed by
+// the template shape: the call is appended to a level
+// container, checkForUnusedCode splices lit_word/struct
+// definitions out of their parents, and buildLinks reorders
+// ref_block parameters. Everything else (simulator caches,
+// spec fields) is rewritten on each use. So the snapshot
+// plan (relevant tokens + all contexts, whose definition
+// tables checkForUnusedCode replaces) is computed once per
+// template instead of walking every token per expansion.
+type ExpansionSnapshotPlan = {
+    tokens: Token[],
+    contexts: Context[],
+};
+const expansionSnapshotPlans = new WeakMap<Token, ExpansionSnapshotPlan>();
 function snapshotExpansionProgram(astProgram: Token): ExpansionProgramSnapshot {
-    const childs: ExpansionProgramSnapshot["childs"] = [];
-    const vars: ExpansionProgramSnapshot["vars"] = [];
-    const seenContexts = new Set<Context>();
-    const walk = (token: Token) => {
-        childs.push([token, [...token.childs], token.parameterReversed]);
-        let context = token.context;
-        while (context !== undefined && !seenContexts.has(context)) {
-            seenContexts.add(context);
-            vars.push([context, context.varsDefinition]);
-            context = context.parent;
-        }
-        token.childs.forEach(walk);
+    let plan = expansionSnapshotPlans.get(astProgram);
+    if (plan === undefined) {
+        const tokens: Token[] = [];
+        const contexts: Context[] = [];
+        const seenContexts = new Set<Context>();
+        const walk = (token: Token) => {
+            if (token === astProgram || token.expansionLevelBlock || token.type === "ref_block"
+                || token.childs.some(child => child.type === "lit_word" || child.type === "struct")) {
+                tokens.push(token);
+            }
+            let context = token.context;
+            while (context !== undefined && !seenContexts.has(context)) {
+                seenContexts.add(context);
+                contexts.push(context);
+                context = context.parent;
+            }
+            token.childs.forEach(walk);
+        };
+        walk(astProgram);
+        plan = { tokens, contexts };
+        expansionSnapshotPlans.set(astProgram, plan);
+    }
+    return {
+        childs: plan.tokens.map(token => [token, [...token.childs], token.parameterReversed] as [Token, Token[], boolean | undefined]),
+        vars: plan.contexts.map(context => [context, context.varsDefinition] as [Context, Record<string, VarDefinitionSpec>]),
     };
-    walk(astProgram);
-    return { childs, vars };
 }
 function restoreExpansionProgram(snapshot: ExpansionProgramSnapshot) {
     for (const [token, childs, parameterReversed] of snapshot.childs) {
@@ -13142,7 +13167,7 @@ function checkForUnusedCode(ast: Token) {
             if (child.type === "word_block" || child.type === "array_block") {
                 for (let i = 0; i < child.childs.length; i++) {
                     const wordToken = child.childs[i];
-                    const varNames = getVarNamesInText(wordToken.txt);
+                    const varNames = wordToken.txt.includes("{") ? getVarNamesInText(wordToken.txt) : [];
                     if (varNames.length > 0) {
                         for (let j = 0; j < varNames.length; j++) {
                             const varName = varNames[j];
@@ -13157,7 +13182,7 @@ function checkForUnusedCode(ast: Token) {
                     }
 
                     // in case of asm block check if there is a word reference with ! prefix
-                    if (token.type === "asm") {
+                    if (token.type === "asm" && (wordToken.txt.includes("!") || wordToken.txt.includes("&"))) {
                         const regex = /[\!\&](\w+)\b/m;
                         const result = regex.exec(wordToken.txt);
                         if (result) {
