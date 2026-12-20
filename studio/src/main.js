@@ -316,6 +316,10 @@ function clearEmulatorLoadTimer() {
 // instead of hanging forever.
 window.addEventListener("message", async (event) => {
     if (!event.data || event.source !== els.emulator.contentWindow) return;
+    if (event.data.type === "cazzillo-injection-ready") {
+        log("direct RAM injection ready (clean BASIC READY snapshot captured)");
+        return;
+    }
     if (event.data.type !== "cazzillo-emulator-started") return;
     clearEmulatorLoadTimer();
     emulatorReady = true;

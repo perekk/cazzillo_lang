@@ -147,6 +147,7 @@
   // only polls the context state. Wiring the button (below) and
   // resuming here, from the Run gesture chain, unblocks it.
   function resumeAudio() {
+    const states = [];
     try {
       const emulator = window.EJS_emulator;
       const contexts = [];
@@ -156,9 +157,11 @@
         }
       }
       for (const ctx of contexts) {
+        states.push(ctx.state);
         if (ctx.state === "suspended") ctx.resume();
       }
     } catch (e) { /* audio is best-effort; video must not wait */ }
+    return states.length ? states.join(",") : "none";
   }
 
   // Give the iOS "Click to resume" popup a working button.
@@ -286,6 +289,15 @@
   // Injection falling back silently is what hid the RASTATE
   // container mismatch for a whole deploy cycle.
   let cleanStateReason = "clean snapshot not captured yet";
+  // True once a user program has been loaded (or is loading):
+  // background clean-state retries must then stop, because the
+  // machine is no longer idle and pausing it would freeze the
+  // program. Opportunistic capture during an autostart boot is
+  // the one exception -- the machine passes through READY on its
+  // way to the program.
+  let programLoaded = false;
+  let captureRetryTimer = null;
+  let captureRetryAttempts = 0;
 
   // Returns null when the state sits at a BASIC READY prompt,
   // else which check failed.
@@ -310,26 +322,72 @@
     return "no READY prompt on screen yet";
   }
 
+  // If this state sits at a clean BASIC READY prompt, keep it as
+  // the injection base. Used by the idle-boot capture and
+  // opportunistically during autostart boots, which pass through
+  // READY on their way to the program.
+  function maybeCaptureCleanState(state) {
+    if (cleanState || !state) return !!cleanState;
+    const info = snapshotRamInfo(state);
+    if (info.reason) return false;
+    if (basicReadyProblem(state, info.ramOffset)) return false;
+    cleanState = { state: new Uint8Array(state),
+                   ramOffset: info.ramOffset, format: info.format };
+    cleanStateReason = null;
+    return true;
+  }
+
   // Poll snapshots until the idle boot reaches BASIC READY, then
   // keep that state. Resolves true/false; never rejects -- a
   // failed capture just means injection is unavailable and the
   // autostart fallback takes over.
-  function captureCleanState() {
+  //
+  // Firefox evidence (2026-12-20): prewarm capture timed out
+  // after 10 s with TXTTAB $ffff -- power-on RAM, machine never
+  // booted -- while the same build injected fine on Chrome.
+  // The idle core apparently does not advance frames before a
+  // user gesture there (suspended audio context stalling the
+  // RetroArch loop is the prime suspect; emulator.paused stayed
+  // false, so the old resume-only-when-paused never fired).
+  // Two bugs made that permanent: the failed capture promise
+  // was cached, so no Run ever retried, and the machine was
+  // paused after the failed capture, freezing it pre-READY.
+  // Now: resume audio + play unconditionally while polling,
+  // abort early when frames demonstrably stall (with the frame
+  // delta, paused flag and audio state in the reason), clear
+  // the promise on failure so the next Run retries from the
+  // gesture chain, and let the caller keep the machine running
+  // plus schedule background retries while it is still idle.
+  function captureCleanState(timeoutMs) {
     if (cleanState) return Promise.resolve(true);
     if (cleanStatePromise) return cleanStatePromise;
-    cleanStatePromise = (async () => {
+    const timeout = timeoutMs || 10000;
+    const promise = (async () => {
       const emulator = liveEmulator();
       if (!emulator) {
         cleanStateReason = "emulator instance not running at capture time";
         return false;
       }
       const gm = emulator.gameManager;
-      const deadline = performance.now() + 10000;
+      const functions = gm.functions || {};
+      const frameNum = () => {
+        try { return functions.getFrameNum ? functions.getFrameNum() : null; }
+        catch (e) { return null; }
+      };
+      const started = performance.now();
+      const deadline = started + timeout;
       let lastProblem = "getState never returned a state";
+      let audioStates = "none";
+      const startFrame = frameNum();
+      let lastFrame = startFrame;
+      let lastFrameAdvanceAt = started;
       while (performance.now() < deadline) {
-        if (emulator.paused && typeof emulator.play === "function") {
-          resumeAudio();
-          emulator.play();
+        audioStates = resumeAudio();
+        if (typeof emulator.play === "function") emulator.play();
+        const frame = frameNum();
+        if (frame !== null && lastFrame !== null && frame !== lastFrame) {
+          lastFrame = frame;
+          lastFrameAdvanceAt = performance.now();
         }
         let state = null;
         try { state = gm.getState(); } catch (e) {
@@ -352,17 +410,67 @@
           }
           lastProblem = problem;
         }
+        // Frames demonstrably stalled: waiting out the full
+        // deadline only delays the fallback. A later retry --
+        // background, first pointer/key gesture, or the Run
+        // click itself -- may find the loop advancing.
+        if (frame !== null && startFrame !== null &&
+            performance.now() - lastFrameAdvanceAt > 1000 &&
+            performance.now() - started > 1000) {
+          cleanStateReason =
+            `no clean READY state (${lastProblem}; frames advanced ` +
+            `${frame - startFrame} then stalled, paused=` +
+            `${!!emulator.paused}, audio=${audioStates})`;
+          return false;
+        }
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
-      cleanStateReason = `no clean READY state within 10 s (${lastProblem})`;
+      const frame = frameNum();
+      cleanStateReason =
+        `no clean READY state within ${Math.round(timeout / 1000)} s ` +
+        `(${lastProblem}; frames advanced ` +
+        `${frame !== null && startFrame !== null ? frame - startFrame : "?"}, ` +
+        `paused=${!!emulator.paused}, audio=${audioStates})`;
       return false;
     })();
-    cleanStatePromise.catch((e) => {
-      cleanStatePromise = null;
+    cleanStatePromise = promise;
+    // Never cache a failure: the next attempt must be a fresh
+    // poll, not the same resolved-false promise.
+    promise.then((ok) => {
+      if (!ok && cleanStatePromise === promise) cleanStatePromise = null;
+    }, (e) => {
+      if (cleanStatePromise === promise) cleanStatePromise = null;
       cleanStateReason = "capture threw: " +
         (e && e.message ? e.message : String(e));
     });
-    return cleanStatePromise;
+    return promise;
+  }
+
+  // While the machine is still idle (no user program loaded),
+  // keep retrying the capture in the background: a gesture, an
+  // audio-context resume or a slow boot may let it reach READY
+  // after the first attempt stalled. On success pause the idle
+  // machine (no CPU burn) and tell the studio page injection is
+  // available now. Stops for good once a program loads.
+  function scheduleCaptureRetry() {
+    if (cleanState || programLoaded || captureRetryTimer) return;
+    if (captureRetryAttempts >= 40) return;
+    captureRetryTimer = setTimeout(async () => {
+      captureRetryTimer = null;
+      if (cleanState || programLoaded) return;
+      captureRetryAttempts++;
+      const captured = await captureCleanState(3000);
+      if (captured && !programLoaded) {
+        if (window.EJS_emulator &&
+            typeof window.EJS_emulator.pause === "function") {
+          window.EJS_emulator.pause();
+        }
+        parent.postMessage(
+          { type: "cazzillo-injection-ready" }, "*");
+        return;
+      }
+      scheduleCaptureRetry();
+    }, 3000);
   }
 
   // Entry point for a .prg without a BASIC stub: parse the SYS
@@ -402,7 +510,17 @@
       return null;
     }
     if (!cleanState) {
-      const captured = await captureCleanState();
+      // Retry the capture from the Run gesture chain, but only
+      // while the machine is still idle: once a program has run,
+      // polling for READY would just burn seconds per Run. The
+      // autostart fallback below captures a clean state
+      // opportunistically as its boot passes through READY, so
+      // the next Run can inject even when this one cannot.
+      if (programLoaded) {
+        timings.injectReason = cleanStateReason;
+        return null;
+      }
+      const captured = await captureCleanState(3000);
       if (!captured || !cleanState) {
         timings.injectReason = cleanStateReason;
         return null;
@@ -613,6 +731,11 @@
         timings.polls++;
         timings.getStateMs += stateMs;
         timings.getStateMaxMs = Math.max(timings.getStateMaxMs, stateMs);
+        // The autostart boot passes through a clean READY
+        // prompt before LOAD/RUN typing: keep that state so the
+        // next Run can inject even when the prewarm capture
+        // stalled (Firefox, frames not advancing pre-gesture).
+        if (state && !cleanState) maybeCaptureCleanState(state);
         if (state && slices.some((slice) => containsSlice(state, slice))) {
           timings.verifiedMs = performance.now() - started;
           const frameNow = frameNum();
@@ -648,16 +771,26 @@
     if (!bytes || bytes.length < 64) throw new Error("program too small to verify");
     const started = performance.now();
     const timings = { polls: 0, getStateMs: 0, getStateMaxMs: 0 };
+    if (captureRetryTimer) {
+      clearTimeout(captureRetryTimer);
+      captureRetryTimer = null;
+    }
     try {
       const injected = await loadProgramInjected(
         emulator, bytes, started, timings);
-      if (injected && injected.verified) return injected;
+      if (injected && injected.verified) {
+        programLoaded = true;
+        return injected;
+      }
       if (injected) timings.injectUnverifiedMs = injected.ms;
     } catch (e) {
       timings.injectError = e && e.message ? e.message : String(e);
       timings.injectReason = "injection threw: " + timings.injectError;
     }
-    return loadProgramAutostart(emulator, bytes, started, timings);
+    const result = await loadProgramAutostart(
+      emulator, bytes, started, timings);
+    programLoaded = true;
+    return result;
   }
 
   window.__cazzillo = {
@@ -687,10 +820,15 @@
     // meanwhile waits in loadProgram instead of racing it. A
     // failed capture still reports ready: autostart fallback.
     captureCleanState().then(() => {
-      if (window.EJS_emulator &&
+      // Pause only once the clean snapshot is captured. Pausing
+      // after a failed capture froze the Firefox idle machine
+      // pre-READY forever; left running, background retries (and
+      // the first gesture / Run) can still reach READY.
+      if (cleanState && window.EJS_emulator &&
           typeof window.EJS_emulator.pause === "function") {
         window.EJS_emulator.pause();
       }
+      if (!cleanState) scheduleCaptureRetry();
       parent.postMessage(
         { type: "cazzillo-emulator-started", prewarm,
           cleanState: !!cleanState, cleanStateReason },
@@ -698,6 +836,23 @@
       );
     });
   };
+  // First gesture inside the emulator frame: resume audio and
+  // give a stalled idle boot another capture attempt right away.
+  if (typeof document.addEventListener === "function") {
+    const onGesture = () => {
+      resumeAudio();
+      if (window.EJS_emulator &&
+          typeof window.EJS_emulator.play === "function") {
+        window.EJS_emulator.play();
+      }
+      if (!cleanState && !programLoaded) {
+        captureRetryAttempts = 0;
+        scheduleCaptureRetry();
+      }
+    };
+    document.addEventListener("pointerdown", onGesture);
+    document.addEventListener("keydown", onGesture);
+  }
   // Marker for the headless end-to-end check.
   window.__emulatorPage = { programUrl: window.EJS_gameUrl, loadedAt: Date.now() };
 </script>
