@@ -257,5 +257,17 @@
     "source": "tests/bench_foreach.cazz",
     "benchmark": true,
     "expectScreen": ["726"]
+  },
+  {
+    "name": "86-zp-forval",
+    "source": "examples/86_C64_zp_forval.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["60", "350", "CAZ", "XY", "306", "EMPTY OK", "88"]
+  },
+  {
+    "name": "86-classic-stack-forval",
+    "source": "examples/86_C64_zp_forval.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["60", "350", "CAZ", "XY", "306", "EMPTY OK", "88"]
   }
 ]

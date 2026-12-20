@@ -1,0 +1,54 @@
+; forval: the element-only form of foreach, a macro in
+; lib/std.cazz. The body is quoted, like loop, because the macro
+; splices it into the expansion:
+;   forval arr 'v' '[print v]
+; expands to
+;   foreach arr '_' 'v' [print v]
+; So v is defined by the foreach, scoped to the body, shadowing
+; any outer v, and is a copy of each element: assigning it does
+; not write back. Iterating a string gives one-character
+; strings. Output is identical with and without --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/86_C64_zp_forval.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/86_C64_zp_forval.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+'v 88
+
+; number array: 10 + 20 + 30 = 60
+'arr array [10 20 30]
+'sum 0
+forval arr 'v' '[sum: sum + v]
+print sum
+
+; byte array: 200 + 100 + 50 = 350
+'bytes byte-array '[200 100 50]
+sum: 0
+forval bytes 'b' '[sum: sum + b !n]
+print sum
+
+; string variable: elements are character strings. forval
+; takes a variable name; for a string literal use foreach.
+'txt "CAZ"
+forval txt 'c' '[prin c]
+print ""
+foreach "XY" '_' 'c' [prin c]
+print ""
+
+; nested forval reusing the same binder name: the inner v
+; shadows the outer v, intact after the inner loop.
+; (1 + 2) + 100 + (1 + 2) + 200 = 306
+'outer array [100 200]
+'inner array [1 2]
+'acc 0
+forval outer 'v' '[
+  forval inner 'v' '[acc: acc + v]
+  acc: acc + v
+]
+print acc
+
+; empty array: zero iterations, and the outer v survived
+'empty array 0 Number
+forval empty 'v' '[print 999]
+print "EMPTY OK"
+print v
