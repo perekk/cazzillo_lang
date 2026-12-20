@@ -17,10 +17,13 @@
 // - work in progress / scratch files (entities_in_progress,
 //   native_replacement, 98_the_problem, 99);
 // - programs that do not currently compile+assemble on zp-registers
-//   in either mode, notably Life 30/41 and Caves 52 (definition-site
-//   macro resolution rejects their implicit caller references),
-//   28, 40, 58 and 60. They can join the menu when they compile again;
-//   the smoke gate would reject them today.
+//   in either mode, notably Life 30/41 (a compiler bug: assignment
+//   to a function parameter followed by a comparison macro that
+//   references it reports the parameter as unknown; Caves 52 was
+//   fixed by naming its tile binders explicitly at the call site
+//   and is in the demo menu below), 28, 40, 58 and 60. They can
+//   join the menu when they compile again; the smoke gate would
+//   reject them today.
 
 export const CATALOG = [
     // Demos: visual or interactive C64 programs.
@@ -29,6 +32,7 @@ export const CATALOG = [
     { id: "one-liner", kind: "demo", title: "Famous one-liner maze", file: "44_C64_famous_one_liner.cazz", zpRegisters: true },
     { id: "ball-bounce", kind: "demo", title: "Bouncing ball", file: "45_C64_ball_bounce.cazz", zpRegisters: true },
     { id: "boxes", kind: "demo", title: "Boxes", file: "48_C64_boxes.cazz", zpRegisters: true },
+    { id: "caves", kind: "demo", title: "Caves generator", file: "52_C64_caves.cazz", zpRegisters: true },
     { id: "box", kind: "demo", title: "Box drawing", file: "35_C64_box.cazz", zpRegisters: true },
     { id: "scrolls", kind: "demo", title: "Scrolling", file: "43_C64_scrolls.cazz", zpRegisters: true },
     { id: "hires", kind: "demo", title: "Hi-res graphics", file: "65_C64_hires.cazz", zpRegisters: true },

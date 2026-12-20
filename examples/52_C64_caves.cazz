@@ -23,23 +23,30 @@ define 'TILE_DOOR' '[43 !<]
   loop 'i' 1000 '[ poke i + 1024 field at i ]
 ]
 
+; The tile coordinates the body reads (x, y, loc) are binders
+; named explicitly at the call site, like loop/foreach binders:
+; the macro splices the passed names instead of introducing
+; implicit ones the body would have to guess.
 'for_each_tile :[
   'left Word Number
   'top Word Number
   'width Word Number
   'height Word Number
+  'x Word any
+  'y Word any
+  'loc Word any
   'body array Word any
   '[
-    'x left - 1
-    while x < left + width + 2 [
-      'y top - 1
-      while y < top + height + 2 [
-        'loc y * SCREEN_WIDTH + x
+    '{x} {left} - 1
+    while {x} < {left} + {width} + 2 [
+      '{y} {top} - 1
+      while {y} < {top} + {height} + 2 [
+        '{loc} {y} * SCREEN_WIDTH + {x}
         {body}
-        inc y
+        inc {y}
       ]
-      inc x
-    ]    
+      inc {x}
+    ]
   ]
 ]
 
@@ -48,7 +55,7 @@ define 'TILE_DOOR' '[43 !<]
   'top Number
   'width Number
   'height Number
-  for_each_tile 'left' 'top' 'width' 'height' '[
+  for_each_tile 'left' 'top' 'width' 'height' 'x' 'y' 'loc' '[
     if field at loc = TILE_FLOOR [return false]
   ]
   true
@@ -69,7 +76,7 @@ define 'TILE_DOOR' '[43 !<]
   'door_x 0
   'door_y 0
   if with_player ! [
-    for_each_tile 'left' 'top' 'width' 'height' '[
+    for_each_tile 'left' 'top' 'width' 'height' 'x' 'y' 'loc' '[
       'at_vertical_wall x < left or x > left + width
       'at_horizontal_wall y < top or y > top + height
       'at_wall_but_not_at_corner [at_vertical_wall or at_horizontal_wall] and [at_vertical_wall and at_horizontal_wall] !
@@ -84,7 +91,7 @@ define 'TILE_DOOR' '[43 !<]
     if doors = 0 [return 0]
   ]
 
-  for_each_tile 'left' 'top' 'width' 'height' '[
+  for_each_tile 'left' 'top' 'width' 'height' 'x' 'y' 'loc' '[
       'tile TILE_FLOOR
       'at_vertical_wall x < left or x > left + width
       'at_horizontal_wall y < top or y > top + height      

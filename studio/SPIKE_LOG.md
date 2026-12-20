@@ -192,11 +192,25 @@ was verified end to end in a real browser (plasma compiles in
   Excluded: simulator/FreeBSD/ANSI programs, zp/macro regression
   fixtures (most of 67-102), benchmarks, scratch/work-in-progress
   files, and programs that do not currently compile+assemble in
-  either mode -- notably Life 30/41 and Caves 52, whose implicit
-  caller references are rejected by definition-site macro
-  resolution, plus 28, 40, 58 and 60. Fixing those is compiler /
-  example work, not studio work; they can join the menu when they
-  compile again, and the smoke gate would reject them today.
+  either mode -- notably Life 30/41 and Caves 52, plus 28, 40, 58
+  and 60. Fixing those is compiler / example work, not studio
+  work; they can join the menu when they compile again, and the
+  smoke gate would reject them today.
+  Update: Caves 52 was an example-side pattern -- its
+  `for_each_tile` macro introduced implicit `x`/`y`/`loc` binders
+  the body had to guess, and referenced its `left`/`top`/...
+  parameters bare instead of splicing them. Naming the binders
+  explicitly at the call site (`'x' 'y' 'loc'`, like loop/foreach)
+  and splicing `{left}` etc. makes it compile+assemble in both
+  modes; it is now a demo in the menu (13 demos). Life 30/41
+  turned out to be a compiler bug, not an example pattern:
+  assignment to a function parameter (`index: index - 41`)
+  followed by a comparison macro referencing that parameter
+  reports `unknown word 'index'` at the assignment, since the
+  comparisons-as-macros change (9311e77), not since definition-
+  site resolution. Life stays out of the menu pending a compiler
+  fix decision; a local-variable rewrite compiles in both modes
+  but would only mask the bug.
   A full local scan compiled+assembled all 106 example files then present in
   both modes (fresh subprocess each): 95/106 ok with zp, 97/106
   without; every catalog entry is in the ok set for its flag
