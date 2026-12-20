@@ -35,6 +35,9 @@ let zpSpillSlotDefinitions: string[] = [];
 // compile with the result left in R0, mapped to that final
 // expression token. Computed by prepareZpFunctionCalls().
 let zpRegisterResultBodies = new Map<Token, Token>();
+// Void function bodies duplicated for the register entry point
+// (statements compiled normally, plain RTS, no result anywhere).
+let zpRegisterVoidBodies = new Set<Token>();
 
 // Allocation analysis (opt-in report, --alloc-report). Whole-program:
 // it inventories variables and contexts, builds the call graph and
@@ -11886,6 +11889,49 @@ function zpPairVariable(ast: Token): { address: number } | undefined {
     return { address: varDef.address };
 }
 
+// A struct value is the address of its record: one 16-bit word,
+// in a fixed slot like a number. In registers it occupies one
+// virtual register, exactly like a scalar, so struct parameters
+// and results travel the same path as numbers; field access
+// dereferences the address in the register through TOS.
+function zpIsStructType(t: ValueType | undefined): boolean {
+    return Array.isArray(t) && t[0] === "usertype";
+}
+
+function zpStructVariable(ast: Token): { address: number } | undefined {
+    if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
+    if (ast.type === "word" && ast.childs.length !== 0) return undefined;
+    const varDef = getWordDefinition(ast.context, ast.txt);
+    if (varDef === undefined || varDef.type !== "value") return undefined;
+    if (!zpIsStructType(varDef.internalType)) return undefined;
+    if (ast.type === "word" && (ast.out === undefined || !areTypesEqual(ast.out, varDef.internalType))) return undefined;
+    return { address: varDef.address };
+}
+
+// Field of a struct expression: p -> x. Returns the byte offset
+// of the field in the record and its type, mirroring the classic
+// arrow layout (sizeOfValueType with struct-as-address). Fields
+// past the 6502 indirect-index range fall back to classic.
+function zpStructField(ast: Token): { offset: number, type: ValueType } | undefined {
+    if (ast.type !== "arrow" && ast.type !== "set_arrow") return undefined;
+    const structChild = ast.childs[0];
+    if (!zpIsStructType(structChild.out)) return undefined;
+    const structName = (structChild.out as UserType)[1];
+    const structDef = getWordDefinition(structChild.context, structName);
+    if (structDef?.type !== "struct") return undefined;
+    const componentName = ast.childs[1].txt;
+    let offset = 0;
+    for (const element of structDef.elements) {
+        if (element.name === componentName) {
+            const type = element.def.internalType;
+            if (offset + sizeOfValueType(ast.context!, type, "c64", true, 1) > 256) return undefined;
+            return { offset, type };
+        }
+        offset += sizeOfValueType(ast.context!, element.type, "c64", true, 1);
+    }
+    return undefined;
+}
+
 // Scale the index in R<reg> by the element size, in place. Same
 // specialisation as the classic path (c64IndexTimesElementSizeAsm):
 // size 1 is the identity, 2/4/8/16 are left shifts. The register
@@ -12303,6 +12349,7 @@ function prepareZpFunctionCalls(ast: Token): void {
     zpUnsafeSignatures = new Set();
     zpSpillSlotDefinitions = [];
     zpRegisterResultBodies = new Map();
+    zpRegisterVoidBodies = new Set();
     // Preassign function indices so a call site compiled before
     // the callee definition (a function calling a later-defined
     // one) already knows its ZPCALL label.
@@ -12401,29 +12448,37 @@ function prepareZpFunctionCalls(ast: Token): void {
     }
 
     // A body can return its result in registers to a register-path
-    // caller when the function is otherwise call-eligible (scalar
-    // or string/array pair parameters and result, not unsafe) and
-    // its final non-parameter child is an expression the register
-    // path supports within R0..R7: a scalar into R0, a pair with
-    // address in R0 and length in R1. Statements before it are
-    // compiled normally in the duplicated zp body (see
-    // compileRefBlockZpRegister); anything else keeps the result
-    // on the data stack exactly as before.
+    // caller when the function is otherwise call-eligible (scalar,
+    // string/array pair or struct parameters and result, not
+    // unsafe) and its final non-parameter child is an expression
+    // the register path supports within R0..R7: a scalar or struct
+    // address into R0, a pair with address in R0 and length in R1.
+    // A void body is duplicated as plain statements plus RTS, so
+    // a void call as a statement also stays off the data stack.
+    // Statements before the final expression are compiled normally
+    // in the duplicated zp body (see compileRefBlockZpRegister);
+    // anything else keeps the result on the data stack exactly as
+    // before.
     const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
+    const eligible = (t: ValueType) => scalar(t) || zpIsPairType(t) || zpIsStructType(t);
     for (const signature of allSignatures) {
         if (zpUnsafeSignatures.has(signature)) continue;
-        if (!(scalar(signature.out) || zpIsPairType(signature.out))) continue;
-        if (!signature.ins.every(t => scalar(t) || zpIsPairType(t))) continue;
+        if (!(eligible(signature.out) || signature.out === "void")) continue;
+        if (!signature.ins.every(eligible)) continue;
         const body = signature.token.childs[0];
         if (body?.type !== "ref_block" || body.context === undefined) continue;
         const nonParams = body.childs.filter(child => !isParameter(child));
         const finalExpr = nonParams[nonParams.length - 1];
-        if (finalExpr === undefined || finalExpr.out === undefined
-            || !areTypesEqual(finalExpr.out, signature.out)) continue;
-        const needed = zpIsPairType(signature.out)
-            ? zpPairExprRegistersNeeded(finalExpr)
-            : zpExprRegistersNeeded(finalExpr);
-        if (needed === undefined || needed > ZP_REGISTER_COUNT) continue;
+        if (signature.out !== "void") {
+            if (finalExpr === undefined || finalExpr.out === undefined
+                || !areTypesEqual(finalExpr.out, signature.out)) continue;
+            const needed = zpIsPairType(signature.out)
+                ? zpPairExprRegistersNeeded(finalExpr)
+                : zpIsStructType(signature.out)
+                    ? zpStructExprRegistersNeeded(finalExpr)
+                    : zpExprRegistersNeeded(finalExpr);
+            if (needed === undefined || needed > ZP_REGISTER_COUNT) continue;
+        }
         // An early return leaves its value on the data stack and
         // returns straight from the body, bypassing the register
         // epilogue: such bodies keep the stack convention. A
@@ -12433,27 +12488,33 @@ function prepareZpFunctionCalls(ast: Token): void {
             t.type === "return"
             || (t.type !== "ref_block" && t.childs.some(hasReturn));
         if (body.childs.some(hasReturn)) continue;
-        zpRegisterResultBodies.set(body, finalExpr);
+        if (signature.out === "void") zpRegisterVoidBodies.add(body);
+        else zpRegisterResultBodies.set(body, finalExpr);
     }
 }
 
 type ZpFunctionCall = {
     entryLabel: string,
-    // size is the slot size in bytes: 1 byte/bool, 2 number,
-    // 4 string/array pair (address then length).
-    params: Array<{ name: string, address: number, size: number }>,
+    // size is the slot size in bytes: 1 byte/bool, 2 number or
+    // struct address, 4 string/array pair (address then length).
+    // kind says how the argument expression is evaluated: a pair
+    // takes two registers, scalar and struct one each.
+    params: Array<{ name: string, address: number, size: number, kind: "scalar" | "pair" | "struct" }>,
     // True when the callee body leaves its result in registers
     // (R0, plus R1 for a pair) instead of on the data stack
-    // (see zpRegisterResultBodies).
+    // (see zpRegisterResultBodies). Always false for void, where
+    // there is no result to leave anywhere.
     resultInRegister: boolean,
     resultIsPair: boolean,
+    resultIsStruct: boolean,
+    resultIsVoid: boolean,
 };
 
 // A direct call the register path can emit: a non-macro user
-// function with scalar (number/byte/bool) or string/array pair
-// parameters and scalar or pair result, not marked unsafe.
-// Anything else returns undefined and the whole expression falls
-// back to the classic stack path.
+// function with scalar (number/byte/bool), string/array pair or
+// struct parameters and scalar, pair, struct or void result, not
+// marked unsafe. Anything else returns undefined and the whole
+// expression falls back to the classic stack path.
 function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
     if (ast.type !== "word") return undefined;
     const def = getWordDefinition(ast.context, ast.txt);
@@ -12464,8 +12525,9 @@ function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         : findSuitableSignature(ast.childs, def.signatures);
     if (signature === undefined || zpUnsafeSignatures.has(signature)) return undefined;
     const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
-    if (!(scalar(signature.out) || zpIsPairType(signature.out))) return undefined;
-    if (!signature.ins.every(t => scalar(t) || zpIsPairType(t))) return undefined;
+    const eligible = (t: ValueType) => scalar(t) || zpIsPairType(t) || zpIsStructType(t);
+    if (!(eligible(signature.out) || signature.out === "void")) return undefined;
+    if (!signature.ins.every(eligible)) return undefined;
     if (ast.childs.length !== signature.ins.length) return undefined;
     const body = signature.token.childs[0];
     if (body?.type !== "ref_block" || body.functionIndex === undefined
@@ -12481,12 +12543,15 @@ function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         if (paramDef?.type !== "value") return undefined;
         if (!areTypesEqual(paramDef.internalType, signature.ins[i])) return undefined;
         if (zpIsPairType(paramDef.internalType)) {
-            params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 4 });
+            params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 4, kind: "pair" });
+        } else if (zpIsStructType(paramDef.internalType)) {
+            params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 2, kind: "struct" });
         } else if (scalar(paramDef.internalType)) {
             params.push({
                 name: paramTokens[i].txt,
                 address: paramDef.address,
                 size: paramDef.internalType === "number" ? 2 : 1,
+                kind: "scalar",
             });
         } else return undefined;
     }
@@ -12495,6 +12560,8 @@ function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         params,
         resultInRegister: zpRegisterResultBodies.has(body),
         resultIsPair: zpIsPairType(signature.out),
+        resultIsStruct: zpIsStructType(signature.out),
+        resultIsVoid: signature.out === "void",
     };
 }
 
@@ -12513,9 +12580,11 @@ function zpCallRegistersNeeded(ast: Token, call: ZpFunctionCall): number | undef
     let stagedNeeded = call.resultIsPair ? 2 : 1;
     let staticNeeded = call.resultIsPair ? 2 : 1;
     for (let i = 0; i < ast.childs.length; i++) {
-        const childNeeded = widths[i] === 2
+        const childNeeded = call.params[i].kind === "pair"
             ? zpPairExprRegistersNeeded(ast.childs[i])
-            : zpExprRegistersNeeded(ast.childs[i]);
+            : call.params[i].kind === "struct"
+                ? zpStructExprRegistersNeeded(ast.childs[i])
+                : zpExprRegistersNeeded(ast.childs[i]);
         if (childNeeded === undefined) return undefined;
         stagedNeeded = Math.max(stagedNeeded, offset + childNeeded);
         staticNeeded = Math.max(staticNeeded, childNeeded);
@@ -12540,6 +12609,27 @@ function zpPairExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "literal" && ast.out === "string") return 2;
     const call = zpFunctionCall(ast);
     if (call !== undefined && call.resultIsPair) {
+        return zpCallRegistersNeeded(ast, call);
+    }
+    return undefined;
+}
+
+// Registers needed for a struct expression, the record address
+// landing in one register: a struct variable, a call returning a
+// struct, or a struct-typed field of another struct expression.
+function zpStructExprRegistersNeeded(ast: Token): number | undefined {
+    if (ast.type === "block" && ast.childs.length === 1) {
+        return zpStructExprRegistersNeeded(ast.childs[0]);
+    }
+    if (!zpIsStructType(ast.out)) return undefined;
+    if (zpStructVariable(ast) !== undefined) return 1;
+    if (ast.type === "arrow") {
+        const field = zpStructField(ast);
+        if (field === undefined || !zpIsStructType(field.type)) return undefined;
+        return zpStructExprRegistersNeeded(ast.childs[0]);
+    }
+    const call = zpFunctionCall(ast);
+    if (call !== undefined && call.resultIsStruct) {
         return zpCallRegistersNeeded(ast, call);
     }
     return undefined;
@@ -12619,8 +12709,16 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         // destination and the next register, length is the second.
         return zpPairExprRegistersNeeded(ast.childs[0]);
     }
+    if (ast.type === "arrow" && (ast.out === "number" || ast.out === "byte" || ast.out === "bool")) {
+        // Scalar field of a struct expression: the record address
+        // lands in the destination register and is dereferenced
+        // in place through TOS.
+        const field = zpStructField(ast);
+        if (field === undefined) return undefined;
+        return zpStructExprRegistersNeeded(ast.childs[0]);
+    }
     const call = zpFunctionCall(ast);
-    if (call !== undefined && !call.resultIsPair) {
+    if (call !== undefined && !call.resultIsPair && !call.resultIsStruct && !call.resultIsVoid) {
         return zpCallRegistersNeeded(ast, call);
     }
     return undefined;
@@ -12651,7 +12749,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly 
         && reg + needed <= ZP_REGISTER_COUNT
         && reg + totalWidth <= ZP_REGISTER_COUNT;
     const asm: Assembly = [
-        `; zp: call ${ast.txt}, arguments into parameter slots, ${call.resultIsPair ? `pair result into R${reg}/R${reg + 1}` : `result into R${reg}`}`,
+        `; zp: call ${ast.txt}, arguments into parameter slots, ${call.resultIsVoid ? "void result" : call.resultIsPair ? `pair result into R${reg}/R${reg + 1}` : `result into R${reg}`}`,
     ];
     let argsLabel = "";
     if (ast.childs.length > 1 && !stageInRegisters) {
@@ -12660,9 +12758,11 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly 
     }
     for (let i = 0; i < ast.childs.length; i++) {
         const stageReg = stageInRegisters ? reg + offsets[i] : reg;
-        asm.push(...(widths[i] === 2
+        asm.push(...(call.params[i].kind === "pair"
             ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
-            : compileExprToZpRegister(ast.childs[i], stageReg)));
+            : call.params[i].kind === "struct"
+                ? compileStructExprToZpRegister(ast.childs[i], stageReg)
+                : compileExprToZpRegister(ast.childs[i], stageReg)));
         if (argsLabel !== "") {
             asm.push(`; zp: stage argument ${i} in ${argsLabel}`);
             for (let k = 0; k < widths[i]; k++) {
@@ -12707,7 +12807,10 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly 
         }
     }
     asm.push(`JSR ${call.entryLabel}`);
-    if (call.resultInRegister) {
+    if (call.resultIsVoid) {
+        // Nothing to collect: the callee left no result on the
+        // data stack and none in registers.
+    } else if (call.resultInRegister) {
         if (call.resultIsPair) {
             if (reg !== 0) {
                 // Copy length first when the destination overlaps
@@ -12762,7 +12865,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly 
             );
         }
     }
-    if (!call.resultInRegister && !call.resultIsPair) {
+    if (!call.resultInRegister && !call.resultIsPair && !call.resultIsVoid) {
         asm.push(
             "LDA TOS",
             `STA R${reg}`,
@@ -12773,6 +12876,49 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number): Assembly 
         );
     }
     return asm;
+}
+
+// Evaluate a struct expression into R<reg>: the record address
+// from a struct variable slot, a call returning a struct, or a
+// struct-typed field dereferenced through TOS.
+function compileStructExprToZpRegister(ast: Token, reg: number): Assembly {
+    if (ast.type === "block" && ast.childs.length === 1) {
+        return compileStructExprToZpRegister(ast.childs[0], reg);
+    }
+    const variable = zpStructVariable(ast);
+    if (variable !== undefined) {
+        return [
+            `; zp: load struct ${ast.txt} address at ${variable.address} into R${reg}`,
+            `LDA ${variable.address}`,
+            `STA R${reg}`,
+            `LDA ${variable.address + 1}`,
+            `STA R${reg}+1`,
+        ];
+    }
+    if (ast.type === "arrow") {
+        const field = zpStructField(ast)!;
+        return [
+            ...compileStructExprToZpRegister(ast.childs[0], reg),
+            `; zp: struct field ${ast.childs[1].txt} at offset ${field.offset} through TOS into R${reg}`,
+            `LDA R${reg}`,
+            "STA TOS",
+            `LDA R${reg}+1`,
+            "STA TOS+1",
+            `LDY #${field.offset}`,
+            "LDA (TOS),Y",
+            `STA R${reg}`,
+            "INY",
+            "LDA (TOS),Y",
+            `STA R${reg}+1`,
+        ];
+    }
+    const call = zpFunctionCall(ast);
+    if (call !== undefined && call.resultIsStruct) {
+        return compileZpCall(ast, call, reg);
+    }
+    // Unreachable when zpStructExprRegistersNeeded accepted the
+    // expression; keep a loud marker instead of silent bad code.
+    return [`; zp: unsupported struct expression ${ast.txt}`];
 }
 
 // Evaluate a string/array pair expression into R<reg> (address)
@@ -12839,6 +12985,24 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
     const call = zpFunctionCall(ast);
     if (call !== undefined && !call.resultIsPair) {
         return compileZpCall(ast, call, reg);
+    }
+    if (ast.type === "arrow") {
+        const field = zpStructField(ast)!;
+        const size = ast.out === "number" ? 2 : 1;
+        return [
+            ...compileStructExprToZpRegister(ast.childs[0], reg),
+            `; zp: struct field ${ast.childs[1].txt} at offset ${field.offset} through TOS into R${reg}`,
+            `LDA R${reg}`,
+            "STA TOS",
+            `LDA R${reg}+1`,
+            "STA TOS+1",
+            `LDY #${field.offset}`,
+            "LDA (TOS),Y",
+            `STA R${reg}`,
+            ...(size === 2
+                ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`]
+                : ["LDA #0", `STA R${reg}+1`]),
+        ];
     }
     if (ast.type === "lenght") {
         return [
@@ -13182,6 +13346,24 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
             `STA ${pairVariable.address + 3}`,
         ];
     }
+    const structVariable = zpStructVariable(ast);
+    if (structVariable !== undefined) {
+        // Assignment of a struct expression (variable, call
+        // result, struct field) to a struct variable: the record
+        // address from R0 into the slot. The record itself is
+        // shared, exactly as in the classic convention.
+        const structNeeded = zpStructExprRegistersNeeded(ast.childs[0]);
+        if (structNeeded === undefined || structNeeded > ZP_REGISTER_COUNT) return undefined;
+        return [
+            `; zp-registers: assignment to struct ${ast.txt} from a register expression, no 16-bit stack`,
+            ...compileStructExprToZpRegister(ast.childs[0], 0),
+            `; zp: store R0 into struct variable ${ast.txt} at ${structVariable.address}`,
+            "LDA R0",
+            `STA ${structVariable.address}`,
+            "LDA R0+1",
+            `STA ${structVariable.address + 1}`,
+        ];
+    }
     const variable = zpScalarVariable(ast);
     if (variable === undefined) return undefined;
     const needed = zpExprRegistersNeeded(ast.childs[0]);
@@ -13263,6 +13445,50 @@ function compilePokeZpRegister(ast: Token): Assembly | undefined {
         "LDY #0",
         "LDA R0",
         "STA (TOS),Y",
+    ];
+}
+
+// A void call as a statement: arguments evaluated in registers
+// into the parameter slots, JSR to the register entry point, no
+// result to collect. Before this, a void call statement always
+// fell back to the classic path even when every argument was a
+// register expression.
+function compileCallStatementZpRegister(ast: Token): Assembly | undefined {
+    if (ast.type !== "word" || ast.out !== "void") return undefined;
+    const call = zpFunctionCall(ast);
+    if (call === undefined || !call.resultIsVoid) return undefined;
+    const needed = zpCallRegistersNeeded(ast, call);
+    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    return [
+        `; zp-registers: void call ${ast.txt} as a statement, no 16-bit stack`,
+        ...compileZpCall(ast, call, 0),
+    ];
+}
+
+// p -> x: value, scalar field of a struct variable: the value
+// expression into R0, the record address through TOS, store
+// indirectly at the field offset, truncating to one byte for
+// byte/bool fields like the classic path.
+function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
+    if (ast.type !== "set_arrow" || ast.childs.length !== 3) return undefined;
+    const structVariable = zpStructVariable(ast.childs[0]);
+    if (structVariable === undefined) return undefined;
+    const field = zpStructField(ast);
+    if (field === undefined) return undefined;
+    if (field.type !== "number" && field.type !== "byte" && field.type !== "bool") return undefined;
+    const needed = zpExprRegistersNeeded(ast.childs[2]);
+    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    return [
+        `; zp-registers: ${ast.childs[0].txt} -> ${ast.childs[1].txt}: from a register expression, no 16-bit stack`,
+        ...compileExprToZpRegister(ast.childs[2], 0),
+        `LDA ${structVariable.address}`,
+        "STA TOS",
+        `LDA ${structVariable.address + 1}`,
+        "STA TOS+1",
+        `LDY #${field.offset}`,
+        "LDA R0",
+        "STA (TOS),Y",
+        ...(field.type === "number" ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
     ];
 }
 
@@ -13394,6 +13620,7 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
 function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     const inst = vocabulary[ast.type];
     const finalExpr = zpRegisterResultBodies.get(ast);
+    const voidBody = zpRegisterVoidBodies.has(ast);
     let ret: Assembly = [];
     if (inst.generatePreludeAsm) {
         ret.push("; Prelude for:");
@@ -13401,7 +13628,7 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
     }
     let entryEmitted = false;
     const emitEntry = () => {
-        if (entryEmitted || finalExpr !== undefined) return;
+        if (entryEmitted || finalExpr !== undefined || voidBody) return;
         entryEmitted = true;
         ret.push(
             "; zp: entry with parameter slots already written",
@@ -13430,28 +13657,38 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
     emitEntry();
     ret = ret.concat(inst.generateAsm(ast, target));
     labelNumbering(ret);
-    if (finalExpr !== undefined) {
+    if (finalExpr !== undefined || voidBody) {
         // Duplicated zp body, placed after the classic RTS and
         // before the AFTER_<n> definition-point code, so neither
         // entry falls through into it.
         const zpBody: Assembly = [
-            "; zp: entry with parameter slots already written, result in R0",
+            voidBody
+                ? "; zp: entry with parameter slots already written, void result"
+                : "; zp: entry with parameter slots already written, result in R0",
             `ZPCALL_${ast.functionIndex}:`,
         ];
         for (const child of ast.childs) {
             if (isParameter(child) || child === finalExpr) continue;
             zpBody.push(...compile(vocabulary, child, target));
         }
-        if (zpIsPairType(finalExpr.out)) {
+        if (voidBody) {
+            zpBody.push("RTS");
+        } else if (zpIsPairType(finalExpr!.out)) {
             zpBody.push(
                 "; zp: final pair expression into R0/R1, address then length",
-                ...compilePairExprToZpRegisters(finalExpr, 0),
+                ...compilePairExprToZpRegisters(finalExpr!, 0),
+                "RTS",
+            );
+        } else if (zpIsStructType(finalExpr!.out)) {
+            zpBody.push(
+                "; zp: final struct expression into R0",
+                ...compileStructExprToZpRegister(finalExpr!, 0),
                 "RTS",
             );
         } else {
             zpBody.push(
                 "; zp: final expression into R0",
-                ...compileExprToZpRegister(finalExpr, 0),
+                ...compileExprToZpRegister(finalExpr!, 0),
                 "RTS",
             );
         }
@@ -13681,7 +13918,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (zpRegistersEnabled && target === "c64") {
         if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
-        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
+        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
     }
 

@@ -1,0 +1,43 @@
+; Struct/void call benchmark: 2000 iterations of a void call
+; bumping a struct field plus a struct-parameter call summing
+; the fields, accumulated with an overflow guard. Prints the
+; result and the elapsed time measured by profile (the KERNAL
+; jiffy clock, 1/60 s granularity, reported in ms). The suite
+; runs it with the classic stack path and with --zp-registers;
+; in VICE warp mode the emulated time is deterministic.
+
+include "lib/c64.cazz"
+
+struct Point [
+  'x Number
+  'y Number
+]
+
+'p new Point [
+  'x 0
+  'y 1
+]
+
+'bump :['q Point
+  q -> x: q -> x + 1
+]
+
+'sumxy :['q Point
+  q -> x + q -> y
+]
+
+'acc 0
+'i 0
+
+'bench_time profile '[
+  i: 0
+  while i < 2000 [
+    bump p
+    acc: acc + sumxy p
+    if acc > 60000 [acc: 0]
+    inc i
+  ]
+]
+
+print acc
+print bench_time

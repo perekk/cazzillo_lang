@@ -269,5 +269,23 @@
     "source": "examples/86_C64_zp_forval.cazz",
     "zpRegisters": false,
     "expectScreen": ["60", "350", "CAZ", "XY", "306", "EMPTY OK", "88"]
+  },
+  {
+    "name": "87-zp-struct-void",
+    "source": "examples/87_C64_zp_struct_void.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["7", "10", "11", "9", "103", "11", "55", "103", "5", "108"]
+  },
+  {
+    "name": "87-classic-stack-struct-void",
+    "source": "examples/87_C64_zp_struct_void.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["7", "10", "11", "9", "103", "11", "55", "103", "5", "108"]
+  },
+  {
+    "name": "bench-struct-void-zp-vs-stack",
+    "source": "tests/bench_struct.cazz",
+    "benchmark": true,
+    "expectScreen": ["59595"]
   }
 ]
