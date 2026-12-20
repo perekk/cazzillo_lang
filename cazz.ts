@@ -8751,9 +8751,13 @@ function createVocabulary(): Vocabulary {
                                 "LDA #0",
                                 "STA (HEAPADD),Y",
                                 "INC HEAPADD",
-                                "BNE NO_CARRY_@",
+                                // Component index in the label: @ alone is
+                                // numbered once per compile() call, so two
+                                // missing one-byte fields in the same record
+                                // would define the same label twice.
+                                `BNE NO_CARRY_@_${i}`,
                                 "INC HEAPADD+1",
-                                "NO_CARRY_@:"
+                                `NO_CARRY_@_${i}:`
                             ]);
                         } else if (size === 2) {
                             ret = ret.concat([
@@ -10509,6 +10513,14 @@ function flattenTokens(tokens: AST): AST {
         const childs = token.childs;
         token.ins = token.type === "literal" ? token.ins : undefined;
         // token.ins = undefined;
+        // A record is block-like: its childs are the field
+        // definitions, already grouped. Flattening it as a leaf
+        // would empty the record and scatter the fields into the
+        // surrounding sequence, where checkForUnusedCode then
+        // removes them as unused definitions (new Entity inside
+        // a loop macro expansion lost every field this way).
+        // Flattening inside instead restores the source form
+        // ('pos 1024 'life 100 ...), which regroups as fields.
         if (token.type === "block" || token.type === "ref_block" || token.type === "prog" || token.type === "array_block" || token.type === "word_block" || token.type === "record") {
             token.childs = flattenTokens(token.childs);
             ret.push(token);
@@ -15695,8 +15707,11 @@ async function executeShellCommand(cmd: string, args: string[] = []) {
     console.log(cmd + " " + args.join(" "));
     const ret = await command.output();
     if (!ret.success) {
+        // dasm writes its errors to stdout, not stderr: report
+        // both, or the failure arrives with an empty message.
         const errMsg = new TextDecoder().decode(ret.stderr);
-        console.log(`ERROR: ${cmd} returned an error: ` + errMsg);
+        const outMsg = new TextDecoder().decode(ret.stdout);
+        console.log(`ERROR: ${cmd} returned an error: ` + errMsg + outMsg);
         exit();
     }
 
