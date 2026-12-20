@@ -479,5 +479,17 @@
     "source": "examples/103_C64_macro_clamp.cazz",
     "zpRegisters": false,
     "expectScreen": ["10", "15", "20", "10", "1", "50", "999", "2"]
+  },
+  {
+    "name": "104-zp-macro-param-assign",
+    "source": "examples/104_C64_macro_param_assign.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["3", "1", "22", "99", "7"]
+  },
+  {
+    "name": "104-classic-stack-macro-param-assign",
+    "source": "examples/104_C64_macro_param_assign.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["3", "1", "22", "99", "7"]
   }
 ]

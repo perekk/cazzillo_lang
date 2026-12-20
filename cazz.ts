@@ -10979,8 +10979,16 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     // emitting one would be a redefinition error, and the
     // default value is irrelevant because captured/quoted
     // arguments are not executed in the expansion program.
+    // A set_word is not a definition, though: it assigns to a
+    // variable declared elsewhere, so it must not suppress the
+    // parameter's default declaration. Counting it did exactly
+    // that, and the assignment carried into the expansion
+    // program then referenced a name that was never declared
+    // there (Life: parameter assigned, then a comparison macro).
     const definedNames = new Set(
-        completeCode.filter(token => !isParameter(token)).map(token => token.txt)
+        completeCode
+            .filter(token => !isParameter(token) && token.type !== "set_word")
+            .map(token => token.txt)
     );
     for (let i = completeCode.length - 1; i >= 0; i--) {
         const token = completeCode[i];
