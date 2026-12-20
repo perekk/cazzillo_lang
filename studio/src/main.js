@@ -31,6 +31,20 @@
 //   on the fancy editor.
 
 const COMPILE_TIMEOUT_MS = 30000;
+// ?debug=1 in the studio URL logs the fast-load timing breakdown
+// (filesystem write, restart call, first frame, RAM verification)
+// that emulator.html measures on every load.
+const DEBUG = typeof location !== "undefined" &&
+    /[?&]debug=1\b/.test(location.search || "");
+// iOS Safari kills tabs/workers under memory pressure far sooner
+// than desktop browsers. The compiler heap itself is small
+// (~16 MB measured for the plasma demo, zp or not); the peak is
+// the whole tab: CodeMirror + dasm + a resident VICE core. So on
+// iOS the emulator is not prewarmed -- the core loads on the
+// first Run, after the compiler worker has been terminated.
+const IS_IOS = typeof navigator !== "undefined" &&
+    (/iP(hone|ad|od)/.test(navigator.userAgent || "") ||
+     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
 
 const els = {
     editor: document.getElementById("editor"),
@@ -364,8 +378,19 @@ async function tryFastLoad(prgBytes) {
     try {
         const result = await Promise.race([
             loadProgram(new Uint8Array(prgBytes)),
-            new Promise((resolve) => setTimeout(() => resolve(null), 6000)),
+            new Promise((resolve) => setTimeout(() => resolve(null), 10000)),
         ]);
+        if (DEBUG && result && result.timings) {
+            const t = result.timings;
+            const fmt = (v) => v === undefined ? "-" : v.toFixed(0);
+            log(`fast load timings: write ${fmt(t.writeMs)} ms, ` +
+                `restart call ${fmt(t.restartCallMs)} ms, ` +
+                `first frame ${fmt(t.firstFrameMs)} ms, ` +
+                `verified ${fmt(t.verifiedMs)} ms, ` +
+                `${t.polls} polls, getState ${fmt(t.getStateMs)} ms total ` +
+                `(max ${fmt(t.getStateMaxMs)}), ` +
+                `frames to verified ${t.framesToVerified ?? "-"}`);
+        }
         return !!(result && result.verified);
     } catch (e) {
         log("fast program load failed (" +
@@ -398,6 +423,12 @@ async function run() {
         showDiagnostics(compiled.diagnostics);
         if (!compiled.ok) {
             log(`compilation failed in ${compiled.ms.toFixed(0)} ms: ${compiled.message}`);
+            if (/out of memory|memory/i.test(compiled.message || "")) {
+                log("the browser ran out of memory compiling this program" +
+                    (zpRegisters
+                        ? "; try turning --zp-registers off and pressing Run again"
+                        : "; try closing other tabs and pressing Run again"));
+            }
             return;
         }
         log(`compiled in ${compiled.ms.toFixed(0)} ms (${compiled.asm.length} bytes of assembly)`);
@@ -464,7 +495,14 @@ async function run() {
         els.emulator.src = "emulator.html?prg=" + encodeURIComponent(lastPrgUrl);
     } catch (e) {
         els.emulatorStatus.hidden = true;
-        log("error: " + (e && e.message ? e.message : String(e)));
+        const message = e && e.message ? e.message : String(e);
+        log("error: " + message);
+        if (/out of memory|memory/i.test(message)) {
+            log("the browser ran out of memory" +
+                (zpRegisters
+                    ? "; try turning --zp-registers off and pressing Run again"
+                    : "; try closing other tabs and pressing Run again"));
+        }
     } finally {
         els.run.disabled = false;
     }
@@ -554,7 +592,15 @@ async function init() {
     log("studio ready. Edit the source and press Run.");
     // Preload the emulator core in the background so the first Run
     // can load in place instead of paying the full iframe reload.
-    prewarmEmulator();
+    // Not on iOS: keeping the core resident while the compiler
+    // worker runs is what pushed the plasma demo (zp on) into
+    // "Out of memory" there; the first Run loads it classic-style
+    // after compilation, later Runs still take the fast path.
+    if (IS_IOS) {
+        log("emulator will load on the first Run (iOS memory limits)");
+    } else {
+        prewarmEmulator();
+    }
     // Exposed for the headless end-to-end check.
     window.__studio = {
         run,
