@@ -414,6 +414,62 @@ config assertions pin the disableLocalStorage workaround.
 Catalog still 51 entries, plasma .prg md5 unchanged, `cazz.ts`
 untouched.
 
+## 8. Fast-forward was not enough: direct RAM injection
+
+Live desktop @ `31d09aa`, plasma debug breakdown: Run 1 loaded
+2,988 ms (first frame 749, verified 2,987, 154 frames), Run 2
+loaded 1,787 ms (first frame 40, verified 1,787, 153 frames),
+Run 3 loaded 1,630 ms (first frame 38, verified 1,629, 154
+frames). The "Fast-Forward." OSD was still up 30 s after
+"program running".
+
+Diagnosis: ~154 frames is the autostart frame count itself
+(kernal boot + LOAD/RUN typing delays). Warp does not reduce the
+number of frames VICE presents, and RetroArch fast-forward only
+raised the host rate to ~86 fps in that browser (154 frames /
+1.79 s), so loaded stayed ~1.6-1.8 s warm. And the restore was
+broken: `toggle_fastforward(0)` does not switch fast-forward
+off -- the pinned export acts on a truthy toggle press -- so
+the program was left running in fast-forward with its OSD up.
+
+Fix: skip autostart. The idle boot program now RTSes back to a
+BASIC READY prompt; `emulator.html` captures that clean machine
+as a VICE snapshot (`gameManager.getState()`, strict module walk
+to the `C64MEM` RAM array, READY/keyboard/TXTTAB checks), then
+pauses. Each Run patches a copy of the snapshot -- .prg body at
+its load address, BASIC pointers for a `$0801` stub, `RUN\r`
+(or `SYS<entry>\r` without a stub) in the kernal keyboard
+buffer at `$0277`/`$00c6` -- and loads it with
+`gameManager.loadState()`. No restart, no fast-forward, normal
+speed throughout; verification polls snapshots for the program
+bytes at their exact RAM address plus a drained keyboard buffer
+and advancing frames. Expected warm loaded: snapshot patch +
+loadState + a few frames, well under the 300 ms target; the
+parent chat re-measures three consecutive Runs live.
+
+Fallbacks unchanged in spirit, honest in logging: injection
+unavailable/unverified (non-VICE snapshot, program covering the
+keyboard buffer, loadState missing) -> autostart restart inside
+the live instance, now with toggle-press fast-forward restore
+(on and off are both presses, `isFastForward` tracked, vsync
+and ratio restored) -> classic iframe boot. The classic path
+now boots the idle program first and injects the pending
+program once the clean snapshot is captured, so a cold first
+Run on iOS (still no prewarm, memory) also ends with injection
+available afterwards; only if that injection fails does it boot
+the program file itself. What remains to prove on the physical
+iPhone: injection verified there, resume popup, plasma zp
+compiling.
+
+Smoke layer 2b rewritten: fake core with a synthetic VICE
+snapshot must capture clean state at idle boot, inject (RAM
+bytes, VARTAB, RUN armed, no restart/fast-forward calls), and a
+non-VICE snapshot must fall back to autostart with fast-forward
+toggled on then off and vsync restored. Layer 2 covers the
+idle-boot classic path and its last-resort program boot.
+Catalog still 51 entries, plasma .prg md5 unchanged, `cazz.ts`
+untouched.
+
 ## Sizes (minified, before gzip)
 
 | asset | bytes | gzip |

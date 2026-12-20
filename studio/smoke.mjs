@@ -490,14 +490,14 @@ let fastLoadBytes = null;
 els.emulator.contentWindow.__cazzillo = {
     loadProgram: async (bytes) => {
         fastLoadBytes = bytes;
-        return { verified: true, ms: 42 };
+        return { verified: true, ms: 42, method: "inject" };
     },
 };
 await els.run.listeners.click();
 for (const expected of [
     "compiled in ", "bytes of assembly",
     "assembled in ", "bytes .prg",
-    "program running (loaded in ", "fast restart",
+    "program running (loaded in ", "direct RAM injection",
 ]) {
     if (!els.console.textContent.includes(expected)) {
         fail(`Run console missing phase line ${JSON.stringify(expected)}; console:\n${els.console.textContent}`);
@@ -550,15 +550,27 @@ await els.run.listeners.click();
 if (!els.console.textContent.includes("fast program load not verified; reloading the emulator")) {
     fail(`unverified fast load not reported; console:\n${els.console.textContent}`);
 }
-if (!els.emulator.src.startsWith("emulator.html?prg=") ||
-    !decodeURIComponent(els.emulator.src.slice("emulator.html?prg=".length)).startsWith("blob:")) {
-    fail(`fallback iframe src not set to the prg Blob URL: ${JSON.stringify(els.emulator.src)}`);
+// Classic path boots the idle program first so a clean snapshot
+// can be captured and the pending program injected into it.
+if (!els.emulator.src.startsWith("emulator.html?prewarm=1&prg=") ||
+    !decodeURIComponent(els.emulator.src.split("prg=")[1]).startsWith("blob:")) {
+    fail(`fallback iframe src not set to the idle Blob URL: ${JSON.stringify(els.emulator.src)}`);
 }
 if (els["emulator-status"].hidden || els["emulator-status"].textContent !== "Loading program...") {
     fail("emulator loading overlay not shown during fallback reload");
 }
 if (pageSandbox.__studio.emulatorReady) {
     fail("emulator still marked ready during classic reload");
+}
+// Idle boot ready -> pending injection attempted -> still
+// unverified -> last resort: boot the program file itself.
+await pageListeners.message({
+    data: { type: "cazzillo-emulator-started", prewarm: true },
+    source: els.emulator.contentWindow,
+});
+if (!els.emulator.src.startsWith("emulator.html?prg=") ||
+    !decodeURIComponent(els.emulator.src.slice("emulator.html?prg=".length)).startsWith("blob:")) {
+    fail(`last-resort iframe src not set to the prg Blob URL: ${JSON.stringify(els.emulator.src)}`);
 }
 pageListeners.message({
     data: { type: "cazzillo-emulator-started", prewarm: false },
@@ -567,7 +579,7 @@ pageListeners.message({
 if (!pageSandbox.__studio.emulatorReady || !els["emulator-status"].hidden) {
     fail("classic reload start did not restore emulator ready state");
 }
-console.log("smoke: fast-load fallback ok (unverified -> classic iframe reload -> ready)");
+console.log("smoke: fast-load fallback ok (unverified -> idle boot -> inject retry -> program boot -> ready)");
 
 // Menu loading: unsaved changes + confirm "no" keeps the editor and
 // restores the menu; confirm "yes" loads the entry and its zp flag,
@@ -617,8 +629,15 @@ if (!els.console.textContent.includes("fast program load failed (simulated core 
     fail(`throwing fast load not reported; console:\n${els.console.textContent}`);
 }
 if (els.emulator.src === srcBeforeThrow ||
-    !els.emulator.src.startsWith("emulator.html?prg=")) {
-    fail(`throwing fast load did not fall back to iframe reload: ${JSON.stringify(els.emulator.src)}`);
+    !els.emulator.src.startsWith("emulator.html?prewarm=1&prg=")) {
+    fail(`throwing fast load did not fall back to idle boot: ${JSON.stringify(els.emulator.src)}`);
+}
+await pageListeners.message({
+    data: { type: "cazzillo-emulator-started", prewarm: true },
+    source: els.emulator.contentWindow,
+});
+if (!els.emulator.src.startsWith("emulator.html?prg=")) {
+    fail(`throwing injection after idle boot did not boot the program file: ${JSON.stringify(els.emulator.src)}`);
 }
 pageListeners.message({
     data: { type: "cazzillo-emulator-started", prewarm: false },
@@ -694,101 +713,242 @@ console.log("smoke: fast-load exception fallback ok");
     );
 }
 
-// ---- Layer 2b: emulator.html fast load against a fake core ----
+// ---- Layer 2b: emulator.html injection + fallback, fake core ----
 //
-// The shipped emulator.html script runs in a vm with a stub
-// EmulatorJS instance that starts PAUSED (the iOS audio-resume
-// situation): loadProgram must resume it, enable unlimited
-// fast-forward + vsync off around the restart, restore both
-// afterwards, verify the program slice in a RAM snapshot, and
-// report the timing breakdown. The config assertions pin the
-// getCoreSettings workaround: without EJS_disableLocalStorage,
-// EmulatorJS 4.2.3 drops defaultOptions on a first visit and
-// vice_autostart=warp never reaches the core.
+// The shipped emulator.html script runs in a vm against a stub
+// EmulatorJS instance whose getState returns a synthetic VICE
+// snapshot (58-byte header, MAINCPU + C64MEM modules, RAM at
+// BASIC READY). Boot must capture that clean state and pause;
+// loadProgram must then inject by patching the snapshot (program
+// body at its load address, BASIC pointers, RUN in the keyboard
+// buffer), loadState it, and verify bytes + drained buffer --
+// with no restart and no fast-forward at all. A second stub
+// whose snapshot is not a VICE snapshot must fall back to the
+// autostart restart, with fast-forward toggled on and back off
+// (toggle presses: toggle_fastforward(0) does not switch it off,
+// live evidence @31d09aa) and vsync restored.
 {
     const html = readFileSync(join(distDir, "emulator.html"), "utf8");
     for (const needle of [
         "EJS_disableLocalStorage = true",
         'vice_autostart: "warp"',
-        "toggleFastForward",
+        "C64MEM",
+        "loadState",
         "Click to resume",
     ]) {
         if (!html.includes(needle)) fail(`emulator.html missing ${needle}`);
     }
     const script = html.split("<script>")[1].split("</script>")[0];
-    const calls = [];
-    let frame = 100;
-    let polls = 0;
-    const prg = new Uint8Array(4096);
-    for (let i = 0; i < prg.length; i++) prg[i] = (i * 37 + 11) & 0xff;
-    const emulator = {
-        started: true,
-        paused: true,
-        fileName: "cazzillo program",
-        play() { calls.push("play"); this.paused = false; },
-        gameManager: {
-            FS: { writeFile(path, bytes) { calls.push(`write ${path} ${bytes.length}`); } },
-            setVariable(k, v) { calls.push(`setVariable ${k}=${v}`); },
-            restart() { calls.push("restart"); },
-            getState() {
-                polls++;
-                frame += 30;
-                // RAM snapshot: program appears from the 3rd poll.
-                const state = new Uint8Array(8192);
-                if (polls >= 3) state.set(prg.subarray(64, 512), 1000);
-                return state;
-            },
-            functions: {
-                getFrameNum: () => frame,
-                setFastForwardRatio: (r) => calls.push(`ffRatio ${r}`),
-                setVSync: (v) => calls.push(`vsync ${v}`),
-                toggleFastForward: (v) => calls.push(`ff ${v}`),
-            },
-        },
+
+    function makeSnapshot(ramFill) {
+        const modules = [];
+        const module = (name, body) => {
+            const header = new Uint8Array(22);
+            for (let i = 0; i < name.length; i++) header[i] = name.charCodeAt(i);
+            header[16] = 1; header[17] = 0;
+            const size = 22 + body.length;
+            header[18] = size & 0xff; header[19] = (size >> 8) & 0xff;
+            header[20] = (size >> 16) & 0xff; header[21] = (size >> 24) & 0xff;
+            const out = new Uint8Array(size);
+            out.set(header); out.set(body, 22);
+            return out;
+        };
+        const ram = new Uint8Array(65536);
+        if (ramFill) ramFill(ram);
+        const c64memBody = new Uint8Array(4 + 65536 + 3);
+        c64memBody.set(ram, 4);
+        modules.push(module("MAINCPU", new Uint8Array(64)));
+        modules.push(module("C64MEM", c64memBody));
+        const header = new Uint8Array(58);
+        const magic = "VICE Snapshot File\x1a";
+        for (let i = 0; i < magic.length; i++) header[i] = magic.charCodeAt(i);
+        const total = 58 + modules.reduce((n, m) => n + m.length, 0);
+        const state = new Uint8Array(total);
+        state.set(header);
+        let at = 58;
+        for (const m of modules) { state.set(m, at); at += m.length; }
+        return state;
+    }
+    const cleanRam = (ram) => {
+        ram[0x002b] = 0x01; ram[0x002c] = 0x08; // TXTTAB $0801
+        ram[0x00c6] = 0;
+        const ready = [18, 5, 1, 4, 25]; // READY screen codes
+        ram.set(ready, 0x0400 + 120);
     };
-    const sandbox = {
-        console, performance, setTimeout, clearTimeout, URLSearchParams,
-        location: { search: "?prewarm=1&prg=blob:x" },
-        document: {
-            body: {},
-            querySelectorAll: () => [],
-        },
-        MutationObserver: class { observe() {} },
-        parent: { postMessage() {} },
+    const ramOf = (state) => {
+        // MAINCPU module: 58 + 22 + 64, then C64MEM header + prefix.
+        const offset = 58 + 22 + 64 + 22 + 4;
+        return state.subarray(offset, offset + 65536);
     };
-    sandbox.window = sandbox;
-    sandbox.globalThis = sandbox;
-    vm.createContext(sandbox);
-    vm.runInContext(script, sandbox);
-    sandbox.EJS_emulator = emulator;
-    sandbox.EJS_onGameStart();
-    if (!sandbox.__cazzillo.ready) fail("emulator.html fast load not ready with stub core");
-    const result = await sandbox.__cazzillo.loadProgram(prg);
-    if (!result.verified) fail(`stub fast load not verified: ${JSON.stringify(result)}`);
-    for (const expected of [
-        "write /cazzillo program 4096",
-        "setVariable vice_autostart=warp",
-        "ffRatio 0", "vsync 0", "ff 1", "restart", "ff 0", "vsync 1",
-    ]) {
-        if (!calls.includes(expected)) {
-            fail(`stub fast load missing call ${expected}; calls: ${calls.join(", ")}`);
+
+    function runEmulatorPage(emulator, calls) {
+        const sandbox = {
+            console, performance, setTimeout, clearTimeout, URLSearchParams,
+            location: { search: "?prewarm=1&prg=blob:x" },
+            document: { body: {}, querySelectorAll: () => [] },
+            MutationObserver: class { observe() {} },
+            parent: { postMessage: (msg) => calls.push(`post ${msg.type} clean=${msg.cleanState}`) },
+        };
+        sandbox.window = sandbox;
+        sandbox.globalThis = sandbox;
+        vm.createContext(sandbox);
+        vm.runInContext(script, sandbox);
+        sandbox.EJS_emulator = emulator;
+        return sandbox;
+    }
+
+    // -- Injection path --
+    {
+        const calls = [];
+        let frame = 100;
+        let liveState = makeSnapshot(cleanRam);
+        let loadedState = null;
+        const emulator = {
+            started: true,
+            paused: true, // iOS-style suspended start
+            isFastForward: false,
+            fileName: "cazzillo program",
+            play() { calls.push("play"); this.paused = false; },
+            pause() { calls.push("pause"); this.paused = true; },
+            gameManager: {
+                FS: { writeFile(path) { calls.push(`write ${path}`); } },
+                setVariable(k, v) { calls.push(`setVariable ${k}=${v}`); },
+                restart() { calls.push("restart"); },
+                getState() { frame += 2; return new Uint8Array(liveState); },
+                loadState(state) {
+                    calls.push("loadState");
+                    loadedState = new Uint8Array(state);
+                    // Kernal consumes the keyboard buffer, program runs.
+                    liveState = new Uint8Array(state);
+                    ramOf(liveState)[0x00c6] = 0;
+                },
+                functions: {
+                    getFrameNum: () => frame,
+                    setFastForwardRatio: (r) => calls.push(`ffRatio ${r}`),
+                    setVSync: (v) => calls.push(`vsync ${v}`),
+                    toggleFastForward: (v) => calls.push(`ff ${v}`),
+                },
+            },
+        };
+        const sandbox = runEmulatorPage(emulator, calls);
+        sandbox.EJS_onGameStart();
+        for (let i = 0; i < 100 && !calls.some((c) => c.startsWith("post ")); i++) {
+            await new Promise((r) => setTimeout(r, 10));
         }
+        if (!calls.includes("post cazzillo-emulator-started clean=true")) {
+            fail(`clean state not captured at idle boot; calls: ${calls.join(", ")}`);
+        }
+        if (!emulator.paused) fail("prewarmed emulator not paused after capture");
+        if (!sandbox.__cazzillo.ready) fail("emulator.html not ready with stub core");
+
+        // Plasma-shaped .prg: $0801, BASIC stub 10 SYS2064, body.
+        const prg = new Uint8Array(4096);
+        prg[0] = 0x01; prg[1] = 0x08;
+        prg.set([0x0b, 0x08, 0x0a, 0x00, 0x9e, 0x32, 0x30, 0x36, 0x34, 0x00, 0x00, 0x00], 2);
+        for (let i = 14; i < prg.length; i++) prg[i] = (i * 37 + 11) & 0xff;
+        const result = await sandbox.__cazzillo.loadProgram(prg);
+        if (!result.verified || result.method !== "inject") {
+            fail(`injection not verified: ${JSON.stringify(result)}`);
+        }
+        if (calls.includes("restart") || calls.some((c) => c.startsWith("ff"))) {
+            fail(`injection used restart/fast-forward; calls: ${calls.join(", ")}`);
+        }
+        const ram = ramOf(loadedState);
+        for (let i = 0; i < prg.length - 2; i++) {
+            if (ram[0x0801 + i] !== prg[2 + i]) {
+                fail(`injected RAM mismatch at $${(0x0801 + i).toString(16)}`);
+            }
+        }
+        const end = 0x0801 + prg.length - 2;
+        if ((ram[0x002d] | (ram[0x002e] << 8)) !== end) {
+            fail("BASIC VARTAB not set to program end after injection");
+        }
+        const buffer = String.fromCharCode(...ram.subarray(0x0277, 0x0277 + 4));
+        if (buffer !== "RUN\r" || ram[0x00c6] !== 4) {
+            fail(`keyboard buffer not armed with RUN: ${JSON.stringify(buffer)} count=${ram[0x00c6]}`);
+        }
+        const t = result.timings || {};
+        if (t.patchMs === undefined || t.loadStateMs === undefined ||
+            t.verifiedMs === undefined || !(t.framesToVerified >= 3)) {
+            fail(`injection timings incomplete: ${JSON.stringify(t)}`);
+        }
+        console.log(
+            `smoke: emulator injection ok (clean snapshot captured, RAM patched, ` +
+            `RUN armed, verified in ${result.ms.toFixed(0)} ms, no restart/fast-forward)`,
+        );
     }
-    if (calls.indexOf("ff 1") > calls.indexOf("restart") ||
-        calls.indexOf("ff 0") < calls.indexOf("restart")) {
-        fail(`fast-forward not wrapped around restart: ${calls.join(", ")}`);
+
+    // -- Autostart fallback when the snapshot is not a VICE one --
+    {
+        const calls = [];
+        let frame = 100;
+        let polls = 0;
+        const prg = new Uint8Array(4096);
+        prg[0] = 0x01; prg[1] = 0x08;
+        for (let i = 2; i < prg.length; i++) prg[i] = (i * 37 + 11) & 0xff;
+        const emulator = {
+            started: true,
+            paused: true,
+            isFastForward: false,
+            fileName: "cazzillo program",
+            play() { calls.push("play"); this.paused = false; },
+            pause() { calls.push("pause"); this.paused = true; },
+            gameManager: {
+                FS: { writeFile(path, bytes) { calls.push(`write ${path} ${bytes.length}`); } },
+                setVariable(k, v) { calls.push(`setVariable ${k}=${v}`); },
+                restart() { calls.push("restart"); },
+                getState() {
+                    polls++;
+                    frame += 30;
+                    const state = new Uint8Array(8192); // not a snapshot
+                    if (polls >= 3) state.set(prg.subarray(64, 512), 1000);
+                    return state;
+                },
+                loadState() { calls.push("loadState"); },
+                functions: {
+                    getFrameNum: () => frame,
+                    setFastForwardRatio: (r) => calls.push(`ffRatio ${r}`),
+                    setVSync: (v) => calls.push(`vsync ${v}`),
+                    toggleFastForward: (v) => calls.push(`ff ${v}`),
+                },
+            },
+        };
+        const sandbox = runEmulatorPage(emulator, calls);
+        sandbox.EJS_onGameStart();
+        for (let i = 0; i < 100 && !calls.some((c) => c.startsWith("post ")); i++) {
+            await new Promise((r) => setTimeout(r, 10));
+        }
+        if (!calls.includes("post cazzillo-emulator-started clean=false")) {
+            fail(`non-snapshot state not reported clean=false; calls: ${calls.join(", ")}`);
+        }
+        const result = await sandbox.__cazzillo.loadProgram(prg);
+        if (!result.verified || result.method !== "autostart") {
+            fail(`autostart fallback not verified: ${JSON.stringify(result)}`);
+        }
+        for (const expected of [
+            "write /cazzillo program 4096",
+            "setVariable vice_autostart=warp",
+            "ffRatio 0", "vsync 0", "restart", "vsync 1", "ffRatio 3",
+        ]) {
+            if (!calls.includes(expected)) {
+                fail(`autostart fallback missing call ${expected}; calls: ${calls.join(", ")}`);
+            }
+        }
+        // Toggle-press semantics: on and off are both ff 1 presses,
+        // wrapped around the restart, ending switched off.
+        const ffCalls = calls.filter((c) => c.startsWith("ff "));
+        if (ffCalls.length !== 2 || ffCalls.some((c) => c !== "ff 1") ||
+            emulator.isFastForward !== false) {
+            fail(`fast-forward not toggled on then off; calls: ${calls.join(", ")}`);
+        }
+        if (calls.indexOf("restart") < calls.indexOf("ff 1")) {
+            fail(`fast-forward not enabled before restart; calls: ${calls.join(", ")}`);
+        }
+        console.log(
+            `smoke: emulator autostart fallback ok (non-VICE snapshot, ` +
+            `fast-forward toggled on/off around restart, vsync restored)`,
+        );
     }
-    const t = result.timings || {};
-    if (!(t.polls >= 3) || t.writeMs === undefined ||
-        t.restartCallMs === undefined || t.verifiedMs === undefined ||
-        !(t.framesToVerified > 0)) {
-        fail(`stub fast load timings incomplete: ${JSON.stringify(t)}`);
-    }
-    console.log(
-        `smoke: emulator fast load ok (paused core resumed, unlimited ` +
-        `fast-forward around restart, verified in ${result.ms.toFixed(0)} ms, ` +
-        `${t.polls} polls, timings reported)`,
-    );
 }
 
 // ---- Layer 4: CodeMirror editor mounts in jsdom ----
