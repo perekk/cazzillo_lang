@@ -1,0 +1,22 @@
+; error inside a macro: when the macro rejects its input at
+; compile time, compilation stops with the macro's message
+; reported at the provenance location of the word passed to
+; error. Here every call is valid, so the program compiles and
+; runs; changing guard 200 to guard 300 fails compilation
+; pointing at the guard definition, and changing a byte-array
+; literal to 300 fails pointing at that exact literal.
+; lib/std.cazz byte-array uses error for literals out of
+; range 0..255.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/94_C64_macro_error.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/94_C64_macro_error.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'guard :['n Number
+  if n > 255 [error 'too-big' "guard: value " . [n !str] . " too big"]
+  '[42]
+]
+print guard 200
+
+'arr byte-array '[10 20 30]
+print arr at 1

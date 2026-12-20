@@ -1,0 +1,17 @@
+; error "message" is a runtime trap returning never, so it can
+; sit in expression position: an either branch that errors
+; gives the other branch's type. Here the error branches are
+; never taken and the guarded error never fires, so the
+; program runs; taking one would print the message and the
+; source position of the error token, then halt.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/98_C64_error_never.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/98_C64_error_never.cazz --zp-registers
+
+include "lib/core.cazz"
+
+'x 7
+print either x > 0 [x] [error "x should be positive"]
+print either x < 0 [error "x should not be negative"] [x + 1]
+if x < 0 [error "unreachable"]
+'x2 either x > 0 [x * 2] [error "nope"]
+print x2

@@ -373,14 +373,14 @@
     "expectScreen": ["222", "111", "69", "small", "YES", "NO", "10", "30", "first", "1", "14", "42", "14", "140"]
   },
   {
-    "name": "94-zp-macro-compile-error",
-    "source": "examples/94_C64_macro_compile_error.cazz",
+    "name": "94-zp-macro-error",
+    "source": "examples/94_C64_macro_error.cazz",
     "zpRegisters": true,
     "expectScreen": ["42", "20"]
   },
   {
-    "name": "94-classic-stack-macro-compile-error",
-    "source": "examples/94_C64_macro_compile_error.cazz",
+    "name": "94-classic-stack-macro-error",
+    "source": "examples/94_C64_macro_error.cazz",
     "zpRegisters": false,
     "expectScreen": ["42", "20"]
   },
@@ -419,5 +419,17 @@
     "source": "examples/97_C64_macro_composite_capture.cazz",
     "zpRegisters": false,
     "expectScreen": ["10", "40", "41", "3", "7", "42", "14", "12"]
+  },
+  {
+    "name": "98-zp-error-never",
+    "source": "examples/98_C64_error_never.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["7", "8", "14"]
+  },
+  {
+    "name": "98-classic-stack-error-never",
+    "source": "examples/98_C64_error_never.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["7", "8", "14"]
   }
 ]

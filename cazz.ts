@@ -54,14 +54,17 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
-    "typeof" | "compile_error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority"
+    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
 
-// Raised by the compile-error word when a macro (running in the
-// compile-time simulator) rejects its input. doMacro catches it
-// and reports the message through logError at the macro call
-// site in the user's source, like any other compiler error.
+// Raised by the two-argument error word when a macro (running
+// in the compile-time simulator) rejects its input. doMacro
+// catches it and reports the message through logError at the
+// provenance location of the word passed to error, like any
+// other compiler error. Also raised by the one-argument error
+// word when the simulator runs a program as target: main
+// reports it at the error token location.
 class MacroCompileError extends Error {
     loc: Location;
     constructor(message: string, loc: Location) {
@@ -75,8 +78,21 @@ type UserType = ["usertype", string];
 type ArrayType = ["array", ValueType];
 type AddressType = ["addr", ValueType];
 type WordType = ["word", ValueType | "any"];
-type ValueType = "number" | "byte" | "string" | "bool" | "void" | "addr" | "record" | UserType | ArrayType | AddressType | WordType;
+type ValueType = "number" | "byte" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | AddressType | WordType;
 type Location = { row: number, col: number, filename: string };
+// Word metadata (macro metadata design, step 1): provenance of a
+// Word value travelling through compile-time macro execution.
+// The macro still sees plain Word/array Word values; metadata
+// lives in a side table inside SimEnvironment keyed by the
+// (address, length) pair of the word string on the simulated
+// heap, and on tokens as `metadata` before materialisation.
+type WordOrigin = "source" | "template" | "gensym" | "synthetic";
+type WordMetadata = {
+    loc: Location,
+    origin: WordOrigin,
+    expansionId: number,
+    scope?: Context | undefined,
+};
 // What preprocessForeach() worked out about a foreach token: the
 // iterable and element types, the binder names ('_' index means
 // indexName is undefined) and the hidden state variable names
@@ -118,6 +134,7 @@ type Token = {
     parameterReversed?: boolean,
     functionSignature?: FunctionSignature,
     foreachInfo?: ForeachInfo,
+    metadata?: WordMetadata,
 };
 
 type VarDefinitionBase = {
@@ -209,6 +226,7 @@ function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfs
         case "number": return NUMBER_SIZE[target];
         case "string": return STRING_SIZE;
         case "void": return 0;
+        case "never": return 0;
         case "record": return 0;
         default: {
             if (t[0] === "addr") {
@@ -293,6 +311,7 @@ function humanReadableType(t: ValueType | undefined): string {
         case "bool": return "boolean";
         case "addr": return "addr";
         case "void": return "void";
+        case "never": return "never";
         case "record": return "record";
         default:
             if (!(t instanceof Array)) {
@@ -350,6 +369,71 @@ function getArity(token: Token, vocabulary: Vocabulary): number {
     if (expectedArity !== undefined) return expectedArity;
     logError(token.loc, `cannot determine the expected arity for word '${token.txt}'`);
     exit();
+}
+
+// The error word has two forms with different arity, like asm
+// has variable arity: error Word String (compile-time, inside
+// a macro) and error String (runtime trap). The form is decided
+// from the first argument before grouping: a string literal or
+// a String value is the runtime form; a word literal, a Word
+// value, or an array-of-word element (vals at i, at being
+// infix) is the compile-time form. Anything else is a clear
+// error: assign the value to a typed variable first.
+function resolveErrorArity(token: Token, next: Token | undefined, following: Token | undefined): number {
+    if (next === undefined) {
+        logError(token.loc, `'error' expects a String message, or a Word and a String message inside a macro`);
+        exit();
+    }
+    if (next.out === "string") return 1;
+    if (next.out instanceof Array && next.out[0] === "word") return 2;
+    if (next.type === "literal") {
+        if (next.internalValueType === "string") return 1;
+        if (next.internalValueType instanceof Array && next.internalValueType[0] === "word") return 2;
+    }
+    if (next.type === "cast_string" || next.type === "str_join") return 1;
+    if (next.type === "cast_word") return 2;
+    if (next.type === "word") {
+        const varDef = getWordDefinition(next.context, next.txt);
+        if (varDef?.type === "value") {
+            if (varDef.out === "string") return 1;
+            if (varDef.out instanceof Array && varDef.out[0] === "word") return 2;
+            if (following?.type === "at" && varDef.out instanceof Array && varDef.out[0] === "array") {
+                const element = varDef.out[1];
+                if (element instanceof Array && element[0] === "word") return 2;
+                if (element === "string") return 1;
+            }
+        }
+        if (varDef?.type === "function") {
+            const outs = varDef.signatures.map(signature => signature.out);
+            if (outs.every(out => out === "string")) return 1;
+            if (outs.every(out => out instanceof Array && out[0] === "word")) return 2;
+        }
+    }
+    logError(token.loc, `cannot tell which form of 'error' this is from '${next.sourceTxt}': use error "message" at runtime, or error word "message" inside a macro (assign the first argument to a typed String or Word variable if it is a complex expression)`);
+    exit();
+}
+
+function getAsmPushStringLiteral(str: string, target: Target): Assembly {
+    const labelIndex = stringTable.length;
+    stringTable.push(str);
+    if (target === "c64") {
+        return [
+            `LDA #<${str.length}`,
+            "STA STACKACCESS",
+            `LDA #>${str.length}`,
+            "STA STACKACCESS+1",
+            "JSR PUSH16",
+            `LDA #>str${labelIndex}`,
+            "STA STACKACCESS+1",
+            `LDA #<str${labelIndex}`,
+            "STA STACKACCESS",
+            "JSR PUSH16",
+        ];
+    }
+    return [
+        `push ${str.length}`,
+        `push str${labelIndex}`,
+    ];
 }
 
 function getTokenPosition(tokens: Token[]): InstructionPosition {
@@ -417,6 +501,7 @@ function findSuitableSignature(tokenChilds: Array<Token>, signatures: Array<Func
             const currentSignatureType = currentParameters[j];
             const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
             if (areTypesEqual(currentSignatureType, childOuputType)) continue;
+            if (childOuputType === "never") continue;
 
             // a parameter declared Byte accepts an integer
             // literal, elaborated as a byte (range checked when
@@ -513,7 +598,7 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
             exit();
         }
         for (let j = 0; j < token.ins.length; j++) {
-            if (!areTypesEqual(token.ins[j], getReturnTypeOfAWord(token.childs[j]))) {
+            if (!areTypesCompatible(token.ins[j], getReturnTypeOfAWord(token.childs[j]))) {
                 const strSignatures = token.ins.map(type => humanReadableType(type)).join(",");
                 logError(token.loc, `the word '${token.txt}' expects the following signatures:\n${strSignatures}\n    the parameters at position ${j + 1} should be '${humanReadableType(token.ins[j])}' instead it's '${humanReadableType(getReturnTypeOfAWord(token.childs[j]))}'`);
                 logError(token.childs[j].loc, `here is the parameter '${token.childs[j].txt}'`);
@@ -746,6 +831,9 @@ let foreachSiteIndex = 0;
 // expansion program, so a local counter would regenerate the
 // same __gN names and nested expansions would collide.
 let gensymIndex = 0;
+// Fresh id for every macro expansion, stamped into word
+// metadata so provenance can tell expansions apart.
+let macroExpansionIndex = 0;
 
 function foreachBinderName(token: Token, role: string, vocabulary: Vocabulary): string {
     if (token.type !== "literal" || token.internalValueType === undefined
@@ -4966,16 +5054,18 @@ function createVocabulary(): Vocabulary {
                     logError(token.childs[2].loc, `cannot determine the type of '${token.childs[2].txt}'`);
                     exit();
                 }
-                if (!areTypesEqual(typeThen, typeElse)) {
+                if (!areTypesEqual(typeThen, typeElse) && typeThen !== "never" && typeElse !== "never") {
                     logError(token.childs[1].loc, `the then branch returns '${humanReadableType(typeThen)}'`);
                     logError(token.childs[2].loc, `while the 'else' branch returns '${humanReadableType(typeElse)}'`);
                     exit();
                 }
-                return ["bool", typeThen, typeElse];
+                const branchType = typeThen === "never" ? typeElse : typeThen;
+                return ["bool", branchType, branchType];
             },
             out: token => {
                 console.assert(token.childs.length === 3, "'Either' should have 3 childs");
-                return getReturnTypeOfAWord(token.childs[1]);
+                const typeThen = getReturnTypeOfAWord(token.childs[1]);
+                return typeThen === "never" ? getReturnTypeOfAWord(token.childs[2]) : typeThen;
             },
             simPreludeChild: (simEnv, token, childIndex) => {
                 if (childIndex === 0) return true;
@@ -5641,6 +5731,15 @@ function createVocabulary(): Vocabulary {
                     const tokenSource = needToInterpolate ? simGetWordValue(simEnv, wordToken, token.context) : tokenToString(wordToken);
                     //console.log(i, tokenSource);
                     const addr = storeStringOnHeap(simEnv, tokenSource);
+                    // Provenance of this element: captured tokens
+                    // carry source metadata (marked by doMacro),
+                    // template tokens are born template, and an
+                    // interpolated element is synthetic until
+                    // structural splice (step 4).
+                    registerWordMetadata(simEnv, addr, tokenSource.length,
+                        needToInterpolate && !wordToken.metadata
+                            ? syntheticWordMetadata(simEnv, wordToken)
+                            : bornWordMetadata(simEnv, wordToken));
                     storeNumberOnHeap(simEnv, addr, startArray + i * 16);
                     storeNumberOnHeap(simEnv, tokenSource.length, startArray + i * 16 + 8);
                 }
@@ -5668,6 +5767,8 @@ function createVocabulary(): Vocabulary {
                     logError(token.loc, `can't store 'void' values in variables`);
                     exit();
                 }
+                // never assigned to a variable declared in
+                // advance is fine: the trap never returns.
                 const varDef = getValueDefinition(token);
                 if (varDef.out === "byte") adaptLiteralToByte(child, `the assignment to byte variable '${token.txt}'`);
                 return [varDef.out];
@@ -5735,8 +5836,8 @@ function createVocabulary(): Vocabulary {
                     logError(child.loc, `cannot determine the type of '${child.txt}'`);
                     exit();
                 }
-                if (valueType === "void") {
-                    logError(token.loc, `can't store 'void' values in variables`);
+                if (valueType === "void" || valueType === "never") {
+                    logError(token.loc, `can't store '${valueType}' values in variables: declare the variable with a type first, then assign`);
                     exit();
                 }
                 return [valueType];
@@ -6283,7 +6384,9 @@ function createVocabulary(): Vocabulary {
                 if (valueType === "addr" || valueType === "number" || valueType === "byte") {
                     const str = String(value);
                     simEnv.dataStack.push(str.length);
-                    simEnv.dataStack.push(storeStringOnHeap(simEnv, str));
+                    const addr = storeStringOnHeap(simEnv, str);
+                    registerWordMetadata(simEnv, addr, str.length, syntheticWordMetadata(simEnv, token));
+                    simEnv.dataStack.push(addr);
                 } else {
                     simEnv.dataStack.push(value === 1 ? "Y".charCodeAt(0) : "N".charCodeAt(0));
                 }
@@ -6358,7 +6461,9 @@ function createVocabulary(): Vocabulary {
                 if (valueType === "addr" || valueType === "number" || valueType === "byte") {
                     const str = String(value);
                     simEnv.dataStack.push(str.length);
-                    simEnv.dataStack.push(storeStringOnHeap(simEnv, str));
+                    const addr = storeStringOnHeap(simEnv, str);
+                    registerWordMetadata(simEnv, addr, str.length, syntheticWordMetadata(simEnv, token));
+                    simEnv.dataStack.push(addr);
                 } else {
                     simEnv.dataStack.push(value === 1 ? "Y".charCodeAt(0) : "N".charCodeAt(0));
                 }
@@ -6670,7 +6775,7 @@ function createVocabulary(): Vocabulary {
                 console.log(`target system '${target}' unknown`);
                 exit();
             },
-            sim: (simEnv, _token) => {
+            sim: (simEnv, token) => {
                 const addr2 = stackPop(simEnv);
                 const len2 = stackPop(simEnv);
                 const addr1 = stackPop(simEnv);
@@ -6690,7 +6795,12 @@ function createVocabulary(): Vocabulary {
                     simEnv.dataStack.push(len1 + len2);
                     simEnv.dataStack.push(addr);
                 }
-                //console.log("JOIN n.", nStrJoin, "HEAP TOP:", simEnv.heapTop);
+                // Concatenation result is synthetic even when it
+                // extends the first operand in place: the
+                // (address, length) key keeps the original
+                // operand's provenance untouched.
+                registerWordMetadata(simEnv, simEnv.dataStack.at(-1)!, len1 + len2,
+                    syntheticWordMetadata(simEnv, token));
             }
         },
         "stack": {
@@ -8824,7 +8934,10 @@ function createVocabulary(): Vocabulary {
                 }
                 const currentToken = sequence[0];
                 const nextToken = sequence[1];
-                if (nextToken.type === "block") {
+                if (nextToken.type === "block" || nextToken.type === "array_block") {
+                    // array_block reaches here already formed
+                    // when a definition enters a macro expansion
+                    // as flattened tokens instead of text.
                     currentToken.expectedArity = 1;
                     nextToken.type = "array_block";
                     addInstrData(nextToken, vocabulary);
@@ -9135,6 +9248,7 @@ function createVocabulary(): Vocabulary {
                     //     exit();
                     // }
                     const newAddr = storeStringOnHeap(simEnv, String.fromCharCode(simEnv.memory[addr + index]));
+                    registerWordMetadata(simEnv, newAddr, 1, syntheticWordMetadata(simEnv, token));
                     simEnv.dataStack.push(1);
                     simEnv.dataStack.push(newAddr);
                 }
@@ -9698,36 +9812,88 @@ function createVocabulary(): Vocabulary {
                 const child = token.childs[0];
                 const typeToPush = humanReadableType(child.out);
                 simEnv.dataStack.push(typeToPush.length);
-                simEnv.dataStack.push(storeStringOnHeap(simEnv, typeToPush));
+                const addr = storeStringOnHeap(simEnv, typeToPush);
+                registerWordMetadata(simEnv, addr, typeToPush.length, syntheticWordMetadata(simEnv, token));
+                simEnv.dataStack.push(addr);
             },
             simPreludeChild: () => false
         },
-        "compile_error": {
-            // compile-error "message": usable inside a macro body
-            // to reject the macro input at compile time with a
-            // clear message. The macro builds the message string
-            // (it can include values via concatenation); in the
-            // compile-time simulator this raises MacroCompileError
-            // and doMacro reports it through logError at the macro
-            // call site in the user's source. It never generates
-            // runtime code: reaching codegen is a compile error.
-            txt: "compile-error",
+        "error": {
+            // error, in two forms with different arity (see
+            // resolveErrorArity), returning the internal never
+            // type so it works as statement and in expression
+            // position:
+            // - error Word String: compile-time only, inside a
+            //   macro. Stops compilation reporting the message
+            //   at the provenance location of the word passed
+            //   (e.g. error vals at i "..." points at the
+            //   offending captured token). Reaching runtime
+            //   codegen is a clear compile error.
+            // - error String: runtime trap. Blocks execution
+            //   printing the message and this token's source
+            //   position: exception in the simulator as target,
+            //   print and halt on C64, print and exit(1) on
+            //   FreeBSD. Executed inside a macro at compile
+            //   time it is a clear misuse error.
+            txt: "error",
             expectedArity: 1,
-            expectedArityOut: 0,
+            expectedArityOut: 1,
             grabFromStack: false,
             position: "prefix",
             priority: 10,
             userFunction: false,
-            ins: () => ["string"],
-            out: () => "void",
-            generateAsm: (token) => {
-                logError(token.loc, "compile-error can only be used inside a macro at compile time");
-                exit();
+            preprocessTokens: (ast) => {
+                const token = ast[0];
+                if (token.type === "error" && token.childs.length === 0) {
+                    token.expectedArity = resolveErrorArity(token, ast[1], ast[2]);
+                    token.expectedArityOut = 1;
+                }
+            },
+            ins: (token) => token.childs.length === 2 ? [["word", "any"], "string"] : ["string"],
+            out: () => "never",
+            generateAsm: (token, target) => {
+                if (token.childs.length === 2) {
+                    logError(token.loc, "error with a Word argument can only be used inside a macro at compile time");
+                    exit();
+                }
+                const loc = `${token.loc.filename}:${token.loc.row}:${token.loc.col}`;
+                const ret: Assembly = [
+                    ...getAsmPrintTopOfStack("string", true, target),
+                    ...getAsmPushStringLiteral(loc, target),
+                    ...getAsmPrintTopOfStack("string", true, target),
+                ];
+                if (target === "c64") {
+                    ret.push("error_halt@:", "JMP error_halt@");
+                } else if (target === "freebsd") {
+                    ret.push("mov rax, 1", "mov rdi, 1", "syscall");
+                } else {
+                    console.log(`target system '${target}' unknown`);
+                    exit();
+                }
+                return ret;
             },
             sim: (simEnv, token) => {
-                const addr = stackPop(simEnv);
-                const len = stackPop(simEnv);
-                throw new MacroCompileError(readStringFromHeap(simEnv, addr, len), token.loc);
+                const msgAddr = stackPop(simEnv);
+                const msgLen = stackPop(simEnv);
+                const message = readStringFromHeap(simEnv, msgAddr, msgLen);
+                if (token.childs.length === 2) {
+                    const wordAddr = stackPop(simEnv);
+                    const wordLen = stackPop(simEnv);
+                    if (!simEnv.compileTimeMacro) {
+                        throw new MacroCompileError(
+                            "error with a Word argument can only be used inside a macro at compile time",
+                            token.loc);
+                    }
+                    const metadata = lookupWordMetadata(simEnv, wordAddr, wordLen);
+                    throw new MacroCompileError(message,
+                        metadata?.loc ?? simEnv.macroCallLoc ?? token.loc);
+                }
+                if (simEnv.compileTimeMacro) {
+                    throw new MacroCompileError(
+                        `error "${message}" executed inside a macro at compile time: use error word "message" to stop compilation, or splice error "message" into the expansion for a runtime trap`,
+                        token.loc);
+                }
+                throw new MacroCompileError(message, token.loc);
             },
         },
         "gensym": {
@@ -9740,7 +9906,7 @@ function createVocabulary(): Vocabulary {
             // names (see tokenizer), so a generated name cannot
             // be written or guessed in user code. It never
             // generates runtime code: reaching codegen is a
-            // compile error, like compile-error. In a plain
+            // compile error, like error with a Word. In a plain
             // simulator program it simply returns the unique
             // word, which is harmless and useful for testing.
             txt: "gensym",
@@ -9756,10 +9922,17 @@ function createVocabulary(): Vocabulary {
                 logError(token.loc, "gensym can only be used inside a macro at compile time");
                 exit();
             },
-            sim: (simEnv, _token) => {
+            sim: (simEnv, token) => {
                 const name = `__g${++gensymIndex}`;
                 simEnv.dataStack.push(name.length);
-                simEnv.dataStack.push(storeStringOnHeap(simEnv, name));
+                const addr = storeStringOnHeap(simEnv, name);
+                registerWordMetadata(simEnv, addr, name.length, {
+                    loc: token.loc,
+                    origin: "gensym",
+                    expansionId: simEnv.expansionId,
+                    scope: token.context,
+                });
+                simEnv.dataStack.push(addr);
             },
         },
         "any": {
@@ -10106,6 +10279,7 @@ function typeToStrType(type: ValueType): string {
         case "bool": return "Bool";
         case "addr": return "Addr";
         case "void":
+        case "never":
         case "record":
             console.log(`Cannot get the Type of ${type}`);
             exit();
@@ -10132,7 +10306,7 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
     if (type === "bool") return `'${varName} false`;
     if (type === "byte") return `'${varName} 0 !<`;
     if (type === "number") return `'${varName} 0`;
-    if (type === "void" || type === "addr" || type === "record") {
+    if (type === "void" || type === "never" || type === "addr" || type === "record") {
         console.log(`Cannot get a default value for type '${humanReadableType(type)}'`);
         exit();
     }
@@ -10163,6 +10337,59 @@ function getLastTokenBlock(ast: Token): Token {
     return ast;
 }
 
+// Deep clone of a token tree for macro expansion input: loc,
+// txt, type and metadata are preserved (this is what lets
+// macro body tokens keep the true location of the macro
+// definition), while links into the original program
+// (parent/sibling, function signature, sim caches) are cut.
+// Contexts are cut too: the expansion program rebuilds a
+// fresh context tree (assignExpansionContexts), otherwise
+// re-registering definitions would collide with the original
+// program's definitions. Captured tokens keep their scope
+// identity in their metadata instead.
+function cloneTokenTree(token: Token): Token {
+    return {
+        ...token,
+        context: undefined,
+        childs: token.childs.map(child => cloneTokenTree(child)),
+        parent: undefined,
+        sibling: undefined,
+        index: undefined,
+        functionSignature: undefined,
+        auxSimValue: undefined,
+    };
+}
+
+function markCapturedTokens(token: Token, expansionId: number) {
+    if (!token.metadata) {
+        token.metadata = {
+            loc: token.loc,
+            origin: "source",
+            expansionId,
+            scope: token.context,
+        };
+    }
+    token.childs.forEach(child => markCapturedTokens(child, expansionId));
+}
+
+// Fresh context tree for the expansion program: blocks,
+// ref_blocks, records and array_blocks open a child context,
+// word_blocks share the enclosing one, every other token
+// belongs to the enclosing context.
+function assignExpansionContexts(token: Token, parent: Context) {
+    if (token.type === "block" || token.type === "ref_block" || token.type === "record" || token.type === "array_block") {
+        const own = createNewContext(parent);
+        token.context = own;
+        token.childs.forEach(child => assignExpansionContexts(child, own));
+    } else if (token.type === "word_block") {
+        token.context = parent;
+        token.childs.forEach(child => assignExpansionContexts(child, parent));
+    } else {
+        token.context = parent;
+        token.childs.forEach(child => assignExpansionContexts(child, parent));
+    }
+}
+
 async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): Promise<AST> {
 
     // filter definitions and struct
@@ -10188,39 +10415,60 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
             }
             definedNames.add(token.txt);
             const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
-            const tokens = await tokenizer(declareCode, "", vocabulary);
-            let definition = groupSequence("", tokens, vocabulary);
+            const tokens = await tokenizer(declareCode, token.loc.filename, vocabulary);
+            tokens.forEach(t => t.loc = token.loc);
+            let definition = groupSequence(token.loc.filename, tokens, vocabulary);
             await groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
+            definition.childs[0].context = token.context;
             completeCode[i] = definition.childs[0];
         }
     }
 
-    let filename = `macro_expanding_at_${macroCall.loc.row}:${macroCall.loc.col}`;
-
-    let source = "";
+    // Token input (metadata design step 1): definitions in
+    // scope enter the expansion program as cloned, flattened
+    // tokens, not as serialized text. Their loc stays the true
+    // source location, so errors inside a macro body point at
+    // the macro definition. Context levels become nested
+    // blocks, as the old serialized form did with brackets.
+    const expansionId = ++macroExpansionIndex;
     const lastContextLevel = completeCode.at(-1)?.context?.level! || 0;
-    for (let i = 0; i <= lastContextLevel; i++) {
-        const part = completeCode
-            .filter(token => token.context?.level === i)
-            .map(token => tokenToString(token)).join("\n");
+    const buildLevel = (level: number): AST => {
+        const tokens: AST = [];
+        for (const definition of completeCode.filter(token => token.context?.level === level)) {
+            tokens.push(...flattenTokens([cloneTokenTree(definition)]));
+        }
+        if (level < lastContextLevel) {
+            tokens.push({
+                type: "block", txt: "[ ]", sourceTxt: "[ ]", loc: macroCall.loc,
+                position: "prefix", priority: 10, ins: [], childs: buildLevel(level + 1),
+            } as Token);
+        }
+        return tokens;
+    };
+    const astProgram: Token = {
+        type: "prog", txt: "[PROG]", sourceTxt: "[PROG]", loc: macroCall.loc,
+        internalValueType: "void", ins: [], position: "prefix", priority: 0,
+        childs: buildLevel(0),
+    } as Token;
+    const rootContext = createNewContext(undefined);
+    astProgram.context = rootContext;
+    astProgram.childs.forEach(child => assignExpansionContexts(child, rootContext));
+    await groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
+    typeCheckBlock(astProgram);
 
-        if (i > 0) source += "\n[\n";
-        source += part;
-    }
-    for (let i = 0; i < lastContextLevel; i++) {
-        source += "\n]\n";
-    }
-
-    //const source = completeCode.map(token => tokenToString(token)).join("\n");
-
-    sourceCode[filename] = source;
-
-    const program = await tokenizer(source, filename, vocabulary);
-    const astProgram = await parse(vocabulary, program, filename);
-
-    const newCall = structuredClone(macroCall) as Token;
+    // Captured/quoted arguments and word literals passed by the
+    // caller carry source provenance into the expansion, so
+    // error can point at the exact captured token.
+    macroCall.childs.forEach(child => {
+        if (child.type === "word_block") child.childs.forEach(element => markCapturedTokens(element, expansionId));
+        else if (child.type === "literal" && child.out instanceof Array && child.out[0] === "word") markCapturedTokens(child, expansionId);
+    });
+    const newCall = cloneTokenTree(macroCall);
     const block = getLastTokenBlock(astProgram);
     assignTopContext(newCall, block.context!);
+    newCall.childs.forEach(child => {
+        if (child.type === "word_block") assignExpansionContexts(child, block.context!);
+    });
     typeCheck(newCall, vocabulary);
     block.childs.push(newCall);
     checkForUnusedCode(astProgram);
@@ -10231,18 +10479,19 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     buildLinks(astProgram, undefined);
     let returnedCode: string;
     try {
-        returnedCode = sim(vocabulary, astProgram, true);
+        returnedCode = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc);
     } catch (e) {
         if (e instanceof MacroCompileError) {
-            // The macro rejected its input: report at the call
-            // site in the user's source, like any compiler error.
-            logError(macroCall.loc, e.message);
+            // The macro rejected its input: report at the
+            // provenance location carried by the error (the
+            // exact captured token, or the macro definition).
+            logError(e.loc, e.message);
             exit();
         }
         throw e;
     }
 
-    filename = `macro_expanded_at_${macroCall.loc.row}:${macroCall.loc.col}`;
+    const filename = `macro_expanded_at_${macroCall.loc.row}:${macroCall.loc.col}`;
     sourceCode[filename] = returnedCode;
     const tokens = await tokenizer(returnedCode, filename, vocabulary);
     const callStr = (macroCall.txt + " " + macroCall.childs.map(t => tokenToString(t)).join(" ")).trim();
@@ -10260,7 +10509,7 @@ function flattenTokens(tokens: AST): AST {
         const childs = token.childs;
         token.ins = token.type === "literal" ? token.ins : undefined;
         // token.ins = undefined;
-        if (token.type === "block" || token.type === "ref_block" || token.type === "prog" || token.type === "array_block" || token.type === "word_block") {
+        if (token.type === "block" || token.type === "ref_block" || token.type === "prog" || token.type === "array_block" || token.type === "word_block" || token.type === "record") {
             token.childs = flattenTokens(token.childs);
             ret.push(token);
         } else {
@@ -10381,6 +10630,13 @@ async function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabular
             functionElement.expectedArityOut = out === "void" ? 0 : 1;
         }
 
+    }
+
+    // error arity depends on the form (see resolveErrorArity)
+    if (functionElement.type === "error" && functionElement.childs.length === 0) {
+        functionElement.expectedArity = resolveErrorArity(functionElement, ast[index + 1], ast[index + 2]);
+        functionElement.expectedArityOut = 1;
+        functionElement.out = "never";
     }
 
     let arity = getArity(functionElement, vocabulary);
@@ -10623,10 +10879,11 @@ function getReturnValueByRefBlock(block: Token): ValueType {
         }
     }
 
-    const firstType = getReturnTypeOfAWord(returns[0]);
+    const returnTypes = returns.map(token => getReturnTypeOfAWord(token));
+    const firstType = returnTypes.find(type => type !== "never") ?? "never";
     for (let i = 1; i < returns.length; i++) {
-        const currentReturnType = getReturnTypeOfAWord(returns[i]);
-        if (!areTypesEqual(firstType, currentReturnType)) {
+        const currentReturnType = returnTypes[i];
+        if (currentReturnType !== "never" && !areTypesEqual(firstType, currentReturnType)) {
             logError(returns[0].loc, `return types mismatch: '${returns[0].txt}' returns ${humanReadableType(firstType)}...`);
             logError(returns[i].loc, `... while '${returns[i].txt}' returns ${humanReadableType(currentReturnType)}`);
             exit();
@@ -10649,7 +10906,7 @@ function getReturnValueByBlock(block: Token): ValueType {
         if (block.childs[i].type === "return") {
             logError(block.childs[i + 1].loc, `'${block.childs[i + 1].txt}' is unreachable code`);
             exit();
-        } else if (block.childs[i].out !== "void") {
+        } else if (block.childs[i].out !== "void" && block.childs[i].out !== "never") {
             dumpAst(block);
             logError(block.childs[i].loc, `the expression '${block.childs[i].txt}' should not return unhandled data, currently it returns ${humanReadableType(block.childs[i].out)}`);
             exit();
@@ -10821,6 +11078,9 @@ function optimize(token: Token) {
 }
 
 function areTypesCompatible(signatureType: ValueType, actualParameter: ValueType): boolean {
+    // never is the bottom type: an error expression is
+    // compatible with any expected type, never the reverse.
+    if (actualParameter === "never") return true;
     if (signatureType instanceof Array && signatureType[0] === "word") {
         if (signatureType[1] === "any" || areTypesEqual(signatureType[1], actualParameter)) return true;
     }
@@ -11269,6 +11529,7 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
     }
 
     if (token.type === "either") return { ins: token.expectedArity, out: 0 };
+    if (token.type === "error") return { ins: token.expectedArity ?? 1, out: 0 };
     return { ins: token.expectedArity, out: token.expectedArityOut };
 }
 
@@ -11341,6 +11602,9 @@ async function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary
             typeCheckArrayBlock(token);
         }
         if (token.type === "either") out = (childLeft > 0 ? 1 : 0);
+        // error returns never: it counts as a value only where
+        // a value is expected, as a statement it produces none.
+        if (token.type === "error") out = (childLeft > 0 ? 1 : 0);
 
         if (childLeft > 0 && out === 0) {
             logError(token.loc, `expected a value but '${token.txt}' returns 'void'`);
@@ -11685,7 +11949,11 @@ function checkForUnusedCode(ast: Token) {
 
 
 
-            setWordRefInContexts(child);
+            // Quoted word_block contents are data, not
+            // references: captured tokens must not keep caller
+            // definitions alive in a macro expansion program
+            // (interpolated {var} names are counted above).
+            if (child.type !== "word_block") setWordRefInContexts(child);
         }
     }
     const removeUnusedWord = (token: Token) => {
@@ -15055,7 +15323,50 @@ type SimEnvironment = {
     pc: Token | undefined,
     memory: Uint8Array,
     vars: Record<string, number>,
-    heapTop: number
+    heapTop: number,
+    // True when the simulator is executing a macro at compile
+    // time, false when it runs the program as target. The two
+    // forms of the error word live in disjoint worlds and this
+    // flag is how their sim tells them apart.
+    compileTimeMacro: boolean,
+    // Side table of word provenance, keyed by "addr,len" of the
+    // word string on the simulated heap. It lives inside the
+    // environment (never global): heapTop resets between runs
+    // and addresses are reused across expansions.
+    wordMetadata: Map<string, WordMetadata>,
+    expansionId: number,
+    macroCallLoc?: Location,
+}
+
+function registerWordMetadata(simEnv: SimEnvironment, addr: number, len: number, metadata: WordMetadata) {
+    simEnv.wordMetadata.set(`${addr},${len}`, metadata);
+}
+
+function lookupWordMetadata(simEnv: SimEnvironment, addr: number, len: number): WordMetadata | undefined {
+    return simEnv.wordMetadata.get(`${addr},${len}`);
+}
+
+// Provenance for a word value born at `token`: the metadata the
+// token already carries (captured source tokens, marked by
+// doMacro) wins; otherwise a word literal in a macro body is
+// template, and in a target program it is source.
+function bornWordMetadata(simEnv: SimEnvironment, token: Token): WordMetadata {
+    if (token.metadata) return token.metadata;
+    return {
+        loc: token.loc,
+        origin: simEnv.compileTimeMacro ? "template" : "source",
+        expansionId: simEnv.expansionId,
+        scope: token.context,
+    };
+}
+
+function syntheticWordMetadata(simEnv: SimEnvironment, token: Token): WordMetadata {
+    return {
+        loc: simEnv.macroCallLoc ?? token.loc,
+        origin: "synthetic",
+        expansionId: simEnv.expansionId,
+        scope: token.context,
+    };
 }
 
 function isParameter(token: Token): boolean {
@@ -15096,6 +15407,10 @@ function buildLinks(token: Token, parent: Token | undefined) {
 
 function storeStringOnHeap(simEnv: SimEnvironment, str: string) {
     const ret = simEnv.heapTop;
+    // Allocate at least one byte even for the empty string, so
+    // every registered word owns its (address, length) key and
+    // successive empty words do not share an address.
+    if (str.length === 0) simEnv.heapTop++;
     //console.log(`store '${str}' on heap at ${ret}`);
     for (let i = 0; i < str.length; i++) {
         simEnv.memory[simEnv.heapTop] = str.charCodeAt(i);
@@ -15168,6 +15483,7 @@ function simLiteral(simEnv: SimEnvironment, ast: Token) {
             const stringToPush = ast.txt;
             if (ast.auxSimValue === undefined) {
                 const addr = storeStringOnHeap(simEnv, stringToPush);
+                registerWordMetadata(simEnv, addr, stringToPush.length, bornWordMetadata(simEnv, ast));
                 ast.auxSimValue = [addr, stringToPush.length];
             }
             if (ast.auxSimValue instanceof Array && ast.auxSimValue.length === 2) {
@@ -15186,6 +15502,7 @@ function simLiteral(simEnv: SimEnvironment, ast: Token) {
                 const stringToPush = tokenSource[0] === "'" && tokenSource.at(-1) === "'" ? ast.txt : tokenSource;
                 if (ast.auxSimValue === undefined) {
                     const addr = storeStringOnHeap(simEnv, stringToPush);
+                    registerWordMetadata(simEnv, addr, stringToPush.length, bornWordMetadata(simEnv, ast));
                     ast.auxSimValue = [addr, stringToPush.length];
                 }
                 if (ast.auxSimValue instanceof Array && ast.auxSimValue.length === 2) {
@@ -15212,7 +15529,7 @@ function localizeToken(token: Token) {
 
 }
 
-function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false): string {
+function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location): string {
 
     const simEnv: SimEnvironment = simEnvironment ?? {
         addresses: [],
@@ -15223,7 +15540,11 @@ function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvir
         memory: new Uint8Array(640 * 1024 * 1024),
         heapTop: 0,
         vars: {},
-        pc: ast
+        pc: ast,
+        compileTimeMacro,
+        wordMetadata: new Map(),
+        expansionId,
+        macroCallLoc
     };
 
     simEnv.pc = ast;
@@ -15450,9 +15771,9 @@ async function main() {
             sim(vocabulary, astProgram, false, undefined, false, action === "simdebug");
         } catch (e) {
             if (e instanceof MacroCompileError) {
-                // compile-error outside a macro expansion, in a
+                // Runtime error trap (or error misuse) in a
                 // plain simulator program: report at its own
-                // location with the macro author's message.
+                // location with the author's message.
                 logError(e.loc, e.message);
                 exit();
             }
