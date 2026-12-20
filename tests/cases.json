@@ -407,5 +407,17 @@
     "source": "examples/96_C64_macro_comparisons.cazz",
     "zpRegisters": false,
     "expectScreen": ["YNYNYNYNYN", "Y", "Y", "Y", "N", "10", "3", "2", "N", "Y", "N", "Y", "1", "N", "2", "Y", "3"]
+  },
+  {
+    "name": "97-zp-macro-composite-capture",
+    "source": "examples/97_C64_macro_composite_capture.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "40", "41", "3", "7", "42", "14", "12"]
+  },
+  {
+    "name": "97-classic-stack-macro-composite-capture",
+    "source": "examples/97_C64_macro_composite_capture.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "40", "41", "3", "7", "42", "14", "12"]
   }
 ]
