@@ -28,3 +28,18 @@
 'drop :['x Byte ]
 'drop :['x Bool ]
 'drop :['x String ]
+
+; EITHER: conditional expression. It used to be a compiler
+; vocabulary word; now it is a macro. The condition parameter
+; is declared `array Word Bool`: the call-site expression is
+; typechecked in the caller context (it must return Bool) and
+; captured unevaluated as an array of words, then spliced into
+; the expansion, so it evaluates at runtime where it was
+; written, exactly once. The branches are quoted blocks as
+; before; their type consistency and consumption are checked
+; by the parser/typechecker on the expanded code, as they were
+; for the primitive. __either is the internal conditional
+; primitive underneath.
+'either :['either_cond array Word Bool 'either_then array Word any 'either_else array Word any
+  '[__either {either_cond} [{either_then}] [{either_else}]]
+]

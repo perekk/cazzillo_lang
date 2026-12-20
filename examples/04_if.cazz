@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 if 1 < 2 [print "@@@@ CAZZ-ILLO @@@@"]
 
 print either 2 < 3 [69] [420]

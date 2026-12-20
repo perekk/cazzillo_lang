@@ -4916,8 +4916,14 @@ function createVocabulary(): Vocabulary {
                 "endblock@:"
             ],
         },
+        // Internal conditional primitive. The user-facing word
+        // `either` is a lib/core.cazz macro capturing the
+        // condition as `array Word Bool` and expanding to this;
+        // the double-underscore name keeps it out of the surface
+        // vocabulary (a user definition cannot shadow a
+        // vocabulary word, so the macro needs the name free).
         "either": {
-            txt: "either",
+            txt: "__either",
             expectedArity: 3,
             expectedArityOut: 1,
             grabFromStack: false,
@@ -10063,9 +10069,23 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "set_word" || token.type === "struct");
 
     // parameters substitutions
-    for (let i = 0; i < completeCode.length; i++) {
+    // A parameter whose name is already defined by an earlier
+    // definition in the expansion program (e.g. a function
+    // parameter shadowing a global) gets no default declaration:
+    // emitting one would be a redefinition error, and the
+    // default value is irrelevant because captured/quoted
+    // arguments are not executed in the expansion program.
+    const definedNames = new Set(
+        completeCode.filter(token => !isParameter(token)).map(token => token.txt)
+    );
+    for (let i = completeCode.length - 1; i >= 0; i--) {
         const token = completeCode[i];
         if (isParameter(token)) {
+            if (definedNames.has(token.txt)) {
+                completeCode.splice(i, 1);
+                continue;
+            }
+            definedNames.add(token.txt);
             const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
             const tokens = await tokenizer(declareCode, "", vocabulary);
             let definition = groupSequence("", tokens, vocabulary);

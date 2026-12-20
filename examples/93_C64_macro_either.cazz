@@ -1,0 +1,46 @@
+; either as a library macro, enabled by typed expression
+; capture: a macro parameter declared `array Word Bool`
+; captures the call-site expression unevaluated (typechecked
+; in the caller context, it must return Bool) and the macro
+; splices it into the expansion, so the condition evaluates
+; at runtime where it was written. lib/core.cazz defines
+; either over the internal __either primitive; it used to be
+; a compiler vocabulary word. Same output on the classic
+; path, the --zp-registers path and the simulator.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/93_C64_macro_either.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/93_C64_macro_either.cazz --zp-registers
+
+include "lib/core.cazz"
+
+; condition on a function parameter: the captured expression
+; is not baked at compile time, f 3 and f 9 differ
+'f :['n Number either n > 5 [111] [222]]
+print f 3
+print f 9
+
+; either as a value-returning expression
+print either 2 < 3 [69] [420]
+'x either 10 > 20 ["big"] ["small"]
+print x
+
+; either with statement branches
+either 1 = 1 [print "YES"] [print "NO"]
+either 1 = 2 [print "YES"] [print "NO"]
+
+; nested either
+print either 1 < 2 [either 3 < 4 [10] [20]] [30]
+print either 1 > 2 [either 3 < 4 [10] [20]] [30]
+
+; condition side effect evaluated exactly once
+'count 0
+'bump :[count: count + 1 count < 2]
+print either bump ["first"] ["later"]
+print count
+
+; generic capture with another type: array Word Number.
+; NOTE duplication: the macro splices {e} twice, so the
+; captured expression is evaluated twice; that is the macro
+; author's responsibility, as with C macros.
+'twice :['e array Word Number '[{e} + {e}]]
+print twice [3 + 4]
+print twice 21

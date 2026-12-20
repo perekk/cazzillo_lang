@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 'initial_stack stack 0
 prin "STARTING STACK:" print initial_stack
 struct Point ['y Number]

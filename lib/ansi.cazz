@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 def emit_esc_paren [emit 27 !< prin "["]
 
 'ansi_goto_xy :['col Number 'line Number

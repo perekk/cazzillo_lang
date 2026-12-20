@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 'time :[[ 256 * peek 161] + peek 162]
 
 'streq :['s1 String 's2 String 
