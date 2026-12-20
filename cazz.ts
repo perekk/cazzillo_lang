@@ -47,7 +47,7 @@ let allocReportEnabled = false;
 
 type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print" | "prin" | "emit" | "nl" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
-    "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" |
+    "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "drop" | "asm" | "debug" |
@@ -62,6 +62,22 @@ type AddressType = ["addr", ValueType];
 type WordType = ["word", ValueType | "any"];
 type ValueType = "number" | "byte" | "string" | "bool" | "void" | "addr" | "record" | UserType | ArrayType | AddressType | WordType;
 type Location = { row: number, col: number, filename: string };
+// What preprocessForeach() worked out about a foreach token: the
+// iterable and element types, the binder names ('_' index means
+// indexName is undefined) and the hidden state variable names
+// (cursor/end/index/started, unique per foreach site). Stored on
+// the token so typecheck, sim and codegen all read the same facts
+// and preprocessing stays idempotent.
+type ForeachInfo = {
+    iterableType: ValueType,
+    elementType: ValueType,
+    indexName: string | undefined,
+    valueName: string,
+    cursorName: string,
+    endName: string,
+    hiddenIndexName: string,
+    startedName: string,
+};
 type Token = {
     type: TokenType
     txt: string,
@@ -86,6 +102,7 @@ type Token = {
     auxSimValue?: number | [number, number] | undefined, // used by "either" and "while"
     parameterReversed?: boolean,
     functionSignature?: FunctionSignature,
+    foreachInfo?: ForeachInfo,
 };
 
 type VarDefinitionBase = {
@@ -601,13 +618,6 @@ function sizeOfRecord(context: Context, target: Target): number {
     return size;
 }
 
-function sizeOfArray(token: Token, target: Target): [number, number] {
-    const arrayType = getReturnTypeOfAWord(token.childs[0]);
-    const arrayLen = token.childs.length;
-    const sizeOfType = sizeOfValueType(token.context!, arrayType, target);
-    return [arrayLen, arrayLen * sizeOfType];
-}
-
 function getWordDefinition_noparentcontext(context: Context | undefined, variableName: string, passedThruRefBlock: boolean = false): ({ isGlobalContext: boolean } & VarDefinitionSpec) | undefined {
     if (context === undefined) return undefined;
     const debug = false;
@@ -665,6 +675,288 @@ function removeWordsDefinition(token: Token) {
     }
     for (let i = 0; i < token.childs.length; i++) {
         removeWordsDefinition(token.childs[i]);
+    }
+}
+
+// --- foreach ---
+// Syntax, single form: foreach arr 'i' 'v' [ body ]
+// The binders are literal words, like the variable of the loop
+// macro. '_' as the index binder defines no index. The iterable
+// is a single token in this first version: an array or string
+// variable, or a string literal; anything else must be assigned
+// to a variable first, which keeps the binder and body positions
+// fixed for the parser.
+//
+// The central mechanism is preprocessForeach(), reached through
+// preprocessTokens when groupByExpectedArityOutZero scans the
+// foreach token, before it recurses into the body block. It
+// validates the binders, derives the element type from the
+// iterable definition and inserts synthetic definitions for i
+// (Number) and v (element type) into the body block context, so
+// print i inside the body resolves in that context and shadows
+// any outer i, and the usual allocation machinery
+// (assignAddressToLocalWords, sizeOfContext, hot-variable
+// analysis) treats the binders like declared variables. The scan
+// state (cursor, end, hidden index, started flag for the
+// simulator) lives in hidden synthetic variables in the context
+// enclosing the foreach, with __foreach_ names unique per site
+// (checked against user definitions), so nested loops
+// cannot collide and the state survives body execution, which
+// the body context itself does not in the simulator (it is
+// reserved and released every iteration).
+let foreachSiteIndex = 0;
+
+function foreachBinderName(token: Token, role: string, vocabulary: Vocabulary): string {
+    if (token.type !== "literal" || token.internalValueType === undefined
+        || typeof token.internalValueType === "string"
+        || token.internalValueType[0] !== "word") {
+        logError(token.loc, `foreach expects the ${role} binder as a literal word like 'i', but '${token.sourceTxt}' is not one`);
+        exit();
+    }
+    const name = token.txt;
+    if (name !== "_" && Object.values(vocabulary).some(instr => instr.txt === name)) {
+        logError(token.loc, `foreach ${role} binder '${name}' is a vocabulary word and cannot be defined`);
+        exit();
+    }
+    return name;
+}
+
+function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
+    const token = ast[0];
+    if (token.foreachInfo !== undefined) return; // idempotent
+    if (ast.length < 5) {
+        logError(token.loc, `foreach expects an iterable, an index binder, an element binder and a body block: foreach arr 'i' 'v' [ ... ]`);
+        exit();
+    }
+    const iterable = ast[1];
+    const indexBinder = ast[2];
+    const valueBinder = ast[3];
+    const body = ast[4];
+
+    if (body.type !== "block" || body.context === undefined) {
+        logError(body.loc, `foreach expects a body block [ ... ] after the binders, but '${body.sourceTxt}' is not a block`);
+        exit();
+    }
+    const indexNameRaw = foreachBinderName(indexBinder, "index", vocabulary);
+    const valueName = foreachBinderName(valueBinder, "element", vocabulary);
+    if (valueName === "_") {
+        logError(valueBinder.loc, `foreach element binder cannot be '_': only the index may be left undefined`);
+        exit();
+    }
+    const indexName = indexNameRaw === "_" ? undefined : indexNameRaw;
+    if (indexName !== undefined && indexName === valueName) {
+        logError(valueBinder.loc, `foreach index and element binders have the same name '${valueName}'`);
+        exit();
+    }
+
+    let iterableType: ValueType;
+    if (iterable.type === "word") {
+        const varDef = getWordDefinition(iterable.context, iterable.txt);
+        if (varDef === undefined) {
+            logError(iterable.loc, `foreach iterable '${iterable.txt}' is not defined: assign the array or string to a variable first`);
+            exit();
+        }
+        if (varDef.type !== "value") {
+            logError(iterable.loc, `foreach iterable '${iterable.txt}' is not a variable: assign the array or string to a variable first`);
+            exit();
+        }
+        iterableType = varDef.internalType;
+    } else if (iterable.type === "literal" && iterable.internalValueType === "string") {
+        iterableType = "string";
+    } else {
+        logError(iterable.loc, `foreach iterable must be an array or string variable or a string literal, but '${iterable.sourceTxt}' is not one: assign it to a variable first`);
+        exit();
+    }
+    let elementType: ValueType;
+    if (iterableType === "string") {
+        elementType = "string";
+    } else if (typeof iterableType !== "string" && iterableType[0] === "array") {
+        elementType = iterableType[1];
+    } else {
+        logError(iterable.loc, `foreach iterable '${iterable.txt}' should be an array or a string, it's a ${humanReadableType(iterableType)}`);
+        exit();
+    }
+
+    const outerContext = token.context;
+    if (outerContext === undefined) {
+        logError(token.loc, `foreach has no context, compiler error`);
+        exit();
+    }
+    const bodyContext = body.context;
+    for (const name of [indexName, valueName]) {
+        if (name !== undefined && bodyContext.varsDefinition[name] !== undefined) {
+            logError(token.loc, `foreach binder '${name}' is already defined in the body context, compiler error`);
+            exit();
+        }
+    }
+
+    let site = foreachSiteIndex++;
+    while (getWordDefinition(outerContext, `__foreach_cursor_${site}`) !== undefined
+        || getWordDefinition(outerContext, `__foreach_end_${site}`) !== undefined
+        || getWordDefinition(outerContext, `__foreach_index_${site}`) !== undefined
+        || getWordDefinition(outerContext, `__foreach_started_${site}`) !== undefined) {
+        site = foreachSiteIndex++;
+    }
+    const info: ForeachInfo = {
+        iterableType,
+        elementType,
+        indexName,
+        valueName,
+        cursorName: `__foreach_cursor_${site}`,
+        endName: `__foreach_end_${site}`,
+        hiddenIndexName: `__foreach_index_${site}`,
+        startedName: `__foreach_started_${site}`,
+    };
+
+    const syntheticDef = (type: ValueType, defToken: Token, global: boolean): VarDefinitionValue => ({
+        type: "value",
+        priority: 15,
+        reference: [],
+        global,
+        token: defToken,
+        internalType: type,
+        out: type,
+        address: -1,
+    });
+
+    // Hidden scan state in the enclosing context. The def token
+    // is a foreach token carrying the hidden name, which
+    // checkForUnusedCode uses to exempt these from
+    // unused-definition removal (no source word ever references
+    // them) and the prog codegen uses for the DS label of global
+    // slots.
+    const outerGlobal = outerContext.parent === undefined;
+    const hiddenDef = (name: string, type: ValueType) => {
+        const defToken: Token = { ...token, txt: name, sourceTxt: name, childs: [] };
+        outerContext.varsDefinition[name] = syntheticDef(type, defToken, outerGlobal);
+    };
+    hiddenDef(info.cursorName, "addr");
+    hiddenDef(info.endName, "addr");
+    hiddenDef(info.hiddenIndexName, "number");
+    hiddenDef(info.startedName, "bool");
+
+    // Binder definitions in the body context. The def token is a
+    // synthetic lit_word living in the body context, so declaring
+    // the same name again inside the body is a redefinition error,
+    // while a nested block may still shadow it.
+    const binderDef = (binder: Token, name: string, type: ValueType) => {
+        const defToken: Token = {
+            ...binder,
+            type: "lit_word",
+            txt: name,
+            sourceTxt: "'" + name,
+            context: bodyContext,
+            childs: [],
+            ins: undefined,
+            out: type,
+            expectedArity: 1,
+            expectedArityOut: 0,
+        };
+        bodyContext.varsDefinition[name] = syntheticDef(type, defToken, false);
+    };
+    if (indexName !== undefined) binderDef(indexBinder, indexName, "number");
+    binderDef(valueBinder, valueName, elementType);
+
+    token.foreachInfo = info;
+}
+
+// The binder definition still present in the body context, or
+// undefined when the binder is '_' or checkForUnusedCode removed
+// it because nothing in the body references it. Own-context
+// lookup on purpose: getWordDefinition would walk to the parent
+// and find an outer variable of the same name, which is exactly
+// what shadowing must prevent.
+function foreachBinderDef(token: Token, name: string | undefined): VarDefinitionValue | undefined {
+    if (name === undefined) return undefined;
+    const body = token.childs[3];
+    const def = body?.context?.varsDefinition[name];
+    return def?.type === "value" ? def : undefined;
+}
+
+function foreachHiddenDef(token: Token, name: string): VarDefinitionValue {
+    const def = token.context?.varsDefinition[name];
+    if (def === undefined || def.type !== "value") {
+        logError(token.loc, `foreach hidden variable '${name}' is not defined, compiler error`);
+        exit();
+    }
+    return def;
+}
+
+// Element size in bytes on the c64. Every element type is a power
+// of two (byte/bool 1, number/addr/struct-as-address 2,
+// string/array/word pair 4), so length scaling is a shift.
+function foreachElementSize(token: Token, info: ForeachInfo): number {
+    if (info.iterableType === "string") return 1;
+    return sizeOfValueType(token.context!, info.elementType, "c64", true, 1);
+}
+
+// Simulator access to the hidden foreach state. The state lives
+// in the enclosing context, which stays reserved for the whole
+// loop activation; the body context is reserved and released
+// every iteration, so it cannot hold the cursor. When the
+// enclosing context is the global one the slots are heap numbers
+// in simEnv.vars, like other globals; otherwise they are
+// ctxStack slots of the enclosing context, which is the top
+// context whenever the foreach token itself executes.
+function foreachSimHiddenGet(simEnv: SimEnvironment, token: Token, name: string,
+    fromContext: Context = token.context!, levelToSkip = 0): number {
+    const context = token.context!;
+    if (context.parent === undefined) {
+        const addr = simEnv.vars["V_" + name];
+        return addr === undefined ? 0 : readNumberFromHeap(simEnv, addr);
+    }
+    const { offset } = getWordOffsetAndLevel(token, name, "sim");
+    const index = simGetIndexFromOffsetAndLevel(simEnv, fromContext, offset, levelToSkip);
+    return simEnv.ctxStack[index] ?? 0;
+}
+
+function foreachSimHiddenSet(simEnv: SimEnvironment, token: Token, name: string, value: number) {
+    const context = token.context!;
+    if (context.parent === undefined) {
+        simEnv.vars["V_" + name] = storeNumberOnHeap(simEnv, value, simEnv.vars["V_" + name]);
+        return;
+    }
+    const { offset } = getWordOffsetAndLevel(token, name, "sim");
+    const index = simGetIndexFromOffsetAndLevel(simEnv, context, offset, 0);
+    simEnv.ctxStack[index] = value;
+}
+
+function foreachSimElementSize(token: Token, info: ForeachInfo): number {
+    if (info.iterableType === "string") return 1;
+    return sizeOfValueType(token.context!, info.elementType, "sim") * 8;
+}
+
+// Called from the body block simPrelude, after the body context
+// has been reserved: write the current index and a copy of the
+// current element into the binder slots, for the binders that
+// survived unused-code removal.
+function foreachSimWriteBinders(simEnv: SimEnvironment, token: Token) {
+    const info = token.foreachInfo!;
+    const body = token.childs[3];
+    const slotIndex = (name: string) => {
+        const { offset } = getWordOffsetAndLevel(body, name, "sim");
+        return simGetIndexFromOffsetAndLevel(simEnv, body.context!, offset, 0);
+    };
+    // The body context is on top of ctxStack here; the hidden
+    // state is one static level up, in the enclosing context.
+    const hiddenGet = (name: string) =>
+        foreachSimHiddenGet(simEnv, token, name, body.context!, 1);
+    if (foreachBinderDef(token, info.indexName) !== undefined) {
+        simEnv.dataStack.push(hiddenGet(info.hiddenIndexName));
+        simSetWordLocal(simEnv, "number", slotIndex(info.indexName!));
+    }
+    if (foreachBinderDef(token, info.valueName) !== undefined) {
+        const cursor = hiddenGet(info.cursorName);
+        if (info.iterableType === "string") {
+            const newAddr = storeStringOnHeap(simEnv, String.fromCharCode(simEnv.memory[cursor]));
+            simEnv.dataStack.push(1);
+            simEnv.dataStack.push(newAddr);
+            simSetWordLocal(simEnv, "string", slotIndex(info.valueName));
+        } else {
+            simEnv.dataStack.push(cursor);
+            simGetWordPointedByTOS(simEnv, info.elementType, 0);
+            simSetWordLocal(simEnv, info.elementType, slotIndex(info.valueName));
+        }
     }
 }
 
@@ -4908,6 +5200,12 @@ function createVocabulary(): Vocabulary {
                     simEnv.ctxStack.push(0);
                 }
                 //simEnv.ctxStack.length += sizeToReserve - 1;
+
+                // A foreach body: the context is reserved, now the
+                // binders get the current index and element copy.
+                if (token.parent?.type === "foreach") {
+                    foreachSimWriteBinders(simEnv, token.parent);
+                }
             },
             sim: (simEnv, token) => {
                 if (token.context === undefined) {
@@ -5254,11 +5552,21 @@ function createVocabulary(): Vocabulary {
                     logError(token.loc, `'${token.txt}' should have at least one element, cannot determine the type`);
                     exit();
                 }
-                const [arrayLen, totalSize] = sizeOfArray(token, "sim");
+                // Elements were pushed in source order, so they
+                // pop in reverse: store each one at its own index
+                // to keep the array in source order, like the
+                // classic path. A pair element pops address first,
+                // then length. Struct elements are addresses.
+                const elementType = getReturnTypeOfAWord(token.childs[0]);
+                const componentCount = sizeOfValueType(token.context!, elementType, "sim", true, 1);
+                const arrayLen = token.childs.length;
                 const startHeapAddress = simEnv.heapTop;
-                for (let i = 0; i < totalSize; i++) {
-                    const value = stackPop(simEnv);
-                    storeNumberOnHeap(simEnv, value, undefined);
+                simEnv.heapTop += arrayLen * componentCount * 8;
+                for (let i = arrayLen - 1; i >= 0; i--) {
+                    for (let c = 0; c < componentCount; c++) {
+                        const value = stackPop(simEnv);
+                        storeNumberOnHeap(simEnv, value, startHeapAddress + (i * componentCount + c) * 8);
+                    }
                 }
                 simEnv.dataStack.push(arrayLen);
                 simEnv.dataStack.push(startHeapAddress);
@@ -5727,6 +6035,74 @@ function createVocabulary(): Vocabulary {
                 exit();
             }
             ,
+        },
+        "foreach": {
+            txt: "foreach",
+            expectedArity: 4,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 10,
+            userFunction: false,
+            ins: token => {
+                assertChildNumber(token, 4);
+                const info = token.foreachInfo;
+                if (info === undefined) {
+                    logError(token.loc, `foreach was not preprocessed, compiler error`);
+                    exit();
+                }
+                return [info.iterableType,
+                    getReturnTypeOfAWord(token.childs[1]),
+                    getReturnTypeOfAWord(token.childs[2]),
+                    "void"];
+            },
+            out: () => "void",
+            preprocessTokens: (ast, vocabulary) => {
+                preprocessForeach(ast, vocabulary);
+            },
+            // Code generation is intercepted in compile() by
+            // compileForeach(), which needs to compile the body
+            // child itself between the scan test and the advance.
+            generateAsm: (token, target) => {
+                logError(token.loc, `foreach is not implemented for target '${target}' yet`);
+                exit();
+            },
+            simPreludeChild: (simEnv, token, childIndex) => {
+                const info = token.foreachInfo!;
+                if (childIndex === 1 || childIndex === 2) return false; // binders are not executed
+                if (childIndex === 0) {
+                    // The iterable is evaluated once, on entry.
+                    return foreachSimHiddenGet(simEnv, token, info.startedName) === 0;
+                }
+                // Body: on entry, snapshot address and length from
+                // the pair the iterable pushed; then run the body
+                // only while the cursor is before the end.
+                if (foreachSimHiddenGet(simEnv, token, info.startedName) === 0) {
+                    const address = stackPop(simEnv);
+                    const length = stackPop(simEnv);
+                    foreachSimHiddenSet(simEnv, token, info.cursorName, address);
+                    foreachSimHiddenSet(simEnv, token, info.endName,
+                        address + length * foreachSimElementSize(token, info));
+                    foreachSimHiddenSet(simEnv, token, info.hiddenIndexName, 0);
+                    foreachSimHiddenSet(simEnv, token, info.startedName, 1);
+                }
+                const cursor = foreachSimHiddenGet(simEnv, token, info.cursorName);
+                const end = foreachSimHiddenGet(simEnv, token, info.endName);
+                if (cursor >= end) {
+                    foreachSimHiddenSet(simEnv, token, info.startedName, 0);
+                    return false;
+                }
+                return true;
+            },
+            sim: (simEnv, token) => {
+                const info = token.foreachInfo!;
+                if (foreachSimHiddenGet(simEnv, token, info.startedName) === 0) return;
+                foreachSimHiddenSet(simEnv, token, info.cursorName,
+                    foreachSimHiddenGet(simEnv, token, info.cursorName) + foreachSimElementSize(token, info));
+                foreachSimHiddenSet(simEnv, token, info.hiddenIndexName,
+                    foreachSimHiddenGet(simEnv, token, info.hiddenIndexName) + 1);
+                return [token, false];
+            },
         },
         "poke": {
             txt: "poke",
@@ -11240,6 +11616,9 @@ function checkForUnusedCode(ast: Token) {
                     if (def.type === "function") {
                         return def.reference.length > 0
                     } else {
+                        // Hidden foreach scan state: no source word
+                        // references it, but the loop needs the slots.
+                        if (def.token.type === "foreach") return true;
                         return (def.token.childs.length === 1 && def.token.childs[0].grabFromStack) || def.reference.length > 0
                     }
                 })
@@ -13087,7 +13466,218 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
     return ret;
 }
 
+// foreach on the c64, classic and --zp-registers alike: the scan
+// itself is a sequential cursor, never an indexed at. The
+// iterable address and length are snapshotted once into the
+// hidden cursor/end slots (end = address + length * element
+// size, a shift since element sizes are powers of two), so
+// reassigning the iterable variable in the body cannot change
+// the scan, while change to a future element is seen when the
+// cursor reaches it. Each iteration copies the element at the
+// cursor into the v slot (a snapshot: assigning v does not write
+// back) and the hidden index into the i slot, but only for
+// binders that survived unused-code removal; an unread index is
+// not maintained at all. The body compiles through the normal
+// machinery, so under --zp-registers its statements use the
+// register path where supported and fall back to the classic
+// stack path where not. Cursor, end and index live in
+// fixed-address slots, not in R0-R7/TOS/Y, which body statements
+// and calls clobber. The element copy goes through TOS as the
+// indirect pointer, reloaded from the cursor slot every
+// iteration, so correctness never depends on the cursor winning
+// a zero-page hot-pool slot. Nothing is pushed on the data stack
+// across the body, so return inside the body needs no cleanup.
+let foreachLabelIndex = 0;
+
+function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
+    if (target !== "c64") {
+        logError(ast.loc, `foreach is not implemented for target '${target}' yet`);
+        exit();
+    }
+    const info = ast.foreachInfo;
+    if (info === undefined) {
+        logError(ast.loc, `foreach was not preprocessed, compiler error`);
+        exit();
+    }
+    const iterable = ast.childs[0];
+    const body = ast.childs[3];
+    const cursor = foreachHiddenDef(ast, info.cursorName).address;
+    const end = foreachHiddenDef(ast, info.endName).address;
+    const hiddenIndex = foreachHiddenDef(ast, info.hiddenIndexName).address;
+    const indexDef = foreachBinderDef(ast, info.indexName);
+    const valueDef = foreachBinderDef(ast, info.valueName);
+    const elementSize = foreachElementSize(ast, info);
+    const id = foreachLabelIndex++;
+    const start = `foreach_start_${id}`;
+    const bodyLabel = `foreach_body_${id}`;
+    const trampoline = `foreach_done_${id}`;
+    const endLabel = `foreach_end_${id}`;
+
+    const ret: Assembly = [
+        `; foreach ${iterable.sourceTxt} ${info.indexName ?? "_"} ${info.valueName}: sequential cursor scan`,
+    ];
+
+    // Snapshot the iterable pair into cursor/end.
+    if (iterable.type === "word") {
+        const varDef = getWordDefinition(iterable.context, iterable.txt);
+        if (varDef === undefined || varDef.type !== "value" || varDef.address < 0) {
+            logError(iterable.loc, `foreach iterable '${iterable.txt}' has no fixed slot, compiler error`);
+            exit();
+        }
+        const slot = varDef.address;
+        ret.push(
+            `LDA ${slot}`,
+            `STA ${cursor}`,
+            `LDA ${slot + 1}`,
+            `STA ${cursor + 1}`,
+            `LDA ${slot + 2}`,
+            `STA ${end}`,
+            `LDA ${slot + 3}`,
+            `STA ${end + 1}`,
+        );
+        for (let i = 0; i < Math.log2(elementSize); i++) {
+            ret.push(`ASL ${end}`, `ROL ${end + 1}`);
+        }
+        ret.push(
+            "CLC",
+            `LDA ${cursor}`,
+            `ADC ${end}`,
+            `STA ${end}`,
+            `LDA ${cursor + 1}`,
+            `ADC ${end + 1}`,
+            `STA ${end + 1}`,
+        );
+    } else {
+        // String literal: cursor at the string table entry, end
+        // one past the last character.
+        const labelIndex = stringTable.length;
+        stringTable.push(iterable.txt);
+        ret.push(
+            `LDA #<str${labelIndex}`,
+            `STA ${cursor}`,
+            `LDA #>str${labelIndex}`,
+            `STA ${cursor + 1}`,
+            "CLC",
+            `LDA ${cursor}`,
+            `ADC #${iterable.txt.length & 255}`,
+            `STA ${end}`,
+            `LDA ${cursor + 1}`,
+            `ADC #${(iterable.txt.length >> 8) & 255}`,
+            `STA ${end + 1}`,
+        );
+    }
+    if (indexDef !== undefined) {
+        ret.push(
+            "LDA #0",
+            `STA ${hiddenIndex}`,
+            `STA ${hiddenIndex + 1}`,
+        );
+    }
+
+    // Unsigned cursor < end test, trampolined because the body
+    // can exceed the 6502 branch range.
+    ret.push(
+        `${start}:`,
+        `LDA ${cursor + 1}`,
+        `CMP ${end + 1}`,
+        `BCC ${bodyLabel}`,
+        `BNE ${trampoline}`,
+        `LDA ${cursor}`,
+        `CMP ${end}`,
+        `BCC ${bodyLabel}`,
+        `${trampoline}:`,
+        `JMP ${endLabel}`,
+        `${bodyLabel}:`,
+    );
+
+    if (indexDef !== undefined) {
+        ret.push(
+            `LDA ${hiddenIndex}`,
+            `STA ${indexDef.address}`,
+            `LDA ${hiddenIndex + 1}`,
+            `STA ${indexDef.address + 1}`,
+        );
+    }
+    if (valueDef !== undefined) {
+        if (info.iterableType === "string") {
+            // The element is a one-character string, copied into
+            // fresh arena space so later iterations cannot
+            // overwrite a value the body kept.
+            const heapDone = `foreach_heap_${id}`;
+            ret.push(
+                `LDA ${cursor}`,
+                "STA TOS",
+                `LDA ${cursor + 1}`,
+                "STA TOS+1",
+                "LDY #0",
+                "LDA (TOS),Y",
+                "PHA",
+                "LDA HEAPTOP",
+                `STA ${valueDef.address}`,
+                "STA TOS",
+                "LDA HEAPTOP+1",
+                `STA ${valueDef.address + 1}`,
+                "STA TOS+1",
+                "LDA #1",
+                `STA ${valueDef.address + 2}`,
+                "LDA #0",
+                `STA ${valueDef.address + 3}`,
+                "PLA",
+                "LDY #0",
+                "STA (TOS),Y",
+                "INC HEAPTOP",
+                `BNE ${heapDone}`,
+                "INC HEAPTOP+1",
+                `${heapDone}:`,
+            );
+        } else {
+            ret.push(
+                `LDA ${cursor}`,
+                "STA TOS",
+                `LDA ${cursor + 1}`,
+                "STA TOS+1",
+            );
+            for (let offset = 0; offset < elementSize; offset++) {
+                ret.push(
+                    `LDY #${offset}`,
+                    "LDA (TOS),Y",
+                    `STA ${valueDef.address + offset}`,
+                );
+            }
+        }
+    }
+
+    ret.push(...compile(vocabulary, body, target));
+
+    const advanceDone = `foreach_advance_${id}`;
+    ret.push(
+        "CLC",
+        `LDA ${cursor}`,
+        `ADC #${elementSize}`,
+        `STA ${cursor}`,
+        `BCC ${advanceDone}`,
+        `INC ${cursor + 1}`,
+        `${advanceDone}:`,
+    );
+    if (indexDef !== undefined) {
+        const indexDone = `foreach_index_${id}`;
+        ret.push(
+            `INC ${hiddenIndex}`,
+            `BNE ${indexDone}`,
+            `INC ${hiddenIndex + 1}`,
+            `${indexDone}:`,
+        );
+    }
+    ret.push(
+        `JMP ${start}`,
+        `${endLabel}:`,
+    );
+    return ret;
+}
+
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
+
+    if (ast.type === "foreach") return compileForeach(vocabulary, ast, target);
 
     if (zpRegistersEnabled && target === "c64") {
         if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
@@ -13532,7 +14122,15 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
             }
         }
 
-        for (const child of token.childs) scanTokens(child, depth);
+        if (token.type === "foreach") {
+            // Only the body runs at loop depth; the iterable is
+            // evaluated once and the binders are not references.
+            token.childs.forEach((child, index) => {
+                scanTokens(child, index === 3 ? loopDepth + 1 : loopDepth);
+            });
+        } else {
+            for (const child of token.childs) scanTokens(child, depth);
+        }
     };
     scanTokens(ast, 0);
 

@@ -1,0 +1,46 @@
+; Comparative foreach benchmark: the same scan of a 100-element
+; number array, 200 times, first as while + at and then as
+; foreach with no index binder. The program prints the scan
+; result, the while + at time and the foreach time, each
+; measured by profile (the KERNAL jiffy clock, 1/60 s
+; granularity, reported in ms). The suite runs it with the
+; classic stack path and with --zp-registers, so the four
+; numbers show while+at against the sequential cursor in both
+; code paths. In VICE warp mode emulated cycles stay
+; deterministic, so the times are comparable as emulated time,
+; not wall-clock time.
+
+include "lib/c64.cazz"
+
+'tab array [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2 3]
+'acc 0
+'rep 0
+'j 0
+
+'while_time profile '[
+  rep: 0
+  while rep < 200 [
+    acc: 0
+    j: 0
+    while j < 100 [
+      acc: acc + tab at j
+      inc j
+    ]
+    inc rep
+  ]
+]
+
+'foreach_time profile '[
+  rep: 0
+  while rep < 200 [
+    acc: 0
+    foreach tab '_' 'v' [
+      acc: acc + v
+    ]
+    inc rep
+  ]
+]
+
+print acc
+print while_time
+print foreach_time

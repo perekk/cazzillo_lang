@@ -35,7 +35,12 @@ type TestCase = {
     // A benchmark case runs the same source twice, classic stack
     // path and --zp-registers, checks both print the expected
     // result line (expectScreen[0]) and reports the elapsed
-    // emulated time each version prints on the next line.
+    // emulated time each version prints on the next line. A
+    // benchmark may print a third line with a second elapsed
+    // time for an alternative algorithm in the same program
+    // (bench_foreach: while+at time, then foreach time); it is
+    // reported for both code paths and must not be slower than
+    // the first time under --zp-registers.
     benchmark?: boolean;
     // An alloc-report case only compiles the source with
     // --alloc-report (plus --zp-registers when zpRegisters is set,
@@ -287,9 +292,20 @@ async function runBenchmark(
     const stackMs = parseInt(stack.screen![1], 10);
     const zpMs = parseInt(zp.screen![1], 10);
     const ratio = zpMs > 0 ? (stackMs / zpMs).toFixed(2) : "inf";
-    const detail = `result ${stack.screen![0]}, stack ${stackMs} ms, zp-registers ${zpMs} ms, ratio ${ratio}x (emulated jiffy time)`;
+    let detail = `result ${stack.screen![0]}, stack ${stackMs} ms, zp-registers ${zpMs} ms, ratio ${ratio}x (emulated jiffy time)`;
     if (zpMs > stackMs) {
         return { name: testCase.name, ok: false, detail: `zp-registers slower than stack: ${detail}` };
+    }
+    // Optional second algorithm time on the third line, printed
+    // by both versions of the same program.
+    if (/^\d+$/.test(stack.screen![2] ?? "") && /^\d+$/.test(zp.screen![2] ?? "")) {
+        const stackAltMs = parseInt(stack.screen![2], 10);
+        const zpAltMs = parseInt(zp.screen![2], 10);
+        const altRatio = zpAltMs > 0 ? (zpMs / zpAltMs).toFixed(2) : "inf";
+        detail += `; alternative: stack ${stackAltMs} ms, zp-registers ${zpAltMs} ms, zp alternative vs zp first ${altRatio}x`;
+        if (zpAltMs > zpMs || zpAltMs > stackAltMs) {
+            return { name: testCase.name, ok: false, detail: `alternative algorithm not faster under zp-registers: ${detail}` };
+        }
     }
     return { name: testCase.name, ok: true, detail };
 }

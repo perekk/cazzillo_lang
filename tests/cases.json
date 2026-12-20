@@ -239,5 +239,23 @@
     "source": "examples/84_C64_zp_byte_literal.cazz",
     "zpRegisters": false,
     "expectScreen": ["0", "0", "254", "2", "44", "40", "42", "41", "0", "0", "40", "1000", "69", "70", "Y", "40", "400", "340", "44", "99", "10"]
+  },
+  {
+    "name": "85-zp-foreach",
+    "source": "examples/85_C64_zp_foreach.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0:10", "1:20", "2:30", "350", "CAZ", "EMPTY OK", "306", "102030", "77", "88", "1,2,30,4,", "1", "30", "567", "9", "300", "1", "999", "XY", "2", "4", "7"]
+  },
+  {
+    "name": "85-classic-stack-foreach",
+    "source": "examples/85_C64_zp_foreach.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0:10", "1:20", "2:30", "350", "CAZ", "EMPTY OK", "306", "102030", "77", "88", "1,2,30,4,", "1", "30", "567", "9", "300", "1", "999", "XY", "2", "4", "7"]
+  },
+  {
+    "name": "bench-foreach-vs-while-at",
+    "source": "tests/bench_foreach.cazz",
+    "benchmark": true,
+    "expectScreen": ["726"]
   }
 ]
