@@ -287,5 +287,23 @@
     "source": "tests/bench_struct.cazz",
     "benchmark": true,
     "expectScreen": ["59595"]
+  },
+  {
+    "name": "88-zp-multdiv",
+    "source": "examples/88_C64_zp_multdiv.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["44318", "2", "100", "44318", "53", "133", "65535", "1234", "0", "600", "66", "2", "44320", "21619", "4096", "5714", "2"]
+  },
+  {
+    "name": "88-classic-stack-multdiv",
+    "source": "examples/88_C64_zp_multdiv.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["44318", "2", "100", "44318", "53", "133", "65535", "1234", "0", "600", "66", "2", "44320", "21619", "4096", "5714", "2"]
+  },
+  {
+    "name": "bench-multdiv-zp-vs-stack",
+    "source": "tests/bench_multdiv.cazz",
+    "benchmark": true,
+    "expectScreen": ["46459"]
   }
 ]

@@ -12704,6 +12704,24 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         if (operand === undefined) return undefined;
         return mult.plan.inPlaceShift !== undefined ? operand : Math.max(operand, 2);
     }
+    if (ast.type === "mult" && ast.childs.length === 2 && ast.out === "number") {
+        // Generic multiplication: both operands, plus one
+        // scratch register for the accumulator.
+        const left = zpExprRegistersNeeded(ast.childs[0]);
+        const right = zpExprRegistersNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, 1 + right, 3);
+    }
+    if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2
+        && (ast.out === "number" || ast.out === "byte")) {
+        // Generic division: both operands, plus remainder and
+        // trial-subtraction scratch registers. The power-of-two
+        // divisor case above needs neither.
+        const left = zpExprRegistersNeeded(ast.childs[0]);
+        const right = zpExprRegistersNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, 1 + right, 4);
+    }
     if (ast.type === "lenght" && ast.childs.length === 1 && ast.out === "number") {
         // Length of a pair expression: the pair lands in the
         // destination and the next register, length is the second.
@@ -13194,7 +13212,56 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
         ];
     }
     if (ast.type === "div" || ast.type === "mod") {
-        const shift = zpPow2DivisorShift(ast.childs[1])!;
+        const shift = zpPow2DivisorShift(ast.childs[1]);
+        if (shift === undefined) {
+            // Generic unsigned division, the same shift/subtract
+            // algorithm as DIV16WITHMOD, in registers: dividend
+            // in R<reg> becomes the quotient, divisor in
+            // R<reg+1>, remainder in R<reg+2>, trial subtraction
+            // low byte in R<reg+3>. Division by zero matches the
+            // classic routine: quotient 65535, remainder the
+            // dividend.
+            const id = zpLabelIndex++;
+            const loop = `zp_div_loop_${id}`;
+            const skip = `zp_div_skip_${id}`;
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg),
+                ...compileExprToZpRegister(ast.childs[1], reg + 1),
+                `; zp: R${reg} ${ast.type === "div" ? "/" : "%"} R${reg + 1} by shift/subtract, unsigned, no DIV16/MOD16`,
+                "LDA #0",
+                `STA R${reg + 2}`,
+                `STA R${reg + 2}+1`,
+                "LDY #16",
+                `${loop}:`,
+                `ASL R${reg}`,
+                `ROL R${reg}+1`,
+                `ROL R${reg + 2}`,
+                `ROL R${reg + 2}+1`,
+                `LDA R${reg + 2}`,
+                "SEC",
+                `SBC R${reg + 1}`,
+                `STA R${reg + 3}`,
+                `LDA R${reg + 2}+1`,
+                `SBC R${reg + 1}+1`,
+                `BCC ${skip}`,
+                `STA R${reg + 2}+1`,
+                `LDA R${reg + 3}`,
+                `STA R${reg + 2}`,
+                `INC R${reg}`,
+                `${skip}:`,
+                "DEY",
+                `BNE ${loop}`,
+                ...(ast.type === "mod"
+                    ? [
+                        `; zp: remainder in R${reg + 2} is the result`,
+                        `LDA R${reg + 2}`,
+                        `STA R${reg}`,
+                        `LDA R${reg + 2}+1`,
+                        `STA R${reg}+1`,
+                    ]
+                    : []),
+            ];
+        }
         if (zpIsByteExpr(ast.childs[0])) {
             // Byte dividend: shift/mask the low byte alone. The
             // high byte is already zero and stays zero.
@@ -13215,6 +13282,46 @@ function compileExprToZpRegister(ast: Token, reg: number): Assembly {
             ...compileExprToZpRegister(ast.childs[0], reg),
             `; zp: R${reg} ${ast.type === "div" ? "/" : "%"} ${1 << shift} by ${ast.type === "div" ? "shift right" : "mask"}, no DIV16/MOD16`,
             ...(ast.type === "div" ? zpShiftRightAsm(reg, shift) : zpMaskAsm(reg, shift)),
+        ];
+    }
+    if (ast.type === "mult") {
+        // Generic unsigned multiplication, low 16 bits, the
+        // same shift/add algorithm as MUL16, in registers:
+        // multiplicand in R<reg> shifted left each step,
+        // multiplier in R<reg+1> shifted right, accumulator in
+        // R<reg+2>. A constant operand with a cheap chain took
+        // the zpMultConstant path above instead.
+        const id = zpLabelIndex++;
+        const loop = `zp_mul_loop_${id}`;
+        const skip = `zp_mul_skip_${id}`;
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            `; zp: R${reg} * R${reg + 1} by shift/add, low 16 bits, no MUL16`,
+            "LDA #0",
+            `STA R${reg + 2}`,
+            `STA R${reg + 2}+1`,
+            "LDY #16",
+            `${loop}:`,
+            `LSR R${reg + 1}+1`,
+            `ROR R${reg + 1}`,
+            `BCC ${skip}`,
+            "CLC",
+            `LDA R${reg + 2}`,
+            `ADC R${reg}`,
+            `STA R${reg + 2}`,
+            `LDA R${reg + 2}+1`,
+            `ADC R${reg}+1`,
+            `STA R${reg + 2}+1`,
+            `${skip}:`,
+            `ASL R${reg}`,
+            `ROL R${reg}+1`,
+            "DEY",
+            `BNE ${loop}`,
+            `LDA R${reg + 2}`,
+            `STA R${reg}`,
+            `LDA R${reg + 2}+1`,
+            `STA R${reg}+1`,
         ];
     }
     if (ast.type === "minus") {
