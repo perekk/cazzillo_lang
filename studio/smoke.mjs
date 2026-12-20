@@ -975,6 +975,107 @@ console.log("smoke: fast-load exception fallback ok");
             `fast-forward toggled on/off around restart, vsync restored)`,
         );
     }
+
+    // -- Firefox stall: prewarm capture never reaches READY --
+    //
+    // Live Firefox evidence: idle boot frames do not advance
+    // before a gesture, TXTTAB stays $ffff (power-on RAM), the
+    // 10 s capture timed out, the failed promise was cached and
+    // the machine was paused pre-READY, so injection stayed
+    // unavailable forever. The fix must: abort the stalled
+    // capture early with a diagnostic reason, not pause, retry
+    // capture at Run, fall back to autostart for that Run while
+    // capturing the clean READY state its boot passes through,
+    // and inject from the second Run on.
+    {
+        const calls = [];
+        let frame = 7; // stalled until restart
+        let restarted = false;
+        let pollsAfterRestart = 0;
+        let liveState = null;
+        const notReady = makeSnapshot((ram) => {
+            ram.fill(0xff); // power-on RAM: TXTTAB $ffff, as live
+            ram[0x00c6] = 0;
+        });
+        const prg = new Uint8Array(4096);
+        prg[0] = 0x01; prg[1] = 0x08;
+        prg.set([0x0b, 0x08, 0x0a, 0x00, 0x9e, 0x32, 0x30, 0x36, 0x34, 0x00, 0x00, 0x00], 2);
+        for (let i = 14; i < prg.length; i++) prg[i] = (i * 37 + 11) & 0xff;
+        const emulator = {
+            started: true,
+            paused: false, // Firefox: not paused, just not advancing
+            isFastForward: false,
+            fileName: "cazzillo program",
+            play() { calls.push("play"); this.paused = false; },
+            pause() { calls.push("pause"); this.paused = true; },
+            gameManager: {
+                FS: { writeFile(path) { calls.push(`write ${path}`); } },
+                setVariable(k, v) { calls.push(`setVariable ${k}=${v}`); },
+                restart() { calls.push("restart"); restarted = true; },
+                getState() {
+                    if (liveState) { frame += 2; return new Uint8Array(liveState); }
+                    if (!restarted) return new Uint8Array(notReady);
+                    frame += 30;
+                    pollsAfterRestart++;
+                    if (pollsAfterRestart < 3) {
+                        // Autostart boot passing through READY.
+                        return makeSnapshot(cleanRam);
+                    }
+                    const state = makeSnapshot(cleanRam);
+                    ramOf(state).set(prg.subarray(2), 0x0801);
+                    return state;
+                },
+                loadState(state) {
+                    calls.push("loadState");
+                    liveState = new Uint8Array(state);
+                    ramOf(liveState)[0x00c6] = 0;
+                },
+                functions: {
+                    getFrameNum: () => frame,
+                    setFastForwardRatio: (r) => calls.push(`ffRatio ${r}`),
+                    setVSync: (v) => calls.push(`vsync ${v}`),
+                    toggleFastForward: (v) => calls.push(`ff ${v}`),
+                },
+            },
+        };
+        const sandbox = runEmulatorPage(emulator, calls);
+        const bootStarted = Date.now();
+        sandbox.EJS_onGameStart();
+        for (let i = 0; i < 400 && !calls.some((c) => c.startsWith("post ")); i++) {
+            await new Promise((r) => setTimeout(r, 10));
+        }
+        const bootMs = Date.now() - bootStarted;
+        if (!calls.some((c) => c.startsWith(
+            "post cazzillo-emulator-started clean=false reason=no clean READY state") &&
+            /TXTTAB is \$ffff/.test(c) && /frames advanced 0 then stalled/.test(c))) {
+            fail(`stalled capture not reported with diagnostic; calls: ${calls.join(", ")}`);
+        }
+        if (bootMs > 5000) {
+            fail(`stalled capture did not abort early (${bootMs} ms)`);
+        }
+        if (emulator.paused || calls.includes("pause")) {
+            fail(`machine paused after failed capture; calls: ${calls.join(", ")}`);
+        }
+        const first = await sandbox.__cazzillo.loadProgram(prg);
+        if (!first.verified || first.method !== "autostart") {
+            fail(`first Run after stall not autostart-verified: ${JSON.stringify(first)}`);
+        }
+        if (!/TXTTAB is \$ffff/.test(first.timings.injectReason || "")) {
+            fail(`first Run inject reason missing TXTTAB diagnostic: ${JSON.stringify(first.timings)}`);
+        }
+        const second = await sandbox.__cazzillo.loadProgram(prg);
+        if (!second.verified || second.method !== "inject") {
+            fail(`second Run did not inject after opportunistic capture: ${JSON.stringify(second)}`);
+        }
+        if (calls.filter((c) => c === "restart").length !== 1) {
+            fail(`expected exactly one restart across both Runs; calls: ${calls.join(", ")}`);
+        }
+        console.log(
+            `smoke: emulator Firefox stall ok (capture aborted early with ` +
+            `TXTTAB/frame diagnostic, no pause, first Run autostart + ` +
+            `opportunistic READY capture, second Run injects)`,
+        );
+    }
 }
 
 // ---- Layer 4: CodeMirror editor mounts in jsdom ----

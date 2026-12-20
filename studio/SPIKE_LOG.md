@@ -505,6 +505,51 @@ sizes) and asserts the fallback reason is reported. Expected
 warm loaded once injection actually fires: patch + loadState +
 a few frames, target <300 ms; parent re-measures live.
 
+## 10. Injection unavailable on Firefox: idle boot never advances
+
+Live Firefox (head then `f9d5204`): prewarm reported "direct
+RAM injection unavailable: no clean READY state within 10 s
+(TXTTAB is $ffff, not $0801)"; demo 68 compiled in 361 ms
+(sync pipeline + incremental scope -- Firefox now faster than
+Chrome's 984 ms on that demo), assembled 44 ms, then autostart
+fallback loaded in 1,535 ms. Chrome @ `3bda9b2` injected at
+50-90 ms loaded, so the mechanism itself was fine.
+
+TXTTAB $ffff is power-on RAM: the idle machine never booted.
+Prime suspect is the suspended audio context stalling the
+RetroArch loop before any user gesture in Firefox, with
+`emulator.paused` staying false -- so the capture loop's
+resume-only-when-paused never fired. Two bugs of ours made it
+permanent: the failed capture promise was cached (no Run ever
+retried capture), and the machine was paused after the failed
+capture, freezing it pre-READY.
+
+Fix, all in `emulator.html` plus one log line in `main.js`:
+capture resumes audio and plays unconditionally while polling;
+a demonstrably stalled frame counter aborts capture after
+~1 s instead of 10 s, with frame delta / paused / audio state
+in the reason; a failed capture is never cached, so the Run
+gesture chain retries it (only while the machine is still
+idle -- after a program has run, polling for READY would burn
+seconds per Run); a failed prewarm capture no longer pauses
+the machine, and background retries run every 3 s while idle
+(first pointer/key gesture in the frame also re-arms them),
+pausing and notifying the page once captured. The autostart
+fallback additionally captures the clean READY state
+opportunistically as its boot passes through READY, so even
+when the first Run must autostart, the second injects.
+
+Smoke layer 2b gains the Firefox scenario: stalled frames,
+TXTTAB $ffff snapshot, capture aborts early with the
+diagnostic, no pause, first Run autostart + opportunistic
+capture, second Run injects with exactly one restart total.
+Catalog 51/51, plasma .prg md5 unchanged, `cazz.ts` untouched.
+Expected Firefox: first Run autostart ~1.5 s loaded as today
+(or injection directly if the gesture resumes the loop in
+time), second Run loaded well under 300 ms. To confirm on
+Perekk's Firefox; the reason line now carries frame/audio
+diagnostics if it still stalls.
+
 ## Sizes (minified, before gzip)
 
 | asset | bytes | gzip |
