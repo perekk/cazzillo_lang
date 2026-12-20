@@ -101,7 +101,33 @@ Node builtins behind runtime checks, stubbed at bundle time
 
 Measured: ~15-55 ms per assemble after a ~300 ms first call.
 
-## 3. Emulator (VICE x64sc via EmulatorJS) -- wired, not yet seen running
+## 3. Emulator (VICE x64sc via EmulatorJS) -- published, init crash fixed
+
+Update 2026-12-20 evening: the studio was published to GitHub Pages
+(workflow added by Perekk, deploy from `zp-registers` at `3045df7`)
+and the page loaded -- but sat mute on "loading compiler info...",
+editor and console empty, Run inert. Root cause: `main.js`
+statically imported the npm `dasm` package, whose dependency
+`path@0.12.7` reads `process.platform` at module top level,
+expecting a webpack-style injected `process` global that esbuild
+does not provide. The bundle crashed at import time with
+`process is not defined`, before `init()` could run. The CI smoke
+gate missed it because it only executed the compiler worker under
+Node, where `process` exists.
+
+Fix: dasm is now loaded lazily on the first Run (init/editor stay
+alive whatever dasm does, load failures land in the page console,
+uncaught errors are surfaced there too), and `build.mjs` prepends a
+minimal `process` shim to the main bundle so the polyfills and the
+Emscripten glue work in the browser. `smoke.mjs` gained a second
+layer that loads `dist/main.js` in a vm context with no Node
+globals and stubbed DOM/fetch/Worker, verifies init completes, and
+simulates a Run click end to end (compile -> assemble -> prg Blob
+-> emulator iframe src, prg md5 identical to the Node layer and to
+the native CLI). The new gate fails on the pre-fix bundle with the
+exact published symptom and passes after the fix. Whether the
+plasma is now *seen* running in the iframe still needs a real
+browser check after the deploy.
 
 `emulator.html` loads EmulatorJS 4.2.3 (pinned) from the project's
 CDN with `EJS_core = "vice_x64sc"`, `EJS_startOnLoaded = true`, and
@@ -179,7 +205,10 @@ GL calls are no-ops in headless monitor mode.)
   used locally (2.20.14.1). Byte-identical output today, thanks to
   the EQU fix; a future asm construct could diverge again. The
   smoke test in the deployment pipeline should assemble the curated
-  examples with the browser dasm and compare against native.
+  examples with the browser dasm and compare against native. (It
+  now also loads the page bundle without Node globals -- see the
+  init-crash update in section 3 -- after that hole shipped a dead
+  page.)
 - Compile time ~2 s for a demo-sized program; debug tracing capture
   is part of it. Profile before adding live-compile-on-type.
 - Emulator behaviour unobserved (above). EmulatorJS in an iframe

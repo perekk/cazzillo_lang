@@ -32,7 +32,27 @@ const common = {
         crypto: join(studioDir, "src/node-stub.js"),
     },
 };
-await build({ ...common, entryPoints: [join(studioDir, "src/main.js")], outfile: join(distDir, "main.js") });
+// The npm "dasm" package depends on path@0.12.7, an old Node path
+// polyfill that reads process.platform at module top level and
+// expects the bundler to inject a process global (webpack did;
+// esbuild does not). Without this shim the published page crashed
+// at import time with "process is not defined" before init() ran.
+// The shim is deliberately minimal: platform/env/argv/cwd for the
+// polyfills, on/exit/stdin for the Emscripten glue's Node branches
+// (unreachable in a web page, where ENVIRONMENT_IS_WEB wins, but
+// referenced). main.js also loads dasm lazily, so even a future
+// breakage here cannot take init/editor down with it.
+const processShim = "globalThis.process ??= {" +
+    "platform: 'browser', env: {}, argv: [], pid: 0," +
+    "cwd: () => '/', on: () => {}," +
+    "exit: (code) => { throw new Error('process.exit(' + code + ') called in the browser'); }," +
+    "stdin: { fd: 0 } };";
+await build({
+    ...common,
+    entryPoints: [join(studioDir, "src/main.js")],
+    outfile: join(distDir, "main.js"),
+    banner: { js: processShim },
+});
 await build({ ...common, entryPoints: [join(studioDir, "src/compiler-worker.js")], outfile: join(distDir, "compiler-worker.js") });
 
 cpSync(join(studioDir, "index.html"), join(distDir, "index.html"));

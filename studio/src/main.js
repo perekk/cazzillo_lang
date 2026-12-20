@@ -10,8 +10,16 @@
 //     -> Blob URL loaded into the EmulatorJS (VICE x64sc) iframe.
 // A second Run repeats the whole pipeline and resets the iframe src,
 // so the new program starts without a page refresh.
-
-import dasm from "dasm";
+//
+// dasm is loaded lazily on the first Run, never at import time: the
+// npm package's dependency tree (path@0.12.7) reads Node globals such
+// as process.platform while its modules initialise, and a static
+// import once crashed this whole module before init() could run --
+// the published page sat mute on "loading compiler info...". Lazy
+// loading keeps init/editor alive whatever dasm does, and a load
+// failure lands in the page console instead of killing the page.
+// build.mjs also shims the missing process global so dasm itself
+// works in the browser.
 
 const COMPILE_TIMEOUT_MS = 30000;
 
@@ -35,6 +43,15 @@ function log(line) {
     els.console.scrollTop = els.console.scrollHeight;
 }
 
+// Never a mute page: surface uncaught errors in the studio console.
+window.addEventListener("error", (event) => {
+    log("error: " + (event.message || "unknown"));
+});
+window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason;
+    log("error: " + (reason && reason.message ? reason.message : String(reason)));
+});
+
 function compileInWorker(files, zpRegisters) {
     return new Promise((resolve, reject) => {
         const worker = new Worker("compiler-worker.js", { type: "module" });
@@ -56,7 +73,29 @@ function compileInWorker(files, zpRegisters) {
     });
 }
 
-function assemble(asmText) {
+let dasmPromise = null;
+function loadDasm() {
+    if (!dasmPromise) {
+        dasmPromise = import("dasm").then((mod) => {
+            // CommonJS __esModule interop differs between the raw
+            // package and the esbuild bundle; accept every shape.
+            const dasm = mod.default && mod.default.default ? mod.default.default
+                : mod.default ? mod.default
+                : mod;
+            if (typeof dasm !== "function") {
+                throw new Error("dasm module did not provide a callable assembler");
+            }
+            return dasm;
+        });
+        // A failed load may be transient (network, cache): let the
+        // next Run retry instead of caching the rejection forever.
+        dasmPromise.catch(() => { dasmPromise = null; });
+    }
+    return dasmPromise;
+}
+
+async function assemble(asmText) {
+    const dasm = await loadDasm();
     const started = performance.now();
     // quick: true is required -- the wrapper's list-file parser crashes
     // on our assembly (addresses it cannot parse). We only need the
@@ -88,7 +127,7 @@ async function run() {
         log(`cazzillo -> asm: ${compiled.ms.toFixed(0)} ms, ${compiled.asm.length} bytes asm, ${compiled.logLines} debug log lines suppressed`);
         els.asm.textContent = compiled.asm;
 
-        const { result, ms, errorLines } = assemble(compiled.asm);
+        const { result, ms, errorLines } = await assemble(compiled.asm);
         if (errorLines.length > 0 || !result.data || result.data.length === 0) {
             log(`dasm failed in ${ms.toFixed(0)} ms:`);
             for (const line of errorLines.slice(0, 20)) log("  " + line);
@@ -125,4 +164,7 @@ async function init() {
 }
 
 els.run.addEventListener("click", run);
-init().catch((e) => log("init error: " + e.message));
+init().catch((e) => {
+    els.version.textContent = "init failed (see console)";
+    log("init error: " + (e && e.message ? e.message : String(e)));
+});
