@@ -443,5 +443,17 @@
     "source": "examples/100_C64_struct_new_in_loop.cazz",
     "zpRegisters": false,
     "expectScreen": ["1027", "100", "3", "YES", "49", "2000", "0", "NO"]
+  },
+  {
+    "name": "101-zp-macro-hygiene",
+    "source": "examples/101_C64_macro_hygiene.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["7", "100", "7", "100", "100", "9", "100", "2", "42", "10", "21", "0", "1", "10", "20", "429", "2", "1", "7", "42"]
+  },
+  {
+    "name": "101-classic-stack-macro-hygiene",
+    "source": "examples/101_C64_macro_hygiene.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["7", "100", "7", "100", "100", "9", "100", "2", "42", "10", "21", "0", "1", "10", "20", "429", "2", "1", "7", "42"]
   }
 ]

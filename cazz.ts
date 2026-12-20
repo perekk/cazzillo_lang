@@ -10457,14 +10457,20 @@ function cloneTokenTree(token: Token): Token {
 }
 
 function markCapturedTokens(token: Token, expansionId: number) {
-    if (!token.metadata) {
-        token.metadata = {
-            loc: token.loc,
-            origin: "source",
-            expansionId,
-            scope: token.context,
-        };
-    }
+    // Captured tokens are source relative to this expansion
+    // even when an outer template produced them (their names
+    // were already renamed by the outer expansion's hygiene):
+    // keep their true location, but this expansion must not
+    // rename them again. A binder passed to an inner macro
+    // (loop 'k' from a template) therefore stays the name
+    // the outer expansion chose.
+    token.metadata = {
+        ...token.metadata,
+        loc: token.metadata?.loc ?? token.loc,
+        origin: "source",
+        expansionId,
+        scope: token.metadata?.scope ?? token.context,
+    };
     token.childs.forEach(child => markCapturedTokens(child, expansionId));
 }
 
@@ -10484,6 +10490,234 @@ function assignExpansionContexts(token: Token, parent: Context) {
         token.context = parent;
         token.childs.forEach(child => assignExpansionContexts(child, parent));
     }
+}
+
+// Hygiene phase 2 (metadata design step 3): rename the
+// binders a macro template introduces, and the template
+// references to them, uniquely per expansion, before the
+// expansion tokens are grouped into the caller program.
+// Captured (source) tokens are never renamed, so a caller's
+// tmp inside a captured body is not captured by the
+// template's tmp, and a binder the caller passed explicitly
+// ('{var} in loop, '{v} in forval, the name in def/define)
+// keeps meeting the captured references. Gensym names are
+// already unique and synthetic (string-built) names are the
+// macro author's responsibility (computed names are the
+// deferred case of the design); both act as blocking
+// declarations that shadow an outer template binder of the
+// same name without being renamed themselves. Free template
+// references (no template binder in scope) are left alone:
+// resolving them in the macro definition context is phase 3.
+//
+// The walk is scope-aware over the flat expansion tokens:
+// bracket sequences are scopes, declarations take effect
+// from their position in their sequence (the language has
+// no forward references), nested sequences inherit a
+// snapshot, and a declaration in an inner sequence shadows
+// the outer one with a distinct renamed name. Renamed names
+// use the reserved __ prefix, which user source cannot
+// write, and keep the original name as a suffix
+// (__h<expansionId>_<n>_<name>) so errors mentioning them
+// stay readable next to the template location they carry.
+type ExpansionSeq = {
+    kind: "root" | "block" | "ref_block" | "word_block",
+    items: (Token | ExpansionSeq)[],
+};
+type TemplateBinding = {
+    renamed: string | undefined, // undefined: blocking declaration
+    seq: number,
+};
+
+function renameTemplateBinders(tokens: AST, expansionId: number) {
+    const isTemplate = (token: Token) =>
+        token.metadata?.origin === "template" && token.metadata.expansionId === expansionId;
+    const isWordLiteral = (item: Token | ExpansionSeq | undefined): item is Token =>
+        item !== undefined && !("items" in item) && item.type === "literal"
+        && item.internalValueType instanceof Array && item.internalValueType[0] === "word";
+    const isBinderToken = (item: Token | ExpansionSeq | undefined): item is Token =>
+        item !== undefined && !("items" in item) && (item.type === "lit_word" || isWordLiteral(item));
+
+    // Bracket tree over the flat tokens. Unbalanced brackets
+    // are left for groupSequence to report: the rename then
+    // simply sees a best-effort tree.
+    const root: ExpansionSeq = { kind: "root", items: [] };
+    const stack: ExpansionSeq[] = [root];
+    for (const token of tokens) {
+        if (token.type === "open_brackets" || token.type === "open_ref_brackets" || token.type === "open_lit_brackets") {
+            const seq: ExpansionSeq = {
+                kind: token.type === "open_ref_brackets" ? "ref_block"
+                    : token.type === "open_lit_brackets" ? "word_block" : "block",
+                items: [token],
+            };
+            stack.at(-1)!.items.push(seq);
+            stack.push(seq);
+        } else if (token.type === "close_brackets") {
+            if (stack.length > 1) {
+                stack.at(-1)!.items.push(token);
+                stack.pop();
+            } else {
+                stack.at(-1)!.items.push(token);
+            }
+        } else {
+            stack.at(-1)!.items.push(token);
+        }
+    }
+
+    let seqIndex = 0;
+    let renameIndex = 0;
+    const renameToken = (token: Token, renamed: string) => {
+        token.txt = renamed;
+        token.sourceTxt = token.type === "lit_word" ? "'" + renamed
+            : token.type === "set_word" ? renamed + ":"
+            : isWordLiteral(token) ? "'" + renamed + "'"
+            : renamed;
+    };
+    // Declare `name` in `env` for sequence `seq`. A template
+    // declaration gets a fresh renamed name (reused when the
+    // same sequence redeclares it, e.g. function overloads);
+    // any other origin blocks the name without renaming.
+    const declare = (env: Map<string, TemplateBinding>, seq: number, token: Token): TemplateBinding => {
+        const name = token.txt;
+        if (isTemplate(token)) {
+            const existing = env.get(name);
+            if (existing?.renamed !== undefined && existing.seq === seq) {
+                renameToken(token, existing.renamed);
+                return existing;
+            }
+            const binding: TemplateBinding = {
+                renamed: `__h${expansionId}_${++renameIndex}_${name}`,
+                seq,
+            };
+            env.set(name, binding);
+            renameToken(token, binding.renamed!);
+            return binding;
+        }
+        const binding: TemplateBinding = { renamed: undefined, seq };
+        env.set(name, binding);
+        return binding;
+    };
+    const renameReference = (env: Map<string, TemplateBinding>, token: Token) => {
+        if (!isTemplate(token)) return;
+        const renamed = env.get(token.txt)?.renamed;
+        if (renamed !== undefined) renameToken(token, renamed);
+    };
+
+    const walk = (seq: ExpansionSeq, env: Map<string, TemplateBinding>, inWordBlock: boolean, fields: boolean) => {
+        const seqId = ++seqIndex;
+        const items = seq.items;
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if ("items" in item) {
+                walk(item, new Map(env), inWordBlock || item.kind === "word_block", false);
+                continue;
+            }
+            const token = item;
+            // {name} placeholders inside quoted code belong to
+            // a macro generated by this template: rename them
+            // with the binder they refer to.
+            if (inWordBlock && isTemplate(token) && token.txt.includes("{")) {
+                for (const [name, binding] of env) {
+                    if (binding.renamed !== undefined) {
+                        token.txt = token.txt.split("{" + name + "}").join("{" + binding.renamed + "}");
+                        token.sourceTxt = token.sourceTxt.split("{" + name + "}").join("{" + binding.renamed + "}");
+                    }
+                }
+            }
+            // Field names after -> / ->: are not variables.
+            if (token.type === "arrow" || token.type === "set_arrow") {
+                i++; // skip the field name token
+                continue;
+            }
+            // foreach arr 'i' 'v' [body]: binders scope over
+            // the body block only.
+            if (token.type === "foreach" && isBinderToken(items[i + 2]) && isBinderToken(items[i + 3])
+                && items[i + 4] !== undefined && "items" in items[i + 4]) {
+                const bodyEnv = new Map(env);
+                const bodySeq = ++seqIndex;
+                for (const binder of [items[i + 2] as Token, items[i + 3] as Token]) {
+                    if (binder.txt !== "_") declare(bodyEnv, bodySeq, binder);
+                }
+                const iterable = items[i + 1];
+                if (iterable !== undefined && "items" in iterable) walk(iterable, new Map(env), inWordBlock, false);
+                else if (iterable !== undefined) renameReference(env, iterable);
+                walk(items[i + 4] as ExpansionSeq, bodyEnv, inWordBlock, false);
+                i += 4;
+                continue;
+            }
+            // loop 'k' n '[body] / forval arr 'v' '[body]: the
+            // binder scopes over the quoted body only, it is
+            // not a definition in the enclosing sequence.
+            if (token.type === "word" && (token.txt === "loop" || token.txt === "forval")) {
+                const binderAt = token.txt === "loop" ? i + 1 : i + 2;
+                const binder = items[binderAt];
+                let bodyAt = -1;
+                for (let j = binderAt + 1; j < items.length; j++) {
+                    const candidate = items[j];
+                    if ("items" in candidate && candidate.kind === "word_block") { bodyAt = j; break; }
+                    if ("items" in candidate) break;
+                }
+                if (isBinderToken(binder) && bodyAt > 0) {
+                    const bodyEnv = new Map(env);
+                    declare(bodyEnv, ++seqIndex, binder);
+                    for (let j = i + 1; j < bodyAt; j++) {
+                        if (j === binderAt) continue;
+                        const between = items[j];
+                        if ("items" in between) walk(between, new Map(env), inWordBlock, false);
+                        else renameReference(env, between);
+                    }
+                    walk(items[bodyAt] as ExpansionSeq, bodyEnv, inWordBlock, false);
+                    i = bodyAt;
+                    continue;
+                }
+            }
+            // define 'name '[body]: the defined name is a
+            // binder of the enclosing sequence.
+            if (token.type === "word" && token.txt === "define" && isWordLiteral(items[i + 1])) {
+                declare(env, seqId, items[i + 1] as Token);
+                i++;
+                continue;
+            }
+            // struct Name [ 'field Type ... ]: the struct
+            // name is a binder, the field names are not.
+            if (token.type === "struct" && items[i + 1] !== undefined && !("items" in items[i + 1])) {
+                declare(env, seqId, items[i + 1] as Token);
+                const fieldSeq = items[i + 2];
+                if (fieldSeq !== undefined && "items" in fieldSeq) {
+                    walk(fieldSeq, new Map(env), inWordBlock, true);
+                    i += 2;
+                } else {
+                    i++;
+                }
+                continue;
+            }
+            // new Name [ 'field value ... ]: Name is a
+            // reference, field names are not variables but
+            // field values are ordinary code.
+            if (token.type === "new" && items[i + 1] !== undefined && !("items" in items[i + 1])) {
+                renameReference(env, items[i + 1] as Token);
+                const fieldSeq = items[i + 2];
+                if (fieldSeq !== undefined && "items" in fieldSeq) {
+                    walk(fieldSeq, new Map(env), inWordBlock, true);
+                    i += 2;
+                } else {
+                    i++;
+                }
+                continue;
+            }
+            if (token.type === "lit_word") {
+                // In a struct/record field sequence a lit_word
+                // is a field name, not a binder. Everywhere
+                // else it defines a variable, a function or a
+                // parameter of the enclosing sequence.
+                if (!fields) declare(env, seqId, token);
+                continue;
+            }
+            if (token.type === "word" || token.type === "set_word") {
+                renameReference(env, token);
+            }
+        }
+    };
+    walk(root, new Map(), false, false);
 }
 
 async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): Promise<AST> {
@@ -10603,6 +10837,12 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
         for (const token of pieceTokens) {
             let offset = token.loc.col - 1;
             for (let row = 1; row < token.loc.row; row++) offset += lines[row - 1].length + 1;
+            // Provenance of the token name, not of leading
+            // punctuation: in '{var} the quote is a template
+            // chunk but the binder name carries the passed
+            // word's provenance, and hygiene must see that.
+            const nameAt = word.text.substring(offset, offset + token.sourceTxt.length).search(/[A-Za-z0-9_]/);
+            if (nameAt > 0) offset += nameAt;
             const segment = word.metadata.segments?.find(seg => offset >= seg.start && offset < seg.end);
             const metadata = segment?.metadata ?? word.metadata;
             token.loc = metadata.loc;
@@ -10610,8 +10850,11 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
             tokens.push(token);
         }
     }
+    // Hygiene phase 2: rename template binders (and their
+    // template references) uniquely for this expansion.
+    renameTemplateBinders(tokens, expansionId);
     const callStr = (macroCall.txt + " " + macroCall.childs.map(t => tokenToString(t)).join(" ")).trim();
-    const expandStr = returnedWords.map(word => word.text).join(" ");
+    const expandStr = tokens.map(token => token.sourceTxt).join(" ");
     console.log(`macro ${callStr} expanded as ${expandStr}`);
     const ast = groupSequence(macroCall.loc.filename, tokens, vocabulary, macroCall.context);
     return ast.childs;
@@ -15612,7 +15855,8 @@ function simLiteral(simEnv: SimEnvironment, ast: Token) {
             const stringToPush = ast.txt;
             if (ast.auxSimValue === undefined) {
                 const addr = storeStringOnHeap(simEnv, stringToPush);
-                registerWordMetadata(simEnv, addr, stringToPush.length, bornWordMetadata(simEnv, ast));
+                registerWordMetadata(simEnv, addr, stringToPush.length,
+                        ast.metadata?.origin === "source" ? ast.metadata : bornWordMetadata(simEnv, ast));
                 ast.auxSimValue = [addr, stringToPush.length];
             }
             if (ast.auxSimValue instanceof Array && ast.auxSimValue.length === 2) {
@@ -15631,7 +15875,8 @@ function simLiteral(simEnv: SimEnvironment, ast: Token) {
                 const stringToPush = tokenSource[0] === "'" && tokenSource.at(-1) === "'" ? ast.txt : tokenSource;
                 if (ast.auxSimValue === undefined) {
                     const addr = storeStringOnHeap(simEnv, stringToPush);
-                    registerWordMetadata(simEnv, addr, stringToPush.length, bornWordMetadata(simEnv, ast));
+                    registerWordMetadata(simEnv, addr, stringToPush.length,
+                        ast.metadata?.origin === "source" ? ast.metadata : bornWordMetadata(simEnv, ast));
                     ast.auxSimValue = [addr, stringToPush.length];
                 }
                 if (ast.auxSimValue instanceof Array && ast.auxSimValue.length === 2) {
