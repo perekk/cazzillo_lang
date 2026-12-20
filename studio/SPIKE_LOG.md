@@ -153,18 +153,97 @@ second-Run reload, keyboard and audio behaviour are implemented and
 reasoned about, not observed. First task when trying this locally:
 open the page, Run twice with an edit in between.
 
+## 4. MVP: CodeMirror editor, curated menus, downloads
+
+Built on top of the published spike (`203b3ee`) after the live page
+was verified end to end in a real browser (plasma compiles in
+~0.4 s, runs in VICE x64sc, second Run reloads in place).
+
+- **Editor**: CodeMirror 6 (exact-pinned `@codemirror/*` packages)
+  in a separate `dist/editor.js` chunk, dynamically imported by
+  `main.js`. If the chunk fails to load or mount, the page keeps the
+  plain textarea fallback and reports the failure in its console --
+  init, menus and Run never depend on the fancy editor, the same
+  lesson as the lazy dasm load. The Cazzillo language mode is a
+  small `StreamLanguage` over the stable lexical layer: `;` and
+  `//` comments, strings, decimal/`0x`/`0b`/`$hex` numbers,
+  lit-words (highlighted as definitions when a `:[` ref-block
+  follows), set-words, quoted word literals, `{name}` macro
+  splices, known vocabulary and type names. It does not pretend to
+  be a second parser: Cazzillo parsing depends on definitions in
+  scope. Line numbers, bracket matching, history, dark theme and
+  Ctrl/Cmd+Enter to Run are wired; the textarea fallback honours
+  the same shortcut.
+- **Diagnostics gutter**: structured diagnostics for `/main.cazz`
+  become CodeMirror lint markers (error/warning, hover message) at
+  the reported row/col; diagnostics pointing into `lib/` stay in
+  the console with their full position. Markers clear on each Run
+  and on loading another program.
+- **Curated menus**: `studio/catalog.mjs` lists 12 demos (plasma,
+  pure-Cazzillo plasma, one-liner maze, bouncing ball, boxes, box,
+  scrolls, hi-res, peek/poke, asm screen fill, keyboard, screen
+  bytes) and 36 examples (a reading tour from first sums through
+  structs, N-Queens, macros, foreach/forval, macro hygiene and
+  the clamp typed-capture showcase). `build.mjs` embeds their sources into
+  `dist/examples.json` and fails on duplicate ids or missing files.
+  Each entry declares its `--zp-registers` flag, applied on load
+  and still user-changeable. Loading asks before discarding
+  unsaved edits and never auto-runs, demos included.
+  Excluded: simulator/FreeBSD/ANSI programs, zp/macro regression
+  fixtures (most of 67-102), benchmarks, scratch/work-in-progress
+  files, and programs that do not currently compile+assemble in
+  either mode -- notably Life 30/41 and Caves 52, whose implicit
+  caller references are rejected by definition-site macro
+  resolution, plus 28, 40, 58 and 60. Fixing those is compiler /
+  example work, not studio work; they can join the menu when they
+  compile again, and the smoke gate would reject them today.
+  A full local scan compiled+assembled all 106 example files then present in
+  both modes (fresh subprocess each): 95/106 ok with zp, 97/106
+  without; every catalog entry is in the ok set for its flag
+  (103 clamp, added afterwards, is covered by the smoke gate).
+- **Downloads**: `.prg` and generated `.asm`, named after the
+  loaded program (`plasma.prg`, `n-queens.asm`, ...). The asm
+  download appears as soon as compilation succeeds, even if dasm
+  then fails.
+- **Licence footer** on the page: dasm GPL-2.0 with source link,
+  EmulatorJS GPL-3.0 / VICE GPL-2.0 from their CDN, C64 ROMs
+  Cloanto's and served by that CDN, not hosted here.
+- **Smoke gate extended to four layers**: (1) compiler pipeline,
+  (2) page init/menus/Run without Node globals, with the editor
+  chunk deliberately failing to prove the textarea fallback,
+  including menu confirm guard and asm+prg download Blobs,
+  (3) every catalog entry compiled in a fresh vm worker context
+  and assembled with browser dasm under its declared flag, in
+  four parallel child processes, (4) CodeMirror mounts in jsdom
+  with line numbers and lint gutter markers. Local run on this
+  throttled machine: catalog layer 139.9 s, whole smoke 2m38s;
+  a GitHub runner should be faster, but the gate is deliberately
+  thorough rather than quick. jsdom has no layout engine, so
+  layer 4 proves DOM/API wiring, not visual rendering; the visual
+  check still belongs to a real browser after deploy.
+- Plasma `.prg` re-verified byte-identical to the native CLI +
+  native dasm output (12,594 bytes, md5
+  `227d36062d46421184351603064807e6`). `cazz.ts`, `lib/` and
+  `examples/` are untouched by the MVP, so the compiler suite was
+  not re-run.
+
 ## Sizes (minified, before gzip)
 
 | asset | bytes | gzip |
 |---|---|---|
-| `dist/main.js` (UI + dasm asm.js) | 465,197 | ~96 KB |
-| `dist/compiler-worker.js` (cazz.ts) | 217,281 | ~51 KB |
-| `dist/vfs.json` (lib/*.cazz + demo) | 21,019 | -- |
+| `dist/main.js` (UI + dasm asm.js) | 468,367 | 97,067 |
+| `dist/editor.js` (CodeMirror 6 chunk) | 338,598 | 110,340 |
+| `dist/compiler-worker.js` (cazz.ts) | 225,150 | 53,171 |
+| `dist/examples.json` (48 curated sources) | 49,769 | 14,415 |
+| `dist/vfs.json` (lib/*.cazz + demo) | 21,038 | 6,351 |
 | EmulatorJS `emulator.min.js` (CDN) | 426,343 | -- |
 | VICE x64sc core data (CDN) | 1,523,457 | -- |
 
-The emulator core dominates first load (~1.5 MB from the CDN, then
-browser-cached). Everything of ours is ~150 KB gzipped.
+Before the MVP, `dist/main.js` was 465,961 bytes (96,140 gzip) and
+there was no editor chunk or catalog. The emulator core still
+dominates first load (~1.5 MB from the CDN, then browser-cached);
+everything of ours is now ~281 KB gzipped, CodeMirror being the
+largest single addition.
 
 ## Licenses and what may be committed
 
@@ -175,7 +254,9 @@ browser-cached). Everything of ours is ~150 KB gzipped.
   itself. It is a build-time dependency fetched by `npm install`,
   not committed; the deployed bundle contains it, so the published
   page should carry the usual GPL notice / source offer for it.
-- **esbuild**: MIT, build-time only.
+- **esbuild**: MIT, build-time only. **CodeMirror 6**: MIT,
+  bundled into `dist/editor.js`. **jsdom**: MIT, dev-only, used by
+  the smoke gate and not shipped.
 - **EmulatorJS**: GPL-3.0. **VICE libretro core**: GPL-2.0. Both are
   currently loaded from the EmulatorJS CDN at runtime -- nothing is
   committed or hosted by us.
@@ -231,9 +312,9 @@ GL calls are no-ops in headless monitor mode.)
    reloads, keyboard/audio behave. (EmulatorJS hosting decided: CDN.)
 2. ~~Rebase onto current `zp-registers` and re-run the suite.~~ Done
    before the push; Pages deployment added at the same time.
-3. MVP: CodeMirror 6 with a Cazzillo language mode, diagnostics in
-   the gutter (the data is already there), examples/demo menus from
-   a curated manifest generated at build time, download `.prg`/`.asm`.
+3. ~~MVP: CodeMirror 6 with a Cazzillo language mode, diagnostics in
+   the gutter, examples/demo menus from a curated manifest generated
+   at build time, download `.prg`/`.asm`.~~ Done, see section 4.
 4. IndexedDB projects (multi-file, autosave, import/export zip).
 5. GitHub Actions Pages deploy: done in basic form (build + smoke
    compiling the demo in the worker bundle and assembling with

@@ -3,15 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cazzillo Studio (spike)</title>
+<title>Cazzillo Studio</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 0; background: #1a1a2e; color: #e0e0e0; }
-  header { display: flex; gap: 1em; align-items: center; padding: 0.5em 1em; background: #16213e; }
+  header { display: flex; flex-wrap: wrap; gap: 0.6em 1em; align-items: center; padding: 0.5em 1em; background: #16213e; }
   header h1 { font-size: 1.1em; margin: 0; }
   #version { color: #9db2d5; font-size: 0.85em; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 0.6em 1em; align-items: center; padding: 0.5em 1em; background: #11172e; border-bottom: 1px solid #334; }
+  .toolbar label { display: inline-flex; gap: 0.4em; align-items: center; }
+  select { max-width: min(22em, 70vw); background: #0f0f1e; color: #d6e4ff; border: 1px solid #445; padding: 0.3em; }
+  #current { color: #9db2d5; font-size: 0.9em; }
   main { display: flex; gap: 0.5em; padding: 0.5em; align-items: flex-start; }
   .left { flex: 1 1 55%; display: flex; flex-direction: column; gap: 0.5em; min-width: 0; }
-  .right { flex: 1 1 45%; }
+  .right { flex: 1 1 45%; min-width: 0; }
+  #editor { min-height: 55vh; }
   textarea { width: 100%; height: 55vh; box-sizing: border-box; background: #0f0f1e; color: #d6e4ff;
              border: 1px solid #334; font-family: ui-monospace, monospace; font-size: 13px; }
   #console { background: #0a0a14; border: 1px solid #334; padding: 0.5em; height: 18vh; overflow: auto;
@@ -20,6 +25,11 @@
   iframe { width: 100%; aspect-ratio: 4 / 3; border: 1px solid #334; background: #000; }
   button { font-size: 1em; padding: 0.3em 1.2em; cursor: pointer; }
   a { color: #8ab4ff; }
+  footer { padding: 0.6em 1em 1em; color: #9db2d5; font-size: 0.82em; line-height: 1.45; }
+  @media (max-width: 900px) {
+    main { flex-direction: column; }
+    .left, .right { width: 100%; }
+  }
 </style>
 </head>
 <body>
@@ -29,10 +39,26 @@
   <label><input type="checkbox" id="zp" checked> --zp-registers</label>
   <button id="run">Run</button>
   <a id="download" href="#" download="cazzillo.prg" hidden>download .prg</a>
+  <a id="download-asm" href="#" download="cazzillo.asm" hidden>download .asm</a>
 </header>
+<nav class="toolbar" aria-label="Examples and demos">
+  <label>Demo
+    <select id="demo-menu">
+      <option value="">Choose a demo...</option>
+    </select>
+  </label>
+  <label>Examples
+    <select id="example-menu">
+      <option value="">Choose an example...</option>
+    </select>
+  </label>
+  <span id="current">Plasma demo</span>
+  <span>Ctrl/Cmd+Enter runs</span>
+</nav>
 <main>
   <section class="left">
-    <textarea id="source" spellcheck="false"></textarea>
+    <div id="editor"></div>
+    <textarea id="source" spellcheck="false" aria-label="Cazzillo source"></textarea>
     <pre id="console"></pre>
     <details>
       <summary>generated dasm assembly</summary>
@@ -44,6 +70,14 @@
             allow="autoplay; gamepad"></iframe>
   </section>
 </main>
+<footer>
+  Assembler: <a href="https://dasm-assembler.github.io/">dasm</a> (GPL-2.0; source at the
+  linked project and in the npm <code>dasm</code> package). Emulator:
+  <a href="https://emulatorjs.org/">EmulatorJS</a> (GPL-3.0) with the VICE x64sc core
+  (GPL-2.0), loaded from the EmulatorJS CDN. Commodore 64 system ROMs remain the
+  property of their respective rights holders (Cloanto) and are served by that CDN,
+  not hosted here.
+</footer>
 <script type="module" src="main.js"></script>
 </body>
 </html>

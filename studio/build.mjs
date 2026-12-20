@@ -9,9 +9,10 @@
 
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CATALOG } from "./catalog.mjs";
 
 const studioDir = dirname(fileURLToPath(import.meta.url));
 const repoDir = join(studioDir, "..");
@@ -52,6 +53,15 @@ await build({
     entryPoints: [join(studioDir, "src/main.js")],
     outfile: join(distDir, "main.js"),
     banner: { js: processShim },
+    // CodeMirror ships as its own chunk, dynamically imported by
+    // main.js so an editor failure cannot take the page down with it
+    // (the textarea fallback stays usable). See src/editor.js.
+    external: ["./editor.js"],
+});
+await build({
+    ...common,
+    entryPoints: [join(studioDir, "src/editor.js")],
+    outfile: join(distDir, "editor.js"),
 });
 await build({ ...common, entryPoints: [join(studioDir, "src/compiler-worker.js")], outfile: join(distDir, "compiler-worker.js") });
 
@@ -70,10 +80,36 @@ const git = (args) => execFileSync("git", args, { cwd: repoDir, encoding: "utf8"
 const vfs = {
     files,
     example: readFileSync(join(repoDir, "examples/66_C64_demo.cazz"), "utf8"),
+    startupId: "plasma",
     commit: process.env.GITHUB_SHA ? process.env.GITHUB_SHA.slice(0, 7) : git(["rev-parse", "--short", "HEAD"]),
     branch: process.env.GITHUB_REF_NAME || git(["rev-parse", "--abbrev-ref", "HEAD"]),
 };
 writeFileSync(join(distDir, "vfs.json"), JSON.stringify(vfs));
+
+// Curated demo/example manifest (studio/catalog.mjs), with sources
+// embedded so selecting a menu entry needs no extra request. The
+// build fails on a duplicate id or a missing example file; smoke.mjs
+// additionally compiles and assembles every entry.
+const seenIds = new Set();
+const catalog = CATALOG.map((entry) => {
+    if (seenIds.has(entry.id)) throw new Error(`duplicate catalog id: ${entry.id}`);
+    seenIds.add(entry.id);
+    if (entry.kind !== "demo" && entry.kind !== "example") {
+        throw new Error(`catalog entry ${entry.id} has unknown kind ${entry.kind}`);
+    }
+    const path = join(repoDir, "examples", entry.file);
+    if (!existsSync(path)) throw new Error(`catalog entry ${entry.id} points at missing examples/${entry.file}`);
+    return { ...entry, source: readFileSync(path, "utf8") };
+});
+if (!catalog.some((entry) => entry.id === vfs.startupId)) {
+    throw new Error(`startup example ${vfs.startupId} is not in the catalog`);
+}
+writeFileSync(join(distDir, "examples.json"), JSON.stringify({ entries: catalog }));
+console.log(
+    "catalog:",
+    catalog.filter((e) => e.kind === "demo").length, "demos,",
+    catalog.filter((e) => e.kind === "example").length, "examples",
+);
 
 for (const name of readdirSync(distDir).sort()) {
     console.log(name, statSync(join(distDir, name)).size, "bytes");

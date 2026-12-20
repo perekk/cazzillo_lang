@@ -1,6 +1,6 @@
 // Headless smoke test for the built studio (dist/).
 //
-// Two layers, both against the exact bundles the page ships:
+// Four layers, all against the exact bundles the page ships:
 //
 // 1. Compiler pipeline: run dist/compiler-worker.js under Node with a
 //    minimal `self` shim, compile the startup demo (plasma) over the
@@ -11,13 +11,26 @@
 //    dist/main.js in a vm context with NO Node globals (no process,
 //    no Buffer, no require) and stubbed document/window/fetch/Worker,
 //    then verify init completes (version stamp set, demo in the
-//    editor, "studio ready" logged) and a simulated Run click goes
-//    through compile -> assemble -> prg Blob -> emulator iframe src,
-//    with .prg bytes identical to layer 1. This layer exists because
-//    the first published page was dead on arrival: the npm dasm
-//    package's `path` dependency reads process.platform at import
-//    time, which crashed main.js before init() in a real browser
-//    while layer 1 (Node, where process exists) stayed green.
+//    editor, menus populated, "studio ready" logged), menu loading
+//    honours the unsaved-changes confirm, and a simulated Run click
+//    goes through compile -> assemble -> prg/asm download Blobs ->
+//    emulator iframe src, with .prg bytes identical to layer 1.
+//    The CodeMirror chunk is made to fail in this layer, proving the
+//    textarea fallback keeps the page usable. This layer exists
+//    because the first published page was dead on arrival: the npm
+//    dasm package's `path` dependency reads process.platform at
+//    import time, which crashed main.js before init() in a real
+//    browser while layer 1 (Node, where process exists) stayed green.
+//
+// 3. Curated catalog: every demo/example in dist/examples.json is
+//    compiled in a fresh vm worker context and assembled with browser
+//    dasm, using its declared zpRegisters flag, in parallel child
+//    processes. A menu entry that stops compiling fails the deploy.
+//
+// 4. CodeMirror editor in jsdom: dist/editor.js mounts, shows line
+//    numbers, accepts setValue and renders lint gutter markers for
+//    error/warning diagnostics. jsdom has no layout engine, so this
+//    proves DOM/API wiring, not visual rendering.
 //
 // Used locally and as the GitHub Pages deploy gate: if the compiler,
 // the bundle or the page wiring is broken, this fails and nothing
@@ -25,13 +38,14 @@
 //
 // Usage: npm run build && node smoke.mjs
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 import dasmModule from "dasm";
+import { JSDOM } from "jsdom";
 
 // vm.SourceTextModule (layer 2) needs --experimental-vm-modules.
 // Re-exec once with the flag so `node smoke.mjs` stays the only
@@ -57,10 +71,82 @@ const dasm = typeof dasmModule === "function" ? dasmModule : dasmModule.default;
 const studioDir = dirname(fileURLToPath(import.meta.url));
 const distDir = join(studioDir, "dist");
 const vfs = JSON.parse(readFileSync(join(distDir, "vfs.json"), "utf8"));
+const catalog = JSON.parse(readFileSync(join(distDir, "examples.json"), "utf8")).entries;
 
 function fail(message) {
     console.error("smoke: " + message);
     process.exit(1);
+}
+
+// Compile one catalog entry in a fresh vm context running the shipped
+// compiler-worker bundle (mirroring the page's fresh worker per Run),
+// then assemble with browser dasm. Returns a plain result object.
+async function compileCatalogEntry(entry) {
+    const started = Date.now();
+    let reply = null;
+    const workerSelf = { postMessage: (message) => { reply = message; } };
+    const sandbox = {
+        console, performance, setTimeout, clearTimeout,
+        TextEncoder, TextDecoder, URL,
+        self: workerSelf,
+    };
+    sandbox.globalThis = sandbox;
+    const context = vm.createContext(sandbox);
+    const code = readFileSync(join(distDir, "compiler-worker.js"), "utf8");
+    const mod = new vm.SourceTextModule(code, { context });
+    await mod.link(() => { throw new Error("unexpected import in worker bundle"); });
+    await mod.evaluate();
+    await workerSelf.onmessage({
+        data: {
+            files: { ...vfs.files, "/main.cazz": entry.source },
+            entry: "/main.cazz",
+            zpRegisters: entry.zpRegisters,
+        },
+    });
+    if (!reply || !reply.ok) {
+        return {
+            id: entry.id, ok: false, ms: Date.now() - started,
+            error: (reply && reply.message) || "compile failed",
+            diagnostics: (reply && reply.diagnostics) || [],
+        };
+    }
+    const assembled = dasm(reply.asm, { format: 1, quick: true });
+    const errorLines = assembled.output.filter((line) => /error/i.test(line));
+    if (errorLines.length > 0 || !assembled.data || assembled.data.length === 0) {
+        return {
+            id: entry.id, ok: false, ms: Date.now() - started,
+            error: "dasm: " + errorLines.slice(0, 3).join(" | "),
+            diagnostics: reply.diagnostics,
+        };
+    }
+    return {
+        id: entry.id, ok: true, ms: Date.now() - started,
+        asmBytes: reply.asm.length, prgBytes: assembled.data.length,
+    };
+}
+
+// Catalog child mode: layer 3 spawns copies of this script, each
+// checking a chunk of entries and reporting one JSON line per entry.
+// Compiling the whole catalog sequentially would make the deploy gate
+// needlessly slow; entries are independent.
+if (process.env.CAZZILLO_SMOKE_CATALOG_IDS) {
+    const ids = process.env.CAZZILLO_SMOKE_CATALOG_IDS.split(",").filter(Boolean);
+    for (const id of ids) {
+        const entry = catalog.find((e) => e.id === id);
+        if (!entry) {
+            console.log(JSON.stringify({ id, ok: false, ms: 0, error: "not in catalog" }));
+            continue;
+        }
+        try {
+            console.log(JSON.stringify(await compileCatalogEntry(entry)));
+        } catch (e) {
+            console.log(JSON.stringify({
+                id, ok: false, ms: 0,
+                error: String(e && e.message ? e.message : e),
+            }));
+        }
+    }
+    process.exit(0);
 }
 
 // ---- Layer 1: compiler worker bundle + browser dasm under Node ----
@@ -114,19 +200,28 @@ function makeElement(id) {
         value: "",
         checked: true,
         disabled: false,
-        hidden: id === "download",
+        hidden: id === "download" || id === "download-asm",
         href: "#",
+        download: "",
         src: "",
         scrollTop: 0,
         scrollHeight: 0,
+        children: [],
         listeners: {},
+        appendChild(child) { this.children.push(child); return child; },
         addEventListener(type, fn) { this.listeners[type] = fn; },
     };
 }
 const els = {};
-for (const id of ["source", "run", "zp", "console", "asm", "emulator", "download", "version"]) {
+for (const id of [
+    "editor", "source", "run", "zp", "console", "asm", "emulator",
+    "download", "download-asm", "version", "demo-menu", "example-menu", "current",
+]) {
     els[id] = makeElement(id);
 }
+// The menus start with their placeholder option in index.html.
+els["demo-menu"].children.push({ value: "", textContent: "Choose a demo..." });
+els["example-menu"].children.push({ value: "", textContent: "Choose an example..." });
 
 const capturedBlobs = [];
 class FakeBlob {
@@ -160,20 +255,27 @@ class FakeWorker {
     terminate() {}
 }
 
+let blobCount = 0;
+let confirmAnswer = true;
 const pageSandbox = {
     console, performance, setTimeout, clearTimeout,
     TextEncoder, TextDecoder,
     Blob: FakeBlob,
     URL: {
-        createObjectURL: () => "blob:smoke-prg",
+        createObjectURL: () => `blob:smoke-${++blobCount}`,
         revokeObjectURL: () => {},
     },
-    document: { getElementById: (id) => els[id] },
+    document: {
+        getElementById: (id) => els[id],
+        createElement: () => makeElement(""),
+    },
     fetch: async (url) => {
-        if (url !== "vfs.json") throw new Error("unexpected fetch " + url);
-        return { json: async () => vfs };
+        if (url === "vfs.json") return { json: async () => vfs };
+        if (url === "examples.json") return { json: async () => ({ entries: catalog }) };
+        throw new Error("unexpected fetch " + url);
     },
     Worker: FakeWorker,
+    confirm: () => confirmAnswer,
     addEventListener: () => {},
 };
 pageSandbox.window = pageSandbox;
@@ -186,7 +288,15 @@ const pageContext = vm.createContext(pageSandbox);
 try {
     const code = readFileSync(join(distDir, "main.js"), "utf8");
     const mod = new vm.SourceTextModule(code, { context: pageContext });
-    await mod.link(() => { throw new Error("unexpected import in main bundle"); });
+    await mod.link((specifier) => {
+        // The CodeMirror chunk is exercised for real in layer 4
+        // (jsdom). Here it deliberately fails to load, proving init,
+        // menus and Run survive on the textarea fallback.
+        if (specifier === "./editor.js") {
+            throw new Error("simulated editor chunk failure");
+        }
+        throw new Error("unexpected import in main bundle: " + specifier);
+    });
     await mod.evaluate();
 } catch (e) {
     fail(`main.js crashed at import time in a browser-like environment: ${e && e.message ? e.message : e}`);
@@ -209,7 +319,28 @@ if (els.source.value !== vfs.example) {
 if (!els.console.textContent.includes("studio ready")) {
     fail(`init did not log readiness; console: ${JSON.stringify(els.console.textContent)}`);
 }
-console.log("smoke: page init ok without Node globals (version stamp, example, ready log)");
+const demoCount = catalog.filter((e) => e.kind === "demo").length;
+const exampleCount = catalog.filter((e) => e.kind === "example").length;
+if (els["demo-menu"].children.length !== demoCount + 1 ||
+    els["example-menu"].children.length !== exampleCount + 1) {
+    fail(`menus not populated from catalog: ${els["demo-menu"].children.length} demo options, ` +
+        `${els["example-menu"].children.length} example options for ${demoCount}+${exampleCount} entries`);
+}
+if (els["demo-menu"].value !== vfs.startupId || !els.current.textContent.includes("Plasma")) {
+    fail(`startup demo not reflected in menu/current: menu=${JSON.stringify(els["demo-menu"].value)} ` +
+        `current=${JSON.stringify(els.current.textContent)}`);
+}
+// mountEditor() runs after __studio is exposed; wait for its outcome.
+for (let i = 0; i < 100 && !els.console.textContent.includes("plain textarea"); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+}
+if (!els.console.textContent.includes("editor failed to load, using plain textarea")) {
+    fail(`editor failure not surfaced with textarea fallback; console:\n${els.console.textContent}`);
+}
+if (els.source.hidden) {
+    fail("textarea fallback hidden even though the editor chunk failed");
+}
+console.log(`smoke: page init ok without Node globals (version stamp, ${demoCount} demos + ${exampleCount} examples in menus, textarea fallback)`);
 
 // Simulated Run click: compile in the (fake) worker, assemble with
 // the page's dasm, load the .prg Blob into the emulator iframe.
@@ -221,16 +352,184 @@ if (!els.emulator.src.startsWith("emulator.html?prg=") ||
     !decodeURIComponent(els.emulator.src.slice("emulator.html?prg=".length)).startsWith("blob:")) {
     fail(`emulator iframe src not set to the prg Blob URL: ${JSON.stringify(els.emulator.src)}`);
 }
-if (els.download.hidden) {
-    fail("download link still hidden after a successful Run");
+if (els.download.hidden || els["download-asm"].hidden) {
+    fail("download links still hidden after a successful Run");
 }
-if (capturedBlobs.length !== 1) {
-    fail(`expected exactly one prg Blob, got ${capturedBlobs.length}`);
+if (els.download.download !== "plasma.prg" || els["download-asm"].download !== "plasma.asm") {
+    fail(`download names not derived from current program: ` +
+        `${JSON.stringify(els.download.download)}, ${JSON.stringify(els["download-asm"].download)}`);
 }
-const pagePrg = Buffer.concat(capturedBlobs[0].parts.map((p) => Buffer.from(p)));
+if (capturedBlobs.length !== 2) {
+    fail(`expected asm + prg Blobs, got ${capturedBlobs.length}`);
+}
+const pageAsm = capturedBlobs[0].parts.join("");
+if (pageAsm !== els.asm.textContent || !pageAsm.includes("processor 6502")) {
+    fail("asm download Blob does not contain the generated assembly");
+}
+const pagePrg = Buffer.concat(capturedBlobs[1].parts.map((p) => Buffer.from(p)));
 const pagePrgMd5 = createHash("md5").update(pagePrg).digest("hex");
 if (pagePrgMd5 !== prgMd5) {
     fail(`page Run .prg differs from layer 1: ${pagePrg.length} bytes md5 ${pagePrgMd5} vs ${prgMd5}`);
 }
-console.log(`smoke: page Run ok (compile -> dasm -> prg Blob -> emulator iframe, md5 ${pagePrgMd5})`);
+console.log(`smoke: page Run ok (compile -> dasm -> asm/prg Blobs -> emulator iframe, md5 ${pagePrgMd5})`);
+
+// Menu loading: unsaved changes + confirm "no" keeps the editor and
+// restores the menu; confirm "yes" loads the entry and its zp flag,
+// without auto-running.
+const nQueens = catalog.find((e) => e.id === "n-queens");
+els.source.value = "; unsaved edit\n";
+confirmAnswer = false;
+els["example-menu"].value = "n-queens";
+els["example-menu"].listeners.change();
+if (els.source.value !== "; unsaved edit\n" || els["example-menu"].value !== "") {
+    fail("menu load ignored a negative unsaved-changes confirm");
+}
+confirmAnswer = true;
+els["example-menu"].value = "n-queens";
+els["example-menu"].listeners.change();
+if (els.source.value !== nQueens.source || els.zp.checked !== nQueens.zpRegisters ||
+    pageSandbox.__studio.currentEntry.id !== "n-queens") {
+    fail("menu load did not install the selected example and its zp flag");
+}
+if (pageSandbox.__studio.runCount !== 1) {
+    fail("menu load auto-ran the program; loading must not run");
+}
+console.log("smoke: menu load ok (confirm guard, zp flag applied, no auto-run)");
+
+// ---- Layer 3: every catalog entry compiles + assembles ----
+
+{
+    const ids = new Set();
+    for (const entry of catalog) {
+        if (ids.has(entry.id)) fail(`duplicate catalog id in examples.json: ${entry.id}`);
+        ids.add(entry.id);
+        if (!entry.title || !entry.file || !entry.source ||
+            (entry.kind !== "demo" && entry.kind !== "example") ||
+            typeof entry.zpRegisters !== "boolean") {
+            fail(`malformed catalog entry: ${JSON.stringify({ ...entry, source: undefined })}`);
+        }
+    }
+    if (!ids.has(vfs.startupId)) fail(`startup id ${vfs.startupId} missing from catalog`);
+
+    const started = Date.now();
+    const concurrency = Math.min(4, catalog.length);
+    const chunks = Array.from({ length: concurrency }, () => []);
+    catalog.forEach((entry, i) => chunks[i % concurrency].push(entry.id));
+    const runChunk = (chunk) => new Promise((resolve, reject) => {
+        const child = spawn(
+            process.execPath,
+            ["--experimental-vm-modules", fileURLToPath(import.meta.url)],
+            {
+                env: {
+                    ...process.env,
+                    CAZZILLO_SMOKE_VM: "1",
+                    CAZZILLO_SMOKE_CATALOG_IDS: chunk.join(","),
+                },
+            },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => { stdout += d; });
+        child.stderr.on("data", (d) => { stderr += d; });
+        child.on("error", reject);
+        child.on("close", (status) => {
+            if (status !== 0) {
+                reject(new Error(`catalog chunk ${chunk.join(",")} exited ${status}: ${stderr}`));
+                return;
+            }
+            try {
+                resolve(stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)));
+            } catch (e) {
+                reject(new Error(`unparseable catalog chunk output: ${stdout} ${stderr}`));
+            }
+        });
+    });
+    const results = (await Promise.all(chunks.map(runChunk))).flat();
+    if (results.length !== catalog.length) {
+        fail(`catalog check returned ${results.length} results for ${catalog.length} entries`);
+    }
+    const failures = results.filter((r) => !r.ok);
+    for (const failure of failures) {
+        console.error(`smoke: catalog entry ${failure.id} failed: ${failure.error}`);
+        for (const d of failure.diagnostics || []) {
+            console.error(`  ${d.filename}:${d.row}:${d.col}: ${d.message}`);
+        }
+    }
+    if (failures.length > 0) {
+        fail(`${failures.length}/${catalog.length} catalog entries do not compile+assemble`);
+    }
+    console.log(
+        `smoke: catalog ok (${catalog.length} entries compile+assemble with their zp flag, ` +
+        `${concurrency} parallel chunks, ${((Date.now() - started) / 1000).toFixed(1)} s)`,
+    );
+}
+
+// ---- Layer 4: CodeMirror editor mounts in jsdom ----
+
+{
+    const dom = new JSDOM(
+        '<!doctype html><body><div id="editor"></div></body>',
+        { pretendToBeVisual: true, url: "http://localhost/" },
+    );
+    const win = dom.window;
+    const globals = [
+        "window", "document", "HTMLElement", "Element", "Node", "Window",
+        "Document", "MutationObserver", "getComputedStyle",
+        "requestAnimationFrame", "cancelAnimationFrame", "Range",
+        "Selection", "Event", "KeyboardEvent", "MouseEvent",
+    ];
+    for (const name of globals) {
+        try { globalThis[name] = win[name]; } catch { /* read-only global */ }
+    }
+    globalThis.window = win;
+    globalThis.document = win.document;
+    globalThis.self = win;
+    Object.defineProperty(globalThis, "navigator", {
+        value: win.navigator, configurable: true,
+    });
+    if (!win.Range.prototype.getClientRects) {
+        win.Range.prototype.getClientRects = () => [];
+    }
+    if (!win.Range.prototype.getBoundingClientRect) {
+        win.Range.prototype.getBoundingClientRect = () => ({
+            x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0,
+        });
+    }
+
+    const editorModule = await import(pathToFileURL(join(distDir, "editor.js")).href);
+    let runRequests = 0;
+    const editor = editorModule.createEditor(
+        win.document.getElementById("editor"),
+        "; comment\nprint 1 + 2\n'x :[x]\n",
+        { onRun: () => { runRequests++; } },
+    );
+    const root = win.document.getElementById("editor");
+    if (!root.querySelector(".cm-editor") || !root.querySelector(".cm-lineNumbers")) {
+        fail("CodeMirror did not mount with line numbers in jsdom");
+    }
+    if (editor.getValue() !== "; comment\nprint 1 + 2\n'x :[x]\n") {
+        fail("CodeMirror initial document mismatch");
+    }
+    editor.setDiagnostics([
+        { row: 2, col: 7, message: "boom", warning: false },
+        { row: 3, col: 1, message: "careful", warning: true },
+    ]);
+    await new Promise((r) => setTimeout(r, 50));
+    if (!root.querySelector(".cm-lint-marker-error") ||
+        !root.querySelector(".cm-lint-marker-warning")) {
+        fail("lint gutter markers not rendered for error/warning diagnostics");
+    }
+    editor.clearDiagnostics();
+    await new Promise((r) => setTimeout(r, 50));
+    if (root.querySelector(".cm-lint-marker")) {
+        fail("lint gutter markers not cleared");
+    }
+    editor.setValue("print 42\n");
+    if (editor.getValue() !== "print 42\n") {
+        fail("CodeMirror setValue/getValue round-trip failed");
+    }
+    editor.destroy();
+    console.log("smoke: CodeMirror editor ok in jsdom (mount, line numbers, lint gutter, setValue)");
+}
+
 console.log("smoke: all checks passed");
