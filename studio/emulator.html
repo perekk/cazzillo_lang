@@ -177,23 +177,83 @@
 
   // ---- Clean-state snapshot + direct RAM injection ----
   //
-  // VICE snapshot layout (the libretro core serializes the same
-  // .vsf format): 58-byte file header ("VICE Snapshot File\x1a",
-  // major/minor, 16-byte machine name, "VICE Version\x1a", 4
-  // version bytes, 4-byte SVN dword), then modules of
-  // name(16, NUL-padded) major(1) minor(1) size(u32LE, header
+  // What gameManager.getState() actually returns (EmulatorJS
+  // 4.2.3 GameManager.js: save_state_info -> size|ptr|ok, bytes
+  // copied out of the Emscripten heap) is RetroArch's serialized
+  // state container, not a bare core state: an 8-byte identifier
+  // "RASTATE" + version byte, then blocks of name(4) + size(u32LE)
+  // + content padded to 8-byte alignment, the core state in the
+  // "MEM " block, an "END " terminator (RetroArch tasks/task_save.c
+  // content_write_serialized_state). The VICE core's payload inside
+  // MEM is its .vsf snapshot. The first injection build assumed a
+  // bare .vsf at offset 0, so capture rejected every real state
+  // ("VICE Snapshot File" magic not found) and every live Run fell
+  // back to autostart -- silently, which is why every failure
+  // below now carries a human-readable reason that the studio page
+  // logs. A bare .vsf is still accepted, in case a future core
+  // returns the payload unwrapped.
+  //
+  // VICE snapshot layout: 58-byte file header ("VICE Snapshot
+  // File\x1a", major/minor, 16-byte machine name, "VICE
+  // Version\x1a", 4 version bytes, 4-byte SVN dword), then modules
+  // of name(16, NUL-padded) major(1) minor(1) size(u32LE, header
   // included). The C64MEM module body is a 4-byte port/PLA prefix,
-  // the 65536-byte RAM array, then port read-back bytes. The walk
-  // is strict -- advance by each module's own size, refuse
+  // the 65536-byte RAM array, then port read-back bytes (native
+  // VICE 3.7.1 x64sc snapshot measured locally: MAINCPU module 113
+  // bytes at 58, C64MEM 65577 bytes, RAM at file offset 197). The
+  // walk is strict -- advance by each module's own size, refuse
   // anything malformed -- because a rescan could lock onto a
   // module-name string inside RAM and patch the wrong bytes.
-  function snapshotRamOffset(state) {
-    if (!state || state.length < 58 + 22) return -1;
+  function asciiAt(state, offset, length) {
+    let out = "";
+    for (let i = 0; i < length && offset + i < state.length; i++) {
+      const c = state[offset + i];
+      out += c >= 0x20 && c < 0x7f ? String.fromCharCode(c) : ".";
+    }
+    return out;
+  }
+
+  // Locate C64 RAM inside a state buffer. Returns
+  // { ramOffset, format } or { reason } -- never a bare -1, so the
+  // studio console can say why injection is unavailable.
+  function snapshotRamInfo(state) {
+    if (!state || state.length < 16) {
+      return { reason: `state too small (${state ? state.length : 0} bytes)` };
+    }
+    let base = 0;
+    let format = "vsf";
+    if (asciiAt(state, 0, 7) === "RASTATE") {
+      format = `rastate${state[7]}+vsf`;
+      let offset = 8;
+      let mem = null;
+      while (offset + 8 <= state.length) {
+        const name = asciiAt(state, offset, 4);
+        const size = (state[offset + 4] | (state[offset + 5] << 8) |
+          (state[offset + 6] << 16) | (state[offset + 7] << 24)) >>> 0;
+        if (offset + 8 + size > state.length) {
+          return { reason: `RASTATE block ${JSON.stringify(name)} at ${offset} ` +
+            `claims ${size} bytes past end of ${state.length}-byte state` };
+        }
+        if (name === "MEM ") { mem = { offset: offset + 8, size }; break; }
+        if (name === "END ") break;
+        offset += 8 + ((size + 7) & ~7);
+      }
+      if (!mem) return { reason: "RASTATE container has no MEM block" };
+      base = mem.offset;
+      if (mem.size < 58 + 22) {
+        return { reason: `RASTATE MEM block too small (${mem.size} bytes)` };
+      }
+    }
     const magic = "VICE Snapshot File\x1a";
     for (let i = 0; i < magic.length; i++) {
-      if (state[i] !== magic.charCodeAt(i)) return -1;
+      if (state[base + i] !== magic.charCodeAt(i)) {
+        return { reason: `no VICE snapshot at offset ${base} ` +
+          `(starts ${JSON.stringify(asciiAt(state, base, 16))}, ` +
+          `${state.length} bytes total)` };
+      }
     }
-    let offset = 58;
+    let offset = base + 58;
+    const modules = [];
     while (offset + 22 <= state.length) {
       let name = "";
       for (let i = 0; i < 16 && state[offset + i] !== 0; i++) {
@@ -201,26 +261,43 @@
       }
       const size = (state[offset + 18] | (state[offset + 19] << 8) |
         (state[offset + 20] << 16) | (state[offset + 21] << 24)) >>> 0;
-      if (size < 22 || offset + size > state.length) return -1;
+      if (size < 22 || offset + size > state.length) {
+        return { reason: `VSF module ${JSON.stringify(name)} at ${offset} ` +
+          `has malformed size ${size} (state ${state.length} bytes, ` +
+          `modules so far: ${modules.join(",") || "none"})` };
+      }
+      modules.push(name);
       if (name === "C64MEM") {
-        // Body must hold prefix + RAM + at least the 3 suffix bytes.
-        if (size - 22 < 4 + 65536 + 3) return -1;
-        return offset + 22 + 4;
+        if (size - 22 < 4 + 65536 + 3) {
+          return { reason: `C64MEM module too small (${size} bytes)` };
+        }
+        return { ramOffset: offset + 22 + 4, format };
       }
       offset += size;
     }
-    return -1;
+    return { reason: `no C64MEM module in VSF (modules: ${modules.join(",") || "none"})` };
   }
 
   // A captured clean state: snapshot bytes + where RAM sits in
   // them. Captured once per iframe boot of the idle program.
   let cleanState = null;
   let cleanStatePromise = null;
+  // Why the last capture attempt failed, for the studio console.
+  // Injection falling back silently is what hid the RASTATE
+  // container mismatch for a whole deploy cycle.
+  let cleanStateReason = "clean snapshot not captured yet";
 
-  function looksLikeBasicReady(state, ramOffset) {
+  // Returns null when the state sits at a BASIC READY prompt,
+  // else which check failed.
+  function basicReadyProblem(state, ramOffset) {
     const ram = state.subarray(ramOffset, ramOffset + 65536);
-    if (ram[0x00c6] !== 0) return false; // keyboard buffer drained
-    if ((ram[0x002b] | (ram[0x002c] << 8)) !== 0x0801) return false;
+    if (ram[0x00c6] !== 0) {
+      return `keyboard buffer not drained ($00c6=${ram[0x00c6]})`;
+    }
+    const txttab = ram[0x002b] | (ram[0x002c] << 8);
+    if (txttab !== 0x0801) {
+      return `TXTTAB is $${txttab.toString(16)}, not $0801`;
+    }
     // "READY" in screen codes somewhere on the text screen.
     const ready = [18, 5, 1, 4, 25];
     for (let i = 0x0400; i < 0x0400 + 1000 - ready.length; i++) {
@@ -228,9 +305,9 @@
       for (let j = 0; j < ready.length; j++) {
         if (ram[i + j] !== ready[j]) { match = false; break; }
       }
-      if (match) return true;
+      if (match) return null;
     }
-    return false;
+    return "no READY prompt on screen yet";
   }
 
   // Poll snapshots until the idle boot reaches BASIC READY, then
@@ -242,29 +319,49 @@
     if (cleanStatePromise) return cleanStatePromise;
     cleanStatePromise = (async () => {
       const emulator = liveEmulator();
-      if (!emulator) return false;
+      if (!emulator) {
+        cleanStateReason = "emulator instance not running at capture time";
+        return false;
+      }
       const gm = emulator.gameManager;
       const deadline = performance.now() + 10000;
+      let lastProblem = "getState never returned a state";
       while (performance.now() < deadline) {
         if (emulator.paused && typeof emulator.play === "function") {
           resumeAudio();
           emulator.play();
         }
         let state = null;
-        try { state = gm.getState(); } catch (e) { /* mid-boot */ }
+        try { state = gm.getState(); } catch (e) {
+          lastProblem = "getState threw: " +
+            (e && e.message ? e.message : String(e));
+        }
         if (state) {
-          const ramOffset = snapshotRamOffset(state);
-          if (ramOffset >= 0 && looksLikeBasicReady(state, ramOffset)) {
-            cleanState = { state: new Uint8Array(state), ramOffset };
+          const info = snapshotRamInfo(state);
+          if (info.reason) {
+            // Structural: waiting will not change the format.
+            cleanStateReason = info.reason;
+            return false;
+          }
+          const problem = basicReadyProblem(state, info.ramOffset);
+          if (!problem) {
+            cleanState = { state: new Uint8Array(state),
+                           ramOffset: info.ramOffset, format: info.format };
+            cleanStateReason = null;
             return true;
           }
-          if (ramOffset < 0) return false; // not a VICE snapshot
+          lastProblem = problem;
         }
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
+      cleanStateReason = `no clean READY state within 10 s (${lastProblem})`;
       return false;
     })();
-    cleanStatePromise.catch(() => { cleanStatePromise = null; });
+    cleanStatePromise.catch((e) => {
+      cleanStatePromise = null;
+      cleanStateReason = "capture threw: " +
+        (e && e.message ? e.message : String(e));
+    });
     return cleanStatePromise;
   }
 
@@ -300,18 +397,29 @@
   async function loadProgramInjected(emulator, bytes, started, timings) {
     const gm = emulator.gameManager;
     if (typeof gm.loadState !== "function" ||
-        typeof gm.getState !== "function") return null;
+        typeof gm.getState !== "function") {
+      timings.injectReason = "gameManager has no loadState/getState";
+      return null;
+    }
     if (!cleanState) {
       const captured = await captureCleanState();
-      if (!captured || !cleanState) return null;
+      if (!captured || !cleanState) {
+        timings.injectReason = cleanStateReason;
+        return null;
+      }
     }
+    timings.stateFormat = cleanState.format;
     const loadAddress = bytes[0] | (bytes[1] << 8);
     const body = bytes.subarray(2);
     const endAddress = loadAddress + body.length;
     // The keyboard buffer ($0277-$0280) and its count ($00c6) are
     // how the program gets started; a body covering them (or
     // wrapping past $ffff) cannot be injected this way.
-    if (endAddress > 65536 || loadAddress < 0x0400) return null;
+    if (endAddress > 65536 || loadAddress < 0x0400) {
+      timings.injectReason =
+        `load address $${loadAddress.toString(16)} not injectable`;
+      return null;
+    }
 
     const patchStarted = performance.now();
     const patched = new Uint8Array(cleanState.state);
@@ -359,6 +467,7 @@
       (slice) => loadAddress + (slice.byteOffset - bytes.byteOffset) - 2);
     const deadline = started + 4000;
     let firstFrameMs = null;
+    let lastVerifyProblem = "no snapshot taken during verification";
     while (performance.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 8));
       if (emulator.paused && typeof emulator.play === "function") {
@@ -380,8 +489,9 @@
       timings.getStateMs += stateMs;
       timings.getStateMaxMs = Math.max(timings.getStateMaxMs, stateMs);
       if (!state) continue;
-      const ramOffset = snapshotRamOffset(state);
-      if (ramOffset < 0) continue;
+      const info = snapshotRamInfo(state);
+      if (info.reason) { lastVerifyProblem = info.reason; continue; }
+      const ramOffset = info.ramOffset;
       const liveRam = state.subarray(ramOffset, ramOffset + 65536);
       const drained = liveRam[0x00c6] === 0;
       const present = slices.some((slice, i) => {
@@ -394,6 +504,10 @@
       });
       const framesAdvanced = startFrame === null || frame === null ||
         frame - startFrame >= 3;
+      lastVerifyProblem =
+        `bytes ${present ? "present" : "absent"}, keyboard buffer ` +
+        `${drained ? "drained" : "not drained"}, frames ` +
+        `${startFrame !== null && frame !== null ? frame - startFrame : "?"}`;
       if (drained && present && framesAdvanced) {
         timings.verifiedMs = performance.now() - started;
         if (startFrame !== null && frame !== null) {
@@ -404,6 +518,8 @@
       }
     }
     timings.verifiedMs = performance.now() - started;
+    timings.injectReason =
+      `injection not verified within 4 s (${lastVerifyProblem})`;
     return { verified: false, ms: timings.verifiedMs, timings,
              method: "inject" };
   }
@@ -539,6 +655,7 @@
       if (injected) timings.injectUnverifiedMs = injected.ms;
     } catch (e) {
       timings.injectError = e && e.message ? e.message : String(e);
+      timings.injectReason = "injection threw: " + timings.injectError;
     }
     return loadProgramAutostart(emulator, bytes, started, timings);
   }
@@ -576,7 +693,7 @@
       }
       parent.postMessage(
         { type: "cazzillo-emulator-started", prewarm,
-          cleanState: !!cleanState },
+          cleanState: !!cleanState, cleanStateReason },
         "*",
       );
     });

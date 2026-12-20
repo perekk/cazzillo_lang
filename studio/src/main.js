@@ -322,7 +322,10 @@ window.addEventListener("message", async (event) => {
     if (event.data.prewarm && !classicLoadPending) {
         emulatorPrewarming = false;
         els.emulatorStatus.hidden = true;
-        log("emulator ready (VICE x64sc preloaded; press Run)");
+        log("emulator ready (VICE x64sc preloaded; press Run)" +
+            (event.data.cleanState === false && event.data.cleanStateReason
+                ? `; direct RAM injection unavailable: ${event.data.cleanStateReason}`
+                : ""));
         return;
     }
     if (pendingProgram) {
@@ -432,7 +435,9 @@ async function tryFastLoad(prgBytes) {
         if (DEBUG && result && result.timings) {
             const t = result.timings;
             const fmt = (v) => v === undefined ? "-" : v.toFixed(0);
-            log(`fast load timings: method ${result.method || "-"}, ` +
+            log(`fast load timings: method ${result.method || "-"} ` +
+                `(state ${t.stateFormat || "-"}), ` +
+                (t.injectReason ? `injection skipped: ${t.injectReason}; ` : "") +
                 `patch ${fmt(t.patchMs)} ms, ` +
                 `loadState ${fmt(t.loadStateMs)} ms, ` +
                 `write ${fmt(t.writeMs)} ms, ` +
@@ -444,6 +449,11 @@ async function tryFastLoad(prgBytes) {
                 `frames to verified ${t.framesToVerified ?? "-"}`);
         }
         lastLoadMethod = result && result.method;
+        if (result && result.verified && result.method !== "inject" &&
+            result.timings && result.timings.injectReason) {
+            log("direct RAM injection unavailable (" +
+                result.timings.injectReason + "); used fast restart");
+        }
         return !!(result && result.verified);
     } catch (e) {
         log("fast program load failed (" +
