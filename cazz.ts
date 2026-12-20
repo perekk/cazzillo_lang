@@ -783,17 +783,20 @@ function getWordOffsetAndLevel(token: Token, varName: string, target: Target): {
     let levelToSkip = 0;
     let currentContext: Context | undefined = token.context;
     while (currentContext !== undefined) {
-        for (const [key, varDef] of Object.entries(currentContext.varsDefinition)) {
+        const aliases = contextAliasNames.get(currentContext);
+        for (const key in currentContext.varsDefinition) {
+            const varDef = currentContext.varsDefinition[key];
             if (varDef.type === "struct") continue;
-            if (isDefinitionAlias(currentContext, key) && key !== varName) continue;
+            if (aliases?.has(key) && key !== varName) continue;
             if (key === varName) {
-                if (isDefinitionAlias(currentContext, key)) {
+                if (aliases?.has(key)) {
                     // Offset of the original name inside the
                     // owning context, level from the call site.
                     const original = definitionAliasRegistry.get(key)!.originalName;
                     let originalOffset = 0;
-                    for (const [k, def] of Object.entries(currentContext.varsDefinition)) {
-                        if (isDefinitionAlias(currentContext, k) || def.type === "struct") continue;
+                    for (const k in currentContext.varsDefinition) {
+                        const def = currentContext.varsDefinition[k];
+                        if (aliases.has(k) || def.type === "struct") continue;
                         if (k === original) break;
                         if (def.type === "value") originalOffset += sizeOfValueType(currentContext, def.internalType, target, true, 1);
                         if (def.type === "function") originalOffset += sizeOfValueType(currentContext, "addr", target) * def.signatures.length;
@@ -854,11 +857,13 @@ function sizeOfContext(context: Context, target: Target): number {
 
 function sizeOfRecord(context: Context, target: Target): number {
     let size = 0;
-    Object.entries(context.varsDefinition).forEach(([name, varDef]) => {
-        if (isDefinitionAlias(context, name)) return;
+    const aliases = contextAliasNames.get(context);
+    for (const name in context.varsDefinition) {
+        if (aliases?.has(name)) continue;
+        const varDef = context.varsDefinition[name];
         if (varDef.type === "value") size += sizeOfValueType(context, varDef.internalType, target, true, 1);
         if (varDef.type === "function") size += sizeOfValueType(context, varDef.internalType, target) * varDef.signatures.length;
-    });
+    }
     return size;
 }
 
@@ -7155,18 +7160,25 @@ function createVocabulary(): Vocabulary {
                 const len2 = stackPop(simEnv);
                 const addr1 = stackPop(simEnv);
                 const len1 = stackPop(simEnv);
-                const lastHeapTop = simEnv.heapTop;
                 // if the two strings are adjacent then simply returns the address of the first and the sum of the lenghts
                 if (addr2 === addr1 + len1) {
                     simEnv.dataStack.push(len1 + len2);
                     simEnv.dataStack.push(addr1);
                 } else if (addr1 + len1 === simEnv.heapTop) {
-                    const newAddr2 = storeStringOnHeap(simEnv, readStringFromHeap(simEnv, addr2, len2));
+                    // Extend the first operand in place, copying
+                    // the second string's bytes directly instead
+                    // of round-tripping through a JS string.
+                    ensureSimMemory(simEnv, simEnv.heapTop + Math.max(len2, 1));
+                    simEnv.memory.copyWithin(simEnv.heapTop, addr2, addr2 + len2);
+                    simEnv.heapTop += Math.max(len2, 1);
                     simEnv.dataStack.push(len1 + len2);
                     simEnv.dataStack.push(addr1);
                 } else {
-                    const result = readStringFromHeap(simEnv, addr1, len1) + readStringFromHeap(simEnv, addr2, len2);
-                    const addr = storeStringOnHeap(simEnv, result);
+                    const addr = simEnv.heapTop;
+                    ensureSimMemory(simEnv, addr + Math.max(len1 + len2, 1));
+                    simEnv.memory.copyWithin(addr, addr1, addr1 + len1);
+                    simEnv.memory.copyWithin(addr + len1, addr2, addr2 + len2);
+                    simEnv.heapTop = addr + Math.max(len1 + len2, 1);
                     simEnv.dataStack.push(len1 + len2);
                     simEnv.dataStack.push(addr);
                 }
@@ -16757,7 +16769,11 @@ function readStringFromHeap(simEnv: SimEnvironment, addr: number, len: number) {
     if (addr >= 0 && addr < SIM_MEMORY_MAX) {
         ensureSimMemory(simEnv, Math.min(addr + len, SIM_MEMORY_MAX));
     }
-    return String.fromCharCode(...simEnv.memory.slice(addr, addr + len));
+    let ret = "";
+    for (let i = addr; i < addr + len; i += 8192) {
+        ret += String.fromCharCode(...simEnv.memory.subarray(i, Math.min(i + 8192, addr + len)));
+    }
+    return ret;
 }
 
 function storeNumberOnHeap(simEnv: SimEnvironment, num: number, address: number | undefined): number {
