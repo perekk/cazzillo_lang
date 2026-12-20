@@ -13677,6 +13677,53 @@ function compileZpBoolBranch(condition: Token, body: string, end: string): Assem
 // which may itself use the register path, so nested loops and
 // the assignments, prints and inc inside them stay off the data
 // stack. No POP16 to test the condition, unlike the classic path.
+// Partial unrolling of an innermost counted loop, by four: a
+// while whose condition is var < literal, whose body ends with
+// inc var and never otherwise assigns var, with no nested loop,
+// return or definition inside. The unrolled loop tests
+// var < limit - 3 once per four iterations and compiles the body
+// four times in sequence (each copy is the same statements, so
+// side effects happen in the same order); a remainder loop with
+// the original condition then runs whatever is left, so any
+// starting value and trip count behave exactly as the plain
+// loop. What is saved is three of four condition tests and loop
+// jumps, which is the plasma inner loop's overhead shape.
+function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: number } | undefined {
+    if (ast.type !== "while" || ast.childs.length !== 2) return undefined;
+    const condition = ast.childs[0];
+    if (condition.type !== "lt" || condition.childs.length !== 2) return undefined;
+    const varToken = condition.childs[0];
+    if (zpScalarVariable(varToken) === undefined) return undefined;
+    if (varToken.out !== "number" && varToken.out !== "byte") return undefined;
+    const limit = zpConstantLiteral(condition.childs[1]);
+    const factor = 4;
+    if (limit === undefined || limit <= factor) return undefined;
+    if (varToken.out === "byte" && limit > 255) return undefined;
+    const body = ast.childs[1];
+    if (body.type !== "block" || body.childs.length === 0 || body.childs.length > 8) return undefined;
+    const last = body.childs[body.childs.length - 1];
+    if (last.type !== "inc" || last.childs[0]?.txt !== varToken.txt) return undefined;
+    let ok = true;
+    const scan = (token: Token, isLast: boolean) => {
+        if (!ok) return;
+        if (token.type === "return" || token.type === "ref_block" || token.type === "struct"
+            || token.type === "while" || token.type === "foreach" || token.type === "lit_word"
+            || token.type === "asm" || token.type === "word_block") {
+            ok = false;
+            return;
+        }
+        if (!isLast && (token.type === "set_word" || token.type === "inc")
+            && (token.txt === varToken.txt || token.childs[0]?.txt === varToken.txt)) {
+            ok = false;
+            return;
+        }
+        for (const child of token.childs) scan(child, false);
+    };
+    body.childs.forEach((child, i) => scan(child, i === body.childs.length - 1));
+    if (!ok) return undefined;
+    return { varToken, limit, factor };
+}
+
 function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "if" && ast.type !== "while") return undefined;
     if (ast.childs.length !== 2) return undefined;
@@ -13691,6 +13738,37 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
     const body = `zp_body_${id}`;
     const end = `zp_end_${id}`;
     const condition = ast.childs[0];
+    const unroll = zpUnrollPlan(ast);
+    if (unroll !== undefined) {
+        const remStart = `zp_loop_rem_${id}`;
+        const remBody = `zp_body_rem_${id}`;
+        const guard = unroll.limit - (unroll.factor - 1);
+        const ret: Assembly = [
+            `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} unrolled by ${unroll.factor}, remainder loop after`,
+            `${start}:`,
+            ...compileExprToZpRegister(unroll.varToken, 0),
+            `LDA #${guard & 255}`,
+            "STA R1",
+            `LDA #${(guard >> 8) & 255}`,
+            "STA R1+1",
+            ...zpCompareBranchAsm(0, "lt", false, body, end, unroll.varToken.out === "byte"),
+            `${body}:`,
+        ];
+        for (let i = 0; i < unroll.factor; i++) {
+            ret.push(...compile(vocabulary, ast.childs[1], target));
+        }
+        ret.push(
+            `JMP ${start}`,
+            `${end}:`,
+            `${remStart}:`,
+            ...compileZpBoolBranch(condition, remBody, `zp_end_rem_${id}`),
+            `${remBody}:`,
+            ...compile(vocabulary, ast.childs[1], target),
+            `JMP ${remStart}`,
+            `zp_end_rem_${id}:`,
+        );
+        return ret;
+    }
     const ret: Assembly = [
         `; zp-registers: ${ast.txt} condition in registers, no 16-bit stack`,
     ];

@@ -1,5 +1,7 @@
 ; Comparative foreach benchmark: the same scan of a 100-element
-; number array, 200 times, first as while + at and then as
+; number array, 400 times, first as while + at (bound is the
+; array length, so the counted-loop unroller does not apply
+; and the comparison stays scan against scan) and then as
 ; foreach with no index binder. The program prints the scan
 ; result, the while + at time and the foreach time, each
 ; measured by profile (the KERNAL jiffy clock, 1/60 s
@@ -19,10 +21,10 @@ include "lib/c64.cazz"
 
 'while_time profile '[
   rep: 0
-  while rep < 200 [
+  while rep < 400 [
     acc: 0
     j: 0
-    while j < 100 [
+    while j < tab # [
       acc: acc + tab at j
       inc j
     ]
@@ -32,7 +34,7 @@ include "lib/c64.cazz"
 
 'foreach_time profile '[
   rep: 0
-  while rep < 200 [
+  while rep < 400 [
     acc: 0
     foreach tab '_' 'v' [
       acc: acc + v

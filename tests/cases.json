@@ -305,5 +305,23 @@
     "source": "tests/bench_multdiv.cazz",
     "benchmark": true,
     "expectScreen": ["46459"]
+  },
+  {
+    "name": "bench-plasma-zp-vs-stack",
+    "source": "tests/bench_plasma.cazz",
+    "benchmark": true,
+    "expectScreen": ["10"]
+  },
+  {
+    "name": "89-zp-unroll",
+    "source": "examples/89_C64_zp_unroll.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["45", "10", "25", "3", "0", "780", "0 1 2 3 4 5 6"]
+  },
+  {
+    "name": "89-classic-stack-unroll",
+    "source": "examples/89_C64_zp_unroll.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["45", "10", "25", "3", "0", "780", "0 1 2 3 4 5 6"]
   }
 ]
