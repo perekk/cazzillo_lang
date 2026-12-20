@@ -727,6 +727,12 @@ function getWordOffset(context: Context | undefined, varName: string, target: Ta
     let currentContext: Context | undefined = context;
     while (currentContext !== undefined) {
         for (const [key, varDef] of Object.entries(currentContext.varsDefinition)) {
+            if (isDefinitionAlias(currentContext, key)) {
+                if (key === varName) {
+                    return getWordOffset(currentContext, definitionAliasRegistry.get(key)!.originalName, target);
+                }
+                continue;
+            }
             if (key === varName) return offset;
             offset += sizeOfValueType(currentContext, varDef.internalType, target);
         }
@@ -757,7 +763,29 @@ function getWordOffsetAndLevel(token: Token, varName: string, target: Target): {
     while (currentContext !== undefined) {
         for (const [key, varDef] of Object.entries(currentContext.varsDefinition)) {
             if (varDef.type === "struct") continue;
+            if (isDefinitionAlias(currentContext, key) && key !== varName) continue;
             if (key === varName) {
+                if (isDefinitionAlias(currentContext, key)) {
+                    // Offset of the original name inside the
+                    // owning context, level from the call site.
+                    const original = definitionAliasRegistry.get(key)!.originalName;
+                    let originalOffset = 0;
+                    for (const [k, def] of Object.entries(currentContext.varsDefinition)) {
+                        if (isDefinitionAlias(currentContext, k) || def.type === "struct") continue;
+                        if (k === original) break;
+                        if (def.type === "value") originalOffset += sizeOfValueType(currentContext, def.internalType, target, true, 1);
+                        if (def.type === "function") originalOffset += sizeOfValueType(currentContext, "addr", target) * def.signatures.length;
+                    }
+                    if (varDef.type === "function") {
+                        const index = token.functionSignature?.index;
+                        if (index === undefined) {
+                            logError(token.loc, `Cannot compute the offset of the function ${varName}, token signature is undefined`);
+                            exit();
+                        }
+                        originalOffset += index * sizeOfValueType(currentContext, varDef.internalType, target);
+                    }
+                    return { offset: originalOffset, levelToSkip };
+                }
                 if (varDef.type === "value") return { offset, levelToSkip };
                 // function
                 const index = token.functionSignature?.index;
@@ -804,7 +832,8 @@ function sizeOfContext(context: Context, target: Target): number {
 
 function sizeOfRecord(context: Context, target: Target): number {
     let size = 0;
-    Object.values(context.varsDefinition).forEach(varDef => {
+    Object.entries(context.varsDefinition).forEach(([name, varDef]) => {
+        if (isDefinitionAlias(context, name)) return;
         if (varDef.type === "value") size += sizeOfValueType(context, varDef.internalType, target, true, 1);
         if (varDef.type === "function") size += sizeOfValueType(context, varDef.internalType, target) * varDef.signatures.length;
     });
@@ -908,6 +937,45 @@ let gensymIndex = 0;
 // metadata so provenance can tell expansions apart.
 let macroExpansionIndex = 0;
 let macroGroupIndex = 0;
+
+// Definition-site resolution (hygiene phase 3, step 4): a free
+// template reference is renamed to a reserved alias
+// __d<contextId>_<name> registered in the context that owns
+// the definition visible where the macro was defined, pointing
+// at the very same VarDefinitionSpec. Lookup from the call
+// site then walks past any caller shadowing of <name> (the
+// alias is not shadowed) and finds the definition-context
+// one, with correct context levels for locals. Alias entries
+// are not extra variables: size/offset/address/allocation
+// walks skip them, and the asm label maps back to <name>.
+const definitionAliasRegistry = new Map<string, { originalName: string, ownerContext: Context }>();
+const contextAliasNames = new WeakMap<Context, Set<string>>();
+const contextIds = new WeakMap<Context, number>();
+let contextIdIndex = 0;
+function isDefinitionAlias(context: Context, name: string): boolean {
+    return contextAliasNames.get(context)?.has(name) ?? false;
+}
+// A definition removed and re-registered during an expansion
+// rescan gets a fresh VarDefinitionSpec; aliases pointing at
+// the old one must follow.
+function refreshDefinitionAliases(context: Context, name: string) {
+    const aliases = contextAliasNames.get(context);
+    if (aliases === undefined) return;
+    for (const alias of aliases) {
+        if (definitionAliasRegistry.get(alias)?.originalName === name
+            && context.varsDefinition[name] !== undefined) {
+            context.varsDefinition[alias] = context.varsDefinition[name];
+        }
+    }
+}
+function definitionAliasName(ownerContext: Context, name: string): string {
+    let id = contextIds.get(ownerContext);
+    if (id === undefined) {
+        id = ++contextIdIndex;
+        contextIds.set(ownerContext, id);
+    }
+    return `__d${id}_${name}`;
+}
 
 function foreachBinderName(token: Token, role: string, vocabulary: Vocabulary): string {
     if (token.type !== "literal" || token.internalValueType === undefined
@@ -1190,7 +1258,8 @@ function getValueDefinition(token: Token): VarDefinitionValue {
 }
 
 function getAsmVarName(token: Token): string {
-    let name = "V_" + token.txt;
+    const alias = definitionAliasRegistry.get(token.txt);
+    let name = "V_" + (alias?.originalName ?? token.txt);
     if (token.functionSignature) {
         name += "_" + token.functionSignature.index;
     }
@@ -8024,6 +8093,7 @@ function createVocabulary(): Vocabulary {
                     if (token.context !== undefined) {
                         for (let i = 0; i < Object.entries(token.context.varsDefinition).length; i++) {
                             const [name, varDef] = Object.entries(token.context.varsDefinition)[i];
+                            if (isDefinitionAlias(token.context, name)) continue;
                             if (varDef.type === "function") {
                                 const size = sizeOfValueType(token.context, "addr", target, true, 1);
                                 for (let i = 0; i < varDef.signatures.length; i++) {
@@ -8122,6 +8192,7 @@ function createVocabulary(): Vocabulary {
                     if (token.context !== undefined) {
                         for (let i = 0; i < Object.entries(token.context.varsDefinition).length; i++) {
                             const [name, varDef] = Object.entries(token.context.varsDefinition)[i];
+                            if (isDefinitionAlias(token.context, name)) continue;
                             if (varDef.type === "function") {
                                 const size = sizeOfValueType(token.context, "addr", target);
                                 for (let i = 0; i < varDef.signatures.length; i++) {
@@ -10680,7 +10751,7 @@ type TemplateBinding = {
     seq: number,
 };
 
-function renameTemplateBinders(tokens: AST, expansionId: number) {
+function renameTemplateBinders(tokens: AST, expansionId: number): Token[] {
     const isTemplate = (token: Token) =>
         token.metadata?.origin === "template" && token.metadata.expansionId === expansionId;
     const isWordLiteral = (item: Token | ExpansionSeq | undefined): item is Token =>
@@ -10751,10 +10822,20 @@ function renameTemplateBinders(tokens: AST, expansionId: number) {
         env.set(name, binding);
         return binding;
     };
-    const renameReference = (env: Map<string, TemplateBinding>, token: Token) => {
+    // Free template references (phase 3): template word /
+    // set_word tokens with no template binder in scope and
+    // not inside quoted code. doMacro resolves them in the
+    // macro definition context.
+    const freeReferences: Token[] = [];
+    const renameReference = (env: Map<string, TemplateBinding>, token: Token, inWordBlock: boolean) => {
         if (!isTemplate(token)) return;
-        const renamed = env.get(token.txt)?.renamed;
-        if (renamed !== undefined) renameToken(token, renamed);
+        const binding = env.get(token.txt);
+        if (binding?.renamed !== undefined) {
+            renameToken(token, binding.renamed);
+        } else if (binding === undefined && !inWordBlock
+            && (token.type === "word" || token.type === "set_word")) {
+            freeReferences.push(token);
+        }
     };
 
     const walk = (seq: ExpansionSeq, env: Map<string, TemplateBinding>, inWordBlock: boolean, fields: boolean, inheritedSeqId?: number) => {
@@ -10801,7 +10882,7 @@ function renameTemplateBinders(tokens: AST, expansionId: number) {
                 }
                 const iterable = items[i + 1];
                 if (iterable !== undefined && "items" in iterable) walk(iterable, new Map(env), inWordBlock, false);
-                else if (iterable !== undefined) renameReference(env, iterable);
+                else if (iterable !== undefined) renameReference(env, iterable, inWordBlock);
                 walk(items[i + 4] as ExpansionSeq, bodyEnv, inWordBlock, false);
                 i += 4;
                 continue;
@@ -10819,13 +10900,14 @@ function renameTemplateBinders(tokens: AST, expansionId: number) {
                     if ("items" in candidate) break;
                 }
                 if (isBinderToken(binder) && bodyAt > 0) {
+                    renameReference(env, token, inWordBlock);
                     const bodyEnv = new Map(env);
                     declare(bodyEnv, ++seqIndex, binder);
                     for (let j = i + 1; j < bodyAt; j++) {
                         if (j === binderAt) continue;
                         const between = items[j];
                         if ("items" in between) walk(between, new Map(env), inWordBlock, false);
-                        else renameReference(env, between);
+                        else renameReference(env, between, inWordBlock);
                     }
                     walk(items[bodyAt] as ExpansionSeq, bodyEnv, inWordBlock, false);
                     i = bodyAt;
@@ -10835,6 +10917,7 @@ function renameTemplateBinders(tokens: AST, expansionId: number) {
             // define 'name '[body]: the defined name is a
             // binder of the enclosing sequence.
             if (token.type === "word" && token.txt === "define" && isWordLiteral(items[i + 1])) {
+                renameReference(env, token, inWordBlock);
                 declare(env, seqId, items[i + 1] as Token);
                 i++;
                 continue;
@@ -10856,7 +10939,7 @@ function renameTemplateBinders(tokens: AST, expansionId: number) {
             // reference, field names are not variables but
             // field values are ordinary code.
             if (token.type === "new" && items[i + 1] !== undefined && !("items" in items[i + 1])) {
-                renameReference(env, items[i + 1] as Token);
+                renameReference(env, items[i + 1] as Token, inWordBlock);
                 const fieldSeq = items[i + 2];
                 if (fieldSeq !== undefined && "items" in fieldSeq) {
                     walk(fieldSeq, new Map(env), inWordBlock, true);
@@ -10875,11 +10958,12 @@ function renameTemplateBinders(tokens: AST, expansionId: number) {
                 continue;
             }
             if (token.type === "word" || token.type === "set_word") {
-                renameReference(env, token);
+                renameReference(env, token, inWordBlock);
             }
         }
     };
     walk(root, new Map(), false, false);
+    return freeReferences;
 }
 
 async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): Promise<AST> {
@@ -10945,6 +11029,37 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     const rootContext = createNewContext(undefined);
     astProgram.context = rootContext;
     astProgram.childs.forEach(child => assignExpansionContexts(child, rootContext));
+    // Definition-site aliases must also resolve inside the
+    // expansion program: definitions in scope are re-grouped
+    // there, and a definition whose body contains an alias
+    // reference (from an earlier expansion) would otherwise
+    // fail with unknown word. Register each alias at the
+    // expansion-program context of the owner's level, as a
+    // placeholder pointing at the caller definition;
+    // refreshDefinitionAliases repoints it at the fresh
+    // definition when the original registers there.
+    if (definitionAliasRegistry.size > 0) {
+        const levelContexts = new Map<number, Context>([[0, rootContext]]);
+        const collectLevels = (token: Token) => {
+            if (token.context !== undefined && !levelContexts.has(token.context.level)) {
+                levelContexts.set(token.context.level, token.context);
+            }
+            token.childs.forEach(collectLevels);
+        };
+        astProgram.childs.forEach(collectLevels);
+        for (const [alias, info] of definitionAliasRegistry) {
+            const ctx = levelContexts.get(info.ownerContext.level) ?? rootContext;
+            if (ctx.varsDefinition[alias] === undefined) {
+                ctx.varsDefinition[alias] = info.ownerContext.varsDefinition[info.originalName];
+                let aliases = contextAliasNames.get(ctx);
+                if (aliases === undefined) {
+                    aliases = new Set();
+                    contextAliasNames.set(ctx, aliases);
+                }
+                aliases.add(alias);
+            }
+        }
+    }
     await groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
     typeCheckBlock(astProgram);
 
@@ -10956,6 +11071,15 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
         else if (child.type === "literal" && child.out instanceof Array && child.out[0] === "word") markCapturedTokens(child, expansionId);
     });
     const newCall = cloneTokenTree(macroCall);
+    // A definition-site alias call executes in the expansion
+    // program under the original name: the alias entry lives
+    // in the caller program's contexts, not in the fresh
+    // expansion-program contexts.
+    const callAlias = definitionAliasRegistry.get(macroCall.txt);
+    if (callAlias !== undefined) {
+        newCall.txt = callAlias.originalName;
+        newCall.sourceTxt = callAlias.originalName;
+    }
     const block = getLastTokenBlock(astProgram);
     assignTopContext(newCall, block.context!);
     newCall.childs.forEach(child => {
@@ -11055,7 +11179,61 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     }
     // Hygiene phase 2: rename template binders (and their
     // template references) uniquely for this expansion.
-    renameTemplateBinders(tokens, expansionId);
+    const freeReferences = renameTemplateBinders(tokens, expansionId);
+    // Hygiene phase 3: free template references resolve in
+    // the context where the macro was defined, not at the
+    // call site. Each is renamed to a reserved alias
+    // registered in the owning context of the definition
+    // visible there (see definitionAliasRegistry), so caller
+    // shadowing of the same name does not capture the
+    // template, while captured (source) references keep
+    // resolving at the call site. A free template reference
+    // with no definition in the definition context is an
+    // error: a dependency on the caller must be passed
+    // explicitly (binder-explicit principle, no introduce).
+    // Resolution happens at expansion time in the definition
+    // context, so a definition added to that same context
+    // after the macro definition but before the call (or an
+    // overload added then) is the one seen; there is no
+    // snapshot at definition time.
+    if (freeReferences.length > 0) {
+        const macroAlias = definitionAliasRegistry.get(macroCall.txt);
+        let definitionContext: Context | undefined;
+        if (macroAlias !== undefined) {
+            definitionContext = macroAlias.ownerContext;
+        } else {
+            const candidates = sequence.filter(token =>
+                token.type === "lit_word" && token.txt === macroCall.txt
+                && token.childs[0]?.type === "ref_block");
+            definitionContext = candidates.at(-1)?.context ?? macroCall.context;
+        }
+        for (const token of freeReferences) {
+            const name = token.txt;
+            if (name.startsWith("__")) continue;
+            let ownerContext: Context | undefined = definitionContext;
+            while (ownerContext !== undefined
+                && ownerContext.varsDefinition[name] === undefined) {
+                ownerContext = ownerContext.parent;
+            }
+            if (ownerContext === undefined) {
+                logError(token.loc, `macro '${macroCall.txt}': template reference '${name}' is not defined where the macro is defined; pass it explicitly from the call site`);
+                exit();
+            }
+            const alias = definitionAliasName(ownerContext, name);
+            if (ownerContext.varsDefinition[alias] === undefined) {
+                ownerContext.varsDefinition[alias] = ownerContext.varsDefinition[name];
+                definitionAliasRegistry.set(alias, { originalName: name, ownerContext });
+                let aliases = contextAliasNames.get(ownerContext);
+                if (aliases === undefined) {
+                    aliases = new Set();
+                    contextAliasNames.set(ownerContext, aliases);
+                }
+                aliases.add(alias);
+            }
+            token.txt = alias;
+            token.sourceTxt = token.type === "set_word" ? alias + ":" : alias;
+        }
+    }
     const callStr = (macroCall.txt + " " + macroCall.childs.map(t => tokenToString(t)).join(" ")).trim();
     const expandStr = tokens.map(token => tokenToString(token)).join(" ");
     console.log(`macro ${callStr} expanded as ${expandStr}`);
@@ -11903,6 +12081,7 @@ function setFunctionDefinition(token: Token) {
             signatures: [signatureToStore]
         }
     }
+    refreshDefinitionAliases(token.context, functionName);
     token.functionSignature = signatureToStore;
 }
 
@@ -11955,6 +12134,7 @@ function setWordDefinition(token: Token) {
             reference: [],
             address: -1
         };
+        refreshDefinitionAliases(token.context, token.txt);
 
     }
 
@@ -11999,6 +12179,7 @@ function setStructDefinition(token: Token) {
 
     const elements = [];
     for (const [name, varDef] of Object.entries(block.context.varsDefinition)) {
+        if (isDefinitionAlias(block.context, name)) continue;
         if (varDef.type !== "function") {
             elements.push({
                 name,
@@ -12020,6 +12201,7 @@ function setStructDefinition(token: Token) {
         reference: []
     };
     token.context.varsDefinition[name] = structDef;
+    refreshDefinitionAliases(token.context, name);
     console.log("created struct word " + name);
 }
 
@@ -12641,6 +12823,13 @@ function checkForUnusedCode(ast: Token) {
         context.varsDefinition = Object.fromEntries(
             Object.entries(context.varsDefinition)
                 .filter(([key, def]) => {
+                    // Definition-site aliases are not variables
+                    // and must survive unused-definition removal
+                    // (including removal walks over expansion
+                    // programs that leak into caller contexts);
+                    // refreshDefinitionAliases repoints them
+                    // when the original is re-registered.
+                    if (isDefinitionAlias(context, key)) return true;
                     if (def.type === "function") {
                         return def.reference.length > 0
                     } else {
@@ -14716,10 +14905,13 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: num
     const condition = ast.childs[0];
     if (condition.type !== "lt" || condition.childs.length !== 2) return undefined;
     // Comparison macros splice operands bracketed, so the loop
-    // variable may arrive wrapped in a single-child block.
-    const varToken = (condition.childs[0].type === "block" || condition.childs[0].type === "group") && condition.childs[0].childs.length === 1
-        ? condition.childs[0].childs[0]
-        : condition.childs[0];
+    // variable may arrive wrapped in a single-child block
+    // and/or a splice group: unwrap both, recursively.
+    let varToken = condition.childs[0];
+    while ((varToken.type === "block" || varToken.type === "group")
+        && varToken.childs.length === 1) {
+        varToken = varToken.childs[0];
+    }
     if (zpScalarVariable(varToken) === undefined) return undefined;
     if (varToken.out !== "number" && varToken.out !== "byte") return undefined;
     const limit = zpConstantLiteral(condition.childs[1]);
@@ -15304,6 +15496,7 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
             console.log("Traversing " + token.sourceTxt);
             const varDefs = context.varsDefinition;
             for (const key of Object.keys(varDefs)) {
+                if (isDefinitionAlias(context, key)) continue;
                 const varDef = varDefs[key];
                 console.log(`${key}  ${varDef.type}`)
                 if (varDef.type === "function") {
@@ -15645,6 +15838,7 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
         const entries = Object.entries(context.varsDefinition)
             .sort(([a], [b]) => a.localeCompare(b));
         for (const [name, def] of entries) {
+            if (isDefinitionAlias(context, name)) continue;
             if (def.type === "function") {
                 functionSlotBytes += sizeOfValueType(context, "addr", target, true, 1)
                     * def.signatures.length;

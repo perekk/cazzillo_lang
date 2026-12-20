@@ -1,0 +1,51 @@
+; Structural splice and hygiene phase 3: a spliced captured
+; expression is one transparent group, so [{e}] brackets are
+; no longer needed (still valid), and free template
+; references resolve where the macro was defined, not at the
+; call site, while captured references resolve at the call
+; site.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/102_C64_macro_splice_phase3.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/102_C64_macro_splice_phase3.cazz --zp-registers
+
+include "lib/std.cazz"
+
+; splice without brackets: the captured g 3 + 4 is
+; g [3 + 4] = 70, doubled is 140, not 770
+'twice :['e array Word Number '[ {e} + {e} ]]
+'twice-bracketed :['e array Word Number '[ [{e}] + [{e}] ]]
+'g :['n Number n * 10]
+'y 3
+print twice g 3 + 4
+print twice-bracketed g 3 + 4
+print twice y + 4
+
+; a spliced body without brackets creates no scope:
+; the definition inside it stays visible after the splice,
+; and an empty body is a no-op statement
+'run :['body array Word any '[ {body} ]]
+run '[ 'tmp 41 ]
+print tmp
+run '[]
+print 7
+
+; phase 3: the template helper is the one visible where
+; the macro was defined (1), the captured helper is the
+; caller's shadow (2): 1 + 2 = 3, then the shadow itself
+'helper 1
+'with-helper :['body array Word any '[ helper + {body} ]]
+[ 'helper 2 print with-helper '[helper] print helper ]
+print helper
+
+; template assignment also hits the definition-site
+; variable, not the caller's shadow
+'counter 10
+'inc-counter :[ '[ counter: counter + 1 ] ]
+[ 'counter 99 inc-counter print counter ]
+print counter
+
+; comparisons and either splice their operands/condition
+; through the group: branch fusion stays active
+'x 5
+print either x < 10 [1] [2]
+print either x > 10 [1] [2]
+either x < 10 and x > 1 [print 3] [print 4]

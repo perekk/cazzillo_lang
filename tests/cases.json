@@ -455,5 +455,17 @@
     "source": "examples/101_C64_macro_hygiene.cazz",
     "zpRegisters": false,
     "expectScreen": ["7", "100", "7", "100", "100", "9", "100", "2", "42", "10", "21", "0", "1", "10", "20", "429", "2", "1", "7", "42"]
+  },
+  {
+    "name": "102-zp-macro-splice-phase3",
+    "source": "examples/102_C64_macro_splice_phase3.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["140", "140", "14", "41", "7", "3", "2", "1", "99", "11", "1", "2", "3"]
+  },
+  {
+    "name": "102-classic-stack-macro-splice-phase3",
+    "source": "examples/102_C64_macro_splice_phase3.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["140", "140", "14", "41", "7", "3", "2", "1", "99", "11", "1", "2", "3"]
   }
 ]
