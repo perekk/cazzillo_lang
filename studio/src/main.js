@@ -35,6 +35,7 @@ const els = {
     console: document.getElementById("console"),
     asm: document.getElementById("asm"),
     emulator: document.getElementById("emulator"),
+    emulatorStatus: document.getElementById("emulator-status"),
     download: document.getElementById("download"),
     downloadAsm: document.getElementById("download-asm"),
     version: document.getElementById("version"),
@@ -53,8 +54,53 @@ let lastAsmUrl = null;
 let runCount = 0;
 
 function log(line) {
+    clearStatusLine();
     els.console.textContent += line + "\n";
     els.console.scrollTop = els.console.scrollHeight;
+}
+
+// One live status line at the end of the console, updated in place
+// while a phase runs (compiling with its progress counters,
+// assembling, loading the program) and replaced by the phase's
+// permanent result line when it finishes. Without it a Run is a
+// silent wait and every phase feels slow.
+let statusLineStart = -1;
+function logStatus(line) {
+    if (statusLineStart >= 0) {
+        els.console.textContent = els.console.textContent.slice(0, statusLineStart);
+    }
+    statusLineStart = els.console.textContent.length;
+    els.console.textContent += line + "\n";
+    els.console.scrollTop = els.console.scrollHeight;
+}
+function clearStatusLine() {
+    if (statusLineStart >= 0) {
+        els.console.textContent = els.console.textContent.slice(0, statusLineStart);
+        statusLineStart = -1;
+    }
+}
+
+function describeProgress(progress) {
+    switch (progress.phase) {
+        case "tokenizing":
+            return "compiling: tokenizing...";
+        case "parsing": {
+            const parts = [];
+            if (progress.tokens !== undefined) parts.push(`${progress.tokens} tokens`);
+            if (progress.macrosExpanded) parts.push(`${progress.macrosExpanded} macro expansions`);
+            return `compiling: parsing and expanding macros${parts.length ? ` (${parts.join(", ")})` : ""}...`;
+        }
+        case "checking":
+            return `compiling: checking${progress.macrosExpanded ? ` (${progress.macrosExpanded} macro expansions)` : ""}...`;
+        case "generating":
+            return progress.nodesTotal
+                ? `compiling: generating code (${progress.nodesCompiled}/${progress.nodesTotal} nodes)...`
+                : "compiling: generating code...";
+        case "optimizing":
+            return "compiling: optimizing assembly...";
+        default:
+            return "compiling...";
+    }
 }
 
 // Never a mute page: surface uncaught errors in the studio console.
@@ -88,7 +134,7 @@ function showDiagnostics(diagnostics) {
     editor.setDiagnostics(own);
 }
 
-function compileInWorker(files, zpRegisters) {
+function compileInWorker(files, zpRegisters, onProgress) {
     return new Promise((resolve, reject) => {
         const worker = new Worker("compiler-worker.js", { type: "module" });
         const timer = setTimeout(() => {
@@ -96,6 +142,10 @@ function compileInWorker(files, zpRegisters) {
             reject(new Error(`compilation timed out after ${COMPILE_TIMEOUT_MS} ms (worker terminated)`));
         }, COMPILE_TIMEOUT_MS);
         worker.onmessage = (event) => {
+            if (event.data && event.data.type === "progress") {
+                if (onProgress) onProgress(event.data.progress);
+                return;
+            }
             clearTimeout(timer);
             worker.terminate();
             resolve(event.data);
@@ -158,25 +208,53 @@ function setDownload(link, previousUrl, blob, filename) {
     return url;
 }
 
+// Emulator start notification: emulator.html forwards the
+// EmulatorJS ready/start callbacks to this page, so the loading
+// phase ends when the program actually runs, not when the iframe
+// src is set. If the callback never arrives (CDN hiccup, browser
+// blocking autoplay until a click), the overlay and status line
+// say so instead of hanging forever.
+let emulatorStartedAt = 0;
+let emulatorLoadTimer = null;
+let runStartedAt = 0;
+window.addEventListener("message", (event) => {
+    if (!event.data || event.source !== els.emulator.contentWindow) return;
+    if (event.data.type === "cazzillo-emulator-started") {
+        if (emulatorLoadTimer) {
+            clearTimeout(emulatorLoadTimer);
+            emulatorLoadTimer = null;
+        }
+        els.emulatorStatus.hidden = true;
+        const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
+        const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
+        log(`program running (loaded in ${loadMs.toFixed(0)} ms, ` +
+            `${totalMs.toFixed(0)} ms from Run; click the screen for keyboard/audio)`);
+    }
+});
+
 async function run() {
     if (!vfs) return;
     runCount++;
     els.run.disabled = true;
     clearDiagnostics();
     const zpRegisters = els.zp.checked;
+    runStartedAt = performance.now();
     log(`--- run #${runCount} (zp-registers ${zpRegisters ? "on" : "off"}) ---`);
     try {
+        logStatus("compiling...");
         const files = { ...vfs.files, "/main.cazz": getSource() };
-        const compiled = await compileInWorker(files, zpRegisters);
+        const compiled = await compileInWorker(files, zpRegisters, (progress) => {
+            logStatus(describeProgress(progress));
+        });
         for (const d of compiled.diagnostics) {
             log(`${d.filename}:${d.row}:${d.col}: ${d.warning ? "warning" : "error"}: ${d.message}`);
         }
         showDiagnostics(compiled.diagnostics);
         if (!compiled.ok) {
-            log(`compile failed in ${compiled.ms.toFixed(0)} ms: ${compiled.message}`);
+            log(`compilation failed in ${compiled.ms.toFixed(0)} ms: ${compiled.message}`);
             return;
         }
-        log(`cazzillo -> asm: ${compiled.ms.toFixed(0)} ms, ${compiled.asm.length} bytes asm, ${compiled.logLines} debug log lines suppressed`);
+        log(`compiled in ${compiled.ms.toFixed(0)} ms (${compiled.asm.length} bytes of assembly)`);
         els.asm.textContent = compiled.asm;
         lastAsmUrl = setDownload(
             els.downloadAsm, lastAsmUrl,
@@ -184,13 +262,14 @@ async function run() {
             downloadName("asm"),
         );
 
+        logStatus("assembling with dasm...");
         const { result, ms, errorLines } = await assemble(compiled.asm);
         if (errorLines.length > 0 || !result.data || result.data.length === 0) {
-            log(`dasm failed in ${ms.toFixed(0)} ms:`);
+            log(`assembly failed in ${ms.toFixed(0)} ms:`);
             for (const line of errorLines.slice(0, 20)) log("  " + line);
             return;
         }
-        log(`dasm -> prg: ${ms.toFixed(0)} ms, ${result.data.length} bytes prg`);
+        log(`assembled in ${ms.toFixed(0)} ms (${result.data.length} bytes .prg)`);
 
         lastPrgUrl = setDownload(
             els.download, lastPrgUrl,
@@ -198,11 +277,27 @@ async function run() {
             downloadName("prg"),
         );
 
-        // Resetting the iframe src restarts the emulator with the new
-        // program; the studio page itself is not refreshed.
+        // Resetting the iframe src restarts the emulator with the
+        // new program; the studio page itself is not refreshed.
+        // EmulatorJS has no documented API to swap the loaded
+        // program in a running instance (its restart only restarts
+        // the same program), so the iframe reload stays -- but the
+        // core is cached after decompression and our overlay says
+        // "loading program" while EmulatorJS decompresses.
+        logStatus("loading program into the emulator...");
+        els.emulatorStatus.textContent = "Loading program...";
+        els.emulatorStatus.hidden = false;
+        emulatorStartedAt = performance.now();
+        if (emulatorLoadTimer) clearTimeout(emulatorLoadTimer);
+        emulatorLoadTimer = setTimeout(() => {
+            emulatorLoadTimer = null;
+            els.emulatorStatus.hidden = true;
+            log("the emulator is taking a while to start; " +
+                "click the screen to give it focus/audio");
+        }, 20000);
         els.emulator.src = "emulator.html?prg=" + encodeURIComponent(lastPrgUrl);
-        log("prg loaded into emulator (click the screen for keyboard/audio)");
     } catch (e) {
+        els.emulatorStatus.hidden = true;
         log("error: " + (e && e.message ? e.message : String(e)));
     } finally {
         els.run.disabled = false;

@@ -5,11 +5,11 @@
 <title>C64 emulator</title>
 <style>
   html, body { margin: 0; height: 100%; background: #000; }
-  #game { width: 100%; height: 100%; }
+  #screen { width: 100%; height: 100%; }
 </style>
 </head>
 <body>
-<div id="game"></div>
+<div id="screen"></div>
 <script>
   // EmulatorJS (GPL-3.0) with the VICE x64sc libretro core, loaded
   // from the project's CDN, pinned to a release. Nothing of this is
@@ -20,14 +20,27 @@
   // origin), passed in the query string. Reloading this iframe with a
   // new Blob URL is how a second Run restarts the machine.
   const params = new URLSearchParams(location.search);
-  window.EJS_player = "#game";
+  window.EJS_player = "#screen";
   window.EJS_core = "vice_x64sc";
   window.EJS_gameUrl = params.get("prg") || "";
-  window.EJS_gameName = "cazzillo";
+  window.EJS_gameName = "cazzillo program";
   window.EJS_pathtodata = "https://cdn.emulatorjs.org/4.2.3/data/";
   window.EJS_startOnLoaded = true;
+  window.EJS_language = "en-US";
+  // Cache the core after decompression so repeat Runs skip most of
+  // the decompression wait (the program itself is a fresh Blob URL
+  // every Run and is tiny).
+  window.EJS_cacheConfig = { enabled: true, cacheMaxSizeMB: 4096, cacheMaxAgeMins: 7200 };
+  // Tell the studio page when the program actually starts, so its
+  // loading phase and overlay end at the right moment. These are
+  // the documented EmulatorJS callbacks; there is no documented
+  // API to swap the loaded program in a running instance, which
+  // is why each Run reloads this iframe.
+  window.EJS_onGameStart = function () {
+    parent.postMessage({ type: "cazzillo-emulator-started" }, "*");
+  };
   // Marker for the headless end-to-end check.
-  window.__emulatorPage = { gameUrl: window.EJS_gameUrl, loadedAt: Date.now() };
+  window.__emulatorPage = { programUrl: window.EJS_gameUrl, loadedAt: Date.now() };
 </script>
 <script src="https://cdn.emulatorjs.org/4.2.3/data/loader.js"></script>
 </body>

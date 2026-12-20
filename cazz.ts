@@ -10316,6 +10316,32 @@ export class CazzilloCompileError extends Error {
     }
 }
 
+// Host progress reporting (studio Run feedback). Phases are the
+// real pipeline stages of compileCazzillo(); the counters are
+// real too: entry-file tokens after tokenizing, macro expansions
+// so far while parsing (the total is not known in advance --
+// expansions create new calls), and AST nodes compiled out of
+// the pre-counted total while generating code. No invented
+// percentages: a phase without a known total reports its count.
+export interface CompileProgress {
+    phase: "tokenizing" | "parsing" | "checking" | "generating" | "optimizing";
+    tokens?: number;
+    macrosExpanded?: number;
+    nodesCompiled?: number;
+    nodesTotal?: number;
+}
+let hostOnProgress: ((progress: CompileProgress) => void) | null = null;
+let progressNodesCompiled = 0;
+let progressNodesTotal = 0;
+function reportProgress(progress: CompileProgress) {
+    if (hostOnProgress) hostOnProgress(progress);
+}
+function countAstNodes(token: Token): number {
+    let count = 1;
+    for (const child of token.childs) count += countAstNodes(child);
+    return count;
+}
+
 let hostVirtualFiles: Map<string, string> | null = null;
 let hostDiagnostics: CazzilloDiagnostic[] | null = null;
 let hostCwd: string | null = null;
@@ -11032,6 +11058,7 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     // the macro definition. Context levels become nested
     // blocks, as the old serialized form did with brackets.
     const expansionId = ++macroExpansionIndex;
+    reportProgress({ phase: "parsing", macrosExpanded: macroExpansionIndex });
     const lastContextLevel = completeCode.at(-1)?.context?.level! || 0;
     const buildLevel = (level: number): AST => {
         const tokens: AST = [];
@@ -15345,6 +15372,16 @@ function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Ass
 }
 
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
+    if (hostOnProgress) {
+        progressNodesCompiled++;
+        if (progressNodesCompiled % 128 === 0 || progressNodesCompiled === progressNodesTotal) {
+            reportProgress({
+                phase: "generating",
+                nodesCompiled: progressNodesCompiled,
+                nodesTotal: progressNodesTotal,
+            });
+        }
+    }
 
     if (ast.type === "foreach") return compileForeach(vocabulary, ast, target);
 
@@ -16751,6 +16788,10 @@ export interface CompileCazzilloOptions {
     // per line; without onLog it is swallowed. Diagnostics proper
     // come back as data either way.
     onLog?: (line: string) => void;
+    // Pipeline progress, called synchronously from inside the
+    // compilation (throttle in the host if forwarding over a
+    // worker boundary, as the studio does).
+    onProgress?: (progress: CompileProgress) => void;
 }
 
 export interface CompileCazzilloResult {
@@ -16778,12 +16819,16 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     console.log = capture;
     console.warn = capture;
     console.error = capture;
+    hostOnProgress = options.onProgress ?? null;
     try {
         const filename = absoluteFileName(options.entry);
         vocabulary = createVocabulary();
+        reportProgress({ phase: "tokenizing" });
         const source = await readFile(filename);
         const program = await tokenizer(source, filename, vocabulary);
+        reportProgress({ phase: "parsing", tokens: program.length, macrosExpanded: 0 });
         const astProgram = await parse(vocabulary, program, filename);
+        reportProgress({ phase: "checking", macrosExpanded: macroExpansionIndex });
         checkForUnusedCode(astProgram);
         buildLinks(astProgram, undefined);
         assignAddressToLocalWords(astProgram, target);
@@ -16792,9 +16837,13 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             allocateHotVariables(analysis);
             prepareZpFunctionCalls(astProgram);
         }
+        progressNodesCompiled = 0;
+        progressNodesTotal = hostOnProgress ? countAstNodes(astProgram) : 0;
+        reportProgress({ phase: "generating", nodesCompiled: 0, nodesTotal: progressNodesTotal });
         const asm = compile(vocabulary, astProgram, target);
         if (zpAllocationComments.length > 0) asm.unshift(...zpAllocationComments);
         if (target === "c64") {
+            reportProgress({ phase: "optimizing" });
             optimizeAsm(asm, target);
             addIndent(asm);
         }
@@ -16814,6 +16863,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         hostVirtualFiles = null;
         hostDiagnostics = null;
         hostCwd = null;
+        hostOnProgress = null;
     }
 }
 

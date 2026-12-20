@@ -84,7 +84,13 @@ function fail(message) {
 async function compileCatalogEntry(entry) {
     const started = Date.now();
     let reply = null;
-    const workerSelf = { postMessage: (message) => { reply = message; } };
+    const progressPhases = [];
+    const workerSelf = {
+        postMessage: (message) => {
+            if (message.type === "progress") progressPhases.push(message.progress.phase);
+            else reply = message;
+        },
+    };
     const sandbox = {
         console, performance, setTimeout, clearTimeout,
         TextEncoder, TextDecoder, URL,
@@ -122,6 +128,7 @@ async function compileCatalogEntry(entry) {
     return {
         id: entry.id, ok: true, ms: Date.now() - started,
         asmBytes: reply.asm.length, prgBytes: assembled.data.length,
+        progressPhases,
     };
 }
 
@@ -152,8 +159,12 @@ if (process.env.CAZZILLO_SMOKE_CATALOG_IDS) {
 // ---- Layer 1: compiler worker bundle + browser dasm under Node ----
 
 let reply = null;
+const layer1Progress = [];
 globalThis.self = {
-    postMessage: (message) => { reply = message; },
+    postMessage: (message) => {
+        if (message.type === "progress") layer1Progress.push(message.progress);
+        else reply = message;
+    },
 };
 await import(join(distDir, "compiler-worker.js"));
 
@@ -170,6 +181,30 @@ if (!reply || !reply.ok) {
     process.exit(1);
 }
 console.log(`smoke: cazzillo -> asm ok (${reply.asm.length} bytes, ${reply.ms.toFixed(0)} ms)`);
+// Quiet compilation with honest progress: phase stream present, in
+// pipeline order, with real counters; no debug log lines at all.
+{
+    const phases = layer1Progress.map((p) => p.phase);
+    for (const expected of ["tokenizing", "parsing", "checking", "generating"]) {
+        if (!phases.includes(expected)) {
+            fail(`progress stream missing phase ${expected}: ${phases.join(",")}`);
+        }
+    }
+    const parsing = layer1Progress.find((p) => p.phase === "parsing" && p.tokens);
+    if (!parsing || parsing.tokens < 100) {
+        fail(`parsing progress has no real token count: ${JSON.stringify(layer1Progress)}`);
+    }
+    const generating = layer1Progress.filter((p) => p.phase === "generating" && p.nodesTotal);
+    if (generating.length === 0 ||
+        generating.some((p) => p.nodesCompiled > p.nodesTotal)) {
+        fail(`generating progress counters wrong: ${JSON.stringify(generating)}`);
+    }
+    if ("logLines" in reply) {
+        fail("worker result still carries suppressed-debug-line counting; quiet mode should not generate them");
+    }
+    console.log(`smoke: progress stream ok (${layer1Progress.length} throttled updates, ` +
+        `${parsing.tokens} tokens, phases ${[...new Set(phases)].join(" -> ")})`);
+}
 
 // quick: true matches the page (the wrapper's list-file parser
 // crashes on our assembly); result.success is not trustworthy, so
@@ -214,7 +249,7 @@ function makeElement(id) {
 }
 const els = {};
 for (const id of [
-    "editor", "source", "run", "zp", "console", "asm", "emulator",
+    "editor", "source", "run", "zp", "console", "asm", "emulator", "emulator-status",
     "download", "download-asm", "version", "demo-menu", "example-menu", "current",
 ]) {
     els[id] = makeElement(id);
@@ -276,8 +311,9 @@ const pageSandbox = {
     },
     Worker: FakeWorker,
     confirm: () => confirmAnswer,
-    addEventListener: () => {},
+    addEventListener: (type, fn) => { pageListeners[type] = fn; },
 };
+const pageListeners = {};
 pageSandbox.window = pageSandbox;
 pageSandbox.self = pageSandbox;
 pageSandbox.globalThis = pageSandbox;
@@ -345,8 +381,33 @@ console.log(`smoke: page init ok without Node globals (version stamp, ${demoCoun
 // Simulated Run click: compile in the (fake) worker, assemble with
 // the page's dasm, load the .prg Blob into the emulator iframe.
 await els.run.listeners.click();
-if (!els.console.textContent.includes("prg loaded into emulator")) {
-    fail(`Run did not reach the emulator; console:\n${els.console.textContent}`);
+for (const expected of [
+    "compiled in ", "bytes of assembly",
+    "assembled in ", "bytes .prg",
+    "loading program into the emulator...",
+]) {
+    if (!els.console.textContent.includes(expected)) {
+        fail(`Run console missing phase line ${JSON.stringify(expected)}; console:\n${els.console.textContent}`);
+    }
+}
+if (/debug log lines|After executing|macro .* expanded as/.test(els.console.textContent)) {
+    fail(`compiler debug output leaked into the studio console:\n${els.console.textContent}`);
+}
+if (els["emulator-status"].hidden || els["emulator-status"].textContent !== "Loading program...") {
+    fail("emulator loading overlay not shown while the program loads");
+}
+// The emulator page reports the actual start; the loading phase
+// and overlay must end then, with the phase timing logged.
+els.emulator.contentWindow = {};
+pageListeners.message({
+    data: { type: "cazzillo-emulator-started" },
+    source: els.emulator.contentWindow,
+});
+if (!els.console.textContent.includes("program running (loaded in ")) {
+    fail(`emulator start not logged with load timing; console:\n${els.console.textContent}`);
+}
+if (!els["emulator-status"].hidden) {
+    fail("emulator loading overlay still visible after program start");
 }
 if (!els.emulator.src.startsWith("emulator.html?prg=") ||
     !decodeURIComponent(els.emulator.src.slice("emulator.html?prg=".length)).startsWith("blob:")) {
@@ -395,6 +456,19 @@ if (pageSandbox.__studio.runCount !== 1) {
     fail("menu load auto-ran the program; loading must not run");
 }
 console.log("smoke: menu load ok (confirm guard, zp flag applied, no auto-run)");
+
+// Negative: a compile error ends the compiling phase with the
+// diagnostic in the console and no status line left hanging.
+els.source.value = "parola-inesistente-xyz\n";
+await els.run.listeners.click();
+if (!els.console.textContent.includes("compilation failed in ") ||
+    !els.console.textContent.includes("unknown word 'parola-inesistente-xyz'")) {
+    fail(`compile error not reported with phase outcome; console:\n${els.console.textContent}`);
+}
+if (els.console.textContent.trimEnd().endsWith("...")) {
+    fail(`status line left hanging after compile error; console:\n${els.console.textContent}`);
+}
+console.log("smoke: compile error ok (diagnostic shown, no hanging status line)");
 
 // ---- Layer 3: every catalog entry compiles + assembles ----
 

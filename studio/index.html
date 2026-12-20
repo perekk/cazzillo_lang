@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cazzillo Studio</title>
+<link rel="preconnect" href="https://cdn.emulatorjs.org" crossorigin>
 <style>
   body { font-family: system-ui, sans-serif; margin: 0; background: #1a1a2e; color: #e0e0e0; }
   header { display: flex; flex-wrap: wrap; gap: 0.6em 1em; align-items: center; padding: 0.5em 1em; background: #16213e; }
@@ -22,7 +23,11 @@
   #console { background: #0a0a14; border: 1px solid #334; padding: 0.5em; height: 18vh; overflow: auto;
              font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; margin: 0; }
   #asm { max-height: 30vh; overflow: auto; font-size: 11px; background: #0a0a14; padding: 0.5em; }
-  iframe { width: 100%; aspect-ratio: 4 / 3; border: 1px solid #334; background: #000; }
+  .emulator-wrap { position: relative; }
+  iframe { width: 100%; aspect-ratio: 4 / 3; border: 1px solid #334; background: #000; display: block; }
+  #emulator-status { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+                     background: rgba(0, 0, 0, 0.72); color: #d6e4ff; font-size: 1.05em; pointer-events: none; }
+  #emulator-status[hidden] { display: none; }
   button { font-size: 1em; padding: 0.3em 1.2em; cursor: pointer; }
   a { color: #8ab4ff; }
   footer { padding: 0.6em 1em 1em; color: #9db2d5; font-size: 0.82em; line-height: 1.45; }
@@ -66,8 +71,11 @@
     </details>
   </section>
   <section class="right">
-    <iframe id="emulator" title="Commodore 64 emulator (VICE x64sc via EmulatorJS)"
-            allow="autoplay; gamepad"></iframe>
+    <div class="emulator-wrap">
+      <iframe id="emulator" title="Commodore 64 emulator (VICE x64sc via EmulatorJS)"
+              allow="autoplay; gamepad"></iframe>
+      <div id="emulator-status" hidden>Loading program...</div>
+    </div>
   </section>
 </main>
 <footer>

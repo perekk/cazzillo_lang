@@ -254,6 +254,54 @@ was verified end to end in a real browser (plasma compiles in
   `examples/` are untouched by the MVP, so the compiler suite was
   not re-run.
 
+## 5. Run feedback: log levels, progress, program loading
+
+The Run pipeline felt slow in every phase, mostly because the
+console said nothing while it worked: compilation ~0.4 s and dasm
+~50 ms in a real browser, then seconds of silent emulator reload.
+Three changes, all user-visible text in English, "program" never
+"game" in our own strings:
+
+- **Compiler log levels** (`quiet` / `normal` / `verbose` in
+  `cazz.ts`). Tracing sites (AST dumps, macro-expansion lines,
+  address-assignment chatter, simulator step tracing) check the
+  level *before* formatting, so suppressed output is not even
+  built. The CLI defaults to `verbose` (unchanged behaviour) with
+  `--quiet` / `--verbose` flags; `compileCazzillo()` defaults to
+  `normal`; the studio compiles at `quiet`. Measured on the
+  plasma demo in this throttled VM (median of 9, Deno): verbose
+  2,416 ms with 2,468 debug lines generated, normal 2,294 ms,
+  quiet 2,318 ms, both with 0 debug lines -- roughly a 5% compile
+  gain here; the real win is output a user can read. Simulator
+  program output is preserved at every level.
+- **Honest progress**: `compileCazzillo({ onProgress })` reports
+  the real pipeline phases (tokenizing, parsing, checking,
+  generating, optimizing) with real counters -- entry-file tokens,
+  macro expansions so far while parsing (no total exists in
+  advance), AST nodes compiled out of a pre-counted total while
+  generating. The worker throttles forwarding to phase changes
+  plus at most one update per 100 ms; the page console keeps one
+  live status line updated in place, then a permanent result line
+  per phase with its milliseconds: compiled, assembled, loading
+  program, program running (with load time and total from Run).
+- **Program loading**: EmulatorJS documents no API to swap the
+  loaded program in a running instance (its restart restarts the
+  same program; internal APIs are explicitly discouraged), so
+  each Run still reloads the emulator iframe. Mitigations: the
+  documented `EJS_onGameStart` callback is forwarded to the page
+  so the loading phase ends when the program actually runs, an
+  overlay says "Loading program..." over the iframe while
+  EmulatorJS decompresses (covering its "Decompress Game Data"
+  wording), `EJS_cacheConfig` is enabled explicitly so the core
+  is cached after decompression, the CDN is preconnected, and a
+  20 s watchdog explains itself instead of hanging if the start
+  callback never arrives.
+
+Smoke gate extended accordingly: progress stream phases/counters
+asserted in layer 1, phase lines + overlay + simulated emulator
+start + compile-error negative (diagnostic shown, no hanging
+status line) in layer 2.
+
 ## Sizes (minified, before gzip)
 
 | asset | bytes | gzip |

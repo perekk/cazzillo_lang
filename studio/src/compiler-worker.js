@@ -9,38 +9,58 @@
 //
 // Message in:  { files: {"/main.cazz": "...", "/lib/core.cazz": "..."},
 //                entry: "/main.cazz", zpRegisters: boolean }
-// Message out: { ok: true, asm, diagnostics, logLines, ms }
-//           or { ok: false, diagnostics, message, logLines, ms }
+// Messages out: { type: "progress", progress } zero or more times,
+//               throttled, then exactly one result:
+//               { type: "result", ok: true, asm, diagnostics, ms }
+//            or { type: "result", ok: false, diagnostics, message, ms }
+//
+// Compilation runs at logLevel "quiet": the compiler's AST dumps,
+// macro-expansion tracing and simulator step tracing are not even
+// formatted (they used to be generated and then suppressed --
+// 2,468 lines for the plasma demo). What the user sees instead is
+// the phase/progress stream below plus diagnostics as data.
 
 import { compileCazzillo, CazzilloCompileError } from "../../cazz.ts";
 
 self.onmessage = async (event) => {
     const { files, entry, zpRegisters } = event.data;
-    let logLines = 0;
     const started = performance.now();
+    // Progress arrives synchronously from inside the compilation;
+    // forwarding every callback would flood the main thread with
+    // postMessages. Send phase changes immediately and counter
+    // updates at most every 100 ms.
+    let lastPhase = null;
+    let lastSentAt = 0;
+    const onProgress = (progress) => {
+        const now = performance.now();
+        if (progress.phase !== lastPhase || now - lastSentAt >= 100) {
+            lastPhase = progress.phase;
+            lastSentAt = now;
+            self.postMessage({ type: "progress", progress });
+        }
+    };
     try {
         const result = await compileCazzillo({
             files,
             entry,
             target: "c64",
             zpRegisters,
-            // The engine's debug tracing is counted, not forwarded:
-            // thousands of lines per compile would swamp the console.
-            onLog: () => { logLines++; },
+            logLevel: "quiet",
+            onProgress,
         });
         self.postMessage({
+            type: "result",
             ok: true,
             asm: result.asm,
             diagnostics: result.diagnostics,
-            logLines,
             ms: performance.now() - started,
         });
     } catch (e) {
         self.postMessage({
+            type: "result",
             ok: false,
             diagnostics: e instanceof CazzilloCompileError ? e.diagnostics : [],
             message: String(e && e.message ? e.message : e),
-            logLines,
             ms: performance.now() - started,
         });
     }
