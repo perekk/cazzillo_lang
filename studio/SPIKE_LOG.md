@@ -1,8 +1,11 @@
 # Cazzillo Studio -- spike log
 
-Date: 2026-12-20. Base: `zp-registers` at `05812b8` (the branch moved
-on to `187c6fc` while this spike was being built; the spike branch is
-not rebased yet). Local only, nothing pushed.
+Date: 2026-12-20. Built on `zp-registers` at `05812b8`, rebased onto
+`187c6fc` (metadata step 3) before pushing; suite re-run green after
+the rebase (74/74, same `libGLEW` stub workaround as below). A GitHub
+Pages workflow (`.github/workflows/studio-pages.yml`) rebuilds and
+publishes the studio on every push to `zp-registers` touching the
+compiler, libraries, examples or studio, gated by `studio/smoke.mjs`.
 
 Goal: prove the three technical risks of an in-browser Cazzillo studio
 on a static page -- (1) compiler in a Web Worker, (2) dasm in the
@@ -156,10 +159,10 @@ browser-cached). Everything of ours is ~150 KB gzipped.
   VICE's GPL. Loading them from the EmulatorJS CDN means EmulatorJS
   is the distributor. Self-hosting the core on GitHub Pages would
   make *us* the redistributor of the ROMs, on top of the GPL source
-  obligations for EmulatorJS/RetroArch/VICE. Decision needed before
-  deployment: keep the CDN (simple, but a third-party runtime
-  dependency and no offline use), self-host and accept the ROM/GPL
-  question, or use open replacement ROMs / user-supplied ROMs.
+  obligations for EmulatorJS/RetroArch/VICE. Decision (2026-12-20):
+  keep loading EmulatorJS and the core from their CDN -- what matters
+  is that the emulator works; hosting core/ROMs stays with
+  EmulatorJS. Revisit only if offline use becomes a goal.
 
 ## Test suite
 
@@ -196,15 +199,15 @@ GL calls are no-ops in headless monitor mode.)
 ## Recommended next steps (MVP)
 
 1. Try the spike in a real browser; confirm plasma runs, second Run
-   reloads, keyboard/audio behave. Decide the EmulatorJS hosting /
-   ROM question.
-2. Rebase onto current `zp-registers` (metadata step 3 landed during
-   the spike) and re-run the suite.
+   reloads, keyboard/audio behave. (EmulatorJS hosting decided: CDN.)
+2. ~~Rebase onto current `zp-registers` and re-run the suite.~~ Done
+   before the push; Pages deployment added at the same time.
 3. MVP: CodeMirror 6 with a Cazzillo language mode, diagnostics in
    the gutter (the data is already there), examples/demo menus from
    a curated manifest generated at build time, download `.prg`/`.asm`.
 4. IndexedDB projects (multi-file, autosave, import/export zip).
-5. GitHub Actions: on push to `zp-registers`, build + smoke test
-   (compile curated examples in the worker bundle, assemble with
-   browser dasm, compare `.prg` hashes with native dasm) and deploy
-   to Pages only if green; stamp branch + commit on the page.
+5. GitHub Actions Pages deploy: done in basic form (build + smoke
+   compiling the demo in the worker bundle and assembling with
+   browser dasm, deploy only if green, branch + commit stamped on
+   the page). Still to add: curated-examples smoke comparing `.prg`
+   hashes with native dasm.

@@ -6,6 +6,7 @@
   "description": "Cazzillo Studio spike: compile Cazzillo in the browser, assemble with dasm (WASM), run in VICE x64sc (EmulatorJS).",
   "scripts": {
     "build": "node build.mjs",
+    "smoke": "node smoke.mjs",
     "serve": "python3 -m http.server 8137 --directory dist"
   },
   "dependencies": {

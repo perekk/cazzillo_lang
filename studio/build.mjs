@@ -45,11 +45,13 @@ for (const name of readdirSync(join(repoDir, "lib")).filter((n) => n.endsWith(".
     files["/lib/" + name] = readFileSync(join(repoDir, "lib", name), "utf8");
 }
 const git = (args) => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+// In CI the checkout is a detached HEAD, so prefer the Actions
+// environment for the branch/commit stamp shown on the page.
 const vfs = {
     files,
     example: readFileSync(join(repoDir, "examples/66_C64_demo.cazz"), "utf8"),
-    commit: git(["rev-parse", "--short", "HEAD"]),
-    branch: git(["rev-parse", "--abbrev-ref", "HEAD"]),
+    commit: process.env.GITHUB_SHA ? process.env.GITHUB_SHA.slice(0, 7) : git(["rev-parse", "--short", "HEAD"]),
+    branch: process.env.GITHUB_REF_NAME || git(["rev-parse", "--abbrev-ref", "HEAD"]),
 };
 writeFileSync(join(distDir, "vfs.json"), JSON.stringify(vfs));
 
