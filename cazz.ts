@@ -16771,6 +16771,18 @@ function resetCompilerState() {
     foreachSiteIndex = 0;
     gensymIndex = 0;
     macroExpansionIndex = 0;
+    macroGroupIndex = 0;
+    // Definition-site aliases (phase 3) name contexts of the
+    // previous compilation: leaving them registered makes the
+    // next compilation in the same process resolve alias
+    // placeholders against dead contexts (checkForUnusedCode
+    // crashed on a spec whose reference was never set), and
+    // the context counter kept growing so alias names in the
+    // asm differed from a fresh process. The WeakMaps keyed
+    // by context (contextAliasNames, contextIds) need no
+    // clearing: their entries die with the old contexts.
+    definitionAliasRegistry.clear();
+    contextIdIndex = 0;
     zpLabelIndex = 0;
     foreachLabelIndex = 0;
     labelIndex = 0;
