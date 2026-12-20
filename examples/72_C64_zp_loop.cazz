@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; Zero-page register backend, fourth step: loops.
 ; With --zp-registers a while/if condition that is a comparison
 ; branches straight from the three-way compare, without

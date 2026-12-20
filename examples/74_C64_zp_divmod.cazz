@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; Zero-page register backend, sixth step: division and modulo.
 ; With --zp-registers, expr / K and expr % K with K a literal
 ; power of two compile to a logical shift right / a mask on the

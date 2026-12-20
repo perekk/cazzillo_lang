@@ -1,0 +1,63 @@
+; Comparisons and and/or as library macros over the internal
+; __lt/__lteq/__eq/__gt/__gteq/__and/__or primitives, defined
+; in lib/core.cazz. Operands are captured typed expressions,
+; spliced bracketed exactly once in source order into the same
+; primitive token as before, so classic, --zp-registers
+; (direct-branch fusion included) and simulator agree.
+; and/or are eager, as the primitives were: both operands
+; always evaluate. Priorities are unchanged: comparisons 70,
+; and 60, or 50.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/96_C64_macro_comparisons.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/96_C64_macro_comparisons.cazz --zp-registers
+
+include "lib/core.cazz"
+
+; truth table around the equality boundary
+prin 3 < 4
+prin 3 < 3
+prin 3 <= 3
+prin 4 <= 3
+prin 3 = 3
+prin 3 = 4
+prin 4 > 3
+prin 3 > 3
+prin 3 >= 3
+prin 3 >= 4
+nl
+
+; expression operands group by priority before capture
+'x 3
+'y 4
+print x + 1 <= y * 2
+
+; byte operands, mixed with number
+'b 200 !<
+'c 200 !<
+print b = c
+print b <= 255
+print 255 <= b
+
+; comparisons in if / while / either conditions
+if x < y [print 10]
+'i 0
+while i < 3 [inc i]
+print i
+print either x >= y [1] [2]
+
+; and/or truth table and precedence:
+; comparisons bind tighter than and, and tighter than or
+print true and false
+print x < y and y < 10 or x = 99
+print x = 99 or x < y and y = 99
+
+; operands evaluate exactly once, left to right;
+; and/or are eager: the right operand runs even when the
+; left already decides the result
+'count 0
+'bump :[count: count + 1 count]
+print bump < 10
+print count
+print false and bump = 99
+print count
+print true or bump = 99
+print count

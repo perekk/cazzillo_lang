@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; Logical operators and multiplication by a constant in the
 ; zero-page register path. The language has and, or and the
 ; postfix ! ; there is no xor, shift or negation word. and/or

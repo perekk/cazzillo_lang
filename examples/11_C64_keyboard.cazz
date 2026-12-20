@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 'keyboard_loc 197
 'quit false
 print "PRESS KEY - Q TO QUIT"

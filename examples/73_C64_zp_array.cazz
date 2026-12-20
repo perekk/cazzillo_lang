@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; Zero-page register backend, fifth step: arrays.
 ; With --zp-registers, at/change on a fixed-address array of
 ; number/byte load only the data pointer (never the length+address

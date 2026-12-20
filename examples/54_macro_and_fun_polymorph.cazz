@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; local stack 
 [
   'fun :['a Number  

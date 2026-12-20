@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; include "lib/c64.cazz"
 
 ; timing

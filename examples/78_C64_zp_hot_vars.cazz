@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; Hot-variable zero-page allocation: sibling functions fa/fb have
 ; locals that never coexist, so x/y and local/other can share
 ; zero-page slots in the R8-R13 pool under --zp-registers. The

@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; Function calls inside register expressions under
 ; --zp-registers: arguments are evaluated in registers and
 ; written into the callee parameter slots, the callee is entered

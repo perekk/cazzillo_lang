@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 'mul :['x Number 'y Number
   'i 0
   'limit y

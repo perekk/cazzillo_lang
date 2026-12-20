@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; Zero-page register backend: byte-indexed array access.
 ; With --zp-registers, an at/change whose index is byte-typed
 ; loads the index into Y and accesses through LDA/STA (base),Y,

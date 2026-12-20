@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 [
 struct Point [
   'label String

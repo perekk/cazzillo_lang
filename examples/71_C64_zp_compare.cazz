@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; Zero-page register backend, third step: comparisons.
 ; There is only one comparison primitive: an unsigned three-way
 ; compare (less / equal / greater) of two 16-bit values. Every

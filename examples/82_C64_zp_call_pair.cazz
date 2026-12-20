@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; String/array parameters and results in zp function calls under
 ; --zp-registers: a pair travels address in R0, length in R1 (or
 ; the destination register pair), arguments are staged before any

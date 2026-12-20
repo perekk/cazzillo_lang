@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 'gotoxy :['col Word Byte 'row Word Byte    
     '[ [
         'cursor 1024 + {row} * 40 + {col}

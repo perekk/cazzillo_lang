@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 //include "lib/std.cazz"
 
 'betterloop? :['var Word any 'n Word any 'body array Word any

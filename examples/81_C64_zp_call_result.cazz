@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 ; Function result in a register under --zp-registers: when the
 ; final expression of a scalar function body is supported by the
 ; register path, the zp entry point compiles it into R0 and the
