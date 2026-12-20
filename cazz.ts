@@ -54,9 +54,21 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
-    "typeof" | "any" | "postfix" | "infix" | "prefix" | "priority"
+    "typeof" | "compile_error" | "any" | "postfix" | "infix" | "prefix" | "priority"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
+
+// Raised by the compile-error word when a macro (running in the
+// compile-time simulator) rejects its input. doMacro catches it
+// and reports the message through logError at the macro call
+// site in the user's source, like any other compiler error.
+class MacroCompileError extends Error {
+    loc: Location;
+    constructor(message: string, loc: Location) {
+        super(message);
+        this.loc = loc;
+    }
+}
 
 type Target = "c64" | "freebsd" | "sim";
 type UserType = ["usertype", string];
@@ -9680,6 +9692,34 @@ function createVocabulary(): Vocabulary {
             },
             simPreludeChild: () => false
         },
+        "compile_error": {
+            // compile-error "message": usable inside a macro body
+            // to reject the macro input at compile time with a
+            // clear message. The macro builds the message string
+            // (it can include values via concatenation); in the
+            // compile-time simulator this raises MacroCompileError
+            // and doMacro reports it through logError at the macro
+            // call site in the user's source. It never generates
+            // runtime code: reaching codegen is a compile error.
+            txt: "compile-error",
+            expectedArity: 1,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 10,
+            userFunction: false,
+            ins: () => ["string"],
+            out: () => "void",
+            generateAsm: (token) => {
+                logError(token.loc, "compile-error can only be used inside a macro at compile time");
+                exit();
+            },
+            sim: (simEnv, token) => {
+                const addr = stackPop(simEnv);
+                const len = stackPop(simEnv);
+                throw new MacroCompileError(readStringFromHeap(simEnv, addr, len), token.loc);
+            },
+        },
         "any": {
             txt: "any",
             expectedArity: 0,
@@ -10128,7 +10168,18 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     console.log(tokenToString(astProgram));
 
     buildLinks(astProgram, undefined);
-    const returnedCode = sim(vocabulary, astProgram, true);
+    let returnedCode: string;
+    try {
+        returnedCode = sim(vocabulary, astProgram, true);
+    } catch (e) {
+        if (e instanceof MacroCompileError) {
+            // The macro rejected its input: report at the call
+            // site in the user's source, like any compiler error.
+            logError(macroCall.loc, e.message);
+            exit();
+        }
+        throw e;
+    }
 
     filename = `macro_expanded_at_${macroCall.loc.row}:${macroCall.loc.col}`;
     sourceCode[filename] = returnedCode;
@@ -15329,12 +15380,19 @@ async function main() {
 
     console.log(tokenToString(astProgram));
 
-    if (action === "sim") {
-        sim(vocabulary, astProgram, false);
-        Deno.exit(0);
-    }
-    if (action === "simdebug") {
-        sim(vocabulary, astProgram, false, undefined, false, true);
+    if (action === "sim" || action === "simdebug") {
+        try {
+            sim(vocabulary, astProgram, false, undefined, false, action === "simdebug");
+        } catch (e) {
+            if (e instanceof MacroCompileError) {
+                // compile-error outside a macro expansion, in a
+                // plain simulator program: report at its own
+                // location with the macro author's message.
+                logError(e.loc, e.message);
+                exit();
+            }
+            throw e;
+        }
         Deno.exit(0);
     }
 
