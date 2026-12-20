@@ -100,7 +100,7 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
-    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority"
+    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "group"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
 
@@ -152,6 +152,13 @@ type WordMetadata = {
     expansionId: number,
     scope?: Context | undefined,
     segments?: WordSegment[] | undefined,
+    // Structural splice (step 4): segments produced by one
+    // exact {name} splice of an array Word value share
+    // a groupId; doMacro wraps the run of expansion tokens
+    // carrying it in a transparent group node, so priority
+    // grouping cannot cross the splice boundary and [{e}]
+    // brackets are no longer needed (still valid).
+    groupId?: number | undefined,
 };
 // One word of a macro expansion as returned by the
 // compile-time simulator: text plus provenance.
@@ -900,6 +907,7 @@ let gensymIndex = 0;
 // Fresh id for every macro expansion, stamped into word
 // metadata so provenance can tell expansions apart.
 let macroExpansionIndex = 0;
+let macroGroupIndex = 0;
 
 function foreachBinderName(token: Token, role: string, vocabulary: Vocabulary): string {
     if (token.type !== "literal" || token.internalValueType === undefined
@@ -2948,6 +2956,20 @@ function materializeTemplateToken(simEnv: SimEnvironment, token: Token, context:
     const born = bornWordMetadata(simEnv, token);
     const literalPart = (text: string) => ({ text, metadata: born });
 
+    // A group node inside a template (a splice inside quoted
+    // code for a generated macro) materialises as its childs
+    // joined by spaces, keeping their provenance segments and
+    // the group boundary.
+    if (token.type === "group") {
+        const joined = joinParts(token.childs.map(child => materializeTemplateToken(simEnv, child, context)), " ");
+        const groupId = token.metadata?.groupId ?? ++macroGroupIndex;
+        const segments = joined.segments.map(seg => ({
+            ...seg,
+            metadata: { ...seg.metadata, groupId: seg.metadata.groupId ?? groupId },
+        }));
+        return { text: joined.text, metadata: { ...born, segments, groupId } };
+    }
+
     if (isABlock(token)) {
         if (token.type === "prog") {
             const joined = joinParts(token.childs.map(child => materializeTemplateToken(simEnv, child, context)), " ");
@@ -3022,9 +3044,40 @@ function materializeTemplateToken(simEnv: SimEnvironment, token: Token, context:
     // is a definition of the caller's binder, source origin).
     const onlyPunctuation = chunks.every(chunk =>
         values.includes(chunk as never) || /^[^A-Za-z0-9_]*$/.test(chunk.text));
-    const metadata = varNames.length === 1 && onlyPunctuation
+    let metadata = varNames.length === 1 && onlyPunctuation
         ? { ...values[0]!.metadata, segments: joined.segments }
         : { ...syntheticWordMetadata(simEnv, token), segments: joined.segments };
+    // Structural splice (step 4): a template token that is
+    // exactly {name}, where name holds an array Word or a
+    // Word, splices its elements with a common groupId.
+    // Element count and text are unchanged (one template
+    // token still materialises as one array element, so
+    // template length/at observability is exactly as in
+    // step 2); the group boundary is carried by the segment
+    // metadata and becomes a transparent group node in the
+    // expansion output. Embedded interpolation ('{var},
+    // x{name}) and scalar/string splices stay textual.
+    const exactSplice = token.type === "word" && varNames.length === 1
+        && token.txt === "{" + varNames[0] + "}";
+    if (exactSplice) {
+        const varDef = getWordDefinition(context, varNames[0]);
+        const varType = varDef?.internalType;
+        // Only an array Word splice gets a group: a Word
+        // splice is one name in the normal case and must stay
+        // a plain word token for syntactic positions
+        // (inc {var}, foreach {arr}); a multi-token Word
+        // value spliced this way regroups as before.
+        const isWordOrArray = varType instanceof Array
+            && varType[0] === "array" && varType[1] instanceof Array && varType[1][0] === "word";
+        if (isWordOrArray) {
+            const groupId = ++macroGroupIndex;
+            const segments = joined.segments.map(seg => ({
+                ...seg,
+                metadata: { ...seg.metadata, groupId },
+            }));
+            metadata = { ...metadata, segments, groupId };
+        }
+    }
     return { text: joined.text, metadata };
 }
 
@@ -5288,6 +5341,27 @@ function createVocabulary(): Vocabulary {
             ins: () => [],
             out: () => "void",
             generateAsm: (_token) => []
+        },
+        // Transparent group node (structural splice, step 4):
+        // the spliced captured expression as one unit. No
+        // scope, no context, no code: childs compile/simulate
+        // in sequence in the enclosing context and the group
+        // value is the last child's value (void when empty or
+        // statement-shaped). Priority grouping never crosses
+        // it, which is what makes [{e}] redundant.
+        "group": {
+            txt: "",
+            expectedArity: 0,
+            expectedArityOut: 1,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 150,
+            userFunction: false,
+            ins: () => [],
+            out: (token) => getReturnValueByGroup(token),
+            generateAsm: (_token) => [],
+            sim: (_simEnv, _token) => {
+            },
         },
         "block": {
             txt: "",
@@ -10414,6 +10488,9 @@ function assignTopContext(token: Token, context: Context) {
 
 function tokenToString(token: Token): string {
 
+    if (token.type === "group") {
+        return token.childs.map(child => tokenToString(child)).join(" ");
+    }
     if (isABlock(token)) {
         if (token.type === "prog") return token.childs.map(child => tokenToString(child)).join(" ");
         const prefix = token.type === "ref_block" ? ":[" : token.type === "word_block" ? "'[" : "[";
@@ -10540,6 +10617,11 @@ function markCapturedTokens(token: Token, expansionId: number) {
         origin: "source",
         expansionId,
         scope: token.metadata?.scope ?? token.context,
+        // A group boundary from an outer splice does not
+        // travel into this expansion through capture: the
+        // inner splice creates its own group.
+        groupId: undefined,
+        segments: undefined,
     };
     token.childs.forEach(child => markCapturedTokens(child, expansionId));
 }
@@ -10553,7 +10635,7 @@ function assignExpansionContexts(token: Token, parent: Context) {
         const own = createNewContext(parent);
         token.context = own;
         token.childs.forEach(child => assignExpansionContexts(child, own));
-    } else if (token.type === "word_block") {
+    } else if (token.type === "word_block" || token.type === "group") {
         token.context = parent;
         token.childs.forEach(child => assignExpansionContexts(child, parent));
     } else {
@@ -10590,7 +10672,7 @@ function assignExpansionContexts(token: Token, parent: Context) {
 // (__h<expansionId>_<n>_<name>) so errors mentioning them
 // stay readable next to the template location they carry.
 type ExpansionSeq = {
-    kind: "root" | "block" | "ref_block" | "word_block",
+    kind: "root" | "block" | "ref_block" | "word_block" | "group",
     items: (Token | ExpansionSeq)[],
 };
 type TemplateBinding = {
@@ -10610,29 +10692,32 @@ function renameTemplateBinders(tokens: AST, expansionId: number) {
     // Bracket tree over the flat tokens. Unbalanced brackets
     // are left for groupSequence to report: the rename then
     // simply sees a best-effort tree.
-    const root: ExpansionSeq = { kind: "root", items: [] };
-    const stack: ExpansionSeq[] = [root];
-    for (const token of tokens) {
-        if (token.type === "open_brackets" || token.type === "open_ref_brackets" || token.type === "open_lit_brackets") {
-            const seq: ExpansionSeq = {
-                kind: token.type === "open_ref_brackets" ? "ref_block"
-                    : token.type === "open_lit_brackets" ? "word_block" : "block",
-                items: [token],
-            };
-            stack.at(-1)!.items.push(seq);
-            stack.push(seq);
-        } else if (token.type === "close_brackets") {
-            if (stack.length > 1) {
-                stack.at(-1)!.items.push(token);
-                stack.pop();
-            } else {
-                stack.at(-1)!.items.push(token);
+    const buildSeq = (flat: AST, kind: ExpansionSeq["kind"]): ExpansionSeq => {
+        const seqRoot: ExpansionSeq = { kind, items: [] };
+        const seqStack: ExpansionSeq[] = [seqRoot];
+        for (const token of flat) {
+            if (token.type === "group") {
+                seqStack.at(-1)!.items.push(buildSeq(token.childs, "group"));
+                continue;
             }
-        } else {
-            stack.at(-1)!.items.push(token);
+            if (token.type === "open_brackets" || token.type === "open_ref_brackets" || token.type === "open_lit_brackets") {
+                const seq: ExpansionSeq = {
+                    kind: token.type === "open_ref_brackets" ? "ref_block"
+                        : token.type === "open_lit_brackets" ? "word_block" : "block",
+                    items: [token],
+                };
+                seqStack.at(-1)!.items.push(seq);
+                seqStack.push(seq);
+            } else if (token.type === "close_brackets") {
+                seqStack.at(-1)!.items.push(token);
+                if (seqStack.length > 1) seqStack.pop();
+            } else {
+                seqStack.at(-1)!.items.push(token);
+            }
         }
-    }
-
+        return seqRoot;
+    };
+    const root = buildSeq(tokens, "root");
     let seqIndex = 0;
     let renameIndex = 0;
     const renameToken = (token: Token, renamed: string) => {
@@ -10672,13 +10757,20 @@ function renameTemplateBinders(tokens: AST, expansionId: number) {
         if (renamed !== undefined) renameToken(token, renamed);
     };
 
-    const walk = (seq: ExpansionSeq, env: Map<string, TemplateBinding>, inWordBlock: boolean, fields: boolean) => {
-        const seqId = ++seqIndex;
+    const walk = (seq: ExpansionSeq, env: Map<string, TemplateBinding>, inWordBlock: boolean, fields: boolean, inheritedSeqId?: number) => {
+        const seqId = inheritedSeqId ?? ++seqIndex;
         const items = seq.items;
         for (let i = 0; i < items.length; i++) {
             const item = items[i];
             if ("items" in item) {
-                walk(item, new Map(env), inWordBlock || item.kind === "word_block", false);
+                if (item.kind === "group") {
+                    // A splice group is not a scope: same env,
+                    // same sequence, declarations inside it
+                    // stay visible after it.
+                    walk(item, env, inWordBlock, fields, seqId);
+                } else {
+                    walk(item, new Map(env), inWordBlock || item.kind === "word_block", false);
+                }
                 continue;
             }
             const token = item;
@@ -10900,9 +10992,21 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
     // and no macro_expanded_at_... pseudo-file exists. A
     // multi-token word is tokenised as one piece and its
     // tokens inherit that word's metadata.
-    const tokens: AST = [];
+    const flatTokens: AST = [];
     for (const word of returnedWords) {
         const pieceTokens = await tokenizer(word.text, word.metadata.loc.filename, vocabulary, true);
+        if (pieceTokens.length === 0 && word.metadata.groupId !== undefined) {
+            // Splice of an empty array Word: an empty group,
+            // a no-op as statement and a void type error in
+            // expression position.
+            flatTokens.push({
+                type: "group", txt: "", sourceTxt: "", loc: word.metadata.loc,
+                position: "prefix", priority: 150, ins: [], out: "void",
+                expectedArity: 0, expectedArityOut: 0, childs: [],
+                metadata: word.metadata,
+            } as Token);
+            continue;
+        }
         const lines = word.text.split("\n");
         for (const token of pieceTokens) {
             let offset = token.loc.col - 1;
@@ -10917,14 +11021,43 @@ async function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token):
             const metadata = segment?.metadata ?? word.metadata;
             token.loc = metadata.loc;
             token.metadata = metadata;
-            tokens.push(token);
+            flatTokens.push(token);
         }
+    }
+    // Structural splice (step 4): wrap each maximal run of
+    // tokens carrying the same groupId in a transparent
+    // group node. The group has no scope and no context of
+    // its own; it only stops priority grouping from crossing
+    // the splice boundary. Duplicating a splice duplicates
+    // the group (each {name} occurrence materialised with a
+    // fresh groupId).
+    const tokens: AST = [];
+    for (let i = 0; i < flatTokens.length; i++) {
+        const groupId = flatTokens[i].metadata?.groupId;
+        if (groupId === undefined || flatTokens[i].type === "group") {
+            tokens.push(flatTokens[i]);
+            continue;
+        }
+        const childs: AST = [];
+        while (i < flatTokens.length && flatTokens[i].metadata?.groupId === groupId
+            && flatTokens[i].type !== "group") {
+            childs.push(flatTokens[i]);
+            i++;
+        }
+        i--;
+        tokens.push({
+            type: "group", txt: childs.map(t => t.txt).join(" "),
+            sourceTxt: childs.map(t => t.sourceTxt).join(" "),
+            loc: childs[0].loc, position: "prefix", priority: 150,
+            ins: [], expectedArity: 0, childs,
+            metadata: { ...childs[0].metadata!, groupId },
+        } as Token);
     }
     // Hygiene phase 2: rename template binders (and their
     // template references) uniquely for this expansion.
     renameTemplateBinders(tokens, expansionId);
     const callStr = (macroCall.txt + " " + macroCall.childs.map(t => tokenToString(t)).join(" ")).trim();
-    const expandStr = tokens.map(token => token.sourceTxt).join(" ");
+    const expandStr = tokens.map(token => tokenToString(token)).join(" ");
     console.log(`macro ${callStr} expanded as ${expandStr}`);
     const ast = groupSequence(macroCall.loc.filename, tokens, vocabulary, macroCall.context);
     return ast.childs;
@@ -10947,6 +11080,13 @@ function flattenTokens(tokens: AST): AST {
         // Flattening inside instead restores the source form
         // ('pos 1024 'life 100 ...), which regroups as fields.
         if (token.type === "block" || token.type === "ref_block" || token.type === "prog" || token.type === "array_block" || token.type === "word_block" || token.type === "record") {
+            token.childs = flattenTokens(token.childs);
+            ret.push(token);
+        } else if (token.type === "group") {
+            // A group is block-like for flattening (its childs
+            // are a sequence), but it is not a scope: the node
+            // itself is kept so the splice boundary survives
+            // a macro-expansion rescan.
             token.childs = flattenTokens(token.childs);
             ret.push(token);
         } else {
@@ -11082,7 +11222,7 @@ async function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabular
     }
 
     let arity = getArity(functionElement, vocabulary);
-    const currentNumOfChilds = isABlock(functionElement) ? 0 : functionElement.childs.length;
+    const currentNumOfChilds = isABlock(functionElement) || functionElement.type === "group" ? 0 : functionElement.childs.length;
 
     // already grouped
     //if (currentNumOfChilds === arity) return functionElement;
@@ -11367,6 +11507,32 @@ function getReturnValueByBlock(block: Token): ValueType {
     return lastChildType;
 }
 
+function getReturnValueByGroup(group: Token): ValueType {
+    for (let i = 0; i < group.childs.length - 1; i++) {
+        if (group.childs[i].type === "return") {
+            logError(group.childs[i + 1].loc, `'${group.childs[i + 1].txt}' is unreachable code`);
+            exit();
+        } else if (group.childs[i].out !== "void" && group.childs[i].out !== "never") {
+            logError(group.childs[i].loc, `the expression '${group.childs[i].txt}' should not return unhandled data, currently it returns ${humanReadableType(group.childs[i].out)}`);
+            exit();
+        }
+    }
+    const lastChild = group.childs.at(-1);
+    if (lastChild === undefined || lastChild.type === "return") return "void";
+    if (lastChild.out === undefined) {
+        logError(lastChild.loc, `the return type of '${lastChild.txt}' is undefined`);
+        exit();
+    }
+    return lastChild.out;
+}
+
+function typeCheckGroup(group: Token) {
+    group.ins = [];
+    group.expectedArity = 0;
+    group.out = getReturnValueByGroup(group);
+    group.expectedArityOut = group.out === "void" ? 0 : 1;
+}
+
 function typeCheckBlock(block: Token) {
 
     if (block.type !== "block" && block.type !== "ref_block" && block.type !== "prog"
@@ -11596,8 +11762,8 @@ function typeCheck(token: Token, vocabulary: Vocabulary) {
     }
 
     const arity = getArity(token, vocabulary);
-    if (isABlock(token)) {
-        // in block the number of ins is not the number of childs
+    if (isABlock(token) || token.type === "group") {
+        // in block/group the number of ins is not the number of childs
     } else {
         if (arity !== token.childs.length && !(token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) {
             logError(token.loc, `the word '${token.txt}' expects ${arity} parameters, but got ${token.childs.length}`);
@@ -11960,6 +12126,12 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
         token.type === "record" || token.type === "word_block") {
         return { ins: 0, out: 1 };
     }
+    if (token.type === "group") {
+        // Out is known once the group childs are grouped
+        // (groupByExpectedArityOutZero does that first); an
+        // empty/statement group produces no value.
+        return { ins: 0, out: token.out === undefined || token.out === "void" ? 0 : 1 };
+    }
     // instruction
     if (token.expectedArity === undefined) {
         logError(token.loc, `the arity of '${token.txt}' is undefined`);
@@ -12024,6 +12196,17 @@ async function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary
 
         }
 
+
+        if (token.type === "group") {
+            // Group childs are grouped in the enclosing
+            // context (no scope): definitions inside the
+            // splice register where the splice sits and stay
+            // visible after it, so they join currentDefinitions
+            // for a later macro call in this sequence.
+            await groupByExpectedArityOutZero(token.childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            typeCheckGroup(token);
+            currentDefinitions.push(...token.childs);
+        }
 
         token.position = getTokenPosition(sequence.slice(j));
         const startingIndex = token.position === "prefix" ? j : token.position === "infix" ? j - 1 : j - (token.expectedArity ?? 0);
@@ -12268,6 +12451,16 @@ function groupSequence(filename: string, program: AST, vocabulary: Vocabulary, s
             currentContext.element = blockToken;
             ast.push(blockToken);
             currentContext = state.context;
+        } else if (token.type === "group" && inLitBlock === "NO") {
+            // Transparent group: childs are grouped with the
+            // enclosing context (brackets inside still open
+            // their own contexts), no new context for the
+            // group itself.
+            const inner = groupSequence(filename, token.childs, vocabulary, currentContext);
+            const tokenToPush = { ...token, childs: inner.childs };
+            addInstrData(tokenToPush, vocabulary);
+            tokenToPush.context = currentContext;
+            ast.push(tokenToPush);
         } else {
             const tokenToPush = { ...token };
             if (token.type === "literal") {
@@ -12996,7 +13189,7 @@ function zpMaskAsm(reg: number, shift: number): Assembly {
 // A byte-typed sub-expression: its register result is a byte in
 // the low half, zero-extended. Blocks are transparent.
 function zpIsByteExpr(ast: Token): boolean {
-    if (ast.type === "block" && ast.childs.length === 1) return zpIsByteExpr(ast.childs[0]);
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) return zpIsByteExpr(ast.childs[0]);
     return ast.out === "byte";
 }
 
@@ -13032,7 +13225,7 @@ type ZpMultPlan = {
 };
 
 function zpConstantLiteral(ast: Token): number | undefined {
-    if (ast.type === "block" && ast.childs.length === 1) {
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpConstantLiteral(ast.childs[0]);
     }
     if ((ast.type === "cast_byte" || ast.type === "cast_number") && ast.childs.length === 1) {
@@ -13134,7 +13327,7 @@ function zpShiftLeftAsm(reg: number, shift: number): Assembly {
 // with a call in it must still run, and such conditions keep
 // the materialised form.
 function zpIsPureExpr(ast: Token): boolean {
-    if (ast.type === "block" && ast.childs.length === 1) return zpIsPureExpr(ast.childs[0]);
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) return zpIsPureExpr(ast.childs[0]);
     if (ast.type === "literal") return true;
     if (zpScalarVariable(ast) !== undefined) return true;
     if (ast.type === "at" || ast.type === "peek" || ast.type === "lenght"
@@ -13432,7 +13625,7 @@ function zpCallRegistersNeeded(ast: Token, call: ZpFunctionCall): number | undef
 // and length landing in two consecutive registers: a pair
 // variable, a string literal, or a call returning a pair.
 function zpPairExprRegistersNeeded(ast: Token): number | undefined {
-    if (ast.type === "block" && ast.childs.length === 1) {
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpPairExprRegistersNeeded(ast.childs[0]);
     }
     if (!zpIsPairType(ast.out)) return undefined;
@@ -13449,7 +13642,7 @@ function zpPairExprRegistersNeeded(ast: Token): number | undefined {
 // landing in one register: a struct variable, a call returning a
 // struct, or a struct-typed field of another struct expression.
 function zpStructExprRegistersNeeded(ast: Token): number | undefined {
-    if (ast.type === "block" && ast.childs.length === 1) {
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpStructExprRegistersNeeded(ast.childs[0]);
     }
     if (!zpIsStructType(ast.out)) return undefined;
@@ -13467,7 +13660,7 @@ function zpStructExprRegistersNeeded(ast: Token): number | undefined {
 }
 
 function zpExprRegistersNeeded(ast: Token): number | undefined {
-    if (ast.type === "block" && ast.childs.length === 1) {
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         // A bracketed sub-expression, [tab at j]: transparent.
         return zpExprRegistersNeeded(ast.childs[0]);
     }
@@ -13732,7 +13925,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
 // from a struct variable slot, a call returning a struct, or a
 // struct-typed field dereferenced through TOS.
 function compileStructExprToZpRegister(ast: Token, reg: number): Assembly {
-    if (ast.type === "block" && ast.childs.length === 1) {
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compileStructExprToZpRegister(ast.childs[0], reg);
     }
     const variable = zpStructVariable(ast);
@@ -13775,7 +13968,7 @@ function compileStructExprToZpRegister(ast: Token, reg: number): Assembly {
 // and R<reg+1> (length): a pair variable loaded from its fixed
 // slot, a string literal, or a call returning a pair.
 function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
-    if (ast.type === "block" && ast.childs.length === 1) {
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compilePairExprToZpRegisters(ast.childs[0], reg);
     }
     const variable = zpPairVariable(ast);
@@ -13824,7 +14017,7 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
 // whose low byte is all that matters. With needHigh=true the
 // register always holds the full zero-extended value.
 function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Assembly {
-    if (ast.type === "block" && ast.childs.length === 1) {
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compileExprToZpRegister(ast.childs[0], reg, needHigh);
     }
     const variable = zpScalarVariable(ast);
@@ -14432,7 +14625,7 @@ function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
 // directly: operands are evaluated one at a time into R0, so
 // and/or need the larger side, not one register per side.
 function zpBoolBranchRegistersNeeded(ast: Token): number | undefined {
-    if (ast.type === "block" && ast.childs.length === 1) {
+    if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpBoolBranchRegistersNeeded(ast.childs[0]);
     }
     if ((ast.type === "and" || ast.type === "or") && ast.childs.length === 2) {
@@ -14454,7 +14647,7 @@ function zpBoolBranchRegistersNeeded(ast: Token): number | undefined {
 // before short-circuiting: the classic path evaluates both
 // operands of and/or, so a side effect must never be skipped.
 function compileZpBoolBranch(condition: Token, body: string, end: string): Assembly {
-    if (condition.type === "block" && condition.childs.length === 1) {
+    if ((condition.type === "block" || condition.type === "group") && condition.childs.length === 1) {
         return compileZpBoolBranch(condition.childs[0], body, end);
     }
     if (zpIsPureExpr(condition)) {
@@ -14524,7 +14717,7 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: num
     if (condition.type !== "lt" || condition.childs.length !== 2) return undefined;
     // Comparison macros splice operands bracketed, so the loop
     // variable may arrive wrapped in a single-child block.
-    const varToken = condition.childs[0].type === "block" && condition.childs[0].childs.length === 1
+    const varToken = (condition.childs[0].type === "block" || condition.childs[0].type === "group") && condition.childs[0].childs.length === 1
         ? condition.childs[0].childs[0]
         : condition.childs[0];
     if (zpScalarVariable(varToken) === undefined) return undefined;
