@@ -17848,6 +17848,38 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
     // written, in the original order.
     const overlaps = (a: number, aSize: number, b: number, bSize: number) =>
         a < b + bSize && b < a + aSize;
+    // Read count of each parameter in the callee body, for
+    // the single-use direct-cell forms below: a parameter
+    // read at most once never needs a staging temporary, the
+    // argument value can land straight in its cell.
+    const paramUseCounts: number[] = (() => {
+        const def = getWordDefinition(ast.context, ast.txt);
+        if (def?.type !== "function") return call.params.map(() => 2);
+        const signature = ast.functionSignature !== undefined
+            && def.signatures.includes(ast.functionSignature)
+            ? ast.functionSignature
+            : findSuitableSignature(ast.childs, def.signatures);
+        const body = signature?.token.childs[0];
+        if (body?.type !== "ref_block" || body.context === undefined) {
+            return call.params.map(() => 2);
+        }
+        const paramTokens = body.childs.filter(isParameter).reverse();
+        return paramTokens.map(paramToken => {
+            const paramDef = body.context!.varsDefinition[paramToken.txt];
+            let count = 0;
+            const visit = (token: Token) => {
+                if (token.type === "word" && token.childs.length === 0
+                    && getWordDefinition(token.context, token.txt) === paramDef) {
+                    count++;
+                }
+                for (const child of token.childs) visit(child);
+            };
+            for (const child of body.childs) {
+                if (!isParameter(child)) visit(child);
+            }
+            return count;
+        });
+    })();
     const directArgAsm = (i: number): Assembly | undefined => {
         const param = call.params[i];
         let token = zpUnwrapExpr(ast.childs[i]);
@@ -17954,7 +17986,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
             };
             const left = operand(token.childs[0]);
             const right = operand(token.childs[1]);
-            if (left === undefined || right === undefined) return undefined;
+            if (left !== undefined && right !== undefined) {
             const op = token.type === "plus" ? "ADC" : "SBC";
             return [
                 `; zp: argument ${i} computed directly into parameter ${param.name} at ${param.address}`,
@@ -17968,6 +18000,143 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
                         : [`LDA ${left.hi}`, `${op} ${right.hi}`, `STA ${param.address + 1}`]
                     : []),
             ];
+            }
+        }
+        // Single-use parameter, argument forms the earlier
+        // direct copies do not cover, written straight into
+        // the parameter cell with no staging temporary: an
+        // add chain of three or more scalar/literal leaves
+        // summed byte by byte into the cell, an array element
+        // loaded straight into the cell, and a peek through a
+        // plain address slot. The argument is pure and reads
+        // no parameter slot an earlier argument already wrote
+        // (its own cell is written only after every read), so
+        // evaluation order and aliasing match the staging
+        // form. A parameter read more than once, assigned, or
+        // reached through an impure argument keeps staging.
+        if (param.kind === "scalar" && (paramUseCounts[i] ?? 2) <= 1
+            && zpIsPureExpr(ast.childs[i])) {
+            const readsEarlierParam = (token: Token): boolean => {
+                let bad = false;
+                const visit = (t: Token) => {
+                    if (t.type === "word" && t.childs.length === 0) {
+                        const scalar = zpScalarVariable(t);
+                        if (scalar !== undefined && call.params.some((other, j) =>
+                            j < i && overlaps(scalar.address, scalar.size,
+                                other.address, other.size))) {
+                            bad = true;
+                        }
+                    }
+                    for (const child of t.childs) visit(child);
+                };
+                visit(token);
+                return bad;
+            };
+            if (!readsEarlierParam(token)) {
+                if (token.type === "plus" && token.childs.length === 2) {
+                    const leaves: Token[] = [];
+                    const flatten = (t: Token) => {
+                        const unwrapped = zpUnwrapExpr(t);
+                        if (unwrapped.type === "plus"
+                            && unwrapped.childs.length === 2
+                            && unwrapped.out === token.out) {
+                            flatten(unwrapped.childs[0]);
+                            flatten(unwrapped.childs[1]);
+                        } else {
+                            leaves.push(unwrapped);
+                        }
+                    };
+                    flatten(token);
+                    const raw = zpUnwrapExpr(ast.childs[i]);
+                    const byteSemantics = raw.out === "byte";
+                    if (leaves.length >= 3
+                        && (param.size === 1
+                            ? token.out === "byte" || raw.type === "cast_byte"
+                            : token.out === "number" || byteSemantics)) {
+                        const operands = leaves.map(leaf => {
+                            const literal = zpConstantLiteral(leaf);
+                            if (literal !== undefined) {
+                                return {
+                                    lo: `#${literal & 255}`,
+                                    hi: `#${(literal >> 8) & 255}`,
+                                };
+                            }
+                            if (zpIsXIndex(leaf)) return undefined;
+                            const scalar = zpScalarVariable(leaf);
+                            if (scalar === undefined
+                                || !sourceDisjoint(scalar.address, scalar.size)) {
+                                return undefined;
+                            }
+                            return {
+                                lo: `${scalar.address}`,
+                                hi: scalar.size === 2
+                                    ? `${scalar.address + 1}` : "#0",
+                            };
+                        });
+                        if (operands.every(o => o !== undefined)) {
+                            const ops = operands as Array<{ lo: string, hi: string }>;
+                            const out: Assembly = [
+                                `; zp: argument ${i} add chain directly into single-use parameter ${param.name} at ${param.address}`,
+                                "CLC",
+                                `LDA ${ops[0].lo}`,
+                            ];
+                            for (let k = 1; k < ops.length; k++) {
+                                out.push(`ADC ${ops[k].lo}`);
+                            }
+                            out.push(`STA ${param.address}`);
+                            if (param.size === 2) {
+                                if (byteSemantics) {
+                                    out.push("LDA #0", `STA ${param.address + 1}`);
+                                } else {
+                                    out.push(`LDA ${ops[0].hi}`);
+                                    for (let k = 1; k < ops.length; k++) {
+                                        out.push(`ADC ${ops[k].hi}`);
+                                    }
+                                    out.push(`STA ${param.address + 1}`);
+                                }
+                            }
+                            return out;
+                        }
+                    }
+                }
+                if (token.type === "at" && token.childs.length === 2
+                    && zpArrayVariable(token.childs[0]) !== undefined) {
+                    const stageReg = stageInRegisters ? reg + offsets[i] : reg;
+                    const indexNeeded = zpExprRegistersNeeded(token.childs[1]);
+                    if (indexNeeded !== undefined
+                        && stageReg + indexNeeded <= ZP_REGISTER_COUNT) {
+                        return [
+                            `; zp: argument ${i} element directly into single-use parameter ${param.name} at ${param.address}`,
+                            ...compileAtZp(token, stageReg,
+                                `${param.address}`, `${param.address + 1}`,
+                                param.size === 2),
+                        ];
+                    }
+                }
+                if (token.type === "peek" && token.childs.length === 1) {
+                    const literalAddress = zpConstantLiteral(token.childs[0]);
+                    if (literalAddress !== undefined) {
+                        return [
+                            `; zp: argument ${i} peek directly into single-use parameter ${param.name} at ${param.address}`,
+                            `LDA ${literalAddress & 65535}`,
+                            `STA ${param.address}`,
+                            ...(param.size === 2
+                                ? ["LDA #0", `STA ${param.address + 1}`] : []),
+                        ];
+                    }
+                    const address = zpDirectScalar(token.childs[0]);
+                    if (address !== undefined && address.size === 2) {
+                        return [
+                            `; zp: argument ${i} peek directly into single-use parameter ${param.name} at ${param.address}`,
+                            "LDY #0",
+                            `LDA (${address.address}),Y`,
+                            `STA ${param.address}`,
+                            ...(param.size === 2
+                                ? ["LDA #0", `STA ${param.address + 1}`] : []),
+                        ];
+                    }
+                }
+            }
         }
         if (zpIsXIndex(token)) return undefined;
         const variable = zpScalarVariable(token);
