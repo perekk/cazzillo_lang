@@ -19436,6 +19436,30 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
                 ? (literal & 255) === 255
                 : (literal & 255) === 0);
         const lowIdentity = lowIdentityOf(rightLiteral);
+        // Right operand [x shr 8] for a number variable x: the
+        // value is x's high byte with a zero high byte, so the
+        // operation reads that byte straight from x's slot
+        // after the left operand is evaluated (the classic
+        // order), with no register materialisation of the
+        // shift. bor/bxor leave the result high byte as the
+        // left operand's; band clears it.
+        const shrRight = zpUnwrapExpr(ast.childs[1]);
+        if (!byteOut && shrRight.type === "shr" && shrRight.childs.length === 2
+            && zpConstantLiteral(shrRight.childs[1]) === 8) {
+            const source = zpScalarVariable(zpUnwrapExpr(shrRight.childs[0]));
+            if (source !== undefined && source.size === 2
+                && !zpIsXIndex(zpUnwrapExpr(shrRight.childs[0]))) {
+                return [
+                    ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+                    `; zp: R${reg} ${ast.txt} high byte of ${zpUnwrapExpr(shrRight.childs[0]).txt} at ${source.address + 1} (shr 8 direct) into R${reg}`,
+                    `LDA R${reg}`,
+                    `${op} ${source.address + 1}`,
+                    `STA R${reg}`,
+                    ...(needHigh && ast.type === "band"
+                        ? ["LDA #0", `STA R${reg}+1`] : []),
+                ];
+            }
+        }
         if (rightLiteral !== undefined || direct !== undefined) {
             const lo = rightLiteral !== undefined ? `#${rightLiteral & 255}` : `${direct!.address}`;
             const hi = rightLiteral !== undefined
