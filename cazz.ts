@@ -17205,6 +17205,48 @@ function zpAdvancePointerAsm(pointer: string, amount: number): Assembly {
     ];
 }
 
+// Sequential element pointer entry: ptr = base + size*index.
+// The common entry index is zero (a fresh scan), where the
+// pointer is just the base: a runtime zero test copies the
+// base (12 cycles, or nothing when the pointer reuses the
+// cached base slot) instead of the full scaled-index add.
+// A nonzero index pays the test and takes the full entry.
+function zpSeqEntryAsm(seqArrays: ZpSeqArray[], indexName: string,
+    zeroTest: (fullLabel: string) => Assembly,
+    fullEntry: (seqArray: ZpSeqArray, baseLo: string, baseHi: string) => Assembly): Assembly {
+    if (seqArrays.length === 0) return [];
+    const id = zpLabelIndex++;
+    const full = `zp_seq_full_${id}`;
+    const done = `zp_seq_done_${id}`;
+    const bases = seqArrays.map((seqArray) => {
+        const cachedBase = zpDerivedReusedArrays.has(seqArray.address)
+            ? undefined : zpBaseCache.get(seqArray.address);
+        return {
+            seqArray,
+            baseLo: cachedBase ?? `${seqArray.address}`,
+            baseHi: cachedBase !== undefined
+                ? `${cachedBase}+1` : `${seqArray.address + 1}`,
+        };
+    });
+    return [
+        `; zp: sequential element pointer entry, ${indexName} = 0 copies the base`,
+        ...zeroTest(full),
+        ...bases.flatMap(({ seqArray, baseLo, baseHi }) => seqArray.restoreBase ? [] : [
+            `LDA ${baseLo}`,
+            `STA ${seqArray.pointer}`,
+            `LDA ${baseHi}`,
+            `STA ${seqArray.pointer}+1`,
+        ]),
+        `JMP ${done}`,
+        `${full}:`,
+        ...bases.flatMap(({ seqArray, baseLo, baseHi }) => [
+            `; zp: sequential element pointer ${seqArray.name} = base + ${seqArray.elementSize}*${indexName} into ${seqArray.pointer}`,
+            ...fullEntry(seqArray, baseLo, baseHi),
+        ]),
+        `${done}:`,
+    ];
+}
+
 function compileIncZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "inc" || ast.childs.length !== 1) return undefined;
     const seq = zpSeqPtrs.find((candidate) => candidate.incToken === ast);
@@ -17286,15 +17328,9 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             zpSeqIndexInc = { name: xPlan.name, address: xPlan.address };
             const seqSlotsUsed = seqArrays.filter((seq) => !seq.restoreBase).length;
             zpBaseCacheSlotsUsed += seqSlotsUsed;
-            const seqEntry: Assembly = [];
-            for (const seqArray of seqArrays) {
-                const cachedBase = zpDerivedReusedArrays.has(seqArray.address)
-                    ? undefined : zpBaseCache.get(seqArray.address);
-                const baseLo = cachedBase ?? `${seqArray.address}`;
-                const baseHi = cachedBase !== undefined
-                    ? `${cachedBase}+1` : `${seqArray.address + 1}`;
-                seqEntry.push(
-                    `; zp: sequential element pointer ${seqArray.name} = base + ${seqArray.elementSize}*${xPlan.name} into ${seqArray.pointer}`,
+            const seqEntry = zpSeqEntryAsm(seqArrays, xPlan.name,
+                (full) => ["TXA", `BNE ${full}`],
+                (seqArray, baseLo, baseHi) => [
                     "TXA",
                     ...(seqArray.elementSize === 2 ? ["ASL"] : []),
                     "STA TOS",
@@ -17308,8 +17344,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     `LDA ${baseHi}`,
                     "ADC TOS+1",
                     `STA ${seqArray.pointer}+1`,
-                );
-            }
+                ]);
             const ret: Assembly = [
                 `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit ?? unroll.limitToken!.txt} unrolled by ${unroll.factor}, index in X, remainder loop after`,
                 ...(unroll.varToken.out === "byte" ? [] : [
@@ -17469,15 +17504,13 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 zpSeqIndexInc = { name: unroll.varToken.txt, address: indexDirect!.address };
                 const seqSlotsUsed = seqArrays.filter((seq) => !seq.restoreBase).length;
                 zpBaseCacheSlotsUsed += seqSlotsUsed;
-                const seqEntry: Assembly = [];
-                for (const seqArray of seqArrays) {
-                    const cachedBase = zpDerivedReusedArrays.has(seqArray.address)
-                        ? undefined : zpBaseCache.get(seqArray.address);
-                    const baseLo = cachedBase ?? `${seqArray.address}`;
-                    const baseHi = cachedBase !== undefined
-                        ? `${cachedBase}+1` : `${seqArray.address + 1}`;
-                    seqEntry.push(
-                        `; zp: sequential element pointer ${seqArray.name} = base + ${seqArray.elementSize}*${unroll.varToken.txt} into ${seqArray.pointer}`,
+                const seqEntry = zpSeqEntryAsm(seqArrays, unroll.varToken.txt,
+                    (full) => [
+                        `LDA ${indexDirect!.address}`,
+                        `ORA ${indexDirect!.address + 1}`,
+                        `BNE ${full}`,
+                    ],
+                    (seqArray, baseLo, baseHi) => [
                         `LDA ${indexDirect!.address}`,
                         ...(seqArray.elementSize === 2 ? ["ASL"] : []),
                         "STA TOS",
@@ -17491,8 +17524,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                         `LDA ${baseHi}`,
                         "ADC TOS+1",
                         `STA ${seqArray.pointer}+1`,
-                    );
-                }
+                    ]);
                 const ret: Assembly = [
                     `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limitToken.txt} unrolled by ${unroll.factor}, index in slot, guard in ${guardSlot}, remainder loop after`,
                     `LDA ${limitDirect!.address + 1}`,
