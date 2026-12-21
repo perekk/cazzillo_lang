@@ -1,0 +1,64 @@
+; Static sequential absolute,Y form: Y holds the byte
+; offset from the fixed label in counted loops over static
+; arrays. Covers compare-swap sorting, a nonzero start
+; index, the remainder loop, the observable index after
+; the loop, and a sequential read/write scan.
+include "lib/c64.cazz"
+
+'a array 12 Number
+'i 0
+'j 0 !<
+'limit 0 !<
+'npass 0 !<
+'x 0
+'y 0
+'v 0
+'b array 12 Number
+change a 0 50
+change a 1 10
+change a 2 40
+change a 3 20
+change a 4 90
+change a 5 30
+change a 6 80
+change a 7 60
+change a 8 70
+change a 9 0
+change a 10 100
+change a 11 110
+npass: 0
+while npass < [11 !<] [
+    j: 0
+    limit: 11 - npass
+    while j < limit [
+        x: a at j
+        y: a at [j + 1]
+        if x > y [
+            change a j y
+            change a [j + 1] x
+        ]
+        inc j
+    ]
+    inc npass
+]
+print j
+i: 0
+while i < 12 [
+    print a at i
+    inc i
+]
+; copy scan from a nonzero start over two static arrays,
+; zeroing the source as it goes
+j: 3 !<
+limit: 10 !<
+while j < limit [
+    v: a at j
+    change b j v
+    change a j 0
+    inc j
+]
+print j
+print b at 5
+print a at 5
+print a at 2
+print b at 9

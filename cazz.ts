@@ -8224,11 +8224,36 @@ function createVocabulary(): Vocabulary {
                         }
                     }
 
+                    // Static array storage: writable DS regions
+                    // after the variable slots, before the heap,
+                    // with literal init images as BYTE data next
+                    // to the string table. The assignment copies
+                    // image to region, so code and image can live
+                    // in ROM while the region is RAM.
+                    const staticInit: string[] = [];
+                    const staticData: string[] = [];
+                    if (zpRegistersEnabled) {
+                        for (const entry of zpStaticArrays) {
+                            if (entry.initBytes !== undefined
+                                && entry.initLabel !== undefined) {
+                                staticInit.push(`${entry.initLabel}:`);
+                                for (let i = 0; i < entry.initBytes.length; i += 50) {
+                                    staticInit.push(
+                                        `    BYTE ${entry.initBytes.slice(i, i + 50).join(",")}`);
+                                }
+                            }
+                            staticData.push(
+                                `; static array ${entry.name}, ${entry.length} elements of ${entry.elementSize} byte(s)`,
+                                `${entry.label} DS ${entry.length * entry.elementSize}`);
+                        }
+                    }
+
                     const heap = [
                         "HEAPSTART:",
                     ]
 
-                    return lib.concat(literalStrings).concat(vars).concat(heap);
+                    return lib.concat(literalStrings).concat(staticInit)
+                        .concat(vars).concat(staticData).concat(heap);
                 }
                 if (target === "freebsd") {
                     const lib = [
@@ -13540,7 +13565,7 @@ function zpDirectScalar(ast: Token): { address: number, size: number } | undefin
 // length pushed first, then address). A consumer that wants only
 // an element never materialises the length+address pair: it loads
 // the data pointer alone. Anything else falls back to the stack.
-function zpArrayVariable(ast: Token): { address: number, elementSize: number } | undefined {
+function zpArrayVariable(ast: Token): { address: number, elementSize: number, defToken: Token } | undefined {
     if (ast.type !== "word" || ast.childs.length !== 0) return undefined;
     const varDef = getWordDefinition(ast.context, ast.txt);
     if (varDef === undefined || varDef.type !== "value") return undefined;
@@ -13548,7 +13573,7 @@ function zpArrayVariable(ast: Token): { address: number, elementSize: number } |
     if (typeof internalType === "string" || internalType[0] !== "array") return undefined;
     const elementType = internalType[1];
     if (elementType !== "number" && elementType !== "byte") return undefined;
-    return { address: varDef.address, elementSize: elementType === "number" ? 2 : 1 };
+    return { address: varDef.address, elementSize: elementType === "number" ? 2 : 1, defToken: varDef.token };
 }
 
 // String and array values are address+length pairs. The fixed
@@ -13846,6 +13871,10 @@ function zpSeqPeek(ast: Token): ZpSeqPtr | undefined {
 type ZpSeqArray = {
     name: string, address: number, elementSize: number,
     pointer: string, factor: number,
+    // Fixed-address storage label when the array is static
+    // (see analyzeZpStaticArrays): accesses can take the
+    // absolute,Y form with Y holding the byte offset.
+    staticLabel?: string, staticLength?: number,
     accesses: Map<Token, number>,
     // The pointer reuses the array's cached base slot; the
     // plain base is restored before the remainder loop, whose
@@ -13853,6 +13882,11 @@ type ZpSeqArray = {
     restoreBase: boolean,
 };
 let zpSeqArrays: ZpSeqArray[] = [];
+// Absolute,Y sequential form: Y holds the byte offset of the
+// current element from the static label, unrolled copies add
+// their copy offset to the label, and no LDY/INY per access
+// is emitted. Only bodies that cannot clobber Y take it.
+let zpSeqAbsoluteY = false;
 // The loop index inc statement advances the sequential
 // element pointers in the last unrolled copy, whether the
 // index lives in X or in its slot.
@@ -14223,6 +14257,166 @@ function analyzeZpByteRanges(ast: Token) {
             }
         }
         if (!changed) break;
+    }
+}
+
+// Static array storage (register path, c64 only): an array
+// variable whose length is known at compile time and which
+// never escapes gets a fixed-address region in the program's
+// data area instead of arena heap space, so accesses can use
+// absolute,Y addressing with a byte offset. Escape analysis is
+// whole-program and conservative. A variable qualifies only
+// when every assignment to it creates the same length, either
+// sized ('a array 100 Number, zero-filled at each assignment)
+// or a literal of constant elements ('a array [1 2 3], and the
+// byte-array macro form, re-initialised from a ROM init image
+// at each assignment), and every read of the variable is the
+// array operand of at/change, the iterable of foreach, or a
+// length (#) operand. Passing it to a function, returning it,
+// assigning it to another variable, storing it in a struct or
+// array, taking its address, printing it, comparing it or any
+// other use keeps the heap allocation, as does a parameter, a
+// varying length, a non-constant element or a size over the
+// caps below. The pair slot still holds address+length (the
+// label address), so every existing access form keeps working
+// unchanged; the static region is writable data separate from
+// code, initialised by copying from the init image, never by
+// self-modifying code, so the generated code stays ROM-able.
+// Poke and inline asm are assumed not to write compiler-managed
+// storage, the same assumption the base cache makes. Classic,
+// simulator and FreeBSD keep heap allocation and identical
+// output semantics.
+type ZpStaticArray = {
+    defToken: Token, name: string, slotAddress: number,
+    label: string, initLabel?: string,
+    length: number, elementSize: number, initBytes?: number[],
+};
+let zpStaticArrays: ZpStaticArray[] = [];
+let zpStaticByAssignment = new Map<Token, ZpStaticArray>();
+let zpStaticByDef = new Map<Token, ZpStaticArray>();
+const ZP_STATIC_MAX_BYTES = 4096;
+const ZP_STATIC_MAX_TOTAL = 16384;
+
+function analyzeZpStaticArrays(ast: Token) {
+    zpStaticArrays = [];
+    zpStaticByAssignment = new Map();
+    zpStaticByDef = new Map();
+    type Candidate = {
+        def: VarDefinitionValue, name: string,
+        assignments: Token[], length?: number,
+        initBytes?: number[], ok: boolean,
+    };
+    const candidates = new Map<Token, Candidate>();
+    const candidateFor = (def: VarDefinitionValue, name: string): Candidate => {
+        let candidate = candidates.get(def.token);
+        if (candidate === undefined) {
+            candidate = { def, name, assignments: [], ok: true };
+            candidates.set(def.token, candidate);
+        }
+        return candidate;
+    };
+    const isArrayDef = (def: VarDefinitionValue | undefined): def is VarDefinitionValue =>
+        def !== undefined && Array.isArray(def.internalType)
+        && def.internalType[0] === "array"
+        && (def.internalType[1] === "byte" || def.internalType[1] === "number");
+    const scan = (token: Token) => {
+        if (token.type === "word_block") return;
+        if ((token.type === "set_word" || token.type === "lit_word")
+            && token.childs.length === 1) {
+            const def = zpValueDef(token);
+            if (isArrayDef(def)) {
+                const candidate = candidateFor(def, token.txt);
+                candidate.assignments.push(token);
+                const elementSize = def.internalType[1] === "number" ? 2 : 1;
+                const child = zpUnwrapExpr(token.childs[0]);
+                let length: number | undefined;
+                let initBytes: number[] | undefined;
+                if (child.type === "array" && child.childs.length === 2) {
+                    const size = zpConstantLiteral(child.childs[0]);
+                    const elementType = getReturnTypeOfAWord(child.childs[1]);
+                    if (size !== undefined && size > 0
+                        && elementType === def.internalType[1]) {
+                        length = size;
+                    }
+                } else if (child.type === "array" && child.childs.length === 1
+                    && child.childs[0].type === "array_block") {
+                    const elements = child.childs[0].childs;
+                    const bytes: number[] = [];
+                    let constant = elements.length > 0;
+                    for (const element of elements) {
+                        const value = zpConstantLiteral(element);
+                        if (value === undefined
+                            || (elementSize === 1 && value > 255)) {
+                            constant = false;
+                            break;
+                        }
+                        bytes.push(value & 255);
+                        if (elementSize === 2) bytes.push((value >> 8) & 255);
+                    }
+                    if (constant) {
+                        length = elements.length;
+                        initBytes = bytes;
+                    }
+                }
+                if (length === undefined
+                    || length * elementSize > ZP_STATIC_MAX_BYTES
+                    || (candidate.length !== undefined
+                        && candidate.length !== length)
+                    || (candidate.assignments.length > 1
+                        && (candidate.initBytes === undefined) !== (initBytes === undefined))) {
+                    candidate.ok = false;
+                } else {
+                    candidate.length = length;
+                    if (initBytes !== undefined) {
+                        if (candidate.initBytes !== undefined
+                            && candidate.initBytes.some((b, i) => b !== initBytes![i])) {
+                            candidate.ok = false;
+                        }
+                        candidate.initBytes = initBytes;
+                    }
+                }
+            }
+        }
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            if (isArrayDef(def)) {
+                const parent = token.parent;
+                const allowed = parent !== undefined && (
+                    ((parent.type === "at" || parent.type === "change")
+                        && parent.childs[0] === token)
+                    || (parent.type === "foreach" && parent.childs[0] === token)
+                    || (parent.type === "lenght" && parent.childs[0] === token));
+                if (!allowed) candidateFor(def, token.txt).ok = false;
+            }
+        }
+        for (const child of token.childs) scan(child);
+    };
+    scan(ast);
+    let total = 0;
+    for (const candidate of candidates.values()) {
+        if (!candidate.ok || candidate.length === undefined
+            || candidate.assignments.length === 0) continue;
+        const elementSize = candidate.def.internalType[1] === "number" ? 2 : 1;
+        const bytes = candidate.length * elementSize;
+        if (total + bytes > ZP_STATIC_MAX_TOTAL) continue;
+        total += bytes;
+        const index = zpStaticArrays.length;
+        const entry: ZpStaticArray = {
+            defToken: candidate.def.token,
+            name: candidate.name,
+            slotAddress: candidate.def.address,
+            label: `ZPSTATIC_${index}`,
+            initLabel: candidate.initBytes !== undefined
+                ? `ZPSTATIC_INIT_${index}` : undefined,
+            length: candidate.length,
+            elementSize,
+            initBytes: candidate.initBytes,
+        };
+        zpStaticArrays.push(entry);
+        zpStaticByDef.set(entry.defToken, entry);
+        for (const assignment of candidate.assignments) {
+            zpStaticByAssignment.set(assignment, entry);
+        }
     }
 }
 
@@ -15547,6 +15741,16 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
     const seqAccess = zpSeqArrayAccess(ast);
     if (seqAccess !== undefined) {
         const { seq, offset } = seqAccess;
+        if (zpSeqAbsoluteY && seq.staticLabel !== undefined) {
+            return [
+                `; zp: ${seq.name} static sequential element at ${seq.staticLabel}+${offset},Y, LDA absolute,Y`,
+                `LDA ${seq.staticLabel}+${offset},Y`,
+                `STA ${destLow}`,
+                ...(seq.elementSize === 2
+                    ? (needHigh ? [`LDA ${seq.staticLabel}+${offset + 1},Y`, `STA ${destHigh}`] : [])
+                    : (needHigh ? ["LDA #0", `STA ${destHigh}`] : [])),
+            ];
+        }
         return [
             `; zp: ${seq.name} sequential element at (${seq.pointer})+${offset}, LDA (${seq.pointer}),Y`,
             `LDY #${offset}`,
@@ -16263,6 +16467,68 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
 function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.childs.length !== 1) return undefined;
+    const staticArray = zpStaticByAssignment.get(ast);
+    if (staticArray !== undefined) {
+        // Static storage: (re)initialise the fixed region --
+        // copy from the ROM init image for a literal, zero-fill
+        // for a sized array -- and store label+length into the
+        // pair slot, where every existing access form finds it.
+        // No heap space is consumed and no code is modified.
+        const size = staticArray.length * staticArray.elementSize;
+        const id = zpLabelIndex++;
+        const loop = `zp_static_init_${id}`;
+        const noCarry = `zp_static_init_nc_${id}`;
+        const noCarrySrc = `zp_static_init_ncs_${id}`;
+        const decDone = `zp_static_init_dec_${id}`;
+        return [
+            `; zp-registers: static array ${staticArray.name} at ${staticArray.label}, ${staticArray.length} elements of ${staticArray.elementSize} byte(s), ${staticArray.initBytes !== undefined ? "copied from init image" : "zero-filled"}, no heap`,
+            `LDA #<${staticArray.label}`,
+            "STA TOS",
+            `LDA #>${staticArray.label}`,
+            "STA TOS+1",
+            ...(staticArray.initLabel !== undefined ? [
+                `LDA #<${staticArray.initLabel}`,
+                "STA NOS",
+                `LDA #>${staticArray.initLabel}`,
+                "STA NOS+1",
+            ] : []),
+            `LDA #<${size}`,
+            "STA R0",
+            `LDA #>${size}`,
+            "STA R0+1",
+            "LDY #0",
+            `${loop}:`,
+            ...(staticArray.initLabel !== undefined
+                ? ["LDA (NOS),Y"] : ["LDA #0"]),
+            "STA (TOS),Y",
+            "INC TOS",
+            `BNE ${noCarry}`,
+            "INC TOS+1",
+            `${noCarry}:`,
+            ...(staticArray.initLabel !== undefined ? [
+                "INC NOS",
+                `BNE ${noCarrySrc}`,
+                "INC NOS+1",
+                `${noCarrySrc}:`,
+            ] : []),
+            "LDA R0",
+            `BNE ${decDone}`,
+            "DEC R0+1",
+            `${decDone}:`,
+            "DEC R0",
+            "LDA R0",
+            "ORA R0+1",
+            `BNE ${loop}`,
+            `LDA #<${staticArray.label}`,
+            `STA ${staticArray.slotAddress}`,
+            `LDA #>${staticArray.label}`,
+            `STA ${staticArray.slotAddress + 1}`,
+            `LDA #<${staticArray.length}`,
+            `STA ${staticArray.slotAddress + 2}`,
+            `LDA #>${staticArray.length}`,
+            `STA ${staticArray.slotAddress + 3}`,
+        ];
+    }
     if (zpFusedAssignments.has(ast)) {
         // Dead index assignment: every read of the variable is a
         // derived-pointer access in this loop, which evaluates
@@ -16408,6 +16674,33 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
     const seqAccess = zpSeqArrayAccess(ast);
     if (seqAccess !== undefined) {
         const { seq, offset } = seqAccess;
+        if (zpSeqAbsoluteY && seq.staticLabel !== undefined) {
+            const label = seq.staticLabel;
+            if (directValue !== undefined) {
+                return [
+                    `; zp-registers: change ${seq.name} static sequential element at ${label}+${offset},Y, value straight from variable slot, STA absolute,Y, no 16-bit stack`,
+                    `LDA ${directValue.address}`,
+                    `STA ${label}+${offset},Y`,
+                    ...(seq.elementSize === 2 ? [
+                        directValue.size === 2 ? `LDA ${directValue.address + 1}` : "LDA #0",
+                        `STA ${label}+${offset + 1},Y`,
+                    ] : []),
+                ];
+            }
+            const literal = zpConstantLiteral(ast.childs[2]);
+            if (literal !== undefined) {
+                return [
+                    `; zp-registers: change ${seq.name} static sequential element at ${label}+${offset},Y, literal value, STA absolute,Y, no 16-bit stack`,
+                    `LDA #${literal & 255}`,
+                    `STA ${label}+${offset},Y`,
+                    ...(seq.elementSize === 2 ? [
+                        `LDA #${(literal >> 8) & 255}`,
+                        `STA ${label}+${offset + 1},Y`,
+                    ] : []),
+                ];
+            }
+            return undefined;
+        }
         if (seq.elementSize === 1) {
             const accumulator = compileByteExprToAccumulator(ast.childs[2]);
             if (accumulator !== undefined) {
@@ -16561,6 +16854,7 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
 // variables read elsewhere keep the plain form.
 type ZpCmpSwap = {
     pointer: string, offset: number, elementSize: number,
+    staticLabel?: string,
     leftAddress: number, rightAddress: number,
     relation: TokenType, readTokens: Set<Token>,
     leftDef: Token, rightDef: Token,
@@ -16579,6 +16873,7 @@ function zpCmpSwapShape(statements: Token[], i: number): ZpCmpSwap | undefined {
     let arrayAddress: number | undefined;
     let elementSize: number | undefined;
     let pointer: string | undefined;
+    let staticLabel: string | undefined;
     for (const statement of assign) {
         if (statement.type !== "set_word" || statement.childs.length !== 1) return undefined;
         const variable = zpScalarVariable(statement);
@@ -16600,8 +16895,10 @@ function zpCmpSwapShape(statements: Token[], i: number): ZpCmpSwap | undefined {
             arrayAddress = array.address;
             elementSize = array.elementSize;
             pointer = seqAccess.seq.pointer;
+            staticLabel = seqAccess.seq.staticLabel;
         } else if (array.address !== arrayAddress
-            || seqAccess.seq.pointer !== pointer) return undefined;
+            || seqAccess.seq.pointer !== pointer
+            || seqAccess.seq.staticLabel !== staticLabel) return undefined;
         // Variable slot disjoint from the array slot.
         if (variable.address < array.address + 4
             && array.address < variable.address + variable.size) return undefined;
@@ -16659,6 +16956,7 @@ function zpCmpSwapShape(statements: Token[], i: number): ZpCmpSwap | undefined {
     if (written.size !== 2) return undefined;
     return {
         pointer: pointer!, offset: left.offset, elementSize: elementSize!,
+        staticLabel,
         leftAddress: left.address, rightAddress: right.address,
         relation, readTokens, leftDef: left.def, rightDef: right.def,
     };
@@ -16705,6 +17003,77 @@ function zpCmpSwapAsm(plan: ZpCmpSwap): Assembly {
     const swapLow = `zp_cmpswap_swap_${id}`;
     const swapHigh = `zp_cmpswap_swaphi_${id}`;
     const comment = `; zp: compare-swap adjacent elements at (${pointer})+${o}, relation ${relation}, right element compared in accumulator, no 16-bit stack`;
+    if (zpSeqAbsoluteY && plan.staticLabel !== undefined) {
+        // Absolute,Y form: Y holds the byte offset of the left
+        // element for the whole group, copy offsets fold into
+        // the label, and no LDY/INY/DEY is emitted at all.
+        const label = plan.staticLabel;
+        const absComment = `; zp: compare-swap adjacent static elements at ${label}+${o},Y, relation ${relation}, right element compared in accumulator, no 16-bit stack`;
+        if (plan.elementSize === 1) {
+            const branches: Assembly =
+                relation === "gt" ? [`BCS ${done}`]
+                : relation === "gteq" ? [`BCC ${swapLow}`, `BEQ ${swapLow}`, `JMP ${done}`]
+                : relation === "lt" ? [`BCC ${done}`, `BEQ ${done}`]
+                : [`BCC ${done}`];
+            return [
+                absComment,
+                `LDA ${label}+${o},Y`,
+                `STA ${plan.leftAddress}`,
+                `LDA ${label}+${o + 1},Y`,
+                `CMP ${plan.leftAddress}`,
+                ...branches,
+                `${swapLow}:`,
+                `STA ${label}+${o},Y`,
+                `LDA ${plan.leftAddress}`,
+                `STA ${label}+${o + 1},Y`,
+                `${done}:`,
+            ];
+        }
+        const highBranches: Assembly =
+            relation === "gt" || relation === "gteq"
+                ? [`BCC ${swapHigh}`, `BNE ${done}`]
+                : [`BCC ${done}`, `BNE ${swapHigh}`];
+        const lowBranches: Assembly =
+            relation === "gt" ? [`BCS ${done}`]
+            : relation === "gteq" ? [`BCC ${swapLow}`, `BEQ ${swapLow}`, `JMP ${done}`]
+            : relation === "lt" ? [`BCC ${done}`, `BEQ ${done}`]
+            : [`BCC ${done}`];
+        return [
+            absComment,
+            `LDA ${label}+${o + 1},Y`,
+            `STA ${plan.leftAddress + 1}`,
+            `LDA ${label}+${o + 3},Y`,
+            `CMP ${plan.leftAddress + 1}`,
+            ...highBranches,
+            `LDA ${label}+${o},Y`,
+            `STA ${plan.leftAddress}`,
+            `LDA ${label}+${o + 2},Y`,
+            `CMP ${plan.leftAddress}`,
+            ...lowBranches,
+            `${swapLow}:`,
+            `STA ${label}+${o},Y`,
+            `LDA ${label}+${o + 3},Y`,
+            `STA ${label}+${o + 1},Y`,
+            `LDA ${plan.leftAddress}`,
+            `STA ${label}+${o + 2},Y`,
+            `LDA ${plan.leftAddress + 1}`,
+            `STA ${label}+${o + 3},Y`,
+            `JMP ${done}`,
+            `${swapHigh}:`,
+            `STA ${plan.rightAddress + 1}`,
+            `LDA ${label}+${o},Y`,
+            `STA ${plan.leftAddress}`,
+            `LDA ${label}+${o + 2},Y`,
+            `STA ${label}+${o},Y`,
+            `LDA ${plan.rightAddress + 1}`,
+            `STA ${label}+${o + 1},Y`,
+            `LDA ${plan.leftAddress}`,
+            `STA ${label}+${o + 2},Y`,
+            `LDA ${plan.leftAddress + 1}`,
+            `STA ${label}+${o + 3},Y`,
+            `${done}:`,
+        ];
+    }
     if (plan.elementSize === 1) {
         // A = right, CMP left: carry clear means left > right,
         // zero means equal, carry set and nonzero left < right.
@@ -17399,6 +17768,7 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
     type Candidate = {
         name: string, names: Set<string>, address: number, elementSize: number,
         accesses: Map<Token, number>, maxConstant: number, disqualified: boolean,
+        staticLabel?: string, staticLength?: number, staticMixed?: boolean,
     };
     const candidates = new Map<number, Candidate>();
     const accessArrayTokens = new Set<Token>();
@@ -17417,6 +17787,18 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                     candidates.set(array.address, candidate);
                 }
                 candidate.names.add(token.childs[0].txt);
+                const staticEntry = zpStaticByDef.get(array.defToken);
+                if (staticEntry !== undefined
+                    && staticEntry.slotAddress === array.address) {
+                    if (candidate.staticLabel === undefined) {
+                        candidate.staticLabel = staticEntry.label;
+                        candidate.staticLength = staticEntry.length;
+                    } else if (candidate.staticLabel !== staticEntry.label) {
+                        candidate.staticMixed = true;
+                    }
+                } else if (candidate.staticLabel !== undefined) {
+                    candidate.staticMixed = true;
+                }
                 if (candidate.elementSize !== array.elementSize) {
                     candidate.disqualified = true;
                 }
@@ -17486,6 +17868,8 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                 elementSize: candidate.elementSize,
                 pointer: `ZPC${zpBaseCacheSlotsUsed + (slotsAvailable - freeSlots)}`,
                 factor, accesses: candidate.accesses, restoreBase: false,
+                staticLabel: candidate.staticMixed ? undefined : candidate.staticLabel,
+                staticLength: candidate.staticMixed ? undefined : candidate.staticLength,
             });
             freeSlots--;
         } else if (cachedBase !== undefined) {
@@ -17497,6 +17881,8 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                 name: candidate.name, address: candidate.address,
                 elementSize: candidate.elementSize, pointer: cachedBase,
                 factor, accesses: candidate.accesses, restoreBase: true,
+                staticLabel: candidate.staticMixed ? undefined : candidate.staticLabel,
+                staticLength: candidate.staticMixed ? undefined : candidate.staticLength,
             });
         }
     }
@@ -17565,6 +17951,20 @@ function zpSeqEntryAsm(seqArrays: ZpSeqArray[], indexName: string,
 
 function compileIncZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "inc" || ast.childs.length !== 1) return undefined;
+    if (zpSeqAbsoluteY && zpSeqIndexInc !== undefined
+        && zpUnwrapExpr(ast.childs[0]).txt === zpSeqIndexInc.name) {
+        // Y holds the byte offset: group copies fold the inc
+        // into the copy offset and the group advance, the
+        // remainder steps Y by one element.
+        if (!zpSeqRemainder) {
+            return [`; zp: inc loop index ${zpSeqIndexInc.name} absorbed into absolute,Y group offset`];
+        }
+        const size = zpSeqArrays[0]?.elementSize ?? 1;
+        return [
+            `; zp: inc loop index ${zpSeqIndexInc.name} steps Y by one element`,
+            ...Array.from({ length: size }, () => "INY"),
+        ];
+    }
     const seq = zpSeqPtrs.find((candidate) => candidate.incToken === ast);
     if (seq !== undefined && zpSeqCopyOffset !== undefined && !zpSeqRemainder) {
         if (zpSeqCopyOffset < seq.factor - 1) {
@@ -17824,6 +18224,174 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 `STX ${xPlan.address}`,
                 `zp_end_rem_${id}:`,
             );
+            // Absolute,Y form for static sequential arrays:
+            // Y holds the byte offset of the current element
+            // from the fixed label for the whole loop, copy
+            // offsets fold into the label, and accesses are
+            // LDA/STA label+offset,Y with no LDY/INY per
+            // access and no pointer advance. It needs a byte
+            // index dead in the body, every sequential array
+            // static with a byte-sized span, one element size,
+            // and a body that cannot clobber Y (compare-swap
+            // patterns, sequential at assignments, sequential
+            // changes with a direct or literal value, the
+            // index inc). A variable bound is checked at
+            // entry against the largest limit whose byte
+            // offsets fit and which stays inside the static
+            // region; past it, and only then, the plain
+            // counted form above runs instead, so the general
+            // case keeps its exact semantics. An index at or
+            // past the limit leaves the slot untouched.
+            const absSize = seqArrays[0]?.elementSize;
+            const absMaxConstant = Math.max(0,
+                ...seqArrays.flatMap((seq) => [...seq.accesses.values()]));
+            const absMaxLimit = absSize === undefined ? 0 : Math.min(
+                Math.floor(255 / absSize),
+                Math.floor(256 / absSize) - absMaxConstant,
+                ...seqArrays.map((seq) => (seq.staticLength ?? 0) - absMaxConstant));
+            let absOk = indexDead && seqPtrs.length === 0
+                && seqArrays.length > 0
+                && unroll.varToken.out === "byte"
+                && seqArrays.every((seq) => seq.staticLabel !== undefined
+                    && seq.elementSize === absSize
+                    && (seq.staticLength ?? 0) * absSize! <= 256)
+                && absMaxLimit >= 1
+                && (unroll.limit === undefined || unroll.limit <= absMaxLimit);
+            if (absOk) {
+                zpSeqCopyOffset = 0;
+                const statements = ast.childs[1].childs;
+                for (let i = 0; i < statements.length && absOk; i++) {
+                    const statement = statements[i];
+                    if (statement.type === "inc") continue;
+                    if (zpCmpSwapPlan(statements, i) !== undefined) {
+                        i += 2;
+                        continue;
+                    }
+                    if (statement.type === "set_word" && statement.childs.length === 1) {
+                        const at = zpUnwrapExpr(statement.childs[0]);
+                        if (at.type !== "at" || zpSeqArrayAccess(at) === undefined
+                            || zpScalarVariable(statement) === undefined) absOk = false;
+                        continue;
+                    }
+                    if (statement.type === "change" && statement.childs.length === 3
+                        && zpSeqArrayAccess(statement) !== undefined) {
+                        const value = zpUnwrapExpr(statement.childs[2]);
+                        if (zpScalarVariable(value) === undefined
+                            && zpConstantLiteral(value) === undefined) absOk = false;
+                        continue;
+                    }
+                    absOk = false;
+                }
+                zpSeqCopyOffset = undefined;
+            }
+            if (absOk) {
+                const size = absSize!;
+                const plainLabel = `zp_abs_plain_${id}`;
+                const doneLabel = `zp_abs_done_${id}`;
+                const absStart = `zp_abs_start_${id}`;
+                const absBody = `zp_abs_body_${id}`;
+                const absRem = `zp_abs_rem_${id}`;
+                const absRemBody = `zp_abs_rembody_${id}`;
+                const absStore = `zp_abs_store_${id}`;
+                const scale = size === 2 ? ["ASL"] : [];
+                const absAsm: Assembly = [
+                    `; zp-registers: while ${xPlan.name} < ${unroll.limit ?? unroll.limitToken!.txt} unrolled by ${unroll.factor}, static sequential absolute,Y with byte offset in Y, remainder loop after`,
+                ];
+                if (limitAddress !== undefined) {
+                    absAsm.push(
+                        `LDA ${limitAddress}`,
+                        `CMP #${absMaxLimit + 1}`,
+                        `BCC zp_abs_ok1_${id}`,
+                        `JMP ${plainLabel}`,
+                        `zp_abs_ok1_${id}:`,
+                        `LDA ${xPlan.address}`,
+                        `CMP ${limitAddress}`,
+                        `BCC zp_abs_ok2_${id}`,
+                        `JMP ${doneLabel}`,
+                        `zp_abs_ok2_${id}:`,
+                        `LDA ${limitAddress}`,
+                        ...scale,
+                        "STA TOS",
+                        `LDA ${limitAddress}`,
+                        `CMP #${unroll.factor}`,
+                        `BCS zp_abs_guard_${id}`,
+                        "LDA #0",
+                        "STA NOS",
+                        `JMP zp_abs_entry_${id}`,
+                        `zp_abs_guard_${id}:`,
+                        "SEC",
+                        `LDA ${limitAddress}`,
+                        `SBC #${unroll.factor - 1}`,
+                        ...scale,
+                        "STA NOS",
+                        `zp_abs_entry_${id}:`,
+                    );
+                } else {
+                    absAsm.push(
+                        `LDA ${xPlan.address}`,
+                        `CMP #${unroll.limit}`,
+                        `BCC zp_abs_ok2_${id}`,
+                        `JMP ${doneLabel}`,
+                        `zp_abs_ok2_${id}:`,
+                    );
+                }
+                absAsm.push(
+                    ...(size === 2
+                        ? [`LDA ${xPlan.address}`, "ASL", "TAY"]
+                        : [`LDY ${xPlan.address}`]),
+                    `${absStart}:`,
+                    limitAddress !== undefined
+                        ? "CPY NOS"
+                        : `CPY #${unroll.limit! >= unroll.factor
+                            ? (unroll.limit! - (unroll.factor - 1)) * size : 0}`,
+                    `BCC ${absBody}`,
+                    `JMP ${absRem}`,
+                    `${absBody}:`,
+                );
+                zpSeqAbsoluteY = true;
+                zpSeqRemainder = false;
+                for (let i = 0; i < unroll.factor; i++) {
+                    zpSeqCopyOffset = i;
+                    absAsm.push(...compile(vocabulary, ast.childs[1], target));
+                }
+                zpSeqCopyOffset = 0;
+                zpSeqRemainder = true;
+                const absRemAsm = compile(vocabulary, ast.childs[1], target);
+                zpSeqCopyOffset = undefined;
+                zpSeqRemainder = false;
+                zpSeqAbsoluteY = false;
+                absAsm.push(
+                    "TYA",
+                    "CLC",
+                    `ADC #${unroll.factor * size}`,
+                    "TAY",
+                    `JMP ${absStart}`,
+                    `${absRem}:`,
+                    limitAddress !== undefined
+                        ? "CPY TOS" : `CPY #${unroll.limit! * size}`,
+                    `BCC ${absRemBody}`,
+                    `JMP ${absStore}`,
+                    `${absRemBody}:`,
+                    ...absRemAsm,
+                    `JMP ${absRem}`,
+                    `${absStore}:`,
+                    "TYA",
+                    ...(size === 2 ? ["LSR"] : []),
+                    `STA ${xPlan.address}`,
+                    `JMP ${doneLabel}`,
+                    `${plainLabel}:`,
+                    ...ret,
+                    `${doneLabel}:`,
+                );
+                zpSeqPtrs = [];
+                zpSeqArrays = [];
+                zpSeqIndexInc = undefined;
+                zpBaseCacheSlotsUsed -= seqSlotsUsed;
+                if (countdownSlotAllocated) zpBaseCacheSlotsUsed--;
+                if (guardSlot !== undefined) zpBaseCacheSlotsUsed--;
+                zpXIndex = undefined;
+                return absAsm;
+            }
             zpSeqPtrs = [];
             zpSeqArrays = [];
             zpSeqIndexInc = undefined;
@@ -20270,6 +20838,7 @@ async function main() {
         if (zpRegistersEnabled && target === "c64") {
             allocateHotVariables(analysis);
             analyzeZpByteRanges(astProgram);
+            analyzeZpStaticArrays(astProgram);
         }
         if (allocReportEnabled) printAllocReport(analysis);
     }
@@ -20387,6 +20956,10 @@ function resetCompilerState() {
     zpFusedAssignments = new Set();
     zpFusedIndexExpr = new Map();
     zpDerivedReusedArrays = new Set();
+    zpStaticArrays = [];
+    zpStaticByAssignment = new Map();
+    zpStaticByDef = new Map();
+    zpSeqAbsoluteY = false;
     foreachLabelIndex = 0;
     labelIndex = 0;
     stringTable = [];
@@ -20457,6 +21030,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             const analysis = analyzeAllocation(astProgram, target);
             allocateHotVariables(analysis);
             analyzeZpByteRanges(astProgram);
+            analyzeZpStaticArrays(astProgram);
             prepareZpFunctionCalls(astProgram);
         }
         progressNodesCompiled = 0;

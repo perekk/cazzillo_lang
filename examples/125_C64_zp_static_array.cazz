@@ -1,0 +1,66 @@
+; Zero-page register backend: static array storage. An array
+; variable of compile-time known length that never escapes
+; (every read is at/change/foreach/length, every assignment
+; creates the same length) gets a fixed-address region instead
+; of arena heap space under --zp-registers: sized arrays are
+; zero-filled at assignment, literal arrays are copied from a
+; ROM init image, and the pair slot holds label+length so all
+; access forms keep working. An array that escapes (here:
+; assigned to another variable) keeps heap allocation.
+; Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/125_C64_zp_static_array.cazz --zp-registers
+
+include "lib/std.cazz"
+
+; sized Number array, written and read back (zero-filled
+; under --zp-registers; heap elements are uninitialised in
+; the classic path, so the example does not read before
+; writing)
+'tab array 10 Number
+'i 0
+'sum 0
+i: 0
+while i < 10 [
+  change tab i [i * i]
+  inc i
+]
+sum: 0
+foreach tab '_' 'v' [
+  sum: sum + v
+]
+print sum
+print tab #
+
+; literal byte array from the init image, mutated, then the
+; assignment re-run re-initialises it
+'bt byte-array '[10 20 30 40]
+print bt at [1 !<]
+change bt [1 !<] [99 !<]
+print bt at [1 !<]
+bt: array [10 !< 20 !< 30 !< 40 !<]
+print bt at [1 !<]
+
+; two static arrays do not overlap
+'aa array 4 Number
+'bb array 4 Number
+change aa 0 111
+change bb 0 222
+print aa at 0
+print bb at 0
+
+; big static array, index past 256 stays correct
+'big array 300 Number
+change big 299 12345
+change big 0 7
+print big at 299
+print big at 0
+print big #
+
+; escaping array: assigned to another variable, heap path
+'esc array 3 Number
+change esc 0 42
+change esc 1 43
+'alias esc
+print alias at 1
+change alias 1 44
+print esc at 1
