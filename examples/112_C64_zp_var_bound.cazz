@@ -1,0 +1,70 @@
+; Zero-page register backend: counted loop with a variable byte
+; bound, while i < n. The guard value n - 3 lives in a reserved
+; ZPC slot, the remainder loop compares CPX n, and n < 4 goes
+; straight to the remainder. Assigning n in the body or a call
+; in the body keeps the general loop. Same output classic and
+; --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/112_C64_zp_var_bound.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'n 5 !<
+'i 0
+'sum 0
+'calls 0
+
+'bump :[calls: calls + 1]
+
+; n = 5: sum 0+1+2+3+4 = 10, i ends at 5
+i: 0
+sum: 0
+while i < n [
+  sum: sum + i
+  inc i
+]
+print sum
+print i
+
+; n = 3, below the unroll factor: remainder only, sum 3, i 3
+n: 3 !<
+i: 0
+sum: 0
+while i < n [
+  sum: sum + i
+  inc i
+]
+print sum
+print i
+
+; n = 0: body never runs, i keeps its value 2
+n: 0 !<
+i: 2
+while i < n [
+  inc i
+]
+print i
+
+; assigning n in the body excludes the transform; n wraps
+; 255 -> 0 and the loop stops: sum 0..250 = 31375, i 251
+n: 5 !<
+i: 0
+sum: 0
+while i < n [
+  sum: sum + i
+  n: n + 1 !<
+  inc i
+]
+print sum
+print i
+
+; call in the body excludes the X form: sum 10, calls 5
+n: 5 !<
+i: 0
+sum: 0
+while i < n [
+  bump
+  sum: sum + i
+  inc i
+]
+print sum
+print calls

@@ -575,5 +575,17 @@
     "source": "examples/111_C64_zp_foreach_counted.cazz",
     "zpRegisters": false,
     "expectScreen": ["200", "3", "100", "100", "6"]
+  },
+  {
+    "name": "112-zp-var-bound",
+    "source": "examples/112_C64_zp_var_bound.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "5", "3", "3", "2", "31375", "251", "10", "5"]
+  },
+  {
+    "name": "112-classic-stack-var-bound",
+    "source": "examples/112_C64_zp_var_bound.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "5", "3", "3", "2", "31375", "251", "10", "5"]
   }
 ]

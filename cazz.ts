@@ -16370,7 +16370,7 @@ function compileZpBoolBranch(condition: Token, body: string, end: string): Assem
 // starting value and trip count behave exactly as the plain
 // loop. What is saved is three of four condition tests and loop
 // jumps, which is the plasma inner loop's overhead shape.
-function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: number } | undefined {
+function zpUnrollPlan(ast: Token): { varToken: Token, limit?: number, limitToken?: Token, factor: number } | undefined {
     if (ast.type !== "while" || ast.childs.length !== 2) return undefined;
     const condition = ast.childs[0];
     if ((condition.type !== "lt" && condition.type !== "lteq")
@@ -16395,8 +16395,25 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: num
     const limit = bound === undefined ? undefined
         : condition.type === "lteq" ? bound + 1 : bound;
     const factor = 4;
-    if (limit === undefined || limit <= factor) return undefined;
-    if (varToken.out === "byte" && limit > 255) return undefined;
+    // Variable bound: while i < n with n a byte variable in a
+    // zero-page slot. Only the X form handles it (guard slot
+    // holds n - 3, remainder compares CPX n); the body must not
+    // assign n. <= is excluded: n + 1 can be 256.
+    let limitToken: Token | undefined;
+    if (limit === undefined && condition.type === "lt") {
+        let boundToken = condition.childs[1];
+        while ((boundToken.type === "block" || boundToken.type === "group")
+            && boundToken.childs.length === 1) {
+            boundToken = boundToken.childs[0];
+        }
+        if (boundToken.out === "byte" && zpDirectScalar(boundToken) !== undefined
+            && boundToken.txt !== varToken.txt) {
+            limitToken = boundToken;
+        }
+    }
+    if (limit === undefined && limitToken === undefined) return undefined;
+    if (limit !== undefined && limit <= factor) return undefined;
+    if (varToken.out === "byte" && limit !== undefined && limit > 255) return undefined;
     const body = ast.childs[1];
     if (body.type !== "block" || body.childs.length === 0 || body.childs.length > 8) return undefined;
     const last = body.childs[body.childs.length - 1];
@@ -16415,11 +16432,16 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: num
             ok = false;
             return;
         }
+        if (limitToken !== undefined && (token.type === "set_word" || token.type === "inc")
+            && (token.txt === limitToken.txt || token.childs[0]?.txt === limitToken.txt)) {
+            ok = false;
+            return;
+        }
         for (const child of token.childs) scan(child, false);
     };
     body.childs.forEach((child, i) => scan(child, i === body.childs.length - 1));
     if (!ok) return undefined;
-    return { varToken, limit, factor };
+    return { varToken, limit, limitToken, factor };
 }
 
 // Loop index in X: a counted loop the unroller already accepts
@@ -16436,9 +16458,14 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: num
 // back after the loop. One X, one loop: an enclosing X loop
 // already excludes nested loops through the unroll plan, and
 // zpXIndex being set excludes a second claim.
-function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit: number, factor: number }):
+function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit?: number, limitToken?: Token, factor: number }):
     { address: number, name: string } | undefined {
-    if (zpXIndex !== undefined || unroll.limit > 255) return undefined;
+    if (zpXIndex !== undefined) return undefined;
+    if (unroll.limit !== undefined && unroll.limit > 255) return undefined;
+    // Variable bound needs a free ZPC slot for the guard value.
+    if (unroll.limitToken !== undefined && zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) {
+        return undefined;
+    }
     const variable = zpScalarVariable(unroll.varToken);
     if (variable === undefined) return undefined;
     const body = ast.childs[1];
@@ -16468,6 +16495,22 @@ function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit: number, fact
         }
         if (token.type === "poke" && token.childs.length === 2
             && zpConstantLiteral(token.childs[0]) === variable.address) ok = false;
+        if (unroll.limitToken !== undefined) {
+            const limitAddress = zpDirectScalar(unroll.limitToken)!.address;
+            if (token.type === "word" && token.txt !== unroll.limitToken.txt) {
+                const scalar = zpScalarVariable(token);
+                if (scalar !== undefined && scalar.address === limitAddress) ok = false;
+                const array = zpArrayVariable(token);
+                if (array !== undefined && array.address === limitAddress) ok = false;
+            }
+            if ((token.type === "set_word" || token.type === "lit_word")
+                && token.txt !== unroll.limitToken.txt) {
+                const scalar = zpScalarVariable(token);
+                if (scalar !== undefined && scalar.address === limitAddress) ok = false;
+            }
+            if (token.type === "poke" && token.childs.length === 2
+                && zpConstantLiteral(token.childs[0]) === limitAddress) ok = false;
+        }
         for (const child of token.childs) scan(child);
     };
     scan(body);
@@ -16498,7 +16541,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
     if (unroll !== undefined) {
         const remStart = `zp_loop_rem_${id}`;
         const remBody = `zp_body_rem_${id}`;
-        const guard = unroll.limit - (unroll.factor - 1);
+        const guard = unroll.limit === undefined ? 0 : unroll.limit - (unroll.factor - 1);
         const xPlan = zpXIndexPlan(ast, unroll);
         if (xPlan !== undefined) {
             // Index in X: load once, CPX guard and remainder,
@@ -16506,8 +16549,12 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             // end. A number index first proves its high byte
             // zero; otherwise the loop cannot run (limit <=
             // 255) and the slot must stay untouched.
+            const limitAddress = unroll.limitToken !== undefined
+                ? zpDirectScalar(unroll.limitToken)!.address : undefined;
+            const guardSlot = limitAddress !== undefined
+                ? `ZPC${zpBaseCacheSlotsUsed}` : undefined;
             const ret: Assembly = [
-                `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} unrolled by ${unroll.factor}, index in X, remainder loop after`,
+                `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit ?? unroll.limitToken!.txt} unrolled by ${unroll.factor}, index in X, remainder loop after`,
                 ...(unroll.varToken.out === "byte" ? [] : [
                     `LDA ${xPlan.address + 1}`,
                     `BEQ zp_xindex_ok_${id}`,
@@ -16515,13 +16562,27 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     `zp_xindex_ok_${id}:`,
                 ]),
                 `LDX ${xPlan.address}`,
+                ...(limitAddress !== undefined && guardSlot !== undefined ? [
+                    // Guard value n - 3 in a reserved ZPC slot;
+                    // n < 4 goes straight to the remainder loop.
+                    `LDA ${limitAddress}`,
+                    `CMP #${unroll.factor}`,
+                    `BCC zp_varbound_rem_${id}`,
+                    "SEC",
+                    `SBC #${unroll.factor - 1}`,
+                    `STA ${guardSlot}`,
+                    `JMP ${start}`,
+                    `zp_varbound_rem_${id}:`,
+                    `JMP ${end}`,
+                ] : []),
                 `${start}:`,
-                `CPX #${guard}`,
+                guardSlot !== undefined ? `CPX ${guardSlot}` : `CPX #${guard}`,
                 `BCC ${body}`,
                 `JMP ${end}`,
                 `${body}:`,
             ];
             zpXIndex = xPlan;
+            if (guardSlot !== undefined) zpBaseCacheSlotsUsed++;
             for (let i = 0; i < unroll.factor; i++) {
                 ret.push(...compile(vocabulary, ast.childs[1], target));
             }
@@ -16529,7 +16590,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 `JMP ${start}`,
                 `${end}:`,
                 `${remStart}:`,
-                `CPX #${unroll.limit}`,
+                limitAddress !== undefined ? `CPX ${limitAddress}` : `CPX #${unroll.limit}`,
                 `BCC ${remBody}`,
                 `JMP zp_xindex_store_${id}`,
                 `${remBody}:`,
@@ -16539,9 +16600,14 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 `STX ${xPlan.address}`,
                 `zp_end_rem_${id}:`,
             );
+            if (guardSlot !== undefined) zpBaseCacheSlotsUsed--;
             zpXIndex = undefined;
             return ret;
         }
+        if (unroll.limit === undefined) {
+            // Variable bound only the X form handles; fall
+            // through to the plain register while below.
+        } else {
         const guardVar = zpDirectScalar(unroll.varToken);
         const ret: Assembly = [
             `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} unrolled by ${unroll.factor}, remainder loop after`,
@@ -16588,6 +16654,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             `zp_end_rem_${id}:`,
         );
         return ret;
+        }
     }
     const ret: Assembly = [
         `; zp-registers: ${ast.txt} condition in registers, no 16-bit stack`,
