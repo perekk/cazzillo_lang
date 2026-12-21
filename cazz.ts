@@ -7562,7 +7562,6 @@ function createVocabulary(): Vocabulary {
                         "HEAPSAVE DS 4 ; USED IN COPYSTRING",
                         "AUXMUL DS 2",
                         //"HEAPTOP DS 2",
-                        "TEST_UPPER_BIT: BYTE $80",
                         // Zero-page EQU definitions live in the prelude
                         // (ZP_EQU_DEFINITIONS), before first use.
 
@@ -7936,132 +7935,6 @@ function createVocabulary(): Vocabulary {
                         "STA STACKBASE + 3,X",
                         "LDA STACKBASE + 2,X",
                         "STA STACKBASE + 4,X",
-                        "INX",
-                        "INX",
-                        "RTS",
-
-
-                        // https://www.ahl27.com/posts/2023/01/SIXTH-div/
-                        // MAX ITERATIONS IS 16 = 0X10, SINCE WE HAVE 16 BIT NUMBERS
-                        "DIV16WITHMOD_OLD:",
-                        "LDX SP16",
-                        "LDY #$10",
-                        // ADD TWO SPACES ON STACK
-                        "DEX",
-                        "DEX",
-                        "DEX",
-                        "DEX",
-
-                        "LDA #0",
-                        "STA STACKBASE + 1,X", // REMAINDER
-                        "STA STACKBASE + 2,X",
-                        "STA STACKBASE + 3,X", // QUOTIENT
-                        "STA STACKBASE + 4,X",
-                        // +5 - 6 IS DENOMINATOR",
-                        // +7 - 8 IS NUMERATOR",
-
-                        // SET UP THE NUMERATOR
-                        "LDA #0",
-                        "ORA STACKBASE + 8,X",
-                        "ORA STACKBASE + 7,X",
-                        "BEQ EARLYEXIT",
-
-                        // CHECKING IS DENOMINATOR IS ZERO(IF SO WE'LL JUST STORE ZEROS)",
-                        "LDA #0",
-                        "ORA STACKBASE + 6,X",
-                        "ORA STACKBASE + 5,X",
-                        "BNE DIVMODLOOP1",
-
-                        "EARLYEXIT:",
-                        // NUMERATOR OR DENOMINATOR ARE ZERO, JUST RETURN
-                        "LDA #0",
-                        "STA STACKBASE + 6,X",
-                        "STA STACKBASE + 5,X",
-                        "INX",
-                        "INX",
-                        "INX",
-                        "INX",
-                        "RTS",
-
-                        // TRIM DOWN TO LEADING BIT
-                        "DIVMODLOOP1:",
-                        "LDA STACKBASE + 8,X",
-                        "BIT TEST_UPPER_BIT",
-                        "BNE END",
-                        "CLC",
-                        "ASL STACKBASE + 7,X",
-                        "ROL STACKBASE + 8,X",
-                        "DEY",
-                        "JMP DIVMODLOOP1",
-                        "END:",
-
-                        // MAIN DIVISION LOOP
-                        // LEFT - SHIFT THE REMAINDER
-                        "DIVMODLOOP2:",
-                        "CLC",
-                        "ASL STACKBASE + 1,X",
-                        "ROL STACKBASE + 2,X",
-
-                        // LEFT - SHIFT THE QUOTIENT
-                        "CLC",
-                        "ASL STACKBASE + 3,X",
-                        "ROL STACKBASE + 4,X",
-
-                        // SET LEAST SIGNIFICANT BIT TO BIT I OF NUMERATOR
-                        "CLC",
-                        "ASL STACKBASE + 7,X",
-                        "ROL STACKBASE + 8,X",
-                        "LDA STACKBASE + 1,X",
-                        "ADC #0",
-                        "STA STACKBASE + 1,X",
-                        "LDA STACKBASE + 2,X",
-                        "ADC #0",
-                        "STA STACKBASE + 2,X",
-
-                        // COMPARE REMAINDER TO DENOMINATOR
-                        // UPPER BYTE(STACKBASE + 2 IS ALREADY IN A)
-                        "CMP STACKBASE + 6,X",
-                        "BMI SKIP",                     // IF R < D, SKIP TO NEXT ITERATION ",
-                        "BNE SUBTRACT",                 // IF R > D, WE CAN SKIP COMPARING LOWER BYTE",
-                        // IF R = D, WE HAVE TO CHECK THE LOWER BYTE",
-
-                        // LOWER BYTE
-                        "LDA STACKBASE + 1,X",
-                        "CMP STACKBASE + 5,X",
-                        "BMI SKIP",
-
-                        // SUBTRACT DENOMINATOR FROM REMAINDER
-                        // SUBTRACT LOWER BYTE
-                        "SUBTRACT:",
-                        "SEC",
-                        "LDA STACKBASE + 1,X",
-                        "SBC STACKBASE + 5,X",
-                        "STA STACKBASE + 1,X",
-
-                        // SUBTRACT UPPER BYTE
-                        "LDA STACKBASE + 2,X",
-                        "SBC STACKBASE + 6,X",
-                        "STA STACKBASE + 2,X",
-
-                        // ADD ONE TO QUOTIENT
-                        "INC STACKBASE + 3,X",
-                        "SKIP:",
-                        "DEY",
-                        "BEQ EXIT",
-                        "JMP DIVMODLOOP2",
-
-                        // CLEANUP
-                        "EXIT:",
-                        "LDA STACKBASE + 1,X",
-                        "STA STACKBASE + 5,X",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKBASE + 6,X",
-                        "LDA STACKBASE + 3,X",
-                        "STA STACKBASE + 7,X",
-                        "LDA STACKBASE + 4,X",
-                        "STA STACKBASE + 8,X",
-                        "INX",
-                        "INX",
                         "INX",
                         "INX",
                         "RTS",
@@ -12973,10 +12846,10 @@ function typeCheck(token: Token, vocabulary: Vocabulary) {
 // definitions in lib/runtime.cazz now.
 const FIXED_RUNTIME_LABELS = new Set([
     "END_PRG", "HEAPSTART", "BCD", "ASCIIBCD", "HEAPSAVE", "AUXMUL",
-    "TEST_UPPER_BIT", "COPYMEM2", "INITSTACK", "PUSH16", "POP16",
+    "COPYMEM2", "INITSTACK", "PUSH16", "POP16",
     "DUP16", "SWAP16", "ADD16", "SUB16", "CTX_INITSTACK", "CLS",
     "BINBCD16", "BOOL2STR", "NUM2STR", "MUL16", "DIV16WITHMOD",
-    "DIV16WITHMOD_OLD", "DIV16", "MOD16", "PUSHHEAP8", "PUSHHEAP16",
+    "DIV16", "MOD16", "PUSHHEAP8", "PUSHHEAP16",
 ]);
 
 // The definition spec behind a lit_word definition token, when
