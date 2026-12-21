@@ -1019,5 +1019,17 @@
     "source": "examples/148_C64_asm_macro.cazz",
     "zpRegisters": false,
     "expectScreen": ["65", "42", "42", "1", "3", "DONE"]
+  },
+  {
+    "name": "149-zp-const-propagation",
+    "source": "examples/149_C64_const_propagation.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["cfg-on", "10", "780", "44 200", "5 10", "2", "1", "20", "10", "1 2", "6", "3", "4", "end"]
+  },
+  {
+    "name": "149-classic-stack-const-propagation",
+    "source": "examples/149_C64_const_propagation.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["cfg-on", "10", "780", "44 200", "5 10", "2", "1", "20", "10", "1 2", "6", "3", "4", "end"]
   }
 ]

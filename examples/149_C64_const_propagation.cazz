@@ -1,0 +1,74 @@
+; optimize() step C2: constant propagation for scalar
+; definitions. A number/byte/bool definition with a
+; literal initializer that is never assigned, incremented
+; or address-taken has every read replaced by the literal
+; (type preserved: a byte constant stays byte), and the
+; definition is then removed as unused. Iterated with
+; refolding and step C1 dead-branch elimination, so a
+; configuration definition collapses its branches and a
+; width definition becomes a literal loop bound. A
+; reassigned or incremented definition is not propagated.
+; Same output classic, --zp-registers and simulator.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/149_C64_const_propagation.cazz --zp-registers
+
+include "lib/core.cazz"
+
+; configuration definitions choosing variants
+'cfg true
+'dbg false
+if cfg [print "cfg-on"]
+if dbg [print "dead-dbg"]
+print either cfg [10] [20]
+while dbg [print "dead-while"]
+
+; width definition as array size and loop bound
+'width 40
+'arr array width Byte
+'i 0 !<
+'sum 0
+while i < width !< [
+  change arr i i
+  sum: sum + [arr at i] !n
+  inc i
+]
+print sum
+
+; byte constant stays byte: 200 + 100 wraps to 44
+'bb 200 !<
+prin [bb + 100] !n prin " " print bb !n
+
+; chain: b folds once a propagates, then b and c propagate
+'a 2
+'b a + 3
+'c b * 2
+prin b prin " " print c
+
+; shadowing by spec: inner and function-local s/g are
+; different definitions from the globals
+'s 1
+[ 's 2 print s ]
+print s
+'g 10
+'f :[ 'g 20 g ]
+print f
+print g
+
+; reassigned and incremented definitions stay variables
+'r 1
+prin r prin " "
+r: 2
+print r
+'n 5
+inc n
+print n
+
+; assignment in a branch proven dead does not block:
+; the branch could never run
+'d 3
+if false [d: 9]
+print d
+'e 4
+if dbg [e: 9 print "dead-e"]
+print e
+
+print "end"

@@ -13455,20 +13455,22 @@ function constBoolCondition(token: Token): boolean | undefined {
     }
 }
 
-function eliminateDeadBranches(ast: Token) {
+function eliminateDeadBranches(ast: Token): boolean {
     // Quoted code is data, struct records are declarations:
     // neither is a statement sequence to rewrite.
-    if (ast.type === "word_block" || ast.type === "record") return;
+    if (ast.type === "word_block" || ast.type === "record") return false;
+    let changed = false;
     for (let i = 0; i < ast.childs.length; i++) {
         const child = ast.childs[i];
         // Bottom-up, so a nested constant either inside a
         // condition collapses before the condition is read,
         // and nested dead branches inside the live branch
         // are already gone.
-        eliminateDeadBranches(child);
+        if (eliminateDeadBranches(child)) changed = true;
         if (child.type === "if" && child.childs.length === 2) {
             const condition = constBoolCondition(child.childs[0]);
             if (condition === undefined) continue;
+            changed = true;
             if (condition) {
                 // The live block runs inline, keeping its
                 // context and the definitions inside it.
@@ -13481,12 +13483,14 @@ function eliminateDeadBranches(ast: Token) {
             // while true is a legitimate infinite loop and
             // stays; only while false is dead.
             if (constBoolCondition(child.childs[0]) === false) {
+                changed = true;
                 ast.childs.splice(i, 1);
                 i--;
             }
         } else if (child.type === "either" && child.childs.length === 3) {
             const condition = constBoolCondition(child.childs[0]);
             if (condition === undefined) continue;
+            changed = true;
             const branch = child.childs[condition ? 1 : 2];
             // A single-statement branch unwraps to the value
             // itself (splice group included); a branch with
@@ -13502,6 +13506,225 @@ function eliminateDeadBranches(ast: Token) {
                 : undefined;
             ast.childs[i] = single !== undefined && single.type !== "group" ? single : branch;
         }
+    }
+    return changed;
+}
+
+// Step C2: constant propagation for scalar definitions,
+// in the same second pass as C1. A definition whose
+// initializer is a number/byte/bool literal and which is
+// never assigned, incremented or address-taken anywhere
+// in the program has every read replaced by the literal,
+// preserving the type exactly (a byte constant stays a
+// byte literal); checkForUnusedCode then removes the
+// definition and its storage. This is what makes C1
+// fire on configuration definitions: 'cfg true followed
+// by if cfg collapses, and 'width 40 used as a loop
+// bound becomes the literal bound the zp counted and
+// sequential forms recognise. Strings are excluded
+// (substituting would duplicate the literal and the
+// arena identity of the pair is a separate question),
+// as are arrays, structs and parameters.
+//
+// The proof is per definition spec, never per name, so
+// shadowing is respected: a local cfg is a different
+// spec from the global cfg and only its own reads are
+// substituted, and a definition-site alias from macro
+// hygiene resolves to the same spec object. Substitution
+// is all-or-nothing per spec: one blocking form leaves
+// every read a variable read. Blocking forms are an
+// assignment (set_word), inc, !addr, a word mention
+// (literal Word value, lit_word that is not the
+// definition itself, the word argument of error), a
+// mention inside quoted word_block data (including
+// {name} interpolation) and a mention in inline asm
+// text, where the name could be read or written behind
+// the compiler's back. Struct field names after -> and
+// in records are not reads of a same-named variable and
+// are skipped by position. A use before the definition
+// cannot exist: definitions register sequentially during
+// parse, so a forward reference is an unknown word.
+//
+// The pass iterates to a fixed point with C1 and with
+// refolding through optimize(): propagation makes
+// expressions constant ('b a + 3 folds once a is a
+// literal, and b then propagates in the next round) and
+// makes conditions constant for C1. An assignment in a
+// branch C1 has already proven dead therefore does not
+// block propagation; that is sound because each step is
+// sound on its own: the condition was proven constant
+// without the blocked variable, the branch could never
+// run, and in the remaining program the variable is
+// never assigned. An assignment in a branch that is not
+// yet proven dead blocks, as it must.
+type ConstScalarCandidate = {
+    spec: VarDefinitionValue,
+    name: string,
+    literal: Token,
+    blocked: boolean,
+    uses: Array<{ parent: Token, index: number, token: Token }>,
+};
+
+function collectConstScalars(ast: Token, candidates: Map<VarDefinitionSpec, ConstScalarCandidate>) {
+    // Quoted code is data and record fields are not
+    // variable definitions: no candidates inside either.
+    if (ast.type === "word_block" || ast.type === "record") return;
+    if (ast.type === "lit_word" && ast.childs.length === 1 && !ast.childs[0].grabFromStack) {
+        const spec = getWordDefinition(ast.context, ast.txt);
+        const initializer = unwrapGroup(ast.childs[0]);
+        if (spec?.type === "value" && spec.token === ast
+            && (spec.out === "number" || spec.out === "byte" || spec.out === "bool")
+            && spec.internalType === spec.out
+            && initializer.type === "literal" && initializer.out === spec.out) {
+            candidates.set(spec, {
+                spec,
+                name: ast.txt,
+                literal: initializer,
+                blocked: false,
+                uses: [],
+            });
+        }
+    }
+    for (const child of ast.childs) {
+        collectConstScalars(child, candidates);
+    }
+}
+
+function scanConstScalarUses(
+    token: Token,
+    candidates: Map<VarDefinitionSpec, ConstScalarCandidate>,
+    parent: Token | undefined,
+    index: number,
+    inAsm: boolean,
+) {
+    if (token.type === "word_block") {
+        // Quoted tokens are data a macro can observe and
+        // asm text can reference a variable by name: a
+        // mention of the name anywhere inside blocks the
+        // candidate, conservatively by name, since name
+        // resolution inside quoted data is not the spec
+        // resolution of the surrounding program.
+        const mention = (node: Token) => {
+            for (const candidate of candidates.values()) {
+                if (node.txt === candidate.name
+                    || node.txt.includes("{" + candidate.name + "}")
+                    || (inAsm && new RegExp("\\b" + candidate.name + "\\b").test(node.txt))) {
+                    candidate.blocked = true;
+                }
+            }
+            for (const child of node.childs) mention(child);
+        };
+        mention(token);
+        return;
+    }
+    if (token.type === "set_word") {
+        const candidate = candidates.get(getWordDefinition(token.context, token.txt)!);
+        if (candidate !== undefined) candidate.blocked = true;
+    } else if (token.type === "word" && token.childs.length === 0) {
+        const spec = getWordDefinition(token.context, token.txt);
+        const candidate = spec !== undefined ? candidates.get(spec) : undefined;
+        if (candidate !== undefined && parent !== undefined) {
+            // inc and !addr take the variable itself, not
+            // its value: they block and are never
+            // substituted. Every other position is a read.
+            if (parent.type === "inc" || parent.type === "addr") {
+                candidate.blocked = true;
+            } else {
+                candidate.uses.push({ parent, index, token });
+            }
+        }
+        return;
+    } else if (token.type === "literal" && token.out instanceof Array && token.out[0] === "word") {
+        const name = token.txt.startsWith("'") ? token.txt.substring(1) : token.txt;
+        const spec = getWordDefinition(token.context, name);
+        const candidate = spec !== undefined ? candidates.get(spec) : undefined;
+        if (candidate !== undefined) candidate.blocked = true;
+        return;
+    } else if (token.type === "lit_word") {
+        // A lit_word resolving to a candidate but not
+        // being its definition token is a word mention
+        // (binder and parameter lit_words resolve to
+        // their own spec, so they never reach this).
+        const spec = getWordDefinition(token.context, token.txt);
+        const candidate = spec !== undefined ? candidates.get(spec) : undefined;
+        if (candidate !== undefined && token !== candidate.spec.token) {
+            candidate.blocked = true;
+        }
+    }
+    for (let i = 0; i < token.childs.length; i++) {
+        // Positions that hold a name, not a read: the
+        // struct field after -> / set_arrow, the struct
+        // name in struct/new, the foreach binders, and
+        // the word argument of error.
+        if ((token.type === "arrow" || token.type === "set_arrow") && i === 1) continue;
+        if ((token.type === "struct" || token.type === "new") && i === 0) continue;
+        if (token.type === "foreach" && (i === 1 || i === 2)) continue;
+        if (token.type === "error" && i === 0) {
+            const child = token.childs[i];
+            const spec = getWordDefinition(child.context, child.txt);
+            const candidate = spec !== undefined ? candidates.get(spec) : undefined;
+            if (candidate !== undefined) candidate.blocked = true;
+            continue;
+        }
+        scanConstScalarUses(token.childs[i], candidates, token, i, inAsm || token.type === "asm");
+    }
+}
+
+function propagateConstScalars(ast: Token): boolean {
+    const candidates = new Map<VarDefinitionSpec, ConstScalarCandidate>();
+    collectConstScalars(ast, candidates);
+    if (candidates.size === 0) return false;
+    scanConstScalarUses(ast, candidates, undefined, 0, false);
+    let substituted = false;
+    for (const candidate of candidates.values()) {
+        if (candidate.blocked) continue;
+        for (const use of candidate.uses) {
+            use.parent.childs[use.index] = {
+                ...candidate.literal,
+                loc: use.token.loc,
+                context: use.token.context,
+                metadata: undefined,
+                childs: [],
+            };
+            substituted = true;
+        }
+    }
+    return substituted;
+}
+
+// Refolding after substitution and dead-branch removal:
+// the same optimize() that ran as each node was grouped
+// runs bottom-up over the whole AST, so expressions that
+// became constant fold and identities apply. It is
+// idempotent on untouched nodes; quoted word_block data
+// is never rewritten.
+function refoldConstants(ast: Token): boolean {
+    if (ast.type === "word_block") return false;
+    let changed = false;
+    for (const child of ast.childs) {
+        if (refoldConstants(child)) changed = true;
+    }
+    const signature = (token: Token) =>
+        token.type + "|" + token.txt + "|" + token.childs.length + "|"
+        + token.childs.map(child => child.type + ":" + child.txt).join(",");
+    const before = signature(ast);
+    optimize(ast);
+    return changed || signature(ast) !== before;
+}
+
+// The second AST pass (steps C1 and C2), run after
+// parse() and before checkForUnusedCode in the CLI and
+// compileCazzillo pipelines, not on macro expansion
+// programs. Iterated to a fixed point: each round can
+// only remove branches, replace reads with literals or
+// fold nodes, so it converges; the cap is a guard, not
+// an expected path.
+function optimizeSecondPass(ast: Token) {
+    for (let round = 0; round < 100; round++) {
+        let changed = eliminateDeadBranches(ast);
+        if (propagateConstScalars(ast)) changed = true;
+        if (refoldConstants(ast)) changed = true;
+        if (!changed) break;
     }
 }
 
@@ -24057,7 +24280,7 @@ async function main() {
     const source = readFile(filename);
     const program = tokenizeProgram(source, filename, vocabulary, Deno.args[0]);
     const astProgram = parse(vocabulary, program, filename);
-    eliminateDeadBranches(astProgram);
+    optimizeSecondPass(astProgram);
     checkForUnusedCode(astProgram);
     buildLinks(astProgram, undefined);
     assignAddressToLocalWords(astProgram, target);
@@ -24260,7 +24483,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         reportProgress({ phase: "parsing", tokens: program.length, macrosExpanded: 0 });
         const astProgram = parse(vocabulary, program, filename);
         reportProgress({ phase: "checking", macrosExpanded: macroExpansionIndex });
-        eliminateDeadBranches(astProgram);
+        optimizeSecondPass(astProgram);
         checkForUnusedCode(astProgram);
         buildLinks(astProgram, undefined);
         assignAddressToLocalWords(astProgram, target);

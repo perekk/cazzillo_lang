@@ -4,13 +4,18 @@
 ;   deno run --allow-all cazz.ts c64 compile examples/77_C64_alloc_report.cazz --alloc-report
 ; fa and fb are siblings, so x/y and local/other may share slots;
 ; fc calls both, so z interferes with all of them. g is global.
+; The locals derive from parameters and from g, and g is
+; reassigned at the end, so constant propagation (optimize()
+; step C2) does not dissolve them: a literal local would be
+; substituted away and there would be no sharing to report.
 
 'g 10
-'fa :['x Number 'local 100 print x + local]
-'fb :['y Number 'other 200 print y + other]
-'fc :['z 300 fa 1 fb 2 print z]
+'fa :['x Number 'local x + 100 print local]
+'fb :['y Number 'other y + 200 print other]
+'fc :['z g + 300 fa 1 fb 2 print z]
 
 fa 1
 fb 2
 fc
 print g
+g: g + 1
