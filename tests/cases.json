@@ -1199,5 +1199,17 @@
     "source": "examples/163_C64_bitwise.cazz",
     "zpRegisters": false,
     "expectScreen": ["8", "207", "199", "55", "52", "4916", "45621", "60875", "144", "12", "9024", "18", "0", "0", "37280", "25", "24", "Y", "22810", "32", "19255", "DONE"]
+  },
+  {
+    "name": "164-zp-array-access",
+    "source": "examples/164_C64_zp_array_access.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["3346", "7968", "151", "1639", "7411", "48", "1639", "4242", "99", "132", "11", "DONE"]
+  },
+  {
+    "name": "164-classic-stack-array-access",
+    "source": "examples/164_C64_zp_array_access.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["3346", "7968", "151", "1639", "7411", "48", "1639", "4242", "99", "132", "11", "DONE"]
   }
 ]
