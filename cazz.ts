@@ -17183,6 +17183,24 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
     return result;
 }
 
+// Advance a zero-page pointer by a small constant: the high
+// byte only changes on carry out of the low byte, so branch
+// over the INC instead of loading, adding zero and storing
+// the high byte every time (13 cycles without carry, 17
+// with, against 18 for the full 16-bit add).
+function zpAdvancePointerAsm(pointer: string, amount: number): Assembly {
+    const skip = `zp_advance_${zpLabelIndex++}`;
+    return [
+        "CLC",
+        `LDA ${pointer}`,
+        `ADC #${amount}`,
+        `STA ${pointer}`,
+        `BCC ${skip}`,
+        `INC ${pointer}+1`,
+        `${skip}:`,
+    ];
+}
+
 function compileIncZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "inc" || ast.childs.length !== 1) return undefined;
     const seq = zpSeqPtrs.find((candidate) => candidate.incToken === ast);
@@ -17192,13 +17210,7 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
         }
         return [
             `; zp: sequential pointer ${seq.name} += ${seq.factor} once per unrolled group`,
-            "CLC",
-            `LDA ${seq.address}`,
-            `ADC #${seq.factor}`,
-            `STA ${seq.address}`,
-            `LDA ${seq.address + 1}`,
-            "ADC #0",
-            `STA ${seq.address + 1}`,
+            ...zpAdvancePointerAsm(`${seq.address}`, seq.factor),
         ];
     }
     const incToken = zpUnwrapExpr(ast.childs[0]);
@@ -17221,13 +17233,7 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
             const advance = seqArray.factor * seqArray.elementSize;
             ret.push(
                 `; zp: sequential element pointer ${seqArray.name} += ${advance} once per unrolled group`,
-                "CLC",
-                `LDA ${seqArray.pointer}`,
-                `ADC #${advance}`,
-                `STA ${seqArray.pointer}`,
-                `LDA ${seqArray.pointer}+1`,
-                "ADC #0",
-                `STA ${seqArray.pointer}+1`,
+                ...zpAdvancePointerAsm(seqArray.pointer, advance),
             );
         }
     }
