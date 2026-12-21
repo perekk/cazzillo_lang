@@ -803,5 +803,17 @@
     "source": "examples/130_C64_zp_seq_copy.cazz",
     "zpRegisters": false,
     "expectScreen": ["37", "1", "109", "0", "33", "0", "16", "97", "0", "29", "85", "40", "0", "52", "39", "4", "118", "118", "2497", "5", "13", "9"]
+  },
+  {
+    "name": "131-zp-seq-number",
+    "source": "examples/131_C64_zp_seq_number.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["600", "600", "3", "252", "3", "100", "9908", "593", "0", "58", "600", "0", "37", "100", "300", "255", "0", "1", "517", "31", "0", "3", "17", "7"]
+  },
+  {
+    "name": "131-classic-stack-seq-number",
+    "source": "examples/131_C64_zp_seq_number.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["600", "600", "3", "252", "3", "100", "9908", "593", "0", "58", "600", "0", "37", "100", "300", "255", "0", "1", "517", "31", "0", "3", "17", "7"]
   }
 ]
