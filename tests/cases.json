@@ -827,5 +827,29 @@
     "source": "examples/132_C64_zp_seq_page.cazz",
     "zpRegisters": false,
     "expectScreen": ["600", "253", "2", "253", "2", "181", "512", "253", "600", "131", "0", "0", "255", "248", "256", "253", "257", "2", "222", "500", "3", "9", "17"]
+  },
+  {
+    "name": "133-zp-foreach-dual",
+    "source": "examples/133_C64_zp_foreach_dual.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["2 253 2 217", "3 116 122 129", "10 40 0", "116 116", "6 7 6 9 30", "0 7 8", "1000 1765 1897", "3 8"]
+  },
+  {
+    "name": "133-classic-stack-foreach-dual",
+    "source": "examples/133_C64_zp_foreach_dual.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["2 253 2 217", "3 116 122 129", "10 40 0", "116 116", "6 7 6 9 30", "0 7 8", "1000 1765 1897", "3 8"]
+  },
+  {
+    "name": "134-zp-foreach-dual-guard",
+    "source": "examples/134_C64_zp_foreach_dual_guard.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["55 8", "5 0 6 8", "11 33 11", "44 5 8 7", "26", "XY", "2 6 7 0"]
+  },
+  {
+    "name": "134-classic-stack-foreach-dual-guard",
+    "source": "examples/134_C64_zp_foreach_dual_guard.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["55 8", "5 0 6 8", "11 33 11", "44 5 8 7", "26", "XY", "2 6 7 0"]
   }
 ]
