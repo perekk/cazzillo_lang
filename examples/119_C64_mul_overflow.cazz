@@ -1,0 +1,27 @@
+; 16-bit multiplication overflow: the low 16 bits of the
+; product, for operands above 32767 too. MUL16 in the classic
+; path zeroed a fixed stack location instead of the operand
+; slot (missing ,X), so a large multiplicand leaked into the
+; result. Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/119_C64_mul_overflow.cazz
+
+include "lib/std.cazz"
+
+'state 49667
+print [state * 25173] + 13849
+print state * 25173
+'x 40000
+print x * 40000
+print x * 2
+'y 65535
+print y * y
+print y * 3
+
+; LCG sequence through the overflow range
+state: 12345
+'i 0
+while i < 8 [
+  state: [state * 25173] + 13849
+  print state
+  inc i
+]

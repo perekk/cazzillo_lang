@@ -659,5 +659,17 @@
     "source": "examples/118_C64_zp_number_bound.cazz",
     "zpRegisters": false,
     "expectScreen": ["10", "200", "28700", "60", "3", "0", "7", "900", "20", "60", "3", "100", "4"]
+  },
+  {
+    "name": "119-zp-mul-overflow",
+    "source": "examples/119_C64_mul_overflow.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["50968", "37119", "4096", "14464", "1", "65533", "2822", "11031", "21180", "42629", "27202", "49667", "50968", "33041"]
+  },
+  {
+    "name": "119-classic-stack-mul-overflow",
+    "source": "examples/119_C64_mul_overflow.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["50968", "37119", "4096", "14464", "1", "65533", "2822", "11031", "21180", "42629", "27202", "49667", "50968", "33041"]
   }
 ]

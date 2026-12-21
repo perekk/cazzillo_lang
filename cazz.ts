@@ -7832,8 +7832,8 @@ function createVocabulary(): Vocabulary {
                         "STA AUXMUL + 1",
                         "PHA",
                         "LDA #0",
-                        "STA STACKBASE + 3",    // Zero - out the original multiplicand area",
-                        "STA STACKBASE + 4",
+                        "STA STACKBASE + 3,X",  // Zero - out the original multiplicand area",
+                        "STA STACKBASE + 4,X",
                         "PLA",
                         "LDY #$10",             // We'll loop 16 times
                         "shift_loop:",
