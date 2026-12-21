@@ -959,5 +959,17 @@
     "source": "examples/143_C64_zp_licm_base.cazz",
     "zpRegisters": false,
     "expectScreen": ["429 1004", "999", "42 0 42 42 30", "10 6 100", "30 100", "270 10", "231 100"]
+  },
+  {
+    "name": "144-zp-strided-advance",
+    "source": "examples/144_C64_zp_strided_advance.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200 200 4 1004", "201 201 201 201 13 1020", "202 202 202 202 16 1024", "203 203 203 203 1210", "4 4 0 1003", "9 9 0 95", "99 88 99 1000", "5000", "5000", "1439 1000"]
+  },
+  {
+    "name": "144-classic-stack-strided-advance",
+    "source": "examples/144_C64_zp_strided_advance.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200 200 4 1004", "201 201 201 201 13 1020", "202 202 202 202 16 1024", "203 203 203 203 1210", "4 4 0 1003", "9 9 0 95", "99 88 99 1000", "5000", "5000", "1439 1000"]
   }
 ]

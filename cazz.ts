@@ -14669,6 +14669,12 @@ let zpStridedAccesses: Map<Token, string> | undefined;
 let zpStridedAdvance: {
     token: Token, pointers: string[],
     stepLiteral?: number, stepAddress?: number, stepSize: number,
+    // The first pointer's high byte also lives in X for
+    // the whole loop (loaded at entry, INX on the advance
+    // carry), so the tail test compares CPX instead of
+    // reloading the high byte the byte advance leaves out
+    // of A. Only when the body never touches X.
+    xHi?: boolean,
 } | undefined;
 
 function zpIsForeachValue(ast: Token): boolean {
@@ -17920,9 +17926,10 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
         const ret: Assembly = [
             `; zp: strided advance ${ast.txt} absorbed into pointer${advance.pointers.length > 1 ? "s" : ""} ${advance.pointers.join(", ")}, index slot reconstructed at exit`,
         ];
-        for (const pointer of advance.pointers) {
+        for (const [index, pointer] of advance.pointers.entries()) {
+            const xHi = advance.xHi === true && index === 0;
             if (advance.stepLiteral !== undefined && advance.stepLiteral <= 255) {
-                ret.push(...zpAdvancePointerAsm(pointer, advance.stepLiteral));
+                ret.push(...zpAdvancePointerAsm(pointer, advance.stepLiteral, xHi));
             } else if (advance.stepAddress !== undefined && advance.stepSize === 1) {
                 const skip = `zp_strided_advance_${zpLabelIndex++}`;
                 ret.push(
@@ -17932,6 +17939,7 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
                     `STA ${pointer}`,
                     `BCC ${skip}`,
                     `INC ${pointer}+1`,
+                    ...(xHi ? ["INX"] : []),
                     `${skip}:`,
                 );
             } else {
@@ -19757,7 +19765,8 @@ function zpSeqPageAsm(vocabulary: Vocabulary, ast: Token, target: Target,
 // over the INC instead of loading, adding zero and storing
 // the high byte every time (13 cycles without carry, 17
 // with, against 18 for the full 16-bit add).
-function zpAdvancePointerAsm(pointer: string, amount: number): Assembly {
+function zpAdvancePointerAsm(pointer: string, amount: number,
+    xHi = false): Assembly {
     const skip = `zp_advance_${zpLabelIndex++}`;
     return [
         "CLC",
@@ -19766,6 +19775,7 @@ function zpAdvancePointerAsm(pointer: string, amount: number): Assembly {
         `STA ${pointer}`,
         `BCC ${skip}`,
         `INC ${pointer}+1`,
+        ...(xHi ? ["INX"] : []),
         `${skip}:`,
     ];
 }
@@ -19942,7 +19952,13 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
 // wherever the array happens to live. A zero-iteration
 // entry (m already at or past the bound) leaves the index
 // slot untouched, and a zero step loops forever in both
-// forms, as the plain loop does.
+// forms, as the plain loop does. A number step variable
+// gets two copies of the body, chosen by an entry test on
+// its high byte: zero advances each pointer with the
+// byte form (low-byte add, carry branch over the high
+// INC), nonzero with the full 16-bit add; the step is
+// invariant in the body, so the choice holds for every
+// iteration, and entry and exit stay shared.
 type ZpStridedArray = {
     name: string, address: number, accesses: Set<Token>,
 };
@@ -20323,6 +20339,21 @@ function zpAsmUpperBoundBytes(asm: Assembly): number | undefined {
     return total;
 }
 
+// Whether an asm fragment can clobber X: an X mnemonic, an
+// ,X addressing mode, or a call (runtime routines are not
+// X-preserving by contract here). Comments are stripped;
+// a false positive only loses an optimisation, so quoted
+// text is not treated specially.
+function zpAsmUsesX(asm: Assembly): boolean {
+    for (const rawLine of asm) {
+        const line = rawLine.split(";")[0].trim();
+        if (line === "" || /^\S+:$/.test(line)) continue;
+        if (/\b(LDX|STX|INX|DEX|TAX|TXA|CPX|TSX|TXS|JSR)\b/.test(line)
+            || /,\s*X\b/.test(line)) return true;
+    }
+    return false;
+}
+
 function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     target: Target): Assembly | undefined {
     const plan = zpStridedPlan(ast);
@@ -20337,12 +20368,50 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
             zpStridedAccesses!.set(access, pointers[i]);
         }
     });
+    // A number step whose high byte is zero at entry can
+    // advance each pointer with the byte form (low-byte add
+    // plus carry branch, 14 cycles in the common case
+    // against 20 for the full 16-bit add). That is a
+    // runtime property of the step value, not of its type,
+    // so the body is compiled twice when the step is a
+    // number variable: once with the byte advance, once
+    // with the full advance, and an entry test on the
+    // step's high byte picks the copy. Entry, pointer
+    // initialisation and exit reconstruction are shared;
+    // only the body and its tail test are duplicated. A
+    // byte step or a literal step already has a single
+    // advance form and keeps the single body.
+    const numberStep = plan.stepAddress !== undefined && plan.stepSize === 2;
     zpStridedAdvance = {
         token: plan.advance, pointers,
         stepLiteral: plan.stepLiteral,
-        stepAddress: plan.stepAddress, stepSize: plan.stepSize,
+        stepAddress: plan.stepAddress,
+        stepSize: numberStep ? 1 : plan.stepSize,
     };
-    const bodyAsm = compile(vocabulary, ast.childs[1], target);
+    let bodyAsm = compile(vocabulary, ast.childs[1], target);
+    // Keeping the first pointer's high byte in X saves the
+    // tail test's reload (the byte advance leaves the low
+    // byte in A, where the full advance left the high byte
+    // for the peephole to forward). It needs the byte
+    // advance form, so the high byte only ever increments,
+    // and a body that never touches X; the body is then
+    // recompiled with the INX on the advance carry.
+    const byteAdvance = plan.stepLiteral === undefined
+        || plan.stepLiteral <= 255;
+    const xHi = byteAdvance && !zpAsmUsesX(bodyAsm);
+    if (xHi) {
+        zpStridedAdvance = { ...zpStridedAdvance, xHi: true };
+        bodyAsm = compile(vocabulary, ast.childs[1], target);
+    }
+    let fullBodyAsm: Assembly | undefined;
+    if (numberStep) {
+        zpStridedAdvance = {
+            token: plan.advance, pointers,
+            stepLiteral: plan.stepLiteral,
+            stepAddress: plan.stepAddress, stepSize: 2,
+        };
+        fullBodyAsm = compile(vocabulary, ast.childs[1], target);
+    }
     zpStridedAccesses = undefined;
     zpStridedAdvance = undefined;
     const plainAsm = compileIfWhileZpRegisterInner(vocabulary, ast, target);
@@ -20353,7 +20422,9 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     const enter = `zp_strided_enter_${id}`;
     const zero = `zp_strided_zero_${id}`;
     const loopBody = `zp_strided_body_${id}`;
+    const fullBody = `zp_strided_full_${id}`;
     const cont = `zp_strided_cont_${id}`;
+    const fullCont = `zp_strided_fullcont_${id}`;
     const finish = `zp_strided_finish_${id}`;
     const done = `zp_strided_done_${id}`;
     const boundLo = plan.boundLiteral !== undefined
@@ -20380,8 +20451,33 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     // emitted body (see zpAsmUpperBoundBytes), so bodies
     // near the limit, or with any unbounded line, keep the
     // trampoline and stay correct at any size.
-    const bodyBound = zpAsmUpperBoundBytes(bodyAsm);
-    const directBranch = bodyBound !== undefined && bodyBound <= 114;
+    const byteFinish = `zp_strided_bytefinish_${id}`;
+    const tailTest = (bodyLabel: string, contLabel: string,
+        asm: Assembly, useXHi = false, exitLabel = finish): Assembly => {
+        const bodyBound = zpAsmUpperBoundBytes(asm);
+        const directBranch = bodyBound !== undefined && bodyBound <= 114;
+        return [
+            `; zp: strided loop test ${pointers[0]} < ${endPointer}${directBranch ? `, direct branch back (body at most ${bodyBound} bytes)` : `, trampoline back (body ${bodyBound === undefined ? "size unbounded" : `at most ${bodyBound} bytes`}, branch range not provable)`}`,
+            ...(useXHi
+                ? [`CPX ${endPointer}+1`]
+                : [`LDA ${pointers[0]}+1`, `CMP ${endPointer}+1`]),
+            ...(directBranch ? [
+                `BCC ${bodyLabel}`,
+                `BNE ${exitLabel}`,
+                `LDA ${pointers[0]}`,
+                `CMP ${endPointer}`,
+                `BCC ${bodyLabel}`,
+            ] : [
+                `BCC ${contLabel}`,
+                `BNE ${exitLabel}`,
+                `LDA ${pointers[0]}`,
+                `CMP ${endPointer}`,
+                `BCS ${exitLabel}`,
+                `${contLabel}:`,
+                `JMP ${bodyLabel}`,
+            ]),
+        ];
+    };
     return [
         `; zp-registers: while ${plan.indexName} < ${boundName} strided by ${stepName}, element pointer${pointers.length > 1 ? "s" : ""} ${pointers.join(", ")} for ${plan.arrays.map((array) => array.name).join(", ")}, end pointer ${endPointer}, plain loop after as no-wrap fallback`,
         `; zp: strided end pointer ${endPointer} = ${first.name} base + ${boundName}, guard against 16-bit wrap of end and end+step`,
@@ -20424,26 +20520,32 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
             `ADC ${plan.indexAddress + 1}`,
             `STA ${pointers[i]}+1`,
         ]),
+        ...(xHi ? [
+            `; zp: strided first pointer high byte in X for the tail test, INX on the advance carry`,
+            `LDX ${pointers[0]}+1`,
+        ] : []),
+        ...(fullBodyAsm !== undefined ? [
+            // Branch over a JMP, not straight to the full
+            // body: the byte body between here and there
+            // can be far past branch range.
+            `; zp: strided step ${stepName} high byte test, zero takes the byte-advance body, nonzero the full-advance body`,
+            `LDA ${plan.stepAddress! + 1}`,
+            `BEQ ${loopBody}`,
+            `JMP ${fullBody}`,
+        ] : []),
         `${loopBody}:`,
         ...bodyAsm,
-        `; zp: strided loop test ${pointers[0]} < ${endPointer}${directBranch ? `, direct branch back (body at most ${bodyBound} bytes)` : `, trampoline back (body ${bodyBound === undefined ? "size unbounded" : `at most ${bodyBound} bytes`}, branch range not provable)`}`,
-        `LDA ${pointers[0]}+1`,
-        `CMP ${endPointer}+1`,
-        ...(directBranch ? [
-            `BCC ${loopBody}`,
-            `BNE ${finish}`,
-            `LDA ${pointers[0]}`,
-            `CMP ${endPointer}`,
-            `BCC ${loopBody}`,
-        ] : [
-            `BCC ${cont}`,
-            `BNE ${finish}`,
-            `LDA ${pointers[0]}`,
-            `CMP ${endPointer}`,
-            `BCS ${finish}`,
-            `${cont}:`,
-            `JMP ${loopBody}`,
-        ]),
+        ...tailTest(loopBody, cont, bodyAsm, xHi,
+            fullBodyAsm !== undefined ? byteFinish : finish),
+        ...(fullBodyAsm !== undefined ? [
+            // Local exit label: the byte tail's exit branches
+            // cannot reach finish over the full body copy.
+            `${byteFinish}:`,
+            `JMP ${finish}`,
+            `${fullBody}:`,
+            ...fullBodyAsm,
+            ...tailTest(fullBody, fullCont, fullBodyAsm),
+        ] : []),
         `${finish}:`,
         `; zp: strided exit, reconstruct ${plan.indexName} = ${pointers[0]} - ${first.name} base`,
         "SEC",

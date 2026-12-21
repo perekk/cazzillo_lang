@@ -1,0 +1,219 @@
+; Strided pointer advance forms in the zp register path.
+; A number step variable gets two copies of the strided
+; body, chosen by an entry test on its high byte: zero
+; advances each pointer with the byte form (low-byte add,
+; carry branch over the high INC, first pointer high byte
+; kept in X for the tail test), nonzero with the full
+; 16-bit add. Covers a small number step, the 255/256
+; boundary on both sides, a large step with overshoot, a
+; literal step, a byte step, two arrays plus an alias
+; advancing in lockstep, zero iterations with a small and
+; a large step (index untouched), and a strided read sum.
+; Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+'a array 1000 Byte
+'b array 1000 Byte
+'m 0
+'p 0
+'i 0
+'sum 0
+
+; fill a with i mod 251, b with zeros (counted loops);
+; repeated before each scenario below
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    change b i 0 !<
+    inc i
+]
+
+; small number step: byte-advance body
+m: 3
+p: 7
+while m < 1000 [
+    change a m 200 !<
+    m: m + p
+]
+prin a at 3
+prin " "
+prin a at 10
+prin " "
+prin a at 4
+prin " "
+print m
+
+; step 255: still the byte-advance body, carry most pages
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    inc i
+]
+m: 0
+p: 255
+while m < 1000 [
+    change a m 201 !<
+    m: m + p
+]
+prin a at 0
+prin " "
+prin a at 255
+prin " "
+prin a at 510
+prin " "
+prin a at 765
+prin " "
+prin a at 766
+prin " "
+print m
+
+; step 256: full-advance body
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    inc i
+]
+m: 0
+p: 256
+while m < 1000 [
+    change a m 202 !<
+    m: m + p
+]
+prin a at 0
+prin " "
+prin a at 256
+prin " "
+prin a at 512
+prin " "
+prin a at 768
+prin " "
+prin a at 769
+prin " "
+print m
+
+; step 300: full-advance body, exact overshoot index
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    inc i
+]
+m: 10
+p: 300
+while m < 1000 [
+    change a m 203 !<
+    m: m + p
+]
+prin a at 10
+prin " "
+prin a at 310
+prin " "
+prin a at 610
+prin " "
+prin a at 910
+prin " "
+print m
+
+; literal step: single body, byte advance, high byte in X
+i: 0
+while i < 1000 [
+    change b i 0 !<
+    inc i
+]
+m: 1
+while m < 1000 [
+    change b m 4 !<
+    m: m + 6
+]
+prin b at 1
+prin " "
+prin b at 997
+prin " "
+prin b at 2
+prin " "
+print m
+
+; byte step: single body, byte advance
+'s 30 !<
+i: 0
+while i < 1000 [
+    change b i 0 !<
+    inc i
+]
+m: 5
+while m < 95 [
+    change b m 9 !<
+    m: m + s
+]
+prin b at 5
+prin " "
+prin b at 65
+prin " "
+prin b at 95
+prin " "
+print m
+
+; two arrays plus an alias, number step 250: every
+; pointer advances with the byte form in lockstep
+'c a
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    change b i 0 !<
+    inc i
+]
+m: 0
+p: 250
+while m < 1000 [
+    change a m 77 !<
+    change b m 88 !<
+    change c m 99 !<
+    m: m + p
+]
+prin a at 250
+prin " "
+prin b at 250
+prin " "
+prin a at 500
+prin " "
+print m
+
+; zero iterations, small step: index untouched
+m: 5000
+p: 3
+while m < 1000 [
+    change a m 1 !<
+    m: m + p
+]
+print m
+
+; zero iterations, large step: index untouched
+m: 5000
+p: 300
+while m < 1000 [
+    change a m 1 !<
+    m: m + p
+]
+print m
+
+; strided read sum after a strided write
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    inc i
+]
+m: 0
+p: 7
+while m < 1000 [
+    change a m 200 !<
+    m: m + p
+]
+sum: 0
+m: 0
+p: 100
+while m < 1000 [
+    sum: sum + [[a at m] !n]
+    m: m + p
+]
+prin sum
+prin " "
+print m
