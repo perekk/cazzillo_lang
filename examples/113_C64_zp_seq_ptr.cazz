@@ -1,0 +1,155 @@
+; Zero-page register backend: sequential pointer strength
+; reduction. In a counted X loop unrolled by four, a pointer
+; poked/peeked through and incremented exactly once per
+; iteration is addressed as ptr+k in unrolled copy k (LDY #k)
+; and advanced once per group; the remainder loop keeps the
+; plain inc form. Reading or assigning the pointer in the
+; body, a second inc, an access after the inc, or a call in
+; the body excludes the transform. Same output classic and
+; --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/113_C64_zp_seq_ptr.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'ptr 0
+'src 0
+'dst 0
+'i 0 !<
+'n 0 !<
+'v 0 !<
+'sum 0
+'calls 0
+
+'bump :[calls: calls + 1]
+
+; fill 10 bytes with the index, ptr ends past the last byte
+ptr: 16384
+i: 0
+while i < [10 !<] [
+  poke ptr i
+  inc ptr
+  inc i
+]
+print peek 16393
+print ptr
+
+; trip count 7: one unrolled group plus remainder
+ptr: 16384
+i: 0
+while i < [7 !<] [
+  poke ptr 65 !<
+  inc ptr
+  inc i
+]
+print peek 16390
+print ptr
+
+; zero trip: ptr untouched
+ptr: 17000
+i: 10
+while i < [10 !<] [
+  poke ptr 65 !<
+  inc ptr
+  inc i
+]
+print ptr
+
+; index starting at 3, variable byte bound
+n: 11 !<
+ptr: 16384
+i: 3
+while i < n [
+  poke ptr i
+  inc ptr
+  inc i
+]
+print peek 16384
+print peek 16391
+print ptr
+
+; copy 9 bytes src -> dst, both pointers sequential
+src: 16384
+dst: 17408
+i: 0
+while i < [9 !<] [
+  poke dst peek src
+  inc src
+  inc dst
+  inc i
+]
+print peek 17408
+print peek 17416
+print dst
+
+; scan with peek into a variable
+ptr: 16384
+sum: 0
+i: 0
+while i < [8 !<] [
+  v: peek ptr
+  sum: sum + v
+  inc ptr
+  inc i
+]
+print sum
+
+; reading ptr in the value excludes the transform:
+; each byte written is the low byte of its own address
+ptr: 16384
+i: 0
+while i < [6 !<] [
+  poke ptr [ptr % 256] !<
+  inc ptr
+  inc i
+]
+print peek 16384
+print peek 16389
+print ptr
+
+; double inc excludes the transform: writes every other byte
+ptr: 16384
+i: 0
+while i < [4 !<] [
+  poke ptr 66 !<
+  inc ptr
+  inc ptr
+  inc i
+]
+print peek 16386
+print ptr
+
+; access after the inc excludes the transform
+ptr: 16384
+i: 0
+while i < [5 !<] [
+  inc ptr
+  poke ptr 67 !<
+  inc i
+]
+print peek 16385
+print ptr
+
+; assigning ptr in the body excludes the transform
+ptr: 16384
+i: 0
+while i < [4 !<] [
+  poke ptr 68 !<
+  inc ptr
+  ptr: ptr + 1
+  inc i
+]
+print peek 16386
+print ptr
+
+; call in the body excludes the X form altogether
+ptr: 16384
+i: 0
+while i < [5 !<] [
+  bump
+  poke ptr 69 !<
+  inc ptr
+  inc i
+]
+print peek 16388
+print ptr
+print calls

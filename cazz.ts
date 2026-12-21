@@ -13756,6 +13756,33 @@ const ZP_BASE_CACHE_SLOTS = 4;
 // the variable is disabled while X holds it: the slot is stale.
 let zpXIndex: { address: number, name: string } | undefined;
 
+// Sequential pointer strength reduction (see zpSeqPtrPlan):
+// inside a counted X loop unrolled by four, a number pointer
+// that is poked/peeked through and incremented exactly once
+// per iteration is not incremented per copy. The unrolled
+// copies address ptr+0..ptr+3 with LDY #k / STA (ptr),Y (or
+// LDA for peek) and the last copy adds the factor to ptr once;
+// the remainder loop keeps the plain inc form, so ptr holds
+// exactly the value the plain loop would leave, at every exit.
+// zpSeqCopyOffset is the unrolled copy being compiled, or
+// undefined in the remainder loop and outside the loop.
+type ZpSeqPtr = {
+    name: string, address: number, factor: number,
+    incToken: Token, pokeTokens: Set<Token>, peekTokens: Set<Token>,
+};
+let zpSeqPtrs: ZpSeqPtr[] = [];
+let zpSeqCopyOffset: number | undefined;
+
+function zpSeqPoke(ast: Token): ZpSeqPtr | undefined {
+    if (zpSeqCopyOffset === undefined) return undefined;
+    return zpSeqPtrs.find((seq) => seq.pokeTokens.has(ast));
+}
+
+function zpSeqPeek(ast: Token): ZpSeqPtr | undefined {
+    if (zpSeqCopyOffset === undefined) return undefined;
+    return zpSeqPtrs.find((seq) => seq.peekTokens.has(ast));
+}
+
 function zpIsXIndex(ast: Token): boolean {
     if (zpXIndex === undefined) return false;
     let token = ast;
@@ -15582,6 +15609,16 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         ];
     }
     if (ast.type === "peek") {
+        const seq = zpSeqPeek(ast);
+        if (seq !== undefined) {
+            return [
+                `; zp: sequential peek ${seq.name}+${zpSeqCopyOffset} through zp pointer ${seq.address}`,
+                `LDY #${zpSeqCopyOffset}`,
+                `LDA (${seq.address}),Y`,
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
         const direct = zpDirectScalar(ast.childs[0]);
         if (direct !== undefined && direct.size === 2) {
             return [
@@ -15881,6 +15918,10 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         ];
     }
     if (token.type === "peek" && token.childs.length === 1) {
+        const seq = zpSeqPeek(token);
+        if (seq !== undefined) {
+            return [`LDY #${zpSeqCopyOffset}`, `LDA (${seq.address}),Y`];
+        }
         const direct = zpDirectScalar(token.childs[0]);
         if (direct === undefined || direct.size !== 2) return undefined;
         return ["LDY #0", `LDA (${direct.address}),Y`];
@@ -16187,11 +16228,28 @@ function compilePokeZpRegister(ast: Token): Assembly | undefined {
     const direct = zpDirectScalar(ast.childs[0]);
     if (direct !== undefined && direct.size === 2) {
         const accumulator = compileByteExprToAccumulator(ast.childs[1]);
+        const seq = zpSeqPoke(ast);
         if (accumulator !== undefined) {
+            // A sequential peek as the value already left Y at
+            // this copy's offset; reloading it would be a no-op.
+            let value = zpUnwrapExpr(ast.childs[1]);
+            while (value.type === "cast_byte" && value.childs.length === 1) {
+                value = zpUnwrapExpr(value.childs[0]);
+            }
+            const yReady = seq !== undefined && zpSeqPeek(value) !== undefined;
             return [
                 `; zp-registers: poke byte expression in accumulator through zp pointer ${direct.address}, no 16-bit stack`,
                 ...accumulator,
-                "LDY #0",
+                ...(yReady ? [] : [`LDY #${seq !== undefined ? zpSeqCopyOffset : 0}`]),
+                `STA (${direct.address}),Y`,
+            ];
+        }
+        if (seq !== undefined) {
+            return [
+                `; zp-registers: sequential poke ${seq.name}+${zpSeqCopyOffset} through zp pointer ${direct.address}, no 16-bit stack`,
+                ...compileExprToZpRegister(ast.childs[1], 0, false),
+                `LDY #${zpSeqCopyOffset}`,
+                "LDA R0",
                 `STA (${direct.address}),Y`,
             ];
         }
@@ -16517,8 +16575,148 @@ function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit?: number, lim
     return ok ? { address: variable.address, name: unroll.varToken.txt } : undefined;
 }
 
+// Sequential pointers in a counted X loop: a zero-page number
+// variable incremented exactly once per iteration as a
+// top-level statement, whose only other mentions in the body
+// are poke addresses and top-level peek values (the whole
+// value of a poke, assignment or change) in statements before
+// the inc. Then in unrolled copy k every access is at ptr+k
+// (LDY #k), the inc is a no-op in copies 0..factor-2 and one
+// ptr += factor in the last copy, and the remainder loop runs
+// the plain form, so the pointer value, the access addresses
+// and their order are exactly the plain loop's, for any entry
+// value, trip count (including zero) and 16-bit wrap. The
+// pointer slot itself is stale inside an unrolled group, which
+// is why any other mention -- reading it, assigning it, a
+// second or conditional inc (not a top-level statement), an
+// access after the inc, another variable sharing its slot --
+// excludes the transform, as does a poke to a literal address
+// naming the pointer slot or a ZPC cache slot. A poke through
+// a computed address that happens to hit the slot is the same
+// inherited assumption the LICM cache already makes. Several
+// pointers qualify independently (copy loops: src and dst).
+// No ZPC slot is consumed and Y is loaded with an immediate,
+// so a value expression that clobbers Y and ends in A (the
+// plasma fold load) needs no save/reload around the store.
+function zpSeqPtrPlan(body: Token, indexName: string, indexAddress: number,
+    limitName: string | undefined, factor: number): ZpSeqPtr[] {
+    // A poke to a literal ZPC cache slot address would corrupt
+    // hoisted bases; no sequential transform in such a body.
+    let zpcPoke = false;
+    const scanZpc = (token: Token) => {
+        if (token.type === "poke" && token.childs.length === 2) {
+            const address = zpConstantLiteral(token.childs[0]);
+            if (address !== undefined && address >= 0xa3 && address <= 0xaa) zpcPoke = true;
+        }
+        for (const child of token.childs) scanZpc(child);
+    };
+    scanZpc(body);
+    if (zpcPoke) return [];
+    const unwrapValue = (token: Token): Token => {
+        let value = zpUnwrapExpr(token);
+        while ((value.type === "cast_byte" || value.type === "cast_number")
+            && value.childs.length === 1) {
+            value = zpUnwrapExpr(value.childs[0]);
+        }
+        return value;
+    };
+    const result: ZpSeqPtr[] = [];
+    const statements = body.childs;
+    for (let incIndex = 0; incIndex < statements.length - 1; incIndex++) {
+        const inc = statements[incIndex];
+        if (inc.type !== "inc" || inc.childs.length !== 1) continue;
+        const ptrToken = zpUnwrapExpr(inc.childs[0]);
+        if (ptrToken.type !== "word" || ptrToken.childs.length !== 0) continue;
+        const name = ptrToken.txt;
+        if (name === indexName || name === limitName) continue;
+        if (result.some((seq) => seq.name === name)) continue;
+        const direct = zpDirectScalar(ptrToken);
+        if (direct === undefined || direct.size !== 2) continue;
+        if (direct.address === indexAddress) continue;
+        // Exactly one inc of this pointer in the body.
+        let incCount = 0;
+        const countInc = (token: Token) => {
+            if (token.type === "inc" && token.childs.length === 1
+                && zpUnwrapExpr(token.childs[0]).txt === name) incCount++;
+            for (const child of token.childs) countInc(child);
+        };
+        countInc(body);
+        if (incCount !== 1) continue;
+        const pokeTokens = new Set<Token>();
+        const peekTokens = new Set<Token>();
+        const allowed = new Set<Token>([ptrToken]);
+        const collectPeek = (valueToken: Token) => {
+            const value = unwrapValue(valueToken);
+            if (value.type === "peek" && value.childs.length === 1) {
+                const arg = zpUnwrapExpr(value.childs[0]);
+                if (arg.type === "word" && arg.txt === name) {
+                    peekTokens.add(value);
+                    allowed.add(arg);
+                }
+            }
+        };
+        for (let i = 0; i < incIndex; i++) {
+            const statement = statements[i];
+            if (statement.type === "poke" && statement.childs.length === 2) {
+                const address = zpUnwrapExpr(statement.childs[0]);
+                if (address.type === "word" && address.txt === name) {
+                    pokeTokens.add(statement);
+                    allowed.add(address);
+                }
+                collectPeek(statement.childs[1]);
+            } else if (statement.type === "set_word" && statement.childs.length === 1) {
+                collectPeek(statement.childs[0]);
+            } else if (statement.type === "change" && statement.childs.length === 3) {
+                collectPeek(statement.childs[2]);
+            }
+        }
+        let ok = true;
+        const scan = (token: Token) => {
+            if (!ok) return;
+            if (token.type === "word" && token.txt === name && !allowed.has(token)) ok = false;
+            if ((token.type === "set_word" || token.type === "lit_word")
+                && token.txt === name) ok = false;
+            if ((token.type === "word" || token.type === "set_word" || token.type === "lit_word")
+                && token.txt !== name) {
+                const scalar = zpScalarVariable(token);
+                if (scalar !== undefined && scalar.address === direct.address) ok = false;
+                if (zpArrayVariable(token)?.address === direct.address) ok = false;
+                if (zpPairVariable(token)?.address === direct.address) ok = false;
+            }
+            if (token.type === "poke" && token.childs.length === 2) {
+                const address = zpConstantLiteral(token.childs[0]);
+                if (address === direct.address || address === direct.address + 1) ok = false;
+            }
+            for (const child of token.childs) scan(child);
+        };
+        scan(body);
+        if (!ok) continue;
+        result.push({
+            name, address: direct.address, factor,
+            incToken: inc, pokeTokens, peekTokens,
+        });
+    }
+    return result;
+}
+
 function compileIncZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "inc" || ast.childs.length !== 1) return undefined;
+    const seq = zpSeqPtrs.find((candidate) => candidate.incToken === ast);
+    if (seq !== undefined && zpSeqCopyOffset !== undefined) {
+        if (zpSeqCopyOffset < seq.factor - 1) {
+            return [`; zp: sequential inc ${seq.name} absorbed into group offset ${zpSeqCopyOffset + 1}`];
+        }
+        return [
+            `; zp: sequential pointer ${seq.name} += ${seq.factor} once per unrolled group`,
+            "CLC",
+            `LDA ${seq.address}`,
+            `ADC #${seq.factor}`,
+            `STA ${seq.address}`,
+            `LDA ${seq.address + 1}`,
+            "ADC #0",
+            `STA ${seq.address + 1}`,
+        ];
+    }
     if (!zpIsXIndex(ast.childs[0])) return undefined;
     return [`; zp: inc loop index ${zpXIndex!.name} in X`, "INX"];
 }
@@ -16583,9 +16781,17 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             ];
             zpXIndex = xPlan;
             if (guardSlot !== undefined) zpBaseCacheSlotsUsed++;
+            const seqPtrs = zpSeqPtrPlan(ast.childs[1], xPlan.name, xPlan.address,
+                unroll.limitToken?.txt, unroll.factor);
+            zpSeqPtrs = seqPtrs;
+            if (seqPtrs.length > 0) {
+                ret.push(`; zp: sequential pointer${seqPtrs.length > 1 ? "s" : ""} ${seqPtrs.map((seq) => seq.name).join(", ")} strength-reduced over the unrolled group`);
+            }
             for (let i = 0; i < unroll.factor; i++) {
+                zpSeqCopyOffset = i;
                 ret.push(...compile(vocabulary, ast.childs[1], target));
             }
+            zpSeqCopyOffset = undefined;
             ret.push(
                 `JMP ${start}`,
                 `${end}:`,
@@ -16600,6 +16806,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 `STX ${xPlan.address}`,
                 `zp_end_rem_${id}:`,
             );
+            zpSeqPtrs = [];
             if (guardSlot !== undefined) zpBaseCacheSlotsUsed--;
             zpXIndex = undefined;
             return ret;
