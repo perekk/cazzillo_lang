@@ -767,5 +767,17 @@
     "source": "examples/127_C64_num2str.cazz",
     "zpRegisters": false,
     "expectScreen": ["0", "9", "10", "9999", "65535", "200", "42"]
+  },
+  {
+    "name": "128-zp-numeric-semantics",
+    "source": "examples/128_C64_numeric_semantics.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["4464 65535 65535 65496", "1048 3 65535 7 1", "144 144 254 254", "255 200", "65535 7 255 200 255", "YNYNYNYN 65532 57 10", "200 5 abcd", "4464 65535", "0 0"]
+  },
+  {
+    "name": "128-classic-stack-numeric-semantics",
+    "source": "examples/128_C64_numeric_semantics.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["4464 65535 65535 65496", "1048 3 65535 7 1", "144 144 254 254", "255 200", "65535 7 255 200 255", "YNYNYNYN 65532 57 10", "200 5 abcd", "4464 65535", "0 0"]
   }
 ]

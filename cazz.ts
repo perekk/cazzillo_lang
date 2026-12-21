@@ -12339,116 +12339,165 @@ function typeCheckArrayBlock(block: Token) {
     }
 }
 
+// Constant folding, run from groupFunctionToken as each node
+// is grouped (there is no final pass; macro expansions fold
+// when the expanded tokens regroup). Folding follows the
+// numeric semantics exactly: results wrap modulo 2^w at the
+// target width for Number and modulo 256 for Byte, the type
+// already computed by ins/out is preserved (byte op byte
+// stays byte), division is integer division and division by
+// zero folds to the defined RISC-V value, so a folded
+// expression can never diverge from the runtime. The plus
+// folds under --zp-registers too: leaving it unfolded made
+// macro capture see different tokens per backend and kept
+// addresses like 1024 + 24 from becoming known literals.
+function foldToLiteral(token: Token, txt: string, outType: ValueType, sourceTxt: string = txt) {
+    token.type = "literal";
+    token.txt = txt;
+    token.sourceTxt = sourceTxt;
+    token.expectedArity = 0;
+    token.expectedArityOut = 1;
+    token.internalValueType = outType;
+    token.originalOutType = token.out;
+    token.out = outType;
+    token.ins = [];
+    token.position = "prefix";
+    token.priority = 1000;
+    token.isUserFunction = false;
+    token.childs = [];
+}
+
+// A literal operand, unwrapping the transparent group a
+// macro splice puts around a captured expression: after a
+// comparison macro expands, __lt sees [{65535}] __lt [{1}],
+// and the fold must still see the literals inside.
+function literalOperand(token: Token): Token | undefined {
+    if (token.type === "group" && token.childs.length === 1) {
+        return literalOperand(token.childs[0]);
+    }
+    return token.type === "literal" ? token : undefined;
+}
+
+function numericLiteralValue(token: Token): bigint | undefined {
+    const literal = literalOperand(token);
+    if (literal === undefined) return undefined;
+    if (literal.out !== "number" && literal.out !== "byte") return undefined;
+    if (!/^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(literal.txt)) return undefined;
+    const mask = literal.out === "byte" ? 255n : numberMask();
+    return parseLiteralBigInt(literal.txt) & mask;
+}
+
+function boolLiteralValue(token: Token): boolean | undefined {
+    const literal = literalOperand(token);
+    if (literal === undefined || literal.out !== "bool") return undefined;
+    return literal.txt === "true";
+}
+
+function stringLiteralValue(token: Token): string | undefined {
+    const literal = literalOperand(token);
+    if (literal === undefined || literal.out !== "string") return undefined;
+    return literal.txt;
+}
+
 function optimize(token: Token) {
     switch (token.type) {
         case "plus":
-            // With --zp-registers the plus is left unfolded on purpose:
-            // constant folding would hide the register code path that
-            // this experimental backend exists to exercise. Folding can
-            // come back once the register path covers real expressions.
-            if (!zpRegistersEnabled && token.childs[0].type === "literal" && token.childs[1].type === "literal") {
-                const result = (getNumberFromLiteral(token.childs[0].txt) + getNumberFromLiteral(token.childs[1].txt));
-                token.type = "literal";
-                token.txt = String(result);
-                token.sourceTxt = String(result);
-                token.expectedArity = 0;
-                token.expectedArityOut = 1;
-                token.internalValueType = "number";
-                token.out = "number";
-                token.ins = [];
-                token.position = "prefix";
-                token.priority = 1000;
-                token.isUserFunction = false;
-                token.childs = [];
-            }
-            break;
         case "minus":
-            if (token.childs[0].type === "literal" && token.childs[1].type === "literal") {
-                const result = (getNumberFromLiteral(token.childs[0].txt) - getNumberFromLiteral(token.childs[1].txt));
-                token.type = "literal";
-                token.txt = String(result);
-                token.sourceTxt = String(result);
-                token.expectedArity = 0;
-                token.expectedArityOut = 1;
-                token.internalValueType = "number";
-                token.out = "number";
-                token.ins = [];
-                token.position = "prefix";
-                token.priority = 1000;
-                token.isUserFunction = false;
-                token.childs = [];
-            }
-            break;
-        case "div":
-            if (token.childs[0].type === "literal" && token.childs[1].type === "literal") {
-                const result = getNumberFromLiteral(token.childs[1].txt) !== 0 ? (getNumberFromLiteral(token.childs[0].txt) / getNumberFromLiteral(token.childs[1].txt)) : 0;
-                token.type = "literal";
-                token.txt = String(result);
-                token.sourceTxt = String(result);
-                token.expectedArity = 0;
-                token.expectedArityOut = 1;
-                token.internalValueType = "number";
-                token.out = "number";
-                token.ins = [];
-                token.position = "prefix";
-                token.priority = 1000;
-                token.isUserFunction = false;
-                token.childs = [];
-            }
-            break;
         case "mult":
-            if (token.childs[0].type === "literal" && token.childs[1].type === "literal") {
-                const result = (getNumberFromLiteral(token.childs[0].txt) * getNumberFromLiteral(token.childs[1].txt));
-                token.type = "literal";
-                token.txt = String(result);
-                token.sourceTxt = String(result);
-                token.expectedArity = 0;
-                token.expectedArityOut = 1;
-                token.internalValueType = "number";
-                token.out = "number";
-                token.ins = [];
-                token.position = "prefix";
-                token.priority = 1000;
-                token.isUserFunction = false;
-                token.childs = [];
+        case "div":
+        case "mod": {
+            const a = numericLiteralValue(token.childs[0]);
+            const b = numericLiteralValue(token.childs[1]);
+            if (a === undefined || b === undefined) break;
+            const outType = token.out === "byte" ? "byte" : "number";
+            const mask = outType === "byte" ? 255n : numberMask();
+            let result: bigint;
+            switch (token.type) {
+                case "plus": result = a + b; break;
+                case "minus": result = a - b; break;
+                case "mult": result = a * b; break;
+                // Division by zero folds to the defined
+                // value: quotient all ones, remainder the
+                // dividend, exactly like the runtime.
+                case "div": result = b === 0n ? mask : a / b; break;
+                case "mod": result = b === 0n ? a : a % b; break;
             }
+            foldToLiteral(token, String(result & mask), outType);
             break;
-        case "cast_byte":
-            if (token.childs[0].type === "literal") {
-                const result = getNumberFromLiteral(token.childs[0].txt) & 255;
-                token.type = "literal";
-                token.txt = String(result);
-                token.sourceTxt = token.childs[0].txt + " !<";
-                token.expectedArity = 0;
-                token.expectedArityOut = 1;
-                token.internalValueType = "byte";
-                token.out = "byte";
-                token.ins = [];
-                token.position = "prefix";
-                token.priority = 1000;
-                token.isUserFunction = false;
-                token.childs = [];
+        }
+        case "lt":
+        case "lteq":
+        case "eq":
+        case "gt":
+        case "gteq": {
+            const a = numericLiteralValue(token.childs[0]);
+            const b = numericLiteralValue(token.childs[1]);
+            if (a === undefined || b === undefined) break;
+            const result = token.type === "lt" ? a < b
+                : token.type === "lteq" ? a <= b
+                : token.type === "eq" ? a === b
+                : token.type === "gt" ? a > b
+                : a >= b;
+            foldToLiteral(token, result ? "true" : "false", "bool");
+            break;
+        }
+        case "and":
+        case "or": {
+            const a = boolLiteralValue(token.childs[0]);
+            const b = boolLiteralValue(token.childs[1]);
+            if (a === undefined || b === undefined) break;
+            const result = token.type === "and" ? a && b : a || b;
+            foldToLiteral(token, result ? "true" : "false", "bool");
+            break;
+        }
+        case "not": {
+            const boolValue = boolLiteralValue(token.childs[0]);
+            if (boolValue !== undefined) {
+                foldToLiteral(token, boolValue ? "false" : "true", "bool");
+                break;
             }
+            const value = numericLiteralValue(token.childs[0]);
+            if (value === undefined) break;
+            // ! on a number or byte is 1 - x at the operand
+            // width, not a bitwise NOT.
+            const outType = token.out === "byte" ? "byte" : "number";
+            const mask = outType === "byte" ? 255n : numberMask();
+            foldToLiteral(token, String((1n - value) & mask), outType);
             break;
-        case "str_join":
-            if (token.childs[0].type === "literal" && token.childs[1].type === "literal") {
-                const result = (token.childs[0].txt + token.childs[1].txt);
-                token.type = "literal";
-                token.txt = result;
-                token.sourceTxt = '"' + token.childs[0].txt + token.childs[1].txt + '"';
-                token.expectedArity = 0;
-                token.expectedArityOut = 1;
-                token.internalValueType = "string";
-                token.out = "string";
-                token.ins = [];
-                token.position = "prefix";
-                token.priority = 1000;
-                token.isUserFunction = false;
-                token.childs = [];
+        }
+        case "cast_byte": {
+            const boolValue = boolLiteralValue(token.childs[0]);
+            if (boolValue !== undefined) {
+                foldToLiteral(token, boolValue ? "1" : "0", "byte");
+                break;
             }
+            const value = numericLiteralValue(token.childs[0]);
+            if (value === undefined) break;
+            foldToLiteral(token, String(value & 255n), "byte",
+                token.childs[0].sourceTxt + " !<");
             break;
+        }
+        case "cast_number": {
+            const value = numericLiteralValue(token.childs[0]);
+            if (value === undefined) break;
+            foldToLiteral(token, String(value & numberMask()), "number",
+                token.childs[0].sourceTxt + " !n");
+            break;
+        }
+        case "lenght": {
+            const value = stringLiteralValue(token.childs[0]);
+            if (value === undefined) break;
+            foldToLiteral(token, String(value.length), "number");
+            break;
+        }
+        case "str_join": {
+            const a = stringLiteralValue(token.childs[0]);
+            const b = stringLiteralValue(token.childs[1]);
+            if (a === undefined || b === undefined) break;
+            foldToLiteral(token, a + b, "string", '"' + a + b + '"');
+            break;
+        }
     }
-
 }
 
 function areTypesCompatible(signatureType: ValueType, actualParameter: ValueType): boolean {
