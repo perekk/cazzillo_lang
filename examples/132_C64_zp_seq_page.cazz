@@ -1,0 +1,102 @@
+; Page sequential form in counted number-index loops:
+; full 256-element pages with the offset in Y, final
+; partial page by chunk compare. Covers exact page
+; boundaries, a nonzero start, runtime bounds around one
+; page, the via-variable copy shape, same-array identity,
+; an index starting past the limit, and the observable
+; index after each loop.
+include "lib/c64.cazz"
+
+'a array 600 Byte
+'b array 600 Byte
+'i 0
+'limit 0
+'v 0 !<
+
+i: 0
+while i < 600 [
+    change a i [[i * 5] + 2] !<
+    change b i 0 !<
+    inc i
+]
+; literal bound copy: two full pages and a partial
+i: 0
+while i < 600 [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 255
+print b at 256
+print b at 511
+print b at 512
+print b at 599
+; exact two pages, via a variable
+i: 0
+while i < 512 [
+    v: a at i
+    change b i v
+    inc i
+]
+print i
+print b at 511
+; nonzero start crossing into a partial page
+i: 590
+while i < 600 [
+    change b i 0 !<
+    inc i
+]
+print i
+print b at 589
+print b at 590
+print b at 599
+; runtime bounds around one page
+limit: 255
+i: 0
+while i < limit [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 254
+limit: 256
+i: 0
+while i < limit [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 255
+limit: 257
+i: 0
+while i < limit [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 256
+; same-array identity copy over pages
+i: 0
+while i < 600 [
+    change a i [a at i]
+    inc i
+]
+print a at 300
+; index starting past the limit: untouched
+limit: 100
+i: 500
+while i < limit [
+    change b i [a at i]
+    inc i
+]
+print i
+; short runtime bound
+limit: 3
+i: 0
+while i < limit [
+    change b i 9 !<
+    inc i
+]
+print i
+print b at 2
+print b at 3

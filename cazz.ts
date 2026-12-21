@@ -14400,6 +14400,12 @@ let zpSeqIndexInc: { name: string, address: number } | undefined;
 // point and is only stale inside an unrolled group, where
 // nothing reads it.
 let zpSeqIndexGroupAdd: { name: string, address: number, factor: number } | undefined;
+// Page form of the sequential counted loop (see
+// zpSeqPageBodyOk): Y holds the offset within the current
+// 256-element page, accesses are LDA/STA (pointer),Y with
+// no LDY, and the index inc is absorbed into the page
+// advance. Only byte elements at constant offset zero.
+let zpSeqPageY = false;
 
 function zpSeqArrayAccess(ast: Token):
     { seq: ZpSeqArray, offset: number } | undefined {
@@ -16249,6 +16255,14 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
     const seqAccess = zpSeqArrayAccess(ast);
     if (seqAccess !== undefined) {
         const { seq, offset } = seqAccess;
+        if (zpSeqPageY) {
+            return [
+                `; zp: ${seq.name} page sequential element at (${seq.pointer}),Y, LDA (${seq.pointer}),Y`,
+                `LDA (${seq.pointer}),Y`,
+                `STA ${destLow}`,
+                ...(needHigh ? ["LDA #0", `STA ${destHigh}`] : []),
+            ];
+        }
         if (zpSeqAbsoluteY && seq.staticLabel !== undefined) {
             return [
                 `; zp: ${seq.name} static sequential element at ${seq.staticLabel}+${offset},Y, LDA absolute,Y`,
@@ -16824,6 +16838,12 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         if (array === undefined || array.elementSize !== 1) return undefined;
         const seqAccess = zpSeqArrayAccess(token);
         if (seqAccess !== undefined) {
+            if (zpSeqPageY) {
+                return [
+                    `; zp: ${seqAccess.seq.name} page sequential element into accumulator, LDA (${seqAccess.seq.pointer}),Y`,
+                    `LDA (${seqAccess.seq.pointer}),Y`,
+                ];
+            }
             if (zpSeqAbsoluteY && seqAccess.seq.staticLabel !== undefined) {
                 // Y holds the byte offset: never reload it.
                 return [
@@ -17202,6 +17222,40 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
     const seqAccess = zpSeqArrayAccess(ast);
     if (seqAccess !== undefined) {
         const { seq, offset } = seqAccess;
+        if (zpSeqPageY) {
+            // Y is the page offset and is never reloaded:
+            // value from a sequential element, a variable
+            // slot (truncating to the byte element) or a
+            // literal, stored through the destination
+            // pointer. The page body plan admits only
+            // these shapes.
+            const valueAt = zpUnwrapExpr(ast.childs[2]);
+            const valueSeq = valueAt.type === "at"
+                ? zpSeqArrayAccess(valueAt) : undefined;
+            if (valueSeq !== undefined) {
+                return [
+                    `; zp-registers: change ${seq.name} page sequential element at (${seq.pointer}),Y, value from ${valueSeq.seq.name} at (${valueSeq.seq.pointer}),Y, LDA/STA (${seq.pointer}),Y, no 16-bit stack`,
+                    `LDA (${valueSeq.seq.pointer}),Y`,
+                    `STA (${seq.pointer}),Y`,
+                ];
+            }
+            if (valueScalar !== undefined) {
+                return [
+                    `; zp-registers: change ${seq.name} page sequential element at (${seq.pointer}),Y, value straight from variable slot, STA (${seq.pointer}),Y, no 16-bit stack`,
+                    `LDA ${valueScalar.address}`,
+                    `STA (${seq.pointer}),Y`,
+                ];
+            }
+            const literal = zpConstantLiteral(ast.childs[2]);
+            if (literal !== undefined) {
+                return [
+                    `; zp-registers: change ${seq.name} page sequential element at (${seq.pointer}),Y, literal value, STA (${seq.pointer}),Y, no 16-bit stack`,
+                    `LDA #${literal & 255}`,
+                    `STA (${seq.pointer}),Y`,
+                ];
+            }
+            return undefined;
+        }
         if (zpSeqAbsoluteY && seq.staticLabel !== undefined) {
             const label = seq.staticLabel;
             if (directValue !== undefined) {
@@ -18558,6 +18612,160 @@ function zpSeqIndexDead(body: Token, seqArrays: ZpSeqArray[],
     return dead;
 }
 
+// Page form body plan: byte elements only, every sequential
+// access at the index itself (constant zero), and a body
+// that cannot clobber Y or read the lagging index slot --
+// sequential element assignments, sequential changes with a
+// variable, literal or sequential element value, and the
+// final index inc. This is the streaming copy/fill/scan
+// shape; anything richer keeps the sequential pointer form
+// with its unrolled group offsets.
+function zpSeqPageBodyOk(body: Token, seqArrays: ZpSeqArray[],
+    indexName: string, indexAddress: number): boolean {
+    if (seqArrays.length === 0) return false;
+    for (const seq of seqArrays) {
+        if (seq.elementSize !== 1) return false;
+        for (const constant of seq.accesses.values()) {
+            if (constant !== 0) return false;
+        }
+    }
+    if (!zpSeqIndexDead(body, seqArrays, indexName, indexAddress)) return false;
+    zpSeqCopyOffset = 0;
+    let ok = true;
+    const statements = body.childs;
+    for (let i = 0; i < statements.length - 1 && ok; i++) {
+        const statement = statements[i];
+        if (statement.type === "set_word" && statement.childs.length === 1) {
+            const at = zpUnwrapExpr(statement.childs[0]);
+            if (at.type !== "at" || zpSeqArrayAccess(at) === undefined
+                || zpScalarVariable(statement) === undefined
+                || statement.txt === indexName) ok = false;
+            continue;
+        }
+        if (statement.type === "change" && statement.childs.length === 3
+            && zpSeqArrayAccess(statement) !== undefined) {
+            const value = zpUnwrapExpr(statement.childs[2]);
+            const valueScalar = zpScalarVariable(value);
+            const valueAt = value.type === "at"
+                ? zpSeqArrayAccess(value) : undefined;
+            if (valueScalar === undefined && valueAt === undefined
+                && zpConstantLiteral(value) === undefined) ok = false;
+            if (valueScalar !== undefined
+                && valueScalar.address === indexAddress) ok = false;
+            continue;
+        }
+        ok = false;
+    }
+    zpSeqCopyOffset = undefined;
+    return ok;
+}
+
+// Page form skeleton for a counted number-index loop: full
+// 256-element pages run LDA/STA (pointer),Y with INY/BNE
+// (the COPYMEM2 shape, 16 cycles per copied byte), the
+// final partial page compares Y against the chunk in NOS.
+// Remaining count lives in TOS, computed after the
+// sequential pointer entry (which uses TOS as scratch);
+// the page body plan guarantees the body touches neither
+// TOS/NOS nor Y. The index slot advances by whole pages
+// and by the final chunk, so it is exact at exit and
+// untouched when the index starts at or past the limit.
+// Pointers advance with the pages; a reused base slot is
+// restored at the end, as in the group form.
+function zpSeqPageAsm(vocabulary: Vocabulary, ast: Token, target: Target,
+    id: number, indexName: string, indexAddress: number,
+    limit: number | undefined, limitAddress: number | undefined,
+    seqArrays: ZpSeqArray[], seqEntry: Assembly): Assembly {
+    const start = `zp_page_${id}`;
+    const full = `zp_page_full_${id}`;
+    const fullBody = `zp_page_fullbody_${id}`;
+    const partial = `zp_page_partial_${id}`;
+    const done = `zp_page_done_${id}`;
+    const ok = `zp_page_ok_${id}`;
+    const limitLo = limit !== undefined ? `#${limit & 255}` : `${limitAddress}`;
+    const limitHi = limit !== undefined
+        ? `#${(limit >> 8) & 255}` : `${limitAddress! + 1}`;
+    zpSeqPageY = true;
+    zpSeqCopyOffset = 0;
+    zpSeqRemainder = false;
+    const bodyAsm = compile(vocabulary, ast.childs[1], target);
+    zpSeqCopyOffset = undefined;
+    zpSeqPageY = false;
+    const advanceChunk = (pointer: string): Assembly => {
+        const skip = `zp_page_advance_${zpLabelIndex++}`;
+        return [
+            "CLC",
+            `LDA ${pointer}`,
+            "ADC NOS",
+            `STA ${pointer}`,
+            `BCC ${skip}`,
+            `INC ${pointer}+1`,
+            `${skip}:`,
+        ];
+    };
+    return [
+        `; zp-registers: while ${indexName} < ${limit ?? "limit"} page sequential form, Y page offset, full pages INY/BNE, remainder loop after`,
+        `LDA ${indexAddress + 1}`,
+        `CMP ${limitHi}`,
+        `BCC ${ok}`,
+        `BNE zp_page_out_${id}`,
+        `LDA ${indexAddress}`,
+        `CMP ${limitLo}`,
+        `BCC ${ok}`,
+        `zp_page_out_${id}:`,
+        `JMP ${done}`,
+        `${ok}:`,
+        ...seqEntry,
+        "; zp: remaining count into TOS",
+        "SEC",
+        `LDA ${limitLo}`,
+        `SBC ${indexAddress}`,
+        "STA TOS",
+        `LDA ${limitHi}`,
+        `SBC ${indexAddress + 1}`,
+        "STA TOS+1",
+        `${start}:`,
+        "LDA TOS+1",
+        `BEQ zp_page_partial_check_${id}`,
+        `JMP ${full}`,
+        `zp_page_partial_check_${id}:`,
+        "LDA TOS",
+        `BNE zp_page_partial_setup_${id}`,
+        `JMP ${done}`,
+        `zp_page_partial_setup_${id}:`,
+        "STA NOS",
+        "LDY #0",
+        `${partial}:`,
+        ...bodyAsm,
+        "INY",
+        "CPY NOS",
+        `BCC ${partial}`,
+        `; zp: index ${indexName} and sequential pointers advance by the final chunk`,
+        ...advanceChunk(`${indexAddress}`),
+        ...seqArrays.flatMap((seq) => advanceChunk(seq.pointer)),
+        `JMP ${done}`,
+        `${full}:`,
+        "LDY #0",
+        `${fullBody}:`,
+        ...bodyAsm,
+        "INY",
+        `BNE ${fullBody}`,
+        `; zp: full page done, index ${indexName} and sequential pointers advance by 256`,
+        "DEC TOS+1",
+        `INC ${indexAddress + 1}`,
+        ...seqArrays.map((seq) => `INC ${seq.pointer}+1`),
+        `JMP ${start}`,
+        `${done}:`,
+        ...seqArrays.filter((seq) => seq.restoreBase).flatMap((seq) => [
+            `; zp: restore ${seq.name} plain base into ${seq.pointer} after the loop`,
+            `LDA ${seq.address}`,
+            `STA ${seq.pointer}`,
+            `LDA ${seq.address + 1}`,
+            `STA ${seq.pointer}+1`,
+        ]),
+    ];
+}
+
 // Advance a zero-page pointer by a small constant: the high
 // byte only changes on carry out of the low byte, so branch
 // over the INC instead of loading, adding zero and storing
@@ -18620,6 +18828,10 @@ function zpSeqEntryAsm(seqArrays: ZpSeqArray[], indexName: string,
 
 function compileIncZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "inc" || ast.childs.length !== 1) return undefined;
+    if (zpSeqPageY && zpSeqIndexInc !== undefined
+        && zpUnwrapExpr(ast.childs[0]).txt === zpSeqIndexInc.name) {
+        return [`; zp: inc loop index ${zpSeqIndexInc.name} absorbed into page offset in Y`];
+    }
     if (zpSeqAbsoluteY && zpSeqIndexInc !== undefined
         && zpUnwrapExpr(ast.childs[0]).txt === zpSeqIndexInc.name) {
         // Y holds the byte offset: group copies fold the inc
@@ -19156,6 +19368,19 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                         "ADC TOS+1",
                         `STA ${seqArray.pointer}+1`,
                     ]);
+                if (seqPtrs.length === 0 && zpSeqPageBodyOk(ast.childs[1],
+                    seqArrays, unroll.varToken.txt, indexDirect!.address)) {
+                    const pageRet = zpSeqPageAsm(vocabulary, ast, target, id,
+                        unroll.varToken.txt, indexDirect!.address,
+                        undefined, limitDirect!.address, seqArrays, seqEntry);
+                    zpSeqPtrs = [];
+                    zpSeqArrays = [];
+                    zpSeqIndexInc = undefined;
+                    zpSeqIndexGroupAdd = undefined;
+                    zpBaseCacheSlotsUsed -= seqSlotsUsed;
+                    zpBaseCacheSlotsUsed--;
+                    return pageRet;
+                }
                 const ret: Assembly = [
                     `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limitToken.txt} unrolled by ${unroll.factor}, index in slot, guard in ${guardSlot}, remainder loop after`,
                     `LDA ${limitDirect!.address + 1}`,
@@ -19289,6 +19514,18 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                         "ADC TOS+1",
                         `STA ${seqArray.pointer}+1`,
                     ]);
+                if (seqPtrs.length === 0 && zpSeqPageBodyOk(ast.childs[1],
+                    seqArrays, unroll.varToken.txt, seqIndexDirect.address)) {
+                    const pageRet = zpSeqPageAsm(vocabulary, ast, target, id,
+                        unroll.varToken.txt, seqIndexDirect.address,
+                        unroll.limit, undefined, seqArrays, seqEntry);
+                    zpSeqPtrs = [];
+                    zpSeqArrays = [];
+                    zpSeqIndexInc = undefined;
+                    zpSeqIndexGroupAdd = undefined;
+                    zpBaseCacheSlotsUsed -= seqSlotsUsed;
+                    return pageRet;
+                }
                 const seqRet: Assembly = [
                     `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} unrolled by ${unroll.factor}, index in slot, sequential element pointers, remainder loop after`,
                     ...seqEntry,
