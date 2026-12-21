@@ -17041,6 +17041,9 @@ function zpSeqPtrPlan(body: Token, indexName: string, indexAddress: number,
 // proof. The immediate Y offset (copy+constant)*elementSize
 // must fit in a byte. Candidates are taken most-accessed
 // first while ZPC slots remain; the rest keep the plain form.
+// A free slot is preferred over reusing the cached base slot:
+// the base then stays put for the remainder loop and needs no
+// restore, at the cost of one more slot held across the loop.
 function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
     limit: number | undefined, factor: number, slotsAvailable: number): ZpSeqArray[] {
     let zpcPoke = false;
@@ -17161,16 +17164,7 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
         // does not hold the plain base: never reuse it here.
         const cachedBase = zpDerivedReusedArrays.has(candidate.address)
             ? undefined : zpBaseCache.get(candidate.address);
-        if (cachedBase !== undefined) {
-            // Reuse the cached base slot itself: every access
-            // in the unrolled copies is sequential, and the
-            // plain base is restored before the remainder.
-            result.push({
-                name: candidate.name, address: candidate.address,
-                elementSize: candidate.elementSize, pointer: cachedBase,
-                factor, accesses: candidate.accesses, restoreBase: true,
-            });
-        } else if (freeSlots > 0) {
+        if (freeSlots > 0) {
             result.push({
                 name: candidate.name, address: candidate.address,
                 elementSize: candidate.elementSize,
@@ -17178,6 +17172,16 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                 factor, accesses: candidate.accesses, restoreBase: false,
             });
             freeSlots--;
+        } else if (cachedBase !== undefined) {
+            // No free slot: reuse the cached base slot itself.
+            // Every access in the unrolled copies is
+            // sequential, and the plain base is restored
+            // before the remainder loop.
+            result.push({
+                name: candidate.name, address: candidate.address,
+                elementSize: candidate.elementSize, pointer: cachedBase,
+                factor, accesses: candidate.accesses, restoreBase: true,
+            });
         }
     }
     return result;
