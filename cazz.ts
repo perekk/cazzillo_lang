@@ -15245,6 +15245,21 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         if (direct === undefined || direct.size !== 2) return undefined;
         return ["LDY #0", `LDA (${direct.address}),Y`];
     }
+    if ((token.type === "div" || token.type === "mod") && token.out === "byte"
+        && token.childs.length === 2) {
+        const shift = zpPow2DivisorShift(token.childs[1]);
+        if (shift === undefined) return undefined;
+        const left = compileByteExprToAccumulator(token.childs[0]);
+        if (left === undefined) return undefined;
+        if (token.type === "mod") {
+            return shift === 0 ? ["LDA #0"]
+                : shift >= 8 ? left
+                : [...left, `AND #${(1 << shift) - 1}`];
+        }
+        return shift === 0 ? left
+            : shift >= 8 ? ["LDA #0"]
+            : [...left, ...Array.from({ length: shift }, () => "LSR")];
+    }
     if ((token.type === "plus" || token.type === "minus") && token.out === "byte"
         && token.childs.length === 2) {
         const left = compileByteExprToAccumulator(token.childs[0]);
