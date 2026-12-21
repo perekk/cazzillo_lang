@@ -69,6 +69,25 @@ function parseLiteralBigInt(txt: string): bigint {
 const ZP_REGISTER_COUNT = 8; // expression temporaries R0..R7
 const ZP_HOT_POOL_START = 0x94; // R8
 const ZP_HOT_POOL_SIZE = 12; // R8..R13, $94..$9F
+// Second hot-pool interval past the ZPC cache: $AB..$B1 are
+// KERNAL tape/RS232 pointers, unused unless tape or serial I/O
+// runs (the $94..$9F serial bytes and $A3..$AA tape pointers
+// above are already used on the same basis). Function
+// parameter slots compete for the same pool: a parameter is
+// written at every call and read in the body, so a function
+// called from a loop makes its parameters hot even though the
+// body itself is not lexically inside the loop (see the call
+// score propagation in analyzeAllocation). The second
+// interval is reserved for slots containing a parameter, so
+// widening the pool for parameters never moves a hot local
+// or global that the first interval already placed: programs
+// without hot parameters generate the same code as before,
+// and parameter slots that overflow the second interval
+// compete for the first like any other candidate. Total
+// budget is 12 + 7 = 19 bytes; candidates that do not fit
+// keep their fixed absolute slot, exactly as before.
+const ZP_HOT_POOL2_START = 0xab;
+const ZP_HOT_POOL2_SIZE = 7; // $AB..$B1
 const ZP_HOT_SCORE_THRESHOLD = 10; // at least one access inside a loop
 let zpAllocationComments: string[] = [];
 // Zero-page EQU definitions for the C64 runtime. These are emitted in
@@ -100,7 +119,8 @@ const ZP_EQU_DEFINITIONS = [
     // $82-$83 NOS, $84-$93 temporaries R0-R7, $94-$9F hot pool R8-R13.
     // $A0-$A2 stay untouched: KERNAL jiffy clock. $A3-$AA are the
     // array-base pointer cache ZPC0-ZPC3 (LICM, see
-    // zpLoopBaseCachePlan); $AB-$B1 stay untouched.
+    // zpLoopBaseCachePlan); $AB-$B1 are the second hot-pool
+    // interval (see ZP_HOT_POOL2_START).
     "TOS = $0080",
     "NOS = $0082",
     "R0 = $84",
@@ -24065,7 +24085,10 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
 // The packing is greedy by decreasing size with byte/number
 // alignment. With --zp-registers, allocateHotVariables() below acts
 // on this analysis: shared slots containing hot variables first,
-// then hot global scalars by score, into the 12-byte R8..R13 pool.
+// then hot global scalars by score, into the 19-byte pool
+// ($94..$9F plus $AB..$B1). Parameter slots of functions called
+// from a loop are hot by call-score propagation and compete as
+// shared-slot candidates like any other local.
 // Expression temporaries are limited to R0..R7 so the pool is never
 // clobbered by expression evaluation. A hot variable keeps its
 // identity in VarDefinitionValue.address, simply moved into zero
@@ -24178,6 +24201,9 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     // non-macro user function. The caller root is the nearest
     // enclosing function context of the call token, else main.
     const callEdges = new Map<Context, Set<Context>>();
+    // Call sites with their lexical loop depth, for the hot
+    // score propagation to callee parameters below.
+    const callSites: Array<{ caller: Context, callee: Context, depth: number }> = [];
     const indirectFunctions = new Set<Context>();
     const escapedDefs = new Set<VarDefinitionValue>();
     const asmRoots = new Set<Context>();
@@ -24255,7 +24281,10 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
                         if (signature.ins.length !== token.childs.length
                             && def.signatures.length > 1) continue;
                         const body = signature.token.childs[0];
-                        if (body?.context !== undefined) addEdge(caller, body.context);
+                        if (body?.context !== undefined) {
+                            addEdge(caller, body.context);
+                            callSites.push({ caller, callee: body.context, depth });
+                        }
                     }
                 }
             }
@@ -24292,6 +24321,31 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
         ? new Set([mainContext, ...(reachable.get(mainContext) ?? [])])
         : new Set<Context>();
     const cyclicRoots = new Set(roots.filter(r => reachable.get(r)?.has(r)));
+
+    // Hot score of a function root: how hot its activations
+    // run. A call inside a loop makes the callee hot, and a
+    // hot caller makes everything it calls hot in turn, even
+    // though the inner call site is not lexically in a loop
+    // (chain f -> g -> h called from a loop: all three run
+    // once per iteration). Fixpoint over the call sites; the
+    // score feeds the parameter variables in the inventory
+    // below, so parameter slots compete for the zero-page
+    // pool on the same footing as hot locals and globals.
+    // Recursive roots keep their score but stay ineligible
+    // through the cycle exclusion, as before.
+    const rootHotScore = new Map<Context, number>();
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const site of callSites) {
+            const candidate = Math.max(
+                Math.pow(10, Math.min(site.depth, 3)),
+                site.caller === mainContext ? 0 : (rootHotScore.get(site.caller) ?? 0));
+            if (candidate > (rootHotScore.get(site.callee) ?? 0)) {
+                rootHotScore.set(site.callee, candidate);
+                changed = true;
+            }
+        }
+    }
 
     const isAncestorContext = (a: Context, b: Context): boolean => {
         let current: Context | undefined = b.parent;
@@ -24390,7 +24444,11 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
                 isParameter: isParameter(def.token),
                 shareable: reason === "",
                 reason,
-                hotScore: hotScore.get(def) ?? 0,
+                // A parameter is written at every call, so its
+                // score is at least the hotness of the function
+                // itself, on top of its body accesses.
+                hotScore: Math.max(hotScore.get(def) ?? 0,
+                    isParameter(def.token) ? (rootHotScore.get(root) ?? 0) : 0),
                 slot: -1,
                 zpEligible: zpReason === "",
                 zpReason,
@@ -24510,13 +24568,13 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     for (const v of hot) {
         lines.push(`${v.name} (${v.contextLabel}, ${v.typeLabel}, ${v.size} byte) score ${v.hotScore}`);
     }
-    // Zero-page pool estimate: R8-R13 is 12 bytes. Count distinct
+    // Zero-page pool estimate: the pool is 19 bytes. Count distinct
     // slots (a shared slot is paid once) plus global hot variables,
     // which cannot share and would need their own zero-page bytes.
     const hotSlotBytes = new Set(hot.filter(v => v.shareable).map(v => v.slot));
     const zpEstimate = [...hotSlotBytes].reduce((sum, i) => sum + slots[i].size, 0)
         + hot.filter(v => v.isGlobal && v.size <= 2).reduce((sum, v) => sum + v.size, 0);
-    lines.push(`zero-page pool estimate for hot variables: ${zpEstimate} bytes (R8-R13 pool is 12 bytes)`);
+    lines.push(`zero-page pool estimate for hot variables: ${zpEstimate} bytes (pool is ${ZP_HOT_POOL_SIZE + ZP_HOT_POOL2_SIZE} bytes)`);
 
     lines.push("");
     lines.push("-- totals --");
@@ -24551,6 +24609,9 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
         score: number,
         label: string,
         vars: AllocVar[],
+        // A slot containing a function parameter may also use
+        // the second pool interval (see ZP_HOT_POOL2_START).
+        hasParameter: boolean,
     };
     const slotCandidates: Candidate[] = analysis.slots
         .map((slot, i) => ({
@@ -24558,6 +24619,7 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
             score: Math.max(...slot.vars.map(v => v.hotScore)),
             label: `shared slot ${i}`,
             vars: slot.vars,
+            hasParameter: slot.vars.some(v => v.isParameter),
         }))
         .filter(c => c.score >= ZP_HOT_SCORE_THRESHOLD
             && c.vars.every(v => v.zpEligible))
@@ -24571,28 +24633,40 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
             score: v.hotScore,
             label: "global",
             vars: [v],
+            hasParameter: false,
         }))
         .sort((a, b) => b.score - a.score || a.size - b.size
             || a.vars[0].address - b.vars[0].address);
     const candidates = [...slotCandidates, ...globalCandidates];
 
-    const free: Array<{ start: number, end: number }> = [
-        { start: ZP_HOT_POOL_START, end: ZP_HOT_POOL_START + ZP_HOT_POOL_SIZE },
+    type FreeInterval = { start: number, end: number, parameterOnly: boolean };
+    const free: FreeInterval[] = [
+        { start: ZP_HOT_POOL_START, end: ZP_HOT_POOL_START + ZP_HOT_POOL_SIZE, parameterOnly: false },
+        { start: ZP_HOT_POOL2_START, end: ZP_HOT_POOL2_START + ZP_HOT_POOL2_SIZE, parameterOnly: true },
     ];
     const placed: Array<{ address: number, candidate: Candidate }> = [];
     for (const candidate of candidates) {
         let address = -1;
-        for (let i = 0; i < free.length; i++) {
-            const interval = free[i];
+        // Parameter slots try the reserved second interval
+        // first, then the main pool; every other candidate
+        // only ever sees the main pool, so its placement is
+        // unchanged from before the second interval existed.
+        const order = free
+            .map((interval, i) => ({ interval, i }))
+            .filter(({ interval }) => candidate.hasParameter || !interval.parameterOnly)
+            .sort((a, b) => Number(b.interval.parameterOnly) - Number(a.interval.parameterOnly));
+        for (const { interval, i } of order) {
             const aligned = candidate.size === 2
                 ? interval.start + (interval.start % 2)
                 : interval.start;
             if (aligned + candidate.size > interval.end) continue;
             address = aligned;
-            const rest: Array<{ start: number, end: number }> = [];
-            if (aligned > interval.start) rest.push({ start: interval.start, end: aligned });
+            const rest: FreeInterval[] = [];
+            if (aligned > interval.start) {
+                rest.push({ start: interval.start, end: aligned, parameterOnly: interval.parameterOnly });
+            }
             if (aligned + candidate.size < interval.end) {
-                rest.push({ start: aligned + candidate.size, end: interval.end });
+                rest.push({ start: aligned + candidate.size, end: interval.end, parameterOnly: interval.parameterOnly });
             }
             free.splice(i, 1, ...rest);
             break;
@@ -24611,7 +24685,7 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
         .map(v => `${v.name} (${v.rootLabel}, ${v.typeLabel}, score ${v.hotScore})`)
         .join(", ");
     zpAllocationComments = [
-        "; zp hot-variable allocation (R8-R13 pool, $94-$9F;",
+        "; zp hot-variable allocation (R8-R13 pool $94-$9F plus $AB-$B1;",
         "; expression temporaries limited to R0-R7):",
         ...(placed.length > 0
             ? placed.map(({ address, candidate }) =>
@@ -24624,12 +24698,12 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
     // rather than only the estimate.
     const section = [
         "",
-        "-- zero-page hot allocation (actual, R8-R13 pool) --",
+        "-- zero-page hot allocation (actual, $94-$9F plus $AB-$B1 pool) --",
         ...(placed.length > 0
             ? placed.map(({ address, candidate }) =>
                 `${hex(address)} size ${candidate.size} ${candidate.label}: ${describe(candidate)}`)
             : ["(no hot variable allocated)"]),
-        `pool bytes used: ${placed.reduce((sum, p) => sum + p.candidate.size, 0)} of ${ZP_HOT_POOL_SIZE}`,
+        `pool bytes used: ${placed.reduce((sum, p) => sum + p.candidate.size, 0)} of ${ZP_HOT_POOL_SIZE + ZP_HOT_POOL2_SIZE}`,
     ];
     const endIndex = analysis.lines.indexOf("=== end allocation report ===");
     analysis.lines.splice(endIndex, 0, ...section);
