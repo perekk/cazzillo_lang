@@ -16327,7 +16327,11 @@ function zpConstantLiteral(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpConstantLiteral(ast.childs[0]);
     }
-    if ((ast.type === "cast_byte" || ast.type === "cast_number") && ast.childs.length === 1) {
+    if (ast.type === "cast_byte" && ast.childs.length === 1) {
+        const inner = zpConstantLiteral(ast.childs[0]);
+        return inner === undefined ? undefined : inner & 255;
+    }
+    if (ast.type === "cast_number" && ast.childs.length === 1) {
         return zpConstantLiteral(ast.childs[0]);
     }
     if (ast.type !== "literal" || (ast.out !== "number" && ast.out !== "byte")) return undefined;
@@ -17036,6 +17040,14 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
     if ((ast.type === "plus" || ast.type === "minus") && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte")) {
+        // A literal operand is an immediate ADC/SBC in place:
+        // only the other operand needs registers.
+        if (zpConstantLiteral(ast.childs[1]) !== undefined) {
+            return zpExprRegistersNeeded(ast.childs[0]);
+        }
+        if (zpConstantLiteral(ast.childs[0]) !== undefined) {
+            return zpExprRegistersNeeded(ast.childs[1]);
+        }
         const left = zpExprRegistersNeeded(ast.childs[0]);
         const right = zpExprRegistersNeeded(ast.childs[1]);
         if (left === undefined || right === undefined) return undefined;
@@ -17654,6 +17666,107 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
     ];
 }
 
+// Immediate add/subtract of a literal in place on R<reg>, the
+// form the slot-direct self assignment already uses on variable
+// slots: ADC/SBC #lo, and for a byte-range literal the carry or
+// borrow branch into INC/DEC of the high byte instead of a full
+// high-byte ADC/SBC #0. A zero literal is a no-op. Byte results
+// wrap modulo 256 and clear the high byte when wanted; number
+// results wrap modulo 65536. The caller has already evaluated
+// the non-literal operand into R<reg> (with needHigh as passed
+// here for number results, low byte only for byte results).
+function zpImmediateAddAsm(reg: number, literal: number, needHigh: boolean, byteOut: boolean): Assembly {
+    if (byteOut) {
+        const lo = literal & 255;
+        return [
+            `; zp byte add immediate ${lo} to R${reg} into R${reg}, wrap modulo 256`,
+            ...(lo === 0 ? [] : ["CLC", `LDA R${reg}`, `ADC #${lo}`, `STA R${reg}`]),
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        ];
+    }
+    const lo = literal & 255;
+    const hi = (literal >> 8) & 255;
+    if (literal === 0) return [`; zp add immediate 0 to R${reg}, no-op`];
+    if (!needHigh) {
+        return [
+            `; zp add immediate ${literal} to R${reg} low byte into R${reg}`,
+            "CLC",
+            `LDA R${reg}`,
+            `ADC #${lo}`,
+            `STA R${reg}`,
+        ];
+    }
+    if (hi === 0) {
+        const done = `zp_imm_add_${zpLabelIndex++}`;
+        return [
+            `; zp add immediate ${literal} to R${reg} into R${reg}, carry branch to high byte`,
+            "CLC",
+            `LDA R${reg}`,
+            `ADC #${lo}`,
+            `STA R${reg}`,
+            `BCC ${done}`,
+            `INC R${reg}+1`,
+            `${done}:`,
+        ];
+    }
+    return [
+        `; zp add immediate ${literal} to R${reg} into R${reg}`,
+        "CLC",
+        `LDA R${reg}`,
+        `ADC #${lo}`,
+        `STA R${reg}`,
+        `LDA R${reg}+1`,
+        `ADC #${hi}`,
+        `STA R${reg}+1`,
+    ];
+}
+
+function zpImmediateSubAsm(reg: number, literal: number, needHigh: boolean, byteOut: boolean): Assembly {
+    if (byteOut) {
+        const lo = literal & 255;
+        return [
+            `; zp byte subtract immediate ${lo} from R${reg} into R${reg}, wrap modulo 256`,
+            ...(lo === 0 ? [] : ["SEC", `LDA R${reg}`, `SBC #${lo}`, `STA R${reg}`]),
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        ];
+    }
+    const lo = literal & 255;
+    const hi = (literal >> 8) & 255;
+    if (literal === 0) return [`; zp subtract immediate 0 from R${reg}, no-op`];
+    if (!needHigh) {
+        return [
+            `; zp subtract immediate ${literal} from R${reg} low byte into R${reg}`,
+            "SEC",
+            `LDA R${reg}`,
+            `SBC #${lo}`,
+            `STA R${reg}`,
+        ];
+    }
+    if (hi === 0) {
+        const done = `zp_imm_sub_${zpLabelIndex++}`;
+        return [
+            `; zp subtract immediate ${literal} from R${reg} into R${reg}, borrow branch to high byte`,
+            "SEC",
+            `LDA R${reg}`,
+            `SBC #${lo}`,
+            `STA R${reg}`,
+            `BCS ${done}`,
+            `DEC R${reg}+1`,
+            `${done}:`,
+        ];
+    }
+    return [
+        `; zp subtract immediate ${literal} from R${reg} into R${reg}`,
+        "SEC",
+        `LDA R${reg}`,
+        `SBC #${lo}`,
+        `STA R${reg}`,
+        `LDA R${reg}+1`,
+        `SBC #${hi}`,
+        `STA R${reg}+1`,
+    ];
+}
+
 function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Assembly {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compileExprToZpRegister(ast.childs[0], reg, needHigh);
@@ -18129,6 +18242,33 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         ];
     }
     if (ast.type === "minus") {
+        const literalRight = zpConstantLiteral(ast.childs[1]);
+        if (literalRight !== undefined) {
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg,
+                    ast.out === "byte" ? false : needHigh),
+                ...zpImmediateSubAsm(reg, literalRight, needHigh, ast.out === "byte"),
+            ];
+        }
+        const literalLeft = zpConstantLiteral(ast.childs[0]);
+        if (literalLeft !== undefined) {
+            // Literal minus expression: SBC the register from
+            // the immediate, byte by byte.
+            const lo = literalLeft & 255;
+            const hi = (literalLeft >> 8) & 255;
+            return [
+                ...compileExprToZpRegister(ast.childs[1], reg,
+                    ast.out === "byte" ? false : needHigh),
+                `; zp ${ast.out === "byte" ? "byte " : ""}subtract R${reg} from immediate ${ast.out === "byte" ? lo : literalLeft} into R${reg}`,
+                "SEC",
+                `LDA #${lo}`,
+                `SBC R${reg}`,
+                `STA R${reg}`,
+                ...(ast.out === "byte"
+                    ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
+                    : (needHigh ? [`LDA #${hi}`, `SBC R${reg}+1`, `STA R${reg}+1`] : [])),
+            ];
+        }
         const direct = zpDirectScalar(ast.childs[1]);
         if (direct !== undefined && ast.out === "byte") {
             return [
@@ -18180,7 +18320,26 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
     // plus: left operand in R<reg>, right operand in R<reg+1>,
     // result back in R<reg>. No data stack involved. Byte plus
     // byte is a byte, wrapping modulo 256: add the low bytes and
-    // clear the high byte, no promotion to number.
+    // clear the high byte, no promotion to number. A literal
+    // operand on either side is an immediate add in place; the
+    // literal has no side effect, so evaluating the other side
+    // first preserves the original order observably.
+    const literalPlusRight = zpConstantLiteral(ast.childs[1]);
+    if (literalPlusRight !== undefined) {
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg,
+                ast.out === "byte" ? false : needHigh),
+            ...zpImmediateAddAsm(reg, literalPlusRight, needHigh, ast.out === "byte"),
+        ];
+    }
+    const literalPlusLeft = zpConstantLiteral(ast.childs[0]);
+    if (literalPlusLeft !== undefined) {
+        return [
+            ...compileExprToZpRegister(ast.childs[1], reg,
+                ast.out === "byte" ? false : needHigh),
+            ...zpImmediateAddAsm(reg, literalPlusLeft, needHigh, ast.out === "byte"),
+        ];
+    }
     const directPlus = zpDirectScalar(ast.childs[1]);
     if (directPlus !== undefined && ast.out === "byte") {
         return [
