@@ -527,5 +527,17 @@
     "source": "examples/107_C64_zp_xindex.cazz",
     "zpRegisters": false,
     "expectScreen": ["150", "5", "11", "51", "5", "0", "300", "155", "5", "44850", "300"]
+  },
+  {
+    "name": "108-zp-acc-at",
+    "source": "examples/108_C64_zp_acc_at.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["11", "44", "27", "106", "4"]
+  },
+  {
+    "name": "108-classic-stack-acc-at",
+    "source": "examples/108_C64_zp_acc_at.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["11", "44", "27", "106", "4"]
   }
 ]

@@ -15865,15 +15865,44 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         if (left === undefined) return undefined;
         const rightVar = zpScalarVariable(token.childs[1]);
         const rightLiteral = zpConstantLiteral(token.childs[1]);
-        const operand = rightVar !== undefined && rightVar.size === 1
+        const operand = rightVar !== undefined && rightVar.size === 1 && !zpIsXIndex(token.childs[1])
             ? `${rightVar.address}`
             : rightLiteral !== undefined ? `#${rightLiteral & 255}` : undefined;
-        if (operand === undefined) return undefined;
-        return [
-            ...left,
-            token.type === "plus" ? "CLC" : "SEC",
-            `${token.type === "plus" ? "ADC" : "SBC"} ${operand}`,
-        ];
+        if (operand !== undefined) {
+            return [
+                ...left,
+                token.type === "plus" ? "CLC" : "SEC",
+                `${token.type === "plus" ? "ADC" : "SBC"} ${operand}`,
+            ];
+        }
+        // Right operand is a byte array element through a cached
+        // or derived base: ADC/SBC (base),Y directly, Y set from
+        // the index after the left operand is in A. The index
+        // must load Y without touching A (direct zp variable or
+        // literal; an X index would need TXA and clobber A).
+        const right = zpUnwrapExpr(token.childs[1]);
+        if (right.type === "at" && right.childs.length === 2 && zpIsByteExpr(right.childs[1])) {
+            const array = zpArrayVariable(right.childs[0]);
+            if (array !== undefined && array.elementSize === 1) {
+                const derived = zpDerivedIndex(right, array);
+                const pointer = derived?.pointer ?? zpCachedBasePointer(array);
+                if (pointer !== "TOS") {
+                    const indexToken = derived?.expr ?? right.childs[1];
+                    const directIndex = zpDirectScalar(indexToken);
+                    const literalIndex = zpConstantLiteral(indexToken);
+                    if (directIndex !== undefined || literalIndex !== undefined) {
+                        return [
+                            ...left,
+                            token.type === "plus" ? "CLC" : "SEC",
+                            directIndex !== undefined
+                                ? `LDY ${directIndex.address}` : `LDY #${literalIndex! & 255}`,
+                            `${token.type === "plus" ? "ADC" : "SBC"} (${pointer}),Y`,
+                        ];
+                    }
+                }
+            }
+        }
+        return undefined;
     }
     return undefined;
 }
@@ -16056,6 +16085,20 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
         const pointer = zpCachedBasePointer(array);
         // Accumulator value only through a cached base: loading
         // the base into TOS would clobber A before the store.
+        // An X index transfers through TOS as scratch (STX/LDY),
+        // since TXA would clobber the value in A.
+        if (array.elementSize === 1 && indexInX && pointer !== "TOS") {
+            const accumulator = compileByteExprToAccumulator(ast.childs[2]);
+            if (accumulator !== undefined) {
+                return [
+                    `; zp-registers: change ${ast.childs[0].txt} element at X index, value in accumulator, STA (${pointer}),Y, no 16-bit stack`,
+                    ...accumulator,
+                    "STX TOS",
+                    "LDY TOS",
+                    `STA (${pointer}),Y`,
+                ];
+            }
+        }
         if (array.elementSize === 1 && directIndex !== undefined && pointer !== "TOS") {
             const accumulator = compileByteExprToAccumulator(ast.childs[2]);
             if (accumulator !== undefined) {
