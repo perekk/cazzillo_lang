@@ -755,5 +755,17 @@
     "source": "examples/126_C64_zp_static_absolute.cazz",
     "zpRegisters": false,
     "expectScreen": ["1", "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "110", "10", "50", "0", "20", "90"]
+  },
+  {
+    "name": "127-zp-num2str",
+    "source": "examples/127_C64_num2str.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0", "9", "10", "9999", "65535", "200", "42"]
+  },
+  {
+    "name": "127-classic-stack-num2str",
+    "source": "examples/127_C64_num2str.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0", "9", "10", "9999", "65535", "200", "42"]
   }
 ]

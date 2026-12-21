@@ -36,7 +36,7 @@ let zpAllocationComments: string[] = [];
 // not change the generated binary.
 const ZP_EQU_DEFINITIONS = [
     "HEAPADD = $70", // USED IN ARRAY / STRUCT construction
-    "LEN = $72", // USED IN COPYMEM
+    "LEN = $72", // USED IN COPYMEM2
     "SAVE_X = $74", // used in EMIT
     "SAVE_Y = $75", // used in EMIT and IN DIV
     "CURX = $76",
@@ -7057,7 +7057,7 @@ function createVocabulary(): Vocabulary {
                         "STA HEAPSAVE + 1",
                         "LDX SP16",
 
-                        // start of first string in FROMADD
+                        // start of first string in AUX
                         "LDA STACKBASE + 5,X",
                         "STA AUX",
                         "LDA STACKBASE + 6,X",
@@ -7080,7 +7080,7 @@ function createVocabulary(): Vocabulary {
                         "JSR COPYMEM2",
 
                         "LDX SP16",
-                        // start of second string in FROMADD
+                        // start of second string in AUX
                         "LDA STACKBASE + 1,X",
                         "STA AUX",
                         "LDA STACKBASE + 2,X",
@@ -7332,28 +7332,6 @@ function createVocabulary(): Vocabulary {
                         "TEST_UPPER_BIT: BYTE $80",
                         // Zero-page EQU definitions live in the prelude
                         // (ZP_EQU_DEFINITIONS), before first use.
-
-                        // FROMADD, TOADD, Y LENGHT
-                        "COPYMEM:",
-                        "TYA",
-                        "BEQ ENDCOPY",
-                        "FROMADD:",
-                        "LDA $1111",
-                        "TOADD:",
-                        "STA $1111",
-                        "INC FROMADD + 1",
-                        "BNE COPY_NO_CARRY1",
-                        "INC FROMADD + 2",
-                        "COPY_NO_CARRY1:",
-                        "INC TOADD + 1",
-                        "BNE COPY_NO_CARRY2",
-                        "INC TOADD + 2",
-                        "COPY_NO_CARRY2:",
-                        "DEY",
-                        "BNE COPYMEM",
-                        "ENDCOPY:",
-                        "RTS",
-
 
                         // FROM AUX
                         // TO STACKACCESS
@@ -7798,18 +7776,23 @@ function createVocabulary(): Vocabulary {
                         "STA STACKACCESS+1",
                         "JSR PUSH16",           // push len
 
-                        // start of first string in FROMADD
+                        // copy source ASCIIBCD in AUX, length in LEN
+                        // (Y still holds the digit count: PUSH16
+                        // preserves it), destination in STACKACCESS
+                        // for COPYMEM2. No self-modifying code: the
+                        // generated code stays ROM-able.
                         "LDA #<ASCIIBCD",
-                        "STA FROMADD + 1",
+                        "STA AUX",
                         "LDA #>ASCIIBCD",
-                        "STA FROMADD + 2",
+                        "STA AUX + 1",
+                        "STY LEN",
+                        "LDA #0",
+                        "STA LEN + 1",
 
                         // DESTINATION
                         "LDA HEAPTOP",
-                        "STA TOADD + 1",
                         "STA STACKACCESS",
                         "LDA HEAPTOP + 1",
-                        "STA TOADD + 2",
                         "STA STACKACCESS+1",
                         "JSR PUSH16",           // push addr
 
@@ -7821,7 +7804,7 @@ function createVocabulary(): Vocabulary {
                         "ADC #0",
                         "STA HEAPTOP+1",
 
-                        "JSR COPYMEM",
+                        "JSR COPYMEM2",
                         "RTS",
 
                         "MUL16:",
