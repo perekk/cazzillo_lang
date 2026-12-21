@@ -16053,7 +16053,10 @@ function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, 
         `BNE ${greater}`,
         ...outcome(equal, truth.equal),
         ...outcome(less, truth.less),
-        ...outcome(greater, truth.greater),
+        // Greater outcome last: it falls through to done, so
+        // it needs no JMP.
+        `${greater}:`,
+        `LDA #${truth.greater ? 1 : 0}`,
         `${done}:`,
         `STA R${reg}`,
         ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
@@ -16116,28 +16119,82 @@ function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body:
     }
     const truth = zpComparisonTruth(type)!;
     const id = zpLabelIndex++;
+    const left = leftRef ?? `R${reg}`;
+    const right = rightRef ?? `R${reg + 1}`;
+    const comment = `; zp: unsigned three-way compare ${left} against ${right}${byteOperands ? " (byte operands)" : ""}, branch on ${negate ? "not " : ""}${type}`;
+    if (type === "eq") {
+        // Equality needs only the zero flag: one CMP per byte
+        // and a branch over the JMP to the far label, with
+        // the outcome matching the caller's fallthrough label
+        // falling through. No three-way split, no trampoline
+        // per outcome.
+        const trueLabel = negate ? end : body;
+        const falseLabel = negate ? body : end;
+        const skip = `zp_br_eq_skip_${id}`;
+        const unequal = `zp_br_eq_unequal_${id}`;
+        if (fallthrough === (negate ? "end" : "body")) {
+            return [
+                comment,
+                ...(byteOperands ? [] : [
+                    `LDA ${leftHighRef ?? `R${reg}+1`}`,
+                    `CMP ${rightHighRef ?? `R${reg + 1}+1`}`,
+                    `BNE ${unequal}`,
+                ]),
+                `LDA ${left}`,
+                `CMP ${right}`,
+                `BEQ ${skip}`,
+                `${unequal}:`,
+                `JMP ${falseLabel}`,
+                `${skip}:`,
+            ];
+        }
+        return [
+            comment,
+            ...(byteOperands ? [] : [
+                `LDA ${leftHighRef ?? `R${reg}+1`}`,
+                `CMP ${rightHighRef ?? `R${reg + 1}+1`}`,
+                `BNE ${skip}`,
+            ]),
+            `LDA ${left}`,
+            `CMP ${right}`,
+            `BNE ${skip}`,
+            `JMP ${trueLabel}`,
+            `${skip}:`,
+        ];
+    }
     const less = `zp_br_less_${id}`;
     const equal = `zp_br_equal_${id}`;
     const greater = `zp_br_greater_${id}`;
+    const target = (value: boolean) => (value !== negate) ? body : end;
     const outcome = (label: string, value: boolean) => [
         `${label}:`,
-        `JMP ${(value !== negate) ? body : end}`,
+        `JMP ${target(value)}`,
     ];
+    // One of less/greater always targets the label the caller
+    // emits next (relational truth tables here are byte
+    // operands; Number relational took the subtraction path
+    // above). Put that outcome last with no JMP: it falls
+    // through to its target. Equal keeps its trampoline: it
+    // is reached by falling through the second BNE, so moving
+    // it last would cost a JMP over the others.
+    const fallthroughLabel = fallthrough === "body" ? body : end;
+    const lessFallsThrough = target(truth.less) === fallthroughLabel;
     return [
-        `; zp: unsigned three-way compare ${leftRef ?? `R${reg}`} against ${rightRef ?? `R${reg + 1}`}${byteOperands ? " (byte operands)" : ""}, branch on ${negate ? "not " : ""}${type}`,
+        comment,
         ...(byteOperands ? [] : [
             `LDA ${leftHighRef ?? `R${reg}+1`}`,
             `CMP ${rightHighRef ?? `R${reg + 1}+1`}`,
             `BCC ${less}`,
             `BNE ${greater}`,
         ]),
-        `LDA ${leftRef ?? `R${reg}`}`,
-        `CMP ${rightRef ?? `R${reg + 1}`}`,
+        `LDA ${left}`,
+        `CMP ${right}`,
         `BCC ${less}`,
         `BNE ${greater}`,
         ...outcome(equal, truth.equal),
-        ...outcome(less, truth.less),
-        ...outcome(greater, truth.greater),
+        ...(lessFallsThrough
+            ? [...outcome(greater, truth.greater), `${less}:`]
+            : [...outcome(less, truth.less), `${greater}:`]),
     ];
 }
 

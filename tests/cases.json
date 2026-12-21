@@ -1091,5 +1091,17 @@
     "source": "examples/154_C64_zp_counted_tail.cazz",
     "zpRegisters": false,
     "expectScreen": ["19900", "4000", "42", "140", "19900", "4000", "0 199", "0 199", "DONE"]
+    },
+  {
+    "name": "155-zp-compare-branch",
+    "source": "examples/155_C64_zp_compare_branch.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["111", "222", "222", "333", "444", "555", "666", "110001010011", "777", "777", "888", "109", "7", "20", "DONE"]
+  },
+  {
+    "name": "155-classic-stack-compare-branch",
+    "source": "examples/155_C64_zp_compare_branch.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["111", "222", "222", "333", "444", "555", "666", "110001010011", "777", "777", "888", "109", "7", "20", "DONE"]
   }
 ]

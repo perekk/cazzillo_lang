@@ -1,0 +1,111 @@
+; Zp comparison branch outcomes without trampolines where
+; the outcome can fall through: equality (Number and Byte)
+; tests only the zero flag, one CMP per byte and a branch
+; over the JMP to the far label; byte relational compares
+; put the less/greater outcome targeting the caller's next
+; label last with no JMP; the materialising three-way
+; compare lets its greater outcome fall through to done.
+; Covers both outcomes of each form, negated equality,
+; and/or combinations, a body past branch range and zero
+; iterations. Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+'a 0
+'b 0
+'x [0 !<]
+'y [0 !<]
+'acc 0
+'i 0
+
+; Number equality, both outcomes, high byte decides too
+a: 1000
+b: 1000
+either a = b [print 111] [print 222]
+b: 1001
+either a = b [print 111] [print 222]
+b: 2000
+either a = b [print 111] [print 222]
+
+; negated equality
+either [a = b]! [print 333] [print 444]
+b: 1000
+either [a = b]! [print 333] [print 444]
+
+; Byte equality from array elements
+'tab byte-array '[10 20 30]
+x: tab at 1
+y: [20 !<]
+either x = y [print 555] [print 666]
+y: [21 !<]
+either x = y [print 555] [print 666]
+
+; Byte relational, every operator, both outcomes
+x: [10 !<]
+y: [20 !<]
+either x < y [prin 1] [prin 0]
+either x <= y [prin 1] [prin 0]
+either x > y [prin 1] [prin 0]
+either x >= y [prin 1] [prin 0]
+x: [20 !<]
+either x < y [prin 1] [prin 0]
+either x <= y [prin 1] [prin 0]
+either x > y [prin 1] [prin 0]
+either x >= y [prin 1] [prin 0]
+x: [30 !<]
+either x < y [prin 1] [prin 0]
+either x <= y [prin 1] [prin 0]
+either x > y [prin 1] [prin 0]
+either x >= y [prin 1] [prin 0]
+
+nl
+
+; equality inside and/or
+a: 5
+b: 5
+either [a = b] and [a < 10] [print 777] [print 888]
+b: 6
+either [a = b] or [a < 10] [print 777] [print 888]
+either [a = b] and [a < 10] [print 777] [print 888]
+
+; while on equality, then zero iterations
+i: 0
+acc: 0
+while i < 10 [
+    either i = 5 [acc: acc + 100] [acc: acc + 1]
+    inc i
+]
+print acc
+acc: 7
+while acc = 8 [
+    acc: 0
+]
+print acc
+
+; large body past branch range under an equality test
+a: 42
+b: 42
+acc: 0
+either a = b [
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+] [acc: 999]
+print acc
+print "DONE"
