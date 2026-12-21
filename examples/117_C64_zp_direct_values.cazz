@@ -1,0 +1,103 @@
+; Zero-page register backend: 16-bit values without the
+; register round trip. An assignment from an element load
+; lands straight in the variable's slot (x: tab at j), a
+; change whose value is a plain variable stores straight
+; from its slot when the index expression is pure, and a
+; comparison with a variable on the left and a direct
+; operand on the right compares straight from the slot.
+; An impure index keeps the value-first evaluation order.
+; Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/117_C64_zp_direct_values.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab array 10 Number
+'bytes byte-array '[10 20 30 40]
+'i 0
+'j 0 !<
+'x 0
+'y 0
+'b 0 !<
+'sum 0
+
+'next :[
+  j: j + 1 !<
+  j
+]
+
+; tab[i] = 1000 + 10*i
+while i < 10 [
+  change tab i 1000 + [i * 10]
+  inc i
+]
+
+; assignment from element loads, number and byte: 1030, 40
+j: 3 !<
+x: tab at j
+print x
+b: bytes at j
+print b
+
+; the destination is also the index variable: bytes[2] = 30
+j: 2 !<
+j: bytes at j
+print j
+
+; change with a plain variable value, pure index:
+; tab[4] = 1030, bytes[1] = 40
+j: 4 !<
+change tab j x
+print tab at j
+j: 1 !<
+change bytes j b
+print bytes at j
+
+; impure index: the value is read before next increments j,
+; so tab[7] gets x = 1030 and j ends at 7
+j: 6 !<
+change tab next x
+print tab at [7 !<]
+print j
+
+; comparisons from the slot: greater, less, equal, byte
+x: 1030
+y: 1020
+if x > y [print 1]
+if x < y [print 2]
+if x = y [print 3]
+y: 1030
+if x = y [print 4]
+if x >= y [print 5]
+b: 40 !<
+if b > 20 [print 6]
+if b < 20 [print 7]
+
+; swap loop shape: adjacent compare and exchange, twice
+; over tab[0..3] = 1000 1010 1020 1030 after a reversal
+change tab [0 !<] 1030
+change tab [1 !<] 1020
+change tab [2 !<] 1010
+change tab [3 !<] 1000
+'i2 0 !<
+while i2 < [2 !<] [
+  j: 0 !<
+  while j < [3 !<] [
+    x: tab at j
+    y: tab at [j + 1]
+    if x > y [
+      change tab j y
+      change tab [j + 1] x
+    ]
+    inc j
+  ]
+  inc i2
+]
+sum: 0
+j: 0 !<
+while j < [4 !<] [
+  sum: sum + [tab at j]
+  inc j
+]
+print sum
+print tab at [0 !<]
+print tab at [3 !<]

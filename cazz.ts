@@ -14563,7 +14563,7 @@ function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, 
 // materialise 0/1 just to test it. Outcomes go through short
 // trampolines because the body can exceed the 6502 branch range;
 // the compare itself only branches a few instructions ahead.
-function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string): Assembly {
+function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string): Assembly {
     const truth = zpComparisonTruth(type)!;
     const id = zpLabelIndex++;
     const less = `zp_br_less_${id}`;
@@ -14574,14 +14574,14 @@ function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body:
         `JMP ${(value !== negate) ? body : end}`,
     ];
     return [
-        `; zp: unsigned three-way compare R${reg} against ${rightRef ?? `R${reg + 1}`}${byteOperands ? " (byte operands)" : ""}, branch on ${negate ? "not " : ""}${type}`,
+        `; zp: unsigned three-way compare ${leftRef ?? `R${reg}`} against ${rightRef ?? `R${reg + 1}`}${byteOperands ? " (byte operands)" : ""}, branch on ${negate ? "not " : ""}${type}`,
         ...(byteOperands ? [] : [
-            `LDA R${reg}+1`,
+            `LDA ${leftHighRef ?? `R${reg}+1`}`,
             `CMP ${rightHighRef ?? `R${reg + 1}+1`}`,
             `BCC ${less}`,
             `BNE ${greater}`,
         ]),
-        `LDA R${reg}`,
+        `LDA ${leftRef ?? `R${reg}`}`,
         `CMP ${rightRef ?? `R${reg + 1}`}`,
         `BCC ${less}`,
         `BNE ${greater}`,
@@ -15473,6 +15473,93 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
 // zero extension, and the demand propagates into sub-expressions
 // whose low byte is all that matters. With needHigh=true the
 // register always holds the full zero-extended value.
+// at with a destination: the element lands straight in
+// destLow/destHigh, which is an expression register for a
+// general consumer or the assigned variable's own slot for
+// x: tab at j, skipping the register round trip either way.
+// destHigh is only written when needHigh, and zeroed for a
+// byte element.
+function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string, needHigh = true): Assembly {
+    const array = zpArrayVariable(ast.childs[0])!;
+    const seqAccess = zpSeqArrayAccess(ast);
+    if (seqAccess !== undefined) {
+        const { seq, offset } = seqAccess;
+        return [
+            `; zp: ${seq.name} sequential element at (${seq.pointer})+${offset}, LDA (${seq.pointer}),Y`,
+            `LDY #${offset}`,
+            `LDA (${seq.pointer}),Y`,
+            `STA ${destLow}`,
+            ...(seq.elementSize === 2
+                ? (needHigh ? ["INY", `LDA (${seq.pointer}),Y`, `STA ${destHigh}`] : [])
+                : (needHigh ? ["LDA #0", `STA ${destHigh}`] : [])),
+        ];
+    }
+    const derived = zpDerivedIndex(ast, array);
+    if (derived !== undefined) {
+        // Strength-reduced index: Y is the residual
+        // expression, the invariant offset is already in
+        // the derived pointer (no-wrap proven by range
+        // analysis at plan time).
+        const accumulator = compileByteExprToAccumulator(derived.expr);
+        return [
+            ...(accumulator !== undefined
+                ? [...accumulator, "TAY"]
+                : [...compileExprToZpRegister(derived.expr, reg, false), `LDY R${reg}`]),
+            `; zp: ${ast.childs[0].txt} at derived pointer (${derived.pointer}),Y, invariant offset hoisted`,
+            `LDA (${derived.pointer}),Y`,
+            `STA ${destLow}`,
+            ...(needHigh ? ["LDA #0", `STA ${destHigh}`] : []),
+        ];
+    }
+    if (zpIsByteExpr(ast.childs[1])) {
+        // Byte index: LDA (base),Y with the index in Y, no
+        // scaling and no element-address addition. A hot
+        // index variable loads Y directly from zero page.
+        const directIndex = zpDirectScalar(ast.childs[1]);
+        const indexInX = zpIsXIndex(ast.childs[1]);
+        const base = zpByteIndexBaseAsm(reg, array, directIndex?.address, indexInX, ast.childs[1]);
+        const load = (pointer: string): Assembly => [
+            `LDA (${pointer}),Y`,
+            `STA ${destLow}`,
+            ...(array.elementSize === 2
+                ? (needHigh ? ["INY", `LDA (${pointer}),Y`, `STA ${destHigh}`] : [])
+                : (needHigh ? ["LDA #0", `STA ${destHigh}`] : [])),
+        ];
+        if (base.pagePointer !== undefined) {
+            const id = zpLabelIndex++;
+            return [
+                ...(directIndex !== undefined || indexInX ? [] : compileExprToZpRegister(ast.childs[1], reg, false)),
+                `; zp: ${ast.childs[0].txt} at byte index, element size 2, LDA (${base.pointer}),Y or (${base.pagePointer}),Y on offset carry`,
+                ...base.asm,
+                `BCS zp_at_page_${id}`,
+                ...load(base.pointer),
+                `JMP zp_at_done_${id}`,
+                `zp_at_page_${id}:`,
+                ...load(base.pagePointer),
+                `zp_at_done_${id}:`,
+            ];
+        }
+        return [
+            ...(directIndex !== undefined || indexInX ? [] : compileExprToZpRegister(ast.childs[1], reg, false)),
+            `; zp: ${ast.childs[0].txt} at byte index ${indexInX ? "in X" : directIndex !== undefined ? `zp ${directIndex.address}` : `in R${reg}`}, element size ${array.elementSize}, LDA (${base.pointer}),Y`,
+            ...base.asm,
+            ...load(base.pointer),
+        ];
+    }
+    return [
+        ...compileExprToZpRegister(ast.childs[1], reg),
+        `; zp: ${ast.childs[0].txt} at index in R${reg}, element size ${array.elementSize}, no len+address pair`,
+        ...zpScaleIndexAsm(reg, array.elementSize),
+        ...zpElementPointerAsm(reg, array.address),
+        "LDY #0",
+        "LDA (TOS),Y",
+        `STA ${destLow}`,
+        ...(array.elementSize === 2
+            ? (needHigh ? ["INY", "LDA (TOS),Y", `STA ${destHigh}`] : [])
+            : (needHigh ? ["LDA #0", `STA ${destHigh}`] : [])),
+    ];
+}
+
 function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Assembly {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compileExprToZpRegister(ast.childs[0], reg, needHigh);
@@ -15666,84 +15753,7 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         return asm;
     }
     if (ast.type === "at") {
-        const array = zpArrayVariable(ast.childs[0])!;
-        const seqAccess = zpSeqArrayAccess(ast);
-        if (seqAccess !== undefined) {
-            const { seq, offset } = seqAccess;
-            return [
-                `; zp: ${seq.name} sequential element at (${seq.pointer})+${offset}, LDA (${seq.pointer}),Y`,
-                `LDY #${offset}`,
-                `LDA (${seq.pointer}),Y`,
-                `STA R${reg}`,
-                ...(seq.elementSize === 2
-                    ? (needHigh ? ["INY", `LDA (${seq.pointer}),Y`, `STA R${reg}+1`] : [])
-                    : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
-            ];
-        }
-        const derived = zpDerivedIndex(ast, array);
-        if (derived !== undefined) {
-            // Strength-reduced index: Y is the residual
-            // expression, the invariant offset is already in
-            // the derived pointer (no-wrap proven by range
-            // analysis at plan time).
-            const accumulator = compileByteExprToAccumulator(derived.expr);
-            return [
-                ...(accumulator !== undefined
-                    ? [...accumulator, "TAY"]
-                    : [...compileExprToZpRegister(derived.expr, reg, false), `LDY R${reg}`]),
-                `; zp: ${ast.childs[0].txt} at derived pointer (${derived.pointer}),Y, invariant offset hoisted`,
-                `LDA (${derived.pointer}),Y`,
-                `STA R${reg}`,
-                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
-            ];
-        }
-        if (zpIsByteExpr(ast.childs[1])) {
-            // Byte index: LDA (base),Y with the index in Y, no
-            // scaling and no element-address addition. A hot
-            // index variable loads Y directly from zero page.
-            const directIndex = zpDirectScalar(ast.childs[1]);
-            const indexInX = zpIsXIndex(ast.childs[1]);
-            const base = zpByteIndexBaseAsm(reg, array, directIndex?.address, indexInX, ast.childs[1]);
-            const load = (pointer: string): Assembly => [
-                `LDA (${pointer}),Y`,
-                `STA R${reg}`,
-                ...(array.elementSize === 2
-                    ? (needHigh ? ["INY", `LDA (${pointer}),Y`, `STA R${reg}+1`] : [])
-                    : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
-            ];
-            if (base.pagePointer !== undefined) {
-                const id = zpLabelIndex++;
-                return [
-                    ...(directIndex !== undefined || indexInX ? [] : compileExprToZpRegister(ast.childs[1], reg, false)),
-                    `; zp: ${ast.childs[0].txt} at byte index, element size 2, LDA (${base.pointer}),Y or (${base.pagePointer}),Y on offset carry`,
-                    ...base.asm,
-                    `BCS zp_at_page_${id}`,
-                    ...load(base.pointer),
-                    `JMP zp_at_done_${id}`,
-                    `zp_at_page_${id}:`,
-                    ...load(base.pagePointer),
-                    `zp_at_done_${id}:`,
-                ];
-            }
-            return [
-                ...(directIndex !== undefined || indexInX ? [] : compileExprToZpRegister(ast.childs[1], reg, false)),
-                `; zp: ${ast.childs[0].txt} at byte index ${indexInX ? "in X" : directIndex !== undefined ? `zp ${directIndex.address}` : `in R${reg}`}, element size ${array.elementSize}, LDA (${base.pointer}),Y`,
-                ...base.asm,
-                ...load(base.pointer),
-            ];
-        }
-        return [
-            ...compileExprToZpRegister(ast.childs[1], reg),
-            `; zp: ${ast.childs[0].txt} at index in R${reg}, element size ${array.elementSize}, no len+address pair`,
-            ...zpScaleIndexAsm(reg, array.elementSize),
-            ...zpElementPointerAsm(reg, array.address),
-            "LDY #0",
-            "LDA (TOS),Y",
-            `STA R${reg}`,
-            ...(array.elementSize === 2
-                ? (needHigh ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`] : [])
-                : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
-        ];
+        return compileAtZp(ast, reg, `R${reg}`, `R${reg}+1`, needHigh);
     }
     if (ast.type === "peek") {
         const seq = zpSeqPeek(ast);
@@ -16240,6 +16250,18 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (variable === undefined) return undefined;
     const needed = zpExprRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    const atExpr = zpUnwrapExpr(ast.childs[0]);
+    if (atExpr.type === "at" && atExpr.childs.length === 2
+        && zpArrayVariable(atExpr.childs[0]) !== undefined) {
+        // x: tab at j lands straight in x's slot, no R0 round
+        // trip. The index is fully consumed before the first
+        // store, so x may also be the index variable.
+        return [
+            `; zp-registers: assignment to ${ast.txt} from an element load straight into its slot, no 16-bit stack`,
+            ...compileAtZp(atExpr, 0, `${variable.address}`,
+                `${variable.address + 1}`, variable.size === 2),
+        ];
+    }
     if (variable.size === 1) {
         const accumulator = compileByteExprToAccumulator(ast.childs[0]);
         if (accumulator !== undefined) {
@@ -16300,6 +16322,26 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
     const indexNeeded = zpExprRegistersNeeded(ast.childs[1]);
     if (valueNeeded === undefined || indexNeeded === undefined) return undefined;
     if (Math.max(valueNeeded, 1 + indexNeeded) > ZP_REGISTER_COUNT) return undefined;
+    // A plain variable as the value stores straight from its
+    // slot, no R0 round trip. It is read after the index setup,
+    // so the index expression must be pure (no write can change
+    // the variable between the two); a sequential access does
+    // not evaluate its index at all.
+    const valueToken = zpUnwrapExpr(ast.childs[2]);
+    const valueScalar = zpScalarVariable(valueToken);
+    const directValue = valueScalar !== undefined && !zpIsXIndex(valueToken)
+        && (valueScalar.size === array.elementSize
+            || (valueScalar.size === 1 && array.elementSize === 2))
+        ? valueScalar : undefined;
+    const storeDirect = (storePointer: string): Assembly => [
+        `LDA ${directValue!.address}`,
+        `STA (${storePointer}),Y`,
+        ...(array.elementSize === 2 ? [
+            "INY",
+            directValue!.size === 2 ? `LDA ${directValue!.address + 1}` : "LDA #0",
+            `STA (${storePointer}),Y`,
+        ] : []),
+    ];
     const seqAccess = zpSeqArrayAccess(ast);
     if (seqAccess !== undefined) {
         const { seq, offset } = seqAccess;
@@ -16313,6 +16355,13 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
                     `STA (${seq.pointer}),Y`,
                 ];
             }
+        }
+        if (directValue !== undefined) {
+            return [
+                `; zp-registers: change ${seq.name} sequential element at (${seq.pointer})+${offset}, value straight from variable slot, STA (${seq.pointer}),Y, no 16-bit stack`,
+                `LDY #${offset}`,
+                ...storeDirect(seq.pointer),
+            ];
         }
         return [
             `; zp-registers: change ${seq.name} sequential element at (${seq.pointer})+${offset}, STA (${seq.pointer}),Y, no 16-bit stack`,
@@ -16370,16 +16419,19 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             }
         }
         const base = zpByteIndexBaseAsm(1, array, directIndex?.address, indexInX, ast.childs[1]);
-        const store = (storePointer: string): Assembly => [
-            "LDA R0",
-            `STA (${storePointer}),Y`,
-            ...(array.elementSize === 2 ? ["INY", "LDA R0+1", `STA (${storePointer}),Y`] : []),
-        ];
+        const useDirect = directValue !== undefined && zpIsPureExpr(ast.childs[1]);
+        const store = (storePointer: string): Assembly => useDirect
+            ? storeDirect(storePointer)
+            : [
+                "LDA R0",
+                `STA (${storePointer}),Y`,
+                ...(array.elementSize === 2 ? ["INY", "LDA R0+1", `STA (${storePointer}),Y`] : []),
+            ];
         if (base.pagePointer !== undefined) {
             const id = zpLabelIndex++;
             return [
                 `; zp-registers: change ${ast.childs[0].txt} element at byte index, STA (${base.pointer}),Y or (${base.pagePointer}),Y on offset carry, no 16-bit stack`,
-                ...compileExprToZpRegister(ast.childs[2], 0, true),
+                ...(useDirect ? [] : compileExprToZpRegister(ast.childs[2], 0, true)),
                 ...(directIndex !== undefined || indexInX ? [] : compileExprToZpRegister(ast.childs[1], 1, false)),
                 ...base.asm,
                 `BCS zp_change_page_${id}`,
@@ -16392,22 +16444,25 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
         }
         return [
             `; zp-registers: change ${ast.childs[0].txt} element at byte index, STA (${base.pointer}),Y, no 16-bit stack`,
-            ...compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2),
+            ...(useDirect ? [] : compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2)),
             ...(directIndex !== undefined || indexInX ? [] : compileExprToZpRegister(ast.childs[1], 1, false)),
             ...base.asm,
             ...store(base.pointer),
         ];
     }
+    const useDirect = directValue !== undefined && zpIsPureExpr(ast.childs[1]);
     return [
         `; zp-registers: change ${ast.childs[0].txt} element, no 16-bit stack`,
-        ...compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2),
+        ...(useDirect ? [] : compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2)),
         ...compileExprToZpRegister(ast.childs[1], 1),
         ...zpScaleIndexAsm(1, array.elementSize),
         ...zpElementPointerAsm(1, array.address),
         "LDY #0",
-        "LDA R0",
-        "STA (TOS),Y",
-        ...(array.elementSize === 2 ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
+        ...(useDirect ? storeDirect("TOS") : [
+            "LDA R0",
+            "STA (TOS),Y",
+            ...(array.elementSize === 2 ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
+        ]),
     ];
 }
 
@@ -16568,20 +16623,35 @@ function compileZpBoolBranch(condition: Token, body: string, end: string): Assem
         }
         if (zpComparisonTruth(condition.type) !== undefined && condition.childs.length === 2) {
             const byteOperands = zpIsByteExpr(condition.childs[0]) && zpIsByteExpr(condition.childs[1]);
+            // A plain variable on the left compares straight
+            // from its slot when the right side is also a direct
+            // operand: both reads are side-effect free, so the
+            // evaluation order between them is unobservable.
+            const leftToken = zpUnwrapExpr(condition.childs[0]);
+            const leftScalar = zpScalarVariable(leftToken);
+            const leftDirect = leftScalar !== undefined && !zpIsXIndex(leftToken)
+                ? leftScalar : undefined;
+            const leftAsm = leftDirect !== undefined
+                ? [] : compileExprToZpRegister(condition.childs[0], 0, !byteOperands);
+            const leftRef = leftDirect !== undefined ? `${leftDirect.address}` : undefined;
+            const leftHighRef = leftDirect !== undefined
+                ? leftDirect.size === 2 ? `${leftDirect.address + 1}` : "#0" : undefined;
             const direct = zpDirectScalar(condition.childs[1]);
             if (direct !== undefined) {
                 return [
-                    ...compileExprToZpRegister(condition.childs[0], 0, !byteOperands),
+                    ...leftAsm,
                     ...zpCompareBranchAsm(0, condition.type, false, body, end, byteOperands,
-                        `${direct.address}`, direct.size === 2 ? `${direct.address + 1}` : "#0"),
+                        `${direct.address}`, direct.size === 2 ? `${direct.address + 1}` : "#0",
+                        leftRef, leftHighRef),
                 ];
             }
             const literal = zpConstantLiteral(condition.childs[1]);
             if (literal !== undefined) {
                 return [
-                    ...compileExprToZpRegister(condition.childs[0], 0, !byteOperands),
+                    ...leftAsm,
                     ...zpCompareBranchAsm(0, condition.type, false, body, end, byteOperands,
-                        `#${literal & 255}`, `#${(literal >> 8) & 255}`),
+                        `#${literal & 255}`, `#${(literal >> 8) & 255}`,
+                        leftRef, leftHighRef),
                 ];
             }
             return [
