@@ -683,5 +683,17 @@
     "source": "examples/120_C64_zp_sub_compare.cazz",
     "zpRegisters": false,
     "expectScreen": ["26", "3", "12", "12", "3", "26", "5", "13", "10", "0", "3", "0", "1", "4", "5"]
+  },
+  {
+    "name": "121-zp-seq-remainder",
+    "source": "examples/121_C64_zp_seq_remainder.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["150", "3", "630", "7", "150", "3", "640", "9", "0", "5"]
+  },
+  {
+    "name": "121-classic-stack-seq-remainder",
+    "source": "examples/121_C64_zp_seq_remainder.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["150", "3", "630", "7", "150", "3", "640", "9", "0", "5"]
   }
 ]

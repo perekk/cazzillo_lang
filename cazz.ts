@@ -13812,14 +13812,19 @@ type ZpSeqPtr = {
 };
 let zpSeqPtrs: ZpSeqPtr[] = [];
 let zpSeqCopyOffset: number | undefined;
+// Remainder loop of a counted form: sequential element
+// accesses keep the pointer form at copy offset 0 and the
+// index inc advances the pointer by one element, while
+// sequential poke/peek pointers keep their plain form.
+let zpSeqRemainder = false;
 
 function zpSeqPoke(ast: Token): ZpSeqPtr | undefined {
-    if (zpSeqCopyOffset === undefined) return undefined;
+    if (zpSeqCopyOffset === undefined || zpSeqRemainder) return undefined;
     return zpSeqPtrs.find((seq) => seq.pokeTokens.has(ast));
 }
 
 function zpSeqPeek(ast: Token): ZpSeqPtr | undefined {
-    if (zpSeqCopyOffset === undefined) return undefined;
+    if (zpSeqCopyOffset === undefined || zpSeqRemainder) return undefined;
     return zpSeqPtrs.find((seq) => seq.peekTokens.has(ast));
 }
 
@@ -17250,7 +17255,7 @@ function zpSeqEntryAsm(seqArrays: ZpSeqArray[], indexName: string,
 function compileIncZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "inc" || ast.childs.length !== 1) return undefined;
     const seq = zpSeqPtrs.find((candidate) => candidate.incToken === ast);
-    if (seq !== undefined && zpSeqCopyOffset !== undefined) {
+    if (seq !== undefined && zpSeqCopyOffset !== undefined && !zpSeqRemainder) {
         if (zpSeqCopyOffset < seq.factor - 1) {
             return [`; zp: sequential inc ${seq.name} absorbed into group offset ${zpSeqCopyOffset + 1}`];
         }
@@ -17275,12 +17280,18 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
         ];
     if (zpSeqCopyOffset !== undefined && isSeqIndexInc) {
         for (const seqArray of zpSeqArrays) {
-            if (zpSeqCopyOffset !== seqArray.factor - 1) continue;
-            const advance = seqArray.factor * seqArray.elementSize;
-            ret.push(
-                `; zp: sequential element pointer ${seqArray.name} += ${advance} once per unrolled group`,
-                ...zpAdvancePointerAsm(seqArray.pointer, advance),
-            );
+            if (zpSeqRemainder) {
+                ret.push(
+                    `; zp: sequential element pointer ${seqArray.name} += ${seqArray.elementSize} per remainder iteration`,
+                    ...zpAdvancePointerAsm(seqArray.pointer, seqArray.elementSize),
+                );
+            } else if (zpSeqCopyOffset === seqArray.factor - 1) {
+                const advance = seqArray.factor * seqArray.elementSize;
+                ret.push(
+                    `; zp: sequential element pointer ${seqArray.name} += ${advance} once per unrolled group`,
+                    ...zpAdvancePointerAsm(seqArray.pointer, advance),
+                );
+            }
         }
     }
     return ret;
@@ -17355,17 +17366,23 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 ]),
                 `LDX ${xPlan.address}`,
                 ...(limitAddress !== undefined && guardSlot !== undefined ? [
-                    // Guard value n - 3 in a reserved ZPC slot;
-                    // n < 4 goes straight to the remainder loop.
+                    // Guard value n-(factor-1) in a reserved
+                    // ZPC slot; a bound below the factor stores
+                    // guard 0, so the group loop never runs and
+                    // the remainder loop, whose sequential
+                    // pointers the entry still positions, does
+                    // all the work.
                     `LDA ${limitAddress}`,
                     `CMP #${unroll.factor}`,
-                    `BCC zp_varbound_rem_${id}`,
-                    "SEC",
-                    `SBC #${unroll.factor - 1}`,
+                    `BCS zp_varbound_ok_${id}`,
+                    "LDA #0",
                     `STA ${guardSlot}`,
                     `JMP zp_seq_entry_${id}`,
-                    `zp_varbound_rem_${id}:`,
-                    `JMP ${end}`,
+                    `zp_varbound_ok_${id}:`,
+                    "SEC",
+                    `LDA ${limitAddress}`,
+                    `SBC #${unroll.factor - 1}`,
+                    `STA ${guardSlot}`,
                 ] : []),
                 `zp_seq_entry_${id}:`,
                 ...seqEntry,
@@ -17385,25 +17402,29 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 zpSeqCopyOffset = i;
                 ret.push(...compile(vocabulary, ast.childs[1], target));
             }
+            zpSeqCopyOffset = 0;
+            zpSeqRemainder = true;
+            const remAsm = compile(vocabulary, ast.childs[1], target);
             zpSeqCopyOffset = undefined;
+            zpSeqRemainder = false;
             ret.push(
                 `JMP ${start}`,
                 `${end}:`,
-                ...seqArrays.filter((seq) => seq.restoreBase).flatMap((seq) => [
-                    `; zp: restore ${seq.name} plain base into ${seq.pointer} for the remainder loop`,
-                    `LDA ${seq.address}`,
-                    `STA ${seq.pointer}`,
-                    `LDA ${seq.address + 1}`,
-                    `STA ${seq.pointer}+1`,
-                ]),
                 `${remStart}:`,
                 limitAddress !== undefined ? `CPX ${limitAddress}` : `CPX #${unroll.limit}`,
                 `BCC ${remBody}`,
                 `JMP zp_xindex_store_${id}`,
                 `${remBody}:`,
-                ...compile(vocabulary, ast.childs[1], target),
+                ...remAsm,
                 `JMP ${remStart}`,
                 `zp_xindex_store_${id}:`,
+                ...seqArrays.filter((seq) => seq.restoreBase).flatMap((seq) => [
+                    `; zp: restore ${seq.name} plain base into ${seq.pointer} after the loop`,
+                    `LDA ${seq.address}`,
+                    `STA ${seq.pointer}`,
+                    `LDA ${seq.address + 1}`,
+                    `STA ${seq.pointer}+1`,
+                ]),
                 `STX ${xPlan.address}`,
                 `zp_end_rem_${id}:`,
             );
@@ -17532,7 +17553,14 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     `LDA ${limitDirect!.address}`,
                     `CMP #${unroll.factor}`,
                     `BCS zp_numbound_ok_${id}`,
-                    `JMP ${end}`,
+                    // Bound below the factor: guard 0 keeps
+                    // the group loop out, the entry still
+                    // positions the sequential pointers for
+                    // the remainder loop.
+                    "LDA #0",
+                    `STA ${guardSlot}`,
+                    `STA ${guardSlot}+1`,
+                    `JMP zp_numbound_entry_${id}`,
                     `zp_numbound_ok_${id}:`,
                     "SEC",
                     `LDA ${limitDirect!.address}`,
@@ -17541,6 +17569,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     `LDA ${limitDirect!.address + 1}`,
                     "SBC #0",
                     `STA ${guardSlot}+1`,
+                    `zp_numbound_entry_${id}:`,
                     ...seqEntry,
                     `${start}:`,
                     `LDA ${indexDirect!.address + 1}`,
@@ -17561,23 +17590,27 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     zpSeqCopyOffset = i;
                     ret.push(...compile(vocabulary, ast.childs[1], target));
                 }
+                zpSeqCopyOffset = 0;
+                zpSeqRemainder = true;
+                const remAsm = compile(vocabulary, ast.childs[1], target);
                 zpSeqCopyOffset = undefined;
+                zpSeqRemainder = false;
                 ret.push(
                     `JMP ${start}`,
                     `${end}:`,
+                    `${remStart}:`,
+                    ...compileZpBoolBranch(condition, remBody, `zp_end_rem_${id}`),
+                    `${remBody}:`,
+                    ...remAsm,
+                    `JMP ${remStart}`,
+                    `zp_end_rem_${id}:`,
                     ...seqArrays.filter((seq) => seq.restoreBase).flatMap((seq) => [
-                        `; zp: restore ${seq.name} plain base into ${seq.pointer} for the remainder loop`,
+                        `; zp: restore ${seq.name} plain base into ${seq.pointer} after the loop`,
                         `LDA ${seq.address}`,
                         `STA ${seq.pointer}`,
                         `LDA ${seq.address + 1}`,
                         `STA ${seq.pointer}+1`,
                     ]),
-                    `${remStart}:`,
-                    ...compileZpBoolBranch(condition, remBody, `zp_end_rem_${id}`),
-                    `${remBody}:`,
-                    ...compile(vocabulary, ast.childs[1], target),
-                    `JMP ${remStart}`,
-                    `zp_end_rem_${id}:`,
                 );
                 zpSeqPtrs = [];
                 zpSeqArrays = [];
