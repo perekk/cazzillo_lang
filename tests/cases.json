@@ -719,5 +719,17 @@
     "source": "examples/123_C64_zp_cmp_swap.cazz",
     "zpRegisters": false,
     "expectScreen": ["32380", "0", "65535", "15330", "65535", "0", "529", "0", "250", "28710", "0", "65535", "65535", "65535", "0"]
+  },
+  {
+    "name": "124-zp-foreach-branch-range",
+    "source": "examples/124_C64_zp_foreach_branch_range.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["4036", "4736"]
+  },
+  {
+    "name": "124-classic-stack-foreach-branch-range",
+    "source": "examples/124_C64_zp_foreach_branch_range.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["4036", "4736"]
   }
 ]

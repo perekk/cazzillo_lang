@@ -18496,11 +18496,17 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
                 `LDA ${slot + 1}`,
                 `STA ${pointer0}+1`,
             ];
+            // Trampolined entry/exit: the body can exceed the
+            // 6502 branch range, so no conditional branch here
+            // may span it. The branch only skips a JMP.
+            const body0 = `foreach_body_${id0}`;
             if (indexDef0 !== undefined) {
-                ret0.push("LDX #0", `${start0}:`, `CPX #${knownLength}`, `BCS ${end0}`,
+                ret0.push("LDX #0", `${start0}:`, `CPX #${knownLength}`, `BCC ${body0}`,
+                    `JMP ${end0}`, `${body0}:`,
                     "TXA", `STA ${indexDef0.address}`, "LDA #0", `STA ${indexDef0.address + 1}`);
             } else {
-                ret0.push(`LDX #${knownLength}`, `BEQ ${end0}`, `${start0}:`);
+                ret0.push(`LDX #${knownLength}`, `BNE ${body0}`, `JMP ${end0}`,
+                    `${body0}:`, `${start0}:`);
             }
             if (valueDef0 !== undefined) {
                 for (let offset = 0; offset < elementSize0; offset++) {
@@ -18525,7 +18531,7 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
                     `INC ${pointer0}+1`, `${advanceDone0}:`);
             }
             if (indexDef0 !== undefined) ret0.push("INX", `JMP ${start0}`);
-            else ret0.push("DEX", `BNE ${start0}`);
+            else ret0.push("DEX", `BEQ ${end0}`, `JMP ${start0}`);
             ret0.push(`${end0}:`);
             return ret0;
         }
