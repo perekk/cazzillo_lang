@@ -15813,6 +15813,17 @@ function zpCachedBasePointer(array: { address: number, elementSize: number }): s
     return zpBaseCache.get(array.address) ?? "TOS";
 }
 
+// The body a call site expands in place, when the inline plan
+// inlines it. Loop analyses that scan a body for accesses,
+// assignments and forbidden shapes scan an inlined body as
+// loop code through this, with an expanding set against a
+// body that transitively contains its own call site; a call
+// site not in the plan keeps whatever restriction the
+// analysis puts on calls.
+function zpInlineBodyOf(token: Token): Token | undefined {
+    return token.type === "word" ? zpInlineSites.get(token)?.body : undefined;
+}
+
 // Arrays whose base can be hoisted out of this loop, as
 // slot address -> { name, page }, where page asks for a second
 // slot holding base+256 (element size 2 reached through a byte
@@ -22299,14 +22310,22 @@ function zpSeqPtrPlan(body: Token, indexName: string, indexAddress: number,
     // A poke to a literal ZPC cache slot address would corrupt
     // hoisted bases; no sequential transform in such a body.
     let zpcPoke = false;
-    const scanZpc = (token: Token) => {
+    const scanZpc = (token: Token, expanding: Set<Token>) => {
         if (token.type === "poke" && token.childs.length === 2) {
             const address = zpConstantLiteral(token.childs[0]);
             if (address !== undefined && address >= 0xa3 && address <= 0xaa) zpcPoke = true;
         }
-        for (const child of token.childs) scanZpc(child);
+        const inlineBody = zpInlineBodyOf(token);
+        if (inlineBody !== undefined && !expanding.has(inlineBody)) {
+            const inner = new Set(expanding);
+            inner.add(inlineBody);
+            for (const child of token.childs) scanZpc(child, expanding);
+            for (const child of inlineBody.childs) scanZpc(child, inner);
+            return;
+        }
+        for (const child of token.childs) scanZpc(child, expanding);
     };
-    scanZpc(body);
+    scanZpc(body, new Set());
     if (zpcPoke) return [];
     const unwrapValue = (token: Token): Token => {
         let value = zpUnwrapExpr(token);
@@ -22414,14 +22433,22 @@ function zpSeqPtrPlan(body: Token, indexName: string, indexAddress: number,
 function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
     limit: number | undefined, factor: number, slotsAvailable: number): ZpSeqArray[] {
     let zpcPoke = false;
-    const scanZpc = (token: Token) => {
+    const scanZpc = (token: Token, expanding: Set<Token>) => {
         if (token.type === "poke" && token.childs.length === 2) {
             const address = zpConstantLiteral(token.childs[0]);
             if (address !== undefined && address >= 0xa3 && address <= 0xaa) zpcPoke = true;
         }
-        for (const child of token.childs) scanZpc(child);
+        const inlineBody = zpInlineBodyOf(token);
+        if (inlineBody !== undefined && !expanding.has(inlineBody)) {
+            const inner = new Set(expanding);
+            inner.add(inlineBody);
+            for (const child of token.childs) scanZpc(child, expanding);
+            for (const child of inlineBody.childs) scanZpc(child, inner);
+            return;
+        }
+        for (const child of token.childs) scanZpc(child, expanding);
     };
-    scanZpc(body);
+    scanZpc(body, new Set());
     if (zpcPoke) return [];
     const indexConstant = (token: Token): number | undefined => {
         const expr = zpUnwrapExpr(token);
@@ -22454,7 +22481,7 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
     };
     const candidates = new Map<number, Candidate>();
     const accessArrayTokens = new Set<Token>();
-    const scanAccesses = (token: Token) => {
+    const scanAccesses = (token: Token, expanding: Set<Token>) => {
         if ((token.type === "at" || token.type === "change") && token.childs.length >= 2) {
             const array = zpArrayVariable(token.childs[0]);
             if (array !== undefined) {
@@ -22493,10 +22520,18 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                 }
             }
         }
-        for (const child of token.childs) scanAccesses(child);
+        const inlineBody = zpInlineBodyOf(token);
+        if (inlineBody !== undefined && !expanding.has(inlineBody)) {
+            const inner = new Set(expanding);
+            inner.add(inlineBody);
+            for (const child of token.childs) scanAccesses(child, expanding);
+            for (const child of inlineBody.childs) scanAccesses(child, inner);
+            return;
+        }
+        for (const child of token.childs) scanAccesses(child, expanding);
     };
-    scanAccesses(body);
-    const scanMentions = (token: Token) => {
+    scanAccesses(body, new Set());
+    const scanMentions = (token: Token, expanding: Set<Token>) => {
         for (const candidate of candidates.values()) {
             if (candidate.disqualified) continue;
             if (token.type === "word" && candidate.names.has(token.txt)
@@ -22525,9 +22560,17 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                 }
             }
         }
-        for (const child of token.childs) scanMentions(child);
+        const inlineBody = zpInlineBodyOf(token);
+        if (inlineBody !== undefined && !expanding.has(inlineBody)) {
+            const inner = new Set(expanding);
+            inner.add(inlineBody);
+            for (const child of token.childs) scanMentions(child, expanding);
+            for (const child of inlineBody.childs) scanMentions(child, inner);
+            return;
+        }
+        for (const child of token.childs) scanMentions(child, expanding);
     };
-    scanMentions(body);
+    scanMentions(body, new Set());
     const qualified = [...candidates.values()]
         .filter((candidate) => !candidate.disqualified
             // A single byte access is the streaming copy/scan
@@ -22596,7 +22639,12 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
 // sequential arrays): every statement compiles in the
 // register path, no call can clobber the cache slots, no
 // other variable shares the index or limit slot, and no
-// poke names those slots or a ZPC cache slot.
+// poke names those slots or a ZPC cache slot. A call site
+// the inline plan expands in place is scanned as loop code
+// (arguments and body): a non-inlined call inside the body
+// still forbids the form, as do a nested loop, inline asm,
+// print, and an assignment or inc of the index or limit
+// inside the body, which the unroll plan cannot see there.
 function zpCountedSlotBodyOk(body: Token, indexName: string, indexAddress: number,
     limitName: string | undefined, limitAddress: number | undefined): boolean {
     for (let i = 0; i < body.childs.length - 1; i++) {
@@ -22609,11 +22657,23 @@ function zpCountedSlotBodyOk(body: Token, indexName: string, indexAddress: numbe
         if (!zpStatementZpCompilable(statement)) return false;
     }
     let ok = true;
-    const scan = (token: Token) => {
+    const scan = (token: Token, expanding: Set<Token>) => {
         if (!ok) return;
+        if (expanding.size > 0) {
+            if (token.type === "while" || token.type === "foreach"
+                || token.type === "asm" || token.type === "ref_block"
+                || token.type === "print" || token.type === "prin") ok = false;
+            if ((token.type === "set_word" || token.type === "lit_word")
+                && (token.txt === indexName || token.txt === limitName)) ok = false;
+            if (token.type === "inc" && token.childs.length === 1) {
+                const target = zpUnwrapExpr(token.childs[0]);
+                if (target.txt === indexName || target.txt === limitName) ok = false;
+            }
+        }
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) ok = false;
+            if (def?.type === "function" && !def.isMacro
+                && zpInlineBodyOf(token) === undefined) ok = false;
             if (token.txt !== indexName && token.txt !== limitName) {
                 const scalar = zpScalarVariable(token);
                 if (scalar !== undefined
@@ -22648,9 +22708,17 @@ function zpCountedSlotBodyOk(body: Token, indexName: string, indexAddress: numbe
                 ok = false;
             }
         }
-        for (const child of token.childs) scan(child);
+        const inlineBody = zpInlineBodyOf(token);
+        if (inlineBody !== undefined && !expanding.has(inlineBody)) {
+            const inner = new Set(expanding);
+            inner.add(inlineBody);
+            for (const child of token.childs) scan(child, expanding);
+            for (const child of inlineBody.childs) scan(child, inner);
+            return;
+        }
+        for (const child of token.childs) scan(child, expanding);
     };
-    scan(body);
+    scan(body, new Set());
     return ok;
 }
 
@@ -22672,7 +22740,7 @@ function zpSeqIndexDead(body: Token, seqArrays: ZpSeqArray[],
         }
     }
     let dead = true;
-    const scan = (token: Token) => {
+    const scan = (token: Token, expanding: Set<Token>) => {
         if (!dead) return;
         if (token.type === "inc") return;
         if (token.type === "word" && token.txt === indexName
@@ -22687,9 +22755,17 @@ function zpSeqIndexDead(body: Token, seqArrays: ZpSeqArray[],
                 dead = false;
             }
         }
-        for (const child of token.childs) scan(child);
+        const inlineBody = zpInlineBodyOf(token);
+        if (inlineBody !== undefined && !expanding.has(inlineBody)) {
+            const inner = new Set(expanding);
+            inner.add(inlineBody);
+            for (const child of token.childs) scan(child, expanding);
+            for (const child of inlineBody.childs) scan(child, inner);
+            return;
+        }
+        for (const child of token.childs) scan(child, expanding);
     };
-    scan(body);
+    scan(body, new Set());
     return dead;
 }
 
