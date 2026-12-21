@@ -17256,13 +17256,16 @@ function zpIsPureExpr(ast: Token): boolean {
     if (zpInlineRedirectFor(ast)?.kind === "literal") return true;
     if (zpScalarVariable(ast) !== undefined) return true;
     if (ast.type === "at" || ast.type === "peek" || ast.type === "lenght"
-        || ast.type === "cast_byte" || ast.type === "cast_number" || ast.type === "not") {
+        || ast.type === "cast_byte" || ast.type === "cast_number" || ast.type === "not"
+        || ast.type === "bnot") {
         return ast.childs.every(child => zpIsPureExpr(child)
             || (ast.type === "at" && zpArrayVariable(child) !== undefined)
             || (ast.type === "lenght" && zpPairVariable(child) !== undefined));
     }
     if (ast.type === "plus" || ast.type === "minus" || ast.type === "mult"
         || ast.type === "div" || ast.type === "mod"
+        || ast.type === "band" || ast.type === "bor" || ast.type === "bxor"
+        || ast.type === "shl" || ast.type === "shr"
         || ast.type === "and" || ast.type === "or"
         || zpComparisonTruth(ast.type) !== undefined) {
         return ast.childs.length === 2 && ast.childs.every(zpIsPureExpr);
@@ -18091,6 +18094,41 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
     if ((ast.type === "and" || ast.type === "or") && ast.childs.length === 2 && ast.out === "bool") {
+        const left = zpExprRegistersNeeded(ast.childs[0]);
+        const right = zpExprRegistersNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, 1 + right);
+    }
+    if (ast.type === "bnot" && ast.childs.length === 1
+        && (ast.out === "byte" || ast.out === "number")) {
+        return zpExprRegistersNeeded(ast.childs[0]);
+    }
+    if ((ast.type === "band" || ast.type === "bor" || ast.type === "bxor")
+        && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte")) {
+        // A literal operand is an immediate AND/ORA/EOR in
+        // place and a zero-page scalar is a direct operand:
+        // only the other side needs registers.
+        if (zpConstantLiteral(ast.childs[1]) !== undefined
+            || zpDirectScalar(ast.childs[1]) !== undefined) {
+            return zpExprRegistersNeeded(ast.childs[0]);
+        }
+        if (zpConstantLiteral(ast.childs[0]) !== undefined) {
+            return zpExprRegistersNeeded(ast.childs[1]);
+        }
+        const left = zpExprRegistersNeeded(ast.childs[0]);
+        const right = zpExprRegistersNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, 1 + right);
+    }
+    if ((ast.type === "shl" || ast.type === "shr") && ast.childs.length === 2
+        && (ast.out === "number" || ast.out === "byte")) {
+        // Literal count shifts in place; a zero-page scalar
+        // count loads straight into Y. Otherwise the count
+        // evaluates into the next register.
+        if (zpConstantLiteral(ast.childs[1]) !== undefined
+            || zpDirectScalar(ast.childs[1]) !== undefined) {
+            return zpExprRegistersNeeded(ast.childs[0]);
+        }
         const left = zpExprRegistersNeeded(ast.childs[0]);
         const right = zpExprRegistersNeeded(ast.childs[1]);
         if (left === undefined || right === undefined) return undefined;
@@ -19268,6 +19306,147 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
             ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
+    if (ast.type === "bnot") {
+        if (ast.out === "number") {
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+                `; zp: bnot R${reg} at number width`,
+                `LDA R${reg}`,
+                "EOR #$FF",
+                `STA R${reg}`,
+                ...(needHigh ? [`LDA R${reg}+1`, "EOR #$FF", `STA R${reg}+1`] : []),
+            ];
+        }
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg, false),
+            `; zp: bnot R${reg} at byte width`,
+            `LDA R${reg}`,
+            "EOR #$FF",
+            `STA R${reg}`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        ];
+    }
+    if (ast.type === "band" || ast.type === "bor" || ast.type === "bxor") {
+        const op = ast.type === "band" ? "AND" : ast.type === "bor" ? "ORA" : "EOR";
+        const byteOut = ast.out === "byte";
+        const rightLiteral = zpConstantLiteral(ast.childs[1]);
+        const leftLiteral = zpConstantLiteral(ast.childs[0]);
+        const direct = zpDirectScalar(ast.childs[1]);
+        if (rightLiteral !== undefined || direct !== undefined) {
+            const lo = rightLiteral !== undefined ? `#${rightLiteral & 255}` : `${direct!.address}`;
+            const hi = rightLiteral !== undefined
+                ? `#${(rightLiteral >> 8) & 255}`
+                : direct!.size === 2 ? `${direct!.address + 1}` : "#0";
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, needHigh && !byteOut),
+                `; zp: R${reg} ${ast.txt} ${rightLiteral !== undefined ? rightLiteral : `zp ${direct!.address}`} into R${reg}${byteOut ? ", wrap modulo 256" : ""}`,
+                `LDA R${reg}`,
+                `${op} ${lo}`,
+                `STA R${reg}`,
+                ...(byteOut
+                    ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
+                    : needHigh ? [`LDA R${reg}+1`, `${op} ${hi}`, `STA R${reg}+1`] : []),
+            ];
+        }
+        if (leftLiteral !== undefined) {
+            return [
+                ...compileExprToZpRegister(ast.childs[1], reg, needHigh && !byteOut),
+                `; zp: ${leftLiteral} ${ast.txt} R${reg} into R${reg}${byteOut ? ", wrap modulo 256" : ""}`,
+                `LDA R${reg}`,
+                `${op} #${leftLiteral & 255}`,
+                `STA R${reg}`,
+                ...(byteOut
+                    ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
+                    : needHigh ? [`LDA R${reg}+1`, `${op} #${(leftLiteral >> 8) & 255}`, `STA R${reg}+1`] : []),
+            ];
+        }
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg, needHigh && !byteOut),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1, needHigh && !byteOut),
+            `; zp: R${reg} ${ast.txt} R${reg + 1} into R${reg}${byteOut ? ", wrap modulo 256" : ""}`,
+            `LDA R${reg}`,
+            `${op} R${reg + 1}`,
+            `STA R${reg}`,
+            ...(byteOut
+                ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
+                : needHigh ? [`LDA R${reg}+1`, `${op} R${reg + 1}+1`, `STA R${reg}+1`] : []),
+        ];
+    }
+    if (ast.type === "shl" || ast.type === "shr") {
+        const byteOut = ast.out === "byte";
+        const width = byteOut ? 8 : 16;
+        const literal = zpConstantLiteral(ast.childs[1]);
+        const head = compileExprToZpRegister(ast.childs[0], reg, needHigh && !byteOut);
+        const clearHigh = byteOut && needHigh ? ["LDA #0", `STA R${reg}+1`] : [];
+        if (literal !== undefined) {
+            if (literal >= width) {
+                return [
+                    ...head,
+                    `; zp: R${reg} ${ast.txt} ${literal} is the defined 0 at ${byteOut ? "byte" : "number"} width`,
+                    "LDA #0",
+                    `STA R${reg}`,
+                    ...(needHigh ? [`STA R${reg}+1`] : []),
+                ];
+            }
+            const shiftAsm: Assembly = [];
+            if (byteOut) {
+                for (let i = 0; i < literal; i++) {
+                    shiftAsm.push(ast.type === "shl" ? `ASL R${reg}` : `LSR R${reg}`);
+                }
+            } else if (ast.type === "shl") {
+                shiftAsm.push(...zpShiftLeftAsm(reg, literal));
+            } else {
+                shiftAsm.push(...zpShiftRightAsm(reg, literal));
+            }
+            return [
+                ...head,
+                `; zp: R${reg} ${ast.txt} ${literal} in place${byteOut ? ", wrap modulo 256" : ""}`,
+                ...shiftAsm,
+                ...clearHigh,
+            ];
+        }
+        const direct = zpDirectScalar(ast.childs[1]);
+        const id = zpLabelIndex++;
+        const loop = `zp_bit_shift_loop_${id}`;
+        const done = `zp_bit_shift_done_${id}`;
+        const zero = `zp_bit_shift_zero_${id}`;
+        const oneShift = byteOut
+            ? [ast.type === "shl" ? `ASL R${reg}` : `LSR R${reg}`]
+            : ast.type === "shl"
+                ? [`ASL R${reg}`, `ROL R${reg}+1`]
+                : [`LSR R${reg}+1`, `ROR R${reg}`];
+        const countAsm = direct !== undefined
+            ? [
+                ...(direct.size === 2 ? [`LDA ${direct.address + 1}`, `BNE ${zero}`] : []),
+                `LDA ${direct.address}`,
+            ]
+            : [
+                ...compileExprToZpRegister(ast.childs[1], reg + 1, true),
+                `LDA R${reg + 1}+1`,
+                `BNE ${zero}`,
+                `LDA R${reg + 1}`,
+            ];
+        return [
+            ...head,
+            ...countAsm,
+            `; zp: R${reg} ${ast.txt} by variable count, count >= ${width} yields 0`,
+            `CMP #${width}`,
+            `BCS ${zero}`,
+            "TAY",
+            `BEQ ${done}`,
+            `${loop}:`,
+            ...oneShift,
+            "DEY",
+            `BNE ${loop}`,
+            `JMP ${done}`,
+            `${zero}:`,
+            "LDA #0",
+            `STA R${reg}`,
+            ...(needHigh ? [`STA R${reg}+1`] : []),
+            `${done}:`,
+            ...clearHigh,
+        ];
+    }
     const mult = zpMultConstant(ast);
     if (mult !== undefined) {
         const { plan, operand } = mult;
@@ -20042,7 +20221,9 @@ function zpSlotDirectSelfAssign(
     variable: { address: number, size: number },
 ): Assembly | undefined {
     const expr = zpUnwrapExpr(ast.childs[0]);
-    if ((expr.type !== "plus" && expr.type !== "minus")
+    if ((expr.type !== "plus" && expr.type !== "minus"
+        && expr.type !== "band" && expr.type !== "bor" && expr.type !== "bxor"
+        && expr.type !== "shl" && expr.type !== "shr")
         || expr.childs.length !== 2) return undefined;
     if (variable.size === 2 && expr.out !== "number") return undefined;
     if (variable.size === 1 && expr.out !== "byte") return undefined;
@@ -20060,6 +20241,115 @@ function zpSlotDirectSelfAssign(
         return scalar !== undefined && scalar.address === variable.address
             && scalar.size === variable.size;
     };
+    // Bitwise self assignment: x: x bxor y, x: x shl 1 and
+    // the commutative band/bor/bxor mirror, in place on the
+    // slot. The other operand is a literal, a plain scalar
+    // slot disjoint from the target, or a pure expression
+    // evaluated into R0 first, exactly as for plus/minus.
+    if (expr.type === "band" || expr.type === "bor" || expr.type === "bxor"
+        || expr.type === "shl" || expr.type === "shr") {
+        const target = variable.address;
+        const width = variable.size === 1 ? 8 : 16;
+        if (expr.type === "shl" || expr.type === "shr") {
+            if (!isSelf(expr.childs[0])) return undefined;
+            const count = expr.childs[1];
+            const literal = zpConstantLiteral(count);
+            const oneShift = variable.size === 1
+                ? [expr.type === "shl" ? `ASL ${target}` : `LSR ${target}`]
+                : expr.type === "shl"
+                    ? [`ASL ${target}`, `ROL ${target + 1}`]
+                    : [`LSR ${target + 1}`, `ROR ${target}`];
+            const comment = `; zp-registers: slot-direct ${ast.txt} ${expr.txt} in place at ${target}, no R0 round trip, no 16-bit stack`;
+            if (literal !== undefined) {
+                if (literal >= width) {
+                    return [comment, "LDA #0", `STA ${target}`,
+                        ...(variable.size === 2 ? [`STA ${target + 1}`] : [])];
+                }
+                const asm: Assembly = [comment];
+                for (let i = 0; i < literal; i++) asm.push(...oneShift);
+                return asm;
+            }
+            const scalar = zpScalarVariable(zpUnwrapExpr(count));
+            let evalAsm: Assembly = [];
+            let countLo: string;
+            let countHi: string | undefined;
+            if (scalar !== undefined && !zpIsXIndex(zpUnwrapExpr(count))
+                && !(scalar.address < target + variable.size
+                    && target < scalar.address + scalar.size)) {
+                countLo = `${scalar.address}`;
+                countHi = scalar.size === 2 ? `${scalar.address + 1}` : undefined;
+            } else if (zpIsPureExpr(count)) {
+                const needed = zpExprRegistersNeeded(count);
+                if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+                evalAsm = compileExprToZpRegister(count, 0, true);
+                countLo = "R0";
+                countHi = "R0+1";
+            } else {
+                return undefined;
+            }
+            const id = zpLabelIndex++;
+            const loop = `zp_slot_shift_loop_${id}`;
+            const done = `zp_slot_shift_done_${id}`;
+            const zero = `zp_slot_shift_zero_${id}`;
+            return [
+                comment,
+                ...evalAsm,
+                ...(countHi !== undefined ? [`LDA ${countHi}`, `BNE ${zero}`] : []),
+                `LDA ${countLo}`,
+                `CMP #${width}`,
+                `BCS ${zero}`,
+                "TAY",
+                `BEQ ${done}`,
+                `${loop}:`,
+                ...oneShift,
+                "DEY",
+                `BNE ${loop}`,
+                `JMP ${done}`,
+                `${zero}:`,
+                "LDA #0",
+                `STA ${target}`,
+                ...(variable.size === 2 ? [`STA ${target + 1}`] : []),
+                `${done}:`,
+            ];
+        }
+        let other: Token;
+        if (isSelf(expr.childs[0])) other = expr.childs[1];
+        else if (isSelf(expr.childs[1])) other = expr.childs[0];
+        else return undefined;
+        const op = expr.type === "band" ? "AND" : expr.type === "bor" ? "ORA" : "EOR";
+        const literal = zpConstantLiteral(other);
+        const scalar = zpScalarVariable(zpUnwrapExpr(other));
+        let evalAsm: Assembly = [];
+        let otherLo: string;
+        let otherHi: string | undefined;
+        if (literal !== undefined) {
+            otherLo = `#${literal & 255}`;
+            otherHi = `#${(literal >> 8) & 255}`;
+        } else if (scalar !== undefined && !zpIsXIndex(zpUnwrapExpr(other))
+            && !(scalar.address < target + variable.size
+                && target < scalar.address + scalar.size)) {
+            otherLo = `${scalar.address}`;
+            otherHi = scalar.size === 2 ? `${scalar.address + 1}` : "#0";
+        } else if (zpIsPureExpr(other)) {
+            const needed = zpExprRegistersNeeded(other);
+            if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+            evalAsm = compileExprToZpRegister(other, 0, variable.size === 2);
+            otherLo = "R0";
+            otherHi = "R0+1";
+        } else {
+            return undefined;
+        }
+        return [
+            `; zp-registers: slot-direct ${ast.txt} ${expr.txt} in place at ${target}, no R0 round trip, no 16-bit stack`,
+            ...evalAsm,
+            `LDA ${target}`,
+            `${op} ${otherLo}`,
+            `STA ${target}`,
+            ...(variable.size === 2
+                ? [`LDA ${target + 1}`, `${op} ${otherHi}`, `STA ${target + 1}`]
+                : []),
+        ];
+    }
     // Add chain x: x + x + b + 7, x: x + b + 7: flatten the
     // plus tree and update the slot in place leaf by leaf.
     // The first leaf must be the target itself, so every

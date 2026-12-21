@@ -1,0 +1,53 @@
+; Bitwise operator words: band bor bxor bnot shl shr.
+; Byte op Byte is Byte, mixed Byte/Number widens to Number,
+; shift keeps the left type, count at or past the width is
+; the defined 0. Priorities: shl/shr 76, band 75, bxor 74,
+; bor 73, below + 80 and above comparisons 70.
+include "lib/c64.cazz"
+
+'b 200 !<
+'c 15 !<
+'n 4660
+'k 3 !<
+
+print b band c
+print b bor c
+print b bxor c
+print bnot b
+print n band 255
+print n bor 256
+print n bxor 40961
+print bnot n
+print b shl 1
+print b shr 4
+print n shl 4
+print n shr 8
+print b shl 8
+print n shr 16
+print n shl k
+print b shr k
+print 1 + 2 shl 3
+print n band 255 = 52
+n: n bxor 40961
+n: n shr 1
+print n
+b: b shl 2
+print b
+
+; CRC16 Modbus of "123456789" is 0x4B37 = 19255.
+'data byte-array '[49 50 51 52 53 54 55 56 57]
+'crc 65535
+'i 0
+while i < 9 [
+  crc: crc bxor [data at i]
+  'j 0
+  while j < 8 [
+    'mix crc band 1
+    crc: crc shr 1
+    if mix = 1 [crc: crc bxor 40961]
+    inc j
+  ]
+  inc i
+]
+print crc
+print "DONE"

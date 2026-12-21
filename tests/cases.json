@@ -1187,5 +1187,17 @@
     "source": "examples/162_C64_zp_pool.cazz",
     "zpRegisters": false,
     "expectScreen": ["47895", "14011", "62153", "11337", "11854", "55328", "2419", "8292", "45116", "DONE"]
+  },
+  {
+    "name": "163-zp-bitwise",
+    "source": "examples/163_C64_bitwise.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["8", "207", "199", "55", "52", "4916", "45621", "60875", "144", "12", "9024", "18", "0", "0", "37280", "25", "24", "Y", "22810", "32", "19255", "DONE"]
+  },
+  {
+    "name": "163-classic-stack-bitwise",
+    "source": "examples/163_C64_bitwise.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["8", "207", "199", "55", "52", "4916", "45621", "60875", "144", "12", "9024", "18", "0", "0", "37280", "25", "24", "Y", "22810", "32", "19255", "DONE"]
   }
 ]
