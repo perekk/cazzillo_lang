@@ -17109,8 +17109,11 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
 }
 
 // Emit a zp call with result at R<reg> (scalar) or R<reg>/R<reg+1>
-// (string/array pair, address then length). Arguments, scalar or
-// pair in any order, are staged before any parameter slot is
+// (string/array pair, address then length). Plain variable and
+// literal arguments copy directly into the parameter slot when
+// the aliasing checks in the body prove no later argument can
+// observe the early write; otherwise arguments, scalar or pair
+// in any order, are staged before any parameter slot is
 // written: evaluating a later argument may call the same function
 // (add2 [add2 x x] [add2 x x], echo [echo s] style), which would
 // overwrite a parameter slot written too early. Staging uses
@@ -17140,39 +17143,190 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
         argsLabel = `ZP_ARGS_${zpLabelIndex++}`;
         zpSpillSlotDefinitions.push(`${argsLabel} DS ${2 * totalWidth}`);
     }
-    for (let i = 0; i < ast.childs.length; i++) {
-        const stageReg = stageInRegisters ? reg + offsets[i] : reg;
-        asm.push(...(call.params[i].kind === "pair"
-            ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
-            : call.params[i].kind === "struct"
-                ? compileStructExprToZpRegister(ast.childs[i], stageReg)
-                : compileExprToZpRegister(ast.childs[i], stageReg, call.params[i].size === 2)));
-        if (argsLabel !== "") {
-            asm.push(`; zp: stage argument ${i} in ${argsLabel}`);
-            for (let k = 0; k < widths[i]; k++) {
-                asm.push(
-                    `LDA R${reg + k}`,
-                    `STA ${argsLabel} + ${2 * (offsets[i] + k)}`,
-                    `LDA R${reg + k}+1`,
-                    `STA ${argsLabel} + ${2 * (offsets[i] + k) + 1}`,
-                );
+    // Direct argument copies: a plain variable, a literal, a
+    // pair/struct variable or a string literal copies straight
+    // into the parameter slot, with no staging register round
+    // trip. This is only emitted when it cannot change what a
+    // later argument reads, which is the aliasing hazard the
+    // staging form exists for:
+    //   - the direct source must be disjoint from every
+    //     parameter slot of this call (an exact identity copy
+    //     is a no-op), so writing it early clobbers no source
+    //     a later direct copy still has to read -- the swap
+    //     shape f(b, a) inside g, where a/b are g's parameters
+    //     in slots disjoint from f's by the interference
+    //     analysis, copies directly in order;
+    //   - every non-direct argument must be a pure expression
+    //     (no call, no side effect: f(f(x), 1) keeps the full
+    //     staging form, because the inner call writes f's
+    //     parameter slots), and it must not read a parameter
+    //     slot an earlier argument of this same call already
+    //     wrote.
+    // Anything else keeps the staging form below unchanged:
+    // all arguments evaluated first, then all parameter slots
+    // written, in the original order.
+    const overlaps = (a: number, aSize: number, b: number, bSize: number) =>
+        a < b + bSize && b < a + aSize;
+    const directArgAsm = (i: number): Assembly | undefined => {
+        const param = call.params[i];
+        let token = zpUnwrapExpr(ast.childs[i]);
+        while ((token.type === "cast_byte" || token.type === "cast_number")
+            && token.childs.length === 1) {
+            token = zpUnwrapExpr(token.childs[0]);
+        }
+        const sourceDisjoint = (address: number, size: number) =>
+            call.params.every((other, j) =>
+                !overlaps(address, size, other.address, other.size)
+                || (j === i && address === other.address && size === other.size));
+        const copyBytes = (address: number, size: number): Assembly => {
+            if (address === param.address && size === param.size) {
+                return [`; zp: argument ${i} already in parameter ${param.name} slot at ${param.address}`];
+            }
+            const out: Assembly = [
+                `; zp: argument ${i} copied directly into parameter ${param.name} at ${param.address}`,
+            ];
+            for (let k = 0; k < Math.min(size, param.size); k++) {
+                out.push(`LDA ${address + k}`, `STA ${param.address + k}`);
+            }
+            if (param.size > size) out.push("LDA #0", `STA ${param.address + size}`);
+            return out;
+        };
+        if (param.kind === "pair") {
+            const variable = zpPairVariable(token);
+            if (variable !== undefined) {
+                return sourceDisjoint(variable.address, 4)
+                    ? copyBytes(variable.address, 4) : undefined;
+            }
+            if (token.type === "literal" && token.out === "string") {
+                const labelIndex = stringTable.length;
+                stringTable.push(token.txt);
+                return [
+                    `; zp: argument ${i} string literal directly into parameter ${param.name} at ${param.address}`,
+                    `LDA #<str${labelIndex}`, `STA ${param.address}`,
+                    `LDA #>str${labelIndex}`, `STA ${param.address + 1}`,
+                    `LDA #<${token.txt.length}`, `STA ${param.address + 2}`,
+                    `LDA #>${token.txt.length}`, `STA ${param.address + 3}`,
+                ];
+            }
+            return undefined;
+        }
+        if (param.kind === "struct") {
+            const variable = zpStructVariable(token);
+            if (variable === undefined || !sourceDisjoint(variable.address, 2)) {
+                return undefined;
+            }
+            return copyBytes(variable.address, 2);
+        }
+        if (token.type === "literal"
+            && (token.out === "number" || token.out === "byte" || token.out === "bool")) {
+            const value = token.out === "bool"
+                ? (token.txt === "true" ? 1 : 0)
+                : getNumberFromLiteral(token.txt) & 65535;
+            return [
+                `; zp: argument ${i} literal directly into parameter ${param.name} at ${param.address}`,
+                `LDA #${value & 255}`, `STA ${param.address}`,
+                ...(param.size === 2
+                    ? [`LDA #${(value >> 8) & 255}`, `STA ${param.address + 1}`]
+                    : []),
+            ];
+        }
+        if (zpIsXIndex(token)) return undefined;
+        const variable = zpScalarVariable(token);
+        if (variable === undefined || !sourceDisjoint(variable.address, variable.size)) {
+            return undefined;
+        }
+        return copyBytes(variable.address, variable.size);
+    };
+    // A string-literal direct copy registers its string; if
+    // the staging form wins below, that registration is rolled
+    // back so the string is not emitted twice.
+    const stringTableBefore = stringTable.length;
+    const directArgs = ast.childs.map((_, i) => directArgAsm(i));
+    // Variable slot ranges a pure argument expression reads.
+    const readRanges = (token: Token, out: Array<{ address: number, size: number }>) => {
+        if (token.type === "word" && token.childs.length === 0) {
+            const scalar = zpScalarVariable(token);
+            if (scalar !== undefined) out.push(scalar);
+            else {
+                const pair = zpPairVariable(token);
+                const struct = zpStructVariable(token);
+                if (pair !== undefined) out.push({ address: pair.address, size: 4 });
+                else if (struct !== undefined) out.push({ address: struct.address, size: 2 });
             }
         }
-    }
-    for (let i = 0; i < ast.childs.length; i++) {
-        const param = call.params[i];
-        asm.push(`; zp: argument ${i} into parameter ${param.name} at ${param.address}`);
-        for (let k = 0; k < widths[i]; k++) {
-            const sourceReg = stageInRegisters ? reg + offsets[i] + k : reg + k;
-            const load = argsLabel !== ""
-                ? [`LDA ${argsLabel} + ${2 * (offsets[i] + k)}`, `LDA ${argsLabel} + ${2 * (offsets[i] + k) + 1}`]
-                : [`LDA R${sourceReg}`, `LDA R${sourceReg}+1`];
-            asm.push(
-                load[0],
-                `STA ${param.address + 2 * k}`,
-            );
-            if (param.size === 2 || param.size === 4) {
-                asm.push(load[1], `STA ${param.address + 2 * k + 1}`);
+        for (const child of token.childs) readRanges(child, out);
+    };
+    const directSafe = argsLabel === "" && ast.childs.every((child, j) => {
+        if (directArgs[j] !== undefined) return true;
+        if (!zpIsPureExpr(child)) return false;
+        const reads: Array<{ address: number, size: number }> = [];
+        readRanges(child, reads);
+        return reads.every(read => call.params.every((param, i) =>
+            i >= j || !overlaps(read.address, read.size, param.address, param.size)));
+    });
+    if (directSafe && directArgs.some(a => a !== undefined)) {
+        // Interleaved in argument order: direct copies at their
+        // position, pure expressions evaluated into their
+        // staging register and copied out at theirs. Evaluation
+        // order is the original one; no parameter slot is
+        // written before an argument that reads it, by the
+        // checks above.
+        for (let i = 0; i < ast.childs.length; i++) {
+            if (directArgs[i] !== undefined) {
+                asm.push(...directArgs[i]!);
+                continue;
+            }
+            const param = call.params[i];
+            const stageReg = stageInRegisters ? reg + offsets[i] : reg;
+            asm.push(...(param.kind === "pair"
+                ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
+                : param.kind === "struct"
+                    ? compileStructExprToZpRegister(ast.childs[i], stageReg)
+                    : compileExprToZpRegister(ast.childs[i], stageReg, param.size === 2)));
+            asm.push(`; zp: argument ${i} into parameter ${param.name} at ${param.address}`);
+            for (let k = 0; k < widths[i]; k++) {
+                asm.push(`LDA R${stageReg + k}`, `STA ${param.address + 2 * k}`);
+                if (param.size === 2 || param.size === 4) {
+                    asm.push(`LDA R${stageReg + k}+1`, `STA ${param.address + 2 * k + 1}`);
+                }
+            }
+        }
+    } else {
+        stringTable.length = stringTableBefore;
+        for (let i = 0; i < ast.childs.length; i++) {
+            const stageReg = stageInRegisters ? reg + offsets[i] : reg;
+            asm.push(...(call.params[i].kind === "pair"
+                ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
+                : call.params[i].kind === "struct"
+                    ? compileStructExprToZpRegister(ast.childs[i], stageReg)
+                    : compileExprToZpRegister(ast.childs[i], stageReg, call.params[i].size === 2)));
+            if (argsLabel !== "") {
+                asm.push(`; zp: stage argument ${i} in ${argsLabel}`);
+                for (let k = 0; k < widths[i]; k++) {
+                    asm.push(
+                        `LDA R${reg + k}`,
+                        `STA ${argsLabel} + ${2 * (offsets[i] + k)}`,
+                        `LDA R${reg + k}+1`,
+                        `STA ${argsLabel} + ${2 * (offsets[i] + k) + 1}`,
+                    );
+                }
+            }
+        }
+        for (let i = 0; i < ast.childs.length; i++) {
+            const param = call.params[i];
+            asm.push(`; zp: argument ${i} into parameter ${param.name} at ${param.address}`);
+            for (let k = 0; k < widths[i]; k++) {
+                const sourceReg = stageInRegisters ? reg + offsets[i] + k : reg + k;
+                const load = argsLabel !== ""
+                    ? [`LDA ${argsLabel} + ${2 * (offsets[i] + k)}`, `LDA ${argsLabel} + ${2 * (offsets[i] + k) + 1}`]
+                    : [`LDA R${sourceReg}`, `LDA R${sourceReg}+1`];
+                asm.push(
+                    load[0],
+                    `STA ${param.address + 2 * k}`,
+                );
+                if (param.size === 2 || param.size === 4) {
+                    asm.push(load[1], `STA ${param.address + 2 * k + 1}`);
+                }
             }
         }
     }

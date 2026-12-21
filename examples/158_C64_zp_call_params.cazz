@@ -1,0 +1,63 @@
+; Function parameters in zero-page slots and direct argument
+; copies in the zp backend: 2/3-parameter calls, a nested chain,
+; swapped arguments (f(b, a) inside g), f(f(x)) keeping the
+; staging form, byte/string/struct parameters, a void call, a
+; hot call in a loop, and more hot functions than the zero-page
+; pool holds, so the excess parameters keep absolute slots.
+; Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+struct Point [
+  'x Number
+  'y Number
+]
+'p new Point [ 'x 30 'y 12 ]
+'f :['a Number 'b Number a + a + b + 7]
+'g :['a Number 'b Number f b a]
+'chain3 :['a Number 'b Number 'c Number a + b + c]
+'bytef :['a Byte 'b Byte a + b]
+'log :['msg String 'num Number [prin msg prin "=" print num]]
+'sumxy :['q Point q -> x + q -> y]
+'acc 0
+'bump :['n Number acc: acc + n]
+'i 0
+print f 10 3
+print g 10 3
+print chain3 1 2 3
+print f [f 10 3] 1
+print bytef [200 !<] [100 !<]
+log "OK" 42
+print sumxy p
+bump 5
+bump 7
+print acc
+i: 0
+while i < 100 [
+  acc: acc + f i 1
+  inc i
+]
+print acc
+
+; Twelve nested functions: every parameter interferes with
+; every other, so the pool cannot share them and the excess
+; keeps absolute slots (fallback, same result).
+'e11 :['a Number 'b Number a + b + 11]
+'e10 :['a Number 'b Number [e11 a b] + 10]
+'e9 :['a Number 'b Number [e10 a b] + 9]
+'e8 :['a Number 'b Number [e9 a b] + 8]
+'e7 :['a Number 'b Number [e8 a b] + 7]
+'e6 :['a Number 'b Number [e7 a b] + 6]
+'e5 :['a Number 'b Number [e6 a b] + 5]
+'e4 :['a Number 'b Number [e5 a b] + 4]
+'e3 :['a Number 'b Number [e4 a b] + 3]
+'e2 :['a Number 'b Number [e3 a b] + 2]
+'e1 :['a Number 'b Number [e2 a b] + 1]
+'e0 :['a Number 'b Number [e1 a b] + 0]
+acc: 0
+i: 0
+while i < 10 [
+  acc: acc + e0 i 0
+  inc i
+]
+print acc
+print "DONE"
