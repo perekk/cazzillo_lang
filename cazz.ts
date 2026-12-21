@@ -13508,6 +13508,24 @@ function zpScalarVariable(ast: Token): { address: number, size: number } | undef
     return { address: varDef.address, size: varDef.internalType === "number" ? 2 : 1 };
 }
 
+// A scalar variable already living in zero page (a hot-pool
+// slot): it can be used directly as a 6502 zero-page operand
+// (ADC/CMP/LDY address, STA (address),Y for a number pointer)
+// instead of being copied into an expression register first.
+// The read still happens at the same point in evaluation order:
+// the direct operand is only used where the copy into R<reg+1>
+// would have happened, after the left operand is evaluated.
+function zpDirectScalar(ast: Token): { address: number, size: number } | undefined {
+    let token = ast;
+    while ((token.type === "block" || token.type === "group") && token.childs.length === 1) {
+        token = token.childs[0];
+    }
+    if (token.type !== "word") return undefined;
+    const variable = zpScalarVariable(token);
+    if (variable === undefined || variable.address >= 256) return undefined;
+    return variable;
+}
+
 // An array variable the register path can index directly: a value
 // of type array of number/byte at a fixed address. The fixed slot
 // holds the data pointer at address, address+1 and the length at
@@ -13639,7 +13657,7 @@ function zpElementPointerAsm(reg: number, arrayAddress: number): Assembly {
 // change, the value) have been evaluated, so nested accesses in
 // those sub-expressions, which use Y and TOS themselves, cannot
 // clobber them.
-function zpByteIndexBaseAsm(reg: number, array: { address: number, elementSize: number }): Assembly {
+function zpByteIndexBaseAsm(reg: number, array: { address: number, elementSize: number }, directIndexAddress?: number): Assembly {
     const loadBase = [
         `LDA ${array.address}`,
         "STA TOS",
@@ -13649,14 +13667,14 @@ function zpByteIndexBaseAsm(reg: number, array: { address: number, elementSize: 
     if (array.elementSize === 1) {
         return [
             ...loadBase,
-            `LDY R${reg}`,
+            directIndexAddress !== undefined ? `LDY ${directIndexAddress}` : `LDY R${reg}`,
         ];
     }
     const id = zpLabelIndex++;
     const done = `zp_byte_index_${id}`;
     return [
         ...loadBase,
-        `LDA R${reg}`,
+        directIndexAddress !== undefined ? `LDA ${directIndexAddress}` : `LDA R${reg}`,
         "ASL",
         "TAY",
         `BCC ${done}`,
@@ -13702,7 +13720,7 @@ let zpLabelIndex = 0;
 // R<reg+1>, materialising the selected boolean (0 or 1) in R<reg>.
 // High byte first, like the classic stack code, so the common
 // case where the high bytes differ decides in a few cycles.
-function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, needHigh = true): Assembly {
+function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, needHigh = true, rightRef?: string, rightHighRef?: string): Assembly {
     const truth = zpComparisonTruth(type)!;
     const id = zpLabelIndex++;
     const less = `zp_cmp_less_${id}`;
@@ -13715,15 +13733,15 @@ function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, 
         `JMP ${done}`,
     ];
     return [
-        `; zp: unsigned three-way compare R${reg} against R${reg + 1}${byteOperands ? " (byte operands)" : ""}, select ${type}`,
+        `; zp: unsigned three-way compare R${reg} against ${rightRef ?? `R${reg + 1}`}${byteOperands ? " (byte operands)" : ""}, select ${type}`,
         ...(byteOperands ? [] : [
             `LDA R${reg}+1`,
-            `CMP R${reg + 1}+1`,
+            `CMP ${rightHighRef ?? `R${reg + 1}+1`}`,
             `BCC ${less}`,
             `BNE ${greater}`,
         ]),
         `LDA R${reg}`,
-        `CMP R${reg + 1}`,
+        `CMP ${rightRef ?? `R${reg + 1}`}`,
         `BCC ${less}`,
         `BNE ${greater}`,
         ...outcome(equal, truth.equal),
@@ -13741,7 +13759,7 @@ function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, 
 // materialise 0/1 just to test it. Outcomes go through short
 // trampolines because the body can exceed the 6502 branch range;
 // the compare itself only branches a few instructions ahead.
-function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false): Assembly {
+function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string): Assembly {
     const truth = zpComparisonTruth(type)!;
     const id = zpLabelIndex++;
     const less = `zp_br_less_${id}`;
@@ -13752,15 +13770,15 @@ function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body:
         `JMP ${(value !== negate) ? body : end}`,
     ];
     return [
-        `; zp: unsigned three-way compare R${reg} against R${reg + 1}${byteOperands ? " (byte operands)" : ""}, branch on ${negate ? "not " : ""}${type}`,
+        `; zp: unsigned three-way compare R${reg} against ${rightRef ?? `R${reg + 1}`}${byteOperands ? " (byte operands)" : ""}, branch on ${negate ? "not " : ""}${type}`,
         ...(byteOperands ? [] : [
             `LDA R${reg}+1`,
-            `CMP R${reg + 1}+1`,
+            `CMP ${rightHighRef ?? `R${reg + 1}+1`}`,
             `BCC ${less}`,
             `BNE ${greater}`,
         ]),
         `LDA R${reg}`,
-        `CMP R${reg + 1}`,
+        `CMP ${rightRef ?? `R${reg + 1}`}`,
         `BCC ${less}`,
         `BNE ${greater}`,
         ...outcome(equal, truth.equal),
@@ -14713,6 +14731,22 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
     }
     if (zpComparisonTruth(ast.type) !== undefined) {
         const byteOperands = zpIsByteExpr(ast.childs[0]) && zpIsByteExpr(ast.childs[1]);
+        const direct = zpDirectScalar(ast.childs[1]);
+        if (direct !== undefined) {
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
+                ...zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
+                    `${direct.address}`, direct.size === 2 ? `${direct.address + 1}` : "#0"),
+            ];
+        }
+        const literal = zpConstantLiteral(ast.childs[1]);
+        if (literal !== undefined) {
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
+                ...zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
+                    `#${literal & 255}`, `#${(literal >> 8) & 255}`),
+            ];
+        }
         return [
             ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
             ...compileExprToZpRegister(ast.childs[1], reg + 1, !byteOperands),
@@ -14750,12 +14784,13 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         const id = zpLabelIndex++;
         const zero = `zp_logic_zero_${id}`;
         const done = `zp_logic_done_${id}`;
+        const direct = zpDirectScalar(ast.childs[1]);
         return [
             ...compileExprToZpRegister(ast.childs[0], reg, false),
-            ...compileExprToZpRegister(ast.childs[1], reg + 1, false),
-            `; zp: R${reg} ${ast.type} R${reg + 1} into R${reg}, normalised to 0/1`,
+            ...(direct !== undefined ? [] : compileExprToZpRegister(ast.childs[1], reg + 1, false)),
+            `; zp: R${reg} ${ast.type} ${direct !== undefined ? `zp ${direct.address}` : `R${reg + 1}`} into R${reg}, normalised to 0/1`,
             `LDA R${reg}`,
-            `${ast.type === "and" ? "AND" : "ORA"} R${reg + 1}`,
+            `${ast.type === "and" ? "AND" : "ORA"} ${direct !== undefined ? direct.address : `R${reg + 1}`}`,
             `BEQ ${zero}`,
             "LDA #1",
             `JMP ${done}`,
@@ -14822,11 +14857,13 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         const array = zpArrayVariable(ast.childs[0])!;
         if (zpIsByteExpr(ast.childs[1])) {
             // Byte index: LDA (base),Y with the index in Y, no
-            // scaling and no element-address addition.
+            // scaling and no element-address addition. A hot
+            // index variable loads Y directly from zero page.
+            const directIndex = zpDirectScalar(ast.childs[1]);
             return [
-                ...compileExprToZpRegister(ast.childs[1], reg, false),
-                `; zp: ${ast.childs[0].txt} at byte index in R${reg}, element size ${array.elementSize}, LDA (TOS),Y`,
-                ...zpByteIndexBaseAsm(reg, array),
+                ...(directIndex !== undefined ? [] : compileExprToZpRegister(ast.childs[1], reg, false)),
+                `; zp: ${ast.childs[0].txt} at byte index ${directIndex !== undefined ? `zp ${directIndex.address}` : `in R${reg}`}, element size ${array.elementSize}, LDA (TOS),Y`,
+                ...zpByteIndexBaseAsm(reg, array, directIndex?.address),
                 "LDA (TOS),Y",
                 `STA R${reg}`,
                 ...(array.elementSize === 2
@@ -14848,6 +14885,16 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         ];
     }
     if (ast.type === "peek") {
+        const direct = zpDirectScalar(ast.childs[0]);
+        if (direct !== undefined && direct.size === 2) {
+            return [
+                `; zp: peek through zp pointer ${direct.address}`,
+                "LDY #0",
+                `LDA (${direct.address}),Y`,
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
         return [
             ...compileExprToZpRegister(ast.childs[0], reg),
             `; zp: peek address in R${reg} through TOS pointer`,
@@ -14988,6 +15035,29 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         ];
     }
     if (ast.type === "minus") {
+        const direct = zpDirectScalar(ast.childs[1]);
+        if (direct !== undefined && ast.out === "byte") {
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, false),
+                `; zp byte subtract zp ${direct.address} from R${reg} into R${reg}, wrap modulo 256`,
+                "SEC",
+                `LDA R${reg}`,
+                `SBC ${direct.address}`,
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
+        if (direct !== undefined) {
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+                `; zp subtract zp ${direct.address} from R${reg} into R${reg}`,
+                "SEC",
+                `LDA R${reg}`,
+                `SBC ${direct.address}`,
+                `STA R${reg}`,
+                ...(needHigh ? [`LDA R${reg}+1`, `SBC ${direct.size === 2 ? direct.address + 1 : "#0"}`, `STA R${reg}+1`] : []),
+            ];
+        }
         if (ast.out === "byte") {
             // Byte minus byte is a byte, wrapping modulo 256:
             // subtract the low bytes only.
@@ -15017,6 +15087,29 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
     // result back in R<reg>. No data stack involved. Byte plus
     // byte is a byte, wrapping modulo 256: add the low bytes and
     // clear the high byte, no promotion to number.
+    const directPlus = zpDirectScalar(ast.childs[1]);
+    if (directPlus !== undefined && ast.out === "byte") {
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg, false),
+            `; zp byte add R${reg} plus zp ${directPlus.address} into R${reg}, wrap modulo 256`,
+            "CLC",
+            `LDA R${reg}`,
+            `ADC ${directPlus.address}`,
+            `STA R${reg}`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        ];
+    }
+    if (directPlus !== undefined) {
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+            `; zp add R${reg} plus zp ${directPlus.address} into R${reg}`,
+            "CLC",
+            `LDA R${reg}`,
+            `ADC ${directPlus.address}`,
+            `STA R${reg}`,
+            ...(needHigh ? [`LDA R${reg}+1`, `ADC ${directPlus.size === 2 ? directPlus.address + 1 : "#0"}`, `STA R${reg}+1`] : []),
+        ];
+    }
     if (ast.out === "byte") {
         return [
             ...compileExprToZpRegister(ast.childs[0], reg, false),
@@ -15165,11 +15258,12 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
         // evaluated first; Y and the TOS base are set up after
         // both, so a nested access in either sub-expression
         // cannot clobber them, and R0 survives the setup.
+        const directIndex = zpDirectScalar(ast.childs[1]);
         return [
             `; zp-registers: change ${ast.childs[0].txt} element at byte index, STA (TOS),Y, no 16-bit stack`,
             ...compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2),
-            ...compileExprToZpRegister(ast.childs[1], 1, false),
-            ...zpByteIndexBaseAsm(1, array),
+            ...(directIndex !== undefined ? [] : compileExprToZpRegister(ast.childs[1], 1, false)),
+            ...zpByteIndexBaseAsm(1, array, directIndex?.address),
             "LDA R0",
             "STA (TOS),Y",
             ...(array.elementSize === 2 ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
@@ -15198,6 +15292,20 @@ function compilePokeZpRegister(ast: Token): Assembly | undefined {
     const addressNeeded = zpExprRegistersNeeded(ast.childs[0]);
     if (valueNeeded === undefined || addressNeeded === undefined) return undefined;
     if (Math.max(valueNeeded, 1 + addressNeeded) > ZP_REGISTER_COUNT) return undefined;
+    const direct = zpDirectScalar(ast.childs[0]);
+    if (direct !== undefined && direct.size === 2) {
+        // Address is a hot number variable in zero page: it is
+        // already an indirect pointer, STA (address),Y with no
+        // copy through R1/TOS. The pointer is read after the
+        // value, exactly as the general path evaluates it.
+        return [
+            `; zp-registers: poke through zp pointer ${direct.address}, no 16-bit stack`,
+            ...compileExprToZpRegister(ast.childs[1], 0, false),
+            "LDY #0",
+            "LDA R0",
+            `STA (${direct.address}),Y`,
+        ];
+    }
     return [
         "; zp-registers: poke from register expressions, no 16-bit stack",
         ...compileExprToZpRegister(ast.childs[1], 0, false),
@@ -15305,11 +15413,26 @@ function compileZpBoolBranch(condition: Token, body: string, end: string): Assem
         }
         if (zpComparisonTruth(condition.type) !== undefined && condition.childs.length === 2) {
             const byteOperands = zpIsByteExpr(condition.childs[0]) && zpIsByteExpr(condition.childs[1]);
+            const direct = zpDirectScalar(condition.childs[1]);
+            if (direct !== undefined) {
+                return [
+                    ...compileExprToZpRegister(condition.childs[0], 0, !byteOperands),
+                    ...zpCompareBranchAsm(0, condition.type, false, body, end, byteOperands,
+                        `${direct.address}`, direct.size === 2 ? `${direct.address + 1}` : "#0"),
+                ];
+            }
+            const literal = zpConstantLiteral(condition.childs[1]);
+            if (literal !== undefined) {
+                return [
+                    ...compileExprToZpRegister(condition.childs[0], 0, !byteOperands),
+                    ...zpCompareBranchAsm(0, condition.type, false, body, end, byteOperands,
+                        `#${literal & 255}`, `#${(literal >> 8) & 255}`),
+                ];
+            }
             return [
                 ...compileExprToZpRegister(condition.childs[0], 0, !byteOperands),
                 ...compileExprToZpRegister(condition.childs[1], 1, !byteOperands),
-                ...zpCompareBranchAsm(0, condition.type, false, body, end,
-                    zpIsByteExpr(condition.childs[0]) && zpIsByteExpr(condition.childs[1])),
+                ...zpCompareBranchAsm(0, condition.type, false, body, end, byteOperands),
             ];
         }
     }
@@ -15408,14 +15531,36 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
         const remStart = `zp_loop_rem_${id}`;
         const remBody = `zp_body_rem_${id}`;
         const guard = unroll.limit - (unroll.factor - 1);
+        const guardVar = zpDirectScalar(unroll.varToken);
         const ret: Assembly = [
             `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} unrolled by ${unroll.factor}, remainder loop after`,
             `${start}:`,
-            ...compileExprToZpRegister(unroll.varToken, 0, unroll.varToken.out !== "byte"),
-            `LDA #${guard & 255}`,
-            "STA R1",
-            ...(unroll.varToken.out === "byte" ? [] : [`LDA #${(guard >> 8) & 255}`, "STA R1+1"]),
-            ...zpCompareBranchAsm(0, "lt", false, body, end, unroll.varToken.out === "byte"),
+            ...(guardVar !== undefined
+                ? [
+                    `; zp: unroll guard, ${unroll.varToken.txt} at zp ${guardVar.address} against ${guard}`,
+                    // Body follows immediately, so BCC reaches it;
+                    // end is past the unrolled copies, reached by
+                    // JMP (through a local trampoline for the
+                    // high-byte BNE, which cannot reach it).
+                    ...(unroll.varToken.out === "byte" ? [] : [
+                        `LDA ${guardVar.address + 1}`,
+                        `CMP #${(guard >> 8) & 255}`,
+                        `BCC ${body}`,
+                        `BNE zp_guard_end_${id}`,
+                    ]),
+                    `LDA ${guardVar.address}`,
+                    `CMP #${guard & 255}`,
+                    `BCC ${body}`,
+                    ...(unroll.varToken.out === "byte" ? [] : [`zp_guard_end_${id}:`]),
+                    `JMP ${end}`,
+                ]
+                : [
+                    ...compileExprToZpRegister(unroll.varToken, 0, unroll.varToken.out !== "byte"),
+                    `LDA #${guard & 255}`,
+                    "STA R1",
+                    ...(unroll.varToken.out === "byte" ? [] : [`LDA #${(guard >> 8) & 255}`, "STA R1+1"]),
+                    ...zpCompareBranchAsm(0, "lt", false, body, end, unroll.varToken.out === "byte"),
+                ]),
             `${body}:`,
         ];
         for (let i = 0; i < unroll.factor; i++) {
