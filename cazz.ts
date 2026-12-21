@@ -16218,6 +16218,35 @@ function optimizeAsm(asm: Assembly, target: Target) {
                     asm[lastInstructionIndex] = "; " + asm[lastInstructionIndex];
                     asm[i] = "; " + asm[i];
                 }
+                // Store forwarding on zero-page RAM operands:
+                // STA addr / LDY addr is TAY (A still holds the
+                // stored value, flags identical), STA addr /
+                // LDX addr is TAX, and STA addr / LDA addr is a
+                // redundant reload, removed unless the next
+                // instruction reads the flags LDA would set
+                // (conditional branch, PHP) or is a label, where
+                // another path could arrive. A label between the
+                // pair already breaks it: lastInstruction is the
+                // label, not the STA.
+                const zpOperand = "(?:R\\d+(?:\\+1)?|TOS(?:\\+1)?|NOS(?:\\+1)?|ZPC\\d(?:\\+1)?|\\d{1,3})";
+                const store = lastInstruction.match(new RegExp(`^STA (${zpOperand})$`));
+                const load = instruction.match(new RegExp(`^(LDA|LDX|LDY) (${zpOperand})$`));
+                const sameZpOperand = store !== null && load !== null && store[1] === load[2]
+                    && (!/^\d+$/.test(store[1]) || parseInt(store[1]) < 256);
+                if (sameZpOperand) {
+                    if (load[1] === "LDY") asm[i] = "TAY";
+                    else if (load[1] === "LDX") asm[i] = "TAX";
+                    else {
+                        let next = "";
+                        for (let j = i + 1; j < asm.length; j++) {
+                            if (asm[j][0] !== ";") { next = asm[j]; break; }
+                        }
+                        if (!/^(BCC|BCS|BEQ|BNE|BMI|BPL|BVC|BVS|PHP)\b/.test(next)
+                            && !/^\S+:$/.test(next)) {
+                            asm[i] = "; " + asm[i] + " ; peephole: redundant reload";
+                        }
+                    }
+                }
                 break;
             }
             case "freebsd": {
