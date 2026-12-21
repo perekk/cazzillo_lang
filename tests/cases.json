@@ -611,5 +611,17 @@
     "source": "examples/114_C64_zp_licm_number.cazz",
     "zpRegisters": false,
     "expectScreen": ["7770", "1381", "1384", "1393", "8835", "0", "8", "9", "10", "3578", "4"]
+  },
+  {
+    "name": "115-zp-counted-if",
+    "source": "examples/115_C64_zp_counted_if.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "80", "2040", "20", "10", "10", "2", "23", "10", "6", "4"]
+  },
+  {
+    "name": "115-classic-stack-counted-if",
+    "source": "examples/115_C64_zp_counted_if.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "80", "2040", "20", "10", "10", "2", "23", "10", "6", "4"]
   }
 ]

@@ -14264,6 +14264,20 @@ function zpDerivedPlusParts(ast: Token): {
 }
 
 function zpStatementZpCompilable(ast: Token): boolean {
+    if (ast.type === "if" && ast.childs.length === 2) {
+        // A data-dependent branch inside a counted loop: pure
+        // condition (no call can clobber X or the cache slots)
+        // and a body of register statements. The unroll plan
+        // already excludes nested loops, returns, definitions
+        // and assignments to the index/bound anywhere inside.
+        if (ast.childs[0].out !== "bool" || !zpIsPureExpr(ast.childs[0])) return false;
+        const needed = zpBoolBranchRegistersNeeded(ast.childs[0]);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) return false;
+        const body = ast.childs[1];
+        if (body.type !== "block") return false;
+        return body.childs.every((statement) =>
+            statement.type === "inc" || zpStatementZpCompilable(statement));
+    }
     if (ast.type === "poke" && ast.childs.length === 2) {
         const value = zpExprRegistersNeeded(ast.childs[1]);
         const address = zpExprRegistersNeeded(ast.childs[0]);
@@ -16632,7 +16646,7 @@ function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit?: number, lim
         const statement = body.childs[i];
         if (statement.type === "inc") continue;
         if (statement.type !== "set_word" && statement.type !== "poke"
-            && statement.type !== "change") return undefined;
+            && statement.type !== "change" && statement.type !== "if") return undefined;
         if (!zpStatementZpCompilable(statement)) return undefined;
     }
     let ok = true;

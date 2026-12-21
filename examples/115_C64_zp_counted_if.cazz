@@ -1,0 +1,106 @@
+; Zero-page register backend: counted loop in X whose body
+; contains a data-dependent if. A pure condition (no call can
+; clobber X or the cache slots) over register statements --
+; assignments, poke, change, nested if -- unrolls and takes
+; the X form like a straight-line body, so a bubble-sort inner
+; loop with its conditional swap qualifies. A call inside the
+; if, or assigning the index or the bound inside it, keeps
+; the general loop. Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/115_C64_zp_counted_if.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab array 8 Number
+'i 0
+'j 0 !<
+'pass 0 !<
+'limit 0 !<
+'n 0 !<
+'x 0
+'y 0
+'sum 0
+'calls 0
+
+'bump :[calls: calls + 1]
+
+; tab = 80 70 60 50 40 30 20 10, bubble sort with a variable
+; byte bound and a conditional swap: sorted 10..80
+while i < 8 [
+  change tab i [8 - i] * 10
+  inc i
+]
+while pass < [7 !<] [
+  limit: 7 - pass
+  j: 0 !<
+  while j < limit [
+    x: tab at j
+    y: tab at [j + 1]
+    if x > y [
+      change tab j y
+      change tab [j + 1] x
+    ]
+    inc j
+  ]
+  inc pass
+]
+print tab at [0 !<]
+print tab at [7 !<]
+sum: 0
+foreach tab 'idx' 'v' [
+  sum: sum + [[idx + 1] * v]
+]
+print sum
+
+; literal bound, conditional accumulation: 0+2+4+6+8, j ends 10
+sum: 0
+j: 0 !<
+while j < [10 !<] [
+  if [j % 2] = 0 [
+    sum: sum + j
+  ]
+  inc j
+]
+print sum
+print j
+
+; call inside the if excludes the X form: sum 10, calls 2
+sum: 0
+j: 0 !<
+while j < [5 !<] [
+  if j > 2 [
+    bump
+  ]
+  sum: sum + j
+  inc j
+]
+print sum
+print calls
+
+; assigning the index inside the if excludes unrolling:
+; 0+1+2+3+8+9 = 23, j ends 10
+sum: 0
+j: 0 !<
+while j < [10 !<] [
+  sum: sum + j
+  if j = 3 [
+    j: 7 !<
+  ]
+  inc j
+]
+print sum
+print j
+
+; assigning the bound inside the if excludes the X form:
+; 0+1+2+3 = 6, j ends 4
+sum: 0
+n: 5 !<
+j: 0 !<
+while j < n [
+  sum: sum + j
+  if j = 2 [
+    n: 4 !<
+  ]
+  inc j
+]
+print sum
+print j
