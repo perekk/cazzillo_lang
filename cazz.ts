@@ -17336,12 +17336,41 @@ function prepareZpFunctionCalls(ast: Token): void {
         });
     };
 
-    // Per-site decision. Commit 1 of the inlining stack: only
-    // the forced directive inlines; the automatic heuristic
-    // lands in the next commit on top of this mechanism.
+    // Per-site decision: directives bypass the heuristic in
+    // both directions, --no-inline switches everything off.
+    // Automatic heuristic, conservative first tuning: body
+    // size counts AST tokens of the non-parameter statements;
+    // a hot site (lexically in a loop, or in a caller the
+    // call-score propagation made hot) inlines bodies up to
+    // 20 tokens with at most 8 hot call sites in the program
+    // (cold sites of the same function keep the shared body); a
+    // cold site inlines only tiny bodies, up to 8 tokens,
+    // called from at most 2 sites, where removing the call
+    // and the standalone body pays for the duplication.
+    const isHotSite = (site: InlineCallSite): boolean =>
+        site.depth >= 1
+        || (site.enclosing !== undefined
+            && (signatureHotScore.get(site.enclosing) ?? 0) >= 10);
+    const hotSiteCounts = new Map<FunctionSignature, number>();
+    for (const site of inlineCallSites) {
+        if (isHotSite(site)) {
+            hotSiteCounts.set(site.callee,
+                (hotSiteCounts.get(site.callee) ?? 0) + 1);
+        }
+    }
+    const autoInline = (site: InlineCallSite, info: InlineBodyInfo): boolean => {
+        const sites = siteCounts.get(site.callee) ?? 0;
+        if (isHotSite(site)) {
+            return info.size <= 20 && (hotSiteCounts.get(site.callee) ?? 0) <= 8;
+        }
+        return info.size <= 8 && sites <= 2;
+    };
     for (const site of inlineCallSites) {
         const signature = site.callee;
-        if (zpNoInline || signature.inlineDirective !== "inline") continue;
+        if (zpNoInline || signature.inlineDirective === "noinline") continue;
+        const info0 = inlineBodyInfo.get(signature);
+        if (signature.inlineDirective !== "inline"
+            && (info0 === undefined || !autoInline(site, info0))) continue;
         const info = inlineBodyInfo.get(signature);
         if (info === undefined) continue;
         const call = zpFunctionCall(site.token);

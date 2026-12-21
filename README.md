@@ -167,6 +167,24 @@ convention documented in the code.
 ]
 ```
 
+In the `--zp-registers` backend, small user functions are inlined at the
+call site: the body is emitted in place of the `JSR`, arguments are
+evaluated exactly as for a call (once, in order), and a function inlined
+at every site loses its standalone body. The automatic heuristic inlines
+bodies up to 20 AST tokens at hot sites (in a loop, or in a hot caller,
+at most 8 hot sites) and tiny bodies up to 8 tokens at cold sites called
+from at most 2 places. Two directives bypass the heuristic in both
+directions, next to the other definition directives: `inline` forces
+inlining, `noinline` prevents it; they compose with
+`infix`/`postfix`/`priority`. Recursive functions, naked functions, asm
+macros (already inserted at every call) and functions referenced as
+values are never inlined, and forcing `inline` on one of them is an
+error. `--no-inline` switches inlining off entirely, automatic and
+forced, for debugging and honest benchmarks. The classic backend and
+the simulator accept the directives and ignore them, so the same source
+compiles everywhere with the same output (see
+`examples/160_C64_zp_inline.cazz`).
+
 Structs are defined and instantiated with named components, in any order:
 
 ```cazzillo

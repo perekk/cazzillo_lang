@@ -30,7 +30,7 @@ import {
 const KEYWORDS = new Set([
     "include", "if", "either", "while", "loop", "foreach", "forval",
     "struct", "new", "array", "define", "def", "asm", "naked", "sim", "infix",
-    "postfix", "priority", "local", "global", "error", "gensym",
+    "postfix", "priority", "inline", "noinline", "local", "global", "error", "gensym",
     "change", "at", "typeof",
 ]);
 const BUILTINS = new Set([
