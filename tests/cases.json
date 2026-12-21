@@ -935,5 +935,17 @@
     "source": "examples/141_C64_zp_strided_bcc.cazz",
     "zpRegisters": false,
     "expectScreen": ["200 200 200 1001", "53560 14848 143 143 1001", "31293 65339 5 1001", "53352 56064 24448 8904 1001", "200 1000", "1000"]
+  },
+  {
+    "name": "142-zp-slot-direct",
+    "source": "examples/142_C64_zp_slot_direct.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["857 1004", "5964 10 1004", "253", "10 0 500", "12345", "4 65530 65535", "750 4 240", "12 105"]
+  },
+  {
+    "name": "142-classic-stack-slot-direct",
+    "source": "examples/142_C64_zp_slot_direct.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["857 1004", "5964 10 1004", "253", "10 0 500", "12345", "4 65530 65535", "750 4 240", "12 105"]
   }
 ]

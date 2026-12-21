@@ -1,0 +1,126 @@
+; Slot-direct lowering in the zp register path: self
+; assignments x: x + step / acc: acc + expr computed in
+; place on the variable slot, element pointers summed
+; straight from a scalar or literal index, and literal
+; change values stored from the accumulator, in the
+; non-counted while shapes that fall back to statement
+; lowering (<= bound, index read in the body, number
+; elements). A call in the other operand must not take
+; the in-place form. Same output classic and
+; --zp-registers.
+include "lib/c64.cazz"
+
+'flags array 1000 Byte
+'nums array 500 Number
+'m 0
+'p 0
+'acc 0
+'x 0
+'i 0
+'b 0 !<
+'c 0 !<
+
+; <= bound loop: literal change through the slot index,
+; in-place advance
+i: 0
+while i < 1000 [
+    change flags i 1 !<
+    inc i
+]
+m: 3
+p: 7
+while m <= 999 [
+    change flags m 0 !<
+    m: m + p
+]
+acc: 0
+i: 0
+while i < 1000 [
+    acc: acc + [[flags at i] !n]
+    inc i
+]
+prin acc
+prin " "
+print m
+
+; index read in the body, accumulate the index itself
+acc: 0
+m: 3
+while m < 1000 [
+    change flags m [m % 256] !<
+    acc: acc + m
+    m: m + p
+]
+prin acc
+prin " "
+prin flags at 10
+prin " "
+print m
+
+; commutative pure expression on the left
+acc: 0
+m: 0
+p: 100
+while m < 1000 [
+    acc: [[flags at m] !n] + acc
+    m: m + p
+]
+print acc
+
+; number elements through the slot index, literal index
+i: 0
+while i < 500 [
+    change nums i 0
+    inc i
+]
+m: 3
+p: 7
+while m < 500 [
+    change nums m m
+    m: m + p
+]
+prin nums at 10
+prin " "
+prin nums at 499
+prin " "
+print m
+change nums 42 12345
+print nums at 42
+
+; literal add/subtract across the high-byte carry/borrow
+x: 65530
+x: x + 10
+prin x
+prin " "
+x: x - 10
+prin x
+prin " "
+x: 300
+x: x - 301
+print x
+
+; mirrored subtraction and byte wrap
+p: 1000
+m: 250
+m: p - m
+prin m
+prin " "
+b: 250 !<
+c: 10 !<
+b: b + c
+prin b
+prin " "
+b: b - 20 !<
+print b
+
+; a call in the other operand: no in-place form, the
+; call writes m before the add reads it
+'bump :['d Number
+    m: m + 100
+    7
+]
+m: 5
+acc: m + [bump 0]
+prin acc
+prin " "
+print m

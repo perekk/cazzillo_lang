@@ -14320,6 +14320,92 @@ function zpElementPointerAsm(reg: number, arrayAddress: number): Assembly {
     ];
 }
 
+// Slot-direct element pointer for a number index that is a
+// plain scalar variable: TOS = base + index summed straight
+// from the index slot, with no copy of the index into an
+// expression register first. A byte variable reached through
+// a cast contributes its zero-extended value. Element size 2
+// scales through the accumulator into TOS, never in place, so
+// the index slot keeps its value. Returns undefined when the
+// index slot overlaps the TOS/NOS/R0-R7 scratch area or the
+// ZPC cache slots or the array descriptor itself, where the
+// TOS stores could clobber the index before its high byte is
+// read.
+function zpElementPointerSlotIndexAsm(
+    index: { address: number, size: number },
+    array: { address: number, elementSize: number },
+): Assembly | undefined {
+    if ((index.address + index.size > 0x80 && index.address < 0x94)
+        || (index.address + index.size > 0xa3 && index.address <= 0xaa)) return undefined;
+    if (index.address < array.address + 4
+        && array.address < index.address + index.size) return undefined;
+    const cached = zpBaseCache.get(array.address);
+    const baseLo = cached ?? `${array.address}`;
+    const baseHi = cached !== undefined ? `${cached}+1` : `${array.address + 1}`;
+    if (array.elementSize === 2) {
+        return [
+            `LDA ${index.address}`,
+            "ASL",
+            "STA TOS",
+            index.size === 2 ? `LDA ${index.address + 1}` : "LDA #0",
+            "ROL",
+            "STA TOS+1",
+            "CLC",
+            "LDA TOS",
+            `ADC ${baseLo}`,
+            "STA TOS",
+            "LDA TOS+1",
+            `ADC ${baseHi}`,
+            "STA TOS+1",
+        ];
+    }
+    if (index.size === 1) {
+        const done = `zp_slot_index_${zpLabelIndex++}`;
+        return [
+            "CLC",
+            `LDA ${baseLo}`,
+            `ADC ${index.address}`,
+            "STA TOS",
+            `LDA ${baseHi}`,
+            "STA TOS+1",
+            `BCC ${done}`,
+            "INC TOS+1",
+            `${done}:`,
+        ];
+    }
+    return [
+        "CLC",
+        `LDA ${baseLo}`,
+        `ADC ${index.address}`,
+        "STA TOS",
+        `LDA ${baseHi}`,
+        `ADC ${index.address + 1}`,
+        "STA TOS+1",
+    ];
+}
+
+// Slot-direct element pointer for a literal number index:
+// TOS = base + literal*elementSize, no index materialisation
+// in a register at all.
+function zpElementPointerLiteralIndexAsm(
+    literal: number,
+    array: { address: number, elementSize: number },
+): Assembly {
+    const scaled = (literal * array.elementSize) % 65536;
+    const cached = zpBaseCache.get(array.address);
+    const baseLo = cached ?? `${array.address}`;
+    const baseHi = cached !== undefined ? `${cached}+1` : `${array.address + 1}`;
+    return [
+        "CLC",
+        `LDA ${baseLo}`,
+        `ADC #${scaled & 255}`,
+        "STA TOS",
+        `LDA ${baseHi}`,
+        `ADC #${(scaled >> 8) & 255}`,
+        "STA TOS+1",
+    ];
+}
+
 // Byte index, general case: the index fits in Y by construction,
 // so the access is LDA (base),Y / STA (base),Y with the data
 // pointer in TOS and no element-address computation at all.
@@ -16770,17 +16856,39 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
             ...load(base.pointer),
         ];
     }
-    return [
-        ...compileExprToZpRegister(ast.childs[1], reg),
-        `; zp: ${ast.childs[0].txt} at index in R${reg}, element size ${array.elementSize}, no len+address pair`,
-        ...zpScaleIndexAsm(reg, array.elementSize),
-        ...zpElementPointerAsm(reg, array.address),
+    const load = [
         "LDY #0",
         "LDA (TOS),Y",
         `STA ${destLow}`,
         ...(array.elementSize === 2
             ? (needHigh ? ["INY", "LDA (TOS),Y", `STA ${destHigh}`] : [])
             : (needHigh ? ["LDA #0", `STA ${destHigh}`] : [])),
+    ];
+    const indexToken = zpUnwrapExpr(ast.childs[1]);
+    const indexScalar = zpScalarVariable(indexToken);
+    const slotPointer = indexScalar !== undefined && !zpIsXIndex(indexToken)
+        ? zpElementPointerSlotIndexAsm(indexScalar, array) : undefined;
+    if (slotPointer !== undefined) {
+        return [
+            `; zp: ${ast.childs[0].txt} at slot-direct index ${indexToken.txt} at ${indexScalar!.address}, element size ${array.elementSize}, no len+address pair`,
+            ...slotPointer,
+            ...load,
+        ];
+    }
+    const literalIndex = zpConstantLiteral(ast.childs[1]);
+    if (literalIndex !== undefined) {
+        return [
+            `; zp: ${ast.childs[0].txt} at literal index ${literalIndex}, element size ${array.elementSize}, no len+address pair`,
+            ...zpElementPointerLiteralIndexAsm(literalIndex, array),
+            ...load,
+        ];
+    }
+    return [
+        ...compileExprToZpRegister(ast.childs[1], reg),
+        `; zp: ${ast.childs[0].txt} at index in R${reg}, element size ${array.elementSize}, no len+address pair`,
+        ...zpScaleIndexAsm(reg, array.elementSize),
+        ...zpElementPointerAsm(reg, array.address),
+        ...load,
     ];
 }
 
@@ -17545,6 +17653,171 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
     return ret;
 }
 
+// Slot-direct self assignment: x: x + step, acc: acc + expr,
+// m: m - step and the commutative/mirrored forms, computed in
+// place on the variable slot instead of loading the variable
+// into R0, adding there and storing back. The other operand is
+// a literal, a plain scalar variable read straight from its
+// slot, or a pure expression evaluated into R0 first -- pure,
+// so evaluating it before the in-place update reads the same
+// values the register form would (the target included: it is
+// still untouched at that point). A byte-range other operand
+// takes the carry/borrow branch for the high byte. Shared
+// slots are safe by construction (the slot is the storage),
+// except a shifted overlap with the other operand, which goes
+// through R0 so both bytes are read before either is stored.
+// The X loop index is excluded: its slot is stale while X
+// holds it. Wrap semantics are the register form's exactly.
+function zpSlotDirectSelfAssign(
+    ast: Token,
+    variable: { address: number, size: number },
+): Assembly | undefined {
+    const expr = zpUnwrapExpr(ast.childs[0]);
+    if ((expr.type !== "plus" && expr.type !== "minus")
+        || expr.childs.length !== 2) return undefined;
+    if (variable.size === 2 && expr.out !== "number") return undefined;
+    if (variable.size === 1 && expr.out !== "byte") return undefined;
+    if (zpXIndex !== undefined && zpXIndex.address === variable.address) {
+        return undefined;
+    }
+    // Never in place on the TOS/NOS/R0-R7 scratch area or the
+    // ZPC cache slots: expression evaluation clobbers them.
+    if ((variable.address + variable.size > 0x80 && variable.address < 0x94)
+        || (variable.address + variable.size > 0xa3 && variable.address <= 0xaa)) {
+        return undefined;
+    }
+    const isSelf = (token: Token): boolean => {
+        const scalar = zpScalarVariable(zpUnwrapExpr(token));
+        return scalar !== undefined && scalar.address === variable.address
+            && scalar.size === variable.size;
+    };
+    let other: Token;
+    let targetFirst: boolean;
+    if (isSelf(expr.childs[0])) {
+        other = expr.childs[1];
+        targetFirst = true;
+    } else if (isSelf(expr.childs[1])) {
+        other = expr.childs[0];
+        targetFirst = false;
+    } else {
+        return undefined;
+    }
+    const target = variable.address;
+    let evalAsm: Assembly = [];
+    let otherLo: string;
+    let otherHi: string | undefined;
+    const literal = zpConstantLiteral(other);
+    const otherScalar = zpScalarVariable(zpUnwrapExpr(other));
+    const shiftedOverlap = otherScalar !== undefined
+        && otherScalar.address !== target
+        && otherScalar.address < target + variable.size
+        && target < otherScalar.address + otherScalar.size;
+    if (literal !== undefined) {
+        otherLo = `#${literal & 255}`;
+        otherHi = (literal >> 8) !== 0 ? `#${(literal >> 8) & 255}` : undefined;
+    } else if (otherScalar !== undefined && !shiftedOverlap
+        && !(zpXIndex !== undefined && zpXIndex.address === otherScalar.address)) {
+        otherLo = `${otherScalar.address}`;
+        otherHi = otherScalar.size === 2 ? `${otherScalar.address + 1}` : undefined;
+    } else if (zpIsPureExpr(other)) {
+        const needed = zpExprRegistersNeeded(other);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+        const byteRange = zpExprProvablyByteRange(other);
+        evalAsm = compileExprToZpRegister(other, 0,
+            variable.size === 2 && !byteRange);
+        otherLo = "R0";
+        otherHi = variable.size === 2 && !byteRange ? "R0+1" : undefined;
+    } else {
+        return undefined;
+    }
+    const comment = `; zp-registers: slot-direct ${ast.txt} ${expr.type === "plus" ? "+=" : targetFirst ? "-=" : "= other -"} in place at ${target}, no R0 round trip, no 16-bit stack`;
+    if (variable.size === 1) {
+        if (expr.type === "plus" || targetFirst) {
+            return [
+                comment,
+                ...evalAsm,
+                expr.type === "plus" ? "CLC" : "SEC",
+                `LDA ${target}`,
+                `${expr.type === "plus" ? "ADC" : "SBC"} ${otherLo}`,
+                `STA ${target}`,
+            ];
+        }
+        return [
+            comment,
+            ...evalAsm,
+            "SEC",
+            `LDA ${otherLo}`,
+            `SBC ${target}`,
+            `STA ${target}`,
+        ];
+    }
+    if (expr.type === "plus") {
+        if (otherHi === undefined) {
+            const done = `zp_slot_add_${zpLabelIndex++}`;
+            return [
+                comment,
+                ...evalAsm,
+                "CLC",
+                `LDA ${target}`,
+                `ADC ${otherLo}`,
+                `STA ${target}`,
+                `BCC ${done}`,
+                `INC ${target + 1}`,
+                `${done}:`,
+            ];
+        }
+        return [
+            comment,
+            ...evalAsm,
+            "CLC",
+            `LDA ${target}`,
+            `ADC ${otherLo}`,
+            `STA ${target}`,
+            `LDA ${target + 1}`,
+            `ADC ${otherHi}`,
+            `STA ${target + 1}`,
+        ];
+    }
+    if (targetFirst) {
+        if (otherHi === undefined) {
+            const done = `zp_slot_sub_${zpLabelIndex++}`;
+            return [
+                comment,
+                ...evalAsm,
+                "SEC",
+                `LDA ${target}`,
+                `SBC ${otherLo}`,
+                `STA ${target}`,
+                `BCS ${done}`,
+                `DEC ${target + 1}`,
+                `${done}:`,
+            ];
+        }
+        return [
+            comment,
+            ...evalAsm,
+            "SEC",
+            `LDA ${target}`,
+            `SBC ${otherLo}`,
+            `STA ${target}`,
+            `LDA ${target + 1}`,
+            `SBC ${otherHi}`,
+            `STA ${target + 1}`,
+        ];
+    }
+    return [
+        comment,
+        ...evalAsm,
+        "SEC",
+        `LDA ${otherLo}`,
+        `SBC ${target}`,
+        `STA ${target}`,
+        `LDA ${otherHi ?? "#0"}`,
+        `SBC ${target + 1}`,
+        `STA ${target + 1}`,
+    ];
+}
+
 // Assignment of a register expression to a fixed-address scalar
 // variable: c: a + b, and the declaration form 'c a + b. The
 // expression is evaluated into R0 and stored straight to the
@@ -17707,6 +17980,8 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (variable === undefined) return undefined;
     const needed = zpExprRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    const slotDirect = zpSlotDirectSelfAssign(ast, variable);
+    if (slotDirect !== undefined) return slotDirect;
     const atExpr = zpUnwrapExpr(ast.childs[0]);
     if (atExpr.type === "at" && atExpr.childs.length === 2
         && zpArrayVariable(atExpr.childs[0]) !== undefined) {
@@ -18067,18 +18342,54 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
         ];
     }
     const useDirect = directValue !== undefined && zpIsPureExpr(ast.childs[1]);
+    // A literal value stores straight from the accumulator
+    // after the pointer setup; it is pure, so evaluating it
+    // after the index instead of before is unobservable.
+    const literalValue = useDirect ? undefined : zpConstantLiteral(ast.childs[2]);
+    const store = useDirect ? storeDirect("TOS")
+        : literalValue !== undefined ? [
+            `LDA #${literalValue & 255}`,
+            "STA (TOS),Y",
+            ...(array.elementSize === 2
+                ? ["INY", `LDA #${(literalValue >> 8) & 255}`, "STA (TOS),Y"] : []),
+        ] : [
+            "LDA R0",
+            "STA (TOS),Y",
+            ...(array.elementSize === 2 ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
+        ];
+    const valueAsm = useDirect || literalValue !== undefined ? []
+        : compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2);
+    const indexToken = zpUnwrapExpr(ast.childs[1]);
+    const indexScalar = zpScalarVariable(indexToken);
+    const slotPointer = indexScalar !== undefined && !zpIsXIndex(indexToken)
+        ? zpElementPointerSlotIndexAsm(indexScalar, array) : undefined;
+    if (slotPointer !== undefined) {
+        return [
+            `; zp-registers: change ${ast.childs[0].txt} element at slot-direct index ${indexToken.txt} at ${indexScalar!.address}${literalValue !== undefined ? ", literal value" : ""}, no 16-bit stack`,
+            ...valueAsm,
+            ...slotPointer,
+            "LDY #0",
+            ...store,
+        ];
+    }
+    const literalIndex = zpConstantLiteral(ast.childs[1]);
+    if (literalIndex !== undefined) {
+        return [
+            `; zp-registers: change ${ast.childs[0].txt} element at literal index ${literalIndex}${literalValue !== undefined ? ", literal value" : ""}, no 16-bit stack`,
+            ...valueAsm,
+            ...zpElementPointerLiteralIndexAsm(literalIndex, array),
+            "LDY #0",
+            ...store,
+        ];
+    }
     return [
         `; zp-registers: change ${ast.childs[0].txt} element, no 16-bit stack`,
-        ...(useDirect ? [] : compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2)),
+        ...valueAsm,
         ...compileExprToZpRegister(ast.childs[1], 1),
         ...zpScaleIndexAsm(1, array.elementSize),
         ...zpElementPointerAsm(1, array.address),
         "LDY #0",
-        ...(useDirect ? storeDirect("TOS") : [
-            "LDA R0",
-            "STA (TOS),Y",
-            ...(array.elementSize === 2 ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
-        ]),
+        ...store,
     ];
 }
 
