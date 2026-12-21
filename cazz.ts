@@ -15849,7 +15849,8 @@ function zpLoopBaseCachePlan(condition: Token, body: Token):
         }
         if (!inForeach && (token.type === "at" || token.type === "change") && token.childs.length >= 2) {
             const array = zpArrayVariable(token.childs[0]);
-            const byteIndex = zpIsByteExpr(token.childs[1]);
+            const byteIndex = zpIsByteExpr(token.childs[1])
+                || zpExprProvablyByteRange(token.childs[1]);
             if (array !== undefined && !zpBaseCache.has(array.address)) {
                 const page = array.elementSize === 2 && byteIndex;
                 const existing = candidates.get(array.address);
@@ -15990,6 +15991,26 @@ function zpByteMaxOf(ast: Token): number {
     }
     if (token.type === "cast_byte" || token.type === "cast_number") {
         return token.childs.length === 1 ? zpByteMaxOf(token.childs[0]) : 255;
+    }
+    if (token.childs.length === 2
+        && (token.type === "band" || token.type === "bor" || token.type === "bxor")) {
+        const left = zpByteMaxOf(token.childs[0]);
+        const right = zpByteMaxOf(token.childs[1]);
+        // band never exceeds either operand; bor/bxor of two
+        // values below 128 stay below 128, and of two byte-range
+        // values stay in byte range.
+        if (token.type === "band") return Math.min(left, right);
+        if (left <= 127 && right <= 127) return 127;
+        return 255;
+    }
+    if (token.type === "shr" && token.childs.length === 2) {
+        const count = zpConstantLiteral(token.childs[1]);
+        if (count === undefined) return 255;
+        if (count >= 8) return 255;
+        // Below eight places only a byte-range operand bounds
+        // the result tighter than 255.
+        return zpExprProvablyByteRange(token.childs[0])
+            ? zpByteMaxOf(token.childs[0]) >> count : 255;
     }
     if (token.out === "bool") return 1;
     return 255;
@@ -16979,9 +17000,14 @@ function zpMultConstant(ast: Token): { plan: ZpMultPlan, operand: Token } | unde
 // byte zero in its register when compiled with needHigh): a
 // byte-typed expression promoted to number, a cast from byte, a
 // known length of at most 255, a remainder modulo at most 256,
-// or a literal below 256. The generic multiplication uses this
-// to pick its eight-iteration form without a runtime test; the
-// result type stays number either way.
+// a literal below 256, a band with a mask below 256 or with a
+// byte-range operand (the result never exceeds either operand),
+// a bor/bxor of two byte-range operands, or a shr by a literal
+// count of eight or more. The generic multiplication uses this
+// to pick its eight-iteration form without a runtime test, and
+// at/change use it to take the byte-index form for a number
+// index whose value fits a byte; the result type stays number
+// either way.
 function zpExprProvablyByteRange(ast: Token): boolean {
     if (zpIsByteExpr(ast)) return true;
     let token = ast;
@@ -16999,6 +17025,22 @@ function zpExprProvablyByteRange(ast: Token): boolean {
     if (token.type === "mod" && token.childs.length === 2) {
         const divisor = zpConstantLiteral(token.childs[1]);
         return divisor !== undefined && divisor >= 1 && divisor <= 256;
+    }
+    if (token.childs.length === 2
+        && (token.type === "band" || token.type === "bor" || token.type === "bxor")) {
+        if (token.type === "band") {
+            const mask = zpConstantLiteral(token.childs[0])
+                ?? zpConstantLiteral(token.childs[1]);
+            if (mask !== undefined && mask < 256) return true;
+            return zpExprProvablyByteRange(token.childs[0])
+                || zpExprProvablyByteRange(token.childs[1]);
+        }
+        return zpExprProvablyByteRange(token.childs[0])
+            && zpExprProvablyByteRange(token.childs[1]);
+    }
+    if (token.type === "shr" && token.childs.length === 2) {
+        const count = zpConstantLiteral(token.childs[1]);
+        return count !== undefined && count >= 8;
     }
     return false;
 }
@@ -18985,11 +19027,14 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
             ...(needHigh ? ["LDA #0", `STA ${destHigh}`] : []),
         ];
     }
-    if (zpIsByteExpr(ast.childs[1])) {
-        // Byte index: LDA (base),Y with the index in Y, no
-        // scaling and no element-address addition. A hot
-        // index variable loads Y directly from zero page.
-        const directIndex = zpDirectScalar(ast.childs[1]);
+    if (zpIsByteExpr(ast.childs[1]) || zpExprProvablyByteRange(ast.childs[1])) {
+        // Byte index, or a number index provably in byte range
+        // (band mask, shr 8, ...): LDA (base),Y with the index
+        // in Y, no scaling and no element-address addition; a
+        // number index expression evaluates its low byte only.
+        // A hot index variable loads Y directly from zero page.
+        const directIndex = zpIsByteExpr(ast.childs[1])
+            ? zpDirectScalar(ast.childs[1]) : undefined;
         const indexInX = zpIsXIndex(ast.childs[1]);
         const base = zpByteIndexBaseAsm(reg, array, directIndex?.address, indexInX, ast.childs[1]);
         const load = (pointer: string): Assembly => [
@@ -19332,6 +19377,15 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         const rightLiteral = zpConstantLiteral(ast.childs[1]);
         const leftLiteral = zpConstantLiteral(ast.childs[0]);
         const direct = zpDirectScalar(ast.childs[1]);
+        // A literal that is the identity on the low byte (band
+        // 255, bor/bxor 0) needs no low-byte operation at all;
+        // the high byte still takes its literal operation when
+        // wanted (band 255 clears it).
+        const lowIdentityOf = (literal: number | undefined) => literal !== undefined
+            && (ast.type === "band"
+                ? (literal & 255) === 255
+                : (literal & 255) === 0);
+        const lowIdentity = lowIdentityOf(rightLiteral);
         if (rightLiteral !== undefined || direct !== undefined) {
             const lo = rightLiteral !== undefined ? `#${rightLiteral & 255}` : `${direct!.address}`;
             const hi = rightLiteral !== undefined
@@ -19339,10 +19393,8 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
                 : direct!.size === 2 ? `${direct!.address + 1}` : "#0";
             return [
                 ...compileExprToZpRegister(ast.childs[0], reg, needHigh && !byteOut),
-                `; zp: R${reg} ${ast.txt} ${rightLiteral !== undefined ? rightLiteral : `zp ${direct!.address}`} into R${reg}${byteOut ? ", wrap modulo 256" : ""}`,
-                `LDA R${reg}`,
-                `${op} ${lo}`,
-                `STA R${reg}`,
+                `; zp: R${reg} ${ast.txt} ${rightLiteral !== undefined ? rightLiteral : `zp ${direct!.address}`} into R${reg}${byteOut ? ", wrap modulo 256" : ""}${lowIdentity ? ", low byte identity" : ""}`,
+                ...(lowIdentity ? [] : [`LDA R${reg}`, `${op} ${lo}`, `STA R${reg}`]),
                 ...(byteOut
                     ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
                     : needHigh ? [`LDA R${reg}+1`, `${op} ${hi}`, `STA R${reg}+1`] : []),
@@ -19351,10 +19403,8 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         if (leftLiteral !== undefined) {
             return [
                 ...compileExprToZpRegister(ast.childs[1], reg, needHigh && !byteOut),
-                `; zp: ${leftLiteral} ${ast.txt} R${reg} into R${reg}${byteOut ? ", wrap modulo 256" : ""}`,
-                `LDA R${reg}`,
-                `${op} #${leftLiteral & 255}`,
-                `STA R${reg}`,
+                `; zp: ${leftLiteral} ${ast.txt} R${reg} into R${reg}${byteOut ? ", wrap modulo 256" : ""}${lowIdentityOf(leftLiteral) ? ", low byte identity" : ""}`,
+                ...(lowIdentityOf(leftLiteral) ? [] : [`LDA R${reg}`, `${op} #${leftLiteral & 255}`, `STA R${reg}`]),
                 ...(byteOut
                     ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
                     : needHigh ? [`LDA R${reg}+1`, `${op} #${(leftLiteral >> 8) & 255}`, `STA R${reg}+1`] : []),
@@ -19376,7 +19426,15 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         const byteOut = ast.out === "byte";
         const width = byteOut ? 8 : 16;
         const literal = zpConstantLiteral(ast.childs[1]);
-        const head = compileExprToZpRegister(ast.childs[0], reg, needHigh && !byteOut);
+        // The low byte of a shr result depends on the operand
+        // high byte whenever the count can be nonzero, so the
+        // operand loads both bytes even when the caller wants
+        // only the low byte of the result. A shl low byte
+        // depends on the operand low byte alone.
+        const headNeedHigh = !byteOut && (needHigh
+            || (ast.type === "shr" && (literal === undefined
+                || (literal > 0 && literal < width))));
+        const head = compileExprToZpRegister(ast.childs[0], reg, headNeedHigh);
         const clearHigh = byteOut && needHigh ? ["LDA #0", `STA R${reg}+1`] : [];
         if (literal !== undefined) {
             if (literal >= width) {
@@ -21285,11 +21343,13 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             ...(seq.elementSize === 2 ? ["INY", "LDA R0+1", `STA (${seq.pointer}),Y`] : []),
         ];
     }
-    if (zpIsByteExpr(ast.childs[1])) {
-        // Byte index: STA (base),Y. Value (R0) and index (R1) are
-        // evaluated first; Y and the TOS base are set up after
-        // both, so a nested access in either sub-expression
-        // cannot clobber them, and R0 survives the setup.
+    if (zpIsByteExpr(ast.childs[1]) || zpExprProvablyByteRange(ast.childs[1])) {
+        // Byte index, or a number index provably in byte range:
+        // STA (base),Y. Value (R0) and index (R1, low byte only
+        // for a number index expression) are evaluated first; Y
+        // and the TOS base are set up after both, so a nested
+        // access in either sub-expression cannot clobber them,
+        // and R0 survives the setup.
         const derived = zpDerivedIndex(ast, array);
         if (derived !== undefined) {
             return [
