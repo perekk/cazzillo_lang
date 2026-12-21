@@ -100,16 +100,15 @@ only when the generated code calls its label — the whole C64 runtime
 `lib/runtime.cazz`) is built this way, so a program carries exactly the
 routines it uses: one that never prints carries no print bytes, one that
 never divides carries no division. Input parameters use the classic
-declaration syntax; the result type uses the asm comment syntax, absent
-meaning void. No prologue
+declaration syntax; the result type is written after the `asm` word
+(`asm Number [...]`), absent meaning void. No prologue
 or parameter copies are generated: arguments arrive on the data stack and
 the body owns its convention. `naked` composes with `infix`, `postfix` and
 `priority`, so a naked function can be an operator (its name still has to
 be a valid assembler label).
 
 ```cazzillo
-'double_it :[ naked 'n Number asm [
-    "; out: number"
+'double_it :[ naked 'n Number asm Number [
     "JSR POP16"
     "ASL STACKACCESS"
     "ROL STACKACCESS+1"
@@ -124,7 +123,7 @@ The same signature written as a macro — the asm body inside a quoted
 block — is an asm macro: the code is inserted at every call instead of
 living in one place. Apart from the quoted body and the missing `naked`
 directive the two forms are identical: classic input parameters, checked
-at the call site, result type in the `; out:` comment, `infix`/`postfix`/
+at the call site, result type after the `asm` word, `infix`/`postfix`/
 `priority` directives for position. There is no `; ins:` comment in a
 definition; that comment remains only for anonymous inline asm, which has
 no definition to take the signature from.
@@ -132,7 +131,6 @@ no definition to take the signature from.
 ```cazzillo
 'poke :[ 'addr Number 'val Byte
     '[ asm [
-        "; out:"
         "JSR POP16"
         "LDY STACKACCESS"
         "JSR POP16"

@@ -9,8 +9,7 @@ prin "ADDN SHOULD BE 3: " print addn 1 2
 prin "ADDN SHOULD BE 5: " print addn 1 + 1 3
 
 'add1lm :[ 'n Byte
-    '[asm [
-        "; out: byte"
+    '[asm Byte [
         "JSR POP16"
         "INC STACKACCESS"        
         "JSR PUSH16"
@@ -19,9 +18,8 @@ prin "ADDN SHOULD BE 5: " print addn 1 + 1 3
 
 'k 2 !<
 prin "ADDLM SHOULD BE 3: " print add1lm k 
-prin "ADDLM IN PLACE SHOULD BE 3: " print asm [
+prin "ADDLM IN PLACE SHOULD BE 3: " print asm Byte [
     "; ins: byte"
-    "; out: byte"
     "JSR POP16"
     "INC STACKACCESS"
     "JSR PUSH16"

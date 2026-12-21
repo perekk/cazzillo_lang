@@ -26,8 +26,7 @@ define 'start_random' '[
   poke 0xd412 0x80
 ]
 
-'rand_bit :[ '[ asm [
-    "; out: number"
+'rand_bit :[ '[ asm Number [
     "LDA $D41B" 
     "AND #1" 
     "STA STACKACCESS"
@@ -36,8 +35,7 @@ define 'start_random' '[
     "JSR PUSH16"
 ]]]
 
-'rand_bool :['[ asm [
-    "; out: bool"
+'rand_bool :['[ asm Bool [
     "LDA $D41B" 
     "AND #1" 
     "STA STACKACCESS"
@@ -111,7 +109,6 @@ define 'rand_word' '[[rand_byte * 256 + rand_byte]]
 
 'gotoxy :[ 'x Byte 'y Byte 
     asm [
-        "; out:"
         "JSR POP16"
         "LDA STACKACCESS"
         "STA CURY"

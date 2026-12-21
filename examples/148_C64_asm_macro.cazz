@@ -2,8 +2,8 @@
 ; quoted block, so the code is inserted at every call
 ; instead of living in one place. Input parameters use
 ; the classic declaration syntax and are checked at the
-; call site; the result type uses the "; out:" comment,
-; absent meaning void. Position and priority come from
+; call site; the result type is written after the asm
+; word, absent meaning void. Position and priority come from
 ; the infix/postfix/priority directives, as in a naked
 ; definition. Same output classic and --zp-registers.
 include "lib/c64.cazz"
@@ -11,7 +11,6 @@ include "lib/c64.cazz"
 ; prefix, two inputs, void: poke a byte into memory
 'poke :[ 'addr Number 'val Byte
     '[ asm [
-        "; out:"
         "JSR POP16"
         "LDY STACKACCESS"
         "JSR POP16"
@@ -23,8 +22,7 @@ include "lib/c64.cazz"
 
 ; prefix, one input, byte result: peek it back
 'peek :[ 'addr Number
-    '[ asm [
-        "; out: byte"
+    '[ asm Byte [
         "JSR POP16"
         "LDY #0"
         "LDA (STACKACCESS),Y"
@@ -34,9 +32,8 @@ include "lib/c64.cazz"
     ]]
 ]
 
-; zero inputs: no classic parameters, only "; out:"
-'answer :[ '[ asm [
-    "; out: number"
+; zero inputs: no classic parameters, only the result type
+'answer :[ '[ asm Number [
     "LDA #42"
     "STA STACKACCESS"
     "LDA #0"
@@ -47,8 +44,7 @@ include "lib/c64.cazz"
 ; infix with priority, overloaded on byte and number:
 ; priority 70 is below +, so the comparison groups last
 'ltm :[ infix priority 70 'a Byte 'b Byte
-    '[ asm [
-        "; out: bool"
+    '[ asm Bool [
         "LDX SP16"
         "LDA STACKBASE + 3,X"
         "CMP STACKBASE + 1,X"
@@ -71,8 +67,7 @@ include "lib/c64.cazz"
 ]
 
 'ltm :[ infix priority 70 'a Number 'b Number
-    '[ asm [
-        "; out: bool"
+    '[ asm Bool [
         "LDX SP16"
         "LDA STACKBASE + 4,X"
         "CMP STACKBASE + 2,X"
@@ -101,8 +96,7 @@ include "lib/c64.cazz"
 
 ; postfix with priority 100, binding to the left value
 'inc2m :[ postfix priority 100 'n Byte
-    '[ asm [
-        "; out: byte"
+    '[ asm Byte [
         "JSR POP16"
         "INC STACKACCESS"
         "INC STACKACCESS"

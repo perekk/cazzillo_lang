@@ -13,15 +13,17 @@
 ; routines it uses: one that never prints carries no print
 ; bytes, one that never divides carries no division.
 ;
-; The signature declared here is void/void ("; out:" empty)
-; for every routine: the values travel on the Cazzillo data
-; stack and in the zero-page registers, per the convention
-; declared above each routine, not as declared arguments.
-; There is no generated prologue, frame or parameter copy.
-; The one exception is PRINT_STRING, which declares its
-; string parameter with the classic syntax; its result type
-; uses the asm comment syntax ("; out: type", absent or
-; empty is void), checked at Cazzillo call sites.
+; The signature declared here is void/void (asm with no
+; result type) for every routine: the values travel on the
+; Cazzillo data stack and in the zero-page registers, per
+; the convention declared above each routine, not as
+; declared arguments. There is no generated prologue, frame
+; or parameter copy. The one exception is PRINT_STRING,
+; which declares its string parameter with the classic
+; syntax, checked at Cazzillo call sites. These internal
+; routines carry no sim body: with stack/register
+; conventions and void/void signatures there is no
+; Cazzillo-level signature to simulate in pure Cazzillo.
 ;
 ; Scratch data a routine owns travels at the end of its
 ; body, after the RTS, as DS lines: HEAPSAVE with COPYMEM2,
@@ -35,7 +37,6 @@
 ; Y and the high bytes of AUX and STACKACCESS. HEAPSAVE is
 ; scratch for the str_join codegen, which calls COPYMEM2.
 'COPYMEM2 :[ naked asm [
-    "; out:"
     "LDY #0"
     "LDX LEN+1"
     "BEQ REMAINING_BYTES"
@@ -66,7 +67,6 @@
 ; Called by the program init. Stack routines from
 ; stack.a65 (github.com/dourish/mitemon).
 'INITSTACK :[ naked asm [
-    "; out:"
     "LDX #$FF"
     "STX SP16"
     "RTS"
@@ -74,7 +74,6 @@
 
 ; Push STACKACCESS (the TOS register) onto the data stack.
 'PUSH16 :[ naked asm [
-    "; out:"
     "LDX SP16"
     "LDA STACKACCESS + 1"
     "STA STACKBASE,X"
@@ -89,7 +88,6 @@
 ; Pop the data stack top into STACKACCESS (the TOS
 ; register).
 'POP16 :[ naked asm [
-    "; out:"
     "LDX SP16"
     "LDA STACKBASE + 1,X"
     "STA STACKACCESS"
@@ -103,7 +101,6 @@
 
 ; Duplicate the data stack top.
 'DUP16 :[ naked asm [
-    "; out:"
     "LDX SP16"
     "LDA STACKBASE + 2,X"
     "STA STACKBASE,X"
@@ -117,7 +114,6 @@
 
 ; Swap the top two data stack values.
 'SWAP16 :[ naked asm [
-    "; out:"
     "LDX SP16"
     "LDA STACKBASE + 2,X"
     "STA STACKBASE,X"
@@ -139,7 +135,6 @@
 ; Add the top two data stack values: the sum replaces the
 ; deeper one, the top is popped.
 'ADD16 :[ naked asm [
-    "; out:"
     "LDX SP16"
     "CLC"
     "LDA STACKBASE + 1,X;"
@@ -157,7 +152,6 @@
 ; Subtract the data stack top from the deeper value: the
 ; difference replaces the deeper one, the top is popped.
 'SUB16 :[ naked asm [
-    "; out:"
     "LDX SP16"
     "SEC"
     "LDA STACKBASE + 3,X"
@@ -175,7 +169,6 @@
 ; Reset the context stack pointer: CTX_SP16 = $FF. Called
 ; by the program init.
 'CTX_INITSTACK :[ naked asm [
-    "; out:"
     "LDX #$FF"
     "STX CTX_SP16"
     "RTS"
@@ -184,7 +177,6 @@
 ; Clear the screen and home the cursor (CURX, CURY,
 ; CURSOR). Called by the program init and by EMIT.
 'CLS :[ naked asm [
-    "; out:"
     "LDX #4"
     "STX CURSOR+1"
     "LDX #0"
@@ -207,7 +199,6 @@
 ; digits), destroying STACKACCESS. PRINT_INT and NUM2STR
 ; read BCD after calling this.
 'BINBCD16 :[ naked asm [
-    "; out:"
     "SED"
     "LDA #0"
     "STA BCD + 0"
@@ -235,7 +226,6 @@
 ; Pop a bool, push the string pair (length, address) of
 ; "Y" or "N" built on the heap; HEAPTOP advances by 1.
 'BOOL2STR :[ naked asm [
-    "; out:"
     "JSR POP16"
     "LDA STACKACCESS"
     "BNE B2S_true"
@@ -268,7 +258,6 @@
 ; its decimal form built on the heap, through BINBCD16 and
 ; COPYMEM2; HEAPTOP advances past the digits.
 'NUM2STR :[ naked asm [
-    "; out:"
     "JSR POP16"
     "LDY #0"
     "JSR BINBCD16"
@@ -357,7 +346,6 @@
 ; 65536): the product replaces the deeper one, the top is
 ; popped. AUXMUL is the multiplicand scratch.
 'MUL16 :[ naked asm [
-    "; out:"
     "LDX SP16"
     "LDA STACKBASE + 3,X"
     "STA AUXMUL"
@@ -401,7 +389,6 @@
 ; quotient replaces the dividend, the remainder replaces
 ; the divisor, stack depth unchanged.
 'DIV16WITHMOD :[ naked asm [
-    "; out:"
     "LDX SP16"
     "DEX"
     "DEX"
@@ -440,7 +427,6 @@
 ; Quotient of the deeper data stack value divided by the
 ; top one, through DIV16WITHMOD; the remainder is dropped.
 'DIV16 :[ naked asm [
-    "; out:"
     "JSR DIV16WITHMOD"
     "LDX SP16"
     "INX"
@@ -452,7 +438,6 @@
 ; Remainder of the deeper data stack value divided by the
 ; top one, through DIV16WITHMOD; the quotient is dropped.
 'MOD16 :[ naked asm [
-    "; out:"
     "JSR DIV16WITHMOD"
     "LDX SP16"
     "LDA STACKBASE + 1,X"
@@ -468,7 +453,6 @@
 ; Append the low byte of STACKACCESS at HEAPTOP and
 ; advance HEAPTOP by 1. AUX holds the old HEAPTOP.
 'PUSHHEAP8 :[ naked asm [
-    "; out:"
     "LDA HEAPTOP"
     "STA AUX"
     "LDA HEAPTOP+1"
@@ -486,7 +470,6 @@
 ; Append STACKACCESS at HEAPTOP and advance HEAPTOP by 2.
 ; AUX holds the old HEAPTOP.
 'PUSHHEAP16 :[ naked asm [
-    "; out:"
     "LDA HEAPTOP"
     "STA AUX"
     "LDA HEAPTOP+1"
@@ -511,7 +494,6 @@
 ; Cazzillo data stack, popping it. Each character goes
 ; through EMIT.
 'PRINT_STRING :[ naked 's String asm [
-    "; out:"
     "JSR POP16"
     "LDX SP16"
     "LDA STACKBASE + 1,X; SIZEL"
@@ -551,7 +533,6 @@
 ; character travels in A, not on the data stack, so the
 ; declared signature is void/void.
 'EMIT :[ naked asm [
-    "; out:"
     "STX SAVE_X"
     "STY SAVE_Y"
     "CMP #13"
@@ -635,7 +616,6 @@
 ; decimal, through BINBCD16 and EMIT. The value travels
 ; in STACKACCESS (TOS), not as a declared argument.
 'PRINT_INT :[ naked asm [
-    "; out:"
     "LDY #0"
     "JSR BINBCD16"
     "LDA BCD+2"
@@ -697,7 +677,6 @@
 ; asm ["JSR SCROLL_UP"] or the scroll_up macro in
 ; lib/c64.cazz.
 'SCROLL_UP :[ naked asm [
-    "; out:"
     "LDX #39"
     "LOOP_SCROLL_COLUMN:"
     "LDA 1064,X"

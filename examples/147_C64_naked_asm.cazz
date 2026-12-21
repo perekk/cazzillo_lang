@@ -4,9 +4,9 @@
 ; runtime, a call is a plain JSR, and the unused-code
 ; elimination removes a naked definition nothing reaches.
 ; Input parameters use the classic declaration syntax and
-; are checked at the call site; the result type uses the
-; existing asm comment syntax ("; out: number", absent is
-; void). No prologue, frame or parameter copies are
+; are checked at the call site; the result type is written
+; after the asm word (asm Number [...], no type is void).
+; No prologue, frame or parameter copies are
 ; generated: arguments arrive on the Cazzillo data stack
 ; and the body pops/pushes what its convention declares.
 ; Parameter names are signature only, not addressable
@@ -14,8 +14,7 @@
 include "lib/c64.cazz"
 
 ; number -> number, doubling on the data stack
-'double_it :[ naked 'n Number asm [
-    "; out: number"
+'double_it :[ naked 'n Number asm Number [
     "JSR POP16"
     "ASL STACKACCESS"
     "ROL STACKACCESS+1"
@@ -24,8 +23,7 @@ include "lib/c64.cazz"
 ]]
 
 ; two numbers -> number, through the fixed ADD16 runtime
-'add_two :[ naked 'a Number 'b Number asm [
-    "; out: number"
+'add_two :[ naked 'a Number 'b Number asm Number [
     "JSR ADD16"
     "RTS"
 ]]
@@ -56,8 +54,7 @@ include "lib/c64.cazz"
 ; naked composes with infix/priority: an operator whose
 ; body is one naked routine. Priority 70 is below +, so
 ; 10 avg2 20 + 2 groups as 10 avg2 (20 + 2) = 16.
-'avg2 :[ naked infix priority 70 'a Number 'b Number asm [
-    "; out: number"
+'avg2 :[ naked infix priority 70 'a Number 'b Number asm Number [
     "JSR ADD16"
     "JSR POP16"
     "LSR STACKACCESS+1"
@@ -68,8 +65,7 @@ include "lib/c64.cazz"
 
 ; and with postfix (priority 100, like the built-in
 ; postfix words, so it binds to the value on its left)
-'inc2 :[ naked postfix priority 100 'n Number asm [
-    "; out: number"
+'inc2 :[ naked postfix priority 100 'n Number asm Number [
     "JSR POP16"
     "CLC"
     "LDA STACKACCESS"

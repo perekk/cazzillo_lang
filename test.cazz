@@ -1,7 +1,6 @@
 'time :[[256 * peek 161] + peek 162] 
 
 'gotoxy :[ 'x Byte 'y Byte '[ asm [
-    "; out:"
     "JSR POP16"
     "LDA STACKACCESS"
     "STA CURX" 

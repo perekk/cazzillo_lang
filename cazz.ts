@@ -315,6 +315,14 @@ type Token = {
     // ["addr", ...asmIns]. Undefined for ordinary inline
     // asm, whose signature still comes from its comments.
     asmIns?: ValueType[],
+    // Result type of an asm token, declared as syntax
+    // after the asm word: asm Byte [...] returns a byte,
+    // asm [...] with no type is void. Set by parse() on
+    // the flat token sequence, before grouping, in every
+    // form (naked definition, asm macro quoted body,
+    // inline asm); the type token itself is consumed and
+    // never grouped. Undefined means void.
+    asmOut?: ValueType,
 };
 
 type VarDefinitionBase = {
@@ -366,8 +374,8 @@ type VarDefinitionFunction = VarDefinitionBase & {
     // emitted once with the runtime after END_PRG. The
     // input parameters are declared with the classic
     // Cazzillo syntax in the definition and the result
-    // type with the existing asm comment syntax
-    // ("; out: byte", absent is void); both are checked at
+    // type after the asm word (asm Byte [...], no type
+    // is void); both are checked at
     // call sites like any function. Arguments travel as
     // the body expects (normally the Cazzillo data stack),
     // with no generated prologue or copies, and parameter
@@ -4061,8 +4069,17 @@ function getAsmPosition(token: Token): InstructionPosition {
 }
 
 function getAsmSignature(token: Token, asmToken?: Token): { ins: ValueType[], out: ValueType } {
+    // The result type is syntax after the asm word
+    // (asm Byte [...], no type is void), consumed by
+    // parse() into asmToken.asmOut. It is never read from
+    // a comment inside the body.
+    const out: ValueType = asmToken?.asmOut ?? "void";
     if (token.type === "literal" && token.out === "string") {
-        return { ins: asmToken?.asmIns === undefined ? [] : ["addr", ...asmToken.asmIns], out: "void" };
+        if (token.txt.startsWith("; out:")) {
+            logError(token.loc, `'; out:' comment is no longer the asm result type: write asm Byte [...] with the type after asm, or asm [...] for void`);
+            exit();
+        }
+        return { ins: asmToken?.asmIns === undefined ? [] : ["addr", ...asmToken.asmIns], out };
     }
     if (token.type !== "array_block" && token.type !== "block") {
         logError(token.loc, `This should be an array of strings with the asm code, instead is ${humanReadableToken(token.type)}`);
@@ -4070,8 +4087,6 @@ function getAsmSignature(token: Token, asmToken?: Token): { ins: ValueType[], ou
     }
     const arrayCode = token.childs;
     let ins: ValueType[] = [];
-    let out: ValueType = "void";
-    let outSeen = false;
     for (const code of arrayCode) {
         if (code.txt.startsWith("; ins:")) {
             if (asmToken?.asmIns !== undefined) {
@@ -4080,24 +4095,14 @@ function getAsmSignature(token: Token, asmToken?: Token): { ins: ValueType[], ou
             }
             ins = code.txt.slice(6).split(" ").filter(s => s !== "").map(s => s.toLowerCase()) as ValueType[];
         } else if (code.txt.startsWith("; out:")) {
-            // One result type per asm body, by convention
-            // written at its head: a second "; out:" is a
-            // clear error, never last-one-wins. This covers
-            // naked definitions and inline/macro asm alike,
-            // since both read their signature here.
-            if (outSeen) {
-                logError(code.loc, `duplicate '; out:' in asm signature: declare the result type once, at the head of the asm body`);
-                exit();
-            }
-            outSeen = true;
-            const strOut = code.txt.slice(6).trim().toLowerCase();
-            out = strOut === "" ? "void" : strOut as ValueType;
+            logError(code.loc, `'; out:' comment is no longer the asm result type: write asm Byte [...] with the type after asm, or asm [...] for void`);
+            exit();
         }
     }
     // Derived signature (asm macro / direct asm in a
     // function definition): the inputs come from the
-    // classic parameter declarations, the code array is
-    // the first child, and only "; out:" is read here.
+    // classic parameter declarations and the code array
+    // is the first child.
     if (asmToken?.asmIns !== undefined) {
         return { ins: ["addr", ...asmToken.asmIns], out };
     }
@@ -11386,8 +11391,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         if (functionElement.asmIns === undefined && ast[index + 1].type === "literal" && ast[index + 1].out === "string") {
             functionElement.ins = ["string"];
             functionElement.expectedArity = 1;
-            functionElement.out = "void";
-            functionElement.expectedArityOut = 0;
+            functionElement.out = functionElement.asmOut ?? "void";
+            functionElement.expectedArityOut = functionElement.out === "void" ? 0 : 1;
         } else {
             const { ins, out } = getAsmSignature(ast[index + 1], functionElement);
             functionElement.position = functionPosition;
@@ -11396,8 +11401,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                 // parameters are classic declarations before
                 // the asm, not tokens for the asm to group.
                 // The asm token takes only its code array;
-                // setFunctionDefinition reads the result
-                // type from the "; out:" comment.
+                // the result type is the type after asm,
+                // already consumed into asmOut by parse().
                 functionElement.ins = ["addr"];
                 functionElement.expectedArity = 1;
             } else {
@@ -12455,15 +12460,14 @@ function setFunctionDefinition(token: Token) {
 
     assertChildNumber(token, [["token", "ref_block"]]);
 
-    // Naked asm function: 'name :[ naked 'x Byte asm [...] ].
+    // Naked asm function: 'name :[ naked 'x Byte asm Byte [...] ].
     // Input parameters use the classic Cazzillo declaration
     // syntax, exactly like a normal function (the gotoxy
     // form in lib/c64.cazz, whose asm body pops its declared
-    // parameters from the data stack); only the result type
-    // has no surface syntax, so it reuses the existing asm
-    // comment that getAsmSignature already reads for inline
-    // asm (the rand_bit/poke form): "; out: byte" inside the
-    // asm array, absent or empty meaning void. A "; ins:"
+    // parameters from the data stack); the result type is
+    // written after the asm word (asm Byte [...], no type
+    // meaning void), uniformly in naked definitions, asm
+    // macros and inline asm. A "; ins:"
     // comment in a naked body is a second source of truth
     // for the inputs and is rejected. Code generation stays
     // naked: arguments are evaluated as usual (on the
@@ -12522,12 +12526,9 @@ function setFunctionDefinition(token: Token) {
             logError(asmToken.loc, `naked function '${functionName}': declare input parameters with the classic syntax in the definition, not with a '; ins:' comment`);
             exit();
         }
-        const signature = getAsmSignature(codeToken);
-        const validType = (t: ValueType) => ["number", "byte", "bool", "string", "addr"].includes(t as string);
-        if (signature.out !== "void" && !validType(signature.out)) {
-            logError(asmToken.loc, `naked function '${functionName}': unsupported '; out:' type '${signature.out}' (use number, byte, bool, string, addr or empty for void)`);
-            exit();
-        }
+        // Reading the signature here also rejects a
+        // leftover "; out:" comment in the body.
+        getAsmSignature(codeToken, asmToken);
     }
 
     const ins = getParametersRequestedByBlock(refBlock);
@@ -12551,8 +12552,8 @@ function setFunctionDefinition(token: Token) {
     // an asm inside it keeps the old "; ins:" signature.
     // In a recognized asm macro the parameters are a
     // runtime signature, checked at the call site like a
-    // naked definition, the result type is the "; out:"
-    // comment, and "; ins:" / "; infix" / "; postfix"
+    // naked definition, the result type is written after
+    // the asm word, and "; ins:" / "; infix" / "; postfix"
     // comments are a second source of truth, rejected.
     // Parameter names are signature only: !name / &name
     // in the body is a clear error, no hidden staging.
@@ -12588,12 +12589,7 @@ function setFunctionDefinition(token: Token) {
                             exit();
                         }
                     }
-                    const signature = getAsmSignature(codeToken);
-                    const validType = (t: ValueType) => ["number", "byte", "bool", "string", "addr"].includes(t as string);
-                    if (signature.out !== "void" && !validType(signature.out)) {
-                        logError(asmToken.loc, `asm macro '${functionName}': unsupported '; out:' type '${signature.out}' (use number, byte, bool, string, addr or empty for void)`);
-                        exit();
-                    }
+                    const signature = getAsmSignature(codeToken, asmToken);
                     asmMacroOut = signature.out;
                 }
             }
@@ -13284,6 +13280,51 @@ function changeTokenTypeOnContext(vocabulary: Vocabulary, token: Token, ast: AST
 function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
 
     let astProgram = groupSequence(filename, program, vocabulary);
+    // The asm result type is syntax after the asm word:
+    // asm Byte [...] returns a byte, asm [...] with no
+    // type is void. Consume the type token here, on the
+    // flat sequences groupSequence produced (definition
+    // bodies, quoted macro bodies still flat with their
+    // brackets, ordinary code), before grouping needs the
+    // asm arity and before the naked/gotoxy shape checks
+    // below look at what follows the asm token. The type
+    // token is removed from the sequence and recorded on
+    // the asm token; clones and macro splices carry it.
+    const asmOutTypes: Record<string, ValueType> = {
+        Byte: "byte", Number: "number", Bool: "bool", String: "string", Addr: "addr",
+    };
+    const consumeAsmOutTypes = (token: Token) => {
+        const isCodeStart = (t: Token | undefined) => t !== undefined
+            && (t.type === "block" || t.type === "array_block" || t.type === "open_brackets"
+                || (t.type === "literal" && t.out === "string"));
+        for (let i = 0; i < token.childs.length; i++) {
+            const child = token.childs[i];
+            if (child.type !== "asm") continue;
+            const next = token.childs[i + 1];
+            const after = token.childs[i + 2];
+            if (isCodeStart(next)) continue; // asm [...] : void
+            if (next !== undefined && isCodeStart(after)) {
+                if (next.txt === "Void") {
+                    logError(next.loc, `'asm Void' is not a result type: write asm [...] with no type for a void result`);
+                    exit();
+                }
+                const out = asmOutTypes[next.txt];
+                if (out === undefined) {
+                    logError(next.loc, `unsupported asm result type '${next.txt}': use Byte, Number, Bool, String or Addr after asm, or no type for void`);
+                    exit();
+                }
+                child.asmOut = out;
+                token.childs.splice(i + 1, 1);
+            } else if (next !== undefined && asmOutTypes[next.txt] !== undefined) {
+                logError(child.loc, `asm ${next.txt} expects its code array after the result type: asm ${next.txt} [...]`);
+                exit();
+            }
+            // Anything else after asm is left to the
+            // existing grouping errors (missing code array).
+        }
+        for (const child of token.childs) consumeAsmOutTypes(child);
+    };
+    consumeAsmOutTypes(astProgram);
     // The naked directive is only meaningful inside a
     // function definition body: 'name :[ naked asm [...] ].
     // Anywhere else it would silently do nothing, so reject

@@ -1,8 +1,7 @@
 include "lib/c64.cazz"
 
 '<< :[ infix 'a Byte 'b Byte '[
-    asm [
-        "; out: bool"
+    asm Bool [
         "LDX SP16"
         "LDA STACKBASE + 3,X"
         "CMP STACKBASE + 1,X"
@@ -25,8 +24,7 @@ include "lib/c64.cazz"
 ] ]
 
 '<< :[ infix 'a Number 'b Number '[
-    asm [
-        "; out: bool"
+    asm Bool [
         "LDX SP16"
         "LDA STACKBASE + 4,X"
         "CMP STACKBASE + 2,X"
