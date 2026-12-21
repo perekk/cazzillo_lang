@@ -899,5 +899,17 @@
     "source": "examples/138_C64_dead_branches.cazz",
     "zpRegisters": false,
     "expectScreen": ["variant-a", "if-true", "folded-if", "nested", "10", "40 42", "100 Y", "str-yes", "2", "end"]
+  },
+  {
+    "name": "139-zp-mul-narrow",
+    "source": "examples/139_C64_zp_mul_narrow.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["60000", "60000", "65025", "24464", "65534", "65534", "0", "0", "600", "44", "60000", "60000", "4064", "30000", "12000", "670", "16645", "65535", "0", "65280"]
+  },
+  {
+    "name": "139-classic-stack-mul-narrow",
+    "source": "examples/139_C64_zp_mul_narrow.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["60000", "60000", "65025", "24464", "65534", "65534", "0", "0", "600", "44", "60000", "60000", "4064", "30000", "12000", "670", "16645", "65535", "0", "65280"]
   }
 ]

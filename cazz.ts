@@ -15694,6 +15694,34 @@ function zpMultConstant(ast: Token): { plan: ZpMultPlan, operand: Token } | unde
     return { plan, operand: leftK === undefined ? ast.childs[0] : ast.childs[1] };
 }
 
+// A number expression whose value provably fits a byte (high
+// byte zero in its register when compiled with needHigh): a
+// byte-typed expression promoted to number, a cast from byte, a
+// known length of at most 255, a remainder modulo at most 256,
+// or a literal below 256. The generic multiplication uses this
+// to pick its eight-iteration form without a runtime test; the
+// result type stays number either way.
+function zpExprProvablyByteRange(ast: Token): boolean {
+    if (zpIsByteExpr(ast)) return true;
+    let token = ast;
+    while ((token.type === "block" || token.type === "group" || token.type === "cast_number")
+        && token.childs.length === 1) {
+        token = token.childs[0];
+    }
+    if (zpIsByteExpr(token)) return true;
+    const literal = zpConstantLiteral(token);
+    if (literal !== undefined) return literal < 256;
+    if (token.type === "lenght") {
+        const length = zpKnownLengthOf(token);
+        return length !== undefined && length <= 255;
+    }
+    if (token.type === "mod" && token.childs.length === 2) {
+        const divisor = zpConstantLiteral(token.childs[1]);
+        return divisor !== undefined && divisor >= 1 && divisor <= 256;
+    }
+    return false;
+}
+
 // R<reg> = R<reg> << shift, modulo 65536. Eight or more places
 // only move the low byte up, shifted, and clear the low byte.
 function zpShiftLeftAsm(reg: number, shift: number): Assembly {
@@ -16866,17 +16894,70 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         // multiplier in R<reg+1> shifted right, accumulator in
         // R<reg+2>. A constant operand with a cheap chain took
         // the zpMultConstant path above instead.
+        //
+        // Narrowed form: when an operand's high byte is zero
+        // only eight iterations are needed, because the
+        // multiplier's bits are exhausted after eight shifts
+        // right (the multiplicand may be any 16-bit value; the
+        // product is still exact modulo 65536, so a byte-range
+        // number times a number keeps its number result, up to
+        // 255*65535 wrapping as before). A provably byte-range
+        // right operand selects eight iterations at compile
+        // time, a provably byte-range left operand swaps the
+        // registers first (evaluation order is untouched: both
+        // operands are already evaluated), and otherwise both
+        // high bytes are tested at runtime, swapping when only
+        // the left one is zero. The runtime test costs about a
+        // dozen cycles on the full 16x16 path, against several
+        // hundred for the loop it guards.
         const id = zpLabelIndex++;
         const loop = `zp_mul_loop_${id}`;
         const skip = `zp_mul_skip_${id}`;
+        const shortForm = `zp_mul_short_${id}`;
+        const fullForm = `zp_mul_full_${id}`;
+        const swap = [
+            `; zp: swap R${reg} and R${reg + 1} through R${reg + 2}, byte-range operand becomes the multiplier`,
+            `LDA R${reg}`,
+            `STA R${reg + 2}`,
+            `LDA R${reg}+1`,
+            `STA R${reg + 2}+1`,
+            `LDA R${reg + 1}`,
+            `STA R${reg}`,
+            `LDA R${reg + 1}+1`,
+            `STA R${reg}+1`,
+            `LDA R${reg + 2}`,
+            `STA R${reg + 1}`,
+            `LDA R${reg + 2}+1`,
+            `STA R${reg + 1}+1`,
+        ];
+        const rightByte = zpExprProvablyByteRange(ast.childs[1]);
+        const leftByte = !rightByte && zpExprProvablyByteRange(ast.childs[0]);
+        const formSelect = rightByte
+            ? [`; zp: multiplier provably byte-range, eight iterations`, "LDY #8"]
+            : leftByte
+            ? [...swap, `; zp: multiplicand provably byte-range, swapped, eight iterations`, "LDY #8"]
+            : [
+                `; zp: eight iterations when either operand's high byte is zero, sixteen otherwise`,
+                `LDA R${reg + 1}+1`,
+                `BEQ ${shortForm}`,
+                `LDA R${reg}+1`,
+                `BNE ${fullForm}`,
+                ...swap,
+                `${shortForm}:`,
+                "LDY #8",
+                `JMP zp_mul_clear_${id}`,
+                `${fullForm}:`,
+                "LDY #16",
+                `zp_mul_clear_${id}:`,
+            ];
         return [
             ...compileExprToZpRegister(ast.childs[0], reg),
             ...compileExprToZpRegister(ast.childs[1], reg + 1),
             `; zp: R${reg} * R${reg + 1} by shift/add, low 16 bits, no MUL16`,
+            ...formSelect,
             "LDA #0",
             `STA R${reg + 2}`,
             `STA R${reg + 2}+1`,
-            "LDY #16",
             `${loop}:`,
             `LSR R${reg + 1}+1`,
             `ROR R${reg + 1}`,
