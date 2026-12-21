@@ -1,0 +1,107 @@
+; Sequential single-access byte arrays in counted loops:
+; a copy/scan touches each array once per iteration and
+; still takes the sequential element pointer form, and the
+; absolute,Y form for static spans, with the element read
+; nested in the change value. Covers a remainder tail, a
+; nonzero start, a runtime byte bound, same-array copies
+; (identity and shift by one), a summing scan, a short
+; loop below the unroll factor gate, and the observable
+; index after each loop.
+include "lib/c64.cazz"
+
+'a array 40 Byte
+'b array 40 Byte
+'c array 40 Byte
+'i 0 !<
+'j 0 !<
+'limit 0 !<
+'sum 0
+'v 0 !<
+
+i: 0 !<
+while i < [40 !<] [
+    change a i [[i * 3] + 1] !<
+    change b i 0 !<
+    change c i 0 !<
+    inc i
+]
+; copy with a remainder tail (37 = 4*8 + 5)
+i: 0 !<
+while i < [37 !<] [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 0
+print b at 36
+print b at 37
+; copy from a nonzero start
+j: 5 !<
+while j < [33 !<] [
+    change c j [a at j]
+    inc j
+]
+print j
+print c at 4
+print c at 5
+print c at 32
+print c at 33
+; runtime byte bound
+limit: 29 !<
+i: 0 !<
+while i < limit [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 28
+; runtime bound at the static span edge
+limit: 40 !<
+i: 0 !<
+while i < limit [
+    change c i [b at i]
+    inc i
+]
+print i
+print c at 39
+; same-array identity copy
+i: 0 !<
+while i < [40 !<] [
+    change a i [a at i]
+    inc i
+]
+print a at 17
+; same-array shift copy, ascending: a[i] = a[i+1]
+i: 0 !<
+while i < [39 !<] [
+    change a i [a at [i + 1]]
+    inc i
+]
+print i
+print a at 0
+print a at 38
+print a at 39
+; summing scan, one access per iteration
+sum: 0
+i: 0 !<
+while i < [40 !<] [
+    sum: sum + [a at i]
+    inc i
+]
+print sum
+; short loop below the factor gate
+i: 0 !<
+while i < [5 !<] [
+    v: b at i
+    change c i v
+    inc i
+]
+print i
+print c at 4
+; zero-trip loop leaves the index untouched
+i: 9 !<
+while i < [9 !<] [
+    change b i [a at i]
+    inc i
+]
+print i

@@ -16815,6 +16815,13 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         if (array === undefined || array.elementSize !== 1) return undefined;
         const seqAccess = zpSeqArrayAccess(token);
         if (seqAccess !== undefined) {
+            if (zpSeqAbsoluteY && seqAccess.seq.staticLabel !== undefined) {
+                // Y holds the byte offset: never reload it.
+                return [
+                    `; zp: ${seqAccess.seq.name} static sequential element into accumulator, LDA ${seqAccess.seq.staticLabel}+${seqAccess.offset},Y`,
+                    `LDA ${seqAccess.seq.staticLabel}+${seqAccess.offset},Y`,
+                ];
+            }
             return [
                 `; zp: ${seqAccess.seq.name} sequential element into accumulator, LDA (${seqAccess.seq.pointer}),Y`,
                 `LDY #${seqAccess.offset}`,
@@ -16895,6 +16902,13 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
             if (array !== undefined && array.elementSize === 1) {
                 const seqAccess = zpSeqArrayAccess(right);
                 if (seqAccess !== undefined) {
+                    if (zpSeqAbsoluteY && seqAccess.seq.staticLabel !== undefined) {
+                        return [
+                            ...left,
+                            token.type === "plus" ? "CLC" : "SEC",
+                            `${token.type === "plus" ? "ADC" : "SBC"} ${seqAccess.seq.staticLabel}+${seqAccess.offset},Y`,
+                        ];
+                    }
                     return [
                         ...left,
                         token.type === "plus" ? "CLC" : "SEC",
@@ -17188,6 +17202,25 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
                     `STA ${label}+${offset},Y`,
                     ...(seq.elementSize === 2 ? [
                         directValue.size === 2 ? `LDA ${directValue.address + 1}` : "LDA #0",
+                        `STA ${label}+${offset + 1},Y`,
+                    ] : []),
+                ];
+            }
+            const valueAt = zpUnwrapExpr(ast.childs[2]);
+            const valueSeq = valueAt.type === "at"
+                ? zpSeqArrayAccess(valueAt) : undefined;
+            if (valueSeq !== undefined && valueSeq.seq.staticLabel !== undefined
+                && valueSeq.seq.elementSize === seq.elementSize) {
+                // Copy shape: LDA src+offset,Y / STA dst+offset,Y,
+                // Y (the byte offset) untouched by both.
+                const srcLabel = valueSeq.seq.staticLabel;
+                const srcOffset = valueSeq.offset;
+                return [
+                    `; zp-registers: change ${seq.name} static sequential element at ${label}+${offset},Y, value from ${valueSeq.seq.name} at ${srcLabel}+${srcOffset},Y, LDA/STA absolute,Y, no 16-bit stack`,
+                    `LDA ${srcLabel}+${srcOffset},Y`,
+                    `STA ${label}+${offset},Y`,
+                    ...(seq.elementSize === 2 ? [
+                        `LDA ${srcLabel}+${srcOffset + 1},Y`,
                         `STA ${label}+${offset + 1},Y`,
                     ] : []),
                 ];
@@ -18353,11 +18386,31 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
     scanMentions(body);
     const qualified = [...candidates.values()]
         .filter((candidate) => !candidate.disqualified
-            // One byte access saves only the index transfer,
-            // less than the entry computation and group advance
-            // cost; number accesses save the doubled-offset and
-            // page selection too, so one is enough there.
-            && (candidate.accesses.size >= 2 || candidate.elementSize === 2)
+            // A single byte access is the streaming copy/scan
+            // shape. A write saves the STX/LDY index transfer
+            // (6 cycles) on every element, which amortises
+            // the entry computation and the group advance
+            // over a full eight-wide group; small known
+            // limits unroll by four and keep the plain form,
+            // where the entry cost would dominate. A lone
+            // read in the X form saves only TXA/TAY (2
+            // cycles) against the same advance, so it needs
+            // a long or unknown trip count to pay -- except
+            // that it also unlocks the absolute,Y copy form
+            // for static spans, where the saving is the
+            // whole indexed access. In the number-index
+            // forms the plain read recomputes the element
+            // address, so a lone read pays at any trip count
+            // the factor gate admits; those forms pass a
+            // variable or large literal limit. Number
+            // accesses save the doubled-offset and page
+            // selection too, so one is enough there at any
+            // factor.
+            && (candidate.accesses.size >= 2 || candidate.elementSize === 2
+                || (factor === 8
+                    && ([...candidate.accesses.keys()]
+                        .some((access) => access.type === "change")
+                        || limit === undefined || limit >= 64)))
             && (factor - 1 + candidate.maxConstant) * candidate.elementSize <= 255)
         .sort((a, b) => b.accesses.size - a.accesses.size);
     const result: ZpSeqArray[] = [];
@@ -18739,9 +18792,10 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             // static with a byte-sized span, one element size,
             // and a body that cannot clobber Y (compare-swap
             // patterns, sequential at assignments, sequential
-            // changes with a direct or literal value, the
-            // index inc). A variable bound is checked at
-            // entry against the largest limit whose byte
+            // changes with a direct, literal or sequential
+            // element value, the index inc). A variable bound
+            // is checked at entry against the largest limit
+            // whose byte
             // offsets fit and which stays inside the static
             // region; past it, and only then, the plain
             // counted form above runs instead, so the general
@@ -18781,8 +18835,15 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     if (statement.type === "change" && statement.childs.length === 3
                         && zpSeqArrayAccess(statement) !== undefined) {
                         const value = zpUnwrapExpr(statement.childs[2]);
+                        // A sequential element read as the value
+                        // (the copy shape) loads absolute,Y into
+                        // A without touching Y, like a variable
+                        // or a literal.
+                        const valueAt = value.type === "at"
+                            ? zpSeqArrayAccess(value) : undefined;
                         if (zpScalarVariable(value) === undefined
-                            && zpConstantLiteral(value) === undefined) absOk = false;
+                            && zpConstantLiteral(value) === undefined
+                            && valueAt === undefined) absOk = false;
                         continue;
                     }
                     absOk = false;
@@ -18884,8 +18945,13 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     ...(size === 2 ? ["LSR"] : []),
                     `STA ${xPlan.address}`,
                     `JMP ${doneLabel}`,
-                    `${plainLabel}:`,
-                    ...ret,
+                    // The plain counted form is the fallback
+                    // for a variable bound past the absolute,Y
+                    // limit; a literal bound already proved it
+                    // fits, so the plain form is dead code and
+                    // is not emitted.
+                    ...(limitAddress !== undefined
+                        ? [`${plainLabel}:`, ...ret] : []),
                     `${doneLabel}:`,
                 );
                 zpSeqPtrs = [];

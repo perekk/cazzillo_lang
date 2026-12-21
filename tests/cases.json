@@ -791,5 +791,17 @@
     "source": "examples/129_C64_optimize_identities.cazz",
     "zpRegisters": false,
     "expectScreen": ["1000 1000 1000 1000 1000", "200 200 200 200 200", "YYNY 1000 200", "5464 63536 0 1000", "244 196 19072 14464", "0 0 0 0 0 0", "1000 200 65535 255 YN", "0 1 N 2 Y", "3 4 4"]
+  },
+  {
+    "name": "130-zp-seq-copy",
+    "source": "examples/130_C64_zp_seq_copy.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["37", "1", "109", "0", "33", "0", "16", "97", "0", "29", "85", "40", "0", "52", "39", "4", "118", "118", "2497", "5", "13", "9"]
+  },
+  {
+    "name": "130-classic-stack-seq-copy",
+    "source": "examples/130_C64_zp_seq_copy.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["37", "1", "109", "0", "33", "0", "16", "97", "0", "29", "85", "40", "0", "52", "39", "4", "118", "118", "2497", "5", "13", "9"]
   }
 ]
