@@ -185,6 +185,19 @@ the simulator accept the directives and ignore them, so the same source
 compiles everywhere with the same output (see
 `examples/160_C64_zp_inline.cazz`).
 
+Hot variables and function parameter slots live in a zero-page pool in
+the `--zp-registers` backend; candidates that do not fit keep fixed
+absolute slots. The pool is configurable with repeatable
+`--zp-pool=START-END` and `--zp-pool-param=START-END` flags (inclusive
+addresses, `$hex`, `0xhex` or decimal): declared intervals are the
+complete pool, parameter intervals are tried first for parameter slots
+and other candidates may overflow into them, and intervals overlapping
+the processor port, the runtime scratch/temporaries or the jiffy
+clock/pointer cache are errors. Declaring an interval over BASIC or
+KERNAL workspace is allowed and is the program's responsibility: it is
+how a program coexists with other zero-page code, or claims tape/serial
+areas it does not use.
+
 Structs are defined and instantiated with named components, in any order:
 
 ```cazzillo

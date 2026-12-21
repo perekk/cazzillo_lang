@@ -89,6 +89,103 @@ const ZP_HOT_POOL_SIZE = 12; // R8..R13, $94..$9F
 const ZP_HOT_POOL2_START = 0xab;
 const ZP_HOT_POOL2_SIZE = 7; // $AB..$B1
 const ZP_HOT_SCORE_THRESHOLD = 10; // at least one access inside a loop
+// Configurable hot slot pool (--zp-pool / --zp-pool-param, repeatable).
+// An interval is general (any hot candidate), parameterOnly (only
+// slots containing a function parameter; the historical $AB-$B1
+// reserve), or parameterPreferred (parameter slots try it first,
+// other candidates may overflow into it once general intervals are
+// full, so parameter priority never wastes bytes). If the user
+// declares any interval, the declared intervals are the complete
+// pool: total control for coexistence with other zero-page code.
+// Without flags the default intervals below apply.
+type ZpPoolInterval = {
+    start: number, // inclusive
+    end: number, // exclusive
+    kind: "general" | "parameterOnly" | "parameterPreferred",
+};
+let zpPoolConfigured: ZpPoolInterval[] | undefined;
+function zpPoolIntervals(): ZpPoolInterval[] {
+    if (zpPoolConfigured !== undefined) return zpPoolConfigured;
+    return [
+        { start: ZP_HOT_POOL_START, end: ZP_HOT_POOL_START + ZP_HOT_POOL_SIZE, kind: "general" },
+        { start: ZP_HOT_POOL2_START, end: ZP_HOT_POOL2_START + ZP_HOT_POOL2_SIZE, kind: "parameterOnly" },
+    ];
+}
+function zpPoolBytes(): number {
+    return zpPoolIntervals().reduce((sum, i) => sum + (i.end - i.start), 0);
+}
+function zpPoolDescribe(): string {
+    const hex = (n: number) => "$" + n.toString(16).toUpperCase().padStart(2, "0");
+    return zpPoolIntervals()
+        .map(i => `${hex(i.start)}-${hex(i.end - 1)}${i.kind === "general" ? "" : i.kind === "parameterOnly" ? " (parameters only)" : " (parameters preferred)"}`)
+        .join(" plus ");
+}
+// Zero page the pool may never claim: $00-$01 processor port,
+// $70-$93 runtime scratch/TOS/NOS/R0-R7, $A0-$AA jiffy clock and
+// ZPC pointer cache. Everything else is the user's responsibility:
+// declaring an interval over BASIC/KERNAL workspace is exactly the
+// point of the flag, and the compiler cannot know what else the
+// program coexists with.
+const ZP_POOL_RESERVED: Array<[number, number, string]> = [
+    [0x00, 0x02, "processor port"],
+    [0x70, 0x94, "runtime scratch/TOS/NOS/R0-R7"],
+    [0xa0, 0xab, "jiffy clock/ZPC pointer cache"],
+];
+function parseZpPoolAddress(txt: string): number | undefined {
+    let value: number;
+    if (/^\$[0-9a-fA-F]+$/.test(txt)) value = parseInt(txt.slice(1), 16);
+    else if (/^0[xX][0-9a-fA-F]+$/.test(txt)) value = parseInt(txt.slice(2), 16);
+    else if (/^[0-9]+$/.test(txt)) value = parseInt(txt, 10);
+    else return undefined;
+    return value;
+}
+// Parse and validate --zp-pool/--zp-pool-param specs ("START-END",
+// both inclusive, $hex, 0xhex or decimal). Throws Error with a clear
+// message on any invalid input; callers turn it into their error form.
+function configureZpPool(generalSpecs: string[], parameterSpecs: string[]): void {
+    if (generalSpecs.length === 0 && parameterSpecs.length === 0) {
+        zpPoolConfigured = undefined;
+        return;
+    }
+    const hex = (n: number) => "$" + n.toString(16).toUpperCase().padStart(2, "0");
+    const parse = (spec: string, kind: ZpPoolInterval["kind"]): ZpPoolInterval => {
+        const parts = spec.split("-");
+        const start = parts.length === 2 ? parseZpPoolAddress(parts[0].trim()) : undefined;
+        const endIncl = parts.length === 2 ? parseZpPoolAddress(parts[1].trim()) : undefined;
+        if (start === undefined || endIncl === undefined) {
+            throw new Error(`invalid zero-page pool interval '${spec}': expected START-END with $hex, 0xhex or decimal addresses, e.g. --zp-pool=$B2-$C1`);
+        }
+        if (start > 0xff || endIncl > 0xff) {
+            throw new Error(`zero-page pool interval '${spec}' is outside zero page ($00-$FF)`);
+        }
+        if (endIncl < start) {
+            throw new Error(`zero-page pool interval '${spec}' ends before it starts`);
+        }
+        for (const [rStart, rEnd, what] of ZP_POOL_RESERVED) {
+            if (start < rEnd && endIncl + 1 > rStart) {
+                throw new Error(`zero-page pool interval '${spec}' overlaps ${hex(rStart)}-${hex(rEnd - 1)} (${what}), which the compiler reserves`);
+            }
+        }
+        return { start, end: endIncl + 1, kind };
+    };
+    const intervals = [
+        ...generalSpecs.map(spec => parse(spec, "general")),
+        ...parameterSpecs.map(spec => parse(spec, "parameterPreferred")),
+    ];
+    for (let i = 0; i < intervals.length; i++) {
+        for (let j = i + 1; j < intervals.length; j++) {
+            const a = intervals[i], b = intervals[j];
+            if (a.start < b.end && b.start < a.end) {
+                throw new Error(`zero-page pool intervals ${hex(a.start)}-${hex(a.end - 1)} and ${hex(b.start)}-${hex(b.end - 1)} overlap`);
+            }
+        }
+    }
+    const total = intervals.reduce((sum, i) => sum + (i.end - i.start), 0);
+    if (total < 2) {
+        throw new Error(`zero-page pool of ${total} byte(s) is too small: declare at least 2 bytes (one Number slot)`);
+    }
+    zpPoolConfigured = intervals;
+}
 let zpAllocationComments: string[] = [];
 // Zero-page EQU definitions for the C64 runtime. These are emitted in
 // the prelude, before any instruction that references them: if dasm
@@ -26194,13 +26291,13 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     for (const v of hot) {
         lines.push(`${v.name} (${v.contextLabel}, ${v.typeLabel}, ${v.size} byte) score ${v.hotScore}`);
     }
-    // Zero-page pool estimate: the pool is 19 bytes. Count distinct
+    // Zero-page pool estimate. Count distinct
     // slots (a shared slot is paid once) plus global hot variables,
     // which cannot share and would need their own zero-page bytes.
     const hotSlotBytes = new Set(hot.filter(v => v.shareable).map(v => v.slot));
     const zpEstimate = [...hotSlotBytes].reduce((sum, i) => sum + slots[i].size, 0)
         + hot.filter(v => v.isGlobal && v.size <= 2).reduce((sum, v) => sum + v.size, 0);
-    lines.push(`zero-page pool estimate for hot variables: ${zpEstimate} bytes (pool is ${ZP_HOT_POOL_SIZE + ZP_HOT_POOL2_SIZE} bytes)`);
+    lines.push(`zero-page pool estimate for hot variables: ${zpEstimate} bytes (pool is ${zpPoolBytes()} bytes: ${zpPoolDescribe()})`);
 
     lines.push("");
     lines.push("-- totals --");
@@ -26265,22 +26362,27 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
             || a.vars[0].address - b.vars[0].address);
     const candidates = [...slotCandidates, ...globalCandidates];
 
-    type FreeInterval = { start: number, end: number, parameterOnly: boolean };
-    const free: FreeInterval[] = [
-        { start: ZP_HOT_POOL_START, end: ZP_HOT_POOL_START + ZP_HOT_POOL_SIZE, parameterOnly: false },
-        { start: ZP_HOT_POOL2_START, end: ZP_HOT_POOL2_START + ZP_HOT_POOL2_SIZE, parameterOnly: true },
-    ];
+    type FreeInterval = { start: number, end: number, kind: ZpPoolInterval["kind"], order: number };
+    const free: FreeInterval[] = zpPoolIntervals()
+        .map((interval, order) => ({ ...interval, order }));
     const placed: Array<{ address: number, candidate: Candidate }> = [];
+    const unplaced: Candidate[] = [];
     for (const candidate of candidates) {
         let address = -1;
-        // Parameter slots try the reserved second interval
-        // first, then the main pool; every other candidate
-        // only ever sees the main pool, so its placement is
-        // unchanged from before the second interval existed.
+        // Parameter slots try parameter intervals first (declared
+        // order), then general intervals; other candidates try
+        // general intervals first and may overflow into
+        // parameterPreferred ones, never into parameterOnly ones.
+        // With the historical default (general main plus
+        // parameterOnly reserve) this reproduces the old placement
+        // exactly.
+        const rank = (interval: FreeInterval) => candidate.hasParameter
+            ? (interval.kind === "general" ? 1 : 0)
+            : (interval.kind === "general" ? 0 : 1);
         const order = free
             .map((interval, i) => ({ interval, i }))
-            .filter(({ interval }) => candidate.hasParameter || !interval.parameterOnly)
-            .sort((a, b) => Number(b.interval.parameterOnly) - Number(a.interval.parameterOnly));
+            .filter(({ interval }) => candidate.hasParameter || interval.kind !== "parameterOnly")
+            .sort((a, b) => rank(a.interval) - rank(b.interval) || a.interval.order - b.interval.order);
         for (const { interval, i } of order) {
             const aligned = candidate.size === 2
                 ? interval.start + (interval.start % 2)
@@ -26289,15 +26391,15 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
             address = aligned;
             const rest: FreeInterval[] = [];
             if (aligned > interval.start) {
-                rest.push({ start: interval.start, end: aligned, parameterOnly: interval.parameterOnly });
+                rest.push({ start: interval.start, end: aligned, kind: interval.kind, order: interval.order });
             }
             if (aligned + candidate.size < interval.end) {
-                rest.push({ start: aligned + candidate.size, end: interval.end, parameterOnly: interval.parameterOnly });
+                rest.push({ start: aligned + candidate.size, end: interval.end, kind: interval.kind, order: interval.order });
             }
             free.splice(i, 1, ...rest);
             break;
         }
-        if (address === -1) continue;
+        if (address === -1) { unplaced.push(candidate); continue; }
         for (const variable of candidate.vars) {
             variable.zpAddress = address;
             variable.def.address = address;
@@ -26311,7 +26413,9 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
         .map(v => `${v.name} (${v.rootLabel}, ${v.typeLabel}, score ${v.hotScore})`)
         .join(", ");
     zpAllocationComments = [
-        "; zp hot-variable allocation (R8-R13 pool $94-$9F plus $AB-$B1;",
+        zpPoolConfigured === undefined
+            ? "; zp hot-variable allocation (R8-R13 pool $94-$9F plus $AB-$B1;"
+            : `; zp hot-variable allocation (pool ${zpPoolDescribe()};`,
         "; expression temporaries limited to R0-R7):",
         ...(placed.length > 0
             ? placed.map(({ address, candidate }) =>
@@ -26324,12 +26428,16 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
     // rather than only the estimate.
     const section = [
         "",
-        "-- zero-page hot allocation (actual, $94-$9F plus $AB-$B1 pool) --",
+        `-- zero-page hot allocation (actual, pool ${zpPoolDescribe()}) --`,
         ...(placed.length > 0
             ? placed.map(({ address, candidate }) =>
                 `${hex(address)} size ${candidate.size} ${candidate.label}: ${describe(candidate)}`)
             : ["(no hot variable allocated)"]),
-        `pool bytes used: ${placed.reduce((sum, p) => sum + p.candidate.size, 0)} of ${ZP_HOT_POOL_SIZE + ZP_HOT_POOL2_SIZE}`,
+        `pool bytes used: ${placed.reduce((sum, p) => sum + p.candidate.size, 0)} of ${zpPoolBytes()}`,
+        ...(unplaced.length > 0
+            ? [`hot candidates left in absolute slots (pool full/fragmented):`,
+               ...unplaced.map(candidate => `  size ${candidate.size} ${candidate.label}: ${describe(candidate)}`)]
+            : [`hot candidates left in absolute slots: none`]),
     ];
     const endIndex = analysis.lines.indexOf("=== end allocation report ===");
     analysis.lines.splice(endIndex, 0, ...section);
@@ -26344,6 +26452,8 @@ function usage() {
     console.log("        <filename> must have .cazz extension");
     console.log("        [--zp-registers] experimental zero-page register code generation (c64)");
     console.log("        [--no-inline] disable zp function inlining, automatic and forced (debug/benchmarks)");
+    console.log("        [--zp-pool=START-END] zero-page hot slot pool interval, repeatable; declared intervals are the complete pool");
+    console.log("        [--zp-pool-param=START-END] pool interval preferred for function parameter slots, repeatable");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
     console.log("        [--verbose] full compiler tracing (the default)");
@@ -26832,7 +26942,7 @@ const WORD_ADDRESSING_SCHEME: "STACK" | "FIXED" = "FIXED";
 
 async function main() {
 
-    if (Deno.args.length < 2 || Deno.args.length > 6) {
+    if (Deno.args.length < 2) {
         usage();
         exit();
     }
@@ -26850,11 +26960,17 @@ async function main() {
     }
 
     const optionStart = (Deno.args[0] === "sim" || Deno.args[0] === "simdebug") ? 2 : 3;
+    const zpPoolSpecs: string[] = [];
+    const zpPoolParamSpecs: string[] = [];
     for (const option of Deno.args.slice(optionStart)) {
         if (option === "--zp-registers") {
             zpRegistersEnabled = true;
         } else if (option === "--no-inline") {
             zpNoInline = true;
+        } else if (option.startsWith("--zp-pool-param=")) {
+            zpPoolParamSpecs.push(option.slice("--zp-pool-param=".length));
+        } else if (option.startsWith("--zp-pool=")) {
+            zpPoolSpecs.push(option.slice("--zp-pool=".length));
         } else if (option === "--alloc-report") {
             allocReportEnabled = true;
         } else if (option === "--quiet") {
@@ -26862,10 +26978,18 @@ async function main() {
         } else if (option === "--verbose") {
             compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--no-inline', '--alloc-report', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--alloc-report', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
+    }
+
+    try {
+        configureZpPool(zpPoolSpecs, zpPoolParamSpecs);
+    } catch (e) {
+        console.error(`ERROR: ${(e as Error).message}`);
+        usage();
+        exit();
     }
 
     const target: Target = Deno.args[0] as Target;
@@ -26967,6 +27091,7 @@ async function main() {
 function resetCompilerState() {
     zpRegistersEnabled = false;
     zpNoInline = false;
+    zpPoolConfigured = undefined;
     zpInlineSites = new Map();
     zpInlineSuppressedSignatures = new Set();
     zpInlineStack = [];
@@ -27043,6 +27168,12 @@ export interface CompileCazzilloOptions {
     // (the CLI --no-inline flag): debug and honest call-cost
     // benchmarks. A noinline directive is respected either way.
     noInline?: boolean;
+    // Zero-page hot slot pool intervals ("START-END", $hex/0xhex/
+    // decimal, inclusive), the CLI --zp-pool/--zp-pool-param flags.
+    // Declared intervals are the complete pool; omitted means the
+    // default pool. Invalid intervals throw.
+    zpPool?: string[];
+    zpPoolParam?: string[];
     // Compiler tracing level (default "normal"): at "verbose" the
     // engine's AST dumps, macro-expansion tracing and simulator
     // step tracing are emitted; below that they are not even
@@ -27070,6 +27201,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     compilerLogLevel = options.logLevel ?? "normal";
     zpRegistersEnabled = options.zpRegisters ?? false;
     zpNoInline = options.noInline ?? false;
+    configureZpPool(options.zpPool ?? [], options.zpPoolParam ?? []);
     targetNumberWidth = target === "freebsd" ? 64 : 16;
     hostCwd = "";
     hostVirtualFiles = new Map();
