@@ -16783,10 +16783,11 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit?: number, limitToken
     const limit = bound === undefined ? undefined
         : condition.type === "lteq" ? bound + 1 : bound;
     // Unroll by eight when the known limit makes at least two
-    // full groups plausible; small and variable-bound loops
-    // keep four, so code size only grows where the guard and
-    // sequential-pointer group update amortise over eight.
-    const factor = limit !== undefined && limit >= 16 ? 8 : 4;
+    // full groups plausible, and for variable bounds, where
+    // the group countdown/guard and sequential-pointer update
+    // amortise over eight and the sequential remainder keeps
+    // the mod-8 tail cheap. Small known limits keep four.
+    let factor = limit !== undefined && limit >= 16 ? 8 : 4;
     // Variable bound: while i < n with n a byte or number
     // variable in a zero-page slot. The byte form takes the X
     // path (guard slot holds n - 3, remainder compares CPX n);
@@ -16836,6 +16837,7 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit?: number, limitToken
     };
     body.childs.forEach((child, i) => scan(child, i === body.childs.length - 1));
     if (!ok) return undefined;
+    if (limitToken !== undefined) factor = 8;
     return { varToken, limit, limitToken, factor };
 }
 
