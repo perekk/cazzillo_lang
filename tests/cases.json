@@ -563,5 +563,17 @@
     "source": "examples/110_C64_zp_length_bound.cazz",
     "zpRegisters": false,
     "expectScreen": ["150", "5", "10", "10", "5", "60", "3"]
+  },
+  {
+    "name": "111-zp-foreach-counted",
+    "source": "examples/111_C64_zp_foreach_counted.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200", "3", "100", "100", "6"]
+  },
+  {
+    "name": "111-classic-stack-foreach-counted",
+    "source": "examples/111_C64_zp_foreach_counted.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200", "3", "100", "100", "6"]
   }
 ]

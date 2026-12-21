@@ -16883,6 +16883,91 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
     const varDef = getWordDefinition(iterable.context, iterable.txt);
     if (varDef === undefined || varDef.type !== "value" || varDef.address < 0) return undefined;
     const slot = varDef.address;
+    // Counted form: known length <= 255 and a body that compiles
+    // statement by statement in the register path (nothing that
+    // clobbers X). With an index binder X counts up and CPX #len
+    // replaces the end-pointer comparison; without one X counts
+    // down. The cursor snapshot semantics are unchanged.
+    const iterableDef = zpValueDef(iterable);
+    const knownLength = iterableDef !== undefined && !zpUnknownLengths.has(iterableDef.token)
+        ? zpKnownLengths.get(iterableDef.token) : undefined;
+    if (knownLength !== undefined && knownLength <= 255 && zpXIndex === undefined) {
+        const indexDef0 = foreachBinderDef(ast, info.indexName);
+        const valueDef0 = foreachBinderDef(ast, info.valueName);
+        const elementSize0 = foreachElementSize(ast, info);
+        let countedOk = true;
+        for (const statement of body.childs) {
+            if (statement.type === "inc") {
+                if (indexDef0 !== undefined
+                    && statement.childs[0]?.txt === info.indexName) countedOk = false;
+                continue;
+            }
+            if (statement.type !== "set_word" && statement.type !== "poke"
+                && statement.type !== "change") countedOk = false;
+            else if (!zpStatementZpCompilable(statement)) countedOk = false;
+            if (statement.type === "set_word" && info.indexName !== undefined
+                && statement.txt === info.indexName) countedOk = false;
+        }
+        if (countedOk && indexDef0 !== undefined) {
+            const scanShare = (token: Token) => {
+                if (token.type === "word" && token.txt !== info.indexName) {
+                    const scalar = zpScalarVariable(token);
+                    if (scalar !== undefined && scalar.address === indexDef0.address) countedOk = false;
+                    const array = zpArrayVariable(token);
+                    if (array !== undefined && array.address === indexDef0.address) countedOk = false;
+                }
+                if (token.type === "poke" && token.childs.length === 2
+                    && zpConstantLiteral(token.childs[0]) === indexDef0.address) countedOk = false;
+                for (const child of token.childs) scanShare(child);
+            };
+            scanShare(body);
+        }
+        if (countedOk) {
+            const pointer0 = `ZPC${zpBaseCacheSlotsUsed}`;
+            const id0 = foreachLabelIndex++;
+            const start0 = `foreach_start_${id0}`;
+            const end0 = `foreach_end_${id0}`;
+            const ret0: Assembly = [
+                `; foreach ${iterable.sourceTxt} ${info.indexName ?? "_"} ${info.valueName}: counted in X, known length ${knownLength}, cursor in ${pointer0}`,
+                `LDA ${slot}`,
+                `STA ${pointer0}`,
+                `LDA ${slot + 1}`,
+                `STA ${pointer0}+1`,
+            ];
+            if (indexDef0 !== undefined) {
+                ret0.push("LDX #0", `${start0}:`, `CPX #${knownLength}`, `BCS ${end0}`,
+                    "TXA", `STA ${indexDef0.address}`, "LDA #0", `STA ${indexDef0.address + 1}`);
+            } else {
+                ret0.push(`LDX #${knownLength}`, `BEQ ${end0}`, `${start0}:`);
+            }
+            if (valueDef0 !== undefined) {
+                for (let offset = 0; offset < elementSize0; offset++) {
+                    ret0.push(`LDY #${offset}`, `LDA (${pointer0}),Y`,
+                        `STA ${valueDef0.address + offset}`);
+                }
+            }
+            zpBaseCacheSlotsUsed++;
+            if (indexDef0 !== undefined) {
+                zpXIndex = { address: indexDef0.address, name: info.indexName! };
+            }
+            ret0.push(...compile(vocabulary, body, target));
+            zpXIndex = undefined;
+            zpBaseCacheSlotsUsed--;
+            const advanceDone0 = `foreach_advance_${id0}`;
+            if (elementSize0 === 1) {
+                ret0.push(`INC ${pointer0}`, `BNE ${advanceDone0}`,
+                    `INC ${pointer0}+1`, `${advanceDone0}:`);
+            } else {
+                ret0.push("CLC", `LDA ${pointer0}`, `ADC #${elementSize0}`,
+                    `STA ${pointer0}`, `BCC ${advanceDone0}`,
+                    `INC ${pointer0}+1`, `${advanceDone0}:`);
+            }
+            if (indexDef0 !== undefined) ret0.push("INX", `JMP ${start0}`);
+            else ret0.push("DEX", `BNE ${start0}`);
+            ret0.push(`${end0}:`);
+            return ret0;
+        }
+    }
     const end = foreachHiddenDef(ast, info.endName).address;
     const hiddenIndex = foreachHiddenDef(ast, info.hiddenIndexName).address;
     const indexDef = foreachBinderDef(ast, info.indexName);

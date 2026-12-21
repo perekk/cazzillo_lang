@@ -1,0 +1,46 @@
+; Zero-page register backend: counted foreach when the iterable
+; length is known and <= 255 and the body compiles statement by
+; statement in the register path. With an index binder X counts
+; up against CPX #len, without one X counts down. Unknown length
+; and a body assigning the index binder keep the cursor form.
+; Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/111_C64_zp_foreach_counted.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'bytes byte-array '[10 20 30 40]
+'cur bytes
+'sum 0
+'last 0
+
+; counted with index: 0*10+1*20+2*30+3*40 = 200, last index 3
+foreach bytes 'i' 'v' [
+  sum: sum + i * [v !n]
+  last: i
+]
+print sum
+print last
+
+; counted countdown, no index binder: 100
+sum: 0
+foreach bytes '_' 'v' [
+  sum: sum + [v !n]
+]
+print sum
+
+; unknown length (alias): cursor form, still 100
+sum: 0
+cur: bytes
+foreach cur 'i' 'v' [
+  sum: sum + [v !n]
+]
+print sum
+
+; assigning the index binder excludes the counted form;
+; the binder is overwritten each iteration: 0+1+2+3 = 6
+sum: 0
+foreach bytes 'i' 'v' [
+  sum: sum + i
+  i: 99
+]
+print sum
