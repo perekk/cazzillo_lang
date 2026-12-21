@@ -22111,8 +22111,10 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
         || (sourceStatic !== undefined && sourceStatic.length < 4)) {
         return undefined;
     }
-    const defTokenOf = (token: Token) =>
-        getWordDefinition(token.context, token.txt)?.token;
+    const defTokenOf = (token: Token) => {
+        const def = getWordDefinition(token.context, token.txt);
+        return def !== undefined && def.type !== "function" ? def.token : undefined;
+    };
     const isBinder = (token: Token, def: VarDefinitionValue | undefined) =>
         def !== undefined && token.type === "word" && token.childs.length === 0
         && defTokenOf(token) === def.token;
