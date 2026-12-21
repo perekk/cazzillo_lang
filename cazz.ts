@@ -172,6 +172,47 @@ let zpRegisterResultBodies = new Map<Token, Token>();
 // Void function bodies duplicated for the register entry point
 // (statements compiled normally, plain RTS, no result anywhere).
 let zpRegisterVoidBodies = new Set<Token>();
+// Function inlining in the zp backend (design settled with
+// Perekk): an automatic heuristic over body size, call-site
+// count and call-site hotness, bypassed in both directions by
+// the inline/noinline definition directives. --no-inline
+// switches off automatic and forced inlining alike, for debug
+// and honest call-cost benchmarks; a noinline directive is
+// respected regardless. Classic code generation never inlines:
+// the directives are parsed and validated in both backends so
+// the same source compiles everywhere, and the simulator
+// accepts and ignores them. prepareZpFunctionCalls() decides
+// per call site and records a plan here; compileZpCall() emits
+// the body at the site instead of a JSR. A signature whose
+// every call site is inlined in a provably zp-reachable
+// position has its standalone body suppressed entirely.
+let zpNoInline = false;
+type ZpInlineRedirect =
+    | { kind: "var", def: VarDefinitionValue }
+    | { kind: "literal", value: number };
+type ZpInlinePlan = {
+    signature: FunctionSignature,
+    body: Token,
+    finalExpr: Token | undefined,
+    // Per parameter index: a safe read redirect that lets the
+    // body read the argument variable/literal directly and
+    // skip the parameter-slot write, or undefined for the
+    // ordinary slot copy.
+    redirects: Array<ZpInlineRedirect | undefined>,
+};
+let zpInlineSites = new Map<Token, ZpInlinePlan>();
+let zpInlineSuppressedSignatures = new Set<FunctionSignature>();
+// Active inline expansions during code generation, innermost
+// last. A return token compiled while a frame is active jumps
+// to the frame's end label with its value in R0/R1 instead of
+// emitting RTS. Parameter redirects of the active frames are
+// consulted by the zp variable helpers for word reads.
+type ZpInlineFrame = {
+    endLabel: string,
+    out: ValueType,
+    redirects: Map<VarDefinitionValue, ZpInlineRedirect>,
+};
+let zpInlineStack: ZpInlineFrame[] = [];
 
 // Allocation analysis (opt-in report, --alloc-report). Whole-program:
 // it inventories variables and contexts, builds the call graph and
@@ -205,7 +246,7 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
-    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "group"
+    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
 
@@ -390,6 +431,12 @@ type FunctionSignature = {
     // the macro machinery. Undefined for ordinary macros
     // and functions.
     asmMacro?: boolean,
+    // inline/noinline definition directive of this signature:
+    // inline forces zp inlining at every eligible call site,
+    // noinline prevents it; undefined leaves the decision to
+    // the automatic heuristic. Per signature, so overloads
+    // may differ.
+    inlineDirective?: "inline" | "noinline",
 }
 
 type VarDefinitionFunction = VarDefinitionBase & {
@@ -9895,6 +9942,44 @@ function createVocabulary(): Vocabulary {
             },
             sim: (_simEnv, _token) => { }
         },
+        // Definition directives bypassing the zp inlining
+        // heuristic: 'name :[ inline 'x Number x + 1 ] forces
+        // inlining at eligible zp call sites, noinline
+        // prevents it. Like naked, only meaningful inside a
+        // function definition body, where
+        // setFunctionDefinition validates them; anywhere else
+        // parse() rejects them. Classic code generation and
+        // the simulator accept and ignore them.
+        "inline": {
+            txt: "inline",
+            expectedArity: 0,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 100,
+            userFunction: false,
+            ins: () => [],
+            out: () => "void",
+            generateAsm: _token => {
+                return []
+            },
+            sim: (_simEnv, _token) => { }
+        },
+        "noinline": {
+            txt: "noinline",
+            expectedArity: 0,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 100,
+            userFunction: false,
+            ins: () => [],
+            out: () => "void",
+            generateAsm: _token => {
+                return []
+            },
+            sim: (_simEnv, _token) => { }
+        },
         // The simulator body of a naked definition:
         // 'name :[ naked sim '[ ... ] asm [...] ]. sim is a
         // keyword of the language; it must precede a quoted
@@ -11750,7 +11835,13 @@ function getReturnValueByRefBlock(block: Token): ValueType {
     // getTokensByTypeRecur recurs only in BLOCK not in REF_BLOCK
     // so every return here is related to the ref block as parameter
     const returns = getTokensByTypeRecur(block, "return");
-    const lastChild = block.childs.at(-1);
+    // Definition directives carry no value: a directive after
+    // the final expression does not make the function void.
+    const lastChild = block.childs.filter(child =>
+        child.type !== "inline" && child.type !== "noinline"
+        && child.type !== "naked" && child.type !== "infix"
+        && child.type !== "postfix" && child.type !== "prefix"
+        && child.type !== "priority").at(-1);
     if (lastChild && lastChild?.type !== "return") {
         returns.unshift(lastChild);
     }
@@ -12710,6 +12801,32 @@ function setFunctionDefinition(token: Token) {
     // simulates the program.
     const nakedTokens = refBlock.childs.filter(child => child.type === "naked");
     const naked = nakedTokens.length > 0;
+    // inline/noinline directives bypassing the zp inlining
+    // heuristic. Validated here, in both backends, so the
+    // same source compiles everywhere; classic code
+    // generation and the simulator then ignore them. A naked
+    // body is one labelled routine and an asm macro is
+    // already inserted at every call, so a directive on
+    // either is a clear error, as on a true macro.
+    const inlineTokens = refBlock.childs.filter(child => child.type === "inline");
+    const noinlineTokens = refBlock.childs.filter(child => child.type === "noinline");
+    if (inlineTokens.length > 1 || noinlineTokens.length > 1) {
+        const dup = inlineTokens.length > 1 ? inlineTokens[1] : noinlineTokens[1];
+        logError(dup.loc, `duplicate '${dup.type}' directive in the definition of '${functionName}'`);
+        exit();
+    }
+    if (inlineTokens.length > 0 && noinlineTokens.length > 0) {
+        logError(noinlineTokens[0].loc, `'${functionName}' cannot be both 'inline' and 'noinline'`);
+        exit();
+    }
+    const inlineDirective: "inline" | "noinline" | undefined =
+        inlineTokens.length > 0 ? "inline"
+        : noinlineTokens.length > 0 ? "noinline" : undefined;
+    if (naked && inlineDirective !== undefined) {
+        logError(refBlock.childs.find(child => child.type === inlineDirective)!.loc,
+            `'${inlineDirective}' does not apply to naked function '${functionName}': a naked body is emitted once and called by label`);
+        exit();
+    }
     if (naked) {
         if (nakedTokens.length > 1) {
             logError(nakedTokens[1].loc, `duplicate 'naked' directive in the definition of '${functionName}'`);
@@ -12749,7 +12866,8 @@ function setFunctionDefinition(token: Token) {
         const otherTokens = refBlock.childs.filter(child =>
             child.type !== "naked" && child.type !== "asm" && child.type !== "sim" && !isParameter(child)
             && child.type !== "infix" && child.type !== "postfix"
-            && child.type !== "prefix" && child.type !== "priority");
+            && child.type !== "prefix" && child.type !== "priority"
+            && child.type !== "inline" && child.type !== "noinline");
         if (asmTokens.length !== 1 || otherTokens.length > 0) {
             logError(token.loc, `naked function '${functionName}' must contain exactly one asm block and at most one sim '[ ... ] clause, plus optional classic parameter declarations and infix/postfix/priority directives`);
             exit();
@@ -12795,7 +12913,8 @@ function setFunctionDefinition(token: Token) {
         const otherTokens = refBlock.childs.filter(child =>
             child.type !== "word_block" && !isParameter(child)
             && child.type !== "infix" && child.type !== "postfix"
-            && child.type !== "prefix" && child.type !== "priority");
+            && child.type !== "prefix" && child.type !== "priority"
+            && child.type !== "inline" && child.type !== "noinline");
         const isWordCapture = (t: ValueType) => t instanceof Array
             && (t[0] === "word" || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word"));
         if (wordBlocks.length === 1 && otherTokens.length === 0
@@ -12830,6 +12949,13 @@ function setFunctionDefinition(token: Token) {
     const outType = asmMacroOut ?? nakedOut ?? getReturnValueByBlock(refBlock);
     const isMacro = asmMacroOut !== undefined
         || (!naked && (outType?.[0] === "word" || (outType?.[0] === "array" && outType?.[1][0] === "word")));
+    if (inlineDirective !== undefined && isMacro) {
+        logError(refBlock.childs.find(child => child.type === inlineDirective)!.loc,
+            asmMacroOut !== undefined
+                ? `'${inlineDirective}' does not apply to asm macro '${functionName}': its body is already inserted at every call`
+                : `'${inlineDirective}' does not apply to macro '${functionName}': a macro already expands at every call`);
+        exit();
+    }
     const arityOut = outType === "void" ? 0 : 1;
     const position = getFunctionPositionFromARefBlock(refBlock);
     const priority = getPriorityFromARefBlock(refBlock);
@@ -12875,6 +13001,7 @@ function setFunctionDefinition(token: Token) {
         token,
         address: -1,
         asmMacro: asmMacroOut !== undefined,
+        inlineDirective,
     };
 
     if (presentDefinition !== undefined) {
@@ -13654,6 +13781,10 @@ function prepareAsmClauses(astProgram: Token) {
                 logError(token.loc, `'naked' is only allowed in a function definition: a macro may generate a whole naked definition, not a naked fragment: 'name :[ naked asm [...] ]`);
                 exit();
             }
+            if ((token.type === "inline" || token.type === "noinline") && !frame?.definition) {
+                logError(token.loc, `'${token.type}' is only allowed in a function definition: a macro may generate a whole definition carrying it, not a fragment: 'name :[ ${token.type} 'x Number x + 1 ]`);
+                exit();
+            }
             if (token.type === "sim") {
                 if (!frame?.definition || !frame.hasNaked) {
                     logError(token.loc, `'sim' is only allowed in a naked function definition: 'name :[ naked sim '[ ... ] asm [...] ]`);
@@ -13702,7 +13833,8 @@ function prepareAsmClauses(astProgram: Token) {
                 const childs = token.childs;
                 let i = 0;
                 while (i < childs.length
-                    && (childs[i].type === "infix" || childs[i].type === "postfix" || childs[i].type === "prefix")) i++;
+                    && (childs[i].type === "infix" || childs[i].type === "postfix" || childs[i].type === "prefix"
+                        || childs[i].type === "inline" || childs[i].type === "noinline")) i++;
                 if (childs[i]?.type === "priority") i += 2;
                 const parameterNames: string[] = [];
                 const parameterTypes: ValueType[] = [];
@@ -13747,7 +13879,7 @@ function prepareAsmClauses(astProgram: Token) {
                 exit();
             }
         }
-        if (token.type === "naked") {
+        if (token.type === "naked" || token.type === "inline" || token.type === "noinline") {
             // A definition body at this stage is a ref_block
             // either already grouped under its lit_word or
             // still sitting right after it in the sequence;
@@ -13758,7 +13890,9 @@ function prepareAsmClauses(astProgram: Token) {
                 && (grandparent?.type === "lit_word"
                     || siblings[parentIndex - 1]?.type === "lit_word");
             if (!inDefinition) {
-                logError(token.loc, `'naked' is only allowed in a function definition: 'name :[ naked asm [...] ]`);
+                logError(token.loc, token.type === "naked"
+                    ? `'naked' is only allowed in a function definition: 'name :[ naked asm [...] ]`
+                    : `'${token.type}' is only allowed in a function definition: 'name :[ ${token.type} 'x Number x + 1 ]`);
                 exit();
             }
         }
@@ -14669,6 +14803,35 @@ function labelNumbering(code: Assembly) {
 // a value (not a function or struct) of type number or byte, whose
 // fixed address is already assigned. Returns undefined for anything
 // else, so the caller falls back to the stack based generation.
+// The active inline parameter redirect for a word read, if
+// any: the parameter definition the word resolves to is
+// mapped by an enclosing inline frame to the argument
+// variable definition or literal it was called with. A
+// variable redirect may itself name a parameter of an outer
+// inline frame (chain f -> g -> h, each level forwarding its
+// own parameter), so resolution walks the frame stack until
+// it reaches a plain variable or a literal. Only reads
+// redirect: a set_word/lit_word token naming the parameter
+// still addresses the parameter slot itself.
+function zpInlineRedirectFor(ast: Token): ZpInlineRedirect | undefined {
+    if (ast.type !== "word" || ast.childs.length !== 0) return undefined;
+    let def = getWordDefinition(ast.context, ast.txt);
+    if (def?.type !== "value") return undefined;
+    for (let depth = 0; depth < 32; depth++) {
+        let redirect: ZpInlineRedirect | undefined;
+        for (let i = zpInlineStack.length - 1; i >= 0; i--) {
+            redirect = zpInlineStack[i].redirects.get(def);
+            if (redirect !== undefined) break;
+        }
+        if (redirect === undefined) {
+            return depth === 0 ? undefined : { kind: "var", def };
+        }
+        if (redirect.kind === "literal") return redirect;
+        def = redirect.def;
+    }
+    return undefined;
+}
+
 function zpScalarVariable(ast: Token): { address: number, size: number } | undefined {
     if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.type === "word" && ast.childs.length !== 0) return undefined;
@@ -14678,6 +14841,12 @@ function zpScalarVariable(ast: Token): { address: number, size: number } | undef
     // For a read, the token type must match the stored type, so the
     // load below mirrors getAsmForGetWordFixed exactly.
     if (ast.type === "word" && ast.out !== varDef.internalType) return undefined;
+    const redirect = zpInlineRedirectFor(ast);
+    if (redirect !== undefined) {
+        return redirect.kind === "var"
+            ? { address: redirect.def.address, size: varDef.internalType === "number" ? 2 : 1 }
+            : undefined;
+    }
     return { address: varDef.address, size: varDef.internalType === "number" ? 2 : 1 };
 }
 
@@ -14715,7 +14884,9 @@ function zpArrayVariable(ast: Token): { address: number, elementSize: number, de
     if (typeof internalType === "string" || internalType[0] !== "array") return undefined;
     const elementType = internalType[1];
     if (elementType !== "number" && elementType !== "byte") return undefined;
-    return { address: varDef.address, elementSize: elementType === "number" ? 2 : 1, defToken: varDef.token };
+    const redirect = zpInlineRedirectFor(ast);
+    const address = redirect?.kind === "var" ? redirect.def.address : varDef.address;
+    return { address, elementSize: elementType === "number" ? 2 : 1, defToken: varDef.token };
 }
 
 // String and array values are address+length pairs. The fixed
@@ -14738,7 +14909,8 @@ function zpPairVariable(ast: Token): { address: number } | undefined {
     if (varDef === undefined || varDef.type !== "value") return undefined;
     if (!zpIsPairType(varDef.internalType)) return undefined;
     if (ast.type === "word" && (ast.out === undefined || !areTypesEqual(ast.out, varDef.internalType))) return undefined;
-    return { address: varDef.address };
+    const redirect = zpInlineRedirectFor(ast);
+    return { address: redirect?.kind === "var" ? redirect.def.address : varDef.address };
 }
 
 // A struct value is the address of its record: one 16-bit word,
@@ -14757,7 +14929,8 @@ function zpStructVariable(ast: Token): { address: number } | undefined {
     if (varDef === undefined || varDef.type !== "value") return undefined;
     if (!zpIsStructType(varDef.internalType)) return undefined;
     if (ast.type === "word" && (ast.out === undefined || !areTypesEqual(ast.out, varDef.internalType))) return undefined;
-    return { address: varDef.address };
+    const redirect = zpInlineRedirectFor(ast);
+    return { address: redirect?.kind === "var" ? redirect.def.address : varDef.address };
 }
 
 // Field of a struct expression: p -> x. Returns the byte offset
@@ -16334,6 +16507,8 @@ function zpConstantLiteral(ast: Token): number | undefined {
     if (ast.type === "cast_number" && ast.childs.length === 1) {
         return zpConstantLiteral(ast.childs[0]);
     }
+    const redirect = zpInlineRedirectFor(ast);
+    if (redirect?.kind === "literal") return redirect.value;
     if (ast.type !== "literal" || (ast.out !== "number" && ast.out !== "byte")) return undefined;
     const value = getNumberFromLiteral(ast.txt);
     if (!Number.isFinite(value)) return undefined;
@@ -16669,6 +16844,7 @@ function zpShiftLeftAsm(reg: number, shift: number): Assembly {
 function zpIsPureExpr(ast: Token): boolean {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) return zpIsPureExpr(ast.childs[0]);
     if (ast.type === "literal") return true;
+    if (zpInlineRedirectFor(ast)?.kind === "literal") return true;
     if (zpScalarVariable(ast) !== undefined) return true;
     if (ast.type === "at" || ast.type === "peek" || ast.type === "lenght"
         || ast.type === "cast_byte" || ast.type === "cast_number" || ast.type === "not") {
@@ -16714,6 +16890,9 @@ function prepareZpFunctionCalls(ast: Token): void {
     zpSpillSlotDefinitions = [];
     zpRegisterResultBodies = new Map();
     zpRegisterVoidBodies = new Set();
+    zpInlineSites = new Map();
+    zpInlineSuppressedSignatures = new Set();
+    zpInlineStack = [];
     // Preassign function indices so a call site compiled before
     // the callee definition (a function calling a later-defined
     // one) already knows its ZPCALL label.
@@ -16745,7 +16924,31 @@ function prepareZpFunctionCalls(ast: Token): void {
     // detection, plus the unsafe markings.
     const edges = new Map<FunctionSignature, Set<FunctionSignature>>();
     const allSignatures = new Set<FunctionSignature>();
-    const scan = (token: Token, enclosing: FunctionSignature | undefined) => {
+    // Call sites with lexical loop depth and enclosing
+    // signature, for the inlining heuristic and the
+    // standalone-body suppression analysis below.
+    type InlineCallSite = {
+        token: Token,
+        callee: FunctionSignature,
+        enclosing: FunctionSignature | undefined,
+        depth: number,
+    };
+    const inlineCallSites: InlineCallSite[] = [];
+    // Direct variable writes per signature, plus a poison
+    // flag for writes the analysis cannot bound (poke,
+    // change, struct field store, asm, syscall): together
+    // they decide whether an inlined parameter may read the
+    // argument variable directly instead of a slot snapshot.
+    const directWrites = new Map<FunctionSignature, Set<VarDefinitionValue>>();
+    const poisonedWrites = new Set<FunctionSignature>();
+    const noteWrite = (signature: FunctionSignature | undefined, token: Token) => {
+        if (signature === undefined) return;
+        const def = getWordDefinition(token.context, token.txt);
+        if (def?.type !== "value") return;
+        if (!directWrites.has(signature)) directWrites.set(signature, new Set());
+        directWrites.get(signature)!.add(def);
+    };
+    const scan = (token: Token, enclosing: FunctionSignature | undefined, loopDepth = 0) => {
         // A sim body never reaches code generation: its
         // calls and assignments must not mark signatures
         // unsafe or add call-graph edges.
@@ -16786,14 +16989,37 @@ function prepareZpFunctionCalls(ast: Token): void {
         if (token.type === "addr" && token.childs[0]?.type === "word") {
             markUnsafeByName(token.childs[0].context, token.childs[0].txt);
         }
-        if (token.type === "word" && current !== undefined) {
+        if (token.type === "word") {
             const callee = signatureOf(token);
             if (callee !== undefined) {
-                if (!edges.has(current)) edges.set(current, new Set());
-                edges.get(current)!.add(callee);
+                inlineCallSites.push({ token, callee, enclosing: current, depth: loopDepth });
+                if (current !== undefined) {
+                    if (!edges.has(current)) edges.set(current, new Set());
+                    edges.get(current)!.add(callee);
+                }
             }
         }
-        for (const child of token.childs) scan(child, current);
+        if (current !== undefined) {
+            if (token.type === "set_word") noteWrite(current, token);
+            else if (token.type === "inc" && token.childs[0] !== undefined) {
+                noteWrite(current, token.childs[0]);
+            } else if (token.type === "lit_word" && token.childs[0]?.type !== "ref_block"
+                && !isParameter(token)) {
+                noteWrite(current, token);
+            } else if (token.type === "poke" || token.type === "change"
+                || token.type === "set_arrow" || token.type === "asm"
+                || token.type === "syscall3" || token.type === "syscall4") {
+                poisonedWrites.add(current);
+            }
+        }
+        if (token.type === "foreach") {
+            token.childs.forEach((child, index) => {
+                scan(child, current, index === 3 ? loopDepth + 1 : loopDepth);
+            });
+        } else {
+            const depth = token.type === "while" ? loopDepth + 1 : loopDepth;
+            for (const child of token.childs) scan(child, current, depth);
+        }
     };
     scan(ast, undefined);
 
@@ -16835,7 +17061,8 @@ function prepareZpFunctionCalls(ast: Token): void {
         if (!signature.ins.every(eligible)) continue;
         const body = signature.token.childs[0];
         if (body?.type !== "ref_block" || body.context === undefined) continue;
-        const nonParams = body.childs.filter(child => !isParameter(child));
+        const nonParams = body.childs.filter(child => !isParameter(child)
+            && child.type !== "inline" && child.type !== "noinline");
         const finalExpr = nonParams[nonParams.length - 1];
         if (signature.out !== "void") {
             if (finalExpr === undefined || finalExpr.out === undefined
@@ -16858,6 +17085,363 @@ function prepareZpFunctionCalls(ast: Token): void {
         if (body.childs.some(hasReturn)) continue;
         if (signature.out === "void") zpRegisterVoidBodies.add(body);
         else zpRegisterResultBodies.set(body, finalExpr);
+    }
+    // --- Function inlining analysis ---
+    // A signature can inline when it is an ordinary zp-callable
+    // function (not unsafe: no recursion cycle, no address
+    // taken or word-block mention, no inline asm), its
+    // parameter/result types are register-eligible, its body
+    // holds no nested function definition or quoted block
+    // (duplicating those would duplicate labels), and its
+    // result reaches R0/R1 through the register path: final
+    // expression register-supported, early returns likewise.
+    // Statements before the final expression compile normally
+    // at the site, exactly as in the duplicated zp body.
+    const isInlineDirective = (t: Token) => t.type === "inline" || t.type === "noinline";
+    type InlineBodyInfo = {
+        body: Token,
+        finalExpr: Token | undefined,
+        size: number,
+        expressionOnly: boolean,
+    };
+    const inlineBodyInfo = new Map<FunctionSignature, InlineBodyInfo>();
+    const countTokens = (t: Token): number =>
+        1 + t.childs.reduce((sum, child) => sum + countTokens(child), 0);
+    const exprNeededFor = (out: ValueType, expr: Token): number | undefined =>
+        zpIsPairType(out) ? zpPairExprRegistersNeeded(expr)
+        : zpIsStructType(out) ? zpStructExprRegistersNeeded(expr)
+        : zpExprRegistersNeeded(expr);
+    for (const signature of allSignatures) {
+        if (zpUnsafeSignatures.has(signature)) continue;
+        const def = getWordDefinition(signature.token.context, signature.token.txt);
+        if (def?.type !== "function" || def.isMacro || def.naked) continue;
+        if (!(eligible(signature.out) || signature.out === "void")) continue;
+        if (!signature.ins.every(eligible)) continue;
+        const body = signature.token.childs[0];
+        if (body?.type !== "ref_block" || body.context === undefined) continue;
+        const hasForbidden = (t: Token): boolean =>
+            t.type === "ref_block" || t.type === "word_block"
+            || t.type === "asm" || t.type === "syscall3" || t.type === "syscall4"
+            || t.childs.some(hasForbidden);
+        if (body.childs.some(child => !isParameter(child) && hasForbidden(child))) continue;
+        const statements = body.childs.filter(child =>
+            !isParameter(child) && !isInlineDirective(child));
+        let finalExpr: Token | undefined;
+        if (signature.out !== "void") {
+            const last = statements[statements.length - 1];
+            if (last !== undefined && last.type !== "return") {
+                if (last.out === undefined || !areTypesEqual(last.out, signature.out)) continue;
+                const needed = exprNeededFor(signature.out, last);
+                if (needed === undefined || needed > ZP_REGISTER_COUNT) continue;
+                finalExpr = last;
+            }
+        }
+        // Early returns jump to the end of the inline expansion
+        // with the value in R0/R1, so each return expression
+        // must reach the registers too.
+        const returns: Token[] = [];
+        const collectReturns = (t: Token) => {
+            if (t.type === "return") returns.push(t);
+            for (const child of t.childs) collectReturns(child);
+        };
+        statements.forEach(collectReturns);
+        let returnsOk = true;
+        for (const ret of returns) {
+            if (signature.out === "void") {
+                if (ret.childs.length > 0 && ret.childs[0].out !== "void") returnsOk = false;
+            } else {
+                const expr = ret.childs[0];
+                if (expr === undefined || expr.out === undefined
+                    || !areTypesEqual(expr.out, signature.out)) returnsOk = false;
+                else {
+                    const needed = exprNeededFor(signature.out, expr);
+                    if (needed === undefined || needed > ZP_REGISTER_COUNT) returnsOk = false;
+                }
+            }
+        }
+        if (!returnsOk) continue;
+        if (signature.out !== "void" && finalExpr === undefined && returns.length === 0) continue;
+        inlineBodyInfo.set(signature, {
+            body,
+            finalExpr,
+            size: statements.reduce((sum, child) => sum + countTokens(child), 0),
+            expressionOnly: statements.length === (finalExpr !== undefined ? 1 : 0),
+        });
+    }
+
+    // Transitive write sets: what a signature may write when
+    // it runs, through the functions it calls. A callee that
+    // is unsafe (naked, asm, indirect, recursive) or poisoned
+    // poisons the caller: its writes cannot be bounded.
+    const writeSets = new Map<FunctionSignature, Set<VarDefinitionValue>>();
+    const writePoisoned = new Set<FunctionSignature>(poisonedWrites);
+    for (const signature of allSignatures) {
+        writeSets.set(signature, new Set(directWrites.get(signature) ?? []));
+        if (zpUnsafeSignatures.has(signature)) writePoisoned.add(signature);
+    }
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const [caller, callees] of edges) {
+            const writes = writeSets.get(caller);
+            if (writes === undefined) continue;
+            for (const callee of callees) {
+                if (writePoisoned.has(callee) && !writePoisoned.has(caller)) {
+                    writePoisoned.add(caller);
+                    changed = true;
+                }
+                for (const def of writeSets.get(callee) ?? []) {
+                    if (!writes.has(def)) {
+                        writes.add(def);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    const defSize = (def: VarDefinitionValue): number =>
+        zpIsPairType(def.internalType) ? 4
+        : zpIsStructType(def.internalType) || def.internalType === "number" ? 2 : 1;
+    const writesOverlap = (signature: FunctionSignature,
+        address: number, size: number): boolean => {
+        if (writePoisoned.has(signature)) return true;
+        for (const def of writeSets.get(signature) ?? []) {
+            if (def.address < address + size && address < def.address + defSize(def)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Hotness per signature, propagated from call sites like
+    // the parameter-slot analysis: a call in a loop makes the
+    // callee hot, a hot caller makes its callees hot.
+    const signatureHotScore = new Map<FunctionSignature, number>();
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const site of inlineCallSites) {
+            const candidate = Math.max(
+                Math.pow(10, Math.min(site.depth, 3)),
+                site.enclosing !== undefined
+                    ? (signatureHotScore.get(site.enclosing) ?? 0) : 0);
+            if (candidate > (signatureHotScore.get(site.callee) ?? 0)) {
+                signatureHotScore.set(site.callee, candidate);
+                changed = true;
+            }
+        }
+    }
+    const siteCounts = new Map<FunctionSignature, number>();
+    for (const site of inlineCallSites) {
+        siteCounts.set(site.callee, (siteCounts.get(site.callee) ?? 0) + 1);
+    }
+
+    // Forced inline on a signature that can never inline is a
+    // clear error in the zp backend, where inlining would
+    // happen; --no-inline switches the forcing off too, so
+    // the same source still compiles for debug/benchmarks.
+    if (!zpNoInline) {
+        for (const signature of allSignatures) {
+            if (signature.inlineDirective !== "inline") continue;
+            if (inlineBodyInfo.has(signature)) continue;
+            const reason = zpUnsafeSignatures.has(signature)
+                ? "it is recursive, referenced as a value, or its body contains inline asm"
+                : "its body or result is not supported by the zp register path";
+            logError(signature.token.loc,
+                `'inline' cannot be honoured for '${signature.token.txt}': ${reason}`);
+            exit();
+        }
+    }
+
+    // Parameter read redirects for expression-only bodies: a
+    // plain variable or literal argument is read directly by
+    // the inlined body and the parameter-slot write is
+    // skipped, which is what makes an inlined small function
+    // cost the same as the expression written out. Safe only
+    // when nothing between the argument's evaluation point
+    // and the body reads can change the variable: later
+    // arguments and the callee's transitive writes must not
+    // touch its slot, and the parameter is never assigned.
+    const redirectsFor = (site: InlineCallSite, info: InlineBodyInfo):
+        Array<ZpInlineRedirect | undefined> => {
+        const signature = site.callee;
+        const none = signature.ins.map(() => undefined);
+        if (!info.expressionOnly) return none;
+        const paramTokens = info.body.childs.filter(isParameter).reverse();
+        const paramDefs = paramTokens.map(t =>
+            info.body.context!.varsDefinition[t.txt] as VarDefinitionValue);
+        const paramAssigned = new Set<VarDefinitionValue>();
+        const scanAssigned = (t: Token) => {
+            if ((t.type === "set_word" || (t.type === "lit_word" && !isParameter(t)))
+                && paramDefs.includes(getWordDefinition(t.context, t.txt) as VarDefinitionValue)) {
+                paramAssigned.add(getWordDefinition(t.context, t.txt) as VarDefinitionValue);
+            }
+            if (t.type === "inc" && t.childs[0] !== undefined) {
+                const def = getWordDefinition(t.childs[0].context, t.childs[0].txt);
+                if (def?.type === "value" && paramDefs.includes(def)) paramAssigned.add(def);
+            }
+            for (const child of t.childs) scanAssigned(child);
+        };
+        info.body.childs.forEach(scanAssigned);
+        const argWritesOverlap = (arg: Token, address: number, size: number): boolean => {
+            if (zpIsPureExpr(arg)) return false;
+            let overlap = true;
+            const visit = (t: Token) => {
+                if (t.type === "word") {
+                    const callee = signatureOf(t);
+                    if (callee !== undefined && !writesOverlap(callee, address, size)) {
+                        overlap = false;
+                        return;
+                    }
+                }
+                for (const child of t.childs) visit(child);
+            };
+            // Only a plain call whose write set is bounded and
+            // disjoint proves the later argument harmless;
+            // anything else impure is assumed to write.
+            const unwrapped = zpUnwrapExpr(arg);
+            if (unwrapped.type === "word" && signatureOf(unwrapped) !== undefined) {
+                overlap = writesOverlap(signatureOf(unwrapped)!, address, size);
+            } else {
+                visit(arg);
+                overlap = true;
+            }
+            return overlap;
+        };
+        return signature.ins.map((paramType, i) => {
+            if (paramAssigned.has(paramDefs[i])) return undefined;
+            let arg = site.token.childs[i];
+            while ((arg.type === "block" || arg.type === "group") && arg.childs.length === 1) {
+                arg = arg.childs[0];
+            }
+            if (arg.type === "literal"
+                && (arg.out === "number" || arg.out === "byte" || arg.out === "bool")
+                && areTypesEqual(arg.out, paramType)) {
+                const value = arg.out === "bool"
+                    ? (arg.txt === "true" ? 1 : 0)
+                    : getNumberFromLiteral(arg.txt) & (paramType === "number" ? 65535 : 255);
+                return { kind: "literal", value } as ZpInlineRedirect;
+            }
+            if (arg.type !== "word" || arg.childs.length !== 0) return undefined;
+            if (zpIsXIndex(arg)) return undefined;
+            const argDef = getWordDefinition(arg.context, arg.txt);
+            if (argDef?.type !== "value" || argDef.address < 0) return undefined;
+            if (!areTypesEqual(argDef.internalType, paramType)) return undefined;
+            const size = defSize(argDef);
+            if (writesOverlap(signature, argDef.address, size)) return undefined;
+            for (let j = i + 1; j < site.token.childs.length; j++) {
+                if (argWritesOverlap(site.token.childs[j], argDef.address, size)) {
+                    return undefined;
+                }
+            }
+            return { kind: "var", def: argDef } as ZpInlineRedirect;
+        });
+    };
+
+    // Per-site decision. Commit 1 of the inlining stack: only
+    // the forced directive inlines; the automatic heuristic
+    // lands in the next commit on top of this mechanism.
+    for (const site of inlineCallSites) {
+        const signature = site.callee;
+        if (zpNoInline || signature.inlineDirective !== "inline") continue;
+        const info = inlineBodyInfo.get(signature);
+        if (info === undefined) continue;
+        const call = zpFunctionCall(site.token);
+        if (call === undefined) continue;
+        const needed = zpCallRegistersNeeded(site.token, call);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) continue;
+        zpInlineSites.set(site.token, {
+            signature,
+            body: info.body,
+            finalExpr: info.finalExpr,
+            redirects: redirectsFor(site, info),
+        });
+    }
+
+    // Standalone-body suppression: a signature whose every
+    // call site inlines in a position the zp code generation
+    // provably reaches as a register call needs no classic or
+    // ZPCALL body. Conservative: a site in a classic-reachable
+    // position (definition initializer, unsupported statement
+    // shape, a caller whose own body is still emitted) keeps
+    // the body. Fixpoint, because a site inside a suppressed
+    // caller only ever runs as inline expansion.
+    const siteZpReachable = (site: InlineCallSite): boolean => {
+        if (!zpInlineSites.has(site.token)) return false;
+        let root = site.token;
+        while (root.parent !== undefined
+            && root.parent.type !== "prog"
+            && root.parent.type !== "ref_block"
+            && !(root.parent.type === "block"
+                && !(root.parent.childs.length === 1
+                    && root.parent.out !== "void" && root.parent.out !== undefined))) {
+            root = root.parent;
+        }
+        const container = root.parent;
+        if (container?.type === "ref_block"
+            && (site.enclosing === undefined
+                || !zpInlineSuppressedSignatures.has(site.enclosing))) {
+            return false;
+        }
+        const exprFits = (expr: Token | undefined): boolean => {
+            if (expr === undefined) return false;
+            const needed = zpIsPairType(expr.out)
+                ? zpPairExprRegistersNeeded(expr)
+                : zpIsStructType(expr.out)
+                    ? zpStructExprRegistersNeeded(expr)
+                    : zpExprRegistersNeeded(expr);
+            return needed !== undefined && needed <= ZP_REGISTER_COUNT;
+        };
+        switch (root.type) {
+            case "word":
+                return root === site.token && root.out === "void";
+            case "set_word":
+                return zpScalarVariable(root) !== undefined && exprFits(root.childs[0]);
+            case "print":
+            case "prin":
+                return exprFits(root.childs[0]);
+            case "change":
+                return exprFits(root.childs[2]);
+            case "poke":
+                return exprFits(root.childs[0]) && exprFits(root.childs[1]);
+            case "set_arrow":
+                return exprFits(root.childs[2]);
+            case "if":
+            case "while":
+            case "either": {
+                const condition = root.childs[0];
+                if (condition === undefined) return false;
+                let inside = site.token;
+                while (inside.parent !== undefined && inside.parent !== root) {
+                    inside = inside.parent;
+                }
+                if (inside !== condition) return false;
+                const needed = zpBoolBranchRegistersNeeded(condition);
+                return needed !== undefined && needed <= ZP_REGISTER_COUNT;
+            }
+            case "return":
+                return container?.type === "ref_block";
+            default: {
+                // A call inside the final expression of a
+                // suppressed caller only runs as inline
+                // expansion, where the final expression
+                // compiles through the register path.
+                if (container?.type !== "ref_block") return false;
+                const statements = container.childs.filter(child =>
+                    !isParameter(child) && !isInlineDirective(child));
+                return root === statements[statements.length - 1] && exprFits(root);
+            }
+        }
+    };
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const signature of allSignatures) {
+            if (zpInlineSuppressedSignatures.has(signature)) continue;
+            const sites = inlineCallSites.filter(site => site.callee === signature);
+            if (sites.length === 0) continue;
+            if (sites.every(siteZpReachable)) {
+                zpInlineSuppressedSignatures.add(signature);
+                changed = true;
+            }
+        }
     }
 }
 
@@ -17014,6 +17598,9 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
     if (zpScalarVariable(ast) !== undefined) {
         return 1;
     }
+    if (zpInlineRedirectFor(ast)?.kind === "literal") {
+        return 1;
+    }
     if (ast.type === "at" && ast.childs.length === 2
         && (ast.out === "number" || ast.out === "byte")
         && zpArrayVariable(ast.childs[0]) !== undefined) {
@@ -17138,6 +17725,55 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
 // return in registers leaves the result on the data stack as in
 // the classic convention (pair: address on top, length below,
 // popped in that order).
+// Emit an inlined function body at the call site: statements
+// compiled normally (zp where supported, classic fallback per
+// statement, exactly as in the duplicated zp body), final
+// expression into R0/R1, early returns jumping to the end
+// label with the value in R0/R1 (see the return intercept in
+// compile()). Parameter redirects of this expansion are
+// active while the body compiles, so a redirected parameter
+// read addresses the argument variable or literal directly.
+// Labels stay unique per expansion: zp labels come from
+// zpLabelIndex, classic @ labels are numbered by compile()
+// per node emission, string literals and spill slots append
+// fresh entries. Nested inline expansions push their own
+// frame; recursion never reaches here (unsafe signatures do
+// not inline).
+function compileZpInlineBody(ast: Token, plan: ZpInlinePlan): Assembly {
+    const endLabel = `ZP_INLINE_END_${zpLabelIndex++}`;
+    const paramTokens = plan.body.childs.filter(isParameter).reverse();
+    const redirects = new Map<VarDefinitionValue, ZpInlineRedirect>();
+    plan.redirects.forEach((redirect, i) => {
+        if (redirect === undefined) return;
+        const paramDef = plan.body.context!.varsDefinition[paramTokens[i].txt];
+        if (paramDef?.type === "value") redirects.set(paramDef, redirect);
+    });
+    const asm: Assembly = [
+        `; zp: inline ${ast.txt} body at call site, result in R0${zpIsPairType(plan.signature.out) ? "/R1" : ""}`,
+    ];
+    zpInlineStack.push({ endLabel, out: plan.signature.out, redirects });
+    try {
+        for (const child of plan.body.childs) {
+            if (isParameter(child) || child === plan.finalExpr
+                || child.type === "inline" || child.type === "noinline") continue;
+            asm.push(...compile(vocabulary, child, "c64"));
+        }
+        if (plan.finalExpr !== undefined) {
+            if (zpIsPairType(plan.signature.out)) {
+                asm.push(...compilePairExprToZpRegisters(plan.finalExpr, 0));
+            } else if (zpIsStructType(plan.signature.out)) {
+                asm.push(...compileStructExprToZpRegister(plan.finalExpr, 0));
+            } else {
+                asm.push(...compileExprToZpRegister(plan.finalExpr, 0));
+            }
+        }
+    } finally {
+        zpInlineStack.pop();
+    }
+    asm.push(`${endLabel}:`);
+    return asm;
+}
+
 function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh = true): Assembly {
     const widths = call.params.map(p => p.size === 4 ? 2 : 1);
     const offsets: number[] = [];
@@ -17147,8 +17783,12 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
     const stageInRegisters = ast.childs.length > 1
         && reg + needed <= ZP_REGISTER_COUNT
         && reg + totalWidth <= ZP_REGISTER_COUNT;
+    const inlinePlan = zpInlineSites.get(ast);
+    const resultInRegister = inlinePlan !== undefined || call.resultInRegister;
     const asm: Assembly = [
-        `; zp: call ${ast.txt}, arguments into parameter slots, ${call.resultIsVoid ? "void result" : call.resultIsPair ? `pair result into R${reg}/R${reg + 1}` : `result into R${reg}`}`,
+        inlinePlan !== undefined
+            ? `; zp: inline call ${ast.txt}, arguments into parameter slots or redirected, ${call.resultIsVoid ? "void result" : call.resultIsPair ? `pair result into R${reg}/R${reg + 1}` : `result into R${reg}`}`
+            : `; zp: call ${ast.txt}, arguments into parameter slots, ${call.resultIsVoid ? "void result" : call.resultIsPair ? `pair result into R${reg}/R${reg + 1}` : `result into R${reg}`}`,
     ];
     let argsLabel = "";
     if (ast.childs.length > 1 && !stageInRegisters) {
@@ -17311,7 +17951,10 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
     // the staging form wins below, that registration is rolled
     // back so the string is not emitted twice.
     const stringTableBefore = stringTable.length;
-    const directArgs = ast.childs.map((_, i) => directArgAsm(i));
+    const directArgs = ast.childs.map((_, i) =>
+        inlinePlan?.redirects[i] !== undefined
+            ? [`; zp: argument ${i} redirected, parameter ${call.params[i].name} reads it directly, no slot write`]
+            : directArgAsm(i));
     // Variable slot ranges a pure argument expression reads.
     const readRanges = (token: Token, out: Array<{ address: number, size: number }>) => {
         if (token.type === "word" && token.childs.length === 0) {
@@ -17402,6 +18045,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
     } else {
         stringTable.length = stringTableBefore;
         for (let i = 0; i < ast.childs.length; i++) {
+            if (inlinePlan?.redirects[i] !== undefined) continue;
             const stageReg = stageInRegisters ? reg + offsets[i] : reg;
             asm.push(...(call.params[i].kind === "pair"
                 ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
@@ -17421,6 +18065,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
             }
         }
         for (let i = 0; i < ast.childs.length; i++) {
+            if (inlinePlan?.redirects[i] !== undefined) continue;
             const param = call.params[i];
             asm.push(`; zp: argument ${i} into parameter ${param.name} at ${param.address}`);
             for (let k = 0; k < widths[i]; k++) {
@@ -17452,11 +18097,15 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
             );
         }
     }
-    asm.push(`JSR ${call.entryLabel}`);
+    if (inlinePlan !== undefined) {
+        asm.push(...compileZpInlineBody(ast, inlinePlan));
+    } else {
+        asm.push(`JSR ${call.entryLabel}`);
+    }
     if (call.resultIsVoid) {
         // Nothing to collect: the callee left no result on the
         // data stack and none in registers.
-    } else if (call.resultInRegister) {
+    } else if (resultInRegister) {
         if (call.resultIsPair) {
             if (reg !== 0) {
                 // Copy length first when the destination overlaps
@@ -17510,7 +18159,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
             );
         }
     }
-    if (!call.resultInRegister && !call.resultIsPair && !call.resultIsVoid && needHigh) {
+    if (!resultInRegister && !call.resultIsPair && !call.resultIsVoid && needHigh) {
         asm.push(
             "LDA TOS",
             `STA R${reg}`,
@@ -17519,7 +18168,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
                 : ["LDA TOS+1"]),
             `STA R${reg}+1`,
         );
-    } else if (!call.resultInRegister && !call.resultIsPair && !call.resultIsVoid) {
+    } else if (!resultInRegister && !call.resultIsPair && !call.resultIsVoid) {
         asm.push("LDA TOS", `STA R${reg}`);
     }
     return asm;
@@ -17887,6 +18536,15 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
             ...(variable.size === 2
                 ? (needHigh ? [`LDA ${variable.address + 1}`, `STA R${reg}+1`] : [])
                 : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
+        ];
+    }
+    const literalRedirect = zpInlineRedirectFor(ast);
+    if (literalRedirect?.kind === "literal") {
+        return [
+            `; zp: load inlined parameter ${ast.txt} literal ${literalRedirect.value} into R${reg}`,
+            `LDA #${literalRedirect.value & 255}`,
+            `STA R${reg}`,
+            ...(needHigh ? [`LDA #${(literalRedirect.value >> 8) & 255}`, `STA R${reg}+1`] : []),
         ];
     }
     const call = zpFunctionCall(ast);
@@ -24132,6 +24790,38 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         return [`; naked definition '${ast.txt}' (body emitted with the runtime)`];
     }
 
+    // A signature inlined at every call site needs no
+    // standalone body: neither the classic entry nor the
+    // ZPCALL duplicate is emitted, and no address is stored.
+    if (ast.type === "lit_word" && ast.functionSignature !== undefined
+        && zpInlineSuppressedSignatures.has(ast.functionSignature)) {
+        return [`; zp: definition '${ast.txt}' inlined at every call site, standalone body suppressed`];
+    }
+
+    // Early return inside an inline expansion: value into
+    // R0/R1, jump to the end of the expansion. The return
+    // expression compiles through the register path, whose
+    // support prepareZpFunctionCalls already proved.
+    if (ast.type === "return" && zpInlineStack.length > 0
+        && zpRegistersEnabled && target === "c64") {
+        const frame = zpInlineStack[zpInlineStack.length - 1];
+        const expr = ast.childs[0];
+        const ret: Assembly = [`; zp: inline return from inlined body`];
+        if (frame.out !== "void" && expr !== undefined) {
+            if (zpIsPairType(frame.out)) {
+                ret.push(...compilePairExprToZpRegisters(expr, 0));
+            } else if (zpIsStructType(frame.out)) {
+                ret.push(...compileStructExprToZpRegister(expr, 0));
+            } else {
+                ret.push(...compileExprToZpRegister(expr, 0));
+            }
+        } else if (expr !== undefined && expr.out !== "void") {
+            ret.push(...compile(vocabulary, expr, target));
+        }
+        ret.push(`JMP ${frame.endLabel}`);
+        return ret;
+    }
+
     if (zpRegistersEnabled && target === "c64") {
         if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
         const cmpSwapAsm = compileBlockZpCmpSwap(vocabulary, ast, target);
@@ -25126,6 +25816,7 @@ function usage() {
     console.log("        <action> 'run' or 'compile'");
     console.log("        <filename> must have .cazz extension");
     console.log("        [--zp-registers] experimental zero-page register code generation (c64)");
+    console.log("        [--no-inline] disable zp function inlining, automatic and forced (debug/benchmarks)");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
     console.log("        [--verbose] full compiler tracing (the default)");
@@ -25614,7 +26305,7 @@ const WORD_ADDRESSING_SCHEME: "STACK" | "FIXED" = "FIXED";
 
 async function main() {
 
-    if (Deno.args.length < 2 || Deno.args.length > 5) {
+    if (Deno.args.length < 2 || Deno.args.length > 6) {
         usage();
         exit();
     }
@@ -25635,6 +26326,8 @@ async function main() {
     for (const option of Deno.args.slice(optionStart)) {
         if (option === "--zp-registers") {
             zpRegistersEnabled = true;
+        } else if (option === "--no-inline") {
+            zpNoInline = true;
         } else if (option === "--alloc-report") {
             allocReportEnabled = true;
         } else if (option === "--quiet") {
@@ -25642,7 +26335,7 @@ async function main() {
         } else if (option === "--verbose") {
             compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--alloc-report', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--no-inline', '--alloc-report', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
@@ -25746,6 +26439,10 @@ async function main() {
 
 function resetCompilerState() {
     zpRegistersEnabled = false;
+    zpNoInline = false;
+    zpInlineSites = new Map();
+    zpInlineSuppressedSignatures = new Set();
+    zpInlineStack = [];
     targetNumberWidth = 16;
     zpAllocationComments = [];
     zpUnsafeSignatures = new Set<FunctionSignature>();
@@ -25815,6 +26512,10 @@ export interface CompileCazzilloOptions {
     entry: string;
     target?: Target;
     zpRegisters?: boolean;
+    // Disable zp function inlining, automatic and forced
+    // (the CLI --no-inline flag): debug and honest call-cost
+    // benchmarks. A noinline directive is respected either way.
+    noInline?: boolean;
     // Compiler tracing level (default "normal"): at "verbose" the
     // engine's AST dumps, macro-expansion tracing and simulator
     // step tracing are emitted; below that they are not even
@@ -25841,6 +26542,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     resetCompilerState();
     compilerLogLevel = options.logLevel ?? "normal";
     zpRegistersEnabled = options.zpRegisters ?? false;
+    zpNoInline = options.noInline ?? false;
     targetNumberWidth = target === "freebsd" ? 64 : 16;
     hostCwd = "";
     hostVirtualFiles = new Map();
