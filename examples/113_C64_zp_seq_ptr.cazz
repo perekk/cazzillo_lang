@@ -1,5 +1,5 @@
 ; Zero-page register backend: sequential pointer strength
-; reduction. In a counted X loop unrolled by four, a pointer
+; reduction. In a counted X loop unrolled by a factor, a pointer
 ; poked/peeked through and incremented exactly once per
 ; iteration is addressed as ptr+k in unrolled copy k (LDY #k)
 ; and advanced once per group; the remainder loop keeps the

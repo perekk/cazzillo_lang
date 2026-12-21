@@ -13757,7 +13757,7 @@ const ZP_BASE_CACHE_SLOTS = 4;
 let zpXIndex: { address: number, name: string } | undefined;
 
 // Sequential pointer strength reduction (see zpSeqPtrPlan):
-// inside a counted X loop unrolled by four, a number pointer
+// inside a counted X loop unrolled by a factor, a number pointer
 // that is poked/peeked through and incremented exactly once
 // per iteration is not incremented per copy. The unrolled
 // copies address ptr+0..ptr+3 with LDY #k / STA (ptr),Y (or
@@ -16452,7 +16452,11 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit?: number, limitToken
         ?? zpKnownLengthOf(condition.childs[1]);
     const limit = bound === undefined ? undefined
         : condition.type === "lteq" ? bound + 1 : bound;
-    const factor = 4;
+    // Unroll by eight when the known limit makes at least two
+    // full groups plausible; small and variable-bound loops
+    // keep four, so code size only grows where the guard and
+    // sequential-pointer group update amortise over eight.
+    const factor = limit !== undefined && limit >= 16 ? 8 : 4;
     // Variable bound: while i < n with n a byte variable in a
     // zero-page slot. Only the X form handles it (guard slot
     // holds n - 3, remainder compares CPX n); the body must not
