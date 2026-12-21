@@ -995,5 +995,17 @@
     "source": "examples/146_C64_zp_mul_short_loop.cazz",
     "zpRegisters": false,
     "expectScreen": ["58392", "58392", "38400", "24464", "1", "3392", "40000", "0 0", "2870"]
+  },
+  {
+    "name": "147-zp-naked-asm",
+    "source": "examples/147_C64_naked_asm.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "42", "15", "16", "42", "A", "DONE"]
+  },
+  {
+    "name": "147-classic-stack-naked-asm",
+    "source": "examples/147_C64_naked_asm.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "42", "15", "16", "42", "A", "DONE"]
   }
 ]

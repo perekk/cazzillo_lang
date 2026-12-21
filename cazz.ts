@@ -178,7 +178,7 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
-    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "group"
+    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "group"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
 
@@ -291,6 +291,12 @@ type Token = {
     // the incremental expansion scope below), so appending a
     // definition can tell it from a block statement.
     expansionLevelBlock?: boolean,
+    // Marks the asm token of a naked definition body (set
+    // by parse() before grouping): grouping must treat it
+    // as taking only its code array, the parameters being
+    // classic declarations, whatever signature comments
+    // the body carries for validation to reject.
+    nakedBody?: boolean,
 };
 
 type VarDefinitionBase = {
@@ -319,6 +325,22 @@ type VarDefinitionFunction = VarDefinitionBase & {
     type: "function",
     internalType: "addr",
     isMacro: boolean,
+    // Naked asm function ('name :[ naked asm [...] ]): an
+    // ordinary definition in this same table, so the unused
+    // code elimination removes it when nothing reaches it,
+    // but with no prologue, frame, parameter slots or
+    // generated return. The definition name is the emitted
+    // label, a call is a plain JSR to it, and the body is
+    // emitted once with the runtime after END_PRG. The
+    // input parameters are declared with the classic
+    // Cazzillo syntax in the definition and the result
+    // type with the existing asm comment syntax
+    // ("; out: byte", absent is void); both are checked at
+    // call sites like any function. Arguments travel as
+    // the body expects (normally the Cazzillo data stack),
+    // with no generated prologue or copies, and parameter
+    // names are signature only, not addressable in the body.
+    naked: boolean,
     arity: number,
     arityOut: number,
     position: InstructionPosition,
@@ -594,6 +616,7 @@ function getAsmPushStringLiteral(str: string, target: Target): Assembly {
 
 function getTokenPosition(tokens: Token[]): InstructionPosition {
     const token = tokens[0];
+    if (token.type === "asm" && token.nakedBody) return "prefix";
     if (token.type === "asm") {
         if (tokens.length < 2) {
             logError(token.loc, `cannot find the ams code`);
@@ -4011,10 +4034,21 @@ function getAsmSignature(token: Token): { ins: ValueType[], out: ValueType } {
     const arrayCode = token.childs;
     let ins: ValueType[] = [];
     let out: ValueType = "void";
+    let outSeen = false;
     for (const code of arrayCode) {
         if (code.txt.startsWith("; ins:")) {
             ins = code.txt.slice(6).split(" ").filter(s => s !== "").map(s => s.toLowerCase()) as ValueType[];
         } else if (code.txt.startsWith("; out:")) {
+            // One result type per asm body, by convention
+            // written at its head: a second "; out:" is a
+            // clear error, never last-one-wins. This covers
+            // naked definitions and inline/macro asm alike,
+            // since both read their signature here.
+            if (outSeen) {
+                logError(code.loc, `duplicate '; out:' in asm signature: declare the result type once, at the head of the asm body`);
+                exit();
+            }
+            outSeen = true;
             const strOut = code.txt.slice(6).trim().toLowerCase();
             out = strOut === "" ? "void" : strOut as ValueType;
         }
@@ -6358,6 +6392,13 @@ function createVocabulary(): Vocabulary {
                 return ret;
 
             },
+            // A naked definition is not executed or stored in
+            // the simulator: do not descend into its body and
+            // do not store an address for it. Calling it is
+            // the clear error in the word sim below.
+            simPreludeChild: (_simEnv, token, _childIndex) => {
+                return nakedDefinitionOf(token) === undefined;
+            },
             sim: (simEnv, token) => {
                 const varName = token.txt;
                 const varDef = getWordDefinition(token.context, varName);
@@ -6366,6 +6407,7 @@ function createVocabulary(): Vocabulary {
                     console.log(token.context);
                     exit();
                 }
+                if (varDef.type === "function" && varDef.naked) return;
 
                 if (varDef.global) {
                     simSetWordGlobal(simEnv, varDef.internalType, getAsmVarName(token));
@@ -6443,6 +6485,18 @@ function createVocabulary(): Vocabulary {
                     ];
                 }
 
+                // Naked call: the arguments have already been
+                // compiled as children (classic data stack),
+                // and the call itself is a plain jump to the
+                // label. No prologue, no parameter copies, no
+                // result handling: the body owns its convention.
+                if (varDef.type === "function" && varDef.naked) {
+                    if (target === "c64") return [`JSR ${varName}`];
+                    if (target === "freebsd") return [`call ${varName}`];
+                    console.log(`target system '${target}' unknown`);
+                    exit();
+                }
+
                 const valueType = varDef.type === "function" ? token.functionSignature?.out : token.out;
                 const asmVarName = getAsmVarName(token);
                 if (valueType === undefined) {
@@ -6478,6 +6532,14 @@ function createVocabulary(): Vocabulary {
                 }
                 // no need to sim struct values ?
                 if (varDef.type === "struct") return;
+
+                // A naked body is target assembler: the
+                // simulator cannot execute it and must not
+                // pretend to.
+                if (varDef.type === "function" && varDef.naked) {
+                    logError(token.loc, `naked function '${token.txt}' cannot be called in the simulator: its body is target assembler`);
+                    exit();
+                }
 
                 const valueType = varDef.type === "function" ? token.functionSignature?.out : varDef.out;
                 if (valueType === undefined) {
@@ -7484,56 +7546,6 @@ function createVocabulary(): Vocabulary {
                         "END_COPYMEM2:",
                         "RTS",
 
-                        "PRINT_STRING:",
-                        "JSR POP16",
-                        "LDX SP16",
-                        "LDA STACKBASE + 1,X; SIZEL",
-                        "STA AUX",
-                        "LDA STACKBASE + 2,X; SIZEH",
-                        "STA AUX + 1",
-                        "INX",
-                        "INX",
-                        "STX SP16",
-                        "LDY #0",
-                        "LDX AUX + 1",
-                        "BEQ MD2",
-                        "MD1:",
-                        "LDA (STACKACCESS),Y",
-                        "JSR EMIT",
-                        "INY",
-                        "BNE MD1",
-                        "INC STACKACCESS+1",
-                        "DEX",
-                        "BNE MD1",
-                        "MD2:",
-                        "LDX AUX",
-                        "BEQ EXIT_PRINT_STR",
-                        "MD3:",
-                        "LDA (STACKACCESS),Y",
-                        "JSR EMIT",
-                        "INY",
-                        "DEX",
-                        "BNE MD3",
-                        "EXIT_PRINT_STR:",
-                        "RTS",
-
-
-                        // "TAX; NOW IN X WE HAVE THE LO BYTE OF LEN IN STACKBASE + 1 THE HI BYTE",
-                        // "CHECK_LEN:",
-                        // "BNE CONTINUE_LOOP",
-                        // "CMP STACKBASE + 1",
-                        // "BEQ EXIT_PRINT_STR",
-                        // "CONTINUE_LOOP:",
-                        // "LDY #0",
-                        // "LOOP_PRINT_STRING:",
-                        // "LDA (STACKACCESS),Y",
-                        // "JSR EMIT",
-                        // "INY",
-                        // "DEX",
-                        // "BNE LOOP_PRINT_STRING",
-                        // "EXIT_PRINT_STR:",
-                        // "RTS",
-
                         "; stack.a65 from https://github.com/dourish/mitemon/blob/master/stack.a65",
                         "INITSTACK:",
                         "LDX #$FF",
@@ -7644,83 +7656,6 @@ function createVocabulary(): Vocabulary {
                         "BNE LOOP_CLS",
                         "RTS",
 
-                        "EMIT:",
-                        "STX SAVE_X",
-                        "STY SAVE_Y",
-                        "CMP #13",
-                        "BNE EMIT_IS_CLS",
-                        "SEC",
-                        "LDA #40",
-                        "SBC CURX",
-                        "CLC",
-                        "ADC CURSOR",
-                        "BCC EMIT_NO_CARRY_ON_NL",
-                        "INC CURSOR+1",
-                        "EMIT_NO_CARRY_ON_NL:",
-                        "STA CURSOR",
-                        "JMP NEW_LINE",
-                        "EMIT_IS_CLS:",
-                        "CMP #147",
-                        "BEQ CLS",
-                        "LDY #0",
-                        "CMP #$20",
-                        "BCC DDREV",
-                        "CMP #$60",
-                        "BCC DD1",
-                        "CMP #$80",
-                        "BCC DD2",
-                        "CMP #$A0",
-                        "BCC DD3",
-                        "CMP #$C0",
-                        "BCC DD4",
-                        "CMP #$FF",
-                        "BCC DDREV",
-                        "LDA #$7E",
-                        "BNE DDEND",
-                        "DD2:",
-                        "AND #$5F",
-                        "BNE DDEND",
-                        "DD3:",
-                        "ORA #$40",
-                        "BNE DDEND",
-                        "DD4:",
-                        "EOR #$C0",
-                        "BNE DDEND",
-                        "DD1:",
-                        "AND #$3F",
-                        "BPL DDEND",
-                        "DDREV:",
-                        "EOR #$80",
-                        "DDEND:",
-                        "STA (CURSOR),Y",
-                        "INC CURSOR",
-                        "BNE EMIT_NO_CARRY",
-                        "INC CURSOR+1",
-                        "EMIT_NO_CARRY:",
-                        "INC CURX",
-                        "LDA #40",
-                        "CMP CURX",
-                        "BNE EMIT_EXIT",
-                        "NEW_LINE:",
-                        "LDA #0",
-                        "STA CURX",
-                        "INC CURY",
-                        "LDX #25",
-                        "CPX CURY",
-                        "BNE EMIT_EXIT",
-                        "DEX",
-                        "TXA",
-                        "STA CURY",
-                        "LDA #$C0",
-                        "STA CURSOR",
-                        "LDA #$07",
-                        "STA CURSOR+1",
-                        "JSR SCROLL_UP",
-                        "EMIT_EXIT:",
-                        "LDX SAVE_X",
-                        "LDY SAVE_Y",
-                        "RTS",
-
                         "BINBCD16: SED",
                         "LDA #0",
                         "STA BCD + 0",
@@ -7741,66 +7676,6 @@ function createVocabulary(): Vocabulary {
                         "DEX",
                         "BNE CNVBIT",
                         "CLD",
-                        "RTS",
-
-                        "PRINT_INT:",
-                        "LDY #0",
-                        "JSR BINBCD16",
-                        "LDA BCD+2",
-                        "AND #$0F",
-                        "BEQ DIGIT2",
-                        "TAY",
-                        "CLC",
-                        "ADC #$30",
-                        "JSR EMIT",
-
-                        "DIGIT2:",
-                        "LDA BCD+1",
-                        "LSR",
-                        "LSR",
-                        "LSR",
-                        "LSR",
-                        "BNE DO_DIGIT_2",
-                        "CPY #00",
-                        "BEQ DIGIT_3",
-                        "DO_DIGIT_2:",
-                        "LDY #1",
-                        "CLC",
-                        "ADC #$30",
-                        "JSR EMIT",
-
-                        "DIGIT_3:",
-                        "LDA BCD+1",
-                        "AND #$0F",
-                        "BNE DO_DIGIT_3",
-                        "CPY #00",
-                        "BEQ DIGIT_4",
-                        "DO_DIGIT_3:",
-                        "LDY #1",
-                        "CLC",
-                        "ADC #$30",
-                        "JSR EMIT",
-
-                        "DIGIT_4:",
-                        "LDA BCD+0",
-                        "LSR",
-                        "LSR",
-                        "LSR",
-                        "LSR",
-                        "BNE DO_DIGIT_4",
-                        "CPY #00",
-                        "BEQ DIGIT_5",
-                        "DO_DIGIT_4:",
-                        "CLC",
-                        "ADC #$30",
-                        "JSR EMIT",
-
-                        "DIGIT_5:",
-                        "LDA BCD+0",
-                        "AND #$0F",
-                        "CLC",
-                        "ADC #$30",
-                        "JSR EMIT",
                         "RTS",
 
                         "BOOL2STR:",
@@ -8197,103 +8072,6 @@ function createVocabulary(): Vocabulary {
                         "STA HEAPTOP+1",
                         "RTS",
 
-                        "SCROLL_UP:",
-                        "LDX #39",
-                        "LOOP_SCROLL_COLUMN:",
-                        "LDA 1064,X",
-                        "STA 1024,X",
-                        "LDA 1104,X",
-                        "STA 1064,X",
-                        "LDA 1144,X",
-                        "STA 1104,X",
-                        "LDA 1184,X",
-                        "STA 1144,X",
-                        "LDA 1224,X",
-                        "STA 1184,X",
-                        "LDA 1264,X",
-                        "STA 1224,X",
-                        "LDA 1304,X",
-                        "STA 1264,X",
-                        "LDA 1344,X",
-                        "STA 1304,X",
-                        "LDA 1384,X",
-                        "STA 1344,X",
-                        "LDA 1424,X",
-                        "STA 1384,X",
-                        "LDA 1464,X",
-                        "STA 1424,X",
-                        "LDA 1504,X",
-                        "STA 1464,X",
-                        "LDA 1544,X",
-                        "STA 1504,X",
-                        "LDA 1584,X",
-                        "STA 1544,X",
-                        "LDA 1624,X",
-                        "STA 1584,X",
-                        "LDA 1664,X",
-                        "STA 1624,X",
-                        "LDA 1704,X",
-                        "STA 1664,X",
-                        "LDA 1744,X",
-                        "STA 1704,X",
-                        "LDA 1784,X",
-                        "STA 1744,X",
-                        "LDA 1824,X",
-                        "STA 1784,X",
-                        "LDA 1864,X",
-                        "STA 1824,X",
-                        "LDA 1904,X",
-                        "STA 1864,X",
-                        "LDA 1944,X",
-                        "STA 1904,X",
-                        "LDA 1984,X",
-                        "STA 1944,X",
-                        "DEX",
-                        "BMI EXIT_LOOP_SCROLL_COLUMN",
-                        "JMP LOOP_SCROLL_COLUMN",
-                        "EXIT_LOOP_SCROLL_COLUMN:",
-                        "LDA #32",
-                        "STA 1984",
-                        "STA 1985",
-                        "STA 1986",
-                        "STA 1987",
-                        "STA 1988",
-                        "STA 1989",
-                        "STA 1990",
-                        "STA 1991",
-                        "STA 1992",
-                        "STA 1993",
-                        "STA 1994",
-                        "STA 1995",
-                        "STA 1996",
-                        "STA 1997",
-                        "STA 1998",
-                        "STA 1999",
-                        "STA 2000",
-                        "STA 2001",
-                        "STA 2002",
-                        "STA 2003",
-                        "STA 2004",
-                        "STA 2005",
-                        "STA 2006",
-                        "STA 2007",
-                        "STA 2008",
-                        "STA 2009",
-                        "STA 2010",
-                        "STA 2011",
-                        "STA 2012",
-                        "STA 2013",
-                        "STA 2014",
-                        "STA 2015",
-                        "STA 2016",
-                        "STA 2017",
-                        "STA 2018",
-                        "STA 2019",
-                        "STA 2020",
-                        "STA 2021",
-                        "STA 2022",
-                        "STA 2023",
-                        "RTS",
                     ];
 
                     const literalStrings = stringTable.map((str, index) => {
@@ -8317,6 +8095,9 @@ function createVocabulary(): Vocabulary {
                             const [name, varDef] = Object.entries(token.context.varsDefinition)[i];
                             if (isDefinitionAlias(token.context, name)) continue;
                             if (varDef.type === "function") {
+                                // A naked function has no address
+                                // slot: its name is the label.
+                                if (varDef.naked) continue;
                                 const size = sizeOfValueType(token.context, "addr", target, true, 1);
                                 for (let i = 0; i < varDef.signatures.length; i++) {
                                     const variableName = getAsmVarName(varDef.signatures[i].token);
@@ -8358,7 +8139,13 @@ function createVocabulary(): Vocabulary {
                         "HEAPSTART:",
                     ]
 
-                    return lib.concat(literalStrings).concat(staticInit)
+                    // Live naked bodies (the print cluster
+                    // from lib/runtime.cazz and any user naked
+                    // definition) sit with the fixed runtime;
+                    // dead ones were removed by the unused-code
+                    // elimination and emit nothing at all.
+                    return lib.concat(nakedBodiesAsm(token, target))
+                        .concat(literalStrings).concat(staticInit)
                         .concat(vars).concat(staticData).concat(heap);
                 }
                 if (target === "freebsd") {
@@ -8441,6 +8228,7 @@ function createVocabulary(): Vocabulary {
                             const [name, varDef] = Object.entries(token.context.varsDefinition)[i];
                             if (isDefinitionAlias(token.context, name)) continue;
                             if (varDef.type === "function") {
+                                if (varDef.naked) continue;
                                 const size = sizeOfValueType(token.context, "addr", target);
                                 for (let i = 0; i < varDef.signatures.length; i++) {
                                     const variableName = getAsmVarName(varDef.signatures[i].token);
@@ -8462,7 +8250,8 @@ function createVocabulary(): Vocabulary {
                     vars.push(`ctx_stack: resb ${RET_STACK_CAPACITY}`);
                     vars.push("ret_stack_end:");
                     vars.push(`mem: resb ${MEM_CAPACITY}`);
-                    return lib.concat(literalStrings).concat(vars);
+                    return lib.concat(nakedBodiesAsm(token, target))
+                        .concat(literalStrings).concat(vars);
                 }
                 console.log(`target system '${target}' unknown`);
                 exit();
@@ -10516,6 +10305,26 @@ function createVocabulary(): Vocabulary {
             },
             sim: (simEnv, _token) => { stackPop(simEnv) }
         },
+        // Definition directive, like infix/postfix/priority:
+        // only meaningful as the first word of a function
+        // definition body, 'name :[ naked asm [...] ], where
+        // setFunctionDefinition validates it and marks the
+        // definition spec. Anywhere else parse() rejects it.
+        "naked": {
+            txt: "naked",
+            expectedArity: 0,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 100,
+            userFunction: false,
+            ins: () => [],
+            out: () => "void",
+            generateAsm: _token => {
+                return []
+            },
+            sim: (_simEnv, _token) => { }
+        },
 
     }
     return voc;
@@ -10831,6 +10640,24 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
     }
 
     return ret;
+}
+
+// Tokenize a program entry point. On the C64 target the
+// naked runtime definitions (lib/runtime.cazz: EMIT,
+// SCROLL_UP, PRINT_INT, PRINT_STRING) are prepended as an
+// implicit include, so print works in a program that
+// includes nothing, exactly as when those routines were
+// part of the fixed runtime. They are ordinary definitions:
+// the unused-code elimination removes the ones no print,
+// emit, error or explicit JSR reaches. The simulator has
+// its own print and FreeBSD its own runtime, so neither
+// gets the 6502 bodies. Tokenizing the include separately
+// keeps the entry file locations untouched.
+function tokenizeProgram(source: string, filename: string, vocabulary: Vocabulary, target: string): AST {
+    const program = tokenizer(source, filename, vocabulary);
+    if (target !== "c64") return program;
+    const runtime = tokenizer('include "lib/runtime.cazz"', filename, vocabulary);
+    return runtime.concat(program);
 }
 
 function traverseAst(ast: AST, filter: (t: Token) => boolean, prevent: (t: Token) => boolean): Token[] {
@@ -11981,7 +11808,18 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         } else {
             const { ins, out } = getAsmSignature(ast[index + 1]);
             functionElement.position = functionPosition;
-            functionElement.expectedArity = ins.length;
+            if (functionElement.nakedBody) {
+                // Naked definition body: the declared
+                // parameters are classic declarations before
+                // the asm, not tokens for the asm to group.
+                // The asm token takes only its code array;
+                // setFunctionDefinition reads the result
+                // type from the "; out:" comment.
+                functionElement.ins = ["addr"];
+                functionElement.expectedArity = 1;
+            } else {
+                functionElement.expectedArity = ins.length;
+            }
             functionElement.out = out;
             functionElement.expectedArityOut = out === "void" ? 0 : 1;
         }
@@ -12990,6 +12828,37 @@ function typeCheck(token: Token, vocabulary: Vocabulary) {
 
 }
 
+// Labels the fixed part of the C64 runtime still emits after
+// END_PRG (plus its data). A naked definition emits its name
+// as a label, so reusing one of these names would produce a
+// duplicate label in dasm; reject it here with a clear error
+// instead. The print cluster (EMIT, SCROLL_UP, PRINT_INT,
+// PRINT_STRING) is not in this list: those are naked
+// definitions in lib/runtime.cazz now.
+const FIXED_RUNTIME_LABELS = new Set([
+    "END_PRG", "HEAPSTART", "BCD", "ASCIIBCD", "HEAPSAVE", "AUXMUL",
+    "TEST_UPPER_BIT", "COPYMEM2", "INITSTACK", "PUSH16", "POP16",
+    "DUP16", "SWAP16", "ADD16", "SUB16", "CTX_INITSTACK", "CLS",
+    "BINBCD16", "BOOL2STR", "NUM2STR", "MUL16", "DIV16WITHMOD",
+    "DIV16WITHMOD_OLD", "DIV16", "MOD16", "PUSHHEAP8", "PUSHHEAP16",
+]);
+
+// The definition spec behind a lit_word definition token, when
+// it is a naked asm function. Undefined for anything else,
+// including a definition not registered yet.
+function nakedDefinitionOf(token: Token): VarDefinitionFunction | undefined {
+    if (token.type !== "lit_word") return undefined;
+    const def = getWordDefinition(token.context, token.txt);
+    return def?.type === "function" && def.naked ? def : undefined;
+}
+
+// The single asm token of a naked definition body, validated
+// by setFunctionDefinition when the definition was registered.
+function nakedAsmToken(definitionToken: Token): Token {
+    const refBlock = definitionToken.childs[0];
+    return refBlock.childs.find(child => child.type === "asm")!;
+}
+
 function setFunctionDefinition(token: Token) {
 
     const functionName = token.txt;
@@ -13002,14 +12871,93 @@ function setFunctionDefinition(token: Token) {
 
     assertChildNumber(token, [["token", "ref_block"]]);
 
+    // Naked asm function: 'name :[ naked 'x Byte asm [...] ].
+    // Input parameters use the classic Cazzillo declaration
+    // syntax, exactly like a normal function (the gotoxy
+    // form in lib/c64.cazz, whose asm body pops its declared
+    // parameters from the data stack); only the result type
+    // has no surface syntax, so it reuses the existing asm
+    // comment that getAsmSignature already reads for inline
+    // asm (the rand_bit/poke form): "; out: byte" inside the
+    // asm array, absent or empty meaning void. A "; ins:"
+    // comment in a naked body is a second source of truth
+    // for the inputs and is rejected. Code generation stays
+    // naked: arguments are evaluated as usual (on the
+    // Cazzillo data stack in the classic path) and then a
+    // plain JSR, no prologue or copies; the body pops and
+    // pushes exactly what its convention declares, and the
+    // parameter names are signature only.
+    const nakedTokens = refBlock.childs.filter(child => child.type === "naked");
+    const naked = nakedTokens.length > 0;
+    if (naked) {
+        if (nakedTokens.length > 1) {
+            logError(nakedTokens[1].loc, `duplicate 'naked' directive in the definition of '${functionName}'`);
+            exit();
+        }
+        if (token.context.parent !== undefined) {
+            logError(token.loc, `naked function '${functionName}' must be defined at top level: its name is a global label`);
+            exit();
+        }
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(functionName)) {
+            logError(token.loc, `naked function name '${functionName}' is not a valid assembler label`);
+            exit();
+        }
+        if (FIXED_RUNTIME_LABELS.has(functionName)) {
+            logError(token.loc, `naked function '${functionName}' would duplicate the fixed runtime label '${functionName}'`);
+            exit();
+        }
+        const asmTokens = refBlock.childs.filter(child => child.type === "asm");
+        // naked composes with the other definition
+        // directives: infix/postfix/prefix and priority are
+        // read from the ref_block exactly as for a normal
+        // definition (getFunctionPositionFromARefBlock and
+        // getPriorityFromARefBlock below), so a naked
+        // function can be an operator. The name still has
+        // to be a valid assembler label, so symbolic
+        // operator names cannot be naked.
+        const otherTokens = refBlock.childs.filter(child =>
+            child.type !== "naked" && child.type !== "asm" && !isParameter(child)
+            && child.type !== "infix" && child.type !== "postfix"
+            && child.type !== "prefix" && child.type !== "priority");
+        if (asmTokens.length !== 1 || otherTokens.length > 0) {
+            logError(token.loc, `naked function '${functionName}' must contain exactly one asm block, plus optional classic parameter declarations and infix/postfix/priority directives`);
+            exit();
+        }
+        const asmToken = asmTokens[0];
+        const codeToken = asmToken.childs[0];
+        if (codeToken === undefined || (codeToken.type !== "array_block" && codeToken.type !== "literal")) {
+            logError(asmToken.loc, `naked function '${functionName}' needs an asm array of strings`);
+            exit();
+        }
+        if (codeToken.type === "array_block" && getAsmPosition(codeToken) !== "prefix") {
+            logError(asmToken.loc, `naked function '${functionName}': declare infix/postfix with the definition directive, not with a '; infix' / '; postfix' comment`);
+            exit();
+        }
+        if (codeToken.type === "array_block"
+            && codeToken.childs.some(line => line.txt.startsWith("; ins:"))) {
+            logError(asmToken.loc, `naked function '${functionName}': declare input parameters with the classic syntax in the definition, not with a '; ins:' comment`);
+            exit();
+        }
+        const signature = getAsmSignature(codeToken);
+        const validType = (t: ValueType) => ["number", "byte", "bool", "string", "addr"].includes(t as string);
+        if (signature.out !== "void" && !validType(signature.out)) {
+            logError(asmToken.loc, `naked function '${functionName}': unsupported '; out:' type '${signature.out}' (use number, byte, bool, string, addr or empty for void)`);
+            exit();
+        }
+    }
+
     const outType = getReturnValueByBlock(refBlock);
-    const isMacro = outType?.[0] === "word" || (outType?.[0] === "array" && outType?.[1][0] === "word");
+    const isMacro = !naked && (outType?.[0] === "word" || (outType?.[0] === "array" && outType?.[1][0] === "word"));
     const ins = getParametersRequestedByBlock(refBlock);
     const arityOut = outType === "void" ? 0 : 1;
     const position = getFunctionPositionFromARefBlock(refBlock);
     const priority = getPriorityFromARefBlock(refBlock);
 
     const presentDefinition = getFunctionDefinition(token);
+    if (presentDefinition !== undefined && (naked || presentDefinition.naked)) {
+        logError(token.loc, `naked function '${functionName}' cannot be overloaded or redefined`);
+        exit();
+    }
     if (presentDefinition !== undefined) {
         if (presentDefinition.arity !== ins.length) {
             logError(token.loc, `The function '${functionName}' needs to have arity ${presentDefinition.arity}, but currently it is ${ins.length}`);
@@ -13049,6 +12997,7 @@ function setFunctionDefinition(token: Token) {
             internalType: "addr",
             priority,
             isMacro,
+            naked,
             reference: [],
             signatures: [signatureToStore]
         }
@@ -13270,9 +13219,12 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
         }
     }
 
-    // asm arity is defined in the word block that follows
+    // asm arity is defined in the word block that follows;
+    // in a naked definition body the asm takes only its
+    // code array, the parameters being classic declarations.
     if (token.type === "asm") {
         const { ins, out } = getAsmSignature(sequence[1]);
+        if (token.nakedBody) return { ins: 1, out: out === "void" ? 0 : 1 };
         return { ins: ins.length, out: out === "void" ? 0 : 1 };
     }
 
@@ -13663,6 +13615,34 @@ function changeTokenTypeOnContext(vocabulary: Vocabulary, token: Token, ast: AST
 function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
 
     let astProgram = groupSequence(filename, program, vocabulary);
+    // The naked directive is only meaningful inside a
+    // function definition body: 'name :[ naked asm [...] ].
+    // Anywhere else it would silently do nothing, so reject
+    // it with a clear error.
+    const checkNakedPlacement = (token: Token, parent: Token | undefined, grandparent: Token | undefined) => {
+        if (token.type === "ref_block" && token.childs.some(child => child.type === "naked")) {
+            for (const child of token.childs) {
+                if (child.type === "asm") child.nakedBody = true;
+            }
+        }
+        if (token.type === "naked") {
+            // A definition body at this stage is a ref_block
+            // either already grouped under its lit_word or
+            // still sitting right after it in the sequence;
+            // an anonymous ref_block is neither.
+            const siblings = grandparent?.childs ?? [];
+            const parentIndex = parent === undefined ? -1 : siblings.indexOf(parent);
+            const inDefinition = parent?.type === "ref_block"
+                && (grandparent?.type === "lit_word"
+                    || siblings[parentIndex - 1]?.type === "lit_word");
+            if (!inDefinition) {
+                logError(token.loc, `'naked' is only allowed in a function definition: 'name :[ naked asm [...] ]`);
+                exit();
+            }
+        }
+        for (const child of token.childs) checkNakedPlacement(child, token, parent);
+    };
+    checkNakedPlacement(astProgram, undefined, undefined);
     groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
     typeCheckBlock(astProgram);
     return astProgram;
@@ -13803,7 +13783,60 @@ function eliminateDeadBranches(ast: Token) {
     }
 }
 
+// Bodies of the live naked definitions, emitted once with
+// the runtime after END_PRG (C64) or at the end of .text
+// (FreeBSD), in definition order. A definition the
+// unused-code elimination removed is not in the program
+// childs anymore, so its body is simply absent: that is the
+// whole DCE mechanism for runtime routines. The body lines
+// are emitted verbatim under the definition name as label;
+// !var/&var interpolation is not supported inside a naked
+// body yet (the body addresses zero-page equates and labels
+// directly, like the runtime routines do).
+function nakedBodiesAsm(prog: Token, target: Target): Assembly {
+    const ret: Assembly = [];
+    for (const child of prog.childs) {
+        if (nakedDefinitionOf(child) === undefined) continue;
+        const asmToken = nakedAsmToken(child);
+        const codeToken = asmToken.childs[0];
+        const lines = codeToken.type === "array_block"
+            ? codeToken.childs.map(t => t.txt)
+            : [codeToken.txt];
+        for (const line of lines) {
+            if (/[!&][A-Za-z_]/.test(line.split(";")[0])) {
+                logError(asmToken.loc, `naked function '${child.txt}': !var/&var interpolation is not supported inside a naked body yet`);
+                exit();
+            }
+        }
+        const codeLines = lines.filter(line => line.trim() !== "" && !line.trim().startsWith(";"));
+        const last = codeLines[codeLines.length - 1]?.trim().toUpperCase() ?? "";
+        const returns = target === "c64"
+            ? /^(RTS|JMP)\b/.test(last)
+            : /^(RET|JMP)\b/.test(last);
+        if (!returns) {
+            logError(asmToken.loc, `naked function '${child.txt}' must end with its own ${target === "c64" ? "RTS" : "ret"}: no fall-through into the next routine`);
+            exit();
+        }
+        ret.push(`; naked function '${child.txt}'`);
+        ret.push(`${child.txt}:`);
+        ret.push(...lines);
+    }
+    return ret;
+}
+
 function checkForUnusedCode(ast: Token) {
+    // Keep a naked definition alive from a reference that is
+    // not a Cazzillo word call: an explicit JSR/JMP name in
+    // asm text, or a compiler codegen root (print/prin/emit/
+    // error emit JSR EMIT / PRINT_INT / PRINT_STRING). The
+    // reference is recorded like any other, inside the same
+    // iterative removal loop, so a reference from a
+    // definition that itself gets removed stops counting on
+    // the next round and the naked body follows it out.
+    const referenceNaked = (context: Context | undefined, name: string, from: Token) => {
+        const def = getWordDefinition(context, name);
+        if (def?.type === "function" && def.naked) def.reference.push(from);
+    };
     const setWordRefInContexts = (token: Token) => {
         if (token.type === "block"
             || token.type === "ref_block"
@@ -13835,6 +13868,58 @@ function checkForUnusedCode(ast: Token) {
                 //     exit();
                 // }
                 if (def) def.reference.push(child);
+            }
+
+            // Compiler roots for the naked print cluster in
+            // lib/runtime.cazz: the codegen for print/prin/
+            // emit/error emits JSR to these labels directly,
+            // with no Cazzillo word call to count. Root
+            // exactly the routines that path can call;
+            // PRINT_INT and PRINT_STRING reach EMIT through
+            // their own JSR, and EMIT reaches SCROLL_UP.
+            if (child.type === "print" || child.type === "prin") {
+                const valueType = child.childs[0]?.out;
+                if (valueType === "number" || valueType === "byte" || valueType === "addr"
+                    || (valueType instanceof Array && valueType[0] === "addr")) {
+                    referenceNaked(child.context, "PRINT_INT", child);
+                } else if (valueType === "string"
+                    || (valueType instanceof Array && valueType[0] === "word")) {
+                    referenceNaked(child.context, "PRINT_STRING", child);
+                } else if (child.type === "prin"
+                    && valueType instanceof Array && valueType[0] === "usertype") {
+                    // Struct prin prints every field by type.
+                    referenceNaked(child.context, "PRINT_INT", child);
+                    referenceNaked(child.context, "PRINT_STRING", child);
+                    referenceNaked(child.context, "EMIT", child);
+                } else {
+                    referenceNaked(child.context, "EMIT", child);
+                }
+            }
+            if (child.type === "emit") {
+                referenceNaked(child.context, "EMIT", child);
+            }
+            if (child.type === "error" && child.childs.length === 1) {
+                // Runtime trap prints the message and location.
+                referenceNaked(child.context, "PRINT_STRING", child);
+            }
+
+            // Explicit JSR/JMP to a naked definition inside
+            // asm text keeps it alive, transitively through
+            // the same iterative removal. A bare name is not
+            // a call and counts for nothing; comment lines
+            // (starting with ';') are not scanned, so a
+            // mention in a comment cannot keep a body alive.
+            if (child.type === "asm") {
+                const codeToken = child.childs[0];
+                const codeLines = codeToken?.type === "array_block"
+                    ? codeToken.childs.map(t => t.txt)
+                    : codeToken?.type === "literal" ? [codeToken.txt] : [];
+                for (const line of codeLines) {
+                    const code = line.split(";")[0];
+                    for (const match of code.matchAll(/\b(?:JSR|JMP)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+                        referenceNaked(child.context, match[1], child);
+                    }
+                }
             }
 
             if (child.type === "word_block" || child.type === "array_block") {
@@ -22750,6 +22835,15 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (ast.type === "foreach") return compileForeach(vocabulary, ast, target);
 
+    // A naked definition emits nothing at the definition
+    // point: no jump over the body, no address stored in a
+    // slot. Live naked bodies are emitted once with the
+    // runtime after END_PRG (see nakedBodiesAsm); a body the
+    // unused-code elimination removed is simply not there.
+    if (nakedDefinitionOf(ast) !== undefined) {
+        return [`; naked definition '${ast.txt}' (body emitted with the runtime)`];
+    }
+
     if (zpRegistersEnabled && target === "c64") {
         if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
         const cmpSwapAsm = compileBlockZpCmpSwap(vocabulary, ast, target);
@@ -23010,6 +23104,10 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
                 const varDef = varDefs[key];
                 if (verboseLogging()) console.log(`${key}  ${varDef.type}`)
                 if (varDef.type === "function") {
+                    // Naked functions have no slot address:
+                    // skipping them also keeps every other
+                    // address exactly where it was.
+                    if (varDef.naked) continue;
                     const size = sizeOfValueType(context, "addr", target, true, 1);
                     for (let i = 0; i < varDef.signatures.length; i++) {
                         if (varDef.signatures[i].address === -1) {
@@ -24184,7 +24282,7 @@ async function main() {
 
     vocabulary = createVocabulary();
     const source = readFile(filename);
-    const program = tokenizer(source, filename, vocabulary);
+    const program = tokenizeProgram(source, filename, vocabulary, Deno.args[0]);
     const astProgram = parse(vocabulary, program, filename);
     eliminateDeadBranches(astProgram);
     checkForUnusedCode(astProgram);
@@ -24384,7 +24482,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         vocabulary = createVocabulary();
         reportProgress({ phase: "tokenizing" });
         const source = readFile(filename);
-        const program = tokenizer(source, filename, vocabulary);
+        const program = tokenizeProgram(source, filename, vocabulary, target);
         reportProgress({ phase: "parsing", tokens: program.length, macrosExpanded: 0 });
         const astProgram = parse(vocabulary, program, filename);
         reportProgress({ phase: "checking", macrosExpanded: macroExpansionIndex });

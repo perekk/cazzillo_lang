@@ -11,7 +11,7 @@
 import { compileCazzillo } from "../cazz.ts";
 
 const files: Record<string, string> = {};
-for (const name of ["core", "std", "c64", "ansi", "freebsd"]) {
+for (const name of ["core", "std", "c64", "ansi", "freebsd", "runtime"]) {
     files[`/lib/${name}.cazz`] = await Deno.readTextFile(
         new URL(`../lib/${name}.cazz`, import.meta.url),
     );
