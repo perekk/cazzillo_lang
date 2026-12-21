@@ -707,5 +707,17 @@
     "source": "examples/122_C64_zp_group_countdown.cazz",
     "zpRegisters": false,
     "expectScreen": ["630", "7", "150", "3", "0", "10", "1430", "11", "160", "5", "1080", "11"]
+  },
+  {
+    "name": "123-zp-cmp-swap",
+    "source": "examples/123_C64_zp_cmp_swap.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["32380", "0", "65535", "15330", "65535", "0", "529", "0", "250", "28710", "0", "65535", "65535", "65535", "0"]
+  },
+  {
+    "name": "123-classic-stack-cmp-swap",
+    "source": "examples/123_C64_zp_cmp_swap.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["32380", "0", "65535", "15330", "65535", "0", "529", "0", "250", "28710", "0", "65535", "65535", "65535", "0"]
   }
 ]

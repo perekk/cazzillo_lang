@@ -14084,7 +14084,8 @@ function analyzeZpByteRanges(ast: Token) {
         }
         if (token.type === "word" && token.childs.length === 0) {
             const def = zpValueDef(token);
-            if (def !== undefined && (def.internalType === "byte" || def.internalType === "bool")) {
+            if (def !== undefined && (def.internalType === "byte" || def.internalType === "bool"
+                || def.internalType === "number")) {
                 const reads = zpScalarReads.get(def.token) ?? [];
                 reads.push(token);
                 zpScalarReads.set(def.token, reads);
@@ -16528,6 +16529,308 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
     ];
 }
 
+// Compare-swap idiom on adjacent elements, inside a counted
+// loop where the sequential element pointer is already active
+// (unrolled copies and the sequential remainder):
+//
+//   x: a at j
+//   y: a at [j + 1]
+//   if x > y [change a j y  change a [j + 1] x]
+//
+// and the mirror/relational variants (assignments in either
+// order, condition operands in either order, any of > >= < <=,
+// the two changes in either order). The plain form loads both
+// elements into the x/y slots, subtracts to compare, then
+// stores both slots back crossed. The idiom interleaves load
+// and compare the way Oscar64 does: the high byte of the left
+// element goes to its slot, the high byte of the right element
+// is compared in the accumulator before either low byte is
+// loaded, so a high-byte decision never touches the lows; on
+// equal highs the left low goes to its slot and the right low
+// is compared in the accumulator, still live for the swap
+// store. The right element is never materialised in its slot
+// and the left low is only loaded when the highs tie, so x/y
+// must be dead outside the pattern: every read of either
+// variable in the whole program must be a read of a
+// compare-swap pattern (this one, or another whose shape
+// checks out in the current sequential context). That is the
+// same whole-program reads proof the derived-pointer fusion
+// uses. Byte elements take the one-byte form of the same
+// sequence. Equality conditions, a body other than the two
+// crossed changes, non-adjacent or non-sequential accesses and
+// variables read elsewhere keep the plain form.
+type ZpCmpSwap = {
+    pointer: string, offset: number, elementSize: number,
+    leftAddress: number, rightAddress: number,
+    relation: TokenType, readTokens: Set<Token>,
+    leftDef: Token, rightDef: Token,
+};
+
+function zpCmpSwapShape(statements: Token[], i: number): ZpCmpSwap | undefined {
+    if (i + 2 >= statements.length) return undefined;
+    const assign = [statements[i], statements[i + 1]];
+    const ifStatement = statements[i + 2];
+    if (ifStatement.type !== "if" || ifStatement.childs.length !== 2) return undefined;
+    type Side = {
+        varToken: Token, def: Token, address: number,
+        at: Token, offset: number,
+    };
+    const sides: Side[] = [];
+    let arrayAddress: number | undefined;
+    let elementSize: number | undefined;
+    let pointer: string | undefined;
+    for (const statement of assign) {
+        if (statement.type !== "set_word" || statement.childs.length !== 1) return undefined;
+        const variable = zpScalarVariable(statement);
+        const def = zpValueDef(statement);
+        if (variable === undefined || def === undefined) return undefined;
+        // The variable slots must not alias the cache slots,
+        // the loop index slot or each other.
+        if (variable.address + variable.size > 0xa3 && variable.address <= 0xaa) return undefined;
+        if (zpSeqIndexInc !== undefined && variable.address === zpSeqIndexInc.address) return undefined;
+        if (zpXIndex !== undefined && variable.address === zpXIndex.address) return undefined;
+        const at = zpUnwrapExpr(statement.childs[0]);
+        if (at.type !== "at" || at.childs.length !== 2) return undefined;
+        const array = zpArrayVariable(at.childs[0]);
+        if (array === undefined) return undefined;
+        if (variable.size !== array.elementSize) return undefined;
+        const seqAccess = zpSeqArrayAccess(at);
+        if (seqAccess === undefined) return undefined;
+        if (arrayAddress === undefined) {
+            arrayAddress = array.address;
+            elementSize = array.elementSize;
+            pointer = seqAccess.seq.pointer;
+        } else if (array.address !== arrayAddress
+            || seqAccess.seq.pointer !== pointer) return undefined;
+        // Variable slot disjoint from the array slot.
+        if (variable.address < array.address + 4
+            && array.address < variable.address + variable.size) return undefined;
+        sides.push({
+            varToken: statement, def: def.token,
+            address: variable.address, at, offset: seqAccess.offset,
+        });
+    }
+    if (sides[0].def === sides[1].def) return undefined;
+    if (Math.abs(sides[0].address - sides[1].address) < elementSize!) return undefined;
+    const left = sides[0].offset < sides[1].offset ? sides[0] : sides[1];
+    const right = left === sides[0] ? sides[1] : sides[0];
+    if (right.offset !== left.offset + elementSize!) return undefined;
+    if (right.offset + elementSize! - 1 > 255) return undefined;
+    const condition = zpUnwrapExpr(ifStatement.childs[0]);
+    if (condition.childs.length !== 2) return undefined;
+    if (condition.type !== "gt" && condition.type !== "gteq"
+        && condition.type !== "lt" && condition.type !== "lteq") return undefined;
+    const operandDefs = condition.childs.map((operand) => {
+        const token = zpUnwrapExpr(operand);
+        return token.type === "word" && token.childs.length === 0
+            ? zpValueDef(token)?.token : undefined;
+    });
+    let relation: TokenType;
+    if (operandDefs[0] === left.def && operandDefs[1] === right.def) {
+        relation = condition.type;
+    } else if (operandDefs[0] === right.def && operandDefs[1] === left.def) {
+        relation = condition.type === "gt" ? "lt"
+            : condition.type === "lt" ? "gt"
+            : condition.type === "gteq" ? "lteq" : "gteq";
+    } else return undefined;
+    const body = ifStatement.childs[1];
+    if (body.type !== "block" || body.childs.length !== 2) return undefined;
+    const readTokens = new Set<Token>();
+    for (const operand of condition.childs) readTokens.add(zpUnwrapExpr(operand));
+    const written = new Set<number>();
+    for (const change of body.childs) {
+        if (change.type !== "change" || change.childs.length !== 3) return undefined;
+        const array = zpArrayVariable(change.childs[0]);
+        if (array === undefined || array.address !== arrayAddress) return undefined;
+        const seqAccess = zpSeqArrayAccess(change);
+        if (seqAccess === undefined || seqAccess.seq.pointer !== pointer) return undefined;
+        const value = zpUnwrapExpr(change.childs[2]);
+        if (value.type !== "word" || value.childs.length !== 0) return undefined;
+        const valueDef = zpValueDef(value)?.token;
+        // Each element is written with the other element's
+        // variable: the crossed store that makes it a swap.
+        if (seqAccess.offset === left.offset && valueDef === right.def) {
+            written.add(left.offset);
+        } else if (seqAccess.offset === right.offset && valueDef === left.def) {
+            written.add(right.offset);
+        } else return undefined;
+        readTokens.add(value);
+    }
+    if (written.size !== 2) return undefined;
+    return {
+        pointer: pointer!, offset: left.offset, elementSize: elementSize!,
+        leftAddress: left.address, rightAddress: right.address,
+        relation, readTokens, leftDef: left.def, rightDef: right.def,
+    };
+}
+
+// A read of x/y outside this pattern is only harmless when it
+// belongs to another compare-swap pattern whose shape checks
+// out here (same sequential context): that pattern assigns
+// the variables before reading them and does not need their
+// slots materialised either.
+function zpCmpSwapReadOk(read: Token): boolean {
+    let ifStatement: Token | undefined;
+    if (read.parent !== undefined
+        && (read.parent.type === "gt" || read.parent.type === "gteq"
+            || read.parent.type === "lt" || read.parent.type === "lteq")) {
+        ifStatement = read.parent.parent;
+    } else if (read.parent?.type === "change") {
+        ifStatement = read.parent.parent?.parent;
+    }
+    if (ifStatement?.type !== "if") return false;
+    const block = ifStatement.parent;
+    if (block === undefined) return false;
+    const index = block.childs.indexOf(ifStatement);
+    if (index < 2) return false;
+    const shape = zpCmpSwapShape(block.childs, index - 2);
+    return shape !== undefined && shape.readTokens.has(read);
+}
+
+function zpCmpSwapPlan(statements: Token[], i: number): ZpCmpSwap | undefined {
+    const shape = zpCmpSwapShape(statements, i);
+    if (shape === undefined) return undefined;
+    for (const def of [shape.leftDef, shape.rightDef]) {
+        const reads = zpScalarReads.get(def) ?? [];
+        if (!reads.every((read) => shape.readTokens.has(read)
+            || zpCmpSwapReadOk(read))) return undefined;
+    }
+    return shape;
+}
+
+function zpCmpSwapAsm(plan: ZpCmpSwap): Assembly {
+    const { pointer, offset: o, relation } = plan;
+    const id = zpLabelIndex++;
+    const done = `zp_cmpswap_done_${id}`;
+    const swapLow = `zp_cmpswap_swap_${id}`;
+    const swapHigh = `zp_cmpswap_swaphi_${id}`;
+    const comment = `; zp: compare-swap adjacent elements at (${pointer})+${o}, relation ${relation}, right element compared in accumulator, no 16-bit stack`;
+    if (plan.elementSize === 1) {
+        // A = right, CMP left: carry clear means left > right,
+        // zero means equal, carry set and nonzero left < right.
+        const branches: Assembly =
+            relation === "gt" ? [`BCS ${done}`]
+            : relation === "gteq" ? [`BCC ${swapLow}`, `BEQ ${swapLow}`, `JMP ${done}`]
+            : relation === "lt" ? [`BCC ${done}`, `BEQ ${done}`]
+            : [`BCC ${done}`];
+        return [
+            comment,
+            `LDY #${o}`,
+            `LDA (${pointer}),Y`,
+            `STA ${plan.leftAddress}`,
+            `LDY #${o + 1}`,
+            `LDA (${pointer}),Y`,
+            `CMP ${plan.leftAddress}`,
+            ...branches,
+            `${swapLow}:`,
+            "DEY",
+            `STA (${pointer}),Y`,
+            "INY",
+            `LDA ${plan.leftAddress}`,
+            `STA (${pointer}),Y`,
+            `${done}:`,
+        ];
+    }
+    // High bytes first: A = right high, CMP left high. Carry
+    // clear means left > right, nonzero means left < right,
+    // zero falls into the low-byte compare with A = right low
+    // against the left low slot.
+    const highBranches: Assembly =
+        relation === "gt" || relation === "gteq"
+            ? [`BCC ${swapHigh}`, `BNE ${done}`]
+            : [`BCC ${done}`, `BNE ${swapHigh}`];
+    const lowBranches: Assembly =
+        relation === "gt" ? [`BCS ${done}`]
+        : relation === "gteq" ? [`BCC ${swapLow}`, `BEQ ${swapLow}`, `JMP ${done}`]
+        : relation === "lt" ? [`BCC ${done}`, `BEQ ${done}`]
+        : [`BCC ${done}`];
+    return [
+        comment,
+        `LDY #${o + 1}`,
+        `LDA (${pointer}),Y`,
+        `STA ${plan.leftAddress + 1}`,
+        `LDY #${o + 3}`,
+        `LDA (${pointer}),Y`,
+        `CMP ${plan.leftAddress + 1}`,
+        ...highBranches,
+        `LDY #${o}`,
+        `LDA (${pointer}),Y`,
+        `STA ${plan.leftAddress}`,
+        `LDY #${o + 2}`,
+        `LDA (${pointer}),Y`,
+        `CMP ${plan.leftAddress}`,
+        ...lowBranches,
+        // Swap decided on the low bytes: A = right low,
+        // Y = o+2. The right high is reloaded from memory.
+        `${swapLow}:`,
+        "DEY",
+        "DEY",
+        `STA (${pointer}),Y`,
+        `LDY #${o + 3}`,
+        `LDA (${pointer}),Y`,
+        `LDY #${o + 1}`,
+        `STA (${pointer}),Y`,
+        `LDY #${o + 2}`,
+        `LDA ${plan.leftAddress}`,
+        `STA (${pointer}),Y`,
+        "INY",
+        `LDA ${plan.leftAddress + 1}`,
+        `STA (${pointer}),Y`,
+        `JMP ${done}`,
+        // Swap decided on the high bytes: A = right high,
+        // Y = o+3, low bytes not loaded yet. Park the right
+        // high in its (dead) slot, save the left low before
+        // overwriting it, then store crossed.
+        `${swapHigh}:`,
+        `STA ${plan.rightAddress + 1}`,
+        `LDY #${o}`,
+        `LDA (${pointer}),Y`,
+        `STA ${plan.leftAddress}`,
+        `LDY #${o + 2}`,
+        `LDA (${pointer}),Y`,
+        `LDY #${o}`,
+        `STA (${pointer}),Y`,
+        "INY",
+        `LDA ${plan.rightAddress + 1}`,
+        `STA (${pointer}),Y`,
+        "INY",
+        `LDA ${plan.leftAddress}`,
+        `STA (${pointer}),Y`,
+        "INY",
+        `LDA ${plan.leftAddress + 1}`,
+        `STA (${pointer}),Y`,
+        `${done}:`,
+    ];
+}
+
+// A statement block containing a compare-swap pattern: the
+// three pattern statements compile to the idiom, everything
+// else through the normal machinery. Blocks without a pattern
+// keep the generic compilation untouched.
+function compileBlockZpCmpSwap(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
+    if (ast.type !== "block") return undefined;
+    const plans = new Map<number, ZpCmpSwap>();
+    for (let i = 0; i + 2 < ast.childs.length; i++) {
+        const plan = zpCmpSwapPlan(ast.childs, i);
+        if (plan !== undefined) {
+            plans.set(i, plan);
+            i += 2;
+        }
+    }
+    if (plans.size === 0) return undefined;
+    const ret: Assembly = [];
+    for (let i = 0; i < ast.childs.length; i++) {
+        const plan = plans.get(i);
+        if (plan !== undefined) {
+            ret.push(...zpCmpSwapAsm(plan));
+            i += 2;
+        } else {
+            ret.push(...compile(vocabulary, ast.childs[i], target));
+        }
+    }
+    return ret;
+}
+
 // poke address value: same shape as change. The value (usually
 // cast to byte with !<) goes into R0, the address into R1 and
 // then through the TOS pointer. This is the plasma inner loop's
@@ -18536,6 +18839,8 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (zpRegistersEnabled && target === "c64") {
         if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
+        const cmpSwapAsm = compileBlockZpCmpSwap(vocabulary, ast, target);
+        if (cmpSwapAsm !== undefined) return cmpSwapAsm;
         const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIncZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
     }

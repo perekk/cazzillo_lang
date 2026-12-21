@@ -1,0 +1,164 @@
+; Zero-page register backend: compare-swap idiom on adjacent
+; elements. Inside a counted loop with the sequential element
+; pointer active, x: a at j / y: a at [j + 1] / if x > y
+; [change a j y  change a [j + 1] x] compiles interleaved:
+; the right element's high byte is compared in the accumulator
+; before either low byte loads, the right low is compared in
+; the accumulator and stays live for the swap store, and the
+; right element is never materialised in its slot. Mirror and
+; relational variants (assignments and changes in either
+; order, > >= < <=) take the same form; byte elements take
+; the one-byte form. The variables must be dead outside the
+; pattern: reading x after the if, or y after the loop, keeps
+; the plain form with the slots materialised as usual.
+; Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/123_C64_zp_cmp_swap.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab array 12 Number
+'i 0
+'j 0 !<
+'pass 0 !<
+'limit 0 !<
+'x 0
+'y 0
+'a1 0
+'b1 0
+'p 0
+'q 0
+'sum 0
+'chk 0
+
+; ascending bubble sort, values crossing byte boundaries,
+; equal neighbours, 0 and 65535
+change tab 0 300
+change tab 1 5
+change tab 2 700
+change tab 3 700
+change tab 4 42
+change tab 5 900
+change tab 6 1
+change tab 7 256
+change tab 8 255
+change tab 9 65535
+change tab 10 0
+change tab 11 512
+pass: 0 !<
+while pass < [11 !<] [
+  limit: 11 - pass
+  j: 0 !<
+  while j < limit [
+    x: tab at j
+    y: tab at [j + 1]
+    if x > y [
+      change tab j y
+      change tab [j + 1] x
+    ]
+    inc j
+  ]
+  inc pass
+]
+chk: 0
+foreach tab 'idx' 'v' [
+  chk: chk + [[idx + 1] * v]
+]
+print chk
+print tab at [0 !<]
+print tab at [11 !<]
+
+; descending, assignments in reverse order, condition
+; operands swapped relative to the elements
+pass: 0 !<
+while pass < [11 !<] [
+  limit: 11 - pass
+  j: 0 !<
+  while j < limit [
+    b1: tab at [j + 1]
+    a1: tab at j
+    if b1 > a1 [
+      change tab [j + 1] a1
+      change tab j b1
+    ]
+    inc j
+  ]
+  inc pass
+]
+chk: 0
+foreach tab 'idx' 'v' [
+  chk: chk + [[idx + 1] * v]
+]
+print chk
+print tab at [0 !<]
+print tab at [11 !<]
+
+; byte elements, >= swaps equal neighbours too
+'btab byte-array '[9 3 7 3 250 0 128 64 64 1]
+'bx 0 !<
+'by 0 !<
+pass: 0 !<
+while pass < [9 !<] [
+  limit: 9 - pass
+  j: 0 !<
+  while j < limit [
+    bx: btab at j
+    by: btab at [j + 1]
+    if bx >= by [
+      change btab j by
+      change btab [j + 1] bx
+    ]
+    inc j
+  ]
+  inc pass
+]
+sum: 0
+forval btab 'v' '[sum: sum + v !n]
+print sum
+print btab at [0 !<]
+print btab at [9 !<]
+
+; x read after the if: plain form, x materialised every
+; iteration, sum accumulates the left element before swap
+'cx 0
+'cy 0
+sum: 0
+pass: 0 !<
+while pass < [11 !<] [
+  limit: 11 - pass
+  j: 0 !<
+  while j < limit [
+    cx: tab at j
+    cy: tab at [j + 1]
+    if cx > cy [
+      change tab j cy
+      change tab [j + 1] cx
+    ]
+    sum: sum + cx
+    inc j
+  ]
+  inc pass
+]
+print sum
+print tab at [0 !<]
+print tab at [11 !<]
+
+; q read after the loop: plain form, q holds the last right
+; element of the final pass
+pass: 0 !<
+while pass < [11 !<] [
+  limit: 11 - pass
+  j: 0 !<
+  while j < limit [
+    p: tab at j
+    q: tab at [j + 1]
+    if p <= q [
+      change tab j q
+      change tab [j + 1] p
+    ]
+    inc j
+  ]
+  inc pass
+]
+print q
+print tab at [0 !<]
+print tab at [11 !<]
