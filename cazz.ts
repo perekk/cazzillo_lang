@@ -20871,6 +20871,34 @@ function zpAsmUpperBoundBytes(asm: Assembly): number | undefined {
     return total;
 }
 
+// Tail test for a zp foreach cursor loop: cursor < end,
+// branching straight back to the body label when the segment
+// from the body label to the end of the second BCC provably
+// fits the 6502 branch range. The test itself is 14 bytes, so
+// a segment of at most 114 bytes keeps that branch offset at
+// -128 or above, exactly as in the strided loop test. Returns
+// undefined when the range is not provable: the caller keeps
+// the head test plus JMP start form, correct at any size.
+// Moving the test to the tail saves the JMP start on every
+// iteration; the entry test still runs once before the body.
+function zpCursorTailTestAsm(pointer: string, end: number,
+    bodyLabel: string, doneLabel: string,
+    segment: Assembly): Assembly | undefined {
+    const segmentBound = zpAsmUpperBoundBytes(segment);
+    if (segmentBound === undefined || segmentBound > 114) return undefined;
+    return [
+        `; zp: foreach cursor tail test, direct branch back (segment at most ${segmentBound} bytes)`,
+        `LDA ${pointer}+1`,
+        `CMP ${end + 1}`,
+        `BCC ${bodyLabel}`,
+        `BNE ${doneLabel}`,
+        `LDA ${pointer}`,
+        `CMP ${end}`,
+        `BCC ${bodyLabel}`,
+        `${doneLabel}:`,
+    ];
+}
+
 // Whether an asm fragment can clobber X: an X mnemonic, an
 // ,X addressing mode, or a call (runtime routines are not
 // X-preserving by contract here). Comments are stripped;
@@ -22704,6 +22732,40 @@ function compileForeachDualZp(vocabulary: Vocabulary, ast: Token,
     if (!plan.indexDead) {
         ret.push("LDA #0", `STA ${hiddenIndex}`, `STA ${hiddenIndex + 1}`);
     }
+    const segment: Assembly = [];
+    if (!plan.indexDead) {
+        segment.push(
+            `LDA ${hiddenIndex}`,
+            `STA ${plan.indexDef.address}`,
+            `LDA ${hiddenIndex + 1}`,
+            `STA ${plan.indexDef.address + 1}`,
+        );
+    }
+    if (plan.valueDef !== undefined) {
+        for (let offset = 0; offset < plan.elementSize; offset++) {
+            segment.push(
+                `LDY #${offset}`,
+                `LDA (${pointer}),Y`,
+                `STA ${plan.valueDef.address + offset}`,
+            );
+        }
+    }
+    segment.push(...bodyAsm);
+    segment.push(...advance(pointer, plan.elementSize));
+    for (const seq of plan.seqArrays) {
+        segment.push(...advance(seq.pointer, seq.elementSize));
+    }
+    if (!plan.indexDead) {
+        const indexDone = `foreach_index_${id}`;
+        segment.push(
+            `INC ${hiddenIndex}`,
+            `BNE ${indexDone}`,
+            `INC ${hiddenIndex + 1}`,
+            `${indexDone}:`,
+        );
+    }
+    const tailTest = zpCursorTailTestAsm(pointer, end, bodyLabel,
+        `foreach_tail_done_${id}`, segment);
     ret.push(
         `${start}:`,
         `LDA ${pointer}+1`,
@@ -22716,39 +22778,10 @@ function compileForeachDualZp(vocabulary: Vocabulary, ast: Token,
         `${trampoline}:`,
         `JMP ${endLabel}`,
         `${bodyLabel}:`,
+        ...segment,
+        ...(tailTest ?? [`JMP ${start}`]),
+        `${endLabel}:`,
     );
-    if (!plan.indexDead) {
-        ret.push(
-            `LDA ${hiddenIndex}`,
-            `STA ${plan.indexDef.address}`,
-            `LDA ${hiddenIndex + 1}`,
-            `STA ${plan.indexDef.address + 1}`,
-        );
-    }
-    if (plan.valueDef !== undefined) {
-        for (let offset = 0; offset < plan.elementSize; offset++) {
-            ret.push(
-                `LDY #${offset}`,
-                `LDA (${pointer}),Y`,
-                `STA ${plan.valueDef.address + offset}`,
-            );
-        }
-    }
-    ret.push(...bodyAsm);
-    ret.push(...advance(pointer, plan.elementSize));
-    for (const seq of plan.seqArrays) {
-        ret.push(...advance(seq.pointer, seq.elementSize));
-    }
-    if (!plan.indexDead) {
-        const indexDone = `foreach_index_${id}`;
-        ret.push(
-            `INC ${hiddenIndex}`,
-            `BNE ${indexDone}`,
-            `INC ${hiddenIndex + 1}`,
-            `${indexDone}:`,
-        );
-    }
-    ret.push(`JMP ${start}`, `${endLabel}:`);
     return ret;
 }
 
@@ -22968,6 +23001,58 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
     if (indexDef !== undefined) {
         ret.push("LDA #0", `STA ${hiddenIndex}`, `STA ${hiddenIndex + 1}`);
     }
+    const segment: Assembly = [];
+    if (indexDef !== undefined) {
+        segment.push(
+            `LDA ${hiddenIndex}`,
+            `STA ${indexDef.address}`,
+            `LDA ${hiddenIndex + 1}`,
+            `STA ${indexDef.address + 1}`,
+        );
+    }
+    if (valueDef !== undefined) {
+        for (let offset = 0; offset < elementSize; offset++) {
+            segment.push(
+                `LDY #${offset}`,
+                `LDA (${pointer}),Y`,
+                `STA ${valueDef.address + offset}`,
+            );
+        }
+    }
+    zpBaseCacheSlotsUsed++;
+    segment.push(...compile(vocabulary, body, target));
+    zpBaseCacheSlotsUsed--;
+    if (elementSize === 1) {
+        const advanceDone = `foreach_advance_${id}`;
+        segment.push(
+            `INC ${pointer}`,
+            `BNE ${advanceDone}`,
+            `INC ${pointer}+1`,
+            `${advanceDone}:`,
+        );
+    } else {
+        const advanceDone = `foreach_advance_${id}`;
+        segment.push(
+            "CLC",
+            `LDA ${pointer}`,
+            `ADC #${elementSize}`,
+            `STA ${pointer}`,
+            `BCC ${advanceDone}`,
+            `INC ${pointer}+1`,
+            `${advanceDone}:`,
+        );
+    }
+    if (indexDef !== undefined) {
+        const indexDone = `foreach_index_${id}`;
+        segment.push(
+            `INC ${hiddenIndex}`,
+            `BNE ${indexDone}`,
+            `INC ${hiddenIndex + 1}`,
+            `${indexDone}:`,
+        );
+    }
+    const tailTest = zpCursorTailTestAsm(pointer, end, bodyLabel,
+        `foreach_tail_done_${id}`, segment);
     ret.push(
         `${start}:`,
         `LDA ${pointer}+1`,
@@ -22980,57 +23065,10 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
         `${trampoline}:`,
         `JMP ${endLabel}`,
         `${bodyLabel}:`,
+        ...segment,
+        ...(tailTest ?? [`JMP ${start}`]),
+        `${endLabel}:`,
     );
-    if (indexDef !== undefined) {
-        ret.push(
-            `LDA ${hiddenIndex}`,
-            `STA ${indexDef.address}`,
-            `LDA ${hiddenIndex + 1}`,
-            `STA ${indexDef.address + 1}`,
-        );
-    }
-    if (valueDef !== undefined) {
-        for (let offset = 0; offset < elementSize; offset++) {
-            ret.push(
-                `LDY #${offset}`,
-                `LDA (${pointer}),Y`,
-                `STA ${valueDef.address + offset}`,
-            );
-        }
-    }
-    zpBaseCacheSlotsUsed++;
-    ret.push(...compile(vocabulary, body, target));
-    zpBaseCacheSlotsUsed--;
-    if (elementSize === 1) {
-        const advanceDone = `foreach_advance_${id}`;
-        ret.push(
-            `INC ${pointer}`,
-            `BNE ${advanceDone}`,
-            `INC ${pointer}+1`,
-            `${advanceDone}:`,
-        );
-    } else {
-        const advanceDone = `foreach_advance_${id}`;
-        ret.push(
-            "CLC",
-            `LDA ${pointer}`,
-            `ADC #${elementSize}`,
-            `STA ${pointer}`,
-            `BCC ${advanceDone}`,
-            `INC ${pointer}+1`,
-            `${advanceDone}:`,
-        );
-    }
-    if (indexDef !== undefined) {
-        const indexDone = `foreach_index_${id}`;
-        ret.push(
-            `INC ${hiddenIndex}`,
-            `BNE ${indexDone}`,
-            `INC ${hiddenIndex + 1}`,
-            `${indexDone}:`,
-        );
-    }
-    ret.push(`JMP ${start}`, `${endLabel}:`);
     return ret;
 }
 

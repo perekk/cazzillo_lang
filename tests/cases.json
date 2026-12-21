@@ -1067,5 +1067,17 @@
     "source": "examples/152_C64_zp_logic_branch.cazz",
     "zpRegisters": false,
     "expectScreen": ["45 10", "111", "222", "6", "333", "444", "33 9", "100", "7", "DONE"]
+    },
+  {
+    "name": "153-zp-foreach-cursor-tail",
+    "source": "examples/153_C64_zp_foreach_cursor_tail.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["19900", "19900", "0 199 19900", "3675", "4000", "7", "DONE"]
+  },
+  {
+    "name": "153-classic-stack-foreach-cursor-tail",
+    "source": "examples/153_C64_zp_foreach_cursor_tail.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["19900", "19900", "0 199 19900", "3675", "4000", "7", "DONE"]
   }
 ]
