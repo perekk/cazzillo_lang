@@ -19858,6 +19858,144 @@ function zpStridedPlan(ast: Token): ZpStridedPlan | undefined {
     };
 }
 
+// Conservative upper bound, in bytes, of the machine code an
+// Assembly fragment assembles to, or undefined when any line is
+// not provably bounded (unknown mnemonic or directive, org,
+// macro invocation). Used to prove a backward branch reaches
+// its target: the bound must never undercount, so unknown
+// symbol operands count as absolute (3 bytes), parenthesised
+// operands count 3 even when (zp),Y assembles to 2, and the
+// later peephole pass only ever shrinks code (it comments
+// instructions out or turns LDY zp into TAY), never grows it.
+// Comments and labels emit nothing; equates emit nothing.
+const ZP_6502_MNEMONICS = new Set([
+    "ADC", "AND", "ASL", "BCC", "BCS", "BEQ", "BIT", "BMI", "BNE",
+    "BPL", "BRK", "BVC", "BVS", "CLC", "CLD", "CLI", "CLV", "CMP",
+    "CPX", "CPY", "DEC", "DEX", "DEY", "EOR", "INC", "INX", "INY",
+    "JMP", "JSR", "LDA", "LDX", "LDY", "LSR", "NOP", "ORA", "PHA",
+    "PHP", "PLA", "PLP", "ROL", "ROR", "RTI", "RTS", "SBC", "SEC",
+    "SED", "SEI", "STA", "STX", "STY", "TAX", "TAY", "TSX", "TXA",
+    "TXS", "TYA",
+]);
+const ZP_BRANCH_MNEMONICS = new Set([
+    "BCC", "BCS", "BEQ", "BMI", "BNE", "BPL", "BVC", "BVS",
+]);
+// Zero-page equates from ZP_EQU_DEFINITIONS (plus the R/ZPC
+// families): operands naming these assemble to 2 bytes.
+const ZP_KNOWN_ZP_SYMBOLS = new Set([
+    "HEAPADD", "LEN", "SAVE_X", "SAVE_Y", "CURX", "CURY", "CURSOR",
+    "HEAPTOP", "CTX_SP16", "AUX", "SP16", "STACKACCESS", "STACKBASE",
+    "TOS", "NOS",
+]);
+function zpAsmUpperBoundBytes(asm: Assembly): number | undefined {
+    let total = 0;
+    for (const rawLine of asm) {
+        // Strip a trailing comment, respecting quoted strings.
+        let line = "";
+        let inQuote = false;
+        for (let i = 0; i < rawLine.length; i++) {
+            const ch = rawLine[i];
+            if (ch === '"') inQuote = !inQuote;
+            if (ch === ";" && !inQuote) break;
+            line += ch;
+        }
+        line = line.trim();
+        if (line === "") continue;
+        // A label, alone or before an instruction on the line.
+        const label = line.match(/^\.?[A-Za-z_][\w.]*:\s*/);
+        if (label !== null) {
+            line = line.slice(label[0].length).trim();
+            if (line === "") continue;
+        }
+        if (line.startsWith("*")) return undefined; // org: PC moves
+        // An equate emits nothing.
+        if (/^[A-Za-z_][\w.]*\s*=/.test(line)) continue;
+        if (line.startsWith(".")) {
+            const directive = line.match(/^\.(\w+)\s*(.*)$/);
+            if (directive === null) return undefined;
+            const name = directive[1].toLowerCase();
+            const rest = directive[2].trim();
+            if (name === "byte" || name === "db" || name === "word"
+                || name === "dw") {
+                if (rest === "") return undefined;
+                // Count comma-separated items outside quotes;
+                // a quoted item in .byte counts its characters.
+                let items = 0;
+                let quoted = false;
+                let itemQuoted = false;
+                for (let i = 0; i < rest.length; i++) {
+                    const ch = rest[i];
+                    if (ch === '"') {
+                        quoted = !quoted;
+                        itemQuoted = true;
+                    } else if (quoted) {
+                        items++;
+                    } else if (ch === "," && !itemQuoted) {
+                        items++;
+                    } else if (ch === ",") {
+                        itemQuoted = false;
+                    }
+                }
+                if (quoted) return undefined;
+                if (!itemQuoted) items++;
+                total += items * (name === "word" || name === "dw" ? 2 : 1);
+                continue;
+            }
+            if (name === "text" || name === "asc" || name === "ascii") {
+                const quoted = rest.match(/^"([^"]*)"$/);
+                if (quoted === null) return undefined;
+                total += quoted[1].length;
+                continue;
+            }
+            if (name === "fill" || name === "ds") {
+                const count = rest.match(/^(\d+|\$[0-9a-fA-F]+)\b/);
+                if (count === null) return undefined;
+                total += count[1].startsWith("$")
+                    ? parseInt(count[1].slice(1), 16)
+                    : parseInt(count[1], 10);
+                continue;
+            }
+            return undefined;
+        }
+        const instruction = line.match(/^([A-Za-z]{3})\b\s*(.*)$/);
+        if (instruction === null) return undefined;
+        const mnemonic = instruction[1].toUpperCase();
+        if (!ZP_6502_MNEMONICS.has(mnemonic)) return undefined;
+        const operand = instruction[2].trim();
+        if (operand === "" || operand === "A") {
+            total += 1;
+        } else if (operand.startsWith("#") || ZP_BRANCH_MNEMONICS.has(mnemonic)) {
+            total += 2;
+        } else if (mnemonic === "JMP" || mnemonic === "JSR"
+            || operand.includes("(")) {
+            total += 3;
+        } else {
+            const bare = operand.replace(/,\s*[XY]$/i, "").trim();
+            const numeric = bare.match(
+                /^(\$[0-9a-fA-F]+|%[01]+|\d+)(\s*([+-])\s*(\$[0-9a-fA-F]+|\d+))?$/);
+            if (numeric !== null) {
+                const parse = (text: string) => text.startsWith("$")
+                    ? parseInt(text.slice(1), 16)
+                    : text.startsWith("%")
+                        ? parseInt(text.slice(1), 2)
+                        : parseInt(text, 10);
+                let value = parse(numeric[1]);
+                if (numeric[4] !== undefined) {
+                    value += (numeric[3] === "-" ? -1 : 1) * parse(numeric[4]);
+                }
+                total += value >= 0 && value <= 255 ? 2 : 3;
+            } else {
+                const symbol = bare.match(/^([A-Za-z_][\w.]*)(\+1)?$/);
+                total += symbol !== null
+                    && (ZP_KNOWN_ZP_SYMBOLS.has(symbol[1])
+                        || /^R\d+$/.test(symbol[1])
+                        || /^ZPC\d$/.test(symbol[1])) ? 2 : 3;
+            }
+        }
+    }
+    return total;
+}
+
 function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     target: Target): Assembly | undefined {
     const plan = zpStridedPlan(ast);
@@ -19905,6 +20043,18 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     const stepName = plan.stepLiteral !== undefined
         ? `${plan.stepLiteral}` : plan.stepName;
     const first = plan.arrays[0];
+    // Direct backward branch to the body instead of the
+    // BCC/JMP trampoline, when the body provably fits the
+    // 6502 branch range. The tail test below is 14 bytes
+    // from the first body byte to the end of the second
+    // BCC, so a body of at most 114 bytes keeps that
+    // branch offset at -128 or above; the first BCC is
+    // 8 bytes closer. The bound is an upper bound on the
+    // emitted body (see zpAsmUpperBoundBytes), so bodies
+    // near the limit, or with any unbounded line, keep the
+    // trampoline and stay correct at any size.
+    const bodyBound = zpAsmUpperBoundBytes(bodyAsm);
+    const directBranch = bodyBound !== undefined && bodyBound <= 114;
     return [
         `; zp-registers: while ${plan.indexName} < ${boundName} strided by ${stepName}, element pointer${pointers.length > 1 ? "s" : ""} ${pointers.join(", ")} for ${plan.arrays.map((array) => array.name).join(", ")}, end pointer ${endPointer}, plain loop after as no-wrap fallback`,
         `; zp: strided end pointer ${endPointer} = ${first.name} base + ${boundName}, guard against 16-bit wrap of end and end+step`,
@@ -19949,16 +20099,24 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
         ]),
         `${loopBody}:`,
         ...bodyAsm,
-        `; zp: strided loop test ${pointers[0]} < ${endPointer}`,
+        `; zp: strided loop test ${pointers[0]} < ${endPointer}${directBranch ? `, direct branch back (body at most ${bodyBound} bytes)` : `, trampoline back (body ${bodyBound === undefined ? "size unbounded" : `at most ${bodyBound} bytes`}, branch range not provable)`}`,
         `LDA ${pointers[0]}+1`,
         `CMP ${endPointer}+1`,
-        `BCC ${cont}`,
-        `BNE ${finish}`,
-        `LDA ${pointers[0]}`,
-        `CMP ${endPointer}`,
-        `BCS ${finish}`,
-        `${cont}:`,
-        `JMP ${loopBody}`,
+        ...(directBranch ? [
+            `BCC ${loopBody}`,
+            `BNE ${finish}`,
+            `LDA ${pointers[0]}`,
+            `CMP ${endPointer}`,
+            `BCC ${loopBody}`,
+        ] : [
+            `BCC ${cont}`,
+            `BNE ${finish}`,
+            `LDA ${pointers[0]}`,
+            `CMP ${endPointer}`,
+            `BCS ${finish}`,
+            `${cont}:`,
+            `JMP ${loopBody}`,
+        ]),
         `${finish}:`,
         `; zp: strided exit, reconstruct ${plan.indexName} = ${pointers[0]} - ${first.name} base`,
         "SEC",

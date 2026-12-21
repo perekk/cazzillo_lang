@@ -1,0 +1,126 @@
+; Direct backward branch in the strided zp loop test: when
+; the emitted body provably fits the 6502 branch range
+; (upper bound at most 114 bytes, so the second BCC of the
+; tail test offsets at -128 or above), the test branches
+; straight back to the body instead of through the BCC/JMP
+; trampoline, saving the JMP on every iteration. Larger
+; bodies keep the trampoline and stay correct at any size.
+; Covers a small marking body, a body exactly at the
+; 114-byte bound (direct), the same body one term larger
+; at 115 bytes (trampoline), a clearly large body
+; (trampoline), an exact-end exit and zero iterations.
+; The accumulator outputs differ if a branch ever lands
+; mid-body or an iteration is skipped or repeated. Same
+; output classic and --zp-registers; which form each loop
+; takes is visible in the zp listing comments.
+include "lib/c64.cazz"
+
+'a array 1000 Byte
+'m 0
+'p 0
+'s1 0
+'s2 0
+'s3 0
+'s4 0
+
+; small body: direct branch back
+m: 0
+p: 7
+while m < 1000 [
+    change a m 200 !<
+    m: m + p
+]
+prin a at 0
+prin " "
+prin a at 994
+prin " "
+prin a at 7
+prin " "
+print m
+
+; body exactly at the 114-byte bound: direct branch back
+s1: 0
+s2: 0
+s3: 0
+s4: 0
+m: 0
+while m < 1000 [
+    change a m 200 !<
+    s1: s1 + [[a at m] !n] + s2
+    s2: s2 + s1
+    inc s3
+    inc s4
+    m: m + p
+]
+prin s1
+prin " "
+prin s2
+prin " "
+prin s3
+prin " "
+prin s4
+prin " "
+print m
+
+; one term larger, 115-byte bound: trampoline back
+s1: 0
+s2: 0
+s3: 5
+s4: 0
+m: 0
+while m < 1000 [
+    change a m 200 !<
+    s1: s1 + [[a at m] !n] + s2
+    s2: s2 + s1 + s3
+    m: m + p
+]
+prin s1
+prin " "
+prin s2
+prin " "
+prin s3
+prin " "
+print m
+
+; clearly large body: trampoline back
+s1: 0
+s2: 0
+s3: 0
+s4: 0
+m: 0
+while m < 1000 [
+    change a m 200 !<
+    s1: s1 + [[a at m] !n] + s2 + s3 + s4
+    s2: s2 + s1 + s3 + s4
+    s3: s3 + s1 + s2 + s4
+    s4: s4 + s1 + s2 + s3
+    m: m + p
+]
+prin s1
+prin " "
+prin s2
+prin " "
+prin s3
+prin " "
+prin s4
+prin " "
+print m
+
+; exact-end exit: one iteration, index lands on the bound
+m: 996
+p: 4
+while m < 1000 [
+    change a m 200 !<
+    m: m + p
+]
+prin a at 996
+prin " "
+print m
+
+; zero iterations: index slot untouched
+m: 1000
+while m < 1000 [
+    change a m 200 !<
+    m: m + p
+]
+print m

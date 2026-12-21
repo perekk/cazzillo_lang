@@ -923,5 +923,17 @@
     "source": "examples/140_C64_zp_mul_cse.cazz",
     "zpRegisters": false,
     "expectScreen": ["3794", "23", "1200", "1200", "1200", "1201", "1240", "1280", "1280", "11435", "32", "10415", "32", "100", "200"]
+  },
+  {
+    "name": "141-zp-strided-bcc",
+    "source": "examples/141_C64_zp_strided_bcc.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200 200 200 1001", "53560 14848 143 143 1001", "31293 65339 5 1001", "53352 56064 24448 8904 1001", "200 1000", "1000"]
+  },
+  {
+    "name": "141-classic-stack-strided-bcc",
+    "source": "examples/141_C64_zp_strided_bcc.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200 200 200 1001", "53560 14848 143 143 1001", "31293 65339 5 1001", "53352 56064 24448 8904 1001", "200 1000", "1000"]
   }
 ]
