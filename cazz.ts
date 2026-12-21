@@ -15132,26 +15132,42 @@ type ZpForeachValue = {
 let zpForeachValue: ZpForeachValue | undefined;
 
 // Strided pointer strength reduction (see zpStridedPlan):
-// inside a while m < bound whose body accesses byte arrays
-// at m and ends with m: m + step for an invariant step, each
-// array gets a ZPC pointer to element[m], initialised to
-// base+m at entry and advanced by step where the advance
-// statement sits; accesses are LDA/STA (pointer),Y with
-// Y=0. The index slot lags for the whole loop (reads of m
-// outside the accesses exclude the transform) and is
-// reconstructed as pointer-base at exit, so its final value
-// is exact. The loop test compares the first pointer
-// against an end pointer base+bound in another ZPC slot,
-// under a runtime no-wrap guard with a plain-loop fallback.
-let zpStridedAccesses: Map<Token, string> | undefined;
+// inside a while m < bound whose body accesses byte or
+// number arrays at m and ends with m: m + step for an
+// invariant step, each array gets a ZPC pointer to
+// element[m], initialised to base+size*m at entry and
+// advanced by size*step where the advance statement sits;
+// accesses are LDA/STA (pointer),Y with Y=0 for the low
+// byte and Y=1 for a number element's high byte. The index
+// slot lags for the whole loop (reads of m outside the
+// accesses exclude the transform) and is reconstructed as
+// (pointer-base)/size at exit, so its final value is exact.
+// The loop test compares the first pointer against an end
+// pointer base+size*bound in another ZPC slot, under a
+// runtime no-wrap guard with a plain-loop fallback.
+let zpStridedAccesses: Map<Token,
+    { pointer: string, elementSize: number }> | undefined;
 // True while compiling a strided body whose emitted code
 // provably preserves Y (see zpAsmWritesY): Y is loaded
 // with zero once at loop entry, so the strided accesses
 // omit their per-access LDY #0.
 let zpStridedYZero = false;
 let zpStridedAdvance: {
-    token: Token, pointers: string[],
+    token: Token,
+    pointers: { name: string, elementSize: number }[],
     stepLiteral?: number, stepAddress?: number, stepSize: number,
+    // The step variable's own size (1 byte, 2 number), as
+    // opposed to stepSize, the advance form being compiled
+    // (1 byte form, 2 full form; a number step variable
+    // gets both body copies). A number element pointer
+    // advances by twice the step: a literal scales at
+    // compile time; a variable step's doubled value lives
+    // in a ZPC slot computed at entry when one is free
+    // (stepSlot), else a byte step adds twice and a number
+    // step materialises the doubled step in R0 once per
+    // advance (the advance is the body's last statement,
+    // so R0 is dead there).
+    stepVarSize?: number, stepSlot?: string,
     // The first pointer's high byte also lives in X for
     // the whole loop (loaded at entry, INX on the advance
     // carry), so the tail test compares CPX instead of
@@ -17330,14 +17346,19 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
 // byte element.
 function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string, needHigh = true): Assembly {
     const array = zpArrayVariable(ast.childs[0])!;
-    const stridedPointer = zpStridedAccesses?.get(ast);
-    if (stridedPointer !== undefined) {
+    const stridedAccess = zpStridedAccesses?.get(ast);
+    if (stridedAccess !== undefined) {
+        const stridedPointer = stridedAccess.pointer;
         return [
             `; zp: ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, LDA (${stridedPointer}),Y`,
             ...(zpStridedYZero ? [] : ["LDY #0"]),
             `LDA (${stridedPointer}),Y`,
             `STA ${destLow}`,
-            ...(needHigh ? ["LDA #0", `STA ${destHigh}`] : []),
+            ...(needHigh
+                ? stridedAccess.elementSize === 2
+                    ? ["INY", `LDA (${stridedPointer}),Y`, `STA ${destHigh}`]
+                    : ["LDA #0", `STA ${destHigh}`]
+                : []),
         ];
     }
     const seqAccess = zpSeqArrayAccess(ast);
@@ -18080,7 +18101,9 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
     }
     if (token.type === "at" && token.childs.length === 2
         && zpStridedAccesses?.has(token)) {
-        const stridedPointer = zpStridedAccesses.get(token)!;
+        // Byte consumer: the element's low byte, which is
+        // also a number element's truncation to byte.
+        const stridedPointer = zpStridedAccesses.get(token)!.pointer;
         return [
             `; zp: ${token.childs[0].txt} strided element into accumulator, LDA (${stridedPointer}),Y`,
             ...(zpStridedYZero ? [] : ["LDY #0"]),
@@ -18505,43 +18528,101 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (zpStridedAdvance !== undefined && zpStridedAdvance.token === ast) {
         // Strided advance: the index slot lags until the
         // exit reconstruction; only the pointers move, by
-        // the invariant step. A byte step (or a literal
-        // that fits in a byte) advances with the carry
-        // branch, a number step with the full 16-bit add.
+        // the invariant step scaled by each array's element
+        // size. A byte-scaled advance (byte step, literal
+        // that fits, or the byte-form body copy of a number
+        // step) advances with the carry branch, the full
+        // form with the 16-bit add. A number element
+        // pointer advances by twice the step: a literal
+        // scales at compile time, a byte step variable adds
+        // twice (cheaper than materialising the doubled
+        // step), a number step variable materialises the
+        // doubled step in R0 once, shared by every number
+        // pointer; the entry guard proved step < 32768, so
+        // the doubling never overflows.
         const advance = zpStridedAdvance;
         const ret: Assembly = [
-            `; zp: strided advance ${ast.txt} absorbed into pointer${advance.pointers.length > 1 ? "s" : ""} ${advance.pointers.join(", ")}, index slot reconstructed at exit`,
+            `; zp: strided advance ${ast.txt} absorbed into pointer${advance.pointers.length > 1 ? "s" : ""} ${advance.pointers.map((pointer) => pointer.name).join(", ")}, index slot reconstructed at exit`,
         ];
-        for (const [index, pointer] of advance.pointers.entries()) {
+        if (advance.stepAddress !== undefined && advance.stepVarSize === 2
+            && advance.stepSlot === undefined
+            && advance.pointers.some((pointer) => pointer.elementSize === 2)) {
+            ret.push(
+                `; zp: strided doubled step in R0 for number element pointers`,
+                `LDA ${advance.stepAddress}`,
+                "ASL",
+                "STA R0",
+                ...(advance.stepSize === 2 ? [
+                    `LDA ${advance.stepAddress + 1}`,
+                    "ROL",
+                    "STA R0+1",
+                ] : []),
+            );
+        }
+        const byteAdd = (pointer: string, operand: string,
+            xHi: boolean): Assembly => {
+            const skip = `zp_strided_advance_${zpLabelIndex++}`;
+            return [
+                "CLC",
+                `LDA ${pointer}`,
+                `ADC ${operand}`,
+                `STA ${pointer}`,
+                `BCC ${skip}`,
+                `INC ${pointer}+1`,
+                ...(xHi ? ["INX"] : []),
+                `${skip}:`,
+            ];
+        };
+        const fullAdd = (pointer: string, lo: string,
+            hi: string): Assembly => [
+            "CLC",
+            `LDA ${pointer}`,
+            `ADC ${lo}`,
+            `STA ${pointer}`,
+            `LDA ${pointer}+1`,
+            `ADC ${hi}`,
+            `STA ${pointer}+1`,
+        ];
+        for (const [index, entry] of advance.pointers.entries()) {
+            const pointer = entry.name;
             const xHi = advance.xHi === true && index === 0;
-            if (advance.stepLiteral !== undefined && advance.stepLiteral <= 255) {
-                ret.push(...zpAdvancePointerAsm(pointer, advance.stepLiteral, xHi));
+            const scaledLiteral = advance.stepLiteral !== undefined
+                ? advance.stepLiteral * entry.elementSize : undefined;
+            if (scaledLiteral !== undefined && scaledLiteral <= 255) {
+                ret.push(...zpAdvancePointerAsm(pointer, scaledLiteral, xHi));
             } else if (advance.stepAddress !== undefined && advance.stepSize === 1) {
-                const skip = `zp_strided_advance_${zpLabelIndex++}`;
-                ret.push(
-                    "CLC",
-                    `LDA ${pointer}`,
-                    `ADC ${advance.stepAddress}`,
-                    `STA ${pointer}`,
-                    `BCC ${skip}`,
-                    `INC ${pointer}+1`,
-                    ...(xHi ? ["INX"] : []),
-                    `${skip}:`,
-                );
+                if (entry.elementSize === 1) {
+                    ret.push(...byteAdd(pointer,
+                        `${advance.stepAddress}`, xHi));
+                } else if (advance.stepSlot !== undefined
+                    && advance.stepVarSize === 1) {
+                    // Doubled byte step in its slot: one full
+                    // add instead of two byte adds.
+                    ret.push(...fullAdd(pointer,
+                        advance.stepSlot, `${advance.stepSlot}+1`));
+                } else if (advance.stepVarSize === 1) {
+                    ret.push(...byteAdd(pointer,
+                        `${advance.stepAddress}`, xHi));
+                    ret.push(...byteAdd(pointer,
+                        `${advance.stepAddress}`, xHi));
+                } else {
+                    // Byte-form copy of a number step: the
+                    // entry test proved step < 128, so the
+                    // doubled step fits in a byte.
+                    ret.push(...byteAdd(pointer,
+                        advance.stepSlot ?? "R0", xHi));
+                }
+            } else if (scaledLiteral !== undefined) {
+                ret.push(...fullAdd(pointer,
+                    `#${scaledLiteral & 255}`,
+                    `#${(scaledLiteral >> 8) & 255}`));
+            } else if (entry.elementSize === 2) {
+                const doubled = advance.stepSlot ?? "R0";
+                ret.push(...fullAdd(pointer, doubled, `${doubled}+1`));
             } else {
-                const stepLo = advance.stepLiteral !== undefined
-                    ? `#${advance.stepLiteral & 255}` : `${advance.stepAddress}`;
-                const stepHi = advance.stepLiteral !== undefined
-                    ? `#${(advance.stepLiteral >> 8) & 255}` : `${advance.stepAddress! + 1}`;
-                ret.push(
-                    "CLC",
-                    `LDA ${pointer}`,
-                    `ADC ${stepLo}`,
-                    `STA ${pointer}`,
-                    `LDA ${pointer}+1`,
-                    `ADC ${stepHi}`,
-                    `STA ${pointer}+1`,
-                );
+                ret.push(...fullAdd(pointer,
+                    `${advance.stepAddress}`,
+                    `${advance.stepAddress! + 1}`));
             }
         }
         return ret;
@@ -18684,12 +18765,19 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             `STA (${storePointer}),Y`,
         ] : []),
     ];
-    const stridedPointer = zpStridedAccesses?.get(ast);
-    if (stridedPointer !== undefined) {
-        // Byte element through the strided pointer. The
+    const stridedAccess = zpStridedAccesses?.get(ast);
+    if (stridedAccess !== undefined) {
+        // Element through the strided pointer, low byte at
+        // Y=0 and a number element's high byte at Y=1. The
         // value is fully evaluated before the store, so a
         // strided read of the same element in the value
-        // sees the pre-store byte, as in the plain form.
+        // sees the pre-store value, as in the plain form.
+        // A byte value stored into a number element is
+        // zero-extended, as in the plain form.
+        const stridedPointer = stridedAccess.pointer;
+        const numberElement = stridedAccess.elementSize === 2;
+        const storeHigh = (high: string): Assembly => numberElement
+            ? ["INY", high, `STA (${stridedPointer}),Y`] : [];
         const literal = zpConstantLiteral(ast.childs[2]);
         if (literal !== undefined) {
             return [
@@ -18697,6 +18785,7 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
                 `LDA #${literal & 255}`,
                 ...(zpStridedYZero ? [] : ["LDY #0"]),
                 `STA (${stridedPointer}),Y`,
+                ...storeHigh(`LDA #${(literal >> 8) & 255}`),
             ];
         }
         if (directValue !== undefined) {
@@ -18705,23 +18794,33 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
                 `LDA ${directValue.address}`,
                 ...(zpStridedYZero ? [] : ["LDY #0"]),
                 `STA (${stridedPointer}),Y`,
+                ...storeHigh(directValue.size === 2
+                    ? `LDA ${directValue.address + 1}` : "LDA #0"),
             ];
         }
-        const accumulator = compileByteExprToAccumulator(ast.childs[2]);
+        // The accumulator form only carries a byte: for a
+        // number element it is the zero-extended store of a
+        // byte-typed value, never the truncation of a
+        // number value (that takes the register form).
+        const accumulator = !numberElement
+            || ast.childs[2].out === "byte" || ast.childs[2].out === "bool"
+            ? compileByteExprToAccumulator(ast.childs[2]) : undefined;
         if (accumulator !== undefined) {
             return [
                 `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, value in accumulator, STA (${stridedPointer}),Y, no 16-bit stack`,
                 ...accumulator,
                 ...(zpStridedYZero ? [] : ["LDY #0"]),
                 `STA (${stridedPointer}),Y`,
+                ...storeHigh("LDA #0"),
             ];
         }
         return [
             `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, STA (${stridedPointer}),Y, no 16-bit stack`,
-            ...compileExprToZpRegister(ast.childs[2], 0, false),
+            ...compileExprToZpRegister(ast.childs[2], 0, numberElement),
             ...(zpStridedYZero ? [] : ["LDY #0"]),
             "LDA R0",
             `STA (${stridedPointer}),Y`,
+            ...storeHigh("LDA R0+1"),
         ];
     }
     const seqAccess = zpSeqArrayAccess(ast);
@@ -20493,25 +20592,26 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
 }
 
 // Strided pointer strength reduction. A while m < bound
-// whose body accesses byte arrays at m and ends with the
-// advance m: m + step, step a literal or a variable the
-// body never assigns, is the variable-stride shape no
-// counted/sequential plan can take: the trip count is data
-// dependent and the stride is not one element. Each array
-// accessed at m gets a ZPC pointer initialised to base+m
-// at entry and advanced by step at the advance statement,
-// so accesses are LDA/STA (pointer),Y with no base+m
-// reformation per iteration. The index slot lags for the
-// whole loop and is reconstructed as pointer-base at exit;
-// reads of m outside the access indices therefore exclude
-// the transform, as do assignments to m (other than the
-// advance), to the step, to the bound or to an accessed
-// array, nested loops, calls, print, inline asm, pokes
-// naming the protected slots or the ZPC cache, and any
-// other variable sharing a protected slot. Number
-// elements keep the plain form: the pointer step would be
-// twice the index step and the end-pointer guard below
-// would need the scaled bound. The bound is a literal
+// whose body accesses byte or number arrays at m and ends
+// with the advance m: m + step, step a literal or a
+// variable the body never assigns, is the variable-stride
+// shape no counted/sequential plan can take: the trip
+// count is data dependent and the stride is not one
+// element. Each array accessed at m gets a ZPC pointer
+// initialised to base+size*m at entry and advanced by
+// size*step at the advance statement, so accesses are
+// LDA/STA (pointer),Y (Y=1 for a number element's high
+// byte) with no base+size*m reformation per iteration.
+// Byte and number arrays mix freely in one loop: the
+// scaling is per pointer. The index slot lags for the
+// whole loop and is reconstructed as (pointer-base)/size
+// of the first array at exit; reads of m outside the
+// access indices therefore exclude the transform, as do
+// assignments to m (other than the advance), to the step,
+// to the bound or to an accessed array, nested loops,
+// calls, print, inline asm, pokes naming the protected
+// slots or the ZPC cache, and any other variable sharing
+// a protected slot. The bound is a literal
 // (or a known array/string length) or an invariant number
 // variable in zero page; the index and the step variable
 // must also live in zero page, so their slots are direct
@@ -20526,30 +20626,44 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
 // admitted, a direct INC in memory.
 //
 // The loop test compares the first pointer against the end
-// pointer base+bound instead of comparing m against bound.
-// That equivalence needs base+bound and base+bound+step to
-// stay inside 16 bits: iterates satisfy m < bound, so
-// base+m < base+bound is exact, and the final advance
-// reaches at most base+bound-1+step, still exact, so the
-// pointer compare decides exactly like m < bound and the
+// pointer base+size*bound instead of comparing m against
+// bound. That equivalence needs base+size*bound and
+// base+size*(bound+step) to stay inside 16 bits: iterates
+// satisfy m < bound, so base+size*m < base+size*bound is
+// exact, and the final advance reaches at most
+// base+size*(bound-1+step), still exact, so the pointer
+// compare decides exactly like m < bound and the
 // reconstructed index is the plain loop's first m >= bound
-// (no 16-bit wrap of m either, since base+m stays below
-// 65536). Both no-wrap conditions are checked at runtime
-// on entry; when either fails the plain loop runs instead,
-// duplicated after the strided form like the absolute,Y
-// fallback, so the general case keeps its exact semantics
-// wherever the array happens to live. A zero-iteration
-// entry (m already at or past the bound) leaves the index
-// slot untouched, and a zero step loops forever in both
-// forms, as the plain loop does. A number step variable
-// gets two copies of the body, chosen by an entry test on
-// its high byte: zero advances each pointer with the
-// byte form (low-byte add, carry branch over the high
-// INC), nonzero with the full 16-bit add; the step is
-// invariant in the body, so the choice holds for every
-// iteration, and entry and exit stay shared.
+// (no 16-bit wrap of m either, since base+size*m stays
+// below 65536). The other pointers need no such proof:
+// their arithmetic is modulo 65536 exactly like the plain
+// loop's address formation, wrap included. The no-wrap
+// conditions are checked at runtime on entry, together
+// with the scaling overflows a carry check cannot see: a
+// number first array needs bound < 32768 so 2*bound itself
+// does not wrap, and any number array needs step < 32768
+// so the doubled step is exact (literals are checked at
+// compile time instead, keeping the plain form). When a
+// guard fails the plain loop runs instead, duplicated
+// after the strided form like the absolute,Y fallback, so
+// the general case keeps its exact semantics wherever the
+// array happens to live. A zero-iteration entry (m already
+// at or past the bound) leaves the index slot untouched,
+// and a zero step loops forever in both forms, as the
+// plain loop does. A number step variable gets two copies
+// of the body, chosen by an entry test: the byte form
+// (low-byte add, carry branch over the high INC) when the
+// scaled step fits in a byte -- step high byte zero, and
+// step < 128 when a number array doubles it -- and the
+// full 16-bit add otherwise; the step is invariant in the
+// body, so the choice holds for every iteration, and
+// entry and exit stay shared. The LDY #0 entry hoist is
+// disabled when a number array is present: its accesses
+// leave Y=1 after the high byte, so each access reloads
+// Y=0 instead.
 type ZpStridedArray = {
-    name: string, address: number, accesses: Set<Token>,
+    name: string, address: number, elementSize: number,
+    accesses: Set<Token>,
 };
 type ZpStridedPlan = {
     indexName: string, indexAddress: number,
@@ -20668,14 +20782,16 @@ function zpStridedPlan(ast: Token): ZpStridedPlan | undefined {
             if (index.type === "word" && index.childs.length === 0
                 && zpValueDef(index)?.token === indexDef.token) {
                 const array = zpArrayVariable(token.childs[0]);
-                if (array === undefined || array.elementSize !== 1) {
+                if (array === undefined) {
                     forbidden = true;
                 } else {
                     let entry = arraysByAddress.get(array.address);
                     if (entry === undefined) {
                         entry = {
                             name: token.childs[0].txt,
-                            address: array.address, accesses: new Set(),
+                            address: array.address,
+                            elementSize: array.elementSize,
+                            accesses: new Set(),
                         };
                         arraysByAddress.set(array.address, entry);
                     }
@@ -20690,6 +20806,12 @@ function zpStridedPlan(ast: Token): ZpStridedPlan | undefined {
     collect(body);
     if (forbidden || arraysByAddress.size === 0) return undefined;
     const arrays = [...arraysByAddress.values()];
+    if (arrays.some((array) => array.elementSize === 2)
+        && stepLiteral !== undefined && stepLiteral >= 32768) {
+        return undefined;
+    }
+    if (arrays[0].elementSize === 2 && boundLiteral !== undefined
+        && boundLiteral >= 32768) return undefined;
     if (zpBaseCacheSlotsUsed + arrays.length + 1 > ZP_BASE_CACHE_SLOTS) {
         return undefined;
     }
@@ -21054,32 +21176,50 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     const firstSlot = zpBaseCacheSlotsUsed;
     const pointers = plan.arrays.map((_, i) => `ZPC${firstSlot + i}`);
     const endPointer = `ZPC${firstSlot + plan.arrays.length}`;
-    zpBaseCacheSlotsUsed += plan.arrays.length + 1;
+    const anyNumber = plan.arrays.some((array) => array.elementSize === 2);
+    // A variable step's doubled value gets its own ZPC slot
+    // when one is free, computed once at entry instead of
+    // materialised in R0 at every advance.
+    const stepSlot = anyNumber && plan.stepAddress !== undefined
+        && firstSlot + plan.arrays.length + 2 <= ZP_BASE_CACHE_SLOTS
+        ? `ZPC${firstSlot + plan.arrays.length + 1}` : undefined;
+    const slotsAllocated = plan.arrays.length + 1
+        + (stepSlot !== undefined ? 1 : 0);
+    zpBaseCacheSlotsUsed += slotsAllocated;
     zpStridedAccesses = new Map();
     plan.arrays.forEach((array, i) => {
         for (const access of array.accesses) {
-            zpStridedAccesses!.set(access, pointers[i]);
+            zpStridedAccesses!.set(access, {
+                pointer: pointers[i], elementSize: array.elementSize,
+            });
         }
     });
-    // A number step whose high byte is zero at entry can
-    // advance each pointer with the byte form (low-byte add
-    // plus carry branch, 14 cycles in the common case
-    // against 20 for the full 16-bit add). That is a
-    // runtime property of the step value, not of its type,
-    // so the body is compiled twice when the step is a
-    // number variable: once with the byte advance, once
-    // with the full advance, and an entry test on the
-    // step's high byte picks the copy. Entry, pointer
+    // A number step whose scaled advance fits in a byte at
+    // entry can advance each pointer with the byte form
+    // (low-byte add plus carry branch, 14 cycles in the
+    // common case against 20 for the full 16-bit add):
+    // step high byte zero, and step < 128 when a number
+    // array doubles it. That is a runtime property of the
+    // step value, not of its type, so the body is compiled
+    // twice when the step is a number variable: once with
+    // the byte advance, once with the full advance, and an
+    // entry test picks the copy. Entry, pointer
     // initialisation and exit reconstruction are shared;
     // only the body and its tail test are duplicated. A
     // byte step or a literal step already has a single
     // advance form and keeps the single body.
     const numberStep = plan.stepAddress !== undefined && plan.stepSize === 2;
+    const advancePointers = plan.arrays.map((array, i) => ({
+        name: pointers[i], elementSize: array.elementSize,
+    }));
     zpStridedAdvance = {
-        token: plan.advance, pointers,
+        token: plan.advance, pointers: advancePointers,
         stepLiteral: plan.stepLiteral,
         stepAddress: plan.stepAddress,
         stepSize: numberStep ? 1 : plan.stepSize,
+        stepVarSize: plan.stepAddress !== undefined
+            ? plan.stepSize : undefined,
+        stepSlot,
     };
     let bodyAsm = compile(vocabulary, ast.childs[1], target);
     // Keeping the first pointer's high byte in X saves the
@@ -21089,8 +21229,15 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     // advance form, so the high byte only ever increments,
     // and a body that never touches X; the body is then
     // recompiled with the INX on the advance carry.
-    const byteAdvance = plan.stepLiteral === undefined
-        || plan.stepLiteral <= 255;
+    // The first pointer's advance must be the byte form in
+    // the body copy being compiled: a literal scaled past a
+    // byte, or a byte step advancing a number pointer by
+    // the doubled-step slot's full add, leaves the high
+    // byte in A instead of only incrementing it.
+    const byteAdvance = plan.stepLiteral !== undefined
+        ? plan.stepLiteral * plan.arrays[0].elementSize <= 255
+        : !(plan.stepSize === 1 && plan.arrays[0].elementSize === 2
+            && stepSlot !== undefined);
     const xHi = byteAdvance && !zpAsmUsesX(bodyAsm);
     if (xHi) {
         zpStridedAdvance = { ...zpStridedAdvance, xHi: true };
@@ -21105,8 +21252,11 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     // in the register path outside the counted/sequential
     // forms, which zpStridedPlan already excludes, so
     // nothing around the loop holds a live Y across it,
-    // the same discipline as the X high byte above.
-    let yZero = !zpAsmWritesY(bodyAsm, pointers);
+    // the same discipline as the X high byte above. A
+    // number array disables the hoist: its accesses leave
+    // Y=1 after the high byte, so they reload Y=0 each
+    // time instead.
+    let yZero = !anyNumber && !zpAsmWritesY(bodyAsm, pointers);
     if (yZero) {
         zpStridedYZero = true;
         bodyAsm = compile(vocabulary, ast.childs[1], target);
@@ -21114,9 +21264,10 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     let fullBodyAsm: Assembly | undefined;
     if (numberStep) {
         zpStridedAdvance = {
-            token: plan.advance, pointers,
+            token: plan.advance, pointers: advancePointers,
             stepLiteral: plan.stepLiteral,
             stepAddress: plan.stepAddress, stepSize: 2,
+            stepVarSize: 2, stepSlot,
         };
         fullBodyAsm = compile(vocabulary, ast.childs[1], target);
         if (yZero && zpAsmWritesY(fullBodyAsm, pointers)) {
@@ -21127,16 +21278,18 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
             yZero = false;
             zpStridedYZero = false;
             zpStridedAdvance = {
-                token: plan.advance, pointers,
+                token: plan.advance, pointers: advancePointers,
                 stepLiteral: plan.stepLiteral,
                 stepAddress: plan.stepAddress, stepSize: 1,
+                stepVarSize: 2, stepSlot,
                 ...(xHi ? { xHi: true } : {}),
             };
             bodyAsm = compile(vocabulary, ast.childs[1], target);
             zpStridedAdvance = {
-                token: plan.advance, pointers,
+                token: plan.advance, pointers: advancePointers,
                 stepLiteral: plan.stepLiteral,
                 stepAddress: plan.stepAddress, stepSize: 2,
+                stepVarSize: 2, stepSlot,
             };
             fullBodyAsm = compile(vocabulary, ast.childs[1], target);
         }
@@ -21145,7 +21298,7 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     zpStridedAdvance = undefined;
     zpStridedYZero = false;
     const plainAsm = compileIfWhileZpRegisterInner(vocabulary, ast, target);
-    zpBaseCacheSlotsUsed -= plan.arrays.length + 1;
+    zpBaseCacheSlotsUsed -= slotsAllocated;
     if (plainAsm === undefined) return undefined;
     const id = zpLabelIndex++;
     const plain = `zp_strided_plain_${id}`;
@@ -21208,8 +21361,88 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
             ]),
         ];
     };
-    return [
-        `; zp-registers: while ${plan.indexName} < ${boundName} strided by ${stepName}, element pointer${pointers.length > 1 ? "s" : ""} ${pointers.join(", ")} for ${plan.arrays.map((array) => array.name).join(", ")}, end pointer ${endPointer}, plain loop after as no-wrap fallback`,
+    // Scaling guards a carry check cannot see, then the end
+    // pointer and its no-wrap guard. A number first array
+    // scales bound and step by two; the doubled step of a
+    // variable step is materialised in R0 for the guard
+    // (dead at entry, like at the advance). Byte-only loops
+    // emit exactly the pre-existing sequence.
+    const firstNumber = first.elementSize === 2;
+    const scalingGuardAsm: Assembly = [
+        ...(anyNumber && numberStep ? [
+            `; zp: strided step ${stepName} < 32768 guard, doubled step exact, plain loop otherwise`,
+            `LDA ${plan.stepAddress! + 1}`,
+            "CMP #128",
+            `BCC zp_strided_stepguard_${id}`,
+            `JMP ${plain}`,
+            `zp_strided_stepguard_${id}:`,
+        ] : []),
+        ...(firstNumber && plan.boundAddress !== undefined ? [
+            `; zp: strided bound ${boundName} < 32768 guard, doubled bound exact, plain loop otherwise`,
+            `LDA ${plan.boundAddress + 1}`,
+            "CMP #128",
+            `BCC zp_strided_boundguard_${id}`,
+            `JMP ${plain}`,
+            `zp_strided_boundguard_${id}:`,
+        ] : []),
+    ];
+    const stepSlotAsm: Assembly = stepSlot !== undefined ? [
+        `; zp: strided doubled step ${stepSlot} = 2*${stepName} for number element pointers`,
+        `LDA ${plan.stepAddress}`,
+        "ASL",
+        `STA ${stepSlot}`,
+        plan.stepSize === 2 ? `LDA ${plan.stepAddress! + 1}` : "LDA #0",
+        "ROL",
+        `STA ${stepSlot}+1`,
+    ] : [];
+    const endAsm: Assembly = firstNumber ? [
+        `; zp: strided end pointer ${endPointer} = ${first.name} base + 2*${boundName}, guard against 16-bit wrap of end and end+2*step`,
+        `LDA ${boundLo}`,
+        "ASL",
+        `STA ${endPointer}`,
+        `LDA ${boundHi}`,
+        "ROL",
+        `STA ${endPointer}+1`,
+        "CLC",
+        `LDA ${endPointer}`,
+        `ADC ${first.address}`,
+        `STA ${endPointer}`,
+        `LDA ${endPointer}+1`,
+        `ADC ${first.address + 1}`,
+        `STA ${endPointer}+1`,
+        `BCC zp_strided_guard_${id}`,
+        `JMP ${plain}`,
+        `zp_strided_guard_${id}:`,
+        ...(plan.stepLiteral !== undefined ? [
+            "CLC",
+            `LDA ${endPointer}`,
+            `ADC #${(2 * plan.stepLiteral) & 255}`,
+            `LDA ${endPointer}+1`,
+            `ADC #${((2 * plan.stepLiteral) >> 8) & 255}`,
+        ] : stepSlot !== undefined ? [
+            "CLC",
+            `LDA ${endPointer}`,
+            `ADC ${stepSlot}`,
+            `LDA ${endPointer}+1`,
+            `ADC ${stepSlot}+1`,
+        ] : [
+            `; zp: strided doubled step in R0 for the end guard`,
+            `LDA ${plan.stepAddress}`,
+            "ASL",
+            "STA R0",
+            plan.stepSize === 2 ? `LDA ${plan.stepAddress! + 1}` : "LDA #0",
+            "ROL",
+            "STA R0+1",
+            "CLC",
+            `LDA ${endPointer}`,
+            "ADC R0",
+            `LDA ${endPointer}+1`,
+            "ADC R0+1",
+        ]),
+        `BCC zp_strided_entry_${id}`,
+        `JMP ${plain}`,
+        `zp_strided_entry_${id}:`,
+    ] : [
         `; zp: strided end pointer ${endPointer} = ${first.name} base + ${boundName}, guard against 16-bit wrap of end and end+step`,
         "CLC",
         `LDA ${first.address}`,
@@ -21229,6 +21462,12 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
         `BCC zp_strided_entry_${id}`,
         `JMP ${plain}`,
         `zp_strided_entry_${id}:`,
+    ];
+    return [
+        `; zp-registers: while ${plan.indexName} < ${boundName} strided by ${stepName}, element pointer${pointers.length > 1 ? "s" : ""} ${pointers.join(", ")} for ${plan.arrays.map((array) => array.name).join(", ")}, end pointer ${endPointer}, plain loop after as no-wrap fallback`,
+        ...scalingGuardAsm,
+        ...stepSlotAsm,
+        ...endAsm,
         `; zp: strided entry test ${plan.indexName} < ${boundName}, zero iterations leave the index slot untouched`,
         `LDA ${plan.indexAddress + 1}`,
         `CMP ${boundHi}`,
@@ -21240,7 +21479,22 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
         `${zero}:`,
         `JMP ${done}`,
         `${enter}:`,
-        ...plan.arrays.flatMap((array, i) => [
+        ...plan.arrays.flatMap((array, i) => array.elementSize === 2 ? [
+            `; zp: strided element pointer ${pointers[i]} = ${array.name} base + 2*${plan.indexName}`,
+            `LDA ${plan.indexAddress}`,
+            "ASL",
+            `STA ${pointers[i]}`,
+            `LDA ${plan.indexAddress + 1}`,
+            "ROL",
+            `STA ${pointers[i]}+1`,
+            "CLC",
+            `LDA ${pointers[i]}`,
+            `ADC ${array.address}`,
+            `STA ${pointers[i]}`,
+            `LDA ${pointers[i]}+1`,
+            `ADC ${array.address + 1}`,
+            `STA ${pointers[i]}+1`,
+        ] : [
             `; zp: strided element pointer ${pointers[i]} = ${array.name} base + ${plan.indexName}`,
             "CLC",
             `LDA ${array.address}`,
@@ -21258,7 +21512,17 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
             `; zp: strided Y zero hoisted to entry, body provably preserves Y, accesses omit LDY #0`,
             "LDY #0",
         ] : []),
-        ...(fullBodyAsm !== undefined ? [
+        ...(fullBodyAsm !== undefined ? (anyNumber ? [
+            // The doubled step fits in a byte only below
+            // 128: high byte zero and bit 7 clear.
+            `; zp: strided step ${stepName} < 128 test, byte-advance body below, full-advance body otherwise`,
+            `LDA ${plan.stepAddress! + 1}`,
+            `BNE zp_strided_fulljump_${id}`,
+            `LDA ${plan.stepAddress}`,
+            `BPL ${loopBody}`,
+            `zp_strided_fulljump_${id}:`,
+            `JMP ${fullBody}`,
+        ] : [
             // Branch over a JMP, not straight to the full
             // body: the byte body between here and there
             // can be far past branch range.
@@ -21266,7 +21530,7 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
             `LDA ${plan.stepAddress! + 1}`,
             `BEQ ${loopBody}`,
             `JMP ${fullBody}`,
-        ] : []),
+        ]) : []),
         `${loopBody}:`,
         ...bodyAsm,
         ...tailTest(loopBody, cont, bodyAsm, xHi,
@@ -21281,7 +21545,7 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
             ...tailTest(fullBody, fullCont, fullBodyAsm),
         ] : []),
         `${finish}:`,
-        `; zp: strided exit, reconstruct ${plan.indexName} = ${pointers[0]} - ${first.name} base`,
+        `; zp: strided exit, reconstruct ${plan.indexName} = ${firstNumber ? `(${pointers[0]} - ${first.name} base) / 2` : `${pointers[0]} - ${first.name} base`}`,
         "SEC",
         `LDA ${pointers[0]}`,
         `SBC ${first.address}`,
@@ -21289,6 +21553,10 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
         `LDA ${pointers[0]}+1`,
         `SBC ${first.address + 1}`,
         `STA ${plan.indexAddress + 1}`,
+        ...(firstNumber ? [
+            `LSR ${plan.indexAddress + 1}`,
+            `ROR ${plan.indexAddress}`,
+        ] : []),
         `JMP ${done}`,
         `${plain}:`,
         ...plainAsm,

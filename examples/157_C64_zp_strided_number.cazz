@@ -1,0 +1,249 @@
+; Number elements in the zp strided pointer form of
+; example 136: the pointer advances by twice the step,
+; accesses store and load both bytes at (pointer),Y with
+; Y=0 and Y=1, and the index is reconstructed as
+; (pointer-base)/2 at exit, overshoot included. Covers a
+; small number step (byte-advance body), a strided read
+; accumulating a sum, a snapshot change whose value reads
+; the element it overwrites, steps of 200 and 300 (the
+; full-advance body), byte and number arrays mixed in one
+; loop in both orders, zero iterations with the index
+; untouched, a literal step, a byte step with a variable
+; bound, number/byte/expression values stored into a
+; number element, a conditional change reading a number
+; element, and the scaling guards falling back to the
+; plain loop (step >= 32768, bound >= 32768) with the
+; same output. Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+'counts array 1000 Number
+'flags array 1000 Byte
+'m 0
+'p 0
+'n 0
+'i 0
+'s 0 !<
+'w 200 !<
+
+; fill counts with 1000+i, flags with ones (counted loops)
+i: 0
+while i < 1000 [
+    change counts i [1000 + i]
+    change flags i 1 !<
+    inc i
+]
+
+; small number step: mark every 7th element from 3,
+; index read after the loop (overshoot to 1004)
+m: 3
+p: 7
+while m < 1000 [
+    change counts m 0
+    m: m + p
+]
+prin counts at 3
+prin " "
+prin counts at 10
+prin " "
+prin counts at 4
+prin " "
+print m
+
+; strided read: sum counts at 0, 100, ..., 900
+; (500 was marked above)
+i: 0
+m: 0
+p: 100
+while m < 1000 [
+    i: i + [counts at m]
+    m: m + p
+]
+prin i
+prin " "
+print m
+
+; snapshot: value reads the element being overwritten
+m: 10
+p: 10
+while m < 50 [
+    change counts m [[counts at m] + 1]
+    m: m + p
+]
+prin counts at 10
+prin " "
+prin counts at 20
+prin " "
+print m
+
+; step 200: doubled step past a byte, full-advance body
+m: 3
+p: 200
+while m < 1000 [
+    change counts m 777
+    m: m + p
+]
+prin counts at 3
+prin " "
+prin counts at 203
+prin " "
+prin counts at 403
+prin " "
+print m
+
+; step 300: full-advance body, overshoot to 1200
+m: 0
+p: 300
+while m < 1000 [
+    change counts m 555
+    m: m + p
+]
+prin counts at 0
+prin " "
+prin counts at 300
+prin " "
+prin counts at 900
+prin " "
+print m
+
+; mixed arrays, byte first: both pointers in lockstep,
+; the byte pointer decides the loop test
+m: 0
+p: 250
+while m < 1000 [
+    change flags m 9 !<
+    change counts m 1234
+    m: m + p
+]
+prin flags at 0
+prin " "
+prin flags at 250
+prin " "
+prin counts at 0
+prin " "
+prin counts at 250
+prin " "
+print m
+
+; mixed arrays, number first: the scaled pointer decides
+; the loop test and the index reconstruction
+m: 1
+p: 333
+while m < 1000 [
+    change counts m 4321
+    change flags m 8 !<
+    m: m + p
+]
+prin counts at 1
+prin " "
+prin counts at 334
+prin " "
+prin flags at 334
+prin " "
+prin flags at 667
+prin " "
+print m
+
+; zero iterations: index already past the bound, untouched
+m: 5000
+p: 3
+while m < 1000 [
+    change counts m 1
+    m: m + p
+]
+prin counts at 0
+prin " "
+print m
+
+; literal step
+m: 1
+while m < 20 [
+    change counts m 42
+    m: m + 6
+]
+prin counts at 1
+prin " "
+prin counts at 19
+prin " "
+print m
+
+; byte step, variable bound
+s: [30 !<]
+n: 95
+m: 5
+while m < n [
+    change counts m 9
+    m: m + s
+]
+prin counts at 5
+prin " "
+prin counts at 65
+prin " "
+prin counts at 95
+prin " "
+print m
+
+; values stored into a number element: a number variable,
+; a byte variable zero-extended, an expression
+n: 60000
+p: 400
+m: 2
+while m < 3 [
+    change counts m n
+    m: m + p
+]
+m: 402
+while m < 403 [
+    change counts m [w !n]
+    m: m + p
+]
+m: 802
+while m < 803 [
+    change counts m [n + 1]
+    m: m + p
+]
+prin counts at 2
+prin " "
+prin counts at 402
+prin " "
+prin counts at 802
+prin " "
+print m
+
+; conditional change reading a number element
+m: 0
+p: 100
+while m < 1000 [
+    if [counts at m] > 1000 [change flags m 5 !<]
+    m: m + p
+]
+prin flags at 0
+prin " "
+prin flags at 100
+prin " "
+prin flags at 200
+prin " "
+print m
+
+; step >= 32768: the doubled step would overflow, the
+; runtime guard runs the plain loop instead
+m: 0
+p: 40000
+while m < 1000 [
+    change counts m 31337
+    m: m + p
+]
+prin counts at 0
+prin " "
+print m
+
+; bound >= 32768 with the index already past it: the
+; doubled bound would overflow, plain loop, zero
+; iterations, index untouched
+m: 45000
+n: 40000
+p: 7
+while m < n [
+    change counts m 2222
+    m: m + p
+]
+print m

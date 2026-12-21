@@ -2,8 +2,7 @@
 ; example 136 and keep the plain loop, with identical
 ; output classic and --zp-registers: the index read
 ; elsewhere in the body, the step assigned in the body,
-; the bound assigned in the body, number elements, a
-; nested loop, an index expression mentioning the index,
+; the bound assigned in the body, a nested loop, an index expression mentioning the index,
 ; an extra index assignment, a call in the body, a print
 ; in the body, the array variable reassigned in the body,
 ; a step expression, a bound expression and a <= bound.
@@ -11,7 +10,6 @@ include "lib/c64.cazz"
 
 'a array 100 Byte
 'b array 100 Byte
-'nums array 100 Number
 'm 0
 'p 0
 'n 0
@@ -22,7 +20,6 @@ i: 0
 while i < 100 [
     change a i [i + 1] !<
     change b i 0 !<
-    change nums i [i * 10]
     inc i
 ]
 
@@ -69,18 +66,6 @@ while m < n [
 prin b at 50
 prin " "
 prin b at 60
-prin " "
-print m
-
-; number elements
-sum: 0
-m: 0
-p: 25
-while m < 100 [
-    sum: sum + [nums at m]
-    m: m + p
-]
-prin sum
 prin " "
 print m
 
