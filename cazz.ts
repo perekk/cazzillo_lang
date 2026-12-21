@@ -83,9 +83,22 @@ const ZP_HOT_POOL_SIZE = 12; // R8..R13, $94..$9F
 // or global that the first interval already placed: programs
 // without hot parameters generate the same code as before,
 // and parameter slots that overflow the second interval
-// compete for the first like any other candidate. Total
-// budget is 12 + 7 = 19 bytes; candidates that do not fit
-// keep their fixed absolute slot, exactly as before.
+// compete for the first like any other candidate. The default
+// pool since the tape/serial expansion (see zpPoolIntervals)
+// adds the pure tape/RS232 intervals $B2-$B6, $BD-$BF and
+// $F7-$FA as parameter-only space: parameter priority is the
+// point of the expansion. Non-parameter candidates do not
+// overflow into it: measured on the controls, letting hot
+// globals overflow moved placements and regressed plasma200
+// (+2/+3 jiffy) and sort100 (+13/+15) by layout, while the
+// strict reserve keeps every control at baseline. $B7-$BC
+// (filename/device) and $C1-$C4 (I/O start) stay out of the
+// default by decision, $C0 is maintained by the keyboard IRQ,
+// $C5-$F6 is keyboard/screen-editor state the IRQ writes, and
+// $FB-$FE stays free user space; --zp-pool can claim any of
+// them explicitly. Total default budget is 12 + 7 + 5 + 3 + 4
+// = 31 bytes; candidates that do not fit keep their fixed
+// absolute slot, exactly as before.
 const ZP_HOT_POOL2_START = 0xab;
 const ZP_HOT_POOL2_SIZE = 7; // $AB..$B1
 const ZP_HOT_SCORE_THRESHOLD = 10; // at least one access inside a loop
@@ -109,6 +122,15 @@ function zpPoolIntervals(): ZpPoolInterval[] {
     return [
         { start: ZP_HOT_POOL_START, end: ZP_HOT_POOL_START + ZP_HOT_POOL_SIZE, kind: "general" },
         { start: ZP_HOT_POOL2_START, end: ZP_HOT_POOL2_START + ZP_HOT_POOL2_SIZE, kind: "parameterOnly" },
+        // Pure tape/RS232 intervals: $B2-$B3 datasette buffer
+        // pointer, $B4-$B6 RS232-out/tape counters, $BD-$BF
+        // RS232 parity/tape block/serial word buffer, $F7-$FA
+        // RS232 buffer pointers. Occupying them breaks tape and
+        // RS232 I/O, which Cazzillo does not use; nothing here is
+        // touched by the KERNAL IRQ (unlike $C0 and $C5-$F6).
+        { start: 0xb2, end: 0xb7, kind: "parameterOnly" },
+        { start: 0xbd, end: 0xc0, kind: "parameterOnly" },
+        { start: 0xf7, end: 0xfb, kind: "parameterOnly" },
     ];
 }
 function zpPoolBytes(): number {
@@ -216,8 +238,9 @@ const ZP_EQU_DEFINITIONS = [
     // $82-$83 NOS, $84-$93 temporaries R0-R7, $94-$9F hot pool R8-R13.
     // $A0-$A2 stay untouched: KERNAL jiffy clock. $A3-$AA are the
     // array-base pointer cache ZPC0-ZPC3 (LICM, see
-    // zpLoopBaseCachePlan); $AB-$B1 are the second hot-pool
-    // interval (see ZP_HOT_POOL2_START).
+    // zpLoopBaseCachePlan); $AB-$B1, $B2-$B6, $BD-$BF and
+    // $F7-$FA are the parameter-only hot-pool intervals
+    // (see zpPoolIntervals).
     "TOS = $0080",
     "NOS = $0082",
     "R0 = $84",
@@ -26413,9 +26436,7 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
         .map(v => `${v.name} (${v.rootLabel}, ${v.typeLabel}, score ${v.hotScore})`)
         .join(", ");
     zpAllocationComments = [
-        zpPoolConfigured === undefined
-            ? "; zp hot-variable allocation (R8-R13 pool $94-$9F plus $AB-$B1;"
-            : `; zp hot-variable allocation (pool ${zpPoolDescribe()};`,
+        `; zp hot-variable allocation (pool ${zpPoolDescribe()};`,
         "; expression temporaries limited to R0-R7):",
         ...(placed.length > 0
             ? placed.map(({ address, candidate }) =>

@@ -1,0 +1,47 @@
+; Expanded zero-page hot slot pool: eight hot globals and four
+; noinline functions with two hot parameters each compete for the
+; pool in one loop. Parameter slots take the parameter-preferred
+; tape/RS232 intervals, globals the main interval; overflow keeps
+; fixed absolute slots. Output identical with and without
+; --zp-registers, and under a configured --zp-pool.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/162_C64_zp_pool.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+'f1 :[noinline 'x Number 'y Number x + x + y + 1]
+'f2 :[noinline 'x Number 'y Number x + y + y + 2]
+'f3 :[noinline 'x Number 'y Number x + x + x + y + 3]
+'f4 :[noinline 'x Number 'y Number x + y + 4]
+
+'a 1
+'b 2
+'c 3
+'d 4
+'e 5
+'f 6
+'g 7
+'h 8
+'acc 0
+'i 0
+while i < 50 [
+  a: a + b + i
+  b: b + c + 1
+  c: c + d + 2
+  d: d + e + 3
+  e: e + f + 4
+  f: f + g + 5
+  g: g + h + 6
+  h: h + a + 7
+  acc: acc + [f1 a b] + [f2 c d] + [f3 e f] + [f4 g h]
+  inc i
+]
+print a
+print b
+print c
+print d
+print e
+print f
+print g
+print h
+print acc
+print "DONE"

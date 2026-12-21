@@ -148,7 +148,7 @@
     "source": "examples/78_C64_zp_hot_vars.cazz",
     "zpRegisters": true,
     "expectScreen": [],
-    "allocReport": ["$94 size 2 shared slot 1: local (fa, number, score 40), other (fb, number, score 40)", "$AC size 2 shared slot 0: x (fa, number, score 21), y (fb, number, score 21)", "$96 size 2 global: acc (main, number, score 31)", "pool bytes used: 6 of 19"]
+    "allocReport": ["$94 size 2 shared slot 1: local (fa, number, score 40), other (fb, number, score 40)", "$AC size 2 shared slot 0: x (fa, number, score 21), y (fb, number, score 21)", "$96 size 2 global: acc (main, number, score 31)", "pool bytes used: 6 of 31"]
   },
   {
     "name": "79-zp-byte-index",
@@ -1175,5 +1175,17 @@
     "source": "examples/161_C64_zp_inline_chain.cazz",
     "zpRegisters": false,
     "expectScreen": ["14464", "14464", "144", "144", "65428", "65417", "41", "41", "15538", "42", "DONE"]
+  },
+  {
+    "name": "162-zp-pool",
+    "source": "examples/162_C64_zp_pool.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["47895", "14011", "62153", "11337", "11854", "55328", "2419", "8292", "45116", "DONE"]
+  },
+  {
+    "name": "162-classic-stack-pool",
+    "source": "examples/162_C64_zp_pool.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["47895", "14011", "62153", "11337", "11854", "55328", "2419", "8292", "45116", "DONE"]
   }
 ]
