@@ -16423,6 +16423,11 @@ type ZpDerivedCandidate = {
 };
 let zpDerivedCache = new Map<string, string>();
 let zpFusedAssignments = new Set<Token>();
+// Single-use local substitution (see zpSingleUseAtSubstitution):
+// a read token mapped to the at expression whose value the
+// local would have held, active only while the consuming
+// final expression compiles.
+let zpSingleUseSubstitutions = new Map<Token, Token>();
 let zpFusedIndexExpr = new Map<Token, { expr: Token, key: string }>();
 // Arrays whose base slot currently holds a derived pointer for
 // an enclosing loop: a nested derived candidate for the same
@@ -18293,6 +18298,54 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
 // return in registers leaves the result on the data stack as in
 // the classic convention (pair: address on top, length below,
 // popped in that order).
+// Single-use local element load: the last statement before a
+// body's final expression assigns a scalar local from an at
+// expression, and the local's only read in the whole program
+// is the left operand of that final expression (a band/bor/
+// bxor/plus/minus, whose lowering evaluates the left operand
+// into the result register first). The assignment store and
+// the reload are both dead: the element load compiles
+// straight into the result register at the read, in the same
+// evaluation order (the access still runs before the right
+// operand). Anything else -- a second read, a read elsewhere,
+// a statement between assignment and use -- keeps the plain
+// store and reload.
+function zpSingleUseAtSubstitution(bodyChilds: Token[], finalExpr: Token | undefined):
+    { assignment: Token, read: Token, expr: Token } | undefined {
+    if (finalExpr === undefined) return undefined;
+    if (finalExpr.childs.length !== 2
+        || !["band", "bor", "bxor", "plus", "minus"].includes(finalExpr.type)) {
+        return undefined;
+    }
+    const read = zpUnwrapExpr(finalExpr.childs[0]);
+    if (read.type !== "word" || read.childs.length !== 0) return undefined;
+    const def = zpValueDef(read);
+    if (def === undefined
+        || (def.internalType !== "number" && def.internalType !== "byte")) {
+        return undefined;
+    }
+    const reads = zpScalarReads.get(def.token) ?? [];
+    if (reads.length !== 1 || reads[0] !== read) return undefined;
+    const statements = bodyChilds.filter(child =>
+        !isParameter(child) && child !== finalExpr
+        && child.type !== "inline" && child.type !== "noinline");
+    const assignment = statements[statements.length - 1];
+    if (assignment === undefined
+        || (assignment.type !== "set_word" && assignment.type !== "lit_word")
+        || assignment.childs.length !== 1
+        || zpValueDef(assignment)?.token !== def.token) {
+        return undefined;
+    }
+    const expr = zpUnwrapExpr(assignment.childs[0]);
+    if (expr.type !== "at" || expr.childs.length !== 2
+        || zpArrayVariable(expr.childs[0]) === undefined) {
+        return undefined;
+    }
+    const needed = zpExprRegistersNeeded(expr);
+    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    return { assignment, read, expr };
+}
+
 // Emit an inlined function body at the call site: statements
 // compiled normally (zp where supported, classic fallback per
 // statement, exactly as in the duplicated zp body), final
@@ -18319,20 +18372,34 @@ function compileZpInlineBody(ast: Token, plan: ZpInlinePlan): Assembly {
     const asm: Assembly = [
         `; zp: inline ${ast.txt} body at call site, result in R0${zpIsPairType(plan.signature.out) ? "/R1" : ""}`,
     ];
+    const substitution = zpSingleUseAtSubstitution(plan.body.childs, plan.finalExpr);
     zpInlineStack.push({ endLabel, out: plan.signature.out, redirects });
     try {
         for (const child of plan.body.childs) {
             if (isParameter(child) || child === plan.finalExpr
                 || child.type === "inline" || child.type === "noinline") continue;
+            if (child === substitution?.assignment) {
+                asm.push(`; zp: single-use local ${child.txt} element load deferred to its only read, store skipped`);
+                continue;
+            }
             asm.push(...compile(vocabulary, child, "c64"));
         }
         if (plan.finalExpr !== undefined) {
-            if (zpIsPairType(plan.signature.out)) {
-                asm.push(...compilePairExprToZpRegisters(plan.finalExpr, 0));
-            } else if (zpIsStructType(plan.signature.out)) {
-                asm.push(...compileStructExprToZpRegister(plan.finalExpr, 0));
-            } else {
-                asm.push(...compileExprToZpRegister(plan.finalExpr, 0));
+            if (substitution !== undefined) {
+                zpSingleUseSubstitutions.set(substitution.read, substitution.expr);
+            }
+            try {
+                if (zpIsPairType(plan.signature.out)) {
+                    asm.push(...compilePairExprToZpRegisters(plan.finalExpr, 0));
+                } else if (zpIsStructType(plan.signature.out)) {
+                    asm.push(...compileStructExprToZpRegister(plan.finalExpr, 0));
+                } else {
+                    asm.push(...compileExprToZpRegister(plan.finalExpr, 0));
+                }
+            } finally {
+                if (substitution !== undefined) {
+                    zpSingleUseSubstitutions.delete(substitution.read);
+                }
             }
         }
     } finally {
@@ -19255,6 +19322,13 @@ function zpImmediateSubAsm(reg: number, literal: number, needHigh: boolean, byte
 function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Assembly {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compileExprToZpRegister(ast.childs[0], reg, needHigh);
+    }
+    const substituted = zpSingleUseSubstitutions.get(ast);
+    if (substituted !== undefined) {
+        return [
+            `; zp: single-use local ${ast.txt} substituted by its element load into R${reg}`,
+            ...compileExprToZpRegister(substituted, reg, needHigh),
+        ];
     }
     const variable = zpScalarVariable(ast);
     if (variable !== undefined && zpIsXIndex(ast)) {
@@ -25039,30 +25113,44 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
                 : "; zp: entry with parameter slots already written, result in R0",
             `ZPCALL_${ast.functionIndex}:`,
         ];
+        const substitution = zpSingleUseAtSubstitution(ast.childs, finalExpr);
         for (const child of ast.childs) {
             if (isParameter(child) || child === finalExpr) continue;
+            if (child === substitution?.assignment) {
+                zpBody.push(`; zp: single-use local ${child.txt} element load deferred to its only read, store skipped`);
+                continue;
+            }
             zpBody.push(...compile(vocabulary, child, target));
         }
-        if (voidBody) {
-            zpBody.push("RTS");
-        } else if (zpIsPairType(finalExpr!.out)) {
-            zpBody.push(
-                "; zp: final pair expression into R0/R1, address then length",
-                ...compilePairExprToZpRegisters(finalExpr!, 0),
-                "RTS",
-            );
-        } else if (zpIsStructType(finalExpr!.out)) {
-            zpBody.push(
-                "; zp: final struct expression into R0",
-                ...compileStructExprToZpRegister(finalExpr!, 0),
-                "RTS",
-            );
-        } else {
-            zpBody.push(
-                "; zp: final expression into R0",
-                ...compileExprToZpRegister(finalExpr!, 0),
-                "RTS",
-            );
+        if (substitution !== undefined) {
+            zpSingleUseSubstitutions.set(substitution.read, substitution.expr);
+        }
+        try {
+            if (voidBody) {
+                zpBody.push("RTS");
+            } else if (zpIsPairType(finalExpr!.out)) {
+                zpBody.push(
+                    "; zp: final pair expression into R0/R1, address then length",
+                    ...compilePairExprToZpRegisters(finalExpr!, 0),
+                    "RTS",
+                );
+            } else if (zpIsStructType(finalExpr!.out)) {
+                zpBody.push(
+                    "; zp: final struct expression into R0",
+                    ...compileStructExprToZpRegister(finalExpr!, 0),
+                    "RTS",
+                );
+            } else {
+                zpBody.push(
+                    "; zp: final expression into R0",
+                    ...compileExprToZpRegister(finalExpr!, 0),
+                    "RTS",
+                );
+            }
+        } finally {
+            if (substitution !== undefined) {
+                zpSingleUseSubstitutions.delete(substitution.read);
+            }
         }
         labelNumbering(zpBody);
         const afterIndex = ret.indexOf(`AFTER_${ast.functionIndex}:`);
@@ -27941,6 +28029,7 @@ function resetCompilerState() {
     zpRangeUnknownDefs = new Set();
     zpDerivedCache = new Map();
     zpFusedAssignments = new Set();
+    zpSingleUseSubstitutions = new Map();
     zpFusedIndexExpr = new Map();
     zpDerivedReusedArrays = new Set();
     zpStaticArrays = [];
