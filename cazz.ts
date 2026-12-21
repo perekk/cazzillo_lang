@@ -15203,6 +15203,67 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
     ];
 }
 
+// Byte expression evaluated straight into the accumulator, for
+// consumers that store A immediately (byte assignment, poke and
+// change values): no STA R0 / LDA R0 round trip. Supported
+// shapes: literal, scalar variable, byte-indexed at on a byte
+// array, peek through a hot pointer, and byte plus/minus whose
+// right operand is a variable or literal. Anything else returns
+// undefined and the caller uses the register path. Evaluation
+// order matches compileExprToZpRegister: left operand first,
+// right operand read after it.
+function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
+    let token = ast;
+    while ((token.type === "block" || token.type === "group" || token.type === "cast_byte")
+        && token.childs.length === 1) {
+        token = token.childs[0];
+    }
+    if (token.type === "literal" && (token.out === "byte" || token.out === "bool")) {
+        const number = token.out === "bool" ? (token.txt === "true" ? 1 : 0) : getNumberFromLiteral(token.txt);
+        return [`LDA #${number & 255}`];
+    }
+    const variable = zpScalarVariable(token);
+    if (variable !== undefined && variable.size === 1) {
+        return [`LDA ${variable.address}`];
+    }
+    if (token.type === "at" && token.childs.length === 2 && zpIsByteExpr(token.childs[1])) {
+        const array = zpArrayVariable(token.childs[0]);
+        if (array === undefined || array.elementSize !== 1) return undefined;
+        const directIndex = zpDirectScalar(token.childs[1]);
+        const literalIndex = zpConstantLiteral(token.childs[1]);
+        const pointer = zpCachedBasePointer(array);
+        if (directIndex === undefined && literalIndex === undefined) return undefined;
+        return [
+            `; zp: ${token.childs[0].txt} at byte index into accumulator, LDA (${pointer}),Y`,
+            ...zpByteIndexBaseAsm(0, array, directIndex?.address),
+            ...(directIndex !== undefined ? [] : [`LDY #${literalIndex! & 255}`]),
+            `LDA (${pointer}),Y`,
+        ];
+    }
+    if (token.type === "peek" && token.childs.length === 1) {
+        const direct = zpDirectScalar(token.childs[0]);
+        if (direct === undefined || direct.size !== 2) return undefined;
+        return ["LDY #0", `LDA (${direct.address}),Y`];
+    }
+    if ((token.type === "plus" || token.type === "minus") && token.out === "byte"
+        && token.childs.length === 2) {
+        const left = compileByteExprToAccumulator(token.childs[0]);
+        if (left === undefined) return undefined;
+        const rightVar = zpScalarVariable(token.childs[1]);
+        const rightLiteral = zpConstantLiteral(token.childs[1]);
+        const operand = rightVar !== undefined && rightVar.size === 1
+            ? `${rightVar.address}`
+            : rightLiteral !== undefined ? `#${rightLiteral & 255}` : undefined;
+        if (operand === undefined) return undefined;
+        return [
+            ...left,
+            token.type === "plus" ? "CLC" : "SEC",
+            `${token.type === "plus" ? "ADC" : "SBC"} ${operand}`,
+        ];
+    }
+    return undefined;
+}
+
 function compilePrintZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "print" && ast.type !== "prin") return undefined;
     if (ast.childs.length !== 1) return undefined;
@@ -15294,6 +15355,38 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (variable === undefined) return undefined;
     const needed = zpExprRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    if (variable.size === 1) {
+        const accumulator = compileByteExprToAccumulator(ast.childs[0]);
+        if (accumulator !== undefined) {
+            return [
+                `; zp-registers: assignment to ${ast.txt} from a byte expression in the accumulator, no 16-bit stack`,
+                ...accumulator,
+                `STA ${variable.address}`,
+            ];
+        }
+    }
+    if (variable.size === 2) {
+        const literal = zpConstantLiteral(ast.childs[0]);
+        const source = zpScalarVariable(ast.childs[0]);
+        if (literal !== undefined) {
+            return [
+                `; zp-registers: assignment of literal ${literal} to ${ast.txt}, no 16-bit stack`,
+                `LDA #${literal & 255}`,
+                `STA ${variable.address}`,
+                `LDA #${(literal >> 8) & 255}`,
+                `STA ${variable.address + 1}`,
+            ];
+        }
+        if (source !== undefined && source.size === 2) {
+            return [
+                `; zp-registers: assignment to ${ast.txt} from variable at ${source.address}, no 16-bit stack`,
+                `LDA ${source.address}`,
+                `STA ${variable.address}`,
+                `LDA ${source.address + 1}`,
+                `STA ${variable.address + 1}`,
+            ];
+        }
+    }
     const ret: Assembly = [
         `; zp-registers: assignment to ${ast.txt} from a register expression, no 16-bit stack`,
         ...compileExprToZpRegister(ast.childs[0], 0, variable.size === 2),
@@ -15329,6 +15422,19 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
         // cannot clobber them, and R0 survives the setup.
         const directIndex = zpDirectScalar(ast.childs[1]);
         const pointer = zpCachedBasePointer(array);
+        // Accumulator value only through a cached base: loading
+        // the base into TOS would clobber A before the store.
+        if (array.elementSize === 1 && directIndex !== undefined && pointer !== "TOS") {
+            const accumulator = compileByteExprToAccumulator(ast.childs[2]);
+            if (accumulator !== undefined) {
+                return [
+                    `; zp-registers: change ${ast.childs[0].txt} element at byte index, value in accumulator, STA (${pointer}),Y, no 16-bit stack`,
+                    ...accumulator,
+                    ...zpByteIndexBaseAsm(1, array, directIndex.address),
+                    `STA (${pointer}),Y`,
+                ];
+            }
+        }
         return [
             `; zp-registers: change ${ast.childs[0].txt} element at byte index, STA (${pointer}),Y, no 16-bit stack`,
             ...compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2),
@@ -15364,6 +15470,15 @@ function compilePokeZpRegister(ast: Token): Assembly | undefined {
     if (Math.max(valueNeeded, 1 + addressNeeded) > ZP_REGISTER_COUNT) return undefined;
     const direct = zpDirectScalar(ast.childs[0]);
     if (direct !== undefined && direct.size === 2) {
+        const accumulator = compileByteExprToAccumulator(ast.childs[1]);
+        if (accumulator !== undefined) {
+            return [
+                `; zp-registers: poke byte expression in accumulator through zp pointer ${direct.address}, no 16-bit stack`,
+                ...accumulator,
+                "LDY #0",
+                `STA (${direct.address}),Y`,
+            ];
+        }
         // Address is a hot number variable in zero page: it is
         // already an indirect pointer, STA (address),Y with no
         // copy through R1/TOS. The pointer is read after the
