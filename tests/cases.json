@@ -515,5 +515,17 @@
     "source": "examples/106_C64_zp_derived.cazz",
     "zpRegisters": false,
     "expectScreen": ["420", "40", "50", "7", "144", "154"]
+  },
+  {
+    "name": "107-zp-xindex",
+    "source": "examples/107_C64_zp_xindex.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["150", "5", "11", "51", "5", "0", "300", "155", "5", "44850", "300"]
+  },
+  {
+    "name": "107-classic-stack-xindex",
+    "source": "examples/107_C64_zp_xindex.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["150", "5", "11", "51", "5", "0", "300", "155", "5", "44850", "300"]
   }
 ]

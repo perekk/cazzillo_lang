@@ -1,0 +1,69 @@
+; Zero-page register backend: counted loop index in X.
+; A while var < literal (limit <= 255) whose body compiles
+; entirely in the register path keeps the counter in X: CPX
+; guard, INX, reads of the index as TXA or an X-to-Y transfer,
+; slot written back after the loop. A number index proves its
+; high byte zero at entry. A body with a call keeps the slot
+; counter, and a limit past 255 keeps the 16-bit counter.
+; Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/107_C64_zp_xindex.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab byte-array '[10 20 30 40 50]
+'sum 0
+'i 0 !<
+'n 0
+'calls 0
+
+'bump :[calls: calls + 1]
+
+; byte index in X, index read as value and as at index,
+; observable after the loop: sum 150, i 5
+while i < [5 !<] [
+  sum: sum + [tab at i] !n
+  inc i
+]
+print sum
+print i
+
+; number index with limit <= 255, change through X index
+n: 0
+while n < 5 [
+  change tab n [tab at n] + [1 !<]
+  inc n
+]
+print tab at [0 !<]
+print tab at [4 !<]
+print n
+
+; number index starting past 255: loop must not run, value kept
+n: 300
+sum: 0
+while n < 5 [
+  sum: sum + 1
+  inc n
+]
+print sum
+print n
+
+; call in the body: no X index, still correct
+i: 0 !<
+sum: 0
+while i < [5 !<] [
+  bump
+  sum: sum + [tab at i] !n
+  inc i
+]
+print sum
+print calls
+
+; limit past 255: 16-bit counter, sum 0..299 = 44850
+n: 0
+sum: 0
+while n < 300 [
+  sum: sum + n
+  inc n
+]
+print sum
+print n

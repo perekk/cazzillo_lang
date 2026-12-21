@@ -13527,6 +13527,7 @@ function zpDirectScalar(ast: Token): { address: number, size: number } | undefin
         token = token.childs[0];
     }
     if (token.type !== "word") return undefined;
+    if (zpIsXIndex(token)) return undefined;
     const variable = zpScalarVariable(token);
     if (variable === undefined || variable.address >= 256) return undefined;
     return variable;
@@ -13664,7 +13665,7 @@ function zpElementPointerAsm(reg: number, arrayAddress: number): Assembly {
 // change, the value) have been evaluated, so nested accesses in
 // those sub-expressions, which use Y and TOS themselves, cannot
 // clobber them.
-function zpByteIndexBaseAsm(reg: number, array: { address: number, elementSize: number }, directIndexAddress?: number): Assembly {
+function zpByteIndexBaseAsm(reg: number, array: { address: number, elementSize: number }, directIndexAddress?: number, indexInX = false): Assembly {
     const loadBase = zpCachedBasePointer(array) !== "TOS" ? [] : [
         `LDA ${array.address}`,
         "STA TOS",
@@ -13674,14 +13675,16 @@ function zpByteIndexBaseAsm(reg: number, array: { address: number, elementSize: 
     if (array.elementSize === 1) {
         return [
             ...loadBase,
-            directIndexAddress !== undefined ? `LDY ${directIndexAddress}` : `LDY R${reg}`,
+            ...(indexInX ? ["TXA", "TAY"]
+                : [directIndexAddress !== undefined ? `LDY ${directIndexAddress}` : `LDY R${reg}`]),
         ];
     }
     const id = zpLabelIndex++;
     const done = `zp_byte_index_${id}`;
     return [
         ...loadBase,
-        directIndexAddress !== undefined ? `LDA ${directIndexAddress}` : `LDA R${reg}`,
+        indexInX ? "TXA"
+            : directIndexAddress !== undefined ? `LDA ${directIndexAddress}` : `LDA R${reg}`,
         "ASL",
         "TAY",
         `BCC ${done}`,
@@ -13742,6 +13745,27 @@ let zpLabelIndex = 0;
 let zpBaseCache = new Map<number, string>();
 let zpBaseCacheSlotsUsed = 0;
 const ZP_BASE_CACHE_SLOTS = 4;
+
+// Loop index in the X register (see zpXIndexPlan): while a
+// counted byte loop compiles its body, the index variable lives
+// in X, not in its slot. Reads of the variable compile to TXA,
+// at/change with the variable as byte index transfer X to Y,
+// inc is INX and the guard/remainder tests are CPX. The slot is
+// written back once after the loop, so the variable is correct
+// for whatever reads it next. Direct zero-page operand use of
+// the variable is disabled while X holds it: the slot is stale.
+let zpXIndex: { address: number, name: string } | undefined;
+
+function zpIsXIndex(ast: Token): boolean {
+    if (zpXIndex === undefined) return false;
+    let token = ast;
+    while ((token.type === "block" || token.type === "group") && token.childs.length === 1) {
+        token = token.childs[0];
+    }
+    return token.type === "word" && token.childs.length === 0
+        && token.txt === zpXIndex.name
+        && zpScalarVariable(token)?.address === zpXIndex.address;
+}
 
 function zpCachedBasePointer(array: { address: number, elementSize: number }): string {
     if (array.elementSize !== 1) return "TOS";
@@ -15279,6 +15303,14 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         return compileExprToZpRegister(ast.childs[0], reg, needHigh);
     }
     const variable = zpScalarVariable(ast);
+    if (variable !== undefined && zpIsXIndex(ast)) {
+        return [
+            `; zp: load loop index ${ast.txt} from X into R${reg}`,
+            "TXA",
+            `STA R${reg}`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        ];
+    }
     if (variable !== undefined) {
         // Direct load from the fixed address into the register,
         // zero extending byte variables when the high byte is
@@ -15482,11 +15514,12 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
             // scaling and no element-address addition. A hot
             // index variable loads Y directly from zero page.
             const directIndex = zpDirectScalar(ast.childs[1]);
+            const indexInX = zpIsXIndex(ast.childs[1]);
             const pointer = zpCachedBasePointer(array);
             return [
-                ...(directIndex !== undefined ? [] : compileExprToZpRegister(ast.childs[1], reg, false)),
-                `; zp: ${ast.childs[0].txt} at byte index ${directIndex !== undefined ? `zp ${directIndex.address}` : `in R${reg}`}, element size ${array.elementSize}, LDA (${pointer}),Y`,
-                ...zpByteIndexBaseAsm(reg, array, directIndex?.address),
+                ...(directIndex !== undefined || indexInX ? [] : compileExprToZpRegister(ast.childs[1], reg, false)),
+                `; zp: ${ast.childs[0].txt} at byte index ${indexInX ? "in X" : directIndex !== undefined ? `zp ${directIndex.address}` : `in R${reg}`}, element size ${array.elementSize}, LDA (${pointer}),Y`,
+                ...zpByteIndexBaseAsm(reg, array, directIndex?.address, indexInX),
                 `LDA (${pointer}),Y`,
                 `STA R${reg}`,
                 ...(array.elementSize === 2
@@ -15778,7 +15811,7 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
     }
     const variable = zpScalarVariable(token);
     if (variable !== undefined && variable.size === 1) {
-        return [`LDA ${variable.address}`];
+        return zpIsXIndex(token) ? ["TXA"] : [`LDA ${variable.address}`];
     }
     if (token.type === "at" && token.childs.length === 2 && zpIsByteExpr(token.childs[1])) {
         const array = zpArrayVariable(token.childs[0]);
@@ -15795,13 +15828,14 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
             ];
         }
         const directIndex = zpDirectScalar(token.childs[1]);
+        const indexInX = zpIsXIndex(token.childs[1]);
         const literalIndex = zpConstantLiteral(token.childs[1]);
         const pointer = zpCachedBasePointer(array);
-        if (directIndex === undefined && literalIndex === undefined) return undefined;
+        if (directIndex === undefined && literalIndex === undefined && !indexInX) return undefined;
         return [
             `; zp: ${token.childs[0].txt} at byte index into accumulator, LDA (${pointer}),Y`,
-            ...zpByteIndexBaseAsm(0, array, directIndex?.address),
-            ...(directIndex !== undefined ? [] : [`LDY #${literalIndex! & 255}`]),
+            ...zpByteIndexBaseAsm(0, array, directIndex?.address, indexInX),
+            ...(directIndex !== undefined || indexInX ? [] : [`LDY #${literalIndex! & 255}`]),
             `LDA (${pointer}),Y`,
         ];
     }
@@ -16018,6 +16052,7 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             ];
         }
         const directIndex = zpDirectScalar(ast.childs[1]);
+        const indexInX = zpIsXIndex(ast.childs[1]);
         const pointer = zpCachedBasePointer(array);
         // Accumulator value only through a cached base: loading
         // the base into TOS would clobber A before the store.
@@ -16035,8 +16070,8 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
         return [
             `; zp-registers: change ${ast.childs[0].txt} element at byte index, STA (${pointer}),Y, no 16-bit stack`,
             ...compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2),
-            ...(directIndex !== undefined ? [] : compileExprToZpRegister(ast.childs[1], 1, false)),
-            ...zpByteIndexBaseAsm(1, array, directIndex?.address),
+            ...(directIndex !== undefined || indexInX ? [] : compileExprToZpRegister(ast.childs[1], 1, false)),
+            ...zpByteIndexBaseAsm(1, array, directIndex?.address, indexInX),
             "LDA R0",
             `STA (${pointer}),Y`,
             ...(array.elementSize === 2 ? ["INY", "LDA R0+1", `STA (${pointer}),Y`] : []),
@@ -16294,6 +16329,64 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: num
     return { varToken, limit, factor };
 }
 
+// Loop index in X: a counted loop the unroller already accepts
+// (var < literal, body ends with inc var, no nested loop,
+// return, asm or definition), with limit <= 255 so the counter
+// fits in X -- a byte variable by construction, a number
+// variable by the entry check on its high byte. The whole body
+// must compile in the register path statement by statement:
+// anything falling back to the classic stack code, any call and
+// any print clobbers X (the classic code uses it as the data
+// stack pointer). No other variable may share the index slot,
+// and no poke may name the slot address. Reads of the index
+// compile to TXA or an X-to-Y transfer; the slot is written
+// back after the loop. One X, one loop: an enclosing X loop
+// already excludes nested loops through the unroll plan, and
+// zpXIndex being set excludes a second claim.
+function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit: number, factor: number }):
+    { address: number, name: string } | undefined {
+    if (zpXIndex !== undefined || unroll.limit > 255) return undefined;
+    const variable = zpScalarVariable(unroll.varToken);
+    if (variable === undefined) return undefined;
+    const body = ast.childs[1];
+    for (let i = 0; i < body.childs.length - 1; i++) {
+        const statement = body.childs[i];
+        if (statement.type === "inc") continue;
+        if (statement.type !== "set_word" && statement.type !== "poke"
+            && statement.type !== "change") return undefined;
+        if (!zpStatementZpCompilable(statement)) return undefined;
+    }
+    let ok = true;
+    const scan = (token: Token) => {
+        if (!ok) return;
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && !def.isMacro) ok = false;
+            const scalar = zpScalarVariable(token);
+            if (scalar !== undefined && scalar.address === variable.address
+                && token.txt !== unroll.varToken.txt) ok = false;
+            const array = zpArrayVariable(token);
+            if (array !== undefined && array.address === variable.address) ok = false;
+        }
+        if (token.type === "set_word" || token.type === "lit_word") {
+            const scalar = zpScalarVariable(token);
+            if (scalar !== undefined && scalar.address === variable.address
+                && token.txt !== unroll.varToken.txt) ok = false;
+        }
+        if (token.type === "poke" && token.childs.length === 2
+            && zpConstantLiteral(token.childs[0]) === variable.address) ok = false;
+        for (const child of token.childs) scan(child);
+    };
+    scan(body);
+    return ok ? { address: variable.address, name: unroll.varToken.txt } : undefined;
+}
+
+function compileIncZpRegister(ast: Token): Assembly | undefined {
+    if (ast.type !== "inc" || ast.childs.length !== 1) return undefined;
+    if (!zpIsXIndex(ast.childs[0])) return undefined;
+    return [`; zp: inc loop index ${zpXIndex!.name} in X`, "INX"];
+}
+
 function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "if" && ast.type !== "while") return undefined;
     if (ast.childs.length !== 2) return undefined;
@@ -16313,6 +16406,49 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
         const remStart = `zp_loop_rem_${id}`;
         const remBody = `zp_body_rem_${id}`;
         const guard = unroll.limit - (unroll.factor - 1);
+        const xPlan = zpXIndexPlan(ast, unroll);
+        if (xPlan !== undefined) {
+            // Index in X: load once, CPX guard and remainder,
+            // INX per iteration, write the slot back at the
+            // end. A number index first proves its high byte
+            // zero; otherwise the loop cannot run (limit <=
+            // 255) and the slot must stay untouched.
+            const ret: Assembly = [
+                `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} unrolled by ${unroll.factor}, index in X, remainder loop after`,
+                ...(unroll.varToken.out === "byte" ? [] : [
+                    `LDA ${xPlan.address + 1}`,
+                    `BEQ zp_xindex_ok_${id}`,
+                    `JMP zp_end_rem_${id}`,
+                    `zp_xindex_ok_${id}:`,
+                ]),
+                `LDX ${xPlan.address}`,
+                `${start}:`,
+                `CPX #${guard}`,
+                `BCC ${body}`,
+                `JMP ${end}`,
+                `${body}:`,
+            ];
+            zpXIndex = xPlan;
+            for (let i = 0; i < unroll.factor; i++) {
+                ret.push(...compile(vocabulary, ast.childs[1], target));
+            }
+            ret.push(
+                `JMP ${start}`,
+                `${end}:`,
+                `${remStart}:`,
+                `CPX #${unroll.limit}`,
+                `BCC ${remBody}`,
+                `JMP zp_xindex_store_${id}`,
+                `${remBody}:`,
+                ...compile(vocabulary, ast.childs[1], target),
+                `JMP ${remStart}`,
+                `zp_xindex_store_${id}:`,
+                `STX ${xPlan.address}`,
+                `zp_end_rem_${id}:`,
+            );
+            zpXIndex = undefined;
+            return ret;
+        }
         const guardVar = zpDirectScalar(unroll.varToken);
         const ret: Assembly = [
             `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} unrolled by ${unroll.factor}, remainder loop after`,
@@ -16822,7 +16958,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (zpRegistersEnabled && target === "c64") {
         if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
-        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
+        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIncZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
     }
 
