@@ -19717,23 +19717,34 @@ function zpSlotDirectSelfAssign(
 // body is an add chain, acc: f acc i with f a+a+b+7: the
 // chain updates the target slot in place, exactly like the
 // written-out acc: acc + acc + i + 7 slot-direct chain,
-// instead of computing in R0 and storing back. Every
-// parameter must redirect to a plain variable or literal
-// (no argument evaluation to preserve), the first leaf must
-// read the target itself through its redirect, a second
-// target leaf doubles by shift, and every later leaf is a
-// literal or a slot disjoint from the target, so no leaf
-// reads a half-updated target. Anything else keeps the
-// ordinary inline expansion into R0.
+// instead of computing in R0 and storing back. Expansion is
+// transitive from the leaves: f's body calls g, g's calls h,
+// each level already decided inline by the heuristic or a
+// directive (noinline and --no-inline therefore prevent the
+// whole form), and parameter substitution propagates copies
+// through the cascade -- an argument b + 2 forwarded as
+// b + 1 reaches the innermost body as the scalar plus a
+// folded literal offset, and every literal leaf of every
+// level folds into one immediate add. Recursion never
+// reaches here: cyclic signatures are never inlined, so the
+// expansion tree is finite by construction. Every argument
+// of every expanded call must parse as a pure value (plain
+// variable, literal, or a plus of those with at most one
+// variable base), so no evaluation is dropped or duplicated
+// observably; the first leaf must read the target itself, a
+// second target leaf doubles by shift, and every later leaf
+// is a literal or a slot disjoint from the target, so no
+// leaf reads a half-updated target. Anything else keeps the
+// ordinary inline expansion into R0. Heuristic size is
+// judged per level on the original body, as before: each
+// nested site already passed its own threshold, and the
+// folded chain is smaller than the cascade it replaces.
 function zpInlineAssignChain(
     ast: Token,
     variable: { address: number, size: number },
 ): Assembly | undefined {
     const call = zpUnwrapExpr(ast.childs[0]);
-    const plan = zpInlineSites.get(call);
-    if (plan === undefined || plan.finalExpr === undefined) return undefined;
-    if (variable.size === 2 && plan.signature.out !== "number") return undefined;
-    if (variable.size === 1 && plan.signature.out !== "byte") return undefined;
+    if (zpInlineSites.get(call) === undefined) return undefined;
     if (zpXIndex !== undefined && zpXIndex.address === variable.address) {
         return undefined;
     }
@@ -19741,123 +19752,141 @@ function zpInlineAssignChain(
         || (variable.address + variable.size > 0xa3 && variable.address <= 0xaa)) {
         return undefined;
     }
-    // Expression-only body: parameters, directives, final expr.
-    for (const child of plan.body.childs) {
-        if (isParameter(child) || child === plan.finalExpr
-            || child.type === "inline" || child.type === "noinline") continue;
-        return undefined;
-    }
-    if (plan.redirects.some(redirect => redirect === undefined)) {
-        return undefined;
-    }
-    const paramTokens = plan.body.childs.filter(isParameter).reverse();
-    const redirectByDef = new Map<VarDefinitionValue, ZpInlineRedirect>();
-    plan.redirects.forEach((redirect, i) => {
-        const def = plan.body.context!.varsDefinition[paramTokens[i].txt];
-        if (def?.type === "value" && redirect !== undefined) {
-            redirectByDef.set(def, redirect);
-        }
-    });
-    const leaves: Token[] = [];
-    const flatten = (token: Token): boolean => {
-        const unwrapped = zpUnwrapExpr(token);
-        if (unwrapped.type === "plus" && unwrapped.childs.length === 2
-            && unwrapped.out === plan.signature.out) {
-            return flatten(unwrapped.childs[0]) && flatten(unwrapped.childs[1]);
-        }
-        leaves.push(unwrapped);
-        return true;
+    // A pure value: an optional variable base plus a literal
+    // offset. The base is the assignment target itself or a
+    // plain scalar slot.
+    type Value = {
+        base: "self" | "scalar" | undefined,
+        address: number,
+        size: number,
+        offset: number,
     };
-    if (!flatten(plan.finalExpr) || leaves.length < 2) return undefined;
-    type Leaf = { kind: "self" }
-        | { kind: "literal", value: number }
-        | { kind: "scalar", address: number, size: number };
-    const parsed: Leaf[] = [];
-    for (let i = 0; i < leaves.length; i++) {
-        const leaf = leaves[i];
-        const literal = zpConstantLiteral(leaf);
-        if (literal !== undefined) {
-            parsed.push({ kind: "literal", value: literal });
-            continue;
-        }
-        if (leaf.type !== "word" || leaf.childs.length !== 0) return undefined;
-        const def = getWordDefinition(leaf.context, leaf.txt);
-        const redirect = def?.type === "value"
-            ? redirectByDef.get(def) : undefined;
-        if (redirect !== undefined) {
-            if (redirect.kind === "literal") {
-                parsed.push({ kind: "literal", value: redirect.value });
-                continue;
-            }
-            const size = redirect.def.internalType === "number" ? 2 : 1;
-            if (redirect.def.address === variable.address
-                && size === variable.size) {
-                if (i > 1) return undefined;
-                parsed.push({ kind: "self" });
-                continue;
-            }
-            if (redirect.def.address < variable.address + variable.size
-                && variable.address < redirect.def.address + size) {
+    const literalValue = (offset: number): Value =>
+        ({ base: undefined, address: 0, size: variable.size, offset });
+    const parseValue = (
+        token: Token,
+        env: Map<VarDefinitionValue, Value>,
+    ): Value | undefined => {
+        const unwrapped = zpUnwrapExpr(token);
+        const literal = zpConstantLiteral(unwrapped);
+        if (literal !== undefined) return literalValue(literal);
+        if (unwrapped.type === "plus" && unwrapped.childs.length === 2) {
+            const left = parseValue(unwrapped.childs[0], env);
+            const right = parseValue(unwrapped.childs[1], env);
+            if (left === undefined || right === undefined) return undefined;
+            if (left.base !== undefined && right.base !== undefined) {
                 return undefined;
             }
-            parsed.push({ kind: "scalar", address: redirect.def.address, size });
-            continue;
+            const base = left.base !== undefined ? left : right;
+            return { ...base, offset: left.offset + right.offset };
         }
-        if (def?.type === "value" && [...redirectByDef.keys()].includes(def)) {
+        if (unwrapped.type !== "word" || unwrapped.childs.length !== 0) {
             return undefined;
         }
-        const scalar = zpScalarVariable(leaf);
-        if (scalar === undefined || zpIsXIndex(leaf)) return undefined;
-        if (scalar.address === variable.address && scalar.size === variable.size) {
-            if (i > 1) return undefined;
-            parsed.push({ kind: "self" });
-            continue;
+        const def = getWordDefinition(unwrapped.context, unwrapped.txt);
+        if (def?.type === "value" && env.has(def)) return env.get(def);
+        const scalar = zpScalarVariable(unwrapped);
+        if (scalar === undefined || zpIsXIndex(unwrapped)) return undefined;
+        if (scalar.address === variable.address
+            && scalar.size === variable.size) {
+            return { base: "self", address: scalar.address, size: scalar.size, offset: 0 };
         }
         if (scalar.address < variable.address + variable.size
             && variable.address < scalar.address + scalar.size) {
             return undefined;
         }
-        parsed.push({ kind: "scalar", address: scalar.address, size: scalar.size });
+        return { base: "scalar", address: scalar.address, size: scalar.size, offset: 0 };
+    };
+    const leaves: Value[] = [];
+    const flatten = (
+        token: Token,
+        env: Map<VarDefinitionValue, Value>,
+        depth: number,
+    ): boolean => {
+        if (depth > 16) return false;
+        const unwrapped = zpUnwrapExpr(token);
+        if (unwrapped.type === "plus" && unwrapped.childs.length === 2) {
+            return flatten(unwrapped.childs[0], env, depth)
+                && flatten(unwrapped.childs[1], env, depth);
+        }
+        const plan = zpInlineSites.get(unwrapped);
+        if (plan !== undefined) {
+            if (plan.finalExpr === undefined) return false;
+            if (variable.size === 2 && plan.signature.out !== "number") return false;
+            if (variable.size === 1 && plan.signature.out !== "byte") return false;
+            for (const child of plan.body.childs) {
+                if (isParameter(child) || child === plan.finalExpr
+                    || child.type === "inline" || child.type === "noinline") continue;
+                return false;
+            }
+            const paramTokens = plan.body.childs.filter(isParameter).reverse();
+            const innerEnv = new Map<VarDefinitionValue, Value>();
+            for (let i = 0; i < paramTokens.length; i++) {
+                const arg = unwrapped.childs[i];
+                if (arg === undefined) return false;
+                const value = parseValue(arg, env);
+                if (value === undefined) return false;
+                const def = plan.body.context!.varsDefinition[paramTokens[i].txt];
+                if (def?.type !== "value") return false;
+                innerEnv.set(def, value);
+            }
+            return flatten(plan.finalExpr, innerEnv, depth + 1);
+        }
+        const value = parseValue(unwrapped, env);
+        if (value === undefined) return false;
+        leaves.push(value);
+        return true;
+    };
+    if (!flatten(call, new Map(), 0) || leaves.length < 2) return undefined;
+    if (leaves[0].base !== "self") return undefined;
+    for (let i = 2; i < leaves.length; i++) {
+        if (leaves[i].base === "self") return undefined;
     }
-    if (parsed[0].kind !== "self") return undefined;
     const target = variable.address;
     const out: Assembly = [
-        `; zp-registers: inline ${call.txt} add chain in place at ${target}, no R0 round trip, no 16-bit stack`,
+        `; zp-registers: inline ${call.txt} add chain in place at ${target}, transitive expansion with copy propagation, no R0 round trip, no 16-bit stack`,
     ];
-    for (let i = 1; i < parsed.length; i++) {
-        const leaf = parsed[i];
-        if (leaf.kind === "self") {
+    let literalTotal = 0;
+    for (let i = 0; i < leaves.length; i++) {
+        const leaf = leaves[i];
+        literalTotal += leaf.offset;
+        if (i === 0) continue;
+        if (leaf.base === "self") {
             out.push(`ASL ${target}`);
             if (variable.size === 2) out.push(`ROL ${target + 1}`);
-        } else if (leaf.kind === "literal") {
-            if (leaf.value === 0) continue;
+        } else if (leaf.base === "scalar") {
             if (variable.size === 1) {
                 out.push("CLC", `LDA ${target}`,
-                    `ADC #${leaf.value & 255}`, `STA ${target}`);
-            } else if ((leaf.value >> 8) === 0) {
+                    `ADC ${leaf.address}`, `STA ${target}`);
+            } else if (leaf.size === 1) {
                 const done = `zp_inline_chain_${zpLabelIndex++}`;
                 out.push("CLC", `LDA ${target}`,
-                    `ADC #${leaf.value & 255}`, `STA ${target}`,
+                    `ADC ${leaf.address}`, `STA ${target}`,
                     `BCC ${done}`, `INC ${target + 1}`, `${done}:`);
             } else {
                 out.push("CLC", `LDA ${target}`,
-                    `ADC #${leaf.value & 255}`, `STA ${target}`,
-                    `LDA ${target + 1}`,
-                    `ADC #${(leaf.value >> 8) & 255}`, `STA ${target + 1}`);
+                    `ADC ${leaf.address}`, `STA ${target}`,
+                    `LDA ${target + 1}`, `ADC ${leaf.address + 1}`,
+                    `STA ${target + 1}`);
             }
-        } else if (variable.size === 1) {
+        }
+    }
+    const mask = variable.size === 2 ? 65535 : 255;
+    literalTotal &= mask;
+    if (literalTotal !== 0) {
+        if (variable.size === 1) {
             out.push("CLC", `LDA ${target}`,
-                `ADC ${leaf.address}`, `STA ${target}`);
-        } else if (leaf.size === 1) {
+                `ADC #${literalTotal & 255}`, `STA ${target}`);
+        } else if ((literalTotal >> 8) === 0) {
             const done = `zp_inline_chain_${zpLabelIndex++}`;
             out.push("CLC", `LDA ${target}`,
-                `ADC ${leaf.address}`, `STA ${target}`,
+                `ADC #${literalTotal & 255}`, `STA ${target}`,
                 `BCC ${done}`, `INC ${target + 1}`, `${done}:`);
         } else {
             out.push("CLC", `LDA ${target}`,
-                `ADC ${leaf.address}`, `STA ${target}`,
-                `LDA ${target + 1}`, `ADC ${leaf.address + 1}`,
-                `STA ${target + 1}`);
+                `ADC #${literalTotal & 255}`, `STA ${target}`,
+                `LDA ${target + 1}`,
+                `ADC #${(literalTotal >> 8) & 255}`, `STA ${target + 1}`);
         }
     }
     return out;
