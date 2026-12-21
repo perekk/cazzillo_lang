@@ -51,7 +51,9 @@ const ZP_EQU_DEFINITIONS = [
     // Zero page map for the register backend:
     // $70-$7F runtime scratch (above), $80-$81 TOS,
     // $82-$83 NOS, $84-$93 temporaries R0-R7, $94-$9F hot pool R8-R13.
-    // $A0-$A2 stay untouched: KERNAL jiffy clock.
+    // $A0-$A2 stay untouched: KERNAL jiffy clock. $A3-$AA are the
+    // array-base pointer cache ZPC0-ZPC3 (LICM, see
+    // zpLoopBaseCachePlan); $AB-$B1 stay untouched.
     "TOS = $0080",
     "NOS = $0082",
     "R0 = $84",
@@ -68,6 +70,10 @@ const ZP_EQU_DEFINITIONS = [
     "R11 = $9A",
     "R12 = $9C",
     "R13 = $9E",
+    "ZPC0 = $A3",
+    "ZPC1 = $A5",
+    "ZPC2 = $A7",
+    "ZPC3 = $A9",
     `CTX_STACKBASE = ${CTX_PAGE * 256}`,
 ];
 // Function-call support in the register path: signatures that must
@@ -13632,12 +13638,13 @@ function zpScaleIndexAsm(reg: number, elementSize: number): Assembly {
 // delivery slot for print, so clobbering it inside at/change/poke/
 // peek is safe, and nested accesses use it strictly in sequence.
 function zpElementPointerAsm(reg: number, arrayAddress: number): Assembly {
+    const cached = zpBaseCache.get(arrayAddress);
     return [
         "CLC",
-        `LDA ${arrayAddress}`,
+        cached !== undefined ? `LDA ${cached}` : `LDA ${arrayAddress}`,
         `ADC R${reg}`,
         "STA TOS",
-        `LDA ${arrayAddress + 1}`,
+        cached !== undefined ? `LDA ${cached}+1` : `LDA ${arrayAddress + 1}`,
         `ADC R${reg}+1`,
         "STA TOS+1",
     ];
@@ -13658,7 +13665,7 @@ function zpElementPointerAsm(reg: number, arrayAddress: number): Assembly {
 // those sub-expressions, which use Y and TOS themselves, cannot
 // clobber them.
 function zpByteIndexBaseAsm(reg: number, array: { address: number, elementSize: number }, directIndexAddress?: number): Assembly {
-    const loadBase = [
+    const loadBase = zpCachedBasePointer(array) !== "TOS" ? [] : [
         `LDA ${array.address}`,
         "STA TOS",
         `LDA ${array.address + 1}`,
@@ -13715,6 +13722,67 @@ function zpComparisonTruth(type: TokenType): { less: boolean, equal: boolean, gr
 }
 
 let zpLabelIndex = 0;
+
+// Array-base pointer cache (LICM for the register path). Inside
+// a while body, the data pointer of a byte array indexed with a
+// byte index is loop-invariant unless the array variable is
+// reassigned or a call can reassign it (or clobber the cache
+// slots with its own loop). When the body contains no call, no
+// inline asm and no assignment to the array variable, the base
+// is loaded once before the loop into a dedicated zero-page
+// pointer ZPC0-ZPC3 ($A3-$AA, unused by the KERNAL; the jiffy
+// clock at $A0-$A2 is untouched) and every at/change in the body
+// is LDA/STA (ZPCn),Y with no base reload through TOS. Nested
+// loops allocate distinct slots (four total); a loop that cannot
+// get slots, or whose body may invalidate the cache, keeps the
+// TOS reload. Element size 2 is excluded: its byte-index form
+// advances the base page in place, which must not mutate a
+// cached pointer. Poke aliasing the array slot itself is the
+// same assumption the hot-variable pool already makes.
+let zpBaseCache = new Map<number, string>();
+let zpBaseCacheSlotsUsed = 0;
+const ZP_BASE_CACHE_SLOTS = 4;
+
+function zpCachedBasePointer(array: { address: number, elementSize: number }): string {
+    if (array.elementSize !== 1) return "TOS";
+    return zpBaseCache.get(array.address) ?? "TOS";
+}
+
+// Arrays whose base can be hoisted out of this loop body, as
+// slot address -> variable name. Empty when the body may
+// invalidate a cached base.
+function zpLoopBaseCachePlan(body: Token): Map<number, string> {
+    const candidates = new Map<number, string>();
+    let forbidden = false;
+    const scan = (token: Token) => {
+        if (token.type === "asm" || token.type === "ref_block") forbidden = true;
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && !def.isMacro) forbidden = true;
+        }
+        if ((token.type === "at" || token.type === "change") && token.childs.length >= 2) {
+            const array = zpArrayVariable(token.childs[0]);
+            if (array !== undefined && array.elementSize === 1
+                && zpIsByteExpr(token.childs[1])
+                && !zpBaseCache.has(array.address)) {
+                candidates.set(array.address, token.childs[0].txt);
+            }
+        }
+        for (const child of token.childs) scan(child);
+    };
+    scan(body);
+    if (forbidden || candidates.size === 0) return new Map();
+    const names = new Set(candidates.values());
+    let reassigned = false;
+    const scanAssign = (token: Token) => {
+        if ((token.type === "set_word" || token.type === "lit_word") && names.has(token.txt)) {
+            reassigned = true;
+        }
+        for (const child of token.childs) scanAssign(child);
+    };
+    scanAssign(body);
+    return reassigned ? new Map() : candidates;
+}
 
 // The one primitive: unsigned three-way compare of R<reg> against
 // R<reg+1>, materialising the selected boolean (0 or 1) in R<reg>.
@@ -14860,11 +14928,12 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
             // scaling and no element-address addition. A hot
             // index variable loads Y directly from zero page.
             const directIndex = zpDirectScalar(ast.childs[1]);
+            const pointer = zpCachedBasePointer(array);
             return [
                 ...(directIndex !== undefined ? [] : compileExprToZpRegister(ast.childs[1], reg, false)),
-                `; zp: ${ast.childs[0].txt} at byte index ${directIndex !== undefined ? `zp ${directIndex.address}` : `in R${reg}`}, element size ${array.elementSize}, LDA (TOS),Y`,
+                `; zp: ${ast.childs[0].txt} at byte index ${directIndex !== undefined ? `zp ${directIndex.address}` : `in R${reg}`}, element size ${array.elementSize}, LDA (${pointer}),Y`,
                 ...zpByteIndexBaseAsm(reg, array, directIndex?.address),
-                "LDA (TOS),Y",
+                `LDA (${pointer}),Y`,
                 `STA R${reg}`,
                 ...(array.elementSize === 2
                     ? (needHigh ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`] : [])
@@ -15259,14 +15328,15 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
         // both, so a nested access in either sub-expression
         // cannot clobber them, and R0 survives the setup.
         const directIndex = zpDirectScalar(ast.childs[1]);
+        const pointer = zpCachedBasePointer(array);
         return [
-            `; zp-registers: change ${ast.childs[0].txt} element at byte index, STA (TOS),Y, no 16-bit stack`,
+            `; zp-registers: change ${ast.childs[0].txt} element at byte index, STA (${pointer}),Y, no 16-bit stack`,
             ...compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2),
             ...(directIndex !== undefined ? [] : compileExprToZpRegister(ast.childs[1], 1, false)),
             ...zpByteIndexBaseAsm(1, array, directIndex?.address),
             "LDA R0",
-            "STA (TOS),Y",
-            ...(array.elementSize === 2 ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
+            `STA (${pointer}),Y`,
+            ...(array.elementSize === 2 ? ["INY", "LDA R0+1", `STA (${pointer}),Y`] : []),
         ];
     }
     return [
@@ -15512,7 +15582,7 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: num
     return { varToken, limit, factor };
 }
 
-function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
+function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "if" && ast.type !== "while") return undefined;
     if (ast.childs.length !== 2) return undefined;
     if (ast.childs[0].out !== "bool") return undefined;
@@ -15590,6 +15660,47 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
     if (ast.type === "while") ret.push(`JMP ${start}`);
     ret.push(`${end}:`);
     return ret;
+}
+
+// While loop with array-base LICM: hoist the data pointers of
+// qualifying byte arrays into ZPC slots before the loop, compile
+// the loop with the cache active, restore the outer cache after.
+// The hoist runs once even if the loop body never executes, which
+// is harmless: it only reads the array slots. If the inner
+// compilation falls back (unsupported condition), the hoist is
+// discarded with it.
+function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
+    if (ast.type !== "while" || ast.childs.length !== 2) {
+        return compileIfWhileZpRegisterInner(vocabulary, ast, target);
+    }
+    const plan = zpLoopBaseCachePlan(ast.childs[1]);
+    if (plan.size === 0 || zpBaseCacheSlotsUsed + plan.size > ZP_BASE_CACHE_SLOTS) {
+        return compileIfWhileZpRegisterInner(vocabulary, ast, target);
+    }
+    const hoist: Assembly = [];
+    const saved = new Map<number, string | undefined>();
+    let slot = zpBaseCacheSlotsUsed;
+    for (const [address, name] of plan) {
+        const pointer = `ZPC${slot++}`;
+        saved.set(address, zpBaseCache.get(address));
+        zpBaseCache.set(address, pointer);
+        hoist.push(
+            `; zp LICM: ${name} base from slot ${address} into ${pointer}, hoisted out of the loop`,
+            `LDA ${address}`,
+            `STA ${pointer}`,
+            `LDA ${address + 1}`,
+            `STA ${pointer}+1`,
+        );
+    }
+    zpBaseCacheSlotsUsed += plan.size;
+    const ret = compileIfWhileZpRegisterInner(vocabulary, ast, target);
+    zpBaseCacheSlotsUsed -= plan.size;
+    for (const [address, previous] of saved) {
+        if (previous === undefined) zpBaseCache.delete(address);
+        else zpBaseCache.set(address, previous);
+    }
+    if (ret === undefined) return undefined;
+    return [...hoist, ...ret];
 }
 
 
@@ -17378,6 +17489,8 @@ function resetCompilerState() {
     expansionScopeRoot = newExpansionScopeNode(undefined, undefined);
     parameterDefaultCache = new WeakMap();
     zpLabelIndex = 0;
+    zpBaseCache = new Map<number, string>();
+    zpBaseCacheSlotsUsed = 0;
     foreachLabelIndex = 0;
     labelIndex = 0;
     stringTable = [];
