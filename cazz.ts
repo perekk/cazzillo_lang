@@ -19107,6 +19107,40 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
     // operand on either side is an immediate add in place; the
     // literal has no side effect, so evaluating the other side
     // first preserves the original order observably.
+    // Doubled operand x + x: one shift instead of a load into
+    // R<reg> plus a full add of the same slot back into it.
+    // Both operands must be the same plain scalar slot (inline
+    // redirects already resolved by zpScalarVariable), so the
+    // value is read once and wrap semantics are the add's
+    // exactly: ASL/ROL is multiplication by two modulo 2^16,
+    // ASL alone modulo 256 for a byte.
+    const doubledLeft = zpScalarVariable(zpUnwrapExpr(ast.childs[0]));
+    const doubledRight = zpScalarVariable(zpUnwrapExpr(ast.childs[1]));
+    if (doubledLeft !== undefined && doubledRight !== undefined
+        && doubledLeft.address === doubledRight.address
+        && doubledLeft.size === doubledRight.size
+        && !zpIsXIndex(zpUnwrapExpr(ast.childs[0]))
+        && ((ast.out === "number" && doubledLeft.size === 2)
+            || (ast.out === "byte" && doubledLeft.size === 1))) {
+        if (ast.out === "byte") {
+            return [
+                `; zp byte doubled operand at ${doubledLeft.address} by shift into R${reg}, wrap modulo 256`,
+                `LDA ${doubledLeft.address}`,
+                "ASL",
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
+        return [
+            `; zp doubled operand at ${doubledLeft.address} by shift into R${reg}, wrap modulo 65536`,
+            `LDA ${doubledLeft.address}`,
+            "ASL",
+            `STA R${reg}`,
+            ...(needHigh
+                ? [`LDA ${doubledLeft.address + 1}`, "ROL", `STA R${reg}+1`]
+                : []),
+        ];
+    }
     const literalPlusRight = zpConstantLiteral(ast.childs[1]);
     if (literalPlusRight !== undefined) {
         return [
@@ -19299,6 +19333,16 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
     }
     if ((token.type === "plus" || token.type === "minus") && token.out === "byte"
         && token.childs.length === 2) {
+        if (token.type === "plus") {
+            const leftVar = zpScalarVariable(zpUnwrapExpr(token.childs[0]));
+            const rightVar = zpScalarVariable(zpUnwrapExpr(token.childs[1]));
+            if (leftVar !== undefined && rightVar !== undefined
+                && leftVar.size === 1 && leftVar.address === rightVar.address
+                && rightVar.size === 1
+                && !zpIsXIndex(zpUnwrapExpr(token.childs[0]))) {
+                return [`LDA ${leftVar.address}`, "ASL"];
+            }
+        }
         const left = compileByteExprToAccumulator(token.childs[0]);
         if (left === undefined) return undefined;
         const rightVar = zpScalarVariable(token.childs[1]);
@@ -19438,6 +19482,101 @@ function zpSlotDirectSelfAssign(
         return scalar !== undefined && scalar.address === variable.address
             && scalar.size === variable.size;
     };
+    // Add chain x: x + x + b + 7, x: x + b + 7: flatten the
+    // plus tree and update the slot in place leaf by leaf.
+    // The first leaf must be the target itself, so every
+    // in-place step is exactly the register form's partial
+    // sum; a second self leaf doubles by shift before any
+    // other leaf is added. Remaining leaves are literals or
+    // plain scalar slots disjoint from the target (a shifted
+    // overlap would read a half-updated value), read at the
+    // same point the register form reads them because no
+    // leaf has side effects. Anything else falls through to
+    // the two-operand form or the register path.
+    if (expr.type === "plus") {
+        const leaves: Token[] = [];
+        const flatten = (token: Token): boolean => {
+            const unwrapped = zpUnwrapExpr(token);
+            if (unwrapped.type === "plus" && unwrapped.childs.length === 2
+                && unwrapped.out === expr.out) {
+                return flatten(unwrapped.childs[0])
+                    && flatten(unwrapped.childs[1]);
+            }
+            leaves.push(unwrapped);
+            return true;
+        };
+        if (flatten(expr) && leaves.length >= 3 && isSelf(leaves[0])) {
+            type Leaf = { kind: "self" }
+                | { kind: "literal", value: number }
+                | { kind: "scalar", address: number, size: number };
+            const parsed: Leaf[] = [{ kind: "self" }];
+            let ok = true;
+            for (let i = 1; i < leaves.length; i++) {
+                const leaf = leaves[i];
+                if (i === 1 && isSelf(leaf)) {
+                    parsed.push({ kind: "self" });
+                    continue;
+                }
+                const literal = zpConstantLiteral(leaf);
+                if (literal !== undefined) {
+                    parsed.push({ kind: "literal", value: literal });
+                    continue;
+                }
+                const scalar = zpScalarVariable(leaf);
+                if (scalar === undefined || zpIsXIndex(leaf)
+                    || (scalar.address < variable.address + variable.size
+                        && variable.address < scalar.address + scalar.size)) {
+                    ok = false;
+                    break;
+                }
+                parsed.push({ kind: "scalar", address: scalar.address, size: scalar.size });
+            }
+            if (ok) {
+                const target = variable.address;
+                const out: Assembly = [
+                    `; zp-registers: slot-direct ${ast.txt} add chain in place at ${target}, no R0 round trip, no 16-bit stack`,
+                ];
+                for (let i = 1; i < parsed.length; i++) {
+                    const leaf = parsed[i];
+                    if (leaf.kind === "self") {
+                        out.push(`ASL ${target}`);
+                        if (variable.size === 2) out.push(`ROL ${target + 1}`);
+                    } else if (leaf.kind === "literal") {
+                        if (leaf.value === 0) continue;
+                        if (variable.size === 1) {
+                            out.push("CLC", `LDA ${target}`,
+                                `ADC #${leaf.value & 255}`, `STA ${target}`);
+                        } else if ((leaf.value >> 8) === 0) {
+                            const done = `zp_slot_chain_${zpLabelIndex++}`;
+                            out.push("CLC", `LDA ${target}`,
+                                `ADC #${leaf.value & 255}`, `STA ${target}`,
+                                `BCC ${done}`, `INC ${target + 1}`, `${done}:`);
+                        } else {
+                            out.push("CLC", `LDA ${target}`,
+                                `ADC #${leaf.value & 255}`, `STA ${target}`,
+                                `LDA ${target + 1}`,
+                                `ADC #${(leaf.value >> 8) & 255}`,
+                                `STA ${target + 1}`);
+                        }
+                    } else if (variable.size === 1) {
+                        out.push("CLC", `LDA ${target}`,
+                            `ADC ${leaf.address}`, `STA ${target}`);
+                    } else if (leaf.size === 1) {
+                        const done = `zp_slot_chain_${zpLabelIndex++}`;
+                        out.push("CLC", `LDA ${target}`,
+                            `ADC ${leaf.address}`, `STA ${target}`,
+                            `BCC ${done}`, `INC ${target + 1}`, `${done}:`);
+                    } else {
+                        out.push("CLC", `LDA ${target}`,
+                            `ADC ${leaf.address}`, `STA ${target}`,
+                            `LDA ${target + 1}`, `ADC ${leaf.address + 1}`,
+                            `STA ${target + 1}`);
+                    }
+                }
+                return out;
+            }
+        }
+    }
     let other: Token;
     let targetFirst: boolean;
     if (isSelf(expr.childs[0])) {
@@ -19450,6 +19589,15 @@ function zpSlotDirectSelfAssign(
         return undefined;
     }
     const target = variable.address;
+    if (expr.type === "plus" && isSelf(other)) {
+        // x: x + x doubles in place with one shift, no
+        // accumulator round trip at all.
+        return [
+            `; zp-registers: slot-direct ${ast.txt} doubled in place at ${target} by shift, no R0 round trip, no 16-bit stack`,
+            `ASL ${target}`,
+            ...(variable.size === 2 ? [`ROL ${target + 1}`] : []),
+        ];
+    }
     let evalAsm: Assembly = [];
     let otherLo: string;
     let otherHi: string | undefined;
@@ -19563,6 +19711,156 @@ function zpSlotDirectSelfAssign(
         `SBC ${target + 1}`,
         `STA ${target + 1}`,
     ];
+}
+
+// Assignment from an inlined expression-only function whose
+// body is an add chain, acc: f acc i with f a+a+b+7: the
+// chain updates the target slot in place, exactly like the
+// written-out acc: acc + acc + i + 7 slot-direct chain,
+// instead of computing in R0 and storing back. Every
+// parameter must redirect to a plain variable or literal
+// (no argument evaluation to preserve), the first leaf must
+// read the target itself through its redirect, a second
+// target leaf doubles by shift, and every later leaf is a
+// literal or a slot disjoint from the target, so no leaf
+// reads a half-updated target. Anything else keeps the
+// ordinary inline expansion into R0.
+function zpInlineAssignChain(
+    ast: Token,
+    variable: { address: number, size: number },
+): Assembly | undefined {
+    const call = zpUnwrapExpr(ast.childs[0]);
+    const plan = zpInlineSites.get(call);
+    if (plan === undefined || plan.finalExpr === undefined) return undefined;
+    if (variable.size === 2 && plan.signature.out !== "number") return undefined;
+    if (variable.size === 1 && plan.signature.out !== "byte") return undefined;
+    if (zpXIndex !== undefined && zpXIndex.address === variable.address) {
+        return undefined;
+    }
+    if ((variable.address + variable.size > 0x80 && variable.address < 0x94)
+        || (variable.address + variable.size > 0xa3 && variable.address <= 0xaa)) {
+        return undefined;
+    }
+    // Expression-only body: parameters, directives, final expr.
+    for (const child of plan.body.childs) {
+        if (isParameter(child) || child === plan.finalExpr
+            || child.type === "inline" || child.type === "noinline") continue;
+        return undefined;
+    }
+    if (plan.redirects.some(redirect => redirect === undefined)) {
+        return undefined;
+    }
+    const paramTokens = plan.body.childs.filter(isParameter).reverse();
+    const redirectByDef = new Map<VarDefinitionValue, ZpInlineRedirect>();
+    plan.redirects.forEach((redirect, i) => {
+        const def = plan.body.context!.varsDefinition[paramTokens[i].txt];
+        if (def?.type === "value" && redirect !== undefined) {
+            redirectByDef.set(def, redirect);
+        }
+    });
+    const leaves: Token[] = [];
+    const flatten = (token: Token): boolean => {
+        const unwrapped = zpUnwrapExpr(token);
+        if (unwrapped.type === "plus" && unwrapped.childs.length === 2
+            && unwrapped.out === plan.signature.out) {
+            return flatten(unwrapped.childs[0]) && flatten(unwrapped.childs[1]);
+        }
+        leaves.push(unwrapped);
+        return true;
+    };
+    if (!flatten(plan.finalExpr) || leaves.length < 2) return undefined;
+    type Leaf = { kind: "self" }
+        | { kind: "literal", value: number }
+        | { kind: "scalar", address: number, size: number };
+    const parsed: Leaf[] = [];
+    for (let i = 0; i < leaves.length; i++) {
+        const leaf = leaves[i];
+        const literal = zpConstantLiteral(leaf);
+        if (literal !== undefined) {
+            parsed.push({ kind: "literal", value: literal });
+            continue;
+        }
+        if (leaf.type !== "word" || leaf.childs.length !== 0) return undefined;
+        const def = getWordDefinition(leaf.context, leaf.txt);
+        const redirect = def?.type === "value"
+            ? redirectByDef.get(def) : undefined;
+        if (redirect !== undefined) {
+            if (redirect.kind === "literal") {
+                parsed.push({ kind: "literal", value: redirect.value });
+                continue;
+            }
+            const size = redirect.def.internalType === "number" ? 2 : 1;
+            if (redirect.def.address === variable.address
+                && size === variable.size) {
+                if (i > 1) return undefined;
+                parsed.push({ kind: "self" });
+                continue;
+            }
+            if (redirect.def.address < variable.address + variable.size
+                && variable.address < redirect.def.address + size) {
+                return undefined;
+            }
+            parsed.push({ kind: "scalar", address: redirect.def.address, size });
+            continue;
+        }
+        if (def?.type === "value" && [...redirectByDef.keys()].includes(def)) {
+            return undefined;
+        }
+        const scalar = zpScalarVariable(leaf);
+        if (scalar === undefined || zpIsXIndex(leaf)) return undefined;
+        if (scalar.address === variable.address && scalar.size === variable.size) {
+            if (i > 1) return undefined;
+            parsed.push({ kind: "self" });
+            continue;
+        }
+        if (scalar.address < variable.address + variable.size
+            && variable.address < scalar.address + scalar.size) {
+            return undefined;
+        }
+        parsed.push({ kind: "scalar", address: scalar.address, size: scalar.size });
+    }
+    if (parsed[0].kind !== "self") return undefined;
+    const target = variable.address;
+    const out: Assembly = [
+        `; zp-registers: inline ${call.txt} add chain in place at ${target}, no R0 round trip, no 16-bit stack`,
+    ];
+    for (let i = 1; i < parsed.length; i++) {
+        const leaf = parsed[i];
+        if (leaf.kind === "self") {
+            out.push(`ASL ${target}`);
+            if (variable.size === 2) out.push(`ROL ${target + 1}`);
+        } else if (leaf.kind === "literal") {
+            if (leaf.value === 0) continue;
+            if (variable.size === 1) {
+                out.push("CLC", `LDA ${target}`,
+                    `ADC #${leaf.value & 255}`, `STA ${target}`);
+            } else if ((leaf.value >> 8) === 0) {
+                const done = `zp_inline_chain_${zpLabelIndex++}`;
+                out.push("CLC", `LDA ${target}`,
+                    `ADC #${leaf.value & 255}`, `STA ${target}`,
+                    `BCC ${done}`, `INC ${target + 1}`, `${done}:`);
+            } else {
+                out.push("CLC", `LDA ${target}`,
+                    `ADC #${leaf.value & 255}`, `STA ${target}`,
+                    `LDA ${target + 1}`,
+                    `ADC #${(leaf.value >> 8) & 255}`, `STA ${target + 1}`);
+            }
+        } else if (variable.size === 1) {
+            out.push("CLC", `LDA ${target}`,
+                `ADC ${leaf.address}`, `STA ${target}`);
+        } else if (leaf.size === 1) {
+            const done = `zp_inline_chain_${zpLabelIndex++}`;
+            out.push("CLC", `LDA ${target}`,
+                `ADC ${leaf.address}`, `STA ${target}`,
+                `BCC ${done}`, `INC ${target + 1}`, `${done}:`);
+        } else {
+            out.push("CLC", `LDA ${target}`,
+                `ADC ${leaf.address}`, `STA ${target}`,
+                `LDA ${target + 1}`, `ADC ${leaf.address + 1}`,
+                `STA ${target + 1}`);
+        }
+    }
+    return out;
 }
 
 // Assignment of a register expression to a fixed-address scalar
@@ -19787,6 +20085,8 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (variable === undefined) return undefined;
     const needed = zpExprRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    const inlineChain = zpInlineAssignChain(ast, variable);
+    if (inlineChain !== undefined) return inlineChain;
     const slotDirect = zpSlotDirectSelfAssign(ast, variable);
     if (slotDirect !== undefined) return slotDirect;
     const atExpr = zpUnwrapExpr(ast.childs[0]);
