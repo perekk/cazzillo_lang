@@ -1,0 +1,116 @@
+; Multiplication CSE in the zp register path: a generic
+; multiplication of two scalar variables is stored to a
+; static slot at its first evaluation and loaded at identical
+; multiplications while the operands are provably unchanged.
+; Scopes: an if/while condition into its body (store refreshed
+; every iteration) and a statement block into later statements.
+; Reassignment, inc, a call, poke, a nested loop and an
+; or-condition that short-circuit could skip must not reuse.
+; Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+'a 0
+'b 0
+'c 0
+'x 0
+'y 0
+'z 0
+'p 0
+'m 0
+'i 0
+'sum 0
+
+; while condition into body, nested if, sieve shape
+sum: 0
+p: 2
+while [p * p] < 500 [
+    if [p % 2] = 0 [
+        m: p * p
+        sum: sum + m
+    ]
+    if [p % 2] = 1 [
+        sum: sum + [p * p]
+    ]
+    inc p
+]
+print sum
+print p
+
+; if condition into body
+a: 30
+b: 40
+if [a * b] > 1000 [
+    print a * b
+]
+
+; block repetition, commutative reuse, reuse inside an
+; expression
+x: a * b
+y: b * a
+z: [a * b] + 1
+print x
+print y
+print z
+
+; operand reassigned between the evaluations: recompute
+x: a * b
+a: 31
+y: a * b
+print y
+
+; a call that writes an operand between them: recompute
+'bump :['d Number
+    a: a + 1
+    d
+]
+x: a * b
+y: bump 0
+z: a * b
+print z
+
+; poke between them: recompute (conservative)
+x: a * b
+poke 49152 7 !<
+y: a * b
+print y
+
+; inc of an operand before the reuse in the same iteration:
+; the condition product is stale by then, recompute
+sum: 0
+p: 2
+while [p * p] < 1000 [
+    inc p
+    m: p * p
+    sum: sum + m
+]
+print sum
+print p
+
+; reuse inside a nested loop that changes the operand:
+; never collected, recompute every inner iteration
+sum: 0
+p: 2
+while [p * p] < 1000 [
+    i: 0
+    while i < 2 [
+        sum: sum + [p * p]
+        inc p
+        inc i
+    ]
+]
+print sum
+print p
+
+; or-condition: short-circuit may skip the product, so the
+; body must recompute even when a previous store exists
+a: 10
+b: 10
+c: 0
+if [[a * b] > 50] or [c > 0] [
+    print a * b
+]
+a: 20
+c: 1
+if [[a * b] > 1000] or [c > 0] [
+    print a * b
+]

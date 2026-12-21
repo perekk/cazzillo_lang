@@ -130,6 +130,14 @@ const ZP_EQU_DEFINITIONS = [
 // spill slot definitions emitted with the runtime.
 let zpUnsafeSignatures = new Set<FunctionSignature>();
 let zpSpillSlotDefinitions: string[] = [];
+// Multiplication CSE (register path): a generic multiplication
+// of two scalar variables whose result a later identical
+// multiplication provably reuses is stored to a static slot at
+// the first evaluation and loaded at the reuse sites, keyed by
+// token identity so only the analysed occurrences transform.
+// See zpMultCseAnalyseConditionBody / zpMultCseAnalyseBlock.
+let zpMultCseStores = new Map<Token, string>();
+let zpMultCseReuses = new Map<Token, string>();
 // Function bodies whose final expression the register path can
 // compile with the result left in R0, mapped to that final
 // expression token. Computed by prepareZpFunctionCalls().
@@ -15722,6 +15730,215 @@ function zpExprProvablyByteRange(ast: Token): boolean {
     return false;
 }
 
+// --- Multiplication CSE ---
+// A generic multiplication of two scalar variables (the shape
+// the sieve's p*p has, but nothing here matches on names or on
+// that shape) whose result is recomputed later with the
+// operands provably unchanged: the first evaluation also
+// stores the product to a static slot, the reuse sites load
+// it. Two scopes are analysed, one CSE per scope: an if/while
+// condition into its body (the condition store is refreshed
+// every iteration, so the back-edge is safe), and a statement
+// block (first occurrence into later statements of the same
+// block). Only the analysed tokens transform, by identity.
+//
+// Invalidation is conservative: assignment or inc overlapping
+// an operand slot (by address, so slot sharing is covered),
+// an assignment whose target cannot be proven disjoint, a
+// call, poke, inline asm, a nested loop or a return all end
+// the available range; reuse inside a nested loop is never
+// collected, because a later iteration could see changed
+// operands. A nested if/either may contain reuse sites, but
+// anything after it is available only when neither branch can
+// invalidate. Constant-chain multiplications are already
+// cheap and never candidates.
+type ZpMultCseRange = { address: number, size: number };
+type ZpMultCsePlan = {
+    store: Token,
+    reuses: Token[],
+    slot: string,
+    ranges: ZpMultCseRange[],
+};
+
+function zpMultCseKey(ast: Token): { key: string, ranges: ZpMultCseRange[] } | undefined {
+    if (ast.type !== "mult" || ast.childs.length !== 2 || ast.out !== "number") return undefined;
+    if (zpMultConstant(ast) !== undefined) return undefined;
+    const ranges: ZpMultCseRange[] = [];
+    for (const child of ast.childs) {
+        const token = zpUnwrapExpr(child);
+        if (token.type !== "word" || zpIsXIndex(token)) return undefined;
+        const variable = zpScalarVariable(token);
+        if (variable === undefined) return undefined;
+        ranges.push(variable);
+    }
+    const addresses = ranges.map((range) => range.address).sort((a, b) => a - b);
+    return { key: addresses.join("*"), ranges };
+}
+
+function zpMultCseOverlaps(ranges: ZpMultCseRange[], target: ZpMultCseRange): boolean {
+    return ranges.some((range) =>
+        target.address < range.address + range.size
+        && range.address < target.address + target.size);
+}
+
+// Could executing this subtree change an operand (or leave the
+// straight-line path)? Used after a nested if/either, where a
+// conditional write still poisons what follows.
+function zpMultCseMayInvalidate(ast: Token, ranges: ZpMultCseRange[]): boolean {
+    if (ast.type === "ref_block") return false;
+    if (ast.type === "set_word" || ast.type === "lit_word") {
+        const target = zpScalarVariable(ast);
+        if (target === undefined || zpMultCseOverlaps(ranges, target)) return true;
+    }
+    if (ast.type === "inc") {
+        const target = ast.childs.length === 1
+            ? zpScalarVariable(zpUnwrapExpr(ast.childs[0])) : undefined;
+        if (target === undefined || zpMultCseOverlaps(ranges, target)) return true;
+    }
+    if (ast.type === "poke" || ast.type === "asm" || ast.type === "syscall3"
+        || ast.type === "syscall4" || ast.type === "while" || ast.type === "foreach"
+        || ast.type === "return") {
+        return true;
+    }
+    if (ast.type === "word" && ast.childs.length > 0) return true;
+    return ast.childs.some((child) => zpMultCseMayInvalidate(child, ranges));
+}
+
+// Walk a subtree in evaluation order collecting reuse sites
+// for key while the stored product is still available.
+function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
+    store: Token, reuses: Token[], state: { valid: boolean }): void {
+    if (!state.valid) return;
+    if (ast !== store && zpMultCseKey(ast)?.key === key) {
+        reuses.push(ast);
+        return;
+    }
+    if (ast.type === "while" || ast.type === "foreach" || ast.type === "ref_block") {
+        state.valid = false;
+        return;
+    }
+    if (ast.type === "if" || ast.type === "either") {
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+        if (zpMultCseMayInvalidate(ast, ranges)) state.valid = false;
+        return;
+    }
+    if (ast.type === "set_word" || ast.type === "lit_word") {
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+        const target = zpScalarVariable(ast);
+        if (target === undefined || zpMultCseOverlaps(ranges, target)) state.valid = false;
+        return;
+    }
+    if (ast.type === "inc") {
+        const target = ast.childs.length === 1
+            ? zpScalarVariable(zpUnwrapExpr(ast.childs[0])) : undefined;
+        if (target === undefined || zpMultCseOverlaps(ranges, target)) state.valid = false;
+        return;
+    }
+    if (ast.type === "poke" || ast.type === "asm" || ast.type === "syscall3"
+        || ast.type === "syscall4" || ast.type === "return") {
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+        state.valid = false;
+        return;
+    }
+    if (ast.type === "word" && ast.childs.length > 0) {
+        // A call: arguments are evaluated first and may reuse,
+        // the call itself may write anything.
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+        state.valid = false;
+        return;
+    }
+    for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+}
+
+function zpMultCseFindMults(ast: Token, out: Token[]): void {
+    if (zpMultCseKey(ast) !== undefined) {
+        out.push(ast);
+        return;
+    }
+    if (ast.type === "while" || ast.type === "foreach" || ast.type === "ref_block"
+        || ast.type === "if" || ast.type === "either"
+        || (ast.type === "word" && ast.childs.length > 0)) {
+        return;
+    }
+    for (const child of ast.childs) zpMultCseFindMults(child, out);
+}
+
+function zpMultCseMakePlan(store: Token, ranges: ZpMultCseRange[],
+    reuses: Token[]): ZpMultCsePlan | undefined {
+    if (reuses.length === 0) return undefined;
+    if (zpMultCseStores.has(store) || zpMultCseReuses.has(store)) return undefined;
+    const slot = `ZP_CSE_${zpLabelIndex++}`;
+    zpSpillSlotDefinitions.push(`${slot} DS 2`);
+    return { store, reuses, slot, ranges };
+}
+
+function zpMultCseRegister(plan: ZpMultCsePlan): void {
+    zpMultCseStores.set(plan.store, plan.slot);
+    for (const reuse of plan.reuses) zpMultCseReuses.set(reuse, plan.slot);
+}
+
+function zpMultCseUnregister(plan: ZpMultCsePlan): void {
+    zpMultCseStores.delete(plan.store);
+    for (const reuse of plan.reuses) zpMultCseReuses.delete(reuse);
+}
+
+// Condition into body: candidates are generic multiplications
+// in positions guaranteed evaluated when the condition holds
+// (a comparison operand, or under `and`; never under `or` or
+// `not`, where short-circuit could skip the store), in a pure
+// condition so nothing between the store and the body entry
+// can write an operand.
+function zpMultCseAnalyseConditionBody(condition: Token, body: Token): ZpMultCsePlan | undefined {
+    if (!zpIsPureExpr(condition)) return undefined;
+    const candidates: Token[] = [];
+    const collect = (ast: Token): void => {
+        const token = zpUnwrapExpr(ast);
+        if (token.type === "and" && token.childs.length === 2) {
+            collect(token.childs[0]);
+            collect(token.childs[1]);
+            return;
+        }
+        if (zpComparisonTruth(token.type) !== undefined && token.childs.length === 2) {
+            zpMultCseFindMults(token.childs[0], candidates);
+            zpMultCseFindMults(token.childs[1], candidates);
+        }
+    };
+    collect(condition);
+    for (const store of candidates) {
+        const found = zpMultCseKey(store)!;
+        const reuses: Token[] = [];
+        zpMultCseScan(body, found.key, found.ranges, store, reuses, { valid: true });
+        const plan = zpMultCseMakePlan(store, found.ranges, reuses);
+        if (plan !== undefined) return plan;
+    }
+    return undefined;
+}
+
+// Statement block: the first generic multiplication in a
+// statement (not inside a nested loop, branch or call) into
+// identical multiplications in later statements, until an
+// invalidation. The store re-executes before every reuse
+// whenever the block itself re-executes, so loops around the
+// block are safe.
+function zpMultCseAnalyseBlock(statements: Token[]): ZpMultCsePlan | undefined {
+    for (let i = 0; i < statements.length; i++) {
+        const candidates: Token[] = [];
+        zpMultCseFindMults(statements[i], candidates);
+        for (const store of candidates) {
+            if (zpMultCseStores.has(store) || zpMultCseReuses.has(store)) continue;
+            const found = zpMultCseKey(store)!;
+            const reuses: Token[] = [];
+            const state = { valid: true };
+            for (let j = i + 1; j < statements.length && state.valid; j++) {
+                zpMultCseScan(statements[j], found.key, found.ranges, store, reuses, state);
+            }
+            const plan = zpMultCseMakePlan(store, found.ranges, reuses);
+            if (plan !== undefined) return plan;
+        }
+    }
+    return undefined;
+}
+
 // R<reg> = R<reg> << shift, modulo 65536. Eight or more places
 // only move the low byte up, shifted, and clear the low byte.
 function zpShiftLeftAsm(reg: number, shift: number): Assembly {
@@ -16163,6 +16380,8 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         return mult.plan.inPlaceShift !== undefined ? operand : Math.max(operand, 2);
     }
     if (ast.type === "mult" && ast.childs.length === 2 && ast.out === "number") {
+        // A CSE reuse site loads the stored product instead.
+        if (zpMultCseReuses.has(ast)) return 1;
         // Generic multiplication: both operands, plus one
         // scratch register for the accumulator.
         const left = zpExprRegistersNeeded(ast.childs[0]);
@@ -16930,6 +17149,16 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
             `LDA R${reg + 2}+1`,
             `STA R${reg + 1}+1`,
         ];
+        const cseReuseSlot = zpMultCseReuses.get(ast);
+        if (cseReuseSlot !== undefined) {
+            return [
+                `; zp: CSE reuse of ${ast.childs[0].txt} * ${ast.childs[1].txt} from ${cseReuseSlot} into R${reg}`,
+                `LDA ${cseReuseSlot}`,
+                `STA R${reg}`,
+                ...(needHigh ? [`LDA ${cseReuseSlot}+1`, `STA R${reg}+1`] : []),
+            ];
+        }
+        const cseStoreSlot = zpMultCseStores.get(ast);
         const rightByte = zpExprProvablyByteRange(ast.childs[1]);
         const leftByte = !rightByte && zpExprProvablyByteRange(ast.childs[0]);
         const formSelect = rightByte
@@ -16977,6 +17206,15 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
             `LDA R${reg + 2}`,
             `STA R${reg}`,
             ...(needHigh ? [`LDA R${reg + 2}+1`, `STA R${reg}+1`] : []),
+            // CSE store: the full product is still in the
+            // accumulator register, whatever needHigh said.
+            ...(cseStoreSlot !== undefined ? [
+                `; zp: CSE store of ${ast.childs[0].txt} * ${ast.childs[1].txt} into ${cseStoreSlot}`,
+                `LDA R${reg + 2}`,
+                `STA ${cseStoreSlot}`,
+                `LDA R${reg + 2}+1`,
+                `STA ${cseStoreSlot}+1`,
+            ] : []),
         ];
     }
     if (ast.type === "minus") {
@@ -20457,12 +20695,18 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
     const ret: Assembly = [
         `; zp-registers: ${ast.txt} condition in registers, no 16-bit stack`,
     ];
+    // Multiplication CSE from the condition into the body: the
+    // store in the condition is refreshed on every iteration,
+    // so reuse sites in the body of the same iteration load it.
+    const csePlan = zpMultCseAnalyseConditionBody(condition, ast.childs[1]);
+    if (csePlan !== undefined) zpMultCseRegister(csePlan);
     if (ast.type === "while") ret.push(`${start}:`);
     ret.push(...compileZpBoolBranch(condition, body, end));
     ret.push(
         `${body}:`,
         ...compile(vocabulary, ast.childs[1], target),
     );
+    if (csePlan !== undefined) zpMultCseUnregister(csePlan);
     if (ast.type === "while") ret.push(`JMP ${start}`);
     ret.push(`${end}:`);
     return ret;
@@ -21829,6 +22073,15 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         }
     }
 
+    // Multiplication CSE across the statements of a block: the
+    // first generic multiplication stores its product, identical
+    // multiplications in later statements load it while the
+    // operands are provably unchanged (see zpMultCseAnalyseBlock).
+    const csePlan = zpRegistersEnabled && target === "c64"
+        && (ast.type === "block" || ast.type === "prog") && ast.childs.length >= 2
+        ? zpMultCseAnalyseBlock(ast.childs) : undefined;
+    if (csePlan !== undefined) zpMultCseRegister(csePlan);
+
     for (let i = 0; i < ast.childs.length; i++) {
         let generateAssemblyChild: boolean = true;
         if (inst.generateChildPreludeAsm) {
@@ -21849,6 +22102,8 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
             ret = ret.concat(retAsseblyChildEpilogue);
         }
     }
+
+    if (csePlan !== undefined) zpMultCseUnregister(csePlan);
 
     // lets' compile for real
     if (ast.type === "literal") {
@@ -23315,6 +23570,8 @@ function resetCompilerState() {
     zpAllocationComments = [];
     zpUnsafeSignatures = new Set<FunctionSignature>();
     zpSpillSlotDefinitions = [];
+    zpMultCseStores = new Map<Token, string>();
+    zpMultCseReuses = new Map<Token, string>();
     zpRegisterResultBodies = new Map<Token, Token>();
     zpRegisterVoidBodies = new Set<Token>();
     allocReportEnabled = false;
