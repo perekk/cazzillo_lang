@@ -1043,5 +1043,17 @@
     "source": "examples/150_C64_naked_sim.cazz",
     "zpRegisters": false,
     "expectScreen": ["42", "15", "7", "120", "DONE", "42"]
+  },
+  {
+    "name": "151-zp-macro-naked",
+    "source": "examples/151_C64_macro_naked.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "15", "17", "DONE"]
+  },
+  {
+    "name": "151-classic-stack-macro-naked",
+    "source": "examples/151_C64_macro_naked.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "15", "17", "DONE"]
   }
 ]

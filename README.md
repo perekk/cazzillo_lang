@@ -128,7 +128,11 @@ block. The sim body is analysed and typechecked at registration, in the
 definition context, and its type must agree with the type after `asm`.
 Code generation ignores it entirely: it emits nothing, roots nothing and
 allocates no slot. A naked function without a sim body cannot be called
-in the simulator.
+in the simulator. A macro may generate a whole naked definition, sim
+clause included — the generated name is a binder the caller passes
+explicitly, as with any macro-generated definition — but a `naked` or
+`sim` fragment among the first-level children of a macro body is an
+error (see `examples/151_C64_macro_naked.cazz`).
 
 ```cazzillo
 'avg2 :[ naked infix priority 70 'a Byte 'b Byte

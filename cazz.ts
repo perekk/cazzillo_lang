@@ -1048,16 +1048,33 @@ function getWordDefinition(context: Context | undefined, variableName: string): 
     return undefined;
 }
 
-function removeWordsDefinition(token: Token) {
+function removeWordsDefinition(token: Token, flattened?: Set<Token>) {
     if (token.context === undefined) return;
     if (token.type === "lit_word") {
         const variableName = token.txt;
-        if (variableName in token.context.varsDefinition) {
-            delete token.context.varsDefinition[variableName];
+        const existing = token.context.varsDefinition[variableName];
+        if (existing !== undefined) {
+            // A naked definition already registered under
+            // this name by a different token is a duplicate,
+            // not a registration to clear for regrouping:
+            // deleting it here would let a macro generate
+            // the same naked name twice and reach dasm with
+            // a duplicate label instead of the clear
+            // registration error a written duplicate gets.
+            // The same token flattened for a rescan still
+            // clears its own registration.
+            const existingTokens = existing.type === "function"
+                ? existing.signatures.map(signature => signature.token)
+                : [existing.token];
+            const ownRegistration = flattened === undefined
+                || existingTokens.some(existingToken => flattened.has(existingToken));
+            if (existing.type !== "function" || !existing.naked || ownRegistration) {
+                delete token.context.varsDefinition[variableName];
+            }
         }
     }
     for (let i = 0; i < token.childs.length; i++) {
-        removeWordsDefinition(token.childs[i]);
+        removeWordsDefinition(token.childs[i], flattened);
     }
 }
 
@@ -3292,7 +3309,11 @@ function materializeTemplateToken(simEnv: SimEnvironment, token: Token, context:
     if (token.childs.length > 0) {
         const childParts = token.childs.map(child => materializeTemplateToken(simEnv, child, context));
         let parts: { text: string, metadata: WordMetadata }[];
-        if (token.position === "prefix") {
+        if (token.type === "asm" && token.asmOut !== undefined && token.asmOut !== "void") {
+            // As in tokenToString: the consumed result
+            // type goes back into the materialised text.
+            parts = [literalPart("asm " + typeToStrType(token.asmOut)), ...childParts];
+        } else if (token.position === "prefix") {
             parts = [literalPart(token.sourceTxt), ...childParts];
         } else if (token.position === "infix") {
             parts = [childParts[0], literalPart(token.sourceTxt), ...childParts.slice(1)];
@@ -10250,6 +10271,14 @@ function tokenToString(token: Token): string {
         if (token.type === "prog") return token.childs.map(child => tokenToString(child)).join(" ");
         const prefix = token.type === "ref_block" ? ":[" : token.type === "word_block" ? "'[" : "[";
         return prefix + token.childs.map(child => tokenToString(child)).join(" ") + "]";
+    } else if (token.type === "asm" && token.asmOut !== undefined && token.asmOut !== "void") {
+        // The result type token was consumed into asmOut
+        // at parse time: put it back in the text, so a
+        // macro template materialising this token (a
+        // generated naked or asm macro definition) keeps
+        // its declared result type through re-tokenising.
+        return "asm " + typeToStrType(token.asmOut)
+            + (token.childs.length > 0 ? " " + token.childs.map(child => tokenToString(child)).join(" ") : "");
     } else if (token.childs.length > 0) {
         if (token.position === "prefix") {
             return token.sourceTxt + " " + token.childs.map(child => tokenToString(child)).join(" ");
@@ -11218,6 +11247,14 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         console.log(`macro ${callStr} expanded as ${expandStr}`);
     }
     const ast = groupSequence(macroCall.loc.filename, tokens, vocabulary, macroCall.context);
+    // The expansion tokens were re-tokenised from text, so
+    // the parse-time asm/naked marks are gone: re-derive
+    // them on the grouped expansion, exactly as parse()
+    // does on the source. This is what lets a macro
+    // generate a whole naked definition (or an asm macro
+    // or gotoxy-form definition) that reaches
+    // registration in the same shape as a written one.
+    prepareAsmClauses(ast);
     return ast.childs;
 }
 
@@ -13288,8 +13325,14 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                     const parseResult = parseBlock(toParse, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
                     if (parseResult.macroExpansion) {
                         const flattenedTokens = flattenTokens(parseResult.result);
+                        const flattenedSet = new Set<Token>();
+                        const collectFlattened = (t: Token) => {
+                            flattenedSet.add(t);
+                            t.childs.forEach(collectFlattened);
+                        };
+                        flattenedTokens.forEach(collectFlattened);
                         for (let i = 0; i < flattenedTokens.length; i++) {
-                            removeWordsDefinition(flattenedTokens[i]);
+                            removeWordsDefinition(flattenedTokens[i], flattenedSet);
                         }
                         sequence.splice(lastPointer, numberToParse, ...flattenedTokens);
                         j = lastPointer - 1;
@@ -13468,9 +13511,18 @@ function changeTokenTypeOnContext(vocabulary: Vocabulary, token: Token, ast: AST
     if (instr.preprocessTokens) instr.preprocessTokens(ast, vocabulary);
 }
 
-function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
-
-    let astProgram = groupSequence(filename, program, vocabulary);
+// Parse-time preparation of asm clauses and naked/sim
+// placement, on the grouped-but-not-yet-regrouped token
+// sequences groupSequence produces. Runs in parse() on
+// the source program and again in doMacro() on a macro
+// expansion, whose tokens are re-tokenised from the
+// expansion text and would otherwise lose every mark
+// made here (asm result type, naked body, gotoxy input
+// signature): a macro may generate a whole naked
+// definition, an asm macro definition or a gotoxy-form
+// definition, and the generated definition must reach
+// registration in the same shape as a written one.
+function prepareAsmClauses(astProgram: Token) {
     // The asm result type is syntax after the asm word:
     // asm Byte [...] returns a byte, asm [...] with no
     // type is void. Consume the type token here, on the
@@ -13519,8 +13571,89 @@ function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
     // The naked directive is only meaningful inside a
     // function definition body: 'name :[ naked asm [...] ].
     // Anywhere else it would silently do nothing, so reject
-    // it with a clear error.
+    // it with a clear error. A macro may generate a whole
+    // naked definition: inside a quoted template the
+    // tokens are still flat (brackets are tokens, nothing
+    // is grouped), so the definition shape is recognised
+    // in the flat sequence -- a naked/sim direct child of
+    // a :[ ... ] sequence preceded by the definition name,
+    // at any depth. A naked/sim among the first-level
+    // children of the macro body is a fragment, not a
+    // definition, and stays an error: the generated
+    // definition is validated at registration after the
+    // expansion (top level, label name, duplicates), and
+    // prepareAsmClauses runs again on the expansion
+    // tokens, so the marks made here in the template are
+    // only shape validation; the expansion re-derives
+    // them on its own re-tokenised tokens.
+    const checkQuotedPlacement = (wordBlock: Token) => {
+        const flattenGroups = (seq: Token[]): Token[] =>
+            seq.flatMap(t => t.type === "group" ? flattenGroups(t.childs) : [t]);
+        const seq = flattenGroups(wordBlock.childs);
+        const isOpen = (t: Token) => t.type === "open_brackets"
+            || t.type === "open_ref_brackets" || t.type === "open_lit_brackets";
+        type Frame = { definition: boolean, hasNaked: boolean };
+        const stack: Frame[] = [];
+        for (let i = 0; i < seq.length; i++) {
+            const token = seq[i];
+            if (token.type === "ref_block") {
+                // Grouped definition body inside the quoted
+                // sequence (captured/flattened forms): the
+                // generic check with the preceding name as
+                // grandparent recognises the shape.
+                for (const child of token.childs) {
+                    checkNakedPlacement(child, token, seq[i - 1]);
+                }
+                continue;
+            }
+            if (token.type === "block" || token.type === "word_block" || token.type === "record") {
+                checkNakedPlacement(token, wordBlock, undefined);
+                continue;
+            }
+            if (isOpen(token)) {
+                const definition = token.type === "open_ref_brackets"
+                    && seq[i - 1]?.type === "lit_word";
+                let hasNaked = false;
+                if (definition) {
+                    let depth = 1;
+                    for (let j = i + 1; j < seq.length && depth > 0; j++) {
+                        if (isOpen(seq[j])) depth++;
+                        else if (seq[j].type === "close_brackets") depth--;
+                        else if (depth === 1 && seq[j].type === "naked") hasNaked = true;
+                    }
+                }
+                stack.push({ definition, hasNaked });
+                continue;
+            }
+            if (token.type === "close_brackets") {
+                stack.pop();
+                continue;
+            }
+            const frame = stack.at(-1);
+            if (token.type === "naked" && !frame?.definition) {
+                logError(token.loc, `'naked' is only allowed in a function definition: a macro may generate a whole naked definition, not a naked fragment: 'name :[ naked asm [...] ]`);
+                exit();
+            }
+            if (token.type === "sim") {
+                if (!frame?.definition || !frame.hasNaked) {
+                    logError(token.loc, `'sim' is only allowed in a naked function definition: 'name :[ naked sim '[ ... ] asm [...] ]`);
+                    exit();
+                }
+                if (seq[i + 1]?.type !== "open_lit_brackets") {
+                    logError(token.loc, `'sim' must precede a quoted block: sim '[ ... ]`);
+                    exit();
+                }
+            }
+            if (token.type === "asm" && frame?.definition && frame.hasNaked) {
+                token.nakedBody = true;
+            }
+        }
+    };
     const checkNakedPlacement = (token: Token, parent: Token | undefined, grandparent: Token | undefined) => {
+        if (token.type === "word_block") {
+            checkQuotedPlacement(token);
+            return;
+        }
         if (token.type === "ref_block" && token.childs.some(child => child.type === "naked")) {
             for (const child of token.childs) {
                 if (child.type === "asm") child.nakedBody = true;
@@ -13612,6 +13745,12 @@ function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
         for (const child of token.childs) checkNakedPlacement(child, token, parent);
     };
     checkNakedPlacement(astProgram, undefined, undefined);
+}
+
+function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
+
+    let astProgram = groupSequence(filename, program, vocabulary);
+    prepareAsmClauses(astProgram);
     groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
     typeCheckBlock(astProgram);
     return astProgram;

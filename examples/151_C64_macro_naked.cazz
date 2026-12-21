@@ -1,0 +1,57 @@
+; A macro may generate a whole naked definition, sim
+; clause included: the definition shape is recognised
+; inside the quoted template, and the generated
+; definition reaches registration exactly like a written
+; one (top level, label name, no duplicates). A naked
+; or sim fragment among the first-level children of the
+; macro body is an error instead. The generated name is
+; a binder the caller passes explicitly, as with any
+; macro-generated definition, so hygiene does not rename
+; it away. Same output in the simulator and on the C64,
+; classic and --zp-registers:
+;   deno run --allow-all cazz.ts sim examples/151_C64_macro_naked.cazz
+include "lib/c64.cazz"
+
+; Generates a naked doubler with a sim body under the
+; name the caller passes.
+'make_double :['name Word any '[ '{name} :[ naked 'n Number
+    sim '[ n * 2 ]
+    asm Number [
+        "JSR POP16"
+        "ASL STACKACCESS"
+        "ROL STACKACCESS+1"
+        "JSR PUSH16"
+        "RTS"
+    ] ] ] ]
+
+; The generated body may depend on a macro parameter:
+; {k} is interpolated in the sim body and in the asm
+; text alike. No labels inside the body, so generating
+; it twice under two names is fine.
+'make_adder :['name Word any 'k Number '[ '{name} :[ naked 'n Number
+    sim '[ n + {k} ]
+    asm Number [
+        "JSR POP16"
+        "CLC"
+        "LDA STACKACCESS"
+        "ADC #{k}"
+        "STA STACKACCESS"
+        "LDA STACKACCESS+1"
+        "ADC #0"
+        "STA STACKACCESS+1"
+        "JSR PUSH16"
+        "RTS"
+    ] ] ] ]
+
+make_double 'double_it'
+make_adder 'add5' 5
+make_adder 'add7' 7
+
+; Generated but never called: its body is absent from
+; the asm, like any unused naked definition.
+make_double 'unused_double'
+
+print double_it 21
+print add5 10
+print add7 10
+print "DONE"
