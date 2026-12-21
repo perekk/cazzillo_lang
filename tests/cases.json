@@ -623,5 +623,17 @@
     "source": "examples/115_C64_zp_counted_if.cazz",
     "zpRegisters": false,
     "expectScreen": ["10", "80", "2040", "20", "10", "10", "2", "23", "10", "6", "4"]
+  },
+  {
+    "name": "116-zp-seq-array",
+    "source": "examples/116_C64_zp_seq_array.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "120", "6500", "1", "37", "361", "1080", "11", "520", "630", "270"]
+  },
+  {
+    "name": "116-classic-stack-seq-array",
+    "source": "examples/116_C64_zp_seq_array.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "120", "6500", "1", "37", "361", "1080", "11", "520", "630", "270"]
   }
 ]

@@ -13823,6 +13823,38 @@ function zpSeqPeek(ast: Token): ZpSeqPtr | undefined {
     return zpSeqPtrs.find((seq) => seq.peekTokens.has(ast));
 }
 
+// Sequential element pointer (see zpSeqArrayPlan): inside a
+// counted X loop, an array whose every at/change in the body
+// indexes with the loop index or index+constant gets a ZPC
+// pointer to element[index] at loop entry. Unrolled copy k
+// addresses index+constant as ptr+(k+constant)*elementSize
+// with an immediate Y, the last copy advances ptr by
+// factor*elementSize once, and the remainder loop keeps the
+// plain indexed form. Adjacent accesses (a at j, a at [j+1])
+// share the one pointer computation, which is the point.
+type ZpSeqArray = {
+    name: string, address: number, elementSize: number,
+    pointer: string, factor: number,
+    accesses: Map<Token, number>,
+    // The pointer reuses the array's cached base slot; the
+    // plain base is restored before the remainder loop, whose
+    // accesses are the plain indexed form.
+    restoreBase: boolean,
+};
+let zpSeqArrays: ZpSeqArray[] = [];
+
+function zpSeqArrayAccess(ast: Token):
+    { seq: ZpSeqArray, offset: number } | undefined {
+    if (zpSeqCopyOffset === undefined) return undefined;
+    for (const seq of zpSeqArrays) {
+        const constant = seq.accesses.get(ast);
+        if (constant !== undefined) {
+            return { seq, offset: (zpSeqCopyOffset + constant) * seq.elementSize };
+        }
+    }
+    return undefined;
+}
+
 function zpIsXIndex(ast: Token): boolean {
     if (zpXIndex === undefined) return false;
     let token = ast;
@@ -15635,6 +15667,19 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
     }
     if (ast.type === "at") {
         const array = zpArrayVariable(ast.childs[0])!;
+        const seqAccess = zpSeqArrayAccess(ast);
+        if (seqAccess !== undefined) {
+            const { seq, offset } = seqAccess;
+            return [
+                `; zp: ${seq.name} sequential element at (${seq.pointer})+${offset}, LDA (${seq.pointer}),Y`,
+                `LDY #${offset}`,
+                `LDA (${seq.pointer}),Y`,
+                `STA R${reg}`,
+                ...(seq.elementSize === 2
+                    ? (needHigh ? ["INY", `LDA (${seq.pointer}),Y`, `STA R${reg}+1`] : [])
+                    : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
+            ];
+        }
         const derived = zpDerivedIndex(ast, array);
         if (derived !== undefined) {
             // Strength-reduced index: Y is the residual
@@ -15986,6 +16031,14 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
     if (token.type === "at" && token.childs.length === 2 && zpIsByteExpr(token.childs[1])) {
         const array = zpArrayVariable(token.childs[0]);
         if (array === undefined || array.elementSize !== 1) return undefined;
+        const seqAccess = zpSeqArrayAccess(token);
+        if (seqAccess !== undefined) {
+            return [
+                `; zp: ${seqAccess.seq.name} sequential element into accumulator, LDA (${seqAccess.seq.pointer}),Y`,
+                `LDY #${seqAccess.offset}`,
+                `LDA (${seqAccess.seq.pointer}),Y`,
+            ];
+        }
         const derived = zpDerivedIndex(token, array);
         if (derived !== undefined) {
             const exprAccumulator = compileByteExprToAccumulator(derived.expr);
@@ -16058,6 +16111,15 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         if (right.type === "at" && right.childs.length === 2 && zpIsByteExpr(right.childs[1])) {
             const array = zpArrayVariable(right.childs[0]);
             if (array !== undefined && array.elementSize === 1) {
+                const seqAccess = zpSeqArrayAccess(right);
+                if (seqAccess !== undefined) {
+                    return [
+                        ...left,
+                        token.type === "plus" ? "CLC" : "SEC",
+                        `LDY #${seqAccess.offset}`,
+                        `${token.type === "plus" ? "ADC" : "SBC"} (${seqAccess.seq.pointer}),Y`,
+                    ];
+                }
                 const derived = zpDerivedIndex(right, array);
                 const pointer = derived?.pointer ?? zpCachedBasePointer(array);
                 if (pointer !== "TOS") {
@@ -16238,6 +16300,29 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
     const indexNeeded = zpExprRegistersNeeded(ast.childs[1]);
     if (valueNeeded === undefined || indexNeeded === undefined) return undefined;
     if (Math.max(valueNeeded, 1 + indexNeeded) > ZP_REGISTER_COUNT) return undefined;
+    const seqAccess = zpSeqArrayAccess(ast);
+    if (seqAccess !== undefined) {
+        const { seq, offset } = seqAccess;
+        if (seq.elementSize === 1) {
+            const accumulator = compileByteExprToAccumulator(ast.childs[2]);
+            if (accumulator !== undefined) {
+                return [
+                    `; zp-registers: change ${seq.name} sequential element, value in accumulator, STA (${seq.pointer}),Y, no 16-bit stack`,
+                    ...accumulator,
+                    `LDY #${offset}`,
+                    `STA (${seq.pointer}),Y`,
+                ];
+            }
+        }
+        return [
+            `; zp-registers: change ${seq.name} sequential element at (${seq.pointer})+${offset}, STA (${seq.pointer}),Y, no 16-bit stack`,
+            ...compileExprToZpRegister(ast.childs[2], 0, seq.elementSize === 2),
+            `LDY #${offset}`,
+            "LDA R0",
+            `STA (${seq.pointer}),Y`,
+            ...(seq.elementSize === 2 ? ["INY", "LDA R0+1", `STA (${seq.pointer}),Y`] : []),
+        ];
+    }
     if (zpIsByteExpr(ast.childs[1])) {
         // Byte index: STA (base),Y. Value (R0) and index (R1) are
         // evaluated first; Y and the TOS base are set up after
@@ -16814,6 +16899,161 @@ function zpSeqPtrPlan(body: Token, indexName: string, indexAddress: number,
     return result;
 }
 
+// Sequential element pointers in a counted X loop. An array
+// qualifies when every at/change to it in the body indexes
+// with the loop index or index+constant, the array variable
+// is never assigned or mentioned outside those accesses, no
+// other variable shares its slot, and no poke names a cache
+// slot. The constant is bounded so a byte index expression
+// cannot wrap inside an unrolled group: with a literal limit
+// the largest index reached is limit+constant-1, with a
+// variable byte bound it is 254+constant, so constant 1
+// always qualifies and larger constants need the literal
+// proof. The immediate Y offset (copy+constant)*elementSize
+// must fit in a byte. Candidates are taken most-accessed
+// first while ZPC slots remain; the rest keep the plain form.
+function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
+    limit: number | undefined, factor: number, slotsAvailable: number): ZpSeqArray[] {
+    let zpcPoke = false;
+    const scanZpc = (token: Token) => {
+        if (token.type === "poke" && token.childs.length === 2) {
+            const address = zpConstantLiteral(token.childs[0]);
+            if (address !== undefined && address >= 0xa3 && address <= 0xaa) zpcPoke = true;
+        }
+        for (const child of token.childs) scanZpc(child);
+    };
+    scanZpc(body);
+    if (zpcPoke) return [];
+    const indexConstant = (token: Token): number | undefined => {
+        const expr = zpUnwrapExpr(token);
+        const isIndex = (side: Token) => {
+            const word = zpUnwrapExpr(side);
+            return word.type === "word" && word.childs.length === 0
+                && word.txt === indexName
+                && zpScalarVariable(word)?.address === indexAddress;
+        };
+        if (isIndex(expr)) return 0;
+        if (expr.type === "plus" && expr.childs.length === 2) {
+            for (const [indexSide, constSide] of [[0, 1], [1, 0]] as const) {
+                if (!isIndex(expr.childs[indexSide])) continue;
+                const constant = zpConstantLiteral(expr.childs[constSide]);
+                if (constant === undefined || constant < 0 || constant > 64) return undefined;
+                if (expr.out === "byte") {
+                    const maxIndex = limit !== undefined
+                        ? limit + constant - 1 : 254 + constant;
+                    if (maxIndex > 255) return undefined;
+                }
+                return constant;
+            }
+        }
+        return undefined;
+    };
+    type Candidate = {
+        name: string, names: Set<string>, address: number, elementSize: number,
+        accesses: Map<Token, number>, maxConstant: number, disqualified: boolean,
+    };
+    const candidates = new Map<number, Candidate>();
+    const accessArrayTokens = new Set<Token>();
+    const scanAccesses = (token: Token) => {
+        if ((token.type === "at" || token.type === "change") && token.childs.length >= 2) {
+            const array = zpArrayVariable(token.childs[0]);
+            if (array !== undefined) {
+                accessArrayTokens.add(token.childs[0]);
+                let candidate = candidates.get(array.address);
+                if (candidate === undefined) {
+                    candidate = {
+                        name: token.childs[0].txt, names: new Set(),
+                        address: array.address, elementSize: array.elementSize,
+                        accesses: new Map(), maxConstant: 0, disqualified: false,
+                    };
+                    candidates.set(array.address, candidate);
+                }
+                candidate.names.add(token.childs[0].txt);
+                if (candidate.elementSize !== array.elementSize) {
+                    candidate.disqualified = true;
+                }
+                const constant = indexConstant(token.childs[1]);
+                if (constant === undefined) {
+                    candidate.disqualified = true;
+                } else {
+                    candidate.accesses.set(token, constant);
+                    candidate.maxConstant = Math.max(candidate.maxConstant, constant);
+                }
+            }
+        }
+        for (const child of token.childs) scanAccesses(child);
+    };
+    scanAccesses(body);
+    const scanMentions = (token: Token) => {
+        for (const candidate of candidates.values()) {
+            if (candidate.disqualified) continue;
+            if (token.type === "word" && candidate.names.has(token.txt)
+                && !accessArrayTokens.has(token)) {
+                candidate.disqualified = true;
+            }
+            if ((token.type === "set_word" || token.type === "lit_word")
+                && zpPairVariable(token)?.address === candidate.address) {
+                candidate.disqualified = true;
+            }
+            if ((token.type === "word" || token.type === "set_word" || token.type === "lit_word")
+                && !candidate.names.has(token.txt)) {
+                const scalar = zpScalarVariable(token);
+                if (scalar !== undefined && scalar.address === candidate.address) {
+                    candidate.disqualified = true;
+                }
+                if (zpPairVariable(token)?.address === candidate.address) {
+                    candidate.disqualified = true;
+                }
+            }
+            if (token.type === "poke" && token.childs.length === 2) {
+                const address = zpConstantLiteral(token.childs[0]);
+                if (address !== undefined
+                    && address >= candidate.address && address < candidate.address + 4) {
+                    candidate.disqualified = true;
+                }
+            }
+        }
+        for (const child of token.childs) scanMentions(child);
+    };
+    scanMentions(body);
+    const qualified = [...candidates.values()]
+        .filter((candidate) => !candidate.disqualified
+            // One byte access saves only the index transfer,
+            // less than the entry computation and group advance
+            // cost; number accesses save the doubled-offset and
+            // page selection too, so one is enough there.
+            && (candidate.accesses.size >= 2 || candidate.elementSize === 2)
+            && (factor - 1 + candidate.maxConstant) * candidate.elementSize <= 255)
+        .sort((a, b) => b.accesses.size - a.accesses.size);
+    const result: ZpSeqArray[] = [];
+    let freeSlots = slotsAvailable;
+    for (const candidate of qualified) {
+        // A slot an enclosing loop reused for a derived pointer
+        // does not hold the plain base: never reuse it here.
+        const cachedBase = zpDerivedReusedArrays.has(candidate.address)
+            ? undefined : zpBaseCache.get(candidate.address);
+        if (cachedBase !== undefined) {
+            // Reuse the cached base slot itself: every access
+            // in the unrolled copies is sequential, and the
+            // plain base is restored before the remainder.
+            result.push({
+                name: candidate.name, address: candidate.address,
+                elementSize: candidate.elementSize, pointer: cachedBase,
+                factor, accesses: candidate.accesses, restoreBase: true,
+            });
+        } else if (freeSlots > 0) {
+            result.push({
+                name: candidate.name, address: candidate.address,
+                elementSize: candidate.elementSize,
+                pointer: `ZPC${zpBaseCacheSlotsUsed + (slotsAvailable - freeSlots)}`,
+                factor, accesses: candidate.accesses, restoreBase: false,
+            });
+            freeSlots--;
+        }
+    }
+    return result;
+}
+
 function compileIncZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "inc" || ast.childs.length !== 1) return undefined;
     const seq = zpSeqPtrs.find((candidate) => candidate.incToken === ast);
@@ -16833,7 +17073,24 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
         ];
     }
     if (!zpIsXIndex(ast.childs[0])) return undefined;
-    return [`; zp: inc loop index ${zpXIndex!.name} in X`, "INX"];
+    const ret: Assembly = [`; zp: inc loop index ${zpXIndex!.name} in X`, "INX"];
+    if (zpSeqCopyOffset !== undefined) {
+        for (const seqArray of zpSeqArrays) {
+            if (zpSeqCopyOffset !== seqArray.factor - 1) continue;
+            const advance = seqArray.factor * seqArray.elementSize;
+            ret.push(
+                `; zp: sequential element pointer ${seqArray.name} += ${advance} once per unrolled group`,
+                "CLC",
+                `LDA ${seqArray.pointer}`,
+                `ADC #${advance}`,
+                `STA ${seqArray.pointer}`,
+                `LDA ${seqArray.pointer}+1`,
+                "ADC #0",
+                `STA ${seqArray.pointer}+1`,
+            );
+        }
+    }
+    return ret;
 }
 
 function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
@@ -16866,6 +17123,41 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 ? zpDirectScalar(unroll.limitToken)!.address : undefined;
             const guardSlot = limitAddress !== undefined
                 ? `ZPC${zpBaseCacheSlotsUsed}` : undefined;
+            zpXIndex = xPlan;
+            if (guardSlot !== undefined) zpBaseCacheSlotsUsed++;
+            const seqPtrs = zpSeqPtrPlan(ast.childs[1], xPlan.name, xPlan.address,
+                unroll.limitToken?.txt, unroll.factor);
+            zpSeqPtrs = seqPtrs;
+            const seqArrays = zpSeqArrayPlan(ast.childs[1], xPlan.name, xPlan.address,
+                unroll.limit, unroll.factor,
+                ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed);
+            zpSeqArrays = seqArrays;
+            const seqSlotsUsed = seqArrays.filter((seq) => !seq.restoreBase).length;
+            zpBaseCacheSlotsUsed += seqSlotsUsed;
+            const seqEntry: Assembly = [];
+            for (const seqArray of seqArrays) {
+                const cachedBase = zpDerivedReusedArrays.has(seqArray.address)
+                    ? undefined : zpBaseCache.get(seqArray.address);
+                const baseLo = cachedBase ?? `${seqArray.address}`;
+                const baseHi = cachedBase !== undefined
+                    ? `${cachedBase}+1` : `${seqArray.address + 1}`;
+                seqEntry.push(
+                    `; zp: sequential element pointer ${seqArray.name} = base + ${seqArray.elementSize}*${xPlan.name} into ${seqArray.pointer}`,
+                    "TXA",
+                    ...(seqArray.elementSize === 2 ? ["ASL"] : []),
+                    "STA TOS",
+                    "LDA #0",
+                    ...(seqArray.elementSize === 2 ? ["ROL"] : []),
+                    "STA TOS+1",
+                    "CLC",
+                    `LDA ${baseLo}`,
+                    "ADC TOS",
+                    `STA ${seqArray.pointer}`,
+                    `LDA ${baseHi}`,
+                    "ADC TOS+1",
+                    `STA ${seqArray.pointer}+1`,
+                );
+            }
             const ret: Assembly = [
                 `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit ?? unroll.limitToken!.txt} unrolled by ${unroll.factor}, index in X, remainder loop after`,
                 ...(unroll.varToken.out === "byte" ? [] : [
@@ -16884,23 +17176,23 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     "SEC",
                     `SBC #${unroll.factor - 1}`,
                     `STA ${guardSlot}`,
-                    `JMP ${start}`,
+                    `JMP zp_seq_entry_${id}`,
                     `zp_varbound_rem_${id}:`,
                     `JMP ${end}`,
                 ] : []),
+                `zp_seq_entry_${id}:`,
+                ...seqEntry,
                 `${start}:`,
                 guardSlot !== undefined ? `CPX ${guardSlot}` : `CPX #${guard}`,
                 `BCC ${body}`,
                 `JMP ${end}`,
                 `${body}:`,
             ];
-            zpXIndex = xPlan;
-            if (guardSlot !== undefined) zpBaseCacheSlotsUsed++;
-            const seqPtrs = zpSeqPtrPlan(ast.childs[1], xPlan.name, xPlan.address,
-                unroll.limitToken?.txt, unroll.factor);
-            zpSeqPtrs = seqPtrs;
             if (seqPtrs.length > 0) {
                 ret.push(`; zp: sequential pointer${seqPtrs.length > 1 ? "s" : ""} ${seqPtrs.map((seq) => seq.name).join(", ")} strength-reduced over the unrolled group`);
+            }
+            if (seqArrays.length > 0) {
+                ret.push(`; zp: sequential element pointer${seqArrays.length > 1 ? "s" : ""} ${seqArrays.map((seq) => seq.name).join(", ")} strength-reduced over the unrolled group`);
             }
             for (let i = 0; i < unroll.factor; i++) {
                 zpSeqCopyOffset = i;
@@ -16910,6 +17202,13 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             ret.push(
                 `JMP ${start}`,
                 `${end}:`,
+                ...seqArrays.filter((seq) => seq.restoreBase).flatMap((seq) => [
+                    `; zp: restore ${seq.name} plain base into ${seq.pointer} for the remainder loop`,
+                    `LDA ${seq.address}`,
+                    `STA ${seq.pointer}`,
+                    `LDA ${seq.address + 1}`,
+                    `STA ${seq.pointer}+1`,
+                ]),
                 `${remStart}:`,
                 limitAddress !== undefined ? `CPX ${limitAddress}` : `CPX #${unroll.limit}`,
                 `BCC ${remBody}`,
@@ -16922,6 +17221,8 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 `zp_end_rem_${id}:`,
             );
             zpSeqPtrs = [];
+            zpSeqArrays = [];
+            zpBaseCacheSlotsUsed -= seqSlotsUsed;
             if (guardSlot !== undefined) zpBaseCacheSlotsUsed--;
             zpXIndex = undefined;
             return ret;
@@ -17341,6 +17642,72 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
             const id0 = foreachLabelIndex++;
             const start0 = `foreach_start_${id0}`;
             const end0 = `foreach_end_${id0}`;
+            // Unrolled counted foreach without an index binder:
+            // X counts the remaining elements down, each copy
+            // reads its element at cursor+copy*elementSize, and
+            // the cursor advances once per group. The remainder
+            // keeps the one-element form. With an index binder
+            // the plain counted form stays: body reads of the
+            // index compile to TXA, which would need the copy
+            // offset added at every read.
+            const factor0 = indexDef0 === undefined
+                ? knownLength >= 16 ? 8 : knownLength >= 8 ? 4 : 1 : 1;
+            if (factor0 > 1) {
+                const rem0 = `foreach_rem_${id0}`;
+                const retU: Assembly = [
+                    `; foreach ${iterable.sourceTxt} _ ${info.valueName}: counted in X unrolled by ${factor0}, known length ${knownLength}, cursor in ${pointer0}`,
+                    `LDA ${slot}`,
+                    `STA ${pointer0}`,
+                    `LDA ${slot + 1}`,
+                    `STA ${pointer0}+1`,
+                    `LDX #${knownLength}`,
+                    `${start0}:`,
+                    `CPX #${factor0}`,
+                    `BCS foreach_group_${id0}`,
+                    `JMP ${rem0}`,
+                    `foreach_group_${id0}:`,
+                ];
+                const valueCopy = (copy: number): Assembly => {
+                    if (valueDef0 === undefined) return [];
+                    const asm: Assembly = [];
+                    for (let offset = 0; offset < elementSize0; offset++) {
+                        asm.push(`LDY #${copy * elementSize0 + offset}`,
+                            `LDA (${pointer0}),Y`,
+                            `STA ${valueDef0.address + offset}`);
+                    }
+                    return asm;
+                };
+                const advance = (bytes: number, label: string): Assembly =>
+                    bytes === 1
+                        ? [`INC ${pointer0}`, `BNE ${label}`,
+                            `INC ${pointer0}+1`, `${label}:`]
+                        : ["CLC", `LDA ${pointer0}`, `ADC #${bytes}`,
+                            `STA ${pointer0}`, `BCC ${label}`,
+                            `INC ${pointer0}+1`, `${label}:`];
+                zpBaseCacheSlotsUsed++;
+                for (let copy = 0; copy < factor0; copy++) {
+                    retU.push(...valueCopy(copy));
+                    retU.push(...compile(vocabulary, body, target));
+                }
+                retU.push(
+                    ...advance(factor0 * elementSize0, `foreach_advance_${id0}`),
+                    "TXA", "SEC", `SBC #${factor0}`, "TAX",
+                    `JMP ${start0}`,
+                    `${rem0}:`,
+                    "CPX #0",
+                    `BNE foreach_rem_body_${id0}`,
+                    `JMP ${end0}`,
+                    `foreach_rem_body_${id0}:`,
+                    ...valueCopy(0),
+                    ...compile(vocabulary, body, target),
+                    ...advance(elementSize0, `foreach_rem_advance_${id0}`),
+                    "DEX",
+                    `BNE ${rem0}`,
+                    `${end0}:`,
+                );
+                zpBaseCacheSlotsUsed--;
+                return retU;
+            }
             const ret0: Assembly = [
                 `; foreach ${iterable.sourceTxt} ${info.indexName ?? "_"} ${info.valueName}: counted in X, known length ${knownLength}, cursor in ${pointer0}`,
                 `LDA ${slot}`,
@@ -19217,6 +19584,10 @@ function resetCompilerState() {
     zpBaseCache = new Map<number, string>();
     zpBaseCachePage = new Map<number, string>();
     zpBaseCacheSlotsUsed = 0;
+    zpXIndex = undefined;
+    zpSeqPtrs = [];
+    zpSeqArrays = [];
+    zpSeqCopyOffset = undefined;
     zpByteScalarMax = new Map();
     zpByteArrayElemMax = new Map();
     zpScalarReads = new Map();
