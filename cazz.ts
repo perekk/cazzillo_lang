@@ -17742,11 +17742,15 @@ function prepareZpFunctionCalls(ast: Token): void {
         }
     }
 
-    // Parameter read redirects for expression-only bodies: a
-    // plain variable or literal argument is read directly by
-    // the inlined body and the parameter-slot write is
-    // skipped, which is what makes an inlined small function
-    // cost the same as the expression written out. Safe only
+    // Parameter read redirects: a plain variable or literal
+    // argument is read directly by the inlined body and the
+    // parameter-slot write is skipped, which is what makes an
+    // inlined small function cost the same as the expression
+    // written out. Expression-only bodies always qualify; a
+    // body with statements qualifies when every statement
+    // compiles in the register path (the redirect is only
+    // consulted there: a statement falling back to the classic
+    // code would read the unwritten parameter slot). Safe only
     // when nothing between the argument's evaluation point
     // and the body reads can change the variable: later
     // arguments and the callee's transitive writes must not
@@ -17755,7 +17759,16 @@ function prepareZpFunctionCalls(ast: Token): void {
         Array<ZpInlineRedirect | undefined> => {
         const signature = site.callee;
         const none = signature.ins.map(() => undefined);
-        if (!info.expressionOnly) return none;
+        if (!info.expressionOnly) {
+            const statements = info.body.childs.filter(child =>
+                !isParameter(child) && child !== info.finalExpr
+                && child.type !== "inline" && child.type !== "noinline");
+            const statementOk = (statement: Token): boolean =>
+                zpStatementZpCompilable(statement)
+                || (statement.type === "inc" && statement.childs.length === 1
+                    && zpScalarVariable(zpUnwrapExpr(statement.childs[0])) !== undefined);
+            if (!statements.every(statementOk)) return none;
+        }
         const paramTokens = info.body.childs.filter(isParameter).reverse();
         const paramDefs = paramTokens.map(t =>
             info.body.context!.varsDefinition[t.txt] as VarDefinitionValue);
