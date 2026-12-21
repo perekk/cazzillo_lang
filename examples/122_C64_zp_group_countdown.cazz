@@ -1,0 +1,88 @@
+; Zero-page register backend: group countdown. When the loop
+; index is dead in the body (only sequential accesses and the
+; inc mention it), X counts unrolled groups down with DEX
+; instead of INX per copy plus the CPX guard; the remainder
+; index is reconstructed at entry. Start at or past the
+; limit, a trip below the factor, a nonzero start and the
+; final index value all keep their meaning. A body that
+; reads the index keeps the plain X form.
+; Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/122_C64_zp_group_countdown.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab array 12 Number
+'i 0
+'j 0 !<
+'limit 0 !<
+'sum 0
+
+while i < 12 [
+  change tab i [i + 1] * 10
+  inc i
+]
+
+; variable bound, group plus remainder, index dead
+limit: 7 !<
+j: 0 !<
+sum: 0
+while j < limit [
+  sum: sum + [tab at j] + [tab at [j + 1]]
+  inc j
+]
+print sum
+print j
+
+; trip below the factor: remainder only
+limit: 3 !<
+j: 0 !<
+sum: 0
+while j < limit [
+  sum: sum + [tab at j] + [tab at [j + 1]]
+  inc j
+]
+print sum
+print j
+
+; start past the limit: no iteration, index untouched
+limit: 7 !<
+j: 10 !<
+sum: 0
+while j < limit [
+  sum: sum + [tab at j] + [tab at [j + 1]]
+  inc j
+]
+print sum
+print j
+
+; literal bound, group plus remainder
+j: 0 !<
+sum: 0
+while j < [11 !<] [
+  sum: sum + [tab at j] + [tab at [j + 1]]
+  inc j
+]
+print sum
+print j
+
+; index read in the body: plain X form, same result
+limit: 5 !<
+j: 0 !<
+sum: 0
+while j < limit [
+  sum: sum + j + [tab at j]
+  inc j
+]
+print sum
+print j
+
+; nonzero start, variable bound
+limit: 11 !<
+j: 5 !<
+sum: 0
+while j < limit [
+  sum: sum + [tab at j] + [tab at [j + 1]]
+  inc j
+]
+print sum
+print j

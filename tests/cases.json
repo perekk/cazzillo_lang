@@ -695,5 +695,17 @@
     "source": "examples/121_C64_zp_seq_remainder.cazz",
     "zpRegisters": false,
     "expectScreen": ["150", "3", "630", "7", "150", "3", "640", "9", "0", "5"]
+  },
+  {
+    "name": "122-zp-group-countdown",
+    "source": "examples/122_C64_zp_group_countdown.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["630", "7", "150", "3", "0", "10", "1430", "11", "160", "5", "1080", "11"]
+  },
+  {
+    "name": "122-classic-stack-group-countdown",
+    "source": "examples/122_C64_zp_group_countdown.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["630", "7", "150", "3", "0", "10", "1430", "11", "160", "5", "1080", "11"]
   }
 ]

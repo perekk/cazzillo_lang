@@ -13817,6 +13817,12 @@ let zpSeqCopyOffset: number | undefined;
 // index inc advances the pointer by one element, while
 // sequential poke/peek pointers keep their plain form.
 let zpSeqRemainder = false;
+// Group countdown form: X counts unrolled groups down, not
+// the index, which is dead in the body (only sequential
+// accesses and the inc mention it). The index inc in a group
+// copy is a no-op; the remainder index is reconstructed at
+// entry and loaded into X for the remainder loop.
+let zpXCountdown = false;
 
 function zpSeqPoke(ast: Token): ZpSeqPtr | undefined {
     if (zpSeqCopyOffset === undefined || zpSeqRemainder) return undefined;
@@ -17270,7 +17276,9 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
         && zpScalarVariable(incToken)?.address === zpSeqIndexInc.address;
     if (!zpIsXIndex(ast.childs[0]) && !isSeqIndexInc) return undefined;
     const ret: Assembly = zpIsXIndex(ast.childs[0])
-        ? [`; zp: inc loop index ${zpXIndex!.name} in X`, "INX"]
+        ? zpXCountdown && !zpSeqRemainder
+            ? [`; zp: inc loop index ${zpXIndex!.name} absorbed into group countdown`]
+            : [`; zp: inc loop index ${zpXIndex!.name} in X`, "INX"]
         : [
             `; zp: inc loop index ${zpSeqIndexInc!.name} in its slot`,
             `INC ${zpSeqIndexInc!.address}`,
@@ -17339,6 +17347,47 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             zpSeqIndexInc = { name: xPlan.name, address: xPlan.address };
             const seqSlotsUsed = seqArrays.filter((seq) => !seq.restoreBase).length;
             zpBaseCacheSlotsUsed += seqSlotsUsed;
+            // Group countdown when the index is dead in the
+            // body: every mention is the inc or the index
+            // expression of a sequential access, so X can
+            // count groups down with DEX instead of INX per
+            // copy plus the CPX guard. The remainder index
+            // (limit - trip mod factor) is computed at entry
+            // into the guard slot, or a free ZPC slot for a
+            // literal bound.
+            const allowedIndexTokens = new Set<Token>();
+            for (const seq of seqArrays) {
+                for (const access of seq.accesses.keys()) {
+                    const collect = (token: Token) => {
+                        allowedIndexTokens.add(token);
+                        for (const child of token.childs) collect(child);
+                    };
+                    collect(access.childs[1]);
+                }
+            }
+            let indexDead = true;
+            const scanIndex = (token: Token) => {
+                if (!indexDead) return;
+                if (token.type === "inc") return;
+                if (token.type === "word" && token.txt === xPlan.name
+                    && zpScalarVariable(token)?.address === xPlan.address
+                    && !allowedIndexTokens.has(token)) indexDead = false;
+                if ((token.type === "set_word" || token.type === "lit_word")
+                    && token.txt === xPlan.name) indexDead = false;
+                for (const child of token.childs) scanIndex(child);
+            };
+            scanIndex(ast.childs[1]);
+            let countdownSlot = guardSlot;
+            let countdownSlotAllocated = false;
+            if (indexDead && countdownSlot === undefined
+                && zpBaseCacheSlotsUsed < ZP_BASE_CACHE_SLOTS) {
+                countdownSlot = `ZPC${zpBaseCacheSlotsUsed}`;
+                zpBaseCacheSlotsUsed++;
+                countdownSlotAllocated = true;
+            }
+            const countdown = indexDead && countdownSlot !== undefined;
+            const limitRef = limitAddress !== undefined
+                ? `${limitAddress}` : `#${unroll.limit}`;
             const seqEntry = zpSeqEntryAsm(seqArrays, xPlan.name,
                 (full) => ["TXA", `BNE ${full}`],
                 (seqArray, baseLo, baseHi) => [
@@ -17365,7 +17414,15 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     `zp_xindex_ok_${id}:`,
                 ]),
                 `LDX ${xPlan.address}`,
-                ...(limitAddress !== undefined && guardSlot !== undefined ? [
+                ...(countdown ? [
+                    // Start at or past the limit: no iteration
+                    // runs, the slot keeps its value.
+                    `CPX ${limitRef}`,
+                    `BCC zp_countdown_entry_${id}`,
+                    `JMP zp_xindex_store_${id}`,
+                    `zp_countdown_entry_${id}:`,
+                ] : []),
+                ...(!countdown && limitAddress !== undefined && guardSlot !== undefined ? [
                     // Guard value n-(factor-1) in a reserved
                     // ZPC slot; a bound below the factor stores
                     // guard 0, so the group loop never runs and
@@ -17386,10 +17443,35 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 ] : []),
                 `zp_seq_entry_${id}:`,
                 ...seqEntry,
+                ...(countdown ? [
+                    // Remainder index and group count from the
+                    // trip count: rem = limit - (trip mod
+                    // factor), groups = trip / factor into X.
+                    `; zp: group countdown, remainder index into ${countdownSlot}, groups into X`,
+                    `LDA ${limitRef}`,
+                    "SEC",
+                    `SBC ${xPlan.address}`,
+                    `AND #${unroll.factor - 1}`,
+                    "STA TOS",
+                    `LDA ${limitRef}`,
+                    "SEC",
+                    "SBC TOS",
+                    `STA ${countdownSlot}`,
+                    `LDA ${limitRef}`,
+                    "SEC",
+                    `SBC ${xPlan.address}`,
+                    ...Array.from({ length: Math.log2(unroll.factor) }, () => "LSR"),
+                    "TAX",
+                    `BNE zp_countdown_groups_${id}`,
+                    `JMP zp_countdown_rem_${id}`,
+                    `zp_countdown_groups_${id}:`,
+                ] : []),
                 `${start}:`,
-                guardSlot !== undefined ? `CPX ${guardSlot}` : `CPX #${guard}`,
-                `BCC ${body}`,
-                `JMP ${end}`,
+                ...(countdown ? [] : [
+                    guardSlot !== undefined ? `CPX ${guardSlot}` : `CPX #${guard}`,
+                    `BCC ${body}`,
+                    `JMP ${end}`,
+                ]),
                 `${body}:`,
             ];
             if (seqPtrs.length > 0) {
@@ -17398,17 +17480,26 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             if (seqArrays.length > 0) {
                 ret.push(`; zp: sequential element pointer${seqArrays.length > 1 ? "s" : ""} ${seqArrays.map((seq) => seq.name).join(", ")} strength-reduced over the unrolled group`);
             }
+            zpXCountdown = countdown;
             for (let i = 0; i < unroll.factor; i++) {
                 zpSeqCopyOffset = i;
                 ret.push(...compile(vocabulary, ast.childs[1], target));
             }
+            zpXCountdown = false;
             zpSeqCopyOffset = 0;
             zpSeqRemainder = true;
             const remAsm = compile(vocabulary, ast.childs[1], target);
             zpSeqCopyOffset = undefined;
             zpSeqRemainder = false;
             ret.push(
-                `JMP ${start}`,
+                ...(countdown ? [
+                    "DEX",
+                    `BEQ zp_countdown_rem_${id}`,
+                    `JMP ${start}`,
+                    `zp_countdown_rem_${id}:`,
+                    `LDX ${countdownSlot}`,
+                    `JMP ${remStart}`,
+                ] : [`JMP ${start}`]),
                 `${end}:`,
                 `${remStart}:`,
                 limitAddress !== undefined ? `CPX ${limitAddress}` : `CPX #${unroll.limit}`,
@@ -17432,6 +17523,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             zpSeqArrays = [];
             zpSeqIndexInc = undefined;
             zpBaseCacheSlotsUsed -= seqSlotsUsed;
+            if (countdownSlotAllocated) zpBaseCacheSlotsUsed--;
             if (guardSlot !== undefined) zpBaseCacheSlotsUsed--;
             zpXIndex = undefined;
             return ret;
@@ -18046,19 +18138,21 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
             const factor0 = indexDef0 === undefined
                 ? knownLength >= 16 ? 8 : knownLength >= 8 ? 4 : 1 : 1;
             if (factor0 > 1) {
-                const rem0 = `foreach_rem_${id0}`;
+                // Known length means the group count and the
+                // remainder are compile-time constants: X
+                // counts groups down with DEX and the remainder
+                // elements compile straight-line after the last
+                // group, no remainder loop at all.
+                const groups0 = Math.floor(knownLength / factor0);
+                const remainder0 = knownLength % factor0;
                 const retU: Assembly = [
-                    `; foreach ${iterable.sourceTxt} _ ${info.valueName}: counted in X unrolled by ${factor0}, known length ${knownLength}, cursor in ${pointer0}`,
+                    `; foreach ${iterable.sourceTxt} _ ${info.valueName}: group countdown in X unrolled by ${factor0}, known length ${knownLength}, cursor in ${pointer0}`,
                     `LDA ${slot}`,
                     `STA ${pointer0}`,
                     `LDA ${slot + 1}`,
                     `STA ${pointer0}+1`,
-                    `LDX #${knownLength}`,
+                    `LDX #${groups0}`,
                     `${start0}:`,
-                    `CPX #${factor0}`,
-                    `BCS foreach_group_${id0}`,
-                    `JMP ${rem0}`,
-                    `foreach_group_${id0}:`,
                 ];
                 const valueCopy = (copy: number): Assembly => {
                     if (valueDef0 === undefined) return [];
@@ -18070,34 +18164,23 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
                     }
                     return asm;
                 };
-                const advance = (bytes: number, label: string): Assembly =>
-                    bytes === 1
-                        ? [`INC ${pointer0}`, `BNE ${label}`,
-                            `INC ${pointer0}+1`, `${label}:`]
-                        : ["CLC", `LDA ${pointer0}`, `ADC #${bytes}`,
-                            `STA ${pointer0}`, `BCC ${label}`,
-                            `INC ${pointer0}+1`, `${label}:`];
                 zpBaseCacheSlotsUsed++;
                 for (let copy = 0; copy < factor0; copy++) {
                     retU.push(...valueCopy(copy));
                     retU.push(...compile(vocabulary, body, target));
                 }
                 retU.push(
-                    ...advance(factor0 * elementSize0, `foreach_advance_${id0}`),
-                    "TXA", "SEC", `SBC #${factor0}`, "TAX",
-                    `JMP ${start0}`,
-                    `${rem0}:`,
-                    "CPX #0",
-                    `BNE foreach_rem_body_${id0}`,
-                    `JMP ${end0}`,
-                    `foreach_rem_body_${id0}:`,
-                    ...valueCopy(0),
-                    ...compile(vocabulary, body, target),
-                    ...advance(elementSize0, `foreach_rem_advance_${id0}`),
+                    ...zpAdvancePointerAsm(pointer0, factor0 * elementSize0),
                     "DEX",
-                    `BNE ${rem0}`,
-                    `${end0}:`,
+                    `BEQ foreach_rem_${id0}`,
+                    `JMP ${start0}`,
+                    `foreach_rem_${id0}:`,
                 );
+                for (let copy = 0; copy < remainder0; copy++) {
+                    retU.push(...valueCopy(copy));
+                    retU.push(...compile(vocabulary, body, target));
+                }
+                retU.push(`${end0}:`);
                 zpBaseCacheSlotsUsed--;
                 return retU;
             }
