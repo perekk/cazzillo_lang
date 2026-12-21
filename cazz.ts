@@ -20043,6 +20043,9 @@ type ZpForeachDualPlan = {
     elementSize: number,
     indexDead: boolean,
     pageOk: boolean,
+    countedOk: boolean,
+    countedLength?: number,
+    absoluteOk: boolean,
     fuseValue: boolean,
     valueUsed: boolean,
     sourceStaticLabel?: string,
@@ -20059,6 +20062,11 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
     const valueDef = foreachBinderDef(ast, info.valueName);
     const elementSize = foreachElementSize(ast, info);
     if (zpBaseCacheSlotsUsed + 2 > ZP_BASE_CACHE_SLOTS) return undefined;
+    // Inside a page/absolute,Y counted body Y holds the loop
+    // offset; the dual skeletons clobber it. (The counted
+    // body plans admit no foreach statement, so this is a
+    // belt-and-braces guard.)
+    if (zpSeqPageY || zpSeqAbsoluteY) return undefined;
     const iterableDef = zpValueDef(iterable);
     const sourceStatic = iterableDef !== undefined
         ? zpStaticByDef.get(iterableDef.token) : undefined;
@@ -20137,12 +20145,18 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
         || seqArrays.some((seq) => seq.restoreBase)) return undefined;
     const indexDead = !indexShared
         && zpSeqIndexDead(body, seqArrays, info.indexName, indexDef.address);
-    // Page streaming shape, mirroring zpSeqPageBodyOk with the
-    // element binder as an admitted change value.
-    let pageOk = elementSize === 1 && indexDead && !valueAssigned
+    // Streaming shape, mirroring zpSeqPageBodyOk with the
+    // element binder as an admitted change value: sequential
+    // changes at the index itself and sequential element
+    // assignments, index dead, element binder not assigned.
+    // It feeds both the page form (byte elements, any length)
+    // and the counted unrolled form (known length <= 255,
+    // either element size).
+    const countedLength = knownLength ?? sourceStatic?.length;
+    let streamingOk = indexDead && !valueAssigned
         && body.childs.length <= 8
-        && seqArrays.every((seq) => seq.elementSize === 1
-            && [...seq.accesses.values()].every((constant) => constant === 0));
+        && seqArrays.every((seq) =>
+            [...seq.accesses.values()].every((constant) => constant === 0));
     const seqAccessOf = (token: Token) => {
         const savedArrays = zpSeqArrays;
         const savedOffset = zpSeqCopyOffset;
@@ -20153,13 +20167,18 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
         zpSeqCopyOffset = savedOffset;
         return access;
     };
-    type ChangeInfo = { seq: ZpSeqArray, valueIsBinder: boolean };
+    const scratchAddress = (address: number) =>
+        (address >= 0x80 && address <= 0x93)
+        || (address >= 0xa3 && address <= 0xaa);
+    type ChangeInfo = { seq: ZpSeqArray, statementIndex: number };
     const changes: ChangeInfo[] = [];
-    if (pageOk) {
-        for (const statement of body.childs) {
+    const valueUseStatements: number[] = [];
+    if (streamingOk) {
+        for (let i = 0; i < body.childs.length; i++) {
+            const statement = body.childs[i];
             if (statement.type === "change" && statement.childs.length === 3) {
                 const access = seqAccessOf(statement);
-                if (access === undefined) { pageOk = false; break; }
+                if (access === undefined) { streamingOk = false; break; }
                 const value = zpUnwrapExpr(statement.childs[2]);
                 const valueIsBinder = isBinder(value, valueDef);
                 const valueScalar = zpScalarVariable(value);
@@ -20171,45 +20190,48 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
                         || valueScalar.address === indexDef.address
                         || (valueDef !== undefined
                             && valueScalar.address === valueDef.address)
-                        || (valueScalar.address >= 0x80
-                            && valueScalar.address <= 0x93)
-                        || (valueScalar.address >= 0xa3
-                            && valueScalar.address <= 0xaa))) {
-                    pageOk = false;
+                        || scratchAddress(valueScalar.address))) {
+                    streamingOk = false;
                     break;
                 }
-                changes.push({ seq: access.seq, valueIsBinder });
+                if (valueIsBinder) valueUseStatements.push(i);
+                changes.push({ seq: access.seq, statementIndex: i });
                 continue;
             }
             if (statement.type === "set_word" && statement.childs.length === 1) {
-                const at = zpUnwrapExpr(statement.childs[0]);
+                const child = zpUnwrapExpr(statement.childs[0]);
                 const dest = zpScalarVariable(statement);
-                if (at.type !== "at" || seqAccessOf(at) === undefined
-                    || dest === undefined
+                const childOk = isBinder(child, valueDef)
+                    || (child.type === "at" && seqAccessOf(child) !== undefined);
+                if (!childOk || dest === undefined
                     || dest.address === indexDef.address
                     || (valueDef !== undefined
                         && dest.address === valueDef.address)
-                    || (dest.address >= 0x80 && dest.address <= 0x93)
-                    || (dest.address >= 0xa3 && dest.address <= 0xaa)) {
-                    pageOk = false;
+                    || scratchAddress(dest.address)) {
+                    streamingOk = false;
                     break;
                 }
+                if (isBinder(child, valueDef)) valueUseStatements.push(i);
                 continue;
             }
-            pageOk = false;
+            streamingOk = false;
             break;
         }
     }
     // Every element-binder use must be a direct change value
-    // for the page form; any other use keeps the general form
-    // with the binder materialised.
-    let fuseValue = false;
-    if (pageOk && valueUsed) {
+    // or a plain assignment for the streaming forms; any
+    // other use keeps the general form with the binder
+    // materialised.
+    if (streamingOk && valueUsed) {
         const binderValues = new Set<Token>();
         for (const statement of body.childs) {
             if (statement.type === "change" && statement.childs.length === 3
                 && isBinder(zpUnwrapExpr(statement.childs[2]), valueDef)) {
                 binderValues.add(zpUnwrapExpr(statement.childs[2]));
+            }
+            if (statement.type === "set_word" && statement.childs.length === 1
+                && isBinder(zpUnwrapExpr(statement.childs[0]), valueDef)) {
+                binderValues.add(zpUnwrapExpr(statement.childs[0]));
             }
         }
         let otherUse = false;
@@ -20220,33 +20242,47 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
             for (const child of token.childs) scanUses(child);
         };
         scanUses(body);
-        if (otherUse || binderValues.size === 0) {
-            pageOk = false;
-        } else if (!valueShared) {
-            const staticDistinct = (change: ChangeInfo) =>
-                sourceStatic !== undefined
-                && change.seq.staticLabel !== undefined
-                && change.seq.staticLabel !== sourceStatic.label;
-            const firstBinder = changes.findIndex((change) => change.valueIsBinder);
-            const lastBinder = changes.length - 1
-                - [...changes].reverse().findIndex((change) => change.valueIsBinder);
-            fuseValue = changes.slice(0, lastBinder)
-                .every((change, i) => i >= firstBinder && change.valueIsBinder
-                    ? staticDistinct(change) || lastBinder === firstBinder
-                    : staticDistinct(change));
-            // The slice test above admits the single-copy shape
-            // (no change before the binder value) and the
-            // provably-distinct static shapes; a prior change
-            // that may alias the source keeps the snapshot.
-            if (firstBinder > 0
-                && !changes.slice(0, firstBinder).every(staticDistinct)) {
-                fuseValue = false;
-            }
-        }
+        if (otherUse || binderValues.size === 0) streamingOk = false;
     }
+    // Fuse the element binder into the source cursor only
+    // when no earlier change could have written the source
+    // element: either the single binder use comes before
+    // every change, or every change before the last binder
+    // use targets a provably distinct static region.
+    let fuseValue = false;
+    if (streamingOk && valueUsed && !valueShared
+        && valueUseStatements.length > 0) {
+        const staticDistinct = (change: ChangeInfo) =>
+            sourceStatic !== undefined
+            && change.seq.staticLabel !== undefined
+            && change.seq.staticLabel !== sourceStatic.label;
+        const lastUse = Math.max(...valueUseStatements);
+        const priorChanges = changes
+            .filter((change) => change.statementIndex < lastUse);
+        fuseValue = priorChanges.every(staticDistinct)
+            || (valueUseStatements.length === 1
+                && !changes.some((change) =>
+                    change.statementIndex < valueUseStatements[0]));
+    }
+    const pageOk = streamingOk && elementSize === 1
+        && seqArrays.every((seq) => seq.elementSize === 1);
+    const countedOk = streamingOk && countedLength !== undefined
+        && countedLength >= 4 && countedLength <= 255
+        && zpXIndex === undefined;
+    // Absolute,Y counted form: source and destinations are
+    // static regions of one element size whose byte spans fit
+    // the Y offset, so Y holds the byte offset and copy
+    // offsets fold into the labels, as in the counted while.
+    const absoluteOk = countedOk && sourceStatic !== undefined
+        && sourceStatic.length * elementSize <= 256
+        && countedLength! * elementSize <= 256
+        && seqArrays.every((seq) => seq.elementSize === elementSize
+            && seq.staticLabel !== undefined
+            && (seq.staticLength ?? 0) * elementSize <= 256);
     return {
         seqArrays, indexDef, valueDef, elementSize, indexDead,
-        pageOk, fuseValue, valueUsed,
+        pageOk, countedOk, countedLength, absoluteOk,
+        fuseValue, valueUsed,
         sourceStaticLabel: sourceStatic?.label,
     };
 }
@@ -20267,10 +20303,9 @@ function compileForeachDualZp(vocabulary: Vocabulary, ast: Token,
     };
     zpSeqArrays = plan.seqArrays;
     zpSeqPtrs = [];
-    zpSeqCopyOffset = 0;
     zpSeqRemainder = false;
-    zpSeqPageY = plan.pageOk;
-    zpSeqAbsoluteY = false;
+    zpSeqPageY = plan.pageOk && !plan.countedOk;
+    zpSeqAbsoluteY = plan.absoluteOk;
     zpSeqIndexInc = undefined;
     zpSeqIndexGroupAdd = undefined;
     zpForeachValue = plan.fuseValue && plan.valueDef !== undefined ? {
@@ -20279,7 +20314,61 @@ function compileForeachDualZp(vocabulary: Vocabulary, ast: Token,
         elementSize: plan.elementSize,
     } : undefined;
     zpBaseCacheSlotsUsed += 1 + plan.seqArrays.length;
-    const bodyAsm = compile(vocabulary, body, target);
+    // Counted form: the body compiles once per unrolled copy
+    // (group copies, then straight-line remainder copies, the
+    // length being a compile-time constant). The element
+    // binder snapshot is materialised per copy when it is not
+    // fused into the source cursor.
+    const factor = plan.countedOk
+        ? plan.countedLength! >= 16 ? 8 : 4 : 1;
+    const groups = plan.countedOk
+        ? Math.floor(plan.countedLength! / factor) : 0;
+    const remainder = plan.countedOk ? plan.countedLength! % factor : 0;
+    const materialiseCopy = (copy: number): Assembly => {
+        if (!plan.countedOk || plan.fuseValue || !plan.valueUsed
+            || plan.valueDef === undefined) return [];
+        const offset = copy * plan.elementSize;
+        if (plan.absoluteOk) {
+            return [
+                `; zp: foreach element ${info.valueName} snapshot into its slot`,
+                `LDA ${plan.sourceStaticLabel}+${offset},Y`,
+                `STA ${plan.valueDef.address}`,
+                ...(plan.elementSize === 2 ? [
+                    `LDA ${plan.sourceStaticLabel}+${offset + 1},Y`,
+                    `STA ${plan.valueDef.address + 1}`,
+                ] : []),
+            ];
+        }
+        return [
+            `; zp: foreach element ${info.valueName} snapshot into its slot`,
+            `LDY #${offset}`,
+            `LDA (${pointer}),Y`,
+            `STA ${plan.valueDef.address}`,
+            ...(plan.elementSize === 2 ? [
+                "INY",
+                `LDA (${pointer}),Y`,
+                `STA ${plan.valueDef.address + 1}`,
+            ] : []),
+        ];
+    };
+    const compileCopy = (copy: number): Assembly => {
+        zpSeqCopyOffset = copy;
+        return [...materialiseCopy(copy), ...compile(vocabulary, body, target)];
+    };
+    const groupAsm: Assembly = [];
+    const remainderAsm: Assembly = [];
+    let bodyAsm: Assembly = [];
+    if (plan.countedOk) {
+        for (let copy = 0; copy < factor; copy++) {
+            groupAsm.push(...compileCopy(copy));
+        }
+        for (let copy = 0; copy < remainder; copy++) {
+            remainderAsm.push(...compileCopy(copy));
+        }
+    } else {
+        zpSeqCopyOffset = 0;
+        bodyAsm = compile(vocabulary, body, target);
+    }
     zpBaseCacheSlotsUsed -= 1 + plan.seqArrays.length;
     zpSeqArrays = saved.seqArrays;
     zpSeqPtrs = saved.seqPtrs;
@@ -20320,6 +20409,36 @@ function compileForeachDualZp(vocabulary: Vocabulary, ast: Token,
             `${done}:`,
         ];
     };
+    if (plan.countedOk) {
+        const group = `foreach_counted_${id}`;
+        const rem = `foreach_counted_rem_${id}`;
+        const done = `foreach_counted_done_${id}`;
+        return [
+            `; foreach ${iterable.sourceTxt} ${info.indexName} ${info.valueName}: dual-cursor counted form, known length ${plan.countedLength}, unrolled by ${factor}${plan.absoluteOk ? ", static absolute,Y with byte offset in Y" : `, source in ${pointer}, destination${plan.seqArrays.length > 1 ? "s" : ""} ${plan.seqArrays.map((seq) => seq.pointer).join(", ")}`}, index binder eliminated`,
+            ...(plan.absoluteOk ? ["LDY #0"] : entry),
+            `LDX #${groups}`,
+            `BNE ${group}`,
+            `JMP ${rem}`,
+            `${group}:`,
+            ...groupAsm,
+            ...(plan.absoluteOk ? [
+                "TYA",
+                "CLC",
+                `ADC #${factor * plan.elementSize}`,
+                "TAY",
+            ] : [
+                ...zpAdvancePointerAsm(pointer, factor * plan.elementSize),
+                ...plan.seqArrays.flatMap((seq) =>
+                    zpAdvancePointerAsm(seq.pointer, factor * seq.elementSize)),
+            ]),
+            "DEX",
+            `BEQ ${rem}`,
+            `JMP ${group}`,
+            `${rem}:`,
+            ...remainderAsm,
+            `${done}:`,
+        ];
+    }
     if (plan.pageOk) {
         const start = `foreach_page_${id}`;
         const full = `foreach_page_full_${id}`;

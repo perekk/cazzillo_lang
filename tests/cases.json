@@ -851,5 +851,17 @@
     "source": "examples/134_C64_zp_foreach_dual_guard.cazz",
     "zpRegisters": false,
     "expectScreen": ["55 8", "5 0 6 8", "11 33 11", "44 5 8 7", "26", "XY", "2 6 7 0"]
+  },
+  {
+    "name": "135-zp-foreach-dual-counted",
+    "source": "examples/135_C64_zp_foreach_dual_counted.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["3 116", "1 109 109 109", "9 5", "1000 1500 1990", "10 40 0", "21 23 5"]
+  },
+  {
+    "name": "135-classic-stack-foreach-dual-counted",
+    "source": "examples/135_C64_zp_foreach_dual_counted.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["3 116", "1 109 109 109", "9 5", "1000 1500 1990", "10 40 0", "21 23 5"]
   }
 ]
