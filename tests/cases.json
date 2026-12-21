@@ -1079,5 +1079,17 @@
     "source": "examples/153_C64_zp_foreach_cursor_tail.cazz",
     "zpRegisters": false,
     "expectScreen": ["19900", "19900", "0 199 19900", "3675", "4000", "7", "DONE"]
+    },
+  {
+    "name": "154-zp-counted-tail",
+    "source": "examples/154_C64_zp_counted_tail.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["19900", "4000", "42", "140", "19900", "4000", "0 199", "0 199", "DONE"]
+  },
+  {
+    "name": "154-classic-stack-counted-tail",
+    "source": "examples/154_C64_zp_counted_tail.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["19900", "4000", "42", "140", "19900", "4000", "0 199", "0 199", "DONE"]
   }
 ]

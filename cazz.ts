@@ -20899,6 +20899,17 @@ function zpCursorTailTestAsm(pointer: string, end: number,
     ];
 }
 
+// Whether a conditional branch at the end of a loop segment
+// can branch straight back to the segment start label: the
+// branch offset is -(segment bytes + tail bytes through the
+// branch), so the upper bound must keep it at -128 or above.
+// Undefined bound (unbounded line) never proves the range.
+function zpBranchBackProvable(segment: Assembly,
+    tailBytes: number): boolean {
+    const bound = zpAsmUpperBoundBytes(segment);
+    return bound !== undefined && bound + tailBytes <= 128;
+}
+
 // Whether an asm fragment can clobber X: an X mnemonic, an
 // ,X addressing mode, or a call (runtime routines are not
 // X-preserving by contract here). Comments are stripped;
@@ -21364,11 +21375,13 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 ret.push(`; zp: sequential element pointer${seqArrays.length > 1 ? "s" : ""} ${seqArrays.map((seq) => seq.name).join(", ")} strength-reduced over the unrolled group`);
             }
             zpXCountdown = countdown;
+            const groupSegment: Assembly = [];
             for (let i = 0; i < unroll.factor; i++) {
                 zpSeqCopyOffset = i;
-                ret.push(...compile(vocabulary, ast.childs[1], target));
+                groupSegment.push(...compile(vocabulary, ast.childs[1], target));
             }
             zpXCountdown = false;
+            ret.push(...groupSegment);
             zpSeqCopyOffset = 0;
             zpSeqRemainder = true;
             const remAsm = compile(vocabulary, ast.childs[1], target);
@@ -21377,8 +21390,10 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             ret.push(
                 ...(countdown ? [
                     "DEX",
-                    `BEQ zp_countdown_rem_${id}`,
-                    `JMP ${start}`,
+                    ...(zpBranchBackProvable(groupSegment, 3)
+                        ? ["; zp: countdown group tail, direct branch back",
+                            `BNE ${start}`]
+                        : [`BEQ zp_countdown_rem_${id}`, `JMP ${start}`]),
                     `zp_countdown_rem_${id}:`,
                     `LDX ${countdownSlot}`,
                     `JMP ${remStart}`,
@@ -22622,13 +22637,7 @@ function compileForeachDualZp(vocabulary: Vocabulary, ast: Token,
         const group = `foreach_counted_${id}`;
         const rem = `foreach_counted_rem_${id}`;
         const done = `foreach_counted_done_${id}`;
-        return [
-            `; foreach ${iterable.sourceTxt} ${info.indexName} ${info.valueName}: dual-cursor counted form, known length ${plan.countedLength}, unrolled by ${factor}${plan.absoluteOk ? ", static absolute,Y with byte offset in Y" : `, source in ${pointer}, destination${plan.seqArrays.length > 1 ? "s" : ""} ${plan.seqArrays.map((seq) => seq.pointer).join(", ")}`}, index binder eliminated`,
-            ...(plan.absoluteOk ? ["LDY #0"] : entry),
-            `LDX #${groups}`,
-            `BNE ${group}`,
-            `JMP ${rem}`,
-            `${group}:`,
+        const groupSegment: Assembly = [
             ...groupAsm,
             ...(plan.absoluteOk ? [
                 "TYA",
@@ -22640,9 +22649,20 @@ function compileForeachDualZp(vocabulary: Vocabulary, ast: Token,
                 ...plan.seqArrays.flatMap((seq) =>
                     zpAdvancePointerAsm(seq.pointer, factor * seq.elementSize)),
             ]),
+        ];
+        return [
+            `; foreach ${iterable.sourceTxt} ${info.indexName} ${info.valueName}: dual-cursor counted form, known length ${plan.countedLength}, unrolled by ${factor}${plan.absoluteOk ? ", static absolute,Y with byte offset in Y" : `, source in ${pointer}, destination${plan.seqArrays.length > 1 ? "s" : ""} ${plan.seqArrays.map((seq) => seq.pointer).join(", ")}`}, index binder eliminated`,
+            ...(plan.absoluteOk ? ["LDY #0"] : entry),
+            `LDX #${groups}`,
+            `BNE ${group}`,
+            `JMP ${rem}`,
+            `${group}:`,
+            ...groupSegment,
             "DEX",
-            `BEQ ${rem}`,
-            `JMP ${group}`,
+            ...(zpBranchBackProvable(groupSegment, 3)
+                ? [`; zp: dual counted group tail, direct branch back`,
+                    `BNE ${group}`]
+                : [`BEQ ${rem}`, `JMP ${group}`]),
             `${rem}:`,
             ...remainderAsm,
             `${done}:`,
@@ -22898,15 +22918,20 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
                     return asm;
                 };
                 zpBaseCacheSlotsUsed++;
+                const groupSegment: Assembly = [];
                 for (let copy = 0; copy < factor0; copy++) {
-                    retU.push(...valueCopy(copy));
-                    retU.push(...compile(vocabulary, body, target));
+                    groupSegment.push(...valueCopy(copy));
+                    groupSegment.push(...compile(vocabulary, body, target));
                 }
+                groupSegment.push(
+                    ...zpAdvancePointerAsm(pointer0, factor0 * elementSize0));
                 retU.push(
-                    ...zpAdvancePointerAsm(pointer0, factor0 * elementSize0),
+                    ...groupSegment,
                     "DEX",
-                    `BEQ foreach_rem_${id0}`,
-                    `JMP ${start0}`,
+                    ...(zpBranchBackProvable(groupSegment, 3)
+                        ? [`; zp: counted group tail, direct branch back`,
+                            `BNE ${start0}`]
+                        : [`BEQ foreach_rem_${id0}`, `JMP ${start0}`]),
                     `foreach_rem_${id0}:`,
                 );
                 for (let copy = 0; copy < remainder0; copy++) {
@@ -22924,21 +22949,16 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
                 `LDA ${slot + 1}`,
                 `STA ${pointer0}+1`,
             ];
-            // Trampolined entry/exit: the body can exceed the
-            // 6502 branch range, so no conditional branch here
-            // may span it. The branch only skips a JMP.
             const body0 = `foreach_body_${id0}`;
+            const segment: Assembly = [];
             if (indexDef0 !== undefined) {
-                ret0.push("LDX #0", `${start0}:`, `CPX #${knownLength}`, `BCC ${body0}`,
-                    `JMP ${end0}`, `${body0}:`,
-                    "TXA", `STA ${indexDef0.address}`, "LDA #0", `STA ${indexDef0.address + 1}`);
-            } else {
-                ret0.push(`LDX #${knownLength}`, `BNE ${body0}`, `JMP ${end0}`,
-                    `${body0}:`, `${start0}:`);
+                segment.push(
+                    "TXA", `STA ${indexDef0.address}`,
+                    "LDA #0", `STA ${indexDef0.address + 1}`);
             }
             if (valueDef0 !== undefined) {
                 for (let offset = 0; offset < elementSize0; offset++) {
-                    ret0.push(`LDY #${offset}`, `LDA (${pointer0}),Y`,
+                    segment.push(`LDY #${offset}`, `LDA (${pointer0}),Y`,
                         `STA ${valueDef0.address + offset}`);
                 }
             }
@@ -22946,20 +22966,48 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
             if (indexDef0 !== undefined) {
                 zpXIndex = { address: indexDef0.address, name: info.indexName! };
             }
-            ret0.push(...compile(vocabulary, body, target));
+            segment.push(...compile(vocabulary, body, target));
             zpXIndex = undefined;
             zpBaseCacheSlotsUsed--;
             const advanceDone0 = `foreach_advance_${id0}`;
             if (elementSize0 === 1) {
-                ret0.push(`INC ${pointer0}`, `BNE ${advanceDone0}`,
+                segment.push(`INC ${pointer0}`, `BNE ${advanceDone0}`,
                     `INC ${pointer0}+1`, `${advanceDone0}:`);
             } else {
-                ret0.push("CLC", `LDA ${pointer0}`, `ADC #${elementSize0}`,
+                segment.push("CLC", `LDA ${pointer0}`, `ADC #${elementSize0}`,
                     `STA ${pointer0}`, `BCC ${advanceDone0}`,
                     `INC ${pointer0}+1`, `${advanceDone0}:`);
             }
-            if (indexDef0 !== undefined) ret0.push("INX", `JMP ${start0}`);
-            else ret0.push("DEX", `BEQ ${end0}`, `JMP ${start0}`);
+            if (indexDef0 !== undefined) {
+                // Tail test INX/CPX/BCC straight back to the
+                // body when the segment provably fits the
+                // branch range; the entry test runs once.
+                // Otherwise the head test plus JMP start form,
+                // whose branches only skip a JMP and so work
+                // at any body size.
+                if (zpBranchBackProvable(segment, 5)) {
+                    const entry0 = `foreach_entry_${id0}`;
+                    ret0.push("LDX #0", `CPX #${knownLength}`,
+                        `BCC ${entry0}`, `JMP ${end0}`, `${entry0}:`,
+                        `${body0}:`, ...segment,
+                        "; zp: counted tail test, direct branch back",
+                        "INX", `CPX #${knownLength}`, `BCC ${body0}`);
+                } else {
+                    ret0.push("LDX #0", `${start0}:`, `CPX #${knownLength}`,
+                        `BCC ${body0}`, `JMP ${end0}`, `${body0}:`,
+                        ...segment, "INX", `JMP ${start0}`);
+                }
+            } else if (zpBranchBackProvable(segment, 3)) {
+                ret0.push(`LDX #${knownLength}`, `BNE ${body0}`,
+                    `JMP ${end0}`, `${body0}:`, `${start0}:`,
+                    ...segment,
+                    "; zp: counted tail, direct branch back",
+                    "DEX", `BNE ${start0}`);
+            } else {
+                ret0.push(`LDX #${knownLength}`, `BNE ${body0}`,
+                    `JMP ${end0}`, `${body0}:`, `${start0}:`,
+                    ...segment, "DEX", `BEQ ${end0}`, `JMP ${start0}`);
+            }
             ret0.push(`${end0}:`);
             return ret0;
         }
