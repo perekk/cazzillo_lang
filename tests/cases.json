@@ -1055,5 +1055,17 @@
     "source": "examples/151_C64_macro_naked.cazz",
     "zpRegisters": false,
     "expectScreen": ["42", "15", "17", "DONE"]
+    },
+  {
+    "name": "152-zp-logic-branch",
+    "source": "examples/152_C64_zp_logic_branch.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["45 10", "111", "222", "6", "333", "444", "33 9", "100", "7", "DONE"]
+  },
+  {
+    "name": "152-classic-stack-logic-branch",
+    "source": "examples/152_C64_zp_logic_branch.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["45 10", "111", "222", "6", "333", "444", "33 9", "100", "7", "DONE"]
   }
 ]

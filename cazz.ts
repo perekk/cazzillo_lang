@@ -19521,17 +19521,20 @@ function compileZpBoolBranch(condition: Token, body: string, end: string, fallth
             ];
         }
     }
-    const trampoline = `zp_logic_true_${zpLabelIndex++}`;
+    const skip = `zp_logic_skip_${zpLabelIndex++}`;
     return [
         ...compileExprToZpRegister(condition, 0, false),
         "LDA R0",
-        // Branch over jumps, not straight to body or end: both
-        // can exceed the 6502 branch range (a not swaps them, an
-        // and/or mid label is near but the final targets are not).
-        `BNE ${trampoline}`,
-        `JMP ${end}`,
-        `${trampoline}:`,
-        `JMP ${body}`,
+        // Branch over the JMP to the far label, falling through
+        // to the label the caller emits next: body and end can
+        // both exceed the 6502 branch range (a not swaps them,
+        // an and/or mid label is near but the final targets are
+        // not), while the skip over one JMP always fits. The
+        // fallthrough outcome pays only the branch, like the
+        // relational comparison form.
+        ...(fallthrough === "body"
+            ? [`BNE ${skip}`, `JMP ${end}`, `${skip}:`]
+            : [`BEQ ${skip}`, `JMP ${body}`, `${skip}:`]),
     ];
 }
 
