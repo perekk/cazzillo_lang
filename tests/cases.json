@@ -971,5 +971,17 @@
     "source": "examples/144_C64_zp_strided_advance.cazz",
     "zpRegisters": false,
     "expectScreen": ["200 200 4 1004", "201 201 201 201 13 1020", "202 202 202 202 16 1024", "203 203 203 203 1210", "4 4 0 1003", "9 9 0 95", "99 88 99 1000", "5000", "5000", "1439 1000"]
+  },
+  {
+    "name": "145-zp-strided-ldy",
+    "source": "examples/145_C64_zp_strided_ldy.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200 200 4 1004", "99 88 99 1000", "1186 1000", "48 222 54 102", "5 5 8 5 105", "5000"]
+  },
+  {
+    "name": "145-classic-stack-strided-ldy",
+    "source": "examples/145_C64_zp_strided_ldy.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200 200 4 1004", "99 88 99 1000", "1186 1000", "48 222 54 102", "5 5 8 5 105", "5000"]
   }
 ]

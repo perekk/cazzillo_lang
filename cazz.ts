@@ -14666,6 +14666,11 @@ let zpForeachValue: ZpForeachValue | undefined;
 // against an end pointer base+bound in another ZPC slot,
 // under a runtime no-wrap guard with a plain-loop fallback.
 let zpStridedAccesses: Map<Token, string> | undefined;
+// True while compiling a strided body whose emitted code
+// provably preserves Y (see zpAsmWritesY): Y is loaded
+// with zero once at loop entry, so the strided accesses
+// omit their per-access LDY #0.
+let zpStridedYZero = false;
 let zpStridedAdvance: {
     token: Token, pointers: string[],
     stepLiteral?: number, stepAddress?: number, stepSize: number,
@@ -16789,7 +16794,7 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
     if (stridedPointer !== undefined) {
         return [
             `; zp: ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, LDA (${stridedPointer}),Y`,
-            "LDY #0",
+            ...(zpStridedYZero ? [] : ["LDY #0"]),
             `LDA (${stridedPointer}),Y`,
             `STA ${destLow}`,
             ...(needHigh ? ["LDA #0", `STA ${destHigh}`] : []),
@@ -17497,7 +17502,7 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         const stridedPointer = zpStridedAccesses.get(token)!;
         return [
             `; zp: ${token.childs[0].txt} strided element into accumulator, LDA (${stridedPointer}),Y`,
-            "LDY #0",
+            ...(zpStridedYZero ? [] : ["LDY #0"]),
             `LDA (${stridedPointer}),Y`,
         ];
     }
@@ -18109,7 +18114,7 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             return [
                 `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, literal value, STA (${stridedPointer}),Y, no 16-bit stack`,
                 `LDA #${literal & 255}`,
-                "LDY #0",
+                ...(zpStridedYZero ? [] : ["LDY #0"]),
                 `STA (${stridedPointer}),Y`,
             ];
         }
@@ -18117,7 +18122,7 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             return [
                 `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, value straight from variable slot, STA (${stridedPointer}),Y, no 16-bit stack`,
                 `LDA ${directValue.address}`,
-                "LDY #0",
+                ...(zpStridedYZero ? [] : ["LDY #0"]),
                 `STA (${stridedPointer}),Y`,
             ];
         }
@@ -18126,14 +18131,14 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             return [
                 `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, value in accumulator, STA (${stridedPointer}),Y, no 16-bit stack`,
                 ...accumulator,
-                "LDY #0",
+                ...(zpStridedYZero ? [] : ["LDY #0"]),
                 `STA (${stridedPointer}),Y`,
             ];
         }
         return [
             `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, STA (${stridedPointer}),Y, no 16-bit stack`,
             ...compileExprToZpRegister(ast.childs[2], 0, false),
-            "LDY #0",
+            ...(zpStridedYZero ? [] : ["LDY #0"]),
             "LDA R0",
             `STA (${stridedPointer}),Y`,
         ];
@@ -20354,6 +20359,31 @@ function zpAsmUsesX(asm: Assembly): boolean {
     return false;
 }
 
+// Whether an asm fragment can change Y away from zero, or
+// read a Y value it did not set itself: a Y mnemonic other
+// than LDY #0 (which restores the invariant), a ,Y
+// addressing mode other than the strided pointers
+// themselves (those only read Y, as the zero offset), or a
+// call. When this is false for a strided body, Y loaded
+// with zero at loop entry stays zero for every iteration,
+// so the strided accesses can omit their LDY #0. The
+// peephole cannot introduce a Y write the scan missed: its
+// only Y-writing rewrite is STA zp / LDY zp into TAY, and
+// the LDY zp line already fails this scan. Comments are
+// stripped; a false positive only loses the optimisation.
+function zpAsmWritesY(asm: Assembly, pointers: string[]): boolean {
+    for (const rawLine of asm) {
+        const line = rawLine.split(";")[0].trim();
+        if (line === "" || /^\S+:$/.test(line)) continue;
+        if (line === "LDY #0") continue;
+        if (/\b(LDY|STY|INY|DEY|TAY|CPY|JSR)\b/.test(line)) return true;
+        if (/,\s*Y\b/.test(line)
+            && !pointers.some((pointer) =>
+                line.includes(`(${pointer}),Y`))) return true;
+    }
+    return false;
+}
+
 function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     target: Target): Assembly | undefined {
     const plan = zpStridedPlan(ast);
@@ -20403,6 +20433,21 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
         zpStridedAdvance = { ...zpStridedAdvance, xHi: true };
         bodyAsm = compile(vocabulary, ast.childs[1], target);
     }
+    // Hoisting the accesses' LDY #0 to the loop entry: when
+    // the emitted body provably preserves Y (see
+    // zpAsmWritesY), Y loaded with zero once at entry is
+    // still zero at every strided access, in both body
+    // copies, so they omit the reload. The body is then
+    // recompiled with the reloads suppressed. Y is scratch
+    // in the register path outside the counted/sequential
+    // forms, which zpStridedPlan already excludes, so
+    // nothing around the loop holds a live Y across it,
+    // the same discipline as the X high byte above.
+    let yZero = !zpAsmWritesY(bodyAsm, pointers);
+    if (yZero) {
+        zpStridedYZero = true;
+        bodyAsm = compile(vocabulary, ast.childs[1], target);
+    }
     let fullBodyAsm: Assembly | undefined;
     if (numberStep) {
         zpStridedAdvance = {
@@ -20411,9 +20456,31 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
             stepAddress: plan.stepAddress, stepSize: 2,
         };
         fullBodyAsm = compile(vocabulary, ast.childs[1], target);
+        if (yZero && zpAsmWritesY(fullBodyAsm, pointers)) {
+            // The full-advance copy differs only in the
+            // advance, which never touches Y, so this is
+            // not expected; fall back to reloads in both
+            // copies rather than trust that reasoning.
+            yZero = false;
+            zpStridedYZero = false;
+            zpStridedAdvance = {
+                token: plan.advance, pointers,
+                stepLiteral: plan.stepLiteral,
+                stepAddress: plan.stepAddress, stepSize: 1,
+                ...(xHi ? { xHi: true } : {}),
+            };
+            bodyAsm = compile(vocabulary, ast.childs[1], target);
+            zpStridedAdvance = {
+                token: plan.advance, pointers,
+                stepLiteral: plan.stepLiteral,
+                stepAddress: plan.stepAddress, stepSize: 2,
+            };
+            fullBodyAsm = compile(vocabulary, ast.childs[1], target);
+        }
     }
     zpStridedAccesses = undefined;
     zpStridedAdvance = undefined;
+    zpStridedYZero = false;
     const plainAsm = compileIfWhileZpRegisterInner(vocabulary, ast, target);
     zpBaseCacheSlotsUsed -= plan.arrays.length + 1;
     if (plainAsm === undefined) return undefined;
@@ -20523,6 +20590,10 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
         ...(xHi ? [
             `; zp: strided first pointer high byte in X for the tail test, INX on the advance carry`,
             `LDX ${pointers[0]}+1`,
+        ] : []),
+        ...(yZero ? [
+            `; zp: strided Y zero hoisted to entry, body provably preserves Y, accesses omit LDY #0`,
+            "LDY #0",
         ] : []),
         ...(fullBodyAsm !== undefined ? [
             // Branch over a JMP, not straight to the full

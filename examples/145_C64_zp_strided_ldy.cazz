@@ -1,0 +1,136 @@
+; Hoisted LDY #0 in the strided pointer plan of the zp
+; register path. Strided accesses are (pointer),Y with
+; Y=0; when the emitted body provably preserves Y, the
+; LDY #0 is loaded once at loop entry and the accesses
+; omit the reload, in both the byte-advance and the
+; full-advance body copies of a number step. A body that
+; uses Y for another access keeps the per-access reload
+; and stays correct. Covers a plain strided write, two
+; arrays plus an alias, a strided read sum, a conditional
+; strided change, a Y-using body, and zero iterations.
+; Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+'a array 1000 Byte
+'b array 1000 Byte
+'m 0
+'p 0
+'i 0
+'k 0
+'sum 0
+
+; fill a and b with i mod 251 (counted loops); repeated
+; before each scenario below
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    change b i [i % 251] !<
+    inc i
+]
+
+; plain strided write, number step: LDY hoisted
+m: 3
+p: 7
+while m < 1000 [
+    change a m 200 !<
+    m: m + p
+]
+prin a at 3
+prin " "
+prin a at 10
+prin " "
+prin a at 4
+prin " "
+print m
+
+; two arrays plus an alias in lockstep: LDY hoisted
+'c a
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    change b i [i % 251] !<
+    inc i
+]
+m: 0
+p: 250
+while m < 1000 [
+    change a m 77 !<
+    change b m 88 !<
+    change c m 99 !<
+    m: m + p
+]
+prin a at 250
+prin " "
+prin b at 250
+prin " "
+prin a at 500
+prin " "
+print m
+
+; strided read sum: LDY hoisted
+sum: 0
+m: 0
+p: 100
+while m < 1000 [
+    sum: sum + [[a at m] !n]
+    m: m + p
+]
+prin sum
+prin " "
+print m
+
+; conditional strided change: LDY hoisted
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    inc i
+]
+m: 0
+p: 3
+while m < 100 [
+    if [a at m] = [51 !<] [
+        change a m 222 !<
+    ]
+    m: m + p
+]
+prin a at 48
+prin " "
+prin a at 51
+prin " "
+prin a at 54
+prin " "
+print m
+
+; body reads b at another index k, which uses Y for its
+; own access: no hoist, per-access reload, still correct
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    change b i [i % 251] !<
+    inc i
+]
+k: 5
+m: 0
+p: 7
+while m < 100 [
+    change a m [b at k]
+    m: m + p
+]
+prin a at 0
+prin " "
+prin a at 7
+prin " "
+prin a at 8
+prin " "
+prin a at 98
+prin " "
+print m
+
+; zero iterations: index untouched
+m: 5000
+p: 3
+while m < 1000 [
+    change a m 1 !<
+    m: m + p
+]
+print m
