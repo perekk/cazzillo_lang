@@ -17252,6 +17252,11 @@ function optimizeAsm(asm: Assembly, target: Target) {
     // simple peephole optimization
     let lastInstruction = "";
     let lastInstructionIndex = -1;
+    // Registers provably holding zero on the fall-through path,
+    // for removing redundant LD? #0. Reset at labels and calls;
+    // removal also requires the next instruction not to consume
+    // the flags the load would set.
+    const knownZero = { A: false, X: false, Y: false };
     for (let i = 0; i < asm.length; i++) {
         const instruction = asm[i];
         if (instruction === NO_PEEPHOLE_OPT_DIRECTIVE) lastInstruction = "";
@@ -17277,6 +17282,17 @@ function optimizeAsm(asm: Assembly, target: Target) {
                 const load = instruction.match(new RegExp(`^(LDA|LDX|LDY) (${zpOperand})$`));
                 const sameZpOperand = store !== null && load !== null && store[1] === load[2]
                     && (!/^\d+$/.test(store[1]) || parseInt(store[1]) < 256);
+                const zeroLoad = instruction.match(/^LD([AXY]) #0(\s*;.*)?$/);
+                if (zeroLoad !== null && knownZero[zeroLoad[1] as "A" | "X" | "Y"]) {
+                    let next = "";
+                    for (let j = i + 1; j < asm.length; j++) {
+                        if (asm[j][0] !== ";") { next = asm[j]; break; }
+                    }
+                    if (!/^(BCC|BCS|BEQ|BNE|BMI|BPL|BVC|BVS|PHP)\b/.test(next)
+                        && !/^\S+:$/.test(next)) {
+                        asm[i] = "; " + asm[i] + " ; peephole: register already zero";
+                    }
+                }
                 if (sameZpOperand) {
                     if (load[1] === "LDY") asm[i] = "TAY";
                     else if (load[1] === "LDX") asm[i] = "TAX";
@@ -17301,6 +17317,25 @@ function optimizeAsm(asm: Assembly, target: Target) {
                 }
                 break;
             }
+        }
+        if (target === "c64" && asm[i][0] !== ";") {
+            const line = asm[i];
+            const mnemonic = (line.match(/^([A-Z]{3})\b/) ?? [])[1] ?? "";
+            if (/^\S+:$/.test(line) || mnemonic === "JSR" || mnemonic === "RTS"
+                || mnemonic === "RTI" || mnemonic === "JMP"
+                || instruction === NO_PEEPHOLE_OPT_DIRECTIVE) {
+                knownZero.A = knownZero.X = knownZero.Y = false;
+            } else if (mnemonic === "TAX") knownZero.X = knownZero.A;
+            else if (mnemonic === "TXA") knownZero.A = knownZero.X;
+            else if (mnemonic === "TAY") knownZero.Y = knownZero.A;
+            else if (mnemonic === "TYA") knownZero.A = knownZero.Y;
+            else if (mnemonic === "TSX") knownZero.X = false;
+            else if (/^LD[AXY]$/.test(mnemonic)) {
+                knownZero[mnemonic[2] as "A" | "X" | "Y"] = /^LD[AXY] #0(\s*;.*)?$/.test(line);
+            } else if (mnemonic === "INX" || mnemonic === "DEX") knownZero.X = false;
+            else if (mnemonic === "INY" || mnemonic === "DEY") knownZero.Y = false;
+            else if (["ADC", "SBC", "AND", "ORA", "EOR", "PLA"].includes(mnemonic)
+                || /^(ASL|LSR|ROL|ROR) A\b/.test(line)) knownZero.A = false;
         }
         lastInstruction = instruction;
         lastInstructionIndex = i;
