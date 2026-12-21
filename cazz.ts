@@ -13784,6 +13784,543 @@ function zpLoopBaseCachePlan(body: Token): Map<number, string> {
     return reassigned ? new Map() : candidates;
 }
 
+// Byte range analysis (whole program, register path only). For
+// every byte scalar and byte array element it computes a sound
+// upper bound on the values it can hold, by fixpoint over all
+// assignments, array literal elements and change writes in the
+// program (function bodies included, macro bodies excluded:
+// they run at compile time). Bounds are keyed by the definition
+// token, not the address, because slots are shared between
+// contexts. A variable with no collected assignment (a function
+// parameter, a struct field) bounds at 255. Writes through an
+// alias the analysis cannot track -- change through a non-global
+// byte array, an array passed to a function, an array variable
+// assigned from another array -- poison every array bound to
+// 255. Poke and inline asm are assumed not to write into
+// compiler-managed variable or array storage, the same
+// assumption the base cache already makes for the array slot
+// itself, extended here to the elements. The one consumer is
+// the derived-pointer strength reduction below, which needs a
+// proof that expr + invariant cannot wrap modulo 256.
+let zpByteScalarMax = new Map<Token, number>();
+let zpByteArrayElemMax = new Map<Token, number>();
+let zpScalarReads = new Map<Token, Token[]>();
+let zpByteArraysPoisoned = false;
+let zpRangeUnknownDefs = new Set<Token>();
+
+function zpValueDef(ast: Token): VarDefinitionValue | undefined {
+    if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
+    const def = getWordDefinition(ast.context, ast.txt);
+    return def?.type === "value" ? def : undefined;
+}
+
+function zpIsByteArrayDef(def: VarDefinitionValue): boolean {
+    return Array.isArray(def.internalType) && def.internalType[0] === "array"
+        && def.internalType[1] === "byte";
+}
+
+// Sound upper bound (0..255) on a byte expression's value. For a
+// plus whose operands may sum past 255 this returns 255, which
+// is a valid bound on the wrapped result and, used as
+// exprMax + invariantMax <= 255, exactly the no-wrap proof the
+// derived pointer needs.
+function zpByteMaxOf(ast: Token): number {
+    let token = ast;
+    while ((token.type === "block" || token.type === "group") && token.childs.length === 1) {
+        token = token.childs[0];
+    }
+    if (token.type === "literal") {
+        if (token.out === "bool") return 1;
+        const value = getNumberFromLiteral(token.txt);
+        return value >= 0 && value <= 255 ? value : 255;
+    }
+    if (token.type === "word" && token.childs.length === 0) {
+        const def = zpValueDef(token);
+        if (def !== undefined && (def.internalType === "byte" || def.internalType === "bool")) {
+            if (zpRangeUnknownDefs.has(def.token)) return 255;
+            return zpByteScalarMax.get(def.token) ?? 255;
+        }
+        return 255;
+    }
+    if (token.type === "at" && token.childs.length === 2) {
+        const def = token.childs[0].type === "word" ? zpValueDef(token.childs[0]) : undefined;
+        if (def !== undefined && zpIsByteArrayDef(def) && !zpByteArraysPoisoned
+            && !zpRangeUnknownDefs.has(def.token)) {
+            return zpByteArrayElemMax.get(def.token) ?? 255;
+        }
+        return 255;
+    }
+    if (token.childs.length === 2
+        && (token.type === "plus" || token.type === "minus" || token.type === "mult"
+            || token.type === "div" || token.type === "mod")) {
+        const left = zpByteMaxOf(token.childs[0]);
+        const rightLiteral = zpConstantLiteral(token.childs[1]);
+        if (token.type === "plus") {
+            const sum = left + zpByteMaxOf(token.childs[1]);
+            return sum <= 255 ? sum : 255;
+        }
+        if (token.type === "minus") return rightLiteral === 0 ? left : 255;
+        if (token.type === "mult") {
+            const product = left * zpByteMaxOf(token.childs[1]);
+            return product <= 255 ? product : 255;
+        }
+        if (rightLiteral === undefined || rightLiteral <= 0) return 255;
+        return token.type === "mod"
+            ? Math.min(left, rightLiteral - 1)
+            : Math.floor(left / rightLiteral);
+    }
+    if (token.type === "cast_byte" || token.type === "cast_number") {
+        return token.childs.length === 1 ? zpByteMaxOf(token.childs[0]) : 255;
+    }
+    if (token.out === "bool") return 1;
+    return 255;
+}
+
+function zpExprReferencesDef(ast: Token, defToken: Token): boolean {
+    if (ast.type === "word" && ast.childs.length === 0
+        && zpValueDef(ast)?.token === defToken) return true;
+    return ast.childs.some(child => zpExprReferencesDef(child, defToken));
+}
+
+function analyzeZpByteRanges(ast: Token) {
+    zpByteScalarMax = new Map();
+    zpByteArrayElemMax = new Map();
+    zpScalarReads = new Map();
+    zpByteArraysPoisoned = false;
+    zpRangeUnknownDefs = new Set();
+    type RangeEvent = {
+        map: Map<Token, number>, key: Token,
+        expr?: Token, constant?: number, arrayKey?: Token,
+    };
+    const events: RangeEvent[] = [];
+    const seed = (map: Map<Token, number>, key: Token) => {
+        if (!map.has(key)) map.set(key, 0);
+    };
+    const scan = (token: Token) => {
+        // Macro definitions run at compile time; quoted code is
+        // data. Neither writes runtime storage in a way this
+        // analysis can or needs to track.
+        if (token.type === "word_block") return;
+        if (token.type === "lit_word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && def.isMacro) return;
+        }
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            if (def !== undefined && (def.internalType === "byte" || def.internalType === "bool")) {
+                const reads = zpScalarReads.get(def.token) ?? [];
+                reads.push(token);
+                zpScalarReads.set(def.token, reads);
+            }
+            if (def !== undefined && zpIsByteArrayDef(def)
+                && token.parent?.type === "word" && token.parent.childs.includes(token)) {
+                // Byte array passed to a function: the callee may
+                // change its elements through the parameter.
+                zpByteArraysPoisoned = true;
+            }
+            if (def !== undefined && token.parent?.type === "addr") {
+                zpRangeUnknownDefs.add(def.token);
+                if (zpIsByteArrayDef(def)) zpByteArraysPoisoned = true;
+            }
+        }
+        if ((token.type === "set_word" || token.type === "lit_word") && token.childs.length === 1) {
+            const def = zpValueDef(token);
+            const child = token.childs[0];
+            if (def !== undefined && child.type !== "ref_block") {
+                if (child.grabFromStack || child.type.endsWith("_type")) {
+                    // Function parameter: initial value unknown.
+                    zpRangeUnknownDefs.add(def.token);
+                } else if (def.internalType === "byte" || def.internalType === "bool") {
+                    seed(zpByteScalarMax, def.token);
+                    events.push({ map: zpByteScalarMax, key: def.token, expr: child });
+                } else if (zpIsByteArrayDef(def)) {
+                    seed(zpByteArrayElemMax, def.token);
+                    if (child.type === "array" && child.childs.length === 1
+                        && child.childs[0].type === "array_block") {
+                        for (const element of child.childs[0].childs) {
+                            events.push({ map: zpByteArrayElemMax, key: def.token, expr: element });
+                        }
+                    } else if (child.type === "word" && zpValueDef(child) !== undefined
+                        && zpIsByteArrayDef(zpValueDef(child)!)) {
+                        // Alias: writes through either name must
+                        // bound both, which this analysis does not
+                        // track. Poison rather than guess.
+                        zpByteArraysPoisoned = true;
+                        events.push({ map: zpByteArrayElemMax, key: def.token, constant: 255 });
+                    } else {
+                        events.push({ map: zpByteArrayElemMax, key: def.token, constant: 255 });
+                    }
+                }
+            }
+        }
+        if (token.type === "inc" && token.childs.length === 1) {
+            const def = zpValueDef(token.childs[0]);
+            if (def !== undefined && def.internalType === "byte") {
+                // Repeated inc reaches 255; a tighter bound would
+                // need the loop condition, which no consumer
+                // currently needs.
+                seed(zpByteScalarMax, def.token);
+                events.push({ map: zpByteScalarMax, key: def.token, constant: 255 });
+            }
+        }
+        if (token.type === "change" && token.childs.length === 3) {
+            const target = token.childs[0];
+            const def = target.type === "word" ? zpValueDef(target) : undefined;
+            if (def !== undefined && zpIsByteArrayDef(def)) {
+                if (def.global) {
+                    seed(zpByteArrayElemMax, def.token);
+                    events.push({ map: zpByteArrayElemMax, key: def.token, expr: token.childs[2] });
+                } else {
+                    zpByteArraysPoisoned = true;
+                }
+            } else if (target.type === "arrow" || target.type === "set_arrow") {
+                const field = zpStructField(target);
+                if (field !== undefined && Array.isArray(field.type)
+                    && field.type[0] === "array" && field.type[1] === "byte") {
+                    zpByteArraysPoisoned = true;
+                }
+            } else if (Array.isArray(target.out) && target.out[0] === "array"
+                && target.out[1] === "byte") {
+                zpByteArraysPoisoned = true;
+            }
+        }
+        if (token.type === "foreach" && token.foreachInfo !== undefined) {
+            const valueDef = foreachBinderDef(token, token.foreachInfo.valueName);
+            const iterable = token.childs[0];
+            const iterableDef = iterable?.type === "word" ? zpValueDef(iterable) : undefined;
+            if (valueDef !== undefined && valueDef.internalType === "byte") {
+                if (iterableDef !== undefined && zpIsByteArrayDef(iterableDef)) {
+                    seed(zpByteScalarMax, valueDef.token);
+                    seed(zpByteArrayElemMax, iterableDef.token);
+                    events.push({
+                        map: zpByteScalarMax, key: valueDef.token, arrayKey: iterableDef.token,
+                    });
+                } else {
+                    zpRangeUnknownDefs.add(valueDef.token);
+                }
+            }
+        }
+        for (const child of token.childs) scan(child);
+    };
+    scan(ast);
+    // Least fixpoint: bounds only grow, capped at 255. A
+    // self-referential assignment not capped by mod/div would
+    // climb one step per round, so it jumps straight to 255.
+    for (let round = 0; round < 300; round++) {
+        let changed = false;
+        for (const event of events) {
+            if (zpRangeUnknownDefs.has(event.key)) continue;
+            let value: number;
+            if (event.constant !== undefined) value = event.constant;
+            else if (event.arrayKey !== undefined) {
+                value = zpByteArraysPoisoned ? 255
+                    : zpByteArrayElemMax.get(event.arrayKey) ?? 255;
+            } else if (event.expr !== undefined
+                && zpExprReferencesDef(event.expr, event.key)
+                && event.expr.type !== "mod" && event.expr.type !== "div") {
+                value = 255;
+            } else {
+                value = zpByteMaxOf(event.expr!);
+            }
+            if (value > (event.map.get(event.key) ?? 0)) {
+                event.map.set(event.key, value);
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+}
+
+// Derived-pointer strength reduction (LICM for the index). In a
+// while body with no call and no inline asm, an access
+// arr at [expr + invariant] -- invariant a byte variable not
+// assigned in the body, or a literal -- becomes
+// LDA (derived),Y with Y = expr and derived = arr base +
+// invariant computed once before the loop, provided the range
+// analysis proves exprMax + invariantMax <= 255: the byte
+// addition in the source wraps modulo 256, the pointer addition
+// does not, so without that proof the transformation would read
+// 256 bytes past the wrapped element. The plasma shape is the
+// cross-statement form idx: [col at x] + rowval followed by
+// fold at idx; that fuses only when idx is a byte variable whose
+// every read in the whole program is such an access in this
+// loop, the assignment immediately precedes the use statement,
+// expr is pure, and the use statement compiles in the register
+// path -- then the assignment itself is dead and is skipped,
+// which is where the ADC/STA/TAY saving comes from. The derived
+// pointer lives in a ZPC slot: a free slot if one remains, else
+// the array's own base-cache slot when every access to that
+// array in the body is a derived one (the base is restored
+// after the loop). Change through a derived pointer is the
+// same proof in the store direction.
+type ZpDerivedCandidate = {
+    key: string,
+    arrayAddress: number,
+    arrayName: string,
+    invAddress?: number,
+    invName?: string,
+    invLiteral?: number,
+    uses: Token[],
+    fusedAssignments: Token[],
+};
+let zpDerivedCache = new Map<string, string>();
+let zpFusedAssignments = new Set<Token>();
+let zpFusedIndexExpr = new Map<Token, { expr: Token, key: string }>();
+// Arrays whose base slot currently holds a derived pointer for
+// an enclosing loop: a nested derived candidate for the same
+// array must take a free slot or skip, never reuse (its restore
+// would write the plain base over the outer derived pointer).
+let zpDerivedReusedArrays = new Set<number>();
+
+function zpUnwrapExpr(ast: Token): Token {
+    let token = ast;
+    while ((token.type === "block" || token.type === "group") && token.childs.length === 1) {
+        token = token.childs[0];
+    }
+    return token;
+}
+
+// Split a byte plus into (expr, invariant) when one operand is
+// a byte variable or a literal and the range analysis proves
+// the sum cannot wrap. Either operand order qualifies.
+function zpDerivedPlusParts(ast: Token): {
+    expr: Token, invAddress?: number, invName?: string,
+    invLiteral?: number, invKey: string,
+} | undefined {
+    const token = zpUnwrapExpr(ast);
+    if (token.type !== "plus" || token.out !== "byte" || token.childs.length !== 2) {
+        return undefined;
+    }
+    for (const [exprSide, invSide] of [[0, 1], [1, 0]] as const) {
+        const expr = token.childs[exprSide];
+        const inv = zpUnwrapExpr(token.childs[invSide]);
+        if (!zpIsByteExpr(expr) || !zpIsPureExpr(expr)) continue;
+        const literal = zpConstantLiteral(inv);
+        if (literal !== undefined && literal >= 0 && literal <= 255) {
+            if (zpByteMaxOf(expr) + literal <= 255) {
+                return { expr, invLiteral: literal, invKey: `lit${literal}` };
+            }
+            continue;
+        }
+        if (inv.type === "word" && inv.childs.length === 0 && inv.out === "byte") {
+            const variable = zpScalarVariable(inv);
+            if (variable !== undefined && variable.size === 1
+                && zpByteMaxOf(expr) + zpByteMaxOf(inv) <= 255) {
+                return {
+                    expr, invAddress: variable.address, invName: inv.txt,
+                    invKey: `var${variable.address}`,
+                };
+            }
+        }
+    }
+    return undefined;
+}
+
+function zpStatementZpCompilable(ast: Token): boolean {
+    if (ast.type === "poke" && ast.childs.length === 2) {
+        const value = zpExprRegistersNeeded(ast.childs[1]);
+        const address = zpExprRegistersNeeded(ast.childs[0]);
+        return value !== undefined && address !== undefined
+            && Math.max(value, 1 + address) <= ZP_REGISTER_COUNT;
+    }
+    if (ast.type === "set_word" || ast.type === "lit_word") {
+        if (ast.childs.length !== 1 || zpScalarVariable(ast) === undefined) return false;
+        const needed = zpExprRegistersNeeded(ast.childs[0]);
+        return needed !== undefined && needed <= ZP_REGISTER_COUNT;
+    }
+    if ((ast.type === "print" || ast.type === "prin") && ast.childs.length === 1) {
+        const needed = zpExprRegistersNeeded(ast.childs[0]);
+        return needed !== undefined && needed <= ZP_REGISTER_COUNT;
+    }
+    if (ast.type === "change" && ast.childs.length === 3) {
+        if (zpArrayVariable(ast.childs[0]) === undefined) return false;
+        const value = zpExprRegistersNeeded(ast.childs[2]);
+        const index = zpExprRegistersNeeded(ast.childs[1]);
+        return value !== undefined && index !== undefined
+            && Math.max(value, 1 + index) <= ZP_REGISTER_COUNT;
+    }
+    return false;
+}
+
+function zpLoopDerivedPlan(body: Token): {
+    candidates: ZpDerivedCandidate[], plainArrayUses: Set<number>,
+} {
+    const candidates = new Map<string, ZpDerivedCandidate>();
+    const plainArrayUses = new Set<number>();
+    let forbidden = false;
+    const reassignedArrays = new Set<number>();
+    const scanAssigned = (token: Token) => {
+        if (token.type === "asm" || token.type === "ref_block") forbidden = true;
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && !def.isMacro) forbidden = true;
+        }
+        if (token.type === "set_word" || token.type === "lit_word") {
+            const array = zpArrayVariable(token);
+            if (array !== undefined) reassignedArrays.add(array.address);
+        }
+        for (const child of token.childs) scanAssigned(child);
+    };
+    scanAssigned(body);
+    if (forbidden) return { candidates: [], plainArrayUses };
+
+    const addCandidate = (
+        arrayAddress: number, arrayName: string,
+        parts: NonNullable<ReturnType<typeof zpDerivedPlusParts>>,
+        use: Token, fusedAssignment?: Token,
+    ) => {
+        const key = `${arrayAddress}:${parts.invKey}`;
+        let candidate = candidates.get(key);
+        if (candidate === undefined) {
+            candidate = {
+                key, arrayAddress, arrayName,
+                invAddress: parts.invAddress, invName: parts.invName,
+                invLiteral: parts.invLiteral, uses: [], fusedAssignments: [],
+            };
+            candidates.set(key, candidate);
+        }
+        candidate.uses.push(use);
+        if (fusedAssignment !== undefined
+            && !candidate.fusedAssignments.includes(fusedAssignment)) {
+            candidate.fusedAssignments.push(fusedAssignment);
+        }
+        return candidate;
+    };
+    const invariantOk = (parts: NonNullable<ReturnType<typeof zpDerivedPlusParts>>): boolean => {
+        if (parts.invAddress === undefined) return true;
+        // The invariant variable must not be assigned in the
+        // body; its value at loop entry is the hoisted offset.
+        let ok = true;
+        const scan = (token: Token) => {
+            if ((token.type === "set_word" || token.type === "lit_word")
+                && zpScalarVariable(token)?.address === parts.invAddress) ok = false;
+            if (token.type === "inc" && token.childs.length === 1
+                && zpScalarVariable(token.childs[0])?.address === parts.invAddress) ok = false;
+            for (const child of token.childs) scan(child);
+        };
+        scan(body);
+        return ok;
+    };
+
+    // Cross-statement form first: assignment immediately followed
+    // by a register-path statement whose only reads of the index
+    // variable are derived accesses. Every read of the variable
+    // in the whole program must be one of those accesses in this
+    // body, or skipping the assignment would be observable.
+    const fusedUseTokens = new Set<Token>();
+    const fusedInfo = new Map<Token, { expr: Token, key: string }>();
+    const scanSequences = (token: Token) => {
+        if (token.type === "block" || token.type === "prog") {
+            for (let i = 0; i + 1 < token.childs.length; i++) {
+                const assignment = token.childs[i];
+                const useStatement = token.childs[i + 1];
+                if (assignment.type !== "set_word" || assignment.childs.length !== 1) continue;
+                const indexVariable = zpScalarVariable(assignment);
+                if (indexVariable === undefined || indexVariable.size !== 1) continue;
+                const indexDef = zpValueDef(assignment);
+                if (indexDef === undefined) continue;
+                const parts = zpDerivedPlusParts(assignment.childs[0]);
+                if (parts === undefined || !invariantOk(parts)) continue;
+                if (zpExprReferencesDef(parts.expr, indexDef.token)) continue;
+                if (!zpStatementZpCompilable(useStatement)) continue;
+                // Derived accesses of the index variable inside
+                // the use statement, in value position only.
+                const uses: { at: Token, arrayAddress: number, arrayName: string }[] = [];
+                let otherReads = 0;
+                const scanUse = (node: Token, inValue: boolean) => {
+                    if (node.type === "word" && node.childs.length === 0
+                        && zpValueDef(node)?.token === indexDef.token) {
+                        otherReads++;
+                        return;
+                    }
+                    if ((node.type === "at" || node.type === "change")
+                        && node.childs.length >= 2 && inValue) {
+                        const array = zpArrayVariable(node.childs[0]);
+                        const index = zpUnwrapExpr(node.childs[1]);
+                        if (array !== undefined && array.elementSize === 1
+                            && index.type === "word" && index.childs.length === 0
+                            && zpValueDef(index)?.token === indexDef.token
+                            && !reassignedArrays.has(array.address)) {
+                            uses.push({
+                                at: node, arrayAddress: array.address,
+                                arrayName: node.childs[0].txt,
+                            });
+                            return;
+                        }
+                    }
+                    node.childs.forEach((child, childIndex) => {
+                        const childInValue = inValue
+                            && !(node.type === "poke" && childIndex === 0)
+                            && !(node.type === "change" && childIndex !== 2);
+                        scanUse(child, childInValue);
+                    });
+                };
+                scanUse(useStatement, true);
+                if (uses.length === 0 || otherReads > 0) continue;
+                // All reads in the program are these accesses.
+                const allReads = zpScalarReads.get(indexDef.token) ?? [];
+                const useIndexTokens = new Set(uses.map(u => zpUnwrapExpr(u.at.childs[1])));
+                if (!allReads.every(read => useIndexTokens.has(read))) continue;
+                for (const use of uses) {
+                    const candidate = addCandidate(
+                        use.arrayAddress, use.arrayName, parts, use.at, assignment);
+                    fusedUseTokens.add(use.at);
+                    fusedInfo.set(use.at, { expr: parts.expr, key: candidate.key });
+                }
+            }
+        }
+        for (const child of token.childs) scanSequences(child);
+    };
+    scanSequences(body);
+
+    // Direct form, and plain-use accounting for slot reuse.
+    const scanAccesses = (token: Token) => {
+        if ((token.type === "at" || token.type === "change") && token.childs.length >= 2) {
+            const array = zpArrayVariable(token.childs[0]);
+            if (array !== undefined && array.elementSize === 1
+                && zpIsByteExpr(token.childs[1])) {
+                if (fusedUseTokens.has(token)) {
+                    // Already a derived candidate above.
+                } else {
+                    const parts = reassignedArrays.has(array.address)
+                        ? undefined : zpDerivedPlusParts(token.childs[1]);
+                    if (parts !== undefined && invariantOk(parts)) {
+                        addCandidate(array.address, token.childs[0].txt, parts, token);
+                    } else {
+                        plainArrayUses.add(array.address);
+                    }
+                }
+            }
+        }
+        for (const child of token.childs) scanAccesses(child);
+    };
+    scanAccesses(body);
+    // Stash fused info on the candidates for the allocator.
+    for (const candidate of candidates.values()) {
+        for (const use of candidate.uses) {
+            const info = fusedInfo.get(use);
+            if (info !== undefined) zpFusedIndexExpr.set(use, info);
+        }
+    }
+    return { candidates: [...candidates.values()], plainArrayUses };
+}
+
+// The derived pointer and residual index expression for an
+// at/change access, when this loop allocated one.
+function zpDerivedIndex(atToken: Token, array: { address: number, elementSize: number }):
+    { pointer: string, expr: Token } | undefined {
+    if (array.elementSize !== 1) return undefined;
+    const fused = zpFusedIndexExpr.get(atToken);
+    if (fused !== undefined) {
+        const pointer = zpDerivedCache.get(fused.key);
+        return pointer === undefined ? undefined : { pointer, expr: fused.expr };
+    }
+    const parts = zpDerivedPlusParts(atToken.childs[1]);
+    if (parts === undefined) return undefined;
+    const pointer = zpDerivedCache.get(`${array.address}:${parts.invKey}`);
+    return pointer === undefined ? undefined : { pointer, expr: parts.expr };
+}
+
 // The one primitive: unsigned three-way compare of R<reg> against
 // R<reg+1>, materialising the selected boolean (0 or 1) in R<reg>.
 // High byte first, like the classic stack code, so the common
@@ -14923,6 +15460,23 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
     }
     if (ast.type === "at") {
         const array = zpArrayVariable(ast.childs[0])!;
+        const derived = zpDerivedIndex(ast, array);
+        if (derived !== undefined) {
+            // Strength-reduced index: Y is the residual
+            // expression, the invariant offset is already in
+            // the derived pointer (no-wrap proven by range
+            // analysis at plan time).
+            const accumulator = compileByteExprToAccumulator(derived.expr);
+            return [
+                ...(accumulator !== undefined
+                    ? [...accumulator, "TAY"]
+                    : [...compileExprToZpRegister(derived.expr, reg, false), `LDY R${reg}`]),
+                `; zp: ${ast.childs[0].txt} at derived pointer (${derived.pointer}),Y, invariant offset hoisted`,
+                `LDA (${derived.pointer}),Y`,
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
         if (zpIsByteExpr(ast.childs[1])) {
             // Byte index: LDA (base),Y with the index in Y, no
             // scaling and no element-address addition. A hot
@@ -15229,6 +15783,17 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
     if (token.type === "at" && token.childs.length === 2 && zpIsByteExpr(token.childs[1])) {
         const array = zpArrayVariable(token.childs[0]);
         if (array === undefined || array.elementSize !== 1) return undefined;
+        const derived = zpDerivedIndex(token, array);
+        if (derived !== undefined) {
+            const exprAccumulator = compileByteExprToAccumulator(derived.expr);
+            return [
+                ...(exprAccumulator !== undefined
+                    ? [...exprAccumulator, "TAY"]
+                    : [...compileExprToZpRegister(derived.expr, 0, false), "LDY R0"]),
+                `; zp: ${token.childs[0].txt} at derived pointer (${derived.pointer}),Y into accumulator, invariant offset hoisted`,
+                `LDA (${derived.pointer}),Y`,
+            ];
+        }
         const directIndex = zpDirectScalar(token.childs[1]);
         const literalIndex = zpConstantLiteral(token.childs[1]);
         const pointer = zpCachedBasePointer(array);
@@ -15326,6 +15891,12 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
 function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.childs.length !== 1) return undefined;
+    if (zpFusedAssignments.has(ast)) {
+        // Dead index assignment: every read of the variable is a
+        // derived-pointer access in this loop, which evaluates
+        // the residual expression itself. See zpLoopDerivedPlan.
+        return [`; zp: ${ast.txt} assignment strength-reduced into derived pointer, store skipped`];
+    }
     const pairVariable = zpPairVariable(ast);
     if (pairVariable !== undefined) {
         // Assignment of a pair expression (typically a call
@@ -15435,6 +16006,17 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
         // evaluated first; Y and the TOS base are set up after
         // both, so a nested access in either sub-expression
         // cannot clobber them, and R0 survives the setup.
+        const derived = zpDerivedIndex(ast, array);
+        if (derived !== undefined) {
+            return [
+                `; zp-registers: change ${ast.childs[0].txt} element at derived pointer (${derived.pointer}),Y, invariant offset hoisted, no 16-bit stack`,
+                ...compileExprToZpRegister(ast.childs[2], 0, false),
+                ...compileExprToZpRegister(derived.expr, 1, false),
+                "LDY R1",
+                "LDA R0",
+                `STA (${derived.pointer}),Y`,
+            ];
+        }
         const directIndex = zpDirectScalar(ast.childs[1]);
         const pointer = zpCachedBasePointer(array);
         // Accumulator value only through a cached base: loading
@@ -15792,45 +16374,122 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
     return ret;
 }
 
-// While loop with array-base LICM: hoist the data pointers of
-// qualifying byte arrays into ZPC slots before the loop, compile
-// the loop with the cache active, restore the outer cache after.
-// The hoist runs once even if the loop body never executes, which
-// is harmless: it only reads the array slots. If the inner
-// compilation falls back (unsupported condition), the hoist is
-// discarded with it.
+// While loop with array-base LICM and derived pointers: hoist
+// the data pointers of qualifying byte arrays into ZPC slots
+// before the loop, compile the loop with the caches active,
+// restore the outer caches after. Derived pointers (base +
+// loop-invariant offset, see zpLoopDerivedPlan) take a free ZPC
+// slot, or reuse the array's base slot when every access to
+// that array in the body is a derived one, with the base
+// restored after the loop for the enclosing scope. The hoists
+// run once even if the loop body never executes, which is
+// harmless: they only read the array and invariant slots. If
+// the inner compilation falls back (unsupported condition), the
+// hoists are discarded with it.
 function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "while" || ast.childs.length !== 2) {
         return compileIfWhileZpRegisterInner(vocabulary, ast, target);
     }
-    const plan = zpLoopBaseCachePlan(ast.childs[1]);
-    if (plan.size === 0 || zpBaseCacheSlotsUsed + plan.size > ZP_BASE_CACHE_SLOTS) {
+    const body = ast.childs[1];
+    const plan = zpLoopBaseCachePlan(body);
+    const derivedPlan = zpLoopDerivedPlan(body);
+    const baseFits = plan.size > 0
+        && zpBaseCacheSlotsUsed + plan.size <= ZP_BASE_CACHE_SLOTS;
+    if (!baseFits && derivedPlan.candidates.length === 0) {
         return compileIfWhileZpRegisterInner(vocabulary, ast, target);
     }
     const hoist: Assembly = [];
+    const restore: Assembly = [];
     const saved = new Map<number, string | undefined>();
-    let slot = zpBaseCacheSlotsUsed;
-    for (const [address, name] of plan) {
-        const pointer = `ZPC${slot++}`;
-        saved.set(address, zpBaseCache.get(address));
-        zpBaseCache.set(address, pointer);
+    let slotsUsed = 0;
+    if (baseFits) {
+        let slot = zpBaseCacheSlotsUsed;
+        for (const [address, name] of plan) {
+            const pointer = `ZPC${slot++}`;
+            saved.set(address, zpBaseCache.get(address));
+            zpBaseCache.set(address, pointer);
+            hoist.push(
+                `; zp LICM: ${name} base from slot ${address} into ${pointer}, hoisted out of the loop`,
+                `LDA ${address}`,
+                `STA ${pointer}`,
+                `LDA ${address + 1}`,
+                `STA ${pointer}+1`,
+            );
+        }
+        slotsUsed += plan.size;
+    }
+    const savedDerived = new Map<string, string | undefined>();
+    const addedFused: Token[] = [];
+    const reusedArrays = new Set<number>();
+    for (const candidate of derivedPlan.candidates) {
+        if (zpDerivedCache.has(candidate.key)) {
+            // Hoisted by an enclosing loop; fusion was registered
+            // there. Nothing to allocate here.
+            continue;
+        }
+        const cachedBase = zpBaseCache.get(candidate.arrayAddress);
+        let pointer: string | undefined;
+        let reuse = false;
+        if (cachedBase !== undefined
+            && !derivedPlan.plainArrayUses.has(candidate.arrayAddress)
+            && !reusedArrays.has(candidate.arrayAddress)
+            && !zpDerivedReusedArrays.has(candidate.arrayAddress)) {
+            pointer = cachedBase;
+            reuse = true;
+        } else if (zpBaseCacheSlotsUsed + slotsUsed < ZP_BASE_CACHE_SLOTS) {
+            pointer = `ZPC${zpBaseCacheSlotsUsed + slotsUsed}`;
+            slotsUsed++;
+        }
+        if (pointer === undefined) continue;
+        if (reuse) reusedArrays.add(candidate.arrayAddress);
+        savedDerived.set(candidate.key, zpDerivedCache.get(candidate.key));
+        zpDerivedCache.set(candidate.key, pointer);
+        const offset = candidate.invLiteral !== undefined
+            ? `#${candidate.invLiteral}` : `${candidate.invAddress}`;
+        const offsetName = candidate.invLiteral !== undefined
+            ? `${candidate.invLiteral}` : candidate.invName;
         hoist.push(
-            `; zp LICM: ${name} base from slot ${address} into ${pointer}, hoisted out of the loop`,
-            `LDA ${address}`,
+            `; zp LICM derived: ${candidate.arrayName} base + ${offsetName} into ${pointer}, hoisted out of the loop`,
+            "CLC",
+            `LDA ${candidate.arrayAddress}`,
+            `ADC ${offset}`,
             `STA ${pointer}`,
-            `LDA ${address + 1}`,
+            `LDA ${candidate.arrayAddress + 1}`,
+            "ADC #0",
             `STA ${pointer}+1`,
         );
+        if (reuse) {
+            restore.push(
+                `; zp LICM derived: restore ${candidate.arrayName} base into ${pointer}`,
+                `LDA ${candidate.arrayAddress}`,
+                `STA ${pointer}`,
+                `LDA ${candidate.arrayAddress + 1}`,
+                `STA ${pointer}+1`,
+            );
+        }
+        for (const assignment of candidate.fusedAssignments) {
+            if (!zpFusedAssignments.has(assignment)) {
+                zpFusedAssignments.add(assignment);
+                addedFused.push(assignment);
+            }
+        }
     }
-    zpBaseCacheSlotsUsed += plan.size;
+    for (const address of reusedArrays) zpDerivedReusedArrays.add(address);
+    zpBaseCacheSlotsUsed += slotsUsed;
     const ret = compileIfWhileZpRegisterInner(vocabulary, ast, target);
-    zpBaseCacheSlotsUsed -= plan.size;
+    zpBaseCacheSlotsUsed -= slotsUsed;
+    for (const address of reusedArrays) zpDerivedReusedArrays.delete(address);
     for (const [address, previous] of saved) {
         if (previous === undefined) zpBaseCache.delete(address);
         else zpBaseCache.set(address, previous);
     }
+    for (const [key, previous] of savedDerived) {
+        if (previous === undefined) zpDerivedCache.delete(key);
+        else zpDerivedCache.set(key, previous);
+    }
+    for (const assignment of addedFused) zpFusedAssignments.delete(assignment);
     if (ret === undefined) return undefined;
-    return [...hoist, ...ret];
+    return [...hoist, ...ret, ...restore];
 }
 
 
@@ -17548,7 +18207,10 @@ async function main() {
     assignAddressToLocalWords(astProgram, target);
     if (allocReportEnabled || (zpRegistersEnabled && target === "c64")) {
         const analysis = analyzeAllocation(astProgram, target);
-        if (zpRegistersEnabled && target === "c64") allocateHotVariables(analysis);
+        if (zpRegistersEnabled && target === "c64") {
+            allocateHotVariables(analysis);
+            analyzeZpByteRanges(astProgram);
+        }
         if (allocReportEnabled) printAllocReport(analysis);
     }
     dumpAst(astProgram);
@@ -17650,6 +18312,15 @@ function resetCompilerState() {
     zpLabelIndex = 0;
     zpBaseCache = new Map<number, string>();
     zpBaseCacheSlotsUsed = 0;
+    zpByteScalarMax = new Map();
+    zpByteArrayElemMax = new Map();
+    zpScalarReads = new Map();
+    zpByteArraysPoisoned = false;
+    zpRangeUnknownDefs = new Set();
+    zpDerivedCache = new Map();
+    zpFusedAssignments = new Set();
+    zpFusedIndexExpr = new Map();
+    zpDerivedReusedArrays = new Set();
     foreachLabelIndex = 0;
     labelIndex = 0;
     stringTable = [];
@@ -17719,6 +18390,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         if (zpRegistersEnabled && target === "c64") {
             const analysis = analyzeAllocation(astProgram, target);
             allocateHotVariables(analysis);
+            analyzeZpByteRanges(astProgram);
             prepareZpFunctionCalls(astProgram);
         }
         progressNodesCompiled = 0;

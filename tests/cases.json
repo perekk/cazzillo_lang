@@ -503,5 +503,17 @@
     "source": "examples/105_C64_zp_licm.cazz",
     "zpRegisters": false,
     "expectScreen": ["330", "11", "41", "11", "2", "3", "4"]
+  },
+  {
+    "name": "106-zp-derived",
+    "source": "examples/106_C64_zp_derived.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["420", "40", "50", "7", "144", "154"]
+  },
+  {
+    "name": "106-classic-stack-derived",
+    "source": "examples/106_C64_zp_derived.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["420", "40", "50", "7", "144", "154"]
   }
 ]
