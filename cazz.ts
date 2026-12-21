@@ -7557,442 +7557,17 @@ function createVocabulary(): Vocabulary {
                         "END_PRG:",
                         "JMP END_PRG",
                         ...zpSpillSlotDefinitions,
-                        "BCD DS 3 ; USED IN BIN TO BCD",
-                        "ASCIIBCD DS 6; USED IN NUM TO STR",
-                        "HEAPSAVE DS 4 ; USED IN COPYSTRING",
-                        "AUXMUL DS 2",
-                        //"HEAPTOP DS 2",
-                        // Zero-page EQU definitions live in the prelude
+                        // The runtime routines themselves are
+                        // naked definitions in lib/runtime.cazz,
+                        // prepended to every C64 program and
+                        // emitted only when the generated code
+                        // calls them (see nakedBodiesAsm). What
+                        // stays fixed here is the idle loop the
+                        // program ends in and the per-program
+                        // zero-page spill slots the zp codegen
+                        // allocated. Zero-page EQU definitions
+                        // live in the prelude
                         // (ZP_EQU_DEFINITIONS), before first use.
-
-                        // FROM AUX
-                        // TO STACKACCESS
-                        // LEN
-                        "COPYMEM2:",
-                        "LDY #0",
-                        "LDX LEN+1",
-                        "BEQ REMAINING_BYTES",
-                        "COPY_PAGES:",
-                        "LDA (AUX),Y",
-                        "STA (STACKACCESS),Y",
-                        "INY",
-                        "BNE COPY_PAGES",
-                        "INC AUX+1",
-                        "INC STACKACCESS+1",
-                        "DEX",
-                        "BNE COPY_PAGES",
-                        "REMAINING_BYTES:",
-                        "LDX LEN",
-                        "BEQ END_COPYMEM2",
-                        "LOOP_BYTES:",
-                        "LDA (AUX),Y",
-                        "STA (STACKACCESS),Y",
-                        "INY",
-                        "DEX",
-                        "BNE LOOP_BYTES",
-                        "END_COPYMEM2:",
-                        "RTS",
-
-                        "; stack.a65 from https://github.com/dourish/mitemon/blob/master/stack.a65",
-                        "INITSTACK:",
-                        "LDX #$FF",
-                        "STX SP16",
-                        "RTS",
-
-                        "PUSH16:",
-                        "LDX SP16",
-                        "LDA STACKACCESS + 1",
-                        "STA STACKBASE,X",
-                        "DEX",
-                        "LDA STACKACCESS",
-                        "STA STACKBASE,X",
-                        "DEX",
-                        "STX SP16",
-                        "RTS",
-
-                        "POP16:",
-                        "LDX SP16",
-                        "LDA STACKBASE + 1,X",
-                        "STA STACKACCESS",
-                        "INX",
-                        "LDA STACKBASE + 1,X",
-                        "STA STACKACCESS + 1",
-                        "INX",
-                        "STX SP16",
-                        "RTS",
-
-                        "DUP16:",
-                        "LDX SP16",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKBASE,X",
-                        "DEX",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKBASE,X",
-                        "DEX",
-                        "STX SP16",
-                        "RTS",
-
-                        "SWAP16:",
-                        "LDX SP16",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKBASE,X",
-                        "DEX",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKBASE,X",
-                        "DEX",
-                        "LDA STACKBASE + 5,X",
-                        "STA STACKBASE + 3,X",
-                        "LDA STACKBASE + 6,X",
-                        "STA STACKBASE + 4,X",
-                        "LDA STACKBASE + 1,X",
-                        "STA STACKBASE + 5,X",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKBASE + 6,X",
-                        "RTS",
-
-                        "ADD16:",
-                        "LDX SP16",
-                        "CLC",
-                        "LDA STACKBASE + 1,X;",
-                        "ADC STACKBASE + 3,X",
-                        "STA STACKBASE + 3,X",
-                        "LDA STACKBASE + 2,X",
-                        "ADC STACKBASE + 4,X",
-                        "STA STACKBASE + 4,X",
-                        "INX",
-                        "INX",
-                        "STX SP16",
-                        "RTS",
-
-                        "SUB16:",
-                        "LDX SP16",
-                        "SEC",
-                        "LDA STACKBASE + 3,X",
-                        "SBC STACKBASE + 1,X",
-                        "STA STACKBASE + 3,X",
-                        "LDA STACKBASE + 4,X",
-                        "SBC STACKBASE + 2,X",
-                        "STA STACKBASE + 4,X",
-                        "INX",
-                        "INX",
-                        "STX SP16",
-                        "RTS",
-
-                        // CTX_STACK
-                        "CTX_INITSTACK:",
-                        "LDX #$FF",
-                        "STX CTX_SP16",
-                        "RTS",
-
-                        //SCREEN
-                        "CLS:",
-                        "LDX #4",
-                        "STX CURSOR+1",
-                        "LDX #0",
-                        "STX CURX",
-                        "STX CURY",
-                        "STX CURSOR",
-                        "LDA #$20",
-                        "LOOP_CLS:",
-                        "STA $0400,X", // write 4 bytes per loop
-                        "STA $04FA,X",
-                        "STA $05F4,X",
-                        "STA $06EE,X",
-                        "INX",
-                        "CPX #$FA",
-                        "BNE LOOP_CLS",
-                        "RTS",
-
-                        "BINBCD16: SED",
-                        "LDA #0",
-                        "STA BCD + 0",
-                        "STA BCD + 1",
-                        "STA BCD + 2",
-                        "LDX #16",
-                        "CNVBIT: ASL STACKACCESS + 0",
-                        "ROL STACKACCESS + 1",
-                        "LDA BCD + 0",
-                        "ADC BCD + 0",
-                        "STA BCD + 0",
-                        "LDA BCD + 1",
-                        "ADC BCD + 1",
-                        "STA BCD + 1",
-                        "LDA BCD + 2",
-                        "ADC BCD + 2",
-                        "STA BCD + 2",
-                        "DEX",
-                        "BNE CNVBIT",
-                        "CLD",
-                        "RTS",
-
-                        "BOOL2STR:",
-                        "JSR POP16",
-                        "LDA STACKACCESS",
-                        "BNE B2S_true",
-                        "LDA #78 ; 'N'",
-                        "JMP B2S_memo",
-                        "B2S_true:",
-                        "LDA #89 ; 'Y'",
-
-                        "B2S_memo:",
-                        "LDY #0",
-                        "STA (HEAPTOP),Y",
-                        "LDA #1",
-                        "STA STACKACCESS",
-                        "LDA #0",
-                        "STA STACKACCESS+1",
-                        "JSR PUSH16",               // push len
-
-                        "CLC",
-                        "LDA HEAPTOP",
-                        "STA STACKACCESS",
-                        "ADC #1",
-                        "STA HEAPTOP",
-                        "LDA HEAPTOP+1",
-                        "STA STACKACCESS+1",
-                        "ADC #0",
-                        "STA HEAPTOP+1",
-                        "JSR PUSH16",               // push addr
-                        "RTS",
-
-                        "NUM2STR:",
-                        "JSR POP16",
-                        "LDY #0",
-                        "JSR BINBCD16",
-                        "LDA BCD+2",
-                        "AND #$0F",
-                        "BEQ N2S_DIGIT2",
-                        "CLC",
-                        "ADC #$30",
-                        "STA ASCIIBCD,Y",
-                        "INY",
-
-                        "N2S_DIGIT2:",
-                        "LDA BCD+1",
-                        "LSR",
-                        "LSR",
-                        "LSR",
-                        "LSR",
-                        "BNE N2S_DO_DIGIT_2",
-                        "CPY #00",
-                        "BEQ N2S_DIGIT_3",
-                        "N2S_DO_DIGIT_2:",
-                        "CLC",
-                        "ADC #$30",
-                        "STA ASCIIBCD,Y",
-                        "INY",
-
-                        "N2S_DIGIT_3:",
-                        "LDA BCD+1",
-                        "AND #$0F",
-                        "BNE N2S_DO_DIGIT_3",
-                        "CPY #00",
-                        "BEQ N2S_DIGIT_4",
-                        "N2S_DO_DIGIT_3:",
-                        "CLC",
-                        "ADC #$30",
-                        "STA ASCIIBCD,Y",
-                        "INY",
-
-                        "N2S_DIGIT_4:",
-                        "LDA BCD+0",
-                        "LSR",
-                        "LSR",
-                        "LSR",
-                        "LSR",
-                        "BNE N2S_DO_DIGIT_4",
-                        "CPY #00",
-                        "BEQ N2S_DIGIT_5",
-                        "N2S_DO_DIGIT_4:",
-                        "CLC",
-                        "ADC #$30",
-                        "STA ASCIIBCD,Y",
-                        "INY",
-
-                        "N2S_DIGIT_5:",
-                        "LDA BCD+0",
-                        "AND #$0F",
-                        "CLC",
-                        "ADC #$30",
-                        "STA ASCIIBCD,Y",
-                        "INY",
-                        "STY STACKACCESS",
-                        "LDA #0",
-                        "STA STACKACCESS+1",
-                        "JSR PUSH16",           // push len
-
-                        // copy source ASCIIBCD in AUX, length in LEN
-                        // (Y still holds the digit count: PUSH16
-                        // preserves it), destination in STACKACCESS
-                        // for COPYMEM2. No self-modifying code: the
-                        // generated code stays ROM-able.
-                        "LDA #<ASCIIBCD",
-                        "STA AUX",
-                        "LDA #>ASCIIBCD",
-                        "STA AUX + 1",
-                        "STY LEN",
-                        "LDA #0",
-                        "STA LEN + 1",
-
-                        // DESTINATION
-                        "LDA HEAPTOP",
-                        "STA STACKACCESS",
-                        "LDA HEAPTOP + 1",
-                        "STA STACKACCESS+1",
-                        "JSR PUSH16",           // push addr
-
-                        "CLC",
-                        "TYA",
-                        "ADC HEAPTOP",
-                        "STA HEAPTOP",
-                        "LDA HEAPTOP+1",
-                        "ADC #0",
-                        "STA HEAPTOP+1",
-
-                        "JSR COPYMEM2",
-                        "RTS",
-
-                        "MUL16:",
-                        "LDX SP16",
-                        "LDA STACKBASE + 3,X",  // Get the multiplicand and",
-                        "STA AUXMUL",           // put it in the scratchpad.",
-                        "LDA STACKBASE + 4,X",
-                        "STA AUXMUL + 1",
-                        "PHA",
-                        "LDA #0",
-                        "STA STACKBASE + 3,X",  // Zero - out the original multiplicand area",
-                        "STA STACKBASE + 4,X",
-                        "PLA",
-                        "LDY #$10",             // We'll loop 16 times
-                        "shift_loop:",
-                        "ASL STACKBASE + 3,X",  // Shift the entire 32 bits over one bit position
-                        "ROL STACKBASE + 4,X",
-                        "ROL STACKBASE + 1,X",
-                        "ROL STACKBASE + 2,X",
-                        "BCC skip_add",          // Skip the adding -in to the result if the high bit shifted out was 0
-                        "CLC",                   // Else, add multiplier to intermediate result
-                        "LDA AUXMUL",
-                        "ADC STACKBASE + 3,X",
-                        "STA STACKBASE + 3,X",
-                        "LDA AUXMUL + 1",
-                        "ADC STACKBASE + 4,X",
-                        "STA STACKBASE + 4,X",
-                        "LDA #0",
-                        "ADC STACKBASE + 1,X",
-                        "STA STACKBASE + 1,X",
-                        "skip_add:",
-                        "DEY",                      // If we haven't done 16 iterations yet
-                        "BNE shift_loop",           // then go around again
-                        "INX",
-                        "INX",
-                        "STX SP16",
-                        "RTS",
-
-                        "DIV16WITHMOD:",
-                        "LDX SP16",
-                        // ADD TWO SPACES ON STACK
-                        "DEX",
-                        "DEX",
-
-                        // REMAINDER        STACKBASE + 1,X
-                        // REMAINDER + 1    STACKBASE + 2,X
-                        // DIVISOR          STACKBASE + 3,X
-                        // DIVISOR + 1      STACKBASE + 4,X
-                        // DIVIDEND         STACKBASE + 5,X
-                        // DIVIDEND + 1     STACKBASE + 6,X
-                        // RESULT           STACKBASE + 5,X (the same as dividend)
-                        // RESULT + 1       STACKBASE + 6,X
-
-                        "LDA #0",	                    // PRESET REMAINDER TO 0
-                        "STA STACKBASE + 1,X",
-                        "STA STACKBASE + 2,X",
-                        "LDY #16",                      // REPEAT FOR EACH BIT: ...
-
-                        "DIV16WITHMOD_DIVLOOP:",
-                        "ASL STACKBASE + 5,X",	        // DIVIDEND LB & HB * 2, MSB -> CARRY
-                        "ROL STACKBASE + 6,X",
-                        "ROL STACKBASE + 1,X",          // REMAINDER LB & HB * 2 + MSB FROM CARRY
-                        "ROL STACKBASE + 2,X",
-                        "LDA STACKBASE + 1,X",
-                        "SEC",
-                        "SBC STACKBASE + 3,X",          // SUBSTRACT DIVISOR TO SEE IF IT FITS IN
-                        "STA SAVE_Y",                   // LB RESULT -> SAVE_Y, FOR WE MAY NEED IT LATER
-                        "LDA STACKBASE + 2,X",
-                        "SBC STACKBASE + 4,X",
-                        "BCC DIV16WITHMOD_SKIP",        // IF CARRY = 0 THEN DIVISOR DIDN'T FIT IN YET
-
-                        "STA STACKBASE + 2,X",          // ELSE SAVE SUBSTRACTION RESULT AS NEW REMAINDER,
-                        "LDA SAVE_Y",
-                        "STA STACKBASE + 1,X",
-                        "INC STACKBASE + 5,X",          // AND INCREMENT RESULT CAUSE DIVISOR FIT IN 1 TIMES
-
-                        "DIV16WITHMOD_SKIP:",
-                        "DEY",
-                        "BNE DIV16WITHMOD_DIVLOOP",
-
-                        // CLEANUP
-                        "LDA STACKBASE + 1,X",
-                        "STA STACKBASE + 3,X",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKBASE + 4,X",
-                        "INX",
-                        "INX",
-                        "RTS",
-
-                        "DIV16:",
-                        "JSR DIV16WITHMOD",
-                        "LDX SP16",
-                        "INX",
-                        "INX",
-                        "STX SP16",
-                        "RTS",
-
-                        "MOD16:",
-                        "JSR DIV16WITHMOD",
-                        "LDX SP16",
-                        "LDA STACKBASE + 1,X",
-                        "STA STACKBASE + 3,X",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKBASE + 4,X",
-                        "INX",
-                        "INX",
-                        "STX SP16",
-                        "RTS",
-
-                        "PUSHHEAP8:",
-                        "LDA HEAPTOP",
-                        "STA AUX",
-                        "LDA HEAPTOP+1",
-                        "STA AUX+1",
-                        "LDY #0",
-                        "LDA STACKACCESS",
-                        "STA (AUX),Y",
-                        "INC HEAPTOP",
-                        "BNE PUSHHEAP8_NO_CARRY",
-                        "INC HEAPTOP+1",
-                        "PUSHHEAP8_NO_CARRY:",
-                        "RTS",
-
-                        "PUSHHEAP16:",
-                        "LDA HEAPTOP",
-                        "STA AUX",
-                        "LDA HEAPTOP+1",
-                        "STA AUX+1",
-                        "LDY #0",
-                        "LDA STACKACCESS",
-                        "STA (AUX),Y",
-                        "INY",
-                        "LDA STACKACCESS+1",
-                        "STA (AUX),Y",
-                        "CLC",
-                        "LDA HEAPTOP",
-                        "ADC #02",
-                        "STA HEAPTOP",
-                        "LDA HEAPTOP+1",
-                        "ADC #0",
-                        "STA HEAPTOP+1",
-                        "RTS",
-
                     ];
 
                     const literalStrings = stringTable.map((str, index) => {
@@ -8060,10 +7635,10 @@ function createVocabulary(): Vocabulary {
                         "HEAPSTART:",
                     ]
 
-                    // Live naked bodies (the print cluster
+                    // Live naked bodies (the runtime routines
                     // from lib/runtime.cazz and any user naked
-                    // definition) sit with the fixed runtime;
-                    // unreached ones emit nothing at all (see
+                    // definition) sit after END_PRG; unreached
+                    // ones emit nothing at all (see
                     // nakedBodiesAsm).
                     return lib.concat(nakedBodiesAsm(token, target))
                         .concat(literalStrings).concat(staticInit)
@@ -10564,16 +10139,17 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
 }
 
 // Tokenize a program entry point. On the C64 target the
-// naked runtime definitions (lib/runtime.cazz: EMIT,
-// SCROLL_UP, PRINT_INT, PRINT_STRING) are prepended as an
-// implicit include, so print works in a program that
-// includes nothing, exactly as when those routines were
-// part of the fixed runtime. They are ordinary definitions:
-// only the ones the generated code calls are emitted (see
-// nakedBodiesAsm). The simulator has
-// its own print and FreeBSD its own runtime, so neither
-// gets the 6502 bodies. Tokenizing the include separately
-// keeps the entry file locations untouched.
+// naked runtime definitions (lib/runtime.cazz: the print
+// cluster, stack and arithmetic routines, heap helpers) are
+// prepended as an implicit include, so print and the rest
+// of the runtime work in a program that includes nothing,
+// exactly as when those routines were part of the fixed
+// runtime. They are ordinary definitions: only the ones
+// the generated code calls are emitted (see
+// nakedBodiesAsm). The simulator has its own print and
+// FreeBSD its own runtime, so neither gets the 6502 bodies.
+// Tokenizing the include separately keeps the entry file
+// locations untouched.
 function tokenizeProgram(source: string, filename: string, vocabulary: Vocabulary, target: string): AST {
     const program = tokenizer(source, filename, vocabulary);
     if (target !== "c64") return program;
@@ -12837,19 +12413,18 @@ function typeCheck(token: Token, vocabulary: Vocabulary) {
 
 }
 
-// Labels the fixed part of the C64 runtime still emits after
-// END_PRG (plus its data). A naked definition emits its name
-// as a label, so reusing one of these names would produce a
-// duplicate label in dasm; reject it here with a clear error
-// instead. The print cluster (EMIT, SCROLL_UP, PRINT_INT,
-// PRINT_STRING) is not in this list: those are naked
-// definitions in lib/runtime.cazz now.
+// Labels the compiler still emits itself after END_PRG
+// (END_PRG, HEAPSTART), plus the scratch data labels the
+// runtime routines own at the end of their naked bodies in
+// lib/runtime.cazz (BCD, ASCIIBCD, HEAPSAVE, AUXMUL). A
+// naked definition emits its name as a label, so reusing
+// one of these names would produce a duplicate label in
+// dasm; reject it here with a clear error instead. The
+// runtime routine names are not in this list: they are
+// naked definitions in lib/runtime.cazz, and redefining one
+// is already the duplicate-naked error.
 const FIXED_RUNTIME_LABELS = new Set([
     "END_PRG", "HEAPSTART", "BCD", "ASCIIBCD", "HEAPSAVE", "AUXMUL",
-    "COPYMEM2", "INITSTACK", "PUSH16", "POP16",
-    "DUP16", "SWAP16", "ADD16", "SUB16", "CTX_INITSTACK", "CLS",
-    "BINBCD16", "BOOL2STR", "NUM2STR", "MUL16", "DIV16WITHMOD",
-    "DIV16", "MOD16", "PUSHHEAP8", "PUSHHEAP16",
 ]);
 
 // The definition spec behind a lit_word definition token, when
@@ -14003,12 +13578,31 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
             }
         }
         const codeLines = lines.filter(line => line.trim() !== "" && !line.trim().startsWith(";"));
-        const last = codeLines[codeLines.length - 1]?.trim().toUpperCase() ?? "";
-        const returns = target === "c64"
-            ? /^(RTS|JMP)\b/.test(last)
-            : /^(RET|JMP)\b/.test(last);
-        if (!returns) {
-            logError(asmToken.loc, `naked function '${child.txt}' must end with its own ${target === "c64" ? "RTS" : "ret"}: no fall-through into the next routine`);
+        // Scratch data the routine owns may travel after the
+        // final return, as DS/BYTE lines (with an optional
+        // label): the runtime routines carry HEAPSAVE, BCD,
+        // ASCIIBCD and AUXMUL that way. An instruction after
+        // the return, or data with no return before it, is an
+        // error: execution must never fall through into the
+        // data or the next routine.
+        const isDataLine = (line: string) =>
+            /^([A-Za-z_][A-Za-z0-9_]*:?\s+)?(DS|BYTE)\b/.test(line.trim().toUpperCase());
+        let coreEnd = codeLines.length;
+        while (coreEnd > 0 && isDataLine(codeLines[coreEnd - 1])) coreEnd--;
+        const coreLines = codeLines.slice(0, coreEnd);
+        const isReturn = (line: string) => target === "c64"
+            ? /^(RTS|JMP)\b/.test(line.trim().toUpperCase())
+            : /^(RET|JMP)\b/.test(line.trim().toUpperCase());
+        const last = coreLines[coreLines.length - 1] ?? "";
+        if (!isReturn(last)) {
+            const returnName = target === "c64" ? "RTS" : "ret";
+            if (coreEnd < codeLines.length) {
+                logError(asmToken.loc, `naked function '${child.txt}' must end with its own ${returnName} before the trailing DS/BYTE data: no fall-through into the data`);
+            } else if (coreLines.some(isReturn)) {
+                logError(asmToken.loc, `naked function '${child.txt}': only DS/BYTE data may follow the final ${returnName}`);
+            } else {
+                logError(asmToken.loc, `naked function '${child.txt}' must end with its own ${returnName}: no fall-through into the next routine`);
+            }
             exit();
         }
         ret.push(`; naked function '${child.txt}'`);
@@ -23179,6 +22773,10 @@ function addIndent(code: Assembly) {
         if (isAssignment) continue;
         const isDeclareSpace = code[i].includes(" DS ");
         if (isDeclareSpace) continue;
+        // Labelled BYTE data (trailing data in a naked body)
+        // needs the label in column 0 for dasm, like DS.
+        const isByteData = /^[A-Za-z_][A-Za-z0-9_]*\s+BYTE\b/.test(code[i]);
+        if (isByteData) continue;
         const hasLabel = /^\S+\:/.test(code[i]);
         if (hasLabel) continue;
 

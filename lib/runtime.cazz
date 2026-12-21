@@ -1,29 +1,511 @@
 ; C64 runtime routines as naked asm definitions.
 ;
 ; The compiler prepends this file to every C64 program (see
-; tokenizeProgram in cazz.ts), so print works with no
-; include, as it did when these routines were part of the
-; fixed runtime emitted after END_PRG. They are ordinary
-; definitions in the same table as user functions, carrying
-; the naked directive: the name is the label, the body is
-; emitted once with the runtime, a call is a plain JSR, and
-; a body is emitted only when the generated code calls its
-; label (or another emitted body does). A program that never
-; prints carries none of these bytes.
+; tokenizeProgram in cazz.ts), so print and the rest of the
+; runtime work with no include, as they did when these
+; routines were part of the fixed runtime emitted after
+; END_PRG. They are ordinary definitions in the same table
+; as user functions, carrying the naked directive: the name
+; is the label, the body is emitted once with the runtime, a
+; call is a plain JSR, and a body is emitted only when the
+; generated code calls its label (or another emitted body
+; does, transitively). A program carries exactly the runtime
+; routines it uses: one that never prints carries no print
+; bytes, one that never divides carries no division.
 ;
-; Input parameters, when a routine takes them on the
-; Cazzillo data stack, are declared with the classic
-; Cazzillo syntax in the definition; the result type, when
-; there is one, uses the existing asm comment syntax
-; ("; out: number", absent or empty is void). Both are
-; checked at Cazzillo call sites. The register and
-; zero-page convention of each routine is declared above
-; it; there is no generated prologue, frame or parameter
-; copy, and parameter names are signature only, not
-; addressable inside the body.
+; The signature declared here is void/void ("; out:" empty)
+; for every routine: the values travel on the Cazzillo data
+; stack and in the zero-page registers, per the convention
+; declared above each routine, not as declared arguments.
+; There is no generated prologue, frame or parameter copy.
+; The one exception is PRINT_STRING, which declares its
+; string parameter with the classic syntax; its result type
+; uses the asm comment syntax ("; out: type", absent or
+; empty is void), checked at Cazzillo call sites.
+;
+; Scratch data a routine owns travels at the end of its
+; body, after the RTS, as DS lines: HEAPSAVE with COPYMEM2,
+; BCD with BINBCD16, ASCIIBCD with NUM2STR, AUXMUL with
+; MUL16. The data is present exactly when its routine is.
 ;
 ; Do not include this file by hand: it is already prepended,
 ; and a second definition of a naked name is an error.
+
+; Copy LEN bytes from (AUX) to (STACKACCESS). Clobbers A, X,
+; Y and the high bytes of AUX and STACKACCESS. HEAPSAVE is
+; scratch for the str_join codegen, which calls COPYMEM2.
+'COPYMEM2 :[ naked asm [
+    "; out:"
+    "LDY #0"
+    "LDX LEN+1"
+    "BEQ REMAINING_BYTES"
+    "COPY_PAGES:"
+    "LDA (AUX),Y"
+    "STA (STACKACCESS),Y"
+    "INY"
+    "BNE COPY_PAGES"
+    "INC AUX+1"
+    "INC STACKACCESS+1"
+    "DEX"
+    "BNE COPY_PAGES"
+    "REMAINING_BYTES:"
+    "LDX LEN"
+    "BEQ END_COPYMEM2"
+    "LOOP_BYTES:"
+    "LDA (AUX),Y"
+    "STA (STACKACCESS),Y"
+    "INY"
+    "DEX"
+    "BNE LOOP_BYTES"
+    "END_COPYMEM2:"
+    "RTS"
+    "HEAPSAVE DS 4"
+]]
+
+; Reset the data stack pointer: SP16 = $FF, stack empty.
+; Called by the program init. Stack routines from
+; stack.a65 (github.com/dourish/mitemon).
+'INITSTACK :[ naked asm [
+    "; out:"
+    "LDX #$FF"
+    "STX SP16"
+    "RTS"
+]]
+
+; Push STACKACCESS (the TOS register) onto the data stack.
+'PUSH16 :[ naked asm [
+    "; out:"
+    "LDX SP16"
+    "LDA STACKACCESS + 1"
+    "STA STACKBASE,X"
+    "DEX"
+    "LDA STACKACCESS"
+    "STA STACKBASE,X"
+    "DEX"
+    "STX SP16"
+    "RTS"
+]]
+
+; Pop the data stack top into STACKACCESS (the TOS
+; register).
+'POP16 :[ naked asm [
+    "; out:"
+    "LDX SP16"
+    "LDA STACKBASE + 1,X"
+    "STA STACKACCESS"
+    "INX"
+    "LDA STACKBASE + 1,X"
+    "STA STACKACCESS + 1"
+    "INX"
+    "STX SP16"
+    "RTS"
+]]
+
+; Duplicate the data stack top.
+'DUP16 :[ naked asm [
+    "; out:"
+    "LDX SP16"
+    "LDA STACKBASE + 2,X"
+    "STA STACKBASE,X"
+    "DEX"
+    "LDA STACKBASE + 2,X"
+    "STA STACKBASE,X"
+    "DEX"
+    "STX SP16"
+    "RTS"
+]]
+
+; Swap the top two data stack values.
+'SWAP16 :[ naked asm [
+    "; out:"
+    "LDX SP16"
+    "LDA STACKBASE + 2,X"
+    "STA STACKBASE,X"
+    "DEX"
+    "LDA STACKBASE + 2,X"
+    "STA STACKBASE,X"
+    "DEX"
+    "LDA STACKBASE + 5,X"
+    "STA STACKBASE + 3,X"
+    "LDA STACKBASE + 6,X"
+    "STA STACKBASE + 4,X"
+    "LDA STACKBASE + 1,X"
+    "STA STACKBASE + 5,X"
+    "LDA STACKBASE + 2,X"
+    "STA STACKBASE + 6,X"
+    "RTS"
+]]
+
+; Add the top two data stack values: the sum replaces the
+; deeper one, the top is popped.
+'ADD16 :[ naked asm [
+    "; out:"
+    "LDX SP16"
+    "CLC"
+    "LDA STACKBASE + 1,X;"
+    "ADC STACKBASE + 3,X"
+    "STA STACKBASE + 3,X"
+    "LDA STACKBASE + 2,X"
+    "ADC STACKBASE + 4,X"
+    "STA STACKBASE + 4,X"
+    "INX"
+    "INX"
+    "STX SP16"
+    "RTS"
+]]
+
+; Subtract the data stack top from the deeper value: the
+; difference replaces the deeper one, the top is popped.
+'SUB16 :[ naked asm [
+    "; out:"
+    "LDX SP16"
+    "SEC"
+    "LDA STACKBASE + 3,X"
+    "SBC STACKBASE + 1,X"
+    "STA STACKBASE + 3,X"
+    "LDA STACKBASE + 4,X"
+    "SBC STACKBASE + 2,X"
+    "STA STACKBASE + 4,X"
+    "INX"
+    "INX"
+    "STX SP16"
+    "RTS"
+]]
+
+; Reset the context stack pointer: CTX_SP16 = $FF. Called
+; by the program init.
+'CTX_INITSTACK :[ naked asm [
+    "; out:"
+    "LDX #$FF"
+    "STX CTX_SP16"
+    "RTS"
+]]
+
+; Clear the screen and home the cursor (CURX, CURY,
+; CURSOR). Called by the program init and by EMIT.
+'CLS :[ naked asm [
+    "; out:"
+    "LDX #4"
+    "STX CURSOR+1"
+    "LDX #0"
+    "STX CURX"
+    "STX CURY"
+    "STX CURSOR"
+    "LDA #$20"
+    "LOOP_CLS:"
+    "STA $0400,X"
+    "STA $04FA,X"
+    "STA $05F4,X"
+    "STA $06EE,X"
+    "INX"
+    "CPX #$FA"
+    "BNE LOOP_CLS"
+    "RTS"
+]]
+
+; Convert STACKACCESS to packed BCD in BCD (3 bytes, 5
+; digits), destroying STACKACCESS. PRINT_INT and NUM2STR
+; read BCD after calling this.
+'BINBCD16 :[ naked asm [
+    "; out:"
+    "SED"
+    "LDA #0"
+    "STA BCD + 0"
+    "STA BCD + 1"
+    "STA BCD + 2"
+    "LDX #16"
+    "CNVBIT: ASL STACKACCESS + 0"
+    "ROL STACKACCESS + 1"
+    "LDA BCD + 0"
+    "ADC BCD + 0"
+    "STA BCD + 0"
+    "LDA BCD + 1"
+    "ADC BCD + 1"
+    "STA BCD + 1"
+    "LDA BCD + 2"
+    "ADC BCD + 2"
+    "STA BCD + 2"
+    "DEX"
+    "BNE CNVBIT"
+    "CLD"
+    "RTS"
+    "BCD DS 3"
+]]
+
+; Pop a bool, push the string pair (length, address) of
+; "Y" or "N" built on the heap; HEAPTOP advances by 1.
+'BOOL2STR :[ naked asm [
+    "; out:"
+    "JSR POP16"
+    "LDA STACKACCESS"
+    "BNE B2S_true"
+    "LDA #78 ; 'N'"
+    "JMP B2S_memo"
+    "B2S_true:"
+    "LDA #89 ; 'Y'"
+    "B2S_memo:"
+    "LDY #0"
+    "STA (HEAPTOP),Y"
+    "LDA #1"
+    "STA STACKACCESS"
+    "LDA #0"
+    "STA STACKACCESS+1"
+    "JSR PUSH16"
+    "CLC"
+    "LDA HEAPTOP"
+    "STA STACKACCESS"
+    "ADC #1"
+    "STA HEAPTOP"
+    "LDA HEAPTOP+1"
+    "STA STACKACCESS+1"
+    "ADC #0"
+    "STA HEAPTOP+1"
+    "JSR PUSH16"
+    "RTS"
+]]
+
+; Pop a number, push the string pair (length, address) of
+; its decimal form built on the heap, through BINBCD16 and
+; COPYMEM2; HEAPTOP advances past the digits.
+'NUM2STR :[ naked asm [
+    "; out:"
+    "JSR POP16"
+    "LDY #0"
+    "JSR BINBCD16"
+    "LDA BCD+2"
+    "AND #$0F"
+    "BEQ N2S_DIGIT2"
+    "CLC"
+    "ADC #$30"
+    "STA ASCIIBCD,Y"
+    "INY"
+    "N2S_DIGIT2:"
+    "LDA BCD+1"
+    "LSR"
+    "LSR"
+    "LSR"
+    "LSR"
+    "BNE N2S_DO_DIGIT_2"
+    "CPY #00"
+    "BEQ N2S_DIGIT_3"
+    "N2S_DO_DIGIT_2:"
+    "CLC"
+    "ADC #$30"
+    "STA ASCIIBCD,Y"
+    "INY"
+    "N2S_DIGIT_3:"
+    "LDA BCD+1"
+    "AND #$0F"
+    "BNE N2S_DO_DIGIT_3"
+    "CPY #00"
+    "BEQ N2S_DIGIT_4"
+    "N2S_DO_DIGIT_3:"
+    "CLC"
+    "ADC #$30"
+    "STA ASCIIBCD,Y"
+    "INY"
+    "N2S_DIGIT_4:"
+    "LDA BCD+0"
+    "LSR"
+    "LSR"
+    "LSR"
+    "LSR"
+    "BNE N2S_DO_DIGIT_4"
+    "CPY #00"
+    "BEQ N2S_DIGIT_5"
+    "N2S_DO_DIGIT_4:"
+    "CLC"
+    "ADC #$30"
+    "STA ASCIIBCD,Y"
+    "INY"
+    "N2S_DIGIT_5:"
+    "LDA BCD+0"
+    "AND #$0F"
+    "CLC"
+    "ADC #$30"
+    "STA ASCIIBCD,Y"
+    "INY"
+    "STY STACKACCESS"
+    "LDA #0"
+    "STA STACKACCESS+1"
+    "JSR PUSH16"
+    "LDA #<ASCIIBCD"
+    "STA AUX"
+    "LDA #>ASCIIBCD"
+    "STA AUX + 1"
+    "STY LEN"
+    "LDA #0"
+    "STA LEN + 1"
+    "LDA HEAPTOP"
+    "STA STACKACCESS"
+    "LDA HEAPTOP + 1"
+    "STA STACKACCESS+1"
+    "JSR PUSH16"
+    "CLC"
+    "TYA"
+    "ADC HEAPTOP"
+    "STA HEAPTOP"
+    "LDA HEAPTOP+1"
+    "ADC #0"
+    "STA HEAPTOP+1"
+    "JSR COPYMEM2"
+    "RTS"
+    "ASCIIBCD DS 6"
+]]
+
+; Multiply the top two data stack values (unsigned, modulo
+; 65536): the product replaces the deeper one, the top is
+; popped. AUXMUL is the multiplicand scratch.
+'MUL16 :[ naked asm [
+    "; out:"
+    "LDX SP16"
+    "LDA STACKBASE + 3,X"
+    "STA AUXMUL"
+    "LDA STACKBASE + 4,X"
+    "STA AUXMUL + 1"
+    "PHA"
+    "LDA #0"
+    "STA STACKBASE + 3,X"
+    "STA STACKBASE + 4,X"
+    "PLA"
+    "LDY #$10"
+    "shift_loop:"
+    "ASL STACKBASE + 3,X"
+    "ROL STACKBASE + 4,X"
+    "ROL STACKBASE + 1,X"
+    "ROL STACKBASE + 2,X"
+    "BCC skip_add"
+    "CLC"
+    "LDA AUXMUL"
+    "ADC STACKBASE + 3,X"
+    "STA STACKBASE + 3,X"
+    "LDA AUXMUL + 1"
+    "ADC STACKBASE + 4,X"
+    "STA STACKBASE + 4,X"
+    "LDA #0"
+    "ADC STACKBASE + 1,X"
+    "STA STACKBASE + 1,X"
+    "skip_add:"
+    "DEY"
+    "BNE shift_loop"
+    "INX"
+    "INX"
+    "STX SP16"
+    "RTS"
+    "AUXMUL DS 2"
+]]
+
+; Divide the deeper data stack value by the top one
+; (unsigned; division by zero gives quotient 65535 and the
+; dividend as remainder, the language semantics): the
+; quotient replaces the dividend, the remainder replaces
+; the divisor, stack depth unchanged.
+'DIV16WITHMOD :[ naked asm [
+    "; out:"
+    "LDX SP16"
+    "DEX"
+    "DEX"
+    "LDA #0"
+    "STA STACKBASE + 1,X"
+    "STA STACKBASE + 2,X"
+    "LDY #16"
+    "DIV16WITHMOD_DIVLOOP:"
+    "ASL STACKBASE + 5,X"
+    "ROL STACKBASE + 6,X"
+    "ROL STACKBASE + 1,X"
+    "ROL STACKBASE + 2,X"
+    "LDA STACKBASE + 1,X"
+    "SEC"
+    "SBC STACKBASE + 3,X"
+    "STA SAVE_Y"
+    "LDA STACKBASE + 2,X"
+    "SBC STACKBASE + 4,X"
+    "BCC DIV16WITHMOD_SKIP"
+    "STA STACKBASE + 2,X"
+    "LDA SAVE_Y"
+    "STA STACKBASE + 1,X"
+    "INC STACKBASE + 5,X"
+    "DIV16WITHMOD_SKIP:"
+    "DEY"
+    "BNE DIV16WITHMOD_DIVLOOP"
+    "LDA STACKBASE + 1,X"
+    "STA STACKBASE + 3,X"
+    "LDA STACKBASE + 2,X"
+    "STA STACKBASE + 4,X"
+    "INX"
+    "INX"
+    "RTS"
+]]
+
+; Quotient of the deeper data stack value divided by the
+; top one, through DIV16WITHMOD; the remainder is dropped.
+'DIV16 :[ naked asm [
+    "; out:"
+    "JSR DIV16WITHMOD"
+    "LDX SP16"
+    "INX"
+    "INX"
+    "STX SP16"
+    "RTS"
+]]
+
+; Remainder of the deeper data stack value divided by the
+; top one, through DIV16WITHMOD; the quotient is dropped.
+'MOD16 :[ naked asm [
+    "; out:"
+    "JSR DIV16WITHMOD"
+    "LDX SP16"
+    "LDA STACKBASE + 1,X"
+    "STA STACKBASE + 3,X"
+    "LDA STACKBASE + 2,X"
+    "STA STACKBASE + 4,X"
+    "INX"
+    "INX"
+    "STX SP16"
+    "RTS"
+]]
+
+; Append the low byte of STACKACCESS at HEAPTOP and
+; advance HEAPTOP by 1. AUX holds the old HEAPTOP.
+'PUSHHEAP8 :[ naked asm [
+    "; out:"
+    "LDA HEAPTOP"
+    "STA AUX"
+    "LDA HEAPTOP+1"
+    "STA AUX+1"
+    "LDY #0"
+    "LDA STACKACCESS"
+    "STA (AUX),Y"
+    "INC HEAPTOP"
+    "BNE PUSHHEAP8_NO_CARRY"
+    "INC HEAPTOP+1"
+    "PUSHHEAP8_NO_CARRY:"
+    "RTS"
+]]
+
+; Append STACKACCESS at HEAPTOP and advance HEAPTOP by 2.
+; AUX holds the old HEAPTOP.
+'PUSHHEAP16 :[ naked asm [
+    "; out:"
+    "LDA HEAPTOP"
+    "STA AUX"
+    "LDA HEAPTOP+1"
+    "STA AUX+1"
+    "LDY #0"
+    "LDA STACKACCESS"
+    "STA (AUX),Y"
+    "INY"
+    "LDA STACKACCESS+1"
+    "STA (AUX),Y"
+    "CLC"
+    "LDA HEAPTOP"
+    "ADC #02"
+    "STA HEAPTOP"
+    "LDA HEAPTOP+1"
+    "ADC #0"
+    "STA HEAPTOP+1"
+    "RTS"
+]]
 
 ; Print the string pair (address, length) pushed on the
 ; Cazzillo data stack, popping it. Each character goes
@@ -313,4 +795,3 @@
     "STA 2023"
     "RTS"
 ]]
-

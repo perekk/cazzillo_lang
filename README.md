@@ -95,11 +95,13 @@ print 4 fatt
 A definition can also be a naked asm function, with the `naked` directive
 next to the other definition directives. The name is the emitted label, the
 body is emitted once, a call is a plain `JSR`, and a naked body is emitted
-only when the generated code calls its label — the C64 print runtime
-(`EMIT`, `SCROLL_UP`, `PRINT_INT`, `PRINT_STRING` in
-`lib/runtime.cazz`) is built this way, so a program that never prints does
-not carry it. Input parameters use the classic declaration syntax; the
-result type uses the asm comment syntax, absent meaning void. No prologue
+only when the generated code calls its label — the whole C64 runtime
+(print, stack and arithmetic routines, heap helpers, in
+`lib/runtime.cazz`) is built this way, so a program carries exactly the
+routines it uses: one that never prints carries no print bytes, one that
+never divides carries no division. Input parameters use the classic
+declaration syntax; the result type uses the asm comment syntax, absent
+meaning void. No prologue
 or parameter copies are generated: arguments arrive on the data stack and
 the body owns its convention. `naked` composes with `infix`, `postfix` and
 `priority`, so a naked function can be an operator (its name still has to
