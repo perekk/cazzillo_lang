@@ -20967,6 +20967,46 @@ function zpBranchBackProvable(segment: Assembly,
     return bound !== undefined && bound + tailBytes <= 128;
 }
 
+// Direct branch to the far label at the end of a condition
+// test, replacing the branch-over-JMP tail every condition
+// form now emits (subtraction compare, equality, impure
+// boolean, and the final segment of and/or): when the asm
+// between the test and the far label provably fits the 6502
+// branch range, inverting the branch and dropping the JMP
+// saves 1 cycle on the fallthrough outcome (branch not taken
+// instead of taken over the JMP) and 2 on the far outcome
+// (branch taken instead of branch not taken plus JMP). The
+// rewrite matches only that exact generated tail; anything
+// else, or an unprovable bound, keeps the original form.
+const ZP_INVERTED_BRANCH: Record<string, string> = {
+    BCC: "BCS", BCS: "BCC", BEQ: "BNE", BNE: "BEQ",
+    BPL: "BMI", BMI: "BPL", BVC: "BVS", BVS: "BVC",
+};
+function zpDirectFarBranchAsm(conditionAsm: Assembly,
+    followingAsm: Assembly): Assembly {
+    const bound = zpAsmUpperBoundBytes(followingAsm);
+    if (bound === undefined || bound > 127) return conditionAsm;
+    const tail = conditionAsm.slice(-3).map((line) => line.trim());
+    const branch = tail[0]?.match(/^(BCC|BCS|BEQ|BNE|BPL|BMI|BVC|BVS)\s+(\S+)$/);
+    const jump = tail[1]?.match(/^JMP\s+(\S+)$/);
+    if (branch === null || branch === undefined
+        || jump === null || jump === undefined
+        || tail[2] !== `${branch[2]}:`) return conditionAsm;
+    // The skip label must be referenced only by the tail
+    // branch: the equality form with the false outcome
+    // falling through branches to it from the high-byte test
+    // too, and removing its definition would leave that
+    // branch unresolved.
+    const skipRefs = conditionAsm.filter((line) =>
+        line.includes(branch[2])).length;
+    if (skipRefs !== 2) return conditionAsm;
+    return [
+        ...conditionAsm.slice(0, -3),
+        `; zp: direct branch to far label (following segment at most ${bound} bytes)`,
+        `${ZP_INVERTED_BRANCH[branch[1]]} ${jump[1]}`,
+    ];
+}
+
 // Whether an asm fragment can clobber X: an X mnemonic, an
 // ,X addressing mode, or a call (runtime routines are not
 // X-preserving by contract here). Comments are stripped;
@@ -21986,10 +22026,15 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
     const csePlan = zpMultCseAnalyseConditionBody(condition, ast.childs[1]);
     if (csePlan !== undefined) zpMultCseRegister(csePlan);
     if (ast.type === "while") ret.push(`${start}:`);
-    ret.push(...compileZpBoolBranch(condition, body, end));
+    const conditionAsm = compileZpBoolBranch(condition, body, end);
+    const bodyAsm = compile(vocabulary, ast.childs[1], target);
     ret.push(
+        ...zpDirectFarBranchAsm(conditionAsm, [
+            ...bodyAsm,
+            ...(ast.type === "while" ? [`JMP ${start}`] : []),
+        ]),
         `${body}:`,
-        ...compile(vocabulary, ast.childs[1], target),
+        ...bodyAsm,
     );
     if (csePlan !== undefined) zpMultCseUnregister(csePlan);
     if (ast.type === "while") ret.push(`JMP ${start}`);

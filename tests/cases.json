@@ -1103,5 +1103,17 @@
     "source": "examples/155_C64_zp_compare_branch.cazz",
     "zpRegisters": false,
     "expectScreen": ["111", "222", "222", "333", "444", "555", "666", "110001010011", "777", "777", "888", "109", "7", "20", "DONE"]
+    },
+  {
+    "name": "156-zp-direct-far-branch",
+    "source": "examples/156_C64_zp_direct_far_branch.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["679 101", "679", "2 9", "45", "408 51", "60", "7", "DONE"]
+  },
+  {
+    "name": "156-classic-stack-direct-far-branch",
+    "source": "examples/156_C64_zp_direct_far_branch.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["679 101", "679", "2 9", "45", "408 51", "60", "7", "DONE"]
   }
 ]
