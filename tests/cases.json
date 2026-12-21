@@ -539,5 +539,17 @@
     "source": "examples/108_C64_zp_acc_at.cazz",
     "zpRegisters": false,
     "expectScreen": ["11", "44", "27", "106", "4"]
+  },
+  {
+    "name": "109-zp-foreach-fast",
+    "source": "examples/109_C64_zp_foreach_fast.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200", "600", "440", "100", "4", "179", "179"]
+  },
+  {
+    "name": "109-classic-stack-foreach-fast",
+    "source": "examples/109_C64_zp_foreach_fast.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200", "600", "440", "100", "4", "179", "179"]
   }
 ]

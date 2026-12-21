@@ -16799,6 +16799,143 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
 // across the body, so return inside the body needs no cleanup.
 let foreachLabelIndex = 0;
 
+// foreach fast path under --zp-registers: the sequential cursor
+// lives in a reserved ZPC pointer slot instead of the hidden
+// fixed slot, so the element copy is LDA (ZPCn),Y with no TOS
+// reload and the advance is INC ZPCn. The end pointer stays in
+// its hidden slot and is compared against the cursor each
+// iteration. The slot is reserved while the body compiles, so
+// a nested while/foreach LICM allocates the following slots;
+// a body with a call, print or inline asm keeps the classic
+// cursor, because the callee/runtime may claim ZPC0 itself.
+// Snapshot semantics are unchanged: cursor and end are taken
+// once at entry, change to a future element is seen, and
+// reassigning the iterable variable cannot move the scan.
+function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
+    const info = ast.foreachInfo!;
+    const iterable = ast.childs[0];
+    const body = ast.childs[3];
+    if (iterable.type !== "word" || info.iterableType === "string") return undefined;
+    if (info.elementType !== "byte" && info.elementType !== "number") return undefined;
+    if (zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) return undefined;
+    let forbidden = false;
+    const scan = (token: Token) => {
+        if (token.type === "asm" || token.type === "ref_block"
+            || token.type === "print" || token.type === "prin") forbidden = true;
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && !def.isMacro) forbidden = true;
+        }
+        for (const child of token.childs) scan(child);
+    };
+    scan(body);
+    if (forbidden) return undefined;
+    const varDef = getWordDefinition(iterable.context, iterable.txt);
+    if (varDef === undefined || varDef.type !== "value" || varDef.address < 0) return undefined;
+    const slot = varDef.address;
+    const end = foreachHiddenDef(ast, info.endName).address;
+    const hiddenIndex = foreachHiddenDef(ast, info.hiddenIndexName).address;
+    const indexDef = foreachBinderDef(ast, info.indexName);
+    const valueDef = foreachBinderDef(ast, info.valueName);
+    const elementSize = foreachElementSize(ast, info);
+    const pointer = `ZPC${zpBaseCacheSlotsUsed}`;
+    const id = foreachLabelIndex++;
+    const start = `foreach_start_${id}`;
+    const bodyLabel = `foreach_body_${id}`;
+    const trampoline = `foreach_done_${id}`;
+    const endLabel = `foreach_end_${id}`;
+    const ret: Assembly = [
+        `; foreach ${iterable.sourceTxt} ${info.indexName ?? "_"} ${info.valueName}: zp cursor in ${pointer}`,
+        `LDA ${slot}`,
+        `STA ${pointer}`,
+        `LDA ${slot + 1}`,
+        `STA ${pointer}+1`,
+        `LDA ${slot + 2}`,
+        `STA ${end}`,
+        `LDA ${slot + 3}`,
+        `STA ${end + 1}`,
+    ];
+    for (let i = 0; i < Math.log2(elementSize); i++) {
+        ret.push(`ASL ${end}`, `ROL ${end + 1}`);
+    }
+    ret.push(
+        "CLC",
+        `LDA ${pointer}`,
+        `ADC ${end}`,
+        `STA ${end}`,
+        `LDA ${pointer}+1`,
+        `ADC ${end + 1}`,
+        `STA ${end + 1}`,
+    );
+    if (indexDef !== undefined) {
+        ret.push("LDA #0", `STA ${hiddenIndex}`, `STA ${hiddenIndex + 1}`);
+    }
+    ret.push(
+        `${start}:`,
+        `LDA ${pointer}+1`,
+        `CMP ${end + 1}`,
+        `BCC ${bodyLabel}`,
+        `BNE ${trampoline}`,
+        `LDA ${pointer}`,
+        `CMP ${end}`,
+        `BCC ${bodyLabel}`,
+        `${trampoline}:`,
+        `JMP ${endLabel}`,
+        `${bodyLabel}:`,
+    );
+    if (indexDef !== undefined) {
+        ret.push(
+            `LDA ${hiddenIndex}`,
+            `STA ${indexDef.address}`,
+            `LDA ${hiddenIndex + 1}`,
+            `STA ${indexDef.address + 1}`,
+        );
+    }
+    if (valueDef !== undefined) {
+        for (let offset = 0; offset < elementSize; offset++) {
+            ret.push(
+                `LDY #${offset}`,
+                `LDA (${pointer}),Y`,
+                `STA ${valueDef.address + offset}`,
+            );
+        }
+    }
+    zpBaseCacheSlotsUsed++;
+    ret.push(...compile(vocabulary, body, target));
+    zpBaseCacheSlotsUsed--;
+    if (elementSize === 1) {
+        const advanceDone = `foreach_advance_${id}`;
+        ret.push(
+            `INC ${pointer}`,
+            `BNE ${advanceDone}`,
+            `INC ${pointer}+1`,
+            `${advanceDone}:`,
+        );
+    } else {
+        const advanceDone = `foreach_advance_${id}`;
+        ret.push(
+            "CLC",
+            `LDA ${pointer}`,
+            `ADC #${elementSize}`,
+            `STA ${pointer}`,
+            `BCC ${advanceDone}`,
+            `INC ${pointer}+1`,
+            `${advanceDone}:`,
+        );
+    }
+    if (indexDef !== undefined) {
+        const indexDone = `foreach_index_${id}`;
+        ret.push(
+            `INC ${hiddenIndex}`,
+            `BNE ${indexDone}`,
+            `INC ${hiddenIndex + 1}`,
+            `${indexDone}:`,
+        );
+    }
+    ret.push(`JMP ${start}`, `${endLabel}:`);
+    return ret;
+}
+
 function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (target !== "c64") {
         logError(ast.loc, `foreach is not implemented for target '${target}' yet`);
@@ -16808,6 +16945,10 @@ function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Ass
     if (info === undefined) {
         logError(ast.loc, `foreach was not preprocessed, compiler error`);
         exit();
+    }
+    if (zpRegistersEnabled) {
+        const fast = compileForeachZpFast(vocabulary, ast, target);
+        if (fast !== undefined) return fast;
     }
     const iterable = ast.childs[0];
     const body = ast.childs[3];
