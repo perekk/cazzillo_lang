@@ -599,5 +599,17 @@
     "source": "examples/113_C64_zp_seq_ptr.cazz",
     "zpRegisters": false,
     "expectScreen": ["9", "16394", "65", "16391", "17000", "3", "10", "16392", "3", "8", "17417", "52", "0", "5", "16390", "66", "16392", "67", "16389", "68", "16392", "69", "16389", "5"]
+  },
+  {
+    "name": "114-zp-licm-number",
+    "source": "examples/114_C64_zp_licm_number.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["7770", "1381", "1384", "1393", "8835", "0", "8", "9", "10", "3578", "4"]
+  },
+  {
+    "name": "114-classic-stack-licm-number",
+    "source": "examples/114_C64_zp_licm_number.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["7770", "1381", "1384", "1393", "8835", "0", "8", "9", "10", "3578", "4"]
   }
 ]
