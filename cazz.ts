@@ -361,7 +361,7 @@ function verboseLogging(): boolean {
 //const CTX_PAGE = 159; // 9F00 - 9FFF last page of basic
 
 type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print" | "prin" | "emit" | "not" |
-    "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
+    "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
@@ -4301,6 +4301,172 @@ function getAsmSignature(token: Token, asmToken?: Token): { ins: ValueType[], ou
     return { ins: ["addr", ...(asmToken?.asmIns ?? [])], out };
 }
 
+
+// --- Bitwise operator words ---
+// band/bor/bxor/bnot/shl/shr are vocabulary primitives like
+// + and -, not macros: they are arithmetic operators, usable
+// without an include, and the primitive form gives one place
+// for the type rules. Byte op Byte is Byte wrapping modulo
+// 256; Number op Number is Number at the target width; a
+// mixed Byte/Number pair widens the Byte and yields Number.
+// A shift keeps the left operand type (the count type does
+// not widen the result), bnot keeps the operand type, and a
+// shift count at or past the width yields 0 everywhere:
+// simulator, macro folding and both code paths agree, like
+// the defined division by zero.
+function bitwiseOperandTypes(token: Token): [ValueType, ValueType] {
+    console.assert(token.childs.length === 2, `The childs of a ${token.txt} operand should be 2, compiler error`);
+    if (token.type === "band" || token.type === "bor" || token.type === "bxor") {
+        adaptByteLiteralOperands(token);
+    }
+    const type1 = getReturnTypeOfAWord(token.childs[0]);
+    const type2 = getReturnTypeOfAWord(token.childs[1]);
+    if (!((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number"))) {
+        logError(token.loc, `'${token.txt}' expects Byte or Number operands, got ${humanReadableType(type1)} and ${humanReadableType(type2)}`);
+        exit();
+    }
+    return [type1, type2];
+}
+
+function bitwiseOutType(token: Token): ValueType {
+    const [type1, type2] = bitwiseOperandTypes(token);
+    if (token.type === "shl" || token.type === "shr") return type1;
+    return type1 === "byte" && type2 === "byte" ? "byte" : "number";
+}
+
+function bnotOperandType(token: Token): ValueType {
+    console.assert(token.childs.length === 1, "The childs of a bnot operand should be 1, compiler error");
+    const type = getReturnTypeOfAWord(token.childs[0]);
+    if (type !== "byte" && type !== "number") {
+        logError(token.loc, `'bnot' expects a Byte or Number operand, got ${humanReadableType(type)}`);
+        exit();
+    }
+    return type;
+}
+
+function bitwiseSimValue(type: TokenType, a: number, b: number, outType: ValueType): number {
+    const width = outType === "byte" ? 8 : targetNumberWidth;
+    const mask = outType === "byte" ? 255n : numberMask();
+    const x = BigInt(Math.trunc(a)) & mask;
+    const y = BigInt(Math.trunc(b));
+    let result: bigint;
+    switch (type) {
+        case "band": result = x & (y & mask); break;
+        case "bor": result = x | (y & mask); break;
+        case "bxor": result = x ^ (y & mask); break;
+        case "shl": result = y >= BigInt(width) ? 0n : x << y; break;
+        case "shr": result = y >= BigInt(width) ? 0n : x >> y; break;
+        default: result = 0n;
+    }
+    return Number(result & mask);
+}
+
+function bitwiseClassicAsm(token: Token): Assembly {
+    const outType = bitwiseOutType(token);
+    const width = outType === "byte" ? 8 : 16;
+    if (token.type === "band" || token.type === "bor" || token.type === "bxor") {
+        const op = token.type === "band" ? "AND" : token.type === "bor" ? "ORA" : "EOR";
+        return [
+            "LDX SP16",
+            `; ${token.txt} top two stack values, result replaces the deeper one`,
+            "LDA STACKBASE + 3,X",
+            `${op} STACKBASE + 1,X`,
+            "STA STACKBASE + 3,X",
+            ...(outType === "number"
+                ? ["LDA STACKBASE + 4,X", `${op} STACKBASE + 2,X`, "STA STACKBASE + 4,X"]
+                : ["LDA #0", "STA STACKBASE + 4,X"]),
+            "INX",
+            "INX",
+            "STX SP16",
+        ];
+    }
+    // Shifts: count is the stack top, value below it. A count
+    // at or past the width (high byte set, or low byte >=
+    // width) yields 0 without looping; otherwise Y counts
+    // the single-bit shifts down.
+    const shiftAsm = token.type === "shl"
+        ? (outType === "byte"
+            ? ["ASL STACKBASE + 3,X"]
+            : ["ASL STACKBASE + 3,X", "ROL STACKBASE + 4,X"])
+        : (outType === "byte"
+            ? ["LSR STACKBASE + 3,X"]
+            : ["LSR STACKBASE + 4,X", "ROR STACKBASE + 3,X"]);
+    return [
+        "LDX SP16",
+        `; ${token.txt} deeper stack value by the count on top, count >= ${width} yields 0`,
+        "LDA STACKBASE + 2,X",
+        "BNE bit_zero_@",
+        "LDA STACKBASE + 1,X",
+        `CMP #${width}`,
+        "BCS bit_zero_@",
+        "TAY",
+        "BEQ bit_done_@",
+        "bit_loop_@:",
+        ...shiftAsm,
+        "DEY",
+        "BNE bit_loop_@",
+        "JMP bit_done_@",
+        "bit_zero_@:",
+        "LDA #0",
+        "STA STACKBASE + 3,X",
+        "STA STACKBASE + 4,X",
+        "bit_done_@:",
+        ...(outType === "byte" ? ["LDA #0", "STA STACKBASE + 4,X"] : []),
+        "INX",
+        "INX",
+        "STX SP16",
+    ];
+}
+
+function bitwiseFreeBsdAsm(token: Token): Assembly {
+    const outType = bitwiseOutType(token);
+    const width = outType === "byte" ? 8 : 64;
+    const maskByte = outType === "byte" ? ["and rax, 0xff"] : [];
+    if (token.type === "band" || token.type === "bor" || token.type === "bxor") {
+        const op = token.type === "band" ? "and" : token.type === "bor" ? "or" : "xor";
+        return ["pop rcx", "pop rax", `${op} rax, rcx`, ...maskByte, "push rax"];
+    }
+    const op = token.type === "shl" ? "shl" : "shr";
+    return [
+        "pop rcx",
+        "pop rax",
+        `cmp rcx, ${width}`,
+        "jb .bit_shift_@",
+        "xor rax, rax",
+        "jmp .bit_done_@",
+        ".bit_shift_@:",
+        `${op} rax, cl`,
+        ...maskByte,
+        ".bit_done_@:",
+        "push rax",
+    ];
+}
+
+function bitwiseInstruction(txt: string, priority: number): Instruction {
+    return {
+        txt,
+        expectedArity: 2,
+        expectedArityOut: 1,
+        grabFromStack: false,
+        position: "infix",
+        priority,
+        userFunction: false,
+        ins: token => bitwiseOperandTypes(token),
+        out: token => bitwiseOutType(token),
+        sim: (simEnv, token) => {
+            const b = stackPop(simEnv);
+            const a = stackPop(simEnv);
+            simEnv.dataStack.push(bitwiseSimValue(token.type, a, b, getReturnTypeOfAWord(token)));
+        },
+        generateAsm: (token, target) => {
+            if (target === "c64") return bitwiseClassicAsm(token);
+            if (target === "freebsd") return bitwiseFreeBsdAsm(token);
+            console.log(`target system '${target}' unknown`);
+            exit();
+        }
+    };
+}
+
 function createVocabulary(): Vocabulary {
     const voc: Vocabulary = {
         "literal": {
@@ -5080,6 +5246,53 @@ function createVocabulary(): Vocabulary {
                         logError(token.loc, `'not' operator is not implemented for ${humanReadableType(valueType)}`);
                         exit();
                     }
+                }
+                console.log(`target system '${target}' unknown`);
+                exit();
+            }
+        },
+        "band": bitwiseInstruction("band", 75),
+        "bor": bitwiseInstruction("bor", 73),
+        "bxor": bitwiseInstruction("bxor", 74),
+        "shl": bitwiseInstruction("shl", 76),
+        "shr": bitwiseInstruction("shr", 76),
+        "bnot": {
+            txt: "bnot",
+            expectedArity: 1,
+            expectedArityOut: 1,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 100,
+            userFunction: false,
+            ins: token => [bnotOperandType(token)],
+            out: token => bnotOperandType(token),
+            sim: (simEnv, token) => {
+                const outType = getReturnTypeOfAWord(token);
+                const mask = outType === "byte" ? 255n : numberMask();
+                const value = BigInt(Math.trunc(stackPop(simEnv))) & mask;
+                simEnv.dataStack.push(Number((~value) & mask));
+            },
+            generateAsm: (token, target) => {
+                const outType = bnotOperandType(token);
+                if (target === "c64") {
+                    return [
+                        "LDX SP16",
+                        "; bnot stack top at the operand width",
+                        "LDA STACKBASE + 1,X",
+                        "EOR #$FF",
+                        "STA STACKBASE + 1,X",
+                        ...(outType === "number"
+                            ? ["LDA STACKBASE + 2,X", "EOR #$FF", "STA STACKBASE + 2,X"]
+                            : ["LDA #0", "STA STACKBASE + 2,X"]),
+                    ];
+                }
+                if (target === "freebsd") {
+                    return [
+                        "pop rax",
+                        "not rax",
+                        ...(outType === "byte" ? ["and rax, 0xff"] : []),
+                        "push rax",
+                    ];
                 }
                 console.log(`target system '${target}' unknown`);
                 exit();
@@ -12216,6 +12429,12 @@ function isPureExpression(token: Token): boolean {
         case "mult":
         case "div":
         case "mod":
+        case "band":
+        case "bor":
+        case "bxor":
+        case "bnot":
+        case "shl":
+        case "shr":
         case "lt":
         case "lteq":
         case "eq":
@@ -12479,6 +12698,76 @@ function optimize(token: Token) {
                 } else if (a === 0n && isNumericType(unwrapGroup(right).out) && isPureExpression(right)) {
                     foldToLiteral(token, "0", outType);
                 }
+            }
+            break;
+        }
+        case "band":
+        case "bor":
+        case "bxor":
+        case "shl":
+        case "shr": {
+            const a = numericLiteralValue(token.childs[0]);
+            const b = numericLiteralValue(token.childs[1]);
+            const outType = token.out === "byte" ? "byte" : "number";
+            const mask = outType === "byte" ? 255n : numberMask();
+            const width = outType === "byte" ? 8n : BigInt(targetNumberWidth);
+            if (a !== undefined && b !== undefined) {
+                let result = 0n;
+                switch (token.type) {
+                    case "band": result = a & b; break;
+                    case "bor": result = a | b; break;
+                    case "bxor": result = a ^ b; break;
+                    case "shl": result = b >= width ? 0n : a << b; break;
+                    case "shr": result = b >= width ? 0n : a >> b; break;
+                }
+                foldToLiteral(token, String(result & mask), outType);
+                break;
+            }
+            const [left, right] = token.childs;
+            const leftType = unwrapGroup(left).out;
+            const rightType = unwrapGroup(right).out;
+            if (token.type === "shl" || token.type === "shr") {
+                // Shift by 0 is the identity at the left type;
+                // a literal count at or past the width is the
+                // defined 0, discarding a pure left operand.
+                if (b === 0n && token.out === leftType && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (b !== undefined && b >= width
+                    && isNumericType(leftType) && isPureExpression(left)) {
+                    foldToLiteral(token, "0", outType);
+                }
+            } else if (token.type === "band") {
+                // x band 0 is 0 (pure x discarded); x band
+                // all-ones is x widened, kept only when the
+                // result type already is the kept type.
+                if ((a === 0n && isPureExpression(right)) || (b === 0n && isPureExpression(left))) {
+                    foldToLiteral(token, "0", outType);
+                } else if (b === mask && token.out === leftType && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (a === mask && token.out === rightType && isNumericType(token.out)) {
+                    becomeOperand(token, right);
+                }
+            } else {
+                // bor/bxor with 0 is the other operand widened;
+                // keep it only at its own type. bor with
+                // all-ones is all-ones, discarding a pure side.
+                if (b === 0n && token.out === leftType && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (a === 0n && token.out === rightType && isNumericType(token.out)) {
+                    becomeOperand(token, right);
+                } else if (token.type === "bor"
+                    && ((a === mask && isPureExpression(right)) || (b === mask && isPureExpression(left)))) {
+                    foldToLiteral(token, String(mask), outType);
+                }
+            }
+            break;
+        }
+        case "bnot": {
+            const a = numericLiteralValue(token.childs[0]);
+            if (a !== undefined) {
+                const outType = token.out === "byte" ? "byte" : "number";
+                const mask = outType === "byte" ? 255n : numberMask();
+                foldToLiteral(token, String((~a) & mask), outType);
             }
             break;
         }

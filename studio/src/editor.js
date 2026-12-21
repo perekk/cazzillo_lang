@@ -35,7 +35,7 @@ const KEYWORDS = new Set([
 ]);
 const BUILTINS = new Set([
     "print", "prin", "emit", "poke", "peek", "inc", "dec", "stack",
-    "drop", "nl", "and", "or", "not",
+    "drop", "nl", "and", "or", "not", "band", "bor", "bxor", "bnot", "shl", "shr",
 ]);
 const TYPES = new Set(["Number", "Byte", "Bool", "String", "Addr", "Word", "any"]);
 const WORD = "[A-Za-z_][A-Za-z0-9_?!<>=-]*";

@@ -202,6 +202,25 @@ KERNAL workspace is allowed and is the program's responsibility: it is
 how a program coexists with other zero-page code, or claims tape/serial
 areas it does not use.
 
+Bitwise operators are words, distinct from the logical `and`/`or`/`!`:
+`band`, `bor` and `bxor` are infix, `bnot` is prefix, and `shl`/`shr`
+shift by the count on the right. Byte op Byte is a Byte wrapping modulo
+256, Number op Number is a Number at the target width, and a mixed
+Byte/Number pair widens the Byte and yields a Number; a shift keeps the
+left operand type, `bnot` keeps the operand type, and a shift count at
+or past the width yields 0, defined in the simulator, in macro folding
+and at runtime alike. Priorities: `*`/`/`/`%` 90, `+`/`-` 80,
+`shl`/`shr` 76, `band` 75, `bxor` 74, `bor` 73, comparisons 70, `and`
+60, `or` 50, so `1 + 2 shl 3` is `(1 + 2) shl 3` and
+`crc band 255 = 52` groups as `(crc band 255) = 52`.
+
+```cazzillo
+'crc 65535
+crc: crc bxor 65
+crc: [crc shr 1] bxor 40961
+print crc band 255
+```
+
 Structs are defined and instantiated with named components, in any order:
 
 ```cazzillo
