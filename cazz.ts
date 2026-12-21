@@ -185,7 +185,7 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
     "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
-    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "group"
+    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "group"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
 
@@ -322,11 +322,24 @@ type Token = {
     // inline asm); the type token itself is consumed and
     // never grouped. Undefined means void.
     asmOut?: ValueType,
+    // Marks the group token holding the grouped body of a
+    // naked definition's sim '[ ... ] clause. The body is
+    // analysed and typechecked at registration and executed
+    // by the simulator as the function body; code generation
+    // never emits it, so the allocation, DCE and zp
+    // analyses skip the subtree (the optimize() passes do
+    // traverse it, so constant propagation reaches it).
+    simBody?: boolean,
 };
 
 type VarDefinitionBase = {
     priority: number,
     reference: Token[],
+    // A definition that only exists for the simulator: a
+    // local declared inside a naked definition's sim body.
+    // It keeps its registry entry (the simulator resolves
+    // it) but gets no codegen address and no DCE removal.
+    simOnly?: boolean,
     global: boolean
 }
 
@@ -6022,9 +6035,15 @@ function createVocabulary(): Vocabulary {
                 //simEnv.ctxStack.length += sizeOfContext(token.context, "sim");
 
             },
-            simPreludeChild: (_simEnv, token, _childIndex) => {
+            simPreludeChild: (_simEnv, token, childIndex) => {
                 // if we are defining the function we don't need to execute anything
                 if (token.functionIndex === undefined) return false;
+                // A naked definition called in the simulator
+                // runs its sim body as the function body; the
+                // asm clause is target assembler and is never
+                // executed here.
+                if (token.childs[childIndex]?.type === "asm"
+                    && token.childs.some(child => child.type === "naked")) return false;
                 return true;
             },
             sim: (simEnv, token) => {
@@ -6409,10 +6428,13 @@ function createVocabulary(): Vocabulary {
             },
             // A naked definition is not executed or stored in
             // the simulator: do not descend into its body and
-            // do not store an address for it. Calling it is
-            // the clear error in the word sim below.
-            simPreludeChild: (_simEnv, token, _childIndex) => {
-                return nakedDefinitionOf(token) === undefined;
+            // do not store an address for it. The one
+            // exception is a call: the word sim jumps to the
+            // ref_block with its functionIndex assigned, and
+            // the sim body runs as the function body.
+            simPreludeChild: (_simEnv, token, childIndex) => {
+                return nakedDefinitionOf(token) === undefined
+                    || token.childs[childIndex]?.functionIndex !== undefined;
             },
             sim: (simEnv, token) => {
                 const varName = token.txt;
@@ -6550,10 +6572,30 @@ function createVocabulary(): Vocabulary {
 
                 // A naked body is target assembler: the
                 // simulator cannot execute it and must not
-                // pretend to.
+                // pretend to. With a sim clause it executes
+                // that instead: the sim body becomes the
+                // function body, arguments bind to the
+                // parameters exactly as in a normal
+                // function, and the asm clause is ignored.
                 if (varDef.type === "function" && varDef.naked) {
-                    logError(token.loc, `naked function '${token.txt}' cannot be called in the simulator: its body is target assembler`);
-                    exit();
+                    const signature = token.functionSignature !== undefined
+                        && varDef.signatures.includes(token.functionSignature)
+                        ? token.functionSignature
+                        : findSuitableSignature(token.childs, varDef.signatures);
+                    const refBlock = signature?.token.childs[0];
+                    if (refBlock === undefined
+                        || !refBlock.childs.some(child => child.type === "sim")) {
+                        logError(token.loc, `naked function '${token.txt}' cannot be called in the simulator: its body is target assembler`);
+                        exit();
+                    }
+                    if (refBlock.functionIndex === undefined) {
+                        refBlock.functionIndex = getFunctionIndex();
+                        simEnv.addresses[refBlock.functionIndex] = refBlock;
+                    }
+                    simEnv.retStack.push(token);
+                    // top level definition: no static context
+                    simEnv.ctxStack.push(-1);
+                    return [refBlock, false];
                 }
 
                 const valueType = varDef.type === "function" ? token.functionSignature?.out : varDef.out;
@@ -6566,8 +6608,33 @@ function createVocabulary(): Vocabulary {
                     if (varDef.type === "function") {
                         const addr = simEnv.vars[getAsmVarName(token)];
                         if (addr === undefined) {
-                            logError(token.loc, `'${token.txt}' word is undefined`);
-                            exit();
+                            // A function referenced only from a
+                            // naked definition's sim body is
+                            // removed from the program by DCE
+                            // (it must not reach the asm), so
+                            // its definition never ran here.
+                            // Its spec survives for the
+                            // simulator: call it directly.
+                            const signature = token.functionSignature !== undefined
+                                && varDef.signatures.includes(token.functionSignature)
+                                ? token.functionSignature
+                                : findSuitableSignature(token.childs, varDef.signatures);
+                            const refBlock = signature?.token.childs[0];
+                            if (refBlock === undefined) {
+                                logError(token.loc, `'${token.txt}' word is undefined`);
+                                exit();
+                            }
+                            if (refBlock.functionIndex === undefined) {
+                                refBlock.functionIndex = getFunctionIndex();
+                                simEnv.addresses[refBlock.functionIndex] = refBlock;
+                                // The removed definition never
+                                // went through buildLinks.
+                                buildLinks(refBlock, signature!.token);
+                                refBlock.index = 0;
+                            }
+                            simEnv.retStack.push(token);
+                            simEnv.ctxStack.push(-1);
+                            return [refBlock, false];
                         }
                         const addressIndex = readNumberFromHeap(simEnv, addr);
                         const functionToken = simEnv.addresses[addressIndex];
@@ -7557,6 +7624,7 @@ function createVocabulary(): Vocabulary {
                         for (let i = 0; i < Object.entries(token.context.varsDefinition).length; i++) {
                             const [name, varDef] = Object.entries(token.context.varsDefinition)[i];
                             if (isDefinitionAlias(token.context, name)) continue;
+                            if (varDef.simOnly) continue;
                             if (varDef.type === "function") {
                                 // A naked function has no address
                                 // slot: its name is the label.
@@ -7690,6 +7758,7 @@ function createVocabulary(): Vocabulary {
                         for (let i = 0; i < Object.entries(token.context.varsDefinition).length; i++) {
                             const [name, varDef] = Object.entries(token.context.varsDefinition)[i];
                             if (isDefinitionAlias(token.context, name)) continue;
+                            if (varDef.simOnly) continue;
                             if (varDef.type === "function") {
                                 if (varDef.naked) continue;
                                 const size = sizeOfValueType(token.context, "addr", target);
@@ -9779,6 +9848,33 @@ function createVocabulary(): Vocabulary {
             priority: 100,
             userFunction: false,
             ins: () => [],
+            out: () => "void",
+            generateAsm: _token => {
+                return []
+            },
+            sim: (_simEnv, _token) => { }
+        },
+        // The simulator body of a naked definition:
+        // 'name :[ naked sim '[ ... ] asm [...] ]. sim is a
+        // keyword of the language; it must precede a quoted
+        // block (unquoted, the block would be executed as a
+        // statement of the definition). At registration the
+        // quoted block is grouped and typechecked in the
+        // definition context and replaces the word_block as
+        // the single child, a group marked simBody. The
+        // simulator executes that group as the function
+        // body when the naked function is called; code
+        // generation emits nothing for it. parse() rejects
+        // sim outside a naked definition.
+        "sim": {
+            txt: "sim",
+            expectedArity: 1,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 100,
+            userFunction: false,
+            ins: (token) => [token.childs[0]?.out ?? ["array", ["word", "any"]]],
             out: () => "void",
             generateAsm: _token => {
                 return []
@@ -12406,6 +12502,117 @@ function nakedAsmToken(definitionToken: Token): Token {
     return refBlock.childs.find(child => child.type === "asm")!;
 }
 
+
+// Groups and typechecks the sim '[ ... ] body of a naked
+// definition, at registration time, in the definition
+// context: parameters read like in a normal function and
+// free names resolve at the definition site, not at the
+// caller. The quoted tokens arrive flat (brackets are
+// tokens, nested blocks are block tokens whose contents
+// are flat sequences in child contexts); grouping them
+// with the definitions in scope at this point of the
+// program -- every definition registered so far, plus
+// the parameters -- gives macro calls inside the body
+// the same expansion scope they would have in a normal
+// function body written here. The grouped statements
+// replace the word_block as the sim token's single
+// child, a group marked simBody: the simulator executes
+// it as the function body, code generation never emits
+// it. A local declared in the body registers in the
+// definition context like a normal function local and
+// shares the activation frame with the parameters; it
+// is marked simOnly so DCE and address assignment leave
+// it alone.
+function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueType) {
+    const functionName = definitionToken.txt;
+    const refBlock = definitionToken.childs[0];
+    const wordBlock = simToken.childs[0];
+    // The quoted tokens are flat, brackets included:
+    // form the nested blocks first, in the definition
+    // context, exactly as groupSequence formed the
+    // definition body itself at parse time.
+    const tokens = groupSequence(
+        simToken.loc.filename, wordBlock.childs, vocabulary, refBlock.context).childs;
+
+    const rejectAsm = (t: Token) => {
+        if (t.type === "asm") {
+            logError(t.loc, `'asm' is not allowed inside the sim body of '${functionName}': the sim body is pure Cazzillo, the assembler belongs in the asm clause`);
+            exit();
+        }
+        for (const child of t.childs) rejectAsm(child);
+    };
+    tokens.forEach(rejectAsm);
+
+    const definitions: Token[] = [];
+    for (const [name, def] of Object.entries(definitionToken.context!.varsDefinition)) {
+        if (isDefinitionAlias(definitionToken.context!, name)) continue;
+        if (def.type === "function") {
+            for (const signature of def.signatures) {
+                if (signature.token !== definitionToken) definitions.push(signature.token);
+            }
+        } else {
+            definitions.push(def.token);
+        }
+    }
+    definitions.push(...refBlock.childs.filter(isParameter));
+
+    const contextBefore = new Set(Object.keys(refBlock.context!.varsDefinition));
+    groupByExpectedArityOutZero(tokens, vocabulary, definitions, true);
+    for (const [name, def] of Object.entries(refBlock.context!.varsDefinition)) {
+        if (!contextBefore.has(name)) def.simOnly = true;
+    }
+
+    const group: Token = {
+        type: "group",
+        txt: wordBlock.txt,
+        sourceTxt: wordBlock.sourceTxt,
+        loc: simToken.loc,
+        childs: tokens,
+        context: refBlock.context,
+        ins: [],
+        out: undefined,
+        expectedArity: 0,
+        expectedArityOut: 0,
+        position: "prefix",
+        priority: 150,
+        simBody: true,
+    };
+
+    // A return inside the body must agree with the asm
+    // result type; a return inside a nested function
+    // definition belongs to that function.
+    const checkReturns = (t: Token) => {
+        if (t.type === "ref_block") return;
+        if (t.type === "return") {
+            const returnOut = t.childs[0]?.out ?? "void";
+            if (asmOut === "byte" && t.childs[0] !== undefined) {
+                adaptLiteralToByte(t.childs[0], `the sim body of '${functionName}'`);
+            }
+            const adaptedOut = t.childs[0]?.out ?? "void";
+            if (!areTypesEqual(asmOut, adaptedOut) && adaptedOut !== "never") {
+                logError(t.loc, `the sim body of '${functionName}' returns ${humanReadableType(returnOut)} but its asm clause declares ${humanReadableType(asmOut)}`);
+                exit();
+            }
+        }
+        for (const child of t.childs) checkReturns(child);
+    };
+    tokens.forEach(checkReturns);
+
+    if (asmOut === "byte" && tokens.length > 0) {
+        adaptLiteralToByte(tokens[tokens.length - 1], `the sim body of '${functionName}'`);
+    }
+    const simOut = getReturnValueByGroup(group);
+    if (!areTypesEqual(asmOut, simOut) && simOut !== "never") {
+        logError(simToken.loc, `the sim body of '${functionName}' has type ${humanReadableType(simOut)} but its asm clause declares ${humanReadableType(asmOut)}: the two bodies must agree on the result type`);
+        exit();
+    }
+    group.out = simOut;
+    group.expectedArityOut = simOut === "void" ? 0 : 1;
+    simToken.childs = [group];
+    simToken.ins = [simOut];
+    simToken.out = "void";
+}
+
 function setFunctionDefinition(token: Token) {
 
     const functionName = token.txt;
@@ -12432,6 +12639,18 @@ function setFunctionDefinition(token: Token) {
     // plain JSR, no prologue or copies; the body pops and
     // pushes exactly what its convention declares, and the
     // parameter names are signature only.
+    //
+    // A naked definition may also carry one sim clause,
+    // sim '[ ... ], a pure Cazzillo body the simulator
+    // executes in place of the assembler (the asm clause
+    // is ignored there, the sim clause is ignored by code
+    // generation). Besides parameters and directives the
+    // definition contains uniquely the asm word and
+    // optionally the sim word, in either order. The sim
+    // body is grouped and typechecked here, at
+    // registration, in the definition context, so an
+    // error in it is a compile error even when nobody
+    // simulates the program.
     const nakedTokens = refBlock.childs.filter(child => child.type === "naked");
     const naked = nakedTokens.length > 0;
     if (naked) {
@@ -12452,6 +12671,16 @@ function setFunctionDefinition(token: Token) {
             exit();
         }
         const asmTokens = refBlock.childs.filter(child => child.type === "asm");
+        const simTokens = refBlock.childs.filter(child => child.type === "sim");
+        if (simTokens.length > 1) {
+            logError(simTokens[1].loc, `duplicate 'sim' clause in the definition of '${functionName}': a naked function has at most one sim body`);
+            exit();
+        }
+        if (simTokens.length === 1 && simTokens[0].childs[0]?.type !== "word_block"
+            && simTokens[0].childs[0]?.simBody !== true) {
+            logError(simTokens[0].loc, `'sim' must precede a quoted block: sim '[ ... ]`);
+            exit();
+        }
         // naked composes with the other definition
         // directives: infix/postfix/prefix and priority are
         // read from the ref_block exactly as for a normal
@@ -12461,11 +12690,11 @@ function setFunctionDefinition(token: Token) {
         // to be a valid assembler label, so symbolic
         // operator names cannot be naked.
         const otherTokens = refBlock.childs.filter(child =>
-            child.type !== "naked" && child.type !== "asm" && !isParameter(child)
+            child.type !== "naked" && child.type !== "asm" && child.type !== "sim" && !isParameter(child)
             && child.type !== "infix" && child.type !== "postfix"
             && child.type !== "prefix" && child.type !== "priority");
         if (asmTokens.length !== 1 || otherTokens.length > 0) {
-            logError(token.loc, `naked function '${functionName}' must contain exactly one asm block, plus optional classic parameter declarations and infix/postfix/priority directives`);
+            logError(token.loc, `naked function '${functionName}' must contain exactly one asm block and at most one sim '[ ... ] clause, plus optional classic parameter declarations and infix/postfix/priority directives`);
             exit();
         }
         const asmToken = asmTokens[0];
@@ -12534,7 +12763,14 @@ function setFunctionDefinition(token: Token) {
         }
     }
 
-    const outType = asmMacroOut ?? getReturnValueByBlock(refBlock);
+    // A naked definition's result type is the type after
+    // its asm word (void when absent), wherever the sim
+    // clause sits: deriving it from the last child would
+    // read the sim clause when it comes after the asm.
+    const nakedOut: ValueType | undefined = naked
+        ? refBlock.childs.find(child => child.type === "asm")!.asmOut ?? "void"
+        : undefined;
+    const outType = asmMacroOut ?? nakedOut ?? getReturnValueByBlock(refBlock);
     const isMacro = asmMacroOut !== undefined
         || (!naked && (outType?.[0] === "word" || (outType?.[0] === "array" && outType?.[1][0] === "word")));
     const arityOut = outType === "void" ? 0 : 1;
@@ -12604,6 +12840,17 @@ function setFunctionDefinition(token: Token) {
     }
     refreshDefinitionAliases(token.context, functionName);
     token.functionSignature = signatureToStore;
+
+    // The sim body is processed after the spec is stored,
+    // so the body can call the function itself
+    // (recursion): the signature is already known from
+    // the parameters and the asm result type.
+    if (naked) {
+        const simToken = refBlock.childs.find(child => child.type === "sim");
+        if (simToken !== undefined && simToken.childs[0]?.simBody !== true) {
+            processSimBody(token, simToken, nakedOut!);
+        }
+    }
 }
 
 function setWordDefinition(token: Token) {
@@ -12835,7 +13082,13 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
     if (token.type === "group") {
         // Out is known once the group childs are grouped
         // (groupByExpectedArityOutZero does that first); an
-        // empty/statement group produces no value.
+        // empty/statement group produces no value. A sim
+        // body group counts as the sim clause's one child
+        // even when its type is void, like the quoted
+        // block it replaced: a definition carrying it can
+        // be flattened and regrouped in a macro expansion
+        // scope, where sim must still take its body.
+        if (token.simBody) return { ins: 0, out: 1 };
         return { ins: 0, out: token.out === undefined || token.out === "void" ? 0 : 1 };
     }
     // instruction
@@ -13317,6 +13570,30 @@ function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
                 }
             }
         }
+        if (token.type === "sim") {
+            // sim is only meaningful in a naked definition,
+            // before a quoted block: 'name :[ naked
+            // sim '[ ... ] asm [...] ]. The sequence is
+            // still flat here, so the quoted block is the
+            // next sibling; anything else (an unquoted
+            // block, which would execute as a statement of
+            // the definition, or no block at all) is a
+            // clear error before grouping mangles it.
+            const siblings = grandparent?.childs ?? [];
+            const parentIndex = parent === undefined ? -1 : siblings.indexOf(parent);
+            const inDefinition = parent?.type === "ref_block"
+                && (grandparent?.type === "lit_word"
+                    || siblings[parentIndex - 1]?.type === "lit_word");
+            if (!inDefinition || !parent!.childs.some(child => child.type === "naked")) {
+                logError(token.loc, `'sim' is only allowed in a naked function definition: 'name :[ naked sim '[ ... ] asm [...] ]`);
+                exit();
+            }
+            const index = parent!.childs.indexOf(token);
+            if (parent!.childs[index + 1]?.type !== "word_block") {
+                logError(token.loc, `'sim' must precede a quoted block: sim '[ ... ]`);
+                exit();
+            }
+        }
         if (token.type === "naked") {
             // A definition body at this stage is a ref_block
             // either already grouped under its lit_word or
@@ -13425,7 +13702,7 @@ function constBoolCondition(token: Token): boolean | undefined {
     }
 }
 
-function eliminateDeadBranches(ast: Token): boolean {
+function eliminateDeadBranches(ast: Token, inSimBody = false): boolean {
     // Quoted code is data, struct records are declarations:
     // neither is a statement sequence to rewrite.
     if (ast.type === "word_block" || ast.type === "record") return false;
@@ -13436,7 +13713,7 @@ function eliminateDeadBranches(ast: Token): boolean {
         // condition collapses before the condition is read,
         // and nested dead branches inside the live branch
         // are already gone.
-        if (eliminateDeadBranches(child)) changed = true;
+        if (eliminateDeadBranches(child, inSimBody || ast.simBody === true)) changed = true;
         if (child.type === "if" && child.childs.length === 2) {
             const condition = constBoolCondition(child.childs[0]);
             if (condition === undefined) continue;
@@ -13474,7 +13751,12 @@ function eliminateDeadBranches(ast: Token): boolean {
             const single = branch.type === "block" && branch.childs.length === 1
                 ? unwrapGroup(branch.childs[0])
                 : undefined;
-            ast.childs[i] = single !== undefined && single.type !== "group" ? single : branch;
+            // Inside a sim body the branch block stays:
+            // unwrapping orphans the statement tokens from
+            // the block context they resolve locals
+            // through, and the simulator reserves no frame
+            // for a block that is no longer there.
+            ast.childs[i] = !inSimBody && ast.simBody !== true && single !== undefined && single.type !== "group" ? single : branch;
         }
     }
     return changed;
@@ -13815,7 +14097,37 @@ function checkForUnusedCode(ast: Token) {
     // and an explicit JSR in user asm lands in the generated
     // code too -- with one rule instead of a root list per
     // codegen path.
+    // References from a naked definition's sim body keep
+    // nothing alive for code generation: a helper used
+    // only there must not reach the asm. They are not
+    // ordinary references. Value and struct definitions
+    // the body reads still count, so a global the
+    // simulator needs stays initialised and registered;
+    // function specs the body calls survive in the
+    // registry (simReferencedDefs) even though their
+    // definition statements are removed, and the
+    // simulator calls them directly. A scalar constant
+    // used only in the body has usually been propagated
+    // into it by optimize() before this pass, so its
+    // definition can go and the simulation stays right.
+    const simReferencedDefs = new Set<VarDefinitionSpec>();
+    const scanSimReferences = (token: Token) => {
+        if (token.type === "word_block") return;
+        if (token.type === "word" || token.type === "set_word"
+            || (token.type === "literal" && token.out?.[0] === "word")) {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def) {
+                simReferencedDefs.add(def);
+                if (def.type !== "function") def.reference.push(token);
+            }
+        }
+        for (const child of token.childs) scanSimReferences(child);
+    };
     const setWordRefInContexts = (token: Token) => {
+        if (token.simBody) {
+            scanSimReferences(token);
+            return;
+        }
         if (token.type === "block"
             || token.type === "ref_block"
             || token.type === "prog"
@@ -13892,7 +14204,7 @@ function checkForUnusedCode(ast: Token) {
         }
     }
     const removeUnusedWord = (token: Token) => {
-        if (token.type === "record" || token.type === "word_block") return 0;
+        if (token.type === "record" || token.type === "word_block" || token.simBody) return 0;
         let ret = 0;
         // depth first
         for (let i = token.childs.length - 1; i >= 0; i--) {
@@ -13935,7 +14247,7 @@ function checkForUnusedCode(ast: Token) {
         return ret;
     }
     const removeUnusedDefinitions = (token: Token) => {
-        if (token.type === "record" || token.type === "word_block") return 0;
+        if (token.type === "record" || token.type === "word_block" || token.simBody) return 0;
         const context = token.context;
         if (!context) {
             logError(token.loc, `'${token.txt}' does not have a context`);
@@ -13951,6 +14263,10 @@ function checkForUnusedCode(ast: Token) {
                     // refreshDefinitionAliases repoints them
                     // when the original is re-registered.
                     if (isDefinitionAlias(context, key)) return true;
+                    // Sim-only locals and definitions a sim
+                    // body references stay registered for
+                    // the simulator (see scanSimReferences).
+                    if (def.simOnly || simReferencedDefs.has(def)) return true;
                     if (def.type === "function") {
                         // Naked definitions stay registered:
                         // nakedBodiesAsm decides liveness from
@@ -13977,6 +14293,12 @@ function checkForUnusedCode(ast: Token) {
         tryToRemove = numRemoved > 0;
     }
 
+    // A function only a sim body references gets no
+    // codegen address either: its definition statement
+    // is gone and nothing in the asm may name it.
+    for (const def of simReferencedDefs) {
+        if (def.type === "function" && def.reference.length === 0) def.simOnly = true;
+    }
     removeUnusedDefinitions(ast);
 
 }
@@ -14941,8 +15263,9 @@ function analyzeZpByteRanges(ast: Token) {
     const scan = (token: Token) => {
         // Macro definitions run at compile time; quoted code is
         // data. Neither writes runtime storage in a way this
-        // analysis can or needs to track.
-        if (token.type === "word_block") return;
+        // analysis can or needs to track. A naked sim body
+        // is simulator-only code, likewise untracked.
+        if (token.type === "word_block" || token.simBody) return;
         if (token.type === "lit_word") {
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function" && def.isMacro) return;
@@ -15151,7 +15474,7 @@ function analyzeZpStaticArrays(ast: Token) {
         && def.internalType[0] === "array"
         && (def.internalType[1] === "byte" || def.internalType[1] === "number");
     const scan = (token: Token) => {
-        if (token.type === "word_block") return;
+        if (token.type === "word_block" || token.simBody) return;
         if ((token.type === "set_word" || token.type === "lit_word")
             && token.childs.length === 1) {
             const def = zpValueDef(token);
@@ -16187,6 +16510,10 @@ function prepareZpFunctionCalls(ast: Token): void {
     const edges = new Map<FunctionSignature, Set<FunctionSignature>>();
     const allSignatures = new Set<FunctionSignature>();
     const scan = (token: Token, enclosing: FunctionSignature | undefined) => {
+        // A sim body never reaches code generation: its
+        // calls and assignments must not mark signatures
+        // unsafe or add call-graph edges.
+        if (token.simBody) return;
         let current = enclosing;
         if (token.type === "ref_block") {
             // The signature owning this body, if any.
@@ -23040,6 +23367,8 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
 
     let address = 256 * 2 + 1;
     const traverseContext = (token: Token) => {
+        // Sim bodies allocate no codegen storage.
+        if (token.simBody) return;
         const context = token.context;
         if (context === undefined) {
             logError(token.loc, `'${token.txt}' context is undefined`);
@@ -23057,6 +23386,7 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
             for (const key of Object.keys(varDefs)) {
                 if (isDefinitionAlias(context, key)) continue;
                 const varDef = varDefs[key];
+                if (varDef.simOnly) continue;
                 if (verboseLogging()) console.log(`${key}  ${varDef.type}`)
                 if (varDef.type === "function") {
                     // Naked functions have no slot address:
@@ -23271,6 +23601,7 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     };
 
     const scanTokens = (token: Token, loopDepth: number) => {
+        if (token.simBody) return;
         const depth = token.type === "while" ? loopDepth + 1 : loopDepth;
 
         if (token.type === "asm") {

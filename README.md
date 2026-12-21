@@ -119,6 +119,24 @@ be a valid assembler label).
 print double_it 21
 ```
 
+A naked definition may also carry a `sim` clause, a pure Cazzillo body
+the simulator executes in place of the assembler, so a program using
+naked functions can still run in the simulator. Besides parameters and
+directives the definition contains uniquely the `asm` word and
+optionally the `sim` word, in either order; `sim` must precede a quoted
+block. The sim body is analysed and typechecked at registration, in the
+definition context, and its type must agree with the type after `asm`.
+Code generation ignores it entirely: it emits nothing, roots nothing and
+allocates no slot. A naked function without a sim body cannot be called
+in the simulator.
+
+```cazzillo
+'avg2 :[ naked infix priority 70 'a Byte 'b Byte
+    sim '[ [a + b] / 2 ]
+    asm Byte [ "JSR ADD16" "JSR POP16" "LSR" "STA STACKACCESS"
+               "LDA #0" "STA STACKACCESS+1" "JSR PUSH16" "RTS" ] ]
+```
+
 The same signature written as a macro — the asm body inside a quoted
 block — is an asm macro: the code is inserted at every call instead of
 living in one place. Apart from the quoted body and the missing `naked`

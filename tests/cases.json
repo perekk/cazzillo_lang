@@ -1031,5 +1031,17 @@
     "source": "examples/149_C64_const_propagation.cazz",
     "zpRegisters": false,
     "expectScreen": ["cfg-on", "10", "780", "44 200", "5 10", "2", "1", "20", "10", "1 2", "6", "3", "4", "end"]
+  },
+  {
+    "name": "150-zp-naked-sim",
+    "source": "examples/150_C64_naked_sim.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "15", "7", "120", "DONE", "42"]
+  },
+  {
+    "name": "150-classic-stack-naked-sim",
+    "source": "examples/150_C64_naked_sim.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "15", "7", "120", "DONE", "42"]
   }
 ]
