@@ -779,5 +779,17 @@
     "source": "examples/128_C64_numeric_semantics.cazz",
     "zpRegisters": false,
     "expectScreen": ["4464 65535 65535 65496", "1048 3 65535 7 1", "144 144 254 254", "255 200", "65535 7 255 200 255", "YNYNYNYN 65532 57 10", "200 5 abcd", "4464 65535", "0 0"]
+  },
+  {
+    "name": "129-zp-optimize-identities",
+    "source": "examples/129_C64_optimize_identities.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1000 1000 1000 1000 1000", "200 200 200 200 200", "YYNY 1000 200", "5464 63536 0 1000", "244 196 19072 14464", "0 0 0 0 0 0", "1000 200 65535 255 YN", "0 1 N 2 Y", "3 4 4"]
+  },
+  {
+    "name": "129-classic-stack-optimize-identities",
+    "source": "examples/129_C64_optimize_identities.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1000 1000 1000 1000 1000", "200 200 200 200 200", "YYNY 1000 200", "5464 63536 0 1000", "244 196 19072 14464", "0 0 0 0 0 0", "1000 200 65535 255 YN", "0 1 N 2 Y", "3 4 4"]
   }
 ]

@@ -12399,6 +12399,254 @@ function stringLiteralValue(token: Token): string | undefined {
     return literal.txt;
 }
 
+// Step B: identities, reassociation with a literal and
+// discarding a pure operand. Every rewrite preserves the
+// type already computed by ins/out exactly: byte op byte
+// stays byte, multiplication still promotes to number (so
+// byte x * 1 becomes x !n, never x), and constants combine
+// modulo the result width. Reassociation only covers the
+// shapes macro expansions generate in address and index
+// arithmetic, (x + c1) + c2 and (x * c1) * c2 and their
+// minus variants; division and modulo do not reassociate
+// under integer division with a defined zero divisor.
+function unwrapGroup(token: Token): Token {
+    let current = token;
+    while (current.type === "group" && current.childs.length === 1) {
+        current = current.childs[0];
+    }
+    return current;
+}
+
+// The token becomes its kept operand, in place: the parent
+// already holds this object, so its fields are replaced by
+// the operand's. A single-child splice group is unwrapped
+// so codegen shapes see the operand itself.
+function becomeOperand(token: Token, operand: Token) {
+    const kept = unwrapGroup(operand);
+    for (const key of Object.keys(token)) {
+        delete (token as Record<string, unknown>)[key];
+    }
+    Object.assign(token, kept);
+}
+
+function isNumericType(type: ValueType | undefined): boolean {
+    return type === "byte" || type === "number";
+}
+
+// Conservative purity for discarding an operand: and/or are
+// eager and calls have effects, so only literals, variable
+// reads and pure operations over pure operands qualify.
+// peek is volatile, at/change/arrow read through pointers
+// whose aliasing is not proven here, string join allocates
+// on the arena: all excluded, with calls, inc, assignments,
+// asm, error and control flow.
+function isPureExpression(token: Token): boolean {
+    const node = unwrapGroup(token);
+    switch (node.type) {
+        case "literal":
+            return true;
+        case "word": {
+            if (node.childs.length !== 0) return false;
+            const definition = getWordDefinition(node.context, node.txt);
+            return definition?.type === "value";
+        }
+        case "group":
+            return node.childs.every(isPureExpression);
+        case "plus":
+        case "minus":
+        case "mult":
+        case "div":
+        case "mod":
+        case "lt":
+        case "lteq":
+        case "eq":
+        case "gt":
+        case "gteq":
+        case "and":
+        case "or":
+        case "not":
+        case "cast_byte":
+        case "cast_number":
+        case "lenght":
+            return node.childs.every(isPureExpression);
+        default:
+            return false;
+    }
+}
+
+function combinedLiteral(template: Token, value: bigint, outType: ValueType): Token {
+    const literal = literalOperand(template) ?? template;
+    return {
+        ...literal,
+        type: "literal",
+        txt: String(value),
+        sourceTxt: String(value),
+        internalValueType: outType,
+        originalOutType: undefined,
+        out: outType,
+        ins: [],
+        expectedArity: 0,
+        expectedArityOut: 1,
+        position: "prefix",
+        priority: 1000,
+        isUserFunction: false,
+        metadata: undefined,
+        childs: [],
+    };
+}
+
+function rewriteBinary(token: Token, type: TokenType, left: Token, right: Token) {
+    token.type = type;
+    token.txt = type === "plus" ? "+" : type === "minus" ? "-" : "*";
+    token.sourceTxt = token.txt;
+    token.childs = [left, right];
+    token.ins = [getReturnTypeOfAWord(left), getReturnTypeOfAWord(right)];
+    token.expectedArity = 2;
+    token.expectedArityOut = 1;
+    token.position = "infix";
+    token.priority = type === "mult" ? 90 : 80;
+    token.isUserFunction = false;
+    token.internalValueType = undefined;
+    token.originalOutType = undefined;
+    token.functionIndex = undefined;
+}
+
+// (x +/- c1) +/- c2 and c2 + (x +/- c1) become x +/- c with
+// c combined modulo the result width. The minus form is
+// kept when a subtraction produced a small negative total,
+// so decrement shapes survive; a wrapped sum of two plus
+// constants stays a plus, so index+constant shapes survive.
+function reassociateAddSub(token: Token): boolean {
+    const [left, right] = token.childs;
+    const a = numericLiteralValue(left);
+    const b = numericLiteralValue(right);
+    let inner: Token;
+    let outerConstant: bigint;
+    let outerTemplate: Token;
+    if (b !== undefined) {
+        inner = unwrapGroup(left);
+        outerConstant = token.type === "plus" ? b : -b;
+        outerTemplate = right;
+    } else if (a !== undefined && token.type === "plus") {
+        inner = unwrapGroup(right);
+        outerConstant = a;
+        outerTemplate = left;
+    } else {
+        return false;
+    }
+    if (inner.type !== "plus" && inner.type !== "minus") return false;
+    const innerA = numericLiteralValue(inner.childs[0]);
+    const innerB = numericLiteralValue(inner.childs[1]);
+    let x: Token;
+    let innerConstant: bigint;
+    if (innerB !== undefined) {
+        x = inner.childs[0];
+        innerConstant = inner.type === "plus" ? innerB : -innerB;
+    } else if (innerA !== undefined && inner.type === "plus") {
+        x = inner.childs[1];
+        innerConstant = innerA;
+    } else {
+        return false;
+    }
+    const outType = token.out === "byte" ? "byte" : "number";
+    const mask = outType === "byte" ? 255n : numberMask();
+    if (!isNumericType(unwrapGroup(x).out) || !isNumericType(token.out)) return false;
+    const combined = (innerConstant + outerConstant) & mask;
+    if (combined === 0n) {
+        if (token.out !== unwrapGroup(x).out) return false;
+        becomeOperand(token, x);
+        return true;
+    }
+    const signed = combined > mask / 2n ? combined - (mask + 1n) : combined;
+    const hadMinus = inner.type === "minus" || token.type === "minus";
+    if (signed < 0n && hadMinus) {
+        rewriteBinary(token, "minus", unwrapGroup(x),
+            combinedLiteral(outerTemplate, -signed, outType));
+    } else {
+        rewriteBinary(token, "plus", unwrapGroup(x),
+            combinedLiteral(outerTemplate, combined, outType));
+    }
+    return true;
+}
+
+// (x * c1) * c2 becomes x * (c1 * c2) modulo the number
+// width. A combined 1 is the multiplication identity (with
+// byte promotion to !n), a combined 0 discards x only when
+// x is pure.
+function reassociateMult(token: Token): boolean {
+    const [left, right] = token.childs;
+    const a = numericLiteralValue(left);
+    const b = numericLiteralValue(right);
+    let inner: Token;
+    let outerConstant: bigint;
+    let outerTemplate: Token;
+    if (b !== undefined) {
+        inner = unwrapGroup(left);
+        outerConstant = b;
+        outerTemplate = right;
+    } else if (a !== undefined) {
+        inner = unwrapGroup(right);
+        outerConstant = a;
+        outerTemplate = left;
+    } else {
+        return false;
+    }
+    if (inner.type !== "mult") return false;
+    const innerA = numericLiteralValue(inner.childs[0]);
+    const innerB = numericLiteralValue(inner.childs[1]);
+    let x: Token;
+    let innerConstant: bigint;
+    if (innerB !== undefined) {
+        x = inner.childs[0];
+        innerConstant = innerB;
+    } else if (innerA !== undefined) {
+        x = inner.childs[1];
+        innerConstant = innerA;
+    } else {
+        return false;
+    }
+    if (!isNumericType(unwrapGroup(x).out)) return false;
+    const combined = (innerConstant * outerConstant) & numberMask();
+    if (combined === 1n) {
+        return multByOne(token, x);
+    }
+    if (combined === 0n && isPureExpression(x)) {
+        foldToLiteral(token, "0", "number");
+        return true;
+    }
+    rewriteBinary(token, "mult", unwrapGroup(x),
+        combinedLiteral(outerTemplate, combined, "number"));
+    return true;
+}
+
+// x * 1: identity for a number, the !n promotion for a
+// byte, since multiplication always promotes to number.
+function multByOne(token: Token, x: Token): boolean {
+    const kept = unwrapGroup(x);
+    if (kept.out === "number") {
+        becomeOperand(token, x);
+        return true;
+    }
+    if (kept.out === "byte") {
+        token.type = "cast_number";
+        token.txt = "!n";
+        token.sourceTxt = "!n";
+        token.childs = [kept];
+        token.ins = ["byte"];
+        token.out = "number";
+        token.expectedArity = 1;
+        token.expectedArityOut = 1;
+        token.position = "postfix";
+        token.priority = 100;
+        token.isUserFunction = false;
+        token.internalValueType = undefined;
+        token.originalOutType = undefined;
+        token.functionIndex = undefined;
+        return true;
+    }
+    return false;
+}
+
 function optimize(token: Token) {
     switch (token.type) {
         case "plus":
@@ -12408,21 +12656,71 @@ function optimize(token: Token) {
         case "mod": {
             const a = numericLiteralValue(token.childs[0]);
             const b = numericLiteralValue(token.childs[1]);
-            if (a === undefined || b === undefined) break;
             const outType = token.out === "byte" ? "byte" : "number";
             const mask = outType === "byte" ? 255n : numberMask();
-            let result: bigint;
-            switch (token.type) {
-                case "plus": result = a + b; break;
-                case "minus": result = a - b; break;
-                case "mult": result = a * b; break;
-                // Division by zero folds to the defined
-                // value: quotient all ones, remainder the
-                // dividend, exactly like the runtime.
-                case "div": result = b === 0n ? mask : a / b; break;
-                case "mod": result = b === 0n ? a : a % b; break;
+            if (a !== undefined && b !== undefined) {
+                let result: bigint;
+                switch (token.type) {
+                    case "plus": result = a + b; break;
+                    case "minus": result = a - b; break;
+                    case "mult": result = a * b; break;
+                    // Division by zero folds to the defined
+                    // value: quotient all ones, remainder the
+                    // dividend, exactly like the runtime.
+                    case "div": result = b === 0n ? mask : a / b; break;
+                    case "mod": result = b === 0n ? a : a % b; break;
+                }
+                foldToLiteral(token, String(result & mask), outType);
+                break;
             }
-            foldToLiteral(token, String(result & mask), outType);
+            const [left, right] = token.childs;
+            if (token.type === "plus" || token.type === "minus") {
+                if (reassociateAddSub(token)) break;
+                // x + 0, 0 + x, x - 0: the literal already
+                // adapted to a byte operand where needed, so
+                // the result type is the kept operand type.
+                if (b === 0n && token.out === unwrapGroup(left).out
+                    && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (token.type === "plus" && a === 0n
+                    && token.out === unwrapGroup(right).out
+                    && isNumericType(token.out)) {
+                    becomeOperand(token, right);
+                }
+            } else if (token.type === "mult") {
+                if (reassociateMult(token)) break;
+                if (b === 1n) multByOne(token, left);
+                else if (a === 1n) multByOne(token, right);
+                else if (b === 0n && isNumericType(unwrapGroup(left).out) && isPureExpression(left)) {
+                    foldToLiteral(token, "0", "number");
+                } else if (a === 0n && isNumericType(unwrapGroup(right).out) && isPureExpression(right)) {
+                    foldToLiteral(token, "0", "number");
+                }
+            } else if (token.type === "div") {
+                // x / 1 keeps the dividend type (byte stays
+                // byte); x / 0 is the defined all-ones value
+                // and discards x only when x is pure. 0 / x
+                // is not 0 in general (0 / 0 is all ones).
+                if (b === 1n && token.out === unwrapGroup(left).out
+                    && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (b === 0n && isNumericType(unwrapGroup(left).out) && isPureExpression(left)) {
+                    foldToLiteral(token, String(mask), outType);
+                }
+            } else if (token.type === "mod") {
+                // x % 0 is x by the defined semantics, x % 1
+                // is 0 discarding a pure x, and 0 % x is 0
+                // for every x, zero included, discarding a
+                // pure x.
+                if (b === 0n && token.out === unwrapGroup(left).out
+                    && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (b === 1n && isNumericType(unwrapGroup(left).out) && isPureExpression(left)) {
+                    foldToLiteral(token, "0", outType);
+                } else if (a === 0n && isNumericType(unwrapGroup(right).out) && isPureExpression(right)) {
+                    foldToLiteral(token, "0", outType);
+                }
+            }
             break;
         }
         case "lt":
@@ -12445,9 +12743,25 @@ function optimize(token: Token) {
         case "or": {
             const a = boolLiteralValue(token.childs[0]);
             const b = boolLiteralValue(token.childs[1]);
-            if (a === undefined || b === undefined) break;
-            const result = token.type === "and" ? a && b : a || b;
-            foldToLiteral(token, result ? "true" : "false", "bool");
+            if (a !== undefined && b !== undefined) {
+                const result = token.type === "and" ? a && b : a || b;
+                foldToLiteral(token, result ? "true" : "false", "bool");
+                break;
+            }
+            // Identities keep the other operand; the
+            // absorbing forms discard it, which needs purity
+            // because and/or evaluate both sides eagerly.
+            const [left, right] = token.childs;
+            const identity = token.type === "and";
+            if (a === identity && unwrapGroup(right).out === "bool") {
+                becomeOperand(token, right);
+            } else if (b === identity && unwrapGroup(left).out === "bool") {
+                becomeOperand(token, left);
+            } else if (a === !identity && unwrapGroup(right).out === "bool" && isPureExpression(right)) {
+                foldToLiteral(token, identity ? "false" : "true", "bool");
+            } else if (b === !identity && unwrapGroup(left).out === "bool" && isPureExpression(left)) {
+                foldToLiteral(token, identity ? "false" : "true", "bool");
+            }
             break;
         }
         case "not": {
@@ -12457,12 +12771,24 @@ function optimize(token: Token) {
                 break;
             }
             const value = numericLiteralValue(token.childs[0]);
-            if (value === undefined) break;
-            // ! on a number or byte is 1 - x at the operand
-            // width, not a bitwise NOT.
-            const outType = token.out === "byte" ? "byte" : "number";
-            const mask = outType === "byte" ? 255n : numberMask();
-            foldToLiteral(token, String((1n - value) & mask), outType);
+            if (value !== undefined) {
+                // ! on a number or byte is 1 - x at the operand
+                // width, not a bitwise NOT.
+                const outType = token.out === "byte" ? "byte" : "number";
+                const mask = outType === "byte" ? 255n : numberMask();
+                foldToLiteral(token, String((1n - value) & mask), outType);
+                break;
+            }
+            // x ! ! is x: bool flips twice, and numerically
+            // 1 - (1 - x) is x modulo the operand width.
+            const inner = unwrapGroup(token.childs[0]);
+            if (inner.type === "not" && inner.childs.length === 1) {
+                const kept = unwrapGroup(inner.childs[0]);
+                if ((kept.out === "bool" || isNumericType(kept.out))
+                    && token.out === kept.out) {
+                    becomeOperand(token, inner.childs[0]);
+                }
+            }
             break;
         }
         case "cast_byte": {

@@ -1,0 +1,36 @@
+; optimize() step B: identities and reassociation with a
+; literal, preserving the computed type exactly (byte op
+; byte stays byte, multiplication promotes to number, so
+; byte x * 1 is x !n). Constants combine modulo the result
+; width. Discarding an operand (x * 0, x and false, x % 1)
+; happens only for a pure operand: and/or are eager, so a
+; call in the discarded position still runs. Same output
+; classic, --zp-registers and simulator.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/129_C64_optimize_identities.cazz --zp-registers
+
+include "lib/core.cazz"
+
+'x 1000
+'b 200 !<
+'t x > 5
+'f x < 5
+
+; identities, number and byte
+prin x + 0 prin " " prin 0 + x prin " " prin x - 0 prin " " prin x / 1 prin " " print x * 1
+prin b + 0 prin " " prin [b + 0] !n prin " " prin b * 1 prin " " prin b / 1 prin " " print [b - 0] !n
+prin t and true prin false or t prin f or false prin t ! ! prin " " prin x ! ! prin " " print b ! !
+
+; reassociation with wrap, byte type preserved
+prin [x + 60000] + 10000 prin " " prin [x - 2000] - 1000 prin " " prin [x + 500] - 1500 prin " " print [x - 500] + 500
+prin [[b + 200] + 100] !n prin " " prin [[b - 250] - 10] !n prin " " prin [x * 300] * 300 prin " " print [b * 2] * 200
+
+; discarding a pure operand, defined zero divisor
+prin x * 0 prin " " prin 0 * x prin " " prin x % 1 prin " " prin [b % 1] !n prin " " prin 0 % x prin " " print [x + 5] * 0
+prin x % 0 prin " " prin b % 0 prin " " prin x / 0 prin " " prin b / 0 prin " " prin t or true print f and false
+
+; a call in the discarded position still runs
+'cnt 0
+'bump :[ inc cnt cnt ]
+'bumpb :[ inc cnt true ]
+prin bump * 0 prin " " prin cnt prin " " prin bumpb and false prin " " prin cnt prin " " print bumpb or true
+prin cnt prin " " prin [bump + 5] - 5 prin " " print cnt
