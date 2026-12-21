@@ -14706,15 +14706,29 @@ function zpCachedBasePointer(array: { address: number, elementSize: number }): s
     return zpBaseCache.get(array.address) ?? "TOS";
 }
 
-// Arrays whose base can be hoisted out of this loop body, as
+// Arrays whose base can be hoisted out of this loop, as
 // slot address -> { name, page }, where page asks for a second
 // slot holding base+256 (element size 2 reached through a byte
-// index). Empty when the body may invalidate a cached base.
-function zpLoopBaseCachePlan(body: Token):
+// index). Byte elements reached through a number index qualify
+// too: the element pointer sum reloads the descriptor base on
+// every access, and the cached copy in a ZPC slot turns those
+// absolute loads into zero-page ones. The condition is scanned
+// with the body: it runs inside the loop, so its accesses use
+// the cache and anything in it that could clobber a ZPC slot
+// or reassign an array forbids the plan. Accesses inside a
+// foreach do not make candidates here: the foreach cursor
+// never reloads the descriptor, and hoisting at this level
+// would only consume ZPC slots the foreach sequential plan
+// needs. Accesses in a nested while do qualify, since the
+// inner loop reuses this cache instead of hoisting again
+// every outer iteration. Forbidden shapes are still scanned
+// at every depth. Empty when the loop may invalidate a
+// cached base.
+function zpLoopBaseCachePlan(condition: Token, body: Token):
     Map<number, { name: string, page: boolean }> {
     const candidates = new Map<number, { name: string, page: boolean }>();
     let forbidden = false;
-    const scan = (token: Token) => {
+    const scan = (token: Token, inForeach: boolean) => {
         if (token.type === "asm" || token.type === "ref_block") forbidden = true;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
@@ -14726,11 +14740,10 @@ function zpLoopBaseCachePlan(body: Token):
                 forbidden = true;
             }
         }
-        if ((token.type === "at" || token.type === "change") && token.childs.length >= 2) {
+        if (!inForeach && (token.type === "at" || token.type === "change") && token.childs.length >= 2) {
             const array = zpArrayVariable(token.childs[0]);
             const byteIndex = zpIsByteExpr(token.childs[1]);
-            if (array !== undefined && !zpBaseCache.has(array.address)
-                && (array.elementSize === 2 || byteIndex)) {
+            if (array !== undefined && !zpBaseCache.has(array.address)) {
                 const page = array.elementSize === 2 && byteIndex;
                 const existing = candidates.get(array.address);
                 if (existing === undefined) {
@@ -14740,9 +14753,11 @@ function zpLoopBaseCachePlan(body: Token):
                 }
             }
         }
-        for (const child of token.childs) scan(child);
+        const childInForeach = inForeach || token.type === "foreach";
+        for (const child of token.childs) scan(child, childInForeach);
     };
-    scan(body);
+    scan(condition, false);
+    scan(body, false);
     if (forbidden || candidates.size === 0) return new Map();
     let reassigned = false;
     const scanAssign = (token: Token) => {
@@ -14754,6 +14769,7 @@ function zpLoopBaseCachePlan(body: Token):
         }
         for (const child of token.childs) scanAssign(child);
     };
+    scanAssign(condition);
     scanAssign(body);
     return reassigned ? new Map() : candidates;
 }
@@ -21200,16 +21216,19 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
     const strided = compileStridedWhileZpRegister(vocabulary, ast, target);
     if (strided !== undefined) return strided;
     const body = ast.childs[1];
-    const plan = zpLoopBaseCachePlan(body);
+    const plan = zpLoopBaseCachePlan(ast.childs[0], body);
     const derivedPlan = zpLoopDerivedPlan(body);
-    const pageSlots = [...plan.values()].filter((entry) => entry.page).length;
-    const baseFits = plan.size > 0
-        && zpBaseCacheSlotsUsed + plan.size <= ZP_BASE_CACHE_SLOTS;
-    // Page slots (base+256 for number arrays) are taken only
-    // when they all fit; without one the access copies the
-    // cached base to TOS and advances the page there.
-    const pagesFit = baseFits
-        && zpBaseCacheSlotsUsed + plan.size + pageSlots <= ZP_BASE_CACHE_SLOTS;
+    // Cache as many qualifying bases as the free ZPC slots
+    // hold, in first-access order; the rest keep reloading
+    // their descriptor. Page slots (base+256 for number
+    // arrays) are taken only when they all fit beside the
+    // cached bases; without one the access copies the cached
+    // base to TOS and advances the page there.
+    const freeSlots = ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed;
+    const cachedPlan = new Map([...plan].slice(0, Math.max(freeSlots, 0)));
+    const pageSlots = [...cachedPlan.values()].filter((entry) => entry.page).length;
+    const baseFits = cachedPlan.size > 0;
+    const pagesFit = baseFits && cachedPlan.size + pageSlots <= freeSlots;
     if (!baseFits && derivedPlan.candidates.length === 0) {
         return compileIfWhileZpRegisterInner(vocabulary, ast, target);
     }
@@ -21220,7 +21239,7 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
     let slotsUsed = 0;
     if (baseFits) {
         let slot = zpBaseCacheSlotsUsed;
-        for (const [address, entry] of plan) {
+        for (const [address, entry] of cachedPlan) {
             const pointer = `ZPC${slot++}`;
             saved.set(address, zpBaseCache.get(address));
             zpBaseCache.set(address, pointer);
@@ -21246,7 +21265,7 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
                 );
             }
         }
-        slotsUsed += plan.size + (pagesFit ? pageSlots : 0);
+        slotsUsed += cachedPlan.size + (pagesFit ? pageSlots : 0);
     }
     const savedDerived = new Map<string, string | undefined>();
     const addedFused: Token[] = [];

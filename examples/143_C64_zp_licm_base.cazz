@@ -1,0 +1,162 @@
+; LICM of the array base pointer in the zp register
+; path for byte elements reached through a number index
+; (previously only number elements, or byte elements
+; through a byte index, qualified): the descriptor base
+; is hoisted into a ZPC slot before the while and the
+; element pointer sum reloads it from zero page. The
+; condition is scanned with the body, so a condition-only
+; access caches too and a call or array reassignment in
+; either forbids the plan. More qualifying arrays than
+; free ZPC slots cache in first-access order and the
+; rest keep the descriptor reload. Same output classic
+; and --zp-registers.
+include "lib/c64.cazz"
+
+'flags array 1000 Byte
+'a array 100 Byte
+'b array 100 Byte
+'a1 array 100 Byte
+'a2 array 100 Byte
+'a3 array 100 Byte
+'a4 array 100 Byte
+'a5 array 100 Byte
+'a6 array 100 Byte
+'m 0
+'p 0
+'acc 0
+'x 0
+'i 0
+'j 0
+
+; byte elements, number index, <= bound: base hoisted
+i: 0
+while i < 1000 [
+    change flags i [i % 7] !<
+    inc i
+]
+acc: 0
+m: 3
+p: 7
+while m <= 999 [
+    acc: acc + [[flags at m] !n]
+    m: m + p
+]
+prin acc
+prin " "
+print m
+
+; access only in the condition: base hoisted from there
+i: 0
+while i < 1000 [
+    change flags i 1 !<
+    inc i
+]
+change flags 999 0 !<
+m: 0
+while [flags at m] = 1 !< [
+    m: m + 3
+]
+print m
+
+; array variable reassigned in the body: no cache,
+; writes switch from a to b after the first iteration
+i: 0
+while i < 1000 [
+    change flags i [i % 7] !<
+    inc i
+]
+i: 0
+while i < 100 [
+    change a i 0 !<
+    change b i 0 !<
+    inc i
+]
+'g a
+m: 0
+p: 10
+while m < 30 [
+    change g m 42 !<
+    g: b
+    m: m + p
+]
+prin a at 0
+prin " "
+prin a at 10
+prin " "
+prin b at 10
+prin " "
+prin b at 20
+prin " "
+print m
+
+; call in the body: no cache, the call still runs
+'tick :['d Number
+    acc: acc + 1
+]
+acc: 0
+x: 0
+m: 0
+while m <= 99 [
+    x: [flags at m] !n
+    tick 0
+    m: m + 10
+]
+prin acc
+prin " "
+prin x
+prin " "
+print m
+
+; poke naming a ZPC cache slot: no cache
+acc: 0
+m: 0
+while m <= 99 [
+    poke 163 0 !<
+    acc: acc + [[flags at m] !n]
+    m: m + 10
+]
+prin acc
+prin " "
+print m
+
+; nested while: inner loop caches the base
+acc: 0
+i: 0
+while i < 10 [
+    j: 0
+    while j < 1000 [
+        acc: acc + [[flags at j] !n]
+        j: j + 100
+    ]
+    inc i
+]
+prin acc
+prin " "
+print i
+
+; six qualifying arrays, four ZPC slots: first four
+; cache, the rest reload the descriptor
+i: 0
+while i < 100 [
+    change a1 i [i % 9] !<
+    change a2 i [[i + 1] % 9] !<
+    change a3 i [[i + 2] % 9] !<
+    change a4 i [[i + 3] % 9] !<
+    change a5 i [[i + 4] % 9] !<
+    change a6 i [[i + 5] % 9] !<
+    inc i
+]
+acc: 0
+m: 0
+while m <= 99 [
+    acc: acc + [[a1 at m] !n]
+    acc: acc + [[a2 at m] !n]
+    acc: acc + [[a3 at m] !n]
+    acc: acc + [[a4 at m] !n]
+    acc: acc + [[a5 at m] !n]
+    acc: acc + [[a6 at m] !n]
+    m: m + 10
+]
+prin acc
+prin " "
+print m

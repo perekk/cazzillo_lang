@@ -947,5 +947,17 @@
     "source": "examples/142_C64_zp_slot_direct.cazz",
     "zpRegisters": false,
     "expectScreen": ["857 1004", "5964 10 1004", "253", "10 0 500", "12345", "4 65530 65535", "750 4 240", "12 105"]
+  },
+  {
+    "name": "143-zp-licm-base",
+    "source": "examples/143_C64_zp_licm_base.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["429 1004", "999", "42 0 42 42 30", "10 6 100", "30 100", "270 10", "231 100"]
+  },
+  {
+    "name": "143-classic-stack-licm-base",
+    "source": "examples/143_C64_zp_licm_base.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["429 1004", "999", "42 0 42 42 30", "10 6 100", "30 100", "270 10", "231 100"]
   }
 ]
