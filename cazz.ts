@@ -19,6 +19,53 @@ const CTX_PAGE = 3;
 // existing stack based generation, and with the flag off the
 // generated code is unchanged.
 let zpRegistersEnabled = false;
+
+// Numeric semantics (decided 2026-12-21): Byte is unsigned
+// 8 bit wrapping modulo 256; Number is an unsigned machine
+// word wrapping modulo 2^w at the target width (16 on the
+// C64, 64 on FreeBSD). Comparisons, division, modulo and
+// printing are unsigned on every target. Division by zero is
+// defined RISC-V style everywhere, simulator and macro engine
+// included: quotient all ones at the type width, remainder
+// the dividend. The simulator masks Number to the width of
+// the target it compiles for, so macro arithmetic wraps like
+// the runtime; the standalone simulator is 16 bit, because
+// its role is predicting the C64. An out-of-range literal is
+// a compile-time error; negative literals stay modulo
+// notation (-1 is 65535 on the C64 everywhere).
+// targetNumberWidth is compilation-wide state like
+// zpRegistersEnabled: set before tokenizing in main() and
+// compileCazzillo(), reset in resetCompilerState(). Macro
+// expansion templates bake it in through optimize() folding,
+// which is why they are per-compilation too.
+let targetNumberWidth = 16;
+function numberMask(): bigint {
+    return (1n << BigInt(targetNumberWidth)) - 1n;
+}
+// Wrap a JS number to the Number width. Exact for width 16;
+// for width 64 the input is already a JS number, so values
+// past 2^53 carry the usual double rounding (the simulator
+// stack holds JS numbers; see the declared limit).
+function wrapNumber(value: number): number {
+    return Number(BigInt(Math.trunc(value)) & numberMask());
+}
+function wrapByte(value: number): number {
+    return Number(BigInt(Math.trunc(value)) & 255n);
+}
+function wrapForType(type: ValueType | undefined, value: number): number {
+    if (type === "byte" || type === "bool") return wrapByte(value);
+    if (type === "number") return wrapNumber(value);
+    return value;
+}
+// Exact integer value of a numeric literal token text
+// (decimal with optional minus, 0x hex, 0b binary), before
+// wrapping. BigInt so range checking and FreeBSD literals
+// stay exact past 2^53.
+function parseLiteralBigInt(txt: string): bigint {
+    if (txt.startsWith("0x")) return BigInt("0x" + txt.substring(2));
+    if (txt.startsWith("0b")) return BigInt("0b" + txt.substring(2));
+    return BigInt(txt);
+}
 const ZP_REGISTER_COUNT = 8; // expression temporaries R0..R7
 const ZP_HOT_POOL_START = 0x94; // R8
 const ZP_HOT_POOL_SIZE = 12; // R8..R13, $94..$9F
@@ -1051,8 +1098,8 @@ function definitionAliasName(ownerContext: Context, name: string): string {
 //
 // The root and the parameter-default cache are reset per
 // compilation (resetCompilerState), because a template also
-// depends on compilation-wide state such as the zp-registers
-// constant-folding switch in optimize().
+// depends on compilation-wide state such as the target
+// Number width that optimize() folds at.
 type ExpansionScopeNode = {
     parent: ExpansionScopeNode | undefined,
     definition: Token | undefined,
@@ -1379,7 +1426,7 @@ function simSetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offs
         case "byte":
         case "addr":
         case "bool": {
-            const value = stackPop(simEnv);
+            const value = wrapForType(varType, stackPop(simEnv));
             const address = stackPop(simEnv) + offset;
             storeNumberOnHeap(simEnv, value, address);
         } break;
@@ -1606,7 +1653,7 @@ function simGetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offs
         case "byte":
         case "addr": {
             const address = stackPop(simEnv) + offset;
-            simEnv.dataStack.push(readNumberFromHeap(simEnv, address));
+            simEnv.dataStack.push(wrapForType(varType, readNumberFromHeap(simEnv, address)));
         } break;
         case "string": {
             const address = stackPop(simEnv) + offset;
@@ -2023,7 +2070,7 @@ function simSetWordGlobal(simEnv: SimEnvironment, varType: ValueType, varName: s
         case "byte":
         case "bool":
         case "addr": {
-            simEnv.vars[varName] = storeNumberOnHeap(simEnv, stackPop(simEnv), simEnv.vars[varName]);
+            simEnv.vars[varName] = storeNumberOnHeap(simEnv, wrapForType(varType, stackPop(simEnv)), simEnv.vars[varName]);
             return;
         }
         case "string": {
@@ -2351,7 +2398,7 @@ function simSetWordLocal(simEnv: SimEnvironment, varType: ValueType, indexInStac
         case "bool":
         case "byte":
         case "addr":
-            const valueToStore = stackPop(simEnv);
+            const valueToStore = wrapForType(varType, stackPop(simEnv));
             simEnv.ctxStack[indexInStack] = valueToStore;
             return;
         case "string":
@@ -4304,7 +4351,7 @@ function createVocabulary(): Vocabulary {
             },
             sim: (simEnv, token) => {
                 const result = stackPop(simEnv) + stackPop(simEnv);
-                simEnv.dataStack.push(getReturnTypeOfAWord(token) === "byte" ? result & 255 : result);
+                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), result));
             },
             generateAsm: (token, target) => {
                 console.assert(token.childs.length === 2, "The childs of a plus operand should be 2, compiler error");
@@ -4378,6 +4425,8 @@ function createVocabulary(): Vocabulary {
                         "pop rax",
                         "pop rbx",
                         "add rax, rbx",
+                        // byte + byte wraps modulo 256
+                        ...(getReturnTypeOfAWord(token) === "byte" ? ["and rax, 0xff"] : []),
                         "push rax",
                     ]
                 }
@@ -4415,7 +4464,7 @@ function createVocabulary(): Vocabulary {
             },
             sim: (simEnv, token) => {
                 const result = - stackPop(simEnv) + stackPop(simEnv);
-                simEnv.dataStack.push(getReturnTypeOfAWord(token) === "byte" ? result & 255 : result);
+                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), result));
             },
             generateAsm: (token, target) => {
                 if (target === "c64") {
@@ -4443,6 +4492,8 @@ function createVocabulary(): Vocabulary {
                         "pop rbx",
                         "pop rax",
                         "sub rax, rbx",
+                        // byte - byte wraps modulo 256
+                        ...(getReturnTypeOfAWord(token) === "byte" ? ["and rax, 0xff"] : []),
                         "push rax"
                     ];
                 }
@@ -4469,7 +4520,12 @@ function createVocabulary(): Vocabulary {
             },
             out: () => "number",
             sim: (simEnv, _token) => {
-                simEnv.dataStack.push(stackPop(simEnv) * stackPop(simEnv));
+                // BigInt product: exact at width 16, and at
+                // width 64 it does not add rounding beyond
+                // what the double operands already carry.
+                const a = BigInt(Math.trunc(stackPop(simEnv)));
+                const b = BigInt(Math.trunc(stackPop(simEnv)));
+                simEnv.dataStack.push(Number((a * b) & numberMask()));
             },
             generateAsm: (_token, target) => {
                 if (target === "c64") {
@@ -4509,8 +4565,16 @@ function createVocabulary(): Vocabulary {
                 // never exceed it. No promotion to number.
                 return getReturnTypeOfAWord(token.childs[0]) === "byte" ? "byte" : "number";
             },
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push(Math.floor(1 / stackPop(simEnv) * stackPop(simEnv)));
+            sim: (simEnv, token) => {
+                const divisor = stackPop(simEnv);
+                const dividend = stackPop(simEnv);
+                // Division by zero is defined: quotient all
+                // ones at the result width (255 for a byte
+                // dividend, 65535 for a number on the C64).
+                const quotient = divisor === 0
+                    ? (getReturnTypeOfAWord(token) === "byte" ? 255 : Number(numberMask()))
+                    : Math.floor(dividend / divisor);
+                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), quotient));
             },
             generateAsm: (token, target) => {
                 if (target === "c64") {
@@ -4569,15 +4633,30 @@ function createVocabulary(): Vocabulary {
                             ];
                         }
                     }
-                    return ["JSR DIV16"];
+                    // A byte dividend gives a byte quotient:
+                    // DIV16 by zero yields 65535, so clear the
+                    // high byte to leave 255.
+                    return getReturnTypeOfAWord(token) === "byte"
+                        ? ["JSR DIV16", "LDX SP16", "LDA #0", "STA STACKBASE + 2,X"]
+                        : ["JSR DIV16"];
                 }
 
                 if (target === "freebsd") {
+                    // Unsigned division; by zero the quotient
+                    // is all ones (255 after the byte mask),
+                    // matching the C64 routine.
                     return [
                         "pop rbx",
                         "pop rax",
-                        "mov rdx, 0",
-                        "idiv rbx",
+                        "test rbx, rbx",
+                        "jnz .div@",
+                        "mov rax, -1",
+                        "jmp .end@",
+                        ".div@:",
+                        "xor rdx, rdx",
+                        "div rbx",
+                        ".end@:",
+                        ...(getReturnTypeOfAWord(token) === "byte" ? ["and rax, 0xff"] : []),
                         "push rax"
                     ]
                 }
@@ -4607,22 +4686,32 @@ function createVocabulary(): Vocabulary {
                 // never exceed it. No promotion to number.
                 return getReturnTypeOfAWord(token.childs[0]) === "byte" ? "byte" : "number";
             },
-            sim: (simEnv, _token) => {
+            sim: (simEnv, token) => {
                 const divisor = stackPop(simEnv);
                 const dividend = stackPop(simEnv);
-                simEnv.dataStack.push(dividend % divisor);
+                // Modulo by zero is defined: remainder is the
+                // dividend, like the C64 routine.
+                const remainder = divisor === 0 ? dividend : dividend % divisor;
+                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), remainder));
             },
-            generateAsm: (_token, target) => {
+            generateAsm: (token, target) => {
                 if (target === "c64") {
                     return ["JSR MOD16"];
                 }
                 if (target === "freebsd") {
+                    // Unsigned modulo; by zero the remainder
+                    // is the dividend, matching the C64.
                     return [
                         "pop rbx",
                         "pop rax",
-                        "mov rdx, 0",
-                        "idiv rbx",
-                        "push rdx", // modulo in rdx
+                        "test rbx, rbx",
+                        "jz .end@",
+                        "xor rdx, rdx",
+                        "div rbx",
+                        "mov rax, rdx", // modulo in rdx
+                        ".end@:",
+                        ...(getReturnTypeOfAWord(token) === "byte" ? ["and rax, 0xff"] : []),
+                        "push rax",
                     ];
                 }
                 console.log(`target system '${target}' unknown`);
@@ -4649,8 +4738,11 @@ function createVocabulary(): Vocabulary {
                 if (valueType === "byte" || valueType === "number" || valueType === "bool") return valueType;
                 return "number";
             },
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push((stackPop(simEnv) ^ parseInt("FFFFFFFFFFFFF", 16)) + 2);
+            sim: (simEnv, token) => {
+                // ! is 1 - x at the operand width, not a
+                // bitwise NOT: bool flips, byte wraps modulo
+                // 256, number wraps modulo 2^w.
+                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), 1 - stackPop(simEnv)));
             },
             generateAsm: (token, target) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
@@ -4701,6 +4793,9 @@ function createVocabulary(): Vocabulary {
                             "xor rax, 0xFFFFFFFFFFFFFFFF",
                             "inc rax",
                             "inc rax",
+                            // ! is 1 - x at the operand width:
+                            // byte and bool wrap modulo 256
+                            ...(valueType === "number" ? [] : ["and rax, 0xff"]),
                             "push rax"
                         ]
                     } else {
@@ -4797,7 +4892,7 @@ function createVocabulary(): Vocabulary {
                         "pop rbx",
                         "pop rax",
                         "cmp rax, rbx",
-                        "jl .less@",
+                        "jb .less@",
                         "push 0",
                         "jmp .end@",
                         ".less@:",
@@ -4896,7 +4991,7 @@ function createVocabulary(): Vocabulary {
                         "pop rbx",
                         "pop rax",
                         "cmp rax, rbx",
-                        "jle .less_or_eq@",
+                        "jbe .less_or_eq@",
                         "push 0",
                         "jmp .end@",
                         ".less_or_eq@:",
@@ -5114,7 +5209,7 @@ function createVocabulary(): Vocabulary {
                         "pop rbx",
                         "pop rax",
                         "cmp rax, rbx",
-                        "jg .greater@",
+                        "ja .greater@",
                         "push 0",
                         "jmp .end@",
                         ".greater@:",
@@ -5200,7 +5295,7 @@ function createVocabulary(): Vocabulary {
                         "pop rbx",
                         "pop rax",
                         "cmp rax, rbx",
-                        "jge .greater_or_equal@",
+                        "jae .greater_or_equal@",
                         "push 0",
                         "jmp .end@",
                         ".greater_or_equal@:",
@@ -6676,9 +6771,29 @@ function createVocabulary(): Vocabulary {
                 return [type];
             },
             out: () => "byte",
-            generateAsm: () => [],
+            generateAsm: (_token, target) => {
+                // The byte value is the low byte zero-extended:
+                // clear what sits above it, so a following !n
+                // or print sees 44 for 300 !<, not 300.
+                if (target === "c64") {
+                    return [
+                        "LDX SP16",
+                        "LDA #0",
+                        "STA STACKBASE + 2,X",
+                    ];
+                }
+                if (target === "freebsd") {
+                    return [
+                        "pop rax",
+                        "and rax, 0xff",
+                        "push rax",
+                    ];
+                }
+                console.log(`target system '${target}' unknown`);
+                exit();
+            },
             sim: (simEnv, _token) => {
-                simEnv.dataStack.push(stackPop(simEnv) & 255);
+                simEnv.dataStack.push(wrapByte(stackPop(simEnv)));
             },
         },
         "cast_number": {
@@ -8444,7 +8559,7 @@ function createVocabulary(): Vocabulary {
                 }
                 if (varDef.global) {
                     const addr = simEnv.vars[getAsmVarName(child)];
-                    storeNumberOnHeap(simEnv, readNumberFromHeap(simEnv, addr) + 1, addr);
+                    storeNumberOnHeap(simEnv, wrapForType(varDef.internalType, readNumberFromHeap(simEnv, addr) + 1), addr);
                 } else {
                     // LOCAL CONTEXT
                     // const offset = getWordOffset(token.context, varName, "sim");
@@ -8452,7 +8567,7 @@ function createVocabulary(): Vocabulary {
 
                     const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
                     const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
-                    simEnv.ctxStack[addressInStack]++;
+                    simEnv.ctxStack[addressInStack] = wrapForType(varDef.internalType, simEnv.ctxStack[addressInStack] + 1);
                 }
             },
             generateAsm: (token, target) => {
@@ -10567,6 +10682,19 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
         if (token === undefined) {
             logError(loc, `unknown token '${tokenText}'`);
             exit();
+        }
+        // Out-of-range numeric literal: compile-time error,
+        // never a silent truncation. Negatives are modulo
+        // notation, so the magnitude may reach the all-ones
+        // value (-65535 is 1 on the C64); past that the
+        // literal does not fit the target Number width.
+        if (token.type === "literal" && token.literalType === "number") {
+            const value = parseLiteralBigInt(tokenText);
+            const magnitude = value < 0n ? -value : value;
+            if (magnitude > numberMask()) {
+                logError(loc, `the literal ${tokenText} does not fit in a ${targetNumberWidth}-bit unsigned Number (0..${numberMask()}); negative literals are modulo notation down to -${numberMask()}`);
+                exit();
+            }
         }
         let txt = tokenText;
         if (token.type === "literal" && (token.literalType === "string" || token.literalType?.[0] === "word")) {
@@ -13355,8 +13483,12 @@ function getAfterFunctionName(n: number): string {
     return "AFTER_" + n;
 }
 
+// The value of a numeric literal at the target width:
+// negative literals are modulo notation, so -1 reads back as
+// 65535 on the C64 (and as 2^64-1, rounded to a double, on
+// FreeBSD). Range checking happened at tokenize time.
 function getNumberFromLiteral(txt: string): number {
-    return txt.startsWith("0x") ? parseInt(txt.substring(2), 16) : txt.startsWith("0b") ? parseInt(txt.substring(2), 2) : parseInt(txt, 10);
+    return Number(parseLiteralBigInt(txt) & numberMask());
 }
 
 function compileLiteral(ast: Token, target: Target): Assembly {
@@ -13426,8 +13558,18 @@ function compileLiteral(ast: Token, target: Target): Assembly {
     } else if (target === "freebsd") {
         if (ast.out === "number") {
             ret.push(`; ${ast.loc.row}:${ast.loc.col} NUMBER ${ast.txt}`);
-            const num = getNumberFromLiteral(ast.txt);
-            ret.push(`push ${num}`);
+            // Exact 64-bit value (negatives are modulo
+            // notation): push only takes a sign-extended
+            // imm32, anything else goes through rax.
+            const num = parseLiteralBigInt(ast.txt) & numberMask();
+            if (num <= 0x7fffffffn) {
+                ret.push(`push ${num}`);
+            } else if (num >= (1n << 64n) - 0x80000000n) {
+                ret.push(`push ${num - (1n << 64n)}`);
+            } else {
+                ret.push(`mov rax, ${num}`);
+                ret.push(`push rax`);
+            }
         } else if (ast.out === "byte") {
             ret.push(`; ${ast.loc.row}:${ast.loc.col} BYTE ${ast.txt}`);
             const LSB = getNumberFromLiteral(ast.txt) & 255;
@@ -13756,8 +13898,8 @@ function zpByteIndexBaseAsm(reg: number, array: { address: number, elementSize: 
 //
 // Semantics match the classic c64 stack path exactly: unsigned
 // 16-bit comparison (the classic code branches on carry), byte
-// operands zero-extended. Note the freebsd path uses signed jumps
-// instead, an existing inconsistency this path does not change.
+// operands zero-extended, like every target since the numeric
+// semantics alignment (unsigned everywhere).
 function zpComparisonTruth(type: TokenType): { less: boolean, equal: boolean, greater: boolean } | undefined {
     switch (type) {
         case "lt": return { less: true, equal: false, greater: false };
@@ -14840,8 +14982,7 @@ function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body:
 // division is introduced. Semantics match the classic c64 path:
 // unsigned 16-bit (DIV16WITHMOD is an unsigned shift/subtract
 // loop, and the classic div already shifts for powers of two up
-// to 256). Note the freebsd path uses signed idiv instead, an
-// existing inconsistency this path does not change. Returns the
+// to 256), unsigned like every target. Returns the
 // shift count log2(K) for K = 1, 2, 4, ..., 32768, else undefined.
 function zpPow2DivisorShift(ast: Token): number | undefined {
     if (ast.type !== "literal") return undefined;
@@ -16100,7 +16241,13 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
                         `STA R${reg}`,
                         ...(needHigh ? [`LDA R${reg + 2}+1`, `STA R${reg}+1`] : []),
                     ]
-                    : []),
+                    // A byte dividend gives a byte quotient:
+                    // division by zero leaves 65535 in the
+                    // register, so clear the high byte to
+                    // leave 255 when a consumer wants it.
+                    : (needHigh && ast.out === "byte"
+                        ? ["LDA #0", `STA R${reg}+1`]
+                        : [])),
             ];
         }
         if (zpIsByteExpr(ast.childs[0])) {
@@ -20464,9 +20611,12 @@ function readStringFromHeap(simEnv: SimEnvironment, addr: number, len: number) {
 function storeNumberOnHeap(simEnv: SimEnvironment, num: number, address: number | undefined): number {
     let addr = address ?? simEnv.heapTop;
     ensureSimMemory(simEnv, addr + 8);
+    // BigInt byte extraction: JS >> is 32-bit and would
+    // corrupt values past 2^31 on the 64-bit target.
+    let value = BigInt(Math.trunc(num)) & ((1n << 64n) - 1n);
     for (let i = 0; i < 8; i++) {
-        simEnv.memory[addr + i] = num & 255;
-        num = num >> 8;
+        simEnv.memory[addr + i] = Number(value & 255n);
+        value >>= 8n;
     }
     if (address === undefined) simEnv.heapTop = addr + 8;
     return addr;
@@ -20476,11 +20626,11 @@ function readNumberFromHeap(simEnv: SimEnvironment, addr: number): number {
     if (addr >= 0 && addr < SIM_MEMORY_MAX) {
         ensureSimMemory(simEnv, Math.min(addr + 8, SIM_MEMORY_MAX));
     }
-    let ret = 0;
+    let ret = 0n;
     for (let i = 7; i >= 0; i--) {
-        ret = (ret << 8) + simEnv.memory[addr + i];
+        ret = (ret << 8n) + BigInt(simEnv.memory[addr + i]);
     }
-    return ret;
+    return Number(ret);
 }
 
 function stackPop(simEnv: SimEnvironment): number {
@@ -20801,6 +20951,9 @@ async function main() {
     }
 
     const target: Target = Deno.args[0] as Target;
+    // Number width of the target; the standalone simulator
+    // predicts the C64, so it stays 16 bit.
+    targetNumberWidth = target === "freebsd" ? 64 : 16;
     const action = Deno.args[0] === "sim" || Deno.args[0] === "simdebug" ? Deno.args[0] : Deno.args[1];
     const argFilename = Deno.args[0] === "sim" || Deno.args[0] === "simdebug" ? Deno.args[1] : Deno.args[2];
 
@@ -20894,6 +21047,7 @@ async function main() {
 
 function resetCompilerState() {
     zpRegistersEnabled = false;
+    targetNumberWidth = 16;
     zpAllocationComments = [];
     zpUnsafeSignatures = new Set<FunctionSignature>();
     zpSpillSlotDefinitions = [];
@@ -20981,6 +21135,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     resetCompilerState();
     compilerLogLevel = options.logLevel ?? "normal";
     zpRegistersEnabled = options.zpRegisters ?? false;
+    targetNumberWidth = target === "freebsd" ? 64 : 16;
     hostCwd = "";
     hostVirtualFiles = new Map();
     for (const [path, text] of Object.entries(options.files)) {
