@@ -15835,11 +15835,29 @@ function zpLoopBaseCachePlan(condition: Token, body: Token):
     Map<number, { name: string, page: boolean }> {
     const candidates = new Map<number, { name: string, page: boolean }>();
     let forbidden = false;
-    const scan = (token: Token, inForeach: boolean) => {
+    // A call site the inline plan expands in place is not a
+    // call for this analysis: its arguments and its body are
+    // scanned as loop code, so array accesses inside the body
+    // become candidates and a non-inlined call, inline asm or
+    // a poke to a cache slot inside the body still forbids the
+    // cache. The expanding set guards against a body that
+    // (transitively) contains its own call site.
+    const scan = (token: Token, inForeach: boolean, expanding: Set<Token>) => {
         if (token.type === "asm" || token.type === "ref_block") forbidden = true;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) forbidden = true;
+            if (def?.type === "function" && !def.isMacro) {
+                const plan = zpInlineSites.get(token);
+                if (plan === undefined || expanding.has(plan.body)) {
+                    forbidden = true;
+                } else {
+                    for (const child of token.childs) scan(child, inForeach, expanding);
+                    const inner = new Set(expanding);
+                    inner.add(plan.body);
+                    for (const child of plan.body.childs) scan(child, inForeach, inner);
+                    return;
+                }
+            }
         }
         if (token.type === "poke" && token.childs.length === 2) {
             const address = zpConstantLiteral(token.childs[0]);
@@ -15862,23 +15880,31 @@ function zpLoopBaseCachePlan(condition: Token, body: Token):
             }
         }
         const childInForeach = inForeach || token.type === "foreach";
-        for (const child of token.childs) scan(child, childInForeach);
+        for (const child of token.childs) scan(child, childInForeach, expanding);
     };
-    scan(condition, false);
-    scan(body, false);
+    scan(condition, false, new Set());
+    scan(body, false, new Set());
     if (forbidden || candidates.size === 0) return new Map();
     let reassigned = false;
-    const scanAssign = (token: Token) => {
+    const scanAssign = (token: Token, expanding: Set<Token>) => {
         if (token.type === "set_word" || token.type === "lit_word") {
             const pair = zpPairVariable(token);
             if (pair !== undefined && candidates.has(pair.address)) {
                 reassigned = true;
             }
         }
-        for (const child of token.childs) scanAssign(child);
+        if (token.type === "word") {
+            const plan = zpInlineSites.get(token);
+            if (plan !== undefined && !expanding.has(plan.body)) {
+                const inner = new Set(expanding);
+                inner.add(plan.body);
+                for (const child of plan.body.childs) scanAssign(child, inner);
+            }
+        }
+        for (const child of token.childs) scanAssign(child, expanding);
     };
-    scanAssign(condition);
-    scanAssign(body);
+    scanAssign(condition, new Set());
+    scanAssign(body, new Set());
     return reassigned ? new Map() : candidates;
 }
 
