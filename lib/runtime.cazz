@@ -7,9 +7,9 @@
 ; definitions in the same table as user functions, carrying
 ; the naked directive: the name is the label, the body is
 ; emitted once with the runtime, a call is a plain JSR, and
-; the unused-code elimination removes every routine that no
-; print/prin/emit/error and no explicit JSR in asm reaches.
-; A program that never prints carries none of these bytes.
+; a body is emitted only when the generated code calls its
+; label (or another emitted body does). A program that never
+; prints carries none of these bytes.
 ;
 ; Input parameters, when a routine takes them on the
 ; Cazzillo data stack, are declared with the classic

@@ -94,9 +94,9 @@ print 4 fatt
 
 A definition can also be a naked asm function, with the `naked` directive
 next to the other definition directives. The name is the emitted label, the
-body is emitted once, a call is a plain `JSR`, and an unreached naked
-definition is removed by the same dead-code elimination as any other word —
-the C64 print runtime (`EMIT`, `SCROLL_UP`, `PRINT_INT`, `PRINT_STRING` in
+body is emitted once, a call is a plain `JSR`, and a naked body is emitted
+only when the generated code calls its label — the C64 print runtime
+(`EMIT`, `SCROLL_UP`, `PRINT_INT`, `PRINT_STRING` in
 `lib/runtime.cazz`) is built this way, so a program that never prints does
 not carry it. Input parameters use the classic declaration syntax; the
 result type uses the asm comment syntax, absent meaning void. No prologue

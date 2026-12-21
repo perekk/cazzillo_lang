@@ -130,6 +130,13 @@ const ZP_EQU_DEFINITIONS = [
 // spill slot definitions emitted with the runtime.
 let zpUnsafeSignatures = new Set<FunctionSignature>();
 let zpSpillSlotDefinitions: string[] = [];
+// Labels the generated code (prelude/init plus user code) calls
+// with JSR/JMP (call on FreeBSD), collected by compile() for the
+// prog token just before its generateAsm emits the runtime.
+// nakedBodiesAsm emits exactly the naked bodies reachable from
+// these roots. Undefined outside that window; reset between
+// compilations in resetCompilerState().
+let nakedCodegenRoots: Set<string> | undefined;
 // Multiplication CSE (register path): a generic multiplication
 // of two scalar variables whose result a later identical
 // multiplication provably reuses is stored to a static slot at
@@ -350,9 +357,10 @@ type VarDefinitionFunction = VarDefinitionBase & {
     internalType: "addr",
     isMacro: boolean,
     // Naked asm function ('name :[ naked asm [...] ]): an
-    // ordinary definition in this same table, so the unused
-    // code elimination removes it when nothing reaches it,
-    // but with no prologue, frame, parameter slots or
+    // ordinary definition in this same table, emitted only
+    // when the generated code calls its label (see
+    // nakedBodiesAsm), with no prologue, frame, parameter
+    // slots or
     // generated return. The definition name is the emitted
     // label, a call is a plain JSR to it, and the body is
     // emitted once with the runtime after END_PRG. The
@@ -8182,8 +8190,8 @@ function createVocabulary(): Vocabulary {
                     // Live naked bodies (the print cluster
                     // from lib/runtime.cazz and any user naked
                     // definition) sit with the fixed runtime;
-                    // dead ones were removed by the unused-code
-                    // elimination and emit nothing at all.
+                    // unreached ones emit nothing at all (see
+                    // nakedBodiesAsm).
                     return lib.concat(nakedBodiesAsm(token, target))
                         .concat(literalStrings).concat(staticInit)
                         .concat(vars).concat(staticData).concat(heap);
@@ -10688,8 +10696,8 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
 // implicit include, so print works in a program that
 // includes nothing, exactly as when those routines were
 // part of the fixed runtime. They are ordinary definitions:
-// the unused-code elimination removes the ones no print,
-// emit, error or explicit JSR reaches. The simulator has
+// only the ones the generated code calls are emitted (see
+// nakedBodiesAsm). The simulator has
 // its own print and FreeBSD its own runtime, so neither
 // gets the 6502 bodies. Tokenizing the include separately
 // keeps the entry file locations untouched.
@@ -14049,18 +14057,41 @@ function eliminateDeadBranches(ast: Token) {
     }
 }
 
+// Labels called from a block of generated asm: JSR/JMP name
+// (call name on FreeBSD), comment part after ';' excluded, so
+// a mention in a comment roots nothing. A bare name is not a
+// call and counts for nothing.
+function scanCalledLabels(asm: Assembly): Set<string> {
+    const called = new Set<string>();
+    for (const line of asm) {
+        const code = line.split(";")[0];
+        for (const match of code.matchAll(/\b(?:JSR|JMP|call|CALL)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+            called.add(match[1]);
+        }
+    }
+    return called;
+}
+
 // Bodies of the live naked definitions, emitted once with
 // the runtime after END_PRG (C64) or at the end of .text
-// (FreeBSD), in definition order. A definition the
-// unused-code elimination removed is not in the program
-// childs anymore, so its body is simply absent: that is the
-// whole DCE mechanism for runtime routines. The body lines
-// are emitted verbatim under the definition name as label;
-// !var/&var interpolation is not supported inside a naked
-// body yet (the body addresses zero-page equates and labels
-// directly, like the runtime routines do).
+// (FreeBSD), in definition order. Liveness is one rule for
+// runtime and user naked definitions alike: a body is
+// emitted exactly when the generated code (prelude/init plus
+// user code, scanned by compile() into nakedCodegenRoots)
+// calls its label, or another live naked body does,
+// transitively. The unused-code elimination never removes a
+// naked definition; an unreached body simply emits nothing
+// (and is not validated, as when the DCE removed it). A
+// Cazzillo call to a naked function emits JSR name in the
+// generated code, so it roots the body; a dead user function
+// is removed before code generation, so it roots nothing.
+// The body lines are emitted verbatim under the definition
+// name as label; !var/&var interpolation is not supported
+// inside a naked body yet (the body addresses zero-page
+// equates and labels directly, like the runtime routines
+// do).
 function nakedBodiesAsm(prog: Token, target: Target): Assembly {
-    const ret: Assembly = [];
+    const definitions: { child: Token, lines: string[] }[] = [];
     for (const child of prog.childs) {
         if (nakedDefinitionOf(child) === undefined) continue;
         const asmToken = nakedAsmToken(child);
@@ -14068,6 +14099,30 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
         const lines = codeToken.type === "array_block"
             ? codeToken.childs.map(t => t.txt)
             : [codeToken.txt];
+        definitions.push({ child, lines });
+    }
+    // Reachability closure from the generated-code roots.
+    // Roots undefined means a caller outside compile(prog):
+    // emit every body rather than risk a dangling JSR.
+    const live = new Set<string>();
+    if (nakedCodegenRoots === undefined) {
+        for (const { child } of definitions) live.add(child.txt);
+    } else {
+        const byName = new Map(definitions.map(d => [d.child.txt, d]));
+        const worklist = [...nakedCodegenRoots].filter(name => byName.has(name));
+        while (worklist.length > 0) {
+            const name = worklist.pop()!;
+            if (live.has(name)) continue;
+            live.add(name);
+            for (const called of scanCalledLabels(byName.get(name)!.lines)) {
+                if (byName.has(called) && !live.has(called)) worklist.push(called);
+            }
+        }
+    }
+    const ret: Assembly = [];
+    for (const { child, lines } of definitions) {
+        if (!live.has(child.txt)) continue;
+        const asmToken = nakedAsmToken(child);
         for (const line of lines) {
             if (/[!&][A-Za-z_]/.test(line.split(";")[0])) {
                 logError(asmToken.loc, `naked function '${child.txt}': !var/&var interpolation is not supported inside a naked body yet`);
@@ -14091,18 +14146,15 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
 }
 
 function checkForUnusedCode(ast: Token) {
-    // Keep a naked definition alive from a reference that is
-    // not a Cazzillo word call: an explicit JSR/JMP name in
-    // asm text, or a compiler codegen root (print/prin/emit/
-    // error emit JSR EMIT / PRINT_INT / PRINT_STRING). The
-    // reference is recorded like any other, inside the same
-    // iterative removal loop, so a reference from a
-    // definition that itself gets removed stops counting on
-    // the next round and the naked body follows it out.
-    const referenceNaked = (context: Context | undefined, name: string, from: Token) => {
-        const def = getWordDefinition(context, name);
-        if (def?.type === "function" && def.naked) def.reference.push(from);
-    };
+    // Naked definitions are exempt from removal here: their
+    // liveness is decided after code generation, by scanning
+    // the generated asm for calls to their labels (see
+    // nakedBodiesAsm). That covers references no word call
+    // expresses -- print/emit/error and the rest of the
+    // runtime are reached by JSRs the codegen emits directly,
+    // and an explicit JSR in user asm lands in the generated
+    // code too -- with one rule instead of a root list per
+    // codegen path.
     const setWordRefInContexts = (token: Token) => {
         if (token.type === "block"
             || token.type === "ref_block"
@@ -14134,58 +14186,6 @@ function checkForUnusedCode(ast: Token) {
                 //     exit();
                 // }
                 if (def) def.reference.push(child);
-            }
-
-            // Compiler roots for the naked print cluster in
-            // lib/runtime.cazz: the codegen for print/prin/
-            // emit/error emits JSR to these labels directly,
-            // with no Cazzillo word call to count. Root
-            // exactly the routines that path can call;
-            // PRINT_INT and PRINT_STRING reach EMIT through
-            // their own JSR, and EMIT reaches SCROLL_UP.
-            if (child.type === "print" || child.type === "prin") {
-                const valueType = child.childs[0]?.out;
-                if (valueType === "number" || valueType === "byte" || valueType === "addr"
-                    || (valueType instanceof Array && valueType[0] === "addr")) {
-                    referenceNaked(child.context, "PRINT_INT", child);
-                } else if (valueType === "string"
-                    || (valueType instanceof Array && valueType[0] === "word")) {
-                    referenceNaked(child.context, "PRINT_STRING", child);
-                } else if (child.type === "prin"
-                    && valueType instanceof Array && valueType[0] === "usertype") {
-                    // Struct prin prints every field by type.
-                    referenceNaked(child.context, "PRINT_INT", child);
-                    referenceNaked(child.context, "PRINT_STRING", child);
-                    referenceNaked(child.context, "EMIT", child);
-                } else {
-                    referenceNaked(child.context, "EMIT", child);
-                }
-            }
-            if (child.type === "emit") {
-                referenceNaked(child.context, "EMIT", child);
-            }
-            if (child.type === "error" && child.childs.length === 1) {
-                // Runtime trap prints the message and location.
-                referenceNaked(child.context, "PRINT_STRING", child);
-            }
-
-            // Explicit JSR/JMP to a naked definition inside
-            // asm text keeps it alive, transitively through
-            // the same iterative removal. A bare name is not
-            // a call and counts for nothing; comment lines
-            // (starting with ';') are not scanned, so a
-            // mention in a comment cannot keep a body alive.
-            if (child.type === "asm") {
-                const codeToken = child.childs[0];
-                const codeLines = codeToken?.type === "array_block"
-                    ? codeToken.childs.map(t => t.txt)
-                    : codeToken?.type === "literal" ? [codeToken.txt] : [];
-                for (const line of codeLines) {
-                    const code = line.split(";")[0];
-                    for (const match of code.matchAll(/\b(?:JSR|JMP)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
-                        referenceNaked(child.context, match[1], child);
-                    }
-                }
             }
 
             if (child.type === "word_block" || child.type === "array_block") {
@@ -14240,6 +14240,9 @@ function checkForUnusedCode(ast: Token) {
             ret += removeUnusedWord(child);
             if (child.type === "lit_word") {
                 if (child.childs.length === 1 && child.childs[0].grabFromStack) continue;
+                // Naked definitions stay: nakedBodiesAsm
+                // decides liveness from the generated code.
+                if (nakedDefinitionOf(child) !== undefined) continue;
                 const def = getWordDefinition(child.context, child.txt);
                 if (def === undefined) {
                     logError(child.loc, `cannot find the definition of word '${child.txt}'`);
@@ -14289,7 +14292,10 @@ function checkForUnusedCode(ast: Token) {
                     // when the original is re-registered.
                     if (isDefinitionAlias(context, key)) return true;
                     if (def.type === "function") {
-                        return def.reference.length > 0
+                        // Naked definitions stay registered:
+                        // nakedBodiesAsm decides liveness from
+                        // the generated code.
+                        return def.naked || def.reference.length > 0
                     } else {
                         // Hidden foreach scan state: no source word
                         // references it, but the loop needs the slots.
@@ -23104,8 +23110,8 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // A naked definition emits nothing at the definition
     // point: no jump over the body, no address stored in a
     // slot. Live naked bodies are emitted once with the
-    // runtime after END_PRG (see nakedBodiesAsm); a body the
-    // unused-code elimination removed is simply not there.
+    // runtime after END_PRG (see nakedBodiesAsm); a body no
+    // generated code calls is simply not there.
     if (nakedDefinitionOf(ast) !== undefined) {
         return [`; naked definition '${ast.txt}' (body emitted with the runtime)`];
     }
@@ -23173,7 +23179,26 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     } else {
         ret.push(instructionLabel);
         const inst = vocabulary[ast.type];
-        ret = ret.concat(inst.generateAsm(ast, target));
+        if (ast.type === "prog") {
+            // The prog generateAsm emits the runtime and the
+            // live naked bodies. Their roots are the labels
+            // the code generated so far calls: prelude/init
+            // plus user code and epilogues are all in ret.
+            // Save/restore around the call so a nested
+            // compile(prog) could not leak roots either way;
+            // today compile(prog) runs once per pipeline (CLI
+            // and compileCazzillo), macro expansions never
+            // generate asm.
+            const savedRoots = nakedCodegenRoots;
+            nakedCodegenRoots = scanCalledLabels(ret);
+            try {
+                ret = ret.concat(inst.generateAsm(ast, target));
+            } finally {
+                nakedCodegenRoots = savedRoots;
+            }
+        } else {
+            ret = ret.concat(inst.generateAsm(ast, target));
+        }
     }
 
     labelNumbering(ret);
@@ -23438,6 +23463,8 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
 //     called from anywhere: it interferes with every context;
 //   - macro contexts run at compile time, not runtime: their
 //     variables are listed separately and excluded from the totals;
+//   - naked contexts hold only signature parameters, never
+//     allocated a slot: excluded from the inventory entirely;
 //   - unreachable functions and call-graph cycles (recursion) are
 //     reported and their variables are not proposed for sharing.
 //
@@ -23490,6 +23517,7 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     const contextRoot = new Map<Context, Context>();
     const functionContexts = new Map<Context, { name: string, def: VarDefinitionFunction }>();
     const macroContexts = new Set<Context>();
+    const nakedContexts = new Set<Context>();
 
     const collectContexts = (token: Token) => {
         if (token.context !== undefined && !contextSeen.has(token.context)) {
@@ -23510,6 +23538,7 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
                 if (body?.context !== undefined) {
                     functionContexts.set(body.context, { name, def });
                     if (def.isMacro) macroContexts.add(body.context);
+                    if (def.naked) nakedContexts.add(body.context);
                 }
             }
         }
@@ -23714,13 +23743,20 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
         for (const [name, def] of entries) {
             if (isDefinitionAlias(context, name)) continue;
             if (def.type === "function") {
-                functionSlotBytes += sizeOfValueType(context, "addr", target, true, 1)
-                    * def.signatures.length;
+                // A naked function has no address slot: its
+                // name is the label.
+                if (!def.naked) {
+                    functionSlotBytes += sizeOfValueType(context, "addr", target, true, 1)
+                        * def.signatures.length;
+                }
                 continue;
             }
             if (def.type !== "value") continue;
             const size = sizeOfValueType(context, def.out, target, true, 1);
             const root = rootOf(context);
+            // Naked parameters are signature only: no slot is
+            // ever allocated for them, live body or not.
+            if (nakedContexts.has(root)) continue;
             if (macroContexts.has(root)) {
                 macroVarCount++;
                 macroVarBytes += size;
@@ -24636,6 +24672,7 @@ function resetCompilerState() {
     zpAllocationComments = [];
     zpUnsafeSignatures = new Set<FunctionSignature>();
     zpSpillSlotDefinitions = [];
+    nakedCodegenRoots = undefined;
     zpMultCseStores = new Map<Token, string>();
     zpMultCseReuses = new Map<Token, string>();
     zpRegisterResultBodies = new Map<Token, Token>();
