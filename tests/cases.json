@@ -1211,5 +1211,17 @@
     "source": "examples/164_C64_zp_array_access.cazz",
     "zpRegisters": false,
     "expectScreen": ["3346", "7968", "151", "1639", "7411", "48", "1639", "4242", "99", "132", "11", "DONE"]
+  },
+  {
+    "name": "165-zp-affine-index",
+    "source": "examples/165_C64_zp_affine_index.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["6", "9142", "2513", "3948", "6", "9142", "2513", "3948", "109", "DONE"]
+  },
+  {
+    "name": "165-classic-stack-affine-index",
+    "source": "examples/165_C64_zp_affine_index.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["6", "9142", "2513", "3948", "6", "9142", "2513", "3948", "109", "DONE"]
   }
 ]

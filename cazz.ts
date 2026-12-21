@@ -15678,9 +15678,21 @@ function zpSeqPeek(ast: Token): ZpSeqPtr | undefined {
 // factor*elementSize once, and the remainder loop keeps the
 // plain indexed form. Adjacent accesses (a at j, a at [j+1])
 // share the one pointer computation, which is the point.
+// The affine form generalises the index to
+// invariant + coeff*index + constant (coeff a positive
+// literal, invariant a pure expression over variables the
+// body never assigns): the pointer starts at
+// base + elementSize*(invariant + coeff*index) and advances
+// by coeff*elementSize per iteration, so a matrix row
+// (i*N+k, coeff 1) and column (k*N+j, coeff N) both become
+// cursors, and an at/change pair at the same affine index
+// shares the one pointer. Pointer arithmetic is modulo
+// 65536 exactly like the plain address formation, wrap
+// included, so no no-wrap proof is needed.
 type ZpSeqArray = {
     name: string, address: number, elementSize: number,
     pointer: string, factor: number,
+    coeff: number, invariant?: Token,
     // Fixed-address storage label when the array is static
     // (see analyzeZpStaticArrays): accesses can take the
     // absolute,Y form with Y holding the byte offset.
@@ -15792,7 +15804,7 @@ function zpSeqArrayAccess(ast: Token):
     for (const seq of zpSeqArrays) {
         const constant = seq.accesses.get(ast);
         if (constant !== undefined) {
-            return { seq, offset: (zpSeqCopyOffset + constant) * seq.elementSize };
+            return { seq, offset: (zpSeqCopyOffset * seq.coeff + constant) * seq.elementSize };
         }
     }
     return undefined;
@@ -22542,7 +22554,8 @@ function zpSeqPtrPlan(body: Token, indexName: string, indexAddress: number,
 // the base then stays put for the remainder loop and needs no
 // restore, at the cost of one more slot held across the loop.
 function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
-    limit: number | undefined, factor: number, slotsAvailable: number): ZpSeqArray[] {
+    limit: number | undefined, factor: number, slotsAvailable: number,
+    allowAffine = false): ZpSeqArray[] {
     let zpcPoke = false;
     const scanZpc = (token: Token, expanding: Set<Token>) => {
         if (token.type === "poke" && token.childs.length === 2) {
@@ -22561,33 +22574,141 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
     };
     scanZpc(body, new Set());
     if (zpcPoke) return [];
-    const indexConstant = (token: Token): number | undefined => {
+    const isIndex = (side: Token) => {
+        const word = zpUnwrapExpr(side);
+        return word.type === "word" && word.childs.length === 0
+            && word.txt === indexName
+            && zpScalarVariable(word)?.address === indexAddress;
+    };
+    // Structural key for an invariant expression, so the at
+    // and change of a change-at-plus pair (two separate
+    // i*N+j tokens) recognise the same invariant and share
+    // the one derived pointer.
+    const invariantKey = (token: Token): string => {
         const expr = zpUnwrapExpr(token);
-        const isIndex = (side: Token) => {
-            const word = zpUnwrapExpr(side);
-            return word.type === "word" && word.childs.length === 0
-                && word.txt === indexName
-                && zpScalarVariable(word)?.address === indexAddress;
-        };
-        if (isIndex(expr)) return 0;
-        if (expr.type === "plus" && expr.childs.length === 2) {
-            for (const [indexSide, constSide] of [[0, 1], [1, 0]] as const) {
-                if (!isIndex(expr.childs[indexSide])) continue;
-                const constant = zpConstantLiteral(expr.childs[constSide]);
-                if (constant === undefined || constant < 0 || constant > 64) return undefined;
-                if (expr.out === "byte") {
-                    const maxIndex = limit !== undefined
-                        ? limit + constant - 1 : 254 + constant;
-                    if (maxIndex > 255) return undefined;
+        return `${expr.type}:${expr.txt}(${expr.childs.map(invariantKey).join(",")})`;
+    };
+    // An invariant term must be pure scalar arithmetic: no
+    // at/peek/length (a body write could change its value),
+    // no reference to the loop index, and register-compilable
+    // for the entry computation. The variables it references
+    // are collected so an assignment to any of them in the
+    // body disqualifies the candidate.
+    const invariantVars = (token: Token): Set<number> | undefined => {
+        const vars = new Set<number>();
+        let ok = true;
+        const scan = (node: Token) => {
+            if (!ok) return;
+            const expr = zpUnwrapExpr(node);
+            if (expr.type === "literal") return;
+            if (expr.type === "word" && expr.childs.length === 0) {
+                const scalar = zpScalarVariable(expr);
+                if (scalar === undefined || scalar.address === indexAddress) {
+                    ok = false;
+                    return;
                 }
-                return constant;
+                vars.add(scalar.address);
+                if (scalar.size === 2) vars.add(scalar.address + 1);
+                return;
             }
+            if ((expr.type === "plus" || expr.type === "minus"
+                || expr.type === "mult" || expr.type === "div"
+                || expr.type === "mod" || expr.type === "band"
+                || expr.type === "bor" || expr.type === "bxor"
+                || expr.type === "shl" || expr.type === "shr")
+                && expr.childs.length === 2) {
+                for (const child of expr.childs) scan(child);
+                return;
+            }
+            if ((expr.type === "cast_byte" || expr.type === "cast_number"
+                || expr.type === "bnot" || expr.type === "not")
+                && expr.childs.length === 1) {
+                scan(expr.childs[0]);
+                return;
+            }
+            ok = false;
+        };
+        scan(token);
+        if (!ok) return undefined;
+        const needed = zpExprRegistersNeeded(token);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+        return vars;
+    };
+    // Split an index expression into invariant + coeff*index
+    // + constant. The plain forms (index, index+constant)
+    // keep their byte-wrap proof; the affine forms require a
+    // number index expression, whose value the pointer
+    // arithmetic reproduces modulo 65536 exactly.
+    const indexAffine = (token: Token): {
+        coeff: number, constant: number,
+        invariant?: Token, invariantKey?: string,
+        invariantVars?: Set<number>,
+    } | undefined => {
+        const expr = zpUnwrapExpr(token);
+        if (isIndex(expr)) return { coeff: 1, constant: 0 };
+        const terms: Token[] = [];
+        const flatten = (node: Token) => {
+            const unwrapped = zpUnwrapExpr(node);
+            if (unwrapped.type === "plus" && unwrapped.childs.length === 2) {
+                flatten(unwrapped.childs[0]);
+                flatten(unwrapped.childs[1]);
+            } else {
+                terms.push(unwrapped);
+            }
+        };
+        flatten(expr);
+        if (terms.length < 2) return undefined;
+        let coeff = 0;
+        let constant = 0;
+        let invariant: Token | undefined;
+        for (const term of terms) {
+            if (isIndex(term)) {
+                coeff += 1;
+                continue;
+            }
+            const literal = zpConstantLiteral(term);
+            if (literal !== undefined) {
+                if (literal < 0 || literal > 64) return undefined;
+                constant += literal;
+                continue;
+            }
+            if (term.type === "mult" && term.childs.length === 2) {
+                let scaled = false;
+                for (const [indexSide, constSide] of [[0, 1], [1, 0]] as const) {
+                    if (!isIndex(term.childs[indexSide])) continue;
+                    const factorLiteral = zpConstantLiteral(term.childs[constSide]);
+                    if (factorLiteral === undefined
+                        || factorLiteral < 1 || factorLiteral > 64) return undefined;
+                    coeff += factorLiteral;
+                    scaled = true;
+                }
+                if (scaled) continue;
+            }
+            if (invariant !== undefined) return undefined;
+            invariant = term;
         }
-        return undefined;
+        if (coeff < 1 || coeff > 64 || constant > 64) return undefined;
+        const affine = coeff !== 1 || invariant !== undefined;
+        if (affine && !allowAffine) return undefined;
+        if (expr.out === "byte") {
+            if (affine) return undefined;
+            const maxIndex = limit !== undefined
+                ? limit + constant - 1 : 254 + constant;
+            if (maxIndex > 255) return undefined;
+        }
+        if (invariant === undefined) return { coeff, constant };
+        const vars = invariantVars(invariant);
+        if (vars === undefined) return undefined;
+        return {
+            coeff, constant, invariant,
+            invariantKey: invariantKey(invariant), invariantVars: vars,
+        };
     };
     type Candidate = {
         name: string, names: Set<string>, address: number, elementSize: number,
         accesses: Map<Token, number>, maxConstant: number, disqualified: boolean,
+        coeff?: number, invariant?: Token, invariantKey?: string,
+        invariantVars: Set<number>,
         staticLabel?: string, staticLength?: number, staticMixed?: boolean,
     };
     const candidates = new Map<number, Candidate>();
@@ -22603,6 +22724,7 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                         name: token.childs[0].txt, names: new Set(),
                         address: array.address, elementSize: array.elementSize,
                         accesses: new Map(), maxConstant: 0, disqualified: false,
+                        invariantVars: new Set(),
                     };
                     candidates.set(array.address, candidate);
                 }
@@ -22622,12 +22744,27 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                 if (candidate.elementSize !== array.elementSize) {
                     candidate.disqualified = true;
                 }
-                const constant = indexConstant(token.childs[1]);
-                if (constant === undefined) {
+                const affine = indexAffine(token.childs[1]);
+                if (affine === undefined) {
+                    candidate.disqualified = true;
+                } else if (candidate.coeff === undefined) {
+                    candidate.coeff = affine.coeff;
+                    candidate.invariant = affine.invariant;
+                    candidate.invariantKey = affine.invariantKey;
+                    for (const address of affine.invariantVars ?? []) {
+                        candidate.invariantVars.add(address);
+                    }
+                    candidate.accesses.set(token, affine.constant);
+                    candidate.maxConstant = Math.max(candidate.maxConstant, affine.constant);
+                } else if (candidate.coeff !== affine.coeff
+                    || candidate.invariantKey !== affine.invariantKey) {
+                    // One pointer per array: accesses with a
+                    // different coefficient or invariant keep
+                    // the plain form for the whole array.
                     candidate.disqualified = true;
                 } else {
-                    candidate.accesses.set(token, constant);
-                    candidate.maxConstant = Math.max(candidate.maxConstant, constant);
+                    candidate.accesses.set(token, affine.constant);
+                    candidate.maxConstant = Math.max(candidate.maxConstant, affine.constant);
                 }
             }
         }
@@ -22667,6 +22804,31 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                 const address = zpConstantLiteral(token.childs[0]);
                 if (address !== undefined
                     && address >= candidate.address && address < candidate.address + 4) {
+                    candidate.disqualified = true;
+                }
+                if (address !== undefined && candidate.invariantVars.has(address)) {
+                    candidate.disqualified = true;
+                }
+            }
+            // The invariant is evaluated once at entry: an
+            // assignment or inc of any variable it references
+            // in the body (inline bodies included, this scan
+            // expands them) would stale the derived pointer.
+            if ((token.type === "set_word" || token.type === "lit_word")
+                && candidate.invariantVars.size > 0) {
+                const scalar = zpScalarVariable(token);
+                if (scalar !== undefined && candidate.invariantVars.has(scalar.address)) {
+                    candidate.disqualified = true;
+                }
+                const pair = zpPairVariable(token);
+                if (pair !== undefined && candidate.invariantVars.has(pair.address)) {
+                    candidate.disqualified = true;
+                }
+            }
+            if (token.type === "inc" && token.childs.length === 1
+                && candidate.invariantVars.size > 0) {
+                const scalar = zpScalarVariable(zpUnwrapExpr(token.childs[0]));
+                if (scalar !== undefined && candidate.invariantVars.has(scalar.address)) {
                     candidate.disqualified = true;
                 }
             }
@@ -22709,7 +22871,8 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                     && ([...candidate.accesses.keys()]
                         .some((access) => access.type === "change")
                         || limit === undefined || limit >= 64)))
-            && (factor - 1 + candidate.maxConstant) * candidate.elementSize <= 255)
+            && ((factor - 1) * (candidate.coeff ?? 1) + candidate.maxConstant)
+                * candidate.elementSize <= 255)
         .sort((a, b) => b.accesses.size - a.accesses.size);
     const result: ZpSeqArray[] = [];
     let freeSlots = slotsAvailable;
@@ -22723,7 +22886,9 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                 name: candidate.name, address: candidate.address,
                 elementSize: candidate.elementSize,
                 pointer: `ZPC${zpBaseCacheSlotsUsed + (slotsAvailable - freeSlots)}`,
-                factor, accesses: candidate.accesses, restoreBase: false,
+                factor, coeff: candidate.coeff ?? 1,
+                invariant: candidate.invariant,
+                accesses: candidate.accesses, restoreBase: false,
                 staticLabel: candidate.staticMixed ? undefined : candidate.staticLabel,
                 staticLength: candidate.staticMixed ? undefined : candidate.staticLength,
             });
@@ -22736,7 +22901,9 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
             result.push({
                 name: candidate.name, address: candidate.address,
                 elementSize: candidate.elementSize, pointer: cachedBase,
-                factor, accesses: candidate.accesses, restoreBase: true,
+                factor, coeff: candidate.coeff ?? 1,
+                invariant: candidate.invariant,
+                accesses: candidate.accesses, restoreBase: true,
                 staticLabel: candidate.staticMixed ? undefined : candidate.staticLabel,
                 staticLength: candidate.staticMixed ? undefined : candidate.staticLength,
             });
@@ -22893,6 +23060,9 @@ function zpSeqPageBodyOk(body: Token, seqArrays: ZpSeqArray[],
     if (seqArrays.length === 0) return false;
     for (const seq of seqArrays) {
         if (seq.elementSize !== 1) return false;
+        // Page form addresses element[index] through Y: an
+        // affine cursor does not fit it.
+        if (seq.coeff !== 1 || seq.invariant !== undefined) return false;
         for (const constant of seq.accesses.values()) {
             if (constant !== 0) return false;
         }
@@ -23041,16 +23211,31 @@ function zpSeqPageAsm(vocabulary: Vocabulary, ast: Token, target: Target,
 // with, against 18 for the full 16-bit add).
 function zpAdvancePointerAsm(pointer: string, amount: number,
     xHi = false): Assembly {
+    // Amounts past a byte (an affine column cursor advancing
+    // factor*coeff*elementSize, e.g. 8*16*2 = 256): the low
+    // byte adds amount mod 256 with its carry, the high byte
+    // increments by the whole pages plus that carry.
+    const pages = Math.floor(amount / 256);
+    if (amount % 256 === 0) {
+        return Array.from({ length: pages }, () => [
+            `INC ${pointer}+1`,
+            ...(xHi ? ["INX"] : []),
+        ]).flat();
+    }
     const skip = `zp_advance_${zpLabelIndex++}`;
     return [
         "CLC",
         `LDA ${pointer}`,
-        `ADC #${amount}`,
+        `ADC #${amount % 256}`,
         `STA ${pointer}`,
         `BCC ${skip}`,
         `INC ${pointer}+1`,
         ...(xHi ? ["INX"] : []),
         `${skip}:`,
+        ...Array.from({ length: pages }, () => [
+            `INC ${pointer}+1`,
+            ...(xHi ? ["INX"] : []),
+        ]).flat(),
     ];
 }
 
@@ -23060,6 +23245,57 @@ function zpAdvancePointerAsm(pointer: string, amount: number,
 // base (12 cycles, or nothing when the pointer reuses the
 // cached base slot) instead of the full scaled-index add.
 // A nonzero index pays the test and takes the full entry.
+// Affine sequential pointer entry: ptr = base +
+// elementSize*(invariant + coeff*index). The invariant
+// evaluates into R0 (pure scalar arithmetic, proven at plan
+// time), the entry index arrives in R1 from the caller's
+// indexAsm (X transfer or slot load), coeff*index forms in
+// R2 by shift/add over the coefficient bits, and the sum
+// scales and adds the base modulo 65536, exactly the plain
+// address formation. Runs once per loop entry, so clarity
+// beats cleverness here.
+function zpSeqAffineEntryAsm(seqArray: ZpSeqArray,
+    baseLo: string, baseHi: string, indexAsm: Assembly): Assembly {
+    const ret: Assembly = [
+        `; zp: affine element pointer ${seqArray.name} = base + ${seqArray.elementSize}*(invariant + ${seqArray.coeff}*index) into ${seqArray.pointer}`,
+        ...(seqArray.invariant !== undefined
+            ? compileExprToZpRegister(seqArray.invariant, 0, true)
+            : ["LDA #0", "STA R0", "STA R0+1"]),
+        ...indexAsm,
+    ];
+    if (seqArray.coeff === 1) {
+        ret.push("LDA R1", "STA R2", "LDA R1+1", "STA R2+1");
+    } else {
+        ret.push("LDA #0", "STA R2", "STA R2+1");
+        let coeff = seqArray.coeff;
+        let first = true;
+        while (coeff > 0) {
+            if (!first) ret.push("ASL R1", "ROL R1+1");
+            first = false;
+            if (coeff & 1) {
+                ret.push(
+                    "CLC", "LDA R2", "ADC R1", "STA R2",
+                    "LDA R2+1", "ADC R1+1", "STA R2+1",
+                );
+            }
+            coeff >>= 1;
+        }
+    }
+    ret.push(
+        "CLC", "LDA R0", "ADC R2", "STA R0",
+        "LDA R0+1", "ADC R2+1", "STA R0+1",
+        ...(seqArray.elementSize === 2 ? ["ASL R0", "ROL R0+1"] : []),
+        "CLC",
+        `LDA ${baseLo}`,
+        "ADC R0",
+        `STA ${seqArray.pointer}`,
+        `LDA ${baseHi}`,
+        "ADC R0+1",
+        `STA ${seqArray.pointer}+1`,
+    );
+    return ret;
+}
+
 function zpSeqEntryAsm(seqArrays: ZpSeqArray[], indexName: string,
     zeroTest: (fullLabel: string) => Assembly,
     fullEntry: (seqArray: ZpSeqArray, baseLo: string, baseHi: string) => Assembly): Assembly {
@@ -23077,6 +23313,17 @@ function zpSeqEntryAsm(seqArrays: ZpSeqArray[], indexName: string,
                 ? `${cachedBase}+1` : `${seqArray.address + 1}`,
         };
     });
+    const affine = seqArrays.some((seqArray) =>
+        seqArray.coeff !== 1 || seqArray.invariant !== undefined);
+    if (affine) {
+        // An affine pointer at index zero is base +
+        // elementSize*invariant, not the base: no zero
+        // shortcut, every pointer takes the full entry.
+        return bases.flatMap(({ seqArray, baseLo, baseHi }) => [
+            `; zp: sequential element pointer ${seqArray.name} entry into ${seqArray.pointer}`,
+            ...fullEntry(seqArray, baseLo, baseHi),
+        ]);
+    }
     return [
         `; zp: sequential element pointer entry, ${indexName} = 0 copies the base`,
         ...zeroTest(full),
@@ -23161,12 +23408,13 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
     if (zpSeqCopyOffset !== undefined && isSeqIndexInc) {
         for (const seqArray of zpSeqArrays) {
             if (zpSeqRemainder) {
+                const advance = seqArray.coeff * seqArray.elementSize;
                 ret.push(
-                    `; zp: sequential element pointer ${seqArray.name} += ${seqArray.elementSize} per remainder iteration`,
-                    ...zpAdvancePointerAsm(seqArray.pointer, seqArray.elementSize),
+                    `; zp: sequential element pointer ${seqArray.name} += ${advance} per remainder iteration`,
+                    ...zpAdvancePointerAsm(seqArray.pointer, advance),
                 );
             } else if (zpSeqCopyOffset === seqArray.factor - 1) {
-                const advance = seqArray.factor * seqArray.elementSize;
+                const advance = seqArray.factor * seqArray.coeff * seqArray.elementSize;
                 ret.push(
                     `; zp: sequential element pointer ${seqArray.name} += ${advance} once per unrolled group`,
                     ...zpAdvancePointerAsm(seqArray.pointer, advance),
@@ -24187,7 +24435,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             zpSeqPtrs = seqPtrs;
             const seqArrays = zpSeqArrayPlan(ast.childs[1], xPlan.name, xPlan.address,
                 unroll.limit, unroll.factor,
-                ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed);
+                ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed, true);
             zpSeqArrays = seqArrays;
             zpSeqIndexInc = { name: xPlan.name, address: xPlan.address };
             const seqSlotsUsed = seqArrays.filter((seq) => !seq.restoreBase).length;
@@ -24235,7 +24483,11 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 ? `${limitAddress}` : `#${unroll.limit}`;
             const seqEntry = zpSeqEntryAsm(seqArrays, xPlan.name,
                 (full) => ["TXA", `BNE ${full}`],
-                (seqArray, baseLo, baseHi) => [
+                (seqArray, baseLo, baseHi) => seqArray.coeff !== 1
+                    || seqArray.invariant !== undefined
+                    ? zpSeqAffineEntryAsm(seqArray, baseLo, baseHi,
+                        ["TXA", "STA R1", "LDA #0", "STA R1+1"])
+                    : [
                     "TXA",
                     ...(seqArray.elementSize === 2 ? ["ASL"] : []),
                     "STA TOS",
@@ -24398,6 +24650,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 && seqArrays.length > 0
                 && unroll.varToken.out === "byte"
                 && seqArrays.every((seq) => seq.staticLabel !== undefined
+                    && seq.coeff === 1 && seq.invariant === undefined
                     && seq.elementSize === absSize
                     && (seq.staticLength ?? 0) * absSize! <= 256)
                 && absMaxLimit >= 1
@@ -24582,7 +24835,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 zpSeqPtrs = seqPtrs;
                 const seqArrays = zpSeqArrayPlan(ast.childs[1], unroll.varToken.txt,
                     indexDirect!.address, undefined, unroll.factor,
-                    ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed);
+                    ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed, true);
                 zpSeqArrays = seqArrays;
                 zpSeqIndexInc = { name: unroll.varToken.txt, address: indexDirect!.address };
                 if (seqArrays.length > 0 && zpSeqIndexDead(ast.childs[1], seqArrays,
@@ -24600,7 +24853,13 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                         `ORA ${indexDirect!.address + 1}`,
                         `BNE ${full}`,
                     ],
-                    (seqArray, baseLo, baseHi) => [
+                    (seqArray, baseLo, baseHi) => seqArray.coeff !== 1
+                        || seqArray.invariant !== undefined
+                        ? zpSeqAffineEntryAsm(seqArray, baseLo, baseHi, [
+                            `LDA ${indexDirect!.address}`, "STA R1",
+                            `LDA ${indexDirect!.address + 1}`, "STA R1+1",
+                        ])
+                        : [
                         `LDA ${indexDirect!.address}`,
                         ...(seqArray.elementSize === 2 ? ["ASL"] : []),
                         "STA TOS",
@@ -24723,7 +24982,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 seqIndexDirect.address, undefined, unroll.factor);
             const seqArrays = zpSeqArrayPlan(ast.childs[1], unroll.varToken.txt,
                 seqIndexDirect.address, unroll.limit, unroll.factor,
-                ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed);
+                ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed, true);
             if (seqArrays.length > 0) {
                 zpSeqPtrs = seqPtrs;
                 zpSeqArrays = seqArrays;
@@ -24746,7 +25005,13 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                         `ORA ${seqIndexDirect.address + 1}`,
                         `BNE ${full}`,
                     ],
-                    (seqArray, baseLo, baseHi) => [
+                    (seqArray, baseLo, baseHi) => seqArray.coeff !== 1
+                        || seqArray.invariant !== undefined
+                        ? zpSeqAffineEntryAsm(seqArray, baseLo, baseHi, [
+                            `LDA ${seqIndexDirect.address}`, "STA R1",
+                            `LDA ${seqIndexDirect.address + 1}`, "STA R1+1",
+                        ])
+                        : [
                         `LDA ${seqIndexDirect.address}`,
                         ...(seqArray.elementSize === 2 ? ["ASL"] : []),
                         "STA TOS",
