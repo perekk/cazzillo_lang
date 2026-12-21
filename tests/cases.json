@@ -647,5 +647,17 @@
     "source": "examples/117_C64_zp_direct_values.cazz",
     "zpRegisters": false,
     "expectScreen": ["1030", "40", "30", "1030", "40", "1030", "7", "1", "4", "5", "6", "4060", "1010", "1030"]
+  },
+  {
+    "name": "118-zp-number-bound",
+    "source": "examples/118_C64_zp_number_bound.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "200", "28700", "60", "3", "0", "7", "900", "20", "60", "3", "100", "4"]
+  },
+  {
+    "name": "118-classic-stack-number-bound",
+    "source": "examples/118_C64_zp_number_bound.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "200", "28700", "60", "3", "0", "7", "900", "20", "60", "3", "100", "4"]
   }
 ]

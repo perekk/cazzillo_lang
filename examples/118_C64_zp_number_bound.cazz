@@ -1,0 +1,110 @@
+; Zero-page register backend: counted loop with a variable
+; number bound. The index stays in its zero-page slot, a ZPC
+; slot holds the guard value limit-3, the body unrolls by
+; four with sequential element pointers, and the remainder
+; is the plain loop. A bound below the factor goes straight
+; to the remainder; a call in the body or assigning the bound
+; keeps the general loop. Same output classic and
+; --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/118_C64_zp_number_bound.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab array 20 Number
+'i 0
+'j 0
+'pass 0
+'limit 0
+'n 0
+'x 0
+'y 0
+'sum 0
+'calls 0
+
+'bump :[calls: calls + 1]
+
+; tab = 200 190 ... 10, bubble sort with number index and
+; bound: sorted 10..200, weighted checksum 28700
+while i < 20 [
+  change tab i [20 - i] * 10
+  inc i
+]
+while pass < 19 [
+  limit: 19 - pass
+  j: 0
+  while j < limit [
+    x: tab at j
+    y: tab at [j + 1]
+    if x > y [
+      change tab j y
+      change tab [j + 1] x
+    ]
+    inc j
+  ]
+  inc pass
+]
+print tab at 0
+print tab at 19
+sum: 0
+foreach tab 'idx' 'v' [
+  sum: sum + [[idx + 1] * v]
+]
+print sum
+
+; bound below the unroll factor: remainder only, 10+20+30
+sum: 0
+n: 3
+j: 0
+while j < n [
+  sum: sum + [tab at j]
+  inc j
+]
+print sum
+print j
+
+; bound zero: body never runs, j keeps its value
+sum: 0
+n: 0
+j: 7
+while j < n [
+  sum: sum + [tab at j]
+  inc j
+]
+print sum
+print j
+
+; nonzero start, remainder trip: tab[15..19] sum
+sum: 0
+n: 20
+j: 15
+while j < n [
+  sum: sum + [tab at j]
+  inc j
+]
+print sum
+print j
+
+; call in the body keeps the general loop: sum 60, calls 3
+sum: 0
+n: 3
+j: 0
+while j < n [
+  bump
+  sum: sum + [tab at j]
+  inc j
+]
+print sum
+print calls
+
+; assigning the bound in the body keeps the general loop:
+; j runs 0..3 against the shrinking bound, sum 100
+sum: 0
+n: 10
+j: 0
+while j < n [
+  sum: sum + [tab at j]
+  n: n - 2
+  inc j
+]
+print sum
+print j

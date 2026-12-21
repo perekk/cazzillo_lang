@@ -13842,6 +13842,10 @@ type ZpSeqArray = {
     restoreBase: boolean,
 };
 let zpSeqArrays: ZpSeqArray[] = [];
+// The loop index inc statement advances the sequential
+// element pointers in the last unrolled copy, whether the
+// index lives in X or in its slot.
+let zpSeqIndexInc: { name: string, address: number } | undefined;
 
 function zpSeqArrayAccess(ast: Token):
     { seq: ZpSeqArray, offset: number } | undefined {
@@ -16723,10 +16727,12 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit?: number, limitToken
     // keep four, so code size only grows where the guard and
     // sequential-pointer group update amortise over eight.
     const factor = limit !== undefined && limit >= 16 ? 8 : 4;
-    // Variable bound: while i < n with n a byte variable in a
-    // zero-page slot. Only the X form handles it (guard slot
-    // holds n - 3, remainder compares CPX n); the body must not
-    // assign n. <= is excluded: n + 1 can be 256.
+    // Variable bound: while i < n with n a byte or number
+    // variable in a zero-page slot. The byte form takes the X
+    // path (guard slot holds n - 3, remainder compares CPX n);
+    // the number form unrolls with the index in its slot and a
+    // 16-bit guard value. The body must not assign n. <= is
+    // excluded: n + 1 can wrap.
     let limitToken: Token | undefined;
     if (limit === undefined && condition.type === "lt") {
         let boundToken = condition.childs[1];
@@ -16734,7 +16740,8 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit?: number, limitToken
             && boundToken.childs.length === 1) {
             boundToken = boundToken.childs[0];
         }
-        if (boundToken.out === "byte" && zpDirectScalar(boundToken) !== undefined
+        if ((boundToken.out === "byte" || boundToken.out === "number")
+            && zpDirectScalar(boundToken) !== undefined
             && boundToken.txt !== varToken.txt) {
             limitToken = boundToken;
         }
@@ -16790,6 +16797,9 @@ function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit?: number, lim
     { address: number, name: string } | undefined {
     if (zpXIndex !== undefined) return undefined;
     if (unroll.limit !== undefined && unroll.limit > 255) return undefined;
+    if (unroll.limitToken !== undefined && unroll.limitToken.out !== "byte") {
+        return undefined;
+    }
     // Variable bound needs a free ZPC slot for the guard value.
     if (unroll.limitToken !== undefined && zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) {
         return undefined;
@@ -17142,9 +17152,21 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
             `STA ${seq.address + 1}`,
         ];
     }
-    if (!zpIsXIndex(ast.childs[0])) return undefined;
-    const ret: Assembly = [`; zp: inc loop index ${zpXIndex!.name} in X`, "INX"];
-    if (zpSeqCopyOffset !== undefined) {
+    const incToken = zpUnwrapExpr(ast.childs[0]);
+    const isSeqIndexInc = zpSeqIndexInc !== undefined
+        && incToken.type === "word" && incToken.txt === zpSeqIndexInc.name
+        && zpScalarVariable(incToken)?.address === zpSeqIndexInc.address;
+    if (!zpIsXIndex(ast.childs[0]) && !isSeqIndexInc) return undefined;
+    const ret: Assembly = zpIsXIndex(ast.childs[0])
+        ? [`; zp: inc loop index ${zpXIndex!.name} in X`, "INX"]
+        : [
+            `; zp: inc loop index ${zpSeqIndexInc!.name} in its slot`,
+            `INC ${zpSeqIndexInc!.address}`,
+            `BNE zp_inc_done_${zpLabelIndex}`,
+            `INC ${zpSeqIndexInc!.address + 1}`,
+            `zp_inc_done_${zpLabelIndex++}:`,
+        ];
+    if (zpSeqCopyOffset !== undefined && isSeqIndexInc) {
         for (const seqArray of zpSeqArrays) {
             if (zpSeqCopyOffset !== seqArray.factor - 1) continue;
             const advance = seqArray.factor * seqArray.elementSize;
@@ -17202,6 +17224,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 unroll.limit, unroll.factor,
                 ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed);
             zpSeqArrays = seqArrays;
+            zpSeqIndexInc = { name: xPlan.name, address: xPlan.address };
             const seqSlotsUsed = seqArrays.filter((seq) => !seq.restoreBase).length;
             zpBaseCacheSlotsUsed += seqSlotsUsed;
             const seqEntry: Assembly = [];
@@ -17292,14 +17315,190 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             );
             zpSeqPtrs = [];
             zpSeqArrays = [];
+            zpSeqIndexInc = undefined;
             zpBaseCacheSlotsUsed -= seqSlotsUsed;
             if (guardSlot !== undefined) zpBaseCacheSlotsUsed--;
             zpXIndex = undefined;
             return ret;
         }
+        if (unroll.limitToken !== undefined && unroll.limitToken.out === "number") {
+            // Counted loop with a variable number bound: the
+            // index stays in its zero-page slot, a ZPC slot
+            // holds the guard value limit-(factor-1), and the
+            // unrolled copies take the sequential element
+            // pointer form. Remainder is the plain loop. The
+            // body must compile statement by statement in the
+            // register path (if included), with no call/print
+            // to clobber the cache slots.
+            const indexDirect = zpDirectScalar(unroll.varToken);
+            const limitDirect = zpDirectScalar(unroll.limitToken);
+            let bodyOk = indexDirect !== undefined && limitDirect !== undefined
+                && indexDirect.size === 2
+                && zpBaseCacheSlotsUsed < ZP_BASE_CACHE_SLOTS;
+            if (bodyOk) {
+                for (let i = 0; i < ast.childs[1].childs.length - 1; i++) {
+                    const statement = ast.childs[1].childs[i];
+                    if (statement.type === "inc") continue;
+                    if (statement.type !== "set_word" && statement.type !== "poke"
+                        && statement.type !== "change" && statement.type !== "if") {
+                        bodyOk = false;
+                        break;
+                    }
+                    if (!zpStatementZpCompilable(statement)) {
+                        bodyOk = false;
+                        break;
+                    }
+                }
+            }
+            if (bodyOk) {
+                const scan = (token: Token) => {
+                    if (!bodyOk) return;
+                    if (token.type === "word") {
+                        const def = getWordDefinition(token.context, token.txt);
+                        if (def?.type === "function" && !def.isMacro) bodyOk = false;
+                        if (token.txt !== unroll.varToken.txt
+                            && token.txt !== unroll.limitToken!.txt) {
+                            const scalar = zpScalarVariable(token);
+                            if (scalar !== undefined
+                                && (scalar.address === indexDirect!.address
+                                    || scalar.address === limitDirect!.address)) {
+                                bodyOk = false;
+                            }
+                            const array = zpArrayVariable(token);
+                            if (array !== undefined
+                                && (array.address === indexDirect!.address
+                                    || array.address === limitDirect!.address)) {
+                                bodyOk = false;
+                            }
+                        }
+                    }
+                    if ((token.type === "set_word" || token.type === "lit_word")
+                        && token.txt !== unroll.varToken.txt
+                        && token.txt !== unroll.limitToken!.txt) {
+                        const scalar = zpScalarVariable(token);
+                        if (scalar !== undefined
+                            && (scalar.address === indexDirect!.address
+                                || scalar.address === limitDirect!.address)) {
+                            bodyOk = false;
+                        }
+                    }
+                    if (token.type === "poke" && token.childs.length === 2) {
+                        const address = zpConstantLiteral(token.childs[0]);
+                        if (address !== undefined
+                            && (address === indexDirect!.address
+                                || address === indexDirect!.address + 1
+                                || address === limitDirect!.address
+                                || address === limitDirect!.address + 1
+                                || (address >= 0xa3 && address <= 0xaa))) {
+                            bodyOk = false;
+                        }
+                    }
+                    for (const child of token.childs) scan(child);
+                };
+                scan(ast.childs[1]);
+            }
+            if (bodyOk) {
+                const guardSlot = `ZPC${zpBaseCacheSlotsUsed}`;
+                zpBaseCacheSlotsUsed++;
+                const seqPtrs = zpSeqPtrPlan(ast.childs[1], unroll.varToken.txt,
+                    indexDirect!.address, unroll.limitToken.txt, unroll.factor);
+                zpSeqPtrs = seqPtrs;
+                const seqArrays = zpSeqArrayPlan(ast.childs[1], unroll.varToken.txt,
+                    indexDirect!.address, undefined, unroll.factor,
+                    ZP_BASE_CACHE_SLOTS - zpBaseCacheSlotsUsed);
+                zpSeqArrays = seqArrays;
+                zpSeqIndexInc = { name: unroll.varToken.txt, address: indexDirect!.address };
+                const seqSlotsUsed = seqArrays.filter((seq) => !seq.restoreBase).length;
+                zpBaseCacheSlotsUsed += seqSlotsUsed;
+                const seqEntry: Assembly = [];
+                for (const seqArray of seqArrays) {
+                    const cachedBase = zpDerivedReusedArrays.has(seqArray.address)
+                        ? undefined : zpBaseCache.get(seqArray.address);
+                    const baseLo = cachedBase ?? `${seqArray.address}`;
+                    const baseHi = cachedBase !== undefined
+                        ? `${cachedBase}+1` : `${seqArray.address + 1}`;
+                    seqEntry.push(
+                        `; zp: sequential element pointer ${seqArray.name} = base + ${seqArray.elementSize}*${unroll.varToken.txt} into ${seqArray.pointer}`,
+                        `LDA ${indexDirect!.address}`,
+                        ...(seqArray.elementSize === 2 ? ["ASL"] : []),
+                        "STA TOS",
+                        `LDA ${indexDirect!.address + 1}`,
+                        ...(seqArray.elementSize === 2 ? ["ROL"] : []),
+                        "STA TOS+1",
+                        "CLC",
+                        `LDA ${baseLo}`,
+                        "ADC TOS",
+                        `STA ${seqArray.pointer}`,
+                        `LDA ${baseHi}`,
+                        "ADC TOS+1",
+                        `STA ${seqArray.pointer}+1`,
+                    );
+                }
+                const ret: Assembly = [
+                    `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limitToken.txt} unrolled by ${unroll.factor}, index in slot, guard in ${guardSlot}, remainder loop after`,
+                    `LDA ${limitDirect!.address + 1}`,
+                    `BNE zp_numbound_ok_${id}`,
+                    `LDA ${limitDirect!.address}`,
+                    `CMP #${unroll.factor}`,
+                    `BCS zp_numbound_ok_${id}`,
+                    `JMP ${end}`,
+                    `zp_numbound_ok_${id}:`,
+                    "SEC",
+                    `LDA ${limitDirect!.address}`,
+                    `SBC #${unroll.factor - 1}`,
+                    `STA ${guardSlot}`,
+                    `LDA ${limitDirect!.address + 1}`,
+                    "SBC #0",
+                    `STA ${guardSlot}+1`,
+                    ...seqEntry,
+                    `${start}:`,
+                    `LDA ${indexDirect!.address + 1}`,
+                    `CMP ${guardSlot}+1`,
+                    `BCC ${body}`,
+                    `BNE zp_numbound_end_${id}`,
+                    `LDA ${indexDirect!.address}`,
+                    `CMP ${guardSlot}`,
+                    `BCC ${body}`,
+                    `zp_numbound_end_${id}:`,
+                    `JMP ${end}`,
+                    `${body}:`,
+                ];
+                if (seqArrays.length > 0) {
+                    ret.push(`; zp: sequential element pointer${seqArrays.length > 1 ? "s" : ""} ${seqArrays.map((seq) => seq.name).join(", ")} strength-reduced over the unrolled group`);
+                }
+                for (let i = 0; i < unroll.factor; i++) {
+                    zpSeqCopyOffset = i;
+                    ret.push(...compile(vocabulary, ast.childs[1], target));
+                }
+                zpSeqCopyOffset = undefined;
+                ret.push(
+                    `JMP ${start}`,
+                    `${end}:`,
+                    ...seqArrays.filter((seq) => seq.restoreBase).flatMap((seq) => [
+                        `; zp: restore ${seq.name} plain base into ${seq.pointer} for the remainder loop`,
+                        `LDA ${seq.address}`,
+                        `STA ${seq.pointer}`,
+                        `LDA ${seq.address + 1}`,
+                        `STA ${seq.pointer}+1`,
+                    ]),
+                    `${remStart}:`,
+                    ...compileZpBoolBranch(condition, remBody, `zp_end_rem_${id}`),
+                    `${remBody}:`,
+                    ...compile(vocabulary, ast.childs[1], target),
+                    `JMP ${remStart}`,
+                    `zp_end_rem_${id}:`,
+                );
+                zpSeqPtrs = [];
+                zpSeqArrays = [];
+                zpSeqIndexInc = undefined;
+                zpBaseCacheSlotsUsed -= seqSlotsUsed;
+                zpBaseCacheSlotsUsed--;
+                return ret;
+            }
+        }
         if (unroll.limit === undefined) {
-            // Variable bound only the X form handles; fall
-            // through to the plain register while below.
+            // Variable bound the forms above do not handle;
+            // fall through to the plain register while below.
         } else {
         const guardVar = zpDirectScalar(unroll.varToken);
         const ret: Assembly = [
@@ -19657,6 +19856,7 @@ function resetCompilerState() {
     zpXIndex = undefined;
     zpSeqPtrs = [];
     zpSeqArrays = [];
+    zpSeqIndexInc = undefined;
     zpSeqCopyOffset = undefined;
     zpByteScalarMax = new Map();
     zpByteArrayElemMax = new Map();
