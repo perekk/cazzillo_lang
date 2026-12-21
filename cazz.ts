@@ -17242,6 +17242,64 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
                     : []),
             ];
         }
+        // Computed argument straight into the parameter slot:
+        // a plus/minus of scalar variables and literals, the
+        // chain shape h a [b + 1], computed byte by byte into
+        // the slot instead of into a staging register copied
+        // out afterwards. Operands must be disjoint from every
+        // parameter slot of this call, except an operand that
+        // is exactly this parameter's own slot, which the
+        // byte-by-byte form updates in place correctly (the
+        // high byte is read before it is written). Byte
+        // semantics wrap modulo 256 with a zero high byte even
+        // into a number parameter (cast from byte); number
+        // semantics carry into the high byte.
+        if ((token.type === "plus" || token.type === "minus")
+            && token.childs.length === 2) {
+            const raw = zpUnwrapExpr(ast.childs[i]);
+            const byteSemantics = raw.out === "byte";
+            if (param.size === 2 && !byteSemantics && token.out !== "number") {
+                return undefined;
+            }
+            if (param.size === 1 && token.out !== "byte" && raw.type !== "cast_byte") {
+                return undefined;
+            }
+            const operand = (child: Token): { lo: string, hi: string } | undefined => {
+                const literal = zpConstantLiteral(child);
+                if (literal !== undefined) {
+                    return { lo: `#${literal & 255}`, hi: `#${(literal >> 8) & 255}` };
+                }
+                const unwrapped = zpUnwrapExpr(child);
+                if (zpIsXIndex(unwrapped)) return undefined;
+                const scalar = zpScalarVariable(unwrapped);
+                if (scalar === undefined) return undefined;
+                const disjoint = call.params.every((other, j) =>
+                    !overlaps(scalar.address, scalar.size, other.address, other.size)
+                    || (j === i && scalar.address === other.address
+                        && scalar.size === other.size));
+                if (!disjoint) return undefined;
+                return {
+                    lo: `${scalar.address}`,
+                    hi: scalar.size === 2 ? `${scalar.address + 1}` : "#0",
+                };
+            };
+            const left = operand(token.childs[0]);
+            const right = operand(token.childs[1]);
+            if (left === undefined || right === undefined) return undefined;
+            const op = token.type === "plus" ? "ADC" : "SBC";
+            return [
+                `; zp: argument ${i} computed directly into parameter ${param.name} at ${param.address}`,
+                token.type === "plus" ? "CLC" : "SEC",
+                `LDA ${left.lo}`,
+                `${op} ${right.lo}`,
+                `STA ${param.address}`,
+                ...(param.size === 2
+                    ? byteSemantics
+                        ? ["LDA #0", `STA ${param.address + 1}`]
+                        : [`LDA ${left.hi}`, `${op} ${right.hi}`, `STA ${param.address + 1}`]
+                    : []),
+            ];
+        }
         if (zpIsXIndex(token)) return undefined;
         const variable = zpScalarVariable(token);
         if (variable === undefined || !sourceDisjoint(variable.address, variable.size)) {
@@ -17276,7 +17334,45 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
         return reads.every(read => call.params.every((param, i) =>
             i >= j || !overlaps(read.address, read.size, param.address, param.size)));
     });
-    if (directSafe && directArgs.some(a => a !== undefined)) {
+    // Forwarding a single impure argument past literal
+    // arguments: f(1, g(x)) and f(g(x), 1) evaluate the impure
+    // argument first into the destination register, copy its
+    // result straight into its parameter slot, and only then
+    // write the literal arguments. Literals read nothing, so
+    // deferring their slot writes past the impure evaluation
+    // is unobservable even when that evaluation calls this
+    // same function and overwrites the parameter slots: the
+    // deferred writes restore the outer values, exactly as
+    // the staging form's write-after-evaluate does. This
+    // removes the staged literal register and the spill of
+    // the staged arguments around the inner call. Variable
+    // arguments are not deferred: the impure evaluation may
+    // change what they read.
+    const impureIndices = ast.childs
+        .map((child, j) => directArgs[j] === undefined && !zpIsPureExpr(child) ? j : -1)
+        .filter(j => j >= 0);
+    const forwardIndex = argsLabel === "" && ast.childs.length > 1
+        && impureIndices.length === 1
+        && call.params[impureIndices[0]].kind === "scalar"
+        && ast.childs.every((child, j) => j === impureIndices[0]
+            || (directArgs[j] !== undefined
+                && zpUnwrapExpr(child).type === "literal"))
+        && reg + (zpExprRegistersNeeded(ast.childs[impureIndices[0]]) ?? Infinity)
+            <= ZP_REGISTER_COUNT
+        ? impureIndices[0] : -1;
+    if (forwardIndex >= 0) {
+        const param = call.params[forwardIndex];
+        asm.push(
+            `; zp: argument ${forwardIndex} forwarded past literal arguments, result copied into parameter ${param.name} at ${param.address}`,
+            ...compileExprToZpRegister(ast.childs[forwardIndex], reg, param.size === 2),
+            `LDA R${reg}`,
+            `STA ${param.address}`,
+            ...(param.size === 2 ? [`LDA R${reg}+1`, `STA ${param.address + 1}`] : []),
+        );
+        for (let i = 0; i < ast.childs.length; i++) {
+            if (i !== forwardIndex) asm.push(...directArgs[i]!);
+        }
+    } else if (directSafe && directArgs.some(a => a !== undefined)) {
         // Interleaved in argument order: direct copies at their
         // position, pure expressions evaluated into their
         // staging register and copied out at theirs. Evaluation

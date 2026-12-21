@@ -1,0 +1,42 @@
+; Immediate add/subtract of literal operands in the zp register
+; lowering, computed arguments written straight into parameter
+; slots, and a single impure argument forwarded past literal
+; arguments: number/byte wrap, literal 0, literal on the left,
+; a three-level chain, a call in both arguments, side effects,
+; and an inner call that overwrites the outer parameter slots.
+; Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+'f :['a Number 'b Number a + b]
+'g :['a Number f a 100]
+'h :['a Number 'b Number f [b + 1] [a + 1]]
+'chain1 :['a Number 'b Number a + a + b + 7]
+'chain2 :['a Number 'b Number [chain1 a [b + 1]] + 3]
+'chain3 :['a Number 'b Number [chain2 a [b + 2]] + 5]
+'cnt 0
+'bump :['a Number [cnt: cnt + 1] a + cnt]
+'x 65530
+'y 10
+'b 250 !<
+print x + 7
+print 7 + x
+print x + 0
+print x - 0
+print y - 20
+print 20 - y
+print x + 1000
+print x - 1000
+print b + [10 !<]
+print [20 !<] - b
+print y + [300 !<]
+print chain3 10 20
+print f 1 [g 5]
+print f [g 5] 1
+print f [g 5] [g 6]
+print f [x + 1] [x - 1]
+print h 10 20
+print f 1 [bump 10]
+print cnt
+print f [[bump 10] + 3] 1
+print cnt
+print "DONE"

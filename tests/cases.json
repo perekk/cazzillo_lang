@@ -1139,5 +1139,17 @@
     "source": "examples/158_C64_zp_call_params.cazz",
     "zpRegisters": false,
     "expectScreen": ["30", "23", "6", "68", "44", "OK=42", "42", "12", "10712", "705", "DONE"]
+  },
+  {
+    "name": "159-zp-immediate-chain",
+    "source": "examples/159_C64_zp_immediate_chain.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1", "1", "65530", "65530", "65526", "10", "994", "64530", "4", "26", "54", "58", "106", "106", "211", "65524", "32", "12", "1", "16", "2", "DONE"]
+  },
+  {
+    "name": "159-classic-stack-immediate-chain",
+    "source": "examples/159_C64_zp_immediate_chain.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1", "1", "65530", "65530", "65526", "10", "994", "64530", "4", "26", "54", "58", "106", "106", "211", "65524", "32", "12", "1", "16", "2", "DONE"]
   }
 ]
