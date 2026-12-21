@@ -17264,11 +17264,24 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         // the left one is zero. The runtime test costs about a
         // dozen cycles on the full 16x16 path, against several
         // hundred for the loop it guards.
+        //
+        // The short loop is a separate copy without the
+        // multiplier high-byte shift: there the multiplier's
+        // high byte is zero and stays zero, so LSR hi / ROR lo
+        // is exactly LSR lo (carry out is the low bit, bit 7
+        // shifts in zero), saving five cycles an iteration.
+        // The runtime-selected form pays one duplicated loop
+        // body per multiplication site for that; the
+        // compile-time-selected form emits only the short
+        // loop and shrinks by the dropped shift.
         const id = zpLabelIndex++;
         const loop = `zp_mul_loop_${id}`;
         const skip = `zp_mul_skip_${id}`;
+        const shortLoop = `zp_mul_sloop_${id}`;
+        const shortSkip = `zp_mul_sskip_${id}`;
         const shortForm = `zp_mul_short_${id}`;
         const fullForm = `zp_mul_full_${id}`;
+        const mulDone = `zp_mul_done_${id}`;
         const swap = [
             `; zp: swap R${reg} and R${reg + 1} through R${reg + 2}, byte-range operand becomes the multiplier`,
             `LDA R${reg}`,
@@ -17296,32 +17309,34 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         const cseStoreSlot = zpMultCseStores.get(ast);
         const rightByte = zpExprProvablyByteRange(ast.childs[1]);
         const leftByte = !rightByte && zpExprProvablyByteRange(ast.childs[0]);
-        const formSelect = rightByte
-            ? [`; zp: multiplier provably byte-range, eight iterations`, "LDY #8"]
-            : leftByte
-            ? [...swap, `; zp: multiplicand provably byte-range, swapped, eight iterations`, "LDY #8"]
-            : [
-                `; zp: eight iterations when either operand's high byte is zero, sixteen otherwise`,
-                `LDA R${reg + 1}+1`,
-                `BEQ ${shortForm}`,
-                `LDA R${reg}+1`,
-                `BNE ${fullForm}`,
-                ...swap,
-                `${shortForm}:`,
-                "LDY #8",
-                `JMP zp_mul_clear_${id}`,
-                `${fullForm}:`,
-                "LDY #16",
-                `zp_mul_clear_${id}:`,
-            ];
-        return [
-            ...compileExprToZpRegister(ast.childs[0], reg),
-            ...compileExprToZpRegister(ast.childs[1], reg + 1),
-            `; zp: R${reg} * R${reg + 1} by shift/add, low 16 bits, no MUL16`,
-            ...formSelect,
+        const clearAcc = [
             "LDA #0",
             `STA R${reg + 2}`,
             `STA R${reg + 2}+1`,
+        ];
+        // Short loop: the multiplier high byte is zero, so
+        // shifting the multiplier right is LSR on its low
+        // byte alone.
+        const shortLoopAsm = [
+            ...clearAcc,
+            `${shortLoop}:`,
+            `LSR R${reg + 1}`,
+            `BCC ${shortSkip}`,
+            "CLC",
+            `LDA R${reg + 2}`,
+            `ADC R${reg}`,
+            `STA R${reg + 2}`,
+            `LDA R${reg + 2}+1`,
+            `ADC R${reg}+1`,
+            `STA R${reg + 2}+1`,
+            `${shortSkip}:`,
+            `ASL R${reg}`,
+            `ROL R${reg}+1`,
+            "DEY",
+            `BNE ${shortLoop}`,
+        ];
+        const fullLoopAsm = [
+            ...clearAcc,
             `${loop}:`,
             `LSR R${reg + 1}+1`,
             `ROR R${reg + 1}`,
@@ -17338,6 +17353,32 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
             `ROL R${reg}+1`,
             "DEY",
             `BNE ${loop}`,
+        ];
+        const formSelect = rightByte
+            ? [`; zp: multiplier provably byte-range, eight iterations, low-byte shift only`, "LDY #8", ...shortLoopAsm]
+            : leftByte
+            ? [...swap, `; zp: multiplicand provably byte-range, swapped, eight iterations, low-byte shift only`, "LDY #8", ...shortLoopAsm]
+            : [
+                `; zp: eight iterations when either operand's high byte is zero, sixteen otherwise`,
+                `LDA R${reg + 1}+1`,
+                `BEQ ${shortForm}`,
+                `LDA R${reg}+1`,
+                `BNE ${fullForm}`,
+                ...swap,
+                `${shortForm}:`,
+                "LDY #8",
+                ...shortLoopAsm,
+                `JMP ${mulDone}`,
+                `${fullForm}:`,
+                "LDY #16",
+                ...fullLoopAsm,
+                `${mulDone}:`,
+            ];
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            `; zp: R${reg} * R${reg + 1} by shift/add, low 16 bits, no MUL16`,
+            ...formSelect,
             `LDA R${reg + 2}`,
             `STA R${reg}`,
             ...(needHigh ? [`LDA R${reg + 2}+1`, `STA R${reg}+1`] : []),

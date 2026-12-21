@@ -983,5 +983,17 @@
     "source": "examples/145_C64_zp_strided_ldy.cazz",
     "zpRegisters": false,
     "expectScreen": ["200 200 4 1004", "99 88 99 1000", "1186 1000", "48 222 54 102", "5 5 8 5 105", "5000"]
+  },
+  {
+    "name": "146-zp-mul-short-loop",
+    "source": "examples/146_C64_zp_mul_short_loop.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["58392", "58392", "38400", "24464", "1", "3392", "40000", "0 0", "2870"]
+  },
+  {
+    "name": "146-classic-stack-mul-short-loop",
+    "source": "examples/146_C64_zp_mul_short_loop.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["58392", "58392", "38400", "24464", "1", "3392", "40000", "0 0", "2870"]
   }
 ]
