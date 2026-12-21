@@ -118,6 +118,29 @@ be a valid assembler label).
 print double_it 21
 ```
 
+The same signature written as a macro — the asm body inside a quoted
+block — is an asm macro: the code is inserted at every call instead of
+living in one place. Apart from the quoted body and the missing `naked`
+directive the two forms are identical: classic input parameters, checked
+at the call site, result type in the `; out:` comment, `infix`/`postfix`/
+`priority` directives for position. There is no `; ins:` comment in a
+definition; that comment remains only for anonymous inline asm, which has
+no definition to take the signature from.
+
+```cazzillo
+'poke :[ 'addr Number 'val Byte
+    '[ asm [
+        "; out:"
+        "JSR POP16"
+        "LDY STACKACCESS"
+        "JSR POP16"
+        "TYA"
+        "LDY #0"
+        "STA (STACKACCESS),Y"
+    ]]
+]
+```
+
 Structs are defined and instantiated with named components, in any order:
 
 ```cazzillo

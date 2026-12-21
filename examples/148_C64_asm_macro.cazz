@@ -1,0 +1,121 @@
+; Asm macros: the naked signature with the asm body in a
+; quoted block, so the code is inserted at every call
+; instead of living in one place. Input parameters use
+; the classic declaration syntax and are checked at the
+; call site; the result type uses the "; out:" comment,
+; absent meaning void. Position and priority come from
+; the infix/postfix/priority directives, as in a naked
+; definition. Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+; prefix, two inputs, void: poke a byte into memory
+'poke :[ 'addr Number 'val Byte
+    '[ asm [
+        "; out:"
+        "JSR POP16"
+        "LDY STACKACCESS"
+        "JSR POP16"
+        "TYA"
+        "LDY #0"
+        "STA (STACKACCESS),Y"
+    ]]
+]
+
+; prefix, one input, byte result: peek it back
+'peek :[ 'addr Number
+    '[ asm [
+        "; out: byte"
+        "JSR POP16"
+        "LDY #0"
+        "LDA (STACKACCESS),Y"
+        "STA STACKACCESS"
+        "STY STACKACCESS+1"
+        "JSR PUSH16"
+    ]]
+]
+
+; zero inputs: no classic parameters, only "; out:"
+'answer :[ '[ asm [
+    "; out: number"
+    "LDA #42"
+    "STA STACKACCESS"
+    "LDA #0"
+    "STA STACKACCESS+1"
+    "JSR PUSH16"
+]]]
+
+; infix with priority, overloaded on byte and number:
+; priority 70 is below +, so the comparison groups last
+'ltm :[ infix priority 70 'a Byte 'b Byte
+    '[ asm [
+        "; out: bool"
+        "LDX SP16"
+        "LDA STACKBASE + 3,X"
+        "CMP STACKBASE + 1,X"
+        "BCC ltm_less@"
+        "LDA #00"
+        "JMP ltm_store@"
+        "ltm_less@:"
+        "LDA #01"
+        "ltm_store@:"
+        "STA STACKACCESS"
+        "LDA #00"
+        "STA STACKACCESS + 1"
+        "INX"
+        "INX"
+        "INX"
+        "INX"
+        "STX SP16"
+        "JSR PUSH16"
+    ]]
+]
+
+'ltm :[ infix priority 70 'a Number 'b Number
+    '[ asm [
+        "; out: bool"
+        "LDX SP16"
+        "LDA STACKBASE + 4,X"
+        "CMP STACKBASE + 2,X"
+        "BCC ltm_less@"
+        "BNE ltm_greaterorequal@"
+        "LDA STACKBASE + 3,X"
+        "CMP STACKBASE + 1,X"
+        "BCC ltm_less@"
+        "ltm_greaterorequal@:"
+        "LDA #00"
+        "JMP ltm_store@"
+        "ltm_less@:"
+        "LDA #01"
+        "ltm_store@:"
+        "STA STACKACCESS"
+        "LDA #00"
+        "STA STACKACCESS + 1"
+        "INX"
+        "INX"
+        "INX"
+        "INX"
+        "STX SP16"
+        "JSR PUSH16"
+    ]]
+]
+
+; postfix with priority 100, binding to the left value
+'inc2m :[ postfix priority 100 'n Byte
+    '[ asm [
+        "; out: byte"
+        "JSR POP16"
+        "INC STACKACCESS"
+        "INC STACKACCESS"
+        "JSR PUSH16"
+    ]]
+]
+
+poke 1024 65 !<
+print peek 1024
+print answer
+'x 40 !<
+print x inc2m
+if x ltm 50 [print 1]
+if 1000 ltm 50 [print 2]
+if 50 ltm 1000 [print 3]
+print "DONE"

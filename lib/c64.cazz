@@ -27,7 +27,6 @@ define 'start_random' '[
 ]
 
 'rand_bit :[ '[ asm [
-    "; ins:"
     "; out: number"
     "LDA $D41B" 
     "AND #1" 
@@ -38,7 +37,6 @@ define 'start_random' '[
 ]]]
 
 'rand_bool :['[ asm [
-    "; ins:"
     "; out: bool"
     "LDA $D41B" 
     "AND #1" 
@@ -112,8 +110,7 @@ define 'rand_word' '[[rand_byte * 256 + rand_byte]]
 ; ]
 
 'gotoxy :[ 'x Byte 'y Byte 
-    asm [            
-        "; ins: byte byte"
+    asm [
         "; out:"
         "JSR POP16"
         "LDA STACKACCESS"
