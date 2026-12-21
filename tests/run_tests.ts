@@ -12,7 +12,13 @@
 //      raw memory expectations the case declares.
 //
 // Usage (from the repository root):
-//   deno run --allow-all tests/run_tests.ts [case-name-substring]
+//   deno run --allow-all tests/run_tests.ts [case-name-substring|all]
+//
+// With no argument the default suite runs: every case except the
+// benchmark cases, which compile and run twice (classic and
+// --zp-registers) and assert on emulated time. Pass "bench" (or
+// any substring matching benchmark case names) to run benchmarks,
+// or "all" to run every case including benchmarks.
 //
 // Prerequisites: deno, dasm and x64sc in PATH (override with the DASM
 // and X64SC environment variables). On a headless Linux box the Gtk3
@@ -344,7 +350,12 @@ async function runAllocReport(testCase: TestCase): Promise<CaseResult> {
 async function main() {
     const filter = Deno.args[0];
     const cases = JSON.parse(await Deno.readTextFile(casesPath)) as TestCase[];
-    const selected = filter ? cases.filter((c) => c.name.includes(filter)) : cases;
+    const benchmarkCount = cases.filter((c) => c.benchmark).length;
+    const selected = !filter
+        ? cases.filter((c) => !c.benchmark)
+        : filter === "all"
+        ? cases
+        : cases.filter((c) => c.name.includes(filter));
     if (selected.length === 0) {
         console.error(`no test case matches "${filter}"`);
         Deno.exit(2);
@@ -377,6 +388,11 @@ async function main() {
         }
     }
     console.log(`\n${selected.length - failures}/${selected.length} passed`);
+    if (!filter) {
+        console.log(
+            `${benchmarkCount} benchmark cases skipped; run with filter 'bench' or 'all'`,
+        );
+    }
     Deno.exit(failures === 0 ? 0 : 1);
 }
 

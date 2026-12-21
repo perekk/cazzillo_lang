@@ -13,10 +13,23 @@ From the repository root:
 deno run --allow-all tests/run_tests.ts
 ```
 
+With no argument this runs the default suite: every case except
+the benchmark cases (see below), which compile and run twice and
+assert on emulated time. The final line reports how many
+benchmark cases were skipped.
+
 Pass a substring to run only matching cases:
 
 ```sh
 deno run --allow-all tests/run_tests.ts 70-zp
+```
+
+A substring that matches benchmark cases runs them, so
+`deno run --allow-all tests/run_tests.ts bench` runs only the
+benchmarks. Pass `all` to run every case, benchmarks included:
+
+```sh
+deno run --allow-all tests/run_tests.ts all
 ```
 
 Exit code is 0 when every selected case passes, 1 on any failure,
@@ -96,9 +109,9 @@ run the emulator.
 
 ## Benchmark case
 
-Three cases, `bench-loop-zp-vs-stack`, `bench-array-zp-vs-stack`
-and `bench-divmod-zp-vs-stack`, are comparative: the same source
-(`tests/bench_loop.cazz`, nested loops with comparisons,
+The `bench-*` cases are comparative and are excluded from the
+default suite (run them with the `bench` or `all` filter): the
+same source (`tests/bench_loop.cazz`, nested loops with comparisons,
 assignments and `inc`, `tests/bench_array.cazz`, nested loops
 with `change`/`at` on fixed-address arrays, and
 `tests/bench_divmod.cazz`, nested loops updating indexes with
