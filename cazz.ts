@@ -301,19 +301,18 @@ type Token = {
     // Marks the asm token of a naked definition body (set
     // by parse() before grouping): grouping must treat it
     // as taking only its code array, the parameters being
-    // classic declarations, whatever signature comments
-    // the body carries for validation to reject.
+    // classic declarations in the definition.
     nakedBody?: boolean,
     // Runtime input types of an asm token whose signature
-    // comes from classic parameter declarations instead of
-    // a "; ins:" comment: an asm macro expansion (the
-    // parameters declared in the macro definition) or the
-    // direct-asm form in a normal function definition
-    // (gotoxy: parameters declared, then asm [...] x y).
-    // The code array itself is the extra first child, as
-    // with "; ins:", so the full ins list is
-    // ["addr", ...asmIns]. Undefined for ordinary inline
-    // asm, whose signature still comes from its comments.
+    // comes from classic parameter declarations: an asm
+    // macro expansion (the parameters declared in the
+    // macro definition) or the direct-asm form in a
+    // normal function definition (gotoxy: parameters
+    // declared, then asm [...] x y). The code array
+    // itself is the extra first child, so the full ins
+    // list is ["addr", ...asmIns]. Undefined for ordinary
+    // inline asm, which has no typed inputs: no comment
+    // inside an asm body has meaning for the compiler.
     asmIns?: ValueType[],
     // Result type of an asm token, declared as syntax
     // after the asm word: asm Byte [...] returns a byte,
@@ -656,19 +655,12 @@ function getAsmPushStringLiteral(str: string, target: Target): Assembly {
 
 function getTokenPosition(tokens: Token[]): InstructionPosition {
     const token = tokens[0];
-    if (token.type === "asm" && token.nakedBody) return "prefix";
-    // An asm token carrying a derived signature is always
-    // in prefix form (code array first, then the runtime
-    // inputs), whatever position the definition declared:
-    // the call grouping already consumed the operands.
-    if (token.type === "asm" && token.asmIns !== undefined) return "prefix";
-    if (token.type === "asm") {
-        if (tokens.length < 2) {
-            logError(token.loc, `cannot find the ams code`);
-            exit();
-        }
-        return getAsmPosition(tokens[1]);
-    }
+    // An asm token is always in prefix form (code array
+    // first, then any runtime inputs from a derived
+    // signature): position is declared with the
+    // infix/postfix/priority directives of a definition,
+    // never with a comment inside the body.
+    if (token.type === "asm") return "prefix";
     let ret = token.position ?? "prefix";
     if (token.type === "word") {
         const varDef = getWordDefinition(token.context, token.txt);
@@ -4039,83 +4031,53 @@ function getAsmCtxToHeap(size: Number, target: Target, label: number): Assembly 
     exit();
 }
 
-function getAsmPosition(token: Token): InstructionPosition {
-
-    if (token.type !== "array_block" && token.type !== "literal" && token.type !== "block") {
-        logError(token.loc, `This should be an array of strings with the asm code, instead is ${humanReadableToken(token.type)}`);
-        exit();
-    }
-    if (token.type === "literal") {
-        return "prefix";
-    }
-
-    const arrayCode = token.childs;
-    let position: InstructionPosition = "prefix";
-    let out: ValueType = "void";
-    for (const code of arrayCode) {
-        const currentInstruction = code.txt.toLowerCase();
-        if (currentInstruction.startsWith("; infix")) {
-            position = "infix";
-            break;
-        } else if (code.txt.startsWith("; postfix")) {
-            position = "postfix";
-            break;
-        } else if (code.txt.startsWith("; infix")) {
-            position = "infix";
-            break;
+// No comment inside an asm body has meaning for the
+// compiler. The signature forms that used to live in
+// comments are syntax now -- result type after the asm
+// word (asm Byte [...]), input parameters as classic
+// declarations in a naked definition or asm macro,
+// position as infix/postfix/priority directives -- and
+// the old comment forms are clear errors pointing at
+// the syntax, never silently ignored.
+function checkAsmSignatureComments(token: Token) {
+    const lines = token.type === "literal" ? [token] : token.childs;
+    for (const line of lines) {
+        const text = line.txt.trimStart().toLowerCase();
+        if (text.startsWith("; ins:")) {
+            logError(line.loc, `'; ins:' comment is not an asm input signature: inline asm has no typed inputs, define an asm macro with classic parameters ('name :[ 'x Byte '[ asm Byte [...] ] ]) for typed inputs`);
+            exit();
+        }
+        if (text.startsWith("; out:")) {
+            logError(line.loc, `'; out:' comment is not the asm result type: write asm Byte [...] with the type after asm, or asm [...] for void`);
+            exit();
+        }
+        if (text.startsWith("; infix") || text.startsWith("; postfix")) {
+            const directive = text.startsWith("; infix") ? "infix" : "postfix";
+            logError(line.loc, `'; ${directive}' comment is not an asm position: declare ${directive} (and priority) with the definition directive, 'name :[ ${directive} priority 70 ... ]`);
+            exit();
         }
     }
-    return position;
 }
 
 function getAsmSignature(token: Token, asmToken?: Token): { ins: ValueType[], out: ValueType } {
     // The result type is syntax after the asm word
     // (asm Byte [...], no type is void), consumed by
-    // parse() into asmToken.asmOut. It is never read from
-    // a comment inside the body.
+    // parse() into asmToken.asmOut. The inputs come from
+    // classic parameter declarations (asmIns, set for an
+    // asm macro expansion or the direct-asm definition
+    // form); ordinary inline asm has no typed inputs,
+    // only its code array.
     const out: ValueType = asmToken?.asmOut ?? "void";
     if (token.type === "literal" && token.out === "string") {
-        if (token.txt.startsWith("; out:")) {
-            logError(token.loc, `'; out:' comment is no longer the asm result type: write asm Byte [...] with the type after asm, or asm [...] for void`);
-            exit();
-        }
+        checkAsmSignatureComments(token);
         return { ins: asmToken?.asmIns === undefined ? [] : ["addr", ...asmToken.asmIns], out };
     }
     if (token.type !== "array_block" && token.type !== "block") {
         logError(token.loc, `This should be an array of strings with the asm code, instead is ${humanReadableToken(token.type)}`);
         exit();
     }
-    const arrayCode = token.childs;
-    let ins: ValueType[] = [];
-    for (const code of arrayCode) {
-        if (code.txt.startsWith("; ins:")) {
-            if (asmToken?.asmIns !== undefined) {
-                logError(code.loc, `duplicate asm input signature: declare input parameters with the classic syntax in the definition, not with a '; ins:' comment`);
-                exit();
-            }
-            ins = code.txt.slice(6).split(" ").filter(s => s !== "").map(s => s.toLowerCase()) as ValueType[];
-        } else if (code.txt.startsWith("; out:")) {
-            logError(code.loc, `'; out:' comment is no longer the asm result type: write asm Byte [...] with the type after asm, or asm [...] for void`);
-            exit();
-        }
-    }
-    // Derived signature (asm macro / direct asm in a
-    // function definition): the inputs come from the
-    // classic parameter declarations and the code array
-    // is the first child.
-    if (asmToken?.asmIns !== undefined) {
-        return { ins: ["addr", ...asmToken.asmIns], out };
-    }
-    const functionPosition = getAsmPosition(token);
-    if (functionPosition === "infix") {
-        ins = [ins[0], "addr", ...ins.slice(1)];
-    } else if (functionPosition === "postfix") {
-        ins = [ins[0], "addr"];
-    } else {
-        ins = ["addr", ...ins];
-    }
-
-    return { ins, out };
+    checkAsmSignatureComments(token);
+    return { ins: ["addr", ...(asmToken?.asmIns ?? [])], out };
 }
 
 function createVocabulary(): Vocabulary {
@@ -9327,7 +9289,7 @@ function createVocabulary(): Vocabulary {
                     logError(token.loc, `'${token.txt}' is supposed to have at least one parameter`);
                     exit();
                 }
-                const codeTokenIndex = token.position === "prefix" ? 0 : 1;
+                const codeTokenIndex = 0;
                 if ((token.childs[codeTokenIndex].type !== "literal" || getReturnTypeOfAWord(token.childs[codeTokenIndex]) !== "string") && (token.childs[codeTokenIndex].type !== "array_block")) {
                     logError(token.childs[codeTokenIndex].loc, `'${token.childs[codeTokenIndex].txt}' is not a literal string nor an array of string`);
                     exit();
@@ -9339,17 +9301,14 @@ function createVocabulary(): Vocabulary {
                 }
                 return [getReturnTypeOfAWord(token.childs[codeTokenIndex])];
             },
-            out: (token) => {
-                const { ins: _ins, out } = token.position === "prefix" ? getAsmSignature(token.childs[0], token) : getAsmSignature(token.childs[1], token);
-                return out;
-            },
+            out: (token) => getAsmSignature(token.childs[0], token).out,
             generateChildPreludeAsm: (ast: Token, childIndex: number) => {
-                const codeTokenIndex = ast.position === "prefix" ? 0 : 1;
+                const codeTokenIndex = 0;
                 if (childIndex === codeTokenIndex) return undefined;
                 return [];
             },
             generateAsm: (token, target) => {
-                const codeTokenIndex = token.position === "prefix" ? 0 : 1;
+                const codeTokenIndex = 0;
                 if (token.childs[codeTokenIndex].type === "array_block" || token.asmIns !== undefined) {
                     const { ins, out } = getAsmSignature(token.childs[codeTokenIndex], token);
                     assertChildNumber(token, ins.length);
@@ -11330,9 +11289,8 @@ function asmMacroBody(wordBlock: Token): { asmToken: Token, codeLines: string[],
 
 // Expand an asm macro call: the quoted asm block is
 // inserted at the call site, with the call arguments as
-// the asm token's runtime inputs. This is the same code
-// the old "; ins:" form produced after a macro expansion,
-// but the arguments are never evaluated at compile time:
+// the asm token's runtime inputs. The arguments are
+// never evaluated at compile time:
 // the classic parameters in the definition are a runtime
 // signature, exactly as in a naked definition. The asm
 // token is in prefix form (code first, then inputs)
@@ -12467,9 +12425,8 @@ function setFunctionDefinition(token: Token) {
     // parameters from the data stack); the result type is
     // written after the asm word (asm Byte [...], no type
     // meaning void), uniformly in naked definitions, asm
-    // macros and inline asm. A "; ins:"
-    // comment in a naked body is a second source of truth
-    // for the inputs and is rejected. Code generation stays
+    // macros and inline asm; no comment inside the body
+    // carries signature meaning. Code generation stays
     // naked: arguments are evaluated as usual (on the
     // Cazzillo data stack in the classic path) and then a
     // plain JSR, no prologue or copies; the body pops and
@@ -12517,17 +12474,8 @@ function setFunctionDefinition(token: Token) {
             logError(asmToken.loc, `naked function '${functionName}' needs an asm array of strings`);
             exit();
         }
-        if (codeToken.type === "array_block" && getAsmPosition(codeToken) !== "prefix") {
-            logError(asmToken.loc, `naked function '${functionName}': declare infix/postfix with the definition directive, not with a '; infix' / '; postfix' comment`);
-            exit();
-        }
-        if (codeToken.type === "array_block"
-            && codeToken.childs.some(line => line.txt.startsWith("; ins:"))) {
-            logError(asmToken.loc, `naked function '${functionName}': declare input parameters with the classic syntax in the definition, not with a '; ins:' comment`);
-            exit();
-        }
-        // Reading the signature here also rejects a
-        // leftover "; out:" comment in the body.
+        // Reading the signature here also rejects any
+        // leftover signature comment in the body.
         getAsmSignature(codeToken, asmToken);
     }
 
@@ -12548,13 +12496,11 @@ function setFunctionDefinition(token: Token) {
     // - the asm text contains no {name} interpolation
     //   (a scalar parameter interpolated at compile time
     //   stays a true macro, as before).
-    // Anything else is an ordinary macro or function, and
-    // an asm inside it keeps the old "; ins:" signature.
+    // Anything else is an ordinary macro or function.
     // In a recognized asm macro the parameters are a
     // runtime signature, checked at the call site like a
-    // naked definition, the result type is written after
-    // the asm word, and "; ins:" / "; infix" / "; postfix"
-    // comments are a second source of truth, rejected.
+    // naked definition, and the result type is written
+    // after the asm word.
     // Parameter names are signature only: !name / &name
     // in the body is a clear error, no hidden staging.
     let asmMacroOut: ValueType | undefined;
@@ -12573,14 +12519,6 @@ function setFunctionDefinition(token: Token) {
                 const { asmToken, codeLines, codeToken } = body;
                 const interpolated = codeLines.some(line => /\{[A-Za-z_][A-Za-z0-9_]*\}/.test(line));
                 if (!interpolated) {
-                    if (codeToken.type !== "literal" && getAsmPosition(codeToken) !== "prefix") {
-                        logError(asmToken.loc, `asm macro '${functionName}': declare infix/postfix with the definition directive, not with a '; infix' / '; postfix' comment`);
-                        exit();
-                    }
-                    if (codeLines.some(line => line.startsWith("; ins:"))) {
-                        logError(asmToken.loc, `asm macro '${functionName}': declare input parameters with the classic syntax in the definition, not with a '; ins:' comment`);
-                        exit();
-                    }
                     const parameterNames = refBlock.childs.filter(isParameter).map(child => child.txt);
                     for (const line of codeLines) {
                         const match = line.split(";")[0].match(/[!&]([A-Za-z_][A-Za-z0-9_]*)\b/);
@@ -13339,14 +13277,13 @@ function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
         // gotoxy form: classic parameters, one asm block,
         // then the parameter names feeding it
         // ('gotoxy :[ 'x Byte 'y Byte asm [...] x y ]).
-        // The asm inputs are the declared parameters, so
-        // no "; ins:" comment is written; mark the asm
-        // token with the derived signature before grouping
-        // needs its arity. The shape is narrow on purpose:
-        // simple scalar parameter types only, the trailing
-        // names exactly the parameters in order, and no
-        // naked directive. Any other asm keeps the old
-        // comment signature. This runs on the flat token
+        // The asm inputs are the declared parameters;
+        // mark the asm token with the derived signature
+        // before grouping needs its arity. The shape is
+        // narrow on purpose: simple scalar parameter types
+        // only, the trailing names exactly the parameters
+        // in order, and no naked directive. This runs on
+        // the flat token
         // sequence, before grouping, so parameters are
         // still lit_word + type token pairs.
         if (token.type === "ref_block" && !token.childs.some(child => child.type === "naked")) {
@@ -13376,14 +13313,6 @@ function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
                     && (codeToken?.type === "array_block" || codeToken?.type === "block")
                     && trailing.length === parameterNames.length
                     && trailing.every((child, j) => child.type === "word" && child.txt === parameterNames[j])) {
-                    if (getAsmPosition(codeToken) !== "prefix") {
-                        logError(asmToken.loc, `function '${definitionName}': declare infix/postfix with the definition directive, not with a '; infix' / '; postfix' comment`);
-                        exit();
-                    }
-                    if (codeToken.childs.some(line => line.txt.startsWith("; ins:"))) {
-                        logError(asmToken.loc, `function '${definitionName}': declare input parameters with the classic syntax in the definition, not with a '; ins:' comment`);
-                        exit();
-                    }
                     asmToken.asmIns = parameterTypes;
                 }
             }

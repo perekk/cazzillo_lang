@@ -124,9 +124,13 @@ block — is an asm macro: the code is inserted at every call instead of
 living in one place. Apart from the quoted body and the missing `naked`
 directive the two forms are identical: classic input parameters, checked
 at the call site, result type after the `asm` word, `infix`/`postfix`/
-`priority` directives for position. There is no `; ins:` comment in a
-definition; that comment remains only for anonymous inline asm, which has
-no definition to take the signature from.
+`priority` directives for position. No comment inside an asm body has
+meaning for the compiler: the old `; ins:`, `; out:` and `; infix` /
+`; postfix` signature comments are errors pointing at the syntax.
+Anonymous inline asm (`asm [...]`, or `asm Byte [...]` with a result)
+has no typed inputs; for typed inputs define an asm macro, and let
+inline asm work on variables through `!name` / `&name` or a stack
+convention documented in the code.
 
 ```cazzillo
 'poke :[ 'addr Number 'val Byte
