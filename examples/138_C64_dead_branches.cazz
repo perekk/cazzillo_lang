@@ -1,0 +1,46 @@
+; optimize() step C1: dead-branch elimination. A second AST
+; pass after parse, before unused-code removal, collapses
+; if/either/while whose condition is a compile-time
+; constant: a bool literal, a comparison of numeric
+; literals (the bracketed operands the comparison macros
+; splice in), and/or/not over constants, or a configuration
+; macro expanding to a literal. The dead branch was still
+; grouped and typechecked during parse, so an error inside
+; it stays a compile error; only code that could never run
+; is removed, and definitions that lived only in the dead
+; branch are cleaned up by the unused-code pass. Same
+; output classic, --zp-registers and simulator.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/138_C64_dead_branches.cazz --zp-registers
+
+include "lib/core.cazz"
+
+; configuration macros choosing a variant at compile time
+'variant :['[true]]
+'dbg :['[false]]
+if variant [print "variant-a"]
+if dbg [print "debug-on"]
+
+; literal and folded conditions, dead code never runs
+if true [print "if-true"]
+if false [print "dead-if"]
+if 3 < 5 [print "folded-if"]
+if true and false [print "dead-and"]
+while false [print "dead-while"]
+while 1 > 2 [print "dead-while2"]
+
+; a definition that lives only in the dead branch
+if false ['z 99 print z]
+
+; nested constant conditions
+if true [if false [print "inner-dead"] print "nested"]
+
+; either in expression position, number/byte/bool/string,
+; a multi-statement branch with its own definition
+print either 1 < 2 [10] [20]
+prin either false [30] [40] prin " " print either true ['y 40 y + 2] [0]
+'b either 2 < 1 [200 !<] [100 !<]
+prin b prin " " print either true [true] [false]
+print either 3 > 2 ["str-yes"] ["str-dead"]
+'x either false [1] [either true [2] [3]]
+print x
+print "end"

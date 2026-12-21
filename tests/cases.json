@@ -887,5 +887,17 @@
     "source": "examples/137_C64_zp_strided_guard.cazz",
     "zpRegisters": false,
     "expectScreen": ["100 1 50", "2 2 2 140", "3 0 60", "1500 100", "5 5 100", "6 6 30", "7 7 7 110", "3 8 30", "0 40 80 120", "42 11 42 42 30", "11 50", "12 30", "13 40"]
+  },
+  {
+    "name": "138-zp-dead-branches",
+    "source": "examples/138_C64_dead_branches.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["variant-a", "if-true", "folded-if", "nested", "10", "40 42", "100 Y", "str-yes", "2", "end"]
+  },
+  {
+    "name": "138-classic-stack-dead-branches",
+    "source": "examples/138_C64_dead_branches.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["variant-a", "if-true", "folded-if", "nested", "10", "40 42", "100 Y", "str-yes", "2", "end"]
   }
 ]

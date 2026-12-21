@@ -12340,8 +12340,9 @@ function typeCheckArrayBlock(block: Token) {
 }
 
 // Constant folding, run from groupFunctionToken as each node
-// is grouped (there is no final pass; macro expansions fold
-// when the expanded tokens regroup). Folding follows the
+// is grouped (macro expansions fold when the expanded
+// tokens regroup; the only later pass is the dead-branch
+// elimination after parse). Folding follows the
 // numeric semantics exactly: results wrap modulo 2^w at the
 // target width for Number and modulo 256 for Byte, the type
 // already computed by ins/out is preserved (byte op byte
@@ -13657,6 +13658,141 @@ function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
     groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
     typeCheckBlock(astProgram);
     return astProgram;
+}
+
+// Step C1: a second AST pass, run after parse() and before
+// checkForUnusedCode in the two main pipelines (CLI and
+// compileCazzillo), collapsing if/either/while whose
+// condition is a compile-time constant. The shapes it sees
+// are the post-expansion ones: `if` and `while` are
+// vocabulary primitives with childs [condition, block], and
+// the surface `either` is a lib/core macro over the
+// __either primitive (type "either", childs [condition,
+// then block, else block]). It deliberately does not run
+// on a macro expansion program: those ASTs are shared
+// templates restored after each expansion, and a macro
+// body is already executed conditionally by the simulator
+// at expansion time.
+//
+// The dead branch was grouped and typechecked during
+// parse, so a type error or unknown word inside it stays a
+// compile error, as in C; this pass only removes code
+// that could never run. Definitions inside a dead branch
+// cannot be referenced from outside it (the block context
+// is not visible there, verified: the reference is an
+// unknown word at parse time), so removing the branch
+// cannot break a live reference, and checkForUnusedCode
+// right after cleans the orphaned definitions up. The
+// live branch keeps its block token (and its context) in
+// statement position; in expression position a
+// single-statement either branch is unwrapped so codegen
+// shapes see the value itself. Quoted word_block contents
+// are data a macro can observe, never rewritten here.
+
+// A condition that is a compile-time constant: a bool
+// literal, a comparison of numeric literals, and/or/not
+// over constant conditions, or a nested either with a
+// constant condition and constant branches. The bracketed
+// operands the comparison/and/or macros splice in arrive
+// as single-child blocks or splice groups around the
+// literal, which is why optimize() alone cannot fold
+// `either 1 < 2 [10] [20]`: __lt sees [1] and [2].
+function unwrapSingleChild(token: Token): Token {
+    let current = token;
+    while ((current.type === "group" || current.type === "block") && current.childs.length === 1) {
+        current = current.childs[0];
+    }
+    return current;
+}
+
+function constBoolCondition(token: Token): boolean | undefined {
+    const node = unwrapSingleChild(token);
+    switch (node.type) {
+        case "literal":
+            return node.out === "bool" ? node.txt === "true" : undefined;
+        case "lt":
+        case "lteq":
+        case "eq":
+        case "gt":
+        case "gteq": {
+            const a = numericLiteralValue(unwrapSingleChild(node.childs[0]));
+            const b = numericLiteralValue(unwrapSingleChild(node.childs[1]));
+            if (a === undefined || b === undefined) return undefined;
+            if (node.type === "lt") return a < b;
+            if (node.type === "lteq") return a <= b;
+            if (node.type === "eq") return a === b;
+            if (node.type === "gt") return a > b;
+            return a >= b;
+        }
+        case "and":
+        case "or": {
+            const a = constBoolCondition(node.childs[0]);
+            const b = constBoolCondition(node.childs[1]);
+            if (a === undefined || b === undefined) return undefined;
+            return node.type === "and" ? a && b : a || b;
+        }
+        case "not": {
+            const a = constBoolCondition(node.childs[0]);
+            return a === undefined ? undefined : !a;
+        }
+        case "either": {
+            const condition = constBoolCondition(node.childs[0]);
+            if (condition === undefined) return undefined;
+            return constBoolCondition(node.childs[condition ? 1 : 2]);
+        }
+        default:
+            return undefined;
+    }
+}
+
+function eliminateDeadBranches(ast: Token) {
+    // Quoted code is data, struct records are declarations:
+    // neither is a statement sequence to rewrite.
+    if (ast.type === "word_block" || ast.type === "record") return;
+    for (let i = 0; i < ast.childs.length; i++) {
+        const child = ast.childs[i];
+        // Bottom-up, so a nested constant either inside a
+        // condition collapses before the condition is read,
+        // and nested dead branches inside the live branch
+        // are already gone.
+        eliminateDeadBranches(child);
+        if (child.type === "if" && child.childs.length === 2) {
+            const condition = constBoolCondition(child.childs[0]);
+            if (condition === undefined) continue;
+            if (condition) {
+                // The live block runs inline, keeping its
+                // context and the definitions inside it.
+                ast.childs[i] = child.childs[1];
+            } else {
+                ast.childs.splice(i, 1);
+                i--;
+            }
+        } else if (child.type === "while" && child.childs.length === 2) {
+            // while true is a legitimate infinite loop and
+            // stays; only while false is dead.
+            if (constBoolCondition(child.childs[0]) === false) {
+                ast.childs.splice(i, 1);
+                i--;
+            }
+        } else if (child.type === "either" && child.childs.length === 3) {
+            const condition = constBoolCondition(child.childs[0]);
+            if (condition === undefined) continue;
+            const branch = child.childs[condition ? 1 : 2];
+            // A single-statement branch unwraps to the value
+            // itself (splice group included); a branch with
+            // several statements keeps its block, whose out
+            // type is the branch type either already checked
+            // and whose context frame the simulator and the
+            // allocator reserve for its definitions. The
+            // multi-statement shape is block > group >
+            // statements, so a group candidate means keep
+            // the block.
+            const single = branch.type === "block" && branch.childs.length === 1
+                ? unwrapGroup(branch.childs[0])
+                : undefined;
+            ast.childs[i] = single !== undefined && single.type !== "group" ? single : branch;
+        }
+    }
 }
 
 function checkForUnusedCode(ast: Token) {
@@ -23012,6 +23148,7 @@ async function main() {
     const source = readFile(filename);
     const program = tokenizer(source, filename, vocabulary);
     const astProgram = parse(vocabulary, program, filename);
+    eliminateDeadBranches(astProgram);
     checkForUnusedCode(astProgram);
     buildLinks(astProgram, undefined);
     assignAddressToLocalWords(astProgram, target);
@@ -23211,6 +23348,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         reportProgress({ phase: "parsing", tokens: program.length, macrosExpanded: 0 });
         const astProgram = parse(vocabulary, program, filename);
         reportProgress({ phase: "checking", macrosExpanded: macroExpansionIndex });
+        eliminateDeadBranches(astProgram);
         checkForUnusedCode(astProgram);
         buildLinks(astProgram, undefined);
         assignAddressToLocalWords(astProgram, target);
