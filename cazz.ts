@@ -14423,6 +14423,24 @@ type ZpForeachValue = {
 };
 let zpForeachValue: ZpForeachValue | undefined;
 
+// Strided pointer strength reduction (see zpStridedPlan):
+// inside a while m < bound whose body accesses byte arrays
+// at m and ends with m: m + step for an invariant step, each
+// array gets a ZPC pointer to element[m], initialised to
+// base+m at entry and advanced by step where the advance
+// statement sits; accesses are LDA/STA (pointer),Y with
+// Y=0. The index slot lags for the whole loop (reads of m
+// outside the accesses exclude the transform) and is
+// reconstructed as pointer-base at exit, so its final value
+// is exact. The loop test compares the first pointer
+// against an end pointer base+bound in another ZPC slot,
+// under a runtime no-wrap guard with a plain-loop fallback.
+let zpStridedAccesses: Map<Token, string> | undefined;
+let zpStridedAdvance: {
+    token: Token, pointers: string[],
+    stepLiteral?: number, stepAddress?: number, stepSize: number,
+} | undefined;
+
 function zpIsForeachValue(ast: Token): boolean {
     if (zpForeachValue === undefined || zpSeqCopyOffset === undefined) return false;
     const token = zpUnwrapExpr(ast);
@@ -16276,6 +16294,16 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
 // byte element.
 function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string, needHigh = true): Assembly {
     const array = zpArrayVariable(ast.childs[0])!;
+    const stridedPointer = zpStridedAccesses?.get(ast);
+    if (stridedPointer !== undefined) {
+        return [
+            `; zp: ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, LDA (${stridedPointer}),Y`,
+            "LDY #0",
+            `LDA (${stridedPointer}),Y`,
+            `STA ${destLow}`,
+            ...(needHigh ? ["LDA #0", `STA ${destHigh}`] : []),
+        ];
+    }
     const seqAccess = zpSeqArrayAccess(ast);
     if (seqAccess !== undefined) {
         const { seq, offset } = seqAccess;
@@ -16879,6 +16907,15 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         }
         return zpIsXIndex(token) ? ["TXA"] : [`LDA ${variable.address}`];
     }
+    if (token.type === "at" && token.childs.length === 2
+        && zpStridedAccesses?.has(token)) {
+        const stridedPointer = zpStridedAccesses.get(token)!;
+        return [
+            `; zp: ${token.childs[0].txt} strided element into accumulator, LDA (${stridedPointer}),Y`,
+            "LDY #0",
+            `LDA (${stridedPointer}),Y`,
+        ];
+    }
     if (token.type === "at" && token.childs.length === 2 && zpIsByteExpr(token.childs[1])) {
         const array = zpArrayVariable(token.childs[0]);
         if (array === undefined || array.elementSize !== 1) return undefined;
@@ -17129,6 +17166,48 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
         // the residual expression itself. See zpLoopDerivedPlan.
         return [`; zp: ${ast.txt} assignment strength-reduced into derived pointer, store skipped`];
     }
+    if (zpStridedAdvance !== undefined && zpStridedAdvance.token === ast) {
+        // Strided advance: the index slot lags until the
+        // exit reconstruction; only the pointers move, by
+        // the invariant step. A byte step (or a literal
+        // that fits in a byte) advances with the carry
+        // branch, a number step with the full 16-bit add.
+        const advance = zpStridedAdvance;
+        const ret: Assembly = [
+            `; zp: strided advance ${ast.txt} absorbed into pointer${advance.pointers.length > 1 ? "s" : ""} ${advance.pointers.join(", ")}, index slot reconstructed at exit`,
+        ];
+        for (const pointer of advance.pointers) {
+            if (advance.stepLiteral !== undefined && advance.stepLiteral <= 255) {
+                ret.push(...zpAdvancePointerAsm(pointer, advance.stepLiteral));
+            } else if (advance.stepAddress !== undefined && advance.stepSize === 1) {
+                const skip = `zp_strided_advance_${zpLabelIndex++}`;
+                ret.push(
+                    "CLC",
+                    `LDA ${pointer}`,
+                    `ADC ${advance.stepAddress}`,
+                    `STA ${pointer}`,
+                    `BCC ${skip}`,
+                    `INC ${pointer}+1`,
+                    `${skip}:`,
+                );
+            } else {
+                const stepLo = advance.stepLiteral !== undefined
+                    ? `#${advance.stepLiteral & 255}` : `${advance.stepAddress}`;
+                const stepHi = advance.stepLiteral !== undefined
+                    ? `#${(advance.stepLiteral >> 8) & 255}` : `${advance.stepAddress! + 1}`;
+                ret.push(
+                    "CLC",
+                    `LDA ${pointer}`,
+                    `ADC ${stepLo}`,
+                    `STA ${pointer}`,
+                    `LDA ${pointer}+1`,
+                    `ADC ${stepHi}`,
+                    `STA ${pointer}+1`,
+                );
+            }
+        }
+        return ret;
+    }
     const pairVariable = zpPairVariable(ast);
     if (pairVariable !== undefined) {
         // Assignment of a pair expression (typically a call
@@ -17265,6 +17344,46 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             `STA (${storePointer}),Y`,
         ] : []),
     ];
+    const stridedPointer = zpStridedAccesses?.get(ast);
+    if (stridedPointer !== undefined) {
+        // Byte element through the strided pointer. The
+        // value is fully evaluated before the store, so a
+        // strided read of the same element in the value
+        // sees the pre-store byte, as in the plain form.
+        const literal = zpConstantLiteral(ast.childs[2]);
+        if (literal !== undefined) {
+            return [
+                `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, literal value, STA (${stridedPointer}),Y, no 16-bit stack`,
+                `LDA #${literal & 255}`,
+                "LDY #0",
+                `STA (${stridedPointer}),Y`,
+            ];
+        }
+        if (directValue !== undefined) {
+            return [
+                `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, value straight from variable slot, STA (${stridedPointer}),Y, no 16-bit stack`,
+                `LDA ${directValue.address}`,
+                "LDY #0",
+                `STA (${stridedPointer}),Y`,
+            ];
+        }
+        const accumulator = compileByteExprToAccumulator(ast.childs[2]);
+        if (accumulator !== undefined) {
+            return [
+                `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, value in accumulator, STA (${stridedPointer}),Y, no 16-bit stack`,
+                ...accumulator,
+                "LDY #0",
+                `STA (${stridedPointer}),Y`,
+            ];
+        }
+        return [
+            `; zp-registers: change ${ast.childs[0].txt} strided element at (${stridedPointer}),Y, STA (${stridedPointer}),Y, no 16-bit stack`,
+            ...compileExprToZpRegister(ast.childs[2], 0, false),
+            "LDY #0",
+            "LDA R0",
+            `STA (${stridedPointer}),Y`,
+        ];
+    }
     const seqAccess = zpSeqArrayAccess(ast);
     if (seqAccess !== undefined) {
         const { seq, offset } = seqAccess;
@@ -18992,6 +19111,415 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
     return ret;
 }
 
+// Strided pointer strength reduction. A while m < bound
+// whose body accesses byte arrays at m and ends with the
+// advance m: m + step, step a literal or a variable the
+// body never assigns, is the variable-stride shape no
+// counted/sequential plan can take: the trip count is data
+// dependent and the stride is not one element. Each array
+// accessed at m gets a ZPC pointer initialised to base+m
+// at entry and advanced by step at the advance statement,
+// so accesses are LDA/STA (pointer),Y with no base+m
+// reformation per iteration. The index slot lags for the
+// whole loop and is reconstructed as pointer-base at exit;
+// reads of m outside the access indices therefore exclude
+// the transform, as do assignments to m (other than the
+// advance), to the step, to the bound or to an accessed
+// array, nested loops, calls, print, inline asm, pokes
+// naming the protected slots or the ZPC cache, and any
+// other variable sharing a protected slot. Number
+// elements keep the plain form: the pointer step would be
+// twice the index step and the end-pointer guard below
+// would need the scaled bound. The bound is a literal
+// (or a known array/string length) or an invariant number
+// variable in zero page; the index and the step variable
+// must also live in zero page, so their slots are direct
+// operands. Several arrays advance in lockstep, one ZPC
+// slot each, plus one for the end pointer; an alias
+// variable gets its own pointer to the same base and
+// advances in lockstep, so writes through either name
+// land on the same element in statement order. Statements must compile in the
+// register path (an if with register statements included),
+// so nothing can clobber the ZPC slots mid-loop; an inc of
+// an unrelated variable is the one classic statement
+// admitted, a direct INC in memory.
+//
+// The loop test compares the first pointer against the end
+// pointer base+bound instead of comparing m against bound.
+// That equivalence needs base+bound and base+bound+step to
+// stay inside 16 bits: iterates satisfy m < bound, so
+// base+m < base+bound is exact, and the final advance
+// reaches at most base+bound-1+step, still exact, so the
+// pointer compare decides exactly like m < bound and the
+// reconstructed index is the plain loop's first m >= bound
+// (no 16-bit wrap of m either, since base+m stays below
+// 65536). Both no-wrap conditions are checked at runtime
+// on entry; when either fails the plain loop runs instead,
+// duplicated after the strided form like the absolute,Y
+// fallback, so the general case keeps its exact semantics
+// wherever the array happens to live. A zero-iteration
+// entry (m already at or past the bound) leaves the index
+// slot untouched, and a zero step loops forever in both
+// forms, as the plain loop does.
+type ZpStridedArray = {
+    name: string, address: number, accesses: Set<Token>,
+};
+type ZpStridedPlan = {
+    indexName: string, indexAddress: number,
+    boundLiteral?: number, boundName?: string, boundAddress?: number,
+    stepLiteral?: number, stepName?: string,
+    stepAddress?: number, stepSize: number,
+    arrays: ZpStridedArray[], advance: Token,
+};
+
+function zpStridedPlan(ast: Token): ZpStridedPlan | undefined {
+    if (zpSeqCopyOffset !== undefined || zpSeqPageY || zpSeqAbsoluteY
+        || zpXIndex !== undefined || zpForeachValue !== undefined) {
+        return undefined;
+    }
+    if (ast.type !== "while" || ast.childs.length !== 2) return undefined;
+    const condition = ast.childs[0];
+    if (condition.type !== "lt" || condition.childs.length !== 2) return undefined;
+    const indexToken = zpUnwrapExpr(condition.childs[0]);
+    if (indexToken.type !== "word" || indexToken.childs.length !== 0
+        || indexToken.out !== "number") return undefined;
+    const indexDirect = zpDirectScalar(indexToken);
+    const indexDef = zpValueDef(indexToken);
+    if (indexDirect === undefined || indexDirect.size !== 2
+        || indexDef === undefined) return undefined;
+    const boundLiteral = zpConstantLiteral(condition.childs[1])
+        ?? zpKnownLengthOf(condition.childs[1]);
+    let boundName: string | undefined;
+    let boundAddress: number | undefined;
+    let boundDef: Token | undefined;
+    if (boundLiteral !== undefined) {
+        if (boundLiteral < 1 || boundLiteral > 65535) return undefined;
+    } else {
+        const boundToken = zpUnwrapExpr(condition.childs[1]);
+        if (boundToken.type !== "word" || boundToken.childs.length !== 0
+            || boundToken.out !== "number") return undefined;
+        const boundDirect = zpDirectScalar(boundToken);
+        if (boundDirect === undefined || boundDirect.size !== 2) return undefined;
+        boundName = boundToken.txt;
+        boundAddress = boundDirect.address;
+        boundDef = zpValueDef(boundToken)?.token;
+        if (boundDef === undefined || boundDef === indexDef.token) return undefined;
+    }
+    const body = ast.childs[1];
+    if (body.type !== "block" || body.childs.length < 2
+        || body.childs.length > 8) return undefined;
+    const advance = body.childs[body.childs.length - 1];
+    if (advance.type !== "set_word" || advance.childs.length !== 1
+        || zpScalarVariable(advance)?.address !== indexDirect.address
+        || zpValueDef(advance)?.token !== indexDef.token) return undefined;
+    const advanceExpr = zpUnwrapExpr(advance.childs[0]);
+    if (advanceExpr.type !== "plus" || advanceExpr.childs.length !== 2
+        || advanceExpr.out !== "number") return undefined;
+    let stepToken: Token | undefined;
+    let advanceIndexToken: Token | undefined;
+    for (const [indexSide, stepSide] of [[0, 1], [1, 0]] as const) {
+        const candidate = zpUnwrapExpr(advanceExpr.childs[indexSide]);
+        if (candidate.type === "word" && candidate.childs.length === 0
+            && zpValueDef(candidate)?.token === indexDef.token) {
+            advanceIndexToken = candidate;
+            stepToken = advanceExpr.childs[stepSide];
+            break;
+        }
+    }
+    if (stepToken === undefined || advanceIndexToken === undefined) return undefined;
+    const stepLiteral = zpConstantLiteral(stepToken);
+    let stepName: string | undefined;
+    let stepAddress: number | undefined;
+    let stepSize = 2;
+    let stepDef: Token | undefined;
+    if (stepLiteral === undefined) {
+        const stepWord = zpUnwrapExpr(stepToken);
+        if (stepWord.type !== "word" || stepWord.childs.length !== 0) return undefined;
+        const stepDirect = zpDirectScalar(stepWord);
+        if (stepDirect === undefined) return undefined;
+        stepName = stepWord.txt;
+        stepAddress = stepDirect.address;
+        stepSize = stepDirect.size;
+        stepDef = zpValueDef(stepWord)?.token;
+        if (stepDef === undefined || stepDef === indexDef.token
+            || stepDef === boundDef) return undefined;
+    }
+    // Protected slot ranges: index, step, bound. Pairwise
+    // disjoint and clear of the register/TOS and ZPC areas
+    // (the hot pool between them is where they normally live).
+    const protectedRanges: { address: number, size: number }[] = [
+        { address: indexDirect.address, size: 2 },
+        ...(stepAddress !== undefined
+            ? [{ address: stepAddress, size: stepSize }] : []),
+        ...(boundAddress !== undefined
+            ? [{ address: boundAddress, size: 2 }] : []),
+    ];
+    const overlaps = (a: { address: number, size: number },
+        b: { address: number, size: number }) =>
+        a.address < b.address + b.size && b.address < a.address + a.size;
+    const reserved = [
+        { address: 0x80, size: 0x14 }, // TOS/NOS/R0-R7
+        { address: 0xa3, size: 8 },    // ZPC0-ZPC3
+    ];
+    for (let i = 0; i < protectedRanges.length; i++) {
+        for (const range of reserved) {
+            if (overlaps(protectedRanges[i], range)) return undefined;
+        }
+        for (let j = i + 1; j < protectedRanges.length; j++) {
+            if (overlaps(protectedRanges[i], protectedRanges[j])) return undefined;
+        }
+    }
+    // Collect the accesses at the index, per array slot.
+    const arraysByAddress = new Map<number, ZpStridedArray>();
+    const arrayDefs = new Set<Token>();
+    const allowedIndexTokens = new Set<Token>([advanceIndexToken]);
+    let forbidden = false;
+    const collect = (token: Token) => {
+        if ((token.type === "at" || token.type === "change")
+            && token.childs.length >= 2) {
+            const index = zpUnwrapExpr(token.childs[1]);
+            if (index.type === "word" && index.childs.length === 0
+                && zpValueDef(index)?.token === indexDef.token) {
+                const array = zpArrayVariable(token.childs[0]);
+                if (array === undefined || array.elementSize !== 1) {
+                    forbidden = true;
+                } else {
+                    let entry = arraysByAddress.get(array.address);
+                    if (entry === undefined) {
+                        entry = {
+                            name: token.childs[0].txt,
+                            address: array.address, accesses: new Set(),
+                        };
+                        arraysByAddress.set(array.address, entry);
+                    }
+                    entry.accesses.add(token);
+                    arrayDefs.add(array.defToken);
+                    allowedIndexTokens.add(index);
+                }
+            }
+        }
+        for (const child of token.childs) collect(child);
+    };
+    collect(body);
+    if (forbidden || arraysByAddress.size === 0) return undefined;
+    const arrays = [...arraysByAddress.values()];
+    if (zpBaseCacheSlotsUsed + arrays.length + 1 > ZP_BASE_CACHE_SLOTS) {
+        return undefined;
+    }
+    for (const array of arrays) {
+        const range = { address: array.address, size: 4 };
+        for (const other of [...protectedRanges, ...reserved]) {
+            if (overlaps(range, other)) return undefined;
+        }
+    }
+    const allProtected = [
+        ...protectedRanges,
+        ...arrays.map((array) => ({ address: array.address, size: 4 })),
+    ];
+    const knownDefs = new Set<Token>([
+        indexDef.token, ...arrayDefs,
+        ...(stepDef !== undefined ? [stepDef] : []),
+        ...(boundDef !== undefined ? [boundDef] : []),
+    ]);
+    const scan = (token: Token) => {
+        if (forbidden) return;
+        if (token.type === "while" || token.type === "foreach"
+            || token.type === "asm" || token.type === "ref_block"
+            || token.type === "return" || token.type === "lit_word"
+            || token.type === "word_block" || token.type === "struct") {
+            forbidden = true;
+            return;
+        }
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && !def.isMacro) forbidden = true;
+            if (token.childs.length === 0
+                && zpValueDef(token)?.token === indexDef.token
+                && !allowedIndexTokens.has(token)) forbidden = true;
+        }
+        if (token.type === "set_word" && token !== advance) {
+            const def = zpValueDef(token)?.token;
+            if (def !== undefined && knownDefs.has(def)) forbidden = true;
+        }
+        if (token.type === "inc" && token.childs.length === 1) {
+            const def = zpValueDef(zpUnwrapExpr(token.childs[0]))?.token;
+            if (def !== undefined && knownDefs.has(def)) forbidden = true;
+        }
+        // No other variable may share a protected slot.
+        if (token.type === "word" || token.type === "set_word") {
+            const def = zpValueDef(token)?.token;
+            if (def === undefined || !knownDefs.has(def)) {
+                const scalar = zpScalarVariable(token);
+                const pair = zpPairVariable(token);
+                const struct = zpStructVariable(token);
+                const range = scalar !== undefined
+                    ? { address: scalar.address, size: scalar.size }
+                    : pair !== undefined
+                        ? { address: pair.address, size: 4 }
+                        : struct !== undefined
+                            ? { address: struct.address, size: 2 }
+                            : undefined;
+                if (range !== undefined
+                    && allProtected.some((other) => overlaps(range, other))) {
+                    forbidden = true;
+                }
+            }
+        }
+        if (token.type === "poke" && token.childs.length === 2) {
+            const address = zpConstantLiteral(token.childs[0]);
+            if (address !== undefined
+                && allProtected.some((other) =>
+                    overlaps({ address, size: 1 }, other))) {
+                forbidden = true;
+            }
+        }
+        if (token.type === "peek" && token.childs.length === 1) {
+            const address = zpConstantLiteral(token.childs[0]);
+            if (address !== undefined
+                && (overlaps({ address, size: 1 },
+                    { address: indexDirect.address, size: 2 })
+                    || (address >= 0xa3 && address <= 0xaa))) {
+                forbidden = true;
+            }
+        }
+        for (const child of token.childs) scan(child);
+    };
+    scan(body);
+    if (forbidden) return undefined;
+    for (let i = 0; i < body.childs.length - 1; i++) {
+        const statement = body.childs[i];
+        if (statement.type === "inc") continue;
+        if (statement.type !== "set_word" && statement.type !== "poke"
+            && statement.type !== "change" && statement.type !== "if") {
+            return undefined;
+        }
+        if (!zpStatementZpCompilable(statement)) return undefined;
+    }
+    return {
+        indexName: indexToken.txt, indexAddress: indexDirect.address,
+        boundLiteral, boundName, boundAddress,
+        stepLiteral, stepName, stepAddress, stepSize,
+        arrays, advance,
+    };
+}
+
+function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
+    target: Target): Assembly | undefined {
+    const plan = zpStridedPlan(ast);
+    if (plan === undefined) return undefined;
+    const firstSlot = zpBaseCacheSlotsUsed;
+    const pointers = plan.arrays.map((_, i) => `ZPC${firstSlot + i}`);
+    const endPointer = `ZPC${firstSlot + plan.arrays.length}`;
+    zpBaseCacheSlotsUsed += plan.arrays.length + 1;
+    zpStridedAccesses = new Map();
+    plan.arrays.forEach((array, i) => {
+        for (const access of array.accesses) {
+            zpStridedAccesses!.set(access, pointers[i]);
+        }
+    });
+    zpStridedAdvance = {
+        token: plan.advance, pointers,
+        stepLiteral: plan.stepLiteral,
+        stepAddress: plan.stepAddress, stepSize: plan.stepSize,
+    };
+    const bodyAsm = compile(vocabulary, ast.childs[1], target);
+    zpStridedAccesses = undefined;
+    zpStridedAdvance = undefined;
+    const plainAsm = compileIfWhileZpRegisterInner(vocabulary, ast, target);
+    zpBaseCacheSlotsUsed -= plan.arrays.length + 1;
+    if (plainAsm === undefined) return undefined;
+    const id = zpLabelIndex++;
+    const plain = `zp_strided_plain_${id}`;
+    const enter = `zp_strided_enter_${id}`;
+    const zero = `zp_strided_zero_${id}`;
+    const loopBody = `zp_strided_body_${id}`;
+    const cont = `zp_strided_cont_${id}`;
+    const finish = `zp_strided_finish_${id}`;
+    const done = `zp_strided_done_${id}`;
+    const boundLo = plan.boundLiteral !== undefined
+        ? `#${plan.boundLiteral & 255}` : `${plan.boundAddress}`;
+    const boundHi = plan.boundLiteral !== undefined
+        ? `#${(plan.boundLiteral >> 8) & 255}` : `${plan.boundAddress! + 1}`;
+    const stepLo = plan.stepLiteral !== undefined
+        ? `#${plan.stepLiteral & 255}` : `${plan.stepAddress}`;
+    const stepHi = plan.stepLiteral !== undefined
+        ? `#${(plan.stepLiteral >> 8) & 255}`
+        : plan.stepSize === 2 ? `${plan.stepAddress! + 1}` : "#0";
+    const boundName = plan.boundLiteral !== undefined
+        ? `${plan.boundLiteral}` : plan.boundName;
+    const stepName = plan.stepLiteral !== undefined
+        ? `${plan.stepLiteral}` : plan.stepName;
+    const first = plan.arrays[0];
+    return [
+        `; zp-registers: while ${plan.indexName} < ${boundName} strided by ${stepName}, element pointer${pointers.length > 1 ? "s" : ""} ${pointers.join(", ")} for ${plan.arrays.map((array) => array.name).join(", ")}, end pointer ${endPointer}, plain loop after as no-wrap fallback`,
+        `; zp: strided end pointer ${endPointer} = ${first.name} base + ${boundName}, guard against 16-bit wrap of end and end+step`,
+        "CLC",
+        `LDA ${first.address}`,
+        `ADC ${boundLo}`,
+        `STA ${endPointer}`,
+        `LDA ${first.address + 1}`,
+        `ADC ${boundHi}`,
+        `STA ${endPointer}+1`,
+        `BCC zp_strided_guard_${id}`,
+        `JMP ${plain}`,
+        `zp_strided_guard_${id}:`,
+        "CLC",
+        `LDA ${endPointer}`,
+        `ADC ${stepLo}`,
+        `LDA ${endPointer}+1`,
+        `ADC ${stepHi}`,
+        `BCC zp_strided_entry_${id}`,
+        `JMP ${plain}`,
+        `zp_strided_entry_${id}:`,
+        `; zp: strided entry test ${plan.indexName} < ${boundName}, zero iterations leave the index slot untouched`,
+        `LDA ${plan.indexAddress + 1}`,
+        `CMP ${boundHi}`,
+        `BCC ${enter}`,
+        `BNE ${zero}`,
+        `LDA ${plan.indexAddress}`,
+        `CMP ${boundLo}`,
+        `BCC ${enter}`,
+        `${zero}:`,
+        `JMP ${done}`,
+        `${enter}:`,
+        ...plan.arrays.flatMap((array, i) => [
+            `; zp: strided element pointer ${pointers[i]} = ${array.name} base + ${plan.indexName}`,
+            "CLC",
+            `LDA ${array.address}`,
+            `ADC ${plan.indexAddress}`,
+            `STA ${pointers[i]}`,
+            `LDA ${array.address + 1}`,
+            `ADC ${plan.indexAddress + 1}`,
+            `STA ${pointers[i]}+1`,
+        ]),
+        `${loopBody}:`,
+        ...bodyAsm,
+        `; zp: strided loop test ${pointers[0]} < ${endPointer}`,
+        `LDA ${pointers[0]}+1`,
+        `CMP ${endPointer}+1`,
+        `BCC ${cont}`,
+        `BNE ${finish}`,
+        `LDA ${pointers[0]}`,
+        `CMP ${endPointer}`,
+        `BCS ${finish}`,
+        `${cont}:`,
+        `JMP ${loopBody}`,
+        `${finish}:`,
+        `; zp: strided exit, reconstruct ${plan.indexName} = ${pointers[0]} - ${first.name} base`,
+        "SEC",
+        `LDA ${pointers[0]}`,
+        `SBC ${first.address}`,
+        `STA ${plan.indexAddress}`,
+        `LDA ${pointers[0]}+1`,
+        `SBC ${first.address + 1}`,
+        `STA ${plan.indexAddress + 1}`,
+        `JMP ${done}`,
+        `${plain}:`,
+        ...plainAsm,
+        `${done}:`,
+    ];
+}
+
 function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "if" && ast.type !== "while") return undefined;
     if (ast.childs.length !== 2) return undefined;
@@ -19739,6 +20267,8 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
     if (ast.type !== "while" || ast.childs.length !== 2) {
         return compileIfWhileZpRegisterInner(vocabulary, ast, target);
     }
+    const strided = compileStridedWhileZpRegister(vocabulary, ast, target);
+    if (strided !== undefined) return strided;
     const body = ast.childs[1];
     const plan = zpLoopBaseCachePlan(body);
     const derivedPlan = zpLoopDerivedPlan(body);

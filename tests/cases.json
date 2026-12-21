@@ -863,5 +863,29 @@
     "source": "examples/135_C64_zp_foreach_dual_counted.cazz",
     "zpRegisters": false,
     "expectScreen": ["3 116", "1 109 109 109", "9 5", "1000 1500 1990", "10 40 0", "21 23 5"]
+  },
+  {
+    "name": "136-zp-strided",
+    "source": "examples/136_C64_zp_strided.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200 200 4 1004", "1188 1000", "201 21 50", "9 9 0 95", "4 4 25", "5000", "99 88 99 1000", "1 1 1 1000", "55 1490"]
+  },
+  {
+    "name": "136-classic-stack-strided",
+    "source": "examples/136_C64_zp_strided.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200 200 4 1004", "1188 1000", "201 21 50", "9 9 0 95", "4 4 25", "5000", "99 88 99 1000", "1 1 1 1000", "55 1490"]
+  },
+  {
+    "name": "137-zp-strided-guard",
+    "source": "examples/137_C64_zp_strided_guard.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["100 1 50", "2 2 2 140", "3 0 60", "1500 100", "5 5 100", "6 6 30", "7 7 7 110", "3 8 30", "0 40 80 120", "42 11 42 42 30", "11 50", "12 30", "13 40"]
+  },
+  {
+    "name": "137-classic-stack-strided-guard",
+    "source": "examples/137_C64_zp_strided_guard.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["100 1 50", "2 2 2 140", "3 0 60", "1500 100", "5 5 100", "6 6 30", "7 7 7 110", "3 8 30", "0 40 80 120", "42 11 42 42 30", "11 50", "12 30", "13 40"]
   }
 ]
