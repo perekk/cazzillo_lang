@@ -13831,6 +13831,24 @@ let zpByteArrayElemMax = new Map<Token, number>();
 let zpScalarReads = new Map<Token, Token[]>();
 let zpByteArraysPoisoned = false;
 let zpRangeUnknownDefs = new Set<Token>();
+// Compile-time known length of an array/string variable, when
+// every assignment in the program gives it the same literal
+// length. Any other assignment (alias, call result, parameter,
+// a different length) makes it unknown. Consumers: counted-loop
+// bounds (while i < tab # unrolls and takes X like a literal
+// bound) and the byte range of a lenght expression.
+let zpKnownLengths = new Map<Token, number>();
+let zpUnknownLengths = new Set<Token>();
+
+function zpKnownLengthOf(ast: Token): number | undefined {
+    const token = zpUnwrapExpr(ast);
+    if (token.type !== "lenght" || token.childs.length !== 1) return undefined;
+    const child = zpUnwrapExpr(token.childs[0]);
+    if (child.type === "literal" && child.out === "string") return child.txt.length;
+    const def = child.type === "word" ? zpValueDef(child) : undefined;
+    if (def === undefined || zpUnknownLengths.has(def.token)) return undefined;
+    return zpKnownLengths.get(def.token);
+}
 
 function zpValueDef(ast: Token): VarDefinitionValue | undefined {
     if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
@@ -13865,6 +13883,10 @@ function zpByteMaxOf(ast: Token): number {
             return zpByteScalarMax.get(def.token) ?? 255;
         }
         return 255;
+    }
+    if (token.type === "lenght") {
+        const length = zpKnownLengthOf(token);
+        return length === undefined ? 255 : Math.min(length, 255);
     }
     if (token.type === "at" && token.childs.length === 2) {
         const def = token.childs[0].type === "word" ? zpValueDef(token.childs[0]) : undefined;
@@ -13912,6 +13934,8 @@ function analyzeZpByteRanges(ast: Token) {
     zpScalarReads = new Map();
     zpByteArraysPoisoned = false;
     zpRangeUnknownDefs = new Set();
+    zpKnownLengths = new Map();
+    zpUnknownLengths = new Set();
     type RangeEvent = {
         map: Map<Token, number>, key: Token,
         expr?: Token, constant?: number, arrayKey?: Token,
@@ -13951,6 +13975,23 @@ function analyzeZpByteRanges(ast: Token) {
             const def = zpValueDef(token);
             const child = token.childs[0];
             if (def !== undefined && child.type !== "ref_block") {
+                if (zpIsPairType(def.internalType)) {
+                    let length: number | undefined;
+                    if (child.type === "array" && child.childs.length === 1
+                        && child.childs[0].type === "array_block") {
+                        length = child.childs[0].childs.length;
+                    } else if (child.type === "literal" && child.out === "string") {
+                        length = child.txt.length;
+                    }
+                    if (length === undefined
+                        || (zpKnownLengths.has(def.token)
+                            && zpKnownLengths.get(def.token) !== length)) {
+                        zpUnknownLengths.add(def.token);
+                        zpKnownLengths.delete(def.token);
+                    } else if (!zpUnknownLengths.has(def.token)) {
+                        zpKnownLengths.set(def.token, length);
+                    }
+                }
                 if (child.grabFromStack || child.type.endsWith("_type")) {
                     // Function parameter: initial value unknown.
                     zpRangeUnknownDefs.add(def.token);
@@ -16332,7 +16373,8 @@ function compileZpBoolBranch(condition: Token, body: string, end: string): Assem
 function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: number } | undefined {
     if (ast.type !== "while" || ast.childs.length !== 2) return undefined;
     const condition = ast.childs[0];
-    if (condition.type !== "lt" || condition.childs.length !== 2) return undefined;
+    if ((condition.type !== "lt" && condition.type !== "lteq")
+        || condition.childs.length !== 2) return undefined;
     // Comparison macros splice operands bracketed, so the loop
     // variable may arrive wrapped in a single-child block
     // and/or a splice group: unwrap both, recursively.
@@ -16343,7 +16385,15 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit: number, factor: num
     }
     if (zpScalarVariable(varToken) === undefined) return undefined;
     if (varToken.out !== "number" && varToken.out !== "byte") return undefined;
-    const limit = zpConstantLiteral(condition.childs[1]);
+    // Bound: a literal, a known array/string length (while
+    // i < tab #), or either with <=, which is < bound + 1 for
+    // integer counters. The length is a compile-time proof
+    // (every assignment the same literal length), so the
+    // guard/remainder/X forms stay exact.
+    const bound = zpConstantLiteral(condition.childs[1])
+        ?? zpKnownLengthOf(condition.childs[1]);
+    const limit = bound === undefined ? undefined
+        : condition.type === "lteq" ? bound + 1 : bound;
     const factor = 4;
     if (limit === undefined || limit <= factor) return undefined;
     if (varToken.out === "byte" && limit > 255) return undefined;

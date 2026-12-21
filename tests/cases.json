@@ -551,5 +551,17 @@
     "source": "examples/109_C64_zp_foreach_fast.cazz",
     "zpRegisters": false,
     "expectScreen": ["200", "600", "440", "100", "4", "179", "179"]
+  },
+  {
+    "name": "110-zp-length-bound",
+    "source": "examples/110_C64_zp_length_bound.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["150", "5", "10", "10", "5", "60", "3"]
+  },
+  {
+    "name": "110-classic-stack-length-bound",
+    "source": "examples/110_C64_zp_length_bound.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["150", "5", "10", "10", "5", "60", "3"]
   }
 ]

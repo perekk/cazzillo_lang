@@ -1,0 +1,54 @@
+; Zero-page register backend: counted loop bound from a known
+; array/string length. When every assignment gives a variable
+; the same literal length, while i < tab # unrolls and takes
+; the X index like a literal bound; <= is < bound + 1. A
+; variable reassigned with a different length is unknown and
+; keeps the general loop. Same output classic and zp.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/110_C64_zp_length_bound.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab byte-array '[10 20 30 40 50]
+'str "HELLO"
+'cur tab
+'sum 0
+'i 0 !<
+
+; known length 5: sum 150, i 5
+while i < tab # [
+  sum: sum + [tab at i] !n
+  inc i
+]
+print sum
+print i
+
+; string length bound: 5 iterations, sum of indexes = 10
+sum: 0
+i: 0 !<
+while i < str # [
+  sum: sum + i !n
+  inc i
+]
+print sum
+
+; <= bound: i = 0..4, sum 10
+sum: 0
+i: 0 !<
+while i <= [4 !<] [
+  sum: sum + i !n
+  inc i
+]
+print sum
+print i
+
+; reassigned with a different length: unknown bound, the
+; loop must follow the runtime length (3): sum 10+20+30 = 60
+'cur byte-array '[10 20 30]
+sum: 0
+i: 0 !<
+while i < cur # [
+  sum: sum + [cur at i] !n
+  inc i
+]
+print sum
+print i
