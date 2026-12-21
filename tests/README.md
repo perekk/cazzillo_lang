@@ -32,6 +32,15 @@ benchmarks. Pass `all` to run every case, benchmarks included:
 deno run --allow-all tests/run_tests.ts all
 ```
 
+Cases run in parallel, each in its own temp directory with its
+own timeout, and results are reported in the original case order.
+The worker count defaults to `min(8, available cores)`; override
+it with `--jobs=N` or the `CAZZ_TEST_JOBS` environment variable
+(`--jobs=1` reproduces the old sequential run). Benchmark cases
+run in the same pool: the times they assert on are emulated jiffy
+time, deterministic under host CPU contention. The final lines
+report total wall time and the five slowest cases.
+
 Exit code is 0 when every selected case passes, 1 on any failure,
 2 when the setup is incomplete. Set `CAZZ_TEST_KEEP_TMP=1` to keep
 the per-case temp directories (`.asm`, `.prg`, `.sym`, `memory.bin`)

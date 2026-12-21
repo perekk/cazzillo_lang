@@ -12,13 +12,24 @@
 //      raw memory expectations the case declares.
 //
 // Usage (from the repository root):
-//   deno run --allow-all tests/run_tests.ts [case-name-substring|all]
+//   deno run --allow-all tests/run_tests.ts [case-name-substring|all] [--jobs=N]
 //
 // With no argument the default suite runs: every case except the
 // benchmark cases, which compile and run twice (classic and
 // --zp-registers) and assert on emulated time. Pass "bench" (or
 // any substring matching benchmark case names) to run benchmarks,
 // or "all" to run every case including benchmarks.
+//
+// Cases run in parallel, each in its own temp directory with its
+// own timeout, so isolation is unchanged; results are reported in
+// the original case order. The worker count defaults to
+// min(8, available cores) and can be set with --jobs=N or the
+// CAZZ_TEST_JOBS environment variable; --jobs=1 reproduces the
+// old sequential run. Benchmark cases run in the same pool: the
+// times they assert on are emulated jiffy time, deterministic
+// under host CPU contention, and their wall-clock timeouts are
+// unchanged. The final lines report total wall time and the five
+// slowest cases.
 //
 // Prerequisites: deno, dasm and x64sc in PATH (override with the DASM
 // and X64SC environment variables). On a headless Linux box the Gtk3
@@ -347,8 +358,41 @@ async function runAllocReport(testCase: TestCase): Promise<CaseResult> {
     }
 }
 
+function parseArgs(): { filter: string | undefined; jobs: number } {
+    let filter: string | undefined;
+    let jobsArg: string | undefined;
+    const args = [...Deno.args];
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg.startsWith("--jobs=")) {
+            jobsArg = arg.slice("--jobs=".length);
+        } else if (arg === "--jobs") {
+            jobsArg = args[++i];
+            if (jobsArg === undefined) {
+                console.error("--jobs needs a value, e.g. --jobs=4");
+                Deno.exit(2);
+            }
+        } else if (filter === undefined) {
+            filter = arg;
+        } else {
+            console.error(`unexpected argument "${arg}"`);
+            Deno.exit(2);
+        }
+    }
+    const jobsText = jobsArg ?? env("CAZZ_TEST_JOBS");
+    if (jobsText === undefined) {
+        return { filter, jobs: Math.min(8, navigator.hardwareConcurrency || 4) };
+    }
+    const jobs = Number(jobsText);
+    if (!Number.isInteger(jobs) || jobs < 1) {
+        console.error(`invalid job count "${jobsText}": expected a positive integer`);
+        Deno.exit(2);
+    }
+    return { filter, jobs };
+}
+
 async function main() {
-    const filter = Deno.args[0];
+    const { filter, jobs } = parseArgs();
     const cases = JSON.parse(await Deno.readTextFile(casesPath)) as TestCase[];
     const benchmarkCount = cases.filter((c) => c.benchmark).length;
     const selected = !filter
@@ -373,25 +417,60 @@ async function main() {
         Deno.exit(2);
     }
 
-    let failures = 0;
-    for (const testCase of selected) {
-        const result = testCase.allocReport
-            ? await runAllocReport(testCase)
-            : testCase.benchmark
-            ? await runBenchmark(testCase, { x64sc, xvfbRun })
-            : await runCase(testCase, { x64sc, xvfbRun });
-        if (result.ok) {
-            console.log(`ok   ${result.name}  ${result.detail}`);
-        } else {
-            failures++;
-            console.log(`FAIL ${result.name}\n  ${result.detail.replace(/\n/g, "\n  ")}`);
+    // Worker pool over the selected cases. Each case keeps its own
+    // temp directory and timeout; the compiler writes its .asm,
+    // .prg and .sym next to the copied source in that directory,
+    // so parallel compilations share nothing in the repository
+    // working directory. Results are stored by index and printed
+    // as soon as the contiguous prefix is complete, so output
+    // order is the original case order, not completion order.
+    const results: (CaseResult & { durationMs: number })[] = new Array(selected.length);
+    let nextIndex = 0;
+    let nextToPrint = 0;
+    const printReady = () => {
+        while (nextToPrint < selected.length && results[nextToPrint] !== undefined) {
+            const result = results[nextToPrint++];
+            if (result.ok) {
+                console.log(`ok   ${result.name}  ${result.detail}`);
+            } else {
+                console.log(`FAIL ${result.name}\n  ${result.detail.replace(/\n/g, "\n  ")}`);
+            }
         }
-    }
+    };
+    const worker = async () => {
+        while (nextIndex < selected.length) {
+            const index = nextIndex++;
+            const testCase = selected[index];
+            const started = performance.now();
+            const result = testCase.allocReport
+                ? await runAllocReport(testCase)
+                : testCase.benchmark
+                ? await runBenchmark(testCase, { x64sc, xvfbRun })
+                : await runCase(testCase, { x64sc, xvfbRun });
+            results[index] = { ...result, durationMs: performance.now() - started };
+            printReady();
+        }
+    };
+    const wallStarted = performance.now();
+    await Promise.all(
+        Array.from({ length: Math.min(jobs, selected.length) }, () => worker()),
+    );
+    const wallSeconds = (performance.now() - wallStarted) / 1000;
+
+    const failures = results.filter((r) => !r.ok).length;
     console.log(`\n${selected.length - failures}/${selected.length} passed`);
     if (!filter) {
         console.log(
             `${benchmarkCount} benchmark cases skipped; run with filter 'bench' or 'all'`,
         );
+    }
+    console.log(
+        `wall time ${wallSeconds.toFixed(1)}s with ${Math.min(jobs, selected.length)} job(s)`,
+    );
+    const slowest = [...results].sort((a, b) => b.durationMs - a.durationMs).slice(0, 5);
+    console.log("slowest cases:");
+    for (const result of slowest) {
+        console.log(`  ${(result.durationMs / 1000).toFixed(2)}s  ${result.name}`);
     }
     Deno.exit(failures === 0 ? 0 : 1);
 }
