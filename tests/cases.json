@@ -671,5 +671,17 @@
     "source": "examples/119_C64_mul_overflow.cazz",
     "zpRegisters": false,
     "expectScreen": ["50968", "37119", "4096", "14464", "1", "65533", "2822", "11031", "21180", "42629", "27202", "49667", "50968", "33041"]
+  },
+  {
+    "name": "120-zp-sub-compare",
+    "source": "examples/120_C64_zp_sub_compare.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["26", "3", "12", "12", "3", "26", "5", "13", "10", "0", "3", "0", "1", "4", "5"]
+  },
+  {
+    "name": "120-classic-stack-sub-compare",
+    "source": "examples/120_C64_zp_sub_compare.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["26", "3", "12", "12", "3", "26", "5", "13", "10", "0", "3", "0", "1", "4", "5"]
   }
 ]

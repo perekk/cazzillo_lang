@@ -14561,13 +14561,60 @@ function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, 
     ];
 }
 
-// The same three-way primitive, consumed by a branch instead of
-// a boolean value: each outcome jumps straight to the body or to
-// the end, selected by the same truth table, so if/while never
-// materialise 0/1 just to test it. Outcomes go through short
-// trampolines because the body can exceed the 6502 branch range;
-// the compare itself only branches a few instructions ahead.
-function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string): Assembly {
+// The same comparison consumed by a branch instead of a boolean
+// value, so if/while never materialise 0/1 just to test it.
+// Equality (and byte operands) keep the three-way primitive:
+// each outcome jumps straight to the body or to the end,
+// selected by the truth table, through short trampolines
+// because the body can exceed the 6502 branch range.
+//
+// A relational Number comparison needs no three-way split: one
+// unsigned 16-bit subtraction decides it on the carry alone.
+// Subtracting in the direction whose borrow is the relation
+// (left-right for < and >=, right-left for > and <=) makes a
+// single BCC/BCS the whole test, equality included: left<right
+// borrows, left>=right does not, and symmetrically for the
+// swapped direction. The caller says which label physically
+// follows the emitted code (the body in an if/while, the mid
+// label in and/or), so that outcome falls through and only the
+// other pays a trampoline JMP.
+function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string, fallthrough: "body" | "end" = "body"): Assembly {
+    if (!byteOperands && type !== "eq") {
+        const left = leftRef ?? `R${reg}`;
+        const leftHigh = leftHighRef ?? `R${reg}+1`;
+        const right = rightRef ?? `R${reg + 1}`;
+        const rightHigh = rightHighRef ?? `R${reg + 1}+1`;
+        // minuend - subtrahend; carry set means minuend >=
+        // subtrahend. For < and >= that is left-right with the
+        // relation true on carry clear/set respectively; for
+        // > and <= the swapped subtraction flips both.
+        const swap = type === "gt" || type === "lteq";
+        const minuend = swap ? right : left;
+        const minuendHigh = swap ? rightHigh : leftHigh;
+        const subtrahend = swap ? left : right;
+        const subtrahendHigh = swap ? leftHigh : rightHigh;
+        let trueOnCarrySet = type === "gteq" || type === "lteq";
+        if (negate) trueOnCarrySet = !trueOnCarrySet;
+        const id = zpLabelIndex++;
+        const skip = `zp_br_sub_${id}`;
+        // Branch over the JMP on the outcome that falls
+        // through to the label the caller emits next; the
+        // other outcome takes the JMP, which reaches as far
+        // as the body or end can be.
+        const branchCarrySet = fallthrough === "body"
+            ? trueOnCarrySet : !trueOnCarrySet;
+        return [
+            `; zp: unsigned subtraction compare ${left} against ${right}, branch on ${negate ? "not " : ""}${type}`,
+            "SEC",
+            `LDA ${minuend}`,
+            `SBC ${subtrahend}`,
+            `LDA ${minuendHigh}`,
+            `SBC ${subtrahendHigh}`,
+            `${branchCarrySet ? "BCS" : "BCC"} ${skip}`,
+            `JMP ${fallthrough === "body" ? end : body}`,
+            `${skip}:`,
+        ];
+    }
     const truth = zpComparisonTruth(type)!;
     const id = zpLabelIndex++;
     const less = `zp_br_less_${id}`;
@@ -16603,27 +16650,28 @@ function zpBoolBranchRegistersNeeded(ast: Token): number | undefined {
 // else is evaluated into R0 and tested. The caller checks purity
 // before short-circuiting: the classic path evaluates both
 // operands of and/or, so a side effect must never be skipped.
-function compileZpBoolBranch(condition: Token, body: string, end: string): Assembly {
+function compileZpBoolBranch(condition: Token, body: string, end: string, fallthrough: "body" | "end" = "body"): Assembly {
     if ((condition.type === "block" || condition.type === "group") && condition.childs.length === 1) {
-        return compileZpBoolBranch(condition.childs[0], body, end);
+        return compileZpBoolBranch(condition.childs[0], body, end, fallthrough);
     }
     if (zpIsPureExpr(condition)) {
         if ((condition.type === "and" || condition.type === "or") && condition.childs.length === 2) {
             const mid = `zp_logic_mid_${zpLabelIndex++}`;
             return condition.type === "and"
                 ? [
-                    ...compileZpBoolBranch(condition.childs[0], mid, end),
+                    ...compileZpBoolBranch(condition.childs[0], mid, end, "body"),
                     `${mid}:`,
-                    ...compileZpBoolBranch(condition.childs[1], body, end),
+                    ...compileZpBoolBranch(condition.childs[1], body, end, fallthrough),
                 ]
                 : [
-                    ...compileZpBoolBranch(condition.childs[0], body, mid),
+                    ...compileZpBoolBranch(condition.childs[0], body, mid, "end"),
                     `${mid}:`,
-                    ...compileZpBoolBranch(condition.childs[1], body, end),
+                    ...compileZpBoolBranch(condition.childs[1], body, end, fallthrough),
                 ];
         }
         if (condition.type === "not" && condition.childs.length === 1 && condition.out === "bool") {
-            return compileZpBoolBranch(condition.childs[0], end, body);
+            return compileZpBoolBranch(condition.childs[0], end, body,
+                fallthrough === "body" ? "end" : "body");
         }
         if (zpComparisonTruth(condition.type) !== undefined && condition.childs.length === 2) {
             const byteOperands = zpIsByteExpr(condition.childs[0]) && zpIsByteExpr(condition.childs[1]);
@@ -16646,7 +16694,7 @@ function compileZpBoolBranch(condition: Token, body: string, end: string): Assem
                     ...leftAsm,
                     ...zpCompareBranchAsm(0, condition.type, false, body, end, byteOperands,
                         `${direct.address}`, direct.size === 2 ? `${direct.address + 1}` : "#0",
-                        leftRef, leftHighRef),
+                        leftRef, leftHighRef, fallthrough),
                 ];
             }
             const literal = zpConstantLiteral(condition.childs[1]);
@@ -16655,13 +16703,14 @@ function compileZpBoolBranch(condition: Token, body: string, end: string): Assem
                     ...leftAsm,
                     ...zpCompareBranchAsm(0, condition.type, false, body, end, byteOperands,
                         `#${literal & 255}`, `#${(literal >> 8) & 255}`,
-                        leftRef, leftHighRef),
+                        leftRef, leftHighRef, fallthrough),
                 ];
             }
             return [
                 ...compileExprToZpRegister(condition.childs[0], 0, !byteOperands),
                 ...compileExprToZpRegister(condition.childs[1], 1, !byteOperands),
-                ...zpCompareBranchAsm(0, condition.type, false, body, end, byteOperands),
+                ...zpCompareBranchAsm(0, condition.type, false, body, end, byteOperands,
+                    undefined, undefined, undefined, undefined, fallthrough),
             ];
         }
     }
