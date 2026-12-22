@@ -34,7 +34,7 @@ const KEYWORDS = new Set([
     "change", "at",
 ]);
 const BUILTINS = new Set([
-    "print", "prin", "emit", "poke", "peek", "inc", "dec",
+    "print", "prin", "print-values", "prin-values", "emit", "poke", "peek", "inc", "dec",
     "drop", "nl", "and", "or", "not", "band", "bor", "bxor", "bnot", "shl", "shr",
 ]);
 const TYPES = new Set(["Number", "Byte", "Long", "Bool", "String", "Addr", "Word", "any"]);

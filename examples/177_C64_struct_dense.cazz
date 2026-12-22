@@ -3,8 +3,9 @@
 ; heap record, so assignment, parameters and nested/array
 ; fields share the record. Creation takes named fields in any
 ; order and zero-fills missing ones of every size class.
-; Whole print shows fields in declaration order, array and
-; nested fields as [...]. Identical output classic,
+; Whole print shows fields in declaration order with
+; labels, array and nested fields recursively. Identical
+; output classic,
 ; --zp-registers and simulator; subsumes examples 25/26/27/
 ; 28/56, which stay as documentation outside the suite.
 ; Compile: deno run --allow-all cazz.ts c64 compile examples/177_C64_struct_dense.cazz --zp-registers
@@ -180,4 +181,20 @@ prin "[" prin zstr at 0 print "]"
 change pts 1 new Point [ ]
 p [pts at 1] -> x
 prin "[" prin [pts at 1] -> label print "]"
+; print family, all four modes on values built above:
+; prin compact with labels, prin-values compact values,
+; print vertical with labels, print-values vertical
+; values. Scalars and scalar arrays read the same in
+; every mode but the final newline; structs and arrays
+; of structs discriminate the modes, nested fields
+; indent. The screen tail is what the suite checks; the
+; simulator prints the same text unwrapped.
+prin-values pt1 print ""
+print-values pt1
+prin pts print ""
+print pts
+prin bag print ""
+print deep
+prin nums print ""
+print nums
 print "DONE"

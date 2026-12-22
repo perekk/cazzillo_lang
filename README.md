@@ -300,10 +300,8 @@ supported, and a duplicate field name is an error. Creation takes
 the fields in any order and zero-fills the missing ones. Field
 access is `pt1 -> x` and `pt1 -> x: 3`; through a nested struct or
 an array element the bracket form writes: `[bag -> inner] -> x: 3`,
-`[pts at i] -> x: 3`. Printing a whole struct shows the fields in
-declaration order, with array and nested struct fields shown as
-`[...]`. There is no structural equality: comparing two structs
-with `=` is a compile error. Example
+`[pts at i] -> x: 3`. There is no structural equality:
+comparing two structs with `=` is a compile error. Example
 `177_C64_struct_dense.cazz` exercises all of this in one file.
 A struct must declare at least one field: an empty struct is a
 compile error. Array elements are not initialized at creation, for
@@ -315,6 +313,26 @@ defined elements are wanted (`zero-array flags`), for `Byte`, `Bool`,
 `Number`, `Long` and `String` elements; nested arrays are zeroed
 row by row, and a struct element is cleared by assigning a fresh
 `new` record, which zero-fills its missing fields.
+
+Printing is a family of four core macros (from `lib/core.cazz`,
+included by `lib/std.cazz` and `lib/c64.cazz`; without the include,
+`print` and `prin` are ordinary free words). Scalars and arrays of
+scalars read the same in every mode but the final newline; structs
+and arrays of structs discriminate the modes, recursively, with
+nested fields indented two spaces per level. For a `Point` with
+fields `x` and `y`, and an array `pts` of two of them:
+
+| word | struct | array of structs | newline |
+|---|---|---|---|
+| `prin` | `[x 1 y 2]` | `[[x 1 y 2] [x 3 y 4]]` | no |
+| `prin-values` | `[1 2]` | `[[1 2] [3 4]]` | no |
+| `print` | `x: 1` / `y: 2`, one field per line | the same blocks, blank-line separated | yes |
+| `print-values` | `1` / `2`, one value per line | the same blocks, blank-line separated | yes |
+
+Strings print raw and `Bool` as `Y`/`N`, as the scalar print always
+did. A composite print carries a static type descriptor for exactly
+the types it prints and one shared recursive interpreter; a program
+that prints only scalars carries neither.
 
 And macros let the language grow new syntax. This defines a postfix `++`
 word, in Cazzillo itself:
