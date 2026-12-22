@@ -22679,6 +22679,41 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
 // undefined and the caller uses the register path. Evaluation
 // order matches compileExprToZpRegister: left operand first,
 // right operand read after it.
+// Y setup for a static byte element index that preserves A:
+// literal, direct byte variable, or direct byte variable plus
+// a small literal (LDY/INY). Returns the absolute operand.
+function zpStaticElementOperand(right: Token, array: { defToken: Token, address: number }):
+    { setup: Assembly, operand: string } | undefined {
+    const entry = zpStaticByDef.get(array.defToken);
+    if (entry === undefined || entry.slotAddress !== array.address) return undefined;
+    const literal = zpConstantLiteral(right.childs[1]);
+    if (literal !== undefined && literal < entry.length) {
+        return { setup: [], operand: `${entry.label}+${literal}` };
+    }
+    const direct = zpIsByteExpr(right.childs[1])
+        ? zpDirectScalar(right.childs[1]) : undefined;
+    if (direct !== undefined) {
+        return { setup: [`LDY ${direct.address}`], operand: `${entry.label},Y` };
+    }
+    const index = zpUnwrapExpr(right.childs[1]);
+    if (index.type === "plus" && index.childs.length === 2) {
+        for (const [varSide, litSide] of [[0, 1], [1, 0]] as const) {
+            const variable = zpIsByteExpr(index.childs[varSide])
+                ? zpDirectScalar(index.childs[varSide]) : undefined;
+            const offset = zpConstantLiteral(index.childs[litSide]);
+            if (variable !== undefined && offset !== undefined
+                && offset >= 1 && offset <= 4) {
+                return {
+                    setup: [`LDY ${variable.address}`,
+                        ...Array.from({ length: offset }, () => "INY")],
+                    operand: `${entry.label},Y`,
+                };
+            }
+        }
+    }
+    return undefined;
+}
+
 function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
     let token = ast;
     while ((token.type === "block" || token.type === "group" || token.type === "cast_byte")
@@ -22937,6 +22972,12 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
                 // plan whatever the index type (base + k with a
                 // number base); the cached/derived forms below
                 // still need a byte index for Y.
+                const staticElement = zpSeqCopyOffset === undefined
+                    ? zpStaticElementOperand(right, array) : undefined;
+                if (staticElement !== undefined) {
+                    return [...left, ...staticElement.setup,
+                        `${op} ${staticElement.operand}`];
+                }
                 const seqAccess = zpSeqArrayAccess(right);
                 if (seqAccess !== undefined) {
                     if (zpSeqAbsoluteY && seqAccess.seq.staticLabel !== undefined) {
