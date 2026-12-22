@@ -343,14 +343,17 @@ fields `x` and `y`, and an array `pts` of two of them:
 
 | word | struct | array of structs | newline |
 |---|---|---|---|
-| `prin` | `[x 1 y 2]` | `[[x 1 y 2] [x 3 y 4]]` | no |
+| `prin` | `[X 1 Y 2]` | `[[X 1 Y 2] [X 3 Y 4]]` | no |
 | `prin-values` | `[1 2]` | `[[1 2] [3 4]]` | no |
-| `print` | `x: 1` / `y: 2`, one field per line | the same blocks, blank-line separated | yes |
+| `print` | `X: 1` / `Y: 2`, one field per line | the same blocks, blank-line separated | yes |
 | `print-values` | `1` / `2`, one value per line | the same blocks, blank-line separated | yes |
 
-Strings print raw and `Bool` as `Y`/`N`, as the scalar print always
-did. A composite print carries a static type descriptor for exactly
-the types it prints and one shared recursive interpreter; a program
+Field labels print uppercase on every target: lowercase codes are
+graphics, not letters, in the C64 PETSCII uppercase charset, and one
+spelling keeps simulator and target output identical. Strings print
+raw and `Bool` as `Y`/`N`, as the scalar print always did. A
+composite print carries a static type descriptor for exactly the
+types it prints and one shared recursive interpreter; a program
 that prints only scalars carries neither. In the zp backend
 composite and string prints evaluate the value in registers and
 enter the interpreter past its classic stack pops.

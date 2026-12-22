@@ -1089,8 +1089,8 @@
 ; PRINT_VALUE consumes it and prints no final newline (the
 ; print site adds it for modes 2/3). Scalars and arrays of
 ; scalars read the same in every mode; a struct is
-; [x 1 y 2] compact and labelled field lines vertical; an
-; array of structs is [[x 1 y 2] [x 3 y 4]] compact and
+; [X 1 Y 2] compact and labelled field lines vertical; an
+; array of structs is [[X 1 Y 2] [X 3 Y 4]] compact and
 ; blank-line separated blocks vertical; nested composite
 ; fields indent two spaces per level. Descriptor layout is
 ; declared with printDescriptorFor in cazz.ts. Recursion

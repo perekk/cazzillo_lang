@@ -4254,12 +4254,16 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
 // without struct labels), modes 2/3 vertical (print, with
 // or without labels, final newline). Scalars and arrays of
 // scalars are identical in every mode except the final
-// newline; a struct is [x 1 y 2] compact and labelled
+// newline; a struct is [X 1 Y 2] compact and labelled
 // field lines vertical; an array of structs is
-// [[x 1 y 2] [x 3 y 4]] compact and blank-line separated
+// [[X 1 Y 2] [X 3 Y 4]] compact and blank-line separated
 // blocks vertical; nested structs and array fields indent
-// by two spaces per level. Strings print raw, Bool as Y/N,
-// exactly as the scalar print always did.
+// by two spaces per level. Field labels print uppercase on
+// every target: lowercase codes are graphics, not letters,
+// in the C64 PETSCII uppercase charset, and one spelling
+// keeps simulator and target output identical. Strings
+// print raw, Bool as Y/N, exactly as the scalar print
+// always did.
 type PrintRep =
     | { kind: "scalar", value: number }
     | { kind: "pair", addr: number, len: number }
@@ -4349,11 +4353,13 @@ function printKindOf(type: ValueType): number {
 }
 
 function printLabelFor(name: string, target: Target): string {
-    const existing = printLabelByName.get(name);
+    // Uppercase: PETSCII lowercase codes show as graphics.
+    const upper = name.toUpperCase();
+    const existing = printLabelByName.get(upper);
     if (existing !== undefined) return existing;
     const label = `print_lbl_${printDescriptorIndex++}`;
-    printLabelByName.set(name, label);
-    const bytes = [...name].map(c => c.charCodeAt(0) & 255).join(",");
+    printLabelByName.set(upper, label);
+    const bytes = [...upper].map(c => c.charCodeAt(0) & 255).join(",");
     printDescriptors.push({
         label,
         lines: is6502Target(target) ? [`${label}:`, `    BYTE ${bytes}`] : [`${label} db ${bytes}`],
@@ -4460,7 +4466,7 @@ function simFormatPrintValue(
             const fieldType = element.def.out ?? element.type;
             const fieldRep = simPrintRepFromSlot(simEnv, fieldType, rep.addr + offset * 8);
             fields.push({
-                name: element.name,
+                name: element.name.toUpperCase(),
                 type: fieldType,
                 text: simFormatPrintValue(simEnv, context, fieldType, fieldRep, mode, indent + 1),
                 composite: printIsComposite(fieldType),
