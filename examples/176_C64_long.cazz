@@ -142,6 +142,14 @@ either crc = 0 !l [print 1] [print 2]
 while crc > 1000000000 !l [crc: crc shr 1 inc cnt]
 prin cnt prin " "
 p crc
+; Pi group-extraction shape: a Long pair held across a Long
+; division (carry + sum / 10000, then sum % 10000 divmod CSE)
+'grp array 3 Number
+'carry2 3382 !l
+'sum2 12794 !l
+change grp 0 [carry2 + sum2 / 10000] !n
+carry2: sum2 % 10000
+prin grp at 0 prin " " prin carry2 prin " "
 ; profile returns Long milliseconds (value not asserted);
 ; time reads all three jiffy bytes, past the old wrap
 'ms profile [

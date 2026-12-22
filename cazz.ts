@@ -11,7 +11,7 @@ const CTX_PAGE = 3;
 // literal, multiplication by a literal, comparisons, and/or/not,
 // at/change/poke/peek on fixed-address arrays, function calls)
 // is compiled into virtual registers in
-// zero page (expression temporaries R0..R7 at $84..$93, hot
+// zero page (expression temporaries R0..R6 at $84..$8F and $92-$93, hot
 // variables allocated in R8..R13 at $94..$9F, TOS = STACKACCESS at
 // $80-$81, NOS at $82-$83) instead of going through the 16-bit
 // data stack.
@@ -110,7 +110,14 @@ function parseLiteralBigInt(txt: string): bigint {
     if (txt.startsWith("0b")) return BigInt("0b" + txt.substring(2));
     return BigInt(txt);
 }
-const ZP_REGISTER_COUNT = 8; // expression temporaries R0..R7
+const ZP_REGISTER_COUNT = 7; // expression temporaries R0..R6
+// R6 sits at $92-$93, skipping $90-$91: $91 is STKEY, which
+// the KERNAL IRQ writes ($FF when no STOP key) on every jiffy
+// tick, so a value held across $91 (the Long division
+// remainder pair in R6/R7 did, for ~3000 cycles) is corrupted
+// whenever a tick lands inside the loop. Seven temporaries
+// instead of eight: an expression needing the eighth register
+// falls back to the classic path, correct as before.
 const ZP_HOT_POOL_START = 0x94; // R8
 const ZP_HOT_POOL_SIZE = 12; // R8..R13, $94..$9F
 // Second hot-pool interval past the ZPC cache: $AB..$B1 are
@@ -187,14 +194,14 @@ function zpPoolDescribe(): string {
         .join(" plus ");
 }
 // Zero page the pool may never claim: $00-$01 processor port,
-// $70-$93 runtime scratch/TOS/NOS/R0-R7, $A0-$AA jiffy clock and
+// $70-$93 runtime scratch/TOS/NOS/R0-R6, $A0-$AA jiffy clock and
 // ZPC pointer cache. Everything else is the user's responsibility:
 // declaring an interval over BASIC/KERNAL workspace is exactly the
 // point of the flag, and the compiler cannot know what else the
 // program coexists with.
 const ZP_POOL_RESERVED: Array<[number, number, string]> = [
     [0x00, 0x02, "processor port"],
-    [0x70, 0x94, "runtime scratch/TOS/NOS/R0-R7"],
+    [0x70, 0x94, "runtime scratch/TOS/NOS/R0-R6"],
     [0xa0, 0xab, "jiffy clock/ZPC pointer cache"],
 ];
 function parseZpPoolAddress(txt: string): number | undefined {
@@ -279,7 +286,9 @@ const ZP_EQU_DEFINITIONS = [
     "STACKBASE = $0000",
     // Zero page map for the register backend:
     // $70-$7F runtime scratch (above), $80-$81 TOS,
-    // $82-$83 NOS, $84-$93 temporaries R0-R7, $94-$9F hot pool R8-R13.
+    // $82-$83 NOS, $84-$8F and $92-$93 temporaries R0-R6 ($90-$91
+    // skipped: $91 is STKEY, written by the KERNAL IRQ every tick),
+    // $94-$9F hot pool R8-R13.
     // $A0-$A2 stay untouched: KERNAL jiffy clock. $A3-$AA are the
     // array-base pointer cache ZPC0-ZPC3 (LICM, see
     // zpLoopBaseCachePlan); $AB-$B1, $B2-$B6, $BD-$BF and
@@ -293,8 +302,7 @@ const ZP_EQU_DEFINITIONS = [
     "R3 = $8A",
     "R4 = $8C",
     "R5 = $8E",
-    "R6 = $90",
-    "R7 = $92",
+    "R6 = $92",
     "R8 = $94",
     "R9 = $96",
     "R10 = $98",
@@ -16131,7 +16139,7 @@ function zpElementPointerAsm(reg: number, arrayAddress: number): Assembly {
 // a cast contributes its zero-extended value. Element size 2
 // scales through the accumulator into TOS, never in place, so
 // the index slot keeps its value. Returns undefined when the
-// index slot overlaps the TOS/NOS/R0-R7 scratch area or the
+// index slot overlaps the TOS/NOS/R0-R6 scratch area or the
 // ZPC cache slots or the array descriptor itself, where the
 // TOS stores could clobber the index before its high byte is
 // read.
@@ -18592,7 +18600,7 @@ function prepareZpFunctionCalls(ast: Token): void {
     // caller when the function is otherwise call-eligible (scalar,
     // string/array pair or struct parameters and result, not
     // unsafe) and its final non-parameter child is an expression
-    // the register path supports within R0..R7: a scalar or struct
+    // the register path supports within R0..R6: a scalar or struct
     // address into R0, a pair with address in R0 and length in R1.
     // A void body is duplicated as plain statements plus RTS, so
     // a void call as a statement also stays off the data stack.
@@ -19156,7 +19164,7 @@ function zpCallRegistersNeeded(ast: Token, call: ZpFunctionCall): number | undef
         staticNeeded = Math.max(staticNeeded, childNeeded);
         offset += widths[i];
     }
-    // Register staging is used when it fits within R0..R7 from a
+    // Register staging is used when it fits within R0..R6 from a
     // zero base; at a nonzero destination the emitter may still
     // choose static staging, whose need is the smaller bound
     // already accounted by the caller's register arithmetic.
@@ -19207,7 +19215,7 @@ function zpStructExprRegistersNeeded(ast: Token): number | undefined {
 // pair R<reg+2>/R<reg+3> (a constant or a zero-page slot
 // operand is a direct 4-byte operand instead and needs no
 // registers), so nesting costs two registers per level and a
-// statement whose need passes R7 falls back to the classic
+// statement whose need passes R6 falls back to the classic
 // stack path whole. A narrow operand widened to Long
 // evaluates into one register and zeroes the pair's high
 // register. Forms with no Long lowering return undefined:
@@ -22569,7 +22577,7 @@ function zpSlotDirectSelfAssign(
     if (zpXIndex !== undefined && zpXIndex.address === variable.address) {
         return undefined;
     }
-    // Never in place on the TOS/NOS/R0-R7 scratch area or the
+    // Never in place on the TOS/NOS/R0-R6 scratch area or the
     // ZPC cache slots: expression evaluation clobbers them.
     if ((variable.address + variable.size > 0x80 && variable.address < 0x94)
         || (variable.address + variable.size > 0xa3 && variable.address <= 0xaa)) {
@@ -26217,7 +26225,7 @@ function zpStridedPlan(ast: Token): ZpStridedPlan | undefined {
         b: { address: number, size: number }) =>
         a.address < b.address + b.size && b.address < a.address + a.size;
     const reserved = [
-        { address: 0x80, size: 0x14 }, // TOS/NOS/R0-R7
+        { address: 0x80, size: 0x14 }, // TOS/NOS/R0-R6
         { address: 0xa3, size: 8 },    // ZPC0-ZPC3
     ];
     for (let i = 0; i < protectedRanges.length; i++) {
@@ -28126,7 +28134,7 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
 // machinery, so under --zp-registers its statements use the
 // register path where supported and fall back to the classic
 // stack path where not. Cursor, end and index live in
-// fixed-address slots, not in R0-R7/TOS/Y, which body statements
+// fixed-address slots, not in R0-R6/TOS/Y, which body statements
 // and calls clobber. The element copy goes through TOS as the
 // indirect pointer, reloaded from the cursor slot every
 // iteration, so correctness never depends on the cursor winning
@@ -29662,7 +29670,7 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
 // ($94..$9F plus $AB..$B1). Parameter slots of functions called
 // from a loop are hot by call-score propagation and compete as
 // shared-slot candidates like any other local.
-// Expression temporaries are limited to R0..R7 so the pool is never
+// Expression temporaries are limited to R0..R6 so the pool is never
 // clobbered by expression evaluation. A hot variable keeps its
 // identity in VarDefinitionValue.address, simply moved into zero
 // page before code generation, so every classic template that
@@ -30277,7 +30285,7 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
         .join(", ");
     zpAllocationComments = [
         `; zp hot-variable allocation (pool ${zpPoolDescribe()};`,
-        "; expression temporaries limited to R0-R7):",
+        "; expression temporaries limited to R0-R6):",
         ...(placed.length > 0
             ? placed.map(({ address, candidate }) =>
                 `;   ${hex(address)} ${candidate.label}: ${describe(candidate)}`)
