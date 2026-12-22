@@ -172,4 +172,44 @@ while pi < 16 [
   inc pi
 ]
 print pacc + pi
+; nested loops over two number arrays: a guarded number
+; index copies between them, a byte index compare-swaps
+; adjacent elements. Indices proven <= 19 never carry the
+; doubled offset into the next page, so no base+256 page
+; slot may be cached for either array; caching both would
+; take all four ZPC slots and starve the inner counted
+; loop of its guard slot (the sort100 regression shape)
+'sa array 20 Number
+'sb array 20 Number
+'sii 0
+'sj 0 !<
+'slim 0 !<
+'sx 0
+'sy 0
+'srep 0
+'ssum 0
+while srep < 3 [
+  sii: 0
+  while sii < 20 [
+    change sa sii [20 - sii]
+    change sb sii sii
+    inc sii
+  ]
+  slim: 19 !<
+  sj: 0 !<
+  while sj < slim [
+    sx: sa at sj
+    sy: sa at [sj + 1]
+    if sx > sy [
+      change sa sj sy
+      change sa [sj + 1] sx
+    ]
+    inc sj
+  ]
+  inc srep
+]
+foreach sa 'sidx' 'sv' [ssum: ssum + sv]
+foreach sb 'sidx' 'sv' [ssum: ssum + sv]
+prin ssum
+prin " "
 print "DONE"

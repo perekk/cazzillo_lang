@@ -17514,7 +17514,15 @@ function zpLoopBaseCachePlan(condition: Token, body: Token):
                 // Long elements never cache a page pointer:
                 // the byte-index form advances a TOS copy by
                 // 0..3 pages instead (see compileAtZpLong).
-                const page = array.elementSize === 2 && byteIndex;
+                // A page slot is only worth its ZPC slot when
+                // some access index can pass 127, where the
+                // doubled offset carries into the next page;
+                // an index proven <= 127 (a guarded counter
+                // under a small bound) never carries, and
+                // caching base+256 anyway would starve nested
+                // loops of the slots their counted forms need.
+                const page = array.elementSize === 2 && byteIndex
+                    && zpByteMaxOf(token.childs[1]) > 127;
                 const existing = candidates.get(array.address);
                 if (existing === undefined) {
                     candidates.set(array.address, { name: token.childs[0].txt, page });
@@ -17651,9 +17659,16 @@ function zpByteMaxOf(ast: Token): number {
         const def = zpValueDef(token);
         if (def !== undefined && (def.internalType === "byte" || def.internalType === "bool")) {
             if (zpRangeUnknownDefs.has(def.token)) return 255;
-            return zpByteScalarMax.get(def.token) ?? 255;
+            // The guard stamp on this read can bound tighter
+            // than the whole-program byte maximum.
+            return Math.min(zpByteScalarMax.get(def.token) ?? 255,
+                token.zpRangeHi ?? 255);
         }
-        return 255;
+        // A number read with a proven interval (a guarded
+        // loop counter above all) bounds by that interval,
+        // guard stamp included, not by the byte cap.
+        const interval = zpIntervalOf(token);
+        return interval.hi < 255 ? interval.hi : 255;
     }
     if (token.type === "lenght") {
         const length = zpKnownLengthOf(token);
