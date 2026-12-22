@@ -109,4 +109,29 @@ while k < 16 !< [
 print sum
 print state at 1 !n
 print state at 13 !n
+; scan cursor: while i < bound, access at i, nested marking
+; loop at another index, inc i last; index read in the body
+'flags array 50 Byte
+'fi 0
+'fk 0
+'fprime 0
+'fcount 1
+while fi < 50 [
+  change flags fi 1 !<
+  inc fi
+]
+fi: 0
+while fi < 50 [
+  if [flags at fi] = 1 [
+    inc fcount
+    fprime: [fi + fi] + 3
+    fk: fi + fprime
+    while fk < 50 [
+      change flags fk 0 !<
+      fk: fk + fprime
+    ]
+  ]
+  inc fi
+]
+print fcount
 print "DONE"

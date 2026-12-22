@@ -16647,6 +16647,23 @@ type ZpForeachValue = {
 };
 let zpForeachValue: ZpForeachValue | undefined;
 
+// Scan cursor (see zpScanPlan): a while i < bound whose body
+// ends with inc i and accesses an array at i, where the body
+// may contain a nested loop (the sieve scan marking multiples
+// in an inner strided loop is the shape). A ZPC pointer holds
+// base + size*i, initialised at entry and advanced beside the
+// inc; the index slot itself stays exact every iteration, so
+// reads of i elsewhere in the body keep working and no exit
+// reconstruction or end pointer is needed. Accesses at i load
+// and store through the cursor; accesses at other indices
+// keep their plain form.
+let zpScanAccesses: Map<Token,
+    { pointer: string, elementSize: number }> | undefined;
+let zpScanAdvance: {
+    token: Token, pointer: string, elementSize: number,
+    indexAddress: number,
+} | undefined;
+
 // Strided pointer strength reduction (see zpStridedPlan):
 // inside a while m < bound whose body accesses byte or
 // number arrays at m and ends with m: m + step for an
@@ -20671,6 +20688,20 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
                 : []),
         ];
     }
+    const scanAccess = zpSeqCopyOffset === undefined ? zpScanAccesses?.get(ast) : undefined;
+    if (scanAccess !== undefined) {
+        return [
+            `; zp: ${ast.childs[0].txt} scan element at (${scanAccess.pointer}),Y, LDA (${scanAccess.pointer}),Y`,
+            "LDY #0",
+            `LDA (${scanAccess.pointer}),Y`,
+            `STA ${destLow}`,
+            ...(needHigh
+                ? scanAccess.elementSize === 2
+                    ? ["INY", `LDA (${scanAccess.pointer}),Y`, `STA ${destHigh}`]
+                    : ["LDA #0", `STA ${destHigh}`]
+                : []),
+        ];
+    }
     const seqAccess = zpSeqArrayAccess(ast);
     if (seqAccess !== undefined) {
         const { seq, offset } = seqAccess;
@@ -22681,6 +22712,14 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         && (zpIsByteExpr(token.childs[1]) || zpExprProvablyByteRange(token.childs[1]))) {
         const array = zpArrayVariable(token.childs[0]);
         if (array === undefined || array.elementSize !== 1) return undefined;
+        const scanAccess = zpSeqCopyOffset === undefined ? zpScanAccesses?.get(token) : undefined;
+        if (scanAccess !== undefined) {
+            return [
+                `; zp: ${token.childs[0].txt} scan element into accumulator, LDA (${scanAccess.pointer}),Y`,
+                "LDY #0",
+                `LDA (${scanAccess.pointer}),Y`,
+            ];
+        }
         const seqAccess = zpSeqArrayAccess(token);
         if (seqAccess !== undefined) {
             if (zpSeqPageY) {
@@ -24661,6 +24700,28 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             "LDA R0",
             `STA (${stridedPointer}),Y`,
             ...storeHigh("LDA R0+1"),
+        ];
+    }
+    const scanAccess = zpSeqCopyOffset === undefined ? zpScanAccesses?.get(ast) : undefined;
+    if (scanAccess !== undefined) {
+        const accumulator = array.elementSize === 1
+            ? compileByteExprToAccumulator(ast.childs[2]) : undefined;
+        if (accumulator !== undefined) {
+            return [
+                `; zp-registers: change ${ast.childs[0].txt} scan element at (${scanAccess.pointer}),Y, value in accumulator, STA (${scanAccess.pointer}),Y, no 16-bit stack`,
+                ...accumulator,
+                "LDY #0",
+                `STA (${scanAccess.pointer}),Y`,
+            ];
+        }
+        return [
+            `; zp-registers: change ${ast.childs[0].txt} scan element at (${scanAccess.pointer}),Y, STA (${scanAccess.pointer}),Y, no 16-bit stack`,
+            ...compileExprToZpRegister(ast.childs[2], 0, array.elementSize === 2),
+            "LDY #0",
+            "LDA R0",
+            `STA (${scanAccess.pointer}),Y`,
+            ...(array.elementSize === 2
+                ? ["INY", "LDA R0+1", `STA (${scanAccess.pointer}),Y`] : []),
         ];
     }
     const seqAccess = zpSeqArrayAccess(ast);
@@ -26981,6 +27042,28 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
             ...Array.from({ length: size }, () => "INY"),
         ];
     }
+    if (zpScanAdvance !== undefined && zpScanAdvance.token === ast) {
+        const id = zpLabelIndex++;
+        const done = `zp_scan_inc_done_${id}`;
+        const pointerDone = `zp_scan_ptr_done_${id}`;
+        return [
+            `; zp-registers: inc scan index in place at ${zpScanAdvance.indexAddress}, cursor ${zpScanAdvance.pointer} advances beside it`,
+            `INC ${zpScanAdvance.indexAddress}`,
+            `BNE ${done}`,
+            `INC ${zpScanAdvance.indexAddress + 1}`,
+            `${done}:`,
+            `INC ${zpScanAdvance.pointer}`,
+            `BNE ${pointerDone}`,
+            `INC ${zpScanAdvance.pointer}+1`,
+            `${pointerDone}:`,
+            ...(zpScanAdvance.elementSize === 2 ? [
+                `INC ${zpScanAdvance.pointer}`,
+                `BNE zp_scan_ptr2_done_${id}`,
+                `INC ${zpScanAdvance.pointer}+1`,
+                `zp_scan_ptr2_done_${id}:`,
+            ] : []),
+        ];
+    }
     const seq = zpSeqPtrs.find((candidate) => candidate.incToken === ast);
     if (seq !== undefined && zpSeqCopyOffset !== undefined && !zpSeqRemainder) {
         if (zpSeqCopyOffset < seq.factor - 1) {
@@ -27621,6 +27704,150 @@ function zpAsmWritesY(asm: Assembly, pointers: string[]): boolean {
                 line.includes(`(${pointer}),Y`))) return true;
     }
     return false;
+}
+
+// Scan cursor plan: while i < bound, body ends with inc i,
+// accesses a byte/number array at i. The body may nest loops
+// (their own LICM/strided plans allocate ZPC slots after the
+// cursor) but no call, print, inline asm or foreach, whose
+// code may claim ZPC slots itself. The index is assigned
+// nowhere else, the array variable never assigned or
+// mentioned outside its accesses, and no other variable
+// shares the index or array slot.
+function zpScanPlan(ast: Token): {
+    indexAddress: number, arrayAddress: number, arrayName: string,
+    elementSize: number, accesses: Set<Token>, advance: Token,
+} | undefined {
+    if (zpSeqCopyOffset !== undefined || zpSeqPageY || zpSeqAbsoluteY
+        || zpXIndex !== undefined || zpForeachValue !== undefined
+        || zpStridedAccesses !== undefined) return undefined;
+    if (ast.type !== "while" || ast.childs.length !== 2) return undefined;
+    const condition = ast.childs[0];
+    if (condition.type !== "lt" || condition.childs.length !== 2) return undefined;
+    const indexToken = zpUnwrapExpr(condition.childs[0]);
+    if (indexToken.type !== "word" || indexToken.childs.length !== 0
+        || indexToken.out !== "number") return undefined;
+    const indexDirect = zpDirectScalar(indexToken);
+    const indexDef = zpValueDef(indexToken);
+    if (indexDirect === undefined || indexDirect.size !== 2
+        || indexDef === undefined) return undefined;
+    const bound = zpConstantLiteral(condition.childs[1])
+        ?? zpKnownLengthOf(condition.childs[1]);
+    if (bound === undefined || bound < 1) return undefined;
+    const body = ast.childs[1];
+    if (body.type !== "block" || body.childs.length < 2) return undefined;
+    // A plain counted body belongs to the sequential/X-index
+    // forms, which absorb the inc; the cursor is for bodies
+    // with control flow those forms cannot take.
+    let hasControl = false;
+    const findControl = (token: Token) => {
+        if (token.type === "while" || token.type === "if") hasControl = true;
+        for (const child of token.childs) findControl(child);
+    };
+    findControl(body);
+    if (!hasControl) return undefined;
+    const advance = body.childs[body.childs.length - 1];
+    if (advance.type !== "inc" || advance.childs.length !== 1
+        || zpValueDef(zpUnwrapExpr(advance.childs[0]))?.token !== indexDef.token) {
+        return undefined;
+    }
+    // Collect accesses at the index, per array slot.
+    const byAddress = new Map<number, {
+        name: string, elementSize: number, accesses: Set<Token>, defToken: Token,
+    }>();
+    const accessHeads = new Set<Token>();
+    const collect = (token: Token) => {
+        if ((token.type === "at" || token.type === "change")
+            && token.childs.length >= 2) {
+            accessHeads.add(token.childs[0]);
+            const index = zpUnwrapExpr(token.childs[1]);
+            if (index.type === "word" && index.childs.length === 0
+                && zpValueDef(index)?.token === indexDef.token) {
+                const array = zpArrayVariable(token.childs[0]);
+                if (array !== undefined && array.elementSize !== 4) {
+                    let entry = byAddress.get(array.address);
+                    if (entry === undefined) {
+                        entry = {
+                            name: token.childs[0].txt,
+                            elementSize: array.elementSize,
+                            accesses: new Set(), defToken: array.defToken,
+                        };
+                        byAddress.set(array.address, entry);
+                    }
+                    entry.accesses.add(token);
+                }
+            }
+        }
+        for (const child of token.childs) collect(child);
+    };
+    collect(body);
+    if (byAddress.size === 0) return undefined;
+    const [arrayAddress, chosen] = [...byAddress.entries()]
+        .sort((a, b) => b[1].accesses.size - a[1].accesses.size)[0];
+    let forbidden = false;
+    const scan = (token: Token) => {
+        if (forbidden) return;
+        if (token.type === "foreach" || token.type === "asm"
+            || token.type === "ref_block" || token.type === "lit_word"
+            || token.type === "word_block" || token.type === "struct"
+            || token.type === "print" || token.type === "prin") {
+            forbidden = true;
+            return;
+        }
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && !def.isMacro) forbidden = true;
+            // Array mentioned outside an access head.
+            if (zpValueDef(token)?.token === chosen.defToken
+                && !accessHeads.has(token)) {
+                forbidden = true;
+            }
+        }
+        if (token.type === "set_word") {
+            const def = zpValueDef(token)?.token;
+            if (def === indexDef.token || def === chosen.defToken) forbidden = true;
+        }
+        if (token.type === "inc" && token !== advance
+            && zpValueDef(zpUnwrapExpr(token.childs[0]))?.token === indexDef.token) {
+            forbidden = true;
+        }
+        // Slot sharing with index or array descriptor.
+        if (token.type === "word" || token.type === "set_word") {
+            const def = zpValueDef(token)?.token;
+            if (def !== indexDef.token && def !== chosen.defToken) {
+                const scalar = zpWideScalarVariable(token);
+                const pair = zpPairVariable(token);
+                const range = scalar !== undefined
+                    ? { address: scalar.address, size: scalar.size }
+                    : pair !== undefined
+                        ? { address: pair.address, size: 4 } : undefined;
+                if (range !== undefined
+                    && ((range.address < indexDirect.address + 2
+                            && indexDirect.address < range.address + range.size)
+                        || (range.address < arrayAddress + 4
+                            && arrayAddress < range.address + range.size))) {
+                    forbidden = true;
+                }
+            }
+        }
+        if (token.type === "poke" && token.childs.length === 2) {
+            const address = zpConstantLiteral(token.childs[0]);
+            if (address !== undefined
+                && ((address >= indexDirect.address && address < indexDirect.address + 2)
+                    || (address >= arrayAddress && address < arrayAddress + 4)
+                    || (address >= 0xa3 && address <= 0xaa))) {
+                forbidden = true;
+            }
+        }
+        for (const child of token.childs) scan(child);
+    };
+    scan(body);
+    if (forbidden) return undefined;
+    return {
+        indexAddress: indexDirect.address, arrayAddress,
+        arrayName: chosen.name, elementSize: chosen.elementSize,
+        accesses: chosen.accesses, advance,
+    };
 }
 
 function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
@@ -28855,7 +29082,9 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
     const pageSlots = [...cachedPlan.values()].filter((entry) => entry.page).length;
     const baseFits = cachedPlan.size > 0;
     const pagesFit = baseFits && cachedPlan.size + pageSlots <= freeSlots;
-    if (!baseFits && derivedPlan.candidates.length === 0) {
+    const scanPlan = zpScanPlan(ast);
+    if (!baseFits && derivedPlan.candidates.length === 0
+        && scanPlan === undefined) {
         return compileIfWhileZpRegisterInner(vocabulary, ast, target);
     }
     const hoist: Assembly = [];
@@ -28950,9 +29179,52 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
         }
     }
     for (const address of reusedArrays) zpDerivedReusedArrays.add(address);
+    // Scan cursor takes the next free ZPC slot after the LICM
+    // bases and derived pointers, so a nested loop allocates
+    // after it and cannot clobber it.
+    let scanPointer: string | undefined;
+    const savedScanAccesses = zpScanAccesses;
+    const savedScanAdvance = zpScanAdvance;
+    if (scanPlan !== undefined
+        && zpBaseCacheSlotsUsed + slotsUsed < ZP_BASE_CACHE_SLOTS) {
+        scanPointer = `ZPC${zpBaseCacheSlotsUsed + slotsUsed}`;
+        slotsUsed++;
+        hoist.push(
+            `; zp scan cursor: ${scanPointer} = ${scanPlan.arrayName} base + ${scanPlan.elementSize === 2 ? "2*" : ""}index, advanced beside the inc`,
+            "CLC",
+            `LDA ${scanPlan.arrayAddress}`,
+            `ADC ${scanPlan.indexAddress}`,
+            `STA ${scanPointer}`,
+            `LDA ${scanPlan.arrayAddress + 1}`,
+            `ADC ${scanPlan.indexAddress + 1}`,
+            `STA ${scanPointer}+1`,
+            ...(scanPlan.elementSize === 2 ? [
+                "CLC",
+                `LDA ${scanPointer}`,
+                `ADC ${scanPlan.indexAddress}`,
+                `STA ${scanPointer}`,
+                `LDA ${scanPointer}+1`,
+                `ADC ${scanPlan.indexAddress + 1}`,
+                `STA ${scanPointer}+1`,
+            ] : []),
+        );
+        zpScanAccesses = new Map(savedScanAccesses);
+        for (const access of scanPlan.accesses) {
+            zpScanAccesses.set(access, {
+                pointer: scanPointer, elementSize: scanPlan.elementSize,
+            });
+        }
+        zpScanAdvance = {
+            token: scanPlan.advance, pointer: scanPointer,
+            elementSize: scanPlan.elementSize,
+            indexAddress: scanPlan.indexAddress,
+        };
+    }
     zpBaseCacheSlotsUsed += slotsUsed;
     const ret = compileIfWhileZpRegisterInner(vocabulary, ast, target);
     zpBaseCacheSlotsUsed -= slotsUsed;
+    zpScanAccesses = savedScanAccesses;
+    zpScanAdvance = savedScanAdvance;
     for (const address of reusedArrays) zpDerivedReusedArrays.delete(address);
     for (const [address, previous] of saved) {
         if (previous === undefined) zpBaseCache.delete(address);
