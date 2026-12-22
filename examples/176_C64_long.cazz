@@ -12,11 +12,13 @@
 ; 4294967295, remainder the dividend) in the simulator,
 ; in macro folding and at runtime. Shift counts may be
 ; Byte, Number or Long, a count >= 32 yields 0, and the
-; result keeps the left type. There is no zp lowering
-; for Long yet: Long statements fall back to the classic
-; stack path while neighbouring Number/Byte statements
-; still use the register path, so the output is identical
-; classic, --zp-registers and in the simulator. One dense
+; result keeps the left type. Under --zp-registers a Long
+; lives in a register pair (low 16 bits in R<reg>, high 16
+; in R<reg+1>) or a 4-byte slot, hot Long variables compete
+; for the zero-page pool, and forms with no Long lowering
+; (a struct Long field, for example) fall back to the
+; classic stack path statement by statement, so the output
+; is identical classic, --zp-registers and in the simulator. One dense
 ; file on purpose: many Long operations together, no
 ; file per operation. time/profile return Long too
 ; (jiffy ticks / milliseconds, no 16-bit wrap).
@@ -71,7 +73,7 @@ change arr 0 70000 !l
 change arr 1 4000000000 !l
 change arr 2 5 !l
 foreach arr '_' 'v' [p v]
-print ""
+prin ""
 p arr at 1
 print arr #
 'arr2 array [1 !l 70000 !l 4294967295 !l]
@@ -97,7 +99,7 @@ prin 123456789 !l prin " "
 showbig x
 x: 4294967295 !l
 inc x
-print x
+p x
 ; zp neighbours stay register-path, Long condition and
 ; Long accumulator in a loop fall back statement by
 ; statement; Byte+Byte=Byte, Byte*Byte=Number
@@ -114,6 +116,32 @@ prin acc prin " "
 drop 999999 !l
 prin "DROPOK" prin " "
 print 5000 !l * 16
+; zp Long forms: slot-direct bxor/shr-8/plus/minus/shl-1,
+; byte-index Long table change/at, variable Long shift
+; counts, branch comparisons against a literal
+'crc 305419896 !l
+crc: crc bxor 2271560481 !l
+crc: [crc shr 8] bxor [arr at 1]
+crc: crc + 100000 !l
+crc: crc - 1
+crc: crc shl 1
+p crc
+'tab array 4 Long
+change tab 0 !< 1111111111 !l
+change tab 3 !< 2222222222 !l
+'idx 3 !<
+p tab at idx
+change tab idx crc
+p tab at 3
+'sh 5 !l
+p [1 !l] shl sh
+p crc shr sh
+prin crc > 1000000000 !l prin " "
+either crc = 0 !l [print 1] [print 2]
+'cnt 0
+while crc > 1000000000 !l [crc: crc shr 1 inc cnt]
+prin cnt prin " "
+p crc
 ; profile returns Long milliseconds (value not asserted);
 ; time reads all three jiffy bytes, past the old wrap
 'ms profile [
