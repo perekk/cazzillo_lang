@@ -183,7 +183,14 @@ error. `--no-inline` switches inlining off entirely, automatic and
 forced, for debugging and honest benchmarks. The classic backend and
 the simulator accept the directives and ignore them, so the same source
 compiles everywhere with the same output (see
-`examples/160_C64_zp_inline.cazz`).
+`examples/160_C64_zp_inline.cazz`). A function that is not inlined
+keeps a register entry point next to the classic one; when every call
+site provably compiles through the register path and the function
+address is never taken, the classic copy is dead and only the register
+body is emitted, which is where most of the code-size saving on
+function-heavy programs comes from. A call from a position the
+register path cannot prove (for example the final expression of a
+caller that still emits its classic copy) keeps both entries.
 
 Hot variables and function parameter slots live in a zero-page pool in
 the `--zp-registers` backend; candidates that do not fit keep fixed

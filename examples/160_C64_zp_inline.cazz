@@ -143,4 +143,29 @@ while bi < 160 [
   inc bi
 ]
 print bcount
-print "DONE"
+
+; dead classic entry: noinline void, scalar and nested
+; functions reached only through zp calls emit no classic
+; copy in the zp build; cdfb stays classic-reachable
+; through cdwrap, whose return keeps it on the shared body
+; with a classic final expression: 42 41 40 22
+'cdacc 0
+'cdvoid :[noinline 'x Number cdacc: cdacc + x]
+'cdscalar :[noinline 'x Number x * 2 + 1]
+'cdouter :[noinline 'n Number
+  'cdinner :[noinline 'x Number x * 3]
+  'y cdinner n
+  y + 1
+]
+'cdfb :[noinline 'x Number x * 2]
+'cdwrap :[noinline 'x Number if x > 100 [return cdfb x] cdfb [x + 1]]
+cdvoid 40
+cdvoid 2
+prin cdacc
+prin " "
+prin cdscalar 20
+prin " "
+prin cdouter 13
+prin " "
+prin cdwrap 10
+print " DONE"

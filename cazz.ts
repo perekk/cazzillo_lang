@@ -401,6 +401,15 @@ type ZpInlinePlan = {
 };
 let zpInlineSites = new Map<Token, ZpInlinePlan>();
 let zpInlineSuppressedSignatures = new Set<FunctionSignature>();
+// Signatures whose classic entry body is dead in the zp
+// build: the body has a duplicated ZPCALL copy, the address
+// is never taken (not unsafe), and every call site provably
+// compiles as a zp call or inline expansion, so no classic
+// caller can reach CALL_<n> through the function slot.
+// Only the ZPCALL copy is emitted, with no definition-point
+// address push or slot store. Computed by
+// prepareZpFunctionCalls(); classic builds never see it.
+let zpClassicDeadSignatures = new Set<FunctionSignature>();
 // Active inline expansions during code generation, innermost
 // last. A return token compiled while a frame is active jumps
 // to the frame's end label with its value in R0/R1 instead of
@@ -19183,6 +19192,7 @@ function prepareZpFunctionCalls(ast: Token): void {
     zpRegisterVoidBodies = new Set();
     zpInlineSites = new Map();
     zpInlineSuppressedSignatures = new Set();
+    zpClassicDeadSignatures = new Set();
     zpInlineStack = [];
     // Preassign function indices so a call site compiled before
     // the callee definition (a function calling a later-defined
@@ -19797,6 +19807,204 @@ function prepareZpFunctionCalls(ast: Token): void {
                 zpInlineSuppressedSignatures.add(signature);
                 changed = true;
             }
+        }
+    }
+
+    // Dead classic entry: a signature with a duplicated
+    // ZPCALL body whose every call site provably compiles as
+    // a zp call or an inline expansion needs no classic
+    // copy at all. The classic entry is only reachable
+    // through the function slot, and the slot address is
+    // only read by a classic-compiled call or an
+    // address-taken use; the latter marks the signature
+    // unsafe, so the site proof is the whole question.
+    // Statements dispatch through the zp compilers in both
+    // emitted copies of a caller, so a site in a zp-shaped
+    // statement is safe whatever the caller; a site in a
+    // caller's final expression compiles classic in the
+    // caller's classic copy, so it is safe only once the
+    // caller is itself classic-dead or inline-suppressed
+    // (fixpoint). A definition nested inside a duplicated
+    // caller body would be emitted once per copy with the
+    // same labels, so such a candidate also waits for the
+    // enclosing signature to become classic-dead; a shared
+    // (non-duplicated) enclosing body emits it once.
+    const exprFitsZp = (expr: Token | undefined): boolean => {
+        if (expr === undefined) return false;
+        const needed = zpIsPairType(expr.out)
+            ? zpPairExprRegistersNeeded(expr)
+            : zpIsStructType(expr.out)
+                ? zpStructExprRegistersNeeded(expr)
+                : zpExprRegistersNeeded(expr);
+        return needed !== undefined && needed <= ZP_REGISTER_COUNT;
+    };
+    const conditionFitsZp = (condition: Token): boolean => {
+        if (condition.out !== "bool") return false;
+        const needed = zpIsPureExpr(condition)
+            ? zpBoolBranchRegistersNeeded(condition)
+            : zpExprRegistersNeeded(condition);
+        return needed !== undefined && needed <= ZP_REGISTER_COUNT;
+    };
+    const siteZpCompiled = (site: InlineCallSite): boolean => {
+        if (zpInlineSites.has(site.token) && siteZpReachable(site)) return true;
+        if (!zpInlineSites.has(site.token)
+            && zpFunctionCall(site.token) === undefined) return false;
+        let child = site.token;
+        for (let parent = child.parent; parent !== undefined;
+            child = parent, parent = parent.parent) {
+            switch (parent.type) {
+                case "block":
+                case "group": {
+                    // A void call as a statement of the block.
+                    if (child.type === "word" && child.out === "void") {
+                        const call = zpFunctionCall(child);
+                        if (call === undefined || !call.resultIsVoid) return false;
+                        const needed = zpCallRegistersNeeded(child, call);
+                        return needed !== undefined
+                            && needed <= ZP_REGISTER_COUNT;
+                    }
+                    continue;
+                }
+                case "foreach":
+                    if (child === parent.childs[3]) continue;
+                    return false;
+                case "while":
+                case "if":
+                    if (child === parent.childs[1]) continue;
+                    if (child === parent.childs[0]) {
+                        return conditionFitsZp(parent.childs[0]);
+                    }
+                    return false;
+                case "either": {
+                    if (child === parent.childs[1]
+                        || child === parent.childs[2]) continue;
+                    if (child !== parent.childs[0]
+                        || parent.out !== "void") return false;
+                    let hasDefinition = false;
+                    const scanDef = (t: Token) => {
+                        if (t.type === "lit_word" || t.type === "ref_block"
+                            || t.type === "struct") hasDefinition = true;
+                        for (const c of t.childs) scanDef(c);
+                    };
+                    scanDef(parent.childs[1]);
+                    scanDef(parent.childs[2]);
+                    return !hasDefinition
+                        && conditionFitsZp(parent.childs[0]);
+                }
+                case "set_word":
+                case "lit_word": {
+                    if (parent.childs.length !== 1) return false;
+                    if (zpStatementZpCompilable(parent)) return true;
+                    // Pair and struct assignments take the
+                    // register path too (compileSetWordZpRegister).
+                    return (zpPairVariable(parent) !== undefined
+                        || zpStructVariable(parent) !== undefined)
+                        && exprFitsZp(parent.childs[0]);
+                }
+                case "print":
+                case "prin":
+                case "change":
+                case "poke":
+                    return zpStatementZpCompilable(parent);
+                case "set_arrow": {
+                    if (parent.childs.length !== 3) return false;
+                    const field = zpStructField(parent);
+                    return zpStructVariable(parent.childs[0]) !== undefined
+                        && field !== undefined
+                        && (field.type === "number" || field.type === "byte"
+                            || field.type === "bool")
+                        && exprFitsZp(parent.childs[2]);
+                }
+                case "return":
+                    return site.enclosing !== undefined
+                        && zpInlineSuppressedSignatures.has(site.enclosing);
+                case "ref_block": {
+                    // A void call statement directly in the
+                    // body dispatches through the zp call
+                    // compiler in both copies.
+                    if (child.type === "word" && child.out === "void") {
+                        const call = zpFunctionCall(child);
+                        if (call === undefined || !call.resultIsVoid) return false;
+                        const needed = zpCallRegistersNeeded(child, call);
+                        return needed !== undefined
+                            && needed <= ZP_REGISTER_COUNT;
+                    }
+                    // The caller's final expression: classic
+                    // in its classic copy, registers in its
+                    // ZPCALL copy or inline expansion.
+                    if (site.enclosing === undefined
+                        || (!zpClassicDeadSignatures.has(site.enclosing)
+                            && !zpInlineSuppressedSignatures.has(site.enclosing))) {
+                        return false;
+                    }
+                    const statements = parent.childs.filter(c =>
+                        !isParameter(c) && !isInlineDirective(c));
+                    return child === statements[statements.length - 1]
+                        && exprFitsZp(child);
+                }
+                case "prog":
+                    // A void call statement at top level.
+                    if (child.type === "word" && child.out === "void") {
+                        const call = zpFunctionCall(child);
+                        if (call === undefined || !call.resultIsVoid) return false;
+                        const needed = zpCallRegistersNeeded(child, call);
+                        return needed !== undefined
+                            && needed <= ZP_REGISTER_COUNT;
+                    }
+                    return false;
+                case "array_block":
+                case "word_block":
+                case "struct":
+                case "record":
+                case "asm":
+                    return false;
+                default:
+                    // An expression operator, cast, at, arrow
+                    // or outer call argument: keep climbing
+                    // to the enclosing statement, whose shape
+                    // decides. The register-need proof there
+                    // accounts for this call.
+                    continue;
+            }
+        }
+        return false;
+    };
+    const definitionEmittedOnce = (signature: FunctionSignature): boolean => {
+        // Ancestor function bodies: a duplicated body emits
+        // the definition once per copy unless that ancestor
+        // is classic-dead (one copy) -- inline-suppressed
+        // ancestors cannot contain a nested definition.
+        for (let parent = signature.token.parent; parent !== undefined;
+            parent = parent.parent) {
+            if (parent.type !== "ref_block") continue;
+            const ancestor = parent.parent?.functionSignature;
+            if (ancestor === undefined) return false;
+            const ancestorBody = ancestor.token.childs[0];
+            const duplicated = zpRegisterResultBodies.has(ancestorBody)
+                || zpRegisterVoidBodies.has(ancestorBody);
+            if (duplicated && !zpClassicDeadSignatures.has(ancestor)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const signature of allSignatures) {
+            if (zpClassicDeadSignatures.has(signature)) continue;
+            if (zpUnsafeSignatures.has(signature)) continue;
+            if (zpInlineSuppressedSignatures.has(signature)) continue;
+            const def = getWordDefinition(signature.token.context,
+                signature.token.txt);
+            if (def?.type !== "function" || def.isMacro || def.naked) continue;
+            const body = signature.token.childs[0];
+            if (!zpRegisterResultBodies.has(body)
+                && !zpRegisterVoidBodies.has(body)) continue;
+            if (!definitionEmittedOnce(signature)) continue;
+            const sites = inlineCallSites.filter(site => site.callee === signature);
+            if (!sites.every(siteZpCompiled)) continue;
+            zpClassicDeadSignatures.add(signature);
+            changed = true;
         }
     }
 }
@@ -30087,11 +30295,19 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
 // would see the flag set by the outer caller and wrongly expect
 // its result in R0. When the final expression is not supported,
 // ZPCALL sits after the classic parameter pops and falls through
-// into the shared body, result on the stack as before.
+// into the shared body, result on the stack as before. When
+// every call site provably compiles as a zp call or inline
+// expansion and the address is never taken
+// (zpClassicDeadSignatures), the classic copy is dead: only
+// the ZPCALL body is emitted, with no jump-over, parameter
+// pops or definition-point address push, and the definition
+// statement stores nothing in the function slot.
 function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     const inst = vocabulary[ast.type];
     const finalExpr = zpRegisterResultBodies.get(ast);
     const voidBody = zpRegisterVoidBodies.has(ast);
+    const classicDead = ast.parent?.functionSignature !== undefined
+        && zpClassicDeadSignatures.has(ast.parent.functionSignature);
     // Divmod pairs in the body divide once, in both the classic
     // entry body and the duplicated zp body below: the same
     // statements compile twice and the store refreshes the slot
@@ -30100,41 +30316,48 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
         !isParameter(child) && child.type !== "inline" && child.type !== "noinline"));
     if (divModPlans.length > 0) zpDivModCseRegister(divModPlans);
     let ret: Assembly = [];
-    if (inst.generatePreludeAsm) {
-        ret.push("; Prelude for:");
-        ret = ret.concat(inst.generatePreludeAsm(ast, target));
-    }
-    let entryEmitted = false;
-    const emitEntry = () => {
-        if (entryEmitted || finalExpr !== undefined || voidBody) return;
-        entryEmitted = true;
+    if (classicDead) {
         ret.push(
-            "; zp: entry with parameter slots already written",
-            `ZPCALL_${ast.functionIndex}:`,
+            `; zp: classic entry of '${ast.parent!.txt}' is dead, only the ZPCALL body is emitted`,
+            `JMP AFTER_${ast.functionIndex}`,
         );
-    };
-    for (let i = 0; i < ast.childs.length; i++) {
-        if (!isParameter(ast.childs[i])) emitEntry();
-        let generateAssemblyChild = true;
-        if (inst.generateChildPreludeAsm) {
-            const childPrelude = inst.generateChildPreludeAsm(ast, i, target);
-            if (childPrelude !== undefined) {
-                ret = ret.concat(childPrelude);
-            } else {
-                ret = ret.concat([`; no child generation for '${ast.txt}'`]);
-                generateAssemblyChild = false;
+    } else {
+        if (inst.generatePreludeAsm) {
+            ret.push("; Prelude for:");
+            ret = ret.concat(inst.generatePreludeAsm(ast, target));
+        }
+        let entryEmitted = false;
+        const emitEntry = () => {
+            if (entryEmitted || finalExpr !== undefined || voidBody) return;
+            entryEmitted = true;
+            ret.push(
+                "; zp: entry with parameter slots already written",
+                `ZPCALL_${ast.functionIndex}:`,
+            );
+        };
+        for (let i = 0; i < ast.childs.length; i++) {
+            if (!isParameter(ast.childs[i])) emitEntry();
+            let generateAssemblyChild = true;
+            if (inst.generateChildPreludeAsm) {
+                const childPrelude = inst.generateChildPreludeAsm(ast, i, target);
+                if (childPrelude !== undefined) {
+                    ret = ret.concat(childPrelude);
+                } else {
+                    ret = ret.concat([`; no child generation for '${ast.txt}'`]);
+                    generateAssemblyChild = false;
+                }
+            }
+            if (generateAssemblyChild) ret = ret.concat(compile(vocabulary, ast.childs[i], target));
+            if (inst.generateChildEpilogueAsm) {
+                const childEpilogue = inst.generateChildEpilogueAsm(ast, i, target);
+                labelNumbering(childEpilogue);
+                ret = ret.concat(childEpilogue);
             }
         }
-        if (generateAssemblyChild) ret = ret.concat(compile(vocabulary, ast.childs[i], target));
-        if (inst.generateChildEpilogueAsm) {
-            const childEpilogue = inst.generateChildEpilogueAsm(ast, i, target);
-            labelNumbering(childEpilogue);
-            ret = ret.concat(childEpilogue);
-        }
+        emitEntry();
+        ret = ret.concat(inst.generateAsm(ast, target));
+        labelNumbering(ret);
     }
-    emitEntry();
-    ret = ret.concat(inst.generateAsm(ast, target));
-    labelNumbering(ret);
     if (finalExpr !== undefined || voidBody) {
         // Duplicated zp body, placed after the classic RTS and
         // before the AFTER_<n> definition-point code, so neither
@@ -30195,6 +30418,10 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
         const afterIndex = ret.indexOf(`AFTER_${ast.functionIndex}:`);
         if (afterIndex === -1) {
             ret = ret.concat(zpBody);
+            // Classic-dead: the definition point jumps over
+            // the ZPCALL body and lands here, with no
+            // address push or slot store after it.
+            if (classicDead) ret.push(`AFTER_${ast.functionIndex}:`);
         } else {
             ret.splice(afterIndex, 0, ...zpBody);
         }
@@ -31352,6 +31579,17 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (ast.type === "lit_word" && ast.functionSignature !== undefined
         && zpInlineSuppressedSignatures.has(ast.functionSignature)) {
         return [`; zp: definition '${ast.txt}' inlined at every call site, standalone body suppressed`];
+    }
+
+    // A classic-dead signature emits only its ZPCALL body:
+    // no classic copy, no address push, no slot store, since
+    // every call site enters through ZPCALL or inline
+    // expansion and the address is never taken.
+    if (ast.type === "lit_word" && ast.functionSignature !== undefined
+        && zpClassicDeadSignatures.has(ast.functionSignature)
+        && zpRegistersEnabled && target === "c64") {
+        return compileRefBlockZpRegister(vocabulary,
+            ast.functionSignature.token.childs[0], target);
     }
 
     // Early return inside an inline expansion: value into
@@ -33123,6 +33361,7 @@ function resetCompilerState() {
     zpPoolConfigured = undefined;
     zpInlineSites = new Map();
     zpInlineSuppressedSignatures = new Set();
+    zpClassicDeadSignatures = new Set();
     zpInlineStack = [];
     targetNumberWidth = 16;
     zpAllocationComments = [];
