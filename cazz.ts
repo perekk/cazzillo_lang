@@ -410,6 +410,13 @@ let zpInlineSuppressedSignatures = new Set<FunctionSignature>();
 // address push or slot store. Computed by
 // prepareZpFunctionCalls(); classic builds never see it.
 let zpClassicDeadSignatures = new Set<FunctionSignature>();
+// Signatures with a shared (non-duplicated) body whose
+// classic entry is dead by the same site proof: the body
+// still compiles once with its classic final expression
+// and stack result, entered only at ZPCALL with parameter
+// slots already written, so the CALL_<n> label, parameter
+// pops and definition-point address push/store are dead.
+let zpClassicEntryDeadSignatures = new Set<FunctionSignature>();
 // Active inline expansions during code generation, innermost
 // last. A return token compiled while a frame is active jumps
 // to the frame's end label with its value in R0/R1 instead of
@@ -19193,6 +19200,7 @@ function prepareZpFunctionCalls(ast: Token): void {
     zpInlineSites = new Map();
     zpInlineSuppressedSignatures = new Set();
     zpClassicDeadSignatures = new Set();
+    zpClassicEntryDeadSignatures = new Set();
     zpInlineStack = [];
     // Preassign function indices so a call site compiled before
     // the callee definition (a function calling a later-defined
@@ -20006,6 +20014,30 @@ function prepareZpFunctionCalls(ast: Token): void {
             zpClassicDeadSignatures.add(signature);
             changed = true;
         }
+    }
+
+    // Shared bodies (no duplicated ZPCALL copy: early
+    // return, or a final expression the register path does
+    // not support) keep their one body, but the same site
+    // proof kills the classic entry around it: parameter
+    // pops, CALL_<n> label and the definition-point address
+    // push/store. An entry-dead caller still compiles its
+    // final expression classic, so it does not help its
+    // callees become classic-dead; no fixpoint needed here.
+    for (const signature of allSignatures) {
+        if (zpUnsafeSignatures.has(signature)) continue;
+        if (zpInlineSuppressedSignatures.has(signature)) continue;
+        if (zpClassicDeadSignatures.has(signature)) continue;
+        const def = getWordDefinition(signature.token.context,
+            signature.token.txt);
+        if (def?.type !== "function" || def.isMacro || def.naked) continue;
+        const body = signature.token.childs[0];
+        if (zpRegisterResultBodies.has(body)
+            || zpRegisterVoidBodies.has(body)) continue;
+        if (!definitionEmittedOnce(signature)) continue;
+        const sites = inlineCallSites.filter(site => site.callee === signature);
+        if (!sites.every(siteZpCompiled)) continue;
+        zpClassicEntryDeadSignatures.add(signature);
     }
 }
 
@@ -30308,6 +30340,8 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
     const voidBody = zpRegisterVoidBodies.has(ast);
     const classicDead = ast.parent?.functionSignature !== undefined
         && zpClassicDeadSignatures.has(ast.parent.functionSignature);
+    const classicEntryDead = ast.parent?.functionSignature !== undefined
+        && zpClassicEntryDeadSignatures.has(ast.parent.functionSignature);
     // Divmod pairs in the body divide once, in both the classic
     // entry body and the duplicated zp body below: the same
     // statements compile twice and the store refreshes the slot
@@ -30316,6 +30350,25 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
         !isParameter(child) && child.type !== "inline" && child.type !== "noinline"));
     if (divModPlans.length > 0) zpDivModCseRegister(divModPlans);
     let ret: Assembly = [];
+    if (classicEntryDead) {
+        // Shared body, dead classic entry: jump over it at
+        // the definition point, enter only at ZPCALL with
+        // parameter slots already written, classic final
+        // expression and stack result unchanged.
+        ret.push(
+            `; zp: classic entry of '${ast.parent!.txt}' is dead, shared body entered only at ZPCALL`,
+            `JMP AFTER_${ast.functionIndex}`,
+            `ZPCALL_${ast.functionIndex}:`,
+        );
+        for (const child of ast.childs) {
+            if (isParameter(child)) continue;
+            ret = ret.concat(compile(vocabulary, child, target));
+        }
+        ret.push("RTS", `AFTER_${ast.functionIndex}:`);
+        labelNumbering(ret);
+        if (divModPlans.length > 0) zpDivModCseUnregister(divModPlans);
+        return ret;
+    }
     if (classicDead) {
         ret.push(
             `; zp: classic entry of '${ast.parent!.txt}' is dead, only the ZPCALL body is emitted`,
@@ -31586,7 +31639,8 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // every call site enters through ZPCALL or inline
     // expansion and the address is never taken.
     if (ast.type === "lit_word" && ast.functionSignature !== undefined
-        && zpClassicDeadSignatures.has(ast.functionSignature)
+        && (zpClassicDeadSignatures.has(ast.functionSignature)
+            || zpClassicEntryDeadSignatures.has(ast.functionSignature))
         && zpRegistersEnabled && target === "c64") {
         return compileRefBlockZpRegister(vocabulary,
             ast.functionSignature.token.childs[0], target);
@@ -33362,6 +33416,7 @@ function resetCompilerState() {
     zpInlineSites = new Map();
     zpInlineSuppressedSignatures = new Set();
     zpClassicDeadSignatures = new Set();
+    zpClassicEntryDeadSignatures = new Set();
     zpInlineStack = [];
     targetNumberWidth = 16;
     zpAllocationComments = [];
