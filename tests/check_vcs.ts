@@ -25,6 +25,16 @@ const { asm } = await compileCazzillo({
     files, entry: "/main.cazz", target: "vcs", logLevel: "quiet",
 });
 check("banner kernel in asm", asm.includes("STA $0D") && asm.includes("ORG $FFFA"));
+// The banner macro is declarative Cazzillo, not a built-up asm
+// string: no buffer concatenation, no escaped quotes in the
+// library source, and the kernel pokes compile to literal
+// LDA #value / STA $0D with the repeat counted in X.
+const vcsLib = read("lib/vcs.cazz");
+check("banner source has no asm string building",
+    !vcsLib.includes("buffer") && !vcsLib.includes('\\"'));
+check("banner row counted in X", asm.includes("small counted loop, index in X"));
+check("poke known address is LDA/STA",
+    asm.includes("poke byte through accumulator to known address $0D"));
 const dir = Deno.makeTempDirSync();
 Deno.writeTextFileSync(dir + "/hello.asm", asm);
 const dasm = Deno.env.get("DASM") ?? "dasm";
