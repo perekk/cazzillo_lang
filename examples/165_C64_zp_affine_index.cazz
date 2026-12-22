@@ -81,4 +81,25 @@ while k < 6 [
   inc k
 ]
 print acc
+
+; A lone affine read at a small limit: the plain form
+; recomputes base+k and the element address every element,
+; so the sequential pointer pays even for 16 elements.
+'dst byte-array '[0 3 6 9 12 15 18 21 24 27 30 33 36 39 42 45]
+'src byte-array '[1 8 15 22 29 36 43 50 57 64 71 78 85 92 99 106 113 120 127 134 141 148 155 162 169 176 183 190 197 204 211 218 225 232 239 246 253 4 11 18 25 32 39 46 53 60 67 74 81 88 95 102 109 116 123 130 137 144 151 158 165 172 179 186]
+'base 32
+'k2 0 !<
+while k2 < 16 [
+  change dst k2 [[dst at k2] bxor [src at [base + k2]]]
+  inc k2
+]
+chk: 0
+idx: 0
+while idx < 16 [
+  chk: chk + [dst at idx]
+  inc idx
+]
+print chk
+print dst at 0
+print dst at 15
 print "DONE"

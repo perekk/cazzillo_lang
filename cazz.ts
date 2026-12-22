@@ -23339,8 +23339,13 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
             // variable or large literal limit. Number
             // accesses save the doubled-offset and page
             // selection too, so one is enough there at any
-            // factor.
+            // factor. A lone affine access (invariant offset
+            // or scaled index) likewise recomputes its index
+            // and element address on every element in the
+            // plain form, so one pays at any trip count.
             && (candidate.accesses.size >= 2 || candidate.elementSize === 2
+                || candidate.invariant !== undefined
+                || (candidate.coeff ?? 1) !== 1
                 || (factor === 8
                     && ([...candidate.accesses.keys()]
                         .some((access) => access.type === "change")

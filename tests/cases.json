@@ -1216,13 +1216,13 @@
     "name": "165-zp-affine-index",
     "source": "examples/165_C64_zp_affine_index.cazz",
     "zpRegisters": true,
-    "expectScreen": ["6", "9142", "2513", "3948", "6", "9142", "2513", "3948", "109", "DONE"]
+    "expectScreen": ["6", "9142", "2513", "3948", "6", "9142", "2513", "3948", "109", "1616", "225", "103", "DONE"]
   },
   {
     "name": "165-classic-stack-affine-index",
     "source": "examples/165_C64_zp_affine_index.cazz",
     "zpRegisters": false,
-    "expectScreen": ["6", "9142", "2513", "3948", "6", "9142", "2513", "3948", "109", "DONE"]
+    "expectScreen": ["6", "9142", "2513", "3948", "6", "9142", "2513", "3948", "109", "1616", "225", "103", "DONE"]
   },
   {
     "name": "166-zp-multiply",
