@@ -53,27 +53,30 @@ if a < b [print 222]
 while i < 3 [
   inc i
 ]
-print i
 
 ; slot against an immediate bound, every relation, values
-; below, equal and above the bound (high byte decides, then low)
+; below, equal and above the bound (high byte decides, then
+; low): bits 1,2,4,8 for lt/lteq/gt/gteq summed per value
+'code 0
 'n 8190
-if n < 8191 [print 1]
-if n <= 8191 [print 2]
-if n > 8191 [print 3]
-if n >= 8191 [print 4]
+if n < 8191 [code: code + 1]
+if n <= 8191 [code: code + 2]
+if n > 8191 [code: code + 4]
+if n >= 8191 [code: code + 8]
+code: code * 16
 n: 8191
-if n < 8191 [print 5]
-if n <= 8191 [print 6]
-if n > 8191 [print 7]
-if n >= 8191 [print 8]
+if n < 8191 [code: code + 1]
+if n <= 8191 [code: code + 2]
+if n > 8191 [code: code + 4]
+if n >= 8191 [code: code + 8]
+code: code * 16
 n: 8192
-if n < 8191 [print 9]
-if n <= 8191 [print 10]
-if n > 8191 [print 11]
-if n >= 8191 [print 12]
+if n < 8191 [code: code + 1]
+if n <= 8191 [code: code + 2]
+if n > 8191 [code: code + 4]
+if n >= 8191 [code: code + 8]
 i: 0
 while i < 1000 [
   inc i
 ]
-print i
+print [code + i]
