@@ -27,8 +27,13 @@
 //
 // 3. Curated catalog: every demo/example in dist/examples.json is
 //    compiled in a fresh vm worker context and assembled with browser
-//    dasm, using its declared zpRegisters flag, in parallel child
-//    processes. A menu entry that stops compiling fails the deploy.
+//    dasm, using its declared target and zpRegisters flag, in
+//    parallel child processes. A menu entry that stops compiling
+//    fails the deploy; a VCS entry must assemble to exactly a
+//    4096-byte raw ROM (dasm format 3). Layer 2 also runs the VCS
+//    demo through the page (target selector, .bin download, Stella
+//    iframe) and back to a C64 Run, proving the two emulator paths
+//    do not leak into each other.
 //
 // 4. CodeMirror editor in jsdom: dist/editor.js mounts, shows line
 //    numbers, accepts setValue and renders lint gutter markers for
@@ -110,6 +115,7 @@ async function compileCatalogEntry(entry) {
             files: { ...vfs.files, "/main.cazz": entry.source },
             entry: "/main.cazz",
             zpRegisters: entry.zpRegisters,
+            target: entry.target || "c64",
         },
     });
     if (!reply || !reply.ok) {
@@ -119,7 +125,9 @@ async function compileCatalogEntry(entry) {
             diagnostics: (reply && reply.diagnostics) || [],
         };
     }
-    const assembled = dasm(reply.asm, { format: 1, quick: true });
+    const assembled = dasm(reply.asm, entry.target === "vcs"
+        ? { format: 3, quick: true, machine: "atari2600" }
+        : { format: 1, quick: true });
     const errorLines = assembled.output.filter((line) => /error/i.test(line));
     if (errorLines.length > 0 || !assembled.data || assembled.data.length === 0) {
         return {
@@ -128,9 +136,16 @@ async function compileCatalogEntry(entry) {
             diagnostics: reply.diagnostics,
         };
     }
+    if (entry.target === "vcs" && assembled.data.length !== 4096) {
+        return {
+            id: entry.id, ok: false, ms: Date.now() - started,
+            error: `vcs ROM is ${assembled.data.length} bytes, not 4096`,
+            diagnostics: reply.diagnostics,
+        };
+    }
     return {
         id: entry.id, ok: true, ms: Date.now() - started,
-        asmBytes: reply.asm.length, prgBytes: assembled.data.length,
+        asmBytes: reply.asm.length, programBytes: assembled.data.length,
         progressPhases,
     };
 }
@@ -173,7 +188,7 @@ await import(join(distDir, "compiler-worker.js"));
 
 const files = { ...vfs.files, "/main.cazz": vfs.example };
 await globalThis.self.onmessage({
-    data: { files, entry: "/main.cazz", zpRegisters: true },
+    data: { files, entry: "/main.cazz", zpRegisters: true, target: "c64" },
 });
 
 if (!reply || !reply.ok) {
@@ -270,7 +285,7 @@ function makeElement(id) {
 }
 const els = {};
 for (const id of [
-    "editor", "source", "run", "zp", "console", "asm", "emulator", "emulator-status",
+    "editor", "source", "run", "zp", "target", "console", "asm", "emulator", "emulator-status",
     "download", "download-asm", "version", "demo-menu", "example-menu", "current",
     "layout", "divider", "toggle-emulator",
 ]) {
@@ -645,6 +660,120 @@ pageListeners.message({
 });
 console.log("smoke: fast-load exception fallback ok");
 
+// VCS target through the page: selecting the inline VCS demo
+// switches the target selector, locks zp-registers on, hides the
+// stale C64 downloads; Run compiles with target vcs, assembles a
+// 4096-byte .bin ROM, offers it as download and boots the Stella
+// iframe (no C64 fast load, no injection). The Stella start
+// message ends the loading phase. Selecting a C64 demo again
+// switches back, and its Run must take the classic C64 boot --
+// the fast load must not fire into the Stella iframe.
+{
+    const vcsDemo = catalog.find((e) => e.id === "vcs-rainbow");
+    if (!vcsDemo || vcsDemo.target !== "vcs" || vcsDemo.file !== null) {
+        fail(`vcs demo missing/malformed in catalog: ${JSON.stringify(vcsDemo && { ...vcsDemo, source: undefined })}`);
+    }
+    confirmAnswer = true;
+    els["demo-menu"].value = "vcs-rainbow";
+    els["demo-menu"].listeners.change();
+    if (pageSandbox.__studio.target !== "vcs" || els.target.value !== "vcs" ||
+        els.zp.disabled !== true || els.source.value !== vcsDemo.source ||
+        !els.current.textContent.includes("inline source") ||
+        !els.download.hidden) {
+        fail(`vcs demo load did not switch target/lock zp/hide stale downloads; ` +
+            `target=${pageSandbox.__studio.target} current=${JSON.stringify(els.current.textContent)}`);
+    }
+    await els.run.listeners.click();
+    for (const expected of [
+        "target vcs", "4096 bytes .bin ROM", "loading the ROM into Stella",
+    ]) {
+        if (!els.console.textContent.includes(expected)) {
+            fail(`VCS Run console missing ${JSON.stringify(expected)}; console:\n${els.console.textContent}`);
+        }
+    }
+    if (els.download.hidden || els.download.download !== "vcs-rainbow.bin" ||
+        els.download.textContent !== "download .bin ROM") {
+        fail(`VCS download not offered as .bin ROM: hidden=${els.download.hidden} ` +
+            `name=${JSON.stringify(els.download.download)} label=${JSON.stringify(els.download.textContent)}`);
+    }
+    const romBlob = capturedBlobs[capturedBlobs.length - 1];
+    const romBytes = Buffer.concat(romBlob.parts.map((part) => Buffer.from(part)));
+    if (romBytes.length !== 4096) {
+        fail(`VCS ROM Blob is ${romBytes.length} bytes, not 4096`);
+    }
+    if (!els.emulator.src.startsWith("emulator-vcs.html?rom=") ||
+        !decodeURIComponent(els.emulator.src.slice("emulator-vcs.html?rom=".length)).startsWith("blob:")) {
+        fail(`VCS Run did not boot the Stella iframe: ${JSON.stringify(els.emulator.src)}`);
+    }
+    if (pageSandbox.__studio.emulatorReady || els["emulator-status"].hidden) {
+        fail("VCS loading state wrong before the Stella start message");
+    }
+    pageListeners.message({
+        data: { type: "cazzillo-emulator-started", system: "vcs" },
+        source: els.emulator.contentWindow,
+    });
+    if (!pageSandbox.__studio.emulatorReady || !els["emulator-status"].hidden ||
+        !els.console.textContent.includes("VCS program running in Stella")) {
+        fail(`Stella start message not recorded; console:\n${els.console.textContent}`);
+    }
+    console.log("smoke: VCS page Run ok (target switch, zp locked, 4096-byte .bin, Stella iframe)");
+
+    // Back to C64: the fast load must not fire into Stella.
+    els["demo-menu"].value = "plasma";
+    els["demo-menu"].listeners.change();
+    if (pageSandbox.__studio.target !== "c64" || els.zp.disabled !== false ||
+        !els.download.hidden) {
+        fail("switching back to a C64 demo did not restore target/zp/downloads");
+    }
+    els.emulator.contentWindow.__cazzillo = {
+        loadProgram: async () => ({ verified: true, ms: 1, method: "inject" }),
+    };
+    await els.run.listeners.click();
+    if (!els.emulator.src.startsWith("emulator.html?prewarm=1&prg=")) {
+        fail(`C64 Run after VCS did not classic-boot the C64 emulator: ${JSON.stringify(els.emulator.src)}`);
+    }
+    await pageListeners.message({
+        data: { type: "cazzillo-emulator-started", prewarm: true },
+        source: els.emulator.contentWindow,
+    });
+    if (!pageSandbox.__studio.emulatorReady || !els["emulator-status"].hidden) {
+        fail("C64 program did not start after returning from VCS");
+    }
+    console.log("smoke: back to C64 after VCS ok (classic boot, no fast load into Stella)");
+}
+
+// emulator-vcs.html wiring, fake window: documented EmulatorJS
+// atari2600/stella2014 configuration, .bin game name for the
+// extensionless Blob URL, start callback tagged system vcs.
+// This proves our page, not the CDN core: live Stella start is
+// declared unverified in the page and the studio log.
+{
+    const html = readFileSync(join(distDir, "emulator-vcs.html"), "utf8");
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const posted = [];
+    const vcsSandbox = {
+        console, URLSearchParams,
+        location: { search: "?rom=blob:smoke-rom" },
+        parent: { postMessage: (message) => posted.push(message) },
+    };
+    vcsSandbox.window = vcsSandbox;
+    vcsSandbox.globalThis = vcsSandbox;
+    vm.runInNewContext(script, vcsSandbox);
+    if (vcsSandbox.EJS_core !== "stella2014" ||
+        vcsSandbox.EJS_gameUrl !== "blob:smoke-rom" ||
+        vcsSandbox.EJS_gameName !== "cazzillo.bin" ||
+        !vcsSandbox.EJS_pathtodata.includes("cdn.emulatorjs.org/4.2.3")) {
+        fail(`emulator-vcs.html EJS config wrong: core=${vcsSandbox.EJS_core} ` +
+            `url=${vcsSandbox.EJS_gameUrl} name=${vcsSandbox.EJS_gameName}`);
+    }
+    vcsSandbox.EJS_onGameStart();
+    if (posted.length !== 1 || posted[0].type !== "cazzillo-emulator-started" ||
+        posted[0].system !== "vcs") {
+        fail(`emulator-vcs.html start message wrong: ${JSON.stringify(posted)}`);
+    }
+    console.log("smoke: emulator-vcs.html ok (stella2014 config, vcs start message; CDN core not exercised)");
+}
+
 // ---- Layer 3: every catalog entry compiles + assembles ----
 
 {
@@ -652,8 +781,10 @@ console.log("smoke: fast-load exception fallback ok");
     for (const entry of catalog) {
         if (ids.has(entry.id)) fail(`duplicate catalog id in examples.json: ${entry.id}`);
         ids.add(entry.id);
-        if (!entry.title || !entry.file || !entry.source ||
+        if (!entry.title || !entry.source ||
             (entry.kind !== "demo" && entry.kind !== "example") ||
+            (entry.target !== "c64" && entry.target !== "vcs") ||
+            (entry.file !== null && typeof entry.file !== "string") ||
             typeof entry.zpRegisters !== "boolean") {
             fail(`malformed catalog entry: ${JSON.stringify({ ...entry, source: undefined })}`);
         }
@@ -708,7 +839,7 @@ console.log("smoke: fast-load exception fallback ok");
         fail(`${failures.length}/${catalog.length} catalog entries do not compile+assemble`);
     }
     console.log(
-        `smoke: catalog ok (${catalog.length} entries compile+assemble with their zp flag, ` +
+        `smoke: catalog ok (${catalog.length} entries compile+assemble with their target/zp flag, ` +
         `${concurrency} parallel chunks, ${((Date.now() - started) / 1000).toFixed(1)} s)`,
     );
 }

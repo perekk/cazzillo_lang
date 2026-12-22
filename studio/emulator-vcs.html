@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atari VCS emulator</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; }
+  #screen { width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<div id="screen"></div>
+<script>
+  // Atari VCS (2600) counterpart of emulator.html, deliberately
+  // much simpler than the C64 page: no prewarm, no snapshot
+  // capture, no RAM injection. A VCS program is a 4 KB cartridge
+  // ROM with no autostart dance, so every Run reloads this iframe
+  // with a fresh Blob URL and the machine boots from the reset
+  // vector, exactly like powering on a console.
+  //
+  // EmulatorJS documents the atari2600 system (core stella2014,
+  // the Stella libretro core, no BIOS needed):
+  // https://emulatorjs.org/docs/systems/atari-2600/
+  // EJS_core accepts either the system name or the core name; the
+  // core name is used directly, mirroring vice_x64sc on the C64
+  // page. This has NOT been verified live against the pinned
+  // 4.2.3 CDN yet: if the core fails to start, the studio page
+  // says so after a timeout and the downloaded .bin ROM runs in
+  // a desktop Stella. Nothing here is committed to the
+  // repository; the core is loaded from the EmulatorJS CDN,
+  // pinned to the same release as the C64 page.
+  const params = new URLSearchParams(location.search);
+  window.EJS_player = "#screen";
+  window.EJS_core = "stella2014";
+  window.EJS_gameUrl = params.get("rom") || "";
+  // The .bin name matters: the ROM arrives as an extensionless
+  // Blob URL, and the core identifies cartridges by extension.
+  window.EJS_gameName = "cazzillo.bin";
+  window.EJS_pathtodata = "https://cdn.emulatorjs.org/4.2.3/data/";
+  window.EJS_startOnLoaded = true;
+  window.EJS_language = "en-US";
+  window.EJS_disableLocalStorage = true;
+  window.EJS_gameID = 26002600;
+  window.EJS_cacheConfig = { enabled: true, cacheMaxSizeMB: 4096, cacheMaxAgeMins: 7200 };
+
+  // Tell the studio page when the cartridge actually starts, so
+  // its loading phase and overlay end at the right moment. This
+  // is the documented EmulatorJS callback; the system tag lets
+  // the page tell this apart from a C64 start message.
+  window.EJS_onGameStart = function () {
+    parent.postMessage(
+      { type: "cazzillo-emulator-started", system: "vcs" },
+      "*",
+    );
+  };
+  // Marker for the headless end-to-end check.
+  window.__emulatorPage = {
+    system: "vcs",
+    core: window.EJS_core,
+    programUrl: window.EJS_gameUrl,
+    loadedAt: Date.now(),
+  };
+</script>
+<script src="https://cdn.emulatorjs.org/4.2.3/data/loader.js"></script>
+</body>
+</html>

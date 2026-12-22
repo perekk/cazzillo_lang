@@ -8,7 +8,11 @@
 // compileCazzillo() resets state too.
 //
 // Message in:  { files: {"/main.cazz": "...", "/lib/core.cazz": "..."},
-//                entry: "/main.cazz", zpRegisters: boolean }
+//                entry: "/main.cazz", zpRegisters: boolean,
+//                target: "c64" | "vcs" }  (target defaults to "c64";
+//                the VCS backend only exists as zp-registers, so
+//                zpRegisters is forced on for it here as well as
+//                in the page, whatever the caller asked)
 // Messages out: { type: "progress", progress } zero or more times,
 //               throttled, then exactly one result:
 //               { type: "result", ok: true, asm, diagnostics, ms }
@@ -24,6 +28,7 @@ import { compileCazzillo, CazzilloCompileError } from "../../cazz.ts";
 
 self.onmessage = async (event) => {
     const { files, entry, zpRegisters } = event.data;
+    const target = event.data.target === "vcs" ? "vcs" : "c64";
     const started = performance.now();
     // Progress arrives synchronously from inside the compilation;
     // forwarding every callback would flood the main thread with
@@ -58,8 +63,8 @@ self.onmessage = async (event) => {
         const result = await compileCazzillo({
             files,
             entry,
-            target: "c64",
-            zpRegisters,
+            target,
+            zpRegisters: target === "vcs" ? true : zpRegisters,
             logLevel: "quiet",
             onProgress,
         });

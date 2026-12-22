@@ -67,9 +67,12 @@ await build({ ...common, entryPoints: [join(studioDir, "src/compiler-worker.js")
 
 cpSync(join(studioDir, "index.html"), join(distDir, "index.html"));
 cpSync(join(studioDir, "emulator.html"), join(distDir, "emulator.html"));
+cpSync(join(studioDir, "emulator-vcs.html"), join(distDir, "emulator-vcs.html"));
 
 // Virtual filesystem snapshot: the system libraries the compiler's
 // include directives resolve against, plus the demo shown at startup.
+// Every lib/*.cazz is snapshotted, so a future lib/vcs.cazz reaches
+// the browser with no build change.
 const files = {};
 for (const name of readdirSync(join(repoDir, "lib")).filter((n) => n.endsWith(".cazz")).sort()) {
     files["/lib/" + name] = readFileSync(join(repoDir, "lib", name), "utf8");
@@ -97,9 +100,22 @@ const catalog = CATALOG.map((entry) => {
     if (entry.kind !== "demo" && entry.kind !== "example") {
         throw new Error(`catalog entry ${entry.id} has unknown kind ${entry.kind}`);
     }
-    const path = join(repoDir, "examples", entry.file);
-    if (!existsSync(path)) throw new Error(`catalog entry ${entry.id} points at missing examples/${entry.file}`);
-    return { ...entry, source: readFileSync(path, "utf8") };
+    const target = entry.target ?? "c64";
+    if (target !== "c64" && target !== "vcs") {
+        throw new Error(`catalog entry ${entry.id} has unknown target ${entry.target}`);
+    }
+    // Exactly one of file (under examples/) or inline source
+    // (studio/catalog.mjs, for targets with no example file yet).
+    if ((entry.file == null) === (entry.source == null)) {
+        throw new Error(`catalog entry ${entry.id} must set exactly one of file/source`);
+    }
+    let source = entry.source;
+    if (entry.file != null) {
+        const path = join(repoDir, "examples", entry.file);
+        if (!existsSync(path)) throw new Error(`catalog entry ${entry.id} points at missing examples/${entry.file}`);
+        source = readFileSync(path, "utf8");
+    }
+    return { ...entry, target, file: entry.file ?? null, source };
 });
 if (!catalog.some((entry) => entry.id === vfs.startupId)) {
     throw new Error(`startup example ${vfs.startupId} is not in the catalog`);
@@ -108,7 +124,8 @@ writeFileSync(join(distDir, "examples.json"), JSON.stringify({ entries: catalog 
 console.log(
     "catalog:",
     catalog.filter((e) => e.kind === "demo").length, "demos,",
-    catalog.filter((e) => e.kind === "example").length, "examples",
+    catalog.filter((e) => e.kind === "example").length, "examples,",
+    catalog.filter((e) => e.target === "vcs").length, "vcs",
 );
 
 for (const name of readdirSync(distDir).sort()) {

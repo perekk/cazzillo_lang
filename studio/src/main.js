@@ -3,11 +3,17 @@
 // Pipeline on Run:
 //   editor source
 //     -> fresh Web Worker running the Cazzillo compiler (cazz.ts)
-//        over a virtual filesystem (project file + lib/*.cazz)
+//        over a virtual filesystem (project file + lib/*.cazz),
+//        for the selected target ("c64" or "vcs")
 //     -> dasm assembly text
 //     -> dasm (Emscripten build, npm package "dasm") in this thread
-//     -> .prg bytes
-//     -> loaded into the EmulatorJS (VICE x64sc) iframe.
+//     -> .prg bytes (C64, dasm format 1) or a raw 4 KB .bin ROM
+//        (Atari VCS, dasm format 3)
+//     -> loaded into the EmulatorJS iframe: VICE x64sc for the
+//        C64 (prewarmed, fast in-place load below), Stella 2014
+//        for the VCS (emulator-vcs.html, plain iframe reload per
+//        Run -- a cartridge ROM needs no autostart or injection,
+//        and that path is declared experimental in the page).
 // The emulator is prewarmed at page open with a tiny idle program
 // (desktop only; see IS_IOS below): emulator.html captures a
 // clean BASIC-READY machine snapshot and pauses, so a Run loads
@@ -52,6 +58,7 @@ const els = {
     source: document.getElementById("source"),
     run: document.getElementById("run"),
     zp: document.getElementById("zp"),
+    target: document.getElementById("target"),
     console: document.getElementById("console"),
     asm: document.getElementById("asm"),
     emulator: document.getElementById("emulator"),
@@ -125,9 +132,45 @@ let catalog = []; // curated demos/examples from examples.json, sources embedded
 let editor = null; // CodeMirror adapter from editor.js, or null for textarea fallback
 let currentEntry = null; // catalog entry currently loaded, if any
 let loadedSource = ""; // source as loaded, for unsaved-changes detection
-let lastPrgUrl = null;
+let lastProgramUrl = null;
 let lastAsmUrl = null;
 let runCount = 0;
+// Compile target: "c64" (default, startup demo) or "vcs" (Atari
+// VCS, experimental). Session-only on purpose: persisting it
+// would reopen the page on a VCS target with the C64 startup
+// demo in the editor. Catalog entries carry their own target
+// and selecting one switches this; switching by hand only
+// changes what the next Run compiles for, never the source.
+let target = "c64";
+
+function setTarget(next, { announce = true } = {}) {
+    const previous = target;
+    target = next === "vcs" ? "vcs" : "c64";
+    if (target !== previous) {
+        // Downloads from the other target would be mislabelled
+        // (.prg bytes behind a ".bin ROM" link); hide until the
+        // next Run produces this target's artifacts.
+        els.download.hidden = true;
+        els.downloadAsm.hidden = true;
+    }
+    els.target.value = target;
+    // The VCS backend only exists as zp-registers: force it on
+    // and lock the checkbox there, without forgetting the C64
+    // setting (the checkbox state itself is left untouched and
+    // run() forces zp on for vcs regardless).
+    els.zp.disabled = target === "vcs";
+    els.download.textContent = target === "vcs" ? "download .bin ROM" : "download .prg";
+    els.emulator.title = target === "vcs"
+        ? "Atari VCS emulator (Stella via EmulatorJS, experimental)"
+        : "Commodore 64 emulator (VICE x64sc via EmulatorJS)";
+    if (announce) {
+        log(target === "vcs"
+            ? "target: Atari VCS (experimental; zp-registers forced on). " +
+              "Pick the VCS demo or write VCS source, then press Run; " +
+              "the ROM is also offered as a .bin download."
+            : "target: Commodore 64");
+    }
+}
 
 function log(line) {
     clearStatusLine();
@@ -210,7 +253,7 @@ function showDiagnostics(diagnostics) {
     editor.setDiagnostics(own);
 }
 
-function compileInWorker(files, zpRegisters, onProgress) {
+function compileInWorker(files, zpRegisters, compileTarget, onProgress) {
     return new Promise((resolve, reject) => {
         const worker = new Worker("compiler-worker.js", { type: "module" });
         const timer = setTimeout(() => {
@@ -231,7 +274,7 @@ function compileInWorker(files, zpRegisters, onProgress) {
             worker.terminate();
             reject(new Error("compiler worker error: " + (event.message || "unknown")));
         };
-        worker.postMessage({ files, entry: "/main.cazz", zpRegisters });
+        worker.postMessage({ files, entry: "/main.cazz", zpRegisters, target: compileTarget });
     });
 }
 
@@ -256,13 +299,19 @@ function loadDasm() {
     return dasmPromise;
 }
 
-async function assemble(asmText) {
+async function assemble(asmText, assembleTarget) {
     const dasm = await loadDasm();
     const started = performance.now();
     // quick: true is required -- the wrapper's list-file parser crashes
     // on our assembly (addresses it cannot parse). We only need the
-    // binary and the error output.
-    const result = dasm(asmText, { format: 1, quick: true });
+    // binary and the error output. Format 1 is the C64 .prg (2-byte
+    // load-address header); format 3 is the raw cartridge image a
+    // VCS ROM must be, and machine "atari2600" puts dasm's own
+    // vcs.h/macro.h on the include path in case the generated
+    // assembly includes them (harmless when it does not).
+    const result = dasm(asmText, assembleTarget === "vcs"
+        ? { format: 3, quick: true, machine: "atari2600" }
+        : { format: 1, quick: true });
     const ms = performance.now() - started;
     // result.success is not trustworthy: the wrapper reports success
     // even when dasm printed errors and aborted. Scan the output.
@@ -290,6 +339,11 @@ function setDownload(link, previousUrl, blob, filename) {
 // live instance is up and loadProgram may be attempted; a classic
 // iframe reload clears it until the start callback fires again.
 let emulatorReady = false;
+// Which machine the iframe currently holds: "c64", "vcs" or null.
+// The C64 fast load must never run against a Stella iframe (and
+// a C64 start message must not end a VCS load), so every boot
+// path records its system here.
+let emulatorSystem = null;
 let emulatorPrewarming = false;
 let classicLoadPending = false;
 // Program bytes waiting for a classic idle boot to finish, to be
@@ -316,6 +370,18 @@ function clearEmulatorLoadTimer() {
 // instead of hanging forever.
 window.addEventListener("message", async (event) => {
     if (!event.data || event.source !== els.emulator.contentWindow) return;
+    if (event.data.system === "vcs") {
+        if (event.data.type !== "cazzillo-emulator-started") return;
+        clearEmulatorLoadTimer();
+        emulatorReady = true;
+        els.emulatorStatus.hidden = true;
+        const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
+        const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
+        log(`VCS program running in Stella (loaded in ${loadMs.toFixed(0)} ms, ` +
+            `${totalMs.toFixed(0)} ms from Run; click the screen for keyboard/audio)`);
+        return;
+    }
+    if (emulatorSystem === "vcs") return; // stale C64 message
     if (event.data.type === "cazzillo-injection-ready") {
         log("direct RAM injection ready (clean BASIC READY snapshot captured)");
         return;
@@ -366,6 +432,7 @@ window.addEventListener("message", async (event) => {
 // Classic iframe boot with the program itself as the autostart
 // file: the last-resort path, ~1.8 s warm.
 function bootEmulatorWithProgram(prgUrl) {
+    emulatorSystem = "c64";
     emulatorReady = false;
     emulatorPrewarming = false;
     classicLoadPending = true;
@@ -397,6 +464,7 @@ function idleProgramBytes() {
 }
 
 function prewarmEmulator() {
+    emulatorSystem = "c64";
     emulatorPrewarming = true;
     els.emulatorStatus.textContent = "Loading emulator...";
     els.emulatorStatus.hidden = false;
@@ -415,6 +483,30 @@ function prewarmEmulator() {
     }, 20000);
 }
 
+// VCS boot: reload the iframe with the Stella page and the ROM
+// Blob URL. No prewarm/injection counterpart exists (or is
+// needed) for a cartridge, and the in-browser Stella core is
+// not verified live yet, so a start that never arrives ends in
+// a declared message pointing at the .bin download, which is
+// set before this is called.
+function bootVcsEmulator(romUrl) {
+    emulatorSystem = "vcs";
+    emulatorReady = false;
+    emulatorPrewarming = false;
+    classicLoadPending = false;
+    pendingProgram = null;
+    pendingProgramUrl = null;
+    emulatorStartedAt = performance.now();
+    clearEmulatorLoadTimer();
+    emulatorLoadTimer = setTimeout(() => {
+        emulatorLoadTimer = null;
+        els.emulatorStatus.hidden = true;
+        log("the in-browser Stella core did not report a start; " +
+            "download the .bin ROM above and run it in a desktop Stella");
+    }, 20000);
+    els.emulator.src = "emulator-vcs.html?rom=" + encodeURIComponent(romUrl);
+}
+
 // Fast in-place load into the live emulator instance. Resolves
 // true only when emulator.html verified the new program in RAM;
 // any failure (no live instance, exception, timeout, unverified)
@@ -422,7 +514,7 @@ function prewarmEmulator() {
 // way. The timeout here sits above emulator.html's own verify
 // deadline so its honest "not verified" wins the race.
 async function tryFastLoad(prgBytes) {
-    if (!emulatorReady) return false;
+    if (!emulatorReady || emulatorSystem !== "c64") return false;
     let loadProgram = null;
     try {
         const frame = els.emulator.contentWindow;
@@ -475,13 +567,14 @@ async function run() {
     runCount++;
     els.run.disabled = true;
     clearDiagnostics();
-    const zpRegisters = els.zp.checked;
+    const runTarget = target;
+    const zpRegisters = runTarget === "vcs" ? true : els.zp.checked;
     runStartedAt = performance.now();
-    log(`--- run #${runCount} (zp-registers ${zpRegisters ? "on" : "off"}) ---`);
+    log(`--- run #${runCount} (target ${runTarget}, zp-registers ${zpRegisters ? "on" : "off"}) ---`);
     try {
         logStatus("compiling...");
         const files = { ...vfs.files, "/main.cazz": getSource() };
-        const compiled = await compileInWorker(files, zpRegisters, (progress) => {
+        const compiled = await compileInWorker(files, zpRegisters, runTarget, (progress) => {
             logStatus(describeProgress(progress));
         });
         for (const d of compiled.diagnostics) {
@@ -492,7 +585,7 @@ async function run() {
             log(`compilation failed in ${compiled.ms.toFixed(0)} ms: ${compiled.message}`);
             if (/out of memory|memory/i.test(compiled.message || "")) {
                 log("the browser ran out of memory compiling this program" +
-                    (zpRegisters
+                    (zpRegisters && runTarget === "c64"
                         ? "; try turning --zp-registers off and pressing Run again"
                         : "; try closing other tabs and pressing Run again"));
             }
@@ -512,24 +605,44 @@ async function run() {
         );
 
         logStatus("assembling with dasm...");
-        const { result, ms, errorLines } = await assemble(compiled.asm);
+        const { result, ms, errorLines } = await assemble(compiled.asm, runTarget);
         if (errorLines.length > 0 || !result.data || result.data.length === 0) {
             log(`assembly failed in ${ms.toFixed(0)} ms:`);
             for (const line of errorLines.slice(0, 20)) log("  " + line);
             return;
         }
-        log(`assembled in ${ms.toFixed(0)} ms (${result.data.length} bytes .prg)`);
+        if (runTarget === "vcs" && result.data.length !== 4096) {
+            // A 4 KB cartridge is the contract with the compiler
+            // backend; anything else is not a ROM Stella (or a
+            // real VCS) can boot, so offer no download/emulator.
+            log(`assembly produced ${result.data.length} bytes, not a 4096-byte VCS ROM; ` +
+                "not loading it (the .asm download above has the generated assembly)");
+            return;
+        }
+        log(`assembled in ${ms.toFixed(0)} ms (${result.data.length} bytes ` +
+            `${runTarget === "vcs" ? ".bin ROM" : ".prg"})`);
 
-        lastPrgUrl = setDownload(
-            els.download, lastPrgUrl,
+        lastProgramUrl = setDownload(
+            els.download, lastProgramUrl,
             new Blob([result.data], { type: "application/octet-stream" }),
-            downloadName("prg"),
+            downloadName(runTarget === "vcs" ? "bin" : "prg"),
         );
 
         logStatus("loading program into the emulator...");
         els.emulatorStatus.textContent = "Loading program...";
         els.emulatorStatus.hidden = false;
         emulatorStartedAt = performance.now();
+
+        if (runTarget === "vcs") {
+            // Cartridge boot in the Stella iframe; the start
+            // message (or the declared timeout in bootVcsEmulator)
+            // ends the loading phase. The .bin download above is
+            // already set, whatever the core does.
+            bootVcsEmulator(lastProgramUrl);
+            log("loading the ROM into Stella (experimental; " +
+                "the .bin download works in a desktop Stella too)...");
+            return;
+        }
 
         // Fast path: swap the program inside the live emulator
         // instance and restart the core (see emulator.html). Only
@@ -555,11 +668,12 @@ async function run() {
         // cold first Run on iOS ends with injection available for
         // every later Run. If injection then fails, the message
         // handler falls back to booting the program file itself.
+        emulatorSystem = "c64";
         emulatorReady = false;
         emulatorPrewarming = false;
         classicLoadPending = true;
         pendingProgram = new Uint8Array(result.data);
-        pendingProgramUrl = lastPrgUrl;
+        pendingProgramUrl = lastProgramUrl;
         emulatorStartedAt = performance.now();
         clearEmulatorLoadTimer();
         emulatorLoadTimer = setTimeout(() => {
@@ -579,7 +693,7 @@ async function run() {
         log("error: " + message);
         if (/out of memory|memory/i.test(message)) {
             log("the browser ran out of memory" +
-                (zpRegisters
+                (zpRegisters && runTarget === "c64"
                     ? "; try turning --zp-registers off and pressing Run again"
                     : "; try closing other tabs and pressing Run again"));
         }
@@ -592,14 +706,17 @@ function loadEntry(entry, { announce = true } = {}) {
     currentEntry = entry;
     loadedSource = entry.source;
     setSource(entry.source);
+    setTarget(entry.target || "c64", { announce: false });
     els.zp.checked = entry.zpRegisters;
-    els.current.textContent = `${entry.kind === "demo" ? "Demo" : "Example"}: ${entry.title} (${entry.file})`;
+    els.current.textContent = `${entry.kind === "demo" ? "Demo" : "Example"}: ${entry.title}` +
+        (entry.file ? ` (${entry.file})` : " (inline source)");
     els.demoMenu.value = entry.kind === "demo" ? entry.id : "";
     els.exampleMenu.value = entry.kind === "example" ? entry.id : "";
     clearDiagnostics();
     if (announce) {
-        log(`loaded ${entry.kind} "${entry.title}" from examples/${entry.file} ` +
-            `(zp-registers ${entry.zpRegisters ? "on" : "off"}); press Run`);
+        log(`loaded ${entry.kind} "${entry.title}" from ` +
+            (entry.file ? `examples/${entry.file}` : "the inline studio catalog") +
+            ` (target ${target}, zp-registers ${entry.zpRegisters ? "on" : "off"}); press Run`);
     }
 }
 
@@ -667,6 +784,7 @@ async function init() {
         loadedSource = vfs.example;
         setSource(vfs.example);
     }
+    setTarget(target, { announce: false });
     els.version.textContent =
         `compiler: ${vfs.branch} @ ${vfs.commit} (experimental channel)`;
     log("studio ready. Edit the source and press Run.");
@@ -692,6 +810,8 @@ async function init() {
         get editor() { return editor; },
         get runCount() { return runCount; },
         get emulatorReady() { return emulatorReady; },
+        get target() { return target; },
+        setTarget,
         get editorPercent() { return editorPercent; },
         get emulatorCollapsed() { return emulatorCollapsed; },
     };
@@ -729,6 +849,7 @@ els.divider.addEventListener("keydown", (event) => {
         setEditorPercent(editorPercent + 2);
     }
 });
+els.target.addEventListener("change", () => setTarget(els.target.value));
 els.run.addEventListener("click", run);
 els.demoMenu.addEventListener("change", () => onMenuChange(els.demoMenu));
 els.exampleMenu.addEventListener("change", () => onMenuChange(els.exampleMenu));

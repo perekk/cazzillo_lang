@@ -54,6 +54,12 @@
 <header>
   <h1>Cazzillo Studio</h1>
   <span id="version">loading compiler info...</span>
+  <label>Target
+    <select id="target">
+      <option value="c64" selected>Commodore 64</option>
+      <option value="vcs">Atari VCS (2600, experimental)</option>
+    </select>
+  </label>
   <label><input type="checkbox" id="zp" checked> --zp-registers</label>
   <button id="run">Run</button>
   <a id="download" href="#" download="cazzillo.prg" hidden>download .prg</a>
@@ -98,9 +104,12 @@
   Assembler: <a href="https://dasm-assembler.github.io/">dasm</a> (GPL-2.0; source at the
   linked project and in the npm <code>dasm</code> package). Emulator:
   <a href="https://emulatorjs.org/">EmulatorJS</a> (GPL-3.0) with the VICE x64sc core
-  (GPL-2.0), loaded from the EmulatorJS CDN. Commodore 64 system ROMs remain the
+  for the C64 and the Stella 2014 core for the Atari VCS (both GPL-2.0), loaded from
+  the EmulatorJS CDN. Commodore 64 system ROMs remain the
   property of their respective rights holders (Cloanto) and are served by that CDN,
-  not hosted here.
+  not hosted here. The VCS target is experimental: if the in-browser Stella core
+  does not start, download the 4 KB <code>.bin</code> ROM and run it in a desktop
+  Stella instead.
 </footer>
 <script type="module" src="main.js"></script>
 </body>

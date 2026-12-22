@@ -1,5 +1,13 @@
 // Curated Cazzillo Studio catalog.
 //
+// Entries carry a target ("c64" unless stated) and either a file
+// under examples/ or an inline source. Inline sources exist for
+// targets that have no examples/ file yet (the Atari VCS demo
+// below): the source lives here, in studio/, so the menu can
+// offer it without inventing a numbered example. build.mjs
+// normalises every entry to { target, file|null, source } and
+// smoke.mjs compiles+assembles each with its declared target.
+//
 // This is intentionally not a dump of examples/. The repository's
 // examples double as a regression corpus: most numbered C64 files from
 // the zp-register and macro work are compiler fixtures, some programs
@@ -43,6 +51,64 @@ export const CATALOG = [
     { id: "asm-screen-fill", kind: "demo", title: "Inline asm screen fill", file: "42_C64_asm_screen_fill.cazz", zpRegisters: true },
     { id: "keyboard", kind: "demo", title: "Keyboard input", file: "11_C64_keyboard.cazz", zpRegisters: true },
     { id: "screen-bytes", kind: "demo", title: "Screen bytes", file: "08_C64_byte.cazz", zpRegisters: true },
+
+    // Atari VCS demos, inline sources (no examples/ file needed;
+    // lib/vcs.cazz reaches the browser through the vfs snapshot).
+    // The banner is the flagship: one macro call expands at
+    // compile time to a complete NTSC frame kernel.
+    {
+        id: "vcs-banner", kind: "demo", title: "Atari VCS - Banner (experimental)",
+        target: "vcs", zpRegisters: true,
+        source: `; Atari VCS banner -- experimental target.
+; Edit the text (up to 10 chars, A-Z 0-9 space - ! .) and Run:
+; the macro renders it into the playfield at compile time.
+include "lib/vcs.cazz"
+
+banner "CAZZILLO"
+`,
+    },
+    // Rainbow: the same frame shape written by hand. TIA write
+    // registers are zero-page addresses: VSYNC $00, VBLANK $01,
+    // WSYNC $02 (any write waits for the end of the scanline),
+    // COLUPF $08, COLUBK $09, PF0/PF1/PF2 $0D/$0E/$0F. The frame
+    // is the classic NTSC shape: 3 VSYNC lines, 37 VBLANK, 192
+    // visible, 30 overscan. One colour step per visible line
+    // gives the rainbow; the playfield pattern is fixed stripes.
+    // Whether a Cazzillo loop iteration fits a scanline well
+    // enough for Stella to keep perfect sync is not verified
+    // live yet -- the banner demo above is the cycle-exact one.
+    {
+        id: "vcs-rainbow", kind: "demo", title: "Atari VCS - Rainbow (experimental)",
+        target: "vcs", zpRegisters: true,
+        source: `; Atari VCS rainbow -- experimental target.
+; TIA registers: VSYNC $00, VBLANK $01, WSYNC $02,
+; COLUPF $08, COLUBK $09, PF0 $0D, PF1 $0E, PF2 $0F.
+include "lib/vcs.cazz"
+
+'frame 0 !<
+while true [
+  'line 0
+  poke VSYNC 2 !<                    ; VSYNC on
+  while line < 3 [poke WSYNC 0 !< line: line + 1]
+  poke VSYNC 0 !<                    ; VSYNC off
+  poke VBLANK 2 !<                    ; VBLANK on
+  while line < 40 [poke WSYNC 0 !< line: line + 1]
+  poke PF0 240 !<                 ; PF0 stripes
+  poke PF1 15 !<                  ; PF1
+  poke PF2 240 !<                 ; PF2
+  poke VBLANK 0 !<                    ; VBLANK off, picture starts
+  while line < 232 [
+    poke COLUBK [frame + line] !<       ; COLUBK: one hue step per line
+    poke COLUPF [frame + line + 128] !< ; COLUPF: opposite hue
+    poke WSYNC 0 !<                  ; WSYNC
+    line: line + 1
+  ]
+  poke VBLANK 2 !<                    ; overscan blanking
+  while line < 262 [poke WSYNC 0 !< line: line + 1]
+  frame: [frame + 1] !<
+]
+`,
+    },
 
     // Examples: a reading tour of the language.
     { id: "sum", kind: "example", title: "01 - First sums and emit", file: "01_sum.cazz", zpRegisters: true },
