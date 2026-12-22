@@ -17338,9 +17338,15 @@ function zpLoopDerivedPlan(body: Token): {
         let ok = true;
         const scan = (token: Token) => {
             if ((token.type === "set_word" || token.type === "lit_word")
-                && zpScalarVariable(token)?.address === parts.invAddress) ok = false;
+                && zpWideScalarVariable(token) !== undefined
+                && zpWideScalarVariable(token)!.address <= parts.invAddress!
+                && parts.invAddress! < zpWideScalarVariable(token)!.address
+                    + zpWideScalarVariable(token)!.size) ok = false;
             if (token.type === "inc" && token.childs.length === 1
-                && zpScalarVariable(token.childs[0])?.address === parts.invAddress) ok = false;
+                && zpWideScalarVariable(token.childs[0]) !== undefined
+                && zpWideScalarVariable(token.childs[0])!.address <= parts.invAddress!
+                && parts.invAddress! < zpWideScalarVariable(token.childs[0])!.address
+                    + zpWideScalarVariable(token.childs[0])!.size) ok = false;
             for (const child of token.childs) scan(child);
         };
         scan(body);
@@ -18594,7 +18600,8 @@ function prepareZpFunctionCalls(ast: Token): void {
     // in the duplicated zp body (see compileRefBlockZpRegister);
     // anything else keeps the result on the data stack exactly as
     // before.
-    const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
+    const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool"
+        || t === "long";
     const eligible = (t: ValueType) => scalar(t) || zpIsPairType(t) || zpIsStructType(t);
     for (const signature of allSignatures) {
         if (zpUnsafeSignatures.has(signature)) continue;
@@ -18740,7 +18747,7 @@ function prepareZpFunctionCalls(ast: Token): void {
         }
     }
     const defSize = (def: VarDefinitionValue): number =>
-        zpIsPairType(def.internalType) ? 4
+        zpIsPairType(def.internalType) || def.internalType === "long" ? 4
         : zpIsStructType(def.internalType) || def.internalType === "number" ? 2 : 1;
     const writesOverlap = (signature: FunctionSignature,
         address: number, size: number): boolean => {
@@ -18816,7 +18823,7 @@ function prepareZpFunctionCalls(ast: Token): void {
             const statementOk = (statement: Token): boolean =>
                 zpStatementZpCompilable(statement)
                 || (statement.type === "inc" && statement.childs.length === 1
-                    && zpScalarVariable(zpUnwrapExpr(statement.childs[0])) !== undefined);
+                    && zpWideScalarVariable(zpUnwrapExpr(statement.childs[0])) !== undefined);
             if (!statements.every(statementOk)) return none;
         }
         const paramTokens = info.body.childs.filter(isParameter).reverse();
@@ -18865,6 +18872,15 @@ function prepareZpFunctionCalls(ast: Token): void {
             let arg = site.token.childs[i];
             while ((arg.type === "block" || arg.type === "group") && arg.childs.length === 1) {
                 arg = arg.childs[0];
+            }
+            if (paramType === "long" && zpLongConstant(arg) !== undefined
+                && (arg.type === "literal" || arg.type === "cast_long")) {
+                // Exact 32-bit literal redirect: the body
+                // reads the value as a Long constant and the
+                // parameter slot write is skipped.
+                return {
+                    kind: "literal", value: zpLongConstant(arg)!,
+                } as ZpInlineRedirect;
             }
             if (arg.type === "literal"
                 && (arg.out === "number" || arg.out === "byte" || arg.out === "bool")
@@ -18977,12 +18993,21 @@ function prepareZpFunctionCalls(ast: Token): void {
             case "word":
                 return root === site.token && root.out === "void";
             case "set_word":
-                return zpScalarVariable(root) !== undefined && exprFits(root.childs[0]);
+                return (zpScalarVariable(root) !== undefined
+                    || zpLongVariable(root) !== undefined)
+                    && exprFits(root.childs[0]);
             case "print":
             case "prin":
                 return exprFits(root.childs[0]);
-            case "change":
-                return exprFits(root.childs[2]);
+            case "change": {
+                const array = zpArrayVariable(root.childs[0]);
+                if (array === undefined) return false;
+                const value = zpExprRegistersNeeded(root.childs[2]);
+                const index = zpExprRegistersNeeded(root.childs[1]);
+                const valueWidth = array.elementSize === 4 ? 2 : 1;
+                return value !== undefined && index !== undefined
+                    && Math.max(value, valueWidth + index) <= ZP_REGISTER_COUNT;
+            }
             case "poke":
                 return exprFits(root.childs[0]) && exprFits(root.childs[1]);
             case "set_arrow":
@@ -19031,10 +19056,11 @@ function prepareZpFunctionCalls(ast: Token): void {
 type ZpFunctionCall = {
     entryLabel: string,
     // size is the slot size in bytes: 1 byte/bool, 2 number or
-    // struct address, 4 string/array pair (address then length).
-    // kind says how the argument expression is evaluated: a pair
-    // takes two registers, scalar and struct one each.
-    params: Array<{ name: string, address: number, size: number, kind: "scalar" | "pair" | "struct" }>,
+    // struct address, 4 string/array pair (address then length)
+    // or Long (little-endian). kind says how the argument
+    // expression is evaluated: a pair and a Long take two
+    // registers, scalar and struct one each.
+    params: Array<{ name: string, address: number, size: number, kind: "scalar" | "pair" | "struct" | "long" }>,
     // True when the callee body leaves its result in registers
     // (R0, plus R1 for a pair) instead of on the data stack
     // (see zpRegisterResultBodies). Always false for void, where
@@ -19042,6 +19068,7 @@ type ZpFunctionCall = {
     resultInRegister: boolean,
     resultIsPair: boolean,
     resultIsStruct: boolean,
+    resultIsLong: boolean,
     resultIsVoid: boolean,
 };
 
@@ -19060,7 +19087,8 @@ function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         : findSuitableSignature(ast.childs, def.signatures);
     if (signature === undefined || zpUnsafeSignatures.has(signature)) return undefined;
     const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
-    const eligible = (t: ValueType) => scalar(t) || zpIsPairType(t) || zpIsStructType(t);
+    const eligible = (t: ValueType) => scalar(t) || t === "long"
+        || zpIsPairType(t) || zpIsStructType(t);
     if (!(eligible(signature.out) || signature.out === "void")) return undefined;
     if (!signature.ins.every(eligible)) return undefined;
     if (ast.childs.length !== signature.ins.length) return undefined;
@@ -19081,6 +19109,8 @@ function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
             params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 4, kind: "pair" });
         } else if (zpIsStructType(paramDef.internalType)) {
             params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 2, kind: "struct" });
+        } else if (paramDef.internalType === "long") {
+            params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 4, kind: "long" });
         } else if (scalar(paramDef.internalType)) {
             params.push({
                 name: paramTokens[i].txt,
@@ -19096,6 +19126,7 @@ function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         resultInRegister: zpRegisterResultBodies.has(body),
         resultIsPair: zpIsPairType(signature.out),
         resultIsStruct: zpIsStructType(signature.out),
+        resultIsLong: signature.out === "long",
         resultIsVoid: signature.out === "void",
     };
 }
@@ -19112,8 +19143,8 @@ function zpCallRegistersNeeded(ast: Token, call: ZpFunctionCall): number | undef
     const widths = call.params.map(p => p.size === 4 ? 2 : 1);
     const totalWidth = widths.reduce((a, b) => a + b, 0);
     let offset = 0;
-    let stagedNeeded = call.resultIsPair ? 2 : 1;
-    let staticNeeded = call.resultIsPair ? 2 : 1;
+    let stagedNeeded = call.resultIsPair || call.resultIsLong ? 2 : 1;
+    let staticNeeded = call.resultIsPair || call.resultIsLong ? 2 : 1;
     for (let i = 0; i < ast.childs.length; i++) {
         const childNeeded = call.params[i].kind === "pair"
             ? zpPairExprRegistersNeeded(ast.childs[i])
@@ -19269,6 +19300,12 @@ function zpLongRegistersNeeded(ast: Token): number | undefined {
         const right = zpLongOperandNeeded(ast.childs[1]);
         if (left === undefined || right === undefined) return undefined;
         return Math.max(left, 2 + right, 6);
+    }
+    if (ast.type === "word" && ast.childs.length >= 0) {
+        const call = zpFunctionCall(ast);
+        if (call !== undefined && call.resultIsLong) {
+            return zpCallRegistersNeeded(ast, call);
+        }
     }
     if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2) {
         if (zpDivModCseReuses.has(ast)) return 2;
@@ -19564,7 +19601,7 @@ function compileZpInlineBody(ast: Token, plan: ZpInlinePlan): Assembly {
         if (paramDef?.type === "value") redirects.set(paramDef, redirect);
     });
     const asm: Assembly = [
-        `; zp: inline ${ast.txt} body at call site, result in R0${zpIsPairType(plan.signature.out) ? "/R1" : ""}`,
+        `; zp: inline ${ast.txt} body at call site, result in R0${zpIsPairType(plan.signature.out) || plan.signature.out === "long" ? "/R1" : ""}`,
     ];
     const substitution = zpSingleUseAtSubstitution(plan.body.childs, plan.finalExpr);
     zpInlineStack.push({ endLabel, out: plan.signature.out, redirects });
@@ -19726,9 +19763,43 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
             for (let k = 0; k < Math.min(size, param.size); k++) {
                 out.push(`LDA ${address + k}`, `STA ${param.address + k}`);
             }
-            if (param.size > size) out.push("LDA #0", `STA ${param.address + size}`);
+            if (param.size > size) {
+                // Widening copy: every high byte is zeroed,
+                // not just the first (a Byte into a Long
+                // parameter zeroes three bytes).
+                out.push("LDA #0");
+                for (let k = size; k < param.size; k++) {
+                    out.push(`STA ${param.address + k}`);
+                }
+            }
             return out;
         };
+        if (param.kind === "long") {
+            const constant = zpLongConstant(ast.childs[i]);
+            if (constant !== undefined) {
+                const asm: Assembly = [
+                    `; zp: argument ${i} Long literal ${constant} directly into parameter ${param.name} at ${param.address}`,
+                ];
+                let loaded: number | undefined;
+                zpLongBytes(constant).forEach((byte, k) => {
+                    if (byte !== loaded) {
+                        asm.push(`LDA #${byte}`);
+                        loaded = byte;
+                    }
+                    asm.push(`STA ${param.address + k}`);
+                });
+                return asm;
+            }
+            const variable = zpLongVariable(token)
+                ?? (token.type === "cast_long" && token.childs.length === 1
+                    ? zpLongVariable(zpUnwrapExpr(token.childs[0]))
+                    : undefined);
+            if (variable !== undefined) {
+                return sourceDisjoint(variable.address, 4)
+                    ? copyBytes(variable.address, 4) : undefined;
+            }
+            return undefined;
+        }
         if (param.kind === "pair") {
             const variable = zpPairVariable(token);
             if (variable !== undefined) {
@@ -19845,7 +19916,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
                 let bad = false;
                 const visit = (t: Token) => {
                     if (t.type === "word" && t.childs.length === 0) {
-                        const scalar = zpScalarVariable(t);
+                        const scalar = zpWideScalarVariable(t);
                         if (scalar !== undefined && call.params.some((other, j) =>
                             j < i && overlaps(scalar.address, scalar.size,
                                 other.address, other.size))) {
@@ -19981,7 +20052,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
     // Variable slot ranges a pure argument expression reads.
     const readRanges = (token: Token, out: Array<{ address: number, size: number }>) => {
         if (token.type === "word" && token.childs.length === 0) {
-            const scalar = zpScalarVariable(token);
+            const scalar = zpWideScalarVariable(token);
             if (scalar !== undefined) out.push(scalar);
             else {
                 const pair = zpPairVariable(token);
@@ -20056,7 +20127,9 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
                 ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
                 : param.kind === "struct"
                     ? compileStructExprToZpRegister(ast.childs[i], stageReg)
-                    : compileExprToZpRegister(ast.childs[i], stageReg, param.size === 2)));
+                    : param.kind === "long"
+                        ? compileLongExpr(ast.childs[i], stageReg)
+                        : compileExprToZpRegister(ast.childs[i], stageReg, param.size === 2)));
             asm.push(`; zp: argument ${i} into parameter ${param.name} at ${param.address}`);
             for (let k = 0; k < widths[i]; k++) {
                 asm.push(`LDA R${stageReg + k}`, `STA ${param.address + 2 * k}`);
@@ -20074,7 +20147,9 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
                 ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
                 : call.params[i].kind === "struct"
                     ? compileStructExprToZpRegister(ast.childs[i], stageReg)
-                    : compileExprToZpRegister(ast.childs[i], stageReg, call.params[i].size === 2)));
+                    : call.params[i].kind === "long"
+                        ? compileLongExpr(ast.childs[i], stageReg)
+                        : compileExprToZpRegister(ast.childs[i], stageReg, call.params[i].size === 2)));
             if (argsLabel !== "") {
                 asm.push(`; zp: stage argument ${i} in ${argsLabel}`);
                 for (let k = 0; k < widths[i]; k++) {
@@ -20129,13 +20204,13 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
         // Nothing to collect: the callee left no result on the
         // data stack and none in registers.
     } else if (resultInRegister) {
-        if (call.resultIsPair) {
+        if (call.resultIsPair || call.resultIsLong) {
             if (reg !== 0) {
                 // Copy length first when the destination overlaps
                 // R1 (reg === 1), so it is not overwritten by the
                 // address copy.
                 asm.push(
-                    "; zp: pair result in R0/R1, copy to destination registers",
+                    `; zp: ${call.resultIsLong ? "Long" : "pair"} result in R0/R1, copy to destination registers`,
                     "LDA R1",
                     `STA R${reg + 1}`,
                     "LDA R1+1",
@@ -20154,6 +20229,23 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
                 ...(needHigh ? ["LDA R0+1", `STA R${reg}+1`] : []),
             );
         }
+    } else if (call.resultIsLong) {
+        // Classic Long stack convention: low cell on top,
+        // high cell below it, popped in that order into
+        // the destination pair.
+        asm.push(
+            "; zp: Long result on data stack, pop low cell then high cell",
+            "JSR POP16",
+            "LDA TOS",
+            `STA R${reg}`,
+            "LDA TOS+1",
+            `STA R${reg}+1`,
+            "JSR POP16",
+            "LDA TOS",
+            `STA R${reg + 1}`,
+            "LDA TOS+1",
+            `STA R${reg + 1}+1`,
+        );
     } else if (call.resultIsPair) {
         asm.push(
             "; zp: pair result on data stack, pop address then length",
@@ -20182,7 +20274,8 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
             );
         }
     }
-    if (!resultInRegister && !call.resultIsPair && !call.resultIsVoid && needHigh) {
+    if (!resultInRegister && !call.resultIsPair && !call.resultIsLong
+        && !call.resultIsVoid && needHigh) {
         asm.push(
             "LDA TOS",
             `STA R${reg}`,
@@ -20191,7 +20284,8 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
                 : ["LDA TOS+1"]),
             `STA R${reg}+1`,
         );
-    } else if (!resultInRegister && !call.resultIsPair && !call.resultIsVoid) {
+    } else if (!resultInRegister && !call.resultIsPair && !call.resultIsLong
+        && !call.resultIsVoid) {
         asm.push("LDA TOS", `STA R${reg}`);
     }
     return asm;
@@ -20742,6 +20836,12 @@ function compileLongExpr(ast: Token, reg: number): Assembly {
     }
     if (ast.type === "at" && ast.childs.length === 2) {
         return compileAtZpLong(ast, reg, bytes);
+    }
+    if (ast.type === "word") {
+        const call = zpFunctionCall(ast);
+        if (call !== undefined && call.resultIsLong) {
+            return compileZpCall(ast, call, reg);
+        }
     }
     if ((ast.type === "plus" || ast.type === "minus"
         || ast.type === "band" || ast.type === "bor" || ast.type === "bxor")
@@ -24994,8 +25094,10 @@ function zpSeqPtrPlan(body: Token, indexName: string, indexAddress: number,
                 && token.txt === name) ok = false;
             if ((token.type === "word" || token.type === "set_word" || token.type === "lit_word")
                 && token.txt !== name) {
-                const scalar = zpScalarVariable(token);
-                if (scalar !== undefined && scalar.address === direct.address) ok = false;
+                const scalar = zpWideScalarVariable(token);
+                if (scalar !== undefined
+                    && scalar.address < direct.address + 2
+                    && direct.address < scalar.address + scalar.size) ok = false;
                 if (zpArrayVariable(token)?.address === direct.address) ok = false;
                 if (zpPairVariable(token)?.address === direct.address) ok = false;
             }
@@ -25450,10 +25552,13 @@ function zpCountedSlotBodyOk(body: Token, indexName: string, indexAddress: numbe
             if (def?.type === "function" && !def.isMacro
                 && zpInlineBodyOf(token) === undefined) ok = false;
             if (token.txt !== indexName && token.txt !== limitName) {
-                const scalar = zpScalarVariable(token);
+                const scalar = zpWideScalarVariable(token);
                 if (scalar !== undefined
-                    && (scalar.address === indexAddress
-                        || scalar.address === limitAddress)) {
+                    && ((scalar.address < indexAddress + 2
+                            && indexAddress < scalar.address + scalar.size)
+                        || (limitAddress !== undefined
+                            && scalar.address < limitAddress + 2
+                            && limitAddress < scalar.address + scalar.size))) {
                     ok = false;
                 }
                 const array = zpArrayVariable(token);
@@ -25466,10 +25571,13 @@ function zpCountedSlotBodyOk(body: Token, indexName: string, indexAddress: numbe
         }
         if ((token.type === "set_word" || token.type === "lit_word")
             && token.txt !== indexName && token.txt !== limitName) {
-            const scalar = zpScalarVariable(token);
+            const scalar = zpWideScalarVariable(token);
             if (scalar !== undefined
-                && (scalar.address === indexAddress
-                    || scalar.address === limitAddress)) {
+                && ((scalar.address < indexAddress + 2
+                        && indexAddress < scalar.address + scalar.size)
+                    || (limitAddress !== undefined
+                        && scalar.address < limitAddress + 2
+                        && limitAddress < scalar.address + scalar.size))) {
                 ok = false;
             }
         }
@@ -26210,7 +26318,7 @@ function zpStridedPlan(ast: Token): ZpStridedPlan | undefined {
         if (token.type === "word" || token.type === "set_word") {
             const def = zpValueDef(token)?.token;
             if (def === undefined || !knownDefs.has(def)) {
-                const scalar = zpScalarVariable(token);
+                const scalar = zpWideScalarVariable(token);
                 const pair = zpPairVariable(token);
                 const struct = zpStructVariable(token);
                 const range = scalar !== undefined
@@ -27945,7 +28053,9 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
         const zpBody: Assembly = [
             voidBody
                 ? "; zp: entry with parameter slots already written, void result"
-                : "; zp: entry with parameter slots already written, result in R0",
+                : finalExpr!.out === "long" || zpIsPairType(finalExpr!.out)
+                    ? "; zp: entry with parameter slots already written, result in R0/R1"
+                    : "; zp: entry with parameter slots already written, result in R0",
             `ZPCALL_${ast.functionIndex}:`,
         ];
         const substitution = zpSingleUseAtSubstitution(ast.childs, finalExpr);
@@ -27977,7 +28087,9 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
                 );
             } else {
                 zpBody.push(
-                    "; zp: final expression into R0",
+                    finalExpr!.out === "long"
+                        ? "; zp: final Long expression into R0/R1"
+                        : "; zp: final expression into R0",
                     ...compileExprToZpRegister(finalExpr!, 0),
                     "RTS",
                 );
@@ -28140,10 +28252,11 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
         if ((token.type === "word" || token.type === "set_word"
             || token.type === "lit_word") && !isBinder(token, indexDef)
             && defTokenOf(token) !== indexDef.token) {
-            const scalar = zpScalarVariable(token);
+            const scalar = zpWideScalarVariable(token);
             const pair = zpPairVariable(token);
             const array = zpArrayVariable(token);
-            if (scalar?.address === indexDef.address
+            if ((scalar !== undefined && scalar.address < indexDef.address + 2
+                    && indexDef.address < scalar.address + scalar.size)
                 || pair?.address === indexDef.address
                 || array?.address === indexDef.address) indexShared = true;
         }
@@ -28151,10 +28264,11 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
             && (token.type === "word" || token.type === "set_word"
                 || token.type === "lit_word") && !isBinder(token, valueDef)
             && defTokenOf(token) !== valueDef.token) {
-            const scalar = zpScalarVariable(token);
+            const scalar = zpWideScalarVariable(token);
             const pair = zpPairVariable(token);
             const array = zpArrayVariable(token);
-            if (scalar?.address === valueDef.address
+            if ((scalar !== undefined && scalar.address < valueDef.address + 2
+                    && valueDef.address < scalar.address + scalar.size)
                 || pair?.address === valueDef.address
                 || array?.address === valueDef.address) valueShared = true;
         }
@@ -28670,8 +28784,9 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
         if (countedOk && indexDef0 !== undefined) {
             const scanShare = (token: Token) => {
                 if (token.type === "word" && token.txt !== info.indexName) {
-                    const scalar = zpScalarVariable(token);
-                    if (scalar !== undefined && scalar.address === indexDef0.address) countedOk = false;
+                    const scalar = zpWideScalarVariable(token);
+                    if (scalar !== undefined && scalar.address < indexDef0.address + 2
+                        && indexDef0.address < scalar.address + scalar.size) countedOk = false;
                     const array = zpArrayVariable(token);
                     if (array !== undefined && array.address === indexDef0.address) countedOk = false;
                 }
