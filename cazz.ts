@@ -29668,6 +29668,76 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             const countdown = indexDead && countdownSlot !== undefined;
             const limitRef = limitAddress !== undefined
                 ? `${limitAddress}` : `#${unroll.limit}`;
+            // Small literal trip bound: the group-countdown
+            // setup and remainder loop cost more per entry
+            // than the iterations save (an 8-trip inner loop
+            // paid ~55 setup cycles plus remainder overhead
+            // every entry). A plain X loop -- LDX, body with
+            // its INX, CPX/BCC, store back -- is cheaper and
+            // exact for any starting index. When the whole
+            // body is the Byte carry-shift idiom plus the
+            // inc, the hot Byte also stays resident in the
+            // accumulator across iterations (ASL/BCC/EOR in
+            // A, one load and one store for the loop), which
+            // is the general accumulator-resident form for a
+            // single-writer Byte slot with no call or alias
+            // in the body; the mix capture must be dead, or
+            // its per-iteration store would be observable.
+            if (unroll.limit !== undefined && unroll.limit <= 16
+                && seqPtrs.length === 0 && seqArrays.length === 0
+                && guardSlot === undefined) {
+                const bodyStatements = ast.childs[1].childs;
+                const carry = bodyStatements.length === 4
+                    ? zpCarryShiftPlan(bodyStatements, 0) : undefined;
+                const accResident = carry !== undefined
+                    && carry.size === 1
+                    && bodyStatements[0].deadStore === true;
+                const plain: Assembly = [
+                    `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} small counted loop, index in X${accResident ? ", hot Byte resident in accumulator" : ""}, no group setup`,
+                    ...(unroll.varToken.out === "byte" ? [] : [
+                        `LDA ${xPlan.address + 1}`,
+                        `BEQ zp_xindex_ok_${id}`,
+                        `JMP zp_end_rem_${id}`,
+                        `zp_xindex_ok_${id}:`,
+                    ]),
+                    `LDX ${xPlan.address}`,
+                    `CPX #${unroll.limit}`,
+                    `BCS zp_xindex_store_${id}`,
+                    ...(accResident ? [`LDA ${carry!.address}`] : []),
+                    `${start}:`,
+                ];
+                if (accResident) {
+                    const done = `zp_carry_shift_${zpLabelIndex++}`;
+                    plain.push(
+                        `; zp-registers: shift-and-xor on carry in accumulator, slot ${carry!.address} written back after the loop`,
+                        "ASL",
+                        `BCC ${done}`,
+                        `EOR #${carry!.poly & 255}`,
+                        `${done}:`,
+                        `; zp: inc loop index ${xPlan.name} in X`,
+                        "INX",
+                    );
+                } else {
+                    zpXCountdown = false;
+                    zpSeqCopyOffset = undefined;
+                    plain.push(...compile(vocabulary, ast.childs[1], target));
+                }
+                plain.push(
+                    `CPX #${unroll.limit}`,
+                    `BCC ${start}`,
+                    ...(accResident ? [`STA ${carry!.address}`] : []),
+                    `zp_xindex_store_${id}:`,
+                    `STX ${xPlan.address}`,
+                    `zp_end_rem_${id}:`,
+                );
+                zpSeqPtrs = [];
+                zpSeqArrays = [];
+                zpSeqIndexInc = undefined;
+                zpBaseCacheSlotsUsed -= seqSlotsUsed;
+                if (countdownSlotAllocated) zpBaseCacheSlotsUsed--;
+                zpXIndex = undefined;
+                return plain;
+            }
             const seqEntry = zpSeqEntryAsm(seqArrays, xPlan.name,
                 (full) => ["TXA", `BNE ${full}`],
                 (seqArray, baseLo, baseHi) => seqArray.coeff !== 1

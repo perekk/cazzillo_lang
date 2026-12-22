@@ -150,5 +150,20 @@ prin stack 21
 prin " "
 prin debug
 prin " "
-print syscall3 39
+prin syscall3 39
+prin " "
+; small counted loop from a nonzero start, mix dead: the
+; hot Byte stays in the accumulator, index ends at limit
+'crcd 200 !<
+'mixd 0 !<
+'n4 3 !<
+while n4 < 8 !< [
+  mixd: crcd band 128 !<
+  crcd: crcd shl 1 !<
+  if mixd = 128 !< [crcd: crcd bxor 29 !<]
+  inc n4
+]
+prin crcd !n
+prin " "
+print n4 !n
 print "DONE"
