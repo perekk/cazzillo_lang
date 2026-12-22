@@ -17454,6 +17454,11 @@ function zpDivModCseAnalyseBlock(statements: Token[]): ZpDivModCsePlan[] {
 
 function zpDivModCseRegister(plans: ZpDivModCsePlan[]): void {
     for (const plan of plans) {
+        // A fresh registration is a fresh compilation instance
+        // of the store (an unrolled copy, an inline expansion):
+        // whether an earlier instance took the register path
+        // says nothing about this one.
+        zpDivModCseEmitted.delete(plan.store);
         zpDivModCseStores.set(plan.store, plan.slot);
         for (const reuse of plan.reuses) {
             zpDivModCseReuses.set(reuse, { slot: plan.slot, store: plan.store });
@@ -18552,6 +18557,24 @@ function compileZpInlineBody(ast: Token, plan: ZpInlinePlan): Assembly {
     ];
     const substitution = zpSingleUseAtSubstitution(plan.body.childs, plan.finalExpr);
     zpInlineStack.push({ endLabel, out: plan.signature.out, redirects });
+    // Divmod pairs in the body divide once per expansion. The
+    // analysis runs with this expansion's redirects active, so
+    // operand addresses are the ones this copy reads; the plan
+    // registration is saved and restored around the expansion
+    // because the same tokens compile again at other sites.
+    const divModPlans = zpDivModCseAnalyseBlock(plan.body.childs.filter((child) =>
+        !isParameter(child) && child.type !== "inline" && child.type !== "noinline"));
+    const savedDivMod = divModPlans.flatMap((divModPlan) => [
+        { token: divModPlan.store, store: zpDivModCseStores.get(divModPlan.store),
+            reuse: zpDivModCseReuses.get(divModPlan.store),
+            emitted: zpDivModCseEmitted.has(divModPlan.store) },
+        ...divModPlan.reuses.map((token) => ({
+            token, store: zpDivModCseStores.get(token),
+            reuse: zpDivModCseReuses.get(token),
+            emitted: zpDivModCseEmitted.has(token),
+        })),
+    ]);
+    if (divModPlans.length > 0) zpDivModCseRegister(divModPlans);
     try {
         for (const child of plan.body.childs) {
             if (isParameter(child) || child === plan.finalExpr
@@ -18581,6 +18604,13 @@ function compileZpInlineBody(ast: Token, plan: ZpInlinePlan): Assembly {
             }
         }
     } finally {
+        if (divModPlans.length > 0) zpDivModCseUnregister(divModPlans);
+        for (const saved of savedDivMod) {
+            if (saved.store !== undefined) zpDivModCseStores.set(saved.token, saved.store);
+            if (saved.reuse !== undefined) zpDivModCseReuses.set(saved.token, saved.reuse);
+            if (saved.emitted) zpDivModCseEmitted.add(saved.token);
+            else zpDivModCseEmitted.delete(saved.token);
+        }
         zpInlineStack.pop();
     }
     asm.push(`${endLabel}:`);
@@ -25899,7 +25929,10 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
     if (finalExpr !== undefined || voidBody) {
         // Duplicated zp body, placed after the classic RTS and
         // before the AFTER_<n> definition-point code, so neither
-        // entry falls through into it.
+        // entry falls through into it. The divmod stores must
+        // take the register path in this copy too before a
+        // reuse here may load their slot.
+        for (const plan of divModPlans) zpDivModCseEmitted.delete(plan.store);
         const zpBody: Assembly = [
             voidBody
                 ? "; zp: entry with parameter slots already written, void result"

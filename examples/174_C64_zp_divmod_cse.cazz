@@ -65,6 +65,16 @@ print r
 print split 50000 123
 print split 65535 999
 
+; the same pair in a forced-inline body divides once per
+; expansion
+'split2 :[inline 'n Number 'm Number
+  'qq n / m
+  'rr n % m
+  qq * 1000 + rr
+]
+print split2 50000 123
+print split2 65535 999
+
 ; pairs inside a loop body divide once per iteration
 'i 0
 'sum 0
