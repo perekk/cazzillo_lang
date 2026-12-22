@@ -9,7 +9,6 @@ define 'SCREEN_END' '[SCREEN_START + SCREEN_SIZE]
 ] 
 
 'falsify_bool :['w Word Bool
-  prin "CHANGE WORD: " print w
   '[if {w} [{w}: false]]
 ]
 
