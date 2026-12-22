@@ -1,5 +1,6 @@
 include "lib/std.cazz"
 include "lib/ansi.cazz"
+include "lib/freebsd.cazz"
 
 ansi_clear
 loop 10 do 
@@ -18,7 +19,7 @@ end
 print ""
 print "-------------"
 
-def TCGETS 21505
+'TCGETS :[21505]
 
 'tcgetattr :['fd Number 'tio Termios
   syscall4 SYS_ioctl fd 9999 tio !addr

@@ -1,8 +1,8 @@
 include "lib/std.cazz"
 include "lib/freebsd.cazz"
 
-def W 20
-def H 10
+'W :[20]
+'H :[10]
 'board array W * H Number
 'board2 array W * H Number
 

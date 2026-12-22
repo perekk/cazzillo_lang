@@ -1,7 +1,35 @@
 include "lib/core.cazz"
 
-def SYS_ioctl     54
-def SYS_nanosleep	240
+; FreeBSD x86-64 syscall words, as asm macros: they are
+; library definitions now, not compiler vocabulary, so
+; the names are free on every target that does not
+; include this file. Arguments arrive on the data stack
+; in order (number, then the syscall arguments); the
+; result replaces them. Including this file on the C64
+; or in the simulator and calling them is an error at
+; the asm body, exactly like any other target asm.
+'syscall3 :['n Number 'a Number 'b Number
+  '[ asm Number [
+    "pop rsi"
+    "pop rdi"
+    "pop rax"
+    "syscall"
+    "push rax"
+  ]]
+]
+'syscall4 :['n Number 'a Number 'b Number 'c Number
+  '[ asm Number [
+    "pop rdx"
+    "pop rsi"
+    "pop rdi"
+    "pop rax"
+    "syscall"
+    "push rax"
+  ]]
+]
+
+'SYS_ioctl :[54]
+'SYS_nanosleep :[240]
 
 'nanosleep :['msec Number
   'delay array [0 1000000 * msec]

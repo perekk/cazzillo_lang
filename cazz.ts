@@ -469,7 +469,7 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "number" | "string" | "word_type" |
     "byte" | "bool" | "long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
-    "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" |
+    "array" | "array_type" | "at" | "change" | "include" | "return" | "asm" |
     "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
@@ -10297,75 +10297,6 @@ function createVocabulary(): Vocabulary {
                 return [retToken, true];
             }
         },
-        "syscall3": {
-            txt: "syscall3",
-            expectedArity: 3,
-            expectedArityOut: 1,
-            grabFromStack: false,
-            position: "prefix",
-            priority: 10,
-            userFunction: false,
-            ins: () => ["number", "number", "number"],
-            out: () => "number",
-            generateAsm: (token, target) => {
-                if (token.context === undefined) {
-                    logError(token.loc, `can't find context for ${token.txt}, compiler error`);
-                    exit();
-                }
-                if (token.context.parent === undefined) return []; // the global context
-
-                if (target === "c64") {
-                    logError(token.loc, `'${token.txt}' is not implemented in C64`);
-                    exit();
-                }
-                if (target === "freebsd") {
-                    return [
-                        "pop rsi",
-                        "pop rdi",
-                        "pop rax",
-                        "syscall",
-                        "push rax"
-                    ]
-                }
-                console.log(`target system '${target}' unknown`);
-                exit();
-            }
-        },
-        "syscall4": {
-            txt: "syscall4",
-            expectedArity: 4,
-            expectedArityOut: 1,
-            grabFromStack: false,
-            position: "prefix",
-            priority: 10,
-            userFunction: false,
-            ins: () => ["number", "number", "number", "number"],
-            out: () => "number",
-            generateAsm: (token, target) => {
-                if (token.context === undefined) {
-                    logError(token.loc, `can't find context for ${token.txt}, compiler error`);
-                    exit();
-                }
-                if (token.context.parent === undefined) return []; // the global context
-
-                if (target === "c64") {
-                    logError(token.loc, `'${token.txt}' is not implemented in C64`);
-                    exit();
-                }
-                if (target === "freebsd") {
-                    return [
-                        "pop rdx",
-                        "pop rsi",
-                        "pop rdi",
-                        "pop rax",
-                        "syscall",
-                        "push rax"
-                    ]
-                }
-                console.log(`target system '${target}' unknown`);
-                exit();
-            }
-        },
         "asm": {
             txt: "asm",
             expectedArity: 1,
@@ -18828,8 +18759,8 @@ function zpMultCseMayInvalidate(ast: Token, ranges: ZpMultCseRange[]): boolean {
             ? zpWideScalarVariable(zpUnwrapExpr(ast.childs[0])) : undefined;
         if (target === undefined || zpMultCseOverlaps(ranges, target)) return true;
     }
-    if (ast.type === "poke" || ast.type === "asm" || ast.type === "syscall3"
-        || ast.type === "syscall4" || ast.type === "while" || ast.type === "foreach"
+    if (ast.type === "poke" || ast.type === "asm"
+        || ast.type === "while" || ast.type === "foreach"
         || ast.type === "return") {
         return true;
     }
@@ -18868,8 +18799,8 @@ function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
         if (target === undefined || zpMultCseOverlaps(ranges, target)) state.valid = false;
         return;
     }
-    if (ast.type === "poke" || ast.type === "asm" || ast.type === "syscall3"
-        || ast.type === "syscall4" || ast.type === "return") {
+    if (ast.type === "poke" || ast.type === "asm"
+        || ast.type === "return") {
         for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf);
         state.valid = false;
         return;
@@ -19295,7 +19226,7 @@ function prepareZpFunctionCalls(ast: Token): void {
     const inlineCallSites: InlineCallSite[] = [];
     // Direct variable writes per signature, plus a poison
     // flag for writes the analysis cannot bound (poke,
-    // change, struct field store, asm, syscall): together
+    // change, struct field store, asm): together
     // they decide whether an inlined parameter may read the
     // argument variable directly instead of a slot snapshot.
     const directWrites = new Map<FunctionSignature, Set<VarDefinitionValue>>();
@@ -19329,7 +19260,7 @@ function prepareZpFunctionCalls(ast: Token): void {
             // the classic path when called from a register
             // expression.
             const hasAsm = (t: Token): boolean =>
-                t.type === "asm" || t.type === "syscall3" || t.type === "syscall4"
+                t.type === "asm"
                 || t.childs.some(hasAsm);
             if (current !== undefined && hasAsm(token)) {
                 zpUnsafeSignatures.add(current);
@@ -19367,7 +19298,7 @@ function prepareZpFunctionCalls(ast: Token): void {
                 noteWrite(current, token);
             } else if (token.type === "poke" || token.type === "change"
                 || token.type === "set_arrow" || token.type === "asm"
-                || token.type === "syscall3" || token.type === "syscall4") {
+                ) {
                 poisonedWrites.add(current);
             }
         }
@@ -19505,7 +19436,7 @@ function prepareZpFunctionCalls(ast: Token): void {
         if (body?.type !== "ref_block" || body.context === undefined) continue;
         const hasForbidden = (t: Token): boolean =>
             t.type === "ref_block" || t.type === "word_block"
-            || t.type === "asm" || t.type === "syscall3" || t.type === "syscall4"
+            || t.type === "asm"
             || t.childs.some(hasForbidden);
         if (body.childs.some(child => !isParameter(child) && hasForbidden(child))) continue;
         const statements = body.childs.filter(child =>
