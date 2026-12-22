@@ -1705,7 +1705,7 @@ function foreachSimHiddenSet(simEnv: SimEnvironment, token: Token, name: string,
 
 function foreachSimElementSize(token: Token, info: ForeachInfo): number {
     if (info.iterableType === "string") return 1;
-    return sizeOfValueType(token.context!, info.elementType, "sim") * 8;
+    return sizeOfValueType(token.context!, info.elementType, "sim", true, 1) * 8;
 }
 
 // Called from the body block simPrelude, after the body context
@@ -3867,6 +3867,8 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
                 }
                 if (type[0] === "array") {
                     return [
+                        // address+length pair: two words to drop
+                        "JSR POP16",
                         "JSR POP16",
                         "LDA #91", // [
                         "JSR EMIT",
@@ -3968,6 +3970,8 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
                 }
                 return [
                     "pop rax",
+                    // an array pair occupies a second slot
+                    ...(type[0] === "array" ? ["pop rax"] : []),
                     "mov rsi, str__cantprint",
                     "mov rdx, 5",
                     "mov rax, 4",
@@ -4011,6 +4015,19 @@ function simPrintTopOfStack(simEnv: SimEnvironment, type: ValueType, newLine: bo
                 toPrint = readStringFromHeap(simEnv, addr, len);
             }
             if (type[0] === "array") {
+                // An array value is an address+length pair: both
+                // slots must be consumed, as the C64 print does,
+                // or the pair stays on the stack and corrupts
+                // whatever prints next (a struct field after an
+                // array field, for example).
+                stackPop(simEnv);
+                stackPop(simEnv);
+                toPrint = "[...]";
+            }
+            if (type[0] === "usertype") {
+                // A nested struct field prints as [...] on the
+                // C64; consume its record address here too.
+                stackPop(simEnv);
                 toPrint = "[...]";
             }
             break;
@@ -4815,7 +4832,7 @@ function createVocabulary(): Vocabulary {
                         const element = structDef.elements[i];
                         if (i > 0) {
                             const previousElement = structDef.elements[i - 1];
-                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target);
+                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
                             ret = ret.concat([
                                 "JSR POP16",
                                 // in stackaccess the pointer to the field in the record
@@ -4844,7 +4861,7 @@ function createVocabulary(): Vocabulary {
                         const element = structDef.elements[i];
                         if (i > 0) {
                             const previousElement = structDef.elements[i - 1];
-                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target);
+                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
                             ret = ret.concat([
                                 // in stackaccess the pointer to the field in the record
                                 "pop rax",
@@ -4932,7 +4949,7 @@ function createVocabulary(): Vocabulary {
                         const element = structDef.elements[i];
                         if (i > 0) {
                             const previousElement = structDef.elements[i - 1];
-                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target);
+                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
                             ret = ret.concat([
                                 "LDA #32",
                                 "JSR EMIT",
@@ -4962,7 +4979,7 @@ function createVocabulary(): Vocabulary {
                         const element = structDef.elements[i];
                         if (i > 0) {
                             const previousElement = structDef.elements[i - 1];
-                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target);
+                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
                             ret = ret.concat([
                                 // in stackaccess the pointer to the field in the record
                                 "mov rcx, 32",
@@ -9138,7 +9155,7 @@ function createVocabulary(): Vocabulary {
                         type = structDef.elements[i].def;
                         break;
                     }
-                    offset += sizeOfValueType(token.context!, structDef.elements[i].type, "sim");
+                    offset += sizeOfValueType(token.context!, structDef.elements[i].type, "sim", true, 1);
                 }
                 if (type === undefined) {
                     logError(secondChild.loc, `'${secondChild.txt}' is not part of ${structChild.txt}`);
@@ -9312,7 +9329,7 @@ function createVocabulary(): Vocabulary {
                         type = structDef.elements[i].def;
                         break;
                     }
-                    offset += sizeOfValueType(token.context!, structDef.elements[i].type, "sim");
+                    offset += sizeOfValueType(token.context!, structDef.elements[i].type, "sim", true, 1);
                 }
                 if (type === undefined) {
                     logError(componentChild.loc, `'${componentChild.txt}' is not part of ${structChild.txt}`);
@@ -9571,9 +9588,18 @@ function createVocabulary(): Vocabulary {
                     exit();
                 }
 
-                const structSize = sizeOfValueType(token.context!, token!.parent!.out!, "sim", true);
-                let heapAdd = simEnv.heapTop;
-                simEnv.heapTop += structSize * 8;
+                // The record was allocated in simPrelude, before
+                // the children walk could move heapTop (a nested
+                // record, a string or word literal in a field):
+                // allocating here instead would leave the address
+                // pushed by the prelude pointing at whatever the
+                // children allocated first.
+                let heapAdd = simEnv.recordAddresses.pop();
+                if (heapAdd === undefined) {
+                    const structSize = sizeOfValueType(token.context!, token!.parent!.out!, "sim", true);
+                    heapAdd = simEnv.heapTop;
+                    simEnv.heapTop += structSize * 8;
+                }
 
                 for (let i = 0; i < structDef.elements.length; i++) {
                     const component = structDef.elements[i];
@@ -9587,7 +9613,14 @@ function createVocabulary(): Vocabulary {
                             logError(child.loc, `Component should be of type ${humanReadableType(type)}, instead is ${humanReadableType(getReturnTypeOfAWord(componentElement))}`);
                             exit();
                         }
-                        sim(vocabulary, componentElement, false, simEnv, true);
+                        // Not forceExecute: the component is an ordinary
+                        // expression, so the usual simPreludeChild
+                        // skips apply (the struct name in a nested
+                        // new, record field definitions, ...).
+                        // Forcing them executed the nested struct
+                        // name as a word literal and left its pair
+                        // on the stack above the record address.
+                        sim(vocabulary, componentElement, false, simEnv, false);
                     }
                     for (let i = 0; i < size; i++) {
                         const number = child ? stackPop(simEnv) : 0;
@@ -9619,8 +9652,16 @@ function createVocabulary(): Vocabulary {
                 const addrOfStaticContext = token.context!.level <= 1 ? 0 : simEnv.ctxStack.length - sizeOfContextWithMetadata(token.context!.parent, "sim");
                 simEnv.ctxStack.push(addrOfStaticContext);
 
-                // this will be the return address of the record
-                simEnv.dataStack.push(simEnv.heapTop);
+                // Allocate the record now and push its address:
+                // heapTop moves while the field definitions are
+                // walked (nested records and literals allocate),
+                // so the address must be reserved before that,
+                // exactly as the classic prelude reserves it.
+                const structSize = sizeOfValueType(token.context!, token!.parent!.out!, "sim", true);
+                const recordAddress = simEnv.heapTop;
+                simEnv.heapTop += structSize * 8;
+                simEnv.recordAddresses.push(recordAddress);
+                simEnv.dataStack.push(recordAddress);
 
 
 
@@ -9908,7 +9949,7 @@ function createVocabulary(): Vocabulary {
                         logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array, it's a ${humanReadableType(arrayType)}`);
                         exit();
                     }
-                    const sizeOfElement = sizeOfValueType(token.context!, arrayType[1], "sim") * 8;
+                    const sizeOfElement = sizeOfValueType(token.context!, arrayType[1], "sim", true, 1) * 8;
 
                     const index = stackPop(simEnv);
                     const address = stackPop(simEnv);
@@ -9979,7 +10020,7 @@ function createVocabulary(): Vocabulary {
                     exit();
                 }
                 if (childType instanceof Array && childType[0] === "array") {
-                    const sizeOfElement = sizeOfValueType(token.context!, childType[1], "sim") * 8;
+                    const sizeOfElement = sizeOfValueType(token.context!, childType[1], "sim", true, 1) * 8;
                     const index = stackPop(simEnv);
                     const address = stackPop(simEnv);
                     const len = stackPop(simEnv);
@@ -30787,6 +30828,9 @@ type SimEnvironment = {
     memory: Uint8Array,
     vars: Record<string, number>,
     heapTop: number,
+    // Record addresses allocated by the record simPrelude, in
+    // nesting order: the matching record sim pops its own.
+    recordAddresses: Array<number>,
     // True when the simulator is executing a macro at compile
     // time, false when it runs the program as target. The two
     // forms of the error word live in disjoint worlds and this
@@ -31074,6 +31118,7 @@ function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvir
         retStack: [],
         memory: new Uint8Array(SIM_MEMORY_INITIAL),
         heapTop: 0,
+        recordAddresses: [],
         vars: {},
         pc: ast,
         compileTimeMacro,
