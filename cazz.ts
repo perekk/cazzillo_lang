@@ -21533,6 +21533,26 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
             ...(needHigh ? [`LDA #${msb}`, `STA R${reg}+1`] : []),
         ];
     }
+    // A byte expression with an accumulator form evaluates
+    // straight through A into R0: table lookups, element
+    // bitwise ops and the xtime carry form all land here when
+    // a consumer wants the value in a register (an inlined
+    // function result, an assignment's register path). Only
+    // R0: accumulator forms may use R0 as scratch for a
+    // derived index, so a higher target register could
+    // clobber a live R0 operand.
+    if (reg === 0 && macTarget === undefined
+        && (ast.out === "byte" || ast.out === "bool")) {
+        const accumulator = compileByteExprToAccumulator(ast);
+        if (accumulator !== undefined) {
+            return [
+                `; zp: byte expression through the accumulator into R0`,
+                ...accumulator,
+                "STA R0",
+                ...(needHigh ? ["LDA #0", "STA R0+1"] : []),
+            ];
+        }
+    }
     if (zpComparisonTruth(ast.type) !== undefined) {
         if (ast.childs[0].out === "long" || ast.childs[1].out === "long") {
             const rightRefs = zpLongDirectRefs(ast.childs[1]);
@@ -22666,6 +22686,53 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
     // mix: crc band 128 went through R0 with two extra stores.
     if ((token.type === "band" || token.type === "bor" || token.type === "bxor")
         && token.out === "byte" && token.childs.length === 2) {
+        // Carry-conditional xor, the GF(2^8) xtime idiom:
+        // [e shl 1] bxor [[[e shr 7] !n * C] !<] is ASL with
+        // the carry out of bit 7 selecting EOR #C. The source
+        // evaluates e twice; the fused form once, so e must
+        // be pure and both occurrences the same expression.
+        if (token.type === "bxor") {
+            const sameShape = (a: Token, b: Token): boolean => {
+                const x = zpUnwrapExpr(a);
+                const y = zpUnwrapExpr(b);
+                return x.type === y.type && x.txt === y.txt
+                    && x.childs.length === y.childs.length
+                    && x.childs.every((child, i) => sameShape(child, y.childs[i]));
+            };
+            const shl = zpUnwrapExpr(token.childs[0]);
+            let mult = zpUnwrapExpr(token.childs[1]);
+            if (mult.type === "cast_byte" && mult.childs.length === 1) {
+                mult = zpUnwrapExpr(mult.childs[0]);
+            }
+            if (shl.type === "shl" && shl.childs.length === 2
+                && zpConstantLiteral(shl.childs[1]) === 1
+                && mult.type === "mult" && mult.childs.length === 2) {
+                const constSide = zpConstantLiteral(mult.childs[0]) !== undefined ? 0 : 1;
+                const constant = zpConstantLiteral(mult.childs[constSide]);
+                let shr = zpUnwrapExpr(mult.childs[1 - constSide]);
+                if (shr.type === "cast_number" && shr.childs.length === 1) {
+                    shr = zpUnwrapExpr(shr.childs[0]);
+                }
+                if (constant !== undefined && shr.type === "shr"
+                    && shr.childs.length === 2
+                    && zpConstantLiteral(shr.childs[1]) === 7
+                    && zpIsPureExpr(shl.childs[0])
+                    && sameShape(shl.childs[0], shr.childs[0])) {
+                    const base = compileByteExprToAccumulator(shl.childs[0]);
+                    if (base !== undefined) {
+                        const id = zpLabelIndex++;
+                        return [
+                            ...base,
+                            `; zp: xtime carry-conditional bxor #${constant & 255}, ASL/BCC/EOR`,
+                            "ASL",
+                            `BCC zp_xtime_done_${id}`,
+                            `EOR #${constant & 255}`,
+                            `zp_xtime_done_${id}:`,
+                        ];
+                    }
+                }
+            }
+        }
         const left = compileByteExprToAccumulator(token.childs[0]);
         if (left === undefined) return undefined;
         const rightVar = zpScalarVariable(token.childs[1]);
