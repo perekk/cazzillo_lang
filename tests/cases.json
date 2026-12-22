@@ -1247,5 +1247,33 @@
     "source": "examples/167_C64_heap_above_a000.cazz",
     "zpRegisters": false,
     "expectScreen": ["255", "1254", "256", "2255", "20352", "255", "3", "256", "0", "255", "40000", "17", "99", "231", "4660", "65000", "DONE"]
+    },
+  {
+    "name": "bench-cbench-crc8",
+    "source": "examples/168_C64_cbench_crc8.cazz",
+    "benchmark": true,
+    "expectScreen": ["162"]
+  },
+  {
+    "name": "bench-cbench-crc16",
+    "source": "examples/169_C64_cbench_crc16.cazz",
+    "benchmark": true,
+    "expectScreen": ["65488"]
+  },
+  {
+    "name": "bench-cbench-sieve",
+    "source": "examples/170_C64_cbench_sieve.cazz",
+    "benchmark": true,
+    "expectScreen": ["1900"],
+    "limitCycles": 300000000,
+    "timeoutSeconds": 180
+  },
+  {
+    "name": "bench-cbench-sieve-bit",
+    "source": "examples/171_C64_cbench_sieve_bit.cazz",
+    "benchmark": true,
+    "expectScreen": ["3432"],
+    "limitCycles": 600000000,
+    "timeoutSeconds": 300
   }
 ]
