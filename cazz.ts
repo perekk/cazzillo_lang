@@ -20479,19 +20479,25 @@ function prepareZpFunctionCalls(ast: Token): void {
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     };
     const siteZpCompiled = (site: InlineCallSite): boolean => {
-        // A call inside a record field initializer compiles
-        // classic through the function slot, whatever the
-        // inline/reachability proof says: record construction
-        // has no zp form. Declaring such a callee classic-dead
-        // left the slot unwritten (rnd inside new Entity in
-        // entities_in_progress jumped through it to READY;
-        // a constant stub rnd still proved inline+reachable,
-        // so this check must precede that shortcut).
+        // A call inside a record field initializer is a zp
+        // call only when the whole enclosing construction and
+        // statement compile in registers: the climb below
+        // passes through the field definition and the new
+        // expression, and the enclosing statement shape
+        // decides (struct assignment, change on an array of
+        // structs, a call argument, a final expression).
+        // Declaring such a callee classic-dead without that
+        // proof left the function slot unwritten (rnd inside
+        // new Entity in entities_in_progress jumped through
+        // it to READY), so no shortcut may skip the climb
+        // for a record site.
+        let inRecord = false;
         for (let parent = site.token.parent; parent !== undefined;
             parent = parent.parent) {
-            if (parent.type === "record") return false;
+            if (parent.type === "record") inRecord = true;
         }
-        if (zpInlineSites.has(site.token) && siteZpReachable(site)) return true;
+        if (!inRecord && zpInlineSites.has(site.token)
+            && siteZpReachable(site)) return true;
         if (!zpInlineSites.has(site.token)
             && zpFunctionCall(site.token) === undefined) return false;
         let child = site.token;
@@ -20536,8 +20542,15 @@ function prepareZpFunctionCalls(ast: Token): void {
                     return !hasDefinition
                         && conditionFitsZp(parent.childs[0]);
                 }
+                case "record":
+                case "new":
+                    continue;
                 case "set_word":
                 case "lit_word": {
+                    // A record field definition is not an
+                    // assignment statement: keep climbing to
+                    // the construction's enclosing statement.
+                    if (parent.parent?.type === "record") continue;
                     if (parent.childs.length !== 1) return false;
                     if (zpStatementZpCompilable(parent)) return true;
                     // Pair and struct assignments take the
@@ -20599,7 +20612,6 @@ function prepareZpFunctionCalls(ast: Token): void {
                 case "array_block":
                 case "word_block":
                 case "struct":
-                case "record":
                 case "asm":
                     return false;
                 default:
@@ -20806,9 +20818,43 @@ function zpPairExprRegistersNeeded(ast: Token): number | undefined {
     return undefined;
 }
 
+// Registers needed for one record field initializer, by the
+// field's declared type: scalar/Long/pair/struct expressions
+// each through their own register path, a nested new through
+// this same proof recursively.
+function zpRecordFieldRegistersNeeded(type: ValueType, expr: Token): number | undefined {
+    if (!areTypesEqual(type, getReturnTypeOfAWord(expr))) return undefined;
+    if (zpIsPairType(type)) return zpPairExprRegistersNeeded(expr);
+    if (zpIsStructType(type)) return zpStructExprRegistersNeeded(expr);
+    if (type === "long") return zpLongRegistersNeeded(expr);
+    if (type === "number" || type === "byte" || type === "bool") {
+        return zpExprRegistersNeeded(expr);
+    }
+    return undefined;
+}
+
+// The struct definition and record token of a new expression,
+// when the shape is the ordinary constructor form.
+function zpRecordDefinition(ast: Token):
+    { structDef: VarDefinitionStruct, record: Token } | undefined {
+    const token = zpUnwrapExpr(ast);
+    if (token.type !== "new" || token.childs.length !== 2) return undefined;
+    const record = token.childs[1];
+    if (record.type !== "record" || !zpIsStructType(token.out)) return undefined;
+    const structDef = getWordDefinition(token.context, (token.out as UserType)[1]);
+    if (structDef?.type !== "struct") return undefined;
+    return { structDef, record };
+}
+
 // Registers needed for a struct expression, the record address
 // landing in one register: a struct variable, a call returning a
-// struct, or a struct-typed field of another struct expression.
+// struct, a struct-typed field of another struct expression, or
+// a new record whose every field initializer is register
+// supported (all-or-nothing: one unsupported field keeps the
+// whole construction classic, with its classic diagnostics).
+// Field values evaluate at the destination register itself --
+// the record base waits on the hardware stack meanwhile -- so
+// the need is the widest field, not one plus the widest.
 function zpStructExprRegistersNeeded(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpStructExprRegistersNeeded(ast.childs[0]);
@@ -20819,6 +20865,22 @@ function zpStructExprRegistersNeeded(ast: Token): number | undefined {
         const field = zpStructField(ast);
         if (field === undefined || !zpIsStructType(field.type)) return undefined;
         return zpStructExprRegistersNeeded(ast.childs[0]);
+    }
+    const record = zpRecordDefinition(ast);
+    if (record !== undefined) {
+        let needed = 1;
+        for (const child of record.record.childs) {
+            const component = record.structDef.elements
+                .find(element => element.name === child.txt);
+            if (component === undefined || child.childs.length !== 1) {
+                return undefined;
+            }
+            const fieldNeeded = zpRecordFieldRegistersNeeded(
+                component.def.out, child.childs[0]);
+            if (fieldNeeded === undefined) return undefined;
+            needed = Math.max(needed, fieldNeeded);
+        }
+        return needed;
     }
     const call = zpFunctionCall(ast);
     if (call !== undefined && call.resultIsStruct) {
@@ -21951,6 +22013,10 @@ function compileStructExprToZpRegister(ast: Token, reg: number): Assembly {
             `STA R${reg}+1`,
         ];
     }
+    const record = zpRecordDefinition(ast);
+    if (record !== undefined) {
+        return compileRecordZpRegister(ast, record, reg);
+    }
     const call = zpFunctionCall(ast);
     if (call !== undefined && call.resultIsStruct) {
         return compileZpCall(ast, call, reg);
@@ -21958,6 +22024,107 @@ function compileStructExprToZpRegister(ast: Token, reg: number): Assembly {
     // Unreachable when zpStructExprRegistersNeeded accepted the
     // expression; keep a loud marker instead of silent bad code.
     return [`; zp: unsupported struct expression ${ast.txt}`];
+}
+
+// Record construction in registers, mirroring the classic
+// record layout exactly: parent-context byte on CTX_SP16,
+// HEAPADD = HEAPTOP as the field cursor, HEAPTOP advanced by
+// the whole struct size before any field evaluates (nested
+// allocations cannot overlap the record), fields in declaration
+// order, missing fields zero-filled, cursor advancing so
+// fields past offset 255 work. The record base waits on the
+// hardware stack while each field evaluates at R<reg> itself;
+// HEAPADD is saved/restored around every field evaluation
+// because a nested construction or call overwrites it. Field
+// bytes store straight from the registers: one byte scalar,
+// two number/struct address, four pair (address then length)
+// or Long little-endian -- the classic heap layout.
+function compileRecordZpRegister(
+    ast: Token,
+    record: { structDef: VarDefinitionStruct, record: Token },
+    reg: number,
+): Assembly {
+    const token = zpUnwrapExpr(ast);
+    const context = record.record.context!;
+    const structSize = sizeOfValueType(context, token.out!, "c64", true);
+    const asm: Assembly = [`; zp: new ${(token.out as UserType)[1]} record into R${reg}`];
+    if (context.parent !== undefined) {
+        const sizeOfParentContext = sizeOfContextWithMetadata(context.parent, "c64");
+        asm.push("; this is a record, one byte for the parent context");
+        if (sizeOfParentContext > 0) {
+            asm.push(
+                "LDA CTX_SP16", "TAY", "CLC",
+                `ADC #${sizeOfParentContext}`,
+                `STA ${CTX_PAGE * 256},Y`,
+                "DEY", "STY CTX_SP16",
+            );
+        } else {
+            asm.push(
+                "LDY CTX_SP16", "LDA #0",
+                `STA ${CTX_PAGE * 256},Y`,
+                "DEY", "STY CTX_SP16",
+            );
+        }
+    }
+    asm.push(
+        "LDA HEAPTOP", "STA HEAPADD", `STA R${reg}`, "CLC",
+        `ADC #<${structSize}`, "STA HEAPTOP",
+        "LDA HEAPTOP + 1", "STA HEAPADD + 1", `STA R${reg}+1`,
+        `ADC #>${structSize}`, "STA HEAPTOP + 1",
+        `LDA R${reg}`, "PHA", `LDA R${reg}+1`, "PHA",
+    );
+    const advanceCursor = (size: number): Assembly => size === 1
+        ? ["INC HEAPADD", `BNE zp_record_cursor_${zpLabelIndex}`,
+            "INC HEAPADD+1", `zp_record_cursor_${zpLabelIndex++}:`]
+        : [
+            "LDA HEAPADD", "CLC", `ADC #${size}`, "STA HEAPADD",
+            "LDA HEAPADD + 1", "ADC #0", "STA HEAPADD + 1",
+        ];
+    for (const component of record.structDef.elements) {
+        const type = component.def.out;
+        const size = zpIsStructType(type) ? 2
+            : sizeOfValueType(context, type, "c64");
+        const child = record.record.childs
+            .find(candidate => candidate.txt === component.name);
+        if (child === undefined) {
+            asm.push("LDY #0", "LDA #0");
+            for (let i = 0; i < size; i++) {
+                if (i > 0) asm.push("INY");
+                asm.push("STA (HEAPADD),Y");
+            }
+            asm.push(...advanceCursor(size));
+            continue;
+        }
+        const expr = child.childs[0];
+        asm.push(
+            `; zp: record field ${component.name}`,
+            "LDA HEAPADD", "PHA", "LDA HEAPADD + 1", "PHA",
+        );
+        if (zpIsPairType(type)) {
+            asm.push(...compilePairExprToZpRegisters(expr, reg));
+        } else if (zpIsStructType(type)) {
+            asm.push(...compileStructExprToZpRegister(expr, reg));
+        } else if (type === "long") {
+            asm.push(...compileLongExpr(expr, reg));
+        } else {
+            asm.push(...compileExprToZpRegister(expr, reg));
+        }
+        asm.push("PLA", "STA HEAPADD + 1", "PLA", "STA HEAPADD", "LDY #0");
+        const bytes = size === 1 ? [`R${reg}`]
+            : size === 2 ? [`R${reg}`, `R${reg}+1`]
+            : [`R${reg}`, `R${reg}+1`, `R${reg + 1}`, `R${reg + 1}+1`];
+        bytes.forEach((byte, i) => {
+            if (i > 0) asm.push("INY");
+            asm.push(`LDA ${byte}`, "STA (HEAPADD),Y");
+        });
+        asm.push(...advanceCursor(size));
+    }
+    asm.push(
+        "PLA", `STA R${reg}+1`, "PLA", `STA R${reg}`,
+        "; this is a record, release one byte on the stack",
+        "INC CTX_SP16",
+    );
+    return asm;
 }
 
 // Evaluate a string/array pair expression into R<reg> (address)

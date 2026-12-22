@@ -313,6 +313,10 @@ an array element the bracket form writes: `[bag -> inner] -> x: 3`,
 `[pts at i] -> x: 3`. There is no structural equality:
 comparing two structs with `=` is a compile error. Example
 `177_C64_struct_dense.cazz` exercises all of this in one file.
+In the zp backend a `new` record whose field initializers are
+register-supported constructs in registers too — field calls
+included — with the classic heap layout; one unsupported field
+keeps the whole construction on the classic path.
 A struct must declare at least one field: an empty struct is a
 compile error. Array elements are not initialized at creation, for
 every element type: an element that was never written holds
