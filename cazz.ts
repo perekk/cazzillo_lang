@@ -630,6 +630,12 @@ type Token = {
     // simulator skip the initializer store entirely
     // (see analyzeDeadInits).
     deadInit?: boolean,
+    // Marks a mix capture assignment in the carry-shift
+    // idiom whose variable is read nowhere but the fused
+    // condition: the store is skipped at code generation
+    // when the pattern matches there (see
+    // zpMarkDeadMixStores).
+    deadStore?: boolean,
 };
 
 type VarDefinitionBase = {
@@ -20230,6 +20236,8 @@ function prepareZpFunctionCalls(ast: Token): void {
         if (!sites.every(siteZpCompiled)) continue;
         zpClassicEntryDeadSignatures.add(signature);
     }
+
+    zpMarkDeadMixStores(ast);
 }
 
 type ZpFunctionCall = {
@@ -26745,23 +26753,237 @@ function zpCmpSwapAsm(plan: ZpCmpSwap): Assembly {
     ];
 }
 
-// A statement block containing a compare-swap pattern: the
-// three pattern statements compile to the idiom, everything
-// else through the normal machinery. Blocks without a pattern
-// keep the generic compilation untouched.
+// The CRC inner-loop idiom as three statements:
+//   mix: crc band 128        (or 32768 for a Number)
+//   crc: crc shl 1
+//   if mix = 128 [crc: crc bxor 29]
+// The carry out of the shift is exactly the bit mix
+// captured, so the compare against mix is redundant:
+// ASL/ROL leaves it in carry and BCC skips the xor.
+// mix itself is still stored by its own statement,
+// compiled normally before the fused pair, so a later
+// read of mix sees the same value as before; only the
+// materialised compare (load, compare, branch, jump)
+// goes away. The mask must be the top bit of the slot
+// width and the shift exactly one, or carry would hold
+// a different bit than mix captured.
+type ZpCarryShift = { address: number, size: number, poly: number };
+
+function zpCarryShiftPlan(
+    statements: Token[], i: number,
+): ZpCarryShift | undefined {
+    if (i + 2 >= statements.length) return undefined;
+    const unwrapCast = (token: Token): Token => {
+        let unwrapped = zpUnwrapExpr(token);
+        while ((unwrapped.type === "cast_byte"
+            || unwrapped.type === "cast_number")
+            && unwrapped.childs.length === 1) {
+            unwrapped = zpUnwrapExpr(unwrapped.childs[0]);
+        }
+        return unwrapped;
+    };
+    const mixAssign = statements[i];
+    const shiftAssign = statements[i + 1];
+    const ifStatement = statements[i + 2];
+    if (mixAssign.type !== "set_word" || mixAssign.childs.length !== 1
+        || shiftAssign.type !== "set_word"
+        || shiftAssign.childs.length !== 1
+        || ifStatement.type !== "if"
+        || ifStatement.childs.length !== 2) return undefined;
+    const crcVar = zpScalarVariable(shiftAssign);
+    const crcDef = zpValueDef(shiftAssign);
+    const mixDef = zpValueDef(mixAssign);
+    if (crcVar === undefined || crcDef === undefined
+        || mixDef === undefined || mixDef === crcDef) return undefined;
+    if (crcVar.size !== 1 && crcVar.size !== 2) return undefined;
+    if (crcVar.address + crcVar.size > 256) return undefined;
+    if (zpXIndex !== undefined
+        && zpXIndex.address === crcVar.address) return undefined;
+    const mask = crcVar.size === 1 ? 128 : 32768;
+    const isCrcRead = (token: Token): boolean => {
+        const unwrapped = unwrapCast(token);
+        return unwrapped.type === "word"
+            && unwrapped.childs.length === 0
+            && zpValueDef(unwrapped) === crcDef;
+    };
+    const band = unwrapCast(mixAssign.childs[0]);
+    if (band.type !== "band" || band.childs.length !== 2
+        || !isCrcRead(band.childs[0])
+        || zpConstantLiteral(band.childs[1]) !== mask) return undefined;
+    const shl = unwrapCast(shiftAssign.childs[0]);
+    if (shl.type !== "shl" || shl.childs.length !== 2
+        || !isCrcRead(shl.childs[0])
+        || zpConstantLiteral(shl.childs[1]) !== 1) return undefined;
+    const condition = zpUnwrapExpr(ifStatement.childs[0]);
+    if (condition.childs.length !== 2) return undefined;
+    const condLeft = zpUnwrapExpr(condition.childs[0]);
+    const condRight = zpConstantLiteral(condition.childs[1]);
+    const mixRead = condLeft.type === "word"
+        && condLeft.childs.length === 0
+        && zpValueDef(condLeft) === mixDef;
+    if (!mixRead) return undefined;
+    const bitSet = (condition.type === "eq" && condRight === mask)
+        || (condition.type === "gt" && condRight === 0);
+    if (!bitSet) return undefined;
+    const body = ifStatement.childs[1];
+    const bodyStatements = body.type === "block" ? body.childs : [body];
+    if (bodyStatements.length !== 1) return undefined;
+    const xorAssign = bodyStatements[0];
+    if (xorAssign.type !== "set_word"
+        || xorAssign.childs.length !== 1
+        || zpValueDef(xorAssign) !== crcDef) return undefined;
+    const bxor = unwrapCast(xorAssign.childs[0]);
+    if (bxor.type !== "bxor" || bxor.childs.length !== 2
+        || !isCrcRead(bxor.childs[0])) return undefined;
+    const poly = zpConstantLiteral(bxor.childs[1]);
+    if (poly === undefined) return undefined;
+    return { address: crcVar.address, size: crcVar.size, poly };
+}
+
+function zpCarryShiftAsm(plan: ZpCarryShift): Assembly {
+    const done = `zp_carry_shift_${zpLabelIndex++}`;
+    const a = plan.address;
+    if (plan.size === 1) {
+        return [
+            `; zp-registers: shift-and-xor on carry at ${a}, the captured top bit is the shift carry, no compare against mix`,
+            `ASL ${a}`,
+            `BCC ${done}`,
+            `LDA ${a}`,
+            `EOR #${plan.poly & 255}`,
+            `STA ${a}`,
+            `${done}:`,
+        ];
+    }
+    return [
+        `; zp-registers: shift-and-xor on carry at ${a}, the captured top bit is the shift carry, no compare against mix`,
+        `ASL ${a}`,
+        `ROL ${a + 1}`,
+        `BCC ${done}`,
+        `LDA ${a}`,
+        `EOR #${plan.poly & 255}`,
+        `STA ${a}`,
+        `LDA ${a + 1}`,
+        `EOR #${(plan.poly >> 8) & 255}`,
+        `STA ${a + 1}`,
+        `${done}:`,
+    ];
+}
+
+// Stamp mix capture assignments whose variable is read
+// nowhere but the fused carry-shift conditions: the
+// capture store itself is then dead and the block
+// compiler skips it when the pattern matches there (a
+// pattern that fails to match at code generation, for
+// example because the crc slot is the X loop index,
+// compiles the capture normally, stamp or not). Any
+// other read, inc, !addr, quoted or asm mention keeps
+// the store.
+function zpMarkDeadMixStores(ast: Token): void {
+    const captures = new Map<VarDefinitionValue, Token[]>();
+    const conditionReads = new Set<Token>();
+    const collect = (token: Token) => {
+        if (token.simBody || token.type === "word_block") return;
+        if (token.type === "block") {
+            for (let i = 0; i + 2 < token.childs.length; i++) {
+                if (zpCarryShiftPlan(token.childs, i) === undefined) continue;
+                const mixAssign = token.childs[i];
+                const mixDef = zpValueDef(mixAssign);
+                if (mixDef === undefined) continue;
+                if (!captures.has(mixDef)) captures.set(mixDef, []);
+                captures.get(mixDef)!.push(mixAssign);
+                const condition = zpUnwrapExpr(
+                    token.childs[i + 2].childs[0]);
+                conditionReads.add(zpUnwrapExpr(condition.childs[0]));
+                i += 2;
+            }
+        }
+        for (const child of token.childs) collect(child);
+    };
+    collect(ast);
+    if (captures.size === 0) return;
+    const blocked = new Set<VarDefinitionValue>();
+    const scan = (token: Token, parent: Token | undefined, inAsm: boolean) => {
+        if (token.simBody) return;
+        if (token.type === "word_block" || inAsm) {
+            for (const def of captures.keys()) {
+                if (token.txt === def.token.txt
+                    || token.txt.includes("{" + def.token.txt + "}")
+                    || (inAsm && new RegExp(
+                        "\\b" + def.token.txt + "\\b").test(token.txt))) {
+                    blocked.add(def);
+                }
+            }
+            if (token.type === "word_block") return;
+        }
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            if (def !== undefined && captures.has(def)
+                && !conditionReads.has(token)) {
+                blocked.add(def);
+            }
+            return;
+        }
+        if (token.type === "inc" || token.type === "addr") {
+            const child = token.childs[0];
+            const def = child !== undefined ? zpValueDef(child) : undefined;
+            if (def !== undefined && captures.has(def)) blocked.add(def);
+        }
+        for (let i = 0; i < token.childs.length; i++) {
+            if ((token.type === "arrow" || token.type === "set_arrow")
+                && i === 1) continue;
+            if ((token.type === "struct" || token.type === "new")
+                && i === 0) continue;
+            if (token.type === "foreach" && (i === 1 || i === 2)) continue;
+            scan(token.childs[i], token, inAsm || token.type === "asm");
+        }
+    };
+    scan(ast, undefined, false);
+    for (const [def, assigns] of captures) {
+        if (blocked.has(def)) continue;
+        for (const assign of assigns) assign.deadStore = true;
+    }
+}
+
+// A statement block containing a compare-swap or a
+// carry-shift pattern: the pattern statements compile to
+// the idiom, everything else through the normal
+// machinery. Blocks without a pattern keep the generic
+// compilation untouched.
 function compileBlockZpCmpSwap(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "block") return undefined;
     const plans = new Map<number, ZpCmpSwap>();
+    const carryPlans = new Map<number, ZpCarryShift>();
     for (let i = 0; i + 2 < ast.childs.length; i++) {
+        const carry = zpCarryShiftPlan(ast.childs, i);
+        if (carry !== undefined) {
+            carryPlans.set(i, carry);
+            i += 2;
+            continue;
+        }
         const plan = zpCmpSwapPlan(ast.childs, i);
         if (plan !== undefined) {
             plans.set(i, plan);
             i += 2;
         }
     }
-    if (plans.size === 0) return undefined;
+    if (plans.size === 0 && carryPlans.size === 0) return undefined;
     const ret: Assembly = [];
     for (let i = 0; i < ast.childs.length; i++) {
+        const carry = carryPlans.get(i);
+        if (carry !== undefined) {
+            // The mix capture statement compiles normally,
+            // unless mix is read nowhere but the fused
+            // condition and its store is dead; the shift
+            // and the conditional xor fuse either way.
+            if (ast.childs[i].deadStore) {
+                ret.push(`; zp-registers: mix capture store skipped, '${ast.childs[i].txt}' is read only by the fused condition`);
+            } else {
+                ret.push(...compile(vocabulary, ast.childs[i], target));
+            }
+            ret.push(...zpCarryShiftAsm(carry));
+            i += 2;
+            continue;
+        }
         const plan = plans.get(i);
         if (plan !== undefined) {
             ret.push(...zpCmpSwapAsm(plan));

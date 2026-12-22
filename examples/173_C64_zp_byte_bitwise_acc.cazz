@@ -105,4 +105,33 @@ prin " "
 prin deadf !n
 prin " "
 print acc2
+; carry-shift idiom: mix captures the top bit, the shift
+; leaves it in carry, the conditional xor branches on it;
+; mixb/mixn are read after the loop, so their capture
+; stores stay and read back the last captured bit
+'crcb 200 !<
+'mixb 0 !<
+'n2 0
+while n2 < 8 [
+  mixb: crcb band 128 !<
+  crcb: crcb shl 1 !<
+  if mixb = 128 !< [crcb: crcb bxor 29 !<]
+  inc n2
+]
+prin crcb !n
+prin " "
+prin mixb !n
+prin " "
+'crcn 4660
+'mixn 0
+'n3 0
+while n3 < 8 [
+  mixn: crcn band 32768
+  crcn: crcn shl 1
+  if mixn = 32768 [crcn: crcn bxor 4129]
+  inc n3
+]
+prin crcn
+prin " "
+print mixn
 print "DONE"
