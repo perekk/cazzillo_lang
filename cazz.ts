@@ -20692,6 +20692,26 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
         const directIndex = zpIsByteExpr(ast.childs[1])
             ? zpDirectScalar(ast.childs[1]) : undefined;
         const indexInX = zpIsXIndex(ast.childs[1]);
+        // A computed byte index (base + 1, i band 7, ...) that
+        // evaluates into the accumulator transfers straight to
+        // Y through a cached base, instead of materialising in
+        // R<reg> with load/add/store per access. Only a cached
+        // base qualifies: loading TOS would clobber A.
+        if (array.elementSize === 1 && directIndex === undefined && !indexInX) {
+            const pointer = zpCachedBasePointer(array);
+            const indexAccumulator = pointer !== "TOS"
+                ? compileByteExprToAccumulator(ast.childs[1]) : undefined;
+            if (indexAccumulator !== undefined) {
+                return [
+                    `; zp: ${ast.childs[0].txt} at computed byte index, element size 1, LDA (${pointer}),Y`,
+                    ...indexAccumulator,
+                    "TAY",
+                    `LDA (${pointer}),Y`,
+                    `STA ${destLow}`,
+                    ...(needHigh ? ["LDA #0", `STA ${destHigh}`] : []),
+                ];
+            }
+        }
         const base = zpByteIndexBaseAsm(reg, array, directIndex?.address, indexInX, ast.childs[1]);
         const load = (pointer: string): Assembly => [
             `LDA (${pointer}),Y`,
@@ -24706,6 +24726,25 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
                     `; zp-registers: change ${ast.childs[0].txt} element at byte index, value in accumulator, STA (${pointer}),Y, no 16-bit stack`,
                     ...accumulator,
                     ...zpByteIndexBaseAsm(1, array, directIndex.address).asm,
+                    `STA (${pointer}),Y`,
+                ];
+            }
+        }
+        // Computed byte index through a cached base: the value
+        // evaluates into R0 (or stores straight from its slot),
+        // the index into the accumulator and across to Y.
+        if (array.elementSize === 1 && directIndex === undefined && !indexInX
+            && pointer !== "TOS") {
+            const indexAccumulator = compileByteExprToAccumulator(ast.childs[1]);
+            if (indexAccumulator !== undefined) {
+                const useDirectValue = directValue !== undefined
+                    && zpIsPureExpr(ast.childs[1]);
+                return [
+                    `; zp-registers: change ${ast.childs[0].txt} element at computed byte index, STA (${pointer}),Y, no 16-bit stack`,
+                    ...(useDirectValue ? [] : compileExprToZpRegister(ast.childs[2], 0, false)),
+                    ...indexAccumulator,
+                    "TAY",
+                    useDirectValue ? `LDA ${directValue!.address}` : "LDA R0",
                     `STA (${pointer}),Y`,
                 ];
             }
