@@ -22590,7 +22590,25 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         const indexInX = zpIsXIndex(token.childs[1]);
         const literalIndex = zpConstantLiteral(token.childs[1]);
         const pointer = zpCachedBasePointer(array);
-        if (directIndex === undefined && literalIndex === undefined && !indexInX) return undefined;
+        if (directIndex === undefined && literalIndex === undefined && !indexInX) {
+            // Table lookup by a computed byte index, the
+            // sbox at [state at k] shape: the index evaluates
+            // into the accumulator, transfers to Y, and the
+            // element loads through the cached base. Only a
+            // cached base qualifies: loading TOS would clobber
+            // the index in A. The index form may itself read
+            // through a cached pointer; it is fully consumed
+            // into A before TAY.
+            if (pointer === "TOS") return undefined;
+            const indexAccumulator = compileByteExprToAccumulator(token.childs[1]);
+            if (indexAccumulator === undefined) return undefined;
+            return [
+                `; zp: ${token.childs[0].txt} at computed byte index into accumulator, LDA (${pointer}),Y`,
+                ...indexAccumulator,
+                "TAY",
+                `LDA (${pointer}),Y`,
+            ];
+        }
         return [
             `; zp: ${token.childs[0].txt} at byte index into accumulator, LDA (${pointer}),Y`,
             ...zpByteIndexBaseAsm(0, array, directIndex?.address, indexInX).asm,
@@ -22635,9 +22653,55 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         const operand = rightVar !== undefined && rightVar.size === 1 && !zpIsXIndex(token.childs[1])
             ? `${rightVar.address}`
             : rightLiteral !== undefined ? `#${rightLiteral & 255}` : undefined;
-        if (operand === undefined) return undefined;
         const op = token.type === "band" ? "AND" : token.type === "bor" ? "ORA" : "EOR";
-        return [...left, `${op} ${operand}`];
+        if (operand !== undefined) return [...left, `${op} ${operand}`];
+        // Right operand is a byte array element through a
+        // sequential, derived or cached base: AND/ORA/EOR
+        // (base),Y directly, Y set from the index after the
+        // left operand is in A (the plus/minus form below).
+        // The AddRoundKey shape state bxor roundkey is this.
+        const right = zpUnwrapExpr(token.childs[1]);
+        if (right.type === "at" && right.childs.length === 2) {
+            const array = zpArrayVariable(right.childs[0]);
+            if (array !== undefined && array.elementSize === 1) {
+                // A sequential access is already proven by its
+                // plan whatever the index type (base + k with a
+                // number base); the cached/derived forms below
+                // still need a byte index for Y.
+                const seqAccess = zpSeqArrayAccess(right);
+                if (seqAccess !== undefined) {
+                    if (zpSeqAbsoluteY && seqAccess.seq.staticLabel !== undefined) {
+                        return [
+                            ...left,
+                            `${op} ${seqAccess.seq.staticLabel}+${seqAccess.offset},Y`,
+                        ];
+                    }
+                    return [
+                        ...left,
+                        `LDY #${seqAccess.offset}`,
+                        `${op} (${seqAccess.seq.pointer}),Y`,
+                    ];
+                }
+                if (zpIsByteExpr(right.childs[1])) {
+                    const derived = zpDerivedIndex(right, array);
+                    const pointer = derived?.pointer ?? zpCachedBasePointer(array);
+                    if (pointer !== "TOS") {
+                        const indexToken = derived?.expr ?? right.childs[1];
+                        const directIndex = zpDirectScalar(indexToken);
+                        const literalIndex = zpConstantLiteral(indexToken);
+                        if (directIndex !== undefined || literalIndex !== undefined) {
+                            return [
+                                ...left,
+                                directIndex !== undefined
+                                    ? `LDY ${directIndex.address}` : `LDY #${literalIndex! & 255}`,
+                                `${op} (${pointer}),Y`,
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+        return undefined;
     }
     if (token.type === "bnot" && token.out === "byte" && token.childs.length === 1) {
         const left = compileByteExprToAccumulator(token.childs[0]);
