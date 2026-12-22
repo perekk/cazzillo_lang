@@ -1,0 +1,46 @@
+; Zero-page register backend: bitwise operations work byte
+; by byte, so a literal byte that is the identity (band 255,
+; bor/bxor 0) emits nothing and an annihilator (band 0,
+; bor 255) is a plain load; a byte operand widened to number
+; clears or keeps the high byte accordingly. Shifts by 7 at
+; byte width and by 15 at number width keep only the far
+; bit and go through the carry. Same output classic and
+; --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/175_C64_zp_bitwise_bytes.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+'n 4660
+'m 48879
+'b 200 !<
+'c 1 !<
+
+print n band 32768
+print m band 32768
+print n band 255
+print n band 65280
+print n bor 255
+print n bor 65280
+print n bxor 255
+print 255 bor n
+print 0 band n
+print n band b
+print n bor b
+print n bxor b
+n: n band 32768
+print n
+n: 4660
+n: n bor 65280
+print n
+
+print m shr 15
+print n shr 15
+print c shl 15
+print b shl 15
+print b shr 7
+print c shr 7
+print c shl 7
+print b shl 7
+b: b shr 7
+print b
+print "DONE"

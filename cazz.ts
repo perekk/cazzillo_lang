@@ -16964,6 +16964,12 @@ function zpPow2DivisorShift(ast: Token): number | undefined {
 // the 16-bit pair. Shift 8 or more just moves the high byte down.
 function zpShiftRightAsm(reg: number, shift: number): Assembly {
     if (shift === 0) return [];
+    if (shift === 15) {
+        // Only bit 15 survives, into bit 0: through the carry
+        // instead of seven accumulator shifts.
+        return [`LDA R${reg}+1`, "ASL", "LDA #0", "ROL",
+            `STA R${reg}`, "LDA #0", `STA R${reg}+1`];
+    }
     if (shift === 8) {
         return [`LDA R${reg}+1`, `STA R${reg}`, "LDA #0", `STA R${reg}+1`];
     }
@@ -17467,6 +17473,12 @@ function zpDivModCseUnregister(plans: ZpDivModCsePlan[]): void {
 function zpShiftLeftAsm(reg: number, shift: number): Assembly {
     if (shift === 0) return [];
     if (shift >= 16) return ["LDA #0", `STA R${reg}`, `STA R${reg}+1`];
+    if (shift === 15) {
+        // Only bit 0 survives, into bit 15: through the carry
+        // instead of seven accumulator shifts.
+        return [`LDA R${reg}`, "LSR", "LDA #0", "ROR",
+            `STA R${reg}+1`, "LDA #0", `STA R${reg}`];
+    }
     if (shift >= 8) {
         const asm: Assembly = [`LDA R${reg}`];
         for (let i = 8; i < shift; i++) asm.push("ASL");
@@ -19680,15 +19692,28 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
         const rightLiteral = zpConstantLiteral(ast.childs[1]);
         const leftLiteral = zpConstantLiteral(ast.childs[0]);
         const direct = zpDirectScalar(ast.childs[1]);
-        // A literal that is the identity on the low byte (band
-        // 255, bor/bxor 0) needs no low-byte operation at all;
-        // the high byte still takes its literal operation when
-        // wanted (band 255 clears it).
-        const lowIdentityOf = (literal: number | undefined) => literal !== undefined
-            && (ast.type === "band"
-                ? (literal & 255) === 255
-                : (literal & 255) === 0);
-        const lowIdentity = lowIdentityOf(rightLiteral);
+        // Per byte, a literal operand that is the identity
+        // (band 255, bor/bxor 0) needs no operation at all,
+        // and an annihilator (band 0, bor 255) is a plain
+        // load of the result byte. A byte direct operand
+        // widened to number has a literal zero high byte, so
+        // the same rules clear or keep the result high byte.
+        const byteOpAsm = (target: string, operand: string,
+            literalByte: number | undefined): Assembly => {
+            if (literalByte !== undefined) {
+                const identity = ast.type === "band"
+                    ? literalByte === 255 : literalByte === 0;
+                if (identity) return [];
+                const annihilator = ast.type === "band"
+                    ? literalByte === 0
+                    : ast.type === "bor" && literalByte === 255;
+                if (annihilator) {
+                    return [`LDA #${ast.type === "bor" ? 255 : 0}`,
+                        `STA ${target}`];
+                }
+            }
+            return [`LDA ${target}`, `${op} ${operand}`, `STA ${target}`];
+        };
         // Right operand [x shr 8] for a number variable x: the
         // value is x's high byte with a zero high byte, so the
         // operation reads that byte straight from x's slot
@@ -19718,23 +19743,30 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
             const hi = rightLiteral !== undefined
                 ? `#${(rightLiteral >> 8) & 255}`
                 : direct!.size === 2 ? `${direct!.address + 1}` : "#0";
+            const loLiteral = rightLiteral !== undefined
+                ? rightLiteral & 255 : undefined;
+            const hiLiteral = rightLiteral !== undefined
+                ? (rightLiteral >> 8) & 255
+                : direct!.size === 2 ? undefined : 0;
             return [
                 ...compileExprToZpRegister(ast.childs[0], reg, needHigh && !byteOut),
-                `; zp: R${reg} ${ast.txt} ${rightLiteral !== undefined ? rightLiteral : `zp ${direct!.address}`} into R${reg}${byteOut ? ", wrap modulo 256" : ""}${lowIdentity ? ", low byte identity" : ""}`,
-                ...(lowIdentity ? [] : [`LDA R${reg}`, `${op} ${lo}`, `STA R${reg}`]),
+                `; zp: R${reg} ${ast.txt} ${rightLiteral !== undefined ? rightLiteral : `zp ${direct!.address}`} into R${reg}${byteOut ? ", wrap modulo 256" : ""}`,
+                ...byteOpAsm(`R${reg}`, lo, loLiteral),
                 ...(byteOut
                     ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
-                    : needHigh ? [`LDA R${reg}+1`, `${op} ${hi}`, `STA R${reg}+1`] : []),
+                    : needHigh ? byteOpAsm(`R${reg}+1`, hi, hiLiteral) : []),
             ];
         }
         if (leftLiteral !== undefined) {
             return [
                 ...compileExprToZpRegister(ast.childs[1], reg, needHigh && !byteOut),
-                `; zp: ${leftLiteral} ${ast.txt} R${reg} into R${reg}${byteOut ? ", wrap modulo 256" : ""}${lowIdentityOf(leftLiteral) ? ", low byte identity" : ""}`,
-                ...(lowIdentityOf(leftLiteral) ? [] : [`LDA R${reg}`, `${op} #${leftLiteral & 255}`, `STA R${reg}`]),
+                `; zp: ${leftLiteral} ${ast.txt} R${reg} into R${reg}${byteOut ? ", wrap modulo 256" : ""}`,
+                ...byteOpAsm(`R${reg}`, `#${leftLiteral & 255}`, leftLiteral & 255),
                 ...(byteOut
                     ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
-                    : needHigh ? [`LDA R${reg}+1`, `${op} #${(leftLiteral >> 8) & 255}`, `STA R${reg}+1`] : []),
+                    : needHigh ? byteOpAsm(`R${reg}+1`,
+                        `#${(leftLiteral >> 8) & 255}`,
+                        (leftLiteral >> 8) & 255) : []),
             ];
         }
         return [
@@ -19774,7 +19806,14 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
                 ];
             }
             const shiftAsm: Assembly = [];
-            if (byteOut) {
+            if (byteOut && literal === 7) {
+                // Only the far bit survives: through the carry
+                // instead of seven memory shifts.
+                shiftAsm.push(`LDA R${reg}`,
+                    ast.type === "shl" ? "LSR" : "ASL",
+                    "LDA #0", ast.type === "shl" ? "ROR" : "ROL",
+                    `STA R${reg}`);
+            } else if (byteOut) {
                 for (let i = 0; i < literal; i++) {
                     shiftAsm.push(ast.type === "shl" ? `ASL R${reg}` : `LSR R${reg}`);
                 }
@@ -20864,14 +20903,38 @@ function zpSlotDirectSelfAssign(
         } else {
             return undefined;
         }
+        // Per byte, a literal identity (band 255, bor/bxor 0)
+        // needs no operation and an annihilator (band 0,
+        // bor 255) is a plain load, as in the register form;
+        // a byte scalar widened to number has a literal zero
+        // high byte.
+        const byteOpAsm = (byteTarget: number, operand: string,
+            literalByte: number | undefined): Assembly => {
+            if (literalByte !== undefined) {
+                const identity = expr.type === "band"
+                    ? literalByte === 255 : literalByte === 0;
+                if (identity) return [];
+                const annihilator = expr.type === "band"
+                    ? literalByte === 0
+                    : expr.type === "bor" && literalByte === 255;
+                if (annihilator) {
+                    return [`LDA #${expr.type === "bor" ? 255 : 0}`,
+                        `STA ${byteTarget}`];
+                }
+            }
+            return [`LDA ${byteTarget}`, `${op} ${operand}`,
+                `STA ${byteTarget}`];
+        };
+        const loLiteral = literal !== undefined ? literal & 255 : undefined;
+        const hiLiteral = literal !== undefined
+            ? (literal >> 8) & 255
+            : scalar !== undefined && scalar.size === 1 ? 0 : undefined;
         return [
             `; zp-registers: slot-direct ${ast.txt} ${expr.txt} in place at ${target}, no R0 round trip, no 16-bit stack`,
             ...evalAsm,
-            `LDA ${target}`,
-            `${op} ${otherLo}`,
-            `STA ${target}`,
+            ...byteOpAsm(target, otherLo, loLiteral),
             ...(variable.size === 2
-                ? [`LDA ${target + 1}`, `${op} ${otherHi}`, `STA ${target + 1}`]
+                ? byteOpAsm(target + 1, otherHi!, hiLiteral)
                 : []),
         ];
     }
@@ -27245,7 +27308,10 @@ function optimizeAsm(asm: Assembly, target: Target) {
             } else if (mnemonic === "INX" || mnemonic === "DEX") knownZero.X = false;
             else if (mnemonic === "INY" || mnemonic === "DEY") knownZero.Y = false;
             else if (["ADC", "SBC", "AND", "ORA", "EOR", "PLA"].includes(mnemonic)
-                || /^(ASL|LSR|ROL|ROR) A\b/.test(line)) knownZero.A = false;
+                // Accumulator shift/rotate, with or without the
+                // explicit A operand dasm accepts either way; a
+                // memory operand leaves A alone.
+                || /^(ASL|LSR|ROL|ROR)(\s+A)?(\s*;.*)?$/.test(line)) knownZero.A = false;
         }
         lastInstruction = instruction;
         lastInstructionIndex = i;
