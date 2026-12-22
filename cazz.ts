@@ -682,6 +682,14 @@ type FunctionSignature = {
     // the automatic heuristic. Per signature, so overloads
     // may differ.
     inlineDirective?: "inline" | "noinline",
+    // First Word / array Word parameter of a definition
+    // that is neither a macro (quoted-block return) nor
+    // naked/asm: such a definition is a simulator-only
+    // function, since Word has no runtime representation
+    // on a real target. Recorded at definition time so
+    // code generation can name it instead of failing
+    // late inside the body or a word-block argument.
+    wordParam?: { name: string, type: ValueType },
 }
 
 type VarDefinitionFunction = VarDefinitionBase & {
@@ -13995,6 +14003,11 @@ function setFunctionDefinition(token: Token) {
             exit();
         }
     }
+    const wordParamIndex = !isMacro && !naked
+        ? ins.findIndex(t => t instanceof Array
+            && (t[0] === "word"
+                || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word")))
+        : -1;
     const signatureToStore: FunctionSignature = {
         index: 0,
         ins,
@@ -14003,6 +14016,12 @@ function setFunctionDefinition(token: Token) {
         address: -1,
         asmMacro: asmMacroOut !== undefined,
         inlineDirective,
+        wordParam: wordParamIndex >= 0
+            ? {
+                name: refBlock.childs.filter(isParameter)[wordParamIndex]?.txt ?? "?",
+                type: ins[wordParamIndex],
+            }
+            : undefined,
     };
 
     if (presentDefinition !== undefined) {
@@ -31990,6 +32009,26 @@ function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Ass
     return ret;
 }
 
+// A definition with a Word parameter but no quoted-block
+// return is not a macro: it is an ordinary function whose
+// parameter has no runtime representation, so it can only
+// run in the simulator. Name it at the definition/call
+// site instead of failing late on a word block inside.
+function checkWordParamDefinition(ast: Token, target: Target) {
+    if (target === "sim") return;
+    const signature = ast.functionSignature;
+    if (signature?.wordParam === undefined) return;
+    const { name, type } = signature.wordParam;
+    logError(ast.loc,
+        `'${ast.txt}' is not a macro: parameter '${name}' has type ${humanReadableType(type)}, `
+        + `but the definition does not return a quoted block (Word / array Word), `
+        + `so it is an ordinary function and Word has no runtime representation on ${target}. `
+        + `Make it a macro by returning a quoted block '[ ... ], `
+        + `give '${name}' a runtime type (Number, Byte, Long, String, array of those) for a ${target} function, `
+        + `or run it in the simulator, where Word parameters are allowed`);
+    exit();
+}
+
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (hostOnProgress) {
         progressNodesCompiled++;
@@ -32000,6 +32039,10 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
                 nodesTotal: progressNodesTotal,
             });
         }
+    }
+
+    if (ast.type === "lit_word" || ast.type === "word") {
+        checkWordParamDefinition(ast, target);
     }
 
     if (ast.type === "foreach") return compileForeach(vocabulary, ast, target);
