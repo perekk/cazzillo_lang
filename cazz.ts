@@ -410,6 +410,10 @@ type ZpInlineFrame = {
     endLabel: string,
     out: ValueType,
     redirects: Map<VarDefinitionValue, ZpInlineRedirect>,
+    // False when the call site consumes only the low byte of
+    // a byte/bool result: the final expression and early
+    // returns skip materialising the zero high byte.
+    needHigh: boolean,
 };
 let zpInlineStack: ZpInlineFrame[] = [];
 
@@ -20334,7 +20338,7 @@ function zpSingleUseAtSubstitution(bodyChilds: Token[], finalExpr: Token | undef
 // fresh entries. Nested inline expansions push their own
 // frame; recursion never reaches here (unsafe signatures do
 // not inline).
-function compileZpInlineBody(ast: Token, plan: ZpInlinePlan): Assembly {
+function compileZpInlineBody(ast: Token, plan: ZpInlinePlan, needHigh = true): Assembly {
     const endLabel = `ZP_INLINE_END_${zpLabelIndex++}`;
     const paramTokens = plan.body.childs.filter(isParameter).reverse();
     const redirects = new Map<VarDefinitionValue, ZpInlineRedirect>();
@@ -20347,7 +20351,7 @@ function compileZpInlineBody(ast: Token, plan: ZpInlinePlan): Assembly {
         `; zp: inline ${ast.txt} body at call site, result in R0${zpIsPairType(plan.signature.out) || plan.signature.out === "long" ? "/R1" : ""}`,
     ];
     const substitution = zpSingleUseAtSubstitution(plan.body.childs, plan.finalExpr);
-    zpInlineStack.push({ endLabel, out: plan.signature.out, redirects });
+    zpInlineStack.push({ endLabel, out: plan.signature.out, redirects, needHigh });
     // Divmod pairs in the body divide once per expansion. The
     // analysis runs with this expansion's redirects active, so
     // operand addresses are the ones this copy reads; the plan
@@ -20386,7 +20390,7 @@ function compileZpInlineBody(ast: Token, plan: ZpInlinePlan): Assembly {
                 } else if (zpIsStructType(plan.signature.out)) {
                     asm.push(...compileStructExprToZpRegister(plan.finalExpr, 0));
                 } else {
-                    asm.push(...compileExprToZpRegister(plan.finalExpr, 0));
+                    asm.push(...compileExprToZpRegister(plan.finalExpr, 0, needHigh));
                 }
             } finally {
                 if (substitution !== undefined) {
@@ -20939,7 +20943,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
         }
     }
     if (inlinePlan !== undefined) {
-        asm.push(...compileZpInlineBody(ast, inlinePlan));
+        asm.push(...compileZpInlineBody(ast, inlinePlan, needHigh));
     } else {
         asm.push(`JSR ${call.entryLabel}`);
     }
@@ -31124,7 +31128,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
             } else if (zpIsStructType(frame.out)) {
                 ret.push(...compileStructExprToZpRegister(expr, 0));
             } else {
-                ret.push(...compileExprToZpRegister(expr, 0));
+                ret.push(...compileExprToZpRegister(expr, 0, frame.needHigh));
             }
         } else if (expr !== undefined && expr.out !== "void") {
             ret.push(...compile(vocabulary, expr, target));
