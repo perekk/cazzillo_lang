@@ -464,7 +464,7 @@ function verboseLogging(): boolean {
 }
 //const CTX_PAGE = 159; // 9F00 - 9FFF last page of basic
 
-type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print" | "prin" | "emit" | "not" |
+type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "number" | "string" | "word_type" |
@@ -3899,6 +3899,20 @@ function assertChildNumber(token: Token, spec: number | Spec) {
 
 }
 
+// Internal print primitive mode, written only by the core
+// prin/print macros: 0 compact with labels, 1 compact values,
+// 2 vertical with labels, 3 vertical values. The mode is a
+// literal second child and is never compiled as a value.
+function printModeOf(token: Token): number {
+    const mode = token.childs[1];
+    const value = mode?.type === "literal" ? Number(mode.txt) : NaN;
+    if (!Number.isInteger(value) || value < 0 || value > 3) {
+        logError(token.loc, `'__prin' mode must be a literal from 0 to 3`);
+        exit();
+    }
+    return value;
+}
+
 function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target): Assembly {
 
     if (target === "c64") {
@@ -4857,9 +4871,9 @@ function createVocabulary(): Vocabulary {
             out: () => "void",
             generateAsm: () => [],
         },
-        "print": {
-            txt: "print",
-            expectedArity: 1,
+        "__prin": {
+            txt: "__prin",
+            expectedArity: 2,
             expectedArityOut: 0,
             grabFromStack: false,
             position: "prefix",
@@ -4871,18 +4885,17 @@ function createVocabulary(): Vocabulary {
                     logError(token.loc, `cannot determine the type of '${token.txt}'`);
                     exit();
                 }
-                return [valueType];
+                return [valueType, "number"];
             },
             out: () => "void",
+            generateChildPreludeAsm: (_token, childIndex, _target) =>
+                childIndex === 1 ? undefined : [],
+            simPreludeChild: (_simEnv, _token, childIndex) => childIndex !== 1,
             sim: (simEnv, token) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (typeof valueType === "string") {
-                    simPrintTopOfStack(simEnv, valueType, true);
-                    return;
-                }
-
-                if (valueType[0] === "word") {
-                    simPrintTopOfStack(simEnv, valueType, true);
+                const newLine = printModeOf(token) >= 2;
+                if (typeof valueType === "string" || valueType[0] === "word") {
+                    simPrintTopOfStack(simEnv, valueType, newLine);
                     return;
                 }
                 if (valueType[0] === "array") {
@@ -4893,13 +4906,12 @@ function createVocabulary(): Vocabulary {
                     logError(token.loc, `'${token.txt}' is an address, can't print address yet`);
                     exit();
                 }
-
-                const structName = valueType[1];
-                simPrintStruct(simEnv, token, structName, true);
+                simPrintStruct(simEnv, token, valueType[1], newLine);
             },
             generateAsm: (token, target) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (typeof valueType === "string" || valueType[0] === "word") return getAsmPrintTopOfStack(valueType, true, target);
+                const newLine = printModeOf(token) >= 2;
+                if (typeof valueType === "string" || valueType[0] === "word") return getAsmPrintTopOfStack(valueType, newLine, target);
                 if (valueType[0] === "array") {
                     logError(token.loc, `'${token.txt}' is an array, can't print array yet`);
                     exit();
@@ -4918,7 +4930,6 @@ function createVocabulary(): Vocabulary {
                     logError(token.childs[0].loc, `'${structName}' is not a struct`);
                     exit();
                 }
-                // print struct
                 if (target === "c64") {
                     let ret: string[] = [
                         "LDX SP16",
@@ -4933,28 +4944,26 @@ function createVocabulary(): Vocabulary {
                             const previousElement = structDef.elements[i - 1];
                             const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
                             ret = ret.concat([
+                                ...(newLine ? [] : ["LDA #32", "JSR EMIT"]),
                                 "JSR POP16",
-                                // in stackaccess the pointer to the field in the record
                                 "CLC",
                                 "LDA STACKACCESS",
                                 `ADC #${prevSize}`,
                                 "STA STACKACCESS",
                                 "LDA STACKACCESS+1",
-                                `ADC #0`,
+                                "ADC #0",
                                 "STA STACKACCESS+1",
                                 "JSR PUSH16",
                             ])
                         }
                         ret = ret.concat(["JSR PUSH16"]);
                         ret = ret.concat(getAsmForGetWordPointedByTOS(element.def.internalType, 0, target));
-                        ret = ret.concat(getAsmPrintTopOfStack(element.def.internalType, true, target));
+                        ret = ret.concat(getAsmPrintTopOfStack(element.def.internalType, newLine, target));
                     }
                     ret = ret.concat(["JSR POP16"]);
                     return ret;
                 }
-
                 if (target === "freebsd") {
-                    //let ret: string[] = ["pop rax", "push rax"];
                     let ret: string[] = ["mov rax, [rsp]"];
                     for (let i = 0; i < structDef.elements.length; i++) {
                         const element = structDef.elements[i];
@@ -4962,7 +4971,7 @@ function createVocabulary(): Vocabulary {
                             const previousElement = structDef.elements[i - 1];
                             const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
                             ret = ret.concat([
-                                // in stackaccess the pointer to the field in the record
+                                ...(newLine ? [] : ["mov rcx, 32", "call emit"]),
                                 "pop rax",
                                 `add rax, ${prevSize} ; adding ${previousElement.name} size`,
                                 "push rax",
@@ -4970,129 +4979,9 @@ function createVocabulary(): Vocabulary {
                         }
                         ret = ret.concat(["push rax"]);
                         ret = ret.concat(getAsmForGetWordPointedByTOS(element.def.internalType, 0, target));
-                        ret = ret.concat(getAsmPrintTopOfStack(element.def.internalType, true, target));
+                        ret = ret.concat(getAsmPrintTopOfStack(element.def.internalType, newLine, target));
                     }
                     ret = ret.concat(["pop rax"]);
-                    return ret;
-                }
-                console.log(`target system '${target}' unknown`);
-                exit();
-            }
-        },
-        "prin": {
-            txt: "prin",
-            expectedArity: 1,
-            expectedArityOut: 0,
-            grabFromStack: false,
-            position: "prefix",
-            priority: 10,
-            userFunction: false,
-            ins: token => {
-                const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (valueType === undefined) {
-                    logError(token.loc, `cannot determine the type of '${token.txt}'`);
-                    exit();
-                }
-                return [valueType]
-            },
-            out: () => "void",
-            sim: (simEnv, token) => {
-                const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (typeof valueType === "string" || valueType[0] === "word") {
-                    // simPrintContextStack(simEnv, token.context!);
-                    simPrintTopOfStack(simEnv, valueType, false);
-                    return;
-                }
-                if (valueType[0] === "array") {
-                    logError(token.loc, `'${token.txt}' is an array, can't print array yet`);
-                    exit();
-                }
-                if (valueType[0] === "addr") {
-                    logError(token.loc, `'${token.txt}' is an address, can't print address yet`);
-                    exit();
-                }
-                const structName = valueType[1];
-                simPrintStruct(simEnv, token, structName, false);
-
-            },
-            generateAsm: (token, target) => {
-                const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (typeof valueType === "string" || valueType[0] === "word") return getAsmPrintTopOfStack(valueType, false, target);
-                if (valueType[0] === "array") {
-                    logError(token.loc, `'${token.txt}' is an array, can't prin array yet`);
-                    exit();
-                }
-                if (valueType[0] === "addr") {
-                    logError(token.loc, `'${token.txt}' is an addr, can't prin addr yet`);
-                    exit();
-                }
-                const structName = valueType[1];
-                const structDef = getWordDefinition(token.context, structName);
-                if (structDef === undefined) {
-                    logError(token.loc, `Cannot find definition for '${token.txt}'`);
-                    exit();
-                }
-                if (structDef.type !== "struct") {
-                    logError(token.loc, `'${token.txt}' is not a struct`);
-                    exit();
-                }
-                if (target === "c64") {
-                    let ret: string[] = [
-                        "LDX SP16",
-                        "LDA STACKBASE + 1,X",
-                        "STA STACKACCESS",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKACCESS + 1",
-                    ];
-                    for (let i = 0; i < structDef.elements.length; i++) {
-                        const element = structDef.elements[i];
-                        if (i > 0) {
-                            const previousElement = structDef.elements[i - 1];
-                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
-                            ret = ret.concat([
-                                "LDA #32",
-                                "JSR EMIT",
-
-                                "JSR POP16",
-                                // in stackaccess the pointer to the field in the record
-                                "CLC",
-                                "LDA STACKACCESS",
-                                `ADC #${prevSize}`,
-                                "STA STACKACCESS",
-                                "LDA STACKACCESS+1",
-                                `ADC #0`,
-                                "STA STACKACCESS+1",
-                                "JSR PUSH16",
-                            ])
-                        }
-                        ret = ret.concat(["JSR PUSH16"]);
-                        ret = ret.concat(getAsmForGetWordPointedByTOS(element.def.internalType, 0, target));
-                        ret = ret.concat(getAsmPrintTopOfStack(element.def.internalType, false, target));
-                    }
-                    ret = ret.concat("JSR POP16");
-                    return ret;
-                }
-                if (target === "freebsd") {
-                    let ret: string[] = ["pop rax", "push rax"];
-                    for (let i = 0; i < structDef.elements.length; i++) {
-                        const element = structDef.elements[i];
-                        if (i > 0) {
-                            const previousElement = structDef.elements[i - 1];
-                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
-                            ret = ret.concat([
-                                // in stackaccess the pointer to the field in the record
-                                "mov rcx, 32",
-                                "call emit",
-                                "pop rax",
-                                `add rax, ${prevSize}`,
-                                "push rax",
-                            ]);
-                        }
-                        ret = ret.concat(["push rax"]);
-                        ret = ret.concat(getAsmForGetWordPointedByTOS(element.def.internalType, 0, target));
-                        ret = ret.concat(getAsmPrintTopOfStack(element.def.internalType, false, target));
-                    }
-                    ret = ret.concat("pop rax");
                     return ret;
                 }
                 console.log(`target system '${target}' unknown`);
@@ -11094,10 +10983,12 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
         // legitimately mentions __either. String literals
         // containing __ are not word mentions and stay legal.
         const isWordMention = token.type === "word" || token.type === "lit_word" || token.type === "set_word"
-            || (token.type === "literal" && token.literalType?.[0] === "word");
+            || (token.type === "literal" && token.literalType?.[0] === "word")
+            || txt.startsWith("__");
         const isExemptFile = exemptReservedWords
             || filename.endsWith("/lib/core.cazz");
-        if (isWordMention && txt.startsWith("__") && !isExemptFile) {
+        if (isWordMention && txt.startsWith("__") && !isExemptFile
+            && !(token.type === "literal" && token.literalType === "string")) {
             logError(loc, `word '${txt}' starts with '__', which is reserved for compiler and macro-generated names`);
             exit();
         }
@@ -11989,7 +11880,60 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
     // filter definitions and struct
     //const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "struct");
-    const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "set_word" || token.type === "struct");
+    // Assignments are runtime statements, not definitions:
+    // carrying a set_word into the expansion program made
+    // the simulator execute it there, where an alias target
+    // (__d1_counter from an earlier macro expansion) has no
+    // variable slot. A macro expansion needs the names and
+    // types in scope, not the runtime stores between them;
+    // a parameter assigned in the body still gets its
+    // default declaration below.
+    const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "struct");
+
+    // A variable definition carried into the expansion
+    // program is executed by the simulator there. That is
+    // fine for a pure initializer, but an initializer that
+    // calls an asm macro or a naked routine has no simulator
+    // body to run: 'i heap_start inside dump_heap made every
+    // later macro expansion in that body (prin, now a core
+    // macro) die with a stack underflow in the expansion
+    // program. Such a definition only needs its name and
+    // type in scope for the expansion, exactly like a
+    // parameter, so it becomes a default declaration.
+    const asmDependent = (token: Token): boolean => {
+        if (token.type === "asm") return true;
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function"
+                && (def.naked || def.signatures.some(sig => sig.asmMacro))) return true;
+        }
+        return token.childs.some(asmDependent);
+    };
+    for (let i = 0; i < completeCode.length; i++) {
+        const token = completeCode[i];
+        if (token.type !== "lit_word" || isParameter(token)
+            || token.childs[0]?.type === "ref_block"
+            || token.childs[0] === undefined
+            || !asmDependent(token.childs[0])) continue;
+        let defaultDefinition = parameterDefaultCache.get(token);
+        if (defaultDefinition === undefined) {
+            const childType = getReturnTypeOfAWord(token.childs[0]);
+            const type = childType !== undefined && childType !== "void"
+                ? childType : token.out;
+            const declareCode = type === "addr"
+                ? `'${token.txt} 0`
+                : typeToDefaultValueCode(token.txt, type!);
+            const tokens = tokenizer(declareCode, token.loc.filename, vocabulary);
+            tokens.forEach(t => t.loc = token.loc);
+            const definition = groupSequence(token.loc.filename, tokens, vocabulary,
+                token.context ? createNewContext(token.context) : undefined);
+            groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
+            definition.childs[0].context = token.context;
+            defaultDefinition = definition.childs[0];
+            parameterDefaultCache.set(token, defaultDefinition);
+        }
+        completeCode[i] = defaultDefinition;
+    }
 
     // parameters substitutions
     // A parameter whose name is already defined by an earlier
@@ -12367,8 +12311,69 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
                 }
             } else {
                 if (sign1 === "word" && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
-                    functionCall.childs[i].type = "literal";
-                    functionCall.childs[i].out = ["word", childOuputType];
+                    if (child.childs.length > 0 && child.type !== "literal") {
+                        // A complex captured expression (a macro
+                        // call, an operator tree) must travel as
+                        // flattened words with a splice group
+                        // boundary, like an array Word capture:
+                        // as a single literal word its structure
+                        // is lost and regrouping the expansion
+                        // rebinds its operators (print twice
+                        // g 3 + 4 doubled the wrong sum).
+                        functionCall.childs[i] = {
+                            type: "word_block",
+                            txt: "",
+                            sourceTxt: "'[",
+                            loc: child.loc,
+                            context: child.context,
+                            childs: (() => {
+                                // Bracket every complex subexpression:
+                                // flattening g 7 + g 7 to bare words
+                                // regroups as g [7 + g 7], because a
+                                // prefix call grabs a whole following
+                                // expression. Brackets keep the AST
+                                // the caller wrote.
+                                const bracket = (txt: string): Token => ({
+                                    type: txt === "[" ? "open_brackets" : "close_brackets",
+                                    txt, sourceTxt: txt, loc: child.loc,
+                                    context: child.context, childs: [],
+                                } as Token);
+                                const walk = (token: Token): AST => {
+                                    if (token.childs.length === 0 || token.type === "literal" || isABlock(token) || token.type === "group") {
+                                        return flattenTokens([cloneTokenTree(token)]);
+                                    }
+                                    const parts: AST = [];
+                                    const pushChild = (c: Token) => {
+                                        if (c.childs.length > 0 && c.type !== "literal" && !isABlock(c)) {
+                                            parts.push(bracket("["), ...walk(c), bracket("]"));
+                                        } else {
+                                            parts.push(...walk(c));
+                                        }
+                                    };
+                                    const self = cloneTokenTree(token);
+                                    self.childs = [];
+                                    if (token.position === "infix" && token.childs.length >= 2) {
+                                        pushChild(token.childs[0]);
+                                        parts.push(self);
+                                        token.childs.slice(1).forEach(pushChild);
+                                    } else if (token.position === "postfix" && token.childs.length >= 1) {
+                                        token.childs.forEach(pushChild);
+                                        parts.push(self);
+                                    } else {
+                                        parts.push(self);
+                                        token.childs.forEach(pushChild);
+                                    }
+                                    return parts;
+                                };
+                                return walk(child);
+                            })(),
+                            out: ["array", ["word", "any"]],
+                            position: "prefix",
+                        } as Token;
+                    } else {
+                        functionCall.childs[i].type = "literal";
+                        functionCall.childs[i].out = ["word", childOuputType];
+                    }
                 }
             }
         }
@@ -13530,7 +13535,8 @@ function typeCheck(token: Token, vocabulary: Vocabulary) {
 
     // if some of the childs has no childs we shuld typecheck them because
     // they could be a function with lower priority not grouped and checked yet
-    if (token.type !== "word_block") {
+    if (token.type !== "word_block"
+        && !(token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) {
         for (let i = 0; i < token.childs.length; i++) {
             typeCheck(token.childs[i], vocabulary);
         }
@@ -15628,6 +15634,7 @@ function checkForUnusedCode(ast: Token) {
         for (const child of token.childs) scanSimReferences(child);
     };
     const setWordRefInContexts = (token: Token) => {
+        if (token.type === "literal" && token.out instanceof Array && token.out[0] === "word") return;
         if (token.simBody) {
             scanSimReferences(token);
             return;
@@ -15708,7 +15715,8 @@ function checkForUnusedCode(ast: Token) {
         }
     }
     const removeUnusedWord = (token: Token) => {
-        if (token.type === "record" || token.type === "word_block" || token.simBody) return 0;
+        if (token.type === "record" || token.type === "word_block" || token.simBody
+            || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
         let ret = 0;
         // depth first
         for (let i = token.childs.length - 1; i >= 0; i--) {
@@ -15751,7 +15759,8 @@ function checkForUnusedCode(ast: Token) {
         return ret;
     }
     const removeUnusedDefinitions = (token: Token) => {
-        if (token.type === "record" || token.type === "word_block" || token.simBody) return 0;
+        if (token.type === "record" || token.type === "word_block" || token.simBody
+            || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
         const context = token.context;
         if (!context) {
             logError(token.loc, `'${token.txt}' does not have a context`);
@@ -17928,7 +17937,7 @@ function zpStatementZpCompilable(ast: Token): boolean {
         const needed = zpExprRegistersNeeded(ast.childs[0]);
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     }
-    if ((ast.type === "print" || ast.type === "prin") && ast.childs.length === 1) {
+    if (ast.type === "__prin" && ast.childs.length === 2) {
         const needed = zpExprRegistersNeeded(ast.childs[0]);
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     }
@@ -19811,8 +19820,7 @@ function prepareZpFunctionCalls(ast: Token): void {
                 return (zpScalarVariable(root) !== undefined
                     || zpLongVariable(root) !== undefined)
                     && exprFits(root.childs[0]);
-            case "print":
-            case "prin":
+            case "__prin":
                 return exprFits(root.childs[0]);
             case "change": {
                 const array = zpArrayVariable(root.childs[0]);
@@ -19958,8 +19966,7 @@ function prepareZpFunctionCalls(ast: Token): void {
                         || zpStructVariable(parent) !== undefined)
                         && exprFitsZp(parent.childs[0]);
                 }
-                case "print":
-                case "prin":
+                case "__prin":
                 case "change":
                 case "poke":
                     return zpStatementZpCompilable(parent);
@@ -24116,8 +24123,8 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
 }
 
 function compilePrintZpRegister(ast: Token): Assembly | undefined {
-    if (ast.type !== "print" && ast.type !== "prin") return undefined;
-    if (ast.childs.length !== 1) return undefined;
+    if (ast.type !== "__prin") return undefined;
+    if (ast.childs.length !== 2) return undefined;
     const needed = zpExprRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     if (ast.childs[0].out === "long") {
@@ -24140,7 +24147,7 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
             "STA TOS+1",
             "JSR PUSH16",
             "JSR PRINT_LONG",
-            ...(ast.type === "print" ? ["LDA #13", "JSR EMIT"] : []),
+            ...(printModeOf(ast) >= 2 ? ["LDA #13", "JSR EMIT"] : []),
         ];
     }
     const ret: Assembly = [
@@ -24170,7 +24177,7 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
             "JSR PRINT_INT",
         );
     }
-    if (ast.type === "print") {
+    if (printModeOf(ast) >= 2) {
         ret.push("LDA #13");
         ret.push("JSR EMIT");
     }
@@ -27355,7 +27362,7 @@ function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit?: number, lim
         // Print routines use X as the data-stack pointer:
         // a print/prin anywhere in the body, if/either
         // branches included, clobbers the index in X.
-        if (token.type === "print" || token.type === "prin") ok = false;
+        if (token.type === "__prin") ok = false;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function" && !def.isMacro) ok = false;
@@ -27950,7 +27957,7 @@ function zpCountedSlotBodyOk(body: Token, indexName: string, indexAddress: numbe
         if (expanding.size > 0) {
             if (token.type === "while" || token.type === "foreach"
                 || token.type === "asm" || token.type === "ref_block"
-                || token.type === "print" || token.type === "prin") ok = false;
+                || token.type === "__prin") ok = false;
             if ((token.type === "set_word" || token.type === "lit_word")
                 && (token.txt === indexName || token.txt === limitName)) ok = false;
             if (token.type === "inc" && token.childs.length === 1) {
@@ -29179,7 +29186,7 @@ function zpScanPlan(ast: Token): {
         if (token.type === "foreach" || token.type === "asm"
             || token.type === "ref_block" || token.type === "lit_word"
             || token.type === "word_block" || token.type === "struct"
-            || token.type === "print" || token.type === "prin") {
+            || token.type === "__prin") {
             forbidden = true;
             return;
         }
@@ -31006,7 +31013,7 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
     const scan = (token: Token) => {
         if (token.type === "while" || token.type === "foreach"
             || token.type === "ref_block" || token.type === "asm"
-            || token.type === "print" || token.type === "prin") forbidden = true;
+            || token.type === "__prin") forbidden = true;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function" && !def.isMacro) forbidden = true;
@@ -31512,7 +31519,7 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
     let forbidden = false;
     const scan = (token: Token) => {
         if (token.type === "asm" || token.type === "ref_block"
-            || token.type === "print" || token.type === "prin") forbidden = true;
+            || token.type === "__prin") forbidden = true;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function" && !def.isMacro) forbidden = true;

@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 'const :["SHOULD RETURN: 7 INFACT IS"]
 'add_and_mul :['x Number   'y   Number [x + y * y]]
 'log :['msg String 'num Number [prin msg prin "=" print num]]

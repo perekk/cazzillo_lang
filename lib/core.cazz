@@ -8,6 +8,26 @@
 ; including this file cannot. lib/std.cazz includes this file,
 ; so existing std/c64 users get these words as before.
 
+; PRINT family: surface macros over the internal __prin
+; primitive, which user source cannot name (the __ prefix is
+; reserved; this system file is the controlled exception).
+; The captured expression is spliced bracketed exactly once,
+; so it evaluates where it was written, and the literal mode
+; selects the format: prin compact with struct labels and no
+; newline, prin-values compact values only, print vertical
+; with labels and a final newline, print-values vertical
+; values only. Scalars and arrays of scalars differ only by
+; the final newline. Without this include (or std/c64, which
+; include it) print and prin are ordinary free words.
+'prin :[priority 10 'x array Word any '[__prin {x} 0]]
+'prin :[priority 10 'x Word any '[__prin {x} 0]]
+'prin-values :[priority 10 'x array Word any '[__prin {x} 1]]
+'prin-values :[priority 10 'x Word any '[__prin {x} 1]]
+'print :[priority 10 'x array Word any '[__prin {x} 2]]
+'print :[priority 10 'x Word any '[__prin {x} 2]]
+'print-values :[priority 10 'x array Word any '[__prin {x} 3]]
+'print-values :[priority 10 'x Word any '[__prin {x} 3]]
+
 ; NL: newline. A zero-parameter macro expanding to printing an
 ; empty string (printing an empty string prints just the
 ; newline). It used to be a compiler vocabulary word emitting

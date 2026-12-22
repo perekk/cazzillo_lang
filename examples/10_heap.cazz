@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 'a "CAZZILLI"
 'b "BUS"
 'c a . b

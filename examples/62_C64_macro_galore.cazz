@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 'add1 :[ '[ 1 +] ]
 prin "ADD1 SHOULD BE 3: " print add1 2
 

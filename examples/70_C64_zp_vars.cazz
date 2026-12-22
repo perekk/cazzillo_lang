@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 ; Zero-page register backend, second step: variables without the
 ; 16-bit data stack. With --zp-registers, scalar variables at a
 ; fixed address are loaded straight into virtual registers R0, R1,

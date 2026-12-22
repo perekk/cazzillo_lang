@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 ; Number to string conversion (NUM2STR) digit counts 1 to 5,
 ; byte and number, plus the !str cast. The digit copy to the
 ; heap used to go through COPYMEM, which patched its own

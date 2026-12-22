@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 ; Zero-page register backend, first step: print 1 + 2 without the
 ; 16-bit data stack. With --zp-registers the literals are loaded
 ; into virtual registers R0 and R1 in zero page ($84-$87), the

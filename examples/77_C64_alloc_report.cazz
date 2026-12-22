@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 ; Allocation report fixture: sibling functions whose locals never
 ; coexist, plus a caller whose local must not share with theirs.
 ; Compile with --alloc-report to see the sharing analysis:

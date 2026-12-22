@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 emit 147 !<                 // clear screen
 print "CLEARED THE SCREEN. THIS IS NOT A BUG!"
 emit [10 + 22 + 35] !<      // C
