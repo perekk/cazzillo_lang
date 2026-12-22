@@ -3976,40 +3976,12 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
                         ...newLineAsm
                     ];
                 }
-                if (type[0] === "array") {
-                    return [
-                        // address+length pair: two words to drop
-                        "JSR POP16",
-                        "JSR POP16",
-                        "LDA #91", // [
-                        "JSR EMIT",
-                        "LDA #46", // dot
-                        "JSR EMIT",
-                        "LDA #46", // dot
-                        "JSR EMIT",
-                        "LDA #46", // dot
-                        "JSR EMIT",
-                        "LDA #93", // ]
-                        "JSR EMIT",
-                        ...newLineAsm
-                    ];
-                }
-                if (type[0] === "usertype") {
-                    return [
-                        "JSR POP16",
-                        "LDA #91", // [
-                        "JSR EMIT",
-                        "LDA #46", // dot
-                        "JSR EMIT",
-                        "LDA #46", // dot
-                        "JSR EMIT",
-                        "LDA #46", // dot
-                        "JSR EMIT",
-                        "LDA #93", // ]
-                        "JSR EMIT",
-                        ...newLineAsm
-                    ];
-                }
+                // Arrays and structs go through the
+                // descriptor interpreter (PRINT_VALUE),
+                // never here: reaching this is a compiler
+                // bug, not a [...] placeholder.
+                console.log(`internal: scalar print of '${humanReadableType(type)}'`);
+                exit();
                 if (type[0] === "addr") {
                     return [
                         "; print addr ?",
@@ -4079,17 +4051,8 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
                         ...newLineAsm
                     ];
                 }
-                return [
-                    "pop rax",
-                    // an array pair occupies a second slot
-                    ...(type[0] === "array" ? ["pop rax"] : []),
-                    "mov rsi, str__cantprint",
-                    "mov rdx, 5",
-                    "mov rax, 4",
-                    "mov rdi, 1",
-                    "syscall",
-                    ...newLineAsm
-                ];
+                console.log(`internal: scalar print of '${humanReadableType(type)}'`);
+                exit();
         }
     }
     console.log(`target system '${target}' unknown`);
@@ -4141,6 +4104,130 @@ function simPrintRepFromSlot(simEnv: SimEnvironment, type: ValueType, slot: numb
 function printIsComposite(type: ValueType): boolean {
     return type instanceof Array && (type[0] === "usertype"
         || (type[0] === "array" && printIsComposite(type[1])));
+}
+
+// Static print descriptors, generated only for composite
+// types a program actually prints (plus the scalar/array/
+// struct descriptors reachable from them). A program that
+// prints only numbers registers none and carries neither
+// descriptors nor the PRINT_VALUE interpreter: the naked
+// body is rooted solely by the JSR a composite print site
+// emits. Field labels are deduplicated by name. Layout
+// (kind bytes shared by both targets):
+//   0 byte, 1 bool, 2 number, 3 long, 4 string,
+//   5 array, 6 struct, 7 addr, 8 word
+// C64:    array  BYTE 5, elemSize, flags / WORD elemDesc
+//         struct BYTE 6 / WORD count, then per field
+//                WORD label / BYTE labelLen / WORD offset
+//                / WORD fieldDesc   (7 bytes per field)
+//         flags bit0: element composite, bit1: element struct
+// FreeBSD: same shape with db/dq (8-byte pointers, lengths
+//         and offsets; 32 bytes per field).
+type PrintDescriptor = { label: string, lines: string[] };
+let printDescriptors: PrintDescriptor[] = [];
+let printDescriptorByKey = new Map<string, PrintDescriptor>();
+let printLabelByName = new Map<string, string>();
+let printDescriptorIndex = 0;
+
+function printTypeKey(context: Context, type: ValueType): string {
+    if (typeof type === "string") return type;
+    if (type[0] === "usertype") {
+        const def = getWordDefinition(context, type[1]);
+        const loc = def?.type === "struct" ? def.token.loc : undefined;
+        return loc === undefined ? `struct(${type[1]})`
+            : `struct(${type[1]}@${loc.filename}:${loc.row}:${loc.col})`;
+    }
+    if (type[0] === "array") return `array(${printTypeKey(context, type[1])})`;
+    if (type[0] === "word") return `word(${String(type[1])})`;
+    return `addr(${printTypeKey(context, type[1])})`;
+}
+
+function printKindOf(type: ValueType): number {
+    switch (type) {
+        case "byte": return 0;
+        case "bool": return 1;
+        case "number": return 2;
+        case "long": return 3;
+        case "string": return 4;
+        case "addr": return 7;
+        default:
+            if (type[0] === "array") return 5;
+            if (type[0] === "usertype") return 6;
+            if (type[0] === "word") return 8;
+            return 7;
+    }
+}
+
+function printLabelFor(name: string, target: Target): string {
+    const existing = printLabelByName.get(name);
+    if (existing !== undefined) return existing;
+    const label = `print_lbl_${printDescriptorIndex++}`;
+    printLabelByName.set(name, label);
+    const bytes = [...name].map(c => c.charCodeAt(0) & 255).join(",");
+    printDescriptors.push({
+        label,
+        lines: target === "c64" ? [`${label}:`, `    BYTE ${bytes}`] : [`${label} db ${bytes}`],
+    });
+    return label;
+}
+
+function printDescriptorFor(context: Context, type: ValueType, target: Target): string {
+    const key = target + ":" + printTypeKey(context, type);
+    const existing = printDescriptorByKey.get(key);
+    if (existing !== undefined) return existing.label;
+    const entry: PrintDescriptor = {
+        label: `print_desc_${printDescriptorIndex++}`,
+        lines: [],
+    };
+    // Register before recursing so a struct that (through an
+    // array field) contains itself reuses this descriptor.
+    printDescriptorByKey.set(key, entry);
+    printDescriptors.push(entry);
+    const kind = printKindOf(type);
+    if (type instanceof Array && type[0] === "array") {
+        const elemType = type[1];
+        const elemDesc = printDescriptorFor(context, elemType, target);
+        const elemSize = sizeOfValueType(context, elemType, target, true, 1);
+        const flags = (printIsComposite(elemType) ? 1 : 0)
+            + (elemType instanceof Array && elemType[0] === "usertype" ? 2 : 0);
+        entry.lines = target === "c64"
+            ? [`${entry.label}:`, `    BYTE 5,${elemSize},${flags}`, `    WORD ${elemDesc}`]
+            : [`${entry.label} db 5,${elemSize},${flags}`, `    dq ${elemDesc}`];
+    } else if (type instanceof Array && type[0] === "usertype") {
+        const structDef = getWordDefinition(context, type[1]);
+        if (structDef === undefined || structDef.type !== "struct") {
+            logError(context.element?.loc ?? { row: 1, col: 1, filename: "" },
+                `cannot find struct definition '${type[1]}' for printing`);
+            exit();
+        }
+        const lines: string[] = target === "c64"
+            ? [`${entry.label}:`, `    BYTE 6`, `    WORD ${structDef.elements.length}`]
+            : [`${entry.label} db 6`, `    dq ${structDef.elements.length}`];
+        let offset = 0;
+        for (const element of structDef.elements) {
+            const fieldType = element.def.out ?? element.type;
+            const fieldDesc = printDescriptorFor(context, fieldType, target);
+            const label = printLabelFor(element.name, target);
+            if (target === "c64") {
+                lines.push(`    WORD ${label}`, `    BYTE ${element.name.length}`,
+                    `    WORD ${offset}`, `    WORD ${fieldDesc}`);
+            } else {
+                lines.push(`    dq ${label}`, `    dq ${element.name.length}`,
+                    `    dq ${offset}`, `    dq ${fieldDesc}`);
+            }
+            offset += sizeOfValueType(context, element.type, target, true, 1);
+        }
+        entry.lines = lines;
+    } else {
+        entry.lines = target === "c64"
+            ? [`${entry.label}:`, `    BYTE ${kind}`]
+            : [`${entry.label} db ${kind}`];
+    }
+    return entry.label;
+}
+
+function printDescriptorAsm(): string[] {
+    return printDescriptors.flatMap(d => d.lines);
 }
 
 function simFormatPrintValue(
@@ -4931,79 +5018,51 @@ function createVocabulary(): Vocabulary {
             },
             generateAsm: (token, target) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                const newLine = printModeOf(token) >= 2;
-                if (typeof valueType === "string" || valueType[0] === "word") return getAsmPrintTopOfStack(valueType, newLine, target);
-                if (valueType[0] === "array") {
-                    logError(token.loc, `'${token.txt}' is an array, can't print array yet`);
+                const mode = printModeOf(token);
+                const newLine = mode >= 2;
+                if (valueType === "void" || valueType === "record") {
+                    logError(token.loc, `printing '${humanReadableType(valueType)}' is not implemented`);
                     exit();
+                }
+                if (typeof valueType === "string" || valueType[0] === "word") {
+                    return getAsmPrintTopOfStack(valueType, newLine, target);
                 }
                 if (valueType[0] === "addr") {
                     logError(token.loc, `'${token.txt}' is an address, can't print address yet`);
                     exit();
                 }
-                const structName = valueType[1];
-                const structDef = getWordDefinition(token.context, structName);
-                if (structDef === undefined) {
-                    logError(token.childs[0].loc, `Cannot find definition for '${structName}'`);
-                    exit();
-                }
-                if (structDef.type !== "struct") {
-                    logError(token.childs[0].loc, `'${structName}' is not a struct`);
-                    exit();
-                }
+                // Array or struct: the value is already on the
+                // data stack (address+length pair, or record
+                // address). Hand it to the recursive
+                // PRINT_VALUE interpreter with a static
+                // descriptor for exactly this type; the JSR
+                // is what roots the naked interpreter body,
+                // so scalar-only programs carry none of it.
+                const descriptor = printDescriptorFor(token.context!, valueType, target);
                 if (target === "c64") {
-                    let ret: string[] = [
-                        "LDX SP16",
-                        "LDA STACKBASE + 1,X",
-                        "STA STACKACCESS",
-                        "LDA STACKBASE + 2,X",
-                        "STA STACKACCESS + 1",
+                    return [
+                        `; __prin mode ${mode} of ${humanReadableType(valueType)} via descriptor ${descriptor}`,
+                        "LDA #0",
+                        "STA PV_INDENT",
+                        `LDA #${mode}`,
+                        "STA PV_MODE",
+                        `LDA #<${descriptor}`,
+                        "STA PV_DESC",
+                        `LDA #>${descriptor}`,
+                        "STA PV_DESC+1",
+                        "JSR PRINT_VALUE",
+                        ...(newLine ? ["LDA #13", "JSR EMIT"] : []),
                     ];
-                    for (let i = 0; i < structDef.elements.length; i++) {
-                        const element = structDef.elements[i];
-                        if (i > 0) {
-                            const previousElement = structDef.elements[i - 1];
-                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
-                            ret = ret.concat([
-                                ...(newLine ? [] : ["LDA #32", "JSR EMIT"]),
-                                "JSR POP16",
-                                "CLC",
-                                "LDA STACKACCESS",
-                                `ADC #${prevSize}`,
-                                "STA STACKACCESS",
-                                "LDA STACKACCESS+1",
-                                "ADC #0",
-                                "STA STACKACCESS+1",
-                                "JSR PUSH16",
-                            ])
-                        }
-                        ret = ret.concat(["JSR PUSH16"]);
-                        ret = ret.concat(getAsmForGetWordPointedByTOS(element.def.internalType, 0, target));
-                        ret = ret.concat(getAsmPrintTopOfStack(element.def.internalType, newLine, target));
-                    }
-                    ret = ret.concat(["JSR POP16"]);
-                    return ret;
                 }
                 if (target === "freebsd") {
-                    let ret: string[] = ["mov rax, [rsp]"];
-                    for (let i = 0; i < structDef.elements.length; i++) {
-                        const element = structDef.elements[i];
-                        if (i > 0) {
-                            const previousElement = structDef.elements[i - 1];
-                            const prevSize = sizeOfValueType(token.context!, previousElement.type, target, true, 1);
-                            ret = ret.concat([
-                                ...(newLine ? [] : ["mov rcx, 32", "call emit"]),
-                                "pop rax",
-                                `add rax, ${prevSize} ; adding ${previousElement.name} size`,
-                                "push rax",
-                            ]);
-                        }
-                        ret = ret.concat(["push rax"]);
-                        ret = ret.concat(getAsmForGetWordPointedByTOS(element.def.internalType, 0, target));
-                        ret = ret.concat(getAsmPrintTopOfStack(element.def.internalType, newLine, target));
-                    }
-                    ret = ret.concat(["pop rax"]);
-                    return ret;
+                    return [
+                        `; __prin mode ${mode} of ${humanReadableType(valueType)} via descriptor ${descriptor}`,
+                        `mov rdi, ${descriptor}`,
+                        `mov rsi, ${mode}`,
+                        "xor rdx, rdx",
+                        "call print_value",
+                        ...(newLine ? ["call print_lf"] : []),
+                    ];
                 }
                 console.log(`target system '${target}' unknown`);
                 exit();
@@ -8506,6 +8565,7 @@ function createVocabulary(): Vocabulary {
                     ];
                     return lib.concat(nakedBodiesAsm(token, target))
                         .concat(literalStrings).concat(staticInit)
+                        .concat(printDescriptorAsm())
                         .concat(bss);
                 }
                 if (target === "freebsd") {
@@ -8568,6 +8628,271 @@ function createVocabulary(): Vocabulary {
                         "add [mem_top], rax",
                         "ret",
                     ];
+                    // Recursive print interpreter, emitted
+                    // only when a composite print registered
+                    // a descriptor. print_value is the entry
+                    // the print site calls with the value on
+                    // the stack (record address, or length
+                    // below address for an array pair), rdi
+                    // descriptor, rsi mode, rdx indent; it
+                    // pops the value into rcx/r8 and tail
+                    // jumps to print_value_rec, which is the
+                    // recursive core with that register
+                    // convention. Descriptor layout matches
+                    // printDescriptorFor: kind byte, array
+                    // elemSize/flags bytes then dq elemDesc
+                    // at +3, struct dq count at +1 then
+                    // 32-byte field entries at +9 (label,
+                    // labelLen, offset, fieldDesc).
+                    const printValueAsm = printDescriptors.length === 0 ? [] : [
+                        "print_value:",
+                        "pop r11",
+                        "cmp byte [rdi], 5",
+                        "jne .single",
+                        "pop rcx",
+                        "pop r8",
+                        "jmp .go",
+                        ".single:",
+                        "pop rcx",
+                        "xor r8, r8",
+                        ".go:",
+                        "push r11",
+                        "jmp print_value_rec",
+                        "print_value_rec:",
+                        "push rbx",
+                        "push r12",
+                        "push r13",
+                        "push r14",
+                        "push r15",
+                        "sub rsp, 48",
+                        "mov rbx, rdi",
+                        "mov r12, rsi",
+                        "mov r13, rdx",
+                        "mov r14, rcx",
+                        "mov r15, r8",
+                        "movzx rax, byte [rbx]",
+                        "cmp rax, 5",
+                        "je .array",
+                        "cmp rax, 6",
+                        "je .struct",
+                        "cmp rax, 1",
+                        "je .bool",
+                        "cmp rax, 4",
+                        "je .string",
+                        "cmp rax, 8",
+                        "je .string",
+                        "mov rax, r14",
+                        "call print_uint",
+                        "jmp .ret",
+                        ".bool:",
+                        "mov rcx, 'N'",
+                        "cmp r14, 0",
+                        "je .bool_emit",
+                        "mov rcx, 'Y'",
+                        ".bool_emit:",
+                        "call emit",
+                        "jmp .ret",
+                        ".string:",
+                        "mov rsi, r14",
+                        "mov rdx, r15",
+                        "mov rax, 4",
+                        "mov rdi, 1",
+                        "syscall",
+                        "jmp .ret",
+                        ".array:",
+                        "mov qword [rsp], 0",
+                        "mov qword [rsp+8], 1",
+                        "mov qword [rsp+16], 0",
+                        "cmp r12, 2",
+                        "jb .array_open",
+                        "test byte [rbx+2], 1",
+                        "jz .array_open",
+                        "mov qword [rsp+16], 1",
+                        "jmp .array_loop",
+                        ".array_open:",
+                        "mov rcx, '['",
+                        "call emit",
+                        ".array_loop:",
+                        "mov rax, [rsp]",
+                        "cmp rax, r15",
+                        "jae .array_done",
+                        "cmp qword [rsp+8], 0",
+                        "jne .array_no_sep",
+                        "cmp qword [rsp+16], 0",
+                        "je .array_space",
+                        "mov rcx, 10",
+                        "call emit",
+                        "test byte [rbx+2], 2",
+                        "jz .array_no_sep",
+                        "mov rcx, 10",
+                        "call emit",
+                        "jmp .array_no_sep",
+                        ".array_space:",
+                        "mov rcx, ' '",
+                        "call emit",
+                        ".array_no_sep:",
+                        "mov qword [rsp+8], 0",
+                        "movzx rax, byte [rbx+1]",
+                        "imul rax, [rsp]",
+                        "add rax, r14",
+                        "mov rdi, [rbx+3]",
+                        "call .load_slot",
+                        "mov rsi, r12",
+                        "mov rdx, r13",
+                        "call print_value_rec",
+                        "inc qword [rsp]",
+                        "jmp .array_loop",
+                        ".array_done:",
+                        "cmp qword [rsp+16], 0",
+                        "jne .ret",
+                        "mov rcx, ']'",
+                        "call emit",
+                        "jmp .ret",
+                        ".struct:",
+                        "mov qword [rsp], 0",
+                        "mov qword [rsp+8], 1",
+                        "mov qword [rsp+16], 0",
+                        "cmp r12, 2",
+                        "jb .struct_open",
+                        "mov qword [rsp+16], 1",
+                        "jmp .struct_loop",
+                        ".struct_open:",
+                        "mov rcx, '['",
+                        "call emit",
+                        ".struct_loop:",
+                        "mov rax, [rsp]",
+                        "cmp rax, [rbx+1]",
+                        "jae .struct_done",
+                        "cmp qword [rsp+8], 0",
+                        "jne .struct_no_sep",
+                        "cmp qword [rsp+16], 0",
+                        "je .struct_space",
+                        "mov rcx, 10",
+                        "call emit",
+                        "jmp .struct_no_sep",
+                        ".struct_space:",
+                        "mov rcx, ' '",
+                        "call emit",
+                        ".struct_no_sep:",
+                        "mov qword [rsp+8], 0",
+                        "mov rax, [rsp]",
+                        "shl rax, 5",
+                        "lea rax, [rbx+rax+9]",
+                        "mov [rsp+24], rax",
+                        "mov rax, [rax+24]",
+                        "mov [rsp+32], rax",
+                        "mov qword [rsp+40], 0",
+                        "movzx rax, byte [rax]",
+                        "cmp rax, 6",
+                        "je .struct_composite",
+                        "cmp rax, 5",
+                        "jne .struct_format",
+                        "mov rax, [rsp+32]",
+                        "test byte [rax+2], 1",
+                        "jz .struct_format",
+                        ".struct_composite:",
+                        "mov qword [rsp+40], 1",
+                        ".struct_format:",
+                        "cmp qword [rsp+16], 0",
+                        "je .struct_compact",
+                        "cmp qword [rsp+40], 0",
+                        "jne .struct_vert_composite",
+                        "call .emit_indent",
+                        "test r12, 1",
+                        "jnz .struct_value",
+                        "call .print_label",
+                        "mov rcx, ':'",
+                        "call emit",
+                        "mov rcx, ' '",
+                        "call emit",
+                        "jmp .struct_value",
+                        ".struct_vert_composite:",
+                        "test r12, 1",
+                        "jnz .struct_value",
+                        "call .emit_indent",
+                        "call .print_label",
+                        "mov rcx, ':'",
+                        "call emit",
+                        "mov rcx, 10",
+                        "call emit",
+                        "jmp .struct_value",
+                        ".struct_compact:",
+                        "test r12, 1",
+                        "jnz .struct_value",
+                        "call .print_label",
+                        "mov rcx, ' '",
+                        "call emit",
+                        ".struct_value:",
+                        "mov rax, [rsp+24]",
+                        "mov rax, [rax+16]",
+                        "add rax, r14",
+                        "mov rdi, [rsp+32]",
+                        "call .load_slot",
+                        "mov rsi, r12",
+                        "mov rdx, r13",
+                        "cmp qword [rsp+16], 0",
+                        "je .struct_recurse",
+                        "inc rdx",
+                        ".struct_recurse:",
+                        "call print_value_rec",
+                        "inc qword [rsp]",
+                        "jmp .struct_loop",
+                        ".struct_done:",
+                        "cmp qword [rsp+16], 0",
+                        "jne .ret",
+                        "mov rcx, ']'",
+                        "call emit",
+                        ".ret:",
+                        "add rsp, 48",
+                        "pop r15",
+                        "pop r14",
+                        "pop r13",
+                        "pop r12",
+                        "pop rbx",
+                        "ret",
+                        ".emit_indent:",
+                        "mov rax, r13",
+                        "test rax, rax",
+                        "jz .indent_done",
+                        ".indent_loop:",
+                        "mov rcx, ' '",
+                        "call emit",
+                        "mov rcx, ' '",
+                        "call emit",
+                        "dec rax",
+                        "jnz .indent_loop",
+                        ".indent_done:",
+                        "ret",
+                        ".print_label:",
+                        "mov rax, [rsp+32]",
+                        "mov rsi, [rax]",
+                        "mov rdx, [rax+8]",
+                        "mov rax, 4",
+                        "mov rdi, 1",
+                        "syscall",
+                        "ret",
+                        ".load_slot:",
+                        "movzx r9, byte [rdi]",
+                        "cmp r9, 1",
+                        "jbe .load_byte",
+                        "cmp r9, 4",
+                        "je .load_pair",
+                        "cmp r9, 5",
+                        "je .load_pair",
+                        "cmp r9, 8",
+                        "je .load_pair",
+                        "mov rcx, [rax]",
+                        "xor r8, r8",
+                        "ret",
+                        ".load_byte:",
+                        "movzx rcx, byte [rax]",
+                        "xor r8, r8",
+                        "ret",
+                        ".load_pair:",
+                        "mov rcx, [rax]",
+                        "mov r8, [rax+8]",
+                        "ret",
+                    ];
                     const literalStrings = ["section .data"]
                         .concat(
                             stringTable.map((str, index) => {
@@ -8580,7 +8905,9 @@ function createVocabulary(): Vocabulary {
                             })
                         );
                     // hello	db	'Hello, World!', 0Ah
-                    literalStrings.push("str__cantprint db '[...]'");
+                    // Print descriptors for composite types
+                    // actually printed; empty when none are.
+                    literalStrings.push(...printDescriptorAsm());
 
                     const vars = ["section .bss"];
                     if (token.context !== undefined) {
@@ -8611,7 +8938,8 @@ function createVocabulary(): Vocabulary {
                     vars.push(`ctx_stack: resb ${RET_STACK_CAPACITY}`);
                     vars.push("ret_stack_end:");
                     vars.push(`mem: resb ${MEM_CAPACITY}`);
-                    return lib.concat(nakedBodiesAsm(token, target))
+                    return lib.concat(printValueAsm)
+                        .concat(nakedBodiesAsm(token, target))
                         .concat(literalStrings).concat(vars);
                 }
                 console.log(`target system '${target}' unknown`);
@@ -15678,10 +16006,25 @@ function checkForUnusedCode(ast: Token) {
 
         for (let i = 0; i < token.childs.length; i++) {
             const child = token.childs[i];
-            if (child.type === "word"
+            // A bare word captured by a macro Word parameter
+            // is quoted data, exactly like the contents of a
+            // word_block capture: it must not keep the
+            // caller's definition alive in the expansion
+            // program, or the simulator executes its
+            // initializer there (prin pts ran the function
+            // that built pts at expansion time, in a scope
+            // where its locals have no slots). The name and
+            // type stay in scope through the definition
+            // registry; only the initializer execution goes.
+            const captureSignature = token.type === "word"
+                ? token.functionSignature : undefined;
+            const isWordCapture = captureSignature !== undefined
+                && captureSignature.ins[i] instanceof Array
+                && captureSignature.ins[i][0] === "word";
+            if (!isWordCapture && (child.type === "word"
                 || child.type === "set_word"
                 || (child.type === "literal" && child.out?.[0] === "word" && token.type !== "struct")
-            ) {
+            )) {
                 const def = getWordDefinition(child.context, child.txt);
                 // todo: find component definition in case of a struct
                 // print a -> name , name as word is not found
@@ -33962,6 +34305,10 @@ function resetCompilerState() {
     foreachLabelIndex = 0;
     labelIndex = 0;
     stringTable = [];
+    printDescriptors = [];
+    printDescriptorByKey = new Map();
+    printLabelByName = new Map();
+    printDescriptorIndex = 0;
     functionIndex = 0;
     sourceCode = {};
 }
