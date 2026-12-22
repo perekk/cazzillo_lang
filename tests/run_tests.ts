@@ -140,6 +140,8 @@ function screenCodeToChar(code: number): string {
     if (code >= 0x01 && code <= 0x1a) return String.fromCharCode(0x40 + code); // A-Z
     if (code === 0x20) return " ";
     if (code >= 0x21 && code <= 0x3f) return String.fromCharCode(code); // ! " # ... digits ... ?
+    if (code === 0x1b) return "[";
+    if (code === 0x1d) return "]";
     if (code >= 0x41 && code <= 0x5a) return String.fromCharCode(code + 0x20); // a-z (lowercase charset)
     return `\\x${code.toString(16).padStart(2, "0")}`;
 }
