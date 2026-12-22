@@ -31484,6 +31484,13 @@ function optimizeAsm(asm: Assembly, target: Target) {
     // removal also requires the next instruction not to consume
     // the flags the load would set.
     const knownZero = { A: false, X: false, Y: false };
+    // Registers provably holding an immediate on the
+    // fall-through path, for removing redundant LD? #n
+    // (the unrolled sequential form reloads LDY #k before
+    // every access at offset k). Same reset and flag rules
+    // as knownZero; IN?/DE? adjust a known value.
+    const knownImm: Record<"A" | "X" | "Y", number | undefined> =
+        { A: undefined, X: undefined, Y: undefined };
     for (let i = 0; i < asm.length; i++) {
         const instruction = asm[i];
         if (instruction === NO_PEEPHOLE_OPT_DIRECTIVE) lastInstruction = "";
@@ -31520,6 +31527,18 @@ function optimizeAsm(asm: Assembly, target: Target) {
                         asm[i] = "; " + asm[i] + " ; peephole: register already zero";
                     }
                 }
+                const immLoad = instruction.match(/^LD([AXY]) #(\d+)(\s*;.*)?$/);
+                if (immLoad !== null
+                    && knownImm[immLoad[1] as "A" | "X" | "Y"] === parseInt(immLoad[2])) {
+                    let next = "";
+                    for (let j = i + 1; j < asm.length; j++) {
+                        if (asm[j][0] !== ";") { next = asm[j]; break; }
+                    }
+                    if (!/^(BCC|BCS|BEQ|BNE|BMI|BPL|BVC|BVS|PHP)\b/.test(next)
+                        && !/^\S+:$/.test(next)) {
+                        asm[i] = "; " + asm[i] + " ; peephole: register already holds this immediate";
+                    }
+                }
                 if (sameZpOperand) {
                     if (load[1] === "LDY") asm[i] = "TAY";
                     else if (load[1] === "LDX") asm[i] = "TAX";
@@ -31552,20 +31571,39 @@ function optimizeAsm(asm: Assembly, target: Target) {
                 || mnemonic === "RTI" || mnemonic === "JMP"
                 || instruction === NO_PEEPHOLE_OPT_DIRECTIVE) {
                 knownZero.A = knownZero.X = knownZero.Y = false;
-            } else if (mnemonic === "TAX") knownZero.X = knownZero.A;
-            else if (mnemonic === "TXA") knownZero.A = knownZero.X;
-            else if (mnemonic === "TAY") knownZero.Y = knownZero.A;
-            else if (mnemonic === "TYA") knownZero.A = knownZero.Y;
-            else if (mnemonic === "TSX") knownZero.X = false;
-            else if (/^LD[AXY]$/.test(mnemonic)) {
-                knownZero[mnemonic[2] as "A" | "X" | "Y"] = /^LD[AXY] #0(\s*;.*)?$/.test(line);
-            } else if (mnemonic === "INX" || mnemonic === "DEX") knownZero.X = false;
-            else if (mnemonic === "INY" || mnemonic === "DEY") knownZero.Y = false;
-            else if (["ADC", "SBC", "AND", "ORA", "EOR", "PLA"].includes(mnemonic)
+                knownImm.A = knownImm.X = knownImm.Y = undefined;
+            } else if (mnemonic === "TAX") {
+                knownZero.X = knownZero.A; knownImm.X = knownImm.A;
+            } else if (mnemonic === "TXA") {
+                knownZero.A = knownZero.X; knownImm.A = knownImm.X;
+            } else if (mnemonic === "TAY") {
+                knownZero.Y = knownZero.A; knownImm.Y = knownImm.A;
+            } else if (mnemonic === "TYA") {
+                knownZero.A = knownZero.Y; knownImm.A = knownImm.Y;
+            } else if (mnemonic === "TSX") {
+                knownZero.X = false; knownImm.X = undefined;
+            } else if (/^LD[AXY]$/.test(mnemonic)) {
+                const reg = mnemonic[2] as "A" | "X" | "Y";
+                knownZero[reg] = /^LD[AXY] #0(\s*;.*)?$/.test(line);
+                const imm = line.match(/^LD[AXY] #(\d+)(\s*;.*)?$/);
+                knownImm[reg] = imm !== null ? parseInt(imm[1]) : undefined;
+            } else if (mnemonic === "INX" || mnemonic === "DEX") {
+                knownZero.X = false;
+                if (knownImm.X !== undefined) {
+                    knownImm.X = (knownImm.X + (mnemonic === "INX" ? 1 : 255)) & 255;
+                }
+            } else if (mnemonic === "INY" || mnemonic === "DEY") {
+                knownZero.Y = false;
+                if (knownImm.Y !== undefined) {
+                    knownImm.Y = (knownImm.Y + (mnemonic === "INY" ? 1 : 255)) & 255;
+                }
+            } else if (["ADC", "SBC", "AND", "ORA", "EOR", "PLA"].includes(mnemonic)
                 // Accumulator shift/rotate, with or without the
                 // explicit A operand dasm accepts either way; a
                 // memory operand leaves A alone.
-                || /^(ASL|LSR|ROL|ROR)(\s+A)?(\s*;.*)?$/.test(line)) knownZero.A = false;
+                || /^(ASL|LSR|ROL|ROR)(\s+A)?(\s*;.*)?$/.test(line)) {
+                knownZero.A = false; knownImm.A = undefined;
+            }
         }
         lastInstruction = instruction;
         lastInstructionIndex = i;
