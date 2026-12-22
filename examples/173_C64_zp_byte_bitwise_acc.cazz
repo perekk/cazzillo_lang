@@ -70,4 +70,8 @@ c: a bor [b bor 1 !<]
 print c !n
 c: [[a bxor b] bxor 255 !<] bxor b
 print c !n
+c: [a * 4] !<
+print c !n
+c: [b * 2] !<
+print c !n
 print "DONE"

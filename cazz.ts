@@ -23335,6 +23335,33 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         if (direct === undefined || direct.size !== 2) return undefined;
         return ["LDY #0", `LDA (${direct.address}),Y`];
     }
+    // Byte multiply by a power of two in the accumulator:
+    // the low byte of x * 2^k is ASL k times, whether the
+    // multiply itself is byte or number width truncated by
+    // a cast_byte the unwrap above removed (the base: [c*4]!<
+    // shape, where the register form materialised a 16-bit
+    // product to keep one byte). The operand must have an
+    // accumulator form; other constants keep the register
+    // multiply plans.
+    if (token.type === "mult" && token.childs.length === 2
+        && (token.out === "byte" || token.out === "number")) {
+        const constSide = zpConstantLiteral(token.childs[0]) !== undefined ? 0 : 1;
+        const constant = zpConstantLiteral(token.childs[constSide]);
+        if (constant !== undefined && constant > 0
+            && Number.isInteger(Math.log2(constant))) {
+            const operand = compileByteExprToAccumulator(token.childs[1 - constSide]);
+            if (operand !== undefined) {
+                const shift = Math.log2(constant);
+                if (shift >= 8) return [...operand, "LDA #0"];
+                return [
+                    ...operand,
+                    `; zp: byte multiply by ${constant} as ASL ${shift} in the accumulator`,
+                    ...Array.from({ length: shift }, () => "ASL"),
+                ];
+            }
+        }
+        return undefined;
+    }
     if ((token.type === "div" || token.type === "mod") && token.out === "byte"
         && token.childs.length === 2) {
         const shift = zpPow2DivisorShift(token.childs[1]);
