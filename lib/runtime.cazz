@@ -728,6 +728,9 @@
     "INX"
     "INX"
     "STX SP16"
+    ; Register entry: STACKACCESS = address, AUX = length,
+    ; as the zp print path sets them from R0/R1.
+    "PRINT_STRING_REG:"
     "LDY #0"
     "LDX AUX + 1"
     "BEQ MD2"
@@ -1146,6 +1149,8 @@
     "STA PV_LEN"
     "LDA STACKACCESS+1"
     "STA PV_LEN+1"
+    ; Register entry: PV_VAL/PV_LEN preset from R0/R1.
+    "PV_ARRAY_REG:"
     "LDA #0"
     "STA PV_INDEX"
     "STA PV_INDEX+1"
@@ -1255,6 +1260,8 @@
     "STA PV_VAL"
     "LDA STACKACCESS+1"
     "STA PV_VAL+1"
+    ; Register entry: PV_VAL preset from R0.
+    "PV_STRUCT_REG:"
     "LDA #0"
     "STA PV_INDEX"
     "STA PV_INDEX+1"

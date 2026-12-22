@@ -350,7 +350,9 @@ fields `x` and `y`, and an array `pts` of two of them:
 Strings print raw and `Bool` as `Y`/`N`, as the scalar print always
 did. A composite print carries a static type descriptor for exactly
 the types it prints and one shared recursive interpreter; a program
-that prints only scalars carries neither.
+that prints only scalars carries neither. In the zp backend
+composite and string prints evaluate the value in registers and
+enter the interpreter past its classic stack pops.
 
 And macros let the language grow new syntax. This defines a postfix `++`
 word, in Cazzillo itself:

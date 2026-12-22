@@ -16084,13 +16084,29 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
         for (const { child } of definitions) live.add(child.txt);
     } else {
         const byName = new Map(definitions.map(d => [d.child.txt, d]));
-        const worklist = [...nakedCodegenRoots].filter(name => byName.has(name));
+        // A call to a label defined inside a naked body
+        // (PRINT_STRING_REG, PV_ARRAY_REG: register entries
+        // past the classic stack pops) roots that body too.
+        const ownerByLabel = new Map<string, string>();
+        for (const { child, lines } of definitions) {
+            ownerByLabel.set(child.txt, child.txt);
+            for (const line of lines) {
+                const label = line.trim().match(/^([A-Za-z_][A-Za-z0-9_]*):/);
+                if (label !== null && !ownerByLabel.has(label[1])) {
+                    ownerByLabel.set(label[1], child.txt);
+                }
+            }
+        }
+        const worklist = [...nakedCodegenRoots]
+            .map(name => ownerByLabel.get(name))
+            .filter((name): name is string => name !== undefined);
         while (worklist.length > 0) {
             const name = worklist.pop()!;
             if (live.has(name)) continue;
             live.add(name);
             for (const called of scanCalledLabels(byName.get(name)!.lines)) {
-                if (byName.has(called) && !live.has(called)) worklist.push(called);
+                const owner = ownerByLabel.get(called);
+                if (owner !== undefined && !live.has(owner)) worklist.push(owner);
             }
         }
     }
@@ -18541,7 +18557,12 @@ function zpStatementZpCompilable(ast: Token): boolean {
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     }
     if (ast.type === "__prin" && ast.childs.length === 2) {
-        const needed = zpExprRegistersNeeded(ast.childs[0]);
+        const expr = ast.childs[0];
+        const needed = zpIsPairType(expr.out)
+            ? zpPairExprRegistersNeeded(expr)
+            : zpIsStructType(expr.out)
+                ? zpStructExprRegistersNeeded(expr)
+                : zpExprRegistersNeeded(expr);
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     }
     if (ast.type === "set_arrow" && ast.childs.length === 3) {
@@ -24961,6 +24982,59 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
 function compilePrintZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "__prin") return undefined;
     if (ast.childs.length !== 2) return undefined;
+    const valueType = getReturnTypeOfAWord(ast.childs[0]);
+    const mode = printModeOf(ast);
+    const newLineAsm = mode >= 2 ? ["LDA #13", "JSR EMIT"] : [];
+    if (valueType === "string") {
+        const pairNeeded = zpPairExprRegistersNeeded(ast.childs[0]);
+        if (pairNeeded === undefined || pairNeeded > ZP_REGISTER_COUNT) {
+            return undefined;
+        }
+        return [
+            `; zp-registers: ${ast.txt} of a string register expression, PRINT_STRING_REG entry`,
+            ...compilePairExprToZpRegisters(ast.childs[0], 0),
+            "LDA R0", "STA STACKACCESS",
+            "LDA R0+1", "STA STACKACCESS+1",
+            "LDA R1", "STA AUX",
+            "LDA R1+1", "STA AUX+1",
+            "JSR PRINT_STRING_REG",
+            ...newLineAsm,
+        ];
+    }
+    if (zpIsStructType(valueType) || zpIsPairType(valueType)) {
+        // Composite print: value in registers, descriptor
+        // and mode set here, interpreter entered past its
+        // stack pops (PV_STRUCT_REG / PV_ARRAY_REG). The
+        // JSR to the internal label roots the naked
+        // interpreter body exactly as JSR PRINT_VALUE did,
+        // so scalar-only programs still carry none of it.
+        const isStruct = zpIsStructType(valueType);
+        const needed = isStruct
+            ? zpStructExprRegistersNeeded(ast.childs[0])
+            : zpPairExprRegistersNeeded(ast.childs[0]);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) {
+            return undefined;
+        }
+        const descriptor = printDescriptorFor(ast.context!, valueType!, "c64");
+        return [
+            `; zp-registers: ${ast.txt} mode ${mode} of ${humanReadableType(valueType!)} via descriptor ${descriptor}, register entry`,
+            ...(isStruct
+                ? compileStructExprToZpRegister(ast.childs[0], 0)
+                : compilePairExprToZpRegisters(ast.childs[0], 0)),
+            "LDA R0", "STA PV_VAL",
+            "LDA R0+1", "STA PV_VAL+1",
+            ...(isStruct ? [] : [
+                "LDA R1", "STA PV_LEN",
+                "LDA R1+1", "STA PV_LEN+1",
+            ]),
+            "LDA #0", "STA PV_INDENT",
+            `LDA #${mode}`, "STA PV_MODE",
+            `LDA #<${descriptor}`, "STA PV_DESC",
+            `LDA #>${descriptor}`, "STA PV_DESC+1",
+            isStruct ? "JSR PV_STRUCT_REG" : "JSR PV_ARRAY_REG",
+            ...newLineAsm,
+        ];
+    }
     const needed = zpExprRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     if (ast.childs[0].out === "long") {
