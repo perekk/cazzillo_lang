@@ -274,6 +274,7 @@ function makeElement(id) {
             contains(name) { return classes.has(name); },
         },
         appendChild(child) { this.children.push(child); return child; },
+        replaceChildren(...kids) { this.children = [...kids]; },
         addEventListener(type, fn) { this.listeners[type] = fn; },
         removeEventListener(type, fn) {
             if (this.listeners[type] === fn) delete this.listeners[type];
@@ -403,8 +404,10 @@ if (els.source.value !== vfs.example) {
 if (!els.console.textContent.includes("studio ready")) {
     fail(`init did not log readiness; console: ${JSON.stringify(els.console.textContent)}`);
 }
-const demoCount = catalog.filter((e) => e.kind === "demo").length;
-const exampleCount = catalog.filter((e) => e.kind === "example").length;
+// Menus list only the selected target's entries: at init that
+// is the C64, so the VCS demos are not in the demo menu yet.
+const demoCount = catalog.filter((e) => e.kind === "demo" && (e.target || "c64") === "c64").length;
+const exampleCount = catalog.filter((e) => e.kind === "example" && (e.target || "c64") === "c64").length;
 if (els["demo-menu"].children.length !== demoCount + 1 ||
     els["example-menu"].children.length !== exampleCount + 1) {
     fail(`menus not populated from catalog: ${els["demo-menu"].children.length} demo options, ` +
@@ -660,20 +663,48 @@ pageListeners.message({
 });
 console.log("smoke: fast-load exception fallback ok");
 
-// VCS target through the page: selecting the inline VCS demo
-// switches the target selector, locks zp-registers on, hides the
-// stale C64 downloads; Run compiles with target vcs, assembles a
-// 4096-byte .bin ROM, offers it as download and boots the Stella
-// iframe (no C64 fast load, no injection). The Stella start
-// message ends the loading phase. Selecting a C64 demo again
-// switches back, and its Run must take the classic C64 boot --
-// the fast load must not fire into the Stella iframe.
+// VCS target through the page, the way a user drives it: the
+// target selector itself switches the machine -- menus
+// regenerated with only the VCS entries, Stella iframe booted
+// on the idle cartridge, zp-registers locked, stale C64
+// downloads hidden, unsaved editor source kept. Then the VCS
+// demo from the regenerated menu: Run compiles with target
+// vcs, assembles a 4096-byte .bin ROM, offers it as download
+// and boots the Stella iframe (no C64 fast load, no
+// injection). The Stella start message ends the loading
+// phase. Switching the selector back to the C64 regenerates
+// the C64 menus and prewarms VICE again, and its Run must
+// take the classic C64 boot -- the fast load must not fire
+// into the Stella iframe.
 {
     const vcsDemo = catalog.find((e) => e.id === "vcs-rainbow");
     if (!vcsDemo || vcsDemo.target !== "vcs" || vcsDemo.file !== null) {
         fail(`vcs demo missing/malformed in catalog: ${JSON.stringify(vcsDemo && { ...vcsDemo, source: undefined })}`);
     }
     confirmAnswer = true;
+    // The editor holds unsaved C64 source at this point (the
+    // fast-load exception Run above): a target switch must
+    // keep it, not replace it with a VCS demo.
+    const keptSource = els.source.value;
+    els.target.value = "vcs";
+    els.target.listeners.change();
+    const vcsDemoCount = catalog.filter((e) => e.kind === "demo" && e.target === "vcs").length;
+    const vcsExampleCount = catalog.filter((e) => e.kind === "example" && e.target === "vcs").length;
+    if (pageSandbox.__studio.target !== "vcs" || els.zp.disabled !== true ||
+        els["demo-menu"].children.length !== vcsDemoCount + 1 ||
+        els["example-menu"].children.length !== vcsExampleCount + 1 ||
+        !els["demo-menu"].children.some((o) => o.value === "vcs-rainbow") ||
+        els["demo-menu"].children.some((o) => o.value === "plasma") ||
+        pageSandbox.__studio.emulatorSystem !== "vcs" ||
+        !els.emulator.src.startsWith("emulator-vcs.html?rom=") ||
+        els.source.value !== keptSource || !els.download.hidden ||
+        !els.console.textContent.includes("target: Atari VCS")) {
+        fail(`target selector did not switch menus/emulator to VCS; ` +
+            `demo options=${els["demo-menu"].children.map((o) => o.value).join(",")} ` +
+            `example options=${els["example-menu"].children.length} ` +
+            `emulator=${JSON.stringify(els.emulator.src)} console:\n${els.console.textContent}`);
+    }
+    console.log("smoke: target selector ok (VCS menus regenerated, Stella idle cartridge, unsaved source kept)");
     els["demo-menu"].value = "vcs-rainbow";
     els["demo-menu"].listeners.change();
     if (pageSandbox.__studio.target !== "vcs" || els.target.value !== "vcs" ||
@@ -718,13 +749,26 @@ console.log("smoke: fast-load exception fallback ok");
     }
     console.log("smoke: VCS page Run ok (target switch, zp locked, 4096-byte .bin, Stella iframe)");
 
-    // Back to C64: the fast load must not fire into Stella.
-    els["demo-menu"].value = "plasma";
-    els["demo-menu"].listeners.change();
+    // Back to C64 through the selector: menus regenerated with
+    // the C64 entries, VICE prewarm restarted, and -- the
+    // editor holding the unmodified VCS demo -- the first C64
+    // demo loaded so editor, menus and machine agree. The
+    // fast load must not fire into Stella.
+    els.target.value = "c64";
+    els.target.listeners.change();
     if (pageSandbox.__studio.target !== "c64" || els.zp.disabled !== false ||
-        !els.download.hidden) {
-        fail("switching back to a C64 demo did not restore target/zp/downloads");
+        !els.download.hidden ||
+        els["demo-menu"].children.length !== demoCount + 1 ||
+        els["example-menu"].children.length !== exampleCount + 1 ||
+        els["demo-menu"].children.some((o) => o.value === "vcs-rainbow") ||
+        pageSandbox.__studio.emulatorSystem !== "c64" ||
+        pageSandbox.__studio.emulatorReady ||
+        !els.emulator.src.startsWith("emulator.html?prewarm=1&prg=") ||
+        pageSandbox.__studio.currentEntry.id !== "plasma" ||
+        els["demo-menu"].value !== "plasma") {
+        fail("switching the selector back to C64 did not restore menus/emulator/demo");
     }
+    console.log("smoke: target selector back to C64 ok (menus regenerated, VICE prewarm, first demo loaded)");
     els.emulator.contentWindow.__cazzillo = {
         loadProgram: async () => ({ verified: true, ms: 1, method: "inject" }),
     };

@@ -138,15 +138,22 @@ let runCount = 0;
 // Compile target: "c64" (default, startup demo) or "vcs" (Atari
 // VCS, experimental). Session-only on purpose: persisting it
 // would reopen the page on a VCS target with the C64 startup
-// demo in the editor. Catalog entries carry their own target
-// and selecting one switches this; switching by hand only
-// changes what the next Run compiles for, never the source.
+// demo in the editor. The selector is a machine switch, not
+// just a compile flag: changing it regenerates the demo and
+// example menus with only that target's entries, swaps the
+// emulator iframe (VICE x64sc <-> Stella), hides the other
+// target's downloads, and -- when the editor still holds the
+// unmodified program of the other target -- loads the new
+// target's first demo so editor, menus and machine agree.
+// Unsaved edits are never destroyed by a switch: the source
+// stays, and the log says it is still the other target's.
 let target = "c64";
 
 function setTarget(next, { announce = true } = {}) {
     const previous = target;
     target = next === "vcs" ? "vcs" : "c64";
-    if (target !== previous) {
+    const changed = target !== previous;
+    if (changed) {
         // Downloads from the other target would be mislabelled
         // (.prg bytes behind a ".bin ROM" link); hide until the
         // next Run produces this target's artifacts.
@@ -163,12 +170,32 @@ function setTarget(next, { announce = true } = {}) {
     els.emulator.title = target === "vcs"
         ? "Atari VCS emulator (Stella via EmulatorJS, experimental)"
         : "Commodore 64 emulator (VICE x64sc via EmulatorJS)";
+    if (!changed) return;
+    populateMenus();
+    switchEmulator(target);
+    const entryTarget = currentEntry ? (currentEntry.target || "c64") : null;
+    let keptSource = false;
+    if (entryTarget !== null && entryTarget !== target) {
+        if (getSource() === loadedSource) {
+            const first = catalog.find((e) =>
+                e.kind === "demo" && (e.target || "c64") === target);
+            if (first) loadEntry(first, { announce: false });
+        } else {
+            keptSource = true;
+            els.demoMenu.value = "";
+            els.exampleMenu.value = "";
+        }
+    }
     if (announce) {
-        log(target === "vcs"
-            ? "target: Atari VCS (experimental; zp-registers forced on). " +
-              "Pick the VCS demo or write VCS source, then press Run; " +
-              "the ROM is also offered as a .bin download."
-            : "target: Commodore 64");
+        log((target === "vcs"
+            ? "target: Atari VCS (experimental; zp-registers forced on, Stella emulator, VCS demos in the menu). " +
+              "Press Run to compile for the VCS; the ROM is also offered as a .bin download."
+            : "target: Commodore 64 (VICE emulator, C64 demos and examples in the menus)") +
+            (keptSource
+                ? "; the editor still holds your unsaved " +
+                  (entryTarget === "vcs" ? "VCS" : "C64") +
+                  " source, pick a demo or example to replace it"
+                : ""));
     }
 }
 
@@ -465,7 +492,11 @@ function idleProgramBytes() {
 
 function prewarmEmulator() {
     emulatorSystem = "c64";
+    emulatorReady = false;
     emulatorPrewarming = true;
+    classicLoadPending = false;
+    pendingProgram = null;
+    pendingProgramUrl = null;
     els.emulatorStatus.textContent = "Loading emulator...";
     els.emulatorStatus.hidden = false;
     const url = URL.createObjectURL(
@@ -489,7 +520,7 @@ function prewarmEmulator() {
 // not verified live yet, so a start that never arrives ends in
 // a declared message pointing at the .bin download, which is
 // set before this is called.
-function bootVcsEmulator(romUrl) {
+function bootVcsEmulator(romUrl, { idle = false } = {}) {
     emulatorSystem = "vcs";
     emulatorReady = false;
     emulatorPrewarming = false;
@@ -502,9 +533,58 @@ function bootVcsEmulator(romUrl) {
         emulatorLoadTimer = null;
         els.emulatorStatus.hidden = true;
         log("the in-browser Stella core did not report a start; " +
-            "download the .bin ROM above and run it in a desktop Stella");
+            (idle
+                ? "press Run and download the .bin ROM for a desktop Stella"
+                : "download the .bin ROM above and run it in a desktop Stella"));
     }, 20000);
     els.emulator.src = "emulator-vcs.html?rom=" + encodeURIComponent(romUrl);
+}
+
+// A minimal idle cartridge for switching to the VCS before
+// any Run: JMP $F000 at the reset vector, black screen, the
+// Stella counterpart of the C64 idle program. 4 KB exactly,
+// vectors at $FFFA.
+function idleRomBytes() {
+    const rom = new Uint8Array(4096);
+    rom.set([0x4c, 0x00, 0xf0], 0); // JMP $F000
+    rom.set([0x00, 0xf0, 0x00, 0xf0], 4092); // reset + IRQ vectors
+    return rom;
+}
+
+let idleVcsUrl = null;
+
+// Swap the emulator iframe to the selected target's machine.
+// Switching is explicit user intent, so the new core loads
+// even on iOS (where the C64 core is not prewarmed at page
+// open); switching back to the C64 on iOS leaves the iframe
+// blank until the first Run, as at page open. A Run after a
+// switch always boots its own program, so no stale program
+// from the other machine can be fast-loaded or injected.
+function switchEmulator(next) {
+    if (next === "vcs") {
+        if (idleVcsUrl) URL.revokeObjectURL(idleVcsUrl);
+        idleVcsUrl = URL.createObjectURL(
+            new Blob([idleRomBytes()], { type: "application/octet-stream" }),
+        );
+        els.emulatorStatus.textContent = "Loading Stella emulator...";
+        els.emulatorStatus.hidden = false;
+        bootVcsEmulator(idleVcsUrl, { idle: true });
+        return;
+    }
+    if (IS_IOS) {
+        emulatorSystem = "c64";
+        emulatorReady = false;
+        emulatorPrewarming = false;
+        classicLoadPending = false;
+        pendingProgram = null;
+        pendingProgramUrl = null;
+        clearEmulatorLoadTimer();
+        els.emulatorStatus.hidden = true;
+        els.emulator.src = "about:blank";
+        log("emulator will load on the first Run (iOS memory limits)");
+        return;
+    }
+    prewarmEmulator();
 }
 
 // Fast in-place load into the live emulator instance. Resolves
@@ -740,13 +820,31 @@ function onMenuChange(menu) {
     loadEntry(entry);
 }
 
+// The menus only ever list the selected target's programs:
+// a C64 demo under a VCS target (or the reverse) would
+// compile for the wrong machine or not at all. Rebuilt from
+// scratch on every target switch, placeholder first; the
+// current entry stays selected when it belongs to the target.
 function populateMenus() {
-    for (const entry of catalog) {
-        const option = document.createElement("option");
-        option.value = entry.id;
-        option.textContent = entry.title;
-        (entry.kind === "demo" ? els.demoMenu : els.exampleMenu).appendChild(option);
-    }
+    const build = (menu, kind, placeholder) => {
+        const options = [];
+        const head = document.createElement("option");
+        head.value = "";
+        head.textContent = placeholder;
+        options.push(head);
+        for (const entry of catalog) {
+            if (entry.kind !== kind || (entry.target || "c64") !== target) continue;
+            const option = document.createElement("option");
+            option.value = entry.id;
+            option.textContent = entry.title;
+            options.push(option);
+        }
+        menu.replaceChildren(...options);
+        menu.value = currentEntry && currentEntry.kind === kind &&
+            (currentEntry.target || "c64") === target ? currentEntry.id : "";
+    };
+    build(els.demoMenu, "demo", "Choose a demo...");
+    build(els.exampleMenu, "example", "Choose an example...");
 }
 
 async function mountEditor() {
@@ -810,6 +908,7 @@ async function init() {
         get editor() { return editor; },
         get runCount() { return runCount; },
         get emulatorReady() { return emulatorReady; },
+        get emulatorSystem() { return emulatorSystem; },
         get target() { return target; },
         setTarget,
         get editorPercent() { return editorPercent; },
