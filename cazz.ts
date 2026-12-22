@@ -624,6 +624,12 @@ type Token = {
     // analyses skip the subtree (the optimize() passes do
     // traverse it, so constant propagation reaches it).
     simBody?: boolean,
+    // Marks a local scalar declaration whose literal
+    // initializer is dead: every read is dominated by a
+    // later assignment, so code generation and the
+    // simulator skip the initializer store entirely
+    // (see analyzeDeadInits).
+    deadInit?: boolean,
 };
 
 type VarDefinitionBase = {
@@ -7217,10 +7223,12 @@ function createVocabulary(): Vocabulary {
             // ref_block with its functionIndex assigned, and
             // the sim body runs as the function body.
             simPreludeChild: (_simEnv, token, childIndex) => {
-                return nakedDefinitionOf(token) === undefined
-                    || token.childs[childIndex]?.functionIndex !== undefined;
+                return !token.deadInit
+                    && (nakedDefinitionOf(token) === undefined
+                        || token.childs[childIndex]?.functionIndex !== undefined);
             },
             sim: (simEnv, token) => {
+                if (token.deadInit) return;
                 const varName = token.txt;
                 const varDef = getWordDefinition(token.context, varName);
                 if (varDef === undefined) {
@@ -15429,6 +15437,157 @@ function propagateConstScalars(ast: Token): boolean {
         }
     }
     return substituted;
+}
+
+// Dead initializer elimination for local scalars: a
+// declaration 'tmp 0 inside a function whose every read
+// is dominated by a later assignment never needs its
+// entry store (MixColumns declares base/t/tmp/tm and
+// assigns all four inside the column loop before any
+// read; the four entry stores run per call for nothing).
+// Dominance here is syntactic: an assignment covers a
+// read when the assignment sits in a block that is an
+// ancestor of the read and precedes the child on the
+// path to the read, so an assignment inside a while
+// body covers reads later in the same body (each
+// iteration reassigns before reading) but not reads in
+// the condition or after the loop, and an assignment in
+// an either branch covers only its own branch. The
+// assignment never covers reads inside its own right
+// hand side. Mentions in quoted data, asm text, !addr
+// or a word literal block the candidate, as in the
+// constant propagation above. Globals keep their
+// initializer: it runs once and other contexts may
+// read before any assignment the analysis can see.
+// The declaration token is stamped deadInit; compile()
+// and the simulator skip the store, the type and slot
+// stay exactly as declared.
+function analyzeDeadInits(ast: Token): void {
+    type Candidate = {
+        spec: VarDefinitionValue,
+        name: string,
+        declaration: Token,
+        blocked: boolean,
+        reads: Token[],
+        assigns: Token[],
+    };
+    const candidates = new Map<VarDefinitionSpec, Candidate>();
+    const collect = (token: Token, inFunction: boolean) => {
+        if (token.type === "word_block" || token.type === "record"
+            || token.simBody) return;
+        const inside = inFunction || token.type === "ref_block";
+        if (inside && token.type === "lit_word" && token.childs.length === 1
+            && !token.childs[0].grabFromStack && !isParameter(token)) {
+            const spec = getWordDefinition(token.context, token.txt);
+            const initializer = unwrapGroup(token.childs[0]);
+            if (spec?.type === "value" && spec.token === token && !spec.global
+                && (spec.out === "number" || spec.out === "byte"
+                    || spec.out === "long" || spec.out === "bool")
+                && spec.internalType === spec.out
+                && initializer.type === "literal"
+                && initializer.out === spec.out) {
+                candidates.set(spec, {
+                    spec, name: token.txt, declaration: token,
+                    blocked: false, reads: [], assigns: [],
+                });
+            }
+        }
+        for (const child of token.childs) collect(child, inside);
+    };
+    collect(ast, false);
+    if (candidates.size === 0) return;
+    const scan = (token: Token, parent: Token | undefined, inAsm: boolean) => {
+        if (token.simBody) return;
+        if (token.type === "word_block") {
+            const mention = (node: Token) => {
+                for (const candidate of candidates.values()) {
+                    if (node.txt === candidate.name
+                        || node.txt.includes("{" + candidate.name + "}")) {
+                        candidate.blocked = true;
+                    }
+                }
+                for (const child of node.childs) mention(child);
+            };
+            mention(token);
+            return;
+        }
+        if (inAsm) {
+            for (const candidate of candidates.values()) {
+                if (new RegExp("\\b" + candidate.name + "\\b").test(token.txt)) {
+                    candidate.blocked = true;
+                }
+            }
+        }
+        if (token.type === "set_word") {
+            const candidate = candidates.get(
+                getWordDefinition(token.context, token.txt)!);
+            if (candidate !== undefined) candidate.assigns.push(token);
+        } else if (token.type === "word" && token.childs.length === 0) {
+            const spec = getWordDefinition(token.context, token.txt);
+            const candidate = spec !== undefined
+                ? candidates.get(spec) : undefined;
+            if (candidate !== undefined && parent !== undefined) {
+                if (parent.type === "addr") candidate.blocked = true;
+                else if (parent.type === "inc") candidate.reads.push(parent);
+                else candidate.reads.push(token);
+            }
+            return;
+        } else if (token.type === "literal"
+            && token.out instanceof Array && token.out[0] === "word") {
+            const name = token.txt.startsWith("'")
+                ? token.txt.substring(1) : token.txt;
+            const spec = getWordDefinition(token.context, name);
+            const candidate = spec !== undefined
+                ? candidates.get(spec) : undefined;
+            if (candidate !== undefined) candidate.blocked = true;
+            return;
+        } else if (token.type === "lit_word") {
+            const spec = getWordDefinition(token.context, token.txt);
+            const candidate = spec !== undefined
+                ? candidates.get(spec) : undefined;
+            if (candidate !== undefined && token !== candidate.declaration) {
+                candidate.blocked = true;
+            }
+        }
+        for (let i = 0; i < token.childs.length; i++) {
+            if ((token.type === "arrow" || token.type === "set_arrow")
+                && i === 1) continue;
+            if ((token.type === "struct" || token.type === "new")
+                && i === 0) continue;
+            if (token.type === "foreach" && (i === 1 || i === 2)) continue;
+            if (token.type === "error" && i === 0) {
+                const child = token.childs[i];
+                const spec = getWordDefinition(child.context, child.txt);
+                const candidate = spec !== undefined
+                    ? candidates.get(spec) : undefined;
+                if (candidate !== undefined) candidate.blocked = true;
+                continue;
+            }
+            scan(token.childs[i], token, inAsm || token.type === "asm");
+        }
+    };
+    scan(ast, undefined, false);
+    const covers = (assign: Token, read: Token): boolean => {
+        const block = assign.parent;
+        if (block === undefined) return false;
+        const assignIndex = block.childs.indexOf(assign);
+        let node: Token | undefined = read;
+        while (node !== undefined && node !== assign) {
+            if (node.parent === block
+                && block.childs.indexOf(node) > assignIndex) {
+                return true;
+            }
+            node = node.parent;
+        }
+        return false;
+    };
+    for (const candidate of candidates.values()) {
+        if (candidate.blocked || candidate.assigns.length === 0) continue;
+        if (candidate.reads.every(read =>
+            candidate.assigns.some(assign => covers(assign, read)))) {
+            candidate.declaration.deadInit = true;
+        }
+    }
 }
 
 // Refolding after substitution and dead-branch removal:
@@ -31621,6 +31780,13 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (ast.type === "foreach") return compileForeach(vocabulary, ast, target);
 
+    // A local declaration whose literal initializer is
+    // dead (every read dominated by a later assignment)
+    // emits nothing: no literal push, no store.
+    if (ast.deadInit) {
+        return [`; dead initializer of '${ast.txt}' skipped, every read is assigned first`];
+    }
+
     // A naked definition emits nothing at the definition
     // point: no jump over the body, no address stored in a
     // slot. Live naked bodies are emitted once with the
@@ -33354,6 +33520,7 @@ async function main() {
     optimizeSecondPass(astProgram);
     checkForUnusedCode(astProgram);
     buildLinks(astProgram, undefined);
+    analyzeDeadInits(astProgram);
     assignAddressToLocalWords(astProgram, target);
     if (allocReportEnabled || (zpRegistersEnabled && target === "c64")) {
         const analysis = analyzeAllocation(astProgram, target);
@@ -33582,6 +33749,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         optimizeSecondPass(astProgram);
         checkForUnusedCode(astProgram);
         buildLinks(astProgram, undefined);
+        analyzeDeadInits(astProgram);
         assignAddressToLocalWords(astProgram, target);
         if (zpRegistersEnabled && target === "c64") {
             const analysis = analyzeAllocation(astProgram, target);

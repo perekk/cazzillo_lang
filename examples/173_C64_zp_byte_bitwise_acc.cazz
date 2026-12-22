@@ -89,4 +89,20 @@ prin c !n
 prin " "
 c: xtime [a bxor b]
 print c !n
+; dead initializer: tmp is assigned in the loop before every
+; read, so its entry store is skipped (also on the second call,
+; with a stale slot); keep is only assigned conditionally, so
+; its initializer stays and reads back 7
+'acc2 0
+'deadf :['tmp 0 !< 'keep 7 !< 'n 0
+  while n < 3 [tmp: [n + 10] !< acc2: acc2 + tmp !n inc n]
+  if n > 10 [keep: 9 !<]
+  keep]
+prin deadf !n
+prin " "
+prin acc2
+prin " "
+prin deadf !n
+prin " "
+print acc2
 print "DONE"
