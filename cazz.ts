@@ -31311,7 +31311,10 @@ function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvir
             simEnv.pc = simEnv.pc.childs[0];
         }
     }
-    if (simEnv.buffer !== "") emit(simEnv, 10);
+    // Flush a partial prin line only at the end of the whole
+    // run: a recursive sim (a record component expression)
+    // must not break the line the program is in the middle of.
+    if (simEnvironment === undefined && simEnv.buffer !== "") emit(simEnv, 10);
     if (returnOutput) {
         const callElement = getLastTokenBlock(ast).childs.at(-1);
         if (!callElement) {
