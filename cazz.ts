@@ -21842,6 +21842,30 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
                 ...zpShiftLeftAsm(reg, plan.inPlaceShift),
             ];
         }
+        // An operand provably 0 or 1 (a byte shifted right seven
+        // places, a band with 1, a bool) times a constant is a
+        // select between 0 and the constant, not a shift/add
+        // chain: the xtime carry term [[x shr 7] !n * 27] is
+        // this shape, and the chain cost ~140 cycles for it.
+        if (zpExprProvablyByteRange(operand) && zpByteMaxOf(operand) <= 1) {
+            const id = zpLabelIndex++;
+            return [
+                ...head,
+                `; zp: R${reg} * ${plan.k} with operand provably 0 or 1, select 0 or ${plan.k}`,
+                `LDA R${reg}`,
+                `BEQ zp_mult01_zero_${id}`,
+                `LDA #${plan.k & 255}`,
+                `STA R${reg}`,
+                `LDA #${(plan.k >> 8) & 255}`,
+                `STA R${reg}+1`,
+                `JMP zp_mult01_done_${id}`,
+                `zp_mult01_zero_${id}:`,
+                "LDA #0",
+                `STA R${reg}`,
+                `STA R${reg}+1`,
+                `zp_mult01_done_${id}:`,
+            ];
+        }
         // Shifted copy of the operand in R<reg+1>, accumulator in
         // R<reg>: each signed digit adds or subtracts the copy,
         // shifted progressively between digits, then the final

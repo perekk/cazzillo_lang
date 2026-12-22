@@ -49,4 +49,16 @@ while i < 16 [
   inc i
 ]
 print crc !n
+
+; multiply a provably 0-or-1 operand by a constant: the xtime
+; carry term, a band with 1, and a bool, both values each
+'xtime :['x Byte
+  [x shl 1] bxor [[[x shr 7] !n * 27] !<]
+]
+print [xtime a] !n
+print [xtime b] !n
+print [[a band 1 !<] !n * 1000]
+print [[b band 1 !<] !n * 1000]
+print [[a > 100 !<] !n * 777]
+print [[b > 100 !<] !n * 777]
 print "DONE"
