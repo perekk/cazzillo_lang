@@ -28244,6 +28244,34 @@ function compilePokeZpRegister(ast: Token): Assembly | undefined {
     const addressNeeded = zpExprRegistersNeeded(ast.childs[0]);
     if (valueNeeded === undefined || addressNeeded === undefined) return undefined;
     if (Math.max(valueNeeded, 1 + addressNeeded) > ZP_REGISTER_COUNT) return undefined;
+    // A compile-time-known address (a literal, a def constant
+    // like the TIA registers in lib/vcs.cazz, an exact-interval
+    // variable) needs no pointer at all: the byte value goes
+    // through the accumulator and stores straight to the
+    // address, LDA #v / STA $0D for a hardware register. The
+    // address expression has no evaluation to preserve (a
+    // literal or a variable read the interval analysis proved
+    // constant), so evaluating the value first, as the general
+    // path does, stays exact. This is the VCS scanline kernel's
+    // inner instruction: poke PF0 value must cost cycles a
+    // hand-written kernel would pay, not a pointer round trip.
+    const knownAddress = zpConstantLiteral(ast.childs[0]);
+    if (knownAddress !== undefined) {
+        const knownValue = zpConstantLiteral(ast.childs[1]);
+        const accumulator = knownValue !== undefined
+            ? [`LDA #${knownValue & 255}`]
+            : compileByteExprToAccumulator(ast.childs[1]);
+        if (accumulator !== undefined) {
+            const address = knownAddress < 256
+                ? `$${knownAddress.toString(16).toUpperCase().padStart(2, "0")}`
+                : `$${knownAddress.toString(16).toUpperCase().padStart(4, "0")}`;
+            return [
+                `; zp-registers: poke byte through accumulator to known address ${address}, no pointer, no 16-bit stack`,
+                ...accumulator,
+                `STA ${address}`,
+            ];
+        }
+    }
     const direct = zpDirectScalar(ast.childs[0]);
     if (direct !== undefined && direct.size === 2) {
         const accumulator = compileByteExprToAccumulator(ast.childs[1]);
@@ -28629,6 +28657,23 @@ function compileZpBoolBranch(condition: Token, body: string, end: string, fallth
 // which may itself use the register path, so nested loops and
 // the assignments, prints and inc inside them stay off the data
 // stack. No POP16 to test the condition, unlike the classic path.
+// An asm block of nothing but NOPs: a pure delay. It
+// clobbers no register, flag or memory, so transforms that
+// must exclude inline asm because they cannot prove what it
+// touches (the counted-loop X index above all) can admit
+// this one shape. The VCS banner kernel is the motivating
+// body: pokes to TIA registers with a NOP delay between the
+// playfield halves, counted in X like a hand-written kernel.
+function zpAsmIsNopOnly(ast: Token): boolean {
+    if (ast.type !== "asm" || ast.childs.length !== 1) return false;
+    const code = ast.childs[0];
+    const lines = code.type === "literal" ? [code]
+        : code.type === "array_block" ? code.childs : undefined;
+    if (lines === undefined || lines.length === 0) return false;
+    return lines.every((line) => line.type === "literal"
+        && line.txt.replace(/^"|"$/g, "").trim().toUpperCase() === "NOP");
+}
+
 // Partial unrolling of an innermost counted loop, by four: a
 // while whose condition is var < literal, whose body ends with
 // inc var and never otherwise assigns var, with no nested loop,
@@ -28693,7 +28738,11 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit?: number, limitToken
     if (limit !== undefined && limit <= factor) return undefined;
     if (varToken.out === "byte" && limit !== undefined && limit > 255) return undefined;
     const body = ast.childs[1];
-    if (body.type !== "block" || body.childs.length === 0 || body.childs.length > 8) return undefined;
+    // A small literal limit takes the plain X form below, no
+    // unrolled copies, so a longer body costs no code size
+    // there; the unrolling forms keep the tighter bound.
+    const maxBody = limit !== undefined && limit <= 16 ? 16 : 8;
+    if (body.type !== "block" || body.childs.length === 0 || body.childs.length > maxBody) return undefined;
     const last = body.childs[body.childs.length - 1];
     if (last.type !== "inc" || last.childs[0]?.txt !== varToken.txt) return undefined;
     let ok = true;
@@ -28701,7 +28750,7 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit?: number, limitToken
         if (!ok) return;
         if (token.type === "return" || token.type === "ref_block" || token.type === "struct"
             || token.type === "while" || token.type === "foreach" || token.type === "lit_word"
-            || token.type === "asm" || token.type === "word_block") {
+            || (token.type === "asm" && !zpAsmIsNopOnly(token)) || token.type === "word_block") {
             ok = false;
             return;
         }
@@ -28761,6 +28810,7 @@ function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit?: number, lim
         // the carry bit kept the Byte counter in its slot
         // (INC zp, slot guard and remainder compare) where
         // the X form counts with INX/CPX.
+        if (zpAsmIsNopOnly(statement)) continue;
         if (statement.type !== "set_word" && statement.type !== "poke"
             && statement.type !== "change" && statement.type !== "if"
             && statement.type !== "either") return undefined;

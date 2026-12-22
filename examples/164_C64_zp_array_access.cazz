@@ -210,6 +210,20 @@ while srep < 3 [
 ]
 foreach sa 'sidx' 'sv' [ssum: ssum + sv]
 foreach sb 'sidx' 'sv' [ssum: ssum + sv]
+; Poke to a known address in a small counted loop whose body
+; carries a NOP-only asm delay: the zp path counts in X and
+; stores LDA/STA straight to the address (the VCS banner
+; kernel shape); classic agrees on the sum.
+'prep 0 !<
+'psum 0
+while prep < 12 [
+  poke 49152 prep !<
+  asm ["NOP" "NOP"]
+  psum: psum + [peek 49152]
+  inc prep
+]
+prin psum
+prin " "
 prin ssum
 prin " "
 print "DONE"
