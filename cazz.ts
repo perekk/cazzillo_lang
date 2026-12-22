@@ -22468,13 +22468,18 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
             "JSR COPYMEM2",
             `LDA R${reg + 2}`, "STA AUX",
             `LDA R${reg + 2}+1`, "STA AUX+1",
+            // TOS is STACKACCESS itself ($80): the destination
+            // must be pushed back before STACKACCESS is loaded
+            // with destination+left-length, or the pushed low
+            // byte is already the advanced one and the returned
+            // pair points into the middle of the joined string.
             "PLA", "STA TOS+1", "PLA", "STA TOS",
+            "LDA TOS", "PHA", "LDA TOS+1", "PHA",
             "CLC",
             "LDA TOS", `ADC R${reg + 1}`, "STA STACKACCESS",
             "LDA TOS+1", `ADC R${reg + 1}+1`, "STA STACKACCESS+1",
             `LDA R${reg + 3}`, "STA LEN",
             `LDA R${reg + 3}+1`, "STA LEN+1",
-            "LDA TOS", "PHA", "LDA TOS+1", "PHA",
             "JSR COPYMEM2",
             "CLC",
             `LDA R${reg + 1}`, `ADC R${reg + 3}`, `STA R${reg + 1}`,

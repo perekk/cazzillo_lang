@@ -957,8 +957,6 @@
     "STA LONGVAL32 + 2"
     "LDA STACKACCESS + 1"
     "STA LONGVAL32 + 3"
-    ; Register entry: LONGVAL32 preset from R0/R1.
-    "NUM2STR32_REG:"
     "LDY #0"
     "JSR BINBCD32"
     "LDA BCD32+4"
@@ -1587,6 +1585,9 @@
     "STA LONGVAL32 + 2"
     "LDA STACKACCESS + 1"
     "STA LONGVAL32 + 3"
+    ; Register entry: LONGVAL32 preset from R0/R1, string
+    ; pair pushed (length, address) as the classic entry.
+    "NUM2STR32_REG:"
     "LDY #0"
     "JSR BINBCD32"
     "LDA BCD32+4"
