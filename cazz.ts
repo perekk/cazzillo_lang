@@ -20666,6 +20666,56 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
                 : (needHigh ? ["LDA #0", `STA ${destHigh}`] : [])),
         ];
     }
+    // A static byte array has a compile-time base: literal,
+    // direct byte, X and computed byte indices all address it
+    // absolute instead of reloading the descriptor pair into
+    // TOS per access (the ShiftRows literal-index shape).
+    // Sequential/strided/derived plans above already claimed
+    // their accesses; this is the plain form.
+    const staticEntry = array.elementSize === 1
+        ? zpStaticByDef.get(array.defToken) : undefined;
+    if (staticEntry !== undefined && staticEntry.slotAddress === array.address) {
+        const label = staticEntry.label;
+        const literalIndex = zpConstantLiteral(ast.childs[1]);
+        const directIndex = zpIsByteExpr(ast.childs[1])
+            ? zpDirectScalar(ast.childs[1]) : undefined;
+        const indexInX = zpIsXIndex(ast.childs[1]);
+        const loadAbsolute = (addressing: string): Assembly => [
+            `LDA ${addressing}`,
+            `STA ${destLow}`,
+            ...(needHigh ? ["LDA #0", `STA ${destHigh}`] : []),
+        ];
+        if (literalIndex !== undefined && literalIndex < staticEntry.length) {
+            return [
+                `; zp: ${ast.childs[0].txt} static element at literal index ${literalIndex}, LDA absolute`,
+                ...loadAbsolute(`${label}+${literalIndex}`),
+            ];
+        }
+        if (directIndex !== undefined) {
+            return [
+                `; zp: ${ast.childs[0].txt} static element at byte index zp ${directIndex.address}, LDA absolute,Y`,
+                `LDY ${directIndex.address}`,
+                ...loadAbsolute(`${label},Y`),
+            ];
+        }
+        if (indexInX) {
+            return [
+                `; zp: ${ast.childs[0].txt} static element at X index, LDA absolute,X`,
+                ...loadAbsolute(`${label},X`),
+            ];
+        }
+        if (zpIsByteExpr(ast.childs[1]) || zpExprProvablyByteRange(ast.childs[1])) {
+            const indexAccumulator = compileByteExprToAccumulator(ast.childs[1]);
+            if (indexAccumulator !== undefined) {
+                return [
+                    `; zp: ${ast.childs[0].txt} static element at computed byte index, LDA absolute,Y`,
+                    ...indexAccumulator,
+                    "TAY",
+                    ...loadAbsolute(`${label},Y`),
+                ];
+            }
+        }
+    }
     const derived = zpDerivedIndex(ast, array);
     if (derived !== undefined) {
         // Strength-reduced index: Y is the residual
@@ -22591,7 +22641,8 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
             `LDA (${stridedPointer}),Y`,
         ];
     }
-    if (token.type === "at" && token.childs.length === 2 && zpIsByteExpr(token.childs[1])) {
+    if (token.type === "at" && token.childs.length === 2
+        && (zpIsByteExpr(token.childs[1]) || zpExprProvablyByteRange(token.childs[1]))) {
         const array = zpArrayVariable(token.childs[0]);
         if (array === undefined || array.elementSize !== 1) return undefined;
         const seqAccess = zpSeqArrayAccess(token);
@@ -22614,6 +22665,44 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
                 `LDY #${seqAccess.offset}`,
                 `LDA (${seqAccess.seq.pointer}),Y`,
             ];
+        }
+        // Static byte array: absolute addressing, no base
+        // reload (literal, direct byte, X, computed index).
+        const staticEntry = zpStaticByDef.get(array.defToken);
+        if (staticEntry !== undefined && staticEntry.slotAddress === array.address) {
+            const label = staticEntry.label;
+            const literalIndex = zpConstantLiteral(token.childs[1]);
+            if (literalIndex !== undefined && literalIndex < staticEntry.length) {
+                return [
+                    `; zp: ${token.childs[0].txt} static element at literal index ${literalIndex} into accumulator, LDA absolute`,
+                    `LDA ${label}+${literalIndex}`,
+                ];
+            }
+            const directIndex = zpIsByteExpr(token.childs[1])
+                ? zpDirectScalar(token.childs[1]) : undefined;
+            if (directIndex !== undefined) {
+                return [
+                    `; zp: ${token.childs[0].txt} static element at byte index into accumulator, LDA absolute,Y`,
+                    `LDY ${directIndex.address}`,
+                    `LDA ${label},Y`,
+                ];
+            }
+            if (zpIsXIndex(token.childs[1])) {
+                return [
+                    `; zp: ${token.childs[0].txt} static element at X index into accumulator, LDA absolute,X`,
+                    `LDA ${label},X`,
+                ];
+            }
+            const indexAccumulator = compileByteExprToAccumulator(token.childs[1]);
+            if (indexAccumulator !== undefined) {
+                return [
+                    `; zp: ${token.childs[0].txt} static element at computed byte index into accumulator, LDA absolute,Y`,
+                    ...indexAccumulator,
+                    "TAY",
+                    `LDA ${label},Y`,
+                ];
+            }
+            return undefined;
         }
         const derived = zpDerivedIndex(token, array);
         if (derived !== undefined) {
@@ -24748,6 +24837,60 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             `STA (${seq.pointer}),Y`,
             ...(seq.elementSize === 2 ? ["INY", "LDA R0+1", `STA (${seq.pointer}),Y`] : []),
         ];
+    }
+    // Static byte array, compile-time base: literal and
+    // direct byte indices store absolute with the value in
+    // the accumulator; a computed byte index evaluates the
+    // value into R0 first, then the index across to Y.
+    const staticEntry = array.elementSize === 1
+        ? zpStaticByDef.get(array.defToken) : undefined;
+    if (staticEntry !== undefined && staticEntry.slotAddress === array.address) {
+        const label = staticEntry.label;
+        const literalIndex = zpConstantLiteral(ast.childs[1]);
+        const directIndex = zpIsByteExpr(ast.childs[1])
+            ? zpDirectScalar(ast.childs[1]) : undefined;
+        if (literalIndex !== undefined && literalIndex < staticEntry.length) {
+            const accumulator = compileByteExprToAccumulator(ast.childs[2]);
+            if (accumulator !== undefined) {
+                return [
+                    `; zp-registers: change ${ast.childs[0].txt} static element at literal index ${literalIndex}, value in accumulator, STA absolute, no 16-bit stack`,
+                    ...accumulator,
+                    `STA ${label}+${literalIndex}`,
+                ];
+            }
+            return [
+                `; zp-registers: change ${ast.childs[0].txt} static element at literal index ${literalIndex}, STA absolute, no 16-bit stack`,
+                ...compileExprToZpRegister(ast.childs[2], 0, false),
+                "LDA R0",
+                `STA ${label}+${literalIndex}`,
+            ];
+        }
+        if (directIndex !== undefined) {
+            const accumulator = compileByteExprToAccumulator(ast.childs[2]);
+            if (accumulator !== undefined) {
+                return [
+                    `; zp-registers: change ${ast.childs[0].txt} static element at byte index, value in accumulator, STA absolute,Y, no 16-bit stack`,
+                    ...accumulator,
+                    `LDY ${directIndex.address}`,
+                    `STA ${label},Y`,
+                ];
+            }
+        }
+        if (zpIsByteExpr(ast.childs[1]) || zpExprProvablyByteRange(ast.childs[1])) {
+            const indexAccumulator = compileByteExprToAccumulator(ast.childs[1]);
+            if (indexAccumulator !== undefined) {
+                const useDirectValue = directValue !== undefined
+                    && zpIsPureExpr(ast.childs[1]);
+                return [
+                    `; zp-registers: change ${ast.childs[0].txt} static element at computed byte index, STA absolute,Y, no 16-bit stack`,
+                    ...(useDirectValue ? [] : compileExprToZpRegister(ast.childs[2], 0, false)),
+                    ...indexAccumulator,
+                    "TAY",
+                    useDirectValue ? `LDA ${directValue!.address}` : "LDA R0",
+                    `STA ${label},Y`,
+                ];
+            }
+        }
     }
     if (zpIsByteExpr(ast.childs[1]) || zpExprProvablyByteRange(ast.childs[1])) {
         // Byte index, or a number index provably in byte range:

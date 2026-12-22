@@ -92,4 +92,21 @@ while k < 16 !< [
 print sum
 print state at 0 !n
 print state at 1 !n
+
+; literal-index static accesses, ShiftRows shape
+'tb 0 !<
+tb: state at 1
+change state 1 [state at 5]
+change state 5 [state at 9]
+change state 9 [state at 13]
+change state 13 tb
+sum: 0
+k: 0 !<
+while k < 16 !< [
+  sum: sum + [state at k]
+  inc k
+]
+print sum
+print state at 1 !n
+print state at 13 !n
 print "DONE"
