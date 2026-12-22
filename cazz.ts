@@ -550,6 +550,10 @@ type Token = {
     // as taking only its code array, the parameters being
     // classic declarations in the definition.
     nakedBody?: boolean,
+    // On the record block of a struct declaration, the struct
+    // name, stamped by the struct preprocessTokens before the
+    // field block is parsed, so field errors can name the struct.
+    structName?: string,
     // Runtime input types of an asm token whose signature
     // comes from classic parameter declarations: an asm
     // macro expansion (the parameters declared in the
@@ -9004,6 +9008,9 @@ function createVocabulary(): Vocabulary {
                 if (ast[2].type === "block") {
                     ast[2].type = "record";
                 }
+                if (ast[2].type === "record") {
+                    ast[2].structName = ast[1].txt;
+                }
             },
             sim: () => { },
             simPreludeChild: () => {
@@ -14136,7 +14143,12 @@ function setWordDefinition(token: Token) {
         const varDef = getWordDefinition(token.context, token.txt);
         if (varDef !== undefined) {
             if (varDef.type === "function" || varDef.token.context === token.context) {
-                logError(token.loc, `Can't redefine the word '${token.txt}'`);
+                const structName = enclosingStructName(token);
+                if (structName !== undefined && varDef.token.context === token.context) {
+                    logError(token.loc, `duplicate field '${token.txt}' in struct '${structName}'`);
+                } else {
+                    logError(token.loc, `Can't redefine the word '${token.txt}'`);
+                }
                 exit();
             }
             // else {
@@ -14302,13 +14314,43 @@ function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTypeCheck
     };
 }
 
+// Name of the struct whose field block contains this token, when
+// the token sits in a struct declaration: through the parent
+// chain once grouping has linked it, or through the context
+// chain while the block is still being parsed.
+function enclosingStructName(token: Token): string | undefined {
+    for (let t: Token | undefined = token; t !== undefined; t = t.parent) {
+        if (t.type === "record" && t.structName !== undefined) return t.structName;
+        if (t.type === "record" && t.parent?.type === "struct") {
+            return t.parent.childs[0]?.txt;
+        }
+    }
+    for (let ctx = token.context; ctx !== undefined; ctx = ctx.parent) {
+        const element = ctx.element;
+        if (element?.type === "record" && element.structName !== undefined) {
+            return element.structName;
+        }
+        if (element?.type === "record" && element.parent?.type === "struct") {
+            return element.parent.childs[0]?.txt;
+        }
+    }
+    return undefined;
+}
+
 function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
     const token = sequence[0];
     if (token.type === "literal") return { ins: 0, out: 1 };
     if (token.type === "word") {
         const varDef = getWordDefinition(token.context, token.txt);
         if (varDef === undefined) {
-            logError(token.loc, `unknown word '${token.txt}'`);
+            const structName = enclosingStructName(token);
+            if (structName !== undefined && structName === token.txt) {
+                logError(token.loc, `struct '${structName}' cannot contain a field of its own type: recursive struct types are not supported`);
+            } else if (structName !== undefined) {
+                logError(token.loc, `unknown type '${token.txt}' for a field of struct '${structName}': a field type must be defined before the struct that uses it`);
+            } else {
+                logError(token.loc, `unknown word '${token.txt}'`);
+            }
             exit();
         }
         if (varDef.type === "function") {
