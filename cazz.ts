@@ -22702,8 +22702,37 @@ function zpSlotDirectSelfAssign(
                 `${done}:`,
             ];
         }
+        // One operand [x shl/shr literal] (either side):
+        // the last shift step fuses into the per-byte op
+        // below, as in the Long slot form -- LDA byte,
+        // ASL/ROL A, op, STA byte, carry threading through
+        // A. A count of 0 is the plain self form; a count
+        // past the width keeps the register path.
         let other: Token;
-        if (isSelf(expr.childs[0])) other = expr.childs[1];
+        let fusedShift: "shl" | "shr" | undefined;
+        let preShift: Assembly = [];
+        const shiftedSide = [0, 1].find(side => {
+            const candidate = zpUnwrapExpr(expr.childs[side]);
+            if ((candidate.type !== "shl" && candidate.type !== "shr")
+                || candidate.childs.length !== 2
+                || !isSelf(candidate.childs[0])) return false;
+            const count = zpConstantLiteral(candidate.childs[1]);
+            return count !== undefined && count < width;
+        });
+        if (shiftedSide !== undefined) {
+            const shifted = zpUnwrapExpr(expr.childs[shiftedSide]);
+            const count = zpConstantLiteral(shifted.childs[1])!;
+            other = expr.childs[1 - shiftedSide];
+            if (count >= 1) {
+                fusedShift = shifted.type as "shl" | "shr";
+                const oneShift = variable.size === 1
+                    ? [fusedShift === "shl" ? `ASL ${target}` : `LSR ${target}`]
+                    : fusedShift === "shl"
+                        ? [`ASL ${target}`, `ROL ${target + 1}`]
+                        : [`LSR ${target + 1}`, `ROR ${target}`];
+                for (let i = 1; i < count; i++) preShift.push(...oneShift);
+            }
+        } else if (isSelf(expr.childs[0])) other = expr.childs[1];
         else if (isSelf(expr.childs[1])) other = expr.childs[0];
         else return undefined;
         const op = expr.type === "band" ? "AND" : expr.type === "bor" ? "ORA" : "EOR";
@@ -22755,6 +22784,52 @@ function zpSlotDirectSelfAssign(
         const hiLiteral = literal !== undefined
             ? (literal >> 8) & 255
             : scalar !== undefined && scalar.size === 1 ? 0 : undefined;
+        if (fusedShift !== undefined) {
+            // Fused last shift step, bytes in carry order:
+            // identity byte is the plain slot shift,
+            // annihilator shifts for its carry then stores
+            // the constant, any other byte shifts in A.
+            const fusedByteAsm = (byteTarget: number, operand: string,
+                literalByte: number | undefined,
+                first: boolean): Assembly => {
+                const slotShift = first
+                    ? `${fusedShift === "shl" ? "ASL" : "LSR"} ${byteTarget}`
+                    : `${fusedShift === "shl" ? "ROL" : "ROR"} ${byteTarget}`;
+                const accShift = first
+                    ? (fusedShift === "shl" ? "ASL" : "LSR")
+                    : (fusedShift === "shl" ? "ROL" : "ROR");
+                if (literalByte !== undefined) {
+                    const identity = expr.type === "band"
+                        ? literalByte === 255 : literalByte === 0;
+                    if (identity) return [slotShift];
+                    const annihilator = expr.type === "band"
+                        ? literalByte === 0
+                        : expr.type === "bor" && literalByte === 255;
+                    if (annihilator) {
+                        return [slotShift,
+                            `LDA #${expr.type === "bor" ? 255 : 0}`,
+                            `STA ${byteTarget}`];
+                    }
+                }
+                return [`LDA ${byteTarget}`, accShift,
+                    `${op} ${operand}`, `STA ${byteTarget}`];
+            };
+            const bytesInOrder = variable.size === 1
+                ? [{ at: target, operand: otherLo, literalByte: loLiteral }]
+                : fusedShift === "shl"
+                    ? [{ at: target, operand: otherLo, literalByte: loLiteral },
+                        { at: target + 1, operand: otherHi!, literalByte: hiLiteral }]
+                    : [{ at: target + 1, operand: otherHi!, literalByte: hiLiteral },
+                        { at: target, operand: otherLo, literalByte: loLiteral }];
+            return [
+                `; zp-registers: slot-direct ${ast.txt} ${expr.txt} in place at ${target}, shift fused into the byte op, no R0 round trip, no 16-bit stack`,
+                ...evalAsm,
+                ...preShift,
+                ...bytesInOrder.flatMap((byte, index) =>
+                    fusedByteAsm(byte.at, byte.operand,
+                        byte.literalByte, index === 0)),
+            ];
+        }
         return [
             `; zp-registers: slot-direct ${ast.txt} ${expr.txt} in place at ${target}, no R0 round trip, no 16-bit stack`,
             ...evalAsm,
@@ -23311,20 +23386,43 @@ function zpSlotDirectLongSelfAssign(
         && expr.type !== "band" && expr.type !== "bor" && expr.type !== "bxor") {
         return undefined;
     }
-    // Left operand [x shl/shr literal]: shift the slot in
-    // place after the other operand evaluates (see above).
+    // One operand [x shl/shr literal] (either side of the
+    // commutative forms): shift the slot in place after the
+    // other operand evaluates (see above). For a bitwise
+    // form with a bit shift of 1..7 the last shift step
+    // fuses into the per-byte operation below instead of
+    // running as its own ASL/ROL chain first: LDA byte,
+    // ASL/ROL A, op operand, STA byte is 10 cycles against
+    // 5 for the slot shift plus 8 for LDA/op/STA, the carry
+    // chain threading through A (AND/ORA/EOR and LDA/STA
+    // preserve carry). This is the CRC then-branch shape
+    // x: [x shl 1] bxor polynomial.
     let shiftFirst: Assembly = [];
+    let fusedShift: "shl" | "shr" | undefined;
     let other: Token;
     let targetFirst: boolean;
-    const left = zpUnwrapExpr(expr.childs[0]);
-    if ((left.type === "shl" || left.type === "shr")
-        && left.childs.length === 2 && isSelf(left.childs[0])
-        && zpLongConstant(left.childs[1]) !== undefined
-        && expr.type !== "minus") {
-        shiftFirst = zpLongShiftAsm(bytes, left.type,
-            zpLongConstant(left.childs[1])!);
-        other = expr.childs[1];
-        targetFirst = true;
+    const shiftedSide = expr.type === "minus" ? undefined
+        : [0, 1].find(side => {
+            const candidate = zpUnwrapExpr(expr.childs[side]);
+            return (candidate.type === "shl" || candidate.type === "shr")
+                && candidate.childs.length === 2
+                && isSelf(candidate.childs[0])
+                && zpLongConstant(candidate.childs[1]) !== undefined;
+        });
+    if (shiftedSide !== undefined) {
+        const shifted = zpUnwrapExpr(expr.childs[shiftedSide]);
+        const count = zpLongConstant(shifted.childs[1])!;
+        const bitwise = expr.type === "band" || expr.type === "bor"
+            || expr.type === "bxor";
+        if (bitwise && count >= 1 && count <= 7) {
+            fusedShift = shifted.type as "shl" | "shr";
+            shiftFirst = zpLongShiftAsm(bytes, fusedShift, count - 1);
+        } else {
+            shiftFirst = zpLongShiftAsm(bytes,
+                shifted.type as "shl" | "shr", count);
+        }
+        other = expr.childs[1 - shiftedSide];
+        targetFirst = shiftedSide === 0;
     } else if (isSelf(expr.childs[0])) {
         other = expr.childs[1];
         targetFirst = true;
@@ -23369,6 +23467,52 @@ function zpSlotDirectLongSelfAssign(
         const asm: Assembly = [comment, ...evalAsm, ...shiftFirst, "SEC"];
         for (let k = 0; k < 4; k++) {
             asm.push(`LDA ${refs[k]}`, `SBC ${bytes[k]}`, `STA ${bytes[k]}`);
+        }
+        return asm;
+    }
+    if (fusedShift !== undefined) {
+        // Last shift step fused into the bitwise op, byte
+        // by byte in carry order. A literal identity byte
+        // (band 255, bor/bxor 0) is the plain slot shift,
+        // 5 cycles, carry out intact; an annihilator byte
+        // (band 0, bor 255) shifts the slot for its carry
+        // and then stores the constant. Any other byte
+        // loads, shifts in A, operates and stores; reading
+        // refs[k] after the load is exact even when the
+        // other operand is the slot itself, because that
+        // byte is not stored until its own step.
+        const op = expr.type === "band" ? "AND"
+            : expr.type === "bor" ? "ORA" : "EOR";
+        const asm: Assembly = [comment, ...evalAsm, ...shiftFirst];
+        const order = fusedShift === "shl" ? [0, 1, 2, 3] : [3, 2, 1, 0];
+        for (const [index, k] of order.entries()) {
+            const slotShift = index === 0
+                ? `${fusedShift === "shl" ? "ASL" : "LSR"} ${bytes[k]}`
+                : `${fusedShift === "shl" ? "ROL" : "ROR"} ${bytes[k]}`;
+            const accShift = index === 0
+                ? (fusedShift === "shl" ? "ASL" : "LSR")
+                : (fusedShift === "shl" ? "ROL" : "ROR");
+            const literal = refs[k].startsWith("#")
+                ? Number(refs[k].slice(1)) : undefined;
+            if (literal !== undefined) {
+                const identity = expr.type === "band"
+                    ? literal === 255 : literal === 0;
+                if (identity) {
+                    asm.push(slotShift);
+                    continue;
+                }
+                const annihilator = expr.type === "band"
+                    ? literal === 0
+                    : expr.type === "bor" && literal === 255;
+                if (annihilator) {
+                    asm.push(slotShift,
+                        `LDA #${expr.type === "bor" ? 255 : 0}`,
+                        `STA ${bytes[k]}`);
+                    continue;
+                }
+            }
+            asm.push(`LDA ${bytes[k]}`, accShift,
+                `${op} ${refs[k]}`, `STA ${bytes[k]}`);
         }
         return asm;
     }

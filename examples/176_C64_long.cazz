@@ -105,6 +105,43 @@ p x
 ; statement; Byte+Byte=Byte, Byte*Byte=Number
 near: near + 23
 prin near prin " " prin b + b prin " " prin b * b prin " "
+; shift fused into a slot bitwise op: Long shl/bxor with
+; a zero immediate byte, mirrored, shr, band identity and
+; annihilator bytes, bor annihilator, other operand the
+; slot itself, shl 2; Number and Byte forms. Each prin is
+; the equality check against the modelled value.
+x: 305419896 !l
+x: [x shl 1] bxor 79757495 !l
+prin [x = 547990599 !l]
+x: 305419896 !l
+x: 255 !l bxor [x shl 1]
+prin [x = 610839567 !l]
+x: 2147483649 !l
+x: [x shr 1] bxor 79764919 !l
+prin [x = 1153506743 !l]
+x: 305419896 !l
+x: [x shl 1] band 4278255360 !l
+prin [x = 604023808 !l]
+x: 305419896 !l
+x: [x shl 1] bor 65535 !l
+prin [x = 610861055 !l]
+x: 305419896 !l
+x: [x shl 1] bxor x
+prin [x = 912063112 !l]
+x: 305419896 !l
+x: [x shl 2] bxor 255 !l
+prin [x = 1221679391 !l]
+n: 32769
+n: [n shl 1] bxor 4608
+prin [n = 4610]
+b: 129 !<
+b: [b shl 1] bxor 16 !<
+prin [b = 18 !<]
+b: 129 !<
+b: [b shr 1] bor 128 !<
+prin [b = 192 !<]
+prin " "
+x: 0 !l
 either x = 0 !l [print 111] [print 222]
 'i 0
 'acc 0 !l
