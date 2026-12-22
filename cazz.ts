@@ -529,6 +529,13 @@ type WordMetadata = {
     // grouping cannot cross the splice boundary and [{e}]
     // brackets are no longer needed (still valid).
     groupId?: number | undefined,
+    // Runtime input types of an asm token captured into a
+    // macro argument (an asm macro call inside a print
+    // capture): the expansion text `asm Byte [code] x`
+    // cannot express that x is an input of the asm, so
+    // the types travel in the provenance side table and
+    // doMacro restores them on the re-tokenised asm token.
+    asmIns?: ValueType[] | undefined,
 };
 // One word of a macro expansion as returned by the
 // compile-time simulator: text plus provenance.
@@ -11611,6 +11618,14 @@ function cloneTokenTree(token: Token): Token {
         index: undefined,
         functionSignature: undefined,
         auxSimValue: undefined,
+        // A cloned foreach token is regrouped in fresh
+        // contexts: keeping the original foreachInfo made
+        // preprocessForeach return early, so the binder
+        // synthetic definitions were never inserted into
+        // the clone's body context and the body regroup
+        // reported the binder unknown (findcopy carried
+        // into a prin expansion).
+        foreachInfo: undefined,
     };
 }
 
@@ -12249,6 +12264,38 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // program. Such a definition only needs its name and
     // type in scope for the expansion, exactly like a
     // parameter, so it becomes a default declaration.
+    // A bare word captured by a Word parameter is quoted
+    // data: the macro splices the name, it does not read
+    // the value. But the definition is carried into the
+    // expansion program and, being referenced by the
+    // capture, kept and executed there: prin pts ran the
+    // user function that built pts at expansion time, in
+    // a scope where its locals have no slots, and died.
+    // For exactly those definitions, when the initializer
+    // calls a user function, name and type in scope are
+    // enough, as with the asm-dependent case below.
+    const capturedNames = new Set<string>();
+    const macroDef = getWordDefinition(macroCall.context, macroCall.txt);
+    if (macroDef?.type === "function") {
+        macroCall.childs.forEach((child, i) => {
+            const isWordParam = macroDef.signatures.some(sig =>
+                sig.ins.length === macroCall.childs.length
+                && sig.ins[i] instanceof Array && sig.ins[i][0] === "word");
+            if (!isWordParam) return;
+            if (child.type === "word") capturedNames.add(child.txt);
+            else if (child.type === "literal"
+                && child.out instanceof Array && child.out[0] === "word") {
+                capturedNames.add(child.txt);
+            }
+        });
+    }
+    const callsUserFunction = (token: Token): boolean => {
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && !def.isMacro) return true;
+        }
+        return token.childs.some(callsUserFunction);
+    };
     const asmDependent = (token: Token): boolean => {
         if (token.type === "asm") return true;
         if (token.type === "word") {
@@ -12263,7 +12310,9 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         if (token.type !== "lit_word" || isParameter(token)
             || token.childs[0]?.type === "ref_block"
             || token.childs[0] === undefined
-            || !asmDependent(token.childs[0])) continue;
+            || !(asmDependent(token.childs[0])
+                || (capturedNames.has(token.txt)
+                    && callsUserFunction(token.childs[0])))) continue;
         let defaultDefinition = parameterDefaultCache.get(token);
         if (defaultDefinition === undefined) {
             const childType = getReturnTypeOfAWord(token.childs[0]);
@@ -12440,6 +12489,9 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             const metadata = segment?.metadata ?? word.metadata;
             token.loc = metadata.loc;
             token.metadata = metadata;
+            if (token.type === "asm" && metadata.asmIns !== undefined) {
+                token.asmIns = metadata.asmIns;
+            }
             flatTokens.push(token);
         }
     }
@@ -12570,8 +12622,11 @@ function flattenTokens(tokens: AST): AST {
             // A group is block-like for flattening (its childs
             // are a sequence), but it is not a scope: the node
             // itself is kept so the splice boundary survives
-            // a macro-expansion rescan.
-            token.childs = flattenTokens(token.childs);
+            // a macro-expansion rescan. A simBody group is
+            // opaque: its childs are grouped statements
+            // analysed at registration, not a flat sequence
+            // to regroup (see groupByExpectedArityOutZero).
+            if (!token.simBody) token.childs = flattenTokens(token.childs);
             ret.push(token);
         } else {
             token.childs = [];
@@ -13882,6 +13937,14 @@ function getTokenByName(name: string, tokens: Token[]): Token | undefined {
 
 function typeCheck(token: Token, vocabulary: Vocabulary) {
 
+    // A simBody group was typechecked at registration, in
+    // the definition context where the naked name resolves
+    // for recursion. A clone regrouped in a macro expansion
+    // program is typechecked before that name registers
+    // there, so recursing into it reported the recursive
+    // call unknown (fact carried into a print expansion).
+    if (token.simBody) return;
+
     // if some of the childs has no childs we shuld typecheck them because
     // they could be a function with lower priority not grouped and checked yet
     if (token.type !== "word_block"
@@ -14757,12 +14820,19 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         }
 
 
-        if (token.type === "group") {
+        if (token.type === "group" && !token.simBody) {
             // Group childs are grouped in the enclosing
             // context (no scope): definitions inside the
             // splice register where the splice sits and stay
             // visible after it, so they join currentDefinitions
             // for a later macro call in this sequence.
+            // A simBody group is already grouped and
+            // typechecked at registration, in the definition
+            // context where the naked name itself resolves
+            // for recursion: regrouping a clone carried into
+            // a macro expansion program, where that name is
+            // not registered yet, reported it unknown
+            // (fact carried into a print expansion).
             groupByExpectedArityOutZero(token.childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
             typeCheckGroup(token);
             currentDefinitions.push(...token.childs);
@@ -16125,12 +16195,23 @@ function checkForUnusedCode(ast: Token) {
     const removeUnusedDefinitions = (token: Token) => {
         if (token.type === "record" || token.type === "word_block" || token.simBody
             || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
+        // Only a block-like token owns the context whose
+        // definitions this pass may drop. A word token in a
+        // macro expansion program still carries its caller
+        // context: filtering that registry by the references
+        // counted inside the expansion deleted caller
+        // definitions referenced only from captured material
+        // (fact in an either branch, the foreach binder idx
+        // next to a comparison macro), and regrouping the
+        // expansion then reported them unknown.
+        const ownsContext = token.type === "prog" || token.type === "block"
+            || token.type === "ref_block" || token.type === "array_block";
         const context = token.context;
-        if (!context) {
+        if (ownsContext && !context) {
             logError(token.loc, `'${token.txt}' does not have a context`);
             exit();
         }
-        context.varsDefinition = Object.fromEntries(
+        if (ownsContext && context) context.varsDefinition = Object.fromEntries(
             Object.entries(context.varsDefinition)
                 .filter(([key, def]) => {
                     // Definition-site aliases are not variables
@@ -33632,12 +33713,17 @@ function lookupWordMetadata(simEnv: SimEnvironment, addr: number, len: number): 
 // doMacro) wins; otherwise a word literal in a macro body is
 // template, and in a target program it is source.
 function bornWordMetadata(simEnv: SimEnvironment, token: Token): WordMetadata {
-    if (token.metadata) return token.metadata;
+    if (token.metadata) {
+        return token.asmIns !== undefined
+            ? { ...token.metadata, asmIns: token.asmIns }
+            : token.metadata;
+    }
     return {
         loc: token.loc,
         origin: simEnv.compileTimeMacro ? "template" : "source",
         expansionId: simEnv.expansionId,
         scope: token.context,
+        asmIns: token.asmIns,
     };
 }
 
