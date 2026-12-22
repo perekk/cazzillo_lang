@@ -16899,6 +16899,12 @@ let zpByteArrayElemMax = new Map<Token, number>();
 // for a Long value comes from its cast, not its interval.
 type ZpInterval = { lo: number, hi: number };
 let zpScalarInterval = new Map<Token, ZpInterval>();
+// Scalars proven to hold one exact value at every read: a
+// single top-level declaration assignment with an exact
+// interval and no other write anywhere. A merely exact joined
+// interval is not enough, because a read could precede the
+// assignment or skip it on a branch.
+let zpExactConstants = new Map<Token, number>();
 let zpScalarReads = new Map<Token, Token[]>();
 let zpByteArraysPoisoned = false;
 let zpRangeUnknownDefs = new Set<Token>();
@@ -17156,6 +17162,7 @@ function analyzeZpByteRanges(ast: Token) {
     zpByteScalarMax = new Map();
     zpByteArrayElemMax = new Map();
     zpScalarInterval = new Map();
+    zpExactConstants = new Map();
     zpScalarReads = new Map();
     zpByteArraysPoisoned = false;
     zpRangeUnknownDefs = new Set();
@@ -17178,6 +17185,18 @@ function analyzeZpByteRanges(ast: Token) {
         arrayKey?: Token,
     };
     const intervalEvents: IntervalEvent[] = [];
+    const writeCounts = new Map<Token, number>();
+    const exactCandidates = new Map<Token, Token>();
+    const noteWrite = (key: Token) =>
+        writeCounts.set(key, (writeCounts.get(key) ?? 0) + 1);
+    const isTopLevel = (token: Token): boolean => {
+        for (let parent = token.parent; parent !== undefined; parent = parent.parent) {
+            if (parent.type === "ref_block" || parent.type === "while"
+                || parent.type === "if" || parent.type === "either"
+                || parent.type === "foreach") return false;
+        }
+        return true;
+    };
     const seedInterval = (key: Token) => {
         if (!zpScalarInterval.has(key)) {
             zpScalarInterval.set(key, { lo: 65536, hi: -1 });
@@ -17246,6 +17265,14 @@ function analyzeZpByteRanges(ast: Token) {
             const def = zpValueDef(token);
             const child = token.childs[0];
             if (def !== undefined && child.type !== "ref_block") {
+                if (def.internalType === "byte" || def.internalType === "bool"
+                    || def.internalType === "number") {
+                    noteWrite(def.token);
+                    if (token.type === "lit_word" && isTopLevel(token)
+                        && !child.grabFromStack) {
+                        exactCandidates.set(def.token, child);
+                    }
+                }
                 if (zpIsPairType(def.internalType)) {
                     let length: number | undefined;
                     if (child.type === "array" && child.childs.length === 1
@@ -17324,6 +17351,7 @@ function analyzeZpByteRanges(ast: Token) {
             const def = zpValueDef(token.childs[0]);
             if (def !== undefined && (def.internalType === "byte"
                 || def.internalType === "number")) {
+                noteWrite(def.token);
                 const cap = def.internalType === "number" ? 65535 : 255;
                 const guard = guards.get(def.token)?.[0];
                 seedInterval(def.token);
@@ -17399,7 +17427,9 @@ function analyzeZpByteRanges(ast: Token) {
                 // reads as the full range.
                 zpRangeUnknownDefs.add(valueDef.token);
             }
+            if (valueDef !== undefined) noteWrite(valueDef.token);
             const indexDef = foreachBinderDef(token, token.foreachInfo.indexName);
+            if (indexDef !== undefined) noteWrite(indexDef.token);
             if (indexDef !== undefined && iterableDef !== undefined) {
                 seedInterval(indexDef.token);
                 intervalEvents.push({
@@ -17497,6 +17527,11 @@ function analyzeZpByteRanges(ast: Token) {
             }
         }
         if (!changed) break;
+    }
+    for (const [key, expr] of exactCandidates) {
+        if (writeCounts.get(key) !== 1 || zpRangeUnknownDefs.has(key)) continue;
+        const value = zpConstantLiteral(expr);
+        if (value !== undefined) zpExactConstants.set(key, value);
     }
     // Guard refinement: stamp reads under a while/if/either
     // condition that proves the variable below a bound. The
@@ -18535,6 +18570,20 @@ function zpConstantLiteral(ast: Token): number | undefined {
     // constant: narrow consumers must not read it truncated.
     if (redirect?.kind === "literal") {
         return redirect.value <= 65535 ? redirect.value : undefined;
+    }
+    // A scalar whose interval collapsed to one value is a
+    // compile-time constant for every narrow consumer: a
+    // variable bound in a counted loop, a variable multiplier,
+    // a shift count. The interval joins every assignment in
+    // the program, so an exact interval means every write
+    // stores that value; parameters and address-taken
+    // variables are unknown and never collapse.
+    const word = zpUnwrapExpr(ast);
+    if (word.type === "word" && word.childs.length === 0) {
+        const def = zpValueDef(word);
+        if (def !== undefined && !zpRangeUnknownDefs.has(def.token)) {
+            return zpExactConstants.get(def.token);
+        }
     }
     if (ast.type !== "literal" || (ast.out !== "number" && ast.out !== "byte")) return undefined;
     const value = getNumberFromLiteral(ast.txt);
@@ -32768,6 +32817,7 @@ function resetCompilerState() {
     zpByteScalarMax = new Map();
     zpByteArrayElemMax = new Map();
     zpScalarInterval = new Map();
+    zpExactConstants = new Map();
     zpScalarReads = new Map();
     zpByteArraysPoisoned = false;
     zpRangeUnknownDefs = new Set();
