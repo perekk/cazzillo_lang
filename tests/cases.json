@@ -33,13 +33,13 @@
     "name": "71-zp-comparisons",
     "source": "examples/71_C64_zp_compare.cazz",
     "zpRegisters": true,
-    "expectScreen": ["N", "Y", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "N", "111", "3"]
+    "expectScreen": ["N", "Y", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "N", "111", "3", "1", "2", "6", "8", "11", "12", "1000"]
   },
   {
     "name": "71-classic-stack-comparisons",
     "source": "examples/71_C64_zp_compare.cazz",
     "zpRegisters": false,
-    "expectScreen": ["N", "Y", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "N", "111", "3"]
+    "expectScreen": ["N", "Y", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "N", "111", "3", "1", "2", "6", "8", "11", "12", "1000"]
   },
   {
     "name": "72-zp-loops",

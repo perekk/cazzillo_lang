@@ -17719,6 +17719,42 @@ function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, 
 // label in and/or), so that outcome falls through and only the
 // other pays a trampoline JMP.
 function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string, fallthrough: "body" | "end" = "body"): Assembly {
+    // Slot against an immediate bound, the loop-guard shape
+    // i < 8191: compare high bytes first, so the common
+    // less-than outcome is LDA/CMP/BCC instead of a 16-bit
+    // subtraction. Less falls through last; equal and
+    // greater take JMP trampolines to their far labels.
+    if (!byteOperands && type !== "eq" && leftRef !== undefined
+        && rightRef !== undefined && rightRef.startsWith("#")
+        && rightHighRef !== undefined && rightHighRef.startsWith("#")) {
+        const truth = zpComparisonTruth(type)!;
+        const id = zpLabelIndex++;
+        const less = `zp_br_less_${id}`;
+        const greater = `zp_br_greater_${id}`;
+        const target = (value: boolean) => (value !== negate) ? body : end;
+        const fallthroughLabel = fallthrough === "body" ? body : end;
+        const lessFallsThrough = target(truth.less) === fallthroughLabel;
+        const outcome = (label: string, value: boolean) => [
+            `${label}:`,
+            `JMP ${target(value)}`,
+        ];
+        return [
+            `; zp: unsigned high-first compare ${leftRef} against ${rightRef}, branch on ${negate ? "not " : ""}${type}`,
+            `LDA ${leftHighRef ?? `R${reg}+1`}`,
+            `CMP ${rightHighRef}`,
+            `BCC ${less}`,
+            `BNE ${greater}`,
+            `LDA ${leftRef}`,
+            `CMP ${rightRef}`,
+            `BCC ${less}`,
+            `BNE ${greater}`,
+            `JMP ${target(truth.equal)}`,
+            ...(lessFallsThrough
+                ? [...outcome(greater, truth.greater), `${less}:`]
+                : [...outcome(less, truth.less), `${greater}:`,
+                    `JMP ${target(truth.greater)}`]),
+        ];
+    }
     if (!byteOperands && type !== "eq") {
         const left = leftRef ?? `R${reg}`;
         const leftHigh = leftHighRef ?? `R${reg}+1`;

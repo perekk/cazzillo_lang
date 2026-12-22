@@ -54,3 +54,26 @@ while i < 3 [
   inc i
 ]
 print i
+
+; slot against an immediate bound, every relation, values
+; below, equal and above the bound (high byte decides, then low)
+'n 8190
+if n < 8191 [print 1]
+if n <= 8191 [print 2]
+if n > 8191 [print 3]
+if n >= 8191 [print 4]
+n: 8191
+if n < 8191 [print 5]
+if n <= 8191 [print 6]
+if n > 8191 [print 7]
+if n >= 8191 [print 8]
+n: 8192
+if n < 8191 [print 9]
+if n <= 8191 [print 10]
+if n > 8191 [print 11]
+if n >= 8191 [print 12]
+i: 0
+while i < 1000 [
+  inc i
+]
+print i
