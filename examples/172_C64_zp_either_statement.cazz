@@ -1,0 +1,58 @@
+; either as a statement in the zp register path: the condition
+; branches directly (comparisons, and/or/not, impure calls),
+; both branches compile as register statements, and a counted
+; loop containing an either still unrolls. Value-producing
+; either keeps its classic evaluation. Same output classic
+; and --zp-registers.
+include "lib/c64.cazz"
+
+'acc 0
+'i 0
+'calls 0
+
+; both outcomes of a comparison condition
+either 3 < 5 [acc: acc + 10] [acc: acc + 100]
+either 5 < 3 [acc: acc + 100] [acc: acc + 1]
+print acc
+
+; byte band condition, the CRC carry-bit shape: 200 -> shift/xor
+'b 200 !<
+either [b band 128 !<] = 0 !< [b: b shl 1 !<] [b: [b shl 1 !<] bxor 29 !<]
+print b !n
+either [b band 128 !<] = 0 !< [b: b shl 1 !<] [b: [b shl 1 !<] bxor 29 !<]
+print b !n
+
+; and/or/not conditions
+either [acc > 5 and acc < 20] [acc: acc + 2] [acc: acc + 200]
+either [acc > 50 or acc = 13] [acc: acc + 3] [acc: acc + 300]
+either [acc = 20] ! [acc: acc + 4] [acc: acc + 400]
+print acc
+
+; impure condition: a call, counted, both outcomes
+'probe :['n Number calls: calls + 1 n > 10]
+either [probe 20] [acc: acc + 5] [acc: acc + 500]
+either [probe 2] [acc: acc + 500] [acc: acc + 6]
+print acc
+print calls
+
+; counted loop with an either inside: sum of evens below 20
+; added, odds subtracted: 90 - 100 = -10 = 65526
+acc: 0
+i: 0
+while i < 20 [
+  either [i band 1] = 0 [acc: acc + i] [acc: acc - i]
+  inc i
+]
+print acc
+
+; nested either
+either acc > 60000 [
+  either acc > 65500 [print 1] [print 2]
+] [
+  print 3
+]
+
+; value-producing either still works
+print either 1 < 2 [111] [222]
+print either 2 < 1 [111] [222]
+print "DONE"

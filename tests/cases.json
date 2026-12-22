@@ -1275,5 +1275,17 @@
     "expectScreen": ["3432"],
     "limitCycles": 600000000,
     "timeoutSeconds": 300
+    },
+  {
+    "name": "172-zp-either-statement",
+    "source": "examples/172_C64_zp_either_statement.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["11", "141", "7", "20", "31", "2", "65526", "1", "111", "222", "DONE"]
+  },
+  {
+    "name": "172-classic-stack-either-statement",
+    "source": "examples/172_C64_zp_either_statement.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["11", "141", "7", "20", "31", "2", "65526", "1", "111", "222", "DONE"]
   }
 ]

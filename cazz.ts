@@ -16521,6 +16521,14 @@ function zpDerivedPlusParts(ast: Token): {
 }
 
 function zpStatementZpCompilable(ast: Token): boolean {
+    if (ast.type === "either" && ast.childs.length === 3 && ast.out === "void") {
+        if (ast.childs[0].out !== "bool" || !zpIsPureExpr(ast.childs[0])) return false;
+        const needed = zpBoolBranchRegistersNeeded(ast.childs[0]);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) return false;
+        return [ast.childs[1], ast.childs[2]].every((branch) =>
+            branch.type === "block" && branch.childs.every((statement) =>
+                statement.type === "inc" || zpStatementZpCompilable(statement)));
+    }
     if (ast.type === "if" && ast.childs.length === 2) {
         // A data-dependent branch inside a counted loop: pure
         // condition (no call can clobber X or the cache slots)
@@ -24626,6 +24634,48 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
     ];
 }
 
+// either as a statement (both branches void) in the register
+// path: the condition branches directly, like if, instead of
+// falling back to the classic stack evaluation of the whole
+// construct. Found by the C-Bench-64 CRC ports, where an either
+// on the carry bit inside the inner loop cost several times the
+// if/mix form. Value-producing either keeps the classic path.
+// Branches containing definitions fall back too: their slots
+// are allocated by the classic machinery.
+function compileEitherZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
+    if (ast.type !== "either" || ast.childs.length !== 3 || ast.out !== "void") return undefined;
+    if (ast.childs[0].out !== "bool") return undefined;
+    const pure = zpIsPureExpr(ast.childs[0]);
+    const needed = pure
+        ? zpBoolBranchRegistersNeeded(ast.childs[0])
+        : zpExprRegistersNeeded(ast.childs[0]);
+    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    let hasDefinition = false;
+    const scan = (token: Token) => {
+        if (token.type === "lit_word" || token.type === "ref_block" || token.type === "struct") {
+            hasDefinition = true;
+        }
+        for (const child of token.childs) scan(child);
+    };
+    scan(ast.childs[1]);
+    scan(ast.childs[2]);
+    if (hasDefinition) return undefined;
+    const id = zpLabelIndex++;
+    const thenLabel = `zp_either_then_${id}`;
+    const elseLabel = `zp_either_else_${id}`;
+    const endLabel = `zp_either_end_${id}`;
+    return [
+        `; zp-registers: either statement, condition branches directly, no 16-bit stack`,
+        ...compileZpBoolBranch(ast.childs[0], thenLabel, elseLabel),
+        `${thenLabel}:`,
+        ...compile(vocabulary, ast.childs[1], target),
+        `JMP ${endLabel}`,
+        `${elseLabel}:`,
+        ...compile(vocabulary, ast.childs[2], target),
+        `${endLabel}:`,
+    ];
+}
+
 function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "if" && ast.type !== "while") return undefined;
     if (ast.childs.length !== 2) return undefined;
@@ -26832,7 +26882,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
         const cmpSwapAsm = compileBlockZpCmpSwap(vocabulary, ast, target);
         if (cmpSwapAsm !== undefined) return cmpSwapAsm;
-        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIncZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileIfWhileZpRegister(vocabulary, ast, target);
+        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIncZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileEitherZpRegister(vocabulary, ast, target) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
     }
 
