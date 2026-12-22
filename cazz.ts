@@ -19331,9 +19331,10 @@ function zpImmediateSubAsm(reg: number, literal: number, needHigh: boolean, byte
     ];
 }
 
-function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Assembly {
+function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
+    macTarget?: number): Assembly {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
-        return compileExprToZpRegister(ast.childs[0], reg, needHigh);
+        return compileExprToZpRegister(ast.childs[0], reg, needHigh, macTarget);
     }
     const substituted = zpSingleUseSubstitutions.get(ast);
     if (substituted !== undefined) {
@@ -19908,7 +19909,15 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         // The product lands in R<reg> itself. The high byte
         // is written when a consumer wants it or a CSE store
         // needs the full product.
-        const writeHigh = needHigh || cseStoreSlot !== undefined;
+        const writeHigh = needHigh || cseStoreSlot !== undefined
+            || macTarget !== undefined;
+        // Multiply-accumulate: the product accumulator starts
+        // at the target slot's value, captured after both
+        // operands are evaluated, and every exit writes the
+        // sum back to the target instead of R<reg>. The
+        // separate slot add after the multiply disappears.
+        const destLo = macTarget !== undefined ? `${macTarget}` : m;
+        const destHi = macTarget !== undefined ? `${macTarget + 1}` : mh;
         const done = `zp_mul_done_${id}`;
         const swap = [
             `; zp: swap R${reg} and R${reg + 1} through R${reg + 2}, byte-range operand becomes the multiplier`,
@@ -19944,11 +19953,11 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
                 "CLC",
                 "TYA",
                 `ADC ${m}`,
-                `STA ${m}`,
+                `STA ${destLo}`,
                 ...(writeHigh ? [
                     `LDA ${acch}`,
                     `ADC ${mh}`,
-                    `STA ${mh}`,
+                    `STA ${destHi}`,
                 ] : []),
                 `JMP ${done}`,
             ];
@@ -19992,15 +20001,20 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
                 // the product.
                 ...(firstSet ? [`JMP ${done}`] : finalAdd),
                 `${accDone}:`,
-                `STY ${m}`,
+                `STY ${destLo}`,
                 ...(writeHigh ? [
                     `LDA ${acch}`,
-                    `STA ${mh}`,
+                    `STA ${destHi}`,
                 ] : []),
                 ...(endLabel === done ? [`JMP ${done}`] : [`JMP ${endLabel}`]),
             ];
         };
-        const clearAcc = [
+        const clearAcc = macTarget !== undefined ? [
+            `; zp: multiply-accumulate into slot ${macTarget}, accumulator starts at its value`,
+            `LDY ${macTarget}`,
+            `LDA ${macTarget + 1}`,
+            `STA ${acch}`,
+        ] : [
             "LDA #0",
             `STA ${acch}`,
             "LDY #0",
@@ -20010,7 +20024,7 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
             ...clearAcc,
             `LDA ${n}`,
             "LSR",
-            ...bytePhase("s", true, done),
+            ...bytePhase("s", macTarget === undefined, done),
         ];
         const phase2 = `zp_mul_phase2_${id}`;
         const align = `zp_mul_align_${id}`;
@@ -20021,7 +20035,7 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
             `BEQ ${align}`,
             "SEC",
             "ROR",
-            ...bytePhase("l", true, phase2),
+            ...bytePhase("l", macTarget === undefined, phase2),
             `${align}:`,
             `; zp: multiplier low byte zero, multiplicand shifted left eight by byte move`,
             `LDA ${m}`,
@@ -20750,6 +20764,27 @@ function zpSlotDirectSelfAssign(
             `ASL ${target}`,
             ...(variable.size === 2 ? [`ROL ${target + 1}`] : []),
         ];
+    }
+    // Multiply-accumulate: acc: acc + a * b with a generic
+    // (non-constant, non-CSE) pure multiplication folds the
+    // target into the multiply's own accumulator, captured
+    // after the operands evaluate, so the separate slot add
+    // after the product disappears. The mirrored form
+    // acc: a * b + acc is the same sum.
+    const otherUnwrapped = zpUnwrapExpr(other);
+    if (expr.type === "plus" && variable.size === 2
+        && otherUnwrapped.type === "mult"
+        && zpMultConstant(otherUnwrapped) === undefined
+        && !zpMultCseStores.has(otherUnwrapped)
+        && !zpMultCseReuses.has(otherUnwrapped)
+        && zpIsPureExpr(other)) {
+        const needed = zpExprRegistersNeeded(other);
+        if (needed !== undefined && needed <= ZP_REGISTER_COUNT) {
+            return [
+                `; zp-registers: slot-direct ${ast.txt} multiply-accumulate in place at ${target}, no R0 round trip, no 16-bit stack`,
+                ...compileExprToZpRegister(other, 0, true, target),
+            ];
+        }
     }
     let evalAsm: Assembly = [];
     let otherLo: string;
