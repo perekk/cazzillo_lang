@@ -293,7 +293,12 @@ A struct must declare at least one field: an empty struct is a
 compile error. Array elements are not initialized at creation, for
 every element type: an element that was never written holds
 whatever the arena held, with no guaranteed value, so writing
-before reading is the programmer's responsibility.
+before reading is the programmer's responsibility. The opt-in
+`zero` word in `lib/core.cazz` clears an array explicitly when
+defined elements are wanted (`zero flags`), for `Byte`, `Bool`,
+`Number`, `Long` and `String` elements; nested arrays are zeroed
+row by row, and a struct element is cleared by assigning a fresh
+`new` record, which zero-fills its missing fields.
 
 And macros let the language grow new syntax. This defines a postfix `++`
 word, in Cazzillo itself:
@@ -390,7 +395,10 @@ the machine underneath.
   The static layout must end by `$D000` — past it lie the I/O area and
   the KERNAL ROM, and assembly fails with a diagnostic — and heap
   allocations must likewise stay below `$D000`, which is not checked
-  at runtime.
+  at runtime. Absolute variable slots live at `$0201`–`$03FF`, below
+  the screen at `$0400`; a program with more variables and functions
+  than fit there fails to compile with a diagnostic instead of
+  overwriting screen memory.
 - The language is not yet specified independently of the compiler; when in
   doubt, the examples and `cazz.ts` are the reference.
 - Parsing depends on the definitions in scope, so forward references and
