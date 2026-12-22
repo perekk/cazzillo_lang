@@ -1299,5 +1299,17 @@
     "source": "examples/173_C64_zp_byte_bitwise_acc.cazz",
     "zpRegisters": false,
     "expectScreen": ["8", "207", "199", "128", "201", "55", "55", "144", "50", "0", "0", "222", "70", "DONE"]
+  },
+  {
+    "name": "174-zp-divmod-cse",
+    "source": "examples/174_C64_zp_divmod_cse.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["35", "835", "40000", "65", "535", "314", "15", "1428", "1", "65535", "12345", "12846", "64", "44104", "DONE"]
+  },
+  {
+    "name": "174-classic-stack-divmod-cse",
+    "source": "examples/174_C64_zp_divmod_cse.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["35", "835", "40000", "65", "535", "314", "15", "1428", "1", "65535", "12345", "12846", "64", "44104", "DONE"]
   }
 ]

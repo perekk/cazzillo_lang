@@ -285,6 +285,20 @@ let nakedCodegenRoots: Set<string> | undefined;
 // See zpMultCseAnalyseConditionBody / zpMultCseAnalyseBlock.
 let zpMultCseStores = new Map<Token, string>();
 let zpMultCseReuses = new Map<Token, string>();
+// Divmod CSE (register path): the generic division loop
+// produces quotient and remainder together, so a div whose
+// matching mod (same scalar operands, or the other way round)
+// appears in a later statement of the same block, with the
+// operands provably unchanged in between, stores the other
+// result to a static slot and the matching operation loads
+// it instead of dividing again. See zpDivModCseAnalyseBlock.
+// The emitted set records which store sites actually took
+// the register path: a reuse whose store fell back to the
+// classic path divides normally instead of loading a slot
+// nobody wrote.
+let zpDivModCseStores = new Map<Token, string>();
+let zpDivModCseReuses = new Map<Token, { slot: string, store: Token }>();
+let zpDivModCseEmitted = new Set<Token>();
 // Function bodies whose final expression the register path can
 // compile with the result left in R0, mapped to that final
 // expression token. Computed by prepareZpFunctionCalls().
@@ -17213,9 +17227,10 @@ function zpMultCseMayInvalidate(ast: Token, ranges: ZpMultCseRange[]): boolean {
 // Walk a subtree in evaluation order collecting reuse sites
 // for key while the stored product is still available.
 function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
-    store: Token, reuses: Token[], state: { valid: boolean }): void {
+    store: Token, reuses: Token[], state: { valid: boolean },
+    keyOf: (ast: Token) => { key: string } | undefined = zpMultCseKey): void {
     if (!state.valid) return;
-    if (ast !== store && zpMultCseKey(ast)?.key === key) {
+    if (ast !== store && keyOf(ast)?.key === key) {
         reuses.push(ast);
         return;
     }
@@ -17224,12 +17239,12 @@ function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
         return;
     }
     if (ast.type === "if" || ast.type === "either") {
-        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf);
         if (zpMultCseMayInvalidate(ast, ranges)) state.valid = false;
         return;
     }
     if (ast.type === "set_word" || ast.type === "lit_word") {
-        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf);
         const target = zpScalarVariable(ast);
         if (target === undefined || zpMultCseOverlaps(ranges, target)) state.valid = false;
         return;
@@ -17242,18 +17257,18 @@ function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
     }
     if (ast.type === "poke" || ast.type === "asm" || ast.type === "syscall3"
         || ast.type === "syscall4" || ast.type === "return") {
-        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf);
         state.valid = false;
         return;
     }
     if (ast.type === "word" && ast.childs.length > 0) {
         // A call: arguments are evaluated first and may reuse,
         // the call itself may write anything.
-        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf);
         state.valid = false;
         return;
     }
-    for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state);
+    for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf);
 }
 
 function zpMultCseFindMults(ast: Token, out: Token[]): void {
@@ -17343,6 +17358,108 @@ function zpMultCseAnalyseBlock(statements: Token[]): ZpMultCsePlan | undefined {
         }
     }
     return undefined;
+}
+
+// --- Divmod CSE ---
+// The generic division loop computes quotient and remainder in
+// one pass, so q: x / d followed later in the block by
+// r: x % d (or the other way round) should divide once: the
+// first evaluation stores the other result to a static slot,
+// the matching operation loads it. Same invalidation discipline
+// as multiplication CSE, shared through zpMultCseScan; unlike
+// it, every pair in the block gets a plan, because divmod
+// pairs naturally come in runs (a multiword division is a
+// sequence of them). Candidates are number div/mod with a
+// scalar dividend and a scalar or literal divisor, excluding
+// power-of-two divisors, which already lower to shift/mask.
+// A reuse must be the opposite operation on the same operands:
+// an identical div after a div still divides, it would load
+// the remainder otherwise.
+type ZpDivModCsePlan = {
+    store: Token,
+    reuses: Token[],
+    slot: string,
+};
+
+function zpDivModCseKey(ast: Token): { key: string, ranges: ZpMultCseRange[] } | undefined {
+    if ((ast.type !== "div" && ast.type !== "mod")
+        || ast.childs.length !== 2 || ast.out !== "number") return undefined;
+    if (zpPow2DivisorShift(ast.childs[1]) !== undefined) return undefined;
+    const dividend = zpUnwrapExpr(ast.childs[0]);
+    if (dividend.type !== "word" || zpIsXIndex(dividend)) return undefined;
+    const dividendVar = zpScalarVariable(dividend);
+    if (dividendVar === undefined) return undefined;
+    const ranges = [dividendVar];
+    const literal = zpConstantLiteral(ast.childs[1]);
+    if (literal !== undefined) {
+        return { key: `${dividendVar.address}/#${literal & 65535}`, ranges };
+    }
+    const divisor = zpUnwrapExpr(ast.childs[1]);
+    if (divisor.type !== "word" || zpIsXIndex(divisor)) return undefined;
+    const divisorVar = zpScalarVariable(divisor);
+    if (divisorVar === undefined) return undefined;
+    ranges.push(divisorVar);
+    return { key: `${dividendVar.address}/${divisorVar.address}`, ranges };
+}
+
+function zpDivModCseFindCandidates(ast: Token, out: Token[]): void {
+    if (zpDivModCseKey(ast) !== undefined) {
+        out.push(ast);
+        return;
+    }
+    if (ast.type === "while" || ast.type === "foreach" || ast.type === "ref_block"
+        || ast.type === "if" || ast.type === "either"
+        || (ast.type === "word" && ast.childs.length > 0)) {
+        return;
+    }
+    for (const child of ast.childs) zpDivModCseFindCandidates(child, out);
+}
+
+function zpDivModCseAnalyseBlock(statements: Token[]): ZpDivModCsePlan[] {
+    const plans: ZpDivModCsePlan[] = [];
+    const claimed = new Set<Token>();
+    for (let i = 0; i < statements.length; i++) {
+        const candidates: Token[] = [];
+        zpDivModCseFindCandidates(statements[i], candidates);
+        for (const store of candidates) {
+            if (claimed.has(store)
+                || zpDivModCseStores.has(store) || zpDivModCseReuses.has(store)) continue;
+            const found = zpDivModCseKey(store)!;
+            const reuses: Token[] = [];
+            const state = { valid: true };
+            const keyOf = (ast: Token) =>
+                ast.type !== store.type ? zpDivModCseKey(ast) : undefined;
+            for (let j = i + 1; j < statements.length && state.valid; j++) {
+                zpMultCseScan(statements[j], found.key, found.ranges,
+                    store, reuses, state, keyOf);
+            }
+            const fresh = reuses.filter((reuse) => !claimed.has(reuse)
+                && !zpDivModCseStores.has(reuse) && !zpDivModCseReuses.has(reuse));
+            if (fresh.length === 0) continue;
+            const slot = `ZP_DIVMOD_${zpLabelIndex++}`;
+            zpSpillSlotDefinitions.push(`${slot} DS 2`);
+            plans.push({ store, reuses: fresh, slot });
+            claimed.add(store);
+            for (const reuse of fresh) claimed.add(reuse);
+        }
+    }
+    return plans;
+}
+
+function zpDivModCseRegister(plans: ZpDivModCsePlan[]): void {
+    for (const plan of plans) {
+        zpDivModCseStores.set(plan.store, plan.slot);
+        for (const reuse of plan.reuses) {
+            zpDivModCseReuses.set(reuse, { slot: plan.slot, store: plan.store });
+        }
+    }
+}
+
+function zpDivModCseUnregister(plans: ZpDivModCsePlan[]): void {
+    for (const plan of plans) {
+        zpDivModCseStores.delete(plan.store);
+        for (const reuse of plan.reuses) zpDivModCseReuses.delete(reuse);
+    }
 }
 
 // R<reg> = R<reg> << shift, modulo 65536. Eight or more places
@@ -19819,6 +19936,19 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
         ];
     }
     if (ast.type === "div" || ast.type === "mod") {
+        // Divmod CSE reuse: the matching operation on the same
+        // operands already divided and stored this result,
+        // provided that store took the register path (see
+        // zpDivModCseAnalyseBlock).
+        const divModReuse = zpDivModCseReuses.get(ast);
+        if (divModReuse !== undefined && zpDivModCseEmitted.has(divModReuse.store)) {
+            return [
+                `; zp: divmod CSE reuse of ${ast.childs[0].txt} ${ast.type === "div" ? "/" : "%"} ${ast.childs[1].txt} from ${divModReuse.slot} into R${reg}`,
+                `LDA ${divModReuse.slot}`,
+                `STA R${reg}`,
+                ...(needHigh ? [`LDA ${divModReuse.slot}+1`, `STA R${reg}+1`] : []),
+            ];
+        }
         const shift = zpPow2DivisorShift(ast.childs[1]);
         if (shift === undefined) {
             // Generic unsigned division, the same shift/subtract
@@ -19831,6 +19961,18 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
             const id = zpLabelIndex++;
             const loop = `zp_div_loop_${id}`;
             const skip = `zp_div_skip_${id}`;
+            // Divmod CSE store: a matching mod/div on the same
+            // operands later in the block loads the other
+            // result from the slot instead of dividing again.
+            const divModSlot = zpDivModCseStores.get(ast);
+            if (divModSlot !== undefined) zpDivModCseEmitted.add(ast);
+            const divModSave: Assembly = divModSlot === undefined ? [] : [
+                `; zp: divmod CSE store of the ${ast.type === "div" ? "remainder" : "quotient"} into ${divModSlot}`,
+                `LDA R${ast.type === "div" ? reg + 2 : reg}`,
+                `STA ${divModSlot}`,
+                `LDA R${ast.type === "div" ? reg + 2 : reg}+1`,
+                `STA ${divModSlot}+1`,
+            ];
             return [
                 ...compileExprToZpRegister(ast.childs[0], reg),
                 ...compileExprToZpRegister(ast.childs[1], reg + 1),
@@ -19858,6 +20000,7 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
                 `${skip}:`,
                 "DEY",
                 `BNE ${loop}`,
+                ...divModSave,
                 ...(ast.type === "mod"
                     ? [
                         `; zp: remainder in R${reg + 2} is the result`,
@@ -25642,6 +25785,13 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
     const inst = vocabulary[ast.type];
     const finalExpr = zpRegisterResultBodies.get(ast);
     const voidBody = zpRegisterVoidBodies.has(ast);
+    // Divmod pairs in the body divide once, in both the classic
+    // entry body and the duplicated zp body below: the same
+    // statements compile twice and the store refreshes the slot
+    // before every reuse in each copy.
+    const divModPlans = zpDivModCseAnalyseBlock(ast.childs.filter((child) =>
+        !isParameter(child) && child.type !== "inline" && child.type !== "noinline"));
+    if (divModPlans.length > 0) zpDivModCseRegister(divModPlans);
     let ret: Assembly = [];
     if (inst.generatePreludeAsm) {
         ret.push("; Prelude for:");
@@ -25735,6 +25885,7 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
             ret.splice(afterIndex, 0, ...zpBody);
         }
     }
+    if (divModPlans.length > 0) zpDivModCseUnregister(divModPlans);
     return ret;
 }
 
@@ -26943,6 +27094,12 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         && (ast.type === "block" || ast.type === "prog") && ast.childs.length >= 2
         ? zpMultCseAnalyseBlock(ast.childs) : undefined;
     if (csePlan !== undefined) zpMultCseRegister(csePlan);
+    // Divmod pairs in the same block divide once (see
+    // zpDivModCseAnalyseBlock).
+    const divModPlans = zpRegistersEnabled && target === "c64"
+        && (ast.type === "block" || ast.type === "prog") && ast.childs.length >= 2
+        ? zpDivModCseAnalyseBlock(ast.childs) : [];
+    if (divModPlans.length > 0) zpDivModCseRegister(divModPlans);
 
     for (let i = 0; i < ast.childs.length; i++) {
         let generateAssemblyChild: boolean = true;
@@ -26966,6 +27123,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     }
 
     if (csePlan !== undefined) zpMultCseUnregister(csePlan);
+    if (divModPlans.length > 0) zpDivModCseUnregister(divModPlans);
 
     // lets' compile for real
     if (ast.type === "literal") {
@@ -28564,6 +28722,9 @@ function resetCompilerState() {
     nakedCodegenRoots = undefined;
     zpMultCseStores = new Map<Token, string>();
     zpMultCseReuses = new Map<Token, string>();
+    zpDivModCseStores = new Map<Token, string>();
+    zpDivModCseReuses = new Map<Token, { slot: string, store: Token }>();
+    zpDivModCseEmitted = new Set<Token>();
     zpRegisterResultBodies = new Map<Token, Token>();
     zpRegisterVoidBodies = new Set<Token>();
     allocReportEnabled = false;
