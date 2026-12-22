@@ -20438,6 +20438,38 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
             : shift >= 8 ? ["LDA #0"]
             : [...left, ...Array.from({ length: shift }, () => "LSR")];
     }
+    // Byte bitwise ops in the accumulator: band/bor/bxor with a
+    // variable or literal right operand, bnot, and shl/shr by a
+    // literal count. Found by the C-Bench-64 CRC ports, where
+    // mix: crc band 128 went through R0 with two extra stores.
+    if ((token.type === "band" || token.type === "bor" || token.type === "bxor")
+        && token.out === "byte" && token.childs.length === 2) {
+        const left = compileByteExprToAccumulator(token.childs[0]);
+        if (left === undefined) return undefined;
+        const rightVar = zpScalarVariable(token.childs[1]);
+        const rightLiteral = zpConstantLiteral(token.childs[1]);
+        const operand = rightVar !== undefined && rightVar.size === 1 && !zpIsXIndex(token.childs[1])
+            ? `${rightVar.address}`
+            : rightLiteral !== undefined ? `#${rightLiteral & 255}` : undefined;
+        if (operand === undefined) return undefined;
+        const op = token.type === "band" ? "AND" : token.type === "bor" ? "ORA" : "EOR";
+        return [...left, `${op} ${operand}`];
+    }
+    if (token.type === "bnot" && token.out === "byte" && token.childs.length === 1) {
+        const left = compileByteExprToAccumulator(token.childs[0]);
+        if (left === undefined) return undefined;
+        return [...left, "EOR #$FF"];
+    }
+    if ((token.type === "shl" || token.type === "shr")
+        && token.out === "byte" && token.childs.length === 2) {
+        const count = zpConstantLiteral(token.childs[1]);
+        if (count === undefined) return undefined;
+        const left = compileByteExprToAccumulator(token.childs[0]);
+        if (left === undefined) return undefined;
+        if (count >= 8) return [...left, "LDA #0"];
+        const op = token.type === "shl" ? "ASL" : "LSR";
+        return [...left, ...Array.from({ length: count }, () => op)];
+    }
     if ((token.type === "plus" || token.type === "minus") && token.out === "byte"
         && token.childs.length === 2) {
         if (token.type === "plus") {

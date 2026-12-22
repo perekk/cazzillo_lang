@@ -1,0 +1,52 @@
+; Byte bitwise expressions assigned to a byte variable compile
+; straight through the accumulator in the zp path: band, bor,
+; bxor with variable and literal operands, bnot, and shl/shr
+; by a literal count (including past the width). Same output
+; classic and --zp-registers.
+include "lib/c64.cazz"
+
+'a 200 !<
+'b 15 !<
+'c 0 !<
+
+c: a band b
+print c !n
+c: a bor b
+print c !n
+c: a bxor b
+print c !n
+c: a band 128 !<
+print c !n
+c: a bor 1 !<
+print c !n
+c: a bxor 255 !<
+print c !n
+c: bnot a
+print c !n
+c: a shl 1 !<
+print c !n
+c: a shr 2 !<
+print c !n
+c: a shl 8 !<
+print c !n
+c: a shr 9 !<
+print c !n
+c: [a band 240 !<] bor [b shl 1 !<]
+print c !n
+
+; in a counted loop, the CRC carry-bit shape
+'crc 0 !<
+'i 0
+while i < 16 [
+  crc: crc bxor [i + 65] !<
+  'j 0 !<
+  while j < 8 !< [
+    c: crc band 128 !<
+    crc: crc shl 1 !<
+    if c = 128 !< [crc: crc bxor 29 !<]
+    inc j
+  ]
+  inc i
+]
+print crc !n
+print "DONE"

@@ -1287,5 +1287,17 @@
     "source": "examples/172_C64_zp_either_statement.cazz",
     "zpRegisters": false,
     "expectScreen": ["11", "141", "7", "20", "31", "2", "65526", "1", "111", "222", "DONE"]
+    },
+  {
+    "name": "173-zp-byte-bitwise-acc",
+    "source": "examples/173_C64_zp_byte_bitwise_acc.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["8", "207", "199", "128", "201", "55", "55", "144", "50", "0", "0", "222", "70", "DONE"]
+  },
+  {
+    "name": "173-classic-stack-byte-bitwise-acc",
+    "source": "examples/173_C64_zp_byte_bitwise_acc.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["8", "207", "199", "128", "201", "55", "55", "144", "50", "0", "0", "222", "70", "DONE"]
   }
 ]
