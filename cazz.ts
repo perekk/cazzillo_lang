@@ -34426,6 +34426,12 @@ export interface CompileCazzilloOptions {
     // default pool. Invalid intervals throw.
     zpPool?: string[];
     zpPoolParam?: string[];
+    // Allocation analysis (the CLI --alloc-report flag): the
+    // report lines come back in the result instead of being
+    // printed. The analysis also runs for a classic compile,
+    // as in the CLI; with zpRegisters the report shows the
+    // actual hot-variable assignment.
+    allocReport?: boolean;
     // Compiler tracing level (default "normal"): at "verbose" the
     // engine's AST dumps, macro-expansion tracing and simulator
     // step tracing are emitted; below that they are not even
@@ -34445,6 +34451,8 @@ export interface CompileCazzilloOptions {
 export interface CompileCazzilloResult {
     asm: string;
     diagnostics: CazzilloDiagnostic[];
+    // Present only when the allocReport option was set.
+    allocReport?: string;
 }
 
 export async function compileCazzillo(options: CompileCazzilloOptions): Promise<CompileCazzilloResult> {
@@ -34453,6 +34461,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     compilerLogLevel = options.logLevel ?? "normal";
     zpRegistersEnabled = options.zpRegisters ?? false;
     zpNoInline = options.noInline ?? false;
+    allocReportEnabled = options.allocReport ?? false;
     configureZpPool(options.zpPool ?? [], options.zpPoolParam ?? []);
     targetNumberWidth = target === "freebsd" ? 64 : 16;
     hostCwd = "";
@@ -34485,13 +34494,17 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         buildLinks(astProgram, undefined);
         analyzeDeadInits(astProgram);
         assignAddressToLocalWords(astProgram, target);
-        if (zpRegistersEnabled && target === "c64") {
+        let allocReport: string | undefined;
+        if (allocReportEnabled || (zpRegistersEnabled && target === "c64")) {
             const analysis = analyzeAllocation(astProgram, target);
-            allocateHotVariables(analysis);
-            analyzeZpByteRanges(astProgram);
-            analyzeZpStaticArrays(astProgram);
-            prepareZpFunctionCalls(astProgram);
+            if (zpRegistersEnabled && target === "c64") {
+                allocateHotVariables(analysis);
+                analyzeZpByteRanges(astProgram);
+                analyzeZpStaticArrays(astProgram);
+            }
+            if (allocReportEnabled) allocReport = analysis.lines.join("\n");
         }
+        if (zpRegistersEnabled && target === "c64") prepareZpFunctionCalls(astProgram);
         progressNodesCompiled = 0;
         progressNodesTotal = hostOnProgress ? countAstNodes(astProgram) : 0;
         reportProgress({ phase: "generating", nodesCompiled: 0, nodesTotal: progressNodesTotal });
@@ -34502,7 +34515,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             optimizeAsm(asm, target);
             addIndent(asm);
         }
-        return { asm: asm.join("\n"), diagnostics: hostDiagnostics };
+        return { asm: asm.join("\n"), diagnostics: hostDiagnostics, allocReport };
     } catch (e) {
         if (e instanceof MacroCompileError) {
             // Compile-time macro error / error word: report at its own
