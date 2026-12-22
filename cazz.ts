@@ -8467,7 +8467,6 @@ function createVocabulary(): Vocabulary {
                     const lib = [
                         "END_PRG:",
                         "JMP END_PRG",
-                        ...zpSpillSlotDefinitions,
                         // The runtime routines themselves are
                         // naked definitions in lib/runtime.cazz,
                         // prepended to every C64 program and
@@ -8565,9 +8564,31 @@ function createVocabulary(): Vocabulary {
                     // definition) sit after END_PRG; unreached
                     // ones emit nothing at all (see
                     // nakedBodiesAsm).
+                    // BSS: spill slots, variable slots and
+                    // static array regions are uninitialized
+                    // storage (every one is written by its
+                    // declaration/assignment before any read;
+                    // sized static arrays zero-fill and
+                    // literal ones copy their init image at
+                    // assignment), so they live in a dasm
+                    // uninitialized segment and cost no bytes
+                    // in the .prg image. The heap starts
+                    // after them, layout and the $C000 guard
+                    // unchanged; BSS contents at load are
+                    // undefined RAM, like the arena.
+                    const bss = [
+                        "BSSSTART:",
+                        "SEG.U BSS",
+                        "ORG BSSSTART",
+                        ...zpSpillSlotDefinitions,
+                        ...vars,
+                        ...staticData,
+                        ...heap,
+                        "SEG CODE",
+                    ];
                     return lib.concat(nakedBodiesAsm(token, target))
                         .concat(literalStrings).concat(staticInit)
-                        .concat(vars).concat(staticData).concat(heap);
+                        .concat(bss);
                 }
                 if (target === "freebsd") {
                     const lib = [
@@ -8682,6 +8703,7 @@ function createVocabulary(): Vocabulary {
                 if (target === "c64") return [
                     "processor 6502 ; TEH BEAST",
                     ...ZP_EQU_DEFINITIONS,
+                    "SEG CODE",
                     "ORG $0801 ; BASIC STARTS HERE",
                     "HEX 0C 08 0A 00 9E 20 32 30 36 34 00 00 00",
                     "ORG $0810 ; MY PROGRAM STARTS HERE",

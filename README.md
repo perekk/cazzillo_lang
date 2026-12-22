@@ -408,7 +408,12 @@ the machine underneath.
   `$C000` — assembly fails with a diagnostic past it, heap growth past
   it is not checked at runtime — and a program with more variables and
   functions than fit the slot area fails to compile with a diagnostic
-  instead of overwriting the I/O area at `$D000`.
+  instead of overwriting the I/O area at `$D000`. Variable slots,
+  spill slots and static array regions are BSS: they occupy RAM after
+  the loaded image but no bytes in the `.prg` file, and their contents
+  at load are undefined — every declaration or assignment writes them
+  before any read (sized static arrays zero-fill and literal ones
+  copy their init image at assignment), like the arena heap.
 - The language is not yet specified independently of the compiler; when in
   doubt, the examples and `cazz.ts` are the reference.
 - Parsing depends on the definitions in scope, so forward references and
