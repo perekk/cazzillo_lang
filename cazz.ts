@@ -19574,12 +19574,36 @@ function prepareZpFunctionCalls(ast: Token): void {
     type InlineBodyInfo = {
         body: Token,
         finalExpr: Token | undefined,
-        size: number,
+        // Estimated generated-code bytes of the body, the
+        // duplication cost of inlining it at a site. A raw
+        // token count prices a loop statement like a literal;
+        // the weights below price what each shape roughly
+        // emits (loop scaffolding and calls dear, casts and
+        // grouping free), calibrated so the bodies the old
+        // token heuristic inlined stay inlined and the large
+        // hot bodies it refused (AES sub_bytes/mix_columns,
+        // ~250-350 emitted bytes each) stay refused: forcing
+        // those inline measured -48 jiffy for +3766 .prg
+        // bytes, a trade the cost model must not make.
+        estBytes: number,
         expressionOnly: boolean,
     };
     const inlineBodyInfo = new Map<FunctionSignature, InlineBodyInfo>();
-    const countTokens = (t: Token): number =>
-        1 + t.childs.reduce((sum, child) => sum + countTokens(child), 0);
+    const estimateBodyBytes = (t: Token): number => {
+        const weight =
+            t.type === "while" || t.type === "foreach" ? 10
+            : t.type === "if" || t.type === "either" ? 6
+            : t.type === "change" || t.type === "poke"
+                || t.type === "set_word" || t.type === "lit_word"
+                || t.type === "at" ? 4
+            : t.type === "word" && t.childs.length > 0 ? 6
+            : t.type === "word" || t.type === "literal" ? 2
+            : t.type === "block" || t.type === "group"
+                || t.type === "ref_block" || t.type.startsWith("cast") ? 0
+            : 3;
+        return weight + t.childs.reduce(
+            (sum, child) => sum + estimateBodyBytes(child), 0);
+    };
     const exprNeededFor = (out: ValueType, expr: Token): number | undefined =>
         zpIsPairType(out) ? zpPairExprRegistersNeeded(expr)
         : zpIsStructType(out) ? zpStructExprRegistersNeeded(expr)
@@ -19637,7 +19661,7 @@ function prepareZpFunctionCalls(ast: Token): void {
         inlineBodyInfo.set(signature, {
             body,
             finalExpr,
-            size: statements.reduce((sum, child) => sum + countTokens(child), 0),
+            estBytes: statements.reduce((sum, child) => sum + estimateBodyBytes(child), 0),
             expressionOnly: statements.length === (finalExpr !== undefined ? 1 : 0),
         });
     }
@@ -19833,17 +19857,21 @@ function prepareZpFunctionCalls(ast: Token): void {
 
     // Per-site decision: directives bypass the heuristic in
     // both directions, --no-inline switches everything off.
-    // Automatic heuristic, conservative first tuning: body
-    // size counts AST tokens of the non-parameter statements;
-    // a hot site (lexically in a loop, or in a caller the
+    // Automatic heuristic on estimated body bytes: a hot
+    // site (lexically in a loop, or in a caller the
     // call-score propagation made hot) inlines bodies up to
-    // 20 tokens with at most 8 hot call sites in the program,
-    // or up to 28 tokens at a single hot site, where the
-    // standalone body is suppressed and nothing duplicates
-    // (cold sites of the same function keep the shared body); a
-    // cold site inlines only tiny bodies, up to 8 tokens,
+    // ~48 estimated bytes with at most 8 hot call sites in
+    // the program, or up to ~64 at a single hot site, where
+    // the standalone body is suppressed and duplication is
+    // bounded by the caller's own unrolling (cold sites of
+    // the same function keep the shared body); a cold site
+    // inlines only tiny bodies, up to ~24 estimated bytes,
     // called from at most 2 sites, where removing the call
     // and the standalone body pays for the duplication.
+    // The call saved is ~12 cycles plus parameter writes;
+    // a body far above these budgets spends hundreds of
+    // duplicated bytes for that, which the AES forcing
+    // experiment priced at +3766 .prg bytes for 48 jiffy.
     const isHotSite = (site: InlineCallSite): boolean =>
         site.depth >= 1
         || (site.enclosing !== undefined
@@ -19859,10 +19887,10 @@ function prepareZpFunctionCalls(ast: Token): void {
         const sites = siteCounts.get(site.callee) ?? 0;
         if (isHotSite(site)) {
             const hotSites = hotSiteCounts.get(site.callee) ?? 0;
-            return (info.size <= 20 && hotSites <= 8)
-                || (info.size <= 28 && hotSites === 1);
+            return (info.estBytes <= 48 && hotSites <= 8)
+                || (info.estBytes <= 64 && hotSites === 1);
         }
-        return info.size <= 8 && sites <= 2;
+        return info.estBytes <= 24 && sites <= 2;
     };
     for (const site of inlineCallSites) {
         const signature = site.callee;
