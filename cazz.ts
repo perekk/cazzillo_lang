@@ -20356,6 +20356,18 @@ function prepareZpFunctionCalls(ast: Token): void {
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     };
     const siteZpCompiled = (site: InlineCallSite): boolean => {
+        // A call inside a record field initializer compiles
+        // classic through the function slot, whatever the
+        // inline/reachability proof says: record construction
+        // has no zp form. Declaring such a callee classic-dead
+        // left the slot unwritten (rnd inside new Entity in
+        // entities_in_progress jumped through it to READY;
+        // a constant stub rnd still proved inline+reachable,
+        // so this check must precede that shortcut).
+        for (let parent = site.token.parent; parent !== undefined;
+            parent = parent.parent) {
+            if (parent.type === "record") return false;
+        }
         if (zpInlineSites.has(site.token) && siteZpReachable(site)) return true;
         if (!zpInlineSites.has(site.token)
             && zpFunctionCall(site.token) === undefined) return false;

@@ -436,13 +436,13 @@
     "name": "100-zp-struct-new-in-loop",
     "source": "examples/100_C64_struct_new_in_loop.cazz",
     "zpRegisters": true,
-    "expectScreen": ["1027", "100", "3", "YES", "49", "2000", "0", "NO"]
+    "expectScreen": ["1027", "100", "3", "YES", "49", "2000", "0", "NO", "2006", "10", "1434"]
   },
   {
     "name": "100-classic-stack-struct-new-in-loop",
     "source": "examples/100_C64_struct_new_in_loop.cazz",
     "zpRegisters": false,
-    "expectScreen": ["1027", "100", "3", "YES", "49", "2000", "0", "NO"]
+    "expectScreen": ["1027", "100", "3", "YES", "49", "2000", "0", "NO", "2006", "10", "1434"]
   },
   {
     "name": "101-zp-macro-hygiene",

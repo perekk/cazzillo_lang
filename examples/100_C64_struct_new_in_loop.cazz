@@ -42,3 +42,44 @@ print [mobs at 49] -> label !n
 print bare -> pos
 print bare -> label !n
 print either bare -> active ["YES"] ["NO"]
+
+; Regression: a function called only from a struct field
+; initializer inside a loop (rnd in entities_in_progress).
+; Record construction compiles classic and calls through
+; the function slot, but the zp classic-dead proof read the
+; field initializer as a zp assignment statement, dropped
+; the classic entry and left the slot unwritten: zp jumped
+; through it and returned to READY, classic worked.
+'cells array 4 Entity
+'cell_of :['n Number 2000 + n * 3]
+; constant stub shape too (Perekk reduction 'rnd :['x Number 10]):
+; it proves inline+reachable, which must not bypass the record
+'ten_of :['n Number 10]
+'init_cells :[
+  'i 0
+  while i < 4 [
+    change cells i new Entity [
+        'pos cell_of i
+        'life ten_of i
+        'label i !<
+        'active true
+    ]
+    inc i
+  ]
+]
+init_cells
+print [cells at 2] -> pos
+print [cells at 2] -> life
+
+; Perekk minimal shape: bracketed constant calls in the
+; field expression of a top-level change, no loop. With
+; 'pos 1024 alone it did not crash; the calls in the record
+; were the trigger.
+'rrr :['x Number 10]
+change cells 0 new Entity [
+    'pos 1024 + 40 * [rrr 25] + [rrr 40]
+    'life 1
+    'label 0 !<
+    'active true
+]
+print [cells at 0] -> pos
