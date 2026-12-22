@@ -48,6 +48,33 @@ const plasmaZp2 = await compileExample("examples/68_C64_plasma_bench.cazz", true
 check("caves zp asm identical across recompiles", cavesZp1 === cavesZp2);
 check("plasma zp asm identical across recompiles", plasmaZp === plasmaZp2);
 
+// Zp fallback report: opt-in only, categories with file/line,
+// and collecting it must not change the generated asm.
+const fallbackSource = `include "lib/c64.cazz"
+struct Point [ 'x Number 'y Number ]
+'points array 2 Point
+change points 0 new Point [ 'x 1 'y 2 ]
+print points
+emit 65 !<
+`;
+const fallbackPlain = await compileCazzillo({
+    files: { ...files, "/main.cazz": fallbackSource },
+    entry: "/main.cazz", zpRegisters: true, logLevel: "quiet",
+});
+const fallbackReported = await compileCazzillo({
+    files: { ...files, "/main.cazz": fallbackSource },
+    entry: "/main.cazz", zpRegisters: true, logLevel: "quiet",
+    zpFallbackReport: true,
+});
+check("zp fallback report absent by default",
+    fallbackPlain.zpFallbackReport === undefined);
+check("zp fallback report does not change asm",
+    fallbackPlain.asm === fallbackReported.asm);
+check("zp fallback report names categories and lines",
+    (fallbackReported.zpFallbackReport ?? "").includes("zp fallback report:")
+    && (fallbackReported.zpFallbackReport ?? "").includes("/main.cazz:6:")
+    && (fallbackReported.zpFallbackReport ?? "").includes("unsupported-or-register-pressure"));
+
 if (failures > 0) {
     console.log(`${failures} failure(s)`);
     Deno.exit(1);

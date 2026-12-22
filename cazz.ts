@@ -446,6 +446,129 @@ let zpAccumulatorInlinePlans = new Set<ZpInlinePlan>();
 // hot variables into the R8..R13 zero-page pool.
 let allocReportEnabled = false;
 
+// Zp fallback report (opt-in, --zp-fallback-report /
+// compileCazzillo zpFallbackReport): every statement the
+// zp dispatch could not compile in registers and emitted
+// through the classic stack path instead, aggregated by
+// category and source location. Read-only: collecting it
+// changes no generated code, and with the option off
+// nothing is recorded or printed. Counts are emitted
+// occurrences, so a statement in a duplicated function
+// body counts once per emitted copy.
+let zpFallbackReportEnabled = false;
+type ZpFallbackEntry = {
+    category: string, filename: string, row: number, col: number,
+    form: string, count: number,
+};
+let zpFallbackEntries = new Map<string, ZpFallbackEntry>();
+
+function zpFallbackCategory(ast: Token): string | undefined {
+    const statementTypes = new Set([
+        "set_word", "lit_word", "change", "poke", "inc", "__prin",
+        "set_arrow", "if", "while", "either", "foreach", "return",
+        "emit",
+    ]);
+    const isVoidCall = ast.type === "word" && ast.out === "void";
+    // A function body's final expression is a fallback site
+    // too when it reaches compile() classic (pair/record
+    // results the register path cannot take yet).
+    const isFinalExpr = ast.parent?.type === "ref_block"
+        && ast.out !== undefined && ast.out !== "void"
+        && !isParameter(ast);
+    if (!statementTypes.has(ast.type) && !isVoidCall && !isFinalExpr) {
+        return undefined;
+    }
+    if (ast.type === "lit_word"
+        && (isParameter(ast) || ast.childs[0]?.type === "ref_block")) {
+        return undefined;
+    }
+    let hasRecord = false;
+    let hasArrayStruct = false;
+    let hasPair = false;
+    const scan = (token: Token) => {
+        if (token.type === "ref_block" || token.type === "word_block") return;
+        if (token.type === "new" || token.type === "record") hasRecord = true;
+        if (token.type === "array_block" || token.type === "str_join"
+            || (token.type === "array" && token.childs.length === 2)) {
+            hasPair = true;
+        }
+        if ((token.type === "at" || token.type === "change")
+            && token.childs[0] !== undefined) {
+            const arrayType = getReturnTypeOfAWord(token.childs[0]);
+            if (Array.isArray(arrayType) && arrayType[0] === "array"
+                && zpIsStructType(arrayType[1])) hasArrayStruct = true;
+        }
+        if (token.type === "foreach"
+            && zpIsStructType(token.foreachInfo?.elementType)) {
+            hasArrayStruct = true;
+        }
+        for (const child of token.childs) scan(child);
+    };
+    scan(ast);
+    if (hasRecord) return "record-construction";
+    if (ast.type === "__prin") {
+        const valueType = getReturnTypeOfAWord(ast.childs[0]);
+        return valueType === "string" || Array.isArray(valueType)
+            ? "print-composite-or-string"
+            : "unsupported-or-register-pressure";
+    }
+    if (hasArrayStruct) return "array-struct";
+    if (ast.type === "return") {
+        return hasPair || zpIsPairType(ast.childs[0]?.out)
+            ? "pair-return" : "early-return";
+    }
+    if (hasPair) return "pair-expression";
+    if (ast.type === "if" || ast.type === "while" || ast.type === "either") {
+        const condition = ast.childs[0];
+        return condition !== undefined && !zpIsPureExpr(condition)
+            ? "impure-condition" : "branch-or-loop-fallback";
+    }
+    if (ast.type === "foreach") return "foreach-fallback";
+    return "unsupported-or-register-pressure";
+}
+
+function recordZpFallback(ast: Token) {
+    if (!zpFallbackReportEnabled) return;
+    const category = zpFallbackCategory(ast);
+    if (category === undefined) return;
+    const form = `${ast.type} ${ast.txt}`.trim().replace(/\s+/g, " ");
+    const key = `${category}|${ast.loc.filename}|${ast.loc.row}|${ast.loc.col}|${form}`;
+    const existing = zpFallbackEntries.get(key);
+    if (existing !== undefined) {
+        existing.count++;
+        return;
+    }
+    zpFallbackEntries.set(key, {
+        category, filename: ast.loc.filename, row: ast.loc.row,
+        col: ast.loc.col, form, count: 1,
+    });
+}
+
+function zpFallbackReportText(): string {
+    const entries = [...zpFallbackEntries.values()].sort((a, b) =>
+        a.filename.localeCompare(b.filename) || a.row - b.row
+        || a.col - b.col || a.category.localeCompare(b.category));
+    const byCategory = new Map<string, number>();
+    let total = 0;
+    for (const entry of entries) {
+        byCategory.set(entry.category,
+            (byCategory.get(entry.category) ?? 0) + entry.count);
+        total += entry.count;
+    }
+    const lines = [
+        `zp fallback report: ${total} emitted fallback occurrence(s), ${entries.length} site(s)`,
+    ];
+    for (const [category, count] of [...byCategory.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+        lines.push(`  ${category}: ${count}`);
+    }
+    for (const entry of entries) {
+        lines.push(`${entry.filename}:${entry.row}:${entry.col} ${entry.category} ${entry.form}`
+            + (entry.count > 1 ? ` x${entry.count}` : ""));
+    }
+    return lines.join("\n");
+}
+
 // Compiler log level. "verbose" is the historical behaviour: AST
 // dumps, macro-expansion tracing, address-assignment chatter and
 // simulator step tracing all go to console.log. "normal" keeps
@@ -32295,6 +32418,7 @@ function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Ass
     if (zpRegistersEnabled) {
         const fast = compileForeachZpFast(vocabulary, ast, target);
         if (fast !== undefined) return fast;
+        recordZpFallback(ast);
     }
     const iterable = ast.childs[0];
     const body = ast.childs[3];
@@ -32571,6 +32695,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         if (cmpSwapAsm !== undefined) return cmpSwapAsm;
         const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIncZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileEitherZpRegister(vocabulary, ast, target) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
+        recordZpFallback(ast);
     }
 
     let ret: Assembly = [];
@@ -33679,6 +33804,7 @@ function usage() {
     console.log("        [--zp-pool=START-END] zero-page hot slot pool interval, repeatable; declared intervals are the complete pool");
     console.log("        [--zp-pool-param=START-END] pool interval preferred for function parameter slots, repeatable");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
+    console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
     console.log("        [--verbose] full compiler tracing (the default)");
 }
@@ -34212,12 +34338,14 @@ async function main() {
             zpPoolSpecs.push(option.slice("--zp-pool=".length));
         } else if (option === "--alloc-report") {
             allocReportEnabled = true;
+        } else if (option === "--zp-fallback-report") {
+            zpFallbackReportEnabled = true;
         } else if (option === "--quiet") {
             compilerLogLevel = "quiet";
         } else if (option === "--verbose") {
             compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--alloc-report', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
@@ -34283,6 +34411,7 @@ async function main() {
 
     if (zpRegistersEnabled && target === "c64") prepareZpFunctionCalls(astProgram);
     const asm = compile(vocabulary, astProgram, target);
+    if (zpFallbackReportEnabled) console.log(zpFallbackReportText());
     if (zpAllocationComments.length > 0) asm.unshift(...zpAllocationComments);
     if (target === "c64") {
         optimizeAsm(asm, target);
@@ -34350,6 +34479,8 @@ function resetCompilerState() {
     zpRegisterResultBodies = new Map<Token, Token>();
     zpRegisterVoidBodies = new Set<Token>();
     allocReportEnabled = false;
+    zpFallbackReportEnabled = false;
+    zpFallbackEntries = new Map();
     compilerLogLevel = "verbose";
     foreachSiteIndex = 0;
     gensymIndex = 0;
@@ -34432,6 +34563,11 @@ export interface CompileCazzilloOptions {
     // as in the CLI; with zpRegisters the report shows the
     // actual hot-variable assignment.
     allocReport?: boolean;
+    // Zp fallback report (the CLI --zp-fallback-report flag):
+    // statement sites the zp dispatch emitted through the
+    // classic stack path, by category/file/line. Read-only;
+    // the report lines come back in the result.
+    zpFallbackReport?: boolean;
     // Compiler tracing level (default "normal"): at "verbose" the
     // engine's AST dumps, macro-expansion tracing and simulator
     // step tracing are emitted; below that they are not even
@@ -34453,6 +34589,8 @@ export interface CompileCazzilloResult {
     diagnostics: CazzilloDiagnostic[];
     // Present only when the allocReport option was set.
     allocReport?: string;
+    // Present only when the zpFallbackReport option was set.
+    zpFallbackReport?: string;
 }
 
 export async function compileCazzillo(options: CompileCazzilloOptions): Promise<CompileCazzilloResult> {
@@ -34462,6 +34600,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     zpRegistersEnabled = options.zpRegisters ?? false;
     zpNoInline = options.noInline ?? false;
     allocReportEnabled = options.allocReport ?? false;
+    zpFallbackReportEnabled = options.zpFallbackReport ?? false;
     configureZpPool(options.zpPool ?? [], options.zpPoolParam ?? []);
     targetNumberWidth = target === "freebsd" ? 64 : 16;
     hostCwd = "";
@@ -34515,7 +34654,11 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             optimizeAsm(asm, target);
             addIndent(asm);
         }
-        return { asm: asm.join("\n"), diagnostics: hostDiagnostics, allocReport };
+        return {
+            asm: asm.join("\n"), diagnostics: hostDiagnostics, allocReport,
+            zpFallbackReport: zpFallbackReportEnabled
+                ? zpFallbackReportText() : undefined,
+        };
     } catch (e) {
         if (e instanceof MacroCompileError) {
             // Compile-time macro error / error word: report at its own

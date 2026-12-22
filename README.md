@@ -218,6 +218,16 @@ KERNAL workspace is allowed and is the program's responsibility: it is
 how a program coexists with other zero-page code, or claims tape/serial
 areas it does not use.
 
+Statements the zp backend cannot compile in registers fall back to
+the classic stack path individually. `--zp-fallback-report` (with
+`--zp-registers`) prints those emitted fallback sites aggregated by
+category and source file/line — record construction, array-of-struct
+access, composite/string print, pair/early return, impure conditions
+and unsupported/register-pressure forms — so completing the zp
+passage is measured instead of guessed. The report is read-only and
+off by default; hosts get the same text from the `zpFallbackReport`
+option/result of `compileCazzillo()`.
+
 Bitwise operators are words, distinct from the logical `and`/`or`/`!`:
 `band`, `bor` and `bxor` are infix, `bnot` is prefix, and `shl`/`shr`
 shift by the count on the right. Byte op Byte is a Byte wrapping modulo
