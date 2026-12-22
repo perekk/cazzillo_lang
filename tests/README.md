@@ -36,7 +36,16 @@ Cases run in parallel, each in its own temp directory with its
 own timeout, and results are reported in the original case order.
 The worker count defaults to `min(8, available cores)`; override
 it with `--jobs=N` or the `CAZZ_TEST_JOBS` environment variable
-(`--jobs=1` reproduces the old sequential run). Benchmark cases
+(`--jobs=1` reproduces the old sequential run). Compilation
+happens in-process: each job slot owns a Deno worker
+(`tests/compile_worker.ts`) that imports the compiler once and
+compiles one case at a time through `compileCazzillo()`, whose
+global state resets per call, so isolation matches the old
+subprocess-per-case runner without a Deno startup per case; a
+hung compile is stopped by terminating and respawning its
+worker. Set `CAZZ_TEST_COMPILE=cli` to compile through the old
+`deno run cazz.ts` subprocess per case instead. dasm and VICE
+stay external subprocesses either way. Benchmark cases
 run in the same pool: the times they assert on are emulated jiffy
 time, deterministic under host CPU contention. The final lines
 report total wall time and the five slowest cases.
@@ -71,11 +80,15 @@ the ROM images as above.
 
 ## How a case runs
 
-1. The source is copied to a temp directory and compiled there with
-   `cazz.ts c64 compile` (plus `--zp-registers` when the case asks
-   for it), so build artifacts never land in the repository. The
-   compiler runs with the repository root as working directory, so
-   `include "lib/..."` resolves as usual.
+1. The source is copied to a temp directory and compiled in a
+   compile worker (plus `--zp-registers` when the case asks for
+   it); the asm is written to the temp directory and assembled
+   with dasm there, so build artifacts never land in the
+   repository. Includes resolve in the worker's virtual
+   filesystem (`lib/*.cazz` read once by the runner). With
+   `CAZZ_TEST_COMPILE=cli` the source is instead compiled by the
+   `cazz.ts c64 compile` subprocess with the repository root as
+   working directory, so `include "lib/..."` resolves as usual.
 2. The address of `END_PRG` — the idle loop the runtime jumps to
    when the program is done — is read from the dasm symbol file.
 3. `x64sc` starts headless in warp mode, injects the `.prg` into

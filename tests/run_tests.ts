@@ -1,8 +1,13 @@
 // End-to-end tests for the C64 target.
 //
 // For every case in cases.json this harness:
-//   1. compiles the .cazz source with cazz.ts (target c64, optional
-//      --zp-registers), which also assembles it with dasm;
+//   1. compiles the .cazz source with the compiler imported
+//      in-process (target c64, optional --zp-registers) in a
+//      per-job Deno worker (tests/compile_worker.ts), then
+//      assembles the asm with dasm; set CAZZ_TEST_COMPILE=cli to
+//      compile through the old `deno run cazz.ts` subprocess per
+//      case instead (same pipeline, slower: a Deno startup and a
+//      34k-line module load per case);
 //   2. runs the resulting .prg in VICE (x64sc) headless, in warp mode,
 //      with a breakpoint on END_PRG (the idle loop the runtime jumps
 //      to when the program is done) and a cycle limit as a safety net;
@@ -21,8 +26,12 @@
 // or "all" to run every case including benchmarks.
 //
 // Cases run in parallel, each in its own temp directory with its
-// own timeout, so isolation is unchanged; results are reported in
-// the original case order. The worker count defaults to
+// own timeout, so isolation is unchanged: in-process compiles
+// run one case at a time per compile worker (the compiler's
+// global state is reset per compileCazzillo() call, and a hung
+// compile is stopped by terminating and respawning its worker),
+// dasm and VICE stay external subprocesses. Results are reported
+// in the original case order. The worker count defaults to
 // min(8, available cores) and can be set with --jobs=N or the
 // CAZZ_TEST_JOBS environment variable; --jobs=1 reproduces the
 // old sequential run. Benchmark cases run in the same pool: the
@@ -132,6 +141,217 @@ async function runWithTimeout(
     return { code: status.code, output, timedOut };
 }
 
+// ---------------------------------------------------------------------------
+// Compilation: in-process workers by default, CLI subprocess on request.
+//
+// compileCazzillo() (cazz.ts) is not reentrant: it keeps mutable
+// global state and captures console output for the duration of a
+// call. Parallel cases therefore compile in separate Deno
+// workers, one case at a time each, exactly the isolation the
+// old subprocess-per-case runner had, minus the per-case Deno
+// startup. The lib/*.cazz sources are read once and handed to
+// each worker at spawn; a case source travels per request and
+// its asm comes back as text, which the runner writes into the
+// case temp directory for dasm, as the CLI used to.
+// ---------------------------------------------------------------------------
+
+type Diagnostic = { filename: string; row: number; col: number; message: string; warning: boolean };
+
+type CompileOutcome = {
+    ok: boolean;
+    timedOut: boolean;
+    // Failure detail text: CLI combined output, formatted
+    // diagnostics, or an internal-error message.
+    output: string;
+    asm?: string;
+    allocReport?: string;
+};
+
+function formatDiagnostics(diagnostics: Diagnostic[]): string {
+    return diagnostics
+        .map((d) => `${d.filename}:${d.row}:${d.col}: ${d.warning ? "WARNING" : "ERROR"}: ${d.message}`)
+        .join("\n");
+}
+
+type CompileRequest = {
+    entry: string;
+    source: string;
+    zpRegisters: boolean;
+    allocReport: boolean;
+    timeoutSeconds: number;
+};
+
+class CompilePool {
+    private slots: {
+        worker: Worker;
+        ready: Promise<void>;
+        pending: ((outcome: CompileOutcome) => void) | null;
+        timer: ReturnType<typeof setTimeout> | null;
+    }[] = [];
+    private waiters: ((slot: CompilePool["slots"][number]) => void)[] = [];
+    private nextId = 1;
+
+    constructor(private size: number, private libFiles: Record<string, string>) {
+        for (let i = 0; i < size; i++) {
+            const slot: CompilePool["slots"][number] = {
+                worker: undefined as unknown as Worker,
+                ready: Promise.resolve(),
+                pending: null,
+                timer: null,
+            };
+            this.wire(slot);
+            this.slots.push(slot);
+        }
+    }
+
+    // (Re)spawn the worker behind a slot and wire its replies to
+    // the slot, so replacing a hung/crashed worker keeps the
+    // slot identity the queue holds.
+    private wire(slot: CompilePool["slots"][number]) {
+        const worker = new Worker(new URL("./compile_worker.ts", import.meta.url), { type: "module" });
+        slot.worker = worker;
+        slot.ready = new Promise<void>((resolve) => {
+            const onReady = (event: MessageEvent) => {
+                if (event.data?.type === "ready") {
+                    worker.removeEventListener("message", onReady);
+                    resolve();
+                }
+            };
+            worker.addEventListener("message", onReady);
+        });
+        worker.addEventListener("message", (event: MessageEvent) => {
+            const msg = event.data;
+            if (msg?.type !== "result" || slot.pending === null) return;
+            const settle = slot.pending;
+            slot.pending = null;
+            if (slot.timer !== null) clearTimeout(slot.timer);
+            slot.timer = null;
+            settle({
+                ok: msg.ok,
+                timedOut: false,
+                output: msg.error ?? formatDiagnostics(msg.diagnostics ?? []),
+                asm: msg.asm,
+                allocReport: msg.allocReport,
+            });
+            this.release(slot);
+        });
+        worker.addEventListener("error", (event: ErrorEvent) => {
+            // The worker itself crashed outside a compile's own
+            // error handling: fail the pending case with the
+            // message and replace the worker.
+            event.preventDefault();
+            const settle = slot.pending;
+            slot.pending = null;
+            if (slot.timer !== null) clearTimeout(slot.timer);
+            slot.timer = null;
+            this.replace(slot);
+            settle?.({ ok: false, timedOut: false, output: `compile worker error: ${event.message}` });
+            this.release(slot);
+        });
+        worker.postMessage({ type: "init", files: this.libFiles });
+    }
+
+    private replace(slot: CompilePool["slots"][number]) {
+        slot.worker.terminate();
+        this.wire(slot);
+    }
+
+    private acquire(): Promise<CompilePool["slots"][number]> {
+        const idle = this.slots.find((s) => s.pending === null);
+        if (idle) {
+            // Mark busy synchronously so a second acquire in the
+            // same tick cannot take the same slot.
+            idle.pending = () => {};
+            return Promise.resolve(idle);
+        }
+        return new Promise((resolve) => this.waiters.push(resolve));
+    }
+
+    private release(slot: CompilePool["slots"][number]) {
+        const waiter = this.waiters.shift();
+        if (waiter) {
+            slot.pending = () => {};
+            waiter(slot);
+        }
+    }
+
+    async compile(request: CompileRequest): Promise<CompileOutcome> {
+        const slot = await this.acquire();
+        await slot.ready;
+        const id = this.nextId++;
+        return new Promise<CompileOutcome>((resolve) => {
+            slot.pending = resolve;
+            slot.timer = setTimeout(() => {
+                // Hung compile (macro expansion loop): the old
+                // runner killed the CLI subprocess; here the
+                // worker is terminated and respawned so later
+                // cases get a clean compiler.
+                slot.pending = null;
+                slot.timer = null;
+                this.replace(slot);
+                resolve({ ok: false, timedOut: true, output: "" });
+                this.release(slot);
+            }, request.timeoutSeconds * 1000);
+            slot.worker.postMessage({
+                type: "compile",
+                id,
+                entry: request.entry,
+                source: request.source,
+                zpRegisters: request.zpRegisters,
+                allocReport: request.allocReport,
+            });
+        });
+    }
+
+    close() {
+        for (const slot of this.slots) slot.worker.terminate();
+    }
+}
+
+// Read lib/*.cazz once for the compile workers' virtual
+// filesystem, keyed the way include "lib/..." resolves.
+async function readLibFiles(): Promise<Record<string, string>> {
+    const files: Record<string, string> = {};
+    for await (const entry of Deno.readDir(`${repoRoot}/lib`)) {
+        if (entry.isFile && entry.name.endsWith(".cazz")) {
+            files[`/lib/${entry.name}`] = await Deno.readTextFile(`${repoRoot}/lib/${entry.name}`);
+        }
+    }
+    return files;
+}
+
+// Compile one case source, in-process through the pool when one
+// is given, else through the CLI subprocess (CAZZ_TEST_COMPILE=cli).
+// The CLI also runs dasm; the in-process path returns asm text
+// and the caller assembles it, sharing the case timeout budget.
+async function compileSource(
+    pool: CompilePool | null,
+    testCase: TestCase,
+    options: { allocReport: boolean; timeoutSeconds: number; workDir: string; sourceName: string },
+): Promise<CompileOutcome> {
+    if (pool === null) {
+        const compileArgs = [
+            "run", "--allow-all", `${repoRoot}/cazz.ts`,
+            "c64", "compile", `${options.workDir}/${options.sourceName}`,
+        ];
+        if (options.allocReport) compileArgs.push("--alloc-report");
+        if (testCase.zpRegisters) compileArgs.push("--zp-registers");
+        const compile = await runWithTimeout(Deno.execPath(), compileArgs, {
+            cwd: repoRoot,
+            timeoutSeconds: options.timeoutSeconds,
+        });
+        return { ok: compile.code === 0, timedOut: compile.timedOut, output: compile.output };
+    }
+    const source = await Deno.readTextFile(`${repoRoot}/${testCase.source}`);
+    return pool.compile({
+        entry: `/${testCase.source}`,
+        source,
+        zpRegisters: testCase.zpRegisters ?? false,
+        allocReport: options.allocReport,
+        timeoutSeconds: options.timeoutSeconds,
+    });
+}
+
 // C64 screen codes to text. Covers the printable range the runtime
 // emits; anything else is shown as a hex escape so failures stay
 // readable instead of silently matching.
@@ -173,32 +393,51 @@ function hex(bytes: ArrayLike<number>): string {
 
 type CaseResult = { name: string; ok: boolean; detail: string; screen?: string[] };
 
-async function runCase(testCase: TestCase, tools: { x64sc: string; xvfbRun: string | null }): Promise<CaseResult> {
+async function runCase(
+    testCase: TestCase,
+    tools: { x64sc: string; xvfbRun: string | null; dasm: string; pool: CompilePool | null },
+): Promise<CaseResult> {
     const fail = (detail: string): CaseResult => ({ name: testCase.name, ok: false, detail });
     const timeoutSeconds = testCase.timeoutSeconds ?? defaultTimeoutSeconds;
     const workDir = await Deno.makeTempDir({ prefix: "cazz-test-" });
 
     try {
         // Compile a copy of the source in the temp dir so the .asm/.prg
-        // artifacts never land in the repository. The compiler runs
-        // with the repository as cwd so include "lib/..." resolves.
+        // artifacts never land in the repository. The CLI runs
+        // with the repository as cwd so include "lib/..." resolves;
+        // in-process, includes resolve in the worker's virtual
+        // filesystem and the asm lands in the temp dir for dasm.
         const sourceName = testCase.source.split("/").pop()!;
         const baseName = sourceName.replace(/\.cazz$/, "");
         await Deno.copyFile(`${repoRoot}/${testCase.source}`, `${workDir}/${sourceName}`);
 
-        const compileArgs = [
-            "run", "--allow-all", `${repoRoot}/cazz.ts`,
-            "c64", "compile", `${workDir}/${sourceName}`,
-        ];
-        if (testCase.zpRegisters) compileArgs.push("--zp-registers");
-
-        const compile = await runWithTimeout(Deno.execPath(), compileArgs, {
-            cwd: repoRoot,
+        const compileStarted = performance.now();
+        const compile = await compileSource(tools.pool, testCase, {
+            allocReport: false,
             timeoutSeconds,
+            workDir,
+            sourceName,
         });
         if (compile.timedOut) return fail(`compilation timed out after ${timeoutSeconds}s`);
-        if (compile.code !== 0) {
-            return fail(`compilation failed (exit ${compile.code}):\n${compile.output.split("\n").slice(-15).join("\n")}`);
+        if (!compile.ok) {
+            return fail(`compilation failed:\n${compile.output.split("\n").slice(-15).join("\n")}`);
+        }
+        if (tools.pool !== null) {
+            // The CLI assembles as part of compiling; in-process
+            // the runner runs dasm itself, on the remaining
+            // share of the case timeout budget.
+            const asmPath = `${workDir}/${baseName}.asm`;
+            await Deno.writeTextFile(asmPath, compile.asm!);
+            const remaining = Math.max(1, timeoutSeconds - (performance.now() - compileStarted) / 1000);
+            const dasm = await runWithTimeout(
+                tools.dasm,
+                [asmPath, `-o${workDir}/${baseName}.prg`, `-s${workDir}/${baseName}.sym`],
+                { cwd: workDir, timeoutSeconds: remaining },
+            );
+            if (dasm.timedOut) return fail(`dasm timed out after ${remaining.toFixed(1)}s`);
+            if (dasm.code !== 0) {
+                return fail(`dasm failed (exit ${dasm.code}):\n${dasm.output.split("\n").slice(-15).join("\n")}`);
+            }
         }
 
         const prgPath = `${workDir}/${baseName}.prg`;
@@ -302,7 +541,7 @@ async function runCase(testCase: TestCase, tools: { x64sc: string; xvfbRun: stri
 // not slower than the stack version.
 async function runBenchmark(
     testCase: TestCase,
-    tools: { x64sc: string; xvfbRun: string | null },
+    tools: { x64sc: string; xvfbRun: string | null; dasm: string; pool: CompilePool | null },
 ): Promise<CaseResult> {
     const stack = await runCase({ ...testCase, zpRegisters: false }, tools);
     if (!stack.ok) return { name: testCase.name, ok: false, detail: `stack version failed:\n${stack.detail}` };
@@ -332,23 +571,27 @@ async function runBenchmark(
 // Allocation report case: compile with --alloc-report and check the
 // analysis output contains the expected key lines. Substrings, not
 // the whole formatting, so the case survives cosmetic report edits.
-async function runAllocReport(testCase: TestCase): Promise<CaseResult> {
+async function runAllocReport(testCase: TestCase, pool: CompilePool | null): Promise<CaseResult> {
     const timeoutSeconds = testCase.timeoutSeconds ?? defaultTimeoutSeconds;
     const workDir = await Deno.makeTempDir({ prefix: "cazz-test-" });
     try {
         const sourceName = testCase.source.split("/").pop()!;
         await Deno.copyFile(`${repoRoot}/${testCase.source}`, `${workDir}/${sourceName}`);
-        const compileArgs = [
-            "run", "--allow-all", `${repoRoot}/cazz.ts`,
-            "c64", "compile", `${workDir}/${sourceName}`, "--alloc-report",
-        ];
-        if (testCase.zpRegisters) compileArgs.push("--zp-registers");
-        const compile = await runWithTimeout(Deno.execPath(), compileArgs, { cwd: repoRoot, timeoutSeconds });
+        const compile = await compileSource(pool, testCase, {
+            allocReport: true,
+            timeoutSeconds,
+            workDir,
+            sourceName,
+        });
         if (compile.timedOut) return { name: testCase.name, ok: false, detail: `compilation timed out after ${timeoutSeconds}s` };
-        if (compile.code !== 0) {
-            return { name: testCase.name, ok: false, detail: `compilation failed (exit ${compile.code}):\n${compile.output.split("\n").slice(-15).join("\n")}` };
+        if (!compile.ok) {
+            return { name: testCase.name, ok: false, detail: `compilation failed:\n${compile.output.split("\n").slice(-15).join("\n")}` };
         }
-        const missing = (testCase.allocReport ?? []).filter(s => !compile.output.includes(s));
+        // CLI prints the report among its output; in-process it
+        // comes back as data. Either way the expected lines must
+        // be in the report text.
+        const report = pool === null ? compile.output : (compile.allocReport ?? "");
+        const missing = (testCase.allocReport ?? []).filter(s => !report.includes(s));
         if (missing.length > 0) {
             return { name: testCase.name, ok: false, detail: `alloc report missing expected lines:\n${missing.map(s => `  ${JSON.stringify(s)}`).join("\n")}` };
         }
@@ -419,6 +662,16 @@ async function main() {
         Deno.exit(2);
     }
 
+    const compileMode = env("CAZZ_TEST_COMPILE") ?? "inprocess";
+    if (compileMode !== "inprocess" && compileMode !== "cli") {
+        console.error(`invalid CAZZ_TEST_COMPILE "${compileMode}": expected "inprocess" or "cli"`);
+        Deno.exit(2);
+    }
+    const pool = compileMode === "inprocess"
+        ? new CompilePool(Math.min(jobs, selected.length), await readLibFiles())
+        : null;
+    const tools = { x64sc, xvfbRun, dasm, pool };
+
     // Worker pool over the selected cases. Each case keeps its own
     // temp directory and timeout; the compiler writes its .asm,
     // .prg and .sym next to the copied source in that directory,
@@ -445,10 +698,10 @@ async function main() {
             const testCase = selected[index];
             const started = performance.now();
             const result = testCase.allocReport
-                ? await runAllocReport(testCase)
+                ? await runAllocReport(testCase, pool)
                 : testCase.benchmark
-                ? await runBenchmark(testCase, { x64sc, xvfbRun })
-                : await runCase(testCase, { x64sc, xvfbRun });
+                ? await runBenchmark(testCase, tools)
+                : await runCase(testCase, tools);
             results[index] = { ...result, durationMs: performance.now() - started };
             printReady();
         }
@@ -467,13 +720,14 @@ async function main() {
         );
     }
     console.log(
-        `wall time ${wallSeconds.toFixed(1)}s with ${Math.min(jobs, selected.length)} job(s)`,
+        `wall time ${wallSeconds.toFixed(1)}s with ${Math.min(jobs, selected.length)} job(s), compile ${compileMode}`,
     );
     const slowest = [...results].sort((a, b) => b.durationMs - a.durationMs).slice(0, 5);
     console.log("slowest cases:");
     for (const result of slowest) {
         console.log(`  ${(result.durationMs / 1000).toFixed(2)}s  ${result.name}`);
     }
+    pool?.close();
     Deno.exit(failures === 0 ? 0 : 1);
 }
 
