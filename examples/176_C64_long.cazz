@@ -1,0 +1,128 @@
+; Long: fixed unsigned 32-bit integers on every target,
+; wrapping modulo 2^32. A literal is a Number by default;
+; only the postfix !l cast makes it a Long (no context
+; adaptation, no value promotion), so 70000 !l and
+; -1 !l = 4294967295 are Longs while a bare 70000 is an
+; error on the C64. Mixing Byte/Number with Long widens
+; the smaller operand and yields Long (division and
+; modulo included); Byte+Byte stays Byte, Number+Number
+; stays Number, Byte*Byte is Number. Comparisons,
+; division, modulo and printing are unsigned 32-bit;
+; division by zero is RISC-V style at 32 bits (quotient
+; 4294967295, remainder the dividend) in the simulator,
+; in macro folding and at runtime. Shift counts may be
+; Byte, Number or Long, a count >= 32 yields 0, and the
+; result keeps the left type. There is no zp lowering
+; for Long yet: Long statements fall back to the classic
+; stack path while neighbouring Number/Byte statements
+; still use the register path, so the output is identical
+; classic, --zp-registers and in the simulator. One dense
+; file on purpose: many Long operations together, no
+; file per operation. time/profile return Long too
+; (jiffy ticks / milliseconds, no 16-bit wrap).
+; Compile: deno run --allow-all cazz.ts c64 compile examples/176_C64_long.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/176_C64_long.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+struct Rec [
+  'name String
+  'big Long
+  'n Number
+]
+
+'p :['v Long prin v prin " "]
+'pb :['v Bool prin v prin " "]
+'dbl :['v Long v + v]
+'mix :['a Long 'b Number a + b]
+'localtest :[ 't 65535 !l inc t t]
+'trunc :[ 't 70000 !l t !n]
+'showbig :['v Long print v]
+
+'x 70000 !l
+'y -1 !l
+'b 200 !<
+'n 4660
+'near 100
+
+; literals, wrap, mixed widening, function param/return
+p x p y print x + 1
+p y + 1 !l p x + b p n + x p x - n print dbl 4000000000 !l
+; multiply, divide, modulo, division by zero (both orders)
+p 70000 !l * 70000 !l p 4000000000 !l / 7 print 4000000000 !l % 7
+p 100 !l / 0 p 100 !l % 0 p 100 / 0 !l print 100 % 0 !l
+; mixed division/modulo with Byte on each side
+p x / b p [200 !<] / 3 !l p x % b print [200 !<] % 3 !l
+; unsigned comparisons, every operator, mixed types
+pb x > 69999 !l pb x < 70001 !l pb [4660 !l] = n pb x >= 70000 !l pb x <= 69999 !l pb b < x pb n < y print [x = 70000 !l] !
+; shifts 0/1/15/16/31/32/past, Long count, shr
+p [1 !l] shl 0 p [1 !l] shl 1 p [1 !l] shl 15 p [1 !l] shl 16 p [1 !l] shl 31 p [1 !l] shl 32 p [1 !l] shl 100 !l p y shr 31 print y shr 32
+; bitwise, bnot, not; Byte/Number shifted by a Long count
+p x band 65535 p x bor 255 print x bxor y
+p bnot [x] p [0 !l] ! p [5 !l] ! prin b shl 2 !l prin " " print n shl 1 !l
+; casts from Byte/Number/Bool/Long and back down
+p b !l p n !l p [1 = 1] !l p x !l prin [70000 !l] !< prin " " prin [70000 !l] !n prin " " prin [0 !l] !bool prin " " prin [5 !l] !bool prin " " print [123456789 !l] !str
+; printing: zero, ten digits, leading-zero suppression
+p 0 !l p 1000000000 !l print 4294967295 !l
+; sized Long array: change, at, foreach, length; then a
+; literal Long array block, same line budget
+'arr array 3 Long
+change arr 0 70000 !l
+change arr 1 4000000000 !l
+change arr 2 5 !l
+foreach arr '_' 'v' [p v]
+print ""
+p arr at 1
+print arr #
+'arr2 array [1 !l 70000 !l 4294967295 !l]
+foreach arr2 '_' 'v' [p v]
+print arr2 at 2
+; struct with a Long field: arrow, set_arrow, print
+'r new Rec [
+  'name "R"
+  'big 3000000000 !l
+  'n 7
+]
+p r -> big
+r -> big: r -> big + 1
+p r -> big
+prin r -> name prin " " print r -> n
+print r
+; functions: mixed params, local Long inc across 65535,
+; Number function with a Long local, void Long function
+p dbl x p mix x 5 p localtest print trunc
+; global Long inc, then inc wrapping past 2^32-1
+inc x
+prin 123456789 !l prin " "
+showbig x
+x: 4294967295 !l
+inc x
+print x
+; zp neighbours stay register-path, Long condition and
+; Long accumulator in a loop fall back statement by
+; statement; Byte+Byte=Byte, Byte*Byte=Number
+near: near + 23
+prin near prin " " prin b + b prin " " prin b * b prin " "
+either x = 0 !l [print 111] [print 222]
+'i 0
+'acc 0 !l
+while i < 3 [
+  acc: acc + 100000 !l
+  inc i
+]
+prin acc prin " "
+drop 999999 !l
+prin "DROPOK" prin " "
+print 5000 !l * 16
+; profile returns Long milliseconds (value not asserted);
+; time reads all three jiffy bytes, past the old wrap
+'ms profile [
+  'q 0
+  while q < 10 [inc q]
+]
+prin ms >= 0 !l prin " "
+poke 160 2 !<
+poke 161 0 !<
+poke 162 0 !<
+prin time shr 16 prin " "
+print "DONE"

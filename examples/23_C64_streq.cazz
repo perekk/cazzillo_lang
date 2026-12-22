@@ -1,6 +1,6 @@
 include "lib/core.cazz"
 
-'time :[[ 256 * peek 161] + peek 162]
+'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
 
 'streq :['s1 String 's2 String 
   'n s1 #

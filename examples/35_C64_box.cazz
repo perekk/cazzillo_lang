@@ -16,7 +16,7 @@ include "lib/core.cazz"
   '['{w} :[ '[{n}] ]]
 ]
 
-'time :[[ 256 * peek 161] + peek 162]
+'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
 
 def 'SCREEN_START' '1024'
 define 'cls' '[emit 147 !<]

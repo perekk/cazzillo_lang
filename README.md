@@ -26,7 +26,7 @@ A few of the ideas being explored:
 - **Parsing by arity, position and priority.** Every word knows how many
   arguments it takes, whether it is prefix, infix or postfix, and how tightly
   it binds. User-defined words can declare all three.
-- **Static types**: `Number`, `Byte`, `Bool`, `String`, arrays, addresses,
+- **Static types**: `Number`, `Byte`, `Long`, `Bool`, `String`, arrays, addresses,
   word types and user-defined structs, checked at compile time.
 - **Polymorphic definitions**: the same word can be defined several times
   with different signatures, and the compiler picks the matching one.
@@ -221,6 +221,41 @@ crc: [crc shr 1] bxor 40961
 print crc band 255
 ```
 
+`Long` is a fixed unsigned 32-bit integer on every target, wrapping
+modulo 2^32; there are no signed types. A literal is always a `Number`
+by default — a `Long` literal needs the postfix `!l` cast, with no
+adaptation from context and no promotion based on the value: `70000`
+alone is an error on the C64 (past the `Number` range), `70000 !l` is a
+`Long`, and `-1 !l` is 4294967295. `!l` also accepts `Byte`, `Number`,
+`Long` and `Bool` values. Mixing a `Byte` or `Number` with a `Long`
+widens the smaller operand and yields a `Long` — including division and
+modulo, whose result is a `Long` when either operand is — while
+`Byte + Byte` stays a `Byte`, `Number + Number` a `Number` and
+`Byte * Byte` a `Number`. Comparisons, division, modulo and printing
+are unsigned 32-bit for `Long`; division by zero is defined RISC-V
+style at the result width everywhere (simulator, macro folding and
+runtime alike): the quotient is all ones (4294967295 for `Long`) and
+the remainder is the dividend. A shift count may be a `Byte`, `Number`
+or `Long`; a count of 32 or more yields 0 for a `Long`, count 0 is the
+identity, and the result keeps the left operand's type. `bnot` inverts
+all 32 bits and `not`/`!` computes `1 - x` modulo 2^32. `Long` works
+in parameters, returns, arrays, structs and local/global variables
+(`'x 0 !l`, `'v Long` as a parameter or field); an array index stays a
+`Byte` or `Number` — a `Long` index is an error. On the C64, `time`
+returns the KERNAL jiffy clock (all three bytes, `$A0`–`$A2`) as a
+`Long` tick count and `profile` returns `Long` milliseconds, so
+neither wraps at 65536 ticks / 4096 ticks any more; assigning either
+to a variable declares a `Long`, and storing one into a `Number`
+variable is a type error rather than a silent wrap (truncate
+explicitly with `!n`).
+
+```cazzillo
+'x 70000 !l
+print x + 1
+print -1 !l
+print [1 !l] shl 31
+```
+
 Structs are defined and instantiated with named components, in any order:
 
 ```cazzillo
@@ -344,6 +379,12 @@ the machine underneath.
   or CI yet; the examples are checked by running them.
 - The FreeBSD target is FreeBSD-specific (syscalls and linker emulation);
   there is no Linux target at the moment.
+- `Long` has no zero-page lowering yet: in the `--zp-registers`
+  backend, statements involving a `Long` fall back to the classic
+  stack path while neighbouring statements still use registers. On
+  FreeBSD, `Long` expressions and printing work, but variables keep
+  the target's pre-existing fixed-slot limitation and `!str`/`!word`
+  of a `Long` is a compile-time error.
 
 ## License
 

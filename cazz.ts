@@ -20,7 +20,8 @@ const CTX_PAGE = 3;
 // generated code is unchanged.
 let zpRegistersEnabled = false;
 
-// Numeric semantics (decided 2026-12-21): Byte is unsigned
+// Numeric semantics (decided 2026-12-21, Long added
+// 2026-12-22): Byte is unsigned
 // 8 bit wrapping modulo 256; Number is an unsigned machine
 // word wrapping modulo 2^w at the target width (16 on the
 // C64, 64 on FreeBSD). Comparisons, division, modulo and
@@ -52,8 +53,51 @@ function wrapNumber(value: number): number {
 function wrapByte(value: number): number {
     return Number(BigInt(Math.trunc(value)) & 255n);
 }
+// Long is an unsigned fixed 32-bit type on every target
+// (decided 2026-12-22), wrapping modulo 2^32. A literal is
+// always a Number by default; a Long value is written with
+// the !l cast (70000 !l, -1 !l is 4294967295) and never by
+// contextual adaptation or value-based promotion. Mixed
+// Byte/Number with Long widens the smaller operand to Long
+// and yields Long; Byte op Byte stays Byte, Number op
+// Number stays Number, Byte * Byte is Number. Comparisons,
+// division, modulo and printing are unsigned 32 bit, and
+// division by zero is the RISC-V rule at 32 bit (quotient
+// 4294967295, remainder the dividend) in the simulator,
+// macro folding and runtime alike. There are no signed
+// types. In the simulator and in constant folding a Long
+// is one JS number slot, exact over 0..2^32-1; BigInt is
+// used transiently for masks, multiplication and division.
+const LONG_MASK = (1n << 32n) - 1n;
+function wrapLong(value: number): number {
+    return Number(BigInt(Math.trunc(value)) & LONG_MASK);
+}
+function maskForType(type: ValueType | undefined): bigint {
+    if (type === "byte" || type === "bool") return 255n;
+    if (type === "long") return LONG_MASK;
+    return numberMask();
+}
+function widthForType(type: ValueType | undefined): number {
+    if (type === "byte" || type === "bool") return 8;
+    if (type === "long") return 32;
+    return targetNumberWidth;
+}
+function isNumericValueType(type: ValueType | undefined): boolean {
+    return type === "byte" || type === "number" || type === "long";
+}
+// The shared promotion rule for plus/minus and the bitwise
+// band/bor/bxor: Long wins over Byte/Number, Byte with Byte
+// stays Byte, anything else numeric is Number. Shifts keep
+// the left type and multiplication/division have their own
+// rules at their definitions.
+function promoteNumeric(type1: ValueType, type2: ValueType): ValueType {
+    if (type1 === "long" || type2 === "long") return "long";
+    if (type1 === "byte" && type2 === "byte") return "byte";
+    return "number";
+}
 function wrapForType(type: ValueType | undefined, value: number): number {
     if (type === "byte" || type === "bool") return wrapByte(value);
+    if (type === "long") return wrapLong(value);
     if (type === "number") return wrapNumber(value);
     return value;
 }
@@ -377,8 +421,8 @@ function verboseLogging(): boolean {
 type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print" | "prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
-    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "number" | "string" | "word_type" |
-    "byte" | "bool" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
+    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "number" | "string" | "word_type" |
+    "byte" | "bool" | "long" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
     "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
@@ -404,7 +448,7 @@ type UserType = ["usertype", string];
 type ArrayType = ["array", ValueType];
 type AddressType = ["addr", ValueType];
 type WordType = ["word", ValueType | "any"];
-type ValueType = "number" | "byte" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | AddressType | WordType;
+type ValueType = "number" | "byte" | "long" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | AddressType | WordType;
 type Location = { row: number, col: number, filename: string };
 // Word metadata (macro metadata design, step 1): provenance of a
 // Word value travelling through compile-time macro execution.
@@ -647,6 +691,11 @@ function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfs
     const BOOL_SIZE: Record<Target, number> = { "c64": 1, "freebsd": 8, "sim": 1 };
     const BYTE_SIZE: Record<Target, number> = { "c64": 1, "freebsd": 8, "sim": 1 };
     const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "freebsd": 8, "sim": 1 };
+    // Long: two 16-bit cells on the C64 ([hi below, lo TOS]
+    // on the stack, little-endian [lo16][hi16] in memory),
+    // one qword with the invariant value < 2^32 on FreeBSD,
+    // one JS number slot in the simulator.
+    const LONG_SIZE: Record<Target, number> = { "c64": 4, "freebsd": 8, "sim": 1 };
     const STRING_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
     const ARRAY_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
 
@@ -655,6 +704,7 @@ function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfs
         case "bool": return BOOL_SIZE[target];
         case "byte": return BYTE_SIZE[target];
         case "number": return NUMBER_SIZE[target];
+        case "long": return LONG_SIZE[target];
         case "string": return STRING_SIZE;
         case "void": return 0;
         case "never": return 0;
@@ -738,6 +788,7 @@ function humanReadableType(t: ValueType | undefined): string {
     switch (t) {
         case "number": return "number";
         case "byte": return "byte";
+        case "long": return "long";
         case "string": return "string";
         case "bool": return "boolean";
         case "addr": return "addr";
@@ -1723,6 +1774,7 @@ function simSetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offs
     switch (varType) {
         case "number":
         case "byte":
+        case "long":
         case "addr":
         case "bool": {
             const value = wrapForType(varType, stackPop(simEnv));
@@ -1819,6 +1871,7 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
                     "LDA STACKACCESS + 1",
                     `STA (AUX),Y`,
                 ]);
+            case "long":
             case "string":
                 return getAddress.concat([
                     `LDY #${offset}`,
@@ -1896,6 +1949,7 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
         switch (varType) {
             case "number":
             case "byte":
+            case "long":
             case "addr":
             case "bool":
                 return [
@@ -1950,6 +2004,7 @@ function simGetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offs
         case "number":
         case "bool":
         case "byte":
+        case "long":
         case "addr": {
             const address = stackPop(simEnv) + offset;
             simEnv.dataStack.push(wrapForType(varType, readNumberFromHeap(simEnv, address)));
@@ -2014,6 +2069,7 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                     `STA STACKACCESS + 1`,
                     `JSR PUSH16`,
                 ];
+            case "long":
             case "string":
                 return [
                     "JSR POP16",
@@ -2111,6 +2167,7 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
             case "number":
             case "bool":
             case "byte":
+            case "long":
             case "addr":
                 return [
                     "pop rax",
@@ -2184,6 +2241,7 @@ function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: 
                     `LDA STACKACCESS`,
                     `STA ${asmVarName} + ${offset}`,
                 ];
+            case "long":
             case "string":
                 return [
                     `JSR POP16`,
@@ -2258,6 +2316,7 @@ function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: 
         }
         switch (varType) {
             case "number":
+            case "long":
                 return [
                     "pop rax",
                     `mov [${asmVarName}], rax`,
@@ -2367,6 +2426,7 @@ function simSetWordGlobal(simEnv: SimEnvironment, varType: ValueType, varName: s
     switch (varType) {
         case "number":
         case "byte":
+        case "long":
         case "bool":
         case "addr": {
             simEnv.vars[varName] = storeNumberOnHeap(simEnv, wrapForType(varType, stackPop(simEnv)), simEnv.vars[varName]);
@@ -2427,6 +2487,7 @@ function getAsmForSetWordLocal(varType: ValueType, offset: number, target: Targe
                     "LDA STACKACCESS + 1",
                     `STA ${finalAddress + 1},X`
                 ]);
+            case "long":
             case "string":
                 return popAndOffsetStack.concat([
                     "LDA STACKACCESS",
@@ -2502,6 +2563,7 @@ function getAsmForSetWordLocal(varType: ValueType, offset: number, target: Targe
             case "number":
             case "bool":
             case "byte":
+            case "long":
             case "addr":
                 return [
                     "pop rbx",
@@ -2696,6 +2758,7 @@ function simSetWordLocal(simEnv: SimEnvironment, varType: ValueType, indexInStac
         case "number":
         case "bool":
         case "byte":
+        case "long":
         case "addr":
             const valueToStore = wrapForType(varType, stackPop(simEnv));
             simEnv.ctxStack[indexInStack] = valueToStore;
@@ -2777,6 +2840,7 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
                     `STA STACKACCESS + 1`,
                     `JSR PUSH16`
                 ];
+            case "long":
             case "string":
                 return [
                     `LDA ${asmVarName} + 2`,
@@ -2866,6 +2930,7 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
             case "number":
             case "bool":
             case "byte":
+            case "long":
             case "addr":
                 return [
                     `mov rax, [${asmVarName}]`,
@@ -2976,6 +3041,7 @@ function simGetWordGlobal(simEnv: SimEnvironment, token: Token, varType: ValueTy
         case "number":
         case "bool":
         case "byte":
+        case "long":
         case "addr": {
             const addr = simEnv.vars[varName];
             if (addr === undefined) {
@@ -3055,6 +3121,7 @@ function getAsmForGetWordLocal(varType: ValueType, offset: number, isFunction: b
                     "STA STACKACCESS + 1",
                     "JSR PUSH16"
                 ]);
+            case "long":
             case "string":
                 return asmOffset.concat([
                     `LDA ${finalAddress + 2},X`,
@@ -3148,6 +3215,7 @@ function getAsmForGetWordLocal(varType: ValueType, offset: number, isFunction: b
             case "number":
             case "bool":
             case "byte":
+            case "long":
             case "addr":
                 return [
                     "mov rax, [ctx_stack_rsp]",
@@ -3246,6 +3314,7 @@ function simGetWordLocal(simEnv: SimEnvironment, token: Token, varType: ValueTyp
         case "number":
         case "bool":
         case "byte":
+        case "long":
         case "addr":
             const valueToPush = simEnv.ctxStack.at(indexInStack);
             if (valueToPush === undefined) {
@@ -3378,6 +3447,12 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
         }
     }
 
+    if (varType === "long") {
+        // A Long interpolates as its !l form, so the
+        // expansion re-tokenizes to a Long literal even
+        // past the Number range.
+        return plain(String(scalar) + " !l");
+    }
     if (varType === "number" || varType === "bool" || varType === "byte" || varType === "addr") {
         return plain(varType === "bool" ? (scalar === 0 ? "false" : "true") : String(scalar));
     }
@@ -3652,8 +3727,10 @@ function isIntegerLiteral(token: Token): boolean {
 
 function adaptLiteralToByte(token: Token, context: string): boolean {
     if (!isIntegerLiteral(token)) return false;
-    const value = getNumberFromLiteral(token.txt);
-    if (value < 0 || value > 255) {
+    // Exact magnitude: a literal past the Number range must
+    // not wrap into 0..255 and adapt silently.
+    const value = parseLiteralBigInt(token.txt);
+    if (value < 0n || value > 255n) {
         logError(token.loc, `the literal ${token.txt} does not fit in a byte (0..255) where ${context} expects a byte; use the !< cast if truncation is intended`);
         exit();
     }
@@ -3727,6 +3804,11 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
                 return [
                     "JSR POP16",
                     "JSR PRINT_INT",
+                    ...newLineAsm
+                ]
+            case "long":
+                return [
+                    "JSR PRINT_LONG",
                     ...newLineAsm
                 ]
             case "string":
@@ -3822,6 +3904,7 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
         switch (type) {
             case "number":
             case "byte":
+            case "long":
             case "addr":
                 return [
                     "pop rax",
@@ -3896,6 +3979,7 @@ function simPrintTopOfStack(simEnv: SimEnvironment, type: ValueType, newLine: bo
     switch (type) {
         case "number":
         case "byte":
+        case "long":
         case "addr":
             toPrint = String(stackPop(simEnv));
             break;
@@ -3978,6 +4062,7 @@ function getAsmAddressOfLiteral(context: Context, type: ValueType, target: Targe
                 ]);
                 return ret;
             case "record":
+            case "long":
             case "string":
                 return [
                     "LDX SP16",
@@ -4033,7 +4118,7 @@ function getAsmAddressOfWord(token: Token, varDef: VarDefinitionValue, varName: 
     if (target === "c64") {
         if (WORD_ADDRESSING_SCHEME === "FIXED") {
             const address = varDef.address;
-            if (varDef.internalType === "addr" || varDef.internalType === "bool" || varDef.internalType === "byte" || varDef.internalType === "number") {
+            if (varDef.internalType === "addr" || varDef.internalType === "bool" || varDef.internalType === "byte" || varDef.internalType === "number" || varDef.internalType === "long") {
                 return [
                     `; get address of ${token.txt} which is ${address}`,
                     `LDA #<${address}`,
@@ -4316,18 +4401,142 @@ function getAsmSignature(token: Token, asmToken?: Token): { ins: ValueType[], ou
 }
 
 
+// Operand types of a numeric binary operator, or the
+// [number, number] fallback whose mismatch the typechecker
+// reports for non-numeric operands, as before Long existed.
+function numericOperandTypes(token: Token, adaptByteLiteral = false): [ValueType, ValueType] {
+    if (adaptByteLiteral) adaptByteLiteralOperands(token);
+    const type1 = getReturnTypeOfAWord(token.childs[0]);
+    const type2 = getReturnTypeOfAWord(token.childs[1]);
+    if (isNumericValueType(type1) && isNumericValueType(type2)) return [type1, type2];
+    return ["number", "number"];
+}
+
+// Simulator comparison operands: a mixed Number/Long
+// comparison truncates the Number operand modulo 2^32,
+// exactly like the runtime widening epilogue.
+function comparisonSimOperands(token: Token, a: number, b: number): [number, number] {
+    return numericOperandTypes(token).includes("long")
+        ? [wrapLong(a), wrapLong(b)]
+        : [a, b];
+}
+
+// Classic widening of the cell on top of the stack to a
+// Long pair: push a zero cell, then swap it under the value
+// so the stack holds [hi = 0 below, lo = value TOS].
+function widenCellToLongAsm(): Assembly {
+    return [
+        "; widen byte/number cell to a Long pair (zero hi below)",
+        "LDA #0",
+        "STA STACKACCESS",
+        "STA STACKACCESS + 1",
+        "JSR PUSH16",
+        "LDX SP16",
+        "LDA STACKBASE + 3,X",
+        "STA STACKACCESS",
+        "LDA STACKBASE + 4,X",
+        "STA STACKACCESS + 1",
+        "LDA STACKBASE + 1,X",
+        "STA STACKBASE + 3,X",
+        "LDA STACKBASE + 2,X",
+        "STA STACKBASE + 4,X",
+        "LDA STACKACCESS",
+        "STA STACKBASE + 1,X",
+        "LDA STACKACCESS + 1",
+        "STA STACKBASE + 2,X",
+    ];
+}
+
+// Child epilogue widening a Byte/Number operand to Long
+// when the operator works at 32 bit. On FreeBSD the operand
+// already travels in a qword: a Byte is zero-extended by
+// construction and a Number is truncated modulo 2^32, the
+// declared mixed Number/Long rule on that target.
+function widenOperandToLongEpilogue(token: Token, childIndex: number, target: Target, widen: boolean): Assembly {
+    if (!widen) return [];
+    const childType = getReturnTypeOfAWord(token.childs[childIndex]);
+    if (childType === "long" || childType === "byte" && target === "freebsd") return [];
+    if (target === "c64") return widenCellToLongAsm();
+    if (target === "freebsd") {
+        return childType === "number"
+            ? ["pop rax", "mov eax, eax ; truncate Number operand to Long", "push rax"]
+            : [];
+    }
+    console.log(`target system '${target}' unknown`);
+    exit();
+}
+
+// FreeBSD result mask at the operator width: Byte wraps
+// modulo 256, Long keeps the qword invariant value < 2^32,
+// Number is the full 64-bit word.
+function freeBsdMaskAsm(outType: ValueType): Assembly {
+    if (outType === "byte" || outType === "bool") return ["and rax, 0xff"];
+    if (outType === "long") return ["mov eax, eax ; mask Long result to 32 bit"];
+    return [];
+}
+
+// Classic unsigned 32-bit comparison: both operands are
+// Long pairs by now (the epilogues widened Byte/Number),
+// right pair on top (lo +1/+2, hi +3/+4), left pair below
+// (lo +5/+6, hi +7/+8). Compare byte by byte from the most
+// significant, leave one bool cell.
+function classicLongComparisonAsm(type: TokenType): Assembly {
+    const left = [8, 7, 6, 5];
+    const right = [4, 3, 2, 1];
+    const asm: Assembly = ["LDX SP16", `; unsigned 32-bit ${type}`];
+    const compare = (a: number[], b: number[], lessLabel: string, greaterLabel: string) => {
+        for (let i = 0; i < 4; i++) {
+            asm.push(`LDA STACKBASE + ${a[i]},X`, `CMP STACKBASE + ${b[i]},X`,
+                `BCC ${lessLabel}`, `BNE ${greaterLabel}`);
+        }
+    };
+    if (type === "lt") {
+        compare(left, right, "cmp_true@", "cmp_false@");
+        asm.push("JMP cmp_false@");
+    } else if (type === "lteq") {
+        compare(left, right, "cmp_true@", "cmp_false@");
+        asm.push("JMP cmp_true@");
+    } else if (type === "gt") {
+        compare(right, left, "cmp_true@", "cmp_false@");
+        asm.push("JMP cmp_false@");
+    } else if (type === "gteq") {
+        compare(left, right, "cmp_false@", "cmp_true@");
+        asm.push("JMP cmp_true@");
+    } else { // eq
+        for (let i = 0; i < 4; i++) {
+            asm.push(`LDA STACKBASE + ${left[i]},X`, `CMP STACKBASE + ${right[i]},X`,
+                "BNE cmp_false@");
+        }
+        asm.push("JMP cmp_true@");
+    }
+    asm.push(
+        "cmp_true@:", "LDA #01", "JMP cmp_store@",
+        "cmp_false@:", "LDA #00",
+        "cmp_store@:",
+        "STA STACKACCESS",
+        "LDA #00",
+        "STA STACKACCESS + 1",
+        "LDX SP16",
+        "INX", "INX", "INX", "INX", "INX", "INX", "INX", "INX",
+        "STX SP16",
+        "JSR PUSH16",
+    );
+    return asm;
+}
+
 // --- Bitwise operator words ---
 // band/bor/bxor/bnot/shl/shr are vocabulary primitives like
 // + and -, not macros: they are arithmetic operators, usable
 // without an include, and the primitive form gives one place
 // for the type rules. Byte op Byte is Byte wrapping modulo
 // 256; Number op Number is Number at the target width; a
-// mixed Byte/Number pair widens the Byte and yields Number.
-// A shift keeps the left operand type (the count type does
-// not widen the result), bnot keeps the operand type, and a
-// shift count at or past the width yields 0 everywhere:
-// simulator, macro folding and both code paths agree, like
-// the defined division by zero.
+// mixed Byte/Number pair widens the Byte and yields Number;
+// any Long operand widens the other to Long and yields Long.
+// A shift keeps the left operand type (the count may be
+// Byte, Number or Long and does not widen the result), bnot
+// keeps the operand type, and a shift count at or past the
+// width yields 0 everywhere: simulator, macro folding and
+// both code paths agree, like the defined division by zero.
 function bitwiseOperandTypes(token: Token): [ValueType, ValueType] {
     console.assert(token.childs.length === 2, `The childs of a ${token.txt} operand should be 2, compiler error`);
     if (token.type === "band" || token.type === "bor" || token.type === "bxor") {
@@ -4335,8 +4544,8 @@ function bitwiseOperandTypes(token: Token): [ValueType, ValueType] {
     }
     const type1 = getReturnTypeOfAWord(token.childs[0]);
     const type2 = getReturnTypeOfAWord(token.childs[1]);
-    if (!((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number"))) {
-        logError(token.loc, `'${token.txt}' expects Byte or Number operands, got ${humanReadableType(type1)} and ${humanReadableType(type2)}`);
+    if (!(isNumericValueType(type1) && isNumericValueType(type2))) {
+        logError(token.loc, `'${token.txt}' expects Byte, Number or Long operands, got ${humanReadableType(type1)} and ${humanReadableType(type2)}`);
         exit();
     }
     return [type1, type2];
@@ -4345,22 +4554,22 @@ function bitwiseOperandTypes(token: Token): [ValueType, ValueType] {
 function bitwiseOutType(token: Token): ValueType {
     const [type1, type2] = bitwiseOperandTypes(token);
     if (token.type === "shl" || token.type === "shr") return type1;
-    return type1 === "byte" && type2 === "byte" ? "byte" : "number";
+    return promoteNumeric(type1, type2);
 }
 
 function bnotOperandType(token: Token): ValueType {
     console.assert(token.childs.length === 1, "The childs of a bnot operand should be 1, compiler error");
     const type = getReturnTypeOfAWord(token.childs[0]);
-    if (type !== "byte" && type !== "number") {
-        logError(token.loc, `'bnot' expects a Byte or Number operand, got ${humanReadableType(type)}`);
+    if (!isNumericValueType(type)) {
+        logError(token.loc, `'bnot' expects a Byte, Number or Long operand, got ${humanReadableType(type)}`);
         exit();
     }
     return type;
 }
 
 function bitwiseSimValue(type: TokenType, a: number, b: number, outType: ValueType): number {
-    const width = outType === "byte" ? 8 : targetNumberWidth;
-    const mask = outType === "byte" ? 255n : numberMask();
+    const width = widthForType(outType);
+    const mask = maskForType(outType);
     const x = BigInt(Math.trunc(a)) & mask;
     const y = BigInt(Math.trunc(b));
     let result: bigint;
@@ -4376,10 +4585,21 @@ function bitwiseSimValue(type: TokenType, a: number, b: number, outType: ValueTy
 }
 
 function bitwiseClassicAsm(token: Token): Assembly {
+    const [type1, type2] = bitwiseOperandTypes(token);
     const outType = bitwiseOutType(token);
-    const width = outType === "byte" ? 8 : 16;
     if (token.type === "band" || token.type === "bor" || token.type === "bxor") {
         const op = token.type === "band" ? "AND" : token.type === "bor" ? "ORA" : "EOR";
+        if (outType === "long") {
+            // Both operands widened to pairs: right lo/hi at
+            // +1..+4, left lo/hi at +5..+8, result in left.
+            const asm: Assembly = ["LDX SP16", `; ${token.txt} 32-bit, result replaces the deeper pair`];
+            for (let i = 0; i < 4; i++) {
+                asm.push(`LDA STACKBASE + ${5 + i},X`, `${op} STACKBASE + ${1 + i},X`,
+                    `STA STACKBASE + ${5 + i},X`);
+            }
+            asm.push("INX", "INX", "INX", "INX", "STX SP16");
+            return asm;
+        }
         return [
             "LDX SP16",
             `; ${token.txt} top two stack values, result replaces the deeper one`,
@@ -4394,22 +4614,40 @@ function bitwiseClassicAsm(token: Token): Assembly {
             "STX SP16",
         ];
     }
-    // Shifts: count is the stack top, value below it. A count
-    // at or past the width (high byte set, or low byte >=
-    // width) yields 0 without looping; otherwise Y counts
-    // the single-bit shifts down.
-    const shiftAsm = token.type === "shl"
-        ? (outType === "byte"
-            ? ["ASL STACKBASE + 3,X"]
-            : ["ASL STACKBASE + 3,X", "ROL STACKBASE + 4,X"])
-        : (outType === "byte"
-            ? ["LSR STACKBASE + 3,X"]
-            : ["LSR STACKBASE + 4,X", "ROR STACKBASE + 3,X"]);
+    // Shifts: count is the stack top (one cell, or a Long
+    // pair), value below it (one cell, or a Long pair when
+    // the left operand is Long). A count at or past the
+    // width (any count byte above the low one set, or the
+    // low byte >= width) yields 0 without looping;
+    // otherwise Y counts the single-bit shifts down.
+    const width = widthForType(outType) === 64 ? 16 : widthForType(outType);
+    const countLong = type2 === "long";
+    const valueOffset = countLong ? 5 : 3;
+    const valueBytes = outType === "long" ? 4 : 2;
+    const shiftAsm: Assembly = [];
+    if (token.type === "shl") {
+        shiftAsm.push(`ASL STACKBASE + ${valueOffset},X`);
+        if (outType !== "byte") {
+            for (let i = 1; i < valueBytes; i++) shiftAsm.push(`ROL STACKBASE + ${valueOffset + i},X`);
+        }
+    } else {
+        if (outType === "byte") {
+            shiftAsm.push(`LSR STACKBASE + ${valueOffset},X`);
+        } else {
+            shiftAsm.push(`LSR STACKBASE + ${valueOffset + valueBytes - 1},X`);
+            for (let i = valueBytes - 2; i >= 0; i--) shiftAsm.push(`ROR STACKBASE + ${valueOffset + i},X`);
+        }
+    }
+    const zeroAsm: Assembly = ["LDA #0"];
+    for (let i = 0; i < valueBytes; i++) zeroAsm.push(`STA STACKBASE + ${valueOffset + i},X`);
+    const countCheck: Assembly = [];
+    for (const byteOffset of countLong ? [2, 3, 4] : [2]) {
+        countCheck.push(`LDA STACKBASE + ${byteOffset},X`, "BNE bit_zero_@");
+    }
     return [
         "LDX SP16",
         `; ${token.txt} deeper stack value by the count on top, count >= ${width} yields 0`,
-        "LDA STACKBASE + 2,X",
-        "BNE bit_zero_@",
+        ...countCheck,
         "LDA STACKBASE + 1,X",
         `CMP #${width}`,
         "BCS bit_zero_@",
@@ -4421,21 +4659,18 @@ function bitwiseClassicAsm(token: Token): Assembly {
         "BNE bit_loop_@",
         "JMP bit_done_@",
         "bit_zero_@:",
-        "LDA #0",
-        "STA STACKBASE + 3,X",
-        "STA STACKBASE + 4,X",
+        ...zeroAsm,
         "bit_done_@:",
-        ...(outType === "byte" ? ["LDA #0", "STA STACKBASE + 4,X"] : []),
-        "INX",
-        "INX",
+        ...(outType === "byte" ? ["LDA #0", `STA STACKBASE + ${valueOffset + 1},X`] : []),
+        ...Array(countLong ? 4 : 2).fill("INX"),
         "STX SP16",
     ];
 }
 
 function bitwiseFreeBsdAsm(token: Token): Assembly {
     const outType = bitwiseOutType(token);
-    const width = outType === "byte" ? 8 : 64;
-    const maskByte = outType === "byte" ? ["and rax, 0xff"] : [];
+    const width = widthForType(outType);
+    const maskByte = freeBsdMaskAsm(outType);
     if (token.type === "band" || token.type === "bor" || token.type === "bxor") {
         const op = token.type === "band" ? "and" : token.type === "bor" ? "or" : "xor";
         return ["pop rcx", "pop rax", `${op} rax, rcx`, ...maskByte, "push rax"];
@@ -4467,6 +4702,9 @@ function bitwiseInstruction(txt: string, priority: number): Instruction {
         userFunction: false,
         ins: token => bitwiseOperandTypes(token),
         out: token => bitwiseOutType(token),
+        generateChildEpilogueAsm: (token, childIndex, target) =>
+            widenOperandToLongEpilogue(token, childIndex, target,
+                token.type !== "shl" && token.type !== "shr" && bitwiseOutType(token) === "long"),
         sim: (simEnv, token) => {
             const b = stackPop(simEnv);
             const a = stackPop(simEnv);
@@ -4776,27 +5014,15 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 80,
             userFunction: false,
-            ins: token => {
-                console.assert(token.childs.length === 2, "The childs of a plus operand should be 2, compiler error");
-                adaptByteLiteralOperands(token);
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
-            },
-            out: token => {
-                console.assert(token.childs.length === 2, "The childs of a plus operand should be 2, compiler error");
-                adaptByteLiteralOperands(token);
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if (type1 === "byte" && type2 === "byte") return "byte";
-                return "number";
-            },
+            ins: token => numericOperandTypes(token, true),
+            out: token => promoteNumeric(...numericOperandTypes(token, true)),
             generateChildPreludeAsm: (token, n, target) => {
                 if (target === "c64") {
-                    if (n === 0 && token.childs[0].type === "literal") {
+                    // The literal-left immediate form is a
+                    // 16-bit form: a Long sum generates both
+                    // operands and widens them to pairs.
+                    if (n === 0 && token.childs[0].type === "literal"
+                        && promoteNumeric(...numericOperandTypes(token, true)) !== "long") {
                         return undefined;
                     }
                     return [];
@@ -4807,6 +5033,9 @@ function createVocabulary(): Vocabulary {
                 console.log(`target system '${target}' unknown`);
                 exit();
             },
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    promoteNumeric(...numericOperandTypes(token, true)) === "long"),
             sim: (simEnv, token) => {
                 const result = stackPop(simEnv) + stackPop(simEnv);
                 simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), result));
@@ -4817,6 +5046,9 @@ function createVocabulary(): Vocabulary {
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
 
                 if (target === "c64") {
+                    if (promoteNumeric(type1, type2) === "long") {
+                        return ["JSR ADD32"];
+                    }
                     if (token.childs[0].type === "literal") {
                         const childValue = getNumberFromLiteral(token.childs[0].txt);
                         if (type1 === "byte" && type2 === "byte") {
@@ -4883,8 +5115,7 @@ function createVocabulary(): Vocabulary {
                         "pop rax",
                         "pop rbx",
                         "add rax, rbx",
-                        // byte + byte wraps modulo 256
-                        ...(getReturnTypeOfAWord(token) === "byte" ? ["and rax, 0xff"] : []),
+                        ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
                         "push rax",
                     ]
                 }
@@ -4900,32 +5131,26 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 80,
             userFunction: false,
-            ins: token => {
-                console.assert(token.childs.length === 2, "The childs of a minus operand should be 2, compiler error");
-                adaptByteLiteralOperands(token);
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
-            },
+            ins: token => numericOperandTypes(token, true),
             out: token => {
                 // Byte minus byte is a byte, wrapping modulo 256,
                 // exactly like byte plus byte. No promotion to
-                // number: that is what the !n cast is for.
-                adaptByteLiteralOperands(token);
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if (type1 === "byte" && type2 === "byte") return "byte";
-                return "number";
+                // number: that is what the !n cast is for. A
+                // Long operand widens the other and yields Long.
+                return promoteNumeric(...numericOperandTypes(token, true));
             },
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    promoteNumeric(...numericOperandTypes(token, true)) === "long"),
             sim: (simEnv, token) => {
                 const result = - stackPop(simEnv) + stackPop(simEnv);
                 simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), result));
             },
             generateAsm: (token, target) => {
                 if (target === "c64") {
+                    if (getReturnTypeOfAWord(token) === "long") {
+                        return ["JSR SUB32"];
+                    }
                     if (getReturnTypeOfAWord(token) === "byte") {
                         return [
                             "LDX SP16",
@@ -4950,8 +5175,7 @@ function createVocabulary(): Vocabulary {
                         "pop rbx",
                         "pop rax",
                         "sub rax, rbx",
-                        // byte - byte wraps modulo 256
-                        ...(getReturnTypeOfAWord(token) === "byte" ? ["and rax, 0xff"] : []),
+                        ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
                         "push rax"
                     ];
                 }
@@ -4967,33 +5191,34 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 90,
             userFunction: false,
-            ins: token => {
-                console.assert(token.childs.length === 2, "The childs of a multiply operand should be 2, compiler error");
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
+            ins: token => numericOperandTypes(token),
+            out: token => {
+                // Byte * Byte is Number; a Long operand
+                // widens the other and yields Long.
+                const [type1, type2] = numericOperandTypes(token);
+                return type1 === "long" || type2 === "long" ? "long" : "number";
             },
-            out: () => "number",
-            sim: (simEnv, _token) => {
-                // BigInt product: exact at width 16, and at
-                // width 64 it does not add rounding beyond
-                // what the double operands already carry.
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    getReturnTypeOfAWord(token) === "long"),
+            sim: (simEnv, token) => {
+                // BigInt product: exact at width 16 and 32,
+                // and at width 64 it does not add rounding
+                // beyond what the double operands carry.
                 const a = BigInt(Math.trunc(stackPop(simEnv)));
                 const b = BigInt(Math.trunc(stackPop(simEnv)));
-                simEnv.dataStack.push(Number((a * b) & numberMask()));
+                simEnv.dataStack.push(Number((a * b) & maskForType(getReturnTypeOfAWord(token))));
             },
-            generateAsm: (_token, target) => {
+            generateAsm: (token, target) => {
                 if (target === "c64") {
-                    return ["JSR MUL16"];
+                    return getReturnTypeOfAWord(token) === "long" ? ["JSR MUL32"] : ["JSR MUL16"];
                 }
                 if (target === "freebsd") {
                     return [
                         "pop rbx",
                         "pop rax",
                         "mul rbx",
+                        ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
                         "push rax"
                     ];
                 }
@@ -5009,34 +5234,37 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 90,
             userFunction: false,
-            ins: token => {
-                assertChildNumber(token, 2);
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
-            },
+            ins: token => numericOperandTypes(token),
             out: token => {
                 // A byte dividend stays byte: the quotient can
-                // never exceed it. No promotion to number.
-                return getReturnTypeOfAWord(token.childs[0]) === "byte" ? "byte" : "number";
+                // never exceed it. No promotion to number. A
+                // Long operand on either side yields Long.
+                const [type1, type2] = numericOperandTypes(token);
+                if (type1 === "long" || type2 === "long") return "long";
+                return type1 === "byte" ? "byte" : "number";
             },
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    getReturnTypeOfAWord(token) === "long"),
             sim: (simEnv, token) => {
-                const divisor = stackPop(simEnv);
-                const dividend = stackPop(simEnv);
+                const divisor = BigInt(Math.trunc(stackPop(simEnv)));
+                const dividend = BigInt(Math.trunc(stackPop(simEnv)));
                 // Division by zero is defined: quotient all
-                // ones at the result width (255 for a byte
-                // dividend, 65535 for a number on the C64).
-                const quotient = divisor === 0
-                    ? (getReturnTypeOfAWord(token) === "byte" ? 255 : Number(numberMask()))
-                    : Math.floor(dividend / divisor);
-                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), quotient));
+                // ones at the result width (255 byte, 65535
+                // number on the C64, 4294967295 Long).
+                const mask = maskForType(getReturnTypeOfAWord(token));
+                const dividendMasked = dividend & (getReturnTypeOfAWord(token) === "long" ? LONG_MASK : maskForType(numericOperandTypes(token)[0]));
+                const divisorMasked = getReturnTypeOfAWord(token) === "long" ? divisor & LONG_MASK : divisor;
+                const quotient = divisorMasked === 0n ? mask : dividendMasked / divisorMasked;
+                simEnv.dataStack.push(Number(quotient & mask));
             },
             generateAsm: (token, target) => {
                 if (target === "c64") {
                     assertChildNumber(token, 2);
+                    // The power-of-two shift form below is a
+                    // 16-bit form: a Long quotient divides
+                    // through DIV32 whatever the divisor is.
+                    if (getReturnTypeOfAWord(token) === "long") return ["JSR DIV32"];
                     const divisor = token.childs[1];
                     if (divisor.type === "literal") {
                         const divisorValue = divisor.txt;
@@ -5114,7 +5342,7 @@ function createVocabulary(): Vocabulary {
                         "xor rdx, rdx",
                         "div rbx",
                         ".end@:",
-                        ...(getReturnTypeOfAWord(token) === "byte" ? ["and rax, 0xff"] : []),
+                        ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
                         "push rax"
                     ]
                 }
@@ -5130,31 +5358,31 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 90,
             userFunction: false,
-            ins: token => {
-                console.assert(token.childs.length === 2, "The childs of a plus operand should be 2, compiler error");
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
-            },
+            ins: token => numericOperandTypes(token),
             out: token => {
                 // A byte dividend stays byte: the remainder can
-                // never exceed it. No promotion to number.
-                return getReturnTypeOfAWord(token.childs[0]) === "byte" ? "byte" : "number";
+                // never exceed it. No promotion to number. A
+                // Long operand on either side yields Long.
+                const [type1, type2] = numericOperandTypes(token);
+                if (type1 === "long" || type2 === "long") return "long";
+                return type1 === "byte" ? "byte" : "number";
             },
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    getReturnTypeOfAWord(token) === "long"),
             sim: (simEnv, token) => {
-                const divisor = stackPop(simEnv);
-                const dividend = stackPop(simEnv);
+                const rawDivisor = BigInt(Math.trunc(stackPop(simEnv)));
+                const rawDividend = BigInt(Math.trunc(stackPop(simEnv)));
+                const divisor = getReturnTypeOfAWord(token) === "long" ? rawDivisor & LONG_MASK : rawDivisor;
+                const dividend = rawDividend & (getReturnTypeOfAWord(token) === "long" ? LONG_MASK : maskForType(numericOperandTypes(token)[0]));
                 // Modulo by zero is defined: remainder is the
                 // dividend, like the C64 routine.
-                const remainder = divisor === 0 ? dividend : dividend % divisor;
-                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), remainder));
+                const remainder = divisor === 0n ? dividend : dividend % divisor;
+                simEnv.dataStack.push(Number(remainder & maskForType(getReturnTypeOfAWord(token))));
             },
             generateAsm: (token, target) => {
                 if (target === "c64") {
-                    return ["JSR MOD16"];
+                    return getReturnTypeOfAWord(token) === "long" ? ["JSR MOD32"] : ["JSR MOD16"];
                 }
                 if (target === "freebsd") {
                     // Unsigned modulo; by zero the remainder
@@ -5168,7 +5396,7 @@ function createVocabulary(): Vocabulary {
                         "div rbx",
                         "mov rax, rdx", // modulo in rdx
                         ".end@:",
-                        ...(getReturnTypeOfAWord(token) === "byte" ? ["and rax, 0xff"] : []),
+                        ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
                         "push rax",
                     ];
                 }
@@ -5187,25 +5415,53 @@ function createVocabulary(): Vocabulary {
             ins: token => {
                 console.assert(token.childs.length === 1, "The childs of a not operand should be 1, compiler error");
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (valueType === "byte" || valueType === "number" || valueType === "bool") return [valueType];
+                if (valueType === "byte" || valueType === "number" || valueType === "bool" || valueType === "long") return [valueType];
                 return ["number"];
             },
             out: token => {
                 console.assert(token.childs.length === 1, "The childs of a not operand should be 1, compiler error");
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (valueType === "byte" || valueType === "number" || valueType === "bool") return valueType;
+                if (valueType === "byte" || valueType === "number" || valueType === "bool" || valueType === "long") return valueType;
                 return "number";
             },
             sim: (simEnv, token) => {
                 // ! is 1 - x at the operand width, not a
                 // bitwise NOT: bool flips, byte wraps modulo
-                // 256, number wraps modulo 2^w.
+                // 256, number wraps modulo 2^w, Long modulo
+                // 2^32.
                 simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), 1 - stackPop(simEnv)));
             },
             generateAsm: (token, target) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
                 if (target === "c64") {
-                    if (valueType === "number") {
+                    if (valueType === "long") {
+                        return [
+                            "LDX SP16",
+                            "LDA STACKBASE + 1,X",
+                            "EOR #$FF",
+                            "STA STACKBASE + 1,X",
+                            "LDA STACKBASE + 2,X",
+                            "EOR #$FF",
+                            "STA STACKBASE + 2,X",
+                            "LDA STACKBASE + 3,X",
+                            "EOR #$FF",
+                            "STA STACKBASE + 3,X",
+                            "LDA STACKBASE + 4,X",
+                            "EOR #$FF",
+                            "STA STACKBASE + 4,X",
+                            // ~x + 2 is 1 - x modulo 2^32
+                            "LDA #0",
+                            "STA STACKACCESS",
+                            "STA STACKACCESS + 1",
+                            "JSR PUSH16",
+                            "LDA #2",
+                            "STA STACKACCESS",
+                            "LDA #0",
+                            "STA STACKACCESS + 1",
+                            "JSR PUSH16",
+                            "JSR ADD32",
+                        ]
+                    } else if (valueType === "number") {
                         return [
                             "LDX SP16",
                             "LDA STACKBASE + 1,X",
@@ -5245,15 +5501,14 @@ function createVocabulary(): Vocabulary {
                     }
                 }
                 if (target === "freebsd") {
-                    if (valueType === "number" || valueType === "byte" || valueType === "bool") {
+                    if (valueType === "number" || valueType === "byte" || valueType === "bool" || valueType === "long") {
                         return [
                             "pop rax",
                             "xor rax, 0xFFFFFFFFFFFFFFFF",
                             "inc rax",
                             "inc rax",
-                            // ! is 1 - x at the operand width:
-                            // byte and bool wrap modulo 256
-                            ...(valueType === "number" ? [] : ["and rax, 0xff"]),
+                            // ! is 1 - x at the operand width
+                            ...freeBsdMaskAsm(valueType),
                             "push rax"
                         ]
                     } else {
@@ -5282,7 +5537,7 @@ function createVocabulary(): Vocabulary {
             out: token => bnotOperandType(token),
             sim: (simEnv, token) => {
                 const outType = getReturnTypeOfAWord(token);
-                const mask = outType === "byte" ? 255n : numberMask();
+                const mask = maskForType(outType);
                 const value = BigInt(Math.trunc(stackPop(simEnv))) & mask;
                 simEnv.dataStack.push(Number((~value) & mask));
             },
@@ -5295,16 +5550,20 @@ function createVocabulary(): Vocabulary {
                         "LDA STACKBASE + 1,X",
                         "EOR #$FF",
                         "STA STACKBASE + 1,X",
-                        ...(outType === "number"
-                            ? ["LDA STACKBASE + 2,X", "EOR #$FF", "STA STACKBASE + 2,X"]
-                            : ["LDA #0", "STA STACKBASE + 2,X"]),
+                        ...(outType === "long"
+                            ? ["LDA STACKBASE + 2,X", "EOR #$FF", "STA STACKBASE + 2,X",
+                                "LDA STACKBASE + 3,X", "EOR #$FF", "STA STACKBASE + 3,X",
+                                "LDA STACKBASE + 4,X", "EOR #$FF", "STA STACKBASE + 4,X"]
+                            : outType === "number"
+                                ? ["LDA STACKBASE + 2,X", "EOR #$FF", "STA STACKBASE + 2,X"]
+                                : ["LDA #0", "STA STACKBASE + 2,X"]),
                     ];
                 }
                 if (target === "freebsd") {
                     return [
                         "pop rax",
                         "not rax",
-                        ...(outType === "byte" ? ["and rax, 0xff"] : []),
+                        ...freeBsdMaskAsm(outType),
                         "push rax",
                     ];
                 }
@@ -5320,25 +5579,22 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => {
-                assertChildNumber(token, 2);
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
-            },
+            ins: token => numericOperandTypes(token),
             out: () => "bool",
-            sim: (simEnv, _token) => {
-                const b = stackPop(simEnv);
-                const a = stackPop(simEnv);
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    numericOperandTypes(token).includes("long")),
+            sim: (simEnv, token) => {
+                const bRaw = stackPop(simEnv);
+                const aRaw = stackPop(simEnv);
+                const [a, b] = comparisonSimOperands(token, aRaw, bRaw);
                 simEnv.dataStack.push(a < b ? 1 : 0);
             },
             generateAsm: (token, target) => {
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
                 if (target === "c64") {
+                    if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
                     if (type1 === "byte" && type2 === "byte") {
                         return [
                             "LDX SP16",
@@ -5417,25 +5673,22 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => {
-                assertChildNumber(token, 2);
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
-            },
+            ins: token => numericOperandTypes(token),
             out: () => "bool",
-            sim: (simEnv, _token) => {
-                const b = stackPop(simEnv);
-                const a = stackPop(simEnv);
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    numericOperandTypes(token).includes("long")),
+            sim: (simEnv, token) => {
+                const bRaw = stackPop(simEnv);
+                const aRaw = stackPop(simEnv);
+                const [a, b] = comparisonSimOperands(token, aRaw, bRaw);
                 simEnv.dataStack.push(a <= b ? 1 : 0);
             },
             generateAsm: (token, target) => {
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
                 if (target === "c64") {
+                    if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
                     if (type1 === "byte" && type2 === "byte") {
                         return [
                             "LDX SP16",
@@ -5516,19 +5769,15 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => {
-                assertChildNumber(token, 2);
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
-            },
+            ins: token => numericOperandTypes(token),
             out: () => "bool",
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    numericOperandTypes(token).includes("long")),
             generateChildPreludeAsm: (token, n, target) => {
                 if (target === "c64") {
-                    if (n === 0 && token.childs[0].type === "literal") return undefined
+                    if (n === 0 && token.childs[0].type === "literal"
+                        && !numericOperandTypes(token).includes("long")) return undefined
                     return [];
                 }
                 if (target === "freebsd") {
@@ -5538,14 +5787,16 @@ function createVocabulary(): Vocabulary {
                 exit();
 
             },
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push(stackPop(simEnv) === stackPop(simEnv) ? 1 : 0);
+            sim: (simEnv, token) => {
+                const [a, b] = comparisonSimOperands(token, stackPop(simEnv), stackPop(simEnv));
+                simEnv.dataStack.push(a === b ? 1 : 0);
             },
             generateAsm: (token, target) => {
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const isChild1Literal = token.childs[0].type === "literal";
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
                 if (target === "c64") {
+                    if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
                     if (isChild1Literal) {
                         // only the second child on the stack
                         const child1Value = getNumberFromLiteral(token.childs[0].txt);
@@ -5666,23 +5917,20 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => {
-                console.assert(token.childs.length === 2, "The childs of a greater-than operand should be 2, compiler error");
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
-            },
+            ins: token => numericOperandTypes(token),
             out: () => "bool",
-            sim: (simEnv, _token) => {
-                const b = stackPop(simEnv);
-                const a = stackPop(simEnv);
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    numericOperandTypes(token).includes("long")),
+            sim: (simEnv, token) => {
+                const bRaw = stackPop(simEnv);
+                const aRaw = stackPop(simEnv);
+                const [a, b] = comparisonSimOperands(token, aRaw, bRaw);
                 simEnv.dataStack.push(a > b ? 1 : 0);
             },
-            generateAsm: (_token, target) => {
+            generateAsm: (token, target) => {
                 if (target === "c64") {
+                    if (numericOperandTypes(token).includes("long")) return classicLongComparisonAsm(token.type);
                     return [
                         "LDX SP16",
                         "LDA STACKBASE + 2,X",
@@ -5734,25 +5982,22 @@ function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => {
-                console.assert(token.childs.length === 2, "The childs of a greater-than operand should be 2, compiler error");
-                const type1 = getReturnTypeOfAWord(token.childs[0]);
-                const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if ((type1 === "byte" || type1 === "number") && (type2 === "byte" || type2 === "number")) {
-                    return [type1, type2]
-                }
-                return ["number", "number"];
-            },
+            ins: token => numericOperandTypes(token),
             out: () => "bool",
-            sim: (simEnv, _token) => {
-                const b = stackPop(simEnv);
-                const a = stackPop(simEnv);
+            generateChildEpilogueAsm: (token, childIndex, target) =>
+                widenOperandToLongEpilogue(token, childIndex, target,
+                    numericOperandTypes(token).includes("long")),
+            sim: (simEnv, token) => {
+                const bRaw = stackPop(simEnv);
+                const aRaw = stackPop(simEnv);
+                const [a, b] = comparisonSimOperands(token, aRaw, bRaw);
                 simEnv.dataStack.push(a >= b ? 1 : 0);
             },
             generateAsm: (token, target) => {
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
                 if (target === "c64") {
+                    if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
                     if (type1 === "byte" && type2 === "byte") {
                         return [
                             "LDX SP16",
@@ -7351,18 +7596,32 @@ function createVocabulary(): Vocabulary {
             ins: token => {
                 assertChildNumber(token, 1);
                 const type = getReturnTypeOfAWord(token.childs[0]);
-                if (!(type === "number" || type === "byte" || type === "bool")) {
-                    logError(token.childs[0].loc, `expected Number, Byte or Boolean, but '${token.childs[0].txt}' is ${humanReadableType(type)}`);
+                if (!(type === "number" || type === "byte" || type === "bool" || type === "long")) {
+                    logError(token.childs[0].loc, `expected Number, Byte, Long or Boolean, but '${token.childs[0].txt}' is ${humanReadableType(type)}`);
                     exit();
                 }
                 return [type];
             },
             out: () => "byte",
-            generateAsm: (_token, target) => {
+            generateAsm: (token, target) => {
                 // The byte value is the low byte zero-extended:
                 // clear what sits above it, so a following !n
                 // or print sees 44 for 300 !<, not 300.
                 if (target === "c64") {
+                    if (getReturnTypeOfAWord(token.childs[0]) === "long") {
+                        // Drop the hi cell, keep the low byte
+                        // of the lo cell zero-extended.
+                        return [
+                            "LDX SP16",
+                            "LDA STACKBASE + 1,X",
+                            "STA STACKBASE + 3,X",
+                            "LDA #0",
+                            "STA STACKBASE + 4,X",
+                            "INX",
+                            "INX",
+                            "STX SP16",
+                        ];
+                    }
                     return [
                         "LDX SP16",
                         "LDA #0",
@@ -7391,10 +7650,39 @@ function createVocabulary(): Vocabulary {
             position: "postfix",
             priority: 100,
             userFunction: false,
-            ins: () => ["byte"],
+            ins: token => {
+                assertChildNumber(token, 1);
+                const type = getReturnTypeOfAWord(token.childs[0]);
+                if (!(type === "number" || type === "byte" || type === "bool" || type === "long")) {
+                    logError(token.childs[0].loc, `expected Number, Byte, Long or Boolean, but '${token.childs[0].txt}' is ${humanReadableType(type)}`);
+                    exit();
+                }
+                return [type];
+            },
             out: () => "number",
-            generateAsm: () => [],
-            sim: () => { }
+            generateAsm: (token, target) => {
+                // Byte/Bool already travel zero-extended in
+                // their cell/qword. A Long drops its hi cell
+                // on the C64 (truncation to 16 bit); on
+                // FreeBSD the qword invariant makes it the
+                // identity at 64-bit Number width.
+                if (target === "c64" && getReturnTypeOfAWord(token.childs[0]) === "long") {
+                    return [
+                        "LDX SP16",
+                        "LDA STACKBASE + 1,X",
+                        "STA STACKBASE + 3,X",
+                        "LDA STACKBASE + 2,X",
+                        "STA STACKBASE + 4,X",
+                        "INX",
+                        "INX",
+                        "STX SP16",
+                    ];
+                }
+                return [];
+            },
+            sim: (simEnv, _token) => {
+                simEnv.dataStack.push(wrapNumber(stackPop(simEnv)));
+            }
         },
         "cast_string": {
             txt: "!str",
@@ -7423,6 +7711,11 @@ function createVocabulary(): Vocabulary {
                     exit();
                 }
                 if (target === "c64") {
+                    if (valueType === "long") {
+                        return [
+                            "JSR NUM2STR32",
+                        ]
+                    }
                     if (valueType === "addr" || valueType === "number" || valueType === "byte") {
                         return [
                             "JSR NUM2STR",
@@ -7435,6 +7728,10 @@ function createVocabulary(): Vocabulary {
                     }
                 }
                 if (target === "freebsd") {
+                    if (valueType === "long") {
+                        logError(token.loc, `'${token.txt}' of a Long is not implemented on FreeBSD yet`);
+                        exit();
+                    }
                     if (valueType === "addr" || valueType === "number" || valueType === "byte") {
                         return [
                             "JSR num2str",
@@ -7458,7 +7755,7 @@ function createVocabulary(): Vocabulary {
                 }
 
                 const value = stackPop(simEnv);
-                if (valueType === "addr" || valueType === "number" || valueType === "byte") {
+                if (valueType === "addr" || valueType === "number" || valueType === "byte" || valueType === "long") {
                     const str = String(value);
                     simEnv.dataStack.push(str.length);
                     const addr = storeStringOnHeap(simEnv, str);
@@ -7500,6 +7797,11 @@ function createVocabulary(): Vocabulary {
                     exit();
                 }
                 if (target === "c64") {
+                    if (valueType === "long") {
+                        return [
+                            "JSR NUM2STR32",
+                        ]
+                    }
                     if (valueType === "addr" || valueType === "number" || valueType === "byte") {
                         return [
                             "JSR NUM2STR",
@@ -7512,6 +7814,10 @@ function createVocabulary(): Vocabulary {
                     }
                 }
                 if (target === "freebsd") {
+                    if (valueType === "long") {
+                        logError(token.loc, `'${token.txt}' of a Long is not implemented on FreeBSD yet`);
+                        exit();
+                    }
                     if (valueType === "addr" || valueType === "number" || valueType === "byte") {
                         return [
                             "JSR num2str",
@@ -7546,7 +7852,7 @@ function createVocabulary(): Vocabulary {
                 }
 
                 const value = stackPop(simEnv);
-                if (valueType === "addr" || valueType === "number" || valueType === "byte") {
+                if (valueType === "addr" || valueType === "number" || valueType === "byte" || valueType === "long") {
                     const str = String(value);
                     simEnv.dataStack.push(str.length);
                     const addr = storeStringOnHeap(simEnv, str);
@@ -7568,16 +7874,92 @@ function createVocabulary(): Vocabulary {
             ins: token => {
                 assertChildNumber(token, 1);
                 const type = getReturnTypeOfAWord(token.childs[0]);
-                if (!(type === "number" || type === "byte" || type === "bool")) {
-                    logError(token.childs[0].loc, `expected Number, Byte or Boolean, but '${token.childs[0].txt}' is ${humanReadableType(type)}`);
+                if (!(type === "number" || type === "byte" || type === "bool" || type === "long")) {
+                    logError(token.childs[0].loc, `expected Number, Byte, Long or Boolean, but '${token.childs[0].txt}' is ${humanReadableType(type)}`);
                     exit();
                 }
                 return [type];
             },
             out: () => "bool",
-            generateAsm: () => [],
+            generateAsm: (token, target) => {
+                if (target === "c64" && getReturnTypeOfAWord(token.childs[0]) === "long") {
+                    // OR the four bytes into one bool cell.
+                    return [
+                        "LDX SP16",
+                        "LDA STACKBASE + 1,X",
+                        "ORA STACKBASE + 2,X",
+                        "ORA STACKBASE + 3,X",
+                        "ORA STACKBASE + 4,X",
+                        "BEQ bool_false@",
+                        "LDA #01",
+                        "JMP bool_store@",
+                        "bool_false@:",
+                        "LDA #00",
+                        "bool_store@:",
+                        "STA STACKBASE + 3,X",
+                        "LDA #00",
+                        "STA STACKBASE + 4,X",
+                        "INX",
+                        "INX",
+                        "STX SP16",
+                    ];
+                }
+                if (target === "freebsd" && getReturnTypeOfAWord(token.childs[0]) === "long") {
+                    return [
+                        "pop rax",
+                        "test rax, rax",
+                        "setne al",
+                        "movzx rax, al",
+                        "push rax",
+                    ];
+                }
+                return [];
+            },
             sim: (simEnv, _token) => {
                 simEnv.dataStack.push(stackPop(simEnv) !== 0 ? 1 : 0);
+            },
+        },
+        "cast_long": {
+            txt: "!l",
+            expectedArity: 1,
+            expectedArityOut: 1,
+            grabFromStack: false,
+            position: "postfix",
+            priority: 100,
+            userFunction: false,
+            ins: token => {
+                assertChildNumber(token, 1);
+                const child = token.childs[0];
+                const type = getReturnTypeOfAWord(child);
+                if (!(type === "number" || type === "byte" || type === "bool" || type === "long")) {
+                    logError(child.loc, `expected Number, Byte, Long or Boolean, but '${child.txt}' is ${humanReadableType(type)}`);
+                    exit();
+                }
+                if (child.type === "literal" && /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(child.txt)) {
+                    const magnitude = parseLiteralBigInt(child.txt);
+                    const abs = magnitude < 0n ? -magnitude : magnitude;
+                    if (abs > LONG_MASK) {
+                        logError(child.loc, `the literal ${child.txt} does not fit in a 32-bit unsigned Long (0..4294967295)`);
+                        exit();
+                    }
+                }
+                return [type];
+            },
+            out: () => "long",
+            generateAsm: (token, target) => {
+                const type = getReturnTypeOfAWord(token.childs[0]);
+                if (type === "long") return [];
+                if (target === "c64") return widenCellToLongAsm();
+                if (target === "freebsd") {
+                    // Truncate a 64-bit Number modulo 2^32;
+                    // Byte/Bool are already zero-extended.
+                    return ["pop rax", "mov eax, eax", "push rax"];
+                }
+                console.log(`target system '${target}' unknown`);
+                exit();
+            },
+            sim: (simEnv, _token) => {
+                simEnv.dataStack.push(wrapLong(stackPop(simEnv)));
             },
         },
         "number": {
@@ -7663,6 +8045,19 @@ function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: () => [],
             out: () => "bool",
+            generateAsm: () => [],
+            sim: () => { }
+        },
+        "long": {
+            txt: "Long",
+            expectedArity: 0,
+            expectedArityOut: 1,
+            grabFromStack: true,
+            position: "prefix",
+            priority: 100,
+            userFunction: false,
+            ins: () => [],
+            out: () => "long",
             generateAsm: () => [],
             sim: () => { }
         },
@@ -8331,8 +8726,8 @@ function createVocabulary(): Vocabulary {
                     logError(child.loc, `unknown word '${child.txt}'`);
                     exit();
                 }
-                if (wordDef.internalType !== "number" && wordDef.internalType !== "byte") {
-                    logError(child.loc, `'INC' expects a word of type 'number' or 'byte', but word '${child.txt}' has type '${humanReadableType(wordDef.internalType)}'`);
+                if (wordDef.internalType !== "number" && wordDef.internalType !== "byte" && wordDef.internalType !== "long") {
+                    logError(child.loc, `'INC' expects a word of type 'number', 'byte' or 'long', but word '${child.txt}' has type '${humanReadableType(wordDef.internalType)}'`);
                     exit();
                 }
                 return [wordDef.internalType];
@@ -8388,6 +8783,16 @@ function createVocabulary(): Vocabulary {
                         if (varDef.internalType === "byte") return [
                             `INC ${address}`,
                         ];
+                        if (varDef.internalType === "long") return [
+                            `INC ${address}`,
+                            "BNE not_carry_@",
+                            `INC ${address + 1}`,
+                            "BNE not_carry_@",
+                            `INC ${address + 2}`,
+                            "BNE not_carry_@",
+                            `INC ${address + 3}`,
+                            `not_carry_@:`,
+                        ];
 
                         return [
                             `INC ${address}`,
@@ -8403,6 +8808,16 @@ function createVocabulary(): Vocabulary {
 
                         if (varDef.internalType === "byte") return [
                             `INC ${asmVarName}`,
+                        ];
+                        if (varDef.internalType === "long") return [
+                            `INC ${asmVarName}`,
+                            "BNE not_carry_@",
+                            `INC ${asmVarName} + 1`,
+                            "BNE not_carry_@",
+                            `INC ${asmVarName} + 2`,
+                            "BNE not_carry_@",
+                            `INC ${asmVarName} + 3`,
+                            `not_carry_@:`,
                         ];
 
                         return [
@@ -8426,6 +8841,27 @@ function createVocabulary(): Vocabulary {
                             "ADC #1",
                             "STA (STACKACCESS),Y",
                         ]);
+                    } else if (varDef.internalType === "long") {
+                        ret.push(...[
+                            "JSR POP16",
+                            "LDY #0",
+                            "CLC",
+                            "LDA (STACKACCESS),Y",
+                            "ADC #1",
+                            "STA (STACKACCESS),Y",
+                            "INY",
+                            "LDA (STACKACCESS),Y",
+                            "ADC #0",
+                            "STA (STACKACCESS),Y",
+                            "INY",
+                            "LDA (STACKACCESS),Y",
+                            "ADC #0",
+                            "STA (STACKACCESS),Y",
+                            "INY",
+                            "LDA (STACKACCESS),Y",
+                            "ADC #0",
+                            "STA (STACKACCESS),Y"
+                        ]);
                     } else {
                         ret.push(...[
                             "JSR POP16",
@@ -8445,6 +8881,11 @@ function createVocabulary(): Vocabulary {
                 if (target === "freebsd") {
                     if (varDef.global) {
                         const asmVarName = getAsmVarName(child);
+                        if (varDef.internalType === "long") return [
+                            `mov eax, [${asmVarName}]`,
+                            "inc eax",
+                            `mov [${asmVarName}], rax`,
+                        ];
                         return [
                             `add qword [${asmVarName}], 1`,
                         ];
@@ -8456,6 +8897,13 @@ function createVocabulary(): Vocabulary {
                         logError(token.loc, `INC generateAsm can't compute the offset of '${varName}' onto the stack, compiler error`);
                         exit();
                     }
+                    if (varDef.internalType === "long") return [
+                        "mov rax, [ctx_stack_rsp]",
+                        `add rax, ${offset}`,
+                        "mov ecx, [rax]",
+                        "inc ecx",
+                        "mov [rax], rcx",
+                    ];
                     return [
                         "mov rax, [ctx_stack_rsp]",
                         `add rax, ${offset}`,
@@ -9390,7 +9838,12 @@ function createVocabulary(): Vocabulary {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array, it's a ${humanReadableType(arrayType)}`);
                     exit();
                 }
-                return [arrayType, getReturnTypeOfAWord(token.childs[1]) === "byte" ? "byte" : "number", arrayType[1]]
+                const indexType = getReturnTypeOfAWord(token.childs[1]);
+                if (indexType === "long") {
+                    logError(token.childs[1].loc, `'change' index must be Byte or Number, not Long`);
+                    exit();
+                }
+                return [arrayType, indexType === "byte" ? "byte" : "number", arrayType[1]]
             },
             out: () => "void",
             generateChildPreludeAsm: (token, n, target) => {
@@ -9494,7 +9947,12 @@ function createVocabulary(): Vocabulary {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array or string, it's a ${humanReadableType(childType)}`);
                     exit();
                 }
-                return [childType, getReturnTypeOfAWord(token.childs[1]) === "byte" ? "byte" : "number"]
+                const indexType = getReturnTypeOfAWord(token.childs[1]);
+                if (indexType === "long") {
+                    logError(token.childs[1].loc, `'at' index must be Byte or Number, not Long`);
+                    exit();
+                }
+                return [childType, indexType === "byte" ? "byte" : "number"]
             },
             out: token => {
                 assertChildNumber(token, 2);
@@ -10540,6 +10998,36 @@ function readFile(filename: string): string {
 // are tokenised piece by piece with their true provenance
 // filename, so the reserved-prefix ban needs an explicit
 // exemption instead of a pseudo-file name.
+// Flat-sequence literal range validation. A literal is a
+// Number by default: past the Number range it is legal
+// only when the next token in the same flat sequence is
+// the !l cast, and then it must fit the 32-bit Long range.
+// [70000] !l does not count: the bracket breaks the
+// sequence, so the literal inside is a Number literal out
+// of range. Runs on the source program before grouping,
+// on macro expansion flat tokens (recursing into splice
+// groups), and on naked sim bodies.
+function validateNumericLiterals(sequence: AST) {
+    for (let i = 0; i < sequence.length; i++) {
+        const token = sequence[i];
+        if (token.type === "group") validateNumericLiterals(token.childs);
+        if (token.type !== "literal") continue;
+        if (token.internalValueType !== "number" && token.internalValueType !== "byte") continue;
+        if (!/^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(token.txt)) continue;
+        const value = parseLiteralBigInt(token.txt);
+        const magnitude = value < 0n ? -value : value;
+        if (sequence[i + 1]?.type === "cast_long") {
+            if (magnitude > LONG_MASK) {
+                logError(token.loc, `the literal ${token.txt} does not fit in a 32-bit unsigned Long (0..4294967295); negative literals are modulo notation down to -4294967295`);
+                exit();
+            }
+        } else if (magnitude > numberMask()) {
+            logError(token.loc, `the literal ${token.txt} does not fit in a ${targetNumberWidth}-bit unsigned Number (0..${numberMask()}); write ${token.txt} !l for a Long literal, negative literals are modulo notation down to -${numberMask()}`);
+            exit();
+        }
+    }
+}
+
 function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false): AST {
 
     let index = 0;
@@ -10559,15 +11047,20 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
             exit();
         }
         // Out-of-range numeric literal: compile-time error,
-        // never a silent truncation. Negatives are modulo
-        // notation, so the magnitude may reach the all-ones
-        // value (-65535 is 1 on the C64); past that the
-        // literal does not fit the target Number width.
+        // never a silent truncation. The tokenizer only
+        // enforces the widest cap (Number or Long, whichever
+        // is wider on this target); whether a literal past
+        // the Number range is legal depends on a following
+        // !l in the same flat sequence, which
+        // validateNumericLiterals decides. Negatives are
+        // modulo notation, so the magnitude may reach the
+        // all-ones value of its type.
         if (token.type === "literal" && token.literalType === "number") {
             const value = parseLiteralBigInt(tokenText);
             const magnitude = value < 0n ? -value : value;
-            if (magnitude > numberMask()) {
-                logError(loc, `the literal ${tokenText} does not fit in a ${targetNumberWidth}-bit unsigned Number (0..${numberMask()}); negative literals are modulo notation down to -${numberMask()}`);
+            const cap = numberMask() > LONG_MASK ? numberMask() : LONG_MASK;
+            if (magnitude > cap) {
+                logError(loc, `the literal ${tokenText} does not fit in a ${targetNumberWidth}-bit unsigned Number (0..${numberMask()}) nor in a 32-bit unsigned Long (0..4294967295)`);
                 exit();
             }
         }
@@ -10783,6 +11276,7 @@ function typeToStrType(type: ValueType): string {
     switch (type) {
         case "number": return "Number";
         case "byte": return "Byte";
+        case "long": return "Long";
         case "string": return "String";
         case "bool": return "Bool";
         case "addr": return "Addr";
@@ -10813,6 +11307,7 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
     if (type === "string") return `'${varName} ""`;
     if (type === "bool") return `'${varName} false`;
     if (type === "byte") return `'${varName} 0 !<`;
+    if (type === "long") return `'${varName} 0 !l`;
     if (type === "number") return `'${varName} 0`;
     if (type === "void" || type === "never" || type === "addr" || type === "record") {
         console.log(`Cannot get a default value for type '${humanReadableType(type)}'`);
@@ -11636,6 +12131,7 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             flatTokens.push(token);
         }
     }
+    validateNumericLiterals(flatTokens);
     // Structural splice (step 4): wrap each maximal run of
     // tokens carrying the same groupId in a transparent
     // group node. The group has no scope and no context of
@@ -12369,7 +12865,10 @@ function typeCheckArrayBlock(block: Token) {
 function foldToLiteral(token: Token, txt: string, outType: ValueType, sourceTxt: string = txt) {
     token.type = "literal";
     token.txt = txt;
-    token.sourceTxt = sourceTxt;
+    // A folded Long literal materialises as its !l form,
+    // so re-tokenising it (macro template, C2 clone) keeps
+    // the Long type past the Number range.
+    token.sourceTxt = outType === "long" && sourceTxt === txt ? txt + " !l" : sourceTxt;
     token.expectedArity = 0;
     token.expectedArityOut = 1;
     token.internalValueType = outType;
@@ -12396,10 +12895,9 @@ function literalOperand(token: Token): Token | undefined {
 function numericLiteralValue(token: Token): bigint | undefined {
     const literal = literalOperand(token);
     if (literal === undefined) return undefined;
-    if (literal.out !== "number" && literal.out !== "byte") return undefined;
+    if (!isNumericValueType(literal.out)) return undefined;
     if (!/^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(literal.txt)) return undefined;
-    const mask = literal.out === "byte" ? 255n : numberMask();
-    return parseLiteralBigInt(literal.txt) & mask;
+    return parseLiteralBigInt(literal.txt) & maskForType(literal.out);
 }
 
 function boolLiteralValue(token: Token): boolean | undefined {
@@ -12445,7 +12943,7 @@ function becomeOperand(token: Token, operand: Token) {
 }
 
 function isNumericType(type: ValueType | undefined): boolean {
-    return type === "byte" || type === "number";
+    return isNumericValueType(type);
 }
 
 // Conservative purity for discarding an operand: and/or are
@@ -12488,6 +12986,7 @@ function isPureExpression(token: Token): boolean {
         case "not":
         case "cast_byte":
         case "cast_number":
+        case "cast_long":
         case "lenght":
             return node.childs.every(isPureExpression);
         default:
@@ -12501,7 +13000,7 @@ function combinedLiteral(template: Token, value: bigint, outType: ValueType): To
         ...literal,
         type: "literal",
         txt: String(value),
-        sourceTxt: String(value),
+        sourceTxt: outType === "long" ? String(value) + " !l" : String(value),
         internalValueType: outType,
         originalOutType: undefined,
         out: outType,
@@ -12569,9 +13068,10 @@ function reassociateAddSub(token: Token): boolean {
     } else {
         return false;
     }
-    const outType = token.out === "byte" ? "byte" : "number";
-    const mask = outType === "byte" ? 255n : numberMask();
-    if (!isNumericType(unwrapGroup(x).out) || !isNumericType(token.out)) return false;
+    if (!isNumericType(token.out)) return false;
+    const outType = token.out!;
+    const mask = maskForType(outType);
+    if (!isNumericType(unwrapGroup(x).out)) return false;
     const combined = (innerConstant + outerConstant) & mask;
     if (combined === 0n) {
         if (token.out !== unwrapGroup(x).out) return false;
@@ -12590,10 +13090,11 @@ function reassociateAddSub(token: Token): boolean {
     return true;
 }
 
-// (x * c1) * c2 becomes x * (c1 * c2) modulo the number
-// width. A combined 1 is the multiplication identity (with
-// byte promotion to !n), a combined 0 discards x only when
-// x is pure.
+// (x * c1) * c2 becomes x * (c1 * c2) modulo the result
+// width (Number, or Long when an operand is Long). A
+// combined 1 is the multiplication identity (with byte
+// promotion to !n, or widening to !l), a combined 0
+// discards x only when x is pure.
 function reassociateMult(token: Token): boolean {
     const [left, right] = token.childs;
     const a = numericLiteralValue(left);
@@ -12626,46 +13127,50 @@ function reassociateMult(token: Token): boolean {
     } else {
         return false;
     }
-    if (!isNumericType(unwrapGroup(x).out)) return false;
-    const combined = (innerConstant * outerConstant) & numberMask();
+    if (!isNumericType(unwrapGroup(x).out) || !isNumericType(token.out)) return false;
+    const outType = token.out!;
+    const combined = (innerConstant * outerConstant) & maskForType(outType);
     if (combined === 1n) {
         return multByOne(token, x);
     }
     if (combined === 0n && isPureExpression(x)) {
-        foldToLiteral(token, "0", "number");
+        foldToLiteral(token, "0", outType);
         return true;
     }
     rewriteBinary(token, "mult", unwrapGroup(x),
-        combinedLiteral(outerTemplate, combined, "number"));
+        combinedLiteral(outerTemplate, combined, outType));
     return true;
 }
 
 // x * 1: identity for a number, the !n promotion for a
 // byte, since multiplication always promotes to number.
+// x * 1: identity at the result type, the !n promotion
+// for a byte multiplied into a number, the !l widening
+// for a byte/number multiplied into a Long.
 function multByOne(token: Token, x: Token): boolean {
     const kept = unwrapGroup(x);
-    if (kept.out === "number") {
+    if (kept.out === token.out && isNumericType(token.out)) {
         becomeOperand(token, x);
         return true;
     }
-    if (kept.out === "byte") {
-        token.type = "cast_number";
-        token.txt = "!n";
-        token.sourceTxt = "!n";
-        token.childs = [kept];
-        token.ins = ["byte"];
-        token.out = "number";
-        token.expectedArity = 1;
-        token.expectedArityOut = 1;
-        token.position = "postfix";
-        token.priority = 100;
-        token.isUserFunction = false;
-        token.internalValueType = undefined;
-        token.originalOutType = undefined;
-        token.functionIndex = undefined;
-        return true;
-    }
-    return false;
+    const cast = kept.out === "byte" && token.out === "number" ? ["cast_number", "!n"] as const
+        : (kept.out === "byte" || kept.out === "number") && token.out === "long" ? ["cast_long", "!l"] as const
+        : undefined;
+    if (cast === undefined) return false;
+    token.type = cast[0];
+    token.txt = cast[1];
+    token.sourceTxt = cast[1];
+    token.childs = [kept];
+    token.ins = [kept.out!];
+    token.expectedArity = 1;
+    token.expectedArityOut = 1;
+    token.position = "postfix";
+    token.priority = 100;
+    token.isUserFunction = false;
+    token.internalValueType = undefined;
+    token.originalOutType = undefined;
+    token.functionIndex = undefined;
+    return true;
 }
 
 function optimize(token: Token) {
@@ -12677,9 +13182,15 @@ function optimize(token: Token) {
         case "mod": {
             const a = numericLiteralValue(token.childs[0]);
             const b = numericLiteralValue(token.childs[1]);
-            const outType = token.out === "byte" ? "byte" : "number";
-            const mask = outType === "byte" ? 255n : numberMask();
+            const outType = isNumericType(token.out) ? token.out! : "number";
+            const mask = maskForType(outType);
             if (a !== undefined && b !== undefined) {
+                // A Long result truncates a wider Number
+                // operand modulo 2^32 before dividing, like
+                // the runtime epilogue; plus/minus/mult are
+                // already exact under the result mask.
+                const dividend = outType === "long" ? a & LONG_MASK : a;
+                const divisor = outType === "long" ? b & LONG_MASK : b;
                 let result: bigint;
                 switch (token.type) {
                     case "plus": result = a + b; break;
@@ -12688,8 +13199,8 @@ function optimize(token: Token) {
                     // Division by zero folds to the defined
                     // value: quotient all ones, remainder the
                     // dividend, exactly like the runtime.
-                    case "div": result = b === 0n ? mask : a / b; break;
-                    case "mod": result = b === 0n ? a : a % b; break;
+                    case "div": result = divisor === 0n ? mask : dividend / divisor; break;
+                    case "mod": result = divisor === 0n ? dividend : dividend % divisor; break;
                 }
                 foldToLiteral(token, String(result & mask), outType);
                 break;
@@ -12713,9 +13224,9 @@ function optimize(token: Token) {
                 if (b === 1n) multByOne(token, left);
                 else if (a === 1n) multByOne(token, right);
                 else if (b === 0n && isNumericType(unwrapGroup(left).out) && isPureExpression(left)) {
-                    foldToLiteral(token, "0", "number");
+                    foldToLiteral(token, "0", outType);
                 } else if (a === 0n && isNumericType(unwrapGroup(right).out) && isPureExpression(right)) {
-                    foldToLiteral(token, "0", "number");
+                    foldToLiteral(token, "0", outType);
                 }
             } else if (token.type === "div") {
                 // x / 1 keeps the dividend type (byte stays
@@ -12751,9 +13262,9 @@ function optimize(token: Token) {
         case "shr": {
             const a = numericLiteralValue(token.childs[0]);
             const b = numericLiteralValue(token.childs[1]);
-            const outType = token.out === "byte" ? "byte" : "number";
-            const mask = outType === "byte" ? 255n : numberMask();
-            const width = outType === "byte" ? 8n : BigInt(targetNumberWidth);
+            const outType = isNumericType(token.out) ? token.out! : "number";
+            const mask = maskForType(outType);
+            const width = BigInt(widthForType(outType));
             if (a !== undefined && b !== undefined) {
                 let result = 0n;
                 switch (token.type) {
@@ -12808,9 +13319,8 @@ function optimize(token: Token) {
         case "bnot": {
             const a = numericLiteralValue(token.childs[0]);
             if (a !== undefined) {
-                const outType = token.out === "byte" ? "byte" : "number";
-                const mask = outType === "byte" ? 255n : numberMask();
-                foldToLiteral(token, String((~a) & mask), outType);
+                const outType = isNumericType(token.out) ? token.out! : "number";
+                foldToLiteral(token, String((~a) & maskForType(outType)), outType);
             }
             break;
         }
@@ -12819,9 +13329,15 @@ function optimize(token: Token) {
         case "eq":
         case "gt":
         case "gteq": {
-            const a = numericLiteralValue(token.childs[0]);
-            const b = numericLiteralValue(token.childs[1]);
-            if (a === undefined || b === undefined) break;
+            const rawA = numericLiteralValue(token.childs[0]);
+            const rawB = numericLiteralValue(token.childs[1]);
+            if (rawA === undefined || rawB === undefined) break;
+            // Mixed Number/Long truncates the Number
+            // operand modulo 2^32, like the runtime.
+            const eitherLong = unwrapGroup(token.childs[0]).out === "long"
+                || unwrapGroup(token.childs[1]).out === "long";
+            const a = eitherLong ? rawA & LONG_MASK : rawA;
+            const b = eitherLong ? rawB & LONG_MASK : rawB;
             const result = token.type === "lt" ? a < b
                 : token.type === "lteq" ? a <= b
                 : token.type === "eq" ? a === b
@@ -12863,11 +13379,10 @@ function optimize(token: Token) {
             }
             const value = numericLiteralValue(token.childs[0]);
             if (value !== undefined) {
-                // ! on a number or byte is 1 - x at the operand
-                // width, not a bitwise NOT.
-                const outType = token.out === "byte" ? "byte" : "number";
-                const mask = outType === "byte" ? 255n : numberMask();
-                foldToLiteral(token, String((1n - value) & mask), outType);
+                // ! on a number, byte or Long is 1 - x at
+                // the operand width, not a bitwise NOT.
+                const outType = isNumericType(token.out) ? token.out! : "number";
+                foldToLiteral(token, String((1n - value) & maskForType(outType)), outType);
                 break;
             }
             // x ! ! is x: bool flips twice, and numerically
@@ -12899,6 +13414,26 @@ function optimize(token: Token) {
             if (value === undefined) break;
             foldToLiteral(token, String(value & numberMask()), "number",
                 token.childs[0].sourceTxt + " !n");
+            break;
+        }
+        case "cast_long": {
+            const boolValue = boolLiteralValue(token.childs[0]);
+            if (boolValue !== undefined) {
+                foldToLiteral(token, boolValue ? "1" : "0", "long");
+                break;
+            }
+            // A literal child keeps its exact magnitude:
+            // 70000 !l is 70000, not 70000 modulo the
+            // Number width. The flat-sequence validator
+            // already bounded it to the Long range.
+            const literal = literalOperand(token.childs[0]);
+            const value = literal !== undefined
+                && /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(literal.txt)
+                ? parseLiteralBigInt(literal.txt)
+                : numericLiteralValue(token.childs[0]);
+            if (value === undefined) break;
+            foldToLiteral(token, String(value & LONG_MASK), "long",
+                token.childs[0].sourceTxt + " !l");
             break;
         }
         case "lenght": {
@@ -13084,6 +13619,7 @@ function typeCheck(token: Token, vocabulary: Vocabulary) {
 // is already the duplicate-naked error.
 const FIXED_RUNTIME_LABELS = new Set([
     "END_PRG", "HEAPSTART", "BCD", "ASCIIBCD", "HEAPSAVE", "AUXMUL",
+    "BCD32", "ASCIIBCD32", "AUXMUL32", "LONGVAL32",
 ]);
 
 // The definition spec behind a lit_word definition token, when
@@ -13127,6 +13663,7 @@ function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueTy
     const functionName = definitionToken.txt;
     const refBlock = definitionToken.childs[0];
     const wordBlock = simToken.childs[0];
+    validateNumericLiterals(wordBlock.childs);
     // The quoted tokens are flat, brackets included:
     // form the nested blocks first, in the definition
     // context, exactly as groupSequence formed the
@@ -14133,7 +14670,7 @@ function prepareAsmClauses(astProgram: Token) {
     // token is removed from the sequence and recorded on
     // the asm token; clones and macro splices carry it.
     const asmOutTypes: Record<string, ValueType> = {
-        Byte: "byte", Number: "number", Bool: "bool", String: "string", Addr: "addr",
+        Byte: "byte", Number: "number", Long: "long", Bool: "bool", String: "string", Addr: "addr",
     };
     const consumeAsmOutTypes = (token: Token) => {
         const isCodeStart = (t: Token | undefined) => t !== undefined
@@ -14152,7 +14689,7 @@ function prepareAsmClauses(astProgram: Token) {
                 }
                 const out = asmOutTypes[next.txt];
                 if (out === undefined) {
-                    logError(next.loc, `unsupported asm result type '${next.txt}': use Byte, Number, Bool, String or Addr after asm, or no type for void`);
+                    logError(next.loc, `unsupported asm result type '${next.txt}': use Byte, Number, Long, Bool, String or Addr after asm, or no type for void`);
                     exit();
                 }
                 child.asmOut = out;
@@ -14291,7 +14828,7 @@ function prepareAsmClauses(astProgram: Token) {
                 const parameterNames: string[] = [];
                 const parameterTypes: ValueType[] = [];
                 while (childs[i]?.type === "lit_word"
-                    && ["number", "byte", "bool", "string"].includes(childs[i + 1]?.type)) {
+                    && ["number", "byte", "long", "bool", "string"].includes(childs[i + 1]?.type)) {
                     parameterNames.push(childs[i].txt);
                     parameterTypes.push(childs[i + 1].type as ValueType);
                     i += 2;
@@ -14355,6 +14892,7 @@ function prepareAsmClauses(astProgram: Token) {
 
 function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
 
+    validateNumericLiterals(program);
     let astProgram = groupSequence(filename, program, vocabulary);
     prepareAsmClauses(astProgram);
     groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
@@ -14570,7 +15108,7 @@ function collectConstScalars(ast: Token, candidates: Map<VarDefinitionSpec, Cons
         const spec = getWordDefinition(ast.context, ast.txt);
         const initializer = unwrapGroup(ast.childs[0]);
         if (spec?.type === "value" && spec.token === ast
-            && (spec.out === "number" || spec.out === "byte" || spec.out === "bool")
+            && (spec.out === "number" || spec.out === "byte" || spec.out === "long" || spec.out === "bool")
             && spec.internalType === spec.out
             && initializer.type === "literal" && initializer.out === spec.out) {
             candidates.set(spec, {
@@ -15094,6 +15632,12 @@ function getNumberFromLiteral(txt: string): number {
     return Number(parseLiteralBigInt(txt) & numberMask());
 }
 
+// The value of a Long literal, modulo 2^32: -1 !l reads
+// back as 4294967295 on every target.
+function getLongFromLiteral(txt: string): number {
+    return Number(parseLiteralBigInt(txt) & LONG_MASK);
+}
+
 function compileLiteral(ast: Token, target: Target): Assembly {
     let ret: Assembly = [];
 
@@ -15109,6 +15653,21 @@ function compileLiteral(ast: Token, target: Target): Assembly {
             ret.push(`STA STACKACCESS+1`);
             ret.push(`JSR PUSH16`);
 
+        } else if (ast.out === "long") {
+            const number = getLongFromLiteral(ast.txt);
+            ret.push(`; ${ast.loc.row}:${ast.loc.col} LONG ${ast.txt} !l`);
+            // Pair layout: hi cell pushed first (below),
+            // lo cell on top.
+            ret.push(`LDA #${(number >>> 16) & 255}`);
+            ret.push(`STA STACKACCESS`);
+            ret.push(`LDA #${(number >>> 24) & 255}`);
+            ret.push(`STA STACKACCESS+1`);
+            ret.push(`JSR PUSH16`);
+            ret.push(`LDA #${number & 255}`);
+            ret.push(`STA STACKACCESS`);
+            ret.push(`LDA #${(number >>> 8) & 255}`);
+            ret.push(`STA STACKACCESS+1`);
+            ret.push(`JSR PUSH16`);
         } else if (ast.out === "byte") {
             const number = getNumberFromLiteral(ast.txt);
             ret.push(`; ${ast.loc.row}:${ast.loc.col} BYTE ${ast.txt}`);
@@ -15169,6 +15728,18 @@ function compileLiteral(ast: Token, target: Target): Assembly {
                 ret.push(`push ${num}`);
             } else if (num >= (1n << 64n) - 0x80000000n) {
                 ret.push(`push ${num - (1n << 64n)}`);
+            } else {
+                ret.push(`mov rax, ${num}`);
+                ret.push(`push rax`);
+            }
+        } else if (ast.out === "long") {
+            ret.push(`; ${ast.loc.row}:${ast.loc.col} LONG ${ast.txt} !l`);
+            // Zero-extended qword, value < 2^32: push only
+            // takes a sign-extended imm32, so a high-bit
+            // value goes through rax.
+            const num = getLongFromLiteral(ast.txt);
+            if (num <= 0x7fffffff) {
+                ret.push(`push ${num}`);
             } else {
                 ret.push(`mov rax, ${num}`);
                 ret.push(`push rax`);
@@ -16569,6 +17140,7 @@ function zpStatementZpCompilable(ast: Token): boolean {
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     }
     if ((ast.type === "print" || ast.type === "prin") && ast.childs.length === 1) {
+        if (ast.childs[0].out === "long") return false;
         const needed = zpExprRegistersNeeded(ast.childs[0]);
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     }
@@ -16954,7 +17526,9 @@ function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body:
 // to 256), unsigned like every target. Returns the
 // shift count log2(K) for K = 1, 2, 4, ..., 32768, else undefined.
 function zpPow2DivisorShift(ast: Token): number | undefined {
-    if (ast.type !== "literal") return undefined;
+    // A Long literal divisor (256 !l) is not a 16-bit
+    // shift: Long division falls back to the classic path.
+    if (ast.type !== "literal" || (ast.out !== "number" && ast.out !== "byte")) return undefined;
     const k = getNumberFromLiteral(ast.txt);
     if (k < 1 || k > 32768 || (k & (k - 1)) !== 0) return undefined;
     return Math.log2(k);
@@ -18331,10 +18905,12 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "peek" && ast.childs.length === 1 && ast.out === "byte") {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
-    if (ast.type === "cast_byte" && ast.childs.length === 1 && ast.out === "byte") {
+    if (ast.type === "cast_byte" && ast.childs.length === 1 && ast.out === "byte"
+        && ast.childs[0].out !== "long") {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
-    if (ast.type === "cast_number" && ast.childs.length === 1 && ast.out === "number") {
+    if (ast.type === "cast_number" && ast.childs.length === 1 && ast.out === "number"
+        && ast.childs[0].out !== "long") {
         // Byte to number: registers already hold the zero-extended
         // value, so the cast is transparent. This is what lets a
         // byte-array element feed a number context (an index, a
@@ -18361,7 +18937,8 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         if (left === undefined || right === undefined) return undefined;
         return Math.max(left, 1 + right);
     }
-    if (zpComparisonTruth(ast.type) !== undefined && ast.childs.length === 2 && ast.out === "bool") {
+    if (zpComparisonTruth(ast.type) !== undefined && ast.childs.length === 2 && ast.out === "bool"
+        && ast.childs[0].out !== "long" && ast.childs[1].out !== "long") {
         const left = zpExprRegistersNeeded(ast.childs[0]);
         const right = zpExprRegistersNeeded(ast.childs[1]);
         if (left === undefined || right === undefined) return undefined;
@@ -18401,7 +18978,8 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         return Math.max(left, 1 + right);
     }
     if ((ast.type === "shl" || ast.type === "shr") && ast.childs.length === 2
-        && (ast.out === "number" || ast.out === "byte")) {
+        && (ast.out === "number" || ast.out === "byte")
+        && ast.childs[1].out !== "long") {
         // Literal count shifts in place; a zero-page scalar
         // count loads straight into Y. Otherwise the count
         // evaluates into the next register.
@@ -20759,6 +21337,9 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
 function compilePrintZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "print" && ast.type !== "prin") return undefined;
     if (ast.childs.length !== 1) return undefined;
+    // No zp lowering for Long yet: printing one falls back
+    // to the classic PRINT_LONG path, statement by statement.
+    if (ast.childs[0].out === "long") return undefined;
     const needed = zpExprRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     const ret: Assembly = [
@@ -27864,6 +28445,7 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
             const scalar = def.out === "number" || def.out === "byte" || def.out === "bool";
             let reason = "";
             if (isGlobal) reason = "global, always live";
+            else if (def.out === "long") reason = "Long slot is 4 bytes, no zp lowering yet";
             else if (!scalar) reason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
             else if (context.element?.type === "record") reason = "struct field";
             else if (escapedDefs.has(def)) reason = "address escapes (!addr, word block or asm)";
@@ -27875,7 +28457,8 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
             // global can still own a pool slot. Every other
             // exclusion from the sharing analysis stays excluded.
             let zpReason = "";
-            if (!scalar || size > 2) zpReason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
+            if (def.out === "long") zpReason = "Long slot is 4 bytes, no zp lowering yet";
+            else if (!scalar || size > 2) zpReason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
             else if (context.element?.type === "record") zpReason = "struct field";
             else if (escapedDefs.has(def)) zpReason = "address escapes (!addr, word block or asm)";
             else if (asmRoots.has(root)) zpReason = "context contains inline asm";
@@ -28408,6 +28991,9 @@ function simLiteral(simEnv: SimEnvironment, ast: Token) {
             break;
         case "byte":
             simEnv.dataStack.push(getNumberFromLiteral(ast.txt) & 255);
+            break;
+        case "long":
+            simEnv.dataStack.push(getLongFromLiteral(ast.txt));
             break;
         case "bool":
             simEnv.dataStack.push(ast.txt === "true" ? 1 : 0);

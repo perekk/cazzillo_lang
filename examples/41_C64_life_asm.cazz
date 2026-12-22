@@ -8,7 +8,7 @@ def 'BUFFER_START' 10000
 define 'LIFE_CHAR' '[81 !<]
 define 'DEAD_CHAR' '[32 !<]
 
-'time :[[ 256 * peek 161] + peek 162]
+'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
 
 'fill :['value Byte 
     'j BUFFER_START

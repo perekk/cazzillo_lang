@@ -3,7 +3,7 @@
 ; GG Labs): same algorithm, data size and expected result,
 ; written idiomatically for this language. Odd-only sieve of Eratosthenes, 8191 flags, 10 iterations; expected count 1900 (the prime 2 plus 1899 odd primes).
 ; Prints the result, then the elapsed KERNAL jiffy ticks
-; (profile would wrap its 16-bit ms result past 4096 ticks). Compile/run with or without
+; (elapsed ticks are a Long; profile returns Long milliseconds, no 16-bit wrap). Compile/run with or without
 ; --zp-registers; the result is identical either way.
 include "lib/c64.cazz"
 

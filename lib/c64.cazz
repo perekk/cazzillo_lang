@@ -5,9 +5,17 @@ def 'SCREEN_SIZE' '1000'
 
 define 'cls' '[emit 147 !<]
 
-'time :[[ 256 * peek 161] + peek 162]
+; KERNAL jiffy clock $A0-$A2 (160 high, 161 mid, 162
+; low), read as a Long tick count: no 16-bit wrap at
+; 65536 ticks. The extra peek/shift sits outside any
+; profiled block (start is read before it, end after).
+'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
 
-; returns the timings in milliseconds
+; returns the timing in milliseconds as a Long (ticks *
+; 16), so it no longer wraps past 4096 ticks. Assigning
+; the result declares a Long variable; storing it into a
+; Number variable is a type error, never a silent wrap
+; (cast with !n to truncate explicitly).
 'profile :['code array Word any
     '[[
         'start time

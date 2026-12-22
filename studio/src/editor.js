@@ -37,7 +37,7 @@ const BUILTINS = new Set([
     "print", "prin", "emit", "poke", "peek", "inc", "dec", "stack",
     "drop", "nl", "and", "or", "not", "band", "bor", "bxor", "bnot", "shl", "shr",
 ]);
-const TYPES = new Set(["Number", "Byte", "Bool", "String", "Addr", "Word", "any"]);
+const TYPES = new Set(["Number", "Byte", "Long", "Bool", "String", "Addr", "Word", "any"]);
 const WORD = "[A-Za-z_][A-Za-z0-9_?!<>=-]*";
 
 // A deliberately small StreamLanguage: Cazzillo syntax is word/block
@@ -91,9 +91,10 @@ const cazzilloLanguage = StreamLanguage.define({
             return "variableName";
         }
 
-        // Operators and punctuation, including !< byte casts, . joins,
-        // # length and the block brackets.
-        if (stream.match(/^(?:!<=|!<|!>=|!>|<=|>=|<>|!=|[+\-*/%=<>!#.:[\]{}(),])/)) {
+        // Operators and punctuation, including the !<, !n, !l,
+        // !bool, !str, !word and !addr casts, . joins, # length
+        // and the block brackets.
+        if (stream.match(/^(?:!bool|!word|!addr|!str|!<=|!<|!>=|!>|!n|!l|<=|>=|<>|!=|[+\-*/%=<>!#.:[\]{}(),])/)) {
             return "operator";
         }
 
