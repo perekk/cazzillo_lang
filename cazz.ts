@@ -27101,7 +27101,8 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
             ...Array.from({ length: size }, () => "INY"),
         ];
     }
-    if (zpScanAdvance !== undefined && zpScanAdvance.token === ast) {
+    if (zpScanAdvance !== undefined && zpScanAdvance.token === ast
+        && zpSeqCopyOffset === undefined && zpXIndex === undefined) {
         const id = zpLabelIndex++;
         const done = `zp_scan_inc_done_${id}`;
         const pointerDone = `zp_scan_ptr_done_${id}`;
@@ -27797,10 +27798,11 @@ function zpScanPlan(ast: Token): {
     if (body.type !== "block" || body.childs.length < 2) return undefined;
     // A plain counted body belongs to the sequential/X-index
     // forms, which absorb the inc; the cursor is for bodies
-    // with control flow those forms cannot take.
+    // with a nested loop those forms cannot take. An if alone
+    // still unrolls, so it does not qualify.
     let hasControl = false;
     const findControl = (token: Token) => {
-        if (token.type === "while" || token.type === "if") hasControl = true;
+        if (token.type === "while") hasControl = true;
         for (const child of token.childs) findControl(child);
     };
     findControl(body);
