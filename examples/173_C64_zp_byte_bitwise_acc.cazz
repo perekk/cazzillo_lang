@@ -61,4 +61,13 @@ print [[a band 1 !<] !n * 1000]
 print [[b band 1 !<] !n * 1000]
 print [[a > 100 !<] !n * 777]
 print [[b > 100 !<] !n * 777]
+; associative chains forwarded leaf by leaf in the accumulator
+c: a bxor [b bxor 255 !<]
+print c !n
+c: [a band b] band 240 !<
+print c !n
+c: a bor [b bor 1 !<]
+print c !n
+c: [[a bxor b] bxor 255 !<] bxor b
+print c !n
 print "DONE"

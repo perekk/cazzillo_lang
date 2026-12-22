@@ -23403,6 +23403,72 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
                 }
             }
         }
+        // Associative chain forwarding: band/bor/bxor are
+        // associative at byte width, so a nested chain
+        // [a bxor [b bxor c]] or [[a bxor b] bxor [c bxor d]]
+        // evaluates leaf by leaf left to right in the
+        // accumulator, each later leaf applied straight from
+        // its slot, literal or element operand. This is the
+        // value-forwarding form of the tmp/tm slot chains:
+        // no intermediate register or slot round trip between
+        // the leaves. Evaluation order of the leaves is the
+        // source order; a leaf with no accumulator operand
+        // form keeps the register path below.
+        {
+            const leaves: Token[] = [];
+            const flatten = (t: Token): boolean => {
+                const unwrapped = zpUnwrapExpr(t);
+                if (unwrapped.type === token.type && unwrapped.out === "byte"
+                    && unwrapped.childs.length === 2) {
+                    return flatten(unwrapped.childs[0])
+                        && flatten(unwrapped.childs[1]);
+                }
+                leaves.push(t);
+                return true;
+            };
+            const opAsm = token.type === "band" ? "AND"
+                : token.type === "bor" ? "ORA" : "EOR";
+            if (flatten(token) && leaves.length >= 3) {
+                const head = compileByteExprToAccumulator(leaves[0]);
+                if (head !== undefined) {
+                    const chain: Assembly = [
+                        `; zp: byte ${token.type} chain of ${leaves.length} leaves forwarded through the accumulator`,
+                        ...head,
+                    ];
+                    let ok = true;
+                    for (const leaf of leaves.slice(1)) {
+                        const leafVar = zpScalarVariable(leaf);
+                        const leafLiteral = zpConstantLiteral(leaf);
+                        if (leafVar !== undefined && leafVar.size === 1
+                            && !zpIsXIndex(zpUnwrapExpr(leaf))) {
+                            chain.push(`${opAsm} ${leafVar.address}`);
+                            continue;
+                        }
+                        if (leafLiteral !== undefined) {
+                            chain.push(`${opAsm} #${leafLiteral & 255}`);
+                            continue;
+                        }
+                        const leafAt = zpUnwrapExpr(leaf);
+                        const leafArray = leafAt.type === "at"
+                            && leafAt.childs.length === 2
+                            ? zpArrayVariable(leafAt.childs[0]) : undefined;
+                        const staticElement = leafArray !== undefined
+                            && leafArray.elementSize === 1
+                            && zpSeqCopyOffset === undefined
+                            ? zpStaticElementOperand(leafAt, leafArray)
+                            : undefined;
+                        if (staticElement !== undefined) {
+                            chain.push(...staticElement.setup,
+                                `${opAsm} ${staticElement.operand}`);
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if (ok) return chain;
+                }
+            }
+        }
         const left = compileByteExprToAccumulator(token.childs[0]);
         if (left === undefined) return undefined;
         const rightVar = zpScalarVariable(token.childs[1]);
