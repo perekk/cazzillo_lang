@@ -19331,8 +19331,20 @@ function zpImmediateSubAsm(reg: number, literal: number, needHigh: boolean, byte
     ];
 }
 
+// Multiply-accumulate destination: how to capture the
+// accumulator's initial value into Y/acch after the multiply
+// operands evaluate, and how to store the finished sum from
+// Y/acch (storeAcc) or as the final add of the multiplicand
+// (storeFinal). A plain slot and a sequential array element
+// are the two destinations.
+type ZpMacDest = {
+    init: (acch: string) => Assembly,
+    storeAcc: (acch: string) => Assembly,
+    storeFinal: (m: string, mh: string, acch: string) => Assembly,
+};
+
 function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
-    macTarget?: number): Assembly {
+    macTarget?: ZpMacDest): Assembly {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compileExprToZpRegister(ast.childs[0], reg, needHigh, macTarget);
     }
@@ -19916,8 +19928,8 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
         // operands are evaluated, and every exit writes the
         // sum back to the target instead of R<reg>. The
         // separate slot add after the multiply disappears.
-        const destLo = macTarget !== undefined ? `${macTarget}` : m;
-        const destHi = macTarget !== undefined ? `${macTarget + 1}` : mh;
+        const destLo = m;
+        const destHi = mh;
         const done = `zp_mul_done_${id}`;
         const swap = [
             `; zp: swap R${reg} and R${reg + 1} through R${reg + 2}, byte-range operand becomes the multiplier`,
@@ -19949,18 +19961,20 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
             const add = `zp_mul_${tag}add_${id}`;
             const firstEnd = `zp_mul_${tag}first_${id}`;
             const accDone = `zp_mul_${tag}acc_${id}`;
-            const finalAdd = [
-                "CLC",
-                "TYA",
-                `ADC ${m}`,
-                `STA ${destLo}`,
-                ...(writeHigh ? [
-                    `LDA ${acch}`,
-                    `ADC ${mh}`,
-                    `STA ${destHi}`,
-                ] : []),
-                `JMP ${done}`,
-            ];
+            const finalAdd = macTarget !== undefined
+                ? [...macTarget.storeFinal(m, mh, acch), `JMP ${done}`]
+                : [
+                    "CLC",
+                    "TYA",
+                    `ADC ${m}`,
+                    `STA ${destLo}`,
+                    ...(writeHigh ? [
+                        `LDA ${acch}`,
+                        `ADC ${mh}`,
+                        `STA ${destHi}`,
+                    ] : []),
+                    `JMP ${done}`,
+                ];
             return [
                 `BEQ ${firstEnd}`,
                 `BCC ${shift}`,
@@ -20001,20 +20015,20 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
                 // the product.
                 ...(firstSet ? [`JMP ${done}`] : finalAdd),
                 `${accDone}:`,
-                `STY ${destLo}`,
-                ...(writeHigh ? [
-                    `LDA ${acch}`,
-                    `STA ${destHi}`,
-                ] : []),
+                ...(macTarget !== undefined
+                    ? macTarget.storeAcc(acch)
+                    : [
+                        `STY ${destLo}`,
+                        ...(writeHigh ? [
+                            `LDA ${acch}`,
+                            `STA ${destHi}`,
+                        ] : []),
+                    ]),
                 ...(endLabel === done ? [`JMP ${done}`] : [`JMP ${endLabel}`]),
             ];
         };
-        const clearAcc = macTarget !== undefined ? [
-            `; zp: multiply-accumulate into slot ${macTarget}, accumulator starts at its value`,
-            `LDY ${macTarget}`,
-            `LDA ${macTarget + 1}`,
-            `STA ${acch}`,
-        ] : [
+        const clearAcc = macTarget !== undefined
+            ? macTarget.init(acch) : [
             "LDA #0",
             `STA ${acch}`,
             "LDY #0",
@@ -20782,7 +20796,28 @@ function zpSlotDirectSelfAssign(
         if (needed !== undefined && needed <= ZP_REGISTER_COUNT) {
             return [
                 `; zp-registers: slot-direct ${ast.txt} multiply-accumulate in place at ${target}, no R0 round trip, no 16-bit stack`,
-                ...compileExprToZpRegister(other, 0, true, target),
+                ...compileExprToZpRegister(other, 0, true, {
+                    init: (acch) => [
+                        `; zp: multiply-accumulate into slot ${target}, accumulator starts at its value`,
+                        `LDY ${target}`,
+                        `LDA ${target + 1}`,
+                        `STA ${acch}`,
+                    ],
+                    storeAcc: (acch) => [
+                        `STY ${target}`,
+                        `LDA ${acch}`,
+                        `STA ${target + 1}`,
+                    ],
+                    storeFinal: (m, mh, acch) => [
+                        "CLC",
+                        "TYA",
+                        `ADC ${m}`,
+                        `STA ${target}`,
+                        `LDA ${acch}`,
+                        `ADC ${mh}`,
+                        `STA ${target + 1}`,
+                    ],
+                }),
             ];
         }
     }
@@ -21595,6 +21630,68 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
                 `LDY #${offset}`,
                 ...storeDirect(seq.pointer),
             ];
+        }
+        // Multiply-accumulate on the element itself:
+        // change C idx [C at idx] + [a * b] folds the
+        // element into the multiply's accumulator, captured
+        // through the sequential pointer after the operands
+        // evaluate (pure, so the element is unchanged), and
+        // every exit stores back through the same pointer.
+        // The mirrored plus form is the same sum.
+        if (seq.elementSize === 2) {
+            const value = zpUnwrapExpr(ast.childs[2]);
+            if (value.type === "plus" && value.childs.length === 2
+                && zpIsPureExpr(ast.childs[2])) {
+                const sides = [zpUnwrapExpr(value.childs[0]),
+                    zpUnwrapExpr(value.childs[1])];
+                for (let side = 0; side < 2; side++) {
+                    const at = sides[side];
+                    const mult = sides[1 - side];
+                    if (at.type !== "at" || mult.type !== "mult") continue;
+                    const atAccess = zpSeqArrayAccess(at);
+                    if (atAccess === undefined
+                        || atAccess.seq.pointer !== seq.pointer
+                        || atAccess.offset !== offset
+                        || atAccess.seq.name !== seq.name) continue;
+                    if (zpMultConstant(mult) !== undefined
+                        || zpMultCseStores.has(mult)
+                        || zpMultCseReuses.has(mult)) continue;
+                    const pointer = seq.pointer;
+                    return [
+                        `; zp-registers: change ${seq.name} sequential element at (${pointer})+${offset} multiply-accumulate in place, no 16-bit stack`,
+                        ...compileExprToZpRegister(mult, 0, true, {
+                            init: (acch) => [
+                                `; zp: multiply-accumulate into (${pointer})+${offset}, accumulator starts at the element`,
+                                `LDY #${offset + 1}`,
+                                `LDA (${pointer}),Y`,
+                                `STA ${acch}`,
+                                `LDY #${offset}`,
+                                `LDA (${pointer}),Y`,
+                                "TAY",
+                            ],
+                            storeAcc: (acch) => [
+                                "TYA",
+                                `LDY #${offset}`,
+                                `STA (${pointer}),Y`,
+                                "INY",
+                                `LDA ${acch}`,
+                                `STA (${pointer}),Y`,
+                            ],
+                            storeFinal: (m, mh, acch) => [
+                                "CLC",
+                                "TYA",
+                                `ADC ${m}`,
+                                `LDY #${offset}`,
+                                `STA (${pointer}),Y`,
+                                "INY",
+                                `LDA ${acch}`,
+                                `ADC ${mh}`,
+                                `STA (${pointer}),Y`,
+                            ],
+                        }),
+                    ];
+                }
+            }
         }
         return [
             `; zp-registers: change ${seq.name} sequential element at (${seq.pointer})+${offset}, STA (${seq.pointer}),Y, no 16-bit stack`,

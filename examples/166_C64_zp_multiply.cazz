@@ -26,4 +26,23 @@ print b * n
 print n * b
 print [n band 255] * [m band 15]
 print 37 * 41
+
+; Multiply-accumulate on a sequential element, twice over
+; the same five elements (unrolled group plus remainder).
+'C array [0 0 0 0 0]
+i: 0
+while i < 5 [
+  change C i [C at i] + [[A at i] * [B at i]]
+  inc i
+]
+i: 0
+while i < 5 [
+  change C i [C at i] + [[A at i] * [B at i]]
+  inc i
+]
+i: 0
+while i < 5 [
+  print C at i
+  inc i
+]
 print "DONE"
