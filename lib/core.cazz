@@ -107,12 +107,12 @@
 'and :[ infix priority 60 'logic_a array Word Bool 'logic_b array Word Bool '[ [{logic_a}] __and [{logic_b}] ] ]
 'or :[ infix priority 50 'logic_a array Word Bool 'logic_b array Word Bool '[ [{logic_a}] __or [{logic_b}] ] ]
 
-; ZERO: opt-in array clearing. Array elements are not
+; ZERO-ARRAY: opt-in array clearing. Array elements are not
 ; initialized at creation (whatever the arena held, no
 ; guaranteed value); a program that wants defined elements
-; calls zero explicitly and pays the O(n) loop only then:
+; calls zero-array explicitly and pays the O(n) loop only then:
 ;   'flags array 8191 Byte
-;   zero flags
+;   zero-array flags
 ; Overloads cover the scalar element types and String
 ; (empty string). There is no generic array-of-struct or
 ; nested-array overload, for the same reason as drop: a
@@ -122,8 +122,8 @@
 ; each element with new, which zero-fills missing fields.
 ; Unused, the definitions cost nothing in code size
 ; (dead-code elimination drops unreached functions).
-'zero :['arr array Number 'n arr # 'i 0 while i < n [change arr i 0 inc i]]
-'zero :['arr array Byte 'n arr # 'i 0 while i < n [change arr i 0 !< inc i]]
-'zero :['arr array Bool 'n arr # 'i 0 while i < n [change arr i false inc i]]
-'zero :['arr array Long 'n arr # 'i 0 while i < n [change arr i 0 !l inc i]]
-'zero :['arr array String 'n arr # 'i 0 while i < n [change arr i "" inc i]]
+'zero-array :['arr array Number 'n arr # 'i 0 while i < n [change arr i 0 inc i]]
+'zero-array :['arr array Byte 'n arr # 'i 0 while i < n [change arr i 0 !< inc i]]
+'zero-array :['arr array Bool 'n arr # 'i 0 while i < n [change arr i false inc i]]
+'zero-array :['arr array Long 'n arr # 'i 0 while i < n [change arr i 0 !l inc i]]
+'zero-array :['arr array String 'n arr # 'i 0 while i < n [change arr i "" inc i]]

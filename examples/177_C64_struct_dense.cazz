@@ -153,20 +153,20 @@ p 111
 p big -> f0 p big -> f129 p big -> target p big -> tail !n
 big -> target: 5151 big -> tail: 8
 p big -> target p big -> tail !n
-; zero opt-in from lib/core.cazz: arrays are not initialized
-; at creation, zero clears elements on request (Byte/Bool/
+; zero-array opt-in from lib/core.cazz: arrays are not initialized
+; at creation, zero-array clears elements on request (Byte/Bool/
 ; Long/String overloads probed in a minimal program, see log;
-; several zero calls in this dense zp program hang
+; several zero-array calls in this dense zp program hang
 ; intermittently, a pre-existing layout/IRQ race to chase);
 ; nested arrays zero row by row, a struct element is cleared
 ; by creating a fresh record (new zero-fills missing fields)
-zero nums
+zero-array nums
 p nums at 0 + nums at 2
 'row1 array [7 8]
 'row2 array [9 10]
 'grid array [row1 row2]
-zero row1
-zero row2
+zero-array row1
+zero-array row2
 p row1 at 0 + row2 at 1
 change pts 1 new Point [ ]
 p [pts at 1] -> x

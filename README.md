@@ -294,8 +294,8 @@ compile error. Array elements are not initialized at creation, for
 every element type: an element that was never written holds
 whatever the arena held, with no guaranteed value, so writing
 before reading is the programmer's responsibility. The opt-in
-`zero` word in `lib/core.cazz` clears an array explicitly when
-defined elements are wanted (`zero flags`), for `Byte`, `Bool`,
+`zero-array` word in `lib/core.cazz` clears an array explicitly when
+defined elements are wanted (`zero-array flags`), for `Byte`, `Bool`,
 `Number`, `Long` and `String` elements; nested arrays are zeroed
 row by row, and a struct element is cleared by assigning a fresh
 `new` record, which zero-fills its missing fields.
