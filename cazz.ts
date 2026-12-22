@@ -10940,7 +10940,6 @@ function exit(): never {
     if (hostDiagnostics !== null) {
         throw new CazzilloCompileError(hostDiagnostics);
     }
-    console.trace();
     Deno.exit(1);
 }
 
@@ -32018,14 +32017,9 @@ function checkWordParamDefinition(ast: Token, target: Target) {
     if (target === "sim") return;
     const signature = ast.functionSignature;
     if (signature?.wordParam === undefined) return;
-    const { name, type } = signature.wordParam;
+    const { name } = signature.wordParam;
     logError(ast.loc,
-        `'${ast.txt}' is not a macro: parameter '${name}' has type ${humanReadableType(type)}, `
-        + `but the definition does not return a quoted block (Word / array Word), `
-        + `so it is an ordinary function and Word has no runtime representation on ${target}. `
-        + `Make it a macro by returning a quoted block '[ ... ], `
-        + `give '${name}' a runtime type (Number, Byte, Long, String, array of those) for a ${target} function, `
-        + `or run it in the simulator, where Word parameters are allowed`);
+        `'${ast.txt}', parameter '${name}': Word and array Word parameters are only for macros`);
     exit();
 }
 

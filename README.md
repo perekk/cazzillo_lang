@@ -80,14 +80,8 @@ log
 A parameter can also capture code: `'x Word Number` captures one
 expression of type Number, `'arr array Word any` a quoted block of
 expressions of any type (`any` is only this capture wildcard, not a
-runtime type). What makes such a definition a macro is the return: a
-macro returns a quoted block (`'[ ... ]`, type Word / array Word),
-which is spliced at the call site. A definition with a Word parameter
-that does not return a quoted block is an ordinary function whose
-parameter has no runtime representation — it runs in the simulator
-only, and compiling it for a real target is an error naming the
-function and parameter. For a target function, give the parameter a
-runtime type (Number, Byte, Long, String, an array of those).
+runtime type). Word and array Word parameters are only for macros:
+a macro returns a quoted block (`'[ ... ]`), spliced at the call site.
 
 A word can even be declared postfix:
 
