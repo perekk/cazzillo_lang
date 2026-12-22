@@ -154,12 +154,10 @@ p big -> f0 p big -> f129 p big -> target p big -> tail !n
 big -> target: 5151 big -> tail: 8
 p big -> target p big -> tail !n
 ; zero-array opt-in from lib/core.cazz: arrays are not initialized
-; at creation, zero-array clears elements on request (Byte/Bool/
-; Long/String overloads probed in a minimal program, see log;
-; several zero-array calls in this dense zp program hang
-; intermittently, a pre-existing layout/IRQ race to chase);
-; nested arrays zero row by row, a struct element is cleared
-; by creating a fresh record (new zero-fills missing fields)
+; at creation, zero-array clears elements on request, every
+; overload together in this dense program; nested arrays zero
+; row by row, a struct element is cleared by creating a fresh
+; record (new zero-fills missing fields)
 zero-array nums
 p nums at 0 + nums at 2
 'row1 array [7 8]
@@ -168,6 +166,17 @@ p nums at 0 + nums at 2
 zero-array row1
 zero-array row2
 p row1 at 0 + row2 at 1
+'zb array [1 !< 2 !< 3 !<]
+'zbool array [true false true]
+'zlong array [5 !l 6 !l]
+'zstr array ["A" "B"]
+zero-array zb
+zero-array zbool
+zero-array zlong
+zero-array zstr
+p zb at 1 !n p zbool at 0 !n
+prin zlong at 1 prin " "
+prin "[" prin zstr at 0 print "]"
 change pts 1 new Point [ ]
 p [pts at 1] -> x
 prin "[" prin [pts at 1] -> label print "]"
