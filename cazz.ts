@@ -16855,6 +16855,23 @@ function zpStructArrayVariable(ast: Token):
     return { address, elementType, defToken: varDef.token };
 }
 
+// An array variable whose elements are pairs (strings or
+// nested arrays, four bytes each): element access loads the
+// address+length pair straight into two registers.
+function zpPairArrayVariable(ast: Token):
+    { address: number, elementType: ValueType, defToken: Token } | undefined {
+    if (ast.type !== "word" || ast.childs.length !== 0) return undefined;
+    const varDef = getWordDefinition(ast.context, ast.txt);
+    if (varDef === undefined || varDef.type !== "value") return undefined;
+    const internalType = varDef.internalType;
+    if (typeof internalType === "string" || internalType[0] !== "array") return undefined;
+    const elementType = internalType[1];
+    if (!zpIsPairType(elementType)) return undefined;
+    const redirect = zpInlineRedirectFor(ast);
+    const address = redirect?.kind === "var" ? redirect.def.address : varDef.address;
+    return { address, elementType, defToken: varDef.token };
+}
+
 // String and array values are address+length pairs. The fixed
 // slot layout is the same for both: data address at address,
 // address+1, length at address+2, address+3 (the classic stack
@@ -20875,6 +20892,51 @@ function zpPairExprRegistersNeeded(ast: Token): number | undefined {
         const base = zpStructExprRegistersNeeded(ast.childs[0]);
         return base === undefined ? undefined : Math.max(2, base);
     }
+    if (ast.type === "array" && ast.childs.length === 1
+        && ast.childs[0].type === "array_block"
+        && Array.isArray(ast.out) && ast.out[0] === "array") {
+        // Array literal: elements evaluate one at a time at
+        // the destination register into the heap block, like
+        // record fields; the pair is address + literal length.
+        const elementType = ast.out[1];
+        let needed = 2;
+        for (const element of ast.childs[0].childs) {
+            const elementNeeded = zpRecordFieldRegistersNeeded(elementType, element);
+            if (elementNeeded === undefined) return undefined;
+            needed = Math.max(needed, elementNeeded);
+        }
+        return needed;
+    }
+    if (ast.type === "array" && ast.childs.length === 2
+        && Array.isArray(ast.out) && ast.out[0] === "array") {
+        // Sized array: count into the length register, heap
+        // address into the address register, HEAPTOP advanced
+        // by count * element size (a shift: every element
+        // size here is a power of two).
+        const count = zpExprRegistersNeeded(ast.childs[0]);
+        return count === undefined ? undefined : Math.max(2, count);
+    }
+    if (ast.type === "at" && ast.childs.length === 2) {
+        const array = zpPairArrayVariable(ast.childs[0]);
+        if (array === undefined || ast.out === undefined
+            || !areTypesEqual(array.elementType, ast.out)) return undefined;
+        const index = zpExprRegistersNeeded(ast.childs[1]);
+        return index === undefined ? undefined : Math.max(2, index);
+    }
+    if (ast.type === "cast_string" && ast.childs.length === 1) {
+        const child = ast.childs[0];
+        if (child.out === "string") return zpPairExprRegistersNeeded(child);
+        const needed = child.out === "long"
+            ? zpLongRegistersNeeded(child)
+            : zpExprRegistersNeeded(child);
+        return needed === undefined ? undefined : Math.max(2, needed);
+    }
+    if (ast.type === "str_join" && ast.childs.length === 2) {
+        const left = zpPairExprRegistersNeeded(ast.childs[0]);
+        const right = zpPairExprRegistersNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, 2 + right);
+    }
     const call = zpFunctionCall(ast);
     if (call !== undefined && call.resultIsPair) {
         return zpCallRegistersNeeded(ast, call);
@@ -22265,6 +22327,120 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
             "INY", "LDA (TOS),Y", `STA R${reg + 1}+1`,
         ];
     }
+    if (ast.type === "array" && ast.childs.length === 1
+        && ast.childs[0].type === "array_block"
+        && Array.isArray(ast.out) && ast.out[0] === "array") {
+        return compileArrayLiteralZpRegisters(ast, reg);
+    }
+    if (ast.type === "array" && ast.childs.length === 2
+        && Array.isArray(ast.out) && ast.out[0] === "array") {
+        // Sized array allocation in registers: count into
+        // R<reg+1> (the length), HEAPTOP into R<reg> (the
+        // address), HEAPTOP advanced by count * element size
+        // through TOS so the length register survives. The
+        // allocation amount mirrors the classic path exactly,
+        // including its struct element accounting.
+        const elementType = getReturnTypeOfAWord(ast.childs[1]);
+        const elementSize = sizeOfValueType(ast.context!, elementType, "c64");
+        const shifts = Math.log2(elementSize);
+        return [
+            `; zp: array of ${humanReadableType(elementType)} allocation into R${reg}/R${reg + 1}`,
+            ...compileExprToZpRegister(ast.childs[0], reg + 1),
+            "LDA HEAPTOP", `STA R${reg}`,
+            "LDA HEAPTOP+1", `STA R${reg}+1`,
+            `LDA R${reg + 1}`, "STA TOS",
+            `LDA R${reg + 1}+1`, "STA TOS+1",
+            ...Array.from({ length: shifts }, () => ["ASL TOS", "ROL TOS+1"]).flat(),
+            "CLC",
+            `LDA R${reg}`, "ADC TOS", "STA HEAPTOP",
+            `LDA R${reg}+1`, "ADC TOS+1", "STA HEAPTOP+1",
+        ];
+    }
+    if (ast.type === "at" && ast.childs.length === 2) {
+        const array = zpPairArrayVariable(ast.childs[0])!;
+        return [
+            `; zp: ${ast.childs[0].txt} pair element into R${reg}/R${reg + 1}`,
+            ...compileExprToZpRegister(ast.childs[1], reg),
+            ...zpScaleIndexAsm(reg, 4),
+            ...zpElementPointerAsm(reg, array.address),
+            "LDY #0",
+            "LDA (TOS),Y", `STA R${reg}`,
+            "INY", "LDA (TOS),Y", `STA R${reg}+1`,
+            "INY", "LDA (TOS),Y", `STA R${reg + 1}`,
+            "INY", "LDA (TOS),Y", `STA R${reg + 1}+1`,
+        ];
+    }
+    if (ast.type === "cast_string" && ast.childs.length === 1) {
+        const child = ast.childs[0];
+        if (child.out === "string") {
+            return compilePairExprToZpRegisters(child, reg);
+        }
+        // !str through the register entry of the conversion
+        // routine; the pair it pushes pops straight into
+        // R<reg>/R<reg+1>.
+        const entry = child.out === "long" ? "NUM2STR32_REG"
+            : child.out === "bool" ? "BOOL2STR_REG" : "NUM2STR_REG";
+        const setup = child.out === "long"
+            ? [...compileLongExpr(child, reg),
+                `LDA R${reg}`, "STA LONGVAL32",
+                `LDA R${reg}+1`, "STA LONGVAL32+1",
+                `LDA R${reg + 1}`, "STA LONGVAL32+2",
+                `LDA R${reg + 1}+1`, "STA LONGVAL32+3"]
+            : [...compileExprToZpRegister(child, reg),
+                `LDA R${reg}`, "STA STACKACCESS",
+                `LDA R${reg}+1`, "STA STACKACCESS+1"];
+        return [
+            `; zp: !str conversion into R${reg}/R${reg + 1} via ${entry}`,
+            ...setup,
+            `JSR ${entry}`,
+            "JSR POP16",
+            "LDA STACKACCESS", `STA R${reg}`,
+            "LDA STACKACCESS+1", `STA R${reg}+1`,
+            "JSR POP16",
+            "LDA STACKACCESS", `STA R${reg + 1}`,
+            "LDA STACKACCESS+1", `STA R${reg + 1}+1`,
+        ];
+    }
+    if (ast.type === "str_join" && ast.childs.length === 2) {
+        // String join in registers: left pair in
+        // R<reg>/R<reg+1>, right pair above it, both copied
+        // to the heap top through COPYMEM2 (AUX source,
+        // STACKACCESS destination, LEN count), HEAPTOP
+        // advanced past the joined string, pair returned in
+        // R<reg>/R<reg+1>. The destination waits on the
+        // hardware stack across the copies.
+        return [
+            `; zp: string join into R${reg}/R${reg + 1}`,
+            ...compilePairExprToZpRegisters(ast.childs[0], reg),
+            ...compilePairExprToZpRegisters(ast.childs[1], reg + 2),
+            "LDA HEAPTOP", "PHA",
+            "LDA HEAPTOP+1", "PHA",
+            `LDA R${reg}`, "STA AUX",
+            `LDA R${reg}+1`, "STA AUX+1",
+            "LDA HEAPTOP", "STA STACKACCESS",
+            "LDA HEAPTOP+1", "STA STACKACCESS+1",
+            `LDA R${reg + 1}`, "STA LEN",
+            `LDA R${reg + 1}+1`, "STA LEN+1",
+            "JSR COPYMEM2",
+            `LDA R${reg + 2}`, "STA AUX",
+            `LDA R${reg + 2}+1`, "STA AUX+1",
+            "PLA", "STA TOS+1", "PLA", "STA TOS",
+            "CLC",
+            "LDA TOS", `ADC R${reg + 1}`, "STA STACKACCESS",
+            "LDA TOS+1", `ADC R${reg + 1}+1`, "STA STACKACCESS+1",
+            `LDA R${reg + 3}`, "STA LEN",
+            `LDA R${reg + 3}+1`, "STA LEN+1",
+            "LDA TOS", "PHA", "LDA TOS+1", "PHA",
+            "JSR COPYMEM2",
+            "CLC",
+            `LDA R${reg + 1}`, `ADC R${reg + 3}`, `STA R${reg + 1}`,
+            `LDA R${reg + 1}+1`, `ADC R${reg + 3}+1`, `STA R${reg + 1}+1`,
+            "PLA", `STA R${reg}+1`, "PLA", `STA R${reg}`,
+            "CLC",
+            `LDA R${reg}`, `ADC R${reg + 1}`, "STA HEAPTOP",
+            `LDA R${reg}+1`, `ADC R${reg + 1}+1`, "STA HEAPTOP+1",
+        ];
+    }
     const call = zpFunctionCall(ast);
     if (call !== undefined && call.resultIsPair) {
         return compileZpCall(ast, call, reg);
@@ -22272,6 +22448,65 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
     // Unreachable when zpPairExprRegistersNeeded accepted the
     // expression; keep a loud marker instead of silent bad code.
     return [`; zp: unsupported pair expression ${ast.txt}`];
+}
+
+// Array literal in registers, mirroring the classic heap
+// layout: HEAPADD cursor over a block reserved by advancing
+// HEAPTOP before any element evaluates, elements in source
+// order at R<reg> itself (the base waits on the hardware
+// stack), HEAPADD saved/restored around each element, pair
+// returned as address in R<reg>, literal length in R<reg+1>.
+function compileArrayLiteralZpRegisters(ast: Token, reg: number): Assembly {
+    const elementType = (ast.out as ArrayType)[1];
+    const elements = ast.childs[0].childs;
+    const elementSize = sizeOfValueType(ast.context!, elementType, "c64", true, 1);
+    const arraySize = elements.length * elementSize;
+    const asm: Assembly = [
+        `; zp: array literal of ${elements.length} ${humanReadableType(elementType)} into R${reg}/R${reg + 1}`,
+        "LDA HEAPTOP", "STA HEAPADD", `STA R${reg}`, "CLC",
+        `ADC #<${arraySize}`, "STA HEAPTOP",
+        "LDA HEAPTOP + 1", "STA HEAPADD + 1", `STA R${reg}+1`,
+        `ADC #>${arraySize}`, "STA HEAPTOP + 1",
+        `LDA R${reg}`, "PHA", `LDA R${reg}+1`, "PHA",
+    ];
+    for (const element of elements) {
+        asm.push(
+            "LDA HEAPADD", "PHA", "LDA HEAPADD + 1", "PHA",
+        );
+        if (zpIsPairType(elementType)) {
+            asm.push(...compilePairExprToZpRegisters(element, reg));
+        } else if (zpIsStructType(elementType)) {
+            asm.push(...compileStructExprToZpRegister(element, reg));
+        } else if (elementType === "long") {
+            asm.push(...compileLongExpr(element, reg));
+        } else {
+            asm.push(...compileExprToZpRegister(element, reg));
+        }
+        asm.push("PLA", "STA HEAPADD + 1", "PLA", "STA HEAPADD", "LDY #0");
+        const bytes = elementSize === 1 ? [`R${reg}`]
+            : elementSize === 2 ? [`R${reg}`, `R${reg}+1`]
+            : [`R${reg}`, `R${reg}+1`, `R${reg + 1}`, `R${reg + 1}+1`];
+        bytes.forEach((byte, i) => {
+            if (i > 0) asm.push("INY");
+            asm.push(`LDA ${byte}`, "STA (HEAPADD),Y");
+        });
+        if (elementSize === 1) {
+            const done = `zp_array_cursor_${zpLabelIndex++}`;
+            asm.push("INC HEAPADD", `BNE ${done}`,
+                "INC HEAPADD+1", `${done}:`);
+        } else {
+            asm.push(
+                "LDA HEAPADD", "CLC", `ADC #${elementSize}`, "STA HEAPADD",
+                "LDA HEAPADD + 1", "ADC #0", "STA HEAPADD + 1",
+            );
+        }
+    }
+    asm.push(
+        "PLA", `STA R${reg}+1`, "PLA", `STA R${reg}`,
+        `LDA #<${elements.length}`, `STA R${reg + 1}`,
+        `LDA #>${elements.length}`, `STA R${reg + 1}+1`,
+    );
+    return asm;
 }
 
 // needHigh=false means the consumer only reads the low byte of

@@ -229,6 +229,8 @@
 ; "Y" or "N" built on the heap; HEAPTOP advances by 1.
 'BOOL2STR :[ naked asm [
     "JSR POP16"
+    ; Register entry: STACKACCESS preset from R0.
+    "BOOL2STR_REG:"
     "LDA STACKACCESS"
     "BNE B2S_true"
     "LDA #78 ; 'N'"
@@ -261,6 +263,8 @@
 ; COPYMEM2; HEAPTOP advances past the digits.
 'NUM2STR :[ naked asm [
     "JSR POP16"
+    ; Register entry: STACKACCESS preset from R0.
+    "NUM2STR_REG:"
     "LDY #0"
     "JSR BINBCD16"
     "LDA BCD+2"
@@ -953,6 +957,8 @@
     "STA LONGVAL32 + 2"
     "LDA STACKACCESS + 1"
     "STA LONGVAL32 + 3"
+    ; Register entry: LONGVAL32 preset from R0/R1.
+    "NUM2STR32_REG:"
     "LDY #0"
     "JSR BINBCD32"
     "LDA BCD32+4"
