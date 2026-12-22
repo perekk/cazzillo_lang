@@ -1,0 +1,160 @@
+; Dense struct correctness: one file on purpose, many struct
+; operations together. A struct value is the address of its
+; heap record, so assignment, parameters and nested/array
+; fields share the record. Creation takes named fields in any
+; order and zero-fills missing ones of every size class.
+; Whole print shows fields in declaration order, array and
+; nested fields as [...]. Identical output classic,
+; --zp-registers and simulator; subsumes examples 25/26/27/
+; 28/56, which stay as documentation outside the suite.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/177_C64_struct_dense.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/177_C64_struct_dense.cazz --zp-registers
+; Sim:     deno run --allow-all cazz.ts sim examples/177_C64_struct_dense.cazz --quiet
+include "lib/c64.cazz"
+
+struct Coord [ 'x Number 'y Number ]
+struct Point [ 'label String 'x Number 'y Number ]
+struct Couple [ 'p1 Point 'p2 Point ]
+; mixed sizes scrambled pin the packed offsets: Byte, String,
+; Long, nested struct, array, Bool, Number
+struct Bag [
+  'tag Byte 'name String 'big Long 'inner Coord
+  'items array Number 'ok Bool 'n Number
+]
+struct L3 [ 'v Number ]
+struct L2 [ 'inner L3 'n Number ]
+struct L1 [ 'inner L2 'n Number ]
+struct Empty [ ]
+struct Cell [ 'index Byte 'x Number 'y Number 'z Number 'txt String ]
+; 130 Number fields: target at offset 260, tail at 262, past
+; the 6502 indirect-index range
+struct Big [
+  'f0 Number 'f1 Number 'f2 Number 'f3 Number 'f4 Number 'f5 Number 'f6 Number 'f7 Number 'f8 Number 'f9 Number 'f10 Number 'f11 Number 'f12 Number 'f13 Number 'f14 Number 'f15 Number 'f16 Number 'f17 Number 'f18 Number 'f19 Number 'f20 Number 'f21 Number 'f22 Number 'f23 Number 'f24 Number 'f25 Number
+  'f26 Number 'f27 Number 'f28 Number 'f29 Number 'f30 Number 'f31 Number 'f32 Number 'f33 Number 'f34 Number 'f35 Number 'f36 Number 'f37 Number 'f38 Number 'f39 Number 'f40 Number 'f41 Number 'f42 Number 'f43 Number 'f44 Number 'f45 Number 'f46 Number 'f47 Number 'f48 Number 'f49 Number 'f50 Number 'f51 Number
+  'f52 Number 'f53 Number 'f54 Number 'f55 Number 'f56 Number 'f57 Number 'f58 Number 'f59 Number 'f60 Number 'f61 Number 'f62 Number 'f63 Number 'f64 Number 'f65 Number 'f66 Number 'f67 Number 'f68 Number 'f69 Number 'f70 Number 'f71 Number 'f72 Number 'f73 Number 'f74 Number 'f75 Number 'f76 Number 'f77 Number
+  'f78 Number 'f79 Number 'f80 Number 'f81 Number 'f82 Number 'f83 Number 'f84 Number 'f85 Number 'f86 Number 'f87 Number 'f88 Number 'f89 Number 'f90 Number 'f91 Number 'f92 Number 'f93 Number 'f94 Number 'f95 Number 'f96 Number 'f97 Number 'f98 Number 'f99 Number 'f100 Number 'f101 Number 'f102 Number 'f103 Number
+  'f104 Number 'f105 Number 'f106 Number 'f107 Number 'f108 Number 'f109 Number 'f110 Number 'f111 Number 'f112 Number 'f113 Number 'f114 Number 'f115 Number 'f116 Number 'f117 Number 'f118 Number 'f119 Number 'f120 Number 'f121 Number 'f122 Number 'f123 Number 'f124 Number 'f125 Number 'f126 Number 'f127 Number 'f128 Number 'f129 Number
+  'target Number 'tail Byte
+]
+'p :['v Number prin v prin " "]
+
+; labelled point, scrambled creation, whole print (25);
+; accessor and parameter mutation incl. String field (26)
+'pt1 new Point [ 'y 2 'label "POINT 1" 'x 1 ]
+prin pt1 print ""
+'show :['q Point
+  prin q -> label prin "<" prin q -> x prin "," prin q -> y print ">"
+]
+'reset :['q Point q -> x: 0 q -> y: 0 q -> label: "ZEROED"]
+show pt1
+pt1 -> label: "CHANGED!" pt1 -> x: 69 pt1 -> y: 420
+show pt1
+reset pt1
+show pt1
+; struct returned from a function; assignment shares record
+'make_point :['xx Number 'yy Number
+  new Point [ 'label "POINT 2" 'x xx * 2 'y yy * 3 ]
+]
+'pt2 make_point 1 2
+prin pt2 print ""
+'pt3 pt2
+pt3 -> x: 55
+p pt2 -> x
+print pt3 -> label
+; couple: nested existing records, alias visible, whole
+; print of nested fields, chained read (26)
+'couple new Couple [ 'p2 pt2 'p1 pt1 ]
+pt2 -> y: 66
+p couple -> p2 -> y
+prin couple -> p2 prin " "
+p [couple -> p1] -> x
+prin couple print ""
+; mixed bag: inline nested struct (27), array field aliasing
+; nums, scrambled creation, every field read
+'nums array [10 20 30]
+'bag new Bag [
+  'n 5 'inner new Coord [ 'y 20 'x 10 ] 'name "LOC"
+  'tag 3 !< 'big 3000000000 !l 'items nums 'ok true
+]
+p bag -> inner -> x p bag -> inner -> y p bag -> n
+prin bag -> name prin " "
+p bag -> tag !n p bag -> ok !n
+prin bag -> big prin " "
+print [bag -> items] at 1
+; write every field class; array field writes alias nums
+bag -> tag: 200 bag -> ok: false bag -> name: "BAG" bag -> n: 42
+bag -> big: bag -> big + 1
+[bag -> inner] -> x: 11
+change [bag -> items] 1 99
+p nums at 1
+change nums 2 77
+p [bag -> items] at 2
+p bag -> inner -> x
+print bag -> name
+; whole print incl. array/nested fields, then a sentinel
+; that only prints right with no stack residue left
+print bag
+p 777
+print bag -> n
+; partial creation zero-fills Byte/String/Long/Bool; zero
+; nested/array fields assigned and read; 3-level nesting
+'bare new Bag [ 'n 9 ]
+p bare -> tag !n
+prin "[" prin bare -> name prin "] "
+prin bare -> big prin " "
+p bare -> ok !n p bare -> n
+'home new Coord [ 'x 8 'y 9 ]
+bare -> inner: home bare -> items: nums
+p bare -> inner -> y
+home -> y: 10
+p bare -> inner -> y
+p [bare -> items] at 0
+'deep new L1 [ 'n 1 'inner new L2 [ 'n 2 'inner new L3 [ 'v 3 ] ] ]
+p deep -> n p deep -> inner -> n p deep -> inner -> inner -> v
+[[deep -> inner] -> inner] -> v: 33
+print deep -> inner -> inner -> v
+; array of structs returned/passed/printed (28), in-place
+; element write, foreach sum
+'init_points :['count Number
+  'points array count Point
+  'i 0
+  while i < count [
+    change points i new Point [ 'label "POINT" 'x i * i 'y i * 2 ]
+    inc i
+  ]
+  points
+]
+'print_points :['arr array Point 'count Number
+  'i 0
+  while i < count [prin arr at i prin " !" inc i]
+  print ""
+]
+'pts init_points 3
+print_points pts 3
+[pts at 2] -> x: 99
+'idx 2
+p [pts at idx] -> x p [pts at 0] -> y
+'sum 0
+foreach pts 'i' 'v' [sum: sum + v -> x]
+print sum
+; big array of structs, omitted byte field, built string (56)
+'cells array 200 Cell
+'i 0
+while i < 200 [
+  change cells i new Cell [
+    'txt "ITER. " . i !str 'y i * 2 'z i * 3 'x i
+  ]
+  inc i
+]
+prin cells at 199 prin " "
+p [cells at 0] -> index !n
+print [cells at 57] -> txt
+; empty struct prints nothing; offsets past 255 read/write
+'empty new Empty [ ]
+prin "E[" prin empty prin "] "
+p 111
+'big new Big [ 'f0 111 'f129 222 'target 4242 'tail 7 !< ]
+p big -> f0 p big -> f129 p big -> target p big -> tail !n
+big -> target: 5151 big -> tail: 8
+p big -> target p big -> tail !n
+print "DONE"
