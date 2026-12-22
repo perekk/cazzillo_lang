@@ -12097,7 +12097,15 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
                 const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
                 const tokens = tokenizer(declareCode, token.loc.filename, vocabulary);
                 tokens.forEach(t => t.loc = token.loc);
-                let definition = groupSequence(token.loc.filename, tokens, vocabulary);
+                // Group the default declaration in a child of the
+                // parameter's context: a default that names a user
+                // type ('arr array 0 Point) must resolve that type
+                // where the parameter was declared, or any macro
+                // in the function body fails with unknown word
+                // 'Point'. The child context keeps the synthetic
+                // definition out of the parameter's own context.
+                let definition = groupSequence(token.loc.filename, tokens, vocabulary,
+                    token.context ? createNewContext(token.context) : undefined);
                 groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
                 definition.childs[0].context = token.context;
                 defaultDefinition = definition.childs[0];
