@@ -79,4 +79,12 @@ i: 0
 while i < 1000 [
   inc i
 ]
-print [code + i]
+; byte counter against a small literal bound
+'bc 0 !<
+'bsum 0
+while bc < 4 [
+  bsum: bsum + bc
+  inc bc
+]
+print [code + i + bsum]
+

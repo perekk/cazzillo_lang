@@ -18087,6 +18087,19 @@ function zpMaskAsm(reg: number, shift: number): Assembly {
 
 // A byte-typed sub-expression: its register result is a byte in
 // the low half, zero-extended. Blocks are transparent.
+// A comparison is a byte comparison when both sides are
+// byte expressions, or one side is and the other is a
+// literal that fits in a byte (the while c < 4 loop guard
+// with a Byte counter): no high byte is ever compared.
+function zpByteCompareOperands(left: Token, right: Token): boolean {
+    const smallLiteral = (token: Token): boolean => {
+        const literal = zpConstantLiteral(token);
+        return literal !== undefined && literal >= 0 && literal <= 255;
+    };
+    return (zpIsByteExpr(left) && (zpIsByteExpr(right) || smallLiteral(right)))
+        || (zpIsByteExpr(right) && smallLiteral(left));
+}
+
 function zpIsByteExpr(ast: Token): boolean {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) return zpIsByteExpr(ast.childs[0]);
     return ast.out === "byte";
@@ -21704,7 +21717,7 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
                 ...zpLongCompareToBoolAsm(reg, ast.type, zpLongRegBytes(reg + 2)),
             ];
         }
-        const byteOperands = zpIsByteExpr(ast.childs[0]) && zpIsByteExpr(ast.childs[1]);
+        const byteOperands = zpByteCompareOperands(ast.childs[0], ast.childs[1]);
         const direct = zpDirectScalar(ast.childs[1]);
         if (direct !== undefined) {
             return [
@@ -25854,7 +25867,7 @@ function compileZpBoolBranch(condition: Token, body: string, end: string, fallth
                         zpLongRegBytes(0), zpLongRegBytes(2), fallthrough),
                 ];
             }
-            const byteOperands = zpIsByteExpr(condition.childs[0]) && zpIsByteExpr(condition.childs[1]);
+            const byteOperands = zpByteCompareOperands(condition.childs[0], condition.childs[1]);
             // A plain variable on the left compares straight
             // from its slot when the right side is also a direct
             // operand: both reads are side-effect free, so the
