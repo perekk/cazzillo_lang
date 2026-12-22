@@ -274,6 +274,27 @@ struct Point [
 print pt1
 ```
 
+A struct value is the address of its heap record, so assignment,
+parameters, returns and nested or array fields all share the
+record: writing a field through one alias is visible through the
+others. Fields may be `Byte`, `Bool`, `Number`, `Long`, `String`,
+an array type or another struct; a field type must be defined
+before the struct that uses it, so recursive struct types are not
+supported, and a duplicate field name is an error. Creation takes
+the fields in any order and zero-fills the missing ones. Field
+access is `pt1 -> x` and `pt1 -> x: 3`; through a nested struct or
+an array element the bracket form writes: `[bag -> inner] -> x: 3`,
+`[pts at i] -> x: 3`. Printing a whole struct shows the fields in
+declaration order, with array and nested struct fields shown as
+`[...]`. There is no structural equality: comparing two structs
+with `=` is a compile error. Example
+`177_C64_struct_dense.cazz` exercises all of this in one file.
+Two limits to know: array elements are not initialized at creation
+(an unfilled element of an array of structs holds whatever the
+arena held, for every element type), and an empty struct has a
+zero-size record, so distinct empty structs share an address with
+each other and with the next allocation.
+
 And macros let the language grow new syntax. This defines a postfix `++`
 word, in Cazzillo itself:
 
