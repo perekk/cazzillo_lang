@@ -24,7 +24,6 @@ struct Bag [
 struct L3 [ 'v Number ]
 struct L2 [ 'inner L3 'n Number ]
 struct L1 [ 'inner L2 'n Number ]
-struct Empty [ ]
 struct Cell [ 'index Byte 'x Number 'y Number 'z Number 'txt String ]
 ; 130 Number fields: target at offset 260, tail at 262, past
 ; the 6502 indirect-index range
@@ -149,9 +148,7 @@ while i < 200 [
 prin cells at 199 prin " "
 p [cells at 0] -> index !n
 print [cells at 57] -> txt
-; empty struct prints nothing; offsets past 255 read/write
-'empty new Empty [ ]
-prin "E[" prin empty prin "] "
+; offsets past 255 read/write
 p 111
 'big new Big [ 'f0 111 'f129 222 'target 4242 'tail 7 !< ]
 p big -> f0 p big -> f129 p big -> target p big -> tail !n

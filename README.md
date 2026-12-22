@@ -289,11 +289,11 @@ declaration order, with array and nested struct fields shown as
 `[...]`. There is no structural equality: comparing two structs
 with `=` is a compile error. Example
 `177_C64_struct_dense.cazz` exercises all of this in one file.
-Two limits to know: array elements are not initialized at creation
-(an unfilled element of an array of structs holds whatever the
-arena held, for every element type), and an empty struct has a
-zero-size record, so distinct empty structs share an address with
-each other and with the next allocation.
+A struct must declare at least one field: an empty struct is a
+compile error. Array elements are not initialized at creation, for
+every element type: an element that was never written holds
+whatever the arena held, with no guaranteed value, so writing
+before reading is the programmer's responsibility.
 
 And macros let the language grow new syntax. This defines a postfix `++`
 word, in Cazzillo itself:

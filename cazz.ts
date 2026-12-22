@@ -14254,6 +14254,11 @@ function setStructDefinition(token: Token) {
         }
     }
 
+    if (elements.length === 0) {
+        logError(block.loc, `struct '${name}' must declare at least one field: empty structs are not supported`);
+        exit();
+    }
+
     const structDef: VarDefinitionStruct = {
         type: "struct",
         global: token.context.parent === undefined,
