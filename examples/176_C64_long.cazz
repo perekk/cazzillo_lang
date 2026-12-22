@@ -150,6 +150,8 @@ p crc
 change grp 0 [carry2 + sum2 / 10000] !n
 carry2: sum2 % 10000
 prin grp at 0 prin " " prin carry2 prin " "
+'j2 560
+prin sum2 % [j2 * 2 - 1] prin " " prin sum2 / [j2 * 2 - 1] prin " "
 ; profile returns Long milliseconds (value not asserted);
 ; time reads all three jiffy bytes, past the old wrap
 'ms profile [

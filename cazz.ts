@@ -18237,9 +18237,13 @@ function zpMultCseAnalyseBlock(statements: Token[]): ZpMultCsePlan | undefined {
 // as multiplication CSE, shared through zpMultCseScan; unlike
 // it, every pair in the block gets a plan, because divmod
 // pairs naturally come in runs (a multiword division is a
-// sequence of them). Candidates are number div/mod with a
-// scalar dividend and a scalar or literal divisor, excluding
-// power-of-two divisors, which already lower to shift/mask.
+// sequence of them). Candidates are number/long div/mod with
+// a scalar dividend and a scalar, literal or pure-arithmetic
+// divisor (the Pi shape x % [j * 2 - 1] then x / [j * 2 - 1]),
+// excluding power-of-two divisors, which already lower to
+// shift/mask. A pure divisor keys structurally and contributes
+// the ranges of the scalar variables it reads, so the shared
+// invalidation scan still ends the plan when one is written.
 // A reuse must be the opposite operation on the same operands:
 // an identical div after a div still divides, it would load
 // the remainder otherwise.
@@ -18271,14 +18275,53 @@ function zpDivModCseKey(ast: Token): { key: string, ranges: ZpMultCseRange[] } |
         };
     }
     const divisor = zpUnwrapExpr(ast.childs[1]);
-    if (divisor.type !== "word" || zpIsXIndex(divisor)) return undefined;
-    const divisorVar = zpWideScalarVariable(divisor);
-    if (divisorVar === undefined) return undefined;
-    ranges.push(divisorVar);
+    if (divisor.type === "word" && !zpIsXIndex(divisor)) {
+        const divisorVar = zpWideScalarVariable(divisor);
+        if (divisorVar === undefined) return undefined;
+        ranges.push(divisorVar);
+        return {
+            key: `${dividendVar.address}:${dividendVar.size}/${divisorVar.address}:${divisorVar.size}`,
+            ranges,
+        };
+    }
+    const pure = zpDivModCsePureKey(divisor, ranges);
+    if (pure === undefined) return undefined;
     return {
-        key: `${dividendVar.address}:${dividendVar.size}/${divisorVar.address}:${divisorVar.size}`,
+        key: `${dividendVar.address}:${dividendVar.size}/(${pure})`,
         ranges,
     };
+}
+
+// Structural key for a pure arithmetic divisor expression:
+// literals, scalar variables (recorded in ranges for
+// invalidation) and arithmetic/bitwise operators over them.
+// Anything with a call, a memory read or a side effect has no
+// key, so the pair simply divides twice as before.
+function zpDivModCsePureKey(ast: Token, ranges: ZpMultCseRange[]): string | undefined {
+    const node = zpUnwrapExpr(ast);
+    if (node.type === "literal") return `#${node.txt}:${node.out}`;
+    if (node.type === "word") {
+        if (node.childs.length > 0 || zpIsXIndex(node)) return undefined;
+        const variable = zpWideScalarVariable(node);
+        if (variable === undefined) return undefined;
+        ranges.push(variable);
+        return `@${variable.address}:${variable.size}`;
+    }
+    const binary = ["plus", "minus", "mult", "div", "mod",
+        "band", "bor", "bxor", "shl", "shr"];
+    if (binary.includes(node.type) && node.childs.length === 2) {
+        const left = zpDivModCsePureKey(node.childs[0], ranges);
+        const right = zpDivModCsePureKey(node.childs[1], ranges);
+        if (left === undefined || right === undefined) return undefined;
+        return `${node.type}:${node.out}(${left},${right})`;
+    }
+    if ((node.type === "bnot" || node.type === "not")
+        && node.childs.length === 1) {
+        const child = zpDivModCsePureKey(node.childs[0], ranges);
+        return child === undefined ? undefined
+            : `${node.type}:${node.out}(${child})`;
+    }
+    return undefined;
 }
 
 function zpDivModCseFindCandidates(ast: Token, out: Token[]): void {
