@@ -4096,86 +4096,116 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
     exit();
 }
 
-function simPrintTopOfStack(simEnv: SimEnvironment, type: ValueType, newLine: boolean) {
+// Recursive print formatting, shared semantics on every
+// target: modes 0/1 compact on one line (prin, with or
+// without struct labels), modes 2/3 vertical (print, with
+// or without labels, final newline). Scalars and arrays of
+// scalars are identical in every mode except the final
+// newline; a struct is [x 1 y 2] compact and labelled
+// field lines vertical; an array of structs is
+// [[x 1 y 2] [x 3 y 4]] compact and blank-line separated
+// blocks vertical; nested structs and array fields indent
+// by two spaces per level. Strings print raw, Bool as Y/N,
+// exactly as the scalar print always did.
+type PrintRep =
+    | { kind: "scalar", value: number }
+    | { kind: "pair", addr: number, len: number }
+    | { kind: "record", addr: number };
 
-    let toPrint = "";
-    switch (type) {
-        case "number":
-        case "byte":
-        case "long":
-        case "addr":
-            toPrint = String(stackPop(simEnv));
-            break;
-        case "string":
-            const addr = stackPop(simEnv);
-            const len = stackPop(simEnv);
-            toPrint = readStringFromHeap(simEnv, addr, len);
-            break;
-        case "bool":
-            toPrint = stackPop(simEnv) === 0 ? "N" : "Y";
-            break;
-        case "void":
-        case "record":
-            console.log(`printing '${humanReadableType(type)}' is not implemented`);
-            exit();
-
-        default:
-            if (type[0] === "word") {
-                const addr = stackPop(simEnv);
-                const len = stackPop(simEnv);
-                toPrint = readStringFromHeap(simEnv, addr, len);
-            }
-            if (type[0] === "array") {
-                // An array value is an address+length pair: both
-                // slots must be consumed, as the C64 print does,
-                // or the pair stays on the stack and corrupts
-                // whatever prints next (a struct field after an
-                // array field, for example).
-                stackPop(simEnv);
-                stackPop(simEnv);
-                toPrint = "[...]";
-            }
-            if (type[0] === "usertype") {
-                // A nested struct field prints as [...] on the
-                // C64; consume its record address here too.
-                stackPop(simEnv);
-                toPrint = "[...]";
-            }
-            break;
+function simPrintRepFromStack(simEnv: SimEnvironment, type: ValueType): PrintRep {
+    if (type === "string" || (type instanceof Array && (type[0] === "array" || type[0] === "word"))) {
+        const addr = stackPop(simEnv);
+        const len = stackPop(simEnv);
+        return { kind: "pair", addr, len };
     }
-    for (let i = 0; i < toPrint.length; i++) {
-        emit(simEnv, toPrint.charCodeAt(i));
+    if (type instanceof Array && type[0] === "usertype") {
+        return { kind: "record", addr: stackPop(simEnv) };
     }
-    if (newLine) emit(simEnv, 10);
+    return { kind: "scalar", value: stackPop(simEnv) };
 }
 
-function simPrintStruct(simEnv: SimEnvironment, token: Token, structName: string, newline: boolean) {
-    const structDef = getWordDefinition(token.context, structName);
-    if (structDef === undefined) {
-        logError(token.childs[0].loc, `Cannot find definition for '${structName}'`);
-        exit();
+function simPrintRepFromSlot(simEnv: SimEnvironment, type: ValueType, slot: number): PrintRep {
+    if (type === "string" || (type instanceof Array && (type[0] === "array" || type[0] === "word"))) {
+        return {
+            kind: "pair",
+            addr: readNumberFromHeap(simEnv, slot),
+            len: readNumberFromHeap(simEnv, slot + 8),
+        };
     }
-    if (structDef.type !== "struct") {
-        logError(token.childs[0].loc, `'${structName}' is not a struct`);
-        exit();
+    if (type instanceof Array && type[0] === "usertype") {
+        return { kind: "record", addr: readNumberFromHeap(simEnv, slot) };
     }
+    return { kind: "scalar", value: readNumberFromHeap(simEnv, slot) };
+}
 
-    // print struct
-    let structAddress = stackPop(simEnv);
-    for (let i = 0; i < structDef.elements.length; i++) {
-        const element = structDef.elements[i];
-        if (i > 0) {
-            const previousElement = structDef.elements[i - 1];
-            const prevSize = sizeOfValueType(token.context!, previousElement.type, "sim", true, 1);
-            structAddress += prevSize * 8;
-        }
-        simEnv.dataStack.push(structAddress);
-        simGetWordPointedByTOS(simEnv, element.def.internalType, 0);
-        simPrintTopOfStack(simEnv, element.def.internalType, newline);
-        // prin separates fields with a space, no trailing one,
-        // exactly as the C64 prin struct code does
-        if (!newline && i < structDef.elements.length - 1) emit(simEnv, 32);
+function printIsComposite(type: ValueType): boolean {
+    return type instanceof Array && (type[0] === "usertype"
+        || (type[0] === "array" && printIsComposite(type[1])));
+}
+
+function simFormatPrintValue(
+    simEnv: SimEnvironment, context: Context, type: ValueType,
+    rep: PrintRep, mode: number, indent: number,
+): string {
+    const labels = mode === 0 || mode === 2;
+    const vertical = mode >= 2;
+    const pad = "  ".repeat(indent);
+    if (type === "bool") return rep.kind === "scalar" && rep.value !== 0 ? "Y" : "N";
+    if (type === "string" || (type instanceof Array && type[0] === "word")) {
+        return rep.kind === "pair" ? readStringFromHeap(simEnv, rep.addr, rep.len) : "";
     }
+    if (type instanceof Array && type[0] === "array") {
+        if (rep.kind !== "pair") return "[]";
+        const elemType = type[1];
+        const elemSize = sizeOfValueType(context, elemType, "sim", true, 1) * 8;
+        const items: string[] = [];
+        for (let i = 0; i < rep.len; i++) {
+            const elemRep = simPrintRepFromSlot(simEnv, elemType, rep.addr + i * elemSize);
+            items.push(simFormatPrintValue(simEnv, context, elemType, elemRep, mode, indent));
+        }
+        if (!vertical || !printIsComposite(elemType)) {
+            return "[" + items.join(" ") + "]";
+        }
+        const separator = elemType instanceof Array && elemType[0] === "usertype" ? "\n\n" : "\n";
+        return items.join(separator);
+    }
+    if (type instanceof Array && type[0] === "usertype") {
+        const structDef = getWordDefinition(context, type[1]);
+        if (structDef === undefined || structDef.type !== "struct") {
+            logError(context.element?.loc ?? { row: 1, col: 1, filename: "" },
+                `cannot find struct definition '${type[1]}' for printing`);
+            exit();
+        }
+        if (rep.kind !== "record") return "[]";
+        const fields: { name: string, type: ValueType, text: string, composite: boolean }[] = [];
+        let offset = 0;
+        for (const element of structDef.elements) {
+            const fieldType = element.def.out ?? element.type;
+            const fieldRep = simPrintRepFromSlot(simEnv, fieldType, rep.addr + offset * 8);
+            fields.push({
+                name: element.name,
+                type: fieldType,
+                text: simFormatPrintValue(simEnv, context, fieldType, fieldRep, mode, indent + 1),
+                composite: printIsComposite(fieldType),
+            });
+            offset += sizeOfValueType(context, element.type, "sim", true, 1);
+        }
+        if (!vertical) {
+            return "[" + fields.map(f => labels ? `${f.name} ${f.text}` : f.text).join(" ") + "]";
+        }
+        return fields.map(f => {
+            if (!f.composite) return pad + (labels ? `${f.name}: ` : "") + f.text;
+            return labels ? `${pad}${f.name}:\n${f.text}` : f.text;
+        }).join("\n");
+    }
+    return rep.kind === "scalar" ? String(rep.value) : "";
+}
+
+function simPrintValue(simEnv: SimEnvironment, token: Token, type: ValueType, mode: number) {
+    const rep = simPrintRepFromStack(simEnv, type);
+    const text = simFormatPrintValue(simEnv, token.context!, type, rep, mode, 0);
+    for (let i = 0; i < text.length; i++) emit(simEnv, text.charCodeAt(i));
+    if (mode >= 2) emit(simEnv, 10);
 }
 
 function getAsmAddressOfLiteral(context: Context, type: ValueType, target: Target) {
@@ -4893,20 +4923,11 @@ function createVocabulary(): Vocabulary {
             simPreludeChild: (_simEnv, _token, childIndex) => childIndex !== 1,
             sim: (simEnv, token) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                const newLine = printModeOf(token) >= 2;
-                if (typeof valueType === "string" || valueType[0] === "word") {
-                    simPrintTopOfStack(simEnv, valueType, newLine);
-                    return;
-                }
-                if (valueType[0] === "array") {
-                    logError(token.loc, `'${token.txt}' is an array, can't print array yet`);
+                if (valueType === "void" || valueType === "record") {
+                    logError(token.loc, `printing '${humanReadableType(valueType)}' is not implemented`);
                     exit();
                 }
-                if (valueType[0] === "addr") {
-                    logError(token.loc, `'${token.txt}' is an address, can't print address yet`);
-                    exit();
-                }
-                simPrintStruct(simEnv, token, valueType[1], newLine);
+                simPrintValue(simEnv, token, valueType, printModeOf(token));
             },
             generateAsm: (token, target) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
