@@ -134,4 +134,29 @@ while fi < 50 [
   inc fi
 ]
 print fcount
+; integer intervals: a Number counter bounded by a variable
+; bound, a foreach index, a small product and a proven
+; subtraction all stay in byte range; a counter to 300 does
+; not, and must still compare and count correctly
+'rtab array 20 Byte
+'rn 20
+'ri 0
+while ri < rn [
+  change rtab ri [ri * 3] !<
+  inc ri
+]
+sum: 0
+ri: 0
+while ri < rn [
+  sum: sum + [rtab at ri] !n
+  inc ri
+]
+'rf 0
+foreach rtab 'ri2' 'rv' [rf: rf + ri2]
+'rp rn * 3
+'rm rn - 5
+'rw 0
+while rw < 300 [inc rw]
+print sum + ri + rf
+print rp + rm + rw
 print "DONE"
