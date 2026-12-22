@@ -316,7 +316,11 @@ comparing two structs with `=` is a compile error. Example
 In the zp backend a `new` record whose field initializers are
 register-supported constructs in registers too — field calls
 included — with the classic heap layout; one unsupported field
-keeps the whole construction on the classic path.
+keeps the whole construction on the classic path. Arrays of
+structs read, write and iterate in registers too (`pts at i`,
+`change pts i new Point [...]`, `foreach pts 'i' 'p' [...]`,
+`[pts at i] -> x: 3`), including field writes of every size
+class and field offsets past 255.
 A struct must declare at least one field: an empty struct is a
 compile error. Array elements are not initialized at creation, for
 every element type: an element that was never written holds

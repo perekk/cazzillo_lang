@@ -16820,6 +16820,25 @@ function zpArrayVariable(ast: Token): { address: number, elementSize: number, de
     return { address, elementSize: elementType === "long" ? 4 : elementType === "number" ? 2 : 1, defToken: varDef.token };
 }
 
+// An array variable whose elements are struct record
+// addresses (two bytes each, like a number element). Kept
+// separate from zpArrayVariable: its many callers assume a
+// scalar element they can load/store/truncate, while a struct
+// element is an address that only struct consumers may take.
+function zpStructArrayVariable(ast: Token):
+    { address: number, elementType: ValueType, defToken: Token } | undefined {
+    if (ast.type !== "word" || ast.childs.length !== 0) return undefined;
+    const varDef = getWordDefinition(ast.context, ast.txt);
+    if (varDef === undefined || varDef.type !== "value") return undefined;
+    const internalType = varDef.internalType;
+    if (typeof internalType === "string" || internalType[0] !== "array") return undefined;
+    const elementType = internalType[1];
+    if (!zpIsStructType(elementType)) return undefined;
+    const redirect = zpInlineRedirectFor(ast);
+    const address = redirect?.kind === "var" ? redirect.def.address : varDef.address;
+    return { address, elementType, defToken: varDef.token };
+}
+
 // String and array values are address+length pairs. The fixed
 // slot layout is the same for both: data address at address,
 // address+1, length at address+2, address+3 (the classic stack
@@ -16867,7 +16886,8 @@ function zpStructVariable(ast: Token): { address: number } | undefined {
 // Field of a struct expression: p -> x. Returns the byte offset
 // of the field in the record and its type, mirroring the classic
 // arrow layout (sizeOfValueType with struct-as-address). Fields
-// past the 6502 indirect-index range fall back to classic.
+// past the 6502 indirect-index range add the offset to the
+// record address in TOS instead (zpFieldPointerAsm).
 function zpStructField(ast: Token): { offset: number, type: ValueType } | undefined {
     if (ast.type !== "arrow" && ast.type !== "set_arrow") return undefined;
     const structChild = ast.childs[0];
@@ -16880,12 +16900,27 @@ function zpStructField(ast: Token): { offset: number, type: ValueType } | undefi
     for (const element of structDef.elements) {
         if (element.name === componentName) {
             const type = element.def.internalType;
-            if (offset + sizeOfValueType(ast.context!, type, "c64", true, 1) > 256) return undefined;
             return { offset, type };
         }
         offset += sizeOfValueType(ast.context!, element.type, "c64", true, 1);
     }
     return undefined;
+}
+
+// TOS = record address (low/high byte references) plus the
+// field offset, Y ready for the first field byte: a plain
+// LDY #offset while offset+size fits the indirect-index
+// range, else the offset folds into TOS and Y starts at 0.
+function zpFieldPointerAsm(low: string, high: string, offset: number, size: number): Assembly {
+    if (offset + size <= 256) {
+        return [`LDA ${low}`, "STA TOS", `LDA ${high}`, "STA TOS+1",
+            `LDY #${offset}`];
+    }
+    return [
+        "CLC", `LDA ${low}`, `ADC #<${offset}`, "STA TOS",
+        `LDA ${high}`, `ADC #>${offset}`, "STA TOS+1",
+        "LDY #0",
+    ];
 }
 
 // Scale the index in R<reg> by the element size, in place. Same
@@ -18509,7 +18544,16 @@ function zpStatementZpCompilable(ast: Token): boolean {
         const needed = zpExprRegistersNeeded(ast.childs[0]);
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     }
+    if (ast.type === "set_arrow" && ast.childs.length === 3) {
+        return zpSetArrowZpNeeded(ast) !== undefined;
+    }
     if (ast.type === "change" && ast.childs.length === 3) {
+        if (zpStructArrayVariable(ast.childs[0]) !== undefined) {
+            const value = zpStructExprRegistersNeeded(ast.childs[2]);
+            const index = zpExprRegistersNeeded(ast.childs[1]);
+            return value !== undefined && index !== undefined
+                && Math.max(value, index) <= ZP_REGISTER_COUNT;
+        }
         const array = zpArrayVariable(ast.childs[0]);
         if (array === undefined) return false;
         const value = zpExprRegistersNeeded(ast.childs[2]);
@@ -20563,15 +20607,8 @@ function prepareZpFunctionCalls(ast: Token): void {
                 case "change":
                 case "poke":
                     return zpStatementZpCompilable(parent);
-                case "set_arrow": {
-                    if (parent.childs.length !== 3) return false;
-                    const field = zpStructField(parent);
-                    return zpStructVariable(parent.childs[0]) !== undefined
-                        && field !== undefined
-                        && (field.type === "number" || field.type === "byte"
-                            || field.type === "bool")
-                        && exprFitsZp(parent.childs[2]);
-                }
+                case "set_arrow":
+                    return zpSetArrowZpNeeded(parent) !== undefined;
                 case "return":
                     return site.enclosing !== undefined
                         && zpInlineSuppressedSignatures.has(site.enclosing);
@@ -20811,6 +20848,12 @@ function zpPairExprRegistersNeeded(ast: Token): number | undefined {
     if (!zpIsPairType(ast.out)) return undefined;
     if (zpPairVariable(ast) !== undefined) return 2;
     if (ast.type === "literal" && ast.out === "string") return 2;
+    if (ast.type === "arrow") {
+        const field = zpStructField(ast);
+        if (field === undefined || !zpIsPairType(field.type)) return undefined;
+        const base = zpStructExprRegistersNeeded(ast.childs[0]);
+        return base === undefined ? undefined : Math.max(2, base);
+    }
     const call = zpFunctionCall(ast);
     if (call !== undefined && call.resultIsPair) {
         return zpCallRegistersNeeded(ast, call);
@@ -20866,6 +20909,15 @@ function zpStructExprRegistersNeeded(ast: Token): number | undefined {
         if (field === undefined || !zpIsStructType(field.type)) return undefined;
         return zpStructExprRegistersNeeded(ast.childs[0]);
     }
+    if (ast.type === "at" && ast.childs.length === 2) {
+        // Element of an array of structs: the record address
+        // stored at base + index * 2.
+        const array = zpStructArrayVariable(ast.childs[0]);
+        if (array === undefined
+            || ast.out === undefined || !areTypesEqual(array.elementType, ast.out)) return undefined;
+        const index = zpExprRegistersNeeded(ast.childs[1]);
+        return index === undefined ? undefined : Math.max(1, index);
+    }
     const record = zpRecordDefinition(ast);
     if (record !== undefined) {
         let needed = 1;
@@ -20914,6 +20966,12 @@ function zpLongRegistersNeeded(ast: Token): number | undefined {
     if (ast.out !== "long") return undefined;
     if (zpLongConstant(ast) !== undefined) return 2;
     if (zpLongVariable(ast) !== undefined) return 2;
+    if (ast.type === "arrow") {
+        const field = zpStructField(ast);
+        if (field === undefined || field.type !== "long") return undefined;
+        const base = zpStructExprRegistersNeeded(ast.childs[0]);
+        return base === undefined ? undefined : Math.max(2, base);
+    }
     if (ast.type === "at" && ast.childs.length === 2) {
         const array = zpArrayVariable(ast.childs[0]);
         if (array === undefined || array.elementSize !== 4) return undefined;
@@ -22001,11 +22059,22 @@ function compileStructExprToZpRegister(ast: Token, reg: number): Assembly {
         return [
             ...compileStructExprToZpRegister(ast.childs[0], reg),
             `; zp: struct field ${ast.childs[1].txt} at offset ${field.offset} through TOS into R${reg}`,
-            `LDA R${reg}`,
-            "STA TOS",
-            `LDA R${reg}+1`,
-            "STA TOS+1",
-            `LDY #${field.offset}`,
+            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, 2),
+            "LDA (TOS),Y",
+            `STA R${reg}`,
+            "INY",
+            "LDA (TOS),Y",
+            `STA R${reg}+1`,
+        ];
+    }
+    if (ast.type === "at" && ast.childs.length === 2) {
+        const array = zpStructArrayVariable(ast.childs[0])!;
+        return [
+            `; zp: ${ast.childs[0].txt} struct element address into R${reg}`,
+            ...compileExprToZpRegister(ast.childs[1], reg),
+            ...zpScaleIndexAsm(reg, 2),
+            ...zpElementPointerAsm(reg, array.address),
+            "LDY #0",
             "LDA (TOS),Y",
             `STA R${reg}`,
             "INY",
@@ -22161,6 +22230,18 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
             `STA R${reg + 1}`,
             `LDA #>${ast.txt.length}`,
             `STA R${reg + 1}+1`,
+        ];
+    }
+    if (ast.type === "arrow") {
+        const field = zpStructField(ast)!;
+        return [
+            ...compileStructExprToZpRegister(ast.childs[0], reg),
+            `; zp: pair field ${ast.childs[1].txt} at offset ${field.offset} into R${reg}/R${reg + 1}`,
+            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, 4),
+            "LDA (TOS),Y", `STA R${reg}`,
+            "INY", "LDA (TOS),Y", `STA R${reg}+1`,
+            "INY", "LDA (TOS),Y", `STA R${reg + 1}`,
+            "INY", "LDA (TOS),Y", `STA R${reg + 1}+1`,
         ];
     }
     const call = zpFunctionCall(ast);
@@ -22719,6 +22800,18 @@ function compileLongExpr(ast: Token, reg: number): Assembly {
     if (ast.type === "cast_long" && ast.childs.length === 1) {
         return compileLongOperand(ast.childs[0], reg);
     }
+    if (ast.type === "arrow") {
+        const field = zpStructField(ast)!;
+        return [
+            ...compileStructExprToZpRegister(ast.childs[0], reg),
+            `; zp: Long field ${ast.childs[1].txt} at offset ${field.offset} into R${reg}/R${reg + 1}`,
+            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, 4),
+            ...bytes.flatMap((byte, k) => [
+                ...(k > 0 ? ["INY"] : []),
+                "LDA (TOS),Y", `STA ${byte}`,
+            ]),
+        ];
+    }
     if (ast.type === "at" && ast.childs.length === 2) {
         return compileAtZpLong(ast, reg, bytes);
     }
@@ -23140,11 +23233,7 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
         return [
             ...compileStructExprToZpRegister(ast.childs[0], reg),
             `; zp: struct field ${ast.childs[1].txt} at offset ${field.offset} through TOS into R${reg}`,
-            `LDA R${reg}`,
-            "STA TOS",
-            `LDA R${reg}+1`,
-            "STA TOS+1",
-            `LDY #${field.offset}`,
+            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, size),
             "LDA (TOS),Y",
             `STA R${reg}`,
             ...(size === 2
@@ -26366,6 +26455,42 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
 // is loaded and nothing touches the data stack.
 function compileChangeZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "change" || ast.childs.length !== 3) return undefined;
+    const structArray = zpStructArrayVariable(ast.childs[0]);
+    if (structArray !== undefined) {
+        // change pts i new Point [...]: classic evaluation
+        // order (array, index, value) preserved by pushing
+        // the data pointer and the index on the hardware
+        // stack before the value evaluates, so a field call
+        // that reassigns the array or the index variable
+        // cannot move the destination. The record address
+        // from R0 stores through TOS at base + index * 2.
+        if (ast.childs[2].out === undefined || !areTypesEqual(structArray.elementType, ast.childs[2].out)) {
+            return undefined;
+        }
+        const valueNeeded = zpStructExprRegistersNeeded(ast.childs[2]);
+        const indexNeeded = zpExprRegistersNeeded(ast.childs[1]);
+        if (valueNeeded === undefined || indexNeeded === undefined
+            || Math.max(valueNeeded, indexNeeded) > ZP_REGISTER_COUNT) {
+            return undefined;
+        }
+        return [
+            `; zp-registers: change ${ast.childs[0].txt} struct element from a register expression, no 16-bit stack`,
+            `LDA ${structArray.address}`, "PHA",
+            `LDA ${structArray.address + 1}`, "PHA",
+            ...compileExprToZpRegister(ast.childs[1], 0),
+            "LDA R0", "PHA", "LDA R0+1", "PHA",
+            ...compileStructExprToZpRegister(ast.childs[2], 0),
+            "PLA", "STA R1+1", "PLA", "STA R1",
+            ...zpScaleIndexAsm(1, 2),
+            "PLA", "STA TOS+1", "PLA", "STA TOS",
+            "CLC",
+            "LDA TOS", "ADC R1", "STA TOS",
+            "LDA TOS+1", "ADC R1+1", "STA TOS+1",
+            "LDY #0",
+            "LDA R0", "STA (TOS),Y",
+            "INY", "LDA R0+1", "STA (TOS),Y",
+        ];
+    }
     const array = zpArrayVariable(ast.childs[0]);
     if (array === undefined) return undefined;
     const valueNeeded = zpExprRegistersNeeded(ast.childs[2]);
@@ -27709,30 +27834,87 @@ function compileCallStatementZpRegister(ast: Token): Assembly | undefined {
     ];
 }
 
-// p -> x: value, scalar field of a struct variable: the value
-// expression into R0, the record address through TOS, store
-// indirectly at the field offset, truncating to one byte for
-// byte/bool fields like the classic path.
-function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
+// p -> x: value, field write through a struct expression:
+// the value expression into R0 (R0/R1 for a pair or Long
+// field), then the record address -- straight from the slot
+// for a struct variable, else evaluated above the value --
+// through TOS, stored indirectly at the field offset,
+// truncating to one byte for byte/bool fields like the
+// classic path. This is the write half of array-of-struct
+// access: [pts at i] -> x: 3.
+function zpSetArrowZpNeeded(ast: Token): {
+    field: { offset: number, type: ValueType },
+    valueWidth: number,
+    baseVariable: { address: number } | undefined,
+} | undefined {
     if (ast.type !== "set_arrow" || ast.childs.length !== 3) return undefined;
-    const structVariable = zpStructVariable(ast.childs[0]);
-    if (structVariable === undefined) return undefined;
     const field = zpStructField(ast);
     if (field === undefined) return undefined;
-    if (field.type !== "number" && field.type !== "byte" && field.type !== "bool") return undefined;
-    const needed = zpExprRegistersNeeded(ast.childs[2]);
-    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    const value = ast.childs[2];
+    let valueNeeded: number | undefined;
+    let valueWidth = 1;
+    if (zpIsPairType(field.type)) {
+        if (value.out === undefined || !areTypesEqual(field.type, value.out)) return undefined;
+        valueNeeded = zpPairExprRegistersNeeded(value);
+        valueWidth = 2;
+    } else if (zpIsStructType(field.type)) {
+        if (value.out === undefined || !areTypesEqual(field.type, value.out)) return undefined;
+        valueNeeded = zpStructExprRegistersNeeded(value);
+    } else if (field.type === "long") {
+        if (value.out !== "long") return undefined;
+        valueNeeded = zpLongRegistersNeeded(value);
+        valueWidth = 2;
+    } else if (field.type === "number" || field.type === "byte"
+        || field.type === "bool") {
+        valueNeeded = zpExprRegistersNeeded(value);
+    } else return undefined;
+    if (valueNeeded === undefined) return undefined;
+    const baseVariable = zpStructVariable(ast.childs[0]);
+    if (baseVariable !== undefined) {
+        return valueNeeded <= ZP_REGISTER_COUNT
+            ? { field, valueWidth, baseVariable } : undefined;
+    }
+    const baseNeeded = zpStructExprRegistersNeeded(ast.childs[0]);
+    if (baseNeeded === undefined
+        || Math.max(valueNeeded, valueWidth + baseNeeded) > ZP_REGISTER_COUNT) {
+        return undefined;
+    }
+    return { field, valueWidth, baseVariable: undefined };
+}
+
+function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
+    const plan = zpSetArrowZpNeeded(ast);
+    if (plan === undefined) return undefined;
+    const { field, valueWidth, baseVariable } = plan;
+    const valueAsm = zpIsPairType(field.type)
+        ? compilePairExprToZpRegisters(ast.childs[2], 0)
+        : zpIsStructType(field.type)
+            ? compileStructExprToZpRegister(ast.childs[2], 0)
+            : field.type === "long"
+                ? compileLongExpr(ast.childs[2], 0)
+                : compileExprToZpRegister(ast.childs[2], 0,
+                    field.type === "number");
+    const size = field.type === "byte" || field.type === "bool" ? 1
+        : valueWidth === 2 ? 4 : 2;
+    const baseAsm = baseVariable !== undefined
+        ? zpFieldPointerAsm(`${baseVariable.address}`,
+            `${baseVariable.address + 1}`, field.offset, size)
+        : [...compileStructExprToZpRegister(ast.childs[0], valueWidth),
+            ...zpFieldPointerAsm(`R${valueWidth}`, `R${valueWidth}+1`,
+                field.offset, size)];
+    const bytes = size === 1 ? ["R0"]
+        : size === 2 ? ["R0", "R0+1"]
+        : ["R0", "R0+1", "R1", "R1+1"];
+    const store: Assembly = [];
+    bytes.forEach((byte, i) => {
+        if (i > 0) store.push("INY");
+        store.push(`LDA ${byte}`, "STA (TOS),Y");
+    });
     return [
         `; zp-registers: ${ast.childs[0].txt} -> ${ast.childs[1].txt}: from a register expression, no 16-bit stack`,
-        ...compileExprToZpRegister(ast.childs[2], 0, field.type === "number"),
-        `LDA ${structVariable.address}`,
-        "STA TOS",
-        `LDA ${structVariable.address + 1}`,
-        "STA TOS+1",
-        `LDY #${field.offset}`,
-        "LDA R0",
-        "STA (TOS),Y",
-        ...(field.type === "number" ? ["INY", "LDA R0+1", "STA (TOS),Y"] : []),
+        ...valueAsm,
+        ...baseAsm,
+        ...store,
     ];
 }
 
@@ -29189,7 +29371,29 @@ function compileIncZpRegister(ast: Token): Assembly | undefined {
     const isSeqIndexInc = zpSeqIndexInc !== undefined
         && incToken.type === "word" && incToken.txt === zpSeqIndexInc.name
         && zpScalarVariable(incToken)?.address === zpSeqIndexInc.address;
-    if (!zpIsXIndex(ast.childs[0]) && !isSeqIndexInc) return undefined;
+    if (!zpIsXIndex(ast.childs[0]) && !isSeqIndexInc) {
+        // Plain scalar inc in place on the slot: INC, carry
+        // into the high byte for a Number. The loop-index
+        // forms above keep their absorbed/X shapes; anything
+        // else (a field, an element) stays classic.
+        const variable = zpScalarVariable(incToken);
+        if (variable === undefined) return undefined;
+        if (variable.size === 1) {
+            return [
+                `; zp-registers: inc byte ${incToken.txt} in place at ${variable.address}`,
+                `INC ${variable.address}`,
+            ];
+        }
+        const id = zpLabelIndex++;
+        const done = `zp_inc_done_${id}`;
+        return [
+            `; zp-registers: inc ${incToken.txt} in place at ${variable.address}`,
+            `INC ${variable.address}`,
+            `BNE ${done}`,
+            `INC ${variable.address + 1}`,
+            `${done}:`,
+        ];
+    }
     const groupAdd = zpSeqIndexGroupAdd !== undefined && isSeqIndexInc
         && !zpSeqRemainder && zpSeqCopyOffset !== undefined
         ? zpSeqIndexGroupAdd : undefined;
@@ -32261,7 +32465,8 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
     const iterable = ast.childs[0];
     const body = ast.childs[3];
     if (iterable.type !== "word" || info.iterableType === "string") return undefined;
-    if (info.elementType !== "byte" && info.elementType !== "number") return undefined;
+    if (info.elementType !== "byte" && info.elementType !== "number"
+        && !zpIsStructType(info.elementType)) return undefined;
     if (zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) return undefined;
     let forbidden = false;
     const scan = (token: Token) => {
@@ -32291,7 +32496,8 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
     // included), which beats both the counted form with an
     // index binder (factor one, address recomputed per
     // element) and the single-cursor scan below.
-    const dualPlan = zpForeachDualPlan(ast, knownLength);
+    const dualPlan = zpIsStructType(info.elementType)
+        ? undefined : zpForeachDualPlan(ast, knownLength);
     if (dualPlan !== undefined) {
         return compileForeachDualZp(vocabulary, ast, target, slot, dualPlan);
     }
