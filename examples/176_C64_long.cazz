@@ -60,7 +60,44 @@ pb x > 69999 !l pb x < 70001 !l pb [4660 !l] = n pb x >= 70000 !l pb x <= 69999 
 ; shifts 0/1/15/16/31/32/past, Long count, shr
 p [1 !l] shl 0 p [1 !l] shl 1 p [1 !l] shl 15 p [1 !l] shl 16 p [1 !l] shl 31 p [1 !l] shl 32 p [1 !l] shl 100 !l p y shr 31 print y shr 32
 ; bitwise, bnot, not; Byte/Number shifted by a Long count
-p x band 65535 p x bor 255 print x bxor y
+p x band 65535 p x bor 255
+; shifted narrow operand into a slot: Byte !l shl 24/8 in
+; bxor/bor, Number !l shl 16 in plus, plus carry chain
+; through two bytes, Number !l shl 24 truncation, peek
+; byte into the top byte, Number slot bxor/plus forms
+x: 305419896 !l
+b: 171 !<
+x: x bxor [b !l shl 24]
+prin [x = 3107214968 !l]
+x: x bor [b !l shl 8]
+prin [x = 3107258232 !l]
+x: x + [n !l shl 16]
+prin [x = 3412655992 !l]
+x: 16776960 !l
+b: 1 !<
+x: x + [b !l shl 8]
+prin [x = 16777216 !l]
+x: 0 !l
+x: x bxor [n !l shl 24]
+prin [x = 872415232 !l]
+poke 49152 171 !<
+near: 49152
+x: 0 !l
+x: x bxor [[peek near] !l shl 24]
+prin [x = 2868903936 !l]
+near: 100
+b: 171 !<
+n: n bxor [b !n shl 8]
+prin [n = 47412]
+n: 255
+b: 1 !<
+n: n + [b !n]
+prin [n = 256]
+prin " "
+x: 70000 !l
+b: 200 !<
+n: 4660
+print x bxor y
 p bnot [x] p [0 !l] ! p [5 !l] ! prin b shl 2 !l prin " " print n shl 1 !l
 ; casts from Byte/Number/Bool/Long and back down
 p b !l p n !l p [1 = 1] !l p x !l prin [70000 !l] !< prin " " prin [70000 !l] !n prin " " prin [0 !l] !bool prin " " prin [5 !l] !bool prin " " print [123456789 !l] !str

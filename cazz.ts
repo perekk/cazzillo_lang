@@ -22591,6 +22591,116 @@ function compilePrintZpRegister(ast: Token): Assembly | undefined {
     return ret;
 }
 
+// A narrow operand widened by a cast and shifted by a
+// whole number of bytes: [peek ptr !l shl 24] into a Long
+// slot, [b !n shl 8] into a Number slot, [n !l shl 16],
+// and the unshifted cast form [b !l] (byte offset 0). The
+// cast must come before the shift: an uncast Byte/Number
+// shl keeps the narrow type and wraps there, so [b shl 8]
+// is 0, not b in the high byte, and never matches. The
+// inner expression keeps its own width (Byte/Bool one
+// byte, Number two); bytes shifted past the slot top are
+// truncated by the caller, exactly as the wide shift
+// truncates them. This is the CRC per-byte shape
+// crc: crc bxor [[peek ptr] !l shl 24], where only slot
+// byte 3 changes.
+function zpShiftedNarrowOperand(
+    other: Token,
+    castType: "cast_long" | "cast_number",
+): { inner: Token, width: number, byteOffset: number } | undefined {
+    let token = zpUnwrapExpr(other);
+    let byteOffset = 0;
+    if (token.type === "shl" && token.childs.length === 2) {
+        const count = zpLongConstant(token.childs[1]);
+        if (count === undefined || count % 8 !== 0) return undefined;
+        byteOffset = count / 8;
+        token = zpUnwrapExpr(token.childs[0]);
+    }
+    if (token.type !== castType || token.childs.length !== 1) {
+        return undefined;
+    }
+    const inner = token.childs[0];
+    const innerOut = zpUnwrapExpr(inner).out;
+    const width = innerOut === "byte" || innerOut === "bool" ? 1
+        : innerOut === "number" ? 2 : undefined;
+    if (width === undefined) return undefined;
+    return { inner, width, byteOffset };
+}
+
+// A shifted narrow operand (see zpShiftedNarrowOperand)
+// applied in place on a slot's bytes in a bxor/bor/plus:
+// only the bytes the widened value reaches are touched,
+// no wide materialisation and no zero-byte operations.
+// The inner expression evaluates first (pure, so it reads
+// the original slot), then any shift of the slot itself,
+// then the byte op; a Byte inner that compiles into the
+// accumulator operates straight from A when no slot shift
+// follows (a byte-move shift loads through A), which is
+// the peek form LDY #0 / LDA (ptr),Y / EOR slot+3 / STA
+// slot+3. Plus carries through the bytes above the operand
+// with the INC chain. Band never reaches here: its zero
+// bytes would clear the rest of the slot.
+function zpShiftedNarrowSlotAsm(
+    comment: string,
+    type: TokenType,
+    bytes: string[],
+    shifted: { inner: Token, width: number, byteOffset: number },
+    shiftFirst: Assembly,
+): Assembly {
+    const offset = shifted.byteOffset;
+    const last = Math.min(bytes.length - 1,
+        offset + shifted.width - 1);
+    const op = type === "bxor" ? "EOR" : "ORA";
+    const asm: Assembly = [comment];
+    if (shifted.width === 1) {
+        const accumulator = shiftFirst.length === 0
+            ? compileByteExprToAccumulator(shifted.inner)
+            : undefined;
+        if (accumulator !== undefined) {
+            asm.push(...accumulator, ...shiftFirst);
+            if (type === "plus") {
+                asm.push("CLC", `ADC ${bytes[offset]}`,
+                    `STA ${bytes[offset]}`);
+            } else {
+                asm.push(`${op} ${bytes[offset]}`,
+                    `STA ${bytes[offset]}`);
+            }
+        } else {
+            asm.push(
+                ...compileExprToZpRegister(shifted.inner, 0, false),
+                ...shiftFirst);
+            if (type === "plus") {
+                asm.push("CLC", `LDA ${bytes[offset]}`, "ADC R0",
+                    `STA ${bytes[offset]}`);
+            } else {
+                asm.push(`LDA ${bytes[offset]}`, `${op} R0`,
+                    `STA ${bytes[offset]}`);
+            }
+        }
+    } else {
+        asm.push(
+            ...compileExprToZpRegister(shifted.inner, 0, true),
+            ...shiftFirst);
+        if (type === "plus") asm.push("CLC");
+        for (let k = offset; k <= last; k++) {
+            const ref = k === offset ? "R0" : "R0+1";
+            asm.push(`LDA ${bytes[k]}`,
+                type === "plus" ? `ADC ${ref}` : `${op} ${ref}`,
+                `STA ${bytes[k]}`);
+        }
+    }
+    if (type === "plus" && last < bytes.length - 1) {
+        const done = `zp_slot_carry_${zpLabelIndex++}`;
+        asm.push(`BCC ${done}`);
+        for (let k = last + 1; k < bytes.length; k++) {
+            asm.push(`INC ${bytes[k]}`);
+            if (k < bytes.length - 1) asm.push(`BNE ${done}`);
+        }
+        asm.push(`${done}:`);
+    }
+    return asm;
+}
+
 // Slot-direct self assignment: x: x + step, acc: acc + expr,
 // m: m - step and the commutative/mirrored forms, computed in
 // place on the variable slot instead of loading the variable
@@ -22735,6 +22845,20 @@ function zpSlotDirectSelfAssign(
         } else if (isSelf(expr.childs[0])) other = expr.childs[1];
         else if (isSelf(expr.childs[1])) other = expr.childs[0];
         else return undefined;
+        // Shifted narrow operand into a Number slot,
+        // n: n bxor [b !n shl 8]: only the reached byte
+        // is touched (see zpShiftedNarrowSlotAsm).
+        if (variable.size === 2 && fusedShift === undefined
+            && (expr.type === "bxor" || expr.type === "bor")) {
+            const shifted = zpShiftedNarrowOperand(other, "cast_number");
+            if (shifted !== undefined && shifted.byteOffset < 2
+                && zpIsPureExpr(shifted.inner)) {
+                return zpShiftedNarrowSlotAsm(
+                    `; zp-registers: slot-direct ${ast.txt} ${expr.txt} in place at ${target}, no R0 round trip, no 16-bit stack`,
+                    expr.type, [`${target}`, `${target + 1}`],
+                    shifted, []);
+            }
+        }
         const op = expr.type === "band" ? "AND" : expr.type === "bor" ? "ORA" : "EOR";
         const literal = zpConstantLiteral(other);
         const scalar = zpScalarVariable(zpUnwrapExpr(other));
@@ -22954,6 +23078,20 @@ function zpSlotDirectSelfAssign(
             `ASL ${target}`,
             ...(variable.size === 2 ? [`ROL ${target + 1}`] : []),
         ];
+    }
+    // Shifted narrow operand into a Number slot,
+    // n: n + [b !n shl 8]: only the reached byte adds,
+    // carry into the byte above (see
+    // zpShiftedNarrowSlotAsm).
+    if (expr.type === "plus" && variable.size === 2) {
+        const shifted = zpShiftedNarrowOperand(other, "cast_number");
+        if (shifted !== undefined && shifted.byteOffset < 2
+            && zpIsPureExpr(shifted.inner)) {
+            return zpShiftedNarrowSlotAsm(
+                `; zp-registers: slot-direct ${ast.txt} += in place at ${target}, no R0 round trip, no 16-bit stack`,
+                expr.type, [`${target}`, `${target + 1}`],
+                shifted, []);
+        }
     }
     // Multiply-accumulate: acc: acc + a * b with a generic
     // (non-constant, non-CSE) pure multiplication folds the
@@ -23441,6 +23579,20 @@ function zpSlotDirectLongSelfAssign(
             `ROL ${bytes[2]}`,
             `ROL ${bytes[3]}`,
         ];
+    }
+    // Shifted narrow operand in a bxor/bor/plus: only the
+    // reached slot bytes are touched (see
+    // zpShiftedNarrowSlotAsm); band is excluded because
+    // its zero bytes would clear the rest of the slot.
+    const shiftedNarrow = fusedShift === undefined
+        && (expr.type === "bxor" || expr.type === "bor"
+            || expr.type === "plus")
+        ? zpShiftedNarrowOperand(other, "cast_long") : undefined;
+    if (shiftedNarrow !== undefined
+        && shiftedNarrow.byteOffset < 4
+        && zpIsPureExpr(shiftedNarrow.inner)) {
+        return zpShiftedNarrowSlotAsm(comment, expr.type, bytes,
+            shiftedNarrow, shiftFirst);
     }
     let evalAsm: Assembly = [];
     let refs: string[];
