@@ -30164,7 +30164,22 @@ function dumpAst(ast: AST | Token, prefix = "") {
 
 function assignAddressToLocalWords(ast: Token, target: Target): void {
 
+    // Absolute variable slots live at $0201-$03FF on the C64,
+    // below the screen at $0400. Past that they would silently
+    // overwrite screen memory (found when the dense struct
+    // example plus the core zero overloads crossed the bound:
+    // the first screen row filled with slot pointer pairs), so
+    // exhaustion is a compile error instead.
     let address = 256 * 2 + 1;
+    const claimSlot = (size: number, loc: Location, key: string): number => {
+        if (target === "c64" && address + size > 0x400) {
+            logError(loc, `too many variables: the absolute slot area $0201-$03FF is exhausted at '${key}' (screen memory starts at $0400); reduce variables/functions or split the program`);
+            exit();
+        }
+        const claimed = address;
+        address += size;
+        return claimed;
+    };
     const traverseContext = (token: Token) => {
         // Sim bodies allocate no codegen storage.
         if (token.simBody) return;
@@ -30174,9 +30189,14 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
             exit();
         }
 
+        // Struct fields are not variables: a record context's
+        // definitions are field declarations whose storage is
+        // the heap record at a computed offset, so they claim
+        // no absolute slot. Claiming one per field wasted the
+        // $0201-$03FF slot area (a 130-field struct alone took
+        // 260 bytes) and pushed real variables into the screen.
         if (token.type === "block"
             || token.type === "ref_block"
-            || token.type === "record"
             || token.type === "array_block"
             || token.type === "prog") {
 
@@ -30195,17 +30215,15 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
                     const size = sizeOfValueType(context, "addr", target, true, 1);
                     for (let i = 0; i < varDef.signatures.length; i++) {
                         if (varDef.signatures[i].address === -1) {
-                            varDef.signatures[i].address = address;
-                            if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${address}`);
-                            address += size;
+                            varDef.signatures[i].address = claimSlot(size, token.loc, key);
+                            if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${varDef.signatures[i].address}`);
                         }
                     }
                 } else if (varDef.type === "value") {
                     if (varDef.address === -1) {
-                        varDef.address = address;
                         const size = sizeOfValueType(context, varDef.out, target, true, 1);
-                        if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${address}`);
-                        address += size;
+                        varDef.address = claimSlot(size, token.loc, key);
+                        if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${varDef.address}`);
                     }
                 }
             }
