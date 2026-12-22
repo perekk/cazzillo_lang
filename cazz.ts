@@ -22787,6 +22787,17 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
         return compileAtZp(ast, reg, `R${reg}`, `R${reg}+1`, needHigh);
     }
     if (ast.type === "peek") {
+        const scanAccess = zpSeqCopyOffset === undefined
+            ? zpScanAccesses?.get(ast) : undefined;
+        if (scanAccess !== undefined) {
+            return [
+                `; zp: scan peek at (${scanAccess.pointer}),Y, LDA (${scanAccess.pointer}),Y`,
+                "LDY #0",
+                `LDA (${scanAccess.pointer}),Y`,
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
         const seq = zpSeqPeek(ast);
         if (seq !== undefined) {
             return [
@@ -23625,6 +23636,15 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         ];
     }
     if (token.type === "peek" && token.childs.length === 1) {
+        const scanAccess = zpSeqCopyOffset === undefined
+            ? zpScanAccesses?.get(token) : undefined;
+        if (scanAccess !== undefined) {
+            return [
+                `; zp: scan peek into accumulator, LDA (${scanAccess.pointer}),Y`,
+                "LDY #0",
+                `LDA (${scanAccess.pointer}),Y`,
+            ];
+        }
         const seq = zpSeqPeek(token);
         if (seq !== undefined) {
             return [`LDY #${zpSeqCopyOffset}`, `LDA (${seq.address}),Y`];
@@ -29014,6 +29034,7 @@ function zpAsmWritesY(asm: Assembly, pointers: string[]): boolean {
 function zpScanPlan(ast: Token): {
     indexAddress: number, arrayAddress: number, arrayName: string,
     elementSize: number, accesses: Set<Token>, advance: Token,
+    baseLiteral?: number,
 } | undefined {
     if (zpSeqCopyOffset !== undefined || zpSeqPageY || zpSeqAbsoluteY
         || zpXIndex !== undefined || zpForeachValue !== undefined
@@ -29052,6 +29073,7 @@ function zpScanPlan(ast: Token): {
     // Collect accesses at the index, per array slot.
     const byAddress = new Map<number, {
         name: string, elementSize: number, accesses: Set<Token>, defToken: Token,
+        baseLiteral?: number,
     }>();
     const accessHeads = new Set<Token>();
     const collect = (token: Token) => {
@@ -29076,6 +29098,35 @@ function zpScanPlan(ast: Token): {
                 }
             }
         }
+        // peek [literal + index]: a sequential read through
+        // a fixed base (ROM/table scan), same cursor shape
+        // with element size one and no array descriptor.
+        if (token.type === "peek" && token.childs.length === 1) {
+            const address = zpUnwrapExpr(token.childs[0]);
+            if (address.type === "plus" && address.childs.length === 2) {
+                for (const side of [0, 1]) {
+                    const base = zpConstantLiteral(address.childs[side]);
+                    const index = zpUnwrapExpr(address.childs[1 - side]);
+                    if (base !== undefined && index.type === "word"
+                        && index.childs.length === 0
+                        && zpValueDef(index)?.token === indexDef.token) {
+                        const key = -1 - base;
+                        let entry = byAddress.get(key);
+                        if (entry === undefined) {
+                            entry = {
+                                name: `peek ${base}`,
+                                elementSize: 1,
+                                accesses: new Set(),
+                                defToken: indexDef.token,
+                                baseLiteral: base,
+                            };
+                            byAddress.set(key, entry);
+                        }
+                        entry.accesses.add(token);
+                    }
+                }
+            }
+        }
         for (const child of token.childs) collect(child);
     };
     collect(body);
@@ -29096,14 +29147,16 @@ function zpScanPlan(ast: Token): {
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function" && !def.isMacro) forbidden = true;
             // Array mentioned outside an access head.
-            if (zpValueDef(token)?.token === chosen.defToken
+            if (chosen.baseLiteral === undefined
+                && zpValueDef(token)?.token === chosen.defToken
                 && !accessHeads.has(token)) {
                 forbidden = true;
             }
         }
         if (token.type === "set_word") {
             const def = zpValueDef(token)?.token;
-            if (def === indexDef.token || def === chosen.defToken) forbidden = true;
+            if (def === indexDef.token
+                || (chosen.baseLiteral === undefined && def === chosen.defToken)) forbidden = true;
         }
         if (token.type === "inc" && token !== advance
             && zpValueDef(zpUnwrapExpr(token.childs[0]))?.token === indexDef.token) {
@@ -29112,7 +29165,8 @@ function zpScanPlan(ast: Token): {
         // Slot sharing with index or array descriptor.
         if (token.type === "word" || token.type === "set_word") {
             const def = zpValueDef(token)?.token;
-            if (def !== indexDef.token && def !== chosen.defToken) {
+            if (def !== indexDef.token
+                && (chosen.baseLiteral !== undefined || def !== chosen.defToken)) {
                 const scalar = zpWideScalarVariable(token);
                 const pair = zpPairVariable(token);
                 const range = scalar !== undefined
@@ -29145,6 +29199,7 @@ function zpScanPlan(ast: Token): {
         indexAddress: indexDirect.address, arrayAddress,
         arrayName: chosen.name, elementSize: chosen.elementSize,
         accesses: chosen.accesses, advance,
+        baseLiteral: chosen.baseLiteral,
     };
 }
 
@@ -30560,10 +30615,12 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
         hoist.push(
             `; zp scan cursor: ${scanPointer} = ${scanPlan.arrayName} base + ${scanPlan.elementSize === 2 ? "2*" : ""}index, advanced beside the inc`,
             "CLC",
-            `LDA ${scanPlan.arrayAddress}`,
+            scanPlan.baseLiteral !== undefined
+                ? `LDA #${scanPlan.baseLiteral & 255}` : `LDA ${scanPlan.arrayAddress}`,
             `ADC ${scanPlan.indexAddress}`,
             `STA ${scanPointer}`,
-            `LDA ${scanPlan.arrayAddress + 1}`,
+            scanPlan.baseLiteral !== undefined
+                ? `LDA #${(scanPlan.baseLiteral >> 8) & 255}` : `LDA ${scanPlan.arrayAddress + 1}`,
             `ADC ${scanPlan.indexAddress + 1}`,
             `STA ${scanPointer}+1`,
             ...(scanPlan.elementSize === 2 ? [

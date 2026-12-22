@@ -158,5 +158,18 @@ foreach rtab 'ri2' 'rv' [rf: rf + ri2]
 'rw 0
 while rw < 300 [inc rw]
 print sum + ri + rf
-print rp + rm + rw
+prin rp + rm + rw
+prin " "
+; scan cursor over peek [literal + index], nested loop:
+; screen RAM after CLS is screen codes, 16 of them
+'pi 0
+'pj 0 !<
+'pacc 0
+while pi < 16 [
+  pacc: pacc + [peek 1024 + pi] !n
+  pj: 0 !<
+  while pj < 2 !< [inc pacc inc pj]
+  inc pi
+]
+print pacc + pi
 print "DONE"
