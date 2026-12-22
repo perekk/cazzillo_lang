@@ -8089,6 +8089,17 @@ function createVocabulary(): Vocabulary {
 
                     const heap = [
                         "HEAPSTART:",
+                        // The static layout (code, runtime,
+                        // strings, variables, static arrays)
+                        // must end by $D000: past it lie the
+                        // I/O area and the KERNAL ROM, which
+                        // stay mapped. The heap starts here
+                        // and must likewise stay below $D000;
+                        // that runtime bound is not checked.
+                        "IF HEAPSTART > $D000",
+                        "ECHO \"Cazzillo: static layout reaches into the $D000 I/O area; reduce code or static data\"",
+                        "ERR",
+                        "ENDIF",
                     ]
 
                     // Live naked bodies (the runtime routines
@@ -8216,6 +8227,24 @@ function createVocabulary(): Vocabulary {
                     "ORG $0801 ; BASIC STARTS HERE",
                     "HEX 0C 08 0A 00 9E 20 32 30 36 34 00 00 00",
                     "ORG $0810 ; MY PROGRAM STARTS HERE",
+                    // Bank the BASIC ROM out before anything
+                    // else: generated code, the runtime after
+                    // END_PRG, variables and the heap may all
+                    // live at $A000-$BFFF, and with LORAM set
+                    // the CPU would fetch and read the ROM
+                    // there instead of the loaded RAM (a
+                    // program that size then never reaches
+                    // END_PRG, and heap data above $A000
+                    // reads back as ROM bytes). Clearing only
+                    // LORAM keeps the KERNAL and I/O mapped,
+                    // so the jiffy clock, keyboard and screen
+                    // editor keep working. This must precede
+                    // the first JSR into the runtime, which
+                    // may itself sit above $A000.
+                    "; BANK OUT BASIC ROM ($A000-$BFFF = RAM)",
+                    "LDA $01",
+                    "AND #$FE",
+                    "STA $01",
                     "; INIT HEAP",
                     "LDA #<HEAPSTART",
                     "STA HEAPTOP",

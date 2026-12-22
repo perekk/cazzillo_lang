@@ -327,6 +327,14 @@ the machine underneath.
 
 ## Known limitations
 
+- On the C64, a program banks the BASIC ROM out at startup (the LORAM
+  bit of the processor port at `$01` is cleared, KERNAL and I/O stay
+  mapped), so `$A000`–`$BFFF` is RAM for generated code, the runtime,
+  variables and the heap; the BASIC ROM is not visible to the program.
+  The static layout must end by `$D000` — past it lie the I/O area and
+  the KERNAL ROM, and assembly fails with a diagnostic — and heap
+  allocations must likewise stay below `$D000`, which is not checked
+  at runtime.
 - The language is not yet specified independently of the compiler; when in
   doubt, the examples and `cazz.ts` are the reference.
 - Parsing depends on the definitions in scope, so forward references and

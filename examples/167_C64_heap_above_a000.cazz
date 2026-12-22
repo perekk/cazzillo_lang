@@ -1,0 +1,58 @@
+; Regression: memory above $A000 must be RAM, not BASIC ROM.
+; The prelude banks the BASIC ROM out (LORAM cleared, KERNAL
+; and I/O stay mapped) before the first runtime call, because
+; generated code, the runtime, variables and the heap may all
+; live at $A000-$BFFF. Without that, a program whose layout
+; crosses $A000 executes ROM bytes and never finishes, and
+; heap data above $A000 reads back as ROM instead of what was
+; stored. The 40000-byte array below crosses $A000 in both
+; backends (classic heap, zp heap for the big array), and the
+; small array allocated after it sits above $A000 in the
+; classic heap. The 255/256-element arrays pin down that
+; length 256 and index 255 were never the problem.
+; Expected values from an independent Python model.
+include "lib/c64.cazz"
+
+'nums255 array 255 Number
+'nums256 array 256 Number
+'bytes255 array 255 Byte
+'bytes256 array 256 Byte
+'i 0
+'sum 0
+while i < 255 [
+  change nums255 i i + 1000
+  change bytes255 i [i % 251] !<
+  inc i
+]
+i: 0
+while i < 256 [
+  change nums256 i i + 2000
+  change bytes256 i [255 - i] !<
+  sum: sum + [nums256 at i]
+  inc i
+]
+print nums255 #
+print nums255 at 254
+print nums256 #
+print nums256 at 255
+print sum
+print bytes255 #
+print bytes255 at 254
+print bytes256 #
+print bytes256 at 255
+print bytes256 at 0
+
+'big array 40000 Byte
+'after array 4 Number
+change big 0 17 !<
+change big 32767 99 !<
+change big 39999 231 !<
+change after 0 4660
+change after 3 65000
+print big #
+print big at 0
+print big at 32767
+print big at 39999
+print after at 0
+print after at 3
+print "DONE"

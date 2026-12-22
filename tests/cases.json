@@ -1235,5 +1235,17 @@
     "source": "examples/166_C64_zp_multiply.cazz",
     "zpRegisters": false,
     "expectScreen": ["0", "54321", "65025", "65280", "1", "35840", "0", "12345", "4608", "4608", "1517", "16960", "63897", "3000", "14496", "14496", "468", "1517", "0", "43106", "64514", "65024", "2", "DONE"]
+  },
+  {
+    "name": "167-zp-heap-above-a000",
+    "source": "examples/167_C64_heap_above_a000.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["255", "1254", "256", "2255", "20352", "255", "3", "256", "0", "255", "40000", "17", "99", "231", "4660", "65000", "DONE"]
+  },
+  {
+    "name": "167-classic-stack-heap-above-a000",
+    "source": "examples/167_C64_heap_above_a000.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["255", "1254", "256", "2255", "20352", "255", "3", "256", "0", "255", "40000", "17", "99", "231", "4660", "65000", "DONE"]
   }
 ]
