@@ -4095,7 +4095,9 @@ function simPrintStruct(simEnv: SimEnvironment, token: Token, structName: string
         simEnv.dataStack.push(structAddress);
         simGetWordPointedByTOS(simEnv, element.def.internalType, 0);
         simPrintTopOfStack(simEnv, element.def.internalType, newline);
-        if (!newline) emit(simEnv, 32);
+        // prin separates fields with a space, no trailing one,
+        // exactly as the C64 prin struct code does
+        if (!newline && i < structDef.elements.length - 1) emit(simEnv, 32);
     }
 }
 
@@ -9249,8 +9251,22 @@ function createVocabulary(): Vocabulary {
             out: () => {
                 return "void";
             },
-            generateChildPreludeAsm: (_token, n, _target) => {
-                if (n === 0) return undefined; // struct name
+            generateChildPreludeAsm: (token, n, target) => {
+                if (n === 0) {
+                    // A plain struct variable is loaded by
+                    // generateAsm itself, after the value. Any
+                    // other struct expression ([bag -> inner],
+                    // [pts at i], a call) is evaluated here on
+                    // FreeBSD, where the store expects the
+                    // address below the value; on the C64 it is
+                    // evaluated in generateAsm, on top of it.
+                    const structChild = token.childs[0];
+                    const varDef = structChild.type === "word" && structChild.childs.length === 0
+                        ? getWordDefinition(structChild.context, structChild.txt)
+                        : undefined;
+                    if (target === "freebsd" && varDef?.type !== "value") return [];
+                    return undefined;
+                }
                 if (n === 1) return undefined; //set word
                 if (n === 2) return [];
             },
@@ -9264,17 +9280,10 @@ function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
                 }
-                const varDef = getWordDefinition(structChild.context, structChild.txt);
-                if (varDef === undefined) {
-                    logError(structChild.loc, `cannot find definition for '${structChild.txt}'`);
-                    exit();
-                }
-                if (varDef.type === "function") {
-                    logError(structChild.loc, `cannot assign to a method '${structChild.txt}'`);
-                    exit();
-                }
-
-                if (varDef.type === "struct") {
+                const varDef = structChild.type === "word" && structChild.childs.length === 0
+                    ? getWordDefinition(structChild.context, structChild.txt)
+                    : undefined;
+                if (varDef?.type === "struct") {
                     logError(structChild.loc, `'${structChild.txt}' is a struct word? Perhaps is a compiler error?`);
                     exit();
                 }
@@ -9305,6 +9314,22 @@ function createVocabulary(): Vocabulary {
                 if (type === undefined) {
                     logError(componentChild.loc, `'${componentChild.txt}' is not part of ${structChild.txt}`);
                     exit();
+                }
+
+                if (varDef?.type !== "value") {
+                    // Struct expression, not a plain variable:
+                    // [bag -> inner] -> x:, [pts at i] -> x:, a
+                    // call returning a struct. The value is
+                    // already on the stack; on the C64 evaluate
+                    // the expression now so its record address
+                    // lands on top of the value, the order the
+                    // pointed store pops. On FreeBSD the prelude
+                    // already evaluated it below the value.
+                    const evaluateStruct = target === "c64"
+                        ? compile(vocabulary, structChild, target)
+                        : [];
+                    return evaluateStruct.concat(
+                        getAsmForSetWordPointedByTOS(type.internalType, offset, "NO", target));
                 }
 
                 if (WORD_ADDRESSING_SCHEME === "FIXED") {
