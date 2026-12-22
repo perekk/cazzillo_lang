@@ -17,3 +17,18 @@ fa 10
 fb 20
 while acc < 50 [inc acc]
 print acc * 3
+
+; More hot globals than the 12-byte general interval holds:
+; the ones that do not fit there use parameter-reserve bytes
+; no parameter slot claimed, instead of staying absolute.
+'g1 0
+'g2 0
+'g3 0
+'g4 0
+'g5 0
+while g1 < 10 [g1: g1 + 2 inc g1]
+while g2 < 20 [g2: g2 + 2 inc g2]
+while g3 < 30 [g3: g3 + 2 inc g3]
+while g4 < 40 [g4: g4 + 2 inc g4]
+while g5 < 50 [g5: g5 + 2 inc g5]
+print g1 + g2 + g3 + g4 + g5

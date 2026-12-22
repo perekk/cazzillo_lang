@@ -138,11 +138,15 @@ const ZP_HOT_POOL_SIZE = 12; // R8..R13, $94..$9F
 // pool since the tape/serial expansion (see zpPoolIntervals)
 // adds the pure tape/RS232 intervals $B2-$B6, $BD-$BF and
 // $F7-$FA as parameter-only space: parameter priority is the
-// point of the expansion. Non-parameter candidates do not
-// overflow into it: measured on the controls, letting hot
-// globals overflow moved placements and regressed plasma200
-// (+2/+3 jiffy) and sort100 (+13/+15) by layout, while the
-// strict reserve keeps every control at baseline. $B7-$BC
+// point of the expansion. Non-parameter candidates overflow
+// into it only in a second pass, into bytes no parameter
+// candidate claimed, so no first-pass placement ever moves:
+// an earlier overflow that competed in the first pass moved
+// placements and regressed plasma200 (+2/+3 jiffy) and
+// sort100 (+13/+15) by layout, while the leftover-only pass
+// keeps every control at baseline and still places AES's
+// four unplaced hot globals (pool 14 -> 22 of 31 bytes,
+// .prg -160, AES +3 jiffy by code-layout shift). $B7-$BC
 // (filename/device) and $C1-$C4 (I/O start) stay out of the
 // default by decision, $C0 is maintained by the keyboard IRQ,
 // $C5-$F6 is keyboard/screen-editor state the IRQ writes, and
@@ -32673,21 +32677,22 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
         .map((interval, order) => ({ ...interval, order }));
     const placed: Array<{ address: number, candidate: Candidate }> = [];
     const unplaced: Candidate[] = [];
-    for (const candidate of candidates) {
+    const tryPlace = (candidate: Candidate, leftoverReserve: boolean): boolean => {
         let address = -1;
         // Parameter slots try parameter intervals first (declared
         // order), then general intervals; other candidates try
         // general intervals first and may overflow into
-        // parameterPreferred ones, never into parameterOnly ones.
-        // With the historical default (general main plus
-        // parameterOnly reserve) this reproduces the old placement
-        // exactly.
+        // parameterPreferred ones. ParameterOnly intervals stay
+        // reserved during this pass, so no placement moves; a
+        // second pass below lets still-unplaced candidates use
+        // reserve bytes no parameter candidate claimed.
         const rank = (interval: FreeInterval) => candidate.hasParameter
             ? (interval.kind === "general" ? 1 : 0)
             : (interval.kind === "general" ? 0 : 1);
         const order = free
             .map((interval, i) => ({ interval, i }))
-            .filter(({ interval }) => candidate.hasParameter || interval.kind !== "parameterOnly")
+            .filter(({ interval }) => leftoverReserve || candidate.hasParameter
+                || interval.kind !== "parameterOnly")
             .sort((a, b) => rank(a.interval) - rank(b.interval) || a.interval.order - b.interval.order);
         for (const { interval, i } of order) {
             // Number and Long slots align even. A 4-byte
@@ -32712,12 +32717,29 @@ function allocateHotVariables(analysis: AllocAnalysis): void {
             free.splice(i, 1, ...rest);
             break;
         }
-        if (address === -1) { unplaced.push(candidate); continue; }
+        if (address === -1) return false;
         for (const variable of candidate.vars) {
             variable.zpAddress = address;
             variable.def.address = address;
         }
         placed.push({ address, candidate });
+        return true;
+    };
+    for (const candidate of candidates) {
+        if (!tryPlace(candidate, false)) unplaced.push(candidate);
+    }
+    // Leftover reserve: every parameter candidate has already
+    // had its chance, so parameterOnly bytes still free would
+    // otherwise sit idle while hot globals stay absolute (AES:
+    // 14 of 31 pool bytes used, four hot globals unplaced).
+    // Only unplaced candidates move, into reserve leftovers;
+    // every first-pass placement is exactly as before, which
+    // is what the earlier overflow experiment lacked when it
+    // moved placements and regressed controls by layout.
+    for (const candidate of [...unplaced]) {
+        if (tryPlace(candidate, true)) {
+            unplaced.splice(unplaced.indexOf(candidate), 1);
+        }
     }
     placed.sort((a, b) => a.address - b.address);
 

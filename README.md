@@ -195,8 +195,11 @@ caller that still emits its classic copy) keeps both entries.
 Hot variables and function parameter slots live in a zero-page pool in
 the `--zp-registers` backend; candidates that do not fit keep fixed
 absolute slots. The default pool is 31 bytes: the $94-$9F main interval
-plus parameter-only tape/RS232 intervals ($AB-$B1, $B2-$B6,
-$BD-$BF, $F7-$FA), so occupying it breaks datasette and RS232 I/O,
+plus parameter tape/RS232 intervals ($AB-$B1, $B2-$B6,
+$BD-$BF, $F7-$FA) that parameter slots claim first; reserve bytes no
+parameter slot claimed are then offered to still-unplaced hot
+candidates, so no pool byte sits idle while a hot variable stays
+absolute. Occupying it breaks datasette and RS232 I/O,
 which Cazzillo does not use; the jiffy clock, keyboard/screen-editor
 state and the $FB-$FE user space stay untouched. The pool is configurable with repeatable
 `--zp-pool=START-END` and `--zp-pool-param=START-END` flags (inclusive

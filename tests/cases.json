@@ -129,10 +129,10 @@
     "name": "78-zp-hot-vars",
     "source": "examples/78_C64_zp_hot_vars.cazz",
     "zpRegisters": true,
-    "expectScreen": ["4960", "4970", "150"],
+    "expectScreen": ["4960", "4970", "150", "156"],
     "expectMemory": [
       {
-        "addressHex": "0096",
+        "addressHex": "00AE",
         "bytes": [50, 0]
       }
     ]
@@ -141,14 +141,14 @@
     "name": "78-classic-stack-hot-vars",
     "source": "examples/78_C64_zp_hot_vars.cazz",
     "zpRegisters": false,
-    "expectScreen": ["4960", "4970", "150"]
+    "expectScreen": ["4960", "4970", "150", "156"]
   },
   {
     "name": "78-zp-hot-alloc-report",
     "source": "examples/78_C64_zp_hot_vars.cazz",
     "zpRegisters": true,
     "expectScreen": [],
-    "allocReport": ["$94 size 2 shared slot 1: local (fa, number, score 40), other (fb, number, score 40)", "$AC size 2 shared slot 0: x (fa, number, score 21), y (fb, number, score 21)", "$96 size 2 global: acc (main, number, score 31)", "pool bytes used: 6 of 31"]
+    "allocReport": ["$94 size 2 shared slot 1: local (fa, number, score 40), other (fb, number, score 40)", "$AC size 2 shared slot 0: x (fa, number, score 21), y (fb, number, score 21)", "$AE size 2 global: acc (main, number, score 31)", "pool bytes used: 16 of 31", "hot candidates left in absolute slots: none"]
   },
   {
     "name": "79-zp-byte-index",
