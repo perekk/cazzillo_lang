@@ -371,7 +371,7 @@ let zpDivModCseEmitted = new Set<Token>();
 // Function bodies whose final expression the register path can
 // compile with the result left in R0, mapped to that final
 // expression token. Computed by prepareZpFunctionCalls().
-let zpRegisterResultBodies = new Map<Token, Token>();
+let zpRegisterResultBodies = new Map<Token, Token | undefined>();
 // Void function bodies duplicated for the register entry point
 // (statements compiled normally, plain RTS, no result anywhere).
 let zpRegisterVoidBodies = new Set<Token>();
@@ -436,6 +436,13 @@ type ZpInlineFrame = {
     needHigh: boolean,
 };
 let zpInlineStack: ZpInlineFrame[] = [];
+// Active duplicated zp body during code generation: a return
+// compiled while a frame is active evaluates into R0/R1 and
+// jumps to the body's end label (then RTS), instead of the
+// classic stack return. Cleared for classic/shared copies and
+// nested definitions, whose returns belong to those copies.
+type ZpReturnFrame = { endLabel: string, out: ValueType };
+let zpReturnStack: ZpReturnFrame[] = [];
 let zpAccumulatorInlinePlans = new Set<ZpInlinePlan>();
 
 // Allocation analysis (opt-in report, --alloc-report). Whole-program:
@@ -19882,6 +19889,7 @@ function prepareZpFunctionCalls(ast: Token): void {
     zpClassicDeadSignatures = new Set();
     zpClassicEntryDeadSignatures = new Set();
     zpInlineStack = [];
+    zpReturnStack = [];
     // Preassign function indices so a call site compiled before
     // the callee definition (a function calling a later-defined
     // one) already knows its ZPCALL label.
@@ -20053,26 +20061,56 @@ function prepareZpFunctionCalls(ast: Token): void {
         if (body?.type !== "ref_block" || body.context === undefined) continue;
         const nonParams = body.childs.filter(child => !isParameter(child)
             && child.type !== "inline" && child.type !== "noinline");
-        const finalExpr = nonParams[nonParams.length - 1];
-        if (signature.out !== "void") {
-            if (finalExpr === undefined || finalExpr.out === undefined
-                || !areTypesEqual(finalExpr.out, signature.out)) continue;
-            const needed = zpIsPairType(signature.out)
-                ? zpPairExprRegistersNeeded(finalExpr)
+        const last = nonParams[nonParams.length - 1];
+        let finalExpr: Token | undefined;
+        const neededFor = (expr: Token): number | undefined =>
+            zpIsPairType(signature.out)
+                ? zpPairExprRegistersNeeded(expr)
                 : zpIsStructType(signature.out)
-                    ? zpStructExprRegistersNeeded(finalExpr)
-                    : zpExprRegistersNeeded(finalExpr);
+                    ? zpStructExprRegistersNeeded(expr)
+                    : zpExprRegistersNeeded(expr);
+        if (signature.out !== "void" && last !== undefined
+            && last.type !== "return") {
+            if (last.out === undefined
+                || !areTypesEqual(last.out, signature.out)) continue;
+            const needed = neededFor(last);
             if (needed === undefined || needed > ZP_REGISTER_COUNT) continue;
+            finalExpr = last;
         }
-        // An early return leaves its value on the data stack and
-        // returns straight from the body, bypassing the register
-        // epilogue: such bodies keep the stack convention. A
-        // return inside a nested function belongs to that
-        // function, so the scan does not descend into ref_blocks.
-        const hasReturn = (t: Token): boolean =>
-            t.type === "return"
-            || (t.type !== "ref_block" && t.childs.some(hasReturn));
-        if (body.childs.some(hasReturn)) continue;
+        // Early returns jump to the duplicated body's end
+        // label with the value in R0/R1, so every return
+        // expression must reach the registers too. A return
+        // inside a nested function belongs to that function,
+        // so the scan does not descend into ref_blocks.
+        const returns: Token[] = [];
+        const collectReturns = (t: Token) => {
+            if (t.type === "return") returns.push(t);
+            if (t.type === "ref_block" || t.type === "word_block") return;
+            for (const child of t.childs) collectReturns(child);
+        };
+        nonParams.forEach(collectReturns);
+        let returnsOk = true;
+        for (const ret of returns) {
+            if (signature.out === "void") {
+                if (ret.childs.length > 0 && ret.childs[0].out !== "void") {
+                    returnsOk = false;
+                }
+            } else {
+                const expr = ret.childs[0];
+                if (expr === undefined || expr.out === undefined
+                    || !areTypesEqual(expr.out, signature.out)) {
+                    returnsOk = false;
+                } else {
+                    const needed = neededFor(expr);
+                    if (needed === undefined || needed > ZP_REGISTER_COUNT) {
+                        returnsOk = false;
+                    }
+                }
+            }
+        }
+        if (!returnsOk) continue;
+        if (signature.out !== "void" && finalExpr === undefined
+            && returns.length === 0) continue;
         if (signature.out === "void") zpRegisterVoidBodies.add(body);
         else zpRegisterResultBodies.set(body, finalExpr);
     }
@@ -20647,9 +20685,15 @@ function prepareZpFunctionCalls(ast: Token): void {
                     return zpStatementZpCompilable(parent);
                 case "set_arrow":
                     return zpSetArrowZpNeeded(parent) !== undefined;
-                case "return":
-                    return site.enclosing !== undefined
-                        && zpInlineSuppressedSignatures.has(site.enclosing);
+                case "return": {
+                    if (site.enclosing === undefined) return false;
+                    if (zpInlineSuppressedSignatures.has(site.enclosing)) {
+                        return true;
+                    }
+                    const enclosingBody = site.enclosing.token.childs[0];
+                    return zpRegisterResultBodies.has(enclosingBody)
+                        || zpRegisterVoidBodies.has(enclosingBody);
+                }
                 case "ref_block": {
                     // A void call statement directly in the
                     // body dispatches through the zp call
@@ -32009,7 +32053,12 @@ function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Ta
 function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     const inst = vocabulary[ast.type];
     const finalExpr = zpRegisterResultBodies.get(ast);
+    const registerBody = zpRegisterResultBodies.has(ast);
     const voidBody = zpRegisterVoidBodies.has(ast);
+    // Returns in the classic/shared copy are classic; only
+    // the duplicated zp body below installs a return frame.
+    const savedReturnStack = zpReturnStack;
+    zpReturnStack = [];
     const classicDead = ast.parent?.functionSignature !== undefined
         && zpClassicDeadSignatures.has(ast.parent.functionSignature);
     const classicEntryDead = ast.parent?.functionSignature !== undefined
@@ -32039,6 +32088,7 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
         ret.push("RTS", `AFTER_${ast.functionIndex}:`);
         labelNumbering(ret);
         if (divModPlans.length > 0) zpDivModCseUnregister(divModPlans);
+        zpReturnStack = savedReturnStack;
         return ret;
     }
     if (classicDead) {
@@ -32053,7 +32103,7 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
         }
         let entryEmitted = false;
         const emitEntry = () => {
-            if (entryEmitted || finalExpr !== undefined || voidBody) return;
+            if (entryEmitted || registerBody || voidBody) return;
             entryEmitted = true;
             ret.push(
                 "; zp: entry with parameter slots already written",
@@ -32083,7 +32133,7 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
         ret = ret.concat(inst.generateAsm(ast, target));
         labelNumbering(ret);
     }
-    if (finalExpr !== undefined || voidBody) {
+    if (registerBody || voidBody) {
         // Duplicated zp body, placed after the classic RTS and
         // before the AFTER_<n> definition-point code, so neither
         // entry falls through into it. The divmod stores must
@@ -32093,48 +32143,54 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
         const zpBody: Assembly = [
             voidBody
                 ? "; zp: entry with parameter slots already written, void result"
-                : finalExpr!.out === "long" || zpIsPairType(finalExpr!.out)
+                : ast.parent?.functionSignature?.out === "long"
+                    || zpIsPairType(ast.parent?.functionSignature?.out)
                     ? "; zp: entry with parameter slots already written, result in R0/R1"
                     : "; zp: entry with parameter slots already written, result in R0",
             `ZPCALL_${ast.functionIndex}:`,
         ];
         const substitution = zpSingleUseAtSubstitution(ast.childs, finalExpr);
-        for (const child of ast.childs) {
-            if (isParameter(child) || child === finalExpr) continue;
-            if (child === substitution?.assignment) {
-                zpBody.push(`; zp: single-use local ${child.txt} element load deferred to its only read, store skipped`);
-                continue;
-            }
-            zpBody.push(...compile(vocabulary, child, target));
-        }
-        if (substitution !== undefined) {
-            zpSingleUseSubstitutions.set(substitution.read, substitution.expr);
-        }
+        const endLabel = `ZP_RETURN_END_${zpLabelIndex++}`;
+        zpReturnStack = [{
+            endLabel,
+            out: ast.parent?.functionSignature?.out ?? "void",
+        }];
         try {
-            if (voidBody) {
-                zpBody.push("RTS");
-            } else if (zpIsPairType(finalExpr!.out)) {
+            for (const child of ast.childs) {
+                if (isParameter(child) || child === finalExpr) continue;
+                if (child === substitution?.assignment) {
+                    zpBody.push(`; zp: single-use local ${child.txt} element load deferred to its only read, store skipped`);
+                    continue;
+                }
+                zpBody.push(...compile(vocabulary, child, target));
+            }
+            if (substitution !== undefined) {
+                zpSingleUseSubstitutions.set(substitution.read, substitution.expr);
+            }
+            if (voidBody || finalExpr === undefined) {
+                // Void body, or every path leaves through an
+                // early return: fall through to the end label.
+            } else if (zpIsPairType(finalExpr.out)) {
                 zpBody.push(
                     "; zp: final pair expression into R0/R1, address then length",
-                    ...compilePairExprToZpRegisters(finalExpr!, 0),
-                    "RTS",
+                    ...compilePairExprToZpRegisters(finalExpr, 0),
                 );
-            } else if (zpIsStructType(finalExpr!.out)) {
+            } else if (zpIsStructType(finalExpr.out)) {
                 zpBody.push(
                     "; zp: final struct expression into R0",
-                    ...compileStructExprToZpRegister(finalExpr!, 0),
-                    "RTS",
+                    ...compileStructExprToZpRegister(finalExpr, 0),
                 );
             } else {
                 zpBody.push(
-                    finalExpr!.out === "long"
+                    finalExpr.out === "long"
                         ? "; zp: final Long expression into R0/R1"
                         : "; zp: final expression into R0",
-                    ...compileExprToZpRegister(finalExpr!, 0),
-                    "RTS",
+                    ...compileExprToZpRegister(finalExpr, 0),
                 );
             }
+            zpBody.push(`${endLabel}:`, "RTS");
         } finally {
+            zpReturnStack = [];
             if (substitution !== undefined) {
                 zpSingleUseSubstitutions.delete(substitution.read);
             }
@@ -32152,6 +32208,7 @@ function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, target: T
         }
     }
     if (divModPlans.length > 0) zpDivModCseUnregister(divModPlans);
+    zpReturnStack = savedReturnStack;
     return ret;
 }
 
@@ -33366,6 +33423,28 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
             }
         } else if (expr !== undefined && expr.out !== "void") {
             ret.push(...compile(vocabulary, expr, target));
+        }
+        ret.push(`JMP ${frame.endLabel}`);
+        return ret;
+    }
+
+    // Early return inside a duplicated zp body: value into
+    // R0/R1, jump to the body's end label and RTS there.
+    // Eligibility (every return expression register-supported)
+    // was proved by prepareZpFunctionCalls.
+    if (ast.type === "return" && zpReturnStack.length > 0
+        && zpRegistersEnabled && target === "c64") {
+        const frame = zpReturnStack[zpReturnStack.length - 1];
+        const expr = ast.childs[0];
+        const ret: Assembly = [`; zp: early return from duplicated zp body`];
+        if (frame.out !== "void" && expr !== undefined) {
+            if (zpIsPairType(frame.out)) {
+                ret.push(...compilePairExprToZpRegisters(expr, 0));
+            } else if (zpIsStructType(frame.out)) {
+                ret.push(...compileStructExprToZpRegister(expr, 0));
+            } else {
+                ret.push(...compileExprToZpRegister(expr, 0));
+            }
         }
         ret.push(`JMP ${frame.endLabel}`);
         return ret;
@@ -35148,6 +35227,7 @@ function resetCompilerState() {
     zpClassicDeadSignatures = new Set();
     zpClassicEntryDeadSignatures = new Set();
     zpInlineStack = [];
+    zpReturnStack = [];
     targetNumberWidth = 16;
     zpAllocationComments = [];
     zpUnsafeSignatures = new Set<FunctionSignature>();
