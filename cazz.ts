@@ -416,6 +416,7 @@ type ZpInlineFrame = {
     needHigh: boolean,
 };
 let zpInlineStack: ZpInlineFrame[] = [];
+let zpAccumulatorInlinePlans = new Set<ZpInlinePlan>();
 
 // Allocation analysis (opt-in report, --alloc-report). Whole-program:
 // it inventories variables and contexts, builds the call graph and
@@ -23167,6 +23168,10 @@ function zpStaticElementOperand(right: Token, array: { defToken: Token, address:
 }
 
 function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
+    const substituted = zpSingleUseSubstitutions.get(ast);
+    if (substituted !== undefined) {
+        return compileByteExprToAccumulator(substituted);
+    }
     let token = ast;
     while ((token.type === "block" || token.type === "group" || token.type === "cast_byte")
         && token.childs.length === 1) {
@@ -23361,6 +23366,115 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
             }
         }
         return undefined;
+    }
+    // Inlined byte call forwarded through the accumulator:
+    // an expression-only inline body whose final expression
+    // has an accumulator form compiles straight into A, with
+    // no parameter-slot write and no R0 round trip. A
+    // redirected parameter reads its argument variable or
+    // literal directly; an unredirected parameter read
+    // exactly once forwards its pure argument expression to
+    // that read (single-assignment forwarding, the xtime
+    // shape: the argument xor lands in A and ASL/EOR follow
+    // immediately). Pure arguments and a pure final
+    // expression keep evaluation order unobservable; a
+    // parameter read more than once, a body with statements
+    // or an impure argument keeps the register call form.
+    if (token.type === "word" && (token.out === "byte" || token.out === "bool")) {
+        const plan = zpInlineSites.get(token);
+        if (plan !== undefined && plan.finalExpr !== undefined
+            && !zpAccumulatorInlinePlans.has(plan)
+            && plan.body.childs.every(child => isParameter(child)
+                || child === plan.finalExpr
+                || child.type === "inline" || child.type === "noinline")
+            && token.childs.every(arg => zpIsPureExpr(arg))
+            && zpIsPureExpr(plan.finalExpr)) {
+            const paramTokens = plan.body.childs.filter(isParameter).reverse();
+            const redirects = new Map<VarDefinitionValue, ZpInlineRedirect>();
+            const substitutions: Array<[Token, Token]> = [];
+            let ok = paramTokens.length === token.childs.length;
+            for (let i = 0; ok && i < paramTokens.length; i++) {
+                const paramDef = plan.body.context!
+                    .varsDefinition[paramTokens[i].txt] as VarDefinitionValue;
+                const redirect = plan.redirects[i];
+                if (redirect !== undefined) {
+                    redirects.set(paramDef, redirect);
+                    continue;
+                }
+                const reads: Token[] = [];
+                const visit = (t: Token) => {
+                    if (t.type === "word" && t.childs.length === 0
+                        && getWordDefinition(t.context, t.txt) === paramDef) {
+                        reads.push(t);
+                    }
+                    for (const child of t.childs) visit(child);
+                };
+                visit(plan.finalExpr);
+                // The xtime idiom reads its parameter twice
+                // in the source ([x shl 1] bxor [[x shr 7]
+                // * C]) but the fused accumulator form
+                // evaluates it once, ASL carrying bit 7 into
+                // the conditional EOR: forwarding the argument
+                // to both reads still evaluates it once.
+                const xtimeFused = (() => {
+                    if (reads.length !== 2) return false;
+                    const fin = zpUnwrapExpr(plan.finalExpr!);
+                    if (fin.type !== "bxor" || fin.childs.length !== 2) return false;
+                    const shl = zpUnwrapExpr(fin.childs[0]);
+                    let mult = zpUnwrapExpr(fin.childs[1]);
+                    if (mult.type === "cast_byte" && mult.childs.length === 1) {
+                        mult = zpUnwrapExpr(mult.childs[0]);
+                    }
+                    if (shl.type !== "shl" || shl.childs.length !== 2
+                        || zpConstantLiteral(shl.childs[1]) !== 1
+                        || mult.type !== "mult" || mult.childs.length !== 2) {
+                        return false;
+                    }
+                    const constSide = zpConstantLiteral(mult.childs[0]) !== undefined ? 0 : 1;
+                    if (zpConstantLiteral(mult.childs[constSide]) === undefined) return false;
+                    let shr = zpUnwrapExpr(mult.childs[1 - constSide]);
+                    if (shr.type === "cast_number" && shr.childs.length === 1) {
+                        shr = zpUnwrapExpr(shr.childs[0]);
+                    }
+                    return shr.type === "shr" && shr.childs.length === 2
+                        && zpConstantLiteral(shr.childs[1]) === 7
+                        && reads.includes(zpUnwrapExpr(shl.childs[0]))
+                        && reads.includes(zpUnwrapExpr(shr.childs[0]));
+                })();
+                if (reads.length === 1 || xtimeFused) {
+                    for (const read of reads) {
+                        substitutions.push([read, token.childs[i]]);
+                    }
+                } else if (reads.length !== 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                zpAccumulatorInlinePlans.add(plan);
+                zpInlineStack.push({
+                    endLabel: "", out: plan.signature.out,
+                    redirects, needHigh: false,
+                });
+                for (const [read, arg] of substitutions) {
+                    zpSingleUseSubstitutions.set(read, arg);
+                }
+                try {
+                    const body = compileByteExprToAccumulator(plan.finalExpr);
+                    if (body !== undefined) {
+                        return [
+                            `; zp: inline call ${token.txt} forwarded through the accumulator, argument into its single parameter read`,
+                            ...body,
+                        ];
+                    }
+                } finally {
+                    for (const [read] of substitutions) {
+                        zpSingleUseSubstitutions.delete(read);
+                    }
+                    zpInlineStack.pop();
+                    zpAccumulatorInlinePlans.delete(plan);
+                }
+            }
+        }
     }
     if ((token.type === "div" || token.type === "mod") && token.out === "byte"
         && token.childs.length === 2) {

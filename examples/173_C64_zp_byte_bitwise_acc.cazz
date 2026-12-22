@@ -74,4 +74,13 @@ c: [a * 4] !<
 print c !n
 c: [b * 2] !<
 print c !n
+; inlined byte call forwarded through the accumulator,
+; argument expression into its single parameter read
+'flip :['x Byte
+  x bxor 1 !<
+]
+c: flip [a bxor b]
+print c !n
+c: xtime [a bxor b]
+print c !n
 print "DONE"
