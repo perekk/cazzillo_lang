@@ -24728,6 +24728,9 @@ function zpBoolBranchRegistersNeeded(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpBoolBranchRegistersNeeded(ast.childs[0]);
     }
+    // A single-bit band test branches straight off the slot
+    // byte (see zpBandBitTestPlan): no register at all.
+    if (zpBandBitTestPlan(ast) !== undefined) return 0;
     if ((ast.type === "and" || ast.type === "or") && ast.childs.length === 2) {
         const left = zpBoolBranchRegistersNeeded(ast.childs[0]);
         const right = zpBoolBranchRegistersNeeded(ast.childs[1]);
@@ -24738,6 +24741,86 @@ function zpBoolBranchRegistersNeeded(ast: Token): number | undefined {
         return zpBoolBranchRegistersNeeded(ast.childs[0]);
     }
     return zpExprRegistersNeeded(ast);
+}
+
+// A comparison against a constant of a single-bit band on a
+// plain Byte/Number/Long slot variable: [crc band
+// 2147483648 !l] > 0 !l, [b band 8] = 0, 0 < [n band 32768]
+// and every other operator/constant pair whose outcome the
+// one bit decides. The band result is only ever 0 or the
+// mask, so evaluating the comparison on both values tells
+// whether the bit decides it (trueIfBit) or the comparison
+// is constant, in which case the ordinary path keeps it.
+// The variable read and both constants are side-effect
+// free, so testing the slot byte directly -- BIT for bits
+// 7 and 6 (N and V flags), LDA/AND for the rest -- preserves
+// evaluation order exactly and materialises neither the
+// band value nor a wide compare. This is the CRC inner-loop
+// condition shape, where the materialised form cost ~69
+// cycles a bit against 6 for BIT/BMI. A mask bit past the
+// variable width (a Byte band 256) never reaches here: the
+// byte it would name is not the variable's.
+function zpBandBitTestPlan(condition: Token):
+    { address: number, bit: number, trueIfBit: boolean } | undefined {
+    const truth = zpComparisonTruth(condition.type);
+    if (truth === undefined || condition.childs.length !== 2) return undefined;
+    const compare = (a: number, b: number): boolean =>
+        a < b ? truth.less : a === b ? truth.equal : truth.greater;
+    for (const side of [0, 1]) {
+        const band = zpUnwrapExpr(condition.childs[side]);
+        if (band.type !== "band" || band.childs.length !== 2) continue;
+        const constant = zpLongConstant(condition.childs[1 - side]);
+        if (constant === undefined) continue;
+        for (const maskSide of [0, 1]) {
+            const mask = zpLongConstant(band.childs[maskSide]);
+            if (mask === undefined || mask === 0) continue;
+            const bit = Math.log2(mask);
+            if (!Number.isInteger(bit)) continue;
+            const varToken = zpUnwrapExpr(band.childs[1 - maskSide]);
+            const variable = zpLongVariable(varToken)
+                ?? zpScalarVariable(varToken);
+            if (variable === undefined || zpIsXIndex(varToken)) continue;
+            if (bit >= variable.size * 8) continue;
+            const trueIfBit = side === 0
+                ? compare(mask, constant) : compare(constant, mask);
+            const trueIfClear = side === 0
+                ? compare(0, constant) : compare(constant, 0);
+            if (trueIfBit === trueIfClear) continue;
+            return {
+                address: variable.address + Math.floor(bit / 8),
+                bit: bit % 8,
+                trueIfBit,
+            };
+        }
+    }
+    return undefined;
+}
+
+function zpBandBitBranchAsm(
+    plan: { address: number, bit: number, trueIfBit: boolean },
+    body: string, end: string, fallthrough: "body" | "end",
+): Assembly {
+    const test = plan.bit === 7 || plan.bit === 6
+        ? [`BIT ${plan.address}`]
+        : [`LDA ${plan.address}`, `AND #${1 << plan.bit}`];
+    const branchIfBit = plan.bit === 7 ? "BMI"
+        : plan.bit === 6 ? "BVS" : "BNE";
+    const branchIfClear = plan.bit === 7 ? "BPL"
+        : plan.bit === 6 ? "BVC" : "BEQ";
+    const branchIfTrue = plan.trueIfBit ? branchIfBit : branchIfClear;
+    const branchIfFalse = plan.trueIfBit ? branchIfClear : branchIfBit;
+    const skip = `zp_bit_skip_${zpLabelIndex++}`;
+    return [
+        `; zp: single-bit band test on slot byte ${plan.address} bit ${plan.bit}, no value materialised`,
+        ...test,
+        // Branch over the JMP to the far label, falling
+        // through to the label the caller emits next, as in
+        // the materialised-condition form below: body and
+        // end can both exceed the 6502 branch range.
+        ...(fallthrough === "body"
+            ? [`${branchIfTrue} ${skip}`, `JMP ${end}`, `${skip}:`]
+            : [`${branchIfFalse} ${skip}`, `JMP ${body}`, `${skip}:`]),
+    ];
 }
 
 // Branch straight to body or end on a boolean condition. Pure
@@ -24770,6 +24853,10 @@ function compileZpBoolBranch(condition: Token, body: string, end: string, fallth
                 fallthrough === "body" ? "end" : "body");
         }
         if (zpComparisonTruth(condition.type) !== undefined && condition.childs.length === 2) {
+            const bitTest = zpBandBitTestPlan(condition);
+            if (bitTest !== undefined) {
+                return zpBandBitBranchAsm(bitTest, body, end, fallthrough);
+            }
             if (condition.childs[0].out === "long" || condition.childs[1].out === "long") {
                 // 32-bit branch compare: a plain Long variable
                 // on the left compares straight from its slot

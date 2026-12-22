@@ -115,6 +115,33 @@ while i < 3 [
 prin acc prin " "
 drop 999999 !l
 prin "DROPOK" prin " "
+; single-bit band conditions branch off the slot byte:
+; Long bits 31/30/8, =0 and not negations, Number bits
+; 15/6, Byte bits 7/3 mirrored, and-combination, while
+; on bit 0 counting the trailing ones of 7
+x: 2147483648 !l
+either [x band 2147483648 !l] > 0 !l [prin "Y"] [prin "N"]
+x: 0 !l
+either [x band 2147483648 !l] = 0 !l [prin "Y"] [prin "N"]
+x: 1073741824 !l
+either [x band 1073741824 !l] > 0 !l [prin "Y"] [prin "N"]
+x: 256 !l
+either [x band 256] > 0 [prin "Y"] [prin "N"]
+either [[x band 512] > 0] ! [prin "Y"] [prin "N"]
+n: 32768
+either [n band 32768] > 0 [prin "Y"] [prin "N"]
+n: 64
+either [n band 64] = 0 [prin "Y"] [prin "N"]
+b: 128 !<
+either [b band 128 !<] > 0 !< [prin "Y"] [prin "N"]
+b: 8 !<
+either 0 < [b band 8] [prin "Y"] [prin "N"]
+x: 2 !l
+either [x band 2 !l] > 0 !l and [n band 64] > 0 [prin "Y"] [prin "N"]
+x: 7 !l
+i: 0
+while [x band 1 !l] > 0 !l [x: x shr 1 inc i]
+prin i prin " "
 print 5000 !l * 16
 ; zp Long forms: slot-direct bxor/shr-8/plus/minus/shl-1,
 ; byte-index Long table change/at, variable Long shift
