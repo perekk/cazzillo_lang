@@ -1,0 +1,193 @@
+; Atari VCS (2600) library: deliberately minimal, no print,
+; no std, no heap. Including this file brings the core words
+; (either, comparisons, and/or) and the TIA/RIOT register
+; addresses as constants to poke/peek:
+;   poke COLUPF 0x1C !<
+;   'joy peek SWCHA
+; The VCS subset is Byte/Number/Bool scalars, functions,
+; if/while/either, poke/peek, naked asm and compile-time
+; macros; the compiler rejects Long/array/struct/string/
+; print on this target instead of corrupting the 128-byte RAM.
+include "lib/core.cazz"
+
+; def: a compile-time constant (macro returning the literal),
+; so register names cost no RAM slot. Same shape as lib/std.
+'def :['w Word any 'n Number
+  '['{w} :[ '[ {n} ] ] ]
+]
+
+; TIA write registers
+def 'VSYNC' 0
+def 'VBLANK' 1
+def 'WSYNC' 2
+def 'RSYNC' 3
+def 'NUSIZ0' 4
+def 'NUSIZ1' 5
+def 'COLUP0' 6
+def 'COLUP1' 7
+def 'COLUPF' 8
+def 'COLUBK' 9
+def 'CTRLPF' 10
+def 'REFP0' 11
+def 'REFP1' 12
+def 'PF0' 13
+def 'PF1' 14
+def 'PF2' 15
+def 'RESP0' 16
+def 'RESP1' 17
+def 'RESM0' 18
+def 'RESM1' 19
+def 'RESBL' 20
+def 'AUDC0' 21
+def 'AUDC1' 22
+def 'AUDF0' 23
+def 'AUDF1' 24
+def 'AUDV0' 25
+def 'AUDV1' 26
+def 'GRP0' 27
+def 'GRP1' 28
+def 'ENAM0' 29
+def 'ENAM1' 30
+def 'ENABL' 31
+def 'HMP0' 32
+def 'HMP1' 33
+def 'HMM0' 34
+def 'HMM1' 35
+def 'HMBL' 36
+def 'VDELP0' 37
+def 'VDELP1' 38
+def 'VDELBL' 39
+def 'RESMP0' 40
+def 'RESMP1' 41
+def 'HMOVE' 42
+def 'HMCLR' 43
+def 'CXCLR' 44
+
+; TIA read registers (collision/input latches)
+def 'CXM0P' 0
+def 'CXM1P' 1
+def 'CXP0FB' 2
+def 'CXP1FB' 3
+def 'CXM0FB' 4
+def 'CXM1FB' 5
+def 'CXBLPF' 6
+def 'CXPPMM' 7
+def 'INPT0' 8
+def 'INPT1' 9
+def 'INPT2' 10
+def 'INPT3' 11
+def 'INPT4' 12
+def 'INPT5' 13
+
+; RIOT registers
+def 'SWCHA' 640
+def 'SWACNT' 641
+def 'SWCHB' 642
+def 'SWBCNT' 643
+def 'INTIM' 644
+def 'TIM1T' 660
+def 'TIM8T' 661
+def 'TIM64T' 662
+def 'T1024T' 663
+
+; Compile-time helpers for the banner macro (macro bodies run
+; in the simulator, so string/array work here costs no ROM
+; and no RAM; only the generated asm reaches the cartridge).
+'banner-asc :['s String [peek s !addr] !n]
+'banner-hex :['n Number
+  'digits "0123456789ABCDEF"
+  [digits at [n / 16]] . [digits at [n % 16]]
+]
+
+; BANNER: a full-screen playfield title, generated at compile
+; time from a string literal:
+;   include "lib/vcs.cazz"
+;   banner "CAZZILLO"
+; The macro renders the text in a 3x5 font into the 40-pixel
+; asymmetric playfield (PF0/PF1/PF2 written twice per scanline,
+; left and right half, immediate values unrolled per row) and
+; expands to a complete NTSC frame kernel: 3 VSYNC, 37 VBLANK,
+; 192 visible (80 blank, 5 rows x 12, 52 blank), 30 overscan
+; = 262 scanlines. It never returns; the playfield colour
+; cycles hue every few frames. Up to 10 characters (A-Z, 0-9,
+; space, -, !, .); lowercase is folded to uppercase. An
+; unsupported character or a longer text is a compile-time
+; error at the call site, not a blank screen.
+'banner :['txt String
+  'alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -!."
+  'font ".#.#.#####.##.#" . "##.#.###.#.###." . ".###..#..#...##" . "##.#.##.##.###." . "####..##.#..###" . "####..##.#..#.." . ".###..#.##.#.#." . "#.##.#####.##.#" . "###.#..#..#.###" . "..#..#..##.#.#." . "#.##.###.#.##.#" . "#..#..#..#..###" . "#.########.##.#" . "#.###########.#" . ".#.#.##.##.#.#." . "##.#.###.#..#.." . ".#.#.##.###..##" . "##.#.###.#.##.#" . ".###...#...###." . "###.#..#..#..#." . "#.##.##.##.####" . "#.##.##.##.#.#." . "#.##.########.#" . "#.##.#.#.#.##.#" . "#.##.#.#..#..#." . "###..#.#.#..###" . "####.##.##.####" . ".#.##..#..#.###" . "##...#.#.#..###" . "##...#.#...###." . "#.##.####..#..#" . "####..##...###." . ".###..##.#.#.#." . "###..#.#..#..#." . ".#.#.#.#.#.#.#." . ".#.#.#.##..###." . "..............." . "......###......" . ".#..#..#.....#." . ".............#."
+  'n txt #
+  if n > 10 [error "banner: text longer than 10 characters does not fit the 40-pixel playfield"]
+  'g gensym
+  'label g !str
+  'offset [40 - [n * 4 - 1]] / 2
+  'buffer "asm ["
+  buffer: buffer . "\"" . label . "_FRAME:\" "
+  buffer: buffer . "\"LDA #2\" \"STA $00\" \"STA $02\" \"STA $02\" \"STA $02\" \"LDA #0\" \"STA $00\" "
+  buffer: buffer . "\"LDA #2\" \"STA $01\" \"LDY #37\" \"" . label . "_VB:\" \"STA $02\" \"DEY\" \"BNE " . label . "_VB\" \"LDA #0\" \"STA $01\" "
+  buffer: buffer . "\"STA $0A\" \"STA $09\" \"INC $B0\" \"LDA $B0\" \"LSR\" \"LSR\" \"AND #$F0\" \"ORA #$0E\" \"STA $08\" "
+  buffer: buffer . "\"LDY #80\" \"" . label . "_TOP:\" \"STA $02\" \"DEY\" \"BNE " . label . "_TOP\" "
+  'row 0
+  while row < 5 [
+    'bytes array 6 Number
+    'i 0
+    while i < 6 [change bytes i 0 inc i]
+    'ci 0
+    while ci < n [
+      'cc txt at ci
+      'code banner-asc cc
+      if [code >= 97] and [code <= 122] [code: code - 32]
+      'gi 0
+      'glyph 0
+      'found 0
+      while gi < alphabet # [
+        'ac alphabet at gi
+        if [banner-asc ac] = code [found: 1 glyph: gi]
+        if found = 0 [inc gi]
+        if found = 1 [gi: alphabet #]
+      ]
+      if found = 0 [error "banner: unsupported character in text (A-Z, 0-9, space, -, !, .)"]
+      'px 0
+      while px < 3 [
+        'cell font at [glyph * 15 + row * 3 + px]
+        if [banner-asc cell] = 35 [
+          'x offset + ci * 4 + px
+          'half x / 20
+          'lx x % 20
+          'reg 0
+          'bit 0
+          either lx < 4 [
+            reg: half * 3
+            bit: 4 + lx
+          ] [
+            either lx < 12 [
+              reg: half * 3 + 1
+              bit: 11 - lx
+            ] [
+              reg: half * 3 + 2
+              bit: lx - 12
+            ]
+          ]
+          change bytes reg [[bytes at reg] bor [1 shl bit]]
+        ]
+        inc px
+      ]
+      inc ci
+    ]
+    buffer: buffer . "\"LDY #12\" \"" . label . "_R" . [row !str] . ":\" \"STA $02\" "
+    buffer: buffer . "\"LDA #$" . [banner-hex [bytes at 0]] . "\" \"STA $0D\" "
+    buffer: buffer . "\"LDA #$" . [banner-hex [bytes at 1]] . "\" \"STA $0E\" "
+    buffer: buffer . "\"LDA #$" . [banner-hex [bytes at 2]] . "\" \"STA $0F\" "
+    buffer: buffer . "\"NOP\" \"NOP\" \"NOP\" \"NOP\" \"NOP\" \"NOP\" \"NOP\" \"NOP\" \"NOP\" "
+    buffer: buffer . "\"LDA #$" . [banner-hex [bytes at 3]] . "\" \"STA $0D\" "
+    buffer: buffer . "\"LDA #$" . [banner-hex [bytes at 4]] . "\" \"STA $0E\" "
+    buffer: buffer . "\"LDA #$" . [banner-hex [bytes at 5]] . "\" \"STA $0F\" "
+    buffer: buffer . "\"DEY\" \"BNE " . label . "_R" . [row !str] . "\" "
+    inc row
+  ]
+  buffer: buffer . "\"LDA #0\" \"STA $0D\" \"STA $0E\" \"STA $0F\" "
+  buffer: buffer . "\"LDY #52\" \"" . label . "_BOT:\" \"STA $02\" \"DEY\" \"BNE " . label . "_BOT\" "
+  buffer: buffer . "\"LDA #2\" \"STA $01\" \"LDY #30\" \"" . label . "_OS:\" \"STA $02\" \"DEY\" \"BNE " . label . "_OS\" "
+  buffer: buffer . "\"JMP " . label . "_FRAME\" ]"
+  buffer !word
+]

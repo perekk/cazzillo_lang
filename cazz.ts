@@ -19,6 +19,13 @@ const CTX_PAGE = 3;
 // existing stack based generation, and with the flag off the
 // generated code is unchanged.
 let zpRegistersEnabled = false;
+// Compilation-wide target, set beside zpRegistersEnabled in
+// main()/compileCazzillo(): the zp pool defaults, the zero-page
+// EQU map and the VCS subset checks key on it. The VCS (Atari
+// 2600, 6507) shares the C64 6502 code generation; what differs
+// is the memory map: 128 bytes of RAM at $80-$FF, TIA registers
+// at $00-$2C, a 4 KB ROM at $F000-$FFFF, no heap, no print.
+let compileTarget: string = "c64";
 
 // Numeric semantics (decided 2026-12-21, Long added
 // 2026-12-22): Byte is unsigned
@@ -174,6 +181,15 @@ type ZpPoolInterval = {
 let zpPoolConfigured: ZpPoolInterval[] | undefined;
 function zpPoolIntervals(): ZpPoolInterval[] {
     if (zpPoolConfigured !== undefined) return zpPoolConfigured;
+    if (compileTarget === "vcs") return [
+        // VCS RAM map ($80-$FF): $80-$93 TOS/NOS/R0-R6/AUX,
+        // $94-$9F general hot pool, $A0-$B1 scratch/ZPC,
+        // $B2-$C1 parameter pool, $C2-$D1 absolute slots,
+        // $D2-$DD BSS spill/static, $DE-$E7 classic data
+        // stack, $E8-$FF hardware stack.
+        { start: 0x94, end: 0xa0, kind: "general" },
+        { start: 0xb2, end: 0xc2, kind: "parameterOnly" },
+    ];
     return [
         { start: ZP_HOT_POOL_START, end: ZP_HOT_POOL_START + ZP_HOT_POOL_SIZE, kind: "general" },
         { start: ZP_HOT_POOL2_START, end: ZP_HOT_POOL2_START + ZP_HOT_POOL2_SIZE, kind: "parameterOnly" },
@@ -238,7 +254,10 @@ function configureZpPool(generalSpecs: string[], parameterSpecs: string[]): void
         if (endIncl < start) {
             throw new Error(`zero-page pool interval '${spec}' ends before it starts`);
         }
-        for (const [rStart, rEnd, what] of ZP_POOL_RESERVED) {
+        const reserved = compileTarget === "vcs"
+            ? [[0x00, 0x94, "TIA registers/TOS/NOS/R0-R6/AUX"], [0xa0, 0xb2, "runtime scratch/ZPC cache"], [0xc2, 0x100, "absolute slots/BSS/stacks"]] as Array<[number, number, string]>
+            : ZP_POOL_RESERVED;
+        for (const [rStart, rEnd, what] of reserved) {
             if (start < rEnd && endIncl + 1 > rStart) {
                 throw new Error(`zero-page pool interval '${spec}' overlaps ${hex(rStart)}-${hex(rEnd - 1)} (${what}), which the compiler reserves`);
             }
@@ -332,6 +351,39 @@ const ZP_EQU_DEFINITIONS = [
     "ZPC3 = $A9",
     `CTX_STACKBASE = ${CTX_PAGE * 256}`,
 ];
+// VCS zero-page map: every C64 scratch cell at $70-$7F would
+// land on a TIA register, so the runtime scratch moves into
+// the holes of the register map ($90-$91 AUX, $A0-$B1 around
+// the ZPC cache). STACKBASE/CTX_STACKBASE = $0000 makes the
+// classic stacks grow down from the top of the 128-byte RAM
+// (SP16/CTX_SP16 initialised to $E7 by the prelude, below the
+// hardware stack at $E8-$FF).
+const VCS_ZP_EQU_DEFINITIONS = [
+    "AUX = $90",
+    "SP16 = $A0",
+    "CTX_SP16 = $A1",
+    "SAVE_X = $A2",
+    "SAVE_Y = $AB",
+    "LEN = $AC",
+    "HEAPADD = $AE",
+    "HEAPTOP = $B0",
+    "CURX = $B0",
+    "CURY = $B1",
+    "CURSOR = $AE",
+    "STACKACCESS = $0080",
+    "STACKBASE = $0000",
+    "TOS = $0080",
+    "NOS = $0082",
+    "R0 = $84", "R1 = $86", "R2 = $88", "R3 = $8A",
+    "R4 = $8C", "R5 = $8E", "R6 = $92",
+    "R8 = $94", "R9 = $96", "R10 = $98", "R11 = $9A",
+    "R12 = $9C", "R13 = $9E",
+    "ZPC0 = $A3", "ZPC1 = $A5", "ZPC2 = $A7", "ZPC3 = $A9",
+    "CTX_STACKBASE = $0000",
+];
+function zpEquDefinitions(): string[] {
+    return compileTarget === "vcs" ? VCS_ZP_EQU_DEFINITIONS : ZP_EQU_DEFINITIONS;
+}
 // Function-call support in the register path: signatures that must
 // stay on the classic path (referenced as a value, reassigned,
 // recursive/cyclic, or with inline asm in the body), computed by
@@ -619,7 +671,8 @@ class MacroCompileError extends Error {
     }
 }
 
-type Target = "c64" | "freebsd" | "sim";
+type Target = "c64" | "vcs" | "freebsd" | "sim";
+function is6502Target(target: Target): boolean { return target === "c64" || target === "vcs"; }
 type UserType = ["usertype", string];
 type ArrayType = ["array", ValueType];
 type AddressType = ["addr", ValueType];
@@ -899,15 +952,15 @@ type Assembly = Array<string>;
 
 function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfstructAsAddress = false, level = 0): number {
 
-    const ADDR_SIZE: Record<Target, number> = { "c64": 2, "freebsd": 8, "sim": 1 };
-    const BOOL_SIZE: Record<Target, number> = { "c64": 1, "freebsd": 8, "sim": 1 };
-    const BYTE_SIZE: Record<Target, number> = { "c64": 1, "freebsd": 8, "sim": 1 };
-    const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "freebsd": 8, "sim": 1 };
+    const ADDR_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "freebsd": 8, "sim": 1 };
+    const BOOL_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "freebsd": 8, "sim": 1 };
+    const BYTE_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "freebsd": 8, "sim": 1 };
+    const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "freebsd": 8, "sim": 1 };
     // Long: two 16-bit cells on the C64 ([hi below, lo TOS]
     // on the stack, little-endian [lo16][hi16] in memory),
     // one qword with the invariant value < 2^32 on FreeBSD,
     // one JS number slot in the simulator.
-    const LONG_SIZE: Record<Target, number> = { "c64": 4, "freebsd": 8, "sim": 1 };
+    const LONG_SIZE: Record<Target, number> = { "c64": 4, "vcs": 4, "freebsd": 8, "sim": 1 };
     const STRING_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
     const ARRAY_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
 
@@ -1110,7 +1163,7 @@ function resolveErrorArity(token: Token, next: Token | undefined, following: Tok
 function getAsmPushStringLiteral(str: string, target: Target): Assembly {
     const labelIndex = stringTable.length;
     stringTable.push(str);
-    if (target === "c64") {
+    if (is6502Target(target)) {
         return [
             `LDA #<${str.length}`,
             "STA STACKACCESS",
@@ -1435,7 +1488,7 @@ function sizeOfContextMetadata(context: Context, target: Target): number {
 
     if (context.parent === undefined) return 0;
 
-    if (target === "c64") {
+    if (is6502Target(target)) {
         return 1; // 1 byte for the static context in <CTX_PAGE> page
     }
 
@@ -2044,7 +2097,7 @@ function c64AddFarOffsetToAux(offset: number): Assembly {
 }
 
 function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, dereference: "YES" | "NO" | "AUXISONSTACK", target: Target): Assembly {
-    if (target === "c64") {
+    if (is6502Target(target)) {
 
         let getAddress: Assembly;
         switch (dereference) {
@@ -2269,7 +2322,7 @@ function simGetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offs
 }
 
 function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target: Target): Assembly {
-    if (target === "c64") {
+    if (is6502Target(target)) {
         const effectiveOffset = offset > 252 ? 0 : offset;
         const addFarOffset = c64AddFarOffsetToAux(offset);
         switch (varType) {
@@ -2461,7 +2514,7 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
 }
 
 function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: number, target: Target): Assembly {
-    if (target === "c64") {
+    if (is6502Target(target)) {
         switch (varType) {
             case "bool":
                 return [
@@ -2618,7 +2671,7 @@ function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: 
 }
 
 function getAsmForSetWordFixed(token: Token, address: number, varType: ValueType, asmVarName: string, offset: number, target: Target): Assembly {
-    if (target === "c64") {
+    if (is6502Target(target)) {
         const size = sizeOfValueType(token.context!, varType, target, true, 1);
         switch (size) {
             case 1:
@@ -2714,7 +2767,7 @@ function simSetWordGlobal(simEnv: SimEnvironment, varType: ValueType, varName: s
 
 function getAsmForSetWordLocal(varType: ValueType, offset: number, target: Target): Assembly {
 
-    if (target === "c64") {
+    if (is6502Target(target)) {
         const popAndOffsetStack = [
             `JSR POP16`,
             "LDX CTX_SP16",
@@ -2862,7 +2915,7 @@ function getAsmForSetWordLocal(varType: ValueType, offset: number, target: Targe
 }
 
 function getAsmPutWordAddressOnTOS(valueType: ValueType, caller: Token, callee: Token, offset: number, saveStaticContextOnStack: boolean, target: Target): Assembly {
-    if (target !== "c64") {
+    if (!is6502Target(target)) {
         console.log(`target system '${target}' unknown`);
         exit();
     }
@@ -3036,7 +3089,7 @@ function simSetWordLocal(simEnv: SimEnvironment, varType: ValueType, indexInStac
 }
 
 function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: string, isFunction: boolean, target: Target): Assembly {
-    if (target === "c64") {
+    if (is6502Target(target)) {
         if (isFunction) {
             return [
                 `LDA ${asmVarName}`,
@@ -3219,7 +3272,7 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
 }
 
 function getAsmForGetWordFixed(token: Token, address: number, varType: ValueType, asmVarName: string, isFunction: boolean, target: Target): Assembly {
-    if (target === "c64") {
+    if (is6502Target(target)) {
         if (isFunction) {
             return [
                 `LDA ${address}`,
@@ -3337,7 +3390,7 @@ function simGetWordGlobal(simEnv: SimEnvironment, token: Token, varType: ValueTy
 
 function getAsmForGetWordLocal(varType: ValueType, offset: number, isFunction: boolean, target: Target): Assembly {
 
-    if (target === "c64") {
+    if (is6502Target(target)) {
         const asmOffset = [
             "LDX CTX_SP16",
         ];
@@ -3512,7 +3565,7 @@ function getAsmForGetWordLocal(varType: ValueType, offset: number, isFunction: b
 
 function getAsmForGetWordLocalUsingOffsetAndLevel(valueType: ValueType, caller: Token, callee: Token, isFunction: boolean, offset: number, target: Target): Assembly {
 
-    if (target !== "c64") {
+    if (!is6502Target(target)) {
         console.log(`target system '${target}' unknown`);
         exit();
     }
@@ -4052,7 +4105,7 @@ function printModeOf(token: Token): number {
 
 function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target): Assembly {
 
-    if (target === "c64") {
+    if (is6502Target(target)) {
         const newLineAsm = newLine ? ["LDA #13", "JSR EMIT"] : [];
 
         switch (type) {
@@ -4303,7 +4356,7 @@ function printLabelFor(name: string, target: Target): string {
     const bytes = [...name].map(c => c.charCodeAt(0) & 255).join(",");
     printDescriptors.push({
         label,
-        lines: target === "c64" ? [`${label}:`, `    BYTE ${bytes}`] : [`${label} db ${bytes}`],
+        lines: is6502Target(target) ? [`${label}:`, `    BYTE ${bytes}`] : [`${label} db ${bytes}`],
     });
     return label;
 }
@@ -4327,7 +4380,7 @@ function printDescriptorFor(context: Context, type: ValueType, target: Target): 
         const elemSize = sizeOfValueType(context, elemType, target, true, 1);
         const flags = (printIsComposite(elemType) ? 1 : 0)
             + (elemType instanceof Array && elemType[0] === "usertype" ? 2 : 0);
-        entry.lines = target === "c64"
+        entry.lines = is6502Target(target)
             ? [`${entry.label}:`, `    BYTE 5,${elemSize},${flags}`, `    WORD ${elemDesc}`]
             : [`${entry.label} db 5,${elemSize},${flags}`, `    dq ${elemDesc}`];
     } else if (type instanceof Array && type[0] === "usertype") {
@@ -4337,7 +4390,7 @@ function printDescriptorFor(context: Context, type: ValueType, target: Target): 
                 `cannot find struct definition '${type[1]}' for printing`);
             exit();
         }
-        const lines: string[] = target === "c64"
+        const lines: string[] = is6502Target(target)
             ? [`${entry.label}:`, `    BYTE 6`, `    WORD ${structDef.elements.length}`]
             : [`${entry.label} db 6`, `    dq ${structDef.elements.length}`];
         let offset = 0;
@@ -4345,7 +4398,7 @@ function printDescriptorFor(context: Context, type: ValueType, target: Target): 
             const fieldType = element.def.out ?? element.type;
             const fieldDesc = printDescriptorFor(context, fieldType, target);
             const label = printLabelFor(element.name, target);
-            if (target === "c64") {
+            if (is6502Target(target)) {
                 lines.push(`    WORD ${label}`, `    BYTE ${element.name.length}`,
                     `    WORD ${offset}`, `    WORD ${fieldDesc}`);
             } else {
@@ -4356,7 +4409,7 @@ function printDescriptorFor(context: Context, type: ValueType, target: Target): 
         }
         entry.lines = lines;
     } else {
-        entry.lines = target === "c64"
+        entry.lines = is6502Target(target)
             ? [`${entry.label}:`, `    BYTE ${kind}`]
             : [`${entry.label} db ${kind}`];
     }
@@ -4433,7 +4486,7 @@ function simPrintValue(simEnv: SimEnvironment, token: Token, type: ValueType, mo
 }
 
 function getAsmAddressOfLiteral(context: Context, type: ValueType, target: Target) {
-    if (target === "c64") {
+    if (is6502Target(target)) {
         switch (type) {
             case "addr":
             case "bool":
@@ -4507,7 +4560,7 @@ function getAsmAddressOfLiteral(context: Context, type: ValueType, target: Targe
 
 function getAsmAddressOfWord(token: Token, varDef: VarDefinitionValue, varName: string, target: Target) {
 
-    if (target === "c64") {
+    if (is6502Target(target)) {
         if (WORD_ADDRESSING_SCHEME === "FIXED") {
             const address = varDef.address;
             if (varDef.internalType === "addr" || varDef.internalType === "bool" || varDef.internalType === "byte" || varDef.internalType === "number" || varDef.internalType === "long") {
@@ -4679,7 +4732,7 @@ function simPrintContextStack(simEnv: SimEnvironment, context: Context) {
 
 function getAsmCtxToHeap(size: Number, target: Target, label: number): Assembly {
     const strLabel = String(label) + "_@";
-    if (target === "c64") {
+    if (is6502Target(target)) {
         if (size === 1) {
             return [
                 "JSR POP16",
@@ -4848,7 +4901,7 @@ function widenOperandToLongEpilogue(token: Token, childIndex: number, target: Ta
     if (!widen) return [];
     const childType = getReturnTypeOfAWord(token.childs[childIndex]);
     if (childType === "long" || childType === "byte" && target === "freebsd") return [];
-    if (target === "c64") return widenCellToLongAsm();
+    if (is6502Target(target)) return widenCellToLongAsm();
     if (target === "freebsd") {
         return childType === "number"
             ? ["pop rax", "mov eax, eax ; truncate Number operand to Long", "push rax"]
@@ -5103,7 +5156,7 @@ function bitwiseInstruction(txt: string, priority: number): Instruction {
             simEnv.dataStack.push(bitwiseSimValue(token.type, a, b, getReturnTypeOfAWord(token)));
         },
         generateAsm: (token, target) => {
-            if (target === "c64") return bitwiseClassicAsm(token);
+            if (is6502Target(target)) return bitwiseClassicAsm(token);
             if (target === "freebsd") return bitwiseFreeBsdAsm(token);
             console.log(`target system '${target}' unknown`);
             exit();
@@ -5176,7 +5229,7 @@ function createVocabulary(): Vocabulary {
                 // is what roots the naked interpreter body,
                 // so scalar-only programs carry none of it.
                 const descriptor = printDescriptorFor(token.context!, valueType, target);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         `; __prin mode ${mode} of ${humanReadableType(valueType)} via descriptor ${descriptor}`,
                         "LDA #0",
@@ -5216,7 +5269,7 @@ function createVocabulary(): Vocabulary {
             ins: () => ["byte"],
             out: () => "void",
             generateAsm: (_token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "JSR POP16",
                         "LDA STACKACCESS",
@@ -5247,7 +5300,7 @@ function createVocabulary(): Vocabulary {
             ins: token => numericOperandTypes(token, true),
             out: token => promoteNumeric(...numericOperandTypes(token, true)),
             generateChildPreludeAsm: (token, n, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     // The literal-left immediate form is a
                     // 16-bit form: a Long sum generates both
                     // operands and widens them to pairs.
@@ -5275,7 +5328,7 @@ function createVocabulary(): Vocabulary {
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
 
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (promoteNumeric(type1, type2) === "long") {
                         return ["JSR ADD32"];
                     }
@@ -5377,7 +5430,7 @@ function createVocabulary(): Vocabulary {
                 simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), result));
             },
             generateAsm: (token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (getReturnTypeOfAWord(token) === "long") {
                         return ["JSR SUB32"];
                     }
@@ -5440,7 +5493,7 @@ function createVocabulary(): Vocabulary {
                 simEnv.dataStack.push(Number((a * b) & maskForType(getReturnTypeOfAWord(token))));
             },
             generateAsm: (token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return getReturnTypeOfAWord(token) === "long" ? ["JSR MUL32"] : ["JSR MUL16"];
                 }
                 if (target === "freebsd") {
@@ -5489,7 +5542,7 @@ function createVocabulary(): Vocabulary {
                 simEnv.dataStack.push(Number(quotient & mask));
             },
             generateAsm: (token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     assertChildNumber(token, 2);
                     // The power-of-two shift form below is a
                     // 16-bit form: a Long quotient divides
@@ -5611,7 +5664,7 @@ function createVocabulary(): Vocabulary {
                 simEnv.dataStack.push(Number(remainder & maskForType(getReturnTypeOfAWord(token))));
             },
             generateAsm: (token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return getReturnTypeOfAWord(token) === "long" ? ["JSR MOD32"] : ["JSR MOD16"];
                 }
                 if (target === "freebsd") {
@@ -5663,7 +5716,7 @@ function createVocabulary(): Vocabulary {
             },
             generateAsm: (token, target) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (valueType === "long") {
                         return [
                             "LDX SP16",
@@ -5773,7 +5826,7 @@ function createVocabulary(): Vocabulary {
             },
             generateAsm: (token, target) => {
                 const outType = bnotOperandType(token);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "LDX SP16",
                         "; bnot stack top at the operand width",
@@ -5823,7 +5876,7 @@ function createVocabulary(): Vocabulary {
             generateAsm: (token, target) => {
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
                     if (type1 === "byte" && type2 === "byte") {
                         return [
@@ -5917,7 +5970,7 @@ function createVocabulary(): Vocabulary {
             generateAsm: (token, target) => {
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
                     if (type1 === "byte" && type2 === "byte") {
                         return [
@@ -6005,7 +6058,7 @@ function createVocabulary(): Vocabulary {
                 widenOperandToLongEpilogue(token, childIndex, target,
                     numericOperandTypes(token).includes("long")),
             generateChildPreludeAsm: (token, n, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (n === 0 && token.childs[0].type === "literal"
                         && !numericOperandTypes(token).includes("long")) return undefined
                     return [];
@@ -6025,7 +6078,7 @@ function createVocabulary(): Vocabulary {
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const isChild1Literal = token.childs[0].type === "literal";
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
                     if (isChild1Literal) {
                         // only the second child on the stack
@@ -6159,7 +6212,7 @@ function createVocabulary(): Vocabulary {
                 simEnv.dataStack.push(a > b ? 1 : 0);
             },
             generateAsm: (token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (numericOperandTypes(token).includes("long")) return classicLongComparisonAsm(token.type);
                     return [
                         "LDX SP16",
@@ -6226,7 +6279,7 @@ function createVocabulary(): Vocabulary {
             generateAsm: (token, target) => {
                 const type1 = getReturnTypeOfAWord(token.childs[0]);
                 const type2 = getReturnTypeOfAWord(token.childs[1]);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
                     if (type1 === "byte" && type2 === "byte") {
                         return [
@@ -6301,7 +6354,7 @@ function createVocabulary(): Vocabulary {
             },
             out: () => "bool",
             generateAsm: (_token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "LDX SP16",
                         "LDA STACKBASE + 1,X",
@@ -6354,7 +6407,7 @@ function createVocabulary(): Vocabulary {
             },
             out: () => "bool",
             generateAsm: (_token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "LDX SP16",
                         "LDA STACKBASE + 1,X",
@@ -6413,7 +6466,7 @@ function createVocabulary(): Vocabulary {
             },
             sim: (_simEnv, _token) => { },
             generateChildPreludeAsm: (_ast, n, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     // prelude for the true branch
                     if (n === 1) return [
                         "JSR POP16",
@@ -6499,7 +6552,7 @@ function createVocabulary(): Vocabulary {
             },
             sim: (_simEnv, _token) => { },
             generateChildPreludeAsm: (_ast, n, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     // no prelude for condition
                     if (n === 0) return [];
 
@@ -6641,7 +6694,7 @@ function createVocabulary(): Vocabulary {
 
                 let sizeToRelease = sizeOfContextWithMetadata(token.context, target);
                 if (sizeToRelease === 0) return ["; no stack memory to release"];
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         `; release ${sizeToRelease} on the stack`,
                         "LDA CTX_SP16",
@@ -6696,7 +6749,7 @@ function createVocabulary(): Vocabulary {
 
                 const sizeOfParentContext = sizeOfContextWithMetadata(context.parent, target);
 
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     const ret: Assembly = sizeOfParentContext > 0 ? [
                         "; save the address of the parent context",
                         "LDA CTX_SP16",
@@ -6825,7 +6878,7 @@ function createVocabulary(): Vocabulary {
                 const asmFunctionName = getFunctionName(token.functionIndex);
                 const asmAfterFunctionName = getAfterFunctionName(token.functionIndex);
 
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (WORD_ADDRESSING_SCHEME === "FIXED") {
                         return [
                             `JMP ${asmAfterFunctionName}`,
@@ -6877,7 +6930,7 @@ function createVocabulary(): Vocabulary {
                 const asmFunctionName = getFunctionName(token.functionIndex);
                 const asmAfterFunctionName = getAfterFunctionName(token.functionIndex);
 
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (WORD_ADDRESSING_SCHEME === "FIXED") return [
                         `RTS`,
                         `${asmAfterFunctionName}:`,
@@ -7022,7 +7075,7 @@ function createVocabulary(): Vocabulary {
                 }
 
                 const arraySize = token.childs.length * sizeOfValueType(token.context, elementType, target, true, 1);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         `LDA #${token.childs.length & 255}`,
                         "STA STACKACCESS",
@@ -7076,7 +7129,7 @@ function createVocabulary(): Vocabulary {
                 }
             },
             generateChildPreludeAsm: (ast, childIndex, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "; save the current heapadd",
                         "LDA HEAPADD",
@@ -7092,7 +7145,7 @@ function createVocabulary(): Vocabulary {
                 const child = ast.childs[childIndex];
                 const elementType = getReturnTypeOfAWord(child);
                 const size = sizeOfValueType(child.context!, elementType, target, true, 1);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "PLA",
                         "STA HEAPADD + 1",
@@ -7297,7 +7350,7 @@ function createVocabulary(): Vocabulary {
             },
             out: () => "void",
             generateAsm: (token, target) => {
-                if (target !== "c64") {
+                if (!is6502Target(target)) {
                     console.log(`target system '${target}' not yet implemented`);
                     exit();
                 }
@@ -7440,7 +7493,7 @@ function createVocabulary(): Vocabulary {
                 // label. No prologue, no parameter copies, no
                 // result handling: the body owns its convention.
                 if (varDef.type === "function" && varDef.naked) {
-                    if (target === "c64") return [`JSR ${varName}`];
+                    if (is6502Target(target)) return [`JSR ${varName}`];
                     if (target === "freebsd") return [`call ${varName}`];
                     console.log(`target system '${target}' unknown`);
                     exit();
@@ -7636,7 +7689,7 @@ function createVocabulary(): Vocabulary {
                 }
             },
             generateChildPreludeAsm: (_ast, n, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     // prelude for the true branch
                     if (n === 0) {
                         return [
@@ -7673,7 +7726,7 @@ function createVocabulary(): Vocabulary {
 
             },
             generateAsm: (_token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "JMP startloop@",
                         "endblock@:",
@@ -7799,7 +7852,7 @@ function createVocabulary(): Vocabulary {
                 simEnv.dataStack.push(simEnv.memory[addr]);
             },
             generateAsm: (_token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "JSR POP16",
                         "LDY #0",
@@ -7839,7 +7892,7 @@ function createVocabulary(): Vocabulary {
                 // The byte value is the low byte zero-extended:
                 // clear what sits above it, so a following !n
                 // or print sees 44 for 300 !<, not 300.
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (getReturnTypeOfAWord(token.childs[0]) === "long") {
                         // Drop the hi cell, keep the low byte
                         // of the lo cell zero-extended.
@@ -7898,7 +7951,7 @@ function createVocabulary(): Vocabulary {
                 // on the C64 (truncation to 16 bit); on
                 // FreeBSD the qword invariant makes it the
                 // identity at 64-bit Number width.
-                if (target === "c64" && getReturnTypeOfAWord(token.childs[0]) === "long") {
+                if (is6502Target(target) && getReturnTypeOfAWord(token.childs[0]) === "long") {
                     return [
                         "LDX SP16",
                         "LDA STACKBASE + 1,X",
@@ -7942,7 +7995,7 @@ function createVocabulary(): Vocabulary {
                     logError(token.loc, `'${token.txt}' type is '${humanReadableType(valueType)}', cannot covert to a string`);
                     exit();
                 }
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (valueType === "long") {
                         return [
                             "JSR NUM2STR32",
@@ -8028,7 +8081,7 @@ function createVocabulary(): Vocabulary {
                     logError(token.loc, `'${token.txt}' type is '${humanReadableType(valueType)}', cannot covert to a string`);
                     exit();
                 }
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (valueType === "long") {
                         return [
                             "JSR NUM2STR32",
@@ -8114,7 +8167,7 @@ function createVocabulary(): Vocabulary {
             },
             out: () => "bool",
             generateAsm: (token, target) => {
-                if (target === "c64" && getReturnTypeOfAWord(token.childs[0]) === "long") {
+                if (is6502Target(target) && getReturnTypeOfAWord(token.childs[0]) === "long") {
                     // OR the four bytes into one bool cell.
                     return [
                         "LDX SP16",
@@ -8181,7 +8234,7 @@ function createVocabulary(): Vocabulary {
             generateAsm: (token, target) => {
                 const type = getReturnTypeOfAWord(token.childs[0]);
                 if (type === "long") return [];
-                if (target === "c64") return widenCellToLongAsm();
+                if (is6502Target(target)) return widenCellToLongAsm();
                 if (target === "freebsd") {
                     // Truncate a 64-bit Number modulo 2^32;
                     // Byte/Bool are already zero-extended.
@@ -8378,7 +8431,7 @@ function createVocabulary(): Vocabulary {
             },
             out: () => "string",
             generateAsm: (_token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "LDA HEAPTOP",
                         "STA HEAPSAVE",
@@ -8544,7 +8597,7 @@ function createVocabulary(): Vocabulary {
             },
             out: () => "number",
             generateAsm: (_token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return ["JSR POP16"];
                 }
                 if (target === "freebsd") {
@@ -8577,7 +8630,7 @@ function createVocabulary(): Vocabulary {
                 return valueType;
             },
             generateAsm: (token, target) => {
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     const lib = [
                         "END_PRG:",
                         "JMP END_PRG",
@@ -8610,7 +8663,7 @@ function createVocabulary(): Vocabulary {
                     });
 
                     const vars: string[] = [];
-                    if (token.context !== undefined) {
+                    if (target !== "vcs" && token.context !== undefined) {
                         for (let i = 0; i < Object.entries(token.context.varsDefinition).length; i++) {
                             const [name, varDef] = Object.entries(token.context.varsDefinition)[i];
                             if (isDefinitionAlias(token.context, name)) continue;
@@ -8656,7 +8709,18 @@ function createVocabulary(): Vocabulary {
                         }
                     }
 
-                    const heap = [
+                    const heap = target === "vcs" ? [
+                        // No heap on the VCS: BSS spill/static
+                        // storage lives at $D2-$DD, the classic
+                        // data stack grows down from $E7, the
+                        // hardware stack owns $E8-$FF.
+                        "BSSEND:",
+                        "IF BSSEND > $DE",
+                        "ECHO \"Cazzillo VCS: BSS spill/static storage exceeds $D2-$DD (128-byte RAM); reduce variables or static data\"",
+                        "ERR",
+                        "ENDIF",
+                        "HEAPSTART:",
+                    ] : [
                         "HEAPSTART:",
                         // The static layout (code, runtime,
                         // strings, variables, static arrays)
@@ -8693,17 +8757,27 @@ function createVocabulary(): Vocabulary {
                     const bss = [
                         "BSSSTART:",
                         "SEG.U BSS",
-                        "ORG BSSSTART",
+                        target === "vcs" ? "ORG $D2" : "ORG BSSSTART",
                         ...zpSpillSlotDefinitions,
                         ...vars,
                         ...staticData,
                         ...heap,
                         "SEG CODE",
                     ];
+                    const vectors = target === "vcs" ? [
+                        "IF BSSSTART > $FFFA",
+                        "ECHO \"Cazzillo VCS: code and data exceed the 4 KB ROM ($F000-$FFF9)\"",
+                        "ERR",
+                        "ENDIF",
+                        "ORG $FFFA",
+                        "WORD RESET",
+                        "WORD RESET",
+                        "WORD RESET",
+                    ] : [];
                     return lib.concat(nakedBodiesAsm(token, target))
                         .concat(literalStrings).concat(staticInit)
                         .concat(printDescriptorAsm())
-                        .concat(bss);
+                        .concat(bss).concat(vectors);
                 }
                 if (target === "freebsd") {
                     const lib = [
@@ -9083,9 +9157,37 @@ function createVocabulary(): Vocabulary {
                 exit();
             },
             generatePreludeAsm: (_ast, target) => {
-                if (target === "c64") return [
+                if (target === "vcs") return [
+                    "processor 6502 ; VCS 6507",
+                    ...zpEquDefinitions(),
+                    "SEG CODE",
+                    "ORG $F000 ; 4 KB ROM",
+                    "RESET:",
+                    "SEI",
+                    "CLD",
+                    "LDX #$FF",
+                    "TXS",
+                    // Clear TIA registers and the 128-byte RAM.
+                    "LDA #0",
+                    "LDX #$FF",
+                    "VCS_CLEAR:",
+                    "STA $00,X",
+                    "DEX",
+                    "BNE VCS_CLEAR",
+                    "STA $00",
+                    // Classic/context stacks below the hardware
+                    // stack: SP16/CTX_SP16 = $E7 (STACKBASE = 0).
+                    "LDX #$E7",
+                    "STX SP16",
+                    "STX CTX_SP16",
+                    "LDA #$D2",
+                    "STA HEAPTOP",
+                    "LDA #0",
+                    "STA HEAPTOP+1",
+                ];
+                if (is6502Target(target)) return [
                     "processor 6502 ; TEH BEAST",
-                    ...ZP_EQU_DEFINITIONS,
+                    ...zpEquDefinitions(),
                     "SEG CODE",
                     "ORG $0801 ; BASIC STARTS HERE",
                     "HEX 0C 08 0A 00 9E 20 32 30 36 34 00 00 00",
@@ -9231,7 +9333,7 @@ function createVocabulary(): Vocabulary {
                 }
 
                 const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, target);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (WORD_ADDRESSING_SCHEME === "FIXED") {
                         const address = varDef.address;
                         if (varDef.internalType === "byte") return [
@@ -9515,7 +9617,7 @@ function createVocabulary(): Vocabulary {
                     logError(secondChild.loc, `'${secondChild.txt}' is not part of ${structChild.txt}`);
                     exit();
                 }
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return [
                         "LDX SP16",
                         "CLC",
@@ -9718,7 +9820,7 @@ function createVocabulary(): Vocabulary {
                     // lands on top of the value, the order the
                     // pointed store pops. On FreeBSD the prelude
                     // already evaluated it below the value.
-                    const evaluateStruct = target === "c64"
+                    const evaluateStruct = is6502Target(target)
                         ? compile(vocabulary, structChild, target)
                         : [];
                     return evaluateStruct.concat(
@@ -9854,7 +9956,7 @@ function createVocabulary(): Vocabulary {
                 const context = token.context;
                 const ret: Assembly = [];
                 const structSize = sizeOfValueType(token.context!, token!.parent!.out!, target, true);
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     if (context.parent !== undefined) {
                         // we are not in the top context
                         const sizeOfParentContext = sizeOfContextWithMetadata(context.parent, target);
@@ -10016,7 +10118,7 @@ function createVocabulary(): Vocabulary {
                 }
 
 
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     return ret.concat([
                         `; this is a record, release one byte on the stack`,
                         "INC CTX_SP16"
@@ -10225,7 +10327,7 @@ function createVocabulary(): Vocabulary {
                     const secondChild = token.childs[1];
                     const secontChildType = getReturnTypeOfAWord(secondChild);
                     const structSize = sizeOfValueType(token.context, secontChildType, target);
-                    if (target === "c64") {
+                    if (is6502Target(target)) {
                         return [
                             // size is on the stack
                             // push the heap
@@ -10359,7 +10461,7 @@ function createVocabulary(): Vocabulary {
                         exit();
                     }
                     const sizeOfElement = sizeOfValueType(token.context!, arrayType[1], target, true, 1);
-                    if (target === "c64") {
+                    if (is6502Target(target)) {
                         return [
                             // len, address, index on the stack
                             ...c64IndexTimesElementSizeAsm(sizeOfElement),
@@ -10516,7 +10618,7 @@ function createVocabulary(): Vocabulary {
 
                 if (childType instanceof Array && childType[0] === "array") {
                     const sizeOfElement = sizeOfValueType(token.context!, childType[1], target, true, 1);
-                    if (target === "c64") {
+                    if (is6502Target(target)) {
                         return [
                             // len, address, index on the stack
                             ...c64IndexTimesElementSizeAsm(sizeOfElement),
@@ -10546,7 +10648,7 @@ function createVocabulary(): Vocabulary {
                     console.log(`target system '${target}' unknown`);
                     exit();
                 } else {
-                    if (target === "c64") {
+                    if (is6502Target(target)) {
                         // len, address, index on the stack
                         return [
                             "JSR POP16",
@@ -10645,7 +10747,7 @@ function createVocabulary(): Vocabulary {
                     }
                     token = context.element;
                 }
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     const asmReleaseSpace = sizeToRelease === 0 ? ["; no stack memory to release"] : [
                         `; release ${sizeToRelease} on the stack`,
                         "LDA CTX_SP16",
@@ -10773,7 +10875,7 @@ function createVocabulary(): Vocabulary {
                         exit();
                     }
                     //const offset = getWordOffset(token.context, varName, target);
-                    if (target === "c64") {
+                    if (is6502Target(target)) {
                         const instruction = code.trim().substring(0, 3).toUpperCase();
                         if (WORD_ADDRESSING_SCHEME === "FIXED") {
                             const address = varDef.address;
@@ -10995,7 +11097,7 @@ function createVocabulary(): Vocabulary {
                     ...getAsmPushStringLiteral(loc, target),
                     ...getAsmPrintTopOfStack("string", true, target),
                 ];
-                if (target === "c64") {
+                if (is6502Target(target)) {
                     ret.push("error_halt@:", "JMP error_halt@");
                 } else if (target === "freebsd") {
                     ret.push("mov rax, 1", "mov rdi, 1", "syscall");
@@ -11595,7 +11697,7 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
 // locations untouched.
 function tokenizeProgram(source: string, filename: string, vocabulary: Vocabulary, target: string): AST {
     const program = tokenizer(source, filename, vocabulary);
-    if (target !== "c64") return program;
+    if (target !== "c64" && target !== "vcs") return program;
     const runtime = tokenizer('include "lib/runtime.cazz"', filename, vocabulary);
     return runtime.concat(program);
 }
@@ -16140,12 +16242,12 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
         let coreEnd = codeLines.length;
         while (coreEnd > 0 && isDataLine(codeLines[coreEnd - 1])) coreEnd--;
         const coreLines = codeLines.slice(0, coreEnd);
-        const isReturn = (line: string) => target === "c64"
+        const isReturn = (line: string) => is6502Target(target)
             ? /^(RTS|JMP)\b/.test(line.trim().toUpperCase())
             : /^(RET|JMP)\b/.test(line.trim().toUpperCase());
         const last = coreLines[coreLines.length - 1] ?? "";
         if (!isReturn(last)) {
-            const returnName = target === "c64" ? "RTS" : "ret";
+            const returnName = is6502Target(target) ? "RTS" : "ret";
             if (coreEnd < codeLines.length) {
                 logError(asmToken.loc, `naked function '${child.txt}' must end with its own ${returnName} before the trailing DS/BYTE data: no fall-through into the data`);
             } else if (coreLines.some(isReturn)) {
@@ -16462,7 +16564,7 @@ function getLongFromLiteral(txt: string): number {
 function compileLiteral(ast: Token, target: Target): Assembly {
     let ret: Assembly = [];
 
-    if (target === "c64") {
+    if (is6502Target(target)) {
         if (ast.out === "number") {
             const number = getNumberFromLiteral(ast.txt);
             ret.push(`; ${ast.loc.row}:${ast.loc.col} NUMBER ${ast.txt}`);
@@ -21617,7 +21719,7 @@ function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh =
         return paramTokens.map(paramToken => {
             const paramDef = body.context!.varsDefinition[paramToken.txt];
             let count = 0;
-            const visit = (token: Token) => {
+            const visit = (token: Token, inQuote = false) => {
                 if (token.type === "word" && token.childs.length === 0
                     && getWordDefinition(token.context, token.txt) === paramDef) {
                     count++;
@@ -33165,7 +33267,7 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
 }
 
 function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
-    if (target !== "c64") {
+    if (!is6502Target(target)) {
         logError(ast.loc, `foreach is not implemented for target '${target}' yet`);
         exit();
     }
@@ -33419,7 +33521,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (ast.type === "lit_word" && ast.functionSignature !== undefined
         && (zpClassicDeadSignatures.has(ast.functionSignature)
             || zpClassicEntryDeadSignatures.has(ast.functionSignature))
-        && zpRegistersEnabled && target === "c64") {
+        && zpRegistersEnabled && is6502Target(target)) {
         return compileRefBlockZpRegister(vocabulary,
             ast.functionSignature.token.childs[0], target);
     }
@@ -33429,7 +33531,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // expression compiles through the register path, whose
     // support prepareZpFunctionCalls already proved.
     if (ast.type === "return" && zpInlineStack.length > 0
-        && zpRegistersEnabled && target === "c64") {
+        && zpRegistersEnabled && is6502Target(target)) {
         const frame = zpInlineStack[zpInlineStack.length - 1];
         const expr = ast.childs[0];
         const ret: Assembly = [`; zp: inline return from inlined body`];
@@ -33453,7 +33555,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // Eligibility (every return expression register-supported)
     // was proved by prepareZpFunctionCalls.
     if (ast.type === "return" && zpReturnStack.length > 0
-        && zpRegistersEnabled && target === "c64") {
+        && zpRegistersEnabled && is6502Target(target)) {
         const frame = zpReturnStack[zpReturnStack.length - 1];
         const expr = ast.childs[0];
         const ret: Assembly = [`; zp: early return from duplicated zp body`];
@@ -33470,7 +33572,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         return ret;
     }
 
-    if (zpRegistersEnabled && target === "c64") {
+    if (zpRegistersEnabled && is6502Target(target)) {
         if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
         const cmpSwapAsm = compileBlockZpCmpSwap(vocabulary, ast, target);
         if (cmpSwapAsm !== undefined) return cmpSwapAsm;
@@ -33500,13 +33602,13 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // first generic multiplication stores its product, identical
     // multiplications in later statements load it while the
     // operands are provably unchanged (see zpMultCseAnalyseBlock).
-    const csePlan = zpRegistersEnabled && target === "c64"
+    const csePlan = zpRegistersEnabled && is6502Target(target)
         && (ast.type === "block" || ast.type === "prog") && ast.childs.length >= 2
         ? zpMultCseAnalyseBlock(ast.childs) : undefined;
     if (csePlan !== undefined) zpMultCseRegister(csePlan);
     // Divmod pairs in the same block divide once (see
     // zpDivModCseAnalyseBlock).
-    const divModPlans = zpRegistersEnabled && target === "c64"
+    const divModPlans = zpRegistersEnabled && is6502Target(target)
         && (ast.type === "block" || ast.type === "prog") && ast.childs.length >= 2
         ? zpDivModCseAnalyseBlock(ast.childs) : [];
     if (divModPlans.length > 0) zpDivModCseRegister(divModPlans);
@@ -33588,7 +33690,7 @@ function optimizeAsm(asm: Assembly, target: Target) {
         const instruction = asm[i];
         if (instruction === NO_PEEPHOLE_OPT_DIRECTIVE) lastInstruction = "";
         switch (target) {
-            case "c64": {
+            case "c64": case "vcs": {
                 if (instruction[0] === ";") continue;
                 if (instruction === "JSR POP16" && lastInstruction === "JSR PUSH16") {
                     asm[lastInstructionIndex] = "; " + asm[lastInstructionIndex];
@@ -33657,7 +33759,7 @@ function optimizeAsm(asm: Assembly, target: Target) {
                 break;
             }
         }
-        if (target === "c64" && asm[i][0] !== ";") {
+        if (is6502Target(target) && asm[i][0] !== ";") {
             const line = asm[i];
             const mnemonic = (line.match(/^([A-Z]{3})\b/) ?? [])[1] ?? "";
             if (/^\S+:$/.test(line) || mnemonic === "JSR" || mnemonic === "RTS"
@@ -33797,16 +33899,80 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
     // $C100-$CFFF is RAM the KERNAL never touches, and
     // exhaustion is a compile error instead of a silent
     // overwrite of the I/O area at $D000.
-    let address = target === "c64" ? 0xC100 : 256 * 2 + 1;
+    let address = target === "c64" ? 0xC100 : target === "vcs" ? 0xC2 : 256 * 2 + 1;
     const claimSlot = (size: number, loc: Location, key: string): number => {
         if (target === "c64" && address + size > 0xD000) {
             logError(loc, `too many variables: the absolute slot area $C100-$CFFF is exhausted at '${key}' (the I/O area starts at $D000); reduce variables/functions or split the program`);
+            exit();
+        }
+        if (target === "vcs" && address + size > 0xD2) {
+            logError(loc, `too many variables for the VCS 128-byte RAM: the absolute slot area $C2-$D1 is exhausted at '${key}'; hot variables use the $94-$9F/$B2-$C1 pool, reduce variables/functions`);
             exit();
         }
         const claimed = address;
         address += size;
         return claimed;
     };
+    // VCS: macro contexts run at compile time and claim no
+    // RAM slot (the 128-byte RAM cannot pay for lib/core and
+    // banner macro locals); macro signatures likewise.
+    const macroContexts = new Set<Context>();
+    if (target === "vcs") {
+        const seen = new Set<Context>();
+        const collect = (token: Token) => {
+            if (token.context !== undefined && !seen.has(token.context)) {
+                seen.add(token.context);
+                for (const def of Object.values(token.context.varsDefinition)) {
+                    if (def.type !== "function" || !def.isMacro) continue;
+                    for (const sig of def.signatures) {
+                        const body = sig.token.childs[0];
+                        if (body?.context !== undefined) macroContexts.add(body.context);
+                    }
+                }
+            }
+            for (const child of token.childs) collect(child);
+        };
+        collect(ast);
+    }
+    const inMacroContext = (context: Context): boolean => {
+        for (let c: Context | undefined = context; c !== undefined; c = c.parent) {
+            if (macroContexts.has(c)) return true;
+        }
+        return false;
+    };
+    // Functions referenced only from macro contexts (banner
+    // helpers) are compile-time only too: no RAM slot for
+    // their signature or locals. Fixpoint, so helpers of
+    // helpers qualify as well.
+    const compileTimeOnlyDefs = new Set<VarDefinitionSpec>();
+    if (target === "vcs") {
+        let changed = true;
+        while (changed) {
+            changed = false;
+            const seen = new Set<Context>();
+            const scan = (token: Token) => {
+                if (token.context !== undefined && !seen.has(token.context)) {
+                    seen.add(token.context);
+                    for (const def of Object.values(token.context.varsDefinition)) {
+                        if (def.type !== "function" || def.isMacro || def.naked
+                            || compileTimeOnlyDefs.has(def)
+                            || def.reference.length === 0) continue;
+                        if (def.reference.every(ref => ref.context !== undefined
+                            && inMacroContext(ref.context))) {
+                            compileTimeOnlyDefs.add(def);
+                            for (const sig of def.signatures) {
+                                const body = sig.token.childs[0];
+                                if (body?.context !== undefined) macroContexts.add(body.context);
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                for (const child of token.childs) scan(child);
+            };
+            scan(ast);
+        }
+    }
     const traverseContext = (token: Token) => {
         // Sim bodies allocate no codegen storage.
         if (token.simBody) return;
@@ -33828,7 +33994,8 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
             || token.type === "prog") {
 
             if (verboseLogging()) console.log("Traversing " + token.sourceTxt);
-            const varDefs = context.varsDefinition;
+            const varDefs = target === "vcs" && inMacroContext(context)
+                ? {} : context.varsDefinition;
             for (const key of Object.keys(varDefs)) {
                 if (isDefinitionAlias(context, key)) continue;
                 const varDef = varDefs[key];
@@ -33839,6 +34006,7 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
                     // skipping them also keeps every other
                     // address exactly where it was.
                     if (varDef.naked) continue;
+                    if (target === "vcs" && (varDef.isMacro || compileTimeOnlyDefs.has(varDef))) continue;
                     const size = sizeOfValueType(context, "addr", target, true, 1);
                     for (let i = 0; i < varDef.signatures.length; i++) {
                         if (varDef.signatures[i].address === -1) {
@@ -34327,7 +34495,7 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     // ---- report ---------------------------------------------------
     const lines: string[] = [];
     lines.push("");
-    lines.push(zpRegistersEnabled && target === "c64"
+    lines.push(zpRegistersEnabled && is6502Target(target)
         ? "=== allocation report (with actual zero-page hot allocation) ==="
         : "=== allocation report (analysis only, allocation unchanged) ===");
     lines.push("");
@@ -35086,6 +35254,46 @@ let sourceCode: Record<string, string> = {};
 let vocabulary: Vocabulary;
 const WORD_ADDRESSING_SCHEME: "STACK" | "FIXED" = "FIXED";
 
+// VCS subset (declared): Byte/Number/Bool scalars, functions,
+// if/while/either, poke/peek, naked asm, compile-time macros.
+// No heap: Long, arrays, structs/records, runtime strings,
+// print/emit and foreach over heap data are compile errors
+// here instead of silent ROM/RAM corruption. Only tokens from
+// the entry file are judged: lib/core.cazz defines print and
+// zero-array overloads that stay harmless while unused (DCE),
+// and banner's string argument is consumed at compile time.
+function checkVcsSubset(ast: Token, entryFilename: string): void {
+    const banned: Record<string, string> = {
+        "__prin": "print/prin", "emit": "emit", "long": "Long",
+        "cast_long": "Long", "struct": "struct", "new": "struct construction",
+        "record": "struct construction", "array": "arrays", "array_type": "arrays",
+        "string": "runtime strings", "str_join": "string join",
+        "foreach": "foreach", "arrow": "struct fields", "set_arrow": "struct fields",
+    };
+    const bannedWords: Record<string, string> = {
+        "print": "print/prin", "prin": "print/prin",
+        "print-values": "print/prin", "prin-values": "print/prin",
+        "emit": "emit", "time": "time/profile", "profile": "time/profile",
+    };
+    const visit = (token: Token, inQuote = false) => {
+        const type = token.out ?? token.internalValueType;
+        const badType = type === "long" ? "Long"
+            : Array.isArray(type) && type[0] === "array" ? "arrays"
+            : Array.isArray(type) && type[0] === "usertype" ? "structs"
+            : undefined;
+        const what = banned[token.type] ?? bannedWords[token.txt] ?? badType;
+        if (!inQuote && (token.loc.filename === entryFilename
+            || token.type === "__prin" || token.type === "emit") && what !== undefined) {
+            logError(token.loc, `VCS subset: ${what} is not available on the VCS target (128-byte RAM, no heap, no print); use Byte/Number/Bool, poke/peek, naked asm and compile-time macros like banner`);
+            exit();
+        }
+        const quoted = inQuote || token.type === "ref_block"
+            || token.type === "word_block" || token.type === "array_block";
+        for (const child of token.childs) visit(child, quoted);
+    };
+    visit(ast);
+}
+
 async function main() {
 
     if (Deno.args.length < 2) {
@@ -35093,8 +35301,8 @@ async function main() {
         exit();
     }
 
-    if (Deno.args[0] !== "c64" && Deno.args[0] !== "freebsd" && Deno.args[0] !== "sim" && Deno.args[0] !== "simdebug") {
-        console.error(`ERROR: in the first parameter you need to specify the target 'c64', 'freebsd', 'sim', 'simdebug' : ${Deno.args[0]} is not a valid target`);
+    if (Deno.args[0] !== "c64" && Deno.args[0] !== "vcs" && Deno.args[0] !== "freebsd" && Deno.args[0] !== "sim" && Deno.args[0] !== "simdebug") {
+        console.error(`ERROR: in the first parameter you need to specify the target 'c64', 'vcs', 'freebsd', 'sim', 'simdebug' : ${Deno.args[0]} is not a valid target`);
         usage();
         exit();
     }
@@ -35132,6 +35340,10 @@ async function main() {
         }
     }
 
+    compileTarget = Deno.args[0];
+    // The VCS has no classic-stack room to spare: the zp
+    // register backend is the target, not an option.
+    if (compileTarget === "vcs") zpRegistersEnabled = true;
     try {
         configureZpPool(zpPoolSpecs, zpPoolParamSpecs);
     } catch (e) {
@@ -35156,14 +35368,15 @@ async function main() {
     const source = readFile(filename);
     const program = tokenizeProgram(source, filename, vocabulary, Deno.args[0]);
     const astProgram = parse(vocabulary, program, filename);
+    if (target === "vcs") checkVcsSubset(astProgram, filename);
     optimizeSecondPass(astProgram);
     checkForUnusedCode(astProgram);
     buildLinks(astProgram, undefined);
     analyzeDeadInits(astProgram);
     assignAddressToLocalWords(astProgram, target);
-    if (allocReportEnabled || (zpRegistersEnabled && target === "c64")) {
+    if (allocReportEnabled || (zpRegistersEnabled && is6502Target(target))) {
         const analysis = analyzeAllocation(astProgram, target);
-        if (zpRegistersEnabled && target === "c64") {
+        if (zpRegistersEnabled && is6502Target(target)) {
             allocateHotVariables(analysis);
             analyzeZpByteRanges(astProgram);
             analyzeZpStaticArrays(astProgram);
@@ -35190,23 +35403,26 @@ async function main() {
         Deno.exit(0);
     }
 
-    if (zpRegistersEnabled && target === "c64") prepareZpFunctionCalls(astProgram);
+    if (zpRegistersEnabled && is6502Target(target)) prepareZpFunctionCalls(astProgram);
     const asm = compile(vocabulary, astProgram, target);
     if (zpFallbackReportEnabled) console.log(zpFallbackReportText());
     if (zpAllocationComments.length > 0) asm.unshift(...zpAllocationComments);
-    if (target === "c64") {
+    if (is6502Target(target)) {
         optimizeAsm(asm, target);
         addIndent(asm);
     }
 
     await Deno.writeTextFile(basename + ".asm", asm.join("\n"));
 
-    if (target === "c64") {
-        const args = [basename + ".asm", "-o" + basename + ".prg", "-s" + basename + ".sym"];
+    if (is6502Target(target)) {
+        const args = target === "vcs"
+            ? [basename + ".asm", "-f3", "-o" + basename + ".bin", "-s" + basename + ".sym"]
+            : [basename + ".asm", "-o" + basename + ".prg", "-s" + basename + ".sym"];
         await executeShellCommand("dasm", args);
 
         if (action === "run") {
-            await executeShellCommand("x64", ["-silent", basename + ".prg"]);
+            await executeShellCommand(target === "vcs" ? "stella" : "x64",
+                target === "vcs" ? [basename + ".bin"] : ["-silent", basename + ".prg"]);
         }
         if (compilerLogLevel !== "quiet") console.log("Done");
     } else if (target === "freebsd") {
@@ -35240,6 +35456,7 @@ async function main() {
 
 function resetCompilerState() {
     zpRegistersEnabled = false;
+    compileTarget = "c64";
     zpNoInline = false;
     zpPoolConfigured = undefined;
     zpInlineSites = new Map();
@@ -35378,8 +35595,9 @@ export interface CompileCazzilloResult {
 export async function compileCazzillo(options: CompileCazzilloOptions): Promise<CompileCazzilloResult> {
     const target: Target = options.target ?? "c64";
     resetCompilerState();
+    compileTarget = target;
     compilerLogLevel = options.logLevel ?? "normal";
-    zpRegistersEnabled = options.zpRegisters ?? false;
+    zpRegistersEnabled = target === "vcs" ? true : (options.zpRegisters ?? false);
     zpNoInline = options.noInline ?? false;
     allocReportEnabled = options.allocReport ?? false;
     zpFallbackReportEnabled = options.zpFallbackReport ?? false;
@@ -35409,6 +35627,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         const program = tokenizeProgram(source, filename, vocabulary, target);
         reportProgress({ phase: "parsing", tokens: program.length, macrosExpanded: 0 });
         const astProgram = parse(vocabulary, program, filename);
+        if (target === "vcs") checkVcsSubset(astProgram, filename);
         reportProgress({ phase: "checking", macrosExpanded: macroExpansionIndex });
         optimizeSecondPass(astProgram);
         checkForUnusedCode(astProgram);
@@ -35416,22 +35635,22 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         analyzeDeadInits(astProgram);
         assignAddressToLocalWords(astProgram, target);
         let allocReport: string | undefined;
-        if (allocReportEnabled || (zpRegistersEnabled && target === "c64")) {
+        if (allocReportEnabled || (zpRegistersEnabled && is6502Target(target))) {
             const analysis = analyzeAllocation(astProgram, target);
-            if (zpRegistersEnabled && target === "c64") {
+            if (zpRegistersEnabled && is6502Target(target)) {
                 allocateHotVariables(analysis);
                 analyzeZpByteRanges(astProgram);
                 analyzeZpStaticArrays(astProgram);
             }
             if (allocReportEnabled) allocReport = analysis.lines.join("\n");
         }
-        if (zpRegistersEnabled && target === "c64") prepareZpFunctionCalls(astProgram);
+        if (zpRegistersEnabled && is6502Target(target)) prepareZpFunctionCalls(astProgram);
         progressNodesCompiled = 0;
         progressNodesTotal = hostOnProgress ? countAstNodes(astProgram) : 0;
         reportProgress({ phase: "generating", nodesCompiled: 0, nodesTotal: progressNodesTotal });
         const asm = compile(vocabulary, astProgram, target);
         if (zpAllocationComments.length > 0) asm.unshift(...zpAllocationComments);
-        if (target === "c64") {
+        if (is6502Target(target)) {
             reportProgress({ phase: "optimizing" });
             optimizeAsm(asm, target);
             addIndent(asm);

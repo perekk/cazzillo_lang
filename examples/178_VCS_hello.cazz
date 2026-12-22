@@ -1,0 +1,7 @@
+; Hello VCS: a compile-time playfield banner on the Atari 2600.
+; Compile: deno run --allow-all cazz.ts vcs compile examples/178_VCS_hello.cazz
+; Run:     deno run --allow-all cazz.ts vcs run examples/178_VCS_hello.cazz
+; Produces examples/178_VCS_hello.bin, a 4 KB ROM for Stella.
+include "lib/vcs.cazz"
+
+banner "CAZZILLO"

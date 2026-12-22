@@ -5,7 +5,8 @@ REBOL's words and blocks and by Forth's extensible, machine-close vocabulary.
 
 It is mainly aimed at the Commodore 64: Cazzillo source is compiled to
 [dasm](https://dasm-assembler.github.io/) assembly and then to a `.prg` file.
-The compiler also has a built-in simulator and an x86-64 FreeBSD target.
+The compiler also has a built-in simulator, an x86-64 FreeBSD target and an
+Atari VCS (2600) target producing 4 KB ROMs.
 
 > **Status:** this is a personal research project. The language, its syntax
 > and its semantics are still evolving, and the examples double as both a
@@ -393,6 +394,26 @@ deno run --allow-all cazz.ts c64 compile examples/30_C64_life.cazz
 
 # compile and launch in VICE
 deno run --allow-all cazz.ts c64 run examples/30_C64_life.cazz
+```
+
+### Atari VCS (2600)
+
+The VCS target shares the C64 6502 code generation (the zp-register
+backend is always on) with a 128-byte RAM map at `$80-$FF`, a 4 KB ROM
+at `$F000-$FFFF` and a declared subset: `Byte`/`Number`/`Bool` scalars,
+functions, `if`/`while`/`either`, `poke`/`peek`, naked asm and
+compile-time macros. `Long`, arrays, structs, runtime strings and
+`print` are compile-time errors there, not silent corruption.
+`lib/vcs.cazz` names the TIA/RIOT registers and provides `banner`, a
+compile-time macro that renders a string into an asymmetric-playfield
+NTSC frame kernel:
+
+```sh
+# compile only: produces examples/178_VCS_hello.asm / .bin / .sym
+deno run --allow-all cazz.ts vcs compile examples/178_VCS_hello.cazz
+
+# compile and launch in Stella
+deno run --allow-all cazz.ts vcs run examples/178_VCS_hello.cazz
 ```
 
 ### FreeBSD x86-64
