@@ -17242,6 +17242,15 @@ function zpDerivedPlusParts(ast: Token): {
 }
 
 function zpStatementZpCompilable(ast: Token): boolean {
+    // A splice group/block around statements is transparent:
+    // either branches arrive as block[group[statement]],
+    // and compile() already walks through the group.
+    if ((ast.type === "group" || ast.type === "block")
+        && ast.childs.length >= 1) {
+        return ast.childs.every((statement) =>
+            statement.type === "inc"
+            || zpStatementZpCompilable(statement));
+    }
     if (ast.type === "either" && ast.childs.length === 3 && ast.out === "void") {
         if (ast.childs[0].out !== "bool" || !zpIsPureExpr(ast.childs[0])) return false;
         const needed = zpBoolBranchRegistersNeeded(ast.childs[0]);
@@ -25372,13 +25381,25 @@ function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit?: number, lim
     for (let i = 0; i < body.childs.length - 1; i++) {
         const statement = body.childs[i];
         if (statement.type === "inc") continue;
+        // An either statement is the same class as if here:
+        // zpStatementZpCompilable already requires a pure
+        // condition and register-path branches for both.
+        // This is the CRC bit-loop shape, whose either on
+        // the carry bit kept the Byte counter in its slot
+        // (INC zp, slot guard and remainder compare) where
+        // the X form counts with INX/CPX.
         if (statement.type !== "set_word" && statement.type !== "poke"
-            && statement.type !== "change" && statement.type !== "if") return undefined;
+            && statement.type !== "change" && statement.type !== "if"
+            && statement.type !== "either") return undefined;
         if (!zpStatementZpCompilable(statement)) return undefined;
     }
     let ok = true;
     const scan = (token: Token) => {
         if (!ok) return;
+        // Print routines use X as the data-stack pointer:
+        // a print/prin anywhere in the body, if/either
+        // branches included, clobbers the index in X.
+        if (token.type === "print" || token.type === "prin") ok = false;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function" && !def.isMacro) ok = false;

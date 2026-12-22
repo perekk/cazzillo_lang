@@ -215,7 +215,22 @@ either [x band 2 !l] > 0 !l and [n band 64] > 0 [prin "Y"] [prin "N"]
 x: 7 !l
 i: 0
 while [x band 1 !l] > 0 !l [x: x shr 1 inc i]
-prin i prin " "
+prin i
+; counted loop with an either body: the counter takes
+; the X/countdown form, eight CRC bit steps on acc
+acc: 305419896 !l
+i: 0
+while i < 8 [
+  either [acc band 2147483648 !l] > 0 !l [
+    acc: [acc shl 1] bxor 79764919 !l
+  ] [
+    acc: acc shl 1
+  ]
+  inc i
+]
+prin [acc = 1908774942 !l]
+prin [i = 8]
+prin " "
 print 5000 !l * 16
 ; zp Long forms: slot-direct bxor/shr-8/plus/minus/shl-1,
 ; byte-index Long table change/at, variable Long shift
