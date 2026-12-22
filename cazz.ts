@@ -14177,7 +14177,7 @@ function setWordDefinition(token: Token) {
         if (varDef !== undefined) {
             if (varDef.type === "function" || varDef.token.context === token.context) {
                 const structName = enclosingStructName(token);
-                if (structName !== undefined && varDef.token.context === token.context) {
+                if (structName !== undefined && varDef.type === "value" && varDef.token.context === token.context) {
                     logError(token.loc, `duplicate field '${token.txt}' in struct '${structName}'`);
                 } else {
                     logError(token.loc, `Can't redefine the word '${token.txt}'`);
