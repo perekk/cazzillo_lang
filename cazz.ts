@@ -23131,6 +23131,33 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
 // undefined and the caller uses the register path. Evaluation
 // order matches compileExprToZpRegister: left operand first,
 // right operand read after it.
+// Y setup for a byte index that preserves A: a direct byte
+// variable, or that variable plus a small literal (LDY/INY,
+// wrapping in Y exactly as byte addition wraps). The
+// computed-index form through the accumulator (LDA/CLC/ADC/
+// TAY) clobbers A, so a value already in A cannot use it;
+// this form can, which is what lets a change with a
+// base+literal index keep its accumulator value.
+function zpByteIndexYSetup(indexToken: Token): Assembly | undefined {
+    if (!zpIsByteExpr(indexToken)) return undefined;
+    const direct = zpDirectScalar(indexToken);
+    if (direct !== undefined) return [`LDY ${direct.address}`];
+    const index = zpUnwrapExpr(indexToken);
+    if (index.type === "plus" && index.childs.length === 2) {
+        for (const [varSide, litSide] of [[0, 1], [1, 0]] as const) {
+            const variable = zpIsByteExpr(index.childs[varSide])
+                ? zpDirectScalar(index.childs[varSide]) : undefined;
+            const offset = zpConstantLiteral(index.childs[litSide]);
+            if (variable !== undefined && offset !== undefined
+                && offset >= 1 && offset <= 4) {
+                return [`LDY ${variable.address}`,
+                    ...Array.from({ length: offset }, () => "INY")];
+            }
+        }
+    }
+    return undefined;
+}
+
 // Y setup for a static byte element index that preserves A:
 // literal, direct byte variable, or direct byte variable plus
 // a small literal (LDY/INY). Returns the absolute operand.
@@ -23277,6 +23304,14 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
                 return [
                     `; zp: ${token.childs[0].txt} static element at X index into accumulator, LDA absolute,X`,
                     `LDA ${label},X`,
+                ];
+            }
+            const ySetup = zpByteIndexYSetup(token.childs[1]);
+            if (ySetup !== undefined) {
+                return [
+                    `; zp: ${token.childs[0].txt} static element at byte index plus literal into accumulator, LDA absolute,Y`,
+                    ...ySetup,
+                    `LDA ${label},Y`,
                 ];
             }
             const indexAccumulator = compileByteExprToAccumulator(token.childs[1]);
@@ -25734,8 +25769,6 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
     if (staticEntry !== undefined && staticEntry.slotAddress === array.address) {
         const label = staticEntry.label;
         const literalIndex = zpConstantLiteral(ast.childs[1]);
-        const directIndex = zpIsByteExpr(ast.childs[1])
-            ? zpDirectScalar(ast.childs[1]) : undefined;
         if (literalIndex !== undefined && literalIndex < staticEntry.length) {
             const accumulator = compileByteExprToAccumulator(ast.childs[2]);
             if (accumulator !== undefined) {
@@ -25752,13 +25785,14 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
                 `STA ${label}+${literalIndex}`,
             ];
         }
-        if (directIndex !== undefined) {
+        const ySetup = zpByteIndexYSetup(ast.childs[1]);
+        if (ySetup !== undefined) {
             const accumulator = compileByteExprToAccumulator(ast.childs[2]);
             if (accumulator !== undefined) {
                 return [
                     `; zp-registers: change ${ast.childs[0].txt} static element at byte index, value in accumulator, STA absolute,Y, no 16-bit stack`,
                     ...accumulator,
-                    `LDY ${directIndex.address}`,
+                    ...ySetup,
                     `STA ${label},Y`,
                 ];
             }
