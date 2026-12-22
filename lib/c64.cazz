@@ -248,6 +248,24 @@ define 'scroll_up' '[asm "JSR SCROLL_UP"]
     ]]
 ]
 
+; Heap bounds for dump_heap, as asm macros: the old stack
+; vocabulary word (stack 2 = heap start, stack 3 = heap
+; top) is gone, the name is free for user code again.
+'heap_start :[ '[ asm Number [
+    "LDA #<HEAPSTART"
+    "STA STACKACCESS"
+    "LDA #>HEAPSTART"
+    "STA STACKACCESS+1"
+    "JSR PUSH16"
+]]]
+'heap_top :[ '[ asm Number [
+    "LDA HEAPTOP"
+    "STA STACKACCESS"
+    "LDA HEAPTOP+1"
+    "STA STACKACCESS+1"
+    "JSR PUSH16"
+]]]
+
 ; 2024-04-03 heap dump
 'dump_heap :[
     'hex :['n Number
@@ -261,8 +279,8 @@ define 'scroll_up' '[asm "JSR SCROLL_UP"]
         ret
     ]
 
-    'i stack 2 ; - 64 ; heap start
-    'end stack 3 ; heap top
+    'i heap_start
+    'end heap_top
     'j 0
     'buff ""
     while i < end [

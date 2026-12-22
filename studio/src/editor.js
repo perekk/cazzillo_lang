@@ -31,10 +31,10 @@ const KEYWORDS = new Set([
     "include", "if", "either", "while", "loop", "foreach", "forval",
     "struct", "new", "array", "define", "def", "asm", "naked", "sim", "infix",
     "postfix", "priority", "inline", "noinline", "local", "global", "error", "gensym",
-    "change", "at", "typeof",
+    "change", "at",
 ]);
 const BUILTINS = new Set([
-    "print", "prin", "emit", "poke", "peek", "inc", "dec", "stack",
+    "print", "prin", "emit", "poke", "peek", "inc", "dec",
     "drop", "nl", "and", "or", "not", "band", "bor", "bxor", "bnot", "shl", "shr",
 ]);
 const TYPES = new Set(["Number", "Byte", "Long", "Bool", "String", "Addr", "Word", "any"]);

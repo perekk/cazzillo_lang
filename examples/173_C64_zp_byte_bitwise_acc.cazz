@@ -138,4 +138,14 @@ prin " "
 ; Long minus a narrow operand borrowing into byte 2:
 ; the borrow chain must stop when byte 2 goes 1 -> 0
 print 70000 !l - 4660
+; typeof/stack/debug are ordinary user names now, no
+; vocabulary words behind them
+'typeof :['n Number n + 1]
+'stack :['n Number n * 2]
+'debug :[7]
+prin typeof 41
+prin " "
+prin stack 21
+prin " "
+print debug
 print "DONE"

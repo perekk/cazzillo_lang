@@ -468,9 +468,9 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "print"
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "number" | "string" | "word_type" |
-    "byte" | "bool" | "long" | "addr" | "str_join" | "lenght" | "stack" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
-    "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" | "debug" |
-    "typeof" | "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
+    "byte" | "bool" | "long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
+    "array" | "array_type" | "at" | "change" | "include" | "return" | "syscall3" | "syscall4" | "asm" |
+    "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
 
@@ -8411,77 +8411,6 @@ function createVocabulary(): Vocabulary {
                     syntheticWordMetadata(simEnv, token));
             }
         },
-        "stack": {
-            txt: "stack",
-            expectedArity: 1,
-            expectedArityOut: 1,
-            grabFromStack: false,
-            position: "prefix",
-            priority: 100,
-            userFunction: false,
-            ins: (token) => {
-                assertChildNumber(token, [["token", "literal"]]);
-                return ["number"];
-            },
-            out: () => "number",
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push(simEnv.dataStack.length);
-            },
-            generateAsm: (token, target) => {
-                assertChildNumber(token, [["token", "literal"]]);
-                if (target === "c64") {
-                    const what = parseInt(token.childs[0].txt, 10);
-                    if (what === 0) {
-                        // stack
-                        return [
-                            "LDA SP16",
-                            "STA STACKACCESS",
-                            "LDA #3",
-                            "STA STACKACCESS+1",
-                            "JSR PUSH16",
-                        ];
-                    } else if (what === 1) {
-                        // context stack
-                        return [
-                            "LDA CTX_SP16",
-                            "STA STACKACCESS",
-                            "LDA #3",
-                            "STA STACKACCESS+1",
-                            "JSR PUSH16",
-                        ];
-                    } else if (what === 2) {
-                        // heap start
-                        return [
-                            "LDA #<HEAPSTART",
-                            "STA STACKACCESS",
-                            "LDA #>HEAPSTART",
-                            "STA STACKACCESS+1",
-                            "JSR PUSH16",
-                        ];
-                    } else if (what === 3) {
-                        // heap top
-                        return [
-                            "; push heap top",
-                            "LDA HEAPTOP",
-                            "STA STACKACCESS",
-                            "LDA HEAPTOP+1",
-                            "STA STACKACCESS+1",
-                            "JSR PUSH16",
-                        ];
-                    }
-
-                }
-                if (target === "freebsd") {
-                    return [
-                        // "push rsp"
-                        "push qword [ret_stack_rsp]"
-                    ]
-                }
-                console.log(`target system '${target}' unknown`);
-                exit();
-            },
-            generateChildPreludeAsm: () => undefined
-        },
         "lenght": {
             txt: "#",
             expectedArity: 1,
@@ -10685,54 +10614,6 @@ function createVocabulary(): Vocabulary {
                 stackPop(simEnv);
                 stackPop(simEnv);
             }
-        },
-        "debug": {
-            txt: "debug",
-            expectedArity: 0,
-            expectedArityOut: 0,
-            grabFromStack: false,
-            position: "prefix",
-            priority: 1000,
-            userFunction: false,
-            ins: () => [],
-            out: () => "void",
-            generateAsm: (token, target) => {
-                return [
-                    "__debug:",
-                    "JMP __debug"
-                ];
-            },
-            sim: (simEnv, ast) => {
-
-            },
-        },
-        "typeof": {
-            txt: "typeof",
-            expectedArity: 1,
-            expectedArityOut: 1,
-            grabFromStack: false,
-            position: "prefix",
-            priority: 1000,
-            userFunction: false,
-            ins: (token) => {
-                assertChildNumber(token, 1);
-                const child = token.childs[0];
-                return [child.out!];
-            },
-            out: () => "string",
-            generateAsm: (token) => {
-                logError(token.loc, "typeof is  implemented only in sim mode");
-                exit();
-            },
-            sim: (simEnv, token) => {
-                const child = token.childs[0];
-                const typeToPush = humanReadableType(child.out);
-                simEnv.dataStack.push(typeToPush.length);
-                const addr = storeStringOnHeap(simEnv, typeToPush);
-                registerWordMetadata(simEnv, addr, typeToPush.length, syntheticWordMetadata(simEnv, token));
-                simEnv.dataStack.push(addr);
-            },
-            simPreludeChild: () => false
         },
         "error": {
             // error, in two forms with different arity (see
