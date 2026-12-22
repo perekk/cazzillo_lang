@@ -22062,7 +22062,14 @@ function zpLongBinaryAsm(type: TokenType, bytes: string[], refs: string[]): Asse
         asm.push(`${type === "plus" ? "BCC" : "BCS"} ${done}`);
         for (let k = full; k < 4; k++) {
             asm.push(`${type === "plus" ? "INC" : "DEC"} ${bytes[k]}`);
-            if (k < 3) asm.push(`BNE ${done}`);
+            if (k < 3) {
+                // INC carries on exactly when the byte wraps
+                // to zero; DEC borrows on exactly when it
+                // wraps to $FF (a byte going 1 -> 0 borrows
+                // no further).
+                if (type === "plus") asm.push(`BNE ${done}`);
+                else asm.push(`LDA ${bytes[k]}`, "CMP #$FF", `BNE ${done}`);
+            }
         }
         asm.push(`${done}:`);
     }

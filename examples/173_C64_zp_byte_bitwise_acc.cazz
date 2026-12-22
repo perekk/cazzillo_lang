@@ -133,5 +133,9 @@ while n3 < 8 [
 ]
 prin crcn
 prin " "
-print mixn
+prin mixn
+prin " "
+; Long minus a narrow operand borrowing into byte 2:
+; the borrow chain must stop when byte 2 goes 1 -> 0
+print 70000 !l - 4660
 print "DONE"
