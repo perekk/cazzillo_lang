@@ -107,4 +107,28 @@ print byteinc 200 !< !n
 print isbig 200
 print isbig 5
 
+; automatic inline: a void bit-clear body over the old
+; 20-token hot threshold at a single hot site
+'bflags array 20 Byte
+'bbitv byte-array '[1 2 4 8 16 32 64 128]
+'clearbit :['idx Number
+  change bflags [idx shr 3] [[bflags at [idx shr 3]] band [bnot [bbitv at [idx band 7]]]]
+]
+'bi 0
+while bi < 20 [
+  change bflags bi 255 !<
+  inc bi
+]
+bi: 0
+while bi < 160 [
+  clearbit bi
+  bi: bi + 3
+]
+'bsum 0
+bi: 0
+while bi < 20 [
+  bsum: bsum + [bflags at bi]
+  inc bi
+]
+print bsum
 print "DONE"

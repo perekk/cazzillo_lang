@@ -19191,7 +19191,9 @@ function prepareZpFunctionCalls(ast: Token): void {
     // size counts AST tokens of the non-parameter statements;
     // a hot site (lexically in a loop, or in a caller the
     // call-score propagation made hot) inlines bodies up to
-    // 20 tokens with at most 8 hot call sites in the program
+    // 20 tokens with at most 8 hot call sites in the program,
+    // or up to 28 tokens at a single hot site, where the
+    // standalone body is suppressed and nothing duplicates
     // (cold sites of the same function keep the shared body); a
     // cold site inlines only tiny bodies, up to 8 tokens,
     // called from at most 2 sites, where removing the call
@@ -19210,7 +19212,9 @@ function prepareZpFunctionCalls(ast: Token): void {
     const autoInline = (site: InlineCallSite, info: InlineBodyInfo): boolean => {
         const sites = siteCounts.get(site.callee) ?? 0;
         if (isHotSite(site)) {
-            return info.size <= 20 && (hotSiteCounts.get(site.callee) ?? 0) <= 8;
+            const hotSites = hotSiteCounts.get(site.callee) ?? 0;
+            return (info.size <= 20 && hotSites <= 8)
+                || (info.size <= 28 && hotSites === 1);
         }
         return info.size <= 8 && sites <= 2;
     };
