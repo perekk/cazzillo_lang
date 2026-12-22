@@ -29779,7 +29779,11 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                     ]),
                     `LDX ${xPlan.address}`,
                     `CPX #${unroll.limit}`,
-                    `BCS zp_xindex_store_${id}`,
+                    // Trampolines: the plain body can be far
+                    // past branch range (nested loops).
+                    `BCC zp_xindex_go_${id}`,
+                    `JMP zp_xindex_store_${id}`,
+                    `zp_xindex_go_${id}:`,
                     ...(accResident ? [`LDA ${carry!.address}`] : []),
                     `${start}:`,
                 ];
@@ -29801,7 +29805,9 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 }
                 plain.push(
                     `CPX #${unroll.limit}`,
-                    `BCC ${start}`,
+                    `BCS zp_xindex_done_${id}`,
+                    `JMP ${start}`,
+                    `zp_xindex_done_${id}:`,
                     ...(accResident ? [`STA ${carry!.address}`] : []),
                     `zp_xindex_store_${id}:`,
                     `STX ${xPlan.address}`,
