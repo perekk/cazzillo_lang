@@ -283,7 +283,20 @@ const ZP_EQU_DEFINITIONS = [
     "AUX = $7D",
     "SP16 = $7F",
     "STACKACCESS = $0080",
-    "STACKBASE = $0000",
+    // The classic data stack lives in its own page at $C000,
+    // growing down from $C0FF (SP16 is the X offset). It used
+    // to sit in zero page growing down from $FF, straight
+    // through $C5-$F6: keyboard/screen-editor state the
+    // KERNAL IRQ rewrites every tick ($F5/$F6 keyboard table
+    // pointer at only five words deep, $CC-$CF cursor blink,
+    // $C5 last key, $A0-$A2 jiffy, $91 STKEY deeper still),
+    // so a live stack slot could change under the program
+    // depending on IRQ phase -- dense programs hung
+    // intermittently printing a string whose length slot the
+    // IRQ had overwritten. $C000-$C0FF is RAM the KERNAL
+    // never touches; the heap must stay below $C000 (see
+    // the HEAPSTART layout guard).
+    "STACKBASE = $C000",
     // Zero page map for the register backend:
     // $70-$7F runtime scratch (above), $80-$81 TOS,
     // $82-$83 NOS, $84-$8F and $92-$93 temporaries R0-R6 ($90-$91
@@ -8561,13 +8574,15 @@ function createVocabulary(): Vocabulary {
                         "HEAPSTART:",
                         // The static layout (code, runtime,
                         // strings, variables, static arrays)
-                        // must end by $D000: past it lie the
+                        // must end by $C000: the classic data
+                        // stack page sits at $C000-$C0FF (see
+                        // STACKBASE), and past $D000 lie the
                         // I/O area and the KERNAL ROM, which
                         // stay mapped. The heap starts here
-                        // and must likewise stay below $D000;
+                        // and must likewise stay below $C000;
                         // that runtime bound is not checked.
-                        "IF HEAPSTART > $D000",
-                        "ECHO \"Cazzillo: static layout reaches into the $D000 I/O area; reduce code or static data\"",
+                        "IF HEAPSTART > $C000",
+                        "ECHO \"Cazzillo: static layout reaches the $C000 data-stack page; reduce code or static data\"",
                         "ERR",
                         "ENDIF",
                     ]
@@ -30164,16 +30179,26 @@ function dumpAst(ast: AST | Token, prefix = "") {
 
 function assignAddressToLocalWords(ast: Token, target: Target): void {
 
-    // Absolute variable slots live at $0201-$03FF on the C64,
-    // below the screen at $0400. Past that they would silently
-    // overwrite screen memory (found when the dense struct
-    // example plus the core zero overloads crossed the bound:
-    // the first screen row filled with slot pointer pairs), so
-    // exhaustion is a compile error instead.
-    let address = 256 * 2 + 1;
+    // Absolute variable slots live at $C100-$CFFF on the C64,
+    // above the classic data-stack page at $C000-$C0FF (see
+    // STACKBASE); the heap must stay below $C000. They used
+    // to live at $0201-$03FF, below the screen -- straight
+    // through the KERNAL keyboard buffer and variables at
+    // $0277-$02FF and the RAM vectors at $0300-$0333. A
+    // program whose slots crossed $0277 put live variables
+    // on cells the KERNAL IRQ writes or jumps through every
+    // tick (shift flag $028D, keyboard-scan vector
+    // $028F/$0290): the dense struct example plus the core
+    // zero-array overloads was the first to cross, and it
+    // hung intermittently, IRQ-phase dependent, printing a
+    // string whose pair the derailed IRQ had corrupted.
+    // $C100-$CFFF is RAM the KERNAL never touches, and
+    // exhaustion is a compile error instead of a silent
+    // overwrite of the I/O area at $D000.
+    let address = target === "c64" ? 0xC100 : 256 * 2 + 1;
     const claimSlot = (size: number, loc: Location, key: string): number => {
-        if (target === "c64" && address + size > 0x400) {
-            logError(loc, `too many variables: the absolute slot area $0201-$03FF is exhausted at '${key}' (screen memory starts at $0400); reduce variables/functions or split the program`);
+        if (target === "c64" && address + size > 0xD000) {
+            logError(loc, `too many variables: the absolute slot area $C100-$CFFF is exhausted at '${key}' (the I/O area starts at $D000); reduce variables/functions or split the program`);
             exit();
         }
         const claimed = address;

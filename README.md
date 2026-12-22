@@ -392,13 +392,13 @@ the machine underneath.
   bit of the processor port at `$01` is cleared, KERNAL and I/O stay
   mapped), so `$A000`–`$BFFF` is RAM for generated code, the runtime,
   variables and the heap; the BASIC ROM is not visible to the program.
-  The static layout must end by `$D000` — past it lie the I/O area and
-  the KERNAL ROM, and assembly fails with a diagnostic — and heap
-  allocations must likewise stay below `$D000`, which is not checked
-  at runtime. Absolute variable slots live at `$0201`–`$03FF`, below
-  the screen at `$0400`; a program with more variables and functions
-  than fit there fails to compile with a diagnostic instead of
-  overwriting screen memory.
+  The classic data stack lives in its own page at `$C000`–`$C0FF` and
+  absolute variable slots at `$C100`–`$CFFF`, RAM the KERNAL IRQ never
+  touches; the static layout and heap allocations must stay below
+  `$C000` — assembly fails with a diagnostic past it, heap growth past
+  it is not checked at runtime — and a program with more variables and
+  functions than fit the slot area fails to compile with a diagnostic
+  instead of overwriting the I/O area at `$D000`.
 - The language is not yet specified independently of the compiler; when in
   doubt, the examples and `cazz.ts` are the reference.
 - Parsing depends on the definitions in scope, so forward references and
