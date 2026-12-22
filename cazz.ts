@@ -25152,6 +25152,76 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
             `STA (${storePointer}),Y`,
         ] : []),
     ];
+    // Read-modify-write on a byte element: change a i
+    // [[a at i] op x] with a pure index and a pure other
+    // operand computes the element address once, loads the
+    // element, applies op and stores through the same TOS
+    // pointer, instead of evaluating the index and the
+    // address for the load and again for the store. The
+    // other operand may read other elements; it cannot write,
+    // so the loaded value is the pre-store value as in the
+    // plain form.
+    // Only on the general TOS path: byte-range indices, static
+    // arrays and the sequential/strided/scan/derived plans
+    // already address the element more cheaply than this form.
+    if (array.elementSize === 1 && zpIsPureExpr(ast.childs[1])
+        && !zpExprProvablyByteRange(ast.childs[1])
+        && zpStridedAccesses?.get(ast) === undefined
+        && zpScanAccesses?.get(ast) === undefined
+        && zpSeqArrayAccess(ast) === undefined
+        && zpDerivedIndex(ast, array) === undefined) {
+        const sameExpr = (a: Token, b: Token): boolean => {
+            const left = zpUnwrapExpr(a);
+            const right = zpUnwrapExpr(b);
+            if (left.type !== right.type || left.childs.length !== right.childs.length) {
+                return false;
+            }
+            if (left.type === "word") {
+                return zpValueDef(left)?.token === zpValueDef(right)?.token
+                    && left.childs.length === 0;
+            }
+            if (left.type === "literal") return left.txt === right.txt;
+            return left.childs.every((child, i) => sameExpr(child, right.childs[i]));
+        };
+        const value = zpUnwrapExpr(ast.childs[2]);
+        const ops: Record<string, string> = {
+            band: "AND", bor: "ORA", bxor: "EOR", plus: "ADC", minus: "SBC",
+        };
+        if (value.childs.length === 2 && ops[value.type] !== undefined) {
+            const isSelfAt = (side: Token): boolean => {
+                const at = zpUnwrapExpr(side);
+                return at.type === "at" && at.childs.length === 2
+                    && zpArrayVariable(at.childs[0])?.defToken === array.defToken
+                    && sameExpr(at.childs[1], ast.childs[1]);
+            };
+            const selfSide = isSelfAt(value.childs[0]) ? 0
+                : isSelfAt(value.childs[1]) ? 1 : -1;
+            // plus/band/bor/bxor commute; minus only with the
+            // element on the left.
+            if (selfSide >= 0 && (value.type !== "minus" || selfSide === 0)) {
+                const other = value.childs[1 - selfSide];
+                if (zpIsPureExpr(other)
+                    && zpExprRegistersNeeded(other) !== undefined
+                    && 1 + zpExprRegistersNeeded(other)! <= ZP_REGISTER_COUNT) {
+                    return [
+                        `; zp-registers: change ${ast.childs[0].txt} byte element read-modify-write ${value.type}, element address computed once into TOS, no 16-bit stack`,
+                        ...compileExprToZpRegister(ast.childs[1], 0, true),
+                        ...zpElementPointerAsm(0, array.address),
+                        "LDY #0",
+                        "LDA (TOS),Y",
+                        "STA R0",
+                        ...compileExprToZpRegister(other, 1, false),
+                        "LDA R0",
+                        ...(value.type === "plus" ? ["CLC"]
+                            : value.type === "minus" ? ["SEC"] : []),
+                        `${ops[value.type]} R1`,
+                        "LDY #0",
+                        "STA (TOS),Y",
+                    ];
+                }
+            }
+        }
+    }
     const stridedAccess = zpStridedAccesses?.get(ast);
     if (stridedAccess !== undefined) {
         // Element through the strided pointer, low byte at
