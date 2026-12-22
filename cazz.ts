@@ -19848,61 +19848,44 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         ];
     }
     if (ast.type === "mult") {
-        // Generic unsigned multiplication, low 16 bits, the
-        // same shift/add algorithm as MUL16, in registers:
-        // multiplicand in R<reg> shifted left each step,
-        // multiplier in R<reg+1> shifted right, accumulator in
-        // R<reg+2>. A constant operand with a cheap chain took
-        // the zpMultConstant path above instead.
+        // Generic unsigned multiplication, low 16 bits, by
+        // shift/add with early termination: the multiplier
+        // byte rides in the accumulator (LSR is two cycles and
+        // its zero flag is the termination test), the product
+        // low byte accumulates in Y, the high byte in
+        // R<reg+2>+1, and R<reg+2> saves the remaining
+        // multiplier across an add. X is preserved: counted
+        // loops keep their index there. A constant operand
+        // with a cheap chain took the zpMultConstant path
+        // above instead.
+        //
+        // The zero-bit loop is ASL/ROL/LSR/BCC, fifteen
+        // cycles, and the loop ends as soon as the remaining
+        // multiplier reaches zero, so small multipliers cost
+        // in proportion to their highest set bit, not a fixed
+        // eight or sixteen iterations. Multiplier zero and
+        // one are immediate.
         //
         // Narrowed form: when an operand's high byte is zero
-        // only eight iterations are needed, because the
-        // multiplier's bits are exhausted after eight shifts
-        // right (the multiplicand may be any 16-bit value; the
-        // product is still exact modulo 65536, so a byte-range
-        // number times a number keeps its number result, up to
-        // 255*65535 wrapping as before). A provably byte-range
-        // right operand selects eight iterations at compile
-        // time, a provably byte-range left operand swaps the
-        // registers first (evaluation order is untouched: both
-        // operands are already evaluated), and otherwise both
-        // high bytes are tested at runtime, swapping when only
-        // the left one is zero. The runtime test costs about a
-        // dozen cycles on the full 16x16 path, against several
-        // hundred for the loop it guards.
+        // only its low byte is multiplied through (the
+        // multiplicand may be any 16-bit value; the product
+        // is exact modulo 65536, so a byte-range number times
+        // a number keeps its number result, up to 255*65535
+        // wrapping as before). A provably byte-range right
+        // operand selects the short form at compile time, a
+        // provably byte-range left operand swaps the
+        // registers first (evaluation order is untouched:
+        // both operands are already evaluated), and otherwise
+        // both high bytes are tested at runtime, swapping
+        // when only the left one is zero.
         //
-        // The short loop is a separate copy without the
-        // multiplier high-byte shift: there the multiplier's
-        // high byte is zero and stays zero, so LSR hi / ROR lo
-        // is exactly LSR lo (carry out is the low bit, bit 7
-        // shifts in zero), saving five cycles an iteration.
-        // The runtime-selected form pays one duplicated loop
-        // body per multiplication site for that; the
-        // compile-time-selected form emits only the short
-        // loop and shrinks by the dropped shift.
-        const id = zpLabelIndex++;
-        const loop = `zp_mul_loop_${id}`;
-        const skip = `zp_mul_skip_${id}`;
-        const shortLoop = `zp_mul_sloop_${id}`;
-        const shortSkip = `zp_mul_sskip_${id}`;
-        const shortForm = `zp_mul_short_${id}`;
-        const fullForm = `zp_mul_full_${id}`;
-        const mulDone = `zp_mul_done_${id}`;
-        const swap = [
-            `; zp: swap R${reg} and R${reg + 1} through R${reg + 2}, byte-range operand becomes the multiplier`,
-            `LDA R${reg}`,
-            `STA R${reg + 2}`,
-            `LDA R${reg}+1`,
-            `STA R${reg + 2}+1`,
-            `LDA R${reg + 1}`,
-            `STA R${reg}`,
-            `LDA R${reg + 1}+1`,
-            `STA R${reg}+1`,
-            `LDA R${reg + 2}`,
-            `STA R${reg + 1}`,
-            `LDA R${reg + 2}+1`,
-            `STA R${reg + 1}+1`,
-        ];
+        // Full form: two byte phases. The low phase shifts a
+        // sentinel one into the multiplier's bit 7 (SEC/ROR),
+        // so the loop runs exactly until the sentinel falls
+        // out, leaving the multiplicand shifted left eight
+        // for the high phase even when the low byte's own
+        // bits ran out early. A zero low byte aligns the
+        // multiplicand by a byte move instead.
         const cseReuseSlot = zpMultCseReuses.get(ast);
         if (cseReuseSlot !== undefined) {
             return [
@@ -19915,86 +19898,170 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true): Asse
         const cseStoreSlot = zpMultCseStores.get(ast);
         const rightByte = zpExprProvablyByteRange(ast.childs[1]);
         const leftByte = !rightByte && zpExprProvablyByteRange(ast.childs[0]);
+        const id = zpLabelIndex++;
+        const m = `R${reg}`;
+        const mh = `R${reg}+1`;
+        const n = `R${reg + 1}`;
+        const nh = `R${reg + 1}+1`;
+        const tmp = `R${reg + 2}`;
+        const acch = `R${reg + 2}+1`;
+        // The product lands in R<reg> itself. The high byte
+        // is written when a consumer wants it or a CSE store
+        // needs the full product.
+        const writeHigh = needHigh || cseStoreSlot !== undefined;
+        const done = `zp_mul_done_${id}`;
+        const swap = [
+            `; zp: swap R${reg} and R${reg + 1} through R${reg + 2}, byte-range operand becomes the multiplier`,
+            `LDA ${m}`,
+            `STA ${tmp}`,
+            `LDA ${mh}`,
+            `STA ${acch}`,
+            `LDA ${n}`,
+            `STA ${m}`,
+            `LDA ${nh}`,
+            `STA ${mh}`,
+            `LDA ${tmp}`,
+            `STA ${n}`,
+            `LDA ${acch}`,
+            `STA ${nh}`,
+        ];
+        // One byte phase: A enters holding the multiplier
+        // byte already shifted right once with the first bit
+        // in carry, Y and acch hold the accumulator so far,
+        // and the multiplicand in m/mh is at this phase's
+        // alignment. firstSet shortcuts the accumulator to
+        // the multiplicand, only valid when it starts at
+        // zero. Exit paths jump to done with the product in
+        // m/mh, or fall through at the end label with the
+        // accumulator complete in Y/acch.
+        const bytePhase = (tag: string, firstSet: boolean,
+            endLabel: string): Assembly => {
+            const shift = `zp_mul_${tag}shift_${id}`;
+            const add = `zp_mul_${tag}add_${id}`;
+            const firstEnd = `zp_mul_${tag}first_${id}`;
+            const accDone = `zp_mul_${tag}acc_${id}`;
+            const finalAdd = [
+                "CLC",
+                "TYA",
+                `ADC ${m}`,
+                `STA ${m}`,
+                ...(writeHigh ? [
+                    `LDA ${acch}`,
+                    `ADC ${mh}`,
+                    `STA ${mh}`,
+                ] : []),
+                `JMP ${done}`,
+            ];
+            return [
+                `BEQ ${firstEnd}`,
+                `BCC ${shift}`,
+                ...(firstSet ? [
+                    `; zp: first multiplier bit set, accumulator starts as the multiplicand`,
+                    `STA ${tmp}`,
+                    `LDY ${m}`,
+                    `LDA ${mh}`,
+                    `STA ${acch}`,
+                    `LDA ${tmp}`,
+                    `JMP ${shift}`,
+                ] : [`JMP ${add}`]),
+                `${add}:`,
+                `STA ${tmp}`,
+                "CLC",
+                "TYA",
+                `ADC ${m}`,
+                "TAY",
+                `LDA ${acch}`,
+                `ADC ${mh}`,
+                `STA ${acch}`,
+                `LDA ${tmp}`,
+                `${shift}:`,
+                `ASL ${m}`,
+                `ROL ${mh}`,
+                "LSR",
+                `BCC ${shift}`,
+                `BNE ${add}`,
+                // Carry set with A zero: the last set bit, or
+                // the sentinel in the full form's low phase.
+                ...(endLabel === done ? finalAdd : [`JMP ${endLabel}`]),
+                `${firstEnd}:`,
+                `BCC ${accDone}`,
+                // Multiplier byte was exactly one at this
+                // alignment: one final add of the
+                // multiplicand, unless the accumulator is
+                // still zero and the multiplicand already is
+                // the product.
+                ...(firstSet ? [`JMP ${done}`] : finalAdd),
+                `${accDone}:`,
+                `STY ${m}`,
+                ...(writeHigh ? [
+                    `LDA ${acch}`,
+                    `STA ${mh}`,
+                ] : []),
+                ...(endLabel === done ? [`JMP ${done}`] : [`JMP ${endLabel}`]),
+            ];
+        };
         const clearAcc = [
             "LDA #0",
-            `STA R${reg + 2}`,
-            `STA R${reg + 2}+1`,
+            `STA ${acch}`,
+            "LDY #0",
         ];
-        // Short loop: the multiplier high byte is zero, so
-        // shifting the multiplier right is LSR on its low
-        // byte alone.
-        const shortLoopAsm = [
+        const shortAsm: Assembly = [
+            `; zp: byte-range multiplier in A, accumulator low in Y, early termination`,
             ...clearAcc,
-            `${shortLoop}:`,
-            `LSR R${reg + 1}`,
-            `BCC ${shortSkip}`,
-            "CLC",
-            `LDA R${reg + 2}`,
-            `ADC R${reg}`,
-            `STA R${reg + 2}`,
-            `LDA R${reg + 2}+1`,
-            `ADC R${reg}+1`,
-            `STA R${reg + 2}+1`,
-            `${shortSkip}:`,
-            `ASL R${reg}`,
-            `ROL R${reg}+1`,
-            "DEY",
-            `BNE ${shortLoop}`,
+            `LDA ${n}`,
+            "LSR",
+            ...bytePhase("s", true, done),
         ];
-        const fullLoopAsm = [
+        const phase2 = `zp_mul_phase2_${id}`;
+        const align = `zp_mul_align_${id}`;
+        const fullAsm: Assembly = [
+            `; zp: full 16x16 in two byte phases, sentinel low phase, early termination`,
             ...clearAcc,
-            `${loop}:`,
-            `LSR R${reg + 1}+1`,
-            `ROR R${reg + 1}`,
-            `BCC ${skip}`,
-            "CLC",
-            `LDA R${reg + 2}`,
-            `ADC R${reg}`,
-            `STA R${reg + 2}`,
-            `LDA R${reg + 2}+1`,
-            `ADC R${reg}+1`,
-            `STA R${reg + 2}+1`,
-            `${skip}:`,
-            `ASL R${reg}`,
-            `ROL R${reg}+1`,
-            "DEY",
-            `BNE ${loop}`,
+            `LDA ${n}`,
+            `BEQ ${align}`,
+            "SEC",
+            "ROR",
+            ...bytePhase("l", true, phase2),
+            `${align}:`,
+            `; zp: multiplier low byte zero, multiplicand shifted left eight by byte move`,
+            `LDA ${m}`,
+            `STA ${mh}`,
+            "LDA #0",
+            `STA ${m}`,
+            `${phase2}:`,
+            `LDA ${nh}`,
+            "LSR",
+            ...bytePhase("h", false, done),
         ];
         const formSelect = rightByte
-            ? [`; zp: multiplier provably byte-range, eight iterations, low-byte shift only`, "LDY #8", ...shortLoopAsm]
+            ? [`; zp: multiplier provably byte-range, short form`, ...shortAsm]
             : leftByte
-            ? [...swap, `; zp: multiplicand provably byte-range, swapped, eight iterations, low-byte shift only`, "LDY #8", ...shortLoopAsm]
+            ? [...swap, `; zp: multiplicand provably byte-range, swapped, short form`, ...shortAsm]
             : [
-                `; zp: eight iterations when either operand's high byte is zero, sixteen otherwise`,
-                `LDA R${reg + 1}+1`,
-                `BEQ ${shortForm}`,
-                `LDA R${reg}+1`,
-                `BNE ${fullForm}`,
+                `; zp: short form when either operand's high byte is zero, full form otherwise`,
+                `LDA ${nh}`,
+                `BEQ zp_mul_short_${id}`,
+                `LDA ${mh}`,
+                `BNE zp_mul_full_${id}`,
                 ...swap,
-                `${shortForm}:`,
-                "LDY #8",
-                ...shortLoopAsm,
-                `JMP ${mulDone}`,
-                `${fullForm}:`,
-                "LDY #16",
-                ...fullLoopAsm,
-                `${mulDone}:`,
+                `zp_mul_short_${id}:`,
+                ...shortAsm,
+                `zp_mul_full_${id}:`,
+                ...fullAsm,
             ];
         return [
             ...compileExprToZpRegister(ast.childs[0], reg),
             ...compileExprToZpRegister(ast.childs[1], reg + 1),
             `; zp: R${reg} * R${reg + 1} by shift/add, low 16 bits, no MUL16`,
             ...formSelect,
-            `LDA R${reg + 2}`,
-            `STA R${reg}`,
-            ...(needHigh ? [`LDA R${reg + 2}+1`, `STA R${reg}+1`] : []),
-            // CSE store: the full product is still in the
-            // accumulator register, whatever needHigh said.
+            `${done}:`,
+            // CSE store: the full product is in R<reg> itself,
+            // whatever needHigh said.
             ...(cseStoreSlot !== undefined ? [
                 `; zp: CSE store of ${ast.childs[0].txt} * ${ast.childs[1].txt} into ${cseStoreSlot}`,
-                `LDA R${reg + 2}`,
+                `LDA ${m}`,
                 `STA ${cseStoreSlot}`,
-                `LDA R${reg + 2}+1`,
+                `LDA ${mh}`,
                 `STA ${cseStoreSlot}+1`,
             ] : []),
         ];

@@ -1223,5 +1223,17 @@
     "source": "examples/165_C64_zp_affine_index.cazz",
     "zpRegisters": false,
     "expectScreen": ["6", "9142", "2513", "3948", "6", "9142", "2513", "3948", "109", "DONE"]
+  },
+  {
+    "name": "166-zp-multiply",
+    "source": "examples/166_C64_zp_multiply.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0", "54321", "65025", "65280", "1", "35840", "0", "12345", "4608", "4608", "1517", "16960", "63897", "3000", "14496", "14496", "468", "1517", "DONE"]
+  },
+  {
+    "name": "166-classic-stack-multiply",
+    "source": "examples/166_C64_zp_multiply.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0", "54321", "65025", "65280", "1", "35840", "0", "12345", "4608", "4608", "1517", "16960", "63897", "3000", "14496", "14496", "468", "1517", "DONE"]
   }
 ]
