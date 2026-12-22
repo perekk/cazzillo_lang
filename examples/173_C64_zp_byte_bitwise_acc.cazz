@@ -61,26 +61,32 @@ print [[a band 1 !<] !n * 1000]
 print [[b band 1 !<] !n * 1000]
 print [[a > 100 !<] !n * 777]
 print [[b > 100 !<] !n * 777]
-; associative chains forwarded leaf by leaf in the accumulator
+; associative chains forwarded leaf by leaf in the accumulator,
+; byte multiply cast, inlined byte call forwarding: one line
 c: a bxor [b bxor 255 !<]
-print c !n
+prin c !n
+prin " "
 c: [a band b] band 240 !<
-print c !n
+prin c !n
+prin " "
 c: a bor [b bor 1 !<]
-print c !n
+prin c !n
+prin " "
 c: [[a bxor b] bxor 255 !<] bxor b
-print c !n
+prin c !n
+prin " "
 c: [a * 4] !<
-print c !n
+prin c !n
+prin " "
 c: [b * 2] !<
-print c !n
-; inlined byte call forwarded through the accumulator,
-; argument expression into its single parameter read
+prin c !n
+prin " "
 'flip :['x Byte
   x bxor 1 !<
 ]
 c: flip [a bxor b]
-print c !n
+prin c !n
+prin " "
 c: xtime [a bxor b]
 print c !n
 print "DONE"
