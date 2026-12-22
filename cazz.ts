@@ -1822,6 +1822,23 @@ function simSetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offs
     }
 }
 
+// Add a field offset past the 6502 indirect-index range to the
+// record pointer in AUX, so the (AUX),Y accesses that follow can
+// use a small Y. Offsets that fit (with room for the +3 of a
+// four-byte field) emit nothing and keep the existing code.
+function c64AddFarOffsetToAux(offset: number): Assembly {
+    if (offset <= 252) return [];
+    return [
+        "CLC",
+        "LDA AUX",
+        `ADC #<${offset}`,
+        "STA AUX",
+        "LDA AUX + 1",
+        `ADC #>${offset}`,
+        "STA AUX + 1",
+    ];
+}
+
 function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, dereference: "YES" | "NO" | "AUXISONSTACK", target: Target): Assembly {
     if (target === "c64") {
 
@@ -1855,6 +1872,11 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
                     "STA AUX",
                 ];
                 break;
+        }
+
+        if (offset > 252) {
+            getAddress = getAddress.concat(c64AddFarOffsetToAux(offset));
+            offset = 0;
         }
 
         switch (varType) {
@@ -2044,6 +2066,8 @@ function simGetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offs
 
 function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target: Target): Assembly {
     if (target === "c64") {
+        const effectiveOffset = offset > 252 ? 0 : offset;
+        const addFarOffset = c64AddFarOffsetToAux(offset);
         switch (varType) {
             case "bool":
             case "byte":
@@ -2053,7 +2077,8 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                     "STA AUX",
                     "LDA STACKACCESS + 1",
                     "STA AUX + 1",
-                    `LDY #${offset}`,
+                    ...addFarOffset,
+                    `LDY #${effectiveOffset}`,
                     `LDA (AUX),Y`,
                     `STA STACKACCESS`,
                     `LDA #0`,
@@ -2069,7 +2094,8 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                     "LDA STACKACCESS + 1",
                     "STA AUX + 1",
 
-                    `LDY #${offset}`,
+                    ...addFarOffset,
+                    `LDY #${effectiveOffset}`,
                     `LDA (AUX),Y`,
                     `STA STACKACCESS`,
                     "INY",
@@ -2086,7 +2112,8 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                     "LDA STACKACCESS + 1",
                     "STA AUX + 1",
 
-                    `LDY #${offset + 3}`,
+                    ...addFarOffset,
+                    `LDY #${effectiveOffset + 3}`,
                     `LDA (AUX),Y`,
                     `STA STACKACCESS + 1`,
                     "DEY",
@@ -2113,7 +2140,8 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                         "LDA STACKACCESS + 1",
                         "STA AUX + 1",
 
-                        `LDY #${offset} + 3`,
+                        ...addFarOffset,
+                        `LDY #${effectiveOffset} + 3`,
                         `LDA (AUX),Y`,
                         `STA STACKACCESS + 1`,
                         "DEY",
@@ -2137,7 +2165,8 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                         "LDA STACKACCESS + 1",
                         "STA AUX + 1",
 
-                        `LDY #${offset + 3}`,
+                        ...addFarOffset,
+                        `LDY #${effectiveOffset + 3}`,
                         `LDA (AUX),Y`,
                         `STA STACKACCESS + 1`,
                         "DEY",
@@ -2160,7 +2189,8 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                     "LDA STACKACCESS + 1",
                     "STA AUX + 1",
 
-                    `LDY #${offset}`,
+                    ...addFarOffset,
+                    `LDY #${effectiveOffset}`,
                     `LDA (AUX),Y`,
                     `STA STACKACCESS`,
                     "INY",
@@ -9088,10 +9118,10 @@ function createVocabulary(): Vocabulary {
                         "LDX SP16",
                         "CLC",
                         "LDA STACKBASE + 1,X",
-                        `ADC #${offset}`,
+                        `ADC #<${offset}`,
                         "STA STACKBASE + 1,X",
                         "LDA STACKBASE + 2,X",
-                        `ADC #0`,
+                        `ADC #>${offset}`,
                         "STA STACKBASE + 2,X",
                     ].concat(getAsmForGetWordPointedByTOS(type.internalType, 0, target));
                 }
@@ -9784,9 +9814,9 @@ function createVocabulary(): Vocabulary {
                             "JSR PUSH16",
                             "JSR SWAP16", // heap heap size
                             // push structsize
-                            `LDA #${structSize}`,
+                            `LDA #<${structSize}`,
                             "STA STACKACCESS",
-                            `LDA #0`,
+                            `LDA #>${structSize}`,
                             "STA STACKACCESS + 1",
                             "JSR PUSH16", // heap heap size structsize
                             "JSR MUL16", // heap heap (size * structsize)
