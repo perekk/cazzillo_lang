@@ -18666,6 +18666,20 @@ function zpIsPureExpr(ast: Token): boolean {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) return zpIsPureExpr(ast.childs[0]);
     if (ast.type === "literal") return true;
     if (zpInlineRedirectFor(ast)?.kind === "literal") return true;
+    // An inlined call whose body is a single pure final
+    // expression, with pure arguments, is pure: a condition
+    // on it branches directly instead of materialising the
+    // comparison result first.
+    const inlinePlan = ast.type === "word" ? zpInlineSites.get(ast) : undefined;
+    if (inlinePlan !== undefined && inlinePlan.finalExpr !== undefined) {
+        const statements = inlinePlan.body.childs.filter(child =>
+            !isParameter(child) && child.type !== "inline"
+            && child.type !== "noinline");
+        if (statements.length === 1
+            && statements[0] === inlinePlan.finalExpr
+            && ast.childs.every(zpIsPureExpr)
+            && zpIsPureExpr(inlinePlan.finalExpr)) return true;
+    }
     if (zpScalarVariable(ast) !== undefined) return true;
     if (zpLongVariable(ast) !== undefined) return true;
     if (ast.type === "at" || ast.type === "peek" || ast.type === "lenght"

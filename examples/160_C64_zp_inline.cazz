@@ -131,4 +131,16 @@ while bi < 20 [
   inc bi
 ]
 print bsum
+'flaggedbit :['idx Number
+  [bflags at [idx shr 3]] band [bbitv at [idx band 7]]
+]
+'bcount 0
+bi: 0
+while bi < 160 [
+  if [flaggedbit bi] > 0 !< [
+    inc bcount
+  ]
+  inc bi
+]
+print bcount
 print "DONE"
