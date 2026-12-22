@@ -18237,23 +18237,34 @@ type ZpDivModCsePlan = {
 
 function zpDivModCseKey(ast: Token): { key: string, ranges: ZpMultCseRange[] } | undefined {
     if ((ast.type !== "div" && ast.type !== "mod")
-        || ast.childs.length !== 2 || ast.out !== "number") return undefined;
-    if (zpPow2DivisorShift(ast.childs[1]) !== undefined) return undefined;
+        || ast.childs.length !== 2
+        || (ast.out !== "number" && ast.out !== "long")) return undefined;
+    if (ast.out === "long"
+        ? zpLongPow2DivisorShift(ast.childs[1]) !== undefined
+        : zpPow2DivisorShift(ast.childs[1]) !== undefined) return undefined;
     const dividend = zpUnwrapExpr(ast.childs[0]);
     if (dividend.type !== "word" || zpIsXIndex(dividend)) return undefined;
-    const dividendVar = zpScalarVariable(dividend);
+    const dividendVar = zpWideScalarVariable(dividend);
     if (dividendVar === undefined) return undefined;
     const ranges = [dividendVar];
-    const literal = zpConstantLiteral(ast.childs[1]);
+    const literal = ast.out === "long"
+        ? zpLongConstant(ast.childs[1])
+        : zpConstantLiteral(ast.childs[1]);
     if (literal !== undefined) {
-        return { key: `${dividendVar.address}/#${literal & 65535}`, ranges };
+        return {
+            key: `${dividendVar.address}:${dividendVar.size}/#${literal}`,
+            ranges,
+        };
     }
     const divisor = zpUnwrapExpr(ast.childs[1]);
     if (divisor.type !== "word" || zpIsXIndex(divisor)) return undefined;
-    const divisorVar = zpScalarVariable(divisor);
+    const divisorVar = zpWideScalarVariable(divisor);
     if (divisorVar === undefined) return undefined;
     ranges.push(divisorVar);
-    return { key: `${dividendVar.address}/${divisorVar.address}`, ranges };
+    return {
+        key: `${dividendVar.address}:${dividendVar.size}/${divisorVar.address}:${divisorVar.size}`,
+        ranges,
+    };
 }
 
 function zpDivModCseFindCandidates(ast: Token, out: Token[]): void {
@@ -18291,7 +18302,8 @@ function zpDivModCseAnalyseBlock(statements: Token[]): ZpDivModCsePlan[] {
                 && !zpDivModCseStores.has(reuse) && !zpDivModCseReuses.has(reuse));
             if (fresh.length === 0) continue;
             const slot = `ZP_DIVMOD_${zpLabelIndex++}`;
-            zpSpillSlotDefinitions.push(`${slot} DS 2`);
+            zpSpillSlotDefinitions.push(
+                `${slot} DS ${store.out === "long" ? 4 : 2}`);
             plans.push({ store, reuses: fresh, slot });
             claimed.add(store);
             for (const reuse of fresh) claimed.add(reuse);
@@ -19226,6 +19238,55 @@ function zpLongRegistersNeeded(ast: Token): number | undefined {
         const count = zpLongOperandNeeded(ast.childs[1]);
         if (count === undefined) return undefined;
         return Math.max(left, 2 + count);
+    }
+    if (ast.type === "mult" && ast.childs.length === 2) {
+        // Constant multiplier: a power of two shifts in
+        // place, a cheap 16-bit chain uses one scratch pair,
+        // anything else takes the generic form below.
+        const leftConstant = zpLongConstant(ast.childs[0]);
+        const rightConstant = zpLongConstant(ast.childs[1]);
+        const constant = leftConstant ?? rightConstant;
+        if (constant !== undefined) {
+            const operand = zpLongOperandNeeded(
+                leftConstant !== undefined ? ast.childs[1] : ast.childs[0]);
+            if (operand === undefined) return undefined;
+            if (constant === 0 || constant === 1
+                || Number.isInteger(Math.log2(constant))) {
+                return Math.max(2, operand);
+            }
+            if (constant <= 65535 && zpMultPlan(constant) !== undefined) {
+                return Math.max(4, operand);
+            }
+            return leftConstant !== undefined
+                ? Math.max(2 + operand, 6)
+                : Math.max(operand, 6);
+        }
+        // Generic 32x32 (or Long by Byte/Number, the narrow
+        // side widened): multiplicand pair, multiplier pair
+        // at +2, accumulator pair at +4. Six registers, so a
+        // multiply nested past R2 falls back whole.
+        const left = zpLongOperandNeeded(ast.childs[0]);
+        const right = zpLongOperandNeeded(ast.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        return Math.max(left, 2 + right, 6);
+    }
+    if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2) {
+        if (zpDivModCseReuses.has(ast)) return 2;
+        if (zpLongPow2DivisorShift(ast.childs[1]) !== undefined) {
+            const dividend = zpLongOperandNeeded(ast.childs[0]);
+            return dividend === undefined ? undefined : Math.max(2, dividend);
+        }
+        // Generic division: dividend pair becomes the
+        // quotient, divisor pair at +2, remainder pair at
+        // +4, compare-then-subtract so no trial register.
+        const left = zpLongOperandNeeded(ast.childs[0]);
+        if (left === undefined) return undefined;
+        if (zpLongConstant(ast.childs[1]) !== undefined) {
+            return Math.max(left, 6);
+        }
+        const right = zpLongOperandNeeded(ast.childs[1]);
+        if (right === undefined) return undefined;
+        return Math.max(left, 2 + right, 6);
     }
     return undefined;
 }
@@ -20803,6 +20864,236 @@ function compileLongExpr(ast: Token, reg: number): Assembly {
             "LDA #0",
             ...bytes.map(byte => `STA ${byte}`),
             `${done}:`,
+        ];
+    }
+    if (ast.type === "mult" && ast.childs.length === 2) {
+        const leftConstant = zpLongConstant(ast.childs[0]);
+        const rightConstant = zpLongConstant(ast.childs[1]);
+        const constant = leftConstant ?? rightConstant;
+        if (constant !== undefined
+            && (constant === 0 || constant === 1
+                || Number.isInteger(Math.log2(constant))
+                || (constant <= 65535 && zpMultPlan(constant) !== undefined))) {
+            const operand = leftConstant !== undefined
+                ? ast.childs[1] : ast.childs[0];
+            const head = compileLongOperand(operand, reg);
+            if (constant === 0) {
+                return [
+                    ...head,
+                    `; zp: Long R${reg}/R${reg + 1} * 0 into R${reg}/R${reg + 1}`,
+                    "LDA #0",
+                    ...bytes.map(byte => `STA ${byte}`),
+                ];
+            }
+            if (constant === 1) return head;
+            if (Number.isInteger(Math.log2(constant))) {
+                const shift = Math.log2(constant);
+                return [
+                    ...head,
+                    `; zp: Long R${reg}/R${reg + 1} * ${constant} by shift left ${shift}, wrap modulo 2^32`,
+                    ...zpLongShiftAsm(bytes, "shl", shift),
+                ];
+            }
+            // Shift/add/subtract chain at 32 bits, the
+            // constant-multiplication plan of the narrow
+            // form widened: shifted copy in the next pair,
+            // accumulator in the result pair.
+            const plan = zpMultPlan(constant)!;
+            const copy = zpLongRegBytes(reg + 2);
+            const asm: Assembly = [
+                ...head,
+                `; zp: Long R${reg}/R${reg + 1} * ${constant} by shift/add/subtract chain, wrap modulo 2^32`,
+                ...bytes.flatMap((byte, k) => [`LDA ${byte}`, `STA ${copy[k]}`]),
+                "LDA #0",
+                ...bytes.map(byte => `STA ${byte}`),
+            ];
+            let currentShift = 0;
+            for (const term of plan.terms) {
+                asm.push(...zpLongShiftAsm(copy, "shl", term.shift - currentShift));
+                currentShift = term.shift;
+                asm.push(...zpLongBinaryAsm(
+                    term.sign === 1 ? "plus" : "minus", bytes, copy));
+            }
+            asm.push(...zpLongShiftAsm(bytes, "shl", plan.finalShift));
+            return asm;
+        }
+        // Generic multiply, shift/add with early termination
+        // on the multiplier reaching zero: a Byte/Number
+        // multiplier therefore costs in proportion to its
+        // highest set bit (the Pi shape, Long by a small
+        // Number), a full 32-bit multiplier at most 32
+        // iterations. The accumulator pair at +4 keeps the
+        // multiplicand and multiplier pairs intact while
+        // they shift; no MUL32 stack routine is called.
+        const narrowLeft = ast.childs[0].out !== "long";
+        const narrowRight = ast.childs[1].out !== "long";
+        const multiplicand = narrowLeft && !narrowRight
+            ? zpLongRegBytes(reg + 2) : bytes;
+        const multiplier = narrowLeft && !narrowRight
+            ? bytes : zpLongRegBytes(reg + 2);
+        const multiplierBytes = narrowLeft || narrowRight
+            ? multiplier.slice(0, 2) : multiplier;
+        const acc = zpLongRegBytes(reg + 4);
+        const id = zpLabelIndex++;
+        const loop = `zp_long_mul_loop_${id}`;
+        const skip = `zp_long_mul_skip_${id}`;
+        const shiftMultiplier: Assembly = [];
+        for (let k = multiplierBytes.length - 1; k >= 0; k--) {
+            shiftMultiplier.push(
+                `${k === multiplierBytes.length - 1 ? "LSR" : "ROR"} ${multiplierBytes[k]}`);
+        }
+        const testMultiplier: Assembly = [`LDA ${multiplierBytes[0]}`];
+        for (const byte of multiplierBytes.slice(1)) {
+            testMultiplier.push(`ORA ${byte}`);
+        }
+        return [
+            ...compileLongOperand(ast.childs[0], reg),
+            ...compileLongOperand(ast.childs[1], reg + 2),
+            `; zp: Long multiply ${multiplicand[0]}.. by ${multiplier[0]}.. shift/add into R${reg}/R${reg + 1}, early termination, wrap modulo 2^32, no MUL32`,
+            "LDA #0",
+            ...acc.map(byte => `STA ${byte}`),
+            `${loop}:`,
+            ...shiftMultiplier,
+            `BCC ${skip}`,
+            ...zpLongBinaryAsm("plus", acc, multiplicand),
+            `${skip}:`,
+            `ASL ${multiplicand[0]}`,
+            `ROL ${multiplicand[1]}`,
+            `ROL ${multiplicand[2]}`,
+            `ROL ${multiplicand[3]}`,
+            ...testMultiplier,
+            `BNE ${loop}`,
+            ...acc.flatMap((byte, k) => [`LDA ${byte}`, `STA ${bytes[k]}`]),
+        ];
+    }
+    if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2) {
+        const reuse = zpDivModCseReuses.get(ast);
+        if (reuse !== undefined && zpDivModCseEmitted.has(reuse.store)) {
+            return [
+                `; zp: Long divmod CSE reuse of ${ast.childs[0].txt} ${ast.type === "div" ? "/" : "%"} ${ast.childs[1].txt} from ${reuse.slot} into R${reg}/R${reg + 1}`,
+                ...bytes.flatMap((byte, k) => [
+                    `LDA ${reuse.slot} + ${k}`, `STA ${byte}`,
+                ]),
+            ];
+        }
+        const shift = zpLongPow2DivisorShift(ast.childs[1]);
+        if (shift !== undefined) {
+            const head = compileLongOperand(ast.childs[0], reg);
+            if (ast.type === "div") {
+                return [
+                    ...head,
+                    `; zp: Long R${reg}/R${reg + 1} / ${2 ** shift} by shift right ${shift}, no DIV32`,
+                    ...zpLongShiftAsm(bytes, "shr", shift),
+                ];
+            }
+            const asm: Assembly = [
+                ...head,
+                `; zp: Long R${reg}/R${reg + 1} % ${2 ** shift} by mask, no MOD32`,
+            ];
+            for (let k = 0; k < 4; k++) {
+                const keep = shift - 8 * k;
+                if (keep >= 8) continue;
+                if (keep <= 0) {
+                    asm.push("LDA #0", `STA ${bytes[k]}`);
+                } else {
+                    asm.push(`LDA ${bytes[k]}`,
+                        `AND #${(1 << keep) - 1}`, `STA ${bytes[k]}`);
+                }
+            }
+            return asm;
+        }
+        // Generic unsigned division, compare-then-subtract:
+        // the dividend pair becomes the quotient, the
+        // divisor pair sits at +2 (a Byte/Number divisor
+        // widened, the Pi shape), the remainder pair at +4.
+        // Division by zero is the defined RISC-V result:
+        // every compare passes, the quotient fills with
+        // ones and the remainder keeps the dividend.
+        const divisor = zpLongRegBytes(reg + 2);
+        const remainder = zpLongRegBytes(reg + 4);
+        const id = zpLabelIndex++;
+        const loop = `zp_long_div_loop_${id}`;
+        const skip = `zp_long_div_skip_${id}`;
+        const subtract = `zp_long_div_subtract_${id}`;
+        const divModSlot = zpDivModCseStores.get(ast);
+        if (divModSlot !== undefined) zpDivModCseEmitted.add(ast);
+        // A Byte/Number divisor keeps the remainder below
+        // 2*divisor after each shift, inside 17 bits: byte 3
+        // of the remainder stays zero and the compare and
+        // subtract shorten to the low bytes plus the borrow
+        // into byte 2. Division by zero still fills the
+        // quotient with ones through the same path.
+        const narrowDivisor = ast.childs[1].out !== "long";
+        const compare: Assembly = [];
+        if (narrowDivisor) {
+            compare.push(
+                `LDA ${remainder[2]}`,
+                `BNE ${subtract}`,
+                `LDA ${remainder[1]}`,
+                `CMP ${divisor[1]}`,
+                `BCC ${skip}`,
+                `BNE ${subtract}`,
+                `LDA ${remainder[0]}`,
+                `CMP ${divisor[0]}`,
+                `BCC ${skip}`,
+            );
+        } else {
+            for (let k = 3; k >= 0; k--) {
+                compare.push(`LDA ${remainder[k]}`, `CMP ${divisor[k]}`,
+                    `BCC ${skip}`);
+                if (k > 0) compare.push(`BNE ${subtract}`);
+            }
+        }
+        const subtractAsm = narrowDivisor
+            ? [
+                "SEC",
+                `LDA ${remainder[0]}`,
+                `SBC ${divisor[0]}`,
+                `STA ${remainder[0]}`,
+                `LDA ${remainder[1]}`,
+                `SBC ${divisor[1]}`,
+                `STA ${remainder[1]}`,
+                `LDA ${remainder[2]}`,
+                "SBC #0",
+                `STA ${remainder[2]}`,
+            ]
+            : zpLongBinaryAsm("minus", remainder, divisor);
+        return [
+            ...compileLongOperand(ast.childs[0], reg),
+            ...compileLongOperand(ast.childs[1], reg + 2),
+            `; zp: Long R${reg}/R${reg + 1} ${ast.type === "div" ? "/" : "%"} R${reg + 2}/R${reg + 3} by shift/compare/subtract, unsigned, no DIV32/MOD32`,
+            "LDA #0",
+            ...remainder.map(byte => `STA ${byte}`),
+            "LDY #32",
+            `${loop}:`,
+            `ASL ${bytes[0]}`,
+            `ROL ${bytes[1]}`,
+            `ROL ${bytes[2]}`,
+            `ROL ${bytes[3]}`,
+            `ROL ${remainder[0]}`,
+            `ROL ${remainder[1]}`,
+            `ROL ${remainder[2]}`,
+            ...(narrowDivisor ? [] : [`ROL ${remainder[3]}`]),
+            ...compare,
+            `${subtract}:`,
+            ...subtractAsm,
+            `INC ${bytes[0]}`,
+            `${skip}:`,
+            "DEY",
+            `BNE ${loop}`,
+            ...(divModSlot !== undefined ? [
+                `; zp: Long divmod CSE store of the ${ast.type === "div" ? "remainder" : "quotient"} into ${divModSlot}`,
+                ...(ast.type === "div" ? remainder : bytes)
+                    .flatMap((byte, k) => [
+                        `LDA ${byte}`, `STA ${divModSlot} + ${k}`,
+                    ]),
+            ] : []),
+            ...(ast.type === "mod" ? [
+                `; zp: Long remainder in R${reg + 4}/R${reg + 5} is the result`,
+                ...remainder.flatMap((byte, k) => [
+                    `LDA ${byte}`, `STA ${bytes[k]}`,
+                ]),
+            ] : []),
         ];
     }
     return [`; zp: unsupported Long expression ${ast.txt}`];
