@@ -20758,6 +20758,7 @@ function compileAtZp(ast: Token, reg: number, destLow: string, destHigh: string,
     // Sequential/strided/derived plans above already claimed
     // their accesses; this is the plain form.
     const staticEntry = array.elementSize === 1
+        && zpDerivedIndex(ast, array) === undefined
         ? zpStaticByDef.get(array.defToken) : undefined;
     if (staticEntry !== undefined && staticEntry.slotAddress === array.address) {
         const label = staticEntry.label;
@@ -22684,6 +22685,7 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
 // a small literal (LDY/INY). Returns the absolute operand.
 function zpStaticElementOperand(right: Token, array: { defToken: Token, address: number }):
     { setup: Assembly, operand: string } | undefined {
+    if (zpDerivedIndex(right, { address: array.address, elementSize: 1 }) !== undefined) return undefined;
     const entry = zpStaticByDef.get(array.defToken);
     if (entry === undefined || entry.slotAddress !== array.address) return undefined;
     const literal = zpConstantLiteral(right.childs[1]);
@@ -22796,7 +22798,8 @@ function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         }
         // Static byte array: absolute addressing, no base
         // reload (literal, direct byte, X, computed index).
-        const staticEntry = zpStaticByDef.get(array.defToken);
+        const staticEntry = zpDerivedIndex(token, array) === undefined
+            ? zpStaticByDef.get(array.defToken) : undefined;
         if (staticEntry !== undefined && staticEntry.slotAddress === array.address) {
             const label = staticEntry.label;
             const literalIndex = zpConstantLiteral(token.childs[1]);
@@ -24999,6 +25002,7 @@ function compileChangeZpRegister(ast: Token): Assembly | undefined {
     // the accumulator; a computed byte index evaluates the
     // value into R0 first, then the index across to Y.
     const staticEntry = array.elementSize === 1
+        && zpDerivedIndex(ast, array) === undefined
         ? zpStaticByDef.get(array.defToken) : undefined;
     if (staticEntry !== undefined && staticEntry.slotAddress === array.address) {
         const label = staticEntry.label;
