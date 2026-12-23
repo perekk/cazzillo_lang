@@ -63,6 +63,57 @@ if 1 < 2 [print "smaller"]
 print either 2 < 3 [69] [420]
 ```
 
+### Operator priorities
+
+Higher priority binds tighter. `and` is the multiplication of logic and
+`or` is its addition: comparisons bind tighter than `and`, and `and`
+binds tighter than `or`, exactly as `*` binds tighter than `+`. So the
+common validation form needs no brackets:
+
+```cazzillo
+if bh < 1 or bh > 192 [error 'vcs' "band height must be 1..192"]
+; reads as:  if [bh < 1] or [bh > 192] [...]
+if a < b and c < d or e < f [ ... ]
+; reads as:  if [[a < b] and [c < d]] or [e < f] [...]
+if 1 + 2 < 4 and 2 * 3 > 5 [ ... ]
+; arithmetic first, then comparisons, then and
+```
+
+| Priority | Words | Position |
+|---:|---|---|
+| 150 | `[ ... ]` grouping / blocks | — |
+| 130 | `->` struct field | infix |
+| 120 | `at` array element | infix |
+| 100 | `!` not, `!<` `!n` `!l` `!str` `!word` `!bool` `!addr` casts, `#` length | postfix |
+| 100 | `bnot` | prefix |
+| 90 | `*` `/` `%`, `.` string concatenation | infix |
+| 80 | `+` `-` | infix |
+| 80 | `inc` `dec` | prefix |
+| 76 | `shl` `shr` | infix |
+| 75 | `band` | infix |
+| 74 | `bxor` | infix |
+| 73 | `bor` | infix |
+| 70 | `<` `<=` `=` `>` `>=` | infix |
+| 60 | `and` | infix |
+| 50 | `or` | infix |
+| 15 | `array` `rom-array` | prefix |
+| 10 | `print` `prin` `either` `while` `foreach` `poke` `peek` `change` `new` `error`, and user-defined words by default | prefix |
+| 8 | `if` | prefix |
+| 5 | `struct` `include` `return` | prefix |
+
+Brackets are still needed in two places. A function call used as an
+operand must be grouped, because a call captures its arguments first:
+write `if [g 2] < 4 [...]`, not `if g 2 < 4 [...]`. And brackets force
+the grouping priority would not choose: `[a or b] and c` evaluates the
+`or` first, `[2 + 3] * 4` is 20 where `2 + 3 * 4` is 14.
+
+Assignment and declaration capture the whole expression on the right,
+so `'bad bh < 1 or bh > 192` declares a Bool, and a Bool function
+parameter likewise captures the whole `and`/`or` expression passed to
+it. Comparisons do not chain: `1 < 2 < 3` is a type error (Bool
+compared with Number), never a silent range test — write
+`1 < x and x < 3`.
+
 Functions are words defined with a block; parameters are lit-words followed
 by their type:
 
