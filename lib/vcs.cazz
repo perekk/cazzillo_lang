@@ -93,10 +93,10 @@ def 'TIM8T' 661
 def 'TIM64T' 662
 def 'T1024T' 663
 
-; Compile-time helper for the banner macro (macro bodies run
+; Compile-time character helper for asset macros (macro bodies run
 ; in the simulator, so string/array work here costs no ROM
 ; and no RAM; only the generated kernel reaches the cartridge).
-'banner-asc :['s String [peek s !addr] !n]
+'vcs-char-code :['s String [peek s !addr] !n]
 
 ; Wait n scanlines: any write to WSYNC halts the CPU until
 ; the end of the current line, so a counted loop of pokes is
@@ -113,7 +113,7 @@ def 'T1024T' 663
 ]
 
 ; ----------------------------------------------------------------
-; Kernel a bande, sprite/playfield dichiarativi, Pong.
+; Kernel a bande, sprite/playfield dichiarativi.
 ;
 ; Filosofia: gli asset sono righe di testo elaborate a compile
 ; time dalle macro; a runtime resta solo il kernel scanline.
@@ -372,9 +372,8 @@ def 'T1024T' 663
   ]]
 ]
 ; Missile positioning reads the x variable directly (no
-; classic-stack argument), so it does not touch SP16: the
-; snake arena below lives across the scratch area and only
-; the ZPC0 byte is left as a hole in it.
+; classic-stack argument), so it does not touch SP16, which
+; matters for kernels that pack state across scratch RAM.
 'position-missile0 :['x Word any
   '[ asm [
     "LDA &{x}"
@@ -409,26 +408,6 @@ def 'T1024T' 663
     "STA $13"
   ]]
 ]
-; Missile at a playfield cell column (x cell * 4 pixel).
-'position-missile1-cell :['x Word any
-  '[ asm [
-    "LDA &{x}"
-    "ASL"
-    "ASL"
-    "STA $02"
-    "SEC"
-    "vcs_posm1c_loop@:"
-    "SBC #15"
-    "BCS vcs_posm1c_loop@"
-    "EOR #7"
-    "ASL"
-    "ASL"
-    "ASL"
-    "ASL"
-    "STA $35"
-    "STA $13"
-  ]]
-]
 'apply-position :[
   '[ poke WSYNC 0
      poke HMOVE 0
@@ -444,7 +423,7 @@ def 'T1024T' 663
   either t # = s # [
     'i 0
     while i < t # [
-      either [banner-asc [t at i]] = [banner-asc [s at i]] [] [ok: 0]
+      either [vcs-char-code [t at i]] = [vcs-char-code [s at i]] [] [ok: 0]
       inc i
     ]
   ] [ok: 0]
@@ -462,7 +441,7 @@ def 'T1024T' 663
     'i 0
     'match 1
     while i < 5 [
-      either [banner-asc [t at [t # - 5 + i]]] = [banner-asc [suffix at i]] [] [match: 0]
+      either [vcs-char-code [t at [t # - 5 + i]]] = [vcs-char-code [suffix at i]] [] [match: 0]
       inc i
     ]
     ok: match
@@ -476,11 +455,15 @@ def 'T1024T' 663
   if height < min [error 'vcs' name . ": height at least " . [min !str]]
   height
 ]
+'vcs-band-height-exact :['name String 'height Number 'exact Number
+  either height = exact [] [error 'vcs' name . ": height must be " . [exact !str]]
+  height
+]
 'vcs-word-number :['t String
   'n 0
   'i 0
   while i < t # [
-    'c banner-asc [t at i]
+    'c vcs-char-code [t at i]
     either [c >= 48] and [c <= 57] [n: n * 10 + c - 48] [error 'vcs' "vcs: band height must be a number literal"]
     inc i
   ]
@@ -733,13 +716,13 @@ def 'T1024T' 663
   'r 0
   while r < h [
     'row [rows at r] !str
-    'off either [banner-asc [row at 0]] = 34 [1] [0]
+    'off either [vcs-char-code [row at 0]] = 34 [1] [0]
     'width row # - off - off
     if width > 8 [error 'vcs' "sprite: row wider than 8 pixels"]
     'byte 0
     'x 0
     while x < width [
-      'c banner-asc [row at [x + off]]
+      'c vcs-char-code [row at [x + off]]
       either c = 35 [byte: byte bor [128 shr x]] [
         either [c = 46] or [c = 32] [] [error 'vcs' "sprite: rows use # . and space only"]
       ]
@@ -774,13 +757,13 @@ def 'T1024T' 663
   'line 0
   while line < 192 [
     'row [rows at [line % h]] !str
-    'off either [banner-asc [row at 0]] = 34 [1] [0]
+    'off either [vcs-char-code [row at 0]] = 34 [1] [0]
     'width row # - off - off
     if width > 20 [error 'vcs' "playfield: row wider than 20 blocks (symmetric)"]
     'b0 0 'b1 0 'b2 0
     'x 0
     while x < width [
-      'c banner-asc [row at [x + off]]
+      'c vcs-char-code [row at [x + off]]
       either c = 35 [
         either x < 4 [b0: b0 bor [16 shl x]] [
           either x < 12 [b1: b1 bor [128 shr [x - 4]]] [b2: b2 bor [1 shl [x - 12]]]
@@ -829,13 +812,13 @@ def 'T1024T' 663
   'line 0
   while line < 192 [
     'row [rows at [line % h]] !str
-    'off either [banner-asc [row at 0]] = 34 [1] [0]
+    'off either [vcs-char-code [row at 0]] = 34 [1] [0]
     'width row # - off - off
     if width > 40 [error 'vcs' "playfield-asym: row wider than 40 blocks"]
     'b0 0 'b1 0 'b2 0 'b3 0 'b4 0 'b5 0
     'x 0
     while x < width [
-      'c banner-asc [row at [x + off]]
+      'c vcs-char-code [row at [x + off]]
       either c = 35 [
         either x < 4 [b0: b0 bor [16 shl x]] [
           either x < 12 [b1: b1 bor [128 shr [x - 4]]] [
@@ -888,12 +871,12 @@ def 'T1024T' 663
   'r 0
   while r < h [
     'row [rows at r] !str
-    'off either [banner-asc [row at 0]] = 34 [1] [0]
+    'off either [vcs-char-code [row at 0]] = 34 [1] [0]
     'width row # - off - off
     'byte 0
     'x 0
     while x < width [
-      if [banner-asc [row at [x + off]]] = 35 [byte: byte bor [128 shr x]]
+      if [vcs-char-code [row at [x + off]]] = 35 [byte: byte bor [128 shr x]]
       inc x
     ]
     'k 0
@@ -1059,75 +1042,6 @@ score-digits-table 'vcsdigits' '[
        "STA $02"
      ] ]
 ]
-; Campo: playfield simmetrico + 2 player stesso sprite +
-; ball alta 4. y0/y1/bally variabili Byte relative alla
-; banda. Loop asm: WSYNC 3 + PF 3x7 + GRP 2x8 + ball circa
-; 17 + INY/DEX/BNE 7 = circa 64 cicli, dentro i 76.
-'field-band :['height Number 'court Word any 'spr Word any
-              'y0 Word any 'y1 Word any 'bally Word any
-  'rows height - 3
-  '[ asm [
-       "LDA #0"
-       "STA $0D"
-       "STA $0E"
-       "STA $0F"
-       "STA $1B"
-       "STA $1C"
-       "STA $1F"
-       "STA $1D"
-       "STA $1E"
-       "LDA &{y0}"
-       "STA $84"
-       "LDA #<({spr}_table+193)"
-       "SEC"
-       "SBC $84"
-       "STA $80"
-       "LDA #>({spr}_table+193)"
-       "SBC #0"
-       "STA $81"
-       "STA $02"
-       "LDA &{y1}"
-       "STA $84"
-       "LDA #<({spr}_table+193)"
-       "SEC"
-       "SBC $84"
-       "STA $82"
-       "LDA #>({spr}_table+193)"
-       "SBC #0"
-       "STA $83"
-       "LDA &{bally}"
-       "STA $84"
-       "LDY #0"
-       "LDX #{rows}"
-       "STA $02"
-       "vcs_field_loop@:"
-       "STA $02"
-       "LDA {court}_pf0+1,Y"
-       "STA $0D"
-       "LDA {court}_pf1+1,Y"
-       "STA $0E"
-       "LDA {court}_pf2+1,Y"
-       "STA $0F"
-       "LDA ($80),Y"
-       "STA $1B"
-       "LDA ($82),Y"
-       "STA $1C"
-       "TYA"
-       "SEC"
-       "SBC $84"
-       "CMP #4"
-       "LDA #0"
-       "BCS vcs_ball_off@"
-       "LDA #2"
-       "vcs_ball_off@:"
-       "STA $1F"
-       "INY"
-       "DEX"
-       "BNE vcs_field_loop@"
-       "STA $02"
-     ] ]
-]
-
 ; Banda playfield asimmetrico: sei scritture PF per riga,
 ; sinistra in HBLANK, destra dopo che il pennello ha passato
 ; la meta' schermo. Loop asm: WSYNC 3 + sinistra 21 + destra
@@ -1180,419 +1094,6 @@ score-digits-table 'vcsdigits' '[
      ] ]
 ]
 
-; Banda plasma: onde di colore scanline da due rom-array.
-;   'pattern rom-array Byte [... 96 valori ...]
-;   'colors rom-array Byte [... 96 valori ...]
-;   plasma-band 192 'pattern' 'colors' phase
-; Il kernel legge le tabelle dalla label <nome>_table che
-; il compilatore emette per la dichiarazione rom-array.
-; X e' la fase (0..63): avanza di 1 a ogni riga, quindi le
-; onde sono diagonali, e la logica la sposta di 1 a ogni
-; frame in VBLANK. La meta' destra legge pattern e colori
-; con offset +32 (per questo pattern ha 96 valori: un
-; periodo di 64 piu' la prima meta' ripetuta; anche
-; colors ha 96 valori per lo stesso offset), il colore
-; playfield e' il colore di sfondo con hue opposta, e i
-; colori cambiano anche a meta' riga. Budget riga: WSYNC 3
-; + colori sinistra 12 + PF sinistra 13 + PF destra 13 +
-; colori destra 12 + fase/loop 13 = circa 66 cicli, dentro
-; i 76. CTRLPF reflect off (asimmetrico).
-'plasma-band :['height Number 'pattern Word any 'colors Word any 'phase Word any
-  'rows height - 2
-  '[ asm [
-       "LDA #0"
-       "STA $0A"
-       "STA $0D"
-       "STA $0E"
-       "STA $0F"
-       "STA $1B"
-       "STA $1C"
-       "STA $1F"
-       "STA $1D"
-       "STA $1E"
-       "LDA &{phase}"
-       "AND #63"
-       "TAX"
-       "LDY #{rows}"
-       "STA $02"
-       "vcs_plasma_loop@:"
-       "STA $02"
-       "LDA {colors}_table,X"
-       "STA $09"
-       "EOR #128"
-       "STA $08"
-       "LDA {pattern}_table,X"
-       "STA $0D"
-       "STA $0E"
-       "STA $0F"
-       "LDA {pattern}_table+32,X"
-       "STA $0D"
-       "STA $0E"
-       "STA $0F"
-       "LDA {colors}_table+32,X"
-       "STA $09"
-       "EOR #128"
-       "STA $08"
-       "INX"
-       "TXA"
-       "AND #63"
-       "TAX"
-       "DEY"
-       "BNE vcs_plasma_loop@"
-       "STA $02"
-     ] ]
-]
-
-; SNAKE: griglia playfield 24x15 celle (colonne 4..27 del
-; playfield asimmetrico, celle 4x8 pixel, campo 120 linee).
-; L'arena PF packed vive in RAM trasposta per registro:
-; PF1 sinistra $94-$A2, buco a $A3 (ZPC0, usato da
-; wsync-lines), PF2 sinistra $A4-$B2, PF0 destra $B3-$C1,
-; slot variabili $C2-$CD, PF1 destra $CE-$DC, storico
-; direzioni $DD-$EC, stack hardware sopra $EC. PF0/PF1
-; destri separati (prima un byte impacchettato con shift
-; nel kernel): la riga kernel scende da 56 a 46 cicli e il
-; setup della riga successiva sta nelle linee interne.
-; La logica aggiorna l'arena cella per cella
-; (snake-cell-set/clear/test), il kernel la legge riga per
-; riga con X = riga cella. Muro sinistro colonna 3 (PF0
-; $80), muro destro colonna 28 = missile0. Colore PF per
-; riga cella (arcobaleno), mela = missile1 (COLUP1)
-; acceso solo nelle righe cella della mela.
-'snake_mask_table :[naked asm [
-  "RTS"
-  "BYTE 0,0,0,0,128,64,32,16,8,4,2,1,1,2,4,8,16,32,64,128,16,32,64,128,128,64,32,16"
-]]
-'snake_base_table :[naked asm [
-  "RTS"
-  "BYTE 0,0,0,0,0,0,0,0,0,0,0,0,16,16,16,16,16,16,16,16,31,31,31,31,58,58,58,58"
-]]
-'snake-clear-arena :[
-  '[ asm [
-    "JSR snake_mask_table"
-    "JSR snake_base_table"
-    "JSR snake_colors_table"
-    "LDX #45"
-    "LDA #0"
-    "vcs_snake_clear@:"
-    "STA $94,X"
-    "DEX"
-    "BPL vcs_snake_clear@"
-    "LDX #14"
-    "vcs_snake_clear_r@:"
-    "STA $CE,X"
-    "DEX"
-    "BPL vcs_snake_clear_r@"
-  ]]
-]
-'snake-cell-set :['x Word any 'y Word any
-  '[ asm [
-    "LDA &{x}"
-    "TAX"
-    "LDA snake_base_table+1,X"
-    "STA $84"
-    "LDA &{y}"
-    "CLC"
-    "ADC $84"
-    "TAX"
-    "LDA &{x}"
-    "TAY"
-    "LDA snake_mask_table+1,Y"
-    "ORA $94,X"
-    "STA $94,X"
-  ]]
-]
-'snake-cell-clear :['x Word any 'y Word any
-  '[ asm [
-    "LDA &{x}"
-    "TAX"
-    "LDA snake_base_table+1,X"
-    "STA $84"
-    "LDA &{y}"
-    "CLC"
-    "ADC $84"
-    "TAX"
-    "LDA &{x}"
-    "TAY"
-    "LDA snake_mask_table+1,Y"
-    "EOR #$FF"
-    "AND $94,X"
-    "STA $94,X"
-  ]]
-]
-; Se la cella e' occupata alza il flag a $A3:
-; snake-collided lo legge con peek 163.
-'snake-cell-test :['x Word any 'y Word any
-  '[ asm [
-    "LDA &{x}"
-    "TAX"
-    "LDA snake_base_table+1,X"
-    "STA $84"
-    "LDA &{y}"
-    "CLC"
-    "ADC $84"
-    "TAX"
-    "LDA &{x}"
-    "TAY"
-    "LDA snake_mask_table+1,Y"
-    "AND $94,X"
-    "STA $A3"
-    "vcs_snake_free@:"
-  ]]
-]
-; Storico direzioni tutto a destra (85 = 01 01 01 01):
-; loop asm, il while con poke costava circa 900 cicli e
-; faceva sforare il VBLANK nel frame di reset.
-'snake-history-clear :[
-  '[ asm [
-    "LDA #85"
-    "LDX #11"
-    "vcs_snake_hist_clear@:"
-    "STA $DD,X"
-    "DEX"
-    "BPL vcs_snake_hist_clear@"
-  ]]
-]
-
-; Kernel snake a loop, altezza fissa 121 scanline
-; (1 linea setup + 15 righe cella x 8): X = riga cella, Y = linee nella
-; riga. Contratto bande: entrata a inizio linea, uscita a
-; inizio linea dopo la 120a. Il setup della riga
-; successiva e' preparato nelle linee interne, dove c'e'
-; margine: colore nella linea 6, toggle mela nella linea
-; 7; colore e ENAM1 sono scritti nell'ultima linea
-; della riga, dopo che il pennello ha passato il campo
-; (scriverli a inizio riga ritardava le scritture PF
-; sinistre e lasciava una striscia del colore prima). Prima il toggle mela stava nel
-; setup dopo l'ultima linea e sforava i 76 cicli di circa
-; 19: la linea successiva partiva in ritardo e si vedeva
-; il buco/striscia nella colonna verticale. Budget:
-; linea interna circa 53 cicli, linea toggle circa 67,
-; ultima linea circa 58, tutti dentro i 76. I NOP prima
-; delle scritture PF destre le ritardano oltre il disegno
-; della meta' sinistra (scritte troppo presto cancellavano
-; il muro sinistro).
-; Protocollo mela con la logica (scratch $86/$87/$88):
-; $86 = appley-1 (prep accensione, 255 se appley=0 gia'
-; accesa), $89 = appley (prep spegnimento), $87 = stato
-; contatore (bit0 = mela accesa, ENAM1 = stato << 1),
-; $88 = colore riga successiva.
-; La logica li imposta a ogni frame prima della banda.
-; Muro destro colonna 28 = missile0 (COLUP0), acceso dalla
-; banda e spento dalla border-band successiva; la logica
-; lo posiziona una volta a x=112.
-'snake_colors_table :[naked asm [
-  "RTS"
-  "BYTE 186,202,218,234,26,42,58,74,90,106,122,138,154,170,186"
-]]
-'snake-band :['height Number 'appley Word any
-  '[ asm [
-       "LDX #0"
-       "LDA #0"
-       "STA $0D"
-       "STA $0E"
-       "STA $0F"
-       "LDA #2"
-       "STA $1D"
-       "LDA #186"
-       "STA $08"
-       "LDA $87"
-       "STA $1E"
-       "LDY #8"
-       "STA $02"
-       "JMP vcs_snake_pf@"
-       "vcs_snake_row@:"
-       "STA $02"
-       "LDY #8"
-       "JMP vcs_snake_pf@"
-       "vcs_snake_inner@:"
-       "STA $02"
-       "vcs_snake_pf@:"
-       "LDA #$80"
-       "STA $0D"
-       "LDA $94,X"
-       "STA $0E"
-       "LDA $A4,X"
-       "STA $0F"
-       "NOP"
-       "NOP"
-       "LDA $B3,X"
-       "STA $0D"
-       "LDA $CE,X"
-       "STA $0E"
-       "NOP"
-       "NOP"
-       "NOP"
-       "LDA #0"
-       "STA $0F"
-       "DEY"
-       "CPY #4"
-       "BCS vcs_snake_inner@"
-       "STA $02"
-       "LDA #$80"
-       "STA $0D"
-       "LDA $94,X"
-       "STA $0E"
-       "LDA $A4,X"
-       "STA $0F"
-       "NOP"
-       "NOP"
-       "LDA $B3,X"
-       "STA $0D"
-       "LDA $CE,X"
-       "STA $0E"
-       "NOP"
-       "NOP"
-       "NOP"
-       "LDA #0"
-       "STA $0F"
-       "LDA snake_colors_table+2,X"
-       "STA $88"
-       "STA $02"
-       "LDA #$80"
-       "STA $0D"
-       "LDA $94,X"
-       "STA $0E"
-       "LDA $A4,X"
-       "STA $0F"
-       "NOP"
-       "NOP"
-       "LDA $B3,X"
-       "STA $0D"
-       "LDA $CE,X"
-       "STA $0E"
-       "NOP"
-       "NOP"
-       "NOP"
-       "LDA #0"
-       "STA $0F"
-       "CPX $86"
-       "BEQ vcs_snake_toggle@"
-       "CPX $89"
-       "BNE vcs_snake_last@"
-       "vcs_snake_toggle@:"
-       "LDA $87"
-       "EOR #2"
-       "STA $87"
-       "vcs_snake_last@:"
-       "STA $02"
-       "LDA #$80"
-       "STA $0D"
-       "LDA $94,X"
-       "STA $0E"
-       "LDA $A4,X"
-       "STA $0F"
-       "NOP"
-       "NOP"
-       "LDA $B3,X"
-       "STA $0D"
-       "LDA $CE,X"
-       "STA $0E"
-       "NOP"
-       "NOP"
-       "NOP"
-       "LDA #0"
-       "STA $0F"
-       "LDA $88"
-       "STA $08"
-       "LDA $87"
-       "STA $1E"
-       "INX"
-       "CPX #15"
-       "BEQ vcs_snake_done@"
-       "JMP vcs_snake_row@"
-       "vcs_snake_done@:"
-       "STA $02"
-     ] ]
-]
-; Flag collisione/direzione a $A3: peek 132 caricherebbe
-; l'indirizzo in R0=$84 sovrascrivendo il flag stesso.
-'snake-collided :[ '[ [peek 163] > 0 ] ]
-; Storico direzioni 2 bit/segmento a $DD-$EC (48 segmenti):
-; lettura direzione dal segmento idx al successivo
-; (history[idx+1]) in $A3, scrittura campo 2 bit. In asm
-; perche' gli shift variabili in logica costano troppo
-; VBLANK (misurato: frame che rotola in Stella).
-'snake_shift_table :[naked asm [
-  "RTS"
-  "BYTE 0,1,2,3"
-]]
-'snake-history-dir :['idx Word any
-  '[ asm [
-    "JSR snake_shift_table"
-    "LDA &{idx}"
-    "CLC"
-    "ADC #1"
-    "CMP #48"
-    "BCC vcs_hist_dir_idx@"
-    "LDA #0"
-    "vcs_hist_dir_idx@:"
-    "STA $85"
-    "LSR"
-    "LSR"
-    "TAX"
-    "LDA $DD,X"
-    "STA $84"
-    "LDA $85"
-    "AND #3"
-    "TAY"
-    "LDA snake_shift_table+1,Y"
-    "TAY"
-    "BEQ vcs_hist_dir_done@"
-    "vcs_hist_dir_loop@:"
-    "LSR $84"
-    "LSR $84"
-    "DEY"
-    "BNE vcs_hist_dir_loop@"
-    "vcs_hist_dir_done@:"
-    "LDA $84"
-    "AND #3"
-    "STA $A3"
-  ]]
-]
-'snake-history-write :['idx Word any 'dirtick Word any
-  '[ asm [
-    "JSR snake_shift_table"
-    "LDA &{idx}"
-    "LSR"
-    "LSR"
-    "STA $86"
-    "TAX"
-    "LDA $DD,X"
-    "STA $84"
-    "LDA &{idx}"
-    "AND #3"
-    "TAY"
-    "LDA snake_shift_table+1,Y"
-    "STA $85"
-    "LDA #3"
-    "LDY $85"
-    "BEQ vcs_hist_wr_mask@"
-    "vcs_hist_wr_mloop@:"
-    "ASL"
-    "ASL"
-    "DEY"
-    "BNE vcs_hist_wr_mloop@"
-    "vcs_hist_wr_mask@:"
-    "EOR #$FF"
-    "AND $84"
-    "STA $84"
-    "LDA &{dirtick}"
-    "AND #3"
-    "LDY $85"
-    "BEQ vcs_hist_wr_dir@"
-    "vcs_hist_wr_dloop@:"
-    "ASL"
-    "ASL"
-    "DEY"
-    "BNE vcs_hist_wr_dloop@"
-    "vcs_hist_wr_dir@:"
-    "ORA $84"
-    "LDX $86"
-    "STA $DD,X"
-  ]]
-]
-
 ; GAME: frame loop NTSC 262 linee. La logica gira in VBLANK
 ; (timer RIOT TIM64T, circa 3100 cicli), le bande disegnano
 ; le 192 visibili, overscan timer circa 1900 cicli. Se la
@@ -1605,7 +1106,7 @@ score-digits-table 'vcsdigits' '[
 ;   ] '[
 ;     score-band 24 score0 score1
 ;     border-band 4 14
-;     field-band 136 'court' 'paddle' y0 y1 bally
+;     custom-band 136
 ;     border-band 4 14
 ;     blank-band 24 0
 ;   ]
@@ -1618,8 +1119,6 @@ score-digits-table 'vcsdigits' '[
       'bh vcs-word-number [[kernel at [i + 1]] !str]
       either [bh >= 1] and [bh <= 192] [] [error 'vcs' "game: band height must be 1..192"]
       either [vcs-word-is [w !str] "score-band"] and [bh < 24] [error 'vcs' "score-band: height at least 24"] []
-      either [vcs-word-is [w !str] "snake-band"] and [[bh < 121] or [bh > 121]] [error 'vcs' "snake-band: height must be 121"] []
-      either [vcs-word-is [w !str] "field-band"] and [bh < 18] [error 'vcs' "field-band: height at least 18"] []
       total: total + bh
     ]
     inc i
@@ -1790,13 +1289,13 @@ score-digits-table 'vcsdigits' '[
   while row < 5 [
     'ci 0
     while ci < n [
-      'code banner-asc [txt at ci]
+      'code vcs-char-code [txt at ci]
       if [code >= 97] and [code <= 122] [code: code - 32]
       'glyph 0
       'found 0
       'gi 0
       while gi < alphabet # [
-        if [banner-asc [alphabet at gi]] = code [found: 1 glyph: gi]
+        if [vcs-char-code [alphabet at gi]] = code [found: 1 glyph: gi]
         if found = 0 [inc gi]
         if found = 1 [gi: alphabet #]
       ]
@@ -1804,7 +1303,7 @@ score-digits-table 'vcsdigits' '[
       'glyph-row font at [glyph * 5 + row]
       'px 0
       while px < 3 [
-        if [banner-asc [glyph-row at px]] = 35 [
+        if [vcs-char-code [glyph-row at px]] = 35 [
           'x offset + ci * 4 + px
           'half x / 20
           'lx x % 20

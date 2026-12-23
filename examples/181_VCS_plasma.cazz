@@ -44,6 +44,70 @@ include "lib/vcs.cazz"
   198 202 222 214 234 238 246 250
 ]
 
+; Banda plasma: onde di colore scanline da due rom-array.
+;   'pattern rom-array Byte [... 96 valori ...]
+;   'colors rom-array Byte [... 96 valori ...]
+;   plasma-band 192 'pattern' 'colors' phase
+; Il kernel legge le tabelle dalla label <nome>_table che
+; il compilatore emette per la dichiarazione rom-array.
+; X e' la fase (0..63): avanza di 1 a ogni riga, quindi le
+; onde sono diagonali, e la logica la sposta di 1 a ogni
+; frame in VBLANK. La meta' destra legge pattern e colori
+; con offset +32 (per questo pattern ha 96 valori: un
+; periodo di 64 piu' la prima meta' ripetuta; anche
+; colors ha 96 valori per lo stesso offset), il colore
+; playfield e' il colore di sfondo con hue opposta, e i
+; colori cambiano anche a meta' riga. Budget riga: WSYNC 3
+; + colori sinistra 12 + PF sinistra 13 + PF destra 13 +
+; colori destra 12 + fase/loop 13 = circa 66 cicli, dentro
+; i 76. CTRLPF reflect off (asimmetrico).
+'plasma-band :['height Number 'pattern Word any 'colors Word any 'phase Word any
+  'rows height - 2
+  '[ asm [
+       "LDA #0"
+       "STA $0A"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDA &{phase}"
+       "AND #63"
+       "TAX"
+       "LDY #{rows}"
+       "STA $02"
+       "vcs_plasma_loop@:"
+       "STA $02"
+       "LDA {colors}_table,X"
+       "STA $09"
+       "EOR #128"
+       "STA $08"
+       "LDA {pattern}_table,X"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDA {pattern}_table+32,X"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDA {colors}_table+32,X"
+       "STA $09"
+       "EOR #128"
+       "STA $08"
+       "INX"
+       "TXA"
+       "AND #63"
+       "TAX"
+       "DEY"
+       "BNE vcs_plasma_loop@"
+       "STA $02"
+     ] ]
+]
+
+
 'phase 0 !<
 
 game '[

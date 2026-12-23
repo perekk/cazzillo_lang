@@ -28,6 +28,77 @@ playfield 'court' '[
   "...................#"
 ]
 
+; Kernel del campo Pong: vive nel demo, non in libreria.
+; Campo: playfield simmetrico + 2 player stesso sprite +
+; ball alta 4. y0/y1/bally variabili Byte relative alla
+; banda. Loop asm: WSYNC 3 + PF 3x7 + GRP 2x8 + ball circa
+; 17 + INY/DEX/BNE 7 = circa 64 cicli, dentro i 76.
+'pong-field-band :['height Number 'court Word any 'spr Word any
+              'y0 Word any 'y1 Word any 'bally Word any
+  'rows [vcs-band-height "pong-field-band" height 18] - 3
+  '[ asm [
+       "LDA #0"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDA &{y0}"
+       "STA $84"
+       "LDA #<({spr}_table+193)"
+       "SEC"
+       "SBC $84"
+       "STA $80"
+       "LDA #>({spr}_table+193)"
+       "SBC #0"
+       "STA $81"
+       "STA $02"
+       "LDA &{y1}"
+       "STA $84"
+       "LDA #<({spr}_table+193)"
+       "SEC"
+       "SBC $84"
+       "STA $82"
+       "LDA #>({spr}_table+193)"
+       "SBC #0"
+       "STA $83"
+       "LDA &{bally}"
+       "STA $84"
+       "LDY #0"
+       "LDX #{rows}"
+       "STA $02"
+       "vcs_field_loop@:"
+       "STA $02"
+       "LDA {court}_pf0+1,Y"
+       "STA $0D"
+       "LDA {court}_pf1+1,Y"
+       "STA $0E"
+       "LDA {court}_pf2+1,Y"
+       "STA $0F"
+       "LDA ($80),Y"
+       "STA $1B"
+       "LDA ($82),Y"
+       "STA $1C"
+       "TYA"
+       "SEC"
+       "SBC $84"
+       "CMP #4"
+       "LDA #0"
+       "BCS vcs_ball_off@"
+       "LDA #2"
+       "vcs_ball_off@:"
+       "STA $1F"
+       "INY"
+       "DEX"
+       "BNE vcs_field_loop@"
+       "STA $02"
+     ] ]
+]
+
+
 'score0 0 !<
 'score1 0 !<
 'y0 60 !<
@@ -105,7 +176,7 @@ game '[
 ] '[
   score-band 24 score0 score1
   border-band 4 14
-  field-band 136 'court' 'paddle' y0 y1 bally
+  pong-field-band 136 'court' 'paddle' y0 y1 bally
   border-band 4 14
   blank-band 24 0
 ]
