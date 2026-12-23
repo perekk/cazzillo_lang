@@ -99,13 +99,13 @@
     "name": "75-zp-byte-array",
     "source": "examples/75_C64_byte_array.cazz",
     "zpRegisters": true,
-    "expectScreen": ["315", "255", "200", "220"]
+    "expectScreen": ["315", "255", "200", "220", "4", "14", "72", "236", "230", "[14 46 72 98]", "46", "230", "4", "98", "TAB: [14 46 72 98]", "N: 7", "30", "810", "72"]
   },
   {
     "name": "75-classic-stack-byte-array",
     "source": "examples/75_C64_byte_array.cazz",
     "zpRegisters": false,
-    "expectScreen": ["315", "255", "200", "220"]
+    "expectScreen": ["315", "255", "200", "220", "4", "14", "72", "236", "230", "[14 46 72 98]", "46", "230", "4", "98", "TAB: [14 46 72 98]", "N: 7", "30", "810", "72"]
   },
   {
     "name": "76-zp-byte-arith",

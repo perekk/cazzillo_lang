@@ -22,3 +22,53 @@ print arr at 3
 change arr 0 200 !<
 print arr at 0
 print [arr at 0] + [arr at 1]
+
+; ROM-ARRAY: read-only byte table in the program image,
+; read with the ordinary array forms. The declaration is a
+; root (a kernel may read the emitted colori_table label
+; from asm), change on it is a compile error, and the
+; table costs no RAM beyond the pair slot.
+'colori rom-array Byte [14 46 72 98]
+print colori #
+print colori at 0
+'idx 2 !<
+print colori at idx
+sum: 0
+foreach colori 'j' 'v' [sum: sum + v !n + j]
+print sum
+sum: 0
+forval colori 'v' '[sum: sum + v !n]
+print sum
+print colori
+'alias colori
+print alias at 1
+'sum-rom :['tab rom-array Byte
+  's 0
+  foreach tab 'j' 'v' [s: s + v !n]
+  s
+]
+print sum-rom colori
+'make-rom :[
+  'tab rom-array Byte [3 1 4]
+  tab
+]
+print [make-rom] at 2
+struct Palette [
+  'tab rom-array Byte
+  'n Number
+]
+'pal new Palette ['tab colori 'n 7]
+print pal -> tab at 3
+print pal
+'flags rom-array Byte [0x10 0b101 9 !<]
+print [flags at 0] + [flags at 1] + [flags at 2]
+sum: 0
+foreach colori 'j' 'v' [
+  foreach flags 'k' 'w' [sum: sum + v !n + w !n]
+]
+print sum
+'first-big :['tab rom-array Byte
+  foreach tab 'j' 'v' [if v > 50 [return v !n]]
+  0
+]
+print first-big colori

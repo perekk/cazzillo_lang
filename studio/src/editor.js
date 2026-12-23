@@ -29,7 +29,7 @@ import {
 
 const KEYWORDS = new Set([
     "include", "if", "either", "while", "loop", "foreach", "forval",
-    "struct", "new", "array", "define", "def", "asm", "naked", "sim", "infix",
+    "struct", "new", "array", "rom-array", "define", "def", "asm", "naked", "sim", "infix",
     "postfix", "priority", "inline", "noinline", "local", "global", "error", "gensym",
     "change", "at",
 ]);

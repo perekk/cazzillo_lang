@@ -56,18 +56,18 @@ for (const [name, source, marker] of [
     ["snake", read("examples/180_VCS_snake.cazz"), "vcs_snake_inner"],
     ["plasma", read("examples/181_VCS_plasma.cazz"), "vcs_plasma_loop"],
     ["rom-array", `include "lib/vcs.cazz"
-rom-array 'colori' Byte '[14 46 72 98]
+'colori rom-array Byte [14 46 72 98]
 'idx 2 !<
-'c colori-at idx
+'c colori at idx
 bg-color c
-playfield-color colori-at 1
+playfield-color colori at 1
 player0-color 72
 player1-color idx + 68
 ball-color 14
 'last 0 !<
-colori-foreach 'i' 'v' '[last: v]
-colori-forval 'v' '[last: v]
-'len colori-length
+foreach colori 'i' 'v' [last: v]
+forval colori 'v' '[last: v]
+'len colori #
 bg-color last
 `, "colori_table"],
     ["playfield-asym", `include "lib/vcs.cazz"
@@ -112,16 +112,15 @@ game '[ ] '[
 ]
 `],
     ["rom-array empty rejected",
-        'include "lib/vcs.cazz"\nrom-array \'colori\' Byte \'[]\n'],
+        "include \"lib/vcs.cazz\"\n'colori rom-array Byte []\n"],
     ["rom-array value rejected",
-        'include "lib/vcs.cazz"\nrom-array \'colori\' Byte \'[14 256]\n'],
+        "include \"lib/vcs.cazz\"\n'colori rom-array Byte [14 256]\n"],
     ["rom-array type rejected",
-        'include "lib/vcs.cazz"\nrom-array \'colori\' Number \'[14 46]\n'],
-    ["rom-array name rejected",
-        'include "lib/vcs.cazz"\nrom-array \'9colori\' Byte \'[14 46]\n'],
-    ["rom-array too long rejected",
-        'include "lib/vcs.cazz"\nrom-array \'colori\' Byte \'[' +
-        "1 ".repeat(257) + "]\n"],
+        "include \"lib/vcs.cazz\"\n'colori rom-array Number [14 46]\n"],
+    ["rom-array change rejected",
+        "include \"lib/vcs.cazz\"\n'colori rom-array Byte [14 46]\nchange colori 0 9 !<\n"],
+    ["foreach heap array rejected",
+        "include \"lib/vcs.cazz\"\n'a array 4 Byte\nforeach a 'i' 'v' [bg-color v]\n"],
 ] as const) {
     let rejected = false;
     try {

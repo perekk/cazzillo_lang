@@ -337,6 +337,21 @@ defined elements are wanted (`zero-array flags`), for `Byte`, `Bool`,
 row by row, and a struct element is cleared by assigning a fresh
 `new` record, which zero-fills its missing fields.
 
+A `rom-array` is a read-only byte table that lives in the program
+image instead of the arena: `'colori rom-array Byte [14 46 72 98]`
+declares the table, and it is read with the ordinary array forms —
+`colori at idx`, `colori #`, `foreach colori 'i' 'v' [...]`,
+`forval colori 'v' '[...]`, whole-table `print colori`. The type is
+distinct from `array`, so `change colori 0 9 !<` is a compile error
+even through an alias, a parameter (`'tab rom-array Byte`) or a
+struct field. Values are numeric literals in `0..255` (decimal, hex,
+binary, an optional `!<` cast); the table costs no RAM beyond the
+pair slot, and the declaration is a root: a kernel may read the
+emitted `colori_table` label from asm with no Cazzillo word
+referencing the variable. On the VCS this is how tables exist at
+all — sine waves, colours, melodies — since heap arrays do not fit
+the 128-byte RAM.
+
 Printing is a family of four core macros (from `lib/core.cazz`,
 included by `lib/std.cazz` and `lib/c64.cazz`; without the include,
 `print` and `prin` are ordinary free words). Scalars and arrays of
@@ -408,9 +423,11 @@ deno run --allow-all cazz.ts c64 run examples/30_C64_life.cazz
 The VCS target shares the C64 6502 code generation (the zp-register
 backend is always on) with a 128-byte RAM map at `$80-$FF`, a 4 KB ROM
 at `$F000-$FFFF` and a declared subset: `Byte`/`Number`/`Bool` scalars,
-functions, `if`/`while`/`either`, `poke`/`peek`, naked asm and
-compile-time macros. `Long`, arrays, structs, runtime strings and
-`print` are compile-time errors there, not silent corruption.
+functions, `if`/`while`/`either`, `poke`/`peek`, naked asm,
+compile-time macros and `rom-array` byte tables read with
+`at`/`foreach`/`forval`. `Long`, heap arrays, structs, runtime
+strings and `print` are compile-time errors there, not silent
+corruption.
 `lib/vcs.cazz` names the TIA/RIOT registers and provides `banner`, a
 compile-time macro that renders a string into an asymmetric-playfield
 NTSC frame kernel:
