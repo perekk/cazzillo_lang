@@ -16128,6 +16128,89 @@ function constBoolCondition(token: Token): boolean | undefined {
     }
 }
 
+// Either normalisation: the shapes a programmer writes
+// for a one-sided or negated conditional compile to the
+// same code as the direct form, on every backend.
+//   either [c] ! [a] [b]  ->  either c [b] [a]
+//     (the not never materialises: classic and value
+//     either used to flip the stacked bool, +22 bytes)
+//   either c [a] []       ->  if c [a]
+//   either c [] [b]       ->  if [c] ! [b]
+//     (an empty branch used to cost the jump over it;
+//     the if-not form branches inverted in classic and
+//     FreeBSD codegen, and already did in zp)
+// The condition still evaluates exactly once, in place,
+// and branch blocks keep their context. Quoted code is
+// data and struct records are declarations: neither is
+// rewritten. A value either never has an empty branch
+// (the branch types must agree), so the if forms only
+// fire on a void either.
+function isEmptyBranch(token: Token): boolean {
+    if (token.type !== "block" && token.type !== "group") return false;
+    return token.childs.every(isEmptyBranch);
+}
+
+function normalizeEitherForms(ast: Token): boolean {
+    if (ast.type === "word_block" || ast.type === "record") return false;
+    let changed = false;
+    for (const child of ast.childs) {
+        if (normalizeEitherForms(child)) changed = true;
+    }
+    if (ast.type !== "either" || ast.childs.length !== 3) return changed;
+    let [condition, thenBranch, elseBranch] = ast.childs;
+    const condNode = unwrapSingleChild(condition);
+    if (condNode.type === "not" && condNode.childs.length === 1
+        && condNode.out === "bool") {
+        // Strip the not inside its wrapper, swap branches.
+        // Walk the wrapper chain instead of trusting the
+        // parent pointer: macro splicing leaves it stale,
+        // and a missed replacement would swap the branches
+        // back and forth on every pass round.
+        const inner = condNode.childs[0];
+        if (condition === condNode) {
+            condition = inner;
+            inner.parent = ast;
+        } else {
+            let holder = condition;
+            while (holder.childs[0] !== condNode) holder = holder.childs[0];
+            holder.childs[0] = inner;
+            inner.parent = holder;
+        }
+        ast.childs = [condition, elseBranch, thenBranch];
+        return true;
+    }
+    if (ast.out !== "void") return changed;
+    const toIf = (cond: Token, branch: Token) => {
+        ast.type = "if";
+        ast.txt = "if";
+        ast.childs = [cond, branch];
+        ast.out = "void";
+        ast.expectedArity = 2;
+        ast.expectedArityOut = 0;
+        cond.parent = ast;
+        branch.parent = ast;
+    };
+    if (isEmptyBranch(elseBranch)) {
+        toIf(condition, thenBranch);
+        return true;
+    }
+    if (isEmptyBranch(thenBranch)) {
+        const negated: Token = {
+            type: "not",
+            txt: "!",
+            sourceTxt: "!",
+            loc: condition.loc,
+            context: condition.context ?? ast.context,
+            out: "bool",
+            childs: [condition],
+            parent: ast,
+        };
+        toIf(negated, elseBranch);
+        return true;
+    }
+    return changed;
+}
+
 function eliminateDeadBranches(ast: Token, inSimBody = false): boolean {
     // Quoted code is data, struct records are declarations:
     // neither is a statement sequence to rewrite.
@@ -16551,6 +16634,7 @@ function refoldConstants(ast: Token): boolean {
 function optimizeSecondPass(ast: Token) {
     for (let round = 0; round < 100; round++) {
         let changed = eliminateDeadBranches(ast);
+        if (normalizeEitherForms(ast)) changed = true;
         if (propagateConstScalars(ast)) changed = true;
         if (refoldConstants(ast)) changed = true;
         if (!changed) break;
@@ -24606,6 +24690,23 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
                 `; zp: sequential peek ${seq.name}+${zpSeqCopyOffset} through zp pointer ${seq.address}`,
                 `LDY #${zpSeqCopyOffset}`,
                 `LDA (${seq.address}),Y`,
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
+        // A constant address peeks directly: LDA $0280 is
+        // the whole read. This is what makes the VCS
+        // joystick words (peek SWCHA, peek INPT4) cheap
+        // enough to write plainly for a single check,
+        // instead of the generic TOS-pointer sequence.
+        const constantAddress = zpConstantLiteral(ast.childs[0]);
+        if (constantAddress !== undefined && constantAddress <= 65535) {
+            const address = constantAddress < 256
+                ? `$${constantAddress.toString(16).toUpperCase().padStart(2, "0")}`
+                : `$${constantAddress.toString(16).toUpperCase().padStart(4, "0")}`;
+            return [
+                `; zp: peek constant address ${address} directly`,
+                `LDA ${address}`,
                 `STA R${reg}`,
                 ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
             ];
@@ -34462,6 +34563,52 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIncZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileEitherZpRegister(vocabulary, ast, target) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
         recordZpFallback(ast);
+    }
+
+    // if/while on a negated condition, classic and
+    // FreeBSD: compile the inner condition and branch
+    // inverted, instead of materialising the not on the
+    // stack and flipping it (+22 bytes on 6502). The zp
+    // path above already branches inverted, and either
+    // with a not condition is swapped to the direct form
+    // by normalizeEitherForms, so this is the remaining
+    // shape: a written if [c] ! and the if-not an empty
+    // then branch normalises to.
+    if ((ast.type === "if" || ast.type === "while") && ast.childs.length === 2) {
+        const condNode = unwrapSingleChild(ast.childs[0]);
+        if (condNode.type === "not" && condNode.childs.length === 1
+            && condNode.out === "bool") {
+            const ret: Assembly = [`; ${ast.type} on a negated condition, branch inverted`];
+            if (ast.type === "while") ret.push("startloop@:");
+            ret.push(...compile(vocabulary, condNode.childs[0], target));
+            if (is6502Target(target)) {
+                ret.push(
+                    "JSR POP16",
+                    "LDA STACKACCESS",
+                    "BEQ trueblock@",
+                    "JMP endblock@ ; if not all zero",
+                    "trueblock@:",
+                );
+            } else if (target === "freebsd") {
+                ret.push(
+                    "pop rax",
+                    "cmp rax, 0",
+                    "je trueblock@",
+                    "jmp endblock@",
+                    "trueblock@:",
+                );
+            } else {
+                console.log(`target system '${target}' unknown`);
+                exit();
+            }
+            ret.push(...compile(vocabulary, ast.childs[1], target));
+            if (ast.type === "while") {
+                ret.push(is6502Target(target) ? "JMP startloop@" : "jmp startloop@");
+            }
+            ret.push("endblock@:");
+            labelNumbering(ret);
+            return ret;
+        }
     }
 
     let ret: Assembly = [];

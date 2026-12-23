@@ -55,4 +55,19 @@ either acc > 60000 [
 ; value-producing either still works
 print either 1 < 2 [111] [222]
 print either 2 < 1 [111] [222]
+
+; empty branches and not forms normalise to the direct
+; if/either
+acc: 1
+either acc = 1 [acc: acc + 10] []
+either acc = 11 [] [acc: acc + 100]
+either [acc = 11] ! [acc: acc + 100] [acc: acc + 1]
+print acc
+print either [acc = 12] ! [111] [222]
+if [acc = 12] ! [acc: acc + 100]
+if [acc = 13] ! [acc: acc + 1]
+print acc
+i: 0
+while [i >= 3] ! [inc i]
+print i
 print "DONE"
