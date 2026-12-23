@@ -456,7 +456,7 @@ def 'T1024T' 663
   height
 ]
 'vcs-band-height-exact :['name String 'height Number 'exact Number
-  either height = exact [] [error 'vcs' name . ": height must be " . [exact !str]]
+  if height < exact or height > exact [error 'vcs' name . ": height must be " . [exact !str]]
   height
 ]
 'vcs-word-number :['t String
@@ -464,7 +464,7 @@ def 'T1024T' 663
   'i 0
   while i < t # [
     'c vcs-char-code [t at i]
-    either [c >= 48] and [c <= 57] [n: n * 10 + c - 48] [error 'vcs' "vcs: band height must be a number literal"]
+    either c >= 48 and c <= 57 [n: n * 10 + c - 48] [error 'vcs' "vcs: band height must be a number literal"]
     inc i
   ]
   n
@@ -679,7 +679,7 @@ def 'T1024T' 663
   'text ""
   'i 0
   while i < bytes # [
-    either [i % 32] = 0 [
+    either i % 32 = 0 [
       if i > 0 [text: text . vcs-quote . " "]
       text: text . vcs-quote . "BYTE "
     ] [text: text . ","]
@@ -724,7 +724,7 @@ def 'T1024T' 663
     while x < width [
       'c vcs-char-code [row at [x + off]]
       either c = 35 [byte: byte bor [128 shr x]] [
-        either [c = 46] or [c = 32] [] [error 'vcs' "sprite: rows use # . and space only"]
+        either c = 46 or c = 32 [] [error 'vcs' "sprite: rows use # . and space only"]
       ]
       inc x
     ]
@@ -769,7 +769,7 @@ def 'T1024T' 663
           either x < 12 [b1: b1 bor [128 shr [x - 4]]] [b2: b2 bor [1 shl [x - 12]]]
         ]
       ] [
-        either [c = 46] or [c = 32] [] [error 'vcs' "playfield: rows use # . and space only"]
+        either c = 46 or c = 32 [] [error 'vcs' "playfield: rows use # . and space only"]
       ]
       inc x
     ]
@@ -830,7 +830,7 @@ def 'T1024T' 663
           ]
         ]
       ] [
-        either [c = 46] or [c = 32] [] [error 'vcs' "playfield-asym: rows use # . and space only"]
+        either c = 46 or c = 32 [] [error 'vcs' "playfield-asym: rows use # . and space only"]
       ]
       inc x
     ]
@@ -1175,13 +1175,13 @@ score-digits-table 'vcsdigits' '[
     'w kernel at i
     if vcs-band-word [w !str] [
       'bh vcs-word-number [[kernel at [i + 1]] !str]
-      either [bh >= 1] and [bh <= 192] [] [error 'vcs' "game: band height must be 1..192"]
-      either [vcs-word-is [w !str] "score-band"] and [bh < 24] [error 'vcs' "score-band: height at least 24"] []
+      if bh < 1 or bh > 192 [error 'vcs' "game: band height must be 1..192"]
+      if [vcs-word-is [w !str] "score-band"] and bh < 24 [error 'vcs' "score-band: height at least 24"]
       total: total + bh
     ]
     inc i
   ]
-  either total = 192 [] [error 'vcs' "game: kernel bands must sum to 192 visible scanlines"]
+  if total < 192 or total > 192 [error 'vcs' "game: kernel bands must sum to 192 visible scanlines"]
   '[ poke VBLANK 2
      poke CTRLPF 1
      poke PF0 0 poke PF1 0 poke PF2 0
