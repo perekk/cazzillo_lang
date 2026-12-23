@@ -1,8 +1,10 @@
 // Leaf layer of the compiler: core AST types, diagnostics,
-// numeric semantics and the shared mutable compiler state
-// (S, reset by resetCompilerState). This module imports
+// numeric semantics, the shared mutable compiler state
+// (S, reset by resetCompilerState) and the shared leaf
+// helpers every phase needs (word lookup, type sizing,
+// print descriptors, operand typing). This module imports
 // nothing from the rest of the compiler; everything else
-// imports it. See docs/refactor-plan.md, stage 2.
+// imports it. See docs/refactor-plan.md, stages 2 and 4.
 
 // Compiler log level. "verbose" is the historical behaviour: AST
 // dumps, macro-expansion tracing, address-assignment chatter and
@@ -334,10 +336,6 @@ export type Instruction = {
     functionIndex?: number,
     ins: (ast: Token) => Array<ValueType>,
     out: (ast: Token) => ValueType,
-    generateAsm: (ast: Token, target: Target) => Assembly,
-    generatePreludeAsm?: (ast: Token, target: Target) => Assembly,
-    generateChildPreludeAsm?: (ast: Token, childIndex: number, target: Target) => Assembly | undefined,
-    generateChildEpilogueAsm?: (ast: Token, childIndex: number, target: Target) => Assembly,
     preprocessTokens?: (ast: AST, vocabulary: Vocabulary) => void,
     sim?: (simEnv: SimEnvironment, ast: Token) => [Token, boolean] | void,
     simPrelude?: (simEnv: SimEnvironment, ast: Token) => void,
@@ -1398,4 +1396,846 @@ export function resetCompilerState() {
     S.printDescriptorIndex = 0;
     S.functionIndex = 0;
     S.sourceCode = {};
+}
+
+// Shared leaf helpers: diagnostics, word lookup, type
+// sizing/equality, print descriptors, operand typing and
+// other utilities every phase (vocabulary, parser,
+// simulator, both backends) needs. They lived in
+// zp6502.ts and cazz.ts until stage 4 redistributed
+// them here so backend6502.ts and zp6502.ts both import
+// only this module (zp also imports the emitter table).
+
+export function is6502Target(target: Target): boolean { return target === "c64" || target === "vcs"; }
+
+export function isRomArrayType(t: ValueType | undefined): t is RomArrayType {
+    return Array.isArray(t) && t[0] === "romarray";
+}
+
+export function isArrayLikeType(t: ValueType | undefined): t is ArrayType | RomArrayType {
+    return Array.isArray(t) && (t[0] === "array" || t[0] === "romarray");
+}
+
+export function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfstructAsAddress = false, level = 0): number {
+
+    const ADDR_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "freebsd": 8, "sim": 1 };
+    const BOOL_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "freebsd": 8, "sim": 1 };
+    const BYTE_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "freebsd": 8, "sim": 1 };
+    const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "freebsd": 8, "sim": 1 };
+    // Long: two 16-bit cells on the C64 ([hi below, lo TOS]
+    // on the stack, little-endian [lo16][hi16] in memory),
+    // one qword with the invariant value < 2^32 on FreeBSD,
+    // one JS number slot in the simulator.
+    const LONG_SIZE: Record<Target, number> = { "c64": 4, "vcs": 4, "freebsd": 8, "sim": 1 };
+    const STRING_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
+    const ARRAY_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
+
+    switch (t) {
+        case "addr": return ADDR_SIZE[target];
+        case "bool": return BOOL_SIZE[target];
+        case "byte": return BYTE_SIZE[target];
+        case "number": return NUMBER_SIZE[target];
+        case "long": return LONG_SIZE[target];
+        case "string": return STRING_SIZE;
+        case "void": return 0;
+        case "never": return 0;
+        case "record": return 0;
+        default: {
+            if (t[0] === "addr") {
+                return ADDR_SIZE[target]; // usertype is alwaya an address
+            } else if (t[0] === "array" || t[0] === "romarray") {
+                return ARRAY_SIZE;
+            } else if (t[0] === "word") {
+                return STRING_SIZE;
+            } else if (t[0] === "usertype") {
+                if (sizeOfstructAsAddress && level > 0) return ADDR_SIZE[target];
+                const typeName = t[1];
+                const structDef = getWordDefinition(context, typeName);
+                if (structDef === undefined || structDef.type !== "struct") {
+                    logError(context.element!.loc, `getting the size of struct, can't find struct ${typeName}`);
+                    exit();
+                }
+
+                let size = 0;
+                for (let i = 0; i < structDef.elements.length; i++) {
+                    const element = structDef.elements[i];
+                    const currSize = sizeOfValueType(context, element.type, target, sizeOfstructAsAddress, level + 1);
+                    size += currSize;
+                }
+                return size;
+            }
+        }
+    }
+    logError(context.element!.loc, `cannot compute the size for the type ${humanReadableType(t)}`);
+    exit();
+}
+
+export function humanReadableType(t: ValueType | undefined): string {
+    if (t === undefined) return "undefined";
+    switch (t) {
+        case "number": return "number";
+        case "byte": return "byte";
+        case "long": return "long";
+        case "string": return "string";
+        case "bool": return "boolean";
+        case "addr": return "addr";
+        case "void": return "void";
+        case "never": return "never";
+        case "record": return "record";
+        default:
+            if (!(t instanceof Array)) {
+                console.log(`Unnkown Type:`, t);
+                exit();
+            }
+            if (t[0] === "array") return "Array of " + humanReadableType(t[1]);
+            if (t[0] === "romarray") return "ROM array of " + humanReadableType(t[1]);
+            if (t[0] === "addr") return "Address of " + humanReadableType(t[1]);
+            if (t[0] === "word") return t[1] === "any" ? "Word of any type" : "Word of type " + humanReadableType(t[1]);
+            return t[1];
+    }
+
+}
+
+// The byte values of a rom-array token, validated: element
+// type Byte only for now, at least one value, every value a
+// numeric literal in 0..255 (a trailing !< cast is allowed
+// and means the same). Anything else is a compile error at
+// the offending token, never a silent truncation.
+export function romArrayBytes(token: Token): number[] {
+    if (token.childs.length !== 2) {
+        logError(token.loc, `rom-array expects an element type and a value block: rom-array Byte [14 46 72]`);
+        exit();
+    }
+    const typeToken = token.childs[0];
+    if (typeToken.type !== "byte") {
+        logError(typeToken.loc, `rom-array: only Byte elements are supported, not '${typeToken.sourceTxt}'`);
+        exit();
+    }
+    const block = token.childs[1];
+    if (block.type !== "array_block" && block.type !== "word_block" && block.type !== "block") {
+        logError(block.loc, `rom-array expects its values in a block: rom-array Byte [14 46 72]`);
+        exit();
+    }
+    if (block.childs.length === 0) {
+        logError(block.loc, `rom-array: at least one value`);
+        exit();
+    }
+    const bytes: number[] = [];
+    for (let i = 0; i < block.childs.length; i++) {
+        const element = block.childs[i];
+        // The value block is data (word_block), so a cast
+        // after a literal is a separate token, not a child.
+        if (element.type === "cast_byte" && element.childs.length === 0
+            && bytes.length > 0) continue;
+        const literal = element.type === "cast_byte" && element.childs.length === 1
+            ? element.childs[0] : element;
+        if (literal.type !== "literal"
+            || !/^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(literal.txt)) {
+            logError(element.loc, `rom-array: values must be numeric literals 0..255, not '${element.sourceTxt}'`);
+            exit();
+        }
+        const value = parseLiteralBigInt(literal.txt);
+        if (value < 0n || value > 255n) {
+            logError(element.loc, `rom-array: value ${literal.txt} out of range 0..255`);
+            exit();
+        }
+        bytes.push(Number(value));
+    }
+    return bytes;
+}
+
+export function romArrayTableFor(token: Token): RomArrayTable {
+    const existing = S.romArrayTables.get(token);
+    if (existing !== undefined) return existing;
+    const bytes = romArrayBytes(token);
+    const parent = token.parent;
+    const assignedName = parent !== undefined
+        && (parent.type === "lit_word" || parent.type === "set_word")
+        && /^[A-Za-z_][A-Za-z0-9_]*$/.test(parent.txt)
+        ? parent.txt : undefined;
+    let label = assignedName !== undefined
+        ? `${assignedName}_table` : `ROMARRAY_${S.romArrayLabelIndex++}`;
+    const taken = new Set([...S.romArrayTables.values()].map(t => t.label));
+    if (taken.has(label)) {
+        let suffix = 2;
+        while (taken.has(`${label}_${suffix}`)) suffix++;
+        label = `${label}_${suffix}`;
+    }
+    const table = { label, bytes };
+    S.romArrayTables.set(token, table);
+    return table;
+}
+
+export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Array<FunctionSignature>): FunctionSignature | undefined {
+
+    // find an exact signature
+    for (let i = 0; i < signatures.length; i++) {
+        const currentSignature = signatures[i];
+        const currentParameters = currentSignature.ins;
+        if (currentParameters.length !== tokenChilds.length) continue;
+        let currentSignatureOk = true;        
+        for (let j = 0; j < currentParameters.length; j++) {
+            const currentSignatureType = currentParameters[j];
+            const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
+            if (!areTypesEqual(currentSignatureType, childOuputType)) {
+                currentSignatureOk = false;
+                break;
+            }
+        }
+        if (currentSignatureOk) return currentSignature;
+    }
+
+    // find a compatible signature
+    for (let i = 0; i < signatures.length; i++) {
+        const currentSignature = signatures[i];
+        const currentParameters = currentSignature.ins;
+        if (currentParameters.length !== tokenChilds.length) continue;
+
+        let currentSignatureOk = true;
+        for (let j = 0; j < currentParameters.length; j++) {
+            const currentSignatureType = currentParameters[j];
+            const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
+            if (areTypesEqual(currentSignatureType, childOuputType)) continue;
+            if (childOuputType === "never") continue;
+
+            // a parameter declared Byte accepts an integer
+            // literal, elaborated as a byte (range checked when
+            // the signature is chosen, below). An exact Number
+            // signature, if one exists, already won above.
+            if (currentSignatureType === "byte" && isIntegerLiteral(tokenChilds[j])) continue;
+
+            //if (currentParameter instanceof Array && currentParameter[0] === "word" && childTokenType === "word") {
+            if (currentSignatureType instanceof Array) {
+                const [sign1, sign2] = currentSignatureType;
+                // in case of word we match with every type of token that returns that value
+                if (sign1 === "word" && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
+                    continue;
+                }
+
+                // Expression capture: a macro parameter declared
+                // `array Word T` (T a value type, not any) captures
+                // the call-site expression unevaluated, as an array
+                // of words the macro splices with {param}. The
+                // expression is grouped and typechecked in the
+                // caller context and must return T; a mismatch is
+                // a signature error. A quoted block is accepted
+                // too: its contents are the captured expression,
+                // typechecked when the expansion is regrouped.
+                // (An actual array Word T value matches exactly in
+                // the first pass above and is passed as a value.)
+                if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any") {
+                    if (areTypesEqual(sign2[1], childOuputType)) {
+                        continue;
+                    }
+                    if (tokenChilds[j].type === "word_block") {
+                        continue;
+                    }
+                }
+
+                const childTokenType = tokenChilds[j].type;
+                if (areTypesEqual(currentSignatureType, ["array", ["word", "any"]]) && childTokenType === "block") {
+                    continue;
+                }
+            }
+
+            currentSignatureOk = false;
+            break;
+        }
+        if (currentSignatureOk) {
+            for (let j = 0; j < currentParameters.length; j++) {
+                if (currentParameters[j] === "byte") {
+                    adaptLiteralToByte(tokenChilds[j], `parameter ${j + 1} declared Byte`);
+                }
+            }
+            return currentSignature;
+        }
+    }
+}
+
+export function sizeOfContextMetadata(context: Context, target: Target): number {
+
+    if (context.parent === undefined) return 0;
+
+    if (is6502Target(target)) {
+        return 1; // 1 byte for the static context in <CTX_PAGE> page
+    }
+
+    return sizeOfValueType(context, "addr", target);
+
+}
+
+export function sizeOfContextWithMetadata(context: Context, target: Target): number {
+    return sizeOfContextMetadata(context, target) + sizeOfContext(context, target);
+}
+
+export function sizeOfContext(context: Context, target: Target): number {
+    if (context.parent === undefined) return 0;
+    if (context.element?.type === "record") return 0;
+    return sizeOfRecord(context, target);
+}
+
+export function sizeOfRecord(context: Context, target: Target): number {
+    let size = 0;
+    const aliases = S.contextAliasNames.get(context);
+    for (const name in context.varsDefinition) {
+        if (aliases?.has(name)) continue;
+        const varDef = context.varsDefinition[name];
+        if (varDef.type === "value") size += sizeOfValueType(context, varDef.internalType, target, true, 1);
+        if (varDef.type === "function") size += sizeOfValueType(context, varDef.internalType, target) * varDef.signatures.length;
+    }
+    return size;
+}
+
+export function getWordDefinition(context: Context | undefined, variableName: string): VarDefinitionSpec | undefined {
+    if (context === undefined) return undefined;
+    const tryDef = context.varsDefinition[variableName];
+    if (tryDef !== undefined) {
+        //const isGlobalContext = context.parent === undefined;
+        // function cannot refer to a local words in parent context
+        return tryDef;
+    }
+    if (context.parent !== undefined) {
+        //const isThisARefBlock = context.element?.type === "ref_block";
+        return getWordDefinition(context.parent, variableName);
+    }
+    return undefined;
+}
+
+export function isDefinitionAlias(context: Context, name: string): boolean {
+    return S.contextAliasNames.get(context)?.has(name) ?? false;
+}
+
+export function getReturnTypeOfAWord(token: Token): ValueType {
+
+    if (token.type === "ref_block") return "addr";
+    if (token.type === "record") return "record";
+    if (token.type === "word_block") {
+        return ["array", ["word", "any"]];
+    }
+
+
+    if (token.out === undefined) {
+        if (token.type === "word") {
+            const varDef = getWordDefinition(token.context, token.txt);
+            if (varDef?.type === "value") return varDef.out;
+            if (varDef?.type === "function") {
+                const signature = findSuitableSignature(token.childs, varDef.signatures);
+                if (signature) return signature.out;
+            }
+        }
+
+        logError(token.loc, `the type of word '${token.txt}' is undefined`);
+        exit();
+    }
+
+    return token.out;
+}
+
+// Byte literal adaptation. An integer literal is a number by
+// default, and it only becomes a byte where a byte type is
+// already declared by somebody else: the other operand of a
+// plus/minus, the variable (or struct field) being assigned,
+// a function parameter declared Byte, or another return path
+// of the same function. It never decides on its own: print,
+// comparisons, multiplication/division/modulo, change and at
+// indexes keep the literal a number, and the !< cast stays the
+// explicit way to truncate a computed value. A literal outside
+// 0..255 in a byte context is a compile error, never a silent
+// truncation. This runs in the shared type checker, so it
+// applies to every target and to both code paths.
+export function isIntegerLiteral(token: Token): boolean {
+    return token.type === "literal" && token.out === "number" &&
+        token.internalValueType === "number" &&
+        /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(token.txt);
+}
+
+export function adaptLiteralToByte(token: Token, context: string): boolean {
+    if (!isIntegerLiteral(token)) return false;
+    // Exact magnitude: a literal past the Number range must
+    // not wrap into 0..255 and adapt silently.
+    const value = parseLiteralBigInt(token.txt);
+    if (value < 0n || value > 255n) {
+        logError(token.loc, `the literal ${token.txt} does not fit in a byte (0..255) where ${context} expects a byte; use the !< cast if truncation is intended`);
+        exit();
+    }
+    token.out = "byte";
+    token.internalValueType = "byte";
+    return true;
+}
+
+// Internal print primitive mode, written only by the core
+// prin/print macros: 0 compact with labels, 1 compact values,
+// 2 vertical with labels, 3 vertical values. The mode is a
+// literal second child and is never compiled as a value.
+export function printModeOf(token: Token): number {
+    const mode = token.childs[1];
+    const value = mode?.type === "literal" ? Number(mode.txt) : NaN;
+    if (!Number.isInteger(value) || value < 0 || value > 3) {
+        logError(token.loc, `'__prin' mode must be a literal from 0 to 3`);
+        exit();
+    }
+    return value;
+}
+
+export function printIsComposite(type: ValueType): boolean {
+    return type instanceof Array && (type[0] === "usertype"
+        || (isArrayLikeType(type) && printIsComposite(type[1])));
+}
+
+export function printTypeKey(context: Context, type: ValueType): string {
+    if (typeof type === "string") return type;
+    if (type[0] === "usertype") {
+        const def = getWordDefinition(context, type[1]);
+        const loc = def?.type === "struct" ? def.token.loc : undefined;
+        return loc === undefined ? `struct(${type[1]})`
+            : `struct(${type[1]}@${loc.filename}:${loc.row}:${loc.col})`;
+    }
+    if (isArrayLikeType(type)) return `array(${printTypeKey(context, type[1])})`;
+    if (type[0] === "word") return `word(${String(type[1])})`;
+    return `addr(${printTypeKey(context, type[1])})`;
+}
+
+export function printKindOf(type: ValueType): number {
+    switch (type) {
+        case "byte": return 0;
+        case "bool": return 1;
+        case "number": return 2;
+        case "long": return 3;
+        case "string": return 4;
+        case "addr": return 7;
+        default:
+            if (isArrayLikeType(type)) return 5;
+            if (type[0] === "usertype") return 6;
+            if (type[0] === "word") return 8;
+            return 7;
+    }
+}
+
+export function printLabelFor(name: string, target: Target): string {
+    // Uppercase: PETSCII lowercase codes show as graphics.
+    const upper = name.toUpperCase();
+    const existing = S.printLabelByName.get(upper);
+    if (existing !== undefined) return existing;
+    const label = `print_lbl_${S.printDescriptorIndex++}`;
+    S.printLabelByName.set(upper, label);
+    const bytes = [...upper].map(c => c.charCodeAt(0) & 255).join(",");
+    S.printDescriptors.push({
+        label,
+        lines: is6502Target(target) ? [`${label}:`, `    BYTE ${bytes}`] : [`${label} db ${bytes}`],
+    });
+    return label;
+}
+
+export function printDescriptorFor(context: Context, type: ValueType, target: Target): string {
+    const key = target + ":" + printTypeKey(context, type);
+    const existing = S.printDescriptorByKey.get(key);
+    if (existing !== undefined) return existing.label;
+    const entry: PrintDescriptor = {
+        label: `print_desc_${S.printDescriptorIndex++}`,
+        lines: [],
+    };
+    // Register before recursing so a struct that (through an
+    // array field) contains itself reuses this descriptor.
+    S.printDescriptorByKey.set(key, entry);
+    S.printDescriptors.push(entry);
+    const kind = printKindOf(type);
+    if (isArrayLikeType(type)) {
+        const elemType = type[1];
+        const elemDesc = printDescriptorFor(context, elemType, target);
+        const elemSize = sizeOfValueType(context, elemType, target, true, 1);
+        const flags = (printIsComposite(elemType) ? 1 : 0)
+            + (elemType instanceof Array && elemType[0] === "usertype" ? 2 : 0);
+        entry.lines = is6502Target(target)
+            ? [`${entry.label}:`, `    BYTE 5,${elemSize},${flags}`, `    WORD ${elemDesc}`]
+            : [`${entry.label} db 5,${elemSize},${flags}`, `    dq ${elemDesc}`];
+    } else if (type instanceof Array && type[0] === "usertype") {
+        const structDef = getWordDefinition(context, type[1]);
+        if (structDef === undefined || structDef.type !== "struct") {
+            logError(context.element?.loc ?? { row: 1, col: 1, filename: "" },
+                `cannot find struct definition '${type[1]}' for printing`);
+            exit();
+        }
+        const lines: string[] = is6502Target(target)
+            ? [`${entry.label}:`, `    BYTE 6`, `    WORD ${structDef.elements.length}`]
+            : [`${entry.label} db 6`, `    dq ${structDef.elements.length}`];
+        let offset = 0;
+        for (const element of structDef.elements) {
+            const fieldType = element.def.out ?? element.type;
+            const fieldDesc = printDescriptorFor(context, fieldType, target);
+            const label = printLabelFor(element.name, target);
+            if (is6502Target(target)) {
+                lines.push(`    WORD ${label}`, `    BYTE ${element.name.length}`,
+                    `    WORD ${offset}`, `    WORD ${fieldDesc}`);
+            } else {
+                lines.push(`    dq ${label}`, `    dq ${element.name.length}`,
+                    `    dq ${offset}`, `    dq ${fieldDesc}`);
+            }
+            offset += sizeOfValueType(context, element.type, target, true, 1);
+        }
+        entry.lines = lines;
+    } else {
+        entry.lines = is6502Target(target)
+            ? [`${entry.label}:`, `    BYTE ${kind}`]
+            : [`${entry.label} db ${kind}`];
+    }
+    return entry.label;
+}
+
+export function logError(loc: Location, msg: string, warning: boolean = false) {
+    if (S.hostDiagnostics !== null) {
+        S.hostDiagnostics.push({ filename: loc.filename, row: loc.row, col: loc.col, message: msg, warning });
+        return;
+    }
+    const line = loc.filename in S.sourceCode ? S.sourceCode[loc.filename].split("\n")[loc.row - 1] : `<cannot retrieve the source line in file ${loc.filename}>`;
+    console.log(line);
+    console.log(" ".repeat(loc.col - 1) + `^ (row: ${loc.row} col: ${loc.col})`);
+    if (warning) {
+        console.warn(`(file://${loc.filename}:${loc.row}:${loc.col}) WARNING: ${msg}`);
+    } else {
+        console.error(`(file://${loc.filename}:${loc.row}:${loc.col}) ERROR: ${msg}`);
+    }
+}
+
+export function exit(): never {
+    if (S.hostDiagnostics !== null) {
+        throw new CazzilloCompileError(S.hostDiagnostics);
+    }
+    Deno.exit(1);
+}
+
+export function areTypesEqual(signatureType: ValueType, actualParameter: ValueType): boolean {
+    if (typeof signatureType === "string") {
+        return signatureType === actualParameter;
+    }
+    if (typeof actualParameter === "string") return false; // to make tsc happy
+
+    if (signatureType[0] !== actualParameter[0]) return false
+    if (signatureType[0] === "usertype") {
+        return signatureType[1] === actualParameter[1];
+    }
+    if (actualParameter[0] === "usertype") return false; // to make tsc happy
+
+    if (signatureType[0] === "word") {
+        // if (signatureType[1] === "any" || actualParameter[1] === "any") {
+        //     return signatureType[1] === actualParameter[1];
+        // }
+        // type "word any" matches any "word" type
+        if (actualParameter[0] !== "word") return false;
+        if (signatureType[1] === "any") return true;
+        if (actualParameter[1] === "any") return false;
+        return areTypesEqual(signatureType[1], actualParameter[1]);
+    }
+    if (actualParameter[0] === "word") return false; // to make tsc happy
+
+    if (signatureType[0] === "array" || signatureType[0] === "romarray") {
+        return areTypesEqual(signatureType[1], actualParameter[1]);
+    }
+    if (actualParameter[0] === "array" || actualParameter[0] === "romarray") return false; // to make tsc happy
+
+    if (signatureType[0] === "addr") {
+        return areTypesEqual(signatureType[1], actualParameter[1]);
+    }
+    if (actualParameter[0] === "addr") return false; // to make tsc happy
+
+    return false;
+    //return areTypesEqual(t1[1], t2[1]);
+}
+
+// The value of a numeric literal at the target width:
+// negative literals are modulo notation, so -1 reads back as
+// 65535 on the C64 (and as 2^64-1, rounded to a double, on
+// FreeBSD). Range checking happened at tokenize time.
+export function getNumberFromLiteral(txt: string): number {
+    return Number(parseLiteralBigInt(txt) & numberMask());
+}
+
+// The value of a Long literal, modulo 2^32: -1 !l reads
+// back as 4294967295 on every target.
+export function getLongFromLiteral(txt: string): number {
+    return Number(parseLiteralBigInt(txt) & LONG_MASK);
+}
+
+export function verboseLogging(): boolean {
+    return S.compilerLogLevel === "verbose";
+}
+
+export function humanReadableToken(t: TokenType | undefined): string {
+    return t === undefined ? "undefined" : t;
+}
+
+export function getWordOffsetAndLevel(token: Token, varName: string, target: Target): { offset: number, levelToSkip: number } {
+
+    if (token.context === undefined) {
+        console.log(`cannot find offset for word '${varName}' the context is undefined`);
+        exit();
+    }
+
+    let offset = 0;
+    let levelToSkip = 0;
+    let currentContext: Context | undefined = token.context;
+    while (currentContext !== undefined) {
+        const aliases = S.contextAliasNames.get(currentContext);
+        for (const key in currentContext.varsDefinition) {
+            const varDef = currentContext.varsDefinition[key];
+            if (varDef.type === "struct") continue;
+            if (aliases?.has(key) && key !== varName) continue;
+            if (key === varName) {
+                if (aliases?.has(key)) {
+                    // Offset of the original name inside the
+                    // owning context, level from the call site.
+                    const original = S.definitionAliasRegistry.get(key)!.originalName;
+                    let originalOffset = 0;
+                    for (const k in currentContext.varsDefinition) {
+                        const def = currentContext.varsDefinition[k];
+                        if (aliases.has(k) || def.type === "struct") continue;
+                        if (k === original) break;
+                        if (def.type === "value") originalOffset += sizeOfValueType(currentContext, def.internalType, target, true, 1);
+                        if (def.type === "function") originalOffset += sizeOfValueType(currentContext, "addr", target) * def.signatures.length;
+                    }
+                    if (varDef.type === "function") {
+                        const index = token.functionSignature?.index;
+                        if (index === undefined) {
+                            logError(token.loc, `Cannot compute the offset of the function ${varName}, token signature is undefined`);
+                            exit();
+                        }
+                        originalOffset += index * sizeOfValueType(currentContext, varDef.internalType, target);
+                    }
+                    return { offset: originalOffset, levelToSkip };
+                }
+                if (varDef.type === "value") return { offset, levelToSkip };
+                // function
+                const index = token.functionSignature?.index;
+                if (index === undefined) {
+                    logError(token.loc, `Cannot compute the offset of the function ${varName}, token signature is undefined`);
+                    exit();
+                }
+                offset += index * sizeOfValueType(currentContext, varDef.internalType, target);
+                return { offset, levelToSkip };
+            }
+            if (varDef.type === "value") offset += sizeOfValueType(currentContext, varDef.internalType, target, true, 1);
+            if (varDef.type === "function") offset += sizeOfValueType(currentContext, "addr", target) * varDef.signatures.length;
+        }
+        offset = 0;
+        currentContext = currentContext.parent;
+        levelToSkip++;
+    }
+
+    logError(token.context.element!.loc, `cannot find offset for word '${varName}'`);
+    exit();
+}
+
+export function getAsmVarName(token: Token): string {
+    const alias = S.definitionAliasRegistry.get(token.txt);
+    let name = "V_" + (alias?.originalName ?? token.txt);
+    if (token.functionSignature) {
+        name += "_" + token.functionSignature.index;
+    }
+    return name;
+}
+
+// plus/minus with one byte operand and one integer literal:
+// the literal is elaborated as a byte, so the result is a
+// byte wrapping modulo 256 like byte op byte.
+export function adaptByteLiteralOperands(token: Token) {
+    if (token.childs.length !== 2) return;
+    const [left, right] = token.childs;
+    if (getReturnTypeOfAWord(left) === "byte") adaptLiteralToByte(right, `'${token.txt}' with a byte operand`);
+    if (getReturnTypeOfAWord(right) === "byte") adaptLiteralToByte(left, `'${token.txt}' with a byte operand`);
+}
+
+type Spec = Array<["type", ValueType] | ["token", TokenType] | "any">
+
+export function assertChildNumber(token: Token, spec: number | Spec) {
+
+    if (typeof spec === "number") {
+        if (token.childs.length !== spec) {
+            logError(token.loc, `'${token.txt}' is supposed to have ${spec} parameters, got ${token.childs.length}`);
+            dumpAst(token);
+            exit();
+        }
+    } else {
+        if (token.childs.length !== spec.length) {
+            logError(token.loc, `'${token.txt}' is supposed to have ${spec.length} parameters, got ${token.childs.length}`);
+            dumpAst(token);
+            exit();
+        }
+
+        for (let i = 0; i < spec.length; i++) {
+            const paramSpec = spec[i];
+            if (paramSpec === "any") continue;
+            const strParams = spec.map(t => t === "any" ? "Any Type" : (t[0] === "token" ? humanReadableToken(t[1]) : humanReadableType(t[1]))).join(", ");
+            if (paramSpec[0] === "token") {
+                if (token.childs[i].type !== paramSpec[1]) {
+                    const strParamType = humanReadableToken(token.childs[i].type);
+                    const strExpectedParamType = humanReadableToken(paramSpec[1]);
+                    logError(token.childs[i].loc, `'${token.txt}' expects ${strParams} as parameters, but ${token.childs[i].txt} is a ${strParamType} (should be ${strExpectedParamType})`);
+                    dumpAst(token);
+                    exit();
+                }
+            } else {
+                if (!areTypesEqual(paramSpec[1], getReturnTypeOfAWord(token.childs[i]))) {
+                    const strParamType = humanReadableType(getReturnTypeOfAWord(token.childs[i]));
+                    const strExpectedParamType = humanReadableType(paramSpec[1]);
+                    logError(token.childs[i].loc, `'${token.txt}' expects ${strParams} as parameters, but ${token.childs[i].txt} is a ${strParamType} (should be ${strExpectedParamType})`);
+                    dumpAst(token);
+                    exit();
+                }
+            }
+
+        }
+
+    }
+
+}
+
+// No comment inside an asm body has meaning for the
+// compiler. The signature forms that used to live in
+// comments are syntax now -- result type after the asm
+// word (asm Byte [...]), input parameters as classic
+// declarations in a naked definition or asm macro,
+// position as infix/postfix/priority directives -- and
+// the old comment forms are clear errors pointing at
+// the syntax, never silently ignored.
+export function checkAsmSignatureComments(token: Token) {
+    const lines = token.type === "literal" ? [token] : token.childs;
+    for (const line of lines) {
+        const text = line.txt.trimStart().toLowerCase();
+        if (text.startsWith("; ins:")) {
+            logError(line.loc, `'; ins:' comment is not an asm input signature: inline asm has no typed inputs, define an asm macro with classic parameters ('name :[ 'x Byte '[ asm Byte [...] ] ]) for typed inputs`);
+            exit();
+        }
+        if (text.startsWith("; out:")) {
+            logError(line.loc, `'; out:' comment is not the asm result type: write asm Byte [...] with the type after asm, or asm [...] for void`);
+            exit();
+        }
+        if (text.startsWith("; infix") || text.startsWith("; postfix")) {
+            const directive = text.startsWith("; infix") ? "infix" : "postfix";
+            logError(line.loc, `'; ${directive}' comment is not an asm position: declare ${directive} (and priority) with the definition directive, 'name :[ ${directive} priority 70 ... ]`);
+            exit();
+        }
+    }
+}
+
+export function getAsmSignature(token: Token, asmToken?: Token): { ins: ValueType[], out: ValueType } {
+    // The result type is syntax after the asm word
+    // (asm Byte [...], no type is void), consumed by
+    // parse() into asmToken.asmOut. The inputs come from
+    // classic parameter declarations (asmIns, set for an
+    // asm macro expansion or the direct-asm definition
+    // form); ordinary inline asm has no typed inputs,
+    // only its code array.
+    const out: ValueType = asmToken?.asmOut ?? "void";
+    if (token.type === "literal" && token.out === "string") {
+        checkAsmSignatureComments(token);
+        return { ins: asmToken?.asmIns === undefined ? [] : ["addr", ...asmToken.asmIns], out };
+    }
+    if (token.type !== "array_block" && token.type !== "block") {
+        logError(token.loc, `This should be an array of strings with the asm code, instead is ${humanReadableToken(token.type)}`);
+        exit();
+    }
+    checkAsmSignatureComments(token);
+    return { ins: ["addr", ...(asmToken?.asmIns ?? [])], out };
+}
+
+// Operand types of a numeric binary operator, or the
+// [number, number] fallback whose mismatch the typechecker
+// reports for non-numeric operands, as before Long existed.
+export function numericOperandTypes(token: Token, adaptByteLiteral = false): [ValueType, ValueType] {
+    if (adaptByteLiteral) adaptByteLiteralOperands(token);
+    const type1 = getReturnTypeOfAWord(token.childs[0]);
+    const type2 = getReturnTypeOfAWord(token.childs[1]);
+    if (isNumericValueType(type1) && isNumericValueType(type2)) return [type1, type2];
+    return ["number", "number"];
+}
+
+export function bitwiseOperandTypes(token: Token): [ValueType, ValueType] {
+    console.assert(token.childs.length === 2, `The childs of a ${token.txt} operand should be 2, compiler error`);
+    if (token.type === "band" || token.type === "bor" || token.type === "bxor") {
+        adaptByteLiteralOperands(token);
+    }
+    const type1 = getReturnTypeOfAWord(token.childs[0]);
+    const type2 = getReturnTypeOfAWord(token.childs[1]);
+    if (!(isNumericValueType(type1) && isNumericValueType(type2))) {
+        logError(token.loc, `'${token.txt}' expects Byte, Number or Long operands, got ${humanReadableType(type1)} and ${humanReadableType(type2)}`);
+        exit();
+    }
+    return [type1, type2];
+}
+
+export function bitwiseOutType(token: Token): ValueType {
+    const [type1, type2] = bitwiseOperandTypes(token);
+    if (token.type === "shl" || token.type === "shr") return type1;
+    return promoteNumeric(type1, type2);
+}
+
+export function bnotOperandType(token: Token): ValueType {
+    console.assert(token.childs.length === 1, "The childs of a bnot operand should be 1, compiler error");
+    const type = getReturnTypeOfAWord(token.childs[0]);
+    if (!isNumericValueType(type)) {
+        logError(token.loc, `'bnot' expects a Byte, Number or Long operand, got ${humanReadableType(type)}`);
+        exit();
+    }
+    return type;
+}
+
+// The definition spec behind a lit_word definition token, when
+// it is a naked asm function. Undefined for anything else,
+// including a definition not registered yet.
+export function nakedDefinitionOf(token: Token): VarDefinitionFunction | undefined {
+    if (token.type !== "lit_word") return undefined;
+    const def = getWordDefinition(token.context, token.txt);
+    return def?.type === "function" && def.naked ? def : undefined;
+}
+
+export function getFunctionIndex(): number {
+    return S.functionIndex++;
+}
+
+export function dumpAst(ast: AST | Token, prefix = "") {
+    if (!verboseLogging()) return;
+
+    // const getVarsInContext = (context: Context | undefined) => {
+    //     if (context === undefined) return "Context undefined";
+    //     const ctxVars = Object.entries(context.varsDefinition);
+    //     return ctxVars.length === 0 ? "none" : ctxVars.map(([key, def]) => {
+    //         return `${key} (${def.ins.map(t => humanReadableType(t)).join(",")})=>${humanReadableType(def.out)}`;
+    //     }).join(", ");
+    // }
+
+    const astToDump = ast instanceof Array ? ast : [ast];
+    astToDump.forEach(element => {
+        const tokenType = humanReadableToken(element.type);
+        let ins: ValueType[] | undefined;
+        let out: ValueType | undefined;
+        let defType = "";
+        let address = "";
+        if (element.type === "word") {
+            const varDef = getWordDefinition(element.context, element.txt);
+            defType = varDef?.type === "function" ? (varDef.isMacro ? "macro" : "function") : (varDef?.type === "struct" ? "struct" : "value");
+            ins = varDef?.type === "function" ? element.functionSignature?.ins : [];
+            out = element.out;
+            address = "Addr: " + String(varDef?.type === "function" ? element.functionSignature?.address : (varDef?.type === "value" ? varDef.address : ""));
+        } else {
+            ins = element.ins;
+            out = element.out;
+        }
+        const strIns = ins === undefined ? "undefined" : ins.map(type => humanReadableType(type)).join(",")
+        const strOut = humanReadableType(out);
+        const strType = "(" + strIns + ")=>" + strOut;
+        const strFun = defType;
+        const contextToken = element.context?.element;
+        const contextTokenName = contextToken?.txt ?? "";
+        const ctxName = "lev. " + element.context?.level + " " + (contextTokenName.length > 10 ? "[" + contextTokenName.substring(1, 6) + "...]" : "[" + contextTokenName + "]");
+        const ctx = element.context?.parent === undefined ? "global" : ctxName;
+        const vars = ""; // getVarsInContext(element.context);
+        const parentVars = ""; //getVarsInContext(element.context?.parent);
+
+        console.log(prefix, element.txt + " " + tokenType + " " + strFun + " " + strType + " " + address);
+        //console.log(prefix, element.txt + " " + tokenType + " " + strFun + " " + strType + " ctx:" + ctx + " (" + vars + ") (" + parentVars + ")");
+
+        // console.log(prefix, sourceCode.split("\n")[element.loc.row - 1]);
+        // console.log(prefix, " ".repeat(element.loc.col - 1) + `^ (row: ${element.loc.row} col: ${element.loc.col})`);
+
+        dumpAst(element.childs, prefix + "    ");
+    });
 }
