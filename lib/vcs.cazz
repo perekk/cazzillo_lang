@@ -2,7 +2,7 @@
 ; no std, no heap. Including this file brings the core words
 ; (either, comparisons, and/or) and the TIA/RIOT register
 ; addresses as constants to poke/peek:
-;   poke COLUPF 0x1C !<
+;   playfield-color 28
 ;   'joy peek SWCHA
 ; The VCS subset is Byte/Number/Bool scalars, functions,
 ; if/while/either, poke/peek, naked asm and compile-time
@@ -148,6 +148,32 @@ def 'T1024T' 663
 'collision-player1-playfield :[ '[ [[peek CXP1FB] band 128] = 128 ] ]
 'collision-players :[ '[ [[peek CXPPMM] band 128] = 128 ] ]
 'clear-collisions :[ '[poke CXCLR 0 !<] ]
+
+; Colori con nome chiaro, invece di poke ai registri TIA:
+;   bg-color 200
+;   playfield-color 46
+;   player0-color 72
+;   player1-color 68
+;   ball-color 14
+; Accettano letterali, variabili Byte ed espressioni Number
+; (viene scritto il byte basso). Nota TIA: la ball
+; condivide il colore del playfield (COLUPF), quindi
+; ball-color e playfield-color scrivono lo stesso registro;
+; allo stesso modo COLUP0/COLUP1 colorano anche i missile.
+; Macro asm, non funzioni: una funzione normale in libreria
+; prenota slot RAM per i parametri anche se mai chiamata, e
+; 128 byte non possono permetterselo. L'argomento arriva
+; sullo stack classico e viene scritto nel registro TIA.
+'bg-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $09"] ] ]
+'bg-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $09"] ] ]
+'playfield-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
+'playfield-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
+'player0-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $06"] ] ]
+'player0-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $06"] ] ]
+'player1-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $07"] ] ]
+'player1-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $07"] ] ]
+'ball-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
+'ball-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
 
 ; Posizionamento orizzontale coarse+fine: routine classica
 ; WSYNC, loop SBC #15 (5 cicli = 15 color clock), EOR/ASL per
@@ -317,6 +343,80 @@ def 'T1024T' 663
   "'" . label . " :[naked asm [" . vcs-quote . "RTS" . vcs-quote . " "
     . [vcs-byte-lines bytes] . "]] "
 ]
+
+; ROM-ARRAY dichiarativo: tabella costante in ROM, zero RAM.
+;   rom-array 'colori' Byte '[14 46 72 98]
+;   'c colori-at indice
+;   colori-foreach 'i' 'v' '[bg-color v]
+;   colori-forval 'v' '[bg-color v]
+;   colori-length
+; I valori sono letterali decimali 0..255, da 1 a 256
+; elementi; la lunghezza e' nota a compile time. La forma
+; generale at/foreach/forval non e' disponibile sul VCS
+; (array e foreach sono fuori dal subset: 128 byte di RAM,
+; niente heap), quindi la macro genera le tre forme con il
+; nome dell'array davanti: <nome>-at (indice Byte o Number,
+; risultato Byte), <nome>-foreach e <nome>-forval con binder
+; espliciti come foreach/forval veri, <nome>-length.
+; L'iterazione espande un while: va bene in VBLANK/overscan,
+; non dentro un kernel scanline (budget 76 cicli/riga).
+; Il nome deve essere lettere/cifre/underscore e iniziare
+; con una lettera: diventa anche una label asm.
+'vcs-rom-array-text :['name String 'type String 'vals array Word any
+  either [vcs-word-is type "Byte"] [] [error 'vcs' "rom-array: only Byte elements are supported"]
+  'n vals #
+  if n = 0 [error 'vcs' "rom-array: at least one value"]
+  if n > 256 [error 'vcs' "rom-array: at most 256 values (Byte index)"]
+  'i 0
+  while i < name # [
+    'c banner-asc [name at i]
+    'ok either [c >= 65] and [c <= 90] [1] [0]
+    if [c >= 97] and [c <= 122] [ok: 1]
+    if i > 0 and [c >= 48] and [c <= 57] [ok: 1]
+    if i > 0 and c = 95 [ok: 1]
+    either ok = 1 [] [error 'vcs' "rom-array: name must start with a letter and use letters, digits and underscore"]
+    inc i
+  ]
+  'bytes array n Number
+  'j 0
+  while j < n [
+    's [vals at j] !str
+    'v 0
+    'k 0
+    if s # = 0 [error 'vcs' "rom-array: values must be decimal literals 0..255"]
+    while k < s # [
+      'd banner-asc [s at k]
+      either [d >= 48] and [d <= 57] [v: v * 10 + d - 48] [error 'vcs' "rom-array: values must be decimal literals 0..255"]
+      inc k
+    ]
+    if v > 255 [error 'vcs' "rom-array: value out of range 0..255"]
+    change bytes j v
+    inc j
+  ]
+  'label name . "_table"
+  'q vcs-quote
+  [vcs-table-def label bytes]
+    . "'" . name . "-length :[ '[" . [n !str] . "] ] "
+    . "'" . name . "-at :['i Byte '[ asm Byte ["
+    . q . "JSR POP16" . q . " " . q . "LDX STACKACCESS" . q . " "
+    . q . "LDA " . label . "+1,X" . q . " "
+    . q . "STA STACKACCESS" . q . " " . q . "LDA #0" . q . " "
+    . q . "STA STACKACCESS+1" . q . " " . q . "JSR PUSH16" . q
+    . "] ] ] "
+    . "'" . name . "-at :['i Number '[ asm Byte ["
+    . q . "JSR POP16" . q . " " . q . "LDX STACKACCESS" . q . " "
+    . q . "LDA " . label . "+1,X" . q . " "
+    . q . "STA STACKACCESS" . q . " " . q . "LDA #0" . q . " "
+    . q . "STA STACKACCESS+1" . q . " " . q . "JSR PUSH16" . q
+    . "] ] ] "
+    . "'" . name . "-foreach :['i Word any 'v Word any 'body array Word any "
+    . "'[ '{i} 0 '{v} 0 !< while {i} < " . [n !str]
+    . " [ {v}: " . name . "-at {i} !< {body} inc {i} ] ] ] "
+    . "'" . name . "-forval :['v Word any 'body array Word any 'tmp gensym "
+    . "'[ " . name . "-foreach '{tmp}' '{v}' '[{body}] ] ] "
+    . "asm [" . q . "JSR " . label . q . "]"
+]
+'rom-array :['name Word any 'type Word any 'vals array Word any [vcs-rom-array-text [name !str] [type !str] vals] !word]
 
 ; SPRITE dichiarativo, max 8 pixel larghezza, # e ./spazio:
 ;   sprite 'paddle' '[
@@ -532,12 +632,12 @@ score-digits-table 'vcsdigits' '[
 'blank-band :['height Number 'color Number
   '[ poke PF0 0 !< poke PF1 0 !< poke PF2 0 !<
      poke GRP0 0 !< poke GRP1 0 !< poke ENABL 0 !< poke ENAM0 0 !< poke ENAM1 0 !<
-     poke COLUBK {color} !<
+     bg-color {color}
      wsync-lines {height} ]
 ]
 'border-band :['height Number 'color Number
   '[ poke GRP0 0 !< poke GRP1 0 !< poke ENABL 0 !< poke ENAM0 0 !< poke ENAM1 0 !<
-     poke COLUPF {color} !<
+     playfield-color {color}
      poke PF0 255 !< poke PF1 255 !< poke PF2 255 !<
      wsync-lines {height} ]
 ]
@@ -679,7 +779,7 @@ score-digits-table 'vcsdigits' '[
   '[ poke GRP0 0 !< poke GRP1 0 !< poke ENABL 0 !<
      poke ENAM0 0 !< poke ENAM1 0 !<
      poke CTRLPF 0 !<
-     poke COLUPF {color} !<
+     playfield-color {color}
      asm [
        "LDY #0"
        "LDX #{height}"
@@ -1232,9 +1332,9 @@ score-digits-table 'vcsdigits' '[
       wsync-lines 37
       poke VBLANK 0 !<
       poke CTRLPF 0 !<
-      poke COLUBK 0 !<
+      bg-color 0
       frame: [frame + 1] !<
-      poke COLUPF [[frame shr 2] band 240 bor 14] !<
+      playfield-color [frame shr 2] band 240 bor 14
       wsync-lines 79
       banner-row banner-repeat0 {b00} {b01} {b02} {b03} {b04} {b05}
       banner-row banner-repeat1 {b10} {b11} {b12} {b13} {b14} {b15}

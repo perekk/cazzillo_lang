@@ -41,10 +41,10 @@ game '[
   ; colori: sfondo nero, campo/ball grigio chiaro,
   ; racchette/score arancio e verde. CTRLPF reflect +
   ; ball larga 4 pixel (bit 4-5 = 10).
-  poke COLUBK 0 !<
-  poke COLUPF 14 !<
-  poke COLUP0 46 !<
-  poke COLUP1 194 !<
+  bg-color 0
+  playfield-color 14
+  player0-color 46
+  player1-color 194
   poke CTRLPF 33 !<
   poke NUSIZ0 0 !<
   poke NUSIZ1 0 !<

@@ -71,9 +71,9 @@ snake-reset
 game '[
   ; colori: sfondo blu scuro, score0 verde, score1/mela
   ; rossi. CTRLPF reflect off (asym), missile1 largo 4.
-  poke COLUBK 132 !<
-  poke COLUP0 186 !<
-  poke COLUP1 68 !<
+  bg-color 132
+  player0-color 186
+  player1-color 68
   poke CTRLPF 0 !<
   poke NUSIZ0 0 !<
   poke NUSIZ1 32 !<
