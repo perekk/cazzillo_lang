@@ -5,9 +5,12 @@
 ;   playfield-color 28
 ;   'joy peek SWCHA
 ; The VCS subset is Byte/Number/Bool scalars, functions,
-; if/while/either, poke/peek, naked asm and compile-time
-; macros; the compiler rejects Long/array/struct/string/
-; print on this target instead of corrupting the 128-byte RAM.
+; if/while/either, poke/peek, naked asm, compile-time
+; macros and rom-array byte tables: read-only data in the
+; ROM image, read with the ordinary at/foreach/forval
+; forms, so tables cost no RAM. The compiler rejects
+; Long/array/struct/string/print on this target instead of
+; corrupting the 128-byte RAM.
 include "lib/core.cazz"
 
 ; def: a compile-time constant (macro returning the literal),
@@ -343,80 +346,6 @@ def 'T1024T' 663
   "'" . label . " :[naked asm [" . vcs-quote . "RTS" . vcs-quote . " "
     . [vcs-byte-lines bytes] . "]] "
 ]
-
-; ROM-ARRAY dichiarativo: tabella costante in ROM, zero RAM.
-;   rom-array 'colori' Byte '[14 46 72 98]
-;   'c colori-at indice
-;   colori-foreach 'i' 'v' '[bg-color v]
-;   colori-forval 'v' '[bg-color v]
-;   colori-length
-; I valori sono letterali decimali 0..255, da 1 a 256
-; elementi; la lunghezza e' nota a compile time. La forma
-; generale at/foreach/forval non e' disponibile sul VCS
-; (array e foreach sono fuori dal subset: 128 byte di RAM,
-; niente heap), quindi la macro genera le tre forme con il
-; nome dell'array davanti: <nome>-at (indice Byte o Number,
-; risultato Byte), <nome>-foreach e <nome>-forval con binder
-; espliciti come foreach/forval veri, <nome>-length.
-; L'iterazione espande un while: va bene in VBLANK/overscan,
-; non dentro un kernel scanline (budget 76 cicli/riga).
-; Il nome deve essere lettere/cifre/underscore e iniziare
-; con una lettera: diventa anche una label asm.
-'vcs-rom-array-text :['name String 'type String 'vals array Word any
-  either [vcs-word-is type "Byte"] [] [error 'vcs' "rom-array: only Byte elements are supported"]
-  'n vals #
-  if n = 0 [error 'vcs' "rom-array: at least one value"]
-  if n > 256 [error 'vcs' "rom-array: at most 256 values (Byte index)"]
-  'i 0
-  while i < name # [
-    'c banner-asc [name at i]
-    'ok either [c >= 65] and [c <= 90] [1] [0]
-    if [c >= 97] and [c <= 122] [ok: 1]
-    if i > 0 and [c >= 48] and [c <= 57] [ok: 1]
-    if i > 0 and c = 95 [ok: 1]
-    either ok = 1 [] [error 'vcs' "rom-array: name must start with a letter and use letters, digits and underscore"]
-    inc i
-  ]
-  'bytes array n Number
-  'j 0
-  while j < n [
-    's [vals at j] !str
-    'v 0
-    'k 0
-    if s # = 0 [error 'vcs' "rom-array: values must be decimal literals 0..255"]
-    while k < s # [
-      'd banner-asc [s at k]
-      either [d >= 48] and [d <= 57] [v: v * 10 + d - 48] [error 'vcs' "rom-array: values must be decimal literals 0..255"]
-      inc k
-    ]
-    if v > 255 [error 'vcs' "rom-array: value out of range 0..255"]
-    change bytes j v
-    inc j
-  ]
-  'label name . "_table"
-  'q vcs-quote
-  [vcs-table-def label bytes]
-    . "'" . name . "-length :[ '[" . [n !str] . "] ] "
-    . "'" . name . "-at :['i Byte '[ asm Byte ["
-    . q . "JSR POP16" . q . " " . q . "LDX STACKACCESS" . q . " "
-    . q . "LDA " . label . "+1,X" . q . " "
-    . q . "STA STACKACCESS" . q . " " . q . "LDA #0" . q . " "
-    . q . "STA STACKACCESS+1" . q . " " . q . "JSR PUSH16" . q
-    . "] ] ] "
-    . "'" . name . "-at :['i Number '[ asm Byte ["
-    . q . "JSR POP16" . q . " " . q . "LDX STACKACCESS" . q . " "
-    . q . "LDA " . label . "+1,X" . q . " "
-    . q . "STA STACKACCESS" . q . " " . q . "LDA #0" . q . " "
-    . q . "STA STACKACCESS+1" . q . " " . q . "JSR PUSH16" . q
-    . "] ] ] "
-    . "'" . name . "-foreach :['i Word any 'v Word any 'body array Word any "
-    . "'[ '{i} 0 '{v} 0 !< while {i} < " . [n !str]
-    . " [ {v}: " . name . "-at {i} !< {body} inc {i} ] ] ] "
-    . "'" . name . "-forval :['v Word any 'body array Word any 'tmp gensym "
-    . "'[ " . name . "-foreach '{tmp}' '{v}' '[{body}] ] ] "
-    . "asm [" . q . "JSR " . label . q . "]"
-]
-'rom-array :['name Word any 'type Word any 'vals array Word any [vcs-rom-array-text [name !str] [type !str] vals] !word]
 
 ; SPRITE dichiarativo, max 8 pixel larghezza, # e ./spazio:
 ;   sprite 'paddle' '[
@@ -812,9 +741,11 @@ score-digits-table 'vcsdigits' '[
 ]
 
 ; Banda plasma: onde di colore scanline da due rom-array.
-;   rom-array 'pattern' Byte '[... 96 valori ...]
-;   rom-array 'colors' Byte '[... 96 valori ...]
+;   'pattern rom-array Byte [... 96 valori ...]
+;   'colors rom-array Byte [... 96 valori ...]
 ;   plasma-band 192 'pattern' 'colors' phase
+; Il kernel legge le tabelle dalla label <nome>_table che
+; il compilatore emette per la dichiarazione rom-array.
 ; X e' la fase (0..63): avanza di 1 a ogni riga, quindi le
 ; onde sono diagonali, e la logica la sposta di 1 a ogni
 ; frame in VBLANK. La meta' destra legge pattern e colori
@@ -831,27 +762,25 @@ score-digits-table 'vcsdigits' '[
      poke ENAM0 0 !< poke ENAM1 0 !<
      poke CTRLPF 0 !<
      asm [
-       "JSR {pattern}_table"
-       "JSR {colors}_table"
        "LDA &{phase}"
        "AND #63"
        "TAX"
        "LDY #{height}"
        "vcs_plasma_loop@:"
        "STA $02"
-       "LDA {colors}_table+1,X"
+       "LDA {colors}_table,X"
        "STA $09"
        "EOR #128"
        "STA $08"
-       "LDA {pattern}_table+1,X"
+       "LDA {pattern}_table,X"
        "STA $0D"
        "STA $0E"
        "STA $0F"
-       "LDA {pattern}_table+33,X"
+       "LDA {pattern}_table+32,X"
        "STA $0D"
        "STA $0E"
        "STA $0F"
-       "LDA {colors}_table+33,X"
+       "LDA {colors}_table+32,X"
        "STA $09"
        "EOR #128"
        "STA $08"

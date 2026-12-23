@@ -148,3 +148,19 @@
 'zero-array :['arr array Bool 'n arr # 'i 0 while i < n [change arr i false inc i]]
 'zero-array :['arr array Long 'n arr # 'i 0 while i < n [change arr i 0 !l inc i]]
 'zero-array :['arr array String 'n arr # 'i 0 while i < n [change arr i "" inc i]]
+
+; FORVAL: foreach without the index binder. The body is quoted,
+; like loop, because the macro splices it into the expansion:
+;   forval arr 'v' '[print v]
+; expands to
+;   foreach arr '_' 'v' [print v]
+; v is defined by the foreach, scoped to the body, and is a copy
+; of each element (a character string for string iterables).
+; The iterable is a variable name (array or string): a Word
+; parameter binds the name itself, so the expansion refers to
+; the variable, not to its compile-time value. A string literal
+; cannot be distinguished from a string variable by signature,
+; so forval takes variables only; use foreach for literals.
+'forval :['arr Word any 'v Word any 'body array Word any
+  '[ [foreach {arr} '_' '{v}' [{body}] ]]
+]

@@ -12,7 +12,7 @@ include "lib/vcs.cazz"
 
 ; Densita' del playfield: onda triangolare 0..254..0,
 ; un byte per fase, scritto in PF0/PF1/PF2 sinistri e destri.
-rom-array 'pattern' Byte '[
+'pattern rom-array Byte [
   0 0 0 0 128 128 128 128
   192 192 192 192 224 224 224 224
   240 240 240 240 248 248 248 248
@@ -29,7 +29,7 @@ rom-array 'pattern' Byte '[
 
 ; Colori di sfondo: hue che gira, luminosita' che respira.
 ; Il playfield prende la hue opposta, a sinistra e a destra.
-rom-array 'colors' Byte '[
+'colors rom-array Byte [
   6 10 30 22 42 46 54 58
   78 70 90 94 102 106 126 118
   138 142 150 154 174 166 186 190

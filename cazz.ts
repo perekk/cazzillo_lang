@@ -651,7 +651,7 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "number" | "string" | "word_type" |
     "byte" | "bool" | "long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
-    "array" | "array_type" | "at" | "change" | "include" | "return" | "asm" |
+    "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
     "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
 type InstructionPosition = "prefix" | "infix" | "postfix";
@@ -675,9 +675,27 @@ type Target = "c64" | "vcs" | "freebsd" | "sim";
 function is6502Target(target: Target): boolean { return target === "c64" || target === "vcs"; }
 type UserType = ["usertype", string];
 type ArrayType = ["array", ValueType];
+// A rom-array is a read-only byte table living in the program
+// image (ROM on the VCS, the .prg image on the C64), with its
+// address and length known at compile time. At runtime it has
+// the same address+length pair shape as an array, so at,
+// foreach/forval, length and print read it exactly like one;
+// the distinct type is what lets change (and only change)
+// refuse it, and lets the VCS subset admit it while heap
+// arrays stay banned there. Declared as an expression:
+//   'colori rom-array Byte [14 46 72 98]
+// and written as a type where a parameter or field wants one:
+//   'tab rom-array Byte
+type RomArrayType = ["romarray", ValueType];
 type AddressType = ["addr", ValueType];
 type WordType = ["word", ValueType | "any"];
-type ValueType = "number" | "byte" | "long" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | AddressType | WordType;
+type ValueType = "number" | "byte" | "long" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType;
+function isRomArrayType(t: ValueType | undefined): t is RomArrayType {
+    return Array.isArray(t) && t[0] === "romarray";
+}
+function isArrayLikeType(t: ValueType | undefined): t is ArrayType | RomArrayType {
+    return Array.isArray(t) && (t[0] === "array" || t[0] === "romarray");
+}
 type Location = { row: number, col: number, filename: string };
 // Word metadata (macro metadata design, step 1): provenance of a
 // Word value travelling through compile-time macro execution.
@@ -977,7 +995,7 @@ function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfs
         default: {
             if (t[0] === "addr") {
                 return ADDR_SIZE[target]; // usertype is alwaya an address
-            } else if (t[0] === "array") {
+            } else if (t[0] === "array" || t[0] === "romarray") {
                 return ARRAY_SIZE;
             } else if (t[0] === "word") {
                 return STRING_SIZE;
@@ -1066,11 +1084,120 @@ function humanReadableType(t: ValueType | undefined): string {
                 exit();
             }
             if (t[0] === "array") return "Array of " + humanReadableType(t[1]);
+            if (t[0] === "romarray") return "ROM array of " + humanReadableType(t[1]);
             if (t[0] === "addr") return "Address of " + humanReadableType(t[1]);
             if (t[0] === "word") return t[1] === "any" ? "Word of any type" : "Word of type " + humanReadableType(t[1]);
             return t[1];
     }
 
+}
+
+// Rom-array tables registered for emission in the program
+// image, keyed by the rom-array token that declared them.
+// The label is derived from the variable the table is
+// assigned to ('pattern rom-array Byte [...] emits the label
+// pattern_table), so a scanline kernel written in asm can
+// read the table with absolute,X addressing exactly as it
+// read the old naked BYTE tables; a table not assigned to a
+// plain variable, or whose name is already taken by another
+// table, gets a ROMARRAY_n / suffixed label instead. The
+// registry is reset per compilation (resetCompilerState).
+type RomArrayTable = { label: string, bytes: number[] };
+let romArrayTables = new Map<Token, RomArrayTable>();
+let romArrayLabelIndex = 0;
+
+// The byte values of a rom-array token, validated: element
+// type Byte only for now, at least one value, every value a
+// numeric literal in 0..255 (a trailing !< cast is allowed
+// and means the same). Anything else is a compile error at
+// the offending token, never a silent truncation.
+function romArrayBytes(token: Token): number[] {
+    if (token.childs.length !== 2) {
+        logError(token.loc, `rom-array expects an element type and a value block: rom-array Byte [14 46 72]`);
+        exit();
+    }
+    const typeToken = token.childs[0];
+    if (typeToken.type !== "byte") {
+        logError(typeToken.loc, `rom-array: only Byte elements are supported, not '${typeToken.sourceTxt}'`);
+        exit();
+    }
+    const block = token.childs[1];
+    if (block.type !== "array_block" && block.type !== "word_block" && block.type !== "block") {
+        logError(block.loc, `rom-array expects its values in a block: rom-array Byte [14 46 72]`);
+        exit();
+    }
+    if (block.childs.length === 0) {
+        logError(block.loc, `rom-array: at least one value`);
+        exit();
+    }
+    const bytes: number[] = [];
+    for (let i = 0; i < block.childs.length; i++) {
+        const element = block.childs[i];
+        // The value block is data (word_block), so a cast
+        // after a literal is a separate token, not a child.
+        if (element.type === "cast_byte" && element.childs.length === 0
+            && bytes.length > 0) continue;
+        const literal = element.type === "cast_byte" && element.childs.length === 1
+            ? element.childs[0] : element;
+        if (literal.type !== "literal"
+            || !/^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(literal.txt)) {
+            logError(element.loc, `rom-array: values must be numeric literals 0..255, not '${element.sourceTxt}'`);
+            exit();
+        }
+        const value = parseLiteralBigInt(literal.txt);
+        if (value < 0n || value > 255n) {
+            logError(element.loc, `rom-array: value ${literal.txt} out of range 0..255`);
+            exit();
+        }
+        bytes.push(Number(value));
+    }
+    return bytes;
+}
+
+function romArrayTableFor(token: Token): RomArrayTable {
+    const existing = romArrayTables.get(token);
+    if (existing !== undefined) return existing;
+    const bytes = romArrayBytes(token);
+    const parent = token.parent;
+    const assignedName = parent !== undefined
+        && (parent.type === "lit_word" || parent.type === "set_word")
+        && /^[A-Za-z_][A-Za-z0-9_]*$/.test(parent.txt)
+        ? parent.txt : undefined;
+    let label = assignedName !== undefined
+        ? `${assignedName}_table` : `ROMARRAY_${romArrayLabelIndex++}`;
+    const taken = new Set([...romArrayTables.values()].map(t => t.label));
+    if (taken.has(label)) {
+        let suffix = 2;
+        while (taken.has(`${label}_${suffix}`)) suffix++;
+        label = `${label}_${suffix}`;
+    }
+    const table = { label, bytes };
+    romArrayTables.set(token, table);
+    return table;
+}
+
+// The registered tables as data in the program image: BYTE
+// rows after the string table on the 6502 targets, db rows
+// in .data on FreeBSD. Emitted once per table however many
+// times the declaring expression compiles (duplicated
+// function bodies share the one table).
+function romArrayTablesAsm(target: Target): Assembly {
+    const lines: Assembly = [];
+    for (const table of romArrayTables.values()) {
+        lines.push(`; rom-array table, ${table.bytes.length} byte(s), read-only`);
+        if (is6502Target(target)) {
+            lines.push(`${table.label}:`);
+            for (let i = 0; i < table.bytes.length; i += 32) {
+                lines.push(`    BYTE ${table.bytes.slice(i, i + 32).join(",")}`);
+            }
+        } else {
+            for (let i = 0; i < table.bytes.length; i += 32) {
+                const chunk = table.bytes.slice(i, i + 32).join(",");
+                lines.push(i === 0 ? `${table.label} db ${chunk}` : `    db ${chunk}`);
+            }
+        }
+    }
+    return lines;
 }
 
 function prettyPrintFunctionSignature(token: Token): string {
@@ -1809,7 +1936,7 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
     let elementType: ValueType;
     if (iterableType === "string") {
         elementType = "string";
-    } else if (typeof iterableType !== "string" && iterableType[0] === "array") {
+    } else if (isArrayLikeType(iterableType)) {
         elementType = iterableType[1];
     } else {
         logError(iterable.loc, `foreach iterable '${iterable.txt}' should be an array or a string, it's a ${humanReadableType(iterableType)}`);
@@ -1847,10 +1974,12 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
         startedName: `__foreach_started_${site}`,
     };
 
-    const syntheticDef = (type: ValueType, defToken: Token, global: boolean): VarDefinitionValue => ({
+    const syntheticDef = (type: ValueType, defToken: Token, global: boolean,
+        simOnly = false): VarDefinitionValue => ({
         type: "value",
         priority: 15,
         reference: [],
+        simOnly,
         global,
         token: defToken,
         internalType: type,
@@ -1865,14 +1994,33 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
     // them) and the prog codegen uses for the DS label of global
     // slots.
     const outerGlobal = outerContext.parent === undefined;
-    const hiddenDef = (name: string, type: ValueType) => {
+    // A foreach over a rom-array compiles to the lean scan
+    // in compileForeachRom, which needs only the hidden
+    // index in RAM: cursor/end/started are simulator state
+    // there, and claiming absolute slots for them would
+    // exhaust the VCS 128-byte RAM on their own. A body
+    // containing return keeps the classic scan (the lean
+    // non-static form snapshots the pair on the hardware
+    // stack, which a return would unbalance), so it keeps
+    // the hidden slots too.
+    const bodyHasReturn = (t: Token): boolean =>
+        t.type === "return"
+        || (t.type !== "ref_block" && t.type !== "word_block"
+            && t.childs.some(bodyHasReturn));
+    const leanRom = isRomArrayType(iterableType) && !bodyHasReturn(body);
+    const hiddenDef = (name: string, type: ValueType, simOnly = false) => {
         const defToken: Token = { ...token, txt: name, sourceTxt: name, childs: [] };
-        outerContext.varsDefinition[name] = syntheticDef(type, defToken, outerGlobal);
+        outerContext.varsDefinition[name] = syntheticDef(type, defToken, outerGlobal, simOnly);
     };
-    hiddenDef(info.cursorName, "addr");
-    hiddenDef(info.endName, "addr");
-    hiddenDef(info.hiddenIndexName, "number");
-    hiddenDef(info.startedName, "bool");
+    hiddenDef(info.cursorName, "addr", leanRom);
+    hiddenDef(info.endName, "addr", leanRom);
+    // On the VCS even the hidden index claims no RAM slot:
+    // the scan state lives on the hardware stack instead
+    // (see compileForeachRom). Other targets keep the index
+    // in RAM, where slots are not scarce.
+    hiddenDef(info.hiddenIndexName, "number",
+        leanRom && compileTarget === "vcs");
+    hiddenDef(info.startedName, "bool", leanRom);
 
     // Binder definitions in the body context. The def token is a
     // synthetic lit_word living in the body context, so declaring
@@ -2059,7 +2207,7 @@ function simSetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offs
             logError(simEnv.pc!.loc, `'${simEnv.pc!.txt}' cannot set word which address is on TOS since its type is '${humanReadableType(varType)}'`);
             exit();
         default:
-            if (varType[0] === "array") {
+            if (isArrayLikeType(varType)) {
                 const value = stackPop(simEnv);
                 const lenght = stackPop(simEnv);
                 const address = stackPop(simEnv) + offset;
@@ -2183,7 +2331,7 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
                 console.log(`cannot compile set word for type ${varType}`);
                 exit();
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return getAddress.concat([
                         `LDY #${offset}`,
                         `JSR POP16`,
@@ -2256,7 +2404,7 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
             case "void":
                 return [];
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return [
                         "pop rbx", // array add
                         "pop rcx", // array len
@@ -2306,7 +2454,7 @@ function simGetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offs
             logError(simEnv.pc!.loc, `'${simEnv.pc!.txt}' cannot get word which address is on TOS since its type is '${humanReadableType(varType)}'`);
             exit();
         default:
-            if (varType[0] === "array") {
+            if (isArrayLikeType(varType)) {
                 const address = stackPop(simEnv) + offset;
                 simEnv.dataStack.push(readNumberFromHeap(simEnv, address + 8));
                 simEnv.dataStack.push(readNumberFromHeap(simEnv, address));
@@ -2389,7 +2537,7 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
             case "void":
                 return [];
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return [
                         "JSR POP16",
                         "LDA STACKACCESS",
@@ -2481,7 +2629,7 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
             case "void":
                 return [];
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return [
                         "pop rax",
                         `mov rbx, [rax + ${offset + 8}]`,
@@ -2563,7 +2711,7 @@ function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: 
             case "void":
                 return [];
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return [
                         `JSR POP16`,
                         `LDA STACKACCESS`,
@@ -2643,7 +2791,7 @@ function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: 
             case "void":
                 return [];
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return [
                         "pop rax",
                         `mov [${asmVarName}], rax`,
@@ -2741,7 +2889,7 @@ function simSetWordGlobal(simEnv: SimEnvironment, varType: ValueType, varName: s
         case "void":
             return;
         default:
-            if (varType[0] === "array") {
+            if (isArrayLikeType(varType)) {
                 if (simEnv.vars[varName] === undefined) {
                     simEnv.vars[varName] = storeNumberOnHeap(simEnv, stackPop(simEnv), undefined);
                     storeNumberOnHeap(simEnv, stackPop(simEnv), undefined);
@@ -2817,7 +2965,7 @@ function getAsmForSetWordLocal(varType: ValueType, offset: number, target: Targe
             case "void":
                 return [];
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return popAndOffsetStack.concat([
                         "LDA STACKACCESS",
                         `STA ${finalAddress + 0},X`,
@@ -2880,7 +3028,7 @@ function getAsmForSetWordLocal(varType: ValueType, offset: number, target: Targe
             case "void":
                 return [];
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return [
                         "pop rbx",
                         "mov rax, [ctx_stack_rsp]",
@@ -3068,7 +3216,7 @@ function simSetWordLocal(simEnv: SimEnvironment, varType: ValueType, indexInStac
         case "void":
             return;
         default:
-            if (varType[0] === "array") {
+            if (isArrayLikeType(varType)) {
                 const address = stackPop(simEnv);
                 const lenght = stackPop(simEnv);
                 simEnv.ctxStack[indexInStack] = address;
@@ -3170,7 +3318,7 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
                 logError(token.loc, `cannot compile asm to retrieve value for '${token.txt}' of '${humanReadableType(varType)}' type`);
                 exit();
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return [
                         `LDA ${asmVarName} + 2`,
                         `STA STACKACCESS`,
@@ -3243,7 +3391,7 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
                 logError(token.loc, `cannot compile asm to retrieve value for '${token.txt}' of '${humanReadableType(varType)}' type`);
                 exit();
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return [
                         `mov rax, [${asmVarName} + 8]`,
                         `push rax`,
@@ -3361,7 +3509,7 @@ function simGetWordGlobal(simEnv: SimEnvironment, token: Token, varType: ValueTy
             logError(token.loc, `cannot sim retrieve value for '${token.txt}' of '${humanReadableType(varType)}' type`);
             exit();
         default:
-            if (varType[0] === "array") {
+            if (isArrayLikeType(varType)) {
                 const addr = simEnv.vars[varName];
                 if (addr === undefined) {
                     logError(token.loc, `'${token.txt}' vars is undefined`);
@@ -3453,7 +3601,7 @@ function getAsmForGetWordLocal(varType: ValueType, offset: number, isFunction: b
             case "void":
                 return [];
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return asmOffset.concat([
                         `LDA ${finalAddress + 2},X`,
                         "STA STACKACCESS",
@@ -3531,7 +3679,7 @@ function getAsmForGetWordLocal(varType: ValueType, offset: number, isFunction: b
             case "void":
                 return [];
             default:
-                if (varType[0] === "array") {
+                if (isArrayLikeType(varType)) {
                     return [
                         "mov rax, [ctx_stack_rsp]",
                         `add rax, ${offset}`,
@@ -3639,7 +3787,7 @@ function simGetWordLocal(simEnv: SimEnvironment, token: Token, varType: ValueTyp
             exit();
 
         default:
-            if (varType[0] === "array") {
+            if (isArrayLikeType(varType)) {
                 const address = simEnv.ctxStack.at(indexInStack);
                 if (address === undefined) {
                     logError(token.loc, `'${token.txt}' ${varType} address in the context stack at position ${indexInStack} is undefined`);
@@ -3717,7 +3865,7 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
             logError(token.loc, `'${token.txt}' vars is undefined`);
             exit();
         }
-        if (varType === "string" || (varType instanceof Array && (varType[0] === "word" || varType[0] === "array"))) {
+        if (varType === "string" || (varType instanceof Array && (varType[0] === "word" || isArrayLikeType(varType)))) {
             pair = [readNumberFromHeap(simEnv, addr), readNumberFromHeap(simEnv, addr + 8)];
         } else {
             scalar = readNumberFromHeap(simEnv, addr);
@@ -3725,7 +3873,7 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
     } else {
         const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
         const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
-        if (varType === "string" || (varType instanceof Array && (varType[0] === "word" || varType[0] === "array"))) {
+        if (varType === "string" || (varType instanceof Array && (varType[0] === "word" || isArrayLikeType(varType)))) {
             const address = simEnv.ctxStack.at(addressInStack);
             const length = simEnv.ctxStack.at(addressInStack - 1);
             if (address === undefined || length === undefined) {
@@ -3767,7 +3915,7 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
             : [{ start: 0, end: text.length, metadata }];
         return { text, metadata: { ...metadata, segments }, segments };
     }
-    if (varType instanceof Array && varType[0] === "array") {
+    if (varType instanceof Array && isArrayLikeType(varType)) {
         const elemType = varType[1];
         if (elemType !== "string" && !(elemType instanceof Array && elemType[0] === "word")) {
             return plain("[ARRAY...]");
@@ -3963,7 +4111,7 @@ function materializeTemplateToken(simEnv: SimEnvironment, token: Token, context:
         // (inc {var}, foreach {arr}); a multi-token Word
         // value spliced this way regroups as before.
         const isWordOrArray = varType instanceof Array
-            && varType[0] === "array" && varType[1] instanceof Array && varType[1][0] === "word";
+            && isArrayLikeType(varType) && varType[1] instanceof Array && varType[1][0] === "word";
         if (isWordOrArray) {
             const groupId = ++macroGroupIndex;
             const segments = joined.segments.map(seg => ({
@@ -4270,7 +4418,7 @@ type PrintRep =
     | { kind: "record", addr: number };
 
 function simPrintRepFromStack(simEnv: SimEnvironment, type: ValueType): PrintRep {
-    if (type === "string" || (type instanceof Array && (type[0] === "array" || type[0] === "word"))) {
+    if (type === "string" || (type instanceof Array && (isArrayLikeType(type) || type[0] === "word"))) {
         const addr = stackPop(simEnv);
         const len = stackPop(simEnv);
         return { kind: "pair", addr, len };
@@ -4282,7 +4430,7 @@ function simPrintRepFromStack(simEnv: SimEnvironment, type: ValueType): PrintRep
 }
 
 function simPrintRepFromSlot(simEnv: SimEnvironment, type: ValueType, slot: number): PrintRep {
-    if (type === "string" || (type instanceof Array && (type[0] === "array" || type[0] === "word"))) {
+    if (type === "string" || (type instanceof Array && (isArrayLikeType(type) || type[0] === "word"))) {
         return {
             kind: "pair",
             addr: readNumberFromHeap(simEnv, slot),
@@ -4297,7 +4445,7 @@ function simPrintRepFromSlot(simEnv: SimEnvironment, type: ValueType, slot: numb
 
 function printIsComposite(type: ValueType): boolean {
     return type instanceof Array && (type[0] === "usertype"
-        || (type[0] === "array" && printIsComposite(type[1])));
+        || (isArrayLikeType(type) && printIsComposite(type[1])));
 }
 
 // Static print descriptors, generated only for composite
@@ -4331,7 +4479,7 @@ function printTypeKey(context: Context, type: ValueType): string {
         return loc === undefined ? `struct(${type[1]})`
             : `struct(${type[1]}@${loc.filename}:${loc.row}:${loc.col})`;
     }
-    if (type[0] === "array") return `array(${printTypeKey(context, type[1])})`;
+    if (isArrayLikeType(type)) return `array(${printTypeKey(context, type[1])})`;
     if (type[0] === "word") return `word(${String(type[1])})`;
     return `addr(${printTypeKey(context, type[1])})`;
 }
@@ -4345,7 +4493,7 @@ function printKindOf(type: ValueType): number {
         case "string": return 4;
         case "addr": return 7;
         default:
-            if (type[0] === "array") return 5;
+            if (isArrayLikeType(type)) return 5;
             if (type[0] === "usertype") return 6;
             if (type[0] === "word") return 8;
             return 7;
@@ -4380,7 +4528,7 @@ function printDescriptorFor(context: Context, type: ValueType, target: Target): 
     printDescriptorByKey.set(key, entry);
     printDescriptors.push(entry);
     const kind = printKindOf(type);
-    if (type instanceof Array && type[0] === "array") {
+    if (isArrayLikeType(type)) {
         const elemType = type[1];
         const elemDesc = printDescriptorFor(context, elemType, target);
         const elemSize = sizeOfValueType(context, elemType, target, true, 1);
@@ -4437,7 +4585,7 @@ function simFormatPrintValue(
     if (type === "string" || (type instanceof Array && type[0] === "word")) {
         return rep.kind === "pair" ? readStringFromHeap(simEnv, rep.addr, rep.len) : "";
     }
-    if (type instanceof Array && type[0] === "array") {
+    if (isArrayLikeType(type)) {
         if (rep.kind !== "pair") return "[]";
         const elemType = type[1];
         const elemSize = sizeOfValueType(context, elemType, "sim", true, 1) * 8;
@@ -4537,7 +4685,7 @@ function getAsmAddressOfLiteral(context: Context, type: ValueType, target: Targe
                         "INX",
                         "STX SP16",
                     ];
-                } else if (type?.[0] === "array") {
+                } else if (isArrayLikeType(type)) {
                     return [
                         "LDX SP16",
                         "LDA STACKBASE + 1,X",
@@ -8058,7 +8206,7 @@ function createVocabulary(): Vocabulary {
             ins: (token) => {
                 assertChildNumber(token, 1);
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (valueType === "record" || valueType === "void" || (valueType instanceof Array && (valueType[0] === "array" || valueType[0] === "addr" || valueType[0] === "usertype"))) {
+                if (valueType === "record" || valueType === "void" || (valueType instanceof Array && (isArrayLikeType(valueType) || valueType[0] === "addr" || valueType[0] === "usertype"))) {
                     logError(token.loc, `'${token.txt}' type is '${humanReadableType(valueType)}', cannot covert to a string`);
                     exit();
                 }
@@ -8478,7 +8626,7 @@ function createVocabulary(): Vocabulary {
                     logError(token.childs[0].loc, `the return type of '${token.childs[0].txt}' is ${humanReadableType(token.childs[0].out)} but it should be a struct type or a string`);
                     exit();
                 }
-                if (childReturnType === "string" || childReturnType[0] === "array" || childReturnType[0] === "word") {
+                if (childReturnType === "string" || isArrayLikeType(childReturnType) || childReturnType[0] === "word") {
                     const addr = stackPop(simEnv);
                     stackPop(simEnv); // get rif of the len
                     simEnv.dataStack.push(addr);
@@ -8667,7 +8815,7 @@ function createVocabulary(): Vocabulary {
             ins: (token) => {
                 assertChildNumber(token, 1);
                 const childType = getReturnTypeOfAWord(token.childs[0]);
-                if (!(childType === "string" || childType?.[0] === "word" || (childType instanceof Array && childType[0] === "array"))) {
+                if (!(childType === "string" || childType?.[0] === "word" || isArrayLikeType(childType))) {
                     logError(token.loc, `'${token.txt}' length expects a string or an array`);
                     exit();
                 }
@@ -8773,6 +8921,7 @@ function createVocabulary(): Vocabulary {
                     const staticData: string[] = [];
                     if (zpRegistersEnabled) {
                         for (const entry of zpStaticArrays) {
+                            if (entry.rom) continue;
                             if (entry.initBytes !== undefined
                                 && entry.initLabel !== undefined) {
                                 staticInit.push(`${entry.initLabel}:`);
@@ -8853,7 +9002,8 @@ function createVocabulary(): Vocabulary {
                         "WORD RESET",
                     ] : [];
                     return lib.concat(nakedBodiesAsm(token, target))
-                        .concat(literalStrings).concat(staticInit)
+                        .concat(literalStrings).concat(romArrayTablesAsm(target))
+                        .concat(staticInit)
                         .concat(printDescriptorAsm())
                         .concat(bss).concat(vectors);
                 }
@@ -9196,6 +9346,7 @@ function createVocabulary(): Vocabulary {
                     // hello	db	'Hello, World!', 0Ah
                     // Print descriptors for composite types
                     // actually printed; empty when none are.
+                    literalStrings.push(...romArrayTablesAsm(target));
                     literalStrings.push(...printDescriptorAsm());
 
                     const vars = ["section .bss"];
@@ -9622,7 +9773,7 @@ function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
                 }
-                if (typeof structChild.out === "string" || structChild.out[0] === "array" || structChild.out[0] === "addr" || structChild.out[0] === "word") {
+                if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
                 }
@@ -9659,7 +9810,7 @@ function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
                 }
-                if (typeof structChild.out === "string" || structChild.out[0] === "array" || structChild.out[0] === "addr" || structChild.out[0] === "word") {
+                if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
                 }
@@ -9737,7 +9888,7 @@ function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
                 }
-                if (typeof structChild.out === "string" || structChild.out[0] === "array" || structChild.out[0] === "addr" || structChild.out[0] === "word") {
+                if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
                 }
@@ -9792,7 +9943,7 @@ function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
                 }
-                if (typeof structChild.out === "string" || structChild.out[0] === "array" || structChild.out[0] === "addr" || structChild.out[0] === "word") {
+                if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
                 }
@@ -9849,7 +10000,7 @@ function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
                 }
-                if (typeof structChild.out === "string" || structChild.out[0] === "array" || structChild.out[0] === "addr" || structChild.out[0] === "word") {
+                if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
                 }
@@ -9940,7 +10091,7 @@ function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
                 }
-                if (typeof structChild.out === "string" || structChild.out[0] === "array" || structChild.out[0] === "addr" || structChild.out[0] === "word") {
+                if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
                 }
@@ -10507,6 +10658,120 @@ function createVocabulary(): Vocabulary {
             },
             sim: () => { }
         },
+        "rom_array": {
+            txt: "rom-array",
+            expectedArity: 2,
+            expectedArityOut: 1,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 15,
+            userFunction: false,
+            ins: token => {
+                romArrayBytes(token);
+                return ["byte", ["array", ["word", "any"]]];
+            },
+            out: token => {
+                romArrayBytes(token);
+                return ["romarray", "byte"];
+            },
+            preprocessTokens: (sequence, vocabulary) => {
+                // rom-array Byte [values]: the value block is
+                // data, not code, so it becomes a word_block:
+                // literals keep their written form (decimal,
+                // hex, binary, an optional !< cast) and no
+                // element typecheck runs over them. Without a
+                // value block the form is a type
+                // (rom_array_type), as in a parameter
+                // 'tab rom-array Byte.
+                const next = sequence[1];
+                if (next === undefined || !isTypeToken(next)) {
+                    logError(sequence[0].loc, `rom-array expects an element type and a value block: rom-array Byte [14 46 72]`);
+                    exit();
+                }
+                const values = sequence[2];
+                if (values === undefined
+                    || (values.type !== "block" && values.type !== "array_block"
+                        && values.type !== "word_block")) {
+                    sequence[0].type = "rom_array_type";
+                    addInstrData(sequence[0], vocabulary);
+                    return;
+                }
+                values.type = "word_block";
+                addInstrData(values, vocabulary);
+            },
+            generateChildPreludeAsm: () => undefined,
+            simPreludeChild: () => false,
+            generateAsm: (token, target) => {
+                const table = romArrayTableFor(token);
+                if (is6502Target(target)) {
+                    return [
+                        `; rom-array ${table.label}: push length, then table address`,
+                        `LDA #<${table.bytes.length}`,
+                        "STA STACKACCESS",
+                        `LDA #>${table.bytes.length}`,
+                        "STA STACKACCESS + 1",
+                        "JSR PUSH16",
+                        `LDA #<${table.label}`,
+                        "STA STACKACCESS",
+                        `LDA #>${table.label}`,
+                        "STA STACKACCESS + 1",
+                        "JSR PUSH16",
+                    ];
+                }
+                if (target === "freebsd") {
+                    return [
+                        `; rom-array ${table.label}: push length, then table address`,
+                        `push ${table.bytes.length}`,
+                        `mov rax, ${table.label}`,
+                        "push rax",
+                    ];
+                }
+                console.log(`target system '${target}' unknown`);
+                exit();
+            },
+            sim: (simEnv, token) => {
+                // The simulator materialises the table on its
+                // heap, like an array literal: same values,
+                // same length, read through the same pair.
+                // change still refuses it by type.
+                const bytes = romArrayBytes(token);
+                const address = simEnv.heapTop;
+                ensureSimMemory(simEnv, address + bytes.length * 8);
+                bytes.forEach((byte, i) => {
+                    storeNumberOnHeap(simEnv, byte, address + i * 8);
+                });
+                simEnv.heapTop = address + bytes.length * 8;
+                simEnv.dataStack.push(bytes.length);
+                simEnv.dataStack.push(address);
+            }
+        },
+        "rom_array_type": {
+            txt: "",
+            expectedArity: 1,
+            expectedArityOut: 1,
+            grabFromStack: true,
+            position: "prefix",
+            priority: 15,
+            userFunction: false,
+            ins: token => {
+                assertChildNumber(token, 1);
+                if (token.childs[0].type !== "byte") {
+                    logError(token.childs[0].loc, `rom-array: only Byte elements are supported, not '${token.childs[0].sourceTxt}'`);
+                    exit();
+                }
+                return ["byte"];
+            },
+            out: token => {
+                assertChildNumber(token, 1);
+                if (token.childs[0].type !== "byte") {
+                    logError(token.childs[0].loc, `rom-array: only Byte elements are supported, not '${token.childs[0].sourceTxt}'`);
+                    exit();
+                }
+                return ["romarray", "byte"];
+            },
+            generateAsm: () => ["; DO NOTHING"],
+            sim: () => { }
+        },
         "change": {
             txt: "change",
             expectedArity: 3,
@@ -10518,6 +10783,10 @@ function createVocabulary(): Vocabulary {
             ins: token => {
                 assertChildNumber(token, 3);
                 const arrayType = getReturnTypeOfAWord(token.childs[0]);
+                if (isRomArrayType(arrayType)) {
+                    logError(token.childs[0].loc, `'${token.childs[0].txt}' is a ROM array and cannot be changed`);
+                    exit();
+                }
                 if (typeof arrayType === "string" || arrayType[0] !== "array") {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array, it's a ${humanReadableType(arrayType)}`);
                     exit();
@@ -10534,6 +10803,10 @@ function createVocabulary(): Vocabulary {
                 if (n === 2) {
                     assertChildNumber(token, 3);
                     const arrayType = getReturnTypeOfAWord(token.childs[0]);
+                    if (isRomArrayType(arrayType)) {
+                        logError(token.childs[0].loc, `'${token.childs[0].txt}' is a ROM array and cannot be changed`);
+                        exit();
+                    }
                     if (typeof arrayType === "string" || arrayType[0] !== "array") {
                         logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array, it's a ${humanReadableType(arrayType)}`);
                         exit();
@@ -10580,6 +10853,10 @@ function createVocabulary(): Vocabulary {
                 if (n === 2) {
                     assertChildNumber(token, 3);
                     const arrayType = getReturnTypeOfAWord(token.childs[0]);
+                    if (isRomArrayType(arrayType)) {
+                        logError(token.childs[0].loc, `'${token.childs[0].txt}' is a ROM array and cannot be changed`);
+                        exit();
+                    }
                     if (typeof arrayType === "string" || arrayType[0] !== "array") {
                         logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array, it's a ${humanReadableType(arrayType)}`);
                         exit();
@@ -10600,6 +10877,10 @@ function createVocabulary(): Vocabulary {
             generateAsm: (token, target) => {
                 assertChildNumber(token, 3);
                 const arrayType = getReturnTypeOfAWord(token.childs[0]);
+                if (isRomArrayType(arrayType)) {
+                    logError(token.childs[0].loc, `'${token.childs[0].txt}' is a ROM array and cannot be changed`);
+                    exit();
+                }
                 if (typeof arrayType === "string" || arrayType[0] !== "array") {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array, it's a ${humanReadableType(arrayType)}`);
                     exit();
@@ -10609,6 +10890,10 @@ function createVocabulary(): Vocabulary {
             sim: (simEnv, token) => {
                 assertChildNumber(token, 3);
                 const arrayType = getReturnTypeOfAWord(token.childs[0]);
+                if (isRomArrayType(arrayType)) {
+                    logError(token.childs[0].loc, `'${token.childs[0].txt}' is a ROM array and cannot be changed`);
+                    exit();
+                }
                 if (typeof arrayType === "string" || arrayType[0] !== "array") {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array, it's a ${humanReadableType(arrayType)}`);
                     exit();
@@ -10627,7 +10912,7 @@ function createVocabulary(): Vocabulary {
             ins: token => {
                 assertChildNumber(token, 2);
                 const childType = getReturnTypeOfAWord(token.childs[0]);
-                if (!(childType === "string" || childType?.[0] === "word" || (childType instanceof Array && childType[0] === "array"))) {
+                if (!(childType === "string" || childType?.[0] === "word" || isArrayLikeType(childType))) {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array or string, it's a ${humanReadableType(childType)}`);
                     exit();
                 }
@@ -10641,7 +10926,7 @@ function createVocabulary(): Vocabulary {
             out: token => {
                 assertChildNumber(token, 2);
                 const arrayType = getReturnTypeOfAWord(token.childs[0]);
-                if (!(arrayType === "string" || (arrayType instanceof Array && (arrayType[0] === "array" || arrayType[0] === "word")))) {
+                if (!(arrayType === "string" || isArrayLikeType(arrayType) || (arrayType instanceof Array && arrayType[0] === "word"))) {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array or string, it's a ${humanReadableType(arrayType)}`);
                     exit();
                 }
@@ -10650,11 +10935,11 @@ function createVocabulary(): Vocabulary {
             sim: (simEnv, token) => {
                 assertChildNumber(token, 2);
                 const childType = getReturnTypeOfAWord(token.childs[0]);
-                if (!(childType === "string" || (childType instanceof Array && (childType[0] === "array" || childType[0] === "word")))) {
+                if (!(childType === "string" || isArrayLikeType(childType) || (childType instanceof Array && childType[0] === "word"))) {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array or string or word, it's a ${humanReadableType(childType)}`);
                     exit();
                 }
-                if (childType instanceof Array && childType[0] === "array") {
+                if (isArrayLikeType(childType)) {
                     const sizeOfElement = sizeOfValueType(token.context!, childType[1], "sim", true, 1) * 8;
                     const index = stackPop(simEnv);
                     const address = stackPop(simEnv);
@@ -10689,12 +10974,12 @@ function createVocabulary(): Vocabulary {
             generateAsm: (token, target) => {
                 assertChildNumber(token, 2);
                 const childType = getReturnTypeOfAWord(token.childs[0]);
-                if (!(childType === "string" || (childType instanceof Array && (childType[0] === "array" || childType[0] === "word")))) {
+                if (!(childType === "string" || isArrayLikeType(childType) || (childType instanceof Array && childType[0] === "word"))) {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' should be an array or string or word, it's a ${humanReadableType(childType)}`);
                     exit();
                 }
 
-                if (childType instanceof Array && childType[0] === "array") {
+                if (isArrayLikeType(childType)) {
                     const sizeOfElement = sizeOfValueType(token.context!, childType[1], target, true, 1);
                     if (is6502Target(target)) {
                         return [
@@ -11860,6 +12145,7 @@ function typeToStrType(type: ValueType): string {
             }
             if (type[0] === "usertype") return type[1];
             if (type[0] === "array") return "array " + typeToStrType(type[1]);
+            if (type[0] === "romarray") return "rom-array " + typeToStrType(type[1]);
             if (type[0] === "word") {
                 return type[1] === "any" ? "Word any" : "Word " + typeToStrType(type[1]);
             }
@@ -11884,6 +12170,9 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
     if (type[0] === "array") {
         const arrayType = typeToStrType(type[1]);
         return `'${varName} array 0 ${arrayType}`;
+    }
+    if (type[0] === "romarray") {
+        return `'${varName} rom-array ${typeToStrType(type[1])} [0]`;
     }
     if (type[0] === "word") {
         const auxDef = "'$$ " + typeToStrType(type);
@@ -14226,10 +14515,10 @@ function areTypesEqual(signatureType: ValueType, actualParameter: ValueType): bo
     }
     if (actualParameter[0] === "word") return false; // to make tsc happy
 
-    if (signatureType[0] === "array") {
+    if (signatureType[0] === "array" || signatureType[0] === "romarray") {
         return areTypesEqual(signatureType[1], actualParameter[1]);
     }
-    if (actualParameter[0] === "array") return false; // to make tsc happy
+    if (actualParameter[0] === "array" || actualParameter[0] === "romarray") return false; // to make tsc happy
 
     if (signatureType[0] === "addr") {
         return areTypesEqual(signatureType[1], actualParameter[1]);
@@ -16492,6 +16781,13 @@ function checkForUnusedCode(ast: Token) {
                 // Naked definitions stay: nakedBodiesAsm
                 // decides liveness from the generated code.
                 if (nakedDefinitionOf(child) !== undefined) continue;
+                // A rom-array declaration is a data asset,
+                // like a naked table: a kernel may read the
+                // emitted <name>_table label from asm with
+                // no Cazzillo word referencing the variable
+                // (the plasma band does exactly that), so
+                // the declaration is a root.
+                if (child.childs[0]?.type === "rom_array") continue;
                 const def = getWordDefinition(child.context, child.txt);
                 if (def === undefined) {
                     logError(child.loc, `cannot find the definition of word '${child.txt}'`);
@@ -16565,6 +16861,9 @@ function checkForUnusedCode(ast: Token) {
                         // Hidden foreach scan state: no source word
                         // references it, but the loop needs the slots.
                         if (def.token.type === "foreach") return true;
+                        // Rom-array declarations are roots
+                        // (see removeUnusedWord).
+                        if (def.token.childs[0]?.type === "rom_array") return true;
                         return (def.token.childs.length === 1 && def.token.childs[0].grabFromStack) || def.reference.length > 0
                     }
                 })
@@ -17020,7 +17319,7 @@ function zpArrayVariable(ast: Token): { address: number, elementSize: number, de
     const varDef = getWordDefinition(ast.context, ast.txt);
     if (varDef === undefined || varDef.type !== "value") return undefined;
     const internalType = varDef.internalType;
-    if (typeof internalType === "string" || internalType[0] !== "array") return undefined;
+    if (!isArrayLikeType(internalType)) return undefined;
     const elementType = internalType[1];
     if (elementType !== "number" && elementType !== "byte" && elementType !== "long") return undefined;
     const redirect = zpInlineRedirectFor(ast);
@@ -17074,7 +17373,7 @@ function zpPairArrayVariable(ast: Token):
 // only transport. In registers a pair occupies two consecutive
 // virtual registers, address in R<reg>, length in R<reg+1>.
 function zpIsPairType(t: ValueType | undefined): boolean {
-    return t === "string" || (Array.isArray(t) && t[0] === "array");
+    return t === "string" || isArrayLikeType(t);
 }
 
 function zpPairVariable(ast: Token): { address: number } | undefined {
@@ -17821,7 +18120,7 @@ function zpValueDef(ast: Token): VarDefinitionValue | undefined {
 }
 
 function zpIsByteArrayDef(def: VarDefinitionValue): boolean {
-    return Array.isArray(def.internalType) && def.internalType[0] === "array"
+    return isArrayLikeType(def.internalType)
         && def.internalType[1] === "byte";
 }
 
@@ -18169,7 +18468,9 @@ function analyzeZpByteRanges(ast: Token) {
                 }
                 if (zpIsPairType(def.internalType)) {
                     let length: number | undefined;
-                    if (child.type === "array" && child.childs.length === 1
+                    if (child.type === "rom_array") {
+                        length = romArrayBytes(child).length;
+                    } else if (child.type === "array" && child.childs.length === 1
                         && child.childs[0].type === "array_block") {
                         length = child.childs[0].childs.length;
                     } else if (child.type === "literal" && child.out === "string") {
@@ -18223,7 +18524,12 @@ function analyzeZpByteRanges(ast: Token) {
                     }
                 } else if (zpIsByteArrayDef(def)) {
                     seed(zpByteArrayElemMax, def.token);
-                    if (child.type === "array" && child.childs.length === 1
+                    if (child.type === "rom_array") {
+                        events.push({
+                            map: zpByteArrayElemMax, key: def.token,
+                            constant: Math.max(...romArrayBytes(child)),
+                        });
+                    } else if (child.type === "array" && child.childs.length === 1
                         && child.childs[0].type === "array_block") {
                         for (const element of child.childs[0].childs) {
                             events.push({ map: zpByteArrayElemMax, key: def.token, expr: element });
@@ -18515,6 +18821,12 @@ type ZpStaticArray = {
     defToken: Token, name: string, slotAddress: number,
     label: string, initLabel?: string,
     length: number, elementSize: number, initBytes?: number[],
+    // A rom-array entry: the label is the read-only table in
+    // the program image itself, so there is no writable
+    // region to initialise and no DS storage; the assignment
+    // only stores label+length into the pair slot. Accesses
+    // take the same absolute,Y forms as a static array.
+    rom?: boolean,
 };
 let zpStaticArrays: ZpStaticArray[] = [];
 let zpStaticByAssignment = new Map<Token, ZpStaticArray>();
@@ -18529,7 +18841,7 @@ function analyzeZpStaticArrays(ast: Token) {
     type Candidate = {
         def: VarDefinitionValue, name: string,
         assignments: Token[], length?: number,
-        initBytes?: number[], ok: boolean,
+        initBytes?: number[], romLabel?: string, ok: boolean,
     };
     const candidates = new Map<Token, Candidate>();
     const candidateFor = (def: VarDefinitionValue, name: string): Candidate => {
@@ -18541,8 +18853,7 @@ function analyzeZpStaticArrays(ast: Token) {
         return candidate;
     };
     const isArrayDef = (def: VarDefinitionValue | undefined): def is VarDefinitionValue =>
-        def !== undefined && Array.isArray(def.internalType)
-        && def.internalType[0] === "array"
+        def !== undefined && isArrayLikeType(def.internalType)
         && (def.internalType[1] === "byte" || def.internalType[1] === "number");
     const scan = (token: Token) => {
         if (token.type === "word_block" || token.simBody) return;
@@ -18556,7 +18867,12 @@ function analyzeZpStaticArrays(ast: Token) {
                 const child = zpUnwrapExpr(token.childs[0]);
                 let length: number | undefined;
                 let initBytes: number[] | undefined;
-                if (child.type === "array" && child.childs.length === 2) {
+                if (child.type === "rom_array") {
+                    const table = romArrayTableFor(child);
+                    length = table.bytes.length;
+                    initBytes = table.bytes;
+                    candidate.romLabel = table.label;
+                } else if (child.type === "array" && child.childs.length === 2) {
                     const size = zpConstantLiteral(child.childs[0]);
                     const elementType = getReturnTypeOfAWord(child.childs[1]);
                     if (size !== undefined && size > 0
@@ -18623,19 +18939,21 @@ function analyzeZpStaticArrays(ast: Token) {
             || candidate.assignments.length === 0) continue;
         const elementSize = candidate.def.internalType[1] === "number" ? 2 : 1;
         const bytes = candidate.length * elementSize;
-        if (total + bytes > ZP_STATIC_MAX_TOTAL) continue;
-        total += bytes;
+        const rom = candidate.romLabel !== undefined;
+        if (!rom && total + bytes > ZP_STATIC_MAX_TOTAL) continue;
+        if (!rom) total += bytes;
         const index = zpStaticArrays.length;
         const entry: ZpStaticArray = {
             defToken: candidate.def.token,
             name: candidate.name,
             slotAddress: candidate.def.address,
-            label: `ZPSTATIC_${index}`,
-            initLabel: candidate.initBytes !== undefined
+            label: candidate.romLabel ?? `ZPSTATIC_${index}`,
+            initLabel: !rom && candidate.initBytes !== undefined
                 ? `ZPSTATIC_INIT_${index}` : undefined,
             length: candidate.length,
             elementSize,
             initBytes: candidate.initBytes,
+            rom,
         };
         zpStaticArrays.push(entry);
         zpStaticByDef.set(entry.defToken, entry);
@@ -21134,6 +21452,11 @@ function zpPairExprRegistersNeeded(ast: Token): number | undefined {
         const base = zpStructExprRegistersNeeded(ast.childs[0]);
         return base === undefined ? undefined : Math.max(2, base);
     }
+    if (ast.type === "rom_array") {
+        // Rom-array: the pair is the table label and its
+        // compile-time length, two immediates.
+        return 2;
+    }
     if (ast.type === "array" && ast.childs.length === 1
         && ast.childs[0].type === "array_block"
         && Array.isArray(ast.out) && ast.out[0] === "array") {
@@ -22569,6 +22892,20 @@ function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
             "INY", "LDA (TOS),Y", `STA R${reg}+1`,
             "INY", "LDA (TOS),Y", `STA R${reg + 1}`,
             "INY", "LDA (TOS),Y", `STA R${reg + 1}+1`,
+        ];
+    }
+    if (ast.type === "rom_array") {
+        const table = romArrayTableFor(ast);
+        return [
+            `; zp: load rom-array ${table.label} pair into R${reg}/R${reg + 1}`,
+            `LDA #<${table.label}`,
+            `STA R${reg}`,
+            `LDA #>${table.label}`,
+            `STA R${reg}+1`,
+            `LDA #<${table.bytes.length}`,
+            `STA R${reg + 1}`,
+            `LDA #>${table.bytes.length}`,
+            `STA R${reg + 1}+1`,
         ];
     }
     if (ast.type === "array" && ast.childs.length === 1
@@ -26685,6 +27022,21 @@ function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.childs.length !== 1) return undefined;
     const staticArray = zpStaticByAssignment.get(ast);
+    if (staticArray !== undefined && staticArray.rom) {
+        // Rom-array assignment: the table already lives in
+        // the program image; only the pair slot is written.
+        return [
+            `; zp-registers: rom-array ${staticArray.name} at ${staticArray.label}, ${staticArray.length} byte(s) in the program image, no RAM table`,
+            `LDA #<${staticArray.label}`,
+            `STA ${staticArray.slotAddress}`,
+            `LDA #>${staticArray.label}`,
+            `STA ${staticArray.slotAddress + 1}`,
+            `LDA #<${staticArray.length}`,
+            `STA ${staticArray.slotAddress + 2}`,
+            `LDA #>${staticArray.length}`,
+            `STA ${staticArray.slotAddress + 3}`,
+        ];
+    }
     if (staticArray !== undefined) {
         // Static storage: (re)initialise the fixed region --
         // copy from the ROM init image for a literal, zero-fill
@@ -33406,6 +33758,306 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
     return ret;
 }
 
+// Lean foreach over a rom-array: the table address and
+// length are compile-time facts when the variable is a
+// static rom-array (the usual declaration), so the scan is
+// an index in RAM and absolute,X reads of the table, with
+// no cursor/end slots -- on the VCS those slots alone would
+// exhaust the absolute area. A rom-array that escaped (alias,
+// parameter, print) snapshots its pair on the hardware
+// stack instead, preserving the snapshot semantics: the
+// scan reads the table the variable held at entry even if
+// the body reassigns it. A body containing return never
+// reaches here (preprocessForeach keeps the classic scan
+// for it, hidden slots included).
+function compileForeachRom(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
+    const info = ast.foreachInfo!;
+    if (!isRomArrayType(info.iterableType)) return undefined;
+    const body = ast.childs[3];
+    const bodyHasReturn = (t: Token): boolean =>
+        t.type === "return"
+        || (t.type !== "ref_block" && t.type !== "word_block"
+            && t.childs.some(bodyHasReturn));
+    if (bodyHasReturn(body)) return undefined;
+    const iterable = ast.childs[0];
+    const varDef = getWordDefinition(iterable.context, iterable.txt);
+    if (varDef === undefined || varDef.type !== "value" || varDef.address < 0) {
+        return undefined;
+    }
+    const slot = varDef.address;
+    const hiddenIndexDef = foreachHiddenDef(ast, info.hiddenIndexName);
+    if (hiddenIndexDef.simOnly) {
+        return compileForeachRomStack(vocabulary, ast, target);
+    }
+    const hiddenIndex = hiddenIndexDef.address;
+    const indexDef = foreachBinderDef(ast, info.indexName);
+    const valueDef = foreachBinderDef(ast, info.valueName);
+    const staticEntry = zpRegistersEnabled
+        ? zpStaticByDef.get(varDef.token) : undefined;
+    const id = foreachLabelIndex++;
+    const start = `foreach_rom_start_${id}`;
+    const endLabel = `foreach_rom_end_${id}`;
+    const ret: Assembly = [
+        `; foreach ${iterable.sourceTxt} ${info.indexName ?? "_"} ${info.valueName}: rom-array scan, index in RAM only`,
+        "LDA #0",
+        `STA ${hiddenIndex}`,
+        `STA ${hiddenIndex + 1}`,
+    ];
+    if (staticEntry === undefined || !staticEntry.rom) {
+        // Snapshot length then address on the hardware stack
+        // (address low on top): [addrLo addrHi lenLo lenHi].
+        ret.push(
+            `LDA ${slot + 3}`, "PHA",
+            `LDA ${slot + 2}`, "PHA",
+            `LDA ${slot + 1}`, "PHA",
+            `LDA ${slot}`, "PHA",
+        );
+    }
+    ret.push(`${start}:`);
+    if (staticEntry !== undefined && staticEntry.rom) {
+        // Index < length, both compile-time bounded. The
+        // end jump goes through a trampoline: the body can
+        // be far larger than a branch reach.
+        ret.push(
+            `LDA ${hiddenIndex + 1}`,
+            `CMP #>${staticEntry.length}`,
+            `BCC foreach_rom_body_${id}`,
+            `BNE foreach_rom_done_${id}`,
+            `LDA ${hiddenIndex}`,
+            `CMP #<${staticEntry.length}`,
+            `BCS foreach_rom_done_${id}`,
+            `JMP foreach_rom_body_${id}`,
+            `foreach_rom_done_${id}:`,
+            `JMP ${endLabel}`,
+            `foreach_rom_body_${id}:`,
+        );
+    } else {
+        ret.push(
+            "TSX",
+            `LDA ${hiddenIndex + 1}`,
+            "CMP $0104,X",
+            `BCC foreach_rom_body_${id}`,
+            `BNE foreach_rom_done_${id}`,
+            `LDA ${hiddenIndex}`,
+            "CMP $0103,X",
+            `BCS foreach_rom_done_${id}`,
+            `JMP foreach_rom_body_${id}`,
+            `foreach_rom_done_${id}:`,
+            `JMP ${endLabel}`,
+            `foreach_rom_body_${id}:`,
+        );
+    }
+    if (indexDef !== undefined) {
+        ret.push(
+            `LDA ${hiddenIndex}`,
+            `STA ${indexDef.address}`,
+            `LDA ${hiddenIndex + 1}`,
+            `STA ${indexDef.address + 1}`,
+        );
+    }
+    if (valueDef !== undefined) {
+        if (staticEntry !== undefined && staticEntry.rom
+            && staticEntry.length <= 256) {
+            ret.push(
+                `LDX ${hiddenIndex}`,
+                `LDA ${staticEntry.label},X`,
+                `STA ${valueDef.address}`,
+            );
+        } else if (staticEntry !== undefined && staticEntry.rom) {
+            ret.push(
+                "CLC",
+                `LDA #<${staticEntry.label}`,
+                `ADC ${hiddenIndex}`,
+                "STA TOS",
+                `LDA #>${staticEntry.label}`,
+                `ADC ${hiddenIndex + 1}`,
+                "STA TOS+1",
+                "LDY #0",
+                "LDA (TOS),Y",
+                `STA ${valueDef.address}`,
+            );
+        } else {
+            ret.push(
+                "TSX",
+                "CLC",
+                "LDA $0101,X",
+                `ADC ${hiddenIndex}`,
+                "STA TOS",
+                "LDA $0102,X",
+                `ADC ${hiddenIndex + 1}`,
+                "STA TOS+1",
+                "LDY #0",
+                "LDA (TOS),Y",
+                `STA ${valueDef.address}`,
+            );
+        }
+    }
+    ret.push(...compile(vocabulary, body, target));
+    const advanceDone = `foreach_rom_advance_${id}`;
+    ret.push(
+        `INC ${hiddenIndex}`,
+        `BNE ${advanceDone}`,
+        `INC ${hiddenIndex + 1}`,
+        `${advanceDone}:`,
+        `JMP ${start}`,
+        `${endLabel}:`,
+    );
+    if (staticEntry === undefined || !staticEntry.rom) {
+        ret.push("PLA", "PLA", "PLA", "PLA");
+    }
+    return ret;
+}
+
+// VCS form of the rom-array scan: even the hidden index
+// claims no RAM slot, because the absolute area is 16 bytes
+// and a game already spends most of it on its state. The
+// scan state lives on the hardware stack instead --
+// remaining count on top, then the snapshot address and
+// length for a rom-array that escaped -- and the index
+// binder is derived as length - remaining each iteration.
+// The body must keep the hardware stack balanced, which
+// compiled code does; a body containing return never
+// reaches here (preprocessForeach keeps the classic scan).
+function compileForeachRomStack(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
+    const info = ast.foreachInfo!;
+    const body = ast.childs[3];
+    const iterable = ast.childs[0];
+    const varDef = getWordDefinition(iterable.context, iterable.txt);
+    if (varDef === undefined || varDef.type !== "value" || varDef.address < 0) {
+        return undefined;
+    }
+    const slot = varDef.address;
+    const indexDef = foreachBinderDef(ast, info.indexName);
+    const valueDef = foreachBinderDef(ast, info.valueName);
+    const staticEntry = zpRegistersEnabled
+        ? zpStaticByDef.get(varDef.token) : undefined;
+    const isStatic = staticEntry !== undefined && staticEntry.rom;
+    const id = foreachLabelIndex++;
+    const start = `foreach_rom_start_${id}`;
+    const bodyLabel = `foreach_rom_body_${id}`;
+    const endLabel = `foreach_rom_end_${id}`;
+    const ret: Assembly = [
+        `; foreach ${iterable.sourceTxt} ${info.indexName ?? "_"} ${info.valueName}: rom-array scan, state on the hardware stack`,
+    ];
+    if (isStatic) {
+        // Push remaining = length (high, then low on top).
+        ret.push(
+            `LDA #>${staticEntry.length}`, "PHA",
+            `LDA #<${staticEntry.length}`, "PHA",
+        );
+    } else {
+        // Push length, address, remaining = length: stack
+        // top is remaining low, then remaining high, address
+        // low/high, length low/high.
+        ret.push(
+            `LDA ${slot + 3}`, "PHA",
+            `LDA ${slot + 2}`, "PHA",
+            `LDA ${slot + 1}`, "PHA",
+            `LDA ${slot}`, "PHA",
+            `LDA ${slot + 3}`, "PHA",
+            `LDA ${slot + 2}`, "PHA",
+        );
+    }
+    ret.push(
+        `${start}:`,
+        "TSX",
+        "LDA $0101,X",
+        "ORA $0102,X",
+        `BNE ${bodyLabel}`,
+        `JMP ${endLabel}`,
+        `${bodyLabel}:`,
+    );
+    // Index = length - remaining, into NOS (and the binder).
+    if (isStatic) {
+        ret.push(
+            "TSX",
+            "SEC",
+            `LDA #<${staticEntry.length}`,
+            "SBC $0101,X",
+            "STA NOS",
+            `LDA #>${staticEntry.length}`,
+            "SBC $0102,X",
+            "STA NOS+1",
+        );
+    } else {
+        ret.push(
+            "TSX",
+            "SEC",
+            "LDA $0105,X",
+            "SBC $0101,X",
+            "STA NOS",
+            "LDA $0106,X",
+            "SBC $0102,X",
+            "STA NOS+1",
+        );
+    }
+    if (indexDef !== undefined) {
+        ret.push(
+            "LDA NOS",
+            `STA ${indexDef.address}`,
+            "LDA NOS+1",
+            `STA ${indexDef.address + 1}`,
+        );
+    }
+    if (valueDef !== undefined) {
+        if (isStatic && staticEntry.length <= 256) {
+            ret.push(
+                "LDX NOS",
+                `LDA ${staticEntry.label},X`,
+                `STA ${valueDef.address}`,
+            );
+        } else if (isStatic) {
+            ret.push(
+                "CLC",
+                `LDA #<${staticEntry.label}`,
+                "ADC NOS",
+                "STA TOS",
+                `LDA #>${staticEntry.label}`,
+                "ADC NOS+1",
+                "STA TOS+1",
+                "LDY #0",
+                "LDA (TOS),Y",
+                `STA ${valueDef.address}`,
+            );
+        } else {
+            ret.push(
+                "TSX",
+                "LDA $0103,X",
+                "STA TOS",
+                "LDA $0104,X",
+                "STA TOS+1",
+                "LDY #0",
+                "LDA (TOS),Y",
+                `STA ${valueDef.address}`,
+            );
+        }
+    }
+    ret.push(...compile(vocabulary, body, target));
+    // Advance: address++ (escaped form), remaining--.
+    if (!isStatic) {
+        ret.push(
+            "TSX",
+            `INC $0103,X`,
+            `BNE foreach_rom_advance_${id}`,
+            `INC $0104,X`,
+            `foreach_rom_advance_${id}:`,
+        );
+    }
+    ret.push(
+        "TSX",
+        "LDA $0101,X",
+        `BNE foreach_rom_decrement_${id}`,
+        "DEC $0102,X",
+        `foreach_rom_decrement_${id}:`,
+        "DEC $0101,X",
+        `JMP ${start}`,
+        `${endLabel}:`,
+        "PLA", "PLA",
+    );
+    if (!isStatic) ret.push("PLA", "PLA", "PLA", "PLA");
+    return ret;
+}
+
 function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (!is6502Target(target)) {
         logError(ast.loc, `foreach is not implemented for target '${target}' yet`);
@@ -33416,6 +34068,8 @@ function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Ass
         logError(ast.loc, `foreach was not preprocessed, compiler error`);
         exit();
     }
+    const rom = compileForeachRom(vocabulary, ast, target);
+    if (rom !== undefined) return rom;
     if (zpRegistersEnabled) {
         const fast = compileForeachZpFast(vocabulary, ast, target);
         if (fast !== undefined) return fast;
@@ -35395,10 +36049,12 @@ let vocabulary: Vocabulary;
 const WORD_ADDRESSING_SCHEME: "STACK" | "FIXED" = "FIXED";
 
 // VCS subset (declared): Byte/Number/Bool scalars, functions,
-// if/while/either, poke/peek, naked asm, compile-time macros.
-// No heap: Long, arrays, structs/records, runtime strings,
-// print/emit and foreach over heap data are compile errors
-// here instead of silent ROM/RAM corruption. Only tokens from
+// if/while/either, poke/peek, naked asm, compile-time macros,
+// and rom-array byte tables (read-only, in the ROM image, so
+// at/foreach/forval over them need no heap). No heap: Long,
+// arrays, structs/records, runtime strings, print/emit and
+// foreach over heap data are compile errors here instead of
+// silent ROM/RAM corruption. Only tokens from
 // the entry file are judged: lib/core.cazz defines print and
 // zero-array overloads that stay harmless while unused (DCE),
 // and banner's string argument is consumed at compile time.
@@ -35408,7 +36064,7 @@ function checkVcsSubset(ast: Token, entryFilename: string): void {
         "cast_long": "Long", "struct": "struct", "new": "struct construction",
         "record": "struct construction", "array": "arrays", "array_type": "arrays",
         "string": "runtime strings", "str_join": "string join",
-        "foreach": "foreach", "arrow": "struct fields", "set_arrow": "struct fields",
+        "arrow": "struct fields", "set_arrow": "struct fields",
     };
     const bannedWords: Record<string, string> = {
         "print": "print/prin", "prin": "print/prin",
@@ -35417,14 +36073,25 @@ function checkVcsSubset(ast: Token, entryFilename: string): void {
     };
     const visit = (token: Token, inQuote = false) => {
         const type = token.out ?? token.internalValueType;
-        const badType = type === "long" ? "Long"
+        // A word_block is quoted data (a macro capture, or
+        // the value block of a rom-array declaration), not
+        // a heap array, whatever its array-of-word type.
+        const badType = token.type === "word_block" ? undefined
+            : type === "long" ? "Long"
             : Array.isArray(type) && type[0] === "array" ? "arrays"
             : Array.isArray(type) && type[0] === "usertype" ? "structs"
             : undefined;
-        const what = banned[token.type] ?? bannedWords[token.txt] ?? badType;
+        // foreach is admitted over a rom-array (the table is
+        // in ROM, the scan state lives on the hardware stack) and
+        // refused over anything heap-backed.
+        const foreachBad = token.type === "foreach"
+            && !isRomArrayType(token.foreachInfo?.iterableType)
+            ? "foreach over heap data" : undefined;
+        const what = banned[token.type] ?? bannedWords[token.txt] ?? badType
+            ?? foreachBad;
         if (!inQuote && (token.loc.filename === entryFilename
             || token.type === "__prin" || token.type === "emit") && what !== undefined) {
-            logError(token.loc, `VCS subset: ${what} is not available on the VCS target (128-byte RAM, no heap, no print); use Byte/Number/Bool, poke/peek, naked asm and compile-time macros like banner`);
+            logError(token.loc, `VCS subset: ${what} is not available on the VCS target (128-byte RAM, no heap, no print); use Byte/Number/Bool, rom-array tables, poke/peek, naked asm and compile-time macros like banner`);
             exit();
         }
         const quoted = inQuote || token.type === "ref_block"
@@ -35665,6 +36332,8 @@ function resetCompilerState() {
     zpStaticArrays = [];
     zpStaticByAssignment = new Map();
     zpStaticByDef = new Map();
+    romArrayTables = new Map();
+    romArrayLabelIndex = 0;
     zpSeqAbsoluteY = false;
     zpSeqPageY = false;
     zpSeqRemainder = false;
