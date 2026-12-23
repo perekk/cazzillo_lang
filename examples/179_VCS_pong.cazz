@@ -45,47 +45,47 @@ game '[
   playfield-color 14
   player0-color 46
   player1-color 194
-  poke CTRLPF 33 !<
-  poke NUSIZ0 0 !<
-  poke NUSIZ1 0 !<
+  poke CTRLPF 33
+  poke NUSIZ0 0
+  poke NUSIZ1 0
 
   ; racchetta sinistra dal joystick0, clamp nel campo
   ; visibile 133-16 (setup banda contato)
-  if joy0-up and y0 > 1 [y0: y0 - 2 !<]
-  if joy0-down and y0 < 116 [y0: y0 + 2 !<]
+  if joy0-up and y0 > 1 [y0: y0 - 2]
+  if joy0-down and y0 < 116 [y0: y0 + 2]
 
   ; racchetta destra CPU: insegue il centro palla, 1px/frame
   if bally + 2 > y1 + 8 and y1 < 117 [inc y1]
-  if bally + 2 < y1 + 8 and y1 > 0 [y1: y1 - 1 !<]
+  if bally + 2 < y1 + 8 and y1 > 0 [dec y1]
 
   ; palla: dx/dy sono Byte 1 o 255 (-1 modulo 256)
-  ballx: ballx + balldx !<
-  bally: bally + balldy !<
-  if bally = 0 [balldy: 1 !<]
-  if bally = 129 [balldy: 255 !<]
+  ballx: ballx + balldx
+  bally: bally + balldy
+  if bally = 0 [balldy: 1]
+  if bally = 129 [balldy: 255]
 
   ; collisione racchetta sinistra (geometria: ball-player
   ; non ha registro TIA diretto), x racchetta 16 larga 2
   if balldx = 255 and ballx < 20 and ballx > 12
-     and bally + 4 > y0 and bally < y0 + 16 [balldx: 1 !<]
+     and bally + 4 > y0 and bally < y0 + 16 [balldx: 1]
   ; racchetta destra x 136
   if balldx = 1 and ballx > 132 and ballx < 140
-     and bally + 4 > y1 and bally < y1 + 16 [balldx: 255 !<]
+     and bally + 4 > y1 and bally < y1 + 16 [balldx: 255]
 
   ; punto e reset al centro, score modulo 10
   if ballx < 4 [
-    score1: score1 + 1 !<
-    if score1 = 10 [score1: 0 !<]
-    ballx: 78 !<
-    bally: 66 !<
-    balldx: 1 !<
+    inc score1
+    if score1 = 10 [score1: 0]
+    ballx: 78
+    bally: 66
+    balldx: 1
   ]
   if ballx > 152 [
-    score0: score0 + 1 !<
-    if score0 = 10 [score0: 0 !<]
-    ballx: 78 !<
-    bally: 66 !<
-    balldx: 255 !<
+    inc score0
+    if score0 = 10 [score0: 0]
+    ballx: 78
+    bally: 66
+    balldx: 255
   ]
 
   ; collisione TIA ball-playfield letta e azzerata ogni
@@ -95,8 +95,8 @@ game '[
   clear-collisions
 
   ; posizionamento orizzontale in VBLANK
-  position-player0 16 !<
-  position-player1 136 !<
+  position-player0 16
+  position-player1 136
   position-ball ballx
   apply-position
 ] '[

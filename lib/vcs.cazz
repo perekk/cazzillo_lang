@@ -109,7 +109,7 @@ def 'T1024T' 663
 'wsync-i 0 !<
 'wsync-lines :['n Number
   '[ wsync-i: 0
-     while wsync-i < {n} [poke WSYNC 0 !< inc wsync-i] ]
+     while wsync-i < {n} [poke WSYNC 0 inc wsync-i] ]
 ]
 
 ; ----------------------------------------------------------------
@@ -150,7 +150,7 @@ def 'T1024T' 663
 'collision-player0-playfield :[ '[ [[peek CXP0FB] band 128] = 128 ] ]
 'collision-player1-playfield :[ '[ [[peek CXP1FB] band 128] = 128 ] ]
 'collision-players :[ '[ [[peek CXPPMM] band 128] = 128 ] ]
-'clear-collisions :[ '[poke CXCLR 0 !<] ]
+'clear-collisions :[ '[poke CXCLR 0] ]
 
 ; Colori con nome chiaro, invece di poke ai registri TIA:
 ;   bg-color 200
@@ -297,10 +297,10 @@ def 'T1024T' 663
   ]]
 ]
 'apply-position :[
-  '[ poke WSYNC 0 !<
-     poke HMOVE 0 !<
+  '[ poke WSYNC 0
+     poke HMOVE 0
      wsync-lines 1
-     poke HMCLR 0 !< ]
+     poke HMCLR 0 ]
 ]
 
 ; Helper compile-time per le macro asset/bande. Girano nel
@@ -1265,25 +1265,25 @@ score-digits-table 'vcsdigits' '[
     inc i
   ]
   either total = 192 [] [error 'vcs' "game: kernel bands must sum to 192 visible scanlines"]
-  '[ poke VBLANK 2 !<
-     poke CTRLPF 1 !<
-     poke PF0 0 !< poke PF1 0 !< poke PF2 0 !<
-     poke GRP0 0 !< poke GRP1 0 !< poke ENABL 0 !< poke ENAM0 0 !< poke ENAM1 0 !<
+  '[ poke VBLANK 2
+     poke CTRLPF 1
+     poke PF0 0 poke PF1 0 poke PF2 0
+     poke GRP0 0 poke GRP1 0 poke ENABL 0 poke ENAM0 0 poke ENAM1 0
      while true [
-       poke VSYNC 2 !<
+       poke VSYNC 2
        wsync-lines 3
-       poke VSYNC 0 !<
-       poke VBLANK 2 !<
-       poke TIM64T 48 !<
+       poke VSYNC 0
+       poke VBLANK 2
+       poke TIM64T 48
        {frame}
        while [peek INTIM] > 0 []
-       poke WSYNC 0 !<
-       poke VBLANK 0 !<
+       poke WSYNC 0
+       poke VBLANK 0
        {kernel}
-       poke VBLANK 2 !<
-       poke TIM64T 30 !<
+       poke VBLANK 2
+       poke TIM64T 30
        while [peek INTIM] > 0 []
-       poke WSYNC 0 !<
+       poke WSYNC 0
      ] ]
 ]
 
@@ -1304,15 +1304,15 @@ score-digits-table 'vcsdigits' '[
               'l0 Number 'l1 Number 'l2 Number
               'r0 Number 'r1 Number 'r2 Number
   '[ while {repeat} < 12 [
-       poke WSYNC 0 !<
-       poke PF0 {l0} !<
-       poke PF1 {l1} !<
-       poke PF2 {l2} !<
+       poke WSYNC 0
+       poke PF0 {l0}
+       poke PF1 {l1}
+       poke PF2 {l2}
        asm ["NOP" "NOP" "NOP" "NOP" "NOP"
             "NOP" "NOP" "NOP" "NOP" "NOP"]
-       poke PF0 {r0} !<
-       poke PF1 {r1} !<
-       poke PF2 {r2} !<
+       poke PF0 {r0}
+       poke PF1 {r1}
+       poke PF2 {r2}
        inc {repeat}
      ]
   ]
@@ -1486,15 +1486,15 @@ score-digits-table 'vcsdigits' '[
     'banner-repeat4 0 !<
     'frame 0 !<
     while true [
-      poke VSYNC 2 !<
+      poke VSYNC 2
       wsync-lines 3
-      poke VSYNC 0 !<
-      poke VBLANK 2 !<
+      poke VSYNC 0
+      poke VBLANK 2
       wsync-lines 37
-      poke VBLANK 0 !<
-      poke CTRLPF 0 !<
+      poke VBLANK 0
+      poke CTRLPF 0
       bg-color 0
-      frame: [frame + 1] !<
+      inc frame
       playfield-color [frame shr 2] band 240 bor 14
       wsync-lines 79
       banner-row banner-repeat0 {b00} {b01} {b02} {b03} {b04} {b05}
@@ -1502,16 +1502,16 @@ score-digits-table 'vcsdigits' '[
       banner-row banner-repeat2 {b20} {b21} {b22} {b23} {b24} {b25}
       banner-row banner-repeat3 {b30} {b31} {b32} {b33} {b34} {b35}
       banner-row banner-repeat4 {b40} {b41} {b42} {b43} {b44} {b45}
-      poke PF0 0 !<
-      poke PF1 0 !<
-      poke PF2 0 !<
+      poke PF0 0
+      poke PF1 0
+      poke PF2 0
       wsync-lines 53
-      poke VBLANK 2 !<
-      banner-repeat0: 0 !<
-      banner-repeat1: 0 !<
-      banner-repeat2: 0 !<
-      banner-repeat3: 0 !<
-      banner-repeat4: 0 !<
+      poke VBLANK 2
+      banner-repeat0: 0
+      banner-repeat1: 0
+      banner-repeat2: 0
+      banner-repeat3: 0
+      banner-repeat4: 0
       wsync-lines 30
     ]
   ]

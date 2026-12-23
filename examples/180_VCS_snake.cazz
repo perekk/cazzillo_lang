@@ -29,22 +29,22 @@ include "lib/vcs.cazz"
 ; Usato all'avvio e dopo la morte (len azzerata).
 'snake-reset :[
   '[
-    score0: 0 !<
-    score1: 4 !<
-    headx: 16 !<
-    heady: 7 !<
-    tailx: 13 !<
-    taily: 7 !<
-    dirtick: 1 !<
-    len: 4 !<
-    headidx: 3 !<
-    applex: 24 !<
-    appley: 7 !<
+    score0: 0
+    score1: 4
+    headx: 16
+    heady: 7
+    tailx: 13
+    taily: 7
+    dirtick: 1
+    len: 4
+    headidx: 3
+    applex: 24
+    appley: 7
     snake-clear-arena
-    dirtick: 13 !<
+    dirtick: 13
     while dirtick < 17 [snake-cell-set dirtick heady inc dirtick]
     snake-history-clear
-    dirtick: 33 !<
+    dirtick: 33
     position-missile1-cell applex
     apply-position
   ]
@@ -53,20 +53,20 @@ include "lib/vcs.cazz"
 ; Nuova mela pseudo-casuale da stato gioco, riposiziona missile.
 'snake-spawn-apple :[
   '[
-    applex: 4 + [[headx + len + score0] band 23] !<
-    appley: [heady + len + score0 + score0] band 15 !<
-    if appley = 15 [appley: 14 !<]
+    applex: 4 + [[headx + len + score0] band 23]
+    appley: [heady + len + score0 + score0] band 15
+    if appley = 15 [appley: 14]
     position-missile1-cell applex
     apply-position
   ]
 ]
 
 ; Posizioni score (player0/1) una volta sola: restano latched.
-dirtick: 16 !<
+dirtick: 16
 position-player0 dirtick
-dirtick: 136 !<
+dirtick: 136
 position-player1 dirtick
-dirtick: 112 !<
+dirtick: 112
 position-missile0 dirtick
 apply-position
 snake-reset
@@ -77,34 +77,34 @@ game '[
   bg-color 132
   player0-color 186
   player1-color 68
-  poke CTRLPF 0 !<
-  poke NUSIZ0 0 !<
-  poke NUSIZ1 32 !<
-  poke ENAM1 0 !<
+  poke CTRLPF 0
+  poke NUSIZ0 0
+  poke NUSIZ1 32
+  poke ENAM1 0
 
   ; direzione dal joystick, mai inversa all'ultima mossa.
   ; SWCHA letto una volta sola (score1 temporaneo, poi
   ; ripristinato a len): quattro peek costavano circa
   ; 200 cicli di VBLANK a frame.
-  score1: [peek SWCHA] !<
-  if [score1 band 16] = 0 and [dirtick band 32] = 32 [dirtick: dirtick band 252 !<]
-  if [score1 band 128] = 0 and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 1 !<]
-  if [score1 band 32] = 0 and [dirtick band 32] = 32 [dirtick: [dirtick band 252] bor 2 !<]
-  if [score1 band 64] = 0 and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 3 !<]
-  score1: len !<
+  score1: [peek SWCHA]
+  if [score1 band 16] = 0 and [dirtick band 32] = 32 [dirtick: dirtick band 252]
+  if [score1 band 128] = 0 and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 1]
+  if [score1 band 32] = 0 and [dirtick band 32] = 32 [dirtick: [dirtick band 252] bor 2]
+  if [score1 band 64] = 0 and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 3]
+  score1: len
 
-  dirtick: dirtick + 4 !<
+  dirtick: dirtick + 4
   if [dirtick band 28] = 28 [
-    dirtick: [dirtick band 227] bor [[dirtick band 3] shl 5] !<
+    dirtick: [dirtick band 227] bor [[dirtick band 3] shl 5]
 
     ; nuova testa
-    if [dirtick band 3] = 0 [heady: heady - 1 !<]
+    if [dirtick band 3] = 0 [dec heady]
     if [dirtick band 3] = 1 [inc headx]
     if [dirtick band 3] = 2 [inc heady]
-    if [dirtick band 3] = 3 [headx: headx - 1 !<]
+    if [dirtick band 3] = 3 [dec headx]
 
     ; muro: colonne 4..27, righe 0..14 (Byte wrap incluso)
-    if headx < 4 or headx > 27 or heady > 14 [len: 0 !<]
+    if headx < 4 or headx > 27 or heady > 14 [len: 0]
 
     if len > 0 [
       ; coda: se non mangia libera la cella e avanza.
@@ -112,24 +112,24 @@ game '[
       ; riusa score1 come temporaneo (ripristinato sotto).
       either headx = applex and heady = appley [] [
         snake-cell-clear tailx taily
-        score1: headidx - len + 1 !<
-        if score1 > 47 [score1: score1 + 48 !<]
+        score1: headidx - len + 1
+        if score1 > 47 [score1: score1 + 48]
         snake-history-dir score1
-        if [peek 163] = 0 [taily: taily - 1 !<]
+        if [peek 163] = 0 [dec taily]
         if [peek 163] = 1 [inc tailx]
         if [peek 163] = 2 [inc taily]
-        if [peek 163] = 3 [tailx: tailx - 1 !<]
+        if [peek 163] = 3 [dec tailx]
       ]
 
       ; collisione con se stesso (dopo aver liberato la coda)
       snake-cell-test headx heady
-      if snake-collided [len: 0 !<]
+      if snake-collided [len: 0]
     ]
 
     if len > 0 [
       snake-cell-set headx heady
       inc headidx
-      if headidx = 48 [headidx: 0 !<]
+      if headidx = 48 [headidx: 0]
       ; storico: scrivi dir nel campo 2 bit di headidx
       snake-history-write headidx dirtick
 
@@ -137,11 +137,11 @@ game '[
       if headx = applex and heady = appley [
         if len < 48 [inc len]
         inc score0
-        if score0 = 10 [score0: 0 !<]
+        if score0 = 10 [score0: 0]
         snake-spawn-apple
       ]
-      score1: len !<
-      while score1 >= 10 [score1: score1 - 10 !<]
+      score1: len
+      while score1 >= 10 [score1: score1 - 10]
     ]
 
     if len = 0 [snake-reset]
@@ -149,9 +149,9 @@ game '[
   ; protocollo mela kernel: $86 = appley-1 (prep
   ; accensione), $89 = appley (prep spegnimento), $87
   ; valore ENAM1 (2 = accesa se appley=0).
-  poke 134 appley - 1 !<
-  poke 137 appley !<
-  either appley = 0 [poke 135 2 !<] [poke 135 0 !<]
+  poke 134 appley - 1
+  poke 137 appley
+  either appley = 0 [poke 135 2] [poke 135 0]
 ] '[
   score-band 24 score0 score1
   border-band 4 14
