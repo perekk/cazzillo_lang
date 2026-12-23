@@ -302,6 +302,16 @@ crc: [crc shr 1] bxor 40961
 print crc band 255
 ```
 
+For a single bit of a `Byte`, core macros name the bit directly:
+`bit0?` .. `bit7?` test it, and `set-bit0` .. `set-bit7`,
+`clear-bit0` .. `clear-bit7` and `toggle-bit0` .. `toggle-bit7`
+update a `Byte` variable in place, like `inc`/`dec`. They expand to
+the hand-written `band`/`bor`/`bxor` with a literal mask, so they
+cost no extra instruction. They are `Byte` only on purpose: on a
+`Number` or `Long` the signature error names the `Byte` parameter,
+because which byte is meant would be hidden; write the explicit
+mask there, or cast with `!<` for the low byte.
+
 `Long` is a fixed unsigned 32-bit integer on every target, wrapping
 modulo 2^32; there are no signed types. A literal is always a `Number`
 by default — a `Long` literal needs the postfix `!l` cast, with no

@@ -164,3 +164,48 @@
 'forval :['arr Word any 'v Word any 'body array Word any
   '[ [foreach {arr} '_' '{v}' [{body}] ]]
 ]
+
+; BIT WORDS, Byte only: bit0? .. bit7? test a bit,
+; set-bit0 .. set-bit7, clear-bit0 .. clear-bit7 and
+; toggle-bit0 .. toggle-bit7 update a Byte variable
+; in place, like inc/dec. Macros over band/bor/bxor
+; with a literal mask, so the generated code is the
+; hand-written AND/ORA/EOR immediate, no call and no
+; extra instruction. Number and Long are deliberately
+; not accepted: a bit word on a wider value would
+; hide which byte is meant, so the signature error
+; names the Byte parameter; write band/bor/bxor with
+; an explicit mask there, or cast with !< to say the
+; low byte is the one intended.
+'bit0? :['x array Word Byte '[ [{x} band 1] > 0 !< ] ]
+'bit1? :['x array Word Byte '[ [{x} band 2] > 0 !< ] ]
+'bit2? :['x array Word Byte '[ [{x} band 4] > 0 !< ] ]
+'bit3? :['x array Word Byte '[ [{x} band 8] > 0 !< ] ]
+'bit4? :['x array Word Byte '[ [{x} band 16] > 0 !< ] ]
+'bit5? :['x array Word Byte '[ [{x} band 32] > 0 !< ] ]
+'bit6? :['x array Word Byte '[ [{x} band 64] > 0 !< ] ]
+'bit7? :['x array Word Byte '[ [{x} band 128] > 0 !< ] ]
+'set-bit0 :['v array Word Byte '[ {v}: {v} bor 1 ] ]
+'set-bit1 :['v array Word Byte '[ {v}: {v} bor 2 ] ]
+'set-bit2 :['v array Word Byte '[ {v}: {v} bor 4 ] ]
+'set-bit3 :['v array Word Byte '[ {v}: {v} bor 8 ] ]
+'set-bit4 :['v array Word Byte '[ {v}: {v} bor 16 ] ]
+'set-bit5 :['v array Word Byte '[ {v}: {v} bor 32 ] ]
+'set-bit6 :['v array Word Byte '[ {v}: {v} bor 64 ] ]
+'set-bit7 :['v array Word Byte '[ {v}: {v} bor 128 ] ]
+'clear-bit0 :['v array Word Byte '[ {v}: {v} band 254 ] ]
+'clear-bit1 :['v array Word Byte '[ {v}: {v} band 253 ] ]
+'clear-bit2 :['v array Word Byte '[ {v}: {v} band 251 ] ]
+'clear-bit3 :['v array Word Byte '[ {v}: {v} band 247 ] ]
+'clear-bit4 :['v array Word Byte '[ {v}: {v} band 239 ] ]
+'clear-bit5 :['v array Word Byte '[ {v}: {v} band 223 ] ]
+'clear-bit6 :['v array Word Byte '[ {v}: {v} band 191 ] ]
+'clear-bit7 :['v array Word Byte '[ {v}: {v} band 127 ] ]
+'toggle-bit0 :['v array Word Byte '[ {v}: {v} bxor 1 ] ]
+'toggle-bit1 :['v array Word Byte '[ {v}: {v} bxor 2 ] ]
+'toggle-bit2 :['v array Word Byte '[ {v}: {v} bxor 4 ] ]
+'toggle-bit3 :['v array Word Byte '[ {v}: {v} bxor 8 ] ]
+'toggle-bit4 :['v array Word Byte '[ {v}: {v} bxor 16 ] ]
+'toggle-bit5 :['v array Word Byte '[ {v}: {v} bxor 32 ] ]
+'toggle-bit6 :['v array Word Byte '[ {v}: {v} bxor 64 ] ]
+'toggle-bit7 :['v array Word Byte '[ {v}: {v} bxor 128 ] ]

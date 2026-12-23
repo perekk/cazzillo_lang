@@ -50,4 +50,22 @@ while i < 9 [
   inc i
 ]
 print crc
+
+; Bit words, Byte only: test, set, clear, toggle.
+; One compact line: the screen is already almost full.
+'flags 165 !<
+prin bit0? flags prin bit1? flags prin bit2? flags prin bit3? flags
+prin bit4? flags prin bit5? flags prin bit6? flags prin bit7? flags
+'bits 0 !<
+set-bit0 bits set-bit1 bits set-bit2 bits set-bit3 bits
+set-bit4 bits set-bit5 bits set-bit6 bits set-bit7 bits
+prin " " prin-values bits
+clear-bit0 bits clear-bit1 bits clear-bit2 bits clear-bit3 bits
+clear-bit4 bits clear-bit5 bits clear-bit6 bits clear-bit7 bits
+prin " " prin-values bits
+toggle-bit0 bits toggle-bit1 bits toggle-bit2 bits toggle-bit3 bits
+toggle-bit4 bits toggle-bit5 bits toggle-bit6 bits toggle-bit7 bits
+prin " " prin-values bits
+toggle-bit7 bits clear-bit6 bits set-bit0 bits
+prin " " print bits
 print "DONE"
