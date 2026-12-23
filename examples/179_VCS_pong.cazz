@@ -37,10 +37,14 @@ playfield 'court' '[
               'y0 Word any 'y1 Word any 'bally Word any
   'rows [vcs-band-height "pong-field-band" height 18] - 3
   '[ asm [
-       "LDA #0"
+       "LDY #0"
+       "LDA {court}_pf0+1,Y"
        "STA $0D"
+       "LDA {court}_pf1+1,Y"
        "STA $0E"
+       "LDA {court}_pf2+1,Y"
        "STA $0F"
+       "LDA #0"
        "STA $1B"
        "STA $1C"
        "STA $1F"
@@ -56,6 +60,12 @@ playfield 'court' '[
        "SBC #0"
        "STA $81"
        "STA $02"
+       "LDA {court}_pf0+1,Y"
+       "STA $0D"
+       "LDA {court}_pf1+1,Y"
+       "STA $0E"
+       "LDA {court}_pf2+1,Y"
+       "STA $0F"
        "LDA &{y1}"
        "STA $84"
        "LDA #<({spr}_table+193)"
