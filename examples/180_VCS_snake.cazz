@@ -73,24 +73,30 @@ snake-reset
 
 game '[
   ; colori: sfondo blu scuro, score0 verde, score1/mela
-  ; rossi. CTRLPF reflect off (asym), missile1 largo 4.
+  ; rossi. Playfield asimmetrico (niente reflect), mela
+  ; missile1 larga 4 e nascosta fuori dalle sue righe
+  ; (la accende il kernel), muro destro missile0 sottile.
   bg-color 132
   player0-color 186
   player1-color 68
-  poke CTRLPF 0
-  poke NUSIZ0 0
-  poke NUSIZ1 32
-  poke ENAM1 0
+  tia-setup '[
+    playfield-reflect false
+    player0-width 1
+    missile0-width 1
+    missile1-width 4
+    missile1-hide
+  ]
 
   ; direzione dal joystick, mai inversa all'ultima mossa.
-  ; SWCHA letto una volta sola (score1 temporaneo, poi
-  ; ripristinato a len): quattro peek costavano circa
-  ; 200 cicli di VBLANK a frame.
-  score1: [peek SWCHA]
-  if [score1 band 16] = 0 and [dirtick band 32] = 32 [dirtick: dirtick band 252]
-  if [score1 band 128] = 0 and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 1]
-  if [score1 band 32] = 0 and [dirtick band 32] = 32 [dirtick: [dirtick band 252] bor 2]
-  if [score1 band 64] = 0 and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 3]
+  ; Letto una volta sola in score1 temporaneo (poi
+  ; ripristinato a len: la RAM e' piena, niente variabile
+  ; joy dedicata): quattro peek costavano circa 200 cicli
+  ; di VBLANK a frame.
+  score1: read-joy0
+  if [joy0-up? score1] and [dirtick band 32] = 32 [dirtick: dirtick band 252]
+  if [joy0-right? score1] and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 1]
+  if [joy0-down? score1] and [dirtick band 32] = 32 [dirtick: [dirtick band 252] bor 2]
+  if [joy0-left? score1] and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 3]
   score1: len
 
   dirtick: dirtick + 4
@@ -128,16 +134,14 @@ game '[
 
     if len > 0 [
       snake-cell-set headx heady
-      inc headidx
-      if headidx = 48 [headidx: 0]
+      inc-wrap headidx 48
       ; storico: scrivi dir nel campo 2 bit di headidx
       snake-history-write headidx dirtick
 
       ; crescita, score e nuova mela
       if headx = applex and heady = appley [
         if len < 48 [inc len]
-        inc score0
-        if score0 = 10 [score0: 0]
+        inc-wrap score0 10
         snake-spawn-apple
       ]
       score1: len

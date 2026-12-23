@@ -36,23 +36,28 @@ playfield 'court' '[
 'bally 66 !<
 'balldx 1 !<
 'balldy 1 !<
+'joy 0 !<
 
 game '[
   ; colori: sfondo nero, campo/ball grigio chiaro,
-  ; racchette/score arancio e verde. CTRLPF reflect +
-  ; ball larga 4 pixel (bit 4-5 = 10).
+  ; racchette/score arancio e verde. Playfield riflesso,
+  ; ball larga 4 pixel, racchette larghezza normale.
   bg-color 0
   playfield-color 14
   player0-color 46
   player1-color 194
-  poke CTRLPF 33
-  poke NUSIZ0 0
-  poke NUSIZ1 0
+  tia-setup '[
+    playfield-reflect true
+    ball-width 4
+    player0-width 1
+    player1-width 1
+  ]
 
-  ; racchetta sinistra dal joystick0, clamp nel campo
-  ; visibile 133-16 (setup banda contato)
-  if joy0-up and y0 > 1 [y0: y0 - 2]
-  if joy0-down and y0 < 116 [y0: y0 + 2]
+  ; racchetta sinistra dal joystick0 (letto una volta),
+  ; clamp nel campo visibile 133-16 (setup banda contato)
+  joy: read-joy0
+  if [joy0-up? joy] and y0 > 1 [y0: y0 - 2]
+  if [joy0-down? joy] and y0 < 116 [y0: y0 + 2]
 
   ; racchetta destra CPU: insegue il centro palla, 1px/frame
   if bally + 2 > y1 + 8 and y1 < 117 [inc y1]
@@ -64,25 +69,23 @@ game '[
   if bally = 0 [balldy: 1]
   if bally = 129 [balldy: 255]
 
-  ; collisione racchetta sinistra (geometria: ball-player
-  ; non ha registro TIA diretto), x racchetta 16 larga 2
-  if balldx = 255 and ballx < 20 and ballx > 12
-     and bally + 4 > y0 and bally < y0 + 16 [balldx: 1]
-  ; racchetta destra x 136
-  if balldx = 1 and ballx > 132 and ballx < 140
-     and bally + 4 > y1 and bally < y1 + 16 [balldx: 255]
+  ; collisione racchette (geometria: ball-player non ha
+  ; registro TIA diretto). Ball 4x4, racchetta sinistra
+  ; x 16, destra x 136, altezza 16; larghezza efficace 4
+  ; invece dei 2 pixel disegnati: margine di 2 pixel che
+  ; rende il rimbalzo meno punitivo sul bordo.
+  if balldx = 255 and overlap ballx bally 4 4 16 y0 4 16 [balldx: 1]
+  if balldx = 1 and overlap ballx bally 4 4 136 y1 4 16 [balldx: 255]
 
   ; punto e reset al centro, score modulo 10
   if ballx < 4 [
-    inc score1
-    if score1 = 10 [score1: 0]
+    inc-wrap score1 10
     ballx: 78
     bally: 66
     balldx: 1
   ]
   if ballx > 152 [
-    inc score0
-    if score0 = 10 [score0: 0]
+    inc-wrap score0 10
     ballx: 78
     bally: 66
     balldx: 255

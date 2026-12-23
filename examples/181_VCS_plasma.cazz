@@ -47,8 +47,7 @@ include "lib/vcs.cazz"
 'phase 0 !<
 
 game '[
-  inc phase
-  if phase = 64 [phase: 0 !<]
+  inc-wrap phase 64
 ] '[
   plasma-band 192 'pattern' 'colors' phase
 ]
