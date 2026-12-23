@@ -58,14 +58,7 @@ export const CATALOG = [
     // compile time to a complete NTSC frame kernel.
     {
         id: "vcs-banner", kind: "demo", title: "Atari VCS - Banner (experimental)",
-        target: "vcs", zpRegisters: true,
-        source: `; Atari VCS banner -- experimental target.
-; Edit the text (up to 10 chars, A-Z 0-9 space - ! .) and Run:
-; the macro renders it into the playfield at compile time.
-include "lib/vcs.cazz"
-
-banner "CAZZILLO"
-`,
+        target: "vcs", zpRegisters: true, file: "178_VCS_hello.cazz",
     },
     {
         id: "vcs-pong", kind: "demo", title: "Atari VCS - Pong (experimental)",
@@ -83,45 +76,69 @@ banner "CAZZILLO"
         id: "vcs-breakout", kind: "demo", title: "Atari VCS - Breakout (experimental)",
         target: "vcs", zpRegisters: true, file: "182_VCS_breakout.cazz",
     },
-    // Rainbow: the same frame shape written by hand. TIA write
-    // registers are zero-page addresses: VSYNC $00, VBLANK $01,
-    // WSYNC $02 (any write waits for the end of the scanline),
-    // COLUPF $08, COLUBK $09, PF0/PF1/PF2 $0D/$0E/$0F. The frame
-    // is the classic NTSC shape: 3 VSYNC lines, 37 VBLANK, 192
-    // visible, 30 overscan. One colour step per visible line
-    // gives the rainbow; the playfield pattern is fixed stripes.
-    // Whether a Cazzillo loop iteration fits a scanline well
-    // enough for Stella to keep perfect sync is not verified
-    // live yet -- the banner demo above is the cycle-exact one.
+    // Rainbow: one hue step per visible scanline. The band
+    // kernel is demo-local asm (a Cazzillo loop iteration is
+    // far longer than the 76 cycles of a scanline, so the
+    // colour writes must be the tight loop below); frame
+    // logic and band contract are the library game form.
     {
         id: "vcs-rainbow", kind: "demo", title: "Atari VCS - Rainbow (experimental)",
         target: "vcs", zpRegisters: true,
         source: `; Atari VCS rainbow -- experimental target.
-; TIA registers: VSYNC $00, VBLANK $01, WSYNC $02,
-; COLUPF $08, COLUBK $09, PF0 $0D, PF1 $0E, PF2 $0F.
+; One hue step per scanline, playfield stripes in the
+; opposite hue, phase advances one step every 12 frames; each hue lasts two scanlines.
 include "lib/vcs.cazz"
 
+'phase 0 !<
 'frame 0 !<
-while true [
-  'line 0
-  poke VSYNC 2 !<                    ; VSYNC on
-  while line < 3 [poke WSYNC 0 !< line: line + 1]
-  poke VSYNC 0 !<                    ; VSYNC off
-  poke VBLANK 2 !<                    ; VBLANK on
-  while line < 40 [poke WSYNC 0 !< line: line + 1]
-  poke PF0 240 !<                 ; PF0 stripes
-  poke PF1 15 !<                  ; PF1
-  poke PF2 240 !<                 ; PF2
-  poke VBLANK 0 !<                    ; VBLANK off, picture starts
-  while line < 232 [
-    bg-color frame + line               ; one hue step per line
-    playfield-color frame + line + 128  ; opposite hue
-    poke WSYNC 0 !<                  ; WSYNC
-    line: line + 1
-  ]
-  poke VBLANK 2 !<                    ; overscan blanking
-  while line < 262 [poke WSYNC 0 !< line: line + 1]
-  frame: [frame + 1] !<
+
+'rainbow-band :['height Number 'phase Word any
+  'rows height - 2
+  '[ asm [
+       "LDA #240"
+       "STA $0D"
+       "LDA #15"
+       "STA $0E"
+       "LDA #240"
+       "STA $0F"
+       "LDA #0"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDA &{phase}"
+       "AND #15"
+       "TAX"
+       "LDY #{rows}"
+       "STA $02"
+       "vcs_rainbow_loop@:"
+       "STA $02"
+       "TXA"
+       "ASL"
+       "ASL"
+       "ASL"
+       "ASL"
+       "ORA #10"
+       "STA $09"
+       "EOR #128"
+       "STA $08"
+       "TYA"
+       "AND #1"
+       "BNE vcs_rainbow_keep@"
+       "INX"
+       "vcs_rainbow_keep@:"
+       "DEY"
+       "BNE vcs_rainbow_loop@"
+       "STA $02"
+     ] ]
+]
+
+game '[
+  inc frame
+  if frame = 12 [frame: 0 inc-wrap phase 16]
+] '[
+  rainbow-band 192 phase
 ]
 `,
     },
