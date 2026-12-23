@@ -109,6 +109,491 @@ def 'T1024T' 663
      while wsync-i < {n} [poke WSYNC 0 !< inc wsync-i] ]
 ]
 
+; ----------------------------------------------------------------
+; Kernel a bande, sprite/playfield dichiarativi, Pong.
+;
+; Filosofia: gli asset sono righe di testo elaborate a compile
+; time dalle macro; a runtime resta solo il kernel scanline.
+; Le tabelle stanno in ROM come BYTE in coda a una naked
+; definition (label = nome asset + _table / _pf0..2, primo BYTE
+; a label+1 dopo RTS). Nessuna modifica al compilatore: solo
+; macro, naked e asm inline di libreria.
+;
+; Budget: 76 cicli/scanline, 192 linee visibili NTSC, logica
+; in VBLANK+overscan con timer RIOT (circa 5000 cicli/frame).
+; RAM scratch: puntatori kernel in TOS/NOS ($80-$83, temporanei
+; compilatore riusati fuori dalle espressioni), wsync-i riusato
+; come temporaneo score. Il resto e' dell'utente;
+; --alloc-report mostra slot/pool dentro i 128 byte.
+
+; Joystick: bit attivi bassi in SWCHA. Player0: su/giu/sx/dx
+; bit 4/5/6/7; player1: bit 0/1/2/3. Fire: INPT4/INPT5 bit7.
+'joy0-up :[ '[ [[peek SWCHA] band 16] = 0 ] ]
+'joy0-down :[ '[ [[peek SWCHA] band 32] = 0 ] ]
+'joy0-left :[ '[ [[peek SWCHA] band 64] = 0 ] ]
+'joy0-right :[ '[ [[peek SWCHA] band 128] = 0 ] ]
+'joy1-up :[ '[ [[peek SWCHA] band 1] = 0 ] ]
+'joy1-down :[ '[ [[peek SWCHA] band 2] = 0 ] ]
+'joy1-left :[ '[ [[peek SWCHA] band 4] = 0 ] ]
+'joy1-right :[ '[ [[peek SWCHA] band 8] = 0 ] ]
+'joy0-fire :[ '[ [[peek INPT4] band 128] = 0 ] ]
+'joy1-fire :[ '[ [[peek INPT5] band 128] = 0 ] ]
+
+; Collisioni TIA (bit7, latch da azzerare con CXCLR).
+; Nota: ball-player non ha un registro diretto (la ball e'
+; playfield-like); per le racchette si usa la geometria,
+; CXBLPF copre ball-playfield.
+'collision-ball-playfield :[ '[ [[peek CXBLPF] band 128] = 128 ] ]
+'collision-player0-playfield :[ '[ [[peek CXP0FB] band 128] = 128 ] ]
+'collision-player1-playfield :[ '[ [[peek CXP1FB] band 128] = 128 ] ]
+'collision-players :[ '[ [[peek CXPPMM] band 128] = 128 ] ]
+'clear-collisions :[ '[poke CXCLR 0 !<] ]
+
+; Posizionamento orizzontale coarse+fine: routine classica
+; WSYNC, loop SBC #15 (5 cicli = 15 color clock), EOR/ASL per
+; il fine offset in HMPx, RESPx. Chiamare position-* per ogni
+; oggetto in VBLANK, poi apply-position una volta: WSYNC +
+; HMOVE applica tutti i fine offset insieme, HMCLR li azzera
+; per il frame dopo. Ogni position-* consuma circa 2 linee.
+'position-player0 :['x Byte
+  '[ asm [
+    "JSR POP16"
+    "LDA STACKACCESS"
+    "STA $02"
+    "SEC"
+    "vcs_pos0_loop@:"
+    "SBC #15"
+    "BCS vcs_pos0_loop@"
+    "EOR #7"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $20"
+    "STA $10"
+  ]]
+]
+'position-player1 :['x Byte
+  '[ asm [
+    "JSR POP16"
+    "LDA STACKACCESS"
+    "STA $02"
+    "SEC"
+    "vcs_pos1_loop@:"
+    "SBC #15"
+    "BCS vcs_pos1_loop@"
+    "EOR #7"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $21"
+    "STA $11"
+  ]]
+]
+'position-ball :['x Byte
+  '[ asm [
+    "JSR POP16"
+    "LDA STACKACCESS"
+    "STA $02"
+    "SEC"
+    "vcs_posbl_loop@:"
+    "SBC #15"
+    "BCS vcs_posbl_loop@"
+    "EOR #7"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $24"
+    "STA $14"
+  ]]
+]
+'apply-position :[
+  '[ poke WSYNC 0 !<
+     poke HMOVE 0 !<
+     wsync-lines 1
+     poke HMCLR 0 !< ]
+]
+
+; Helper compile-time per le macro asset/bande. Girano nel
+; simulatore durante l'espansione: zero ROM, zero RAM.
+'vcs-quote '"'
+'vcs-word-is :['t String 's String
+  'ok 1
+  either t # = s # [
+    'i 0
+    while i < t # [
+      either [banner-asc [t at i]] = [banner-asc [s at i]] [] [ok: 0]
+      inc i
+    ]
+  ] [ok: 0]
+  ok = 1
+]
+'vcs-word-number :['t String
+  'n 0
+  'i 0
+  while i < t # [
+    'c banner-asc [t at i]
+    either [c >= 48] and [c <= 57] [n: n * 10 + c - 48] [error 'vcs' "vcs: band height must be a number literal"]
+    inc i
+  ]
+  n
+]
+; Testo BYTE a blocchi di 32 valori, come righe asm quotate.
+'vcs-byte-lines :['bytes array Number
+  'text ""
+  'i 0
+  while i < bytes # [
+    either [i % 32] = 0 [
+      if i > 0 [text: text . vcs-quote . " "]
+      text: text . vcs-quote . "BYTE "
+    ] [text: text . ","]
+    text: text . [bytes at i !str]
+    inc i
+  ]
+  text . vcs-quote
+]
+; Definizione naked tabella ROM: label, RTS, BYTE...
+'vcs-table-def :['label String 'bytes array Number
+  "'" . label . " :[naked asm [" . vcs-quote . "RTS" . vcs-quote . " "
+    . [vcs-byte-lines bytes] . "]] "
+]
+
+; SPRITE dichiarativo, max 8 pixel larghezza, # e ./spazio:
+;   sprite 'paddle' '[
+;     "##......"
+;     "##......"
+;   ]
+; Genera paddle_table in ROM: 192 zeri, righe sprite, zeri
+; fino a 384 byte. Il padding prima/dopo lascia indicizzare
+; la tabella con la scanline assoluta tramite un puntatore
+; offsetato di -y (kernel classico): fuori dallo sprite si
+; leggono zeri, niente confronti per riga. paddle-height e'
+; una macro costante. La JSR di keepalive all'avvio impedisce
+; alla DCE naked di buttare la tabella (riferita solo da asm).
+'vcs-sprite-text :['name String 'rows array Word any
+  'h rows #
+  if h = 0 [error 'vcs' "sprite: at least one row"]
+  if h > 192 [error 'vcs' "sprite: height over 192 scanlines"]
+  'bytes array 384 Number
+  'i 0
+  while i < 384 [change bytes i 0 inc i]
+  'r 0
+  while r < h [
+    'row [rows at r] !str
+    'off either [banner-asc [row at 0]] = 34 [1] [0]
+    'width row # - off - off
+    if width > 8 [error 'vcs' "sprite: row wider than 8 pixels"]
+    'byte 0
+    'x 0
+    while x < width [
+      'c banner-asc [row at [x + off]]
+      either c = 35 [byte: byte bor [128 shr x]] [
+        either [c = 46] or [c = 32] [] [error 'vcs' "sprite: rows use # . and space only"]
+      ]
+      inc x
+    ]
+    change bytes [192 + r] byte
+    inc r
+  ]
+  'label name . "_table"
+  [vcs-table-def label bytes]
+    . "'" . name . "-height :[ '[" . [h !str] . "] ] "
+    . "asm [" . vcs-quote . "JSR " . label . vcs-quote . "]"
+]
+'sprite :['name Word any 'rows array Word any [vcs-sprite-text [name !str] rows] !word]
+
+; PLAYFIELD dichiarativo simmetrico (reflect, CTRLPF bit0):
+; 20 blocchi da 4 pixel, righe # ./spazio, pattern ripetuto
+; per le 192 linee visibili nelle tre tabelle PF0/PF1/PF2.
+;   playfield 'court' '[
+;     "...................#"
+;   ]
+; Genera court_pf0/pf1/pf2 in ROM (192 byte ciascuna) e
+; court-height. Asimmetrico 40px non in questa forma: costa
+; meta' budget riga e non convive con player+ball in banda.
+'vcs-playfield-text :['name String 'rows array Word any
+  'h rows #
+  if h = 0 [error 'vcs' "playfield: at least one row"]
+  if h > 192 [error 'vcs' "playfield: height over 192 scanlines"]
+  'pf0 array 192 Number
+  'pf1 array 192 Number
+  'pf2 array 192 Number
+  'line 0
+  while line < 192 [
+    'row [rows at [line % h]] !str
+    'off either [banner-asc [row at 0]] = 34 [1] [0]
+    'width row # - off - off
+    if width > 20 [error 'vcs' "playfield: row wider than 20 blocks (symmetric)"]
+    'b0 0 'b1 0 'b2 0
+    'x 0
+    while x < width [
+      'c banner-asc [row at [x + off]]
+      either c = 35 [
+        either x < 4 [b0: b0 bor [16 shl x]] [
+          either x < 12 [b1: b1 bor [128 shr [x - 4]]] [b2: b2 bor [1 shl [x - 12]]]
+        ]
+      ] [
+        either [c = 46] or [c = 32] [] [error 'vcs' "playfield: rows use # . and space only"]
+      ]
+      inc x
+    ]
+    change pf0 line b0
+    change pf1 line b1
+    change pf2 line b2
+    inc line
+  ]
+  'base name
+  [vcs-table-def [base . "_pf0"] pf0]
+    . [vcs-table-def [base . "_pf1"] pf1]
+    . [vcs-table-def [base . "_pf2"] pf2]
+    . "'" . base . "-height :[ '[" . [h !str] . "] ] "
+    . "asm [" . vcs-quote . "JSR " . base . "_pf0" . vcs-quote . " "
+    . vcs-quote . "JSR " . base . "_pf1" . vcs-quote . " "
+    . vcs-quote . "JSR " . base . "_pf2" . vcs-quote . "]"
+]
+'playfield :['name Word any 'rows array Word any [vcs-playfield-text [name !str] rows] !word]
+
+; Cifre score 0-9, font 3x5 scalato x4 in verticale (20
+; linee per cifra), tabella interna senza keepalive: la
+; score-band la tiene viva con JSR nel setup. Se nessuna
+; banda score la usa, DCE la rimuove: banner non la paga.
+'vcs-score-digits-text :['name String 'rows array Word any
+  'h rows #
+  'bytes array 584 Number
+  'i 0
+  while i < 584 [change bytes i 0 inc i]
+  'r 0
+  while r < h [
+    'row [rows at r] !str
+    'off either [banner-asc [row at 0]] = 34 [1] [0]
+    'width row # - off - off
+    'byte 0
+    'x 0
+    while x < width [
+      if [banner-asc [row at [x + off]]] = 35 [byte: byte bor [128 shr x]]
+      inc x
+    ]
+    'k 0
+    while k < 4 [
+      change bytes [192 + r * 4 + k] byte
+      inc k
+    ]
+    inc r
+  ]
+  vcs-table-def [name . "_table"] bytes
+]
+'score-digits-table :['name Word any 'rows array Word any [vcs-score-digits-text [name !str] rows] !word]
+score-digits-table 'vcsdigits' '[
+  "###" "#.#" "#.#" "#.#" "###"
+  ".#." "##." ".#." ".#." "###"
+  "##." "..#" ".#." "#.." "###"
+  "##." "..#" ".#." "..#" "##."
+  "#.#" "#.#" "###" "..#" "..#"
+  "###" "#.." "##." "..#" "##."
+  ".##" "#.." "##." "#.#" ".#."
+  "###" "..#" ".#." ".#." ".#."
+  ".#." "#.#" ".#." "#.#" ".#."
+  ".#." "#.#" ".##" "..#" "##."
+]
+
+; BANDE: altezza in scanline + contenuto. La somma delle
+; bande kernel deve fare 192 (validata da game). Ogni banda
+; lascia i registri coerenti per la successiva.
+'blank-band :['height Number 'color Number
+  '[ poke PF0 0 !< poke PF1 0 !< poke PF2 0 !<
+     poke GRP0 0 !< poke GRP1 0 !< poke ENABL 0 !<
+     poke COLUBK {color} !<
+     wsync-lines {height} ]
+]
+'border-band :['height Number 'color Number
+  '[ poke GRP0 0 !< poke GRP1 0 !< poke ENABL 0 !<
+     poke COLUPF {color} !<
+     poke PF0 255 !< poke PF1 255 !< poke PF2 255 !<
+     wsync-lines {height} ]
+]
+'playfield-band :['height Number 'court Word any
+  '[ poke GRP0 0 !< poke GRP1 0 !< poke ENABL 0 !<
+     asm [
+       "LDY #0"
+       "LDX #{height}"
+       "vcs_pf_loop@:"
+       "STA $02"
+       "LDA {court}_pf0+1,Y"
+       "STA $0D"
+       "LDA {court}_pf1+1,Y"
+       "STA $0E"
+       "LDA {court}_pf2+1,Y"
+       "STA $0F"
+       "INY"
+       "DEX"
+       "BNE vcs_pf_loop@"
+     ] ]
+]
+; Score: due cifre player0/player1 alle x dei player gia'
+; posizionati in VBLANK, altezza >= 20, cifra centrata.
+; Setup puntatori fuori loop, loop asm circa 35 cicli/riga.
+'score-band :['height Number 'score0 Word any 'score1 Word any
+  'top [height - 20] / 2
+  '[ poke PF0 0 !< poke PF1 0 !< poke PF2 0 !< poke ENABL 0 !<
+     asm [
+       "JSR vcsdigits_table"
+       "LDA &{score0}"
+       "ASL"
+       "ASL"
+       "STA $84"
+       "LDA &{score0}"
+       "ASL"
+       "ASL"
+       "ASL"
+       "ASL"
+       "CLC"
+       "ADC $84"
+       "CLC"
+       "ADC #<(vcsdigits_table+193-{top})"
+       "STA $80"
+       "LDA #>(vcsdigits_table+193-{top})"
+       "ADC #0"
+       "STA $81"
+       "LDA &{score1}"
+       "ASL"
+       "ASL"
+       "STA $84"
+       "LDA &{score1}"
+       "ASL"
+       "ASL"
+       "ASL"
+       "ASL"
+       "CLC"
+       "ADC $84"
+       "CLC"
+       "ADC #<(vcsdigits_table+193-{top})"
+       "STA $82"
+       "LDA #>(vcsdigits_table+193-{top})"
+       "ADC #0"
+       "STA $83"
+       "LDY #0"
+       "LDX #{height}"
+       "vcs_score_loop@:"
+       "STA $02"
+       "LDA ($80),Y"
+       "STA $1B"
+       "LDA ($82),Y"
+       "STA $1C"
+       "INY"
+       "DEX"
+       "BNE vcs_score_loop@"
+     ] ]
+]
+; Campo: playfield simmetrico + 2 player stesso sprite +
+; ball alta 4. y0/y1/bally variabili Byte relative alla
+; banda. Loop asm: WSYNC 3 + PF 3x7 + GRP 2x8 + ball circa
+; 17 + INY/DEX/BNE 7 = circa 64 cicli, dentro i 76.
+'field-band :['height Number 'court Word any 'spr Word any
+              'y0 Word any 'y1 Word any 'bally Word any
+  '[ asm [
+       "LDA &{y0}"
+       "STA $84"
+       "LDA #<({spr}_table+193)"
+       "SEC"
+       "SBC $84"
+       "STA $80"
+       "LDA #>({spr}_table+193)"
+       "SBC #0"
+       "STA $81"
+       "LDA &{y1}"
+       "STA $84"
+       "LDA #<({spr}_table+193)"
+       "SEC"
+       "SBC $84"
+       "STA $82"
+       "LDA #>({spr}_table+193)"
+       "SBC #0"
+       "STA $83"
+       "LDA &{bally}"
+       "STA $84"
+       "LDY #0"
+       "LDX #{height}"
+       "vcs_field_loop@:"
+       "STA $02"
+       "LDA {court}_pf0+1,Y"
+       "STA $0D"
+       "LDA {court}_pf1+1,Y"
+       "STA $0E"
+       "LDA {court}_pf2+1,Y"
+       "STA $0F"
+       "LDA ($80),Y"
+       "STA $1B"
+       "LDA ($82),Y"
+       "STA $1C"
+       "TYA"
+       "SEC"
+       "SBC $84"
+       "CMP #4"
+       "LDA #0"
+       "BCS vcs_ball_off@"
+       "LDA #2"
+       "vcs_ball_off@:"
+       "STA $1F"
+       "INY"
+       "DEX"
+       "BNE vcs_field_loop@"
+     ] ]
+]
+
+; GAME: frame loop NTSC 262 linee. La logica gira in VBLANK
+; (timer RIOT TIM64T, circa 2800 cicli), le bande disegnano
+; le 192 visibili, overscan timer circa 2200 cicli. Somma
+; altezze bande validata a compile time = 192.
+;   game '[
+;     ; logica frame: joystick, movimento, collisioni,
+;     ; position-player0/1/ball, apply-position, colori
+;   ] '[
+;     score-band 24 score0 score1
+;     border-band 4 14
+;     field-band 136 'court' 'paddle' y0 y1 bally
+;     border-band 4 14
+;     blank-band 24 0
+;   ]
+'game :['frame array Word any 'kernel array Word any
+  'total 0
+  'i 0
+  while i < kernel # [
+    'w kernel at i
+    if [vcs-word-is [w !str] "blank-band"] or [vcs-word-is [w !str] "border-band"] or
+       [vcs-word-is [w !str] "score-band"] or [vcs-word-is [w !str] "playfield-band"] or
+       [vcs-word-is [w !str] "field-band"] [
+      'bh vcs-word-number [[kernel at [i + 1]] !str]
+      either [bh >= 1] and [bh <= 192] [] [error 'vcs' "game: band height must be 1..192"]
+      either [vcs-word-is [w !str] "score-band"] and [bh < 20] [error 'vcs' "score-band: height at least 20"] []
+      total: total + bh
+    ]
+    inc i
+  ]
+  either total = 192 [] [error 'vcs' "game: kernel bands must sum to 192 visible scanlines"]
+  '[ poke VBLANK 2 !<
+     poke CTRLPF 1 !<
+     poke PF0 0 !< poke PF1 0 !< poke PF2 0 !<
+     poke GRP0 0 !< poke GRP1 0 !< poke ENABL 0 !<
+     while true [
+       poke VSYNC 2 !<
+       wsync-lines 3
+       poke VSYNC 0 !<
+       poke VBLANK 2 !<
+       poke TIM64T 43 !<
+       {frame}
+       while [peek INTIM] > 0 []
+       poke WSYNC 0 !<
+       poke VBLANK 0 !<
+       {kernel}
+       poke VBLANK 2 !<
+       poke TIM64T 35 !<
+       while [peek INTIM] > 0 []
+       poke WSYNC 0 !<
+     ] ]
+]
+
 ; One banner text row: the same six playfield bytes for 12
 ; scanlines. PF0/PF1/PF2 are written twice per line, left
 ; half then right half (asymmetric playfield, CTRLPF bit 0
@@ -122,11 +607,6 @@ def 'T1024T' 663
 ; row transition then costs no assignment between the last
 ; playfield write of a row and the first WSYNC of the next,
 ; which is what keeps every row inside its scanlines.
-'banner-repeat0 0 !<
-'banner-repeat1 0 !<
-'banner-repeat2 0 !<
-'banner-repeat3 0 !<
-'banner-repeat4 0 !<
 'banner-row :['repeat Word any
               'l0 Number 'l1 Number 'l2 Number
               'r0 Number 'r1 Number 'r2 Number
@@ -306,6 +786,11 @@ def 'T1024T' 663
   'b30 bytes at 18 'b31 bytes at 19 'b32 bytes at 20 'b33 bytes at 21 'b34 bytes at 22 'b35 bytes at 23
   'b40 bytes at 24 'b41 bytes at 25 'b42 bytes at 26 'b43 bytes at 27 'b44 bytes at 28 'b45 bytes at 29
   '[
+    'banner-repeat0 0 !<
+    'banner-repeat1 0 !<
+    'banner-repeat2 0 !<
+    'banner-repeat3 0 !<
+    'banner-repeat4 0 !<
     'frame 0 !<
     while true [
       poke VSYNC 2 !<
