@@ -452,9 +452,11 @@ input, and a fair amount of glorious nonsense.
 
 ## Getting started
 
-The compiler is a single TypeScript file, `cazz.ts`, run with
-[Deno](https://deno.com/). Clone the repository and run everything from its
-root, so that `include "lib/std.cazz"` and friends resolve.
+The compiler is TypeScript run with [Deno](https://deno.com/): `cazz.ts`
+at the repository root is the entry point and facade, and the
+implementation lives in `src/` (see the layout below). Clone the
+repository and run everything from its root, so that
+`include "lib/std.cazz"` and friends resolve.
 
 ### Simulate (no hardware or emulator needed)
 
@@ -511,7 +513,10 @@ deno run --allow-all cazz.ts freebsd run examples/24_freebsd_gol.cazz
 
 ## How the compiler works
 
-`cazz.ts` is a single-file compiler of roughly 12,000 lines. In outline:
+The compiler is about 37,000 lines of TypeScript (`cazz.ts` plus
+`src/*.ts`, 37,330 lines by `wc -l` at the time of writing), split so
+that parsing and AST creation are separate from per-platform code
+generation. In outline:
 
 1. **Tokenize** the source, tracking file, row and column for diagnostics.
 2. **Group** tokens into blocks and contexts, then group each sequence by
@@ -519,22 +524,35 @@ deno run --allow-all cazz.ts freebsd run examples/24_freebsd_gol.cazz
    is where user-defined syntax takes shape.
 3. **Type-check** the resulting tree, resolving polymorphic signatures and
    expanding macros.
-4. **Generate code** per target from a vocabulary of instructions; each
-   instruction knows its signature, how to simulate itself, and how to emit
-   assembly for the C64 and FreeBSD.
+4. **Generate code** per target. The vocabulary (`src/vocabulary.ts`)
+   defines each instruction's signature and simulator semantics, with no
+   code generation in it; each backend owns a dispatch table from
+   instruction to emitter — the classic 6502 backend
+   (`src/backend6502.ts`, which also carries the currently dead FreeBSD
+   branches) and the zero-page register backend (`src/zp6502.ts`).
 5. **Optimize** the emitted assembly with a small peephole pass (for example,
    cancelling adjacent push/pop pairs on the C64).
 
-The simulator shares the same vocabulary, so a program can be run and
-debugged without an emulator before being compiled for real hardware.
+The simulator (`src/sim.ts`) shares the same vocabulary, so a program can
+be run and debugged without an emulator before being compiled for real
+hardware.
 
 ## Repository layout
 
 | Path | What is in it |
 | --- | --- |
-| `cazz.ts` | The compiler and simulator (TypeScript, run with Deno). |
+| `cazz.ts` | Facade (1,215 lines): pipeline orchestration, CLI `main()`, the `compileCazzillo()` embedding API and re-exports. Nothing imports it; Studio and the tests import `compileCazzillo` from here. |
+| `src/ast.ts` | Shared types (`Token`, `ValueType`, `Context`), numeric semantics, diagnostics and the shared compiler state (2,363 lines). Imports nothing from the compiler. |
+| `src/vocabulary.ts` | Instruction definitions: position, priority, arity, `ins`/`out` typing and simulator semantics, no code generation (3,282 lines). |
+| `src/parser.ts` | Tokenizer, grouping, macro expansion, type checking, `optimize()` and dead-code elimination (5,103 lines). |
+| `src/sim.ts` | Simulator runtime: environment, heap, string table and the `sim()` driver (1,307 lines). |
+| `src/backend6502.ts` | Classic 6502 backend: dispatch table from instruction to emitter, runtime prelude/epilogue, naked bodies, peephole, VCS subset check (6,134 lines). |
+| `src/zp6502.ts` | Zero-page register backend and its analyses: range analysis, LICM, inlining, allocation (17,926 lines). |
 | `examples/` | Numbered example programs, from first sums to C64 demos. |
 | `lib/` | Libraries written in Cazzillo: `std.cazz`, `c64.cazz`, `freebsd.cazz`, `ansi.cazz`. |
+| `studio/` | Cazzillo Studio, the web IDE; bundles the compiler from the `cazz.ts` facade. |
+| `tests/` | Test suite, VCS checks and the golden corpus that guards compiler refactors. |
+| `docs/` | Design and refactor documents, including `docs/refactor-plan.md`. |
 | `test.cazz`, `foo.cazz` | Scratch programs used while developing the compiler. |
 | `amiga/`, `cc65/`, `nasm/`, `wasm/`, `scrap_c/` | Experiments and reference material for other targets and toolchains. |
 
@@ -563,7 +581,8 @@ the machine underneath.
   before any read (sized static arrays zero-fill and literal ones
   copy their init image at assignment), like the arena heap.
 - The language is not yet specified independently of the compiler; when in
-  doubt, the examples and `cazz.ts` are the reference.
+  doubt, the examples and the compiler sources (`cazz.ts` and `src/`) are
+  the reference.
 - Parsing depends on the definitions in scope, so forward references and
   some macro/overload combinations are still tricky (see
   `examples/98_the_problem.cazz`).

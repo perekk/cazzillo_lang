@@ -1,18 +1,19 @@
-// Facade: the classic compile() dispatch, the VCS subset
-// check, the CLI main() and the compileCazzillo()
-// embedding API. Instruction definitions live in
+// Facade: pipeline orchestration (tokenize -> parse ->
+// optimise -> assign -> allocate -> compile -> peephole),
+// the classic compile() dispatch, the CLI main() and the
+// compileCazzillo() embedding API. Shared types and state
+// live in src/ast.ts, instruction definitions in
 // src/vocabulary.ts, parsing in src/parser.ts, the
 // simulator in src/sim.ts, code generation in
-// src/backend6502.ts and src/zp6502.ts, shared types and
-// state in src/ast.ts; nothing imports this file. The
-// callbacks below wire the dispatch and the type checker
-// into the modules that must not import the facade or
-// each other. See docs/refactor-plan.md, stages 5 and 6.
+// src/backend6502.ts and src/zp6502.ts; nothing imports
+// this file. The callbacks below wire the dispatch and
+// the type checker into the modules that must not import
+// the facade or each other. See docs/refactor-plan.md.
 
 import {
     S, CazzilloCompileError, dumpAst, exit,
     humanReadableToken, is6502Target, isArrayLikeType, isDefinitionAlias,
-    isRomArrayType, logError, MacroCompileError, nakedDefinitionOf, resetCompilerState,
+    logError, MacroCompileError, nakedDefinitionOf, resetCompilerState,
     sizeOfValueType, tokenToString, verboseLogging,
 } from "./src/ast.ts";
 import type {
@@ -27,7 +28,7 @@ import {
 } from "./src/parser.ts";
 import { sim } from "./src/sim.ts";
 import {
-    compileLiteral, CTX_PAGE, emitters6502, optimizeAsm, scanCalledLabels,
+    checkVcsSubset, compileLiteral, CTX_PAGE, emitters6502, optimizeAsm, scanCalledLabels,
 } from "./src/backend6502.ts";
 import {
     allocateHotVariables, analyzeAllocation, analyzeZpByteRanges, analyzeZpStaticArrays,
@@ -899,49 +900,6 @@ async function executeShellCommand(cmd: string, args: string[] = []) {
 // the entry file are judged: lib/core.cazz defines print and
 // zero-array overloads that stay harmless while unused (DCE),
 // and banner's string argument is consumed at compile time.
-function checkVcsSubset(ast: Token, entryFilename: string): void {
-    const banned: Record<string, string> = {
-        "__prin": "print/prin", "emit": "emit", "long": "Long",
-        "cast_long": "Long", "struct": "struct", "new": "struct construction",
-        "record": "struct construction", "array": "arrays", "array_type": "arrays",
-        "string": "runtime strings", "str_join": "string join",
-        "arrow": "struct fields", "set_arrow": "struct fields",
-    };
-    const bannedWords: Record<string, string> = {
-        "print": "print/prin", "prin": "print/prin",
-        "print-values": "print/prin", "prin-values": "print/prin",
-        "emit": "emit", "time": "time/profile", "profile": "time/profile",
-    };
-    const visit = (token: Token, inQuote = false) => {
-        const type = token.out ?? token.internalValueType;
-        // A word_block is quoted data (a macro capture, or
-        // the value block of a rom-array declaration), not
-        // a heap array, whatever its array-of-word type.
-        const badType = token.type === "word_block" ? undefined
-            : type === "long" ? "Long"
-            : Array.isArray(type) && type[0] === "array" ? "arrays"
-            : Array.isArray(type) && type[0] === "usertype" ? "structs"
-            : undefined;
-        // foreach is admitted over a rom-array (the table is
-        // in ROM, the scan state lives on the hardware stack) and
-        // refused over anything heap-backed.
-        const foreachBad = token.type === "foreach"
-            && !isRomArrayType(token.foreachInfo?.iterableType)
-            ? "foreach over heap data" : undefined;
-        const what = banned[token.type] ?? bannedWords[token.txt] ?? badType
-            ?? foreachBad;
-        if (!inQuote && (token.loc.filename === entryFilename
-            || token.type === "__prin" || token.type === "emit") && what !== undefined) {
-            logError(token.loc, `VCS subset: ${what} is not available on the VCS target (128-byte RAM, no heap, no print); use Byte/Number/Bool, rom-array tables, poke/peek, naked asm and compile-time macros like banner`);
-            exit();
-        }
-        const quoted = inQuote || token.type === "ref_block"
-            || token.type === "word_block" || token.type === "array_block";
-        for (const child of token.childs) visit(child, quoted);
-    };
-    visit(ast);
-}
-
 async function main() {
 
     if (Deno.args.length < 2) {

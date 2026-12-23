@@ -2,13 +2,13 @@
 // branches riding along verbatim until the x86 stage):
 // the dispatch table from TokenType to Emitter, the
 // classic runtime prelude/epilogue (the prog emitter),
-// naked-body emission, literal compilation and the asm
-// peephole. Imports only ./ast.ts; the classic dispatch
-// in cazz.ts is reached through the compileNode callback
-// registered by the facade, never by importing
-// ../cazz.ts. The zp backend imports the table from
-// here for its classic-entry generation.
-// See docs/refactor-plan.md, stage 4.
+// naked-body emission, literal compilation, the asm
+// peephole and the VCS subset check. Imports only
+// ./ast.ts; the classic dispatch in cazz.ts is reached
+// through the compileNode callback registered by the
+// facade, never by importing ../cazz.ts. The zp backend
+// imports the table from here for its classic-entry
+// generation. See docs/refactor-plan.md, stages 4 and 7.
 
 import {
     S, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType, bnotOperandType,
@@ -6084,4 +6084,51 @@ export function optimizeAsm(asm: Assembly, target: Target) {
         lastInstruction = instruction;
         lastInstructionIndex = i;
     }
+}
+
+// VCS subset check (moved verbatim from the facade in
+// refactor stage 7): the VCS target admits only the
+// Byte/Number/Bool subset; anything heap-backed, Long,
+// struct or print is refused before address assignment.
+export function checkVcsSubset(ast: Token, entryFilename: string): void {
+    const banned: Record<string, string> = {
+        "__prin": "print/prin", "emit": "emit", "long": "Long",
+        "cast_long": "Long", "struct": "struct", "new": "struct construction",
+        "record": "struct construction", "array": "arrays", "array_type": "arrays",
+        "string": "runtime strings", "str_join": "string join",
+        "arrow": "struct fields", "set_arrow": "struct fields",
+    };
+    const bannedWords: Record<string, string> = {
+        "print": "print/prin", "prin": "print/prin",
+        "print-values": "print/prin", "prin-values": "print/prin",
+        "emit": "emit", "time": "time/profile", "profile": "time/profile",
+    };
+    const visit = (token: Token, inQuote = false) => {
+        const type = token.out ?? token.internalValueType;
+        // A word_block is quoted data (a macro capture, or
+        // the value block of a rom-array declaration), not
+        // a heap array, whatever its array-of-word type.
+        const badType = token.type === "word_block" ? undefined
+            : type === "long" ? "Long"
+            : Array.isArray(type) && type[0] === "array" ? "arrays"
+            : Array.isArray(type) && type[0] === "usertype" ? "structs"
+            : undefined;
+        // foreach is admitted over a rom-array (the table is
+        // in ROM, the scan state lives on the hardware stack) and
+        // refused over anything heap-backed.
+        const foreachBad = token.type === "foreach"
+            && !isRomArrayType(token.foreachInfo?.iterableType)
+            ? "foreach over heap data" : undefined;
+        const what = banned[token.type] ?? bannedWords[token.txt] ?? badType
+            ?? foreachBad;
+        if (!inQuote && (token.loc.filename === entryFilename
+            || token.type === "__prin" || token.type === "emit") && what !== undefined) {
+            logError(token.loc, `VCS subset: ${what} is not available on the VCS target (128-byte RAM, no heap, no print); use Byte/Number/Bool, rom-array tables, poke/peek, naked asm and compile-time macros like banner`);
+            exit();
+        }
+        const quoted = inQuote || token.type === "ref_block"
+            || token.type === "word_block" || token.type === "array_block";
+        for (const child of token.childs) visit(child, quoted);
+    };
+    visit(ast);
 }
