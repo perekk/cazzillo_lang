@@ -1,0 +1,129 @@
+; Pong VCS: kernel a bande, sprite/playfield dichiarativi.
+; Compile: deno run --allow-all cazz.ts vcs compile examples/179_VCS_pong.cazz
+; Run:     deno run --allow-all cazz.ts vcs run examples/179_VCS_pong.cazz
+; Joystick0 su/giu muove la racchetta sinistra; la destra e'
+; CPU (insegue la palla a velocita' limitata). Score 0-9.
+include "lib/vcs.cazz"
+
+sprite 'paddle' '[
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+]
+
+playfield 'court' '[
+  "...................#"
+]
+
+'score0 0 !<
+'score1 0 !<
+'y0 60 !<
+'y1 60 !<
+'ballx 78 !<
+'bally 66 !<
+'balldx 1 !<
+'balldy 1 !<
+
+game '[
+  ; colori: sfondo nero, campo/ball grigio chiaro,
+  ; racchette/score arancio e verde. CTRLPF reflect +
+  ; ball larga 4 pixel (bit 4-5 = 10).
+  poke COLUBK 0 !<
+  poke COLUPF 14 !<
+  poke COLUP0 46 !<
+  poke COLUP1 194 !<
+  poke CTRLPF 33 !<
+  poke NUSIZ0 0 !<
+  poke NUSIZ1 0 !<
+
+  ; racchetta sinistra dal joystick0, clamp nel campo 136-16
+  if joy0-up [
+    if y0 > 1 [y0: y0 - 2 !<]
+  ]
+  if joy0-down [
+    if y0 < 119 [y0: y0 + 2 !<]
+  ]
+
+  ; racchetta destra CPU: insegue il centro palla, 1px/frame
+  if [bally + 2] > [y1 + 8] [
+    if y1 < 120 [inc y1]
+  ]
+  if [bally + 2] < [y1 + 8] [
+    if y1 > 0 [y1: y1 - 1 !<]
+  ]
+
+  ; palla: dx/dy sono Byte 1 o 255 (-1 modulo 256)
+  ballx: ballx + balldx !<
+  bally: bally + balldy !<
+  if bally = 0 [balldy: 1 !<]
+  if bally = 132 [balldy: 255 !<]
+
+  ; collisione racchetta sinistra (geometria: ball-player
+  ; non ha registro TIA diretto), x racchetta 16 larga 2
+  if balldx = 255 [
+    if ballx < 20 [
+      if ballx > 12 [
+        if [bally + 4] > y0 [
+          if bally < [y0 + 16] [balldx: 1 !<]
+        ]
+      ]
+    ]
+  ]
+  ; racchetta destra x 136
+  if balldx = 1 [
+    if ballx > 132 [
+      if ballx < 140 [
+        if [bally + 4] > y1 [
+          if bally < [y1 + 16] [balldx: 255 !<]
+        ]
+      ]
+    ]
+  ]
+
+  ; punto e reset al centro, score modulo 10
+  if ballx < 4 [
+    score1: score1 + 1 !<
+    if score1 = 10 [score1: 0 !<]
+    ballx: 78 !<
+    bally: 66 !<
+    balldx: 1 !<
+  ]
+  if ballx > 152 [
+    score0: score0 + 1 !<
+    if score0 = 10 [score0: 0 !<]
+    ballx: 78 !<
+    bally: 66 !<
+    balldx: 255 !<
+  ]
+
+  ; collisione TIA ball-playfield letta e azzerata ogni
+  ; frame (linea centrale/bordi); il rimbalzo racchette e'
+  ; geometrico sopra, i bordi y sono clamp logici.
+  if collision-ball-playfield [clear-collisions]
+  clear-collisions
+
+  ; posizionamento orizzontale in VBLANK
+  position-player0 16 !<
+  position-player1 136 !<
+  position-ball ballx
+  apply-position
+] '[
+  score-band 24 score0 score1
+  border-band 4 14
+  field-band 136 'court' 'paddle' y0 y1 bally
+  border-band 4 14
+  blank-band 24 0
+]
