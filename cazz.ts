@@ -523,7 +523,7 @@ let zpFallbackEntries = new Map<string, ZpFallbackEntry>();
 
 function zpFallbackCategory(ast: Token): string | undefined {
     const statementTypes = new Set([
-        "set_word", "lit_word", "change", "poke", "inc", "__prin",
+        "set_word", "lit_word", "change", "poke", "inc", "dec", "__prin",
         "set_arrow", "if", "while", "either", "foreach", "return",
         "emit",
     ]);
@@ -650,7 +650,7 @@ type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "number" | "string" | "word_type" |
-    "byte" | "bool" | "long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
+    "byte" | "bool" | "long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
     "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
@@ -5318,6 +5318,249 @@ function bitwiseInstruction(txt: string, priority: number): Instruction {
     };
 }
 
+// inc and dec are one primitive with a sign: a word variable
+// of type Byte, Number or Long moves by one in place, wrapping
+// at its type width. A struct field or array element target
+// desugars in ins() to the set_arrow/change form with the
+// field/element plus or minus one, so every existing path
+// (simulator, classic, zp in-place forms) sees a form it
+// already knows; the struct/array expression and the index
+// are evaluated twice there, as in the written-out form.
+function incDecInstruction(delta: 1 | -1): Instruction {
+    const name = delta > 0 ? "INC" : "DEC";
+
+    // One in-place step on a fixed/global address through
+    // size bytes. Inc carries with the INC/BNE chain and
+    // touches no register; dec borrows through the
+    // accumulator with SEC/SBC, the carry flag carrying the
+    // borrow from byte to byte.
+    const chain = (base: string, size: number): Assembly => {
+        const at = (k: number) => k === 0 ? base : `${base} + ${k}`;
+        if (size === 1) return [`${delta > 0 ? "INC" : "DEC"} ${base}`];
+        if (delta < 0) {
+            const ret: Assembly = ["SEC"];
+            for (let k = 0; k < size; k++) {
+                ret.push(`LDA ${at(k)}`, `SBC #${k === 0 ? 1 : 0}`, `STA ${at(k)}`);
+            }
+            return ret;
+        }
+        const ret: Assembly = [];
+        for (let k = 0; k < size - 1; k++) {
+            ret.push(`INC ${at(k)}`, "BNE not_carry_@");
+        }
+        ret.push(`INC ${at(size - 1)}`, "not_carry_@:");
+        return ret;
+    };
+
+    return {
+        txt: delta > 0 ? "inc" : "dec",
+        expectedArity: 1,
+        expectedArityOut: 0,
+        grabFromStack: false,
+        position: "prefix",
+        priority: 80,
+        userFunction: false,
+        ins: token => {
+            assertChildNumber(token, 1);
+            const child = token.childs[0];
+            if (child.type === "arrow" || child.type === "at") {
+                // Field/element target: rewrite this token
+                // into the set_arrow/change form with the
+                // target read back plus/minus one. The
+                // synthetic operation is typechecked here;
+                // the rewritten statement then flows through
+                // every existing path unchanged.
+                // A clone that keeps context and types:
+                // cloneTokenTree drops both for macro
+                // capture, which would lose the definition.
+                const clone = (t: Token): Token => ({
+                    ...t, childs: t.childs.map(clone),
+                });
+                const one: Token = {
+                    ...clone(child), type: "literal", txt: "1",
+                    sourceTxt: "1", childs: [], ins: [], out: "number",
+                    internalValueType: "number", position: "prefix",
+                    priority: 1000, isUserFunction: false,
+                };
+                const op: Token = {
+                    ...clone(child),
+                    type: delta > 0 ? "plus" : "minus",
+                    txt: delta > 0 ? "+" : "-",
+                    sourceTxt: delta > 0 ? "+" : "-",
+                    childs: [clone(child), one],
+                    ins: undefined, out: undefined,
+                };
+                typeCheck(op, vocabulary);
+                token.type = child.type === "arrow" ? "set_arrow" : "change";
+                token.txt = child.type === "arrow" ? "" : "change";
+                token.sourceTxt = token.txt;
+                token.childs = [child.childs[0], child.childs[1], op];
+                addInstrData(token, vocabulary);
+                return vocabulary[token.type].ins(token);
+            }
+            if (child.type !== "word") {
+                logError(child.loc, `'${name}' expects a word, a struct field or an array element as parameter, but '${child.txt}' is a '${humanReadableToken(child.type)}' `);
+                exit();
+            }
+            const wordDef = getWordDefinition(token.context, child.txt);
+            if (wordDef === undefined) {
+                logError(child.loc, `unknown word '${child.txt}'`);
+                exit();
+            }
+            if (wordDef.internalType !== "number" && wordDef.internalType !== "byte" && wordDef.internalType !== "long") {
+                logError(child.loc, `'${name}' expects a word of type 'number', 'byte' or 'long', but word '${child.txt}' has type '${humanReadableType(wordDef.internalType)}'`);
+                exit();
+            }
+            return [wordDef.internalType];
+        },
+        out: () => "void",
+        simPreludeChild: (_simEnv, _token, _n) => {
+            return false;
+        },
+        generateChildPreludeAsm: () => { return undefined }, // no child generation asm
+        sim: (simEnv, token) => {
+            const child = token.childs[0]
+            const varName = child.txt;
+            const varDef = getWordDefinition(token.context, varName);
+            if (varDef === undefined) {
+                logError(child.loc, `${name} generateAsm cannot find declaration for '${varName}', sim error`);
+                exit();
+            }
+            if (varDef.global) {
+                const addr = simEnv.vars[getAsmVarName(child)];
+                storeNumberOnHeap(simEnv, wrapForType(varDef.internalType, readNumberFromHeap(simEnv, addr) + delta), addr);
+            } else {
+                // LOCAL CONTEXT
+                // const offset = getWordOffset(token.context, varName, "sim");
+                // const indexOnCtxStack = simEnv.ctxStack.length - 1 - offset;
+
+                const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
+                const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
+                simEnv.ctxStack[addressInStack] = wrapForType(varDef.internalType, simEnv.ctxStack[addressInStack] + delta);
+            }
+        },
+        generateAsm: (token, target) => {
+            assertChildNumber(token, 1);
+            const child = token.childs[0]
+            const varName = child.txt;
+            const varDef = getWordDefinition(token.context, varName);
+            if (varDef === undefined) {
+                logError(child.loc, `${name} generateAsm cannot find declaration for '${varName}', compiler error`);
+                exit();
+            }
+            if (varDef.type === "function") {
+                logError(child.loc, `Cannot ${delta > 0 ? "increment" : "decrement"} a function '${varName}', compiler error`);
+                exit();
+            }
+            if (varDef.type === "struct") {
+                logError(child.loc, `Cannot ${delta > 0 ? "increment" : "decrement"} a struct '${varName}', compiler error`);
+                exit();
+            }
+
+            const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, target);
+            if (is6502Target(target)) {
+                if (WORD_ADDRESSING_SCHEME === "FIXED") {
+                    const size = varDef.internalType === "byte" ? 1
+                        : varDef.internalType === "long" ? 4 : 2;
+                    return chain(`${varDef.address}`, size);
+                }
+
+
+                if (varDef.global) {
+                    const size = varDef.internalType === "byte" ? 1
+                        : varDef.internalType === "long" ? 4 : 2;
+                    return chain(getAsmVarName(child), size);
+                }
+
+                // LOCAL CONTEXT
+                const ret: Assembly = [];
+                ret.push(...getAsmPutWordAddressOnTOS(varDef.internalType, token, varDef.token, offset, false, target));
+
+                if (varDef.internalType === "byte") {
+                    ret.push(...[
+                        "JSR POP16",
+                        "LDY #0",
+                        delta > 0 ? "CLC" : "SEC",
+                        "LDA (STACKACCESS),Y",
+                        delta > 0 ? "ADC #1" : "SBC #1",
+                        "STA (STACKACCESS),Y",
+                    ]);
+                } else if (varDef.internalType === "long") {
+                    ret.push(...[
+                        "JSR POP16",
+                        "LDY #0",
+                        delta > 0 ? "CLC" : "SEC",
+                        "LDA (STACKACCESS),Y",
+                        delta > 0 ? "ADC #1" : "SBC #1",
+                        "STA (STACKACCESS),Y",
+                        "INY",
+                        "LDA (STACKACCESS),Y",
+                        delta > 0 ? "ADC #0" : "SBC #0",
+                        "STA (STACKACCESS),Y",
+                        "INY",
+                        "LDA (STACKACCESS),Y",
+                        delta > 0 ? "ADC #0" : "SBC #0",
+                        "STA (STACKACCESS),Y",
+                        "INY",
+                        "LDA (STACKACCESS),Y",
+                        delta > 0 ? "ADC #0" : "SBC #0",
+                        "STA (STACKACCESS),Y"
+                    ]);
+                } else {
+                    ret.push(...[
+                        "JSR POP16",
+                        "LDY #0",
+                        delta > 0 ? "CLC" : "SEC",
+                        "LDA (STACKACCESS),Y",
+                        delta > 0 ? "ADC #1" : "SBC #1",
+                        "STA (STACKACCESS),Y",
+                        "INY",
+                        "LDA (STACKACCESS),Y",
+                        delta > 0 ? "ADC #0" : "SBC #0",
+                        "STA (STACKACCESS),Y"
+                    ]);
+                }
+                return ret;
+            }
+            if (target === "freebsd") {
+                if (varDef.global) {
+                    const asmVarName = getAsmVarName(child);
+                    if (varDef.internalType === "long") return [
+                        `mov eax, [${asmVarName}]`,
+                        delta > 0 ? "inc eax" : "dec eax",
+                        `mov [${asmVarName}], rax`,
+                    ];
+                    return [
+                        `${delta > 0 ? "add" : "sub"} qword [${asmVarName}], 1`,
+                    ];
+                }
+
+                // LOCAL CONTEXT
+
+                if (offset === undefined) {
+                    logError(token.loc, `${name} generateAsm can't compute the offset of '${varName}' onto the stack, compiler error`);
+                    exit();
+                }
+                if (varDef.internalType === "long") return [
+                    "mov rax, [ctx_stack_rsp]",
+                    `add rax, ${offset}`,
+                    "mov ecx, [rax]",
+                    delta > 0 ? "inc ecx" : "dec ecx",
+                    "mov [rax], rcx",
+                ];
+                return [
+                    "mov rax, [ctx_stack_rsp]",
+                    `add rax, ${offset}`,
+                    `${delta > 0 ? "add" : "sub"} qword [rax], 1`,
+                ];
+
+            }
+            console.log(`target system '${target}' unknown`);
+            exit();
+        },
+    };
+}
+
 function createVocabulary(): Vocabulary {
     const voc: Vocabulary = {
         "literal": {
@@ -8045,7 +8288,15 @@ function createVocabulary(): Vocabulary {
             position: "prefix",
             priority: 10,
             userFunction: false,
-            ins: () => ["number", "byte"],
+            ins: token => {
+                // A literal value adapts to byte, like a
+                // Byte parameter: poke COLUBK 0 needs no
+                // cast, and 300 is a compile error.
+                if (token.childs.length === 2) {
+                    adaptLiteralToByte(token.childs[1], "'poke'");
+                }
+                return ["number", "byte"];
+            },
             out: () => "void",
             generateAsm: (_token) => [
                 "JSR POP16",
@@ -9491,215 +9742,8 @@ function createVocabulary(): Vocabulary {
 
             },
         },
-        "inc": {
-            txt: "inc",
-            expectedArity: 1,
-            expectedArityOut: 0,
-            grabFromStack: false,
-            position: "prefix",
-            priority: 80,
-            userFunction: false,
-            ins: token => {
-                assertChildNumber(token, 1);
-                const child = token.childs[0];
-                if (child.type !== "word") {
-                    logError(child.loc, `'INC' expects a word as parameter, but '${child.txt}' is a '${humanReadableToken(child.type)}' `);
-                    exit();
-                }
-                const wordDef = getWordDefinition(token.context, child.txt);
-                if (wordDef === undefined) {
-                    logError(child.loc, `unknown word '${child.txt}'`);
-                    exit();
-                }
-                if (wordDef.internalType !== "number" && wordDef.internalType !== "byte" && wordDef.internalType !== "long") {
-                    logError(child.loc, `'INC' expects a word of type 'number', 'byte' or 'long', but word '${child.txt}' has type '${humanReadableType(wordDef.internalType)}'`);
-                    exit();
-                }
-                return [wordDef.internalType];
-            },
-            out: () => "void",
-            simPreludeChild: (_simEnv, _token, _n) => {
-                return false;
-            },
-            generateChildPreludeAsm: () => { return undefined }, // no child generation asm
-            sim: (simEnv, token) => {
-                const child = token.childs[0]
-                const varName = child.txt;
-                const varDef = getWordDefinition(token.context, varName);
-                if (varDef === undefined) {
-                    logError(child.loc, `INC generateAsm cannot find declaration for '${varName}', sim error`);
-                    exit();
-                }
-                if (varDef.global) {
-                    const addr = simEnv.vars[getAsmVarName(child)];
-                    storeNumberOnHeap(simEnv, wrapForType(varDef.internalType, readNumberFromHeap(simEnv, addr) + 1), addr);
-                } else {
-                    // LOCAL CONTEXT
-                    // const offset = getWordOffset(token.context, varName, "sim");
-                    // const indexOnCtxStack = simEnv.ctxStack.length - 1 - offset;
-
-                    const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
-                    const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
-                    simEnv.ctxStack[addressInStack] = wrapForType(varDef.internalType, simEnv.ctxStack[addressInStack] + 1);
-                }
-            },
-            generateAsm: (token, target) => {
-                assertChildNumber(token, 1);
-                const child = token.childs[0]
-                const varName = child.txt;
-                const varDef = getWordDefinition(token.context, varName);
-                if (varDef === undefined) {
-                    logError(child.loc, `INC generateAsm cannot find declaration for '${varName}', compiler error`);
-                    exit();
-                }
-                if (varDef.type === "function") {
-                    logError(child.loc, `Cannot increment a function '${varName}', compiler error`);
-                    exit();
-                }
-                if (varDef.type === "struct") {
-                    logError(child.loc, `Cannot increment a struct '${varName}', compiler error`);
-                    exit();
-                }
-
-                const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, target);
-                if (is6502Target(target)) {
-                    if (WORD_ADDRESSING_SCHEME === "FIXED") {
-                        const address = varDef.address;
-                        if (varDef.internalType === "byte") return [
-                            `INC ${address}`,
-                        ];
-                        if (varDef.internalType === "long") return [
-                            `INC ${address}`,
-                            "BNE not_carry_@",
-                            `INC ${address + 1}`,
-                            "BNE not_carry_@",
-                            `INC ${address + 2}`,
-                            "BNE not_carry_@",
-                            `INC ${address + 3}`,
-                            `not_carry_@:`,
-                        ];
-
-                        return [
-                            `INC ${address}`,
-                            "BNE not_carry_@",
-                            `INC ${address + 1}`,
-                            `not_carry_@:`,
-                        ]
-                    }
-
-
-                    if (varDef.global) {
-                        const asmVarName = getAsmVarName(child);
-
-                        if (varDef.internalType === "byte") return [
-                            `INC ${asmVarName}`,
-                        ];
-                        if (varDef.internalType === "long") return [
-                            `INC ${asmVarName}`,
-                            "BNE not_carry_@",
-                            `INC ${asmVarName} + 1`,
-                            "BNE not_carry_@",
-                            `INC ${asmVarName} + 2`,
-                            "BNE not_carry_@",
-                            `INC ${asmVarName} + 3`,
-                            `not_carry_@:`,
-                        ];
-
-                        return [
-                            `INC ${asmVarName}`,
-                            "BNE not_carry_@",
-                            `INC ${asmVarName} + 1`,
-                            `not_carry_@:`,
-                        ]
-                    }
-
-                    // LOCAL CONTEXT
-                    const ret: Assembly = [];
-                    ret.push(...getAsmPutWordAddressOnTOS(varDef.internalType, token, varDef.token, offset, false, target));
-
-                    if (varDef.internalType === "byte") {
-                        ret.push(...[
-                            "JSR POP16",
-                            "LDY #0",
-                            "CLC",
-                            "LDA (STACKACCESS),Y",
-                            "ADC #1",
-                            "STA (STACKACCESS),Y",
-                        ]);
-                    } else if (varDef.internalType === "long") {
-                        ret.push(...[
-                            "JSR POP16",
-                            "LDY #0",
-                            "CLC",
-                            "LDA (STACKACCESS),Y",
-                            "ADC #1",
-                            "STA (STACKACCESS),Y",
-                            "INY",
-                            "LDA (STACKACCESS),Y",
-                            "ADC #0",
-                            "STA (STACKACCESS),Y",
-                            "INY",
-                            "LDA (STACKACCESS),Y",
-                            "ADC #0",
-                            "STA (STACKACCESS),Y",
-                            "INY",
-                            "LDA (STACKACCESS),Y",
-                            "ADC #0",
-                            "STA (STACKACCESS),Y"
-                        ]);
-                    } else {
-                        ret.push(...[
-                            "JSR POP16",
-                            "LDY #0",
-                            "CLC",
-                            "LDA (STACKACCESS),Y",
-                            "ADC #1",
-                            "STA (STACKACCESS),Y",
-                            "INY",
-                            "LDA (STACKACCESS),Y",
-                            "ADC #0",
-                            "STA (STACKACCESS),Y"
-                        ]);
-                    }
-                    return ret;
-                }
-                if (target === "freebsd") {
-                    if (varDef.global) {
-                        const asmVarName = getAsmVarName(child);
-                        if (varDef.internalType === "long") return [
-                            `mov eax, [${asmVarName}]`,
-                            "inc eax",
-                            `mov [${asmVarName}], rax`,
-                        ];
-                        return [
-                            `add qword [${asmVarName}], 1`,
-                        ];
-                    }
-
-                    // LOCAL CONTEXT
-
-                    if (offset === undefined) {
-                        logError(token.loc, `INC generateAsm can't compute the offset of '${varName}' onto the stack, compiler error`);
-                        exit();
-                    }
-                    if (varDef.internalType === "long") return [
-                        "mov rax, [ctx_stack_rsp]",
-                        `add rax, ${offset}`,
-                        "mov ecx, [rax]",
-                        "inc ecx",
-                        "mov [rax], rcx",
-                    ];
-                    return [
-                        "mov rax, [ctx_stack_rsp]",
-                        `add rax, ${offset}`,
-                        "add qword [rax], 1",
-                    ];
-
-                }
-                console.log(`target system '${target}' unknown`);
-                exit();
-            },
-        },
+        "inc": incDecInstruction(1),
+        "dec": incDecInstruction(-1),
         "struct": {
             txt: "struct",
             expectedArity: 2,
@@ -16261,7 +16305,7 @@ function scanConstScalarUses(
             // inc and !addr take the variable itself, not
             // its value: they block and are never
             // substituted. Every other position is a read.
-            if (parent.type === "inc" || parent.type === "addr") {
+            if (parent.type === "inc" || parent.type === "dec" || parent.type === "addr") {
                 candidate.blocked = true;
             } else {
                 candidate.uses.push({ parent, index, token });
@@ -16415,7 +16459,7 @@ function analyzeDeadInits(ast: Token): void {
                 ? candidates.get(spec) : undefined;
             if (candidate !== undefined && parent !== undefined) {
                 if (parent.type === "addr") candidate.blocked = true;
-                else if (parent.type === "inc") candidate.reads.push(parent);
+                else if (parent.type === "inc" || parent.type === "dec") candidate.reads.push(parent);
                 else candidate.reads.push(token);
             }
             return;
@@ -18582,6 +18626,26 @@ function analyzeZpByteRanges(ast: Token) {
                 }
             }
         }
+        if (token.type === "dec" && token.childs.length === 1) {
+            const def = zpValueDef(token.childs[0]);
+            if (def !== undefined && (def.internalType === "byte"
+                || def.internalType === "number")) {
+                noteWrite(def.token);
+                // Dec wraps from zero to the cap, and the
+                // tracked guards are upper bounds only, so
+                // nothing here proves the value stays small:
+                // the interval reaches the cap. A countdown
+                // loop keeps correctness, not the byte-range
+                // proof an inc loop gets from its guard.
+                const cap = def.internalType === "number" ? 65535 : 255;
+                seedInterval(def.token);
+                intervalEvents.push({ key: def.token, cap });
+                if (def.internalType === "byte") {
+                    seed(zpByteScalarMax, def.token);
+                    events.push({ map: zpByteScalarMax, key: def.token, constant: 255 });
+                }
+            }
+        }
         if (token.type === "change" && token.childs.length === 3) {
             const target = token.childs[0];
             const def = target.type === "word" ? zpValueDef(target) : undefined;
@@ -18783,7 +18847,7 @@ function analyzeZpByteRanges(ast: Token) {
         }
         const assigned = (token.type === "set_word" || token.type === "lit_word")
             ? zpValueDef(token)
-            : token.type === "inc" && token.childs.length === 1
+            : (token.type === "inc" || token.type === "dec") && token.childs.length === 1
                 ? zpValueDef(token.childs[0]) : undefined;
         for (const child of token.childs) stamp(child, guards);
         if (assigned !== undefined) guards.delete(assigned.token);
@@ -19060,7 +19124,7 @@ function zpStatementZpCompilable(ast: Token): boolean {
     if ((ast.type === "group" || ast.type === "block")
         && ast.childs.length >= 1) {
         return ast.childs.every((statement) =>
-            statement.type === "inc"
+            (statement.type === "inc" || statement.type === "dec")
             || zpStatementZpCompilable(statement));
     }
     if (ast.type === "either" && ast.childs.length === 3 && ast.out === "void") {
@@ -19069,7 +19133,7 @@ function zpStatementZpCompilable(ast: Token): boolean {
         if (needed === undefined || needed > ZP_REGISTER_COUNT) return false;
         return [ast.childs[1], ast.childs[2]].every((branch) =>
             branch.type === "block" && branch.childs.every((statement) =>
-                statement.type === "inc" || zpStatementZpCompilable(statement)));
+                statement.type === "inc" || statement.type === "dec" || zpStatementZpCompilable(statement)));
     }
     if (ast.type === "if" && ast.childs.length === 2) {
         // A data-dependent branch inside a counted loop: pure
@@ -19083,7 +19147,7 @@ function zpStatementZpCompilable(ast: Token): boolean {
         const body = ast.childs[1];
         if (body.type !== "block") return false;
         return body.childs.every((statement) =>
-            statement.type === "inc" || zpStatementZpCompilable(statement));
+            statement.type === "inc" || statement.type === "dec" || zpStatementZpCompilable(statement));
     }
     if (ast.type === "poke" && ast.childs.length === 2) {
         const value = zpExprRegistersNeeded(ast.childs[1]);
@@ -19185,7 +19249,7 @@ function zpLoopDerivedPlan(body: Token): {
                 && zpWideScalarVariable(token)!.address <= parts.invAddress!
                 && parts.invAddress! < zpWideScalarVariable(token)!.address
                     + zpWideScalarVariable(token)!.size) ok = false;
-            if (token.type === "inc" && token.childs.length === 1
+            if ((token.type === "inc" || token.type === "dec") && token.childs.length === 1
                 && zpWideScalarVariable(token.childs[0]) !== undefined
                 && zpWideScalarVariable(token.childs[0])!.address <= parts.invAddress!
                 && parts.invAddress! < zpWideScalarVariable(token.childs[0])!.address
@@ -19978,7 +20042,7 @@ function zpMultCseMayInvalidate(ast: Token, ranges: ZpMultCseRange[]): boolean {
         const target = zpWideScalarVariable(ast);
         if (target === undefined || zpMultCseOverlaps(ranges, target)) return true;
     }
-    if (ast.type === "inc") {
+    if (ast.type === "inc" || ast.type === "dec") {
         const target = ast.childs.length === 1
             ? zpWideScalarVariable(zpUnwrapExpr(ast.childs[0])) : undefined;
         if (target === undefined || zpMultCseOverlaps(ranges, target)) return true;
@@ -20017,7 +20081,7 @@ function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
         if (target === undefined || zpMultCseOverlaps(ranges, target)) state.valid = false;
         return;
     }
-    if (ast.type === "inc") {
+    if (ast.type === "inc" || ast.type === "dec") {
         const target = ast.childs.length === 1
             ? zpWideScalarVariable(zpUnwrapExpr(ast.childs[0])) : undefined;
         if (target === undefined || zpMultCseOverlaps(ranges, target)) state.valid = false;
@@ -20516,7 +20580,7 @@ function prepareZpFunctionCalls(ast: Token): void {
         }
         if (current !== undefined) {
             if (token.type === "set_word") noteWrite(current, token);
-            else if (token.type === "inc" && token.childs[0] !== undefined) {
+            else if ((token.type === "inc" || token.type === "dec") && token.childs[0] !== undefined) {
                 noteWrite(current, token.childs[0]);
             } else if (token.type === "lit_word" && token.childs[0]?.type !== "ref_block"
                 && !isParameter(token)) {
@@ -20844,7 +20908,7 @@ function prepareZpFunctionCalls(ast: Token): void {
                 && child.type !== "inline" && child.type !== "noinline");
             const statementOk = (statement: Token): boolean =>
                 zpStatementZpCompilable(statement)
-                || (statement.type === "inc" && statement.childs.length === 1
+                || ((statement.type === "inc" || statement.type === "dec") && statement.childs.length === 1
                     && zpWideScalarVariable(zpUnwrapExpr(statement.childs[0])) !== undefined);
             if (!statements.every(statementOk)) return none;
         }
@@ -20857,7 +20921,7 @@ function prepareZpFunctionCalls(ast: Token): void {
                 && paramDefs.includes(getWordDefinition(t.context, t.txt) as VarDefinitionValue)) {
                 paramAssigned.add(getWordDefinition(t.context, t.txt) as VarDefinitionValue);
             }
-            if (t.type === "inc" && t.childs[0] !== undefined) {
+            if ((t.type === "inc" || t.type === "dec") && t.childs[0] !== undefined) {
                 const def = getWordDefinition(t.childs[0].context, t.childs[0].txt);
                 if (def?.type === "value" && paramDefs.includes(def)) paramAssigned.add(def);
             }
@@ -28604,7 +28668,7 @@ function zpMarkDeadMixStores(ast: Token): void {
             }
             return;
         }
-        if (token.type === "inc" || token.type === "addr") {
+        if (token.type === "inc" || token.type === "dec" || token.type === "addr") {
             const child = token.childs[0];
             const def = child !== undefined ? zpValueDef(child) : undefined;
             if (def !== undefined && captures.has(def)) blocked.add(def);
@@ -29196,12 +29260,12 @@ function zpUnrollPlan(ast: Token): { varToken: Token, limit?: number, limitToken
             ok = false;
             return;
         }
-        if (!isLast && (token.type === "set_word" || token.type === "inc")
+        if (!isLast && (token.type === "set_word" || token.type === "inc" || token.type === "dec")
             && (token.txt === varToken.txt || token.childs[0]?.txt === varToken.txt)) {
             ok = false;
             return;
         }
-        if (limitToken !== undefined && (token.type === "set_word" || token.type === "inc")
+        if (limitToken !== undefined && (token.type === "set_word" || token.type === "inc" || token.type === "dec")
             && (token.txt === limitToken.txt || token.childs[0]?.txt === limitToken.txt)) {
             ok = false;
             return;
@@ -29244,7 +29308,7 @@ function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit?: number, lim
     const body = ast.childs[1];
     for (let i = 0; i < body.childs.length - 1; i++) {
         const statement = body.childs[i];
-        if (statement.type === "inc") continue;
+        if (statement.type === "inc" || statement.type === "dec") continue;
         // An either statement is the same class as if here:
         // zpStatementZpCompilable already requires a pure
         // condition and register-path branches for both.
@@ -29372,7 +29436,7 @@ function zpSeqPtrPlan(body: Token, indexName: string, indexAddress: number,
         // Exactly one inc of this pointer in the body.
         let incCount = 0;
         const countInc = (token: Token) => {
-            if (token.type === "inc" && token.childs.length === 1
+            if ((token.type === "inc" || token.type === "dec") && token.childs.length === 1
                 && zpUnwrapExpr(token.childs[0]).txt === name) incCount++;
             for (const child of token.childs) countInc(child);
         };
@@ -29736,7 +29800,7 @@ function zpSeqArrayPlan(body: Token, indexName: string, indexAddress: number,
                     candidate.disqualified = true;
                 }
             }
-            if (token.type === "inc" && token.childs.length === 1
+            if ((token.type === "inc" || token.type === "dec") && token.childs.length === 1
                 && candidate.invariantVars.size > 0) {
                 const scalar = zpWideScalarVariable(zpUnwrapExpr(token.childs[0]));
                 if (scalar !== undefined
@@ -29846,7 +29910,7 @@ function zpCountedSlotBodyOk(body: Token, indexName: string, indexAddress: numbe
     limitName: string | undefined, limitAddress: number | undefined): boolean {
     for (let i = 0; i < body.childs.length - 1; i++) {
         const statement = body.childs[i];
-        if (statement.type === "inc") continue;
+        if (statement.type === "inc" || statement.type === "dec") continue;
         if (statement.type !== "set_word" && statement.type !== "poke"
             && statement.type !== "change" && statement.type !== "if") {
             return false;
@@ -29862,7 +29926,7 @@ function zpCountedSlotBodyOk(body: Token, indexName: string, indexAddress: numbe
                 || token.type === "__prin") ok = false;
             if ((token.type === "set_word" || token.type === "lit_word")
                 && (token.txt === indexName || token.txt === limitName)) ok = false;
-            if (token.type === "inc" && token.childs.length === 1) {
+            if ((token.type === "inc" || token.type === "dec") && token.childs.length === 1) {
                 const target = zpUnwrapExpr(token.childs[0]);
                 if (target.txt === indexName || target.txt === limitName) ok = false;
             }
@@ -29945,7 +30009,7 @@ function zpSeqIndexDead(body: Token, seqArrays: ZpSeqArray[],
     let dead = true;
     const scan = (token: Token, expanding: Set<Token>) => {
         if (!dead) return;
-        if (token.type === "inc") return;
+        if (token.type === "inc" || token.type === "dec") return;
         if (token.type === "word" && token.txt === indexName
             && zpScalarVariable(token)?.address === indexAddress
             && !allowed.has(token)) dead = false;
@@ -30269,7 +30333,32 @@ function zpSeqEntryAsm(seqArrays: ZpSeqArray[], indexName: string,
 }
 
 function compileIncZpRegister(ast: Token): Assembly | undefined {
-    if (ast.type !== "inc" || ast.childs.length !== 1) return undefined;
+    if (ast.childs.length !== 1) return undefined;
+    if (ast.type === "dec") {
+        // Plain scalar dec in place on the slot: DEC for a
+        // byte, SEC/SBC borrow chain for Number/Long. The
+        // loop-index plans below are inc shapes; a dec of
+        // anything without a slot stays classic.
+        const variable = zpWideScalarVariable(zpUnwrapExpr(ast.childs[0]));
+        if (variable === undefined) return undefined;
+        if (variable.size === 1) {
+            return [
+                `; zp-registers: dec byte ${ast.childs[0].txt} in place at ${variable.address}`,
+                `DEC ${variable.address}`,
+            ];
+        }
+        const ret: Assembly = [
+            `; zp-registers: dec ${ast.childs[0].txt} in place at ${variable.address}, wrap at type width`,
+            "SEC",
+        ];
+        for (let k = 0; k < variable.size; k++) {
+            ret.push(`LDA ${variable.address + k}`,
+                `SBC #${k === 0 ? 1 : 0}`,
+                `STA ${variable.address + k}`);
+        }
+        return ret;
+    }
+    if (ast.type !== "inc") return undefined;
     const longInc = zpLongVariable(zpUnwrapExpr(ast.childs[0]));
     if (longInc !== undefined) {
         // Long inc in place on the slot: INC chain through
@@ -30675,7 +30764,7 @@ function zpStridedPlan(ast: Token): ZpStridedPlan | undefined {
             const def = zpValueDef(token)?.token;
             if (def !== undefined && knownDefs.has(def)) forbidden = true;
         }
-        if (token.type === "inc" && token.childs.length === 1) {
+        if ((token.type === "inc" || token.type === "dec") && token.childs.length === 1) {
             const def = zpValueDef(zpUnwrapExpr(token.childs[0]))?.token;
             if (def !== undefined && knownDefs.has(def)) forbidden = true;
         }
@@ -30722,7 +30811,7 @@ function zpStridedPlan(ast: Token): ZpStridedPlan | undefined {
     if (forbidden) return undefined;
     for (let i = 0; i < body.childs.length - 1; i++) {
         const statement = body.childs[i];
-        if (statement.type === "inc") continue;
+        if (statement.type === "inc" || statement.type === "dec") continue;
         if (statement.type !== "set_word" && statement.type !== "poke"
             && statement.type !== "change" && statement.type !== "if") {
             return undefined;
@@ -31129,7 +31218,7 @@ function zpScanPlan(ast: Token): {
             if (def === indexDef.token
                 || (chosen.baseLiteral === undefined && def === chosen.defToken)) forbidden = true;
         }
-        if (token.type === "inc" && token !== advance
+        if ((token.type === "inc" || token.type === "dec") && token !== advance
             && zpValueDef(zpUnwrapExpr(token.childs[0]))?.token === indexDef.token) {
             forbidden = true;
         }
@@ -31668,7 +31757,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
             let indexDead = true;
             const scanIndex = (token: Token) => {
                 if (!indexDead) return;
-                if (token.type === "inc") return;
+                if (token.type === "inc" || token.type === "dec") return;
                 if (token.type === "word" && token.txt === xPlan.name
                     && zpScalarVariable(token)?.address === xPlan.address
                     && !allowedIndexTokens.has(token)) indexDead = false;
@@ -31943,7 +32032,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
                 const statements = ast.childs[1].childs;
                 for (let i = 0; i < statements.length && absOk; i++) {
                     const statement = statements[i];
-                    if (statement.type === "inc") continue;
+                    if (statement.type === "inc" || statement.type === "dec") continue;
                     if (zpCmpSwapPlan(statements, i) !== undefined) {
                         i += 2;
                         continue;
@@ -32956,11 +33045,11 @@ function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
                 valueAssigned = true;
             }
         }
-        if (token.type === "inc" && token.childs.length === 1
+        if ((token.type === "inc" || token.type === "dec") && token.childs.length === 1
             && isBinder(zpUnwrapExpr(token.childs[0]), indexDef)) {
             forbidden = true;
         }
-        if (token.type === "inc" && token.childs.length === 1
+        if ((token.type === "inc" || token.type === "dec") && token.childs.length === 1
             && isBinder(zpUnwrapExpr(token.childs[0]), valueDef)) {
             valueAssigned = true;
         }
@@ -33487,7 +33576,7 @@ function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target: Target
         const elementSize0 = foreachElementSize(ast, info);
         let countedOk = true;
         for (const statement of body.childs) {
-            if (statement.type === "inc") {
+            if (statement.type === "inc" || statement.type === "dec") {
                 if (indexDef0 !== undefined
                     && statement.childs[0]?.txt === info.indexName) countedOk = false;
                 continue;
@@ -35053,8 +35142,8 @@ function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
             }
         }
 
-        if (token.type === "word" || token.type === "set_word" || token.type === "inc") {
-            const nameToken = token.type === "inc" ? token.childs[0] : token;
+        if (token.type === "word" || token.type === "set_word" || token.type === "inc" || token.type === "dec") {
+            const nameToken = token.type === "inc" || token.type === "dec" ? token.childs[0] : token;
             if (nameToken !== undefined) {
                 const def = getWordDefinition(nameToken.context, nameToken.txt);
                 if (def?.type === "value") {

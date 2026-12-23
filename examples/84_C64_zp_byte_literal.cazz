@@ -57,3 +57,28 @@ print 300 !<         ; 44, the cast still truncates explicitly
 change arr 1 99 !<   ; change value keeps the explicit cast
 print arr at 1       ; 99
 print arr at 0       ; 10, index literal stays number
+
+; dec is inc with a sign, and poke adapts its literal like a
+; Byte parameter. Field and element targets work for both.
+poke 1024 65         ; no cast needed any more
+print peek 1024      ; 65
+'d 0 !<
+dec d
+print d              ; 255, byte wrap
+'m 256
+dec m
+print m              ; 255, borrow into the high byte
+'gg 65536 !l
+dec gg
+print gg             ; 65535, Long borrow
+dec p -> b
+print p -> b         ; 69
+inc p -> b
+print p -> b         ; 70
+dec arr at 1
+print arr at 1       ; 98
+'i 5
+'s 0
+while i > 0 [s: s + i dec i]
+print s              ; 15, countdown loop
+print i              ; 0
