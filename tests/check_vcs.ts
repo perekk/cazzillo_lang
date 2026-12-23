@@ -37,7 +37,7 @@ check("poke known address is LDA/STA",
     asm.includes("poke byte through accumulator to known address $0D"));
 // Game-specific kernels live in the game file, not the
 // library: Breakout's wall/band must not spill back here.
-check("lib has no demo spill", !/breakout|snake|plasma|pong/i.test(vcsLib));
+check("lib has no demo spill", !/breakout|snake|plasma|pong|banner/i.test(vcsLib));
 const dir = Deno.makeTempDirSync();
 Deno.writeTextFileSync(dir + "/hello.asm", asm);
 const dasm = Deno.env.get("DASM") ?? "dasm";
@@ -149,7 +149,9 @@ for (const [name, source] of [
     ["print rejected", 'include "lib/vcs.cazz"\nprint 42\n'],
     ["Long rejected", "'x 70000 !l\n"],
     ["array rejected", "'a array 4 Byte\n"],
-    ["banner too long", 'include "lib/vcs.cazz"\nbanner "CAZZILLOCAZZILLO"\n'],
+    ["banner too long",
+        read("examples/178_VCS_hello.cazz")
+            .replaceAll('banner "CAZZILLO"', 'banner "CAZZILLOCAZZILLO"')],
     ["playfield-asym too wide",
         'include "lib/vcs.cazz"\nplayfield-asym \'maze\' \'[\n  "' +
         "#".repeat(41) + '"\n]\n'],
@@ -163,7 +165,7 @@ for (const [name, source] of [
             .replace("blank-band 24", "blank-band 143")],
     ["breakout-band height rejected",
         read("examples/182_VCS_breakout.cazz")
-            .replace("breakout-band 136", "breakout-band 63")
+            .replace("breakout-band 132", "breakout-band 63")
             .replace("blank-band 24", "blank-band 97")],
     ["score-band height rejected", `include "lib/vcs.cazz"
 'score0 0 !<

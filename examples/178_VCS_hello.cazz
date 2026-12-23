@@ -4,4 +4,236 @@
 ; Produces examples/178_VCS_hello.bin, a 4 KB ROM for Stella.
 include "lib/vcs.cazz"
 
+; Banner definito in questo demo: nessuno lo riuserebbe
+; come primitiva di libreria.
+; One banner text row: the same six playfield bytes for 12
+; scanlines. PF0/PF1/PF2 are written twice per line, left
+; half then right half (asymmetric playfield, CTRLPF bit 0
+; clear); the NOPs between the halves wait for the beam to
+; reach mid-screen, so the right-half writes land after the
+; left half has been drawn. The six values arrive as macro
+; parameters, so each poke is a literal byte to a literal
+; TIA address: LDA #value / STA $0D, five cycles, exactly
+; what a hand-written kernel pays.
+; One repeat counter per text row, reset in overscan: the
+; row transition then costs no assignment between the last
+; playfield write of a row and the first WSYNC of the next,
+; which is what keeps every row inside its scanlines.
+'banner-row :['repeat Word any
+              'l0 Number 'l1 Number 'l2 Number
+              'r0 Number 'r1 Number 'r2 Number
+  '[ while {repeat} < 12 [
+       poke WSYNC 0
+       poke PF0 {l0}
+       poke PF1 {l1}
+       poke PF2 {l2}
+       asm ["NOP" "NOP" "NOP" "NOP" "NOP"
+            "NOP" "NOP" "NOP" "NOP" "NOP"]
+       poke PF0 {r0}
+       poke PF1 {r1}
+       poke PF2 {r2}
+       inc {repeat}
+     ]
+  ]
+]
+
+; BANNER: a full-screen playfield title, generated at compile
+; time from a string literal:
+;   include "lib/vcs.cazz"
+;   banner "CAZZILLO"
+; The macro renders the text in the 3x5 font below into the
+; 40-pixel asymmetric playfield and expands to the complete
+; NTSC frame kernel written out at the end of the macro:
+; 3 VSYNC, 37 VBLANK, 192 visible (79 blank, 5 text rows of
+; 12 lines, 53 blank), 30 overscan = 262 scanlines. It never
+; returns; the playfield colour cycles hue every few frames.
+; Up to 10 characters (A-Z, 0-9, space, -, !, .); lowercase
+; is folded to uppercase. An unsupported character or a
+; longer text is a compile-time error at the call site, not
+; a blank screen.
+'banner :['txt String
+  ; The font, one glyph after another in alphabet order,
+  ; five rows of three pixels each: read it as drawn.
+  'alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -!."
+  'font array [
+    ; A
+    ".#." "#.#" "###" "#.#" "#.#"
+    ; B
+    "##." "#.#" "##." "#.#" "##."
+    ; C
+    ".##" "#.." "#.." "#.." ".##"
+    ; D
+    "##." "#.#" "#.#" "#.#" "##."
+    ; E
+    "###" "#.." "##." "#.." "###"
+    ; F
+    "###" "#.." "##." "#.." "#.."
+    ; G
+    ".##" "#.." "#.#" "#.#" ".#."
+    ; H
+    "#.#" "#.#" "###" "#.#" "#.#"
+    ; I
+    "###" ".#." ".#." ".#." "###"
+    ; J
+    "..#" "..#" "..#" "#.#" ".#."
+    ; K
+    "#.#" "#.#" "##." "#.#" "#.#"
+    ; L
+    "#.." "#.." "#.." "#.." "###"
+    ; M
+    "#.#" "###" "###" "#.#" "#.#"
+    ; N
+    "#.#" "###" "###" "###" "#.#"
+    ; O
+    ".#." "#.#" "#.#" "#.#" ".#."
+    ; P
+    "##." "#.#" "##." "#.." "#.."
+    ; Q
+    ".#." "#.#" "#.#" "##." ".##"
+    ; R
+    "##." "#.#" "##." "#.#" "#.#"
+    ; S
+    ".##" "#.." ".#." "..#" "##."
+    ; T
+    "###" ".#." ".#." ".#." ".#."
+    ; U
+    "#.#" "#.#" "#.#" "#.#" "###"
+    ; V
+    "#.#" "#.#" "#.#" "#.#" ".#."
+    ; W
+    "#.#" "#.#" "###" "###" "#.#"
+    ; X
+    "#.#" "#.#" ".#." "#.#" "#.#"
+    ; Y
+    "#.#" "#.#" ".#." ".#." ".#."
+    ; Z
+    "###" "..#" ".#." "#.." "###"
+    ; 0
+    "###" "#.#" "#.#" "#.#" "###"
+    ; 1
+    ".#." "##." ".#." ".#." "###"
+    ; 2
+    "##." "..#" ".#." "#.." "###"
+    ; 3
+    "##." "..#" ".#." "..#" "##."
+    ; 4
+    "#.#" "#.#" "###" "..#" "..#"
+    ; 5
+    "###" "#.." "##." "..#" "##."
+    ; 6
+    ".##" "#.." "##." "#.#" ".#."
+    ; 7
+    "###" "..#" ".#." ".#." ".#."
+    ; 8
+    ".#." "#.#" ".#." "#.#" ".#."
+    ; 9
+    ".#." "#.#" ".##" "..#" "##."
+    ; space
+    "..." "..." "..." "..." "..."
+    ; -
+    "..." "..." "###" "..." "..."
+    ; !
+    ".#." ".#." ".#." "..." ".#."
+    ; .
+    "..." "..." "..." "..." ".#."
+  ]
+  'n txt #
+  if n > 10 [error "banner: text longer than 10 characters does not fit the 40-pixel playfield"]
+  'offset [40 - [n * 4 - 1]] / 2
+  ; Six playfield bytes per text row: PF0 PF1 PF2 for the
+  ; left 20 pixels, then PF0 PF1 PF2 for the right 20.
+  'bytes array 30 Number
+  'i 0
+  while i < 30 [change bytes i 0 inc i]
+  'row 0
+  while row < 5 [
+    'ci 0
+    while ci < n [
+      'code vcs-char-code [txt at ci]
+      if [code >= 97] and [code <= 122] [code: code - 32]
+      'glyph 0
+      'found 0
+      'gi 0
+      while gi < alphabet # [
+        if [vcs-char-code [alphabet at gi]] = code [found: 1 glyph: gi]
+        if found = 0 [inc gi]
+        if found = 1 [gi: alphabet #]
+      ]
+      if found = 0 [error "banner: unsupported character in text (A-Z, 0-9, space, -, !, .)"]
+      'glyph-row font at [glyph * 5 + row]
+      'px 0
+      while px < 3 [
+        if [vcs-char-code [glyph-row at px]] = 35 [
+          'x offset + ci * 4 + px
+          'half x / 20
+          'lx x % 20
+          'reg 0
+          'bit 0
+          either lx < 4 [
+            reg: half * 3
+            bit: 4 + lx
+          ] [
+            either lx < 12 [
+              reg: half * 3 + 1
+              bit: 11 - lx
+            ] [
+              reg: half * 3 + 2
+              bit: lx - 12
+            ]
+          ]
+          'slot row * 6 + reg
+          change bytes slot [[bytes at slot] bor [1 shl bit]]
+        ]
+        inc px
+      ]
+      inc ci
+    ]
+    inc row
+  ]
+  ; Name the thirty bytes so the kernel below can splice
+  ; them as literals, one text row per line.
+  'b00 bytes at 0 'b01 bytes at 1 'b02 bytes at 2 'b03 bytes at 3 'b04 bytes at 4 'b05 bytes at 5
+  'b10 bytes at 6 'b11 bytes at 7 'b12 bytes at 8 'b13 bytes at 9 'b14 bytes at 10 'b15 bytes at 11
+  'b20 bytes at 12 'b21 bytes at 13 'b22 bytes at 14 'b23 bytes at 15 'b24 bytes at 16 'b25 bytes at 17
+  'b30 bytes at 18 'b31 bytes at 19 'b32 bytes at 20 'b33 bytes at 21 'b34 bytes at 22 'b35 bytes at 23
+  'b40 bytes at 24 'b41 bytes at 25 'b42 bytes at 26 'b43 bytes at 27 'b44 bytes at 28 'b45 bytes at 29
+  '[
+    'banner-repeat0 0 !<
+    'banner-repeat1 0 !<
+    'banner-repeat2 0 !<
+    'banner-repeat3 0 !<
+    'banner-repeat4 0 !<
+    'frame 0 !<
+    while true [
+      poke VSYNC 2
+      wsync-lines 3
+      poke VSYNC 0
+      poke VBLANK 2
+      wsync-lines 37
+      poke VBLANK 0
+      poke CTRLPF 0
+      bg-color 0
+      inc frame
+      playfield-color [frame shr 2] band 240 bor 14
+      wsync-lines 79
+      banner-row banner-repeat0 {b00} {b01} {b02} {b03} {b04} {b05}
+      banner-row banner-repeat1 {b10} {b11} {b12} {b13} {b14} {b15}
+      banner-row banner-repeat2 {b20} {b21} {b22} {b23} {b24} {b25}
+      banner-row banner-repeat3 {b30} {b31} {b32} {b33} {b34} {b35}
+      banner-row banner-repeat4 {b40} {b41} {b42} {b43} {b44} {b45}
+      poke PF0 0
+      poke PF1 0
+      poke PF2 0
+      wsync-lines 53
+      poke VBLANK 2
+      banner-repeat0: 0
+      banner-repeat1: 0
+      banner-repeat2: 0
+      banner-repeat3: 0
+      banner-repeat4: 0
+      wsync-lines 30
+    ]
+  ]
+]
+
 banner "CAZZILLO"
