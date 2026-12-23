@@ -67,6 +67,10 @@ include "lib/vcs.cazz"
 banner "CAZZILLO"
 `,
     },
+    {
+        id: "vcs-pong", kind: "demo", title: "Atari VCS - Pong (experimental)",
+        target: "vcs", zpRegisters: true, file: "179_VCS_pong.cazz",
+    },
     // Rainbow: the same frame shape written by hand. TIA write
     // registers are zero-page addresses: VSYNC $00, VBLANK $01,
     // WSYNC $02 (any write waits for the end of the scanline),
