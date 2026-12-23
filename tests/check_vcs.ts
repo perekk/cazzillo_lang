@@ -50,11 +50,50 @@ const vector = rom[4092] | (rom[4093] << 8);
 check("reset vector is $F000", vector === 0xf000,
     `($${vector.toString(16)})`);
 
+// Snake demo + asymmetric playfield band compile to 4 KB ROMs.
+for (const [name, source, marker] of [
+    ["snake", read("examples/180_VCS_snake.cazz"), "vcs_snake_inner"],
+    ["playfield-asym", `include "lib/vcs.cazz"
+playfield-asym 'maze' '[
+  "#......................................#"
+  "#..####..####..####..####..####..####..#"
+]
+game '[ ] '[
+  playfield-asym-band 192 'maze' 14
+]
+`, "maze_l0"],
+] as const) {
+    const compiled = await compileCazzillo({
+        files: { ...files, "/main.cazz": source },
+        entry: "/main.cazz", target: "vcs", logLevel: "quiet",
+    });
+    check(`${name} kernel in asm`, compiled.asm.includes(marker));
+    Deno.writeTextFileSync(dir + `/${name}.asm`, compiled.asm);
+    const assembled = await new Deno.Command(dasm, {
+        args: [dir + `/${name}.asm`, "-f3", "-o" + dir + `/${name}.bin`],
+        stdout: "piped", stderr: "piped",
+    }).output();
+    check(`${name} dasm assembles ROM`, assembled.success,
+        new TextDecoder().decode(assembled.stderr).trim());
+    const size = Deno.readFileSync(dir + `/${name}.bin`).length;
+    check(`${name} ROM is 4096 bytes`, size === 4096, `(${size})`);
+}
+
 for (const [name, source] of [
     ["print rejected", 'include "lib/vcs.cazz"\nprint 42\n'],
     ["Long rejected", "'x 70000 !l\n"],
     ["array rejected", "'a array 4 Byte\n"],
     ["banner too long", 'include "lib/vcs.cazz"\nbanner "CAZZILLOCAZZILLO"\n'],
+    ["playfield-asym too wide",
+        'include "lib/vcs.cazz"\nplayfield-asym \'maze\' \'[\n  "' +
+        "#".repeat(41) + '"\n]\n'],
+    ["snake-band height rejected", `include "lib/vcs.cazz"
+'appley 7 !<
+game '[ ] '[
+  snake-band 119 appley
+  blank-band 72 0
+]
+`],
 ] as const) {
     let rejected = false;
     try {
