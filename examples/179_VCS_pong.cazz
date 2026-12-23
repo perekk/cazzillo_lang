@@ -49,19 +49,20 @@ game '[
   poke NUSIZ0 0 !<
   poke NUSIZ1 0 !<
 
-  ; racchetta sinistra dal joystick0, clamp nel campo 136-16
+  ; racchetta sinistra dal joystick0, clamp nel campo
+  ; visibile 133-16 (setup banda contato)
   if joy0-up and y0 > 1 [y0: y0 - 2 !<]
-  if joy0-down and y0 < 119 [y0: y0 + 2 !<]
+  if joy0-down and y0 < 116 [y0: y0 + 2 !<]
 
   ; racchetta destra CPU: insegue il centro palla, 1px/frame
-  if bally + 2 > y1 + 8 and y1 < 120 [inc y1]
+  if bally + 2 > y1 + 8 and y1 < 117 [inc y1]
   if bally + 2 < y1 + 8 and y1 > 0 [y1: y1 - 1 !<]
 
   ; palla: dx/dy sono Byte 1 o 255 (-1 modulo 256)
   ballx: ballx + balldx !<
   bally: bally + balldy !<
   if bally = 0 [balldy: 1 !<]
-  if bally = 132 [balldy: 255 !<]
+  if bally = 129 [balldy: 255 !<]
 
   ; collisione racchetta sinistra (geometria: ball-player
   ; non ha registro TIA diretto), x racchetta 16 larga 2

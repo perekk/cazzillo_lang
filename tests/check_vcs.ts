@@ -107,8 +107,16 @@ for (const [name, source] of [
     ["snake-band height rejected", `include "lib/vcs.cazz"
 'appley 7 !<
 game '[ ] '[
-  snake-band 119 appley
+  snake-band 120 appley
   blank-band 72 0
+]
+`],
+    ["score-band height rejected", `include "lib/vcs.cazz"
+'score0 0 !<
+'score1 0 !<
+game '[ ] '[
+  score-band 23 score0 score1
+  blank-band 169 0
 ]
 `],
     ["rom-array empty rejected",

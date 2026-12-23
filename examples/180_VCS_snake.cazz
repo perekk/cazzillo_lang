@@ -6,7 +6,11 @@
 ; rosso (COLUP1), il serpente e' playfield con colore per
 ; riga cella. Score sinistra = mele, destra = lunghezza.
 ; Muro o se stesso = reset. Lunghezza max 48 segmenti
-; (storico direzioni 2 bit/segmento a $D2-$DD).
+; (storico direzioni 2 bit/segmento a $DD-$EC).
+; Joystick: la direzione inversa all'ultima mossa e'
+; ignorata (anti-inversione): a inizio partita il
+; serpente va a destra, quindi sinistra non gira finche'
+; non si svolta prima su o giu'.
 include "lib/vcs.cazz"
 
 'score0 0 !<
@@ -39,8 +43,7 @@ include "lib/vcs.cazz"
     snake-clear-arena
     dirtick: 13 !<
     while dirtick < 17 [snake-cell-set dirtick heady inc dirtick]
-    dirtick: 0 !<
-    while dirtick < 12 [poke [210 + dirtick !n] 85 !< inc dirtick]
+    snake-history-clear
     dirtick: 33 !<
     position-missile1-cell applex
     apply-position
@@ -79,11 +82,16 @@ game '[
   poke NUSIZ1 32 !<
   poke ENAM1 0 !<
 
-  ; direzione dal joystick, mai inversa all'ultima mossa
-  if joy0-up and [dirtick band 32] = 32 [dirtick: dirtick band 252 !<]
-  if joy0-right and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 1 !<]
-  if joy0-down and [dirtick band 32] = 32 [dirtick: [dirtick band 252] bor 2 !<]
-  if joy0-left and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 3 !<]
+  ; direzione dal joystick, mai inversa all'ultima mossa.
+  ; SWCHA letto una volta sola (score1 temporaneo, poi
+  ; ripristinato a len): quattro peek costavano circa
+  ; 200 cicli di VBLANK a frame.
+  score1: [peek SWCHA] !<
+  if [score1 band 16] = 0 and [dirtick band 32] = 32 [dirtick: dirtick band 252 !<]
+  if [score1 band 128] = 0 and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 1 !<]
+  if [score1 band 32] = 0 and [dirtick band 32] = 32 [dirtick: [dirtick band 252] bor 2 !<]
+  if [score1 band 64] = 0 and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 3 !<]
+  score1: len !<
 
   dirtick: dirtick + 4 !<
   if [dirtick band 28] = 28 [
@@ -138,13 +146,16 @@ game '[
 
     if len = 0 [snake-reset]
   ]
-  ; toggle mela kernel: riga accensione e stato iniziale
-  poke 134 appley !<
-  poke 135 0 !<
+  ; protocollo mela kernel: $86 = appley-1 (prep
+  ; accensione), $89 = appley (prep spegnimento), $87
+  ; valore ENAM1 (2 = accesa se appley=0).
+  poke 134 appley - 1 !<
+  poke 137 appley !<
+  either appley = 0 [poke 135 2 !<] [poke 135 0 !<]
 ] '[
   score-band 24 score0 score1
   border-band 4 14
-  snake-band 120 appley
+  snake-band 121 appley
   border-band 4 14
-  blank-band 40 132
+  blank-band 39 132
 ]
