@@ -142,6 +142,68 @@ def 'T1024T' 663
 'joy0-fire :[ '[ [[peek INPT4] band 128] = 0 ] ]
 'joy1-fire :[ '[ [[peek INPT5] band 128] = 0 ] ]
 
+; Joystick letto una volta sola: le parole joy0-up e simili
+; fanno un peek SWCHA a testa, giusti per un controllo solo
+; ma cari quando le direzioni sono quattro (circa 50 cicli
+; a peek nel VBLANK). La forma veloce legge una volta in una
+; variabile dell'utente e testa i bit con le parole con ?:
+;   'joy read-joy0
+;   if [joy0-up? joy] and y > 1 [...]
+;   if joy0-left? joy [...]
+; Con and/or la parola di test va tra quadre, come ogni
+; chiamata con argomento in un'espressione infissa.
+; Il valore e' il byte SWCHA grezzo (bit attivi bassi), ma
+; i bit restano nascosti nelle macro: il codice utente non
+; li vede mai. read-joy1 legge lo stesso registro, cambiano
+; solo le parole di test. Il fire resta joy0-fire/joy1-fire:
+; sta in INPT4/INPT5, un altro registro.
+'read-joy0 :[ '[peek SWCHA] ]
+'read-joy1 :[ '[peek SWCHA] ]
+'joy0-up? :['joy Word any '[ [[{joy} band 16] = 0] ]]
+'joy0-down? :['joy Word any '[ [[{joy} band 32] = 0] ]]
+'joy0-left? :['joy Word any '[ [[{joy} band 64] = 0] ]]
+'joy0-right? :['joy Word any '[ [[{joy} band 128] = 0] ]]
+'joy1-up? :['joy Word any '[ [[{joy} band 1] = 0] ]]
+'joy1-down? :['joy Word any '[ [[{joy} band 2] = 0] ]]
+'joy1-left? :['joy Word any '[ [[{joy} band 4] = 0] ]]
+'joy1-right? :['joy Word any '[ [[{joy} band 8] = 0] ]]
+
+; Mostra/nascondi missile e ball (ENAM0/ENAM1/ENABL, bit1):
+;   missile1-show
+;   ball-hide
+; Un registro a testa, nessun bit condiviso: si possono
+; usare in qualunque momento, anche dentro la logica frame.
+; Per il setup completo degli oggetti vedi tia-setup sotto.
+'missile0-show :[ '[poke ENAM0 2] ]
+'missile0-hide :[ '[poke ENAM0 0] ]
+'missile1-show :[ '[poke ENAM1 2] ]
+'missile1-hide :[ '[poke ENAM1 0] ]
+'ball-show :[ '[poke ENABL 2] ]
+'ball-hide :[ '[poke ENABL 0] ]
+
+; Rettangoli che si toccano, la condizione geometrica dei
+; giochi con sprite (la TIA non ha un registro ball-player):
+;   if overlap ballx bally 4 4 16 y0 4 16 [...]
+; Argomenti: x y larghezza altezza del primo rettangolo,
+; poi x y larghezza altezza del secondo. Si espande nei
+; quattro confronti legati da and con cortocircuito, branch
+; diretti come scritti a mano: nessun costo in piu'. Gli
+; argomenti sono valutati due volte, quindi variabili o
+; letterali, non espressioni con effetti.
+'overlap :['ax Word any 'ay Word any 'aw Word any 'ah Word any
+           'bx Word any 'by Word any 'bw Word any 'bh Word any
+  '[ [{ax} + {aw} > {bx}] and [{ax} < {bx} + {bw}]
+     and [{ay} + {ah} > {by}] and [{ay} < {by} + {bh}] ]
+]
+
+; Incremento con wrap, il pattern score/fase/indice:
+;   inc-wrap score0 10
+;   inc-wrap phase 64
+; Equivale a inc seguito da if = N [x: 0], stessa forma.
+'inc-wrap :['v Word any 'n Number
+  '[ inc {v} if {v} = {n} [{v}: 0] ]
+]
+
 ; Collisioni TIA (bit7, latch da azzerare con CXCLR).
 ; Nota: ball-player non ha un registro diretto (la ball e'
 ; playfield-like); per le racchette si usa la geometria,
@@ -327,6 +389,211 @@ def 'T1024T' 663
   ]
   n
 ]
+; SETUP TIA dichiarativo: i registri CTRLPF/NUSIZ0/NUSIZ1
+; mescolano bit di oggetti diversi (reflect e larghezza
+; ball in CTRLPF, copie player e larghezza missile in
+; NUSIZ) e sono write-only, quindi parole singole tipo
+; ball-width 4 non possono comporsi a runtime senza uno
+; stato ombra in RAM. tia-setup compone a compile time:
+;   tia-setup '[
+;     playfield-reflect true
+;     ball-width 4
+;     missile1-width 4
+;     missile1-hide
+;   ]
+; e si espande negli stessi poke letterali scritti a mano
+; (CTRLPF/NUSIZ0/NUSIZ1/ENAM0/ENAM1/ENABL, in quest'ordine,
+; solo i registri toccati): zero RAM, zero cicli in piu'.
+; Ogni registro toccato viene scritto per intero, i bit
+; non nominati valgono il default (reflect/priority/score
+; off, larghezze 1). Opzioni:
+;   playfield-reflect true|false   CTRLPF bit0
+;   score-mode true|false          CTRLPF bit1
+;   playfield-priority true|false  CTRLPF bit2
+;   ball-width 1|2|4|8             CTRLPF bit4-5
+;   player0-width 1|2|4            NUSIZ0 bit0-2 (size)
+;   missile0-width 1|2|4|8         NUSIZ0 bit4-5
+;   player1-width 1|2|4            NUSIZ1 bit0-2
+;   missile1-width 1|2|4|8         NUSIZ1 bit4-5
+;   missile0-show|missile0-hide    ENAM0
+;   missile1-show|missile1-hide    ENAM1
+;   ball-show|ball-hide            ENABL
+; player-width e' la dimensione sprite (1 normale, 2
+; doppia, 4 quadrupla); le copie multiple NUSIZ non sono
+; ancora esposte, nessun demo le usa. Opzione sconosciuta,
+; duplicata, valore mancante o larghezza impossibile sono
+; errori a compile time, non bit sbagliati a runtime.
+'vcs-setup-width-bits :['n Number
+  either n = 1 [0] [
+    either n = 2 [16] [
+      either n = 4 [32] [
+        either n = 8 [48] [
+          error 'vcs' "tia-setup: width must be 1, 2, 4 or 8"
+        ]
+      ]
+    ]
+  ]
+]
+'vcs-setup-player-bits :['n Number
+  either n = 1 [0] [
+    either n = 2 [5] [
+      either n = 4 [7] [
+        error 'vcs' "tia-setup: player width must be 1, 2 or 4"
+      ]
+    ]
+  ]
+]
+'tia-setup :['opts array Word any
+  if opts # = 0 [error 'vcs' "tia-setup: at least one option"]
+  'ctrlpf 0
+  'nusiz0 0
+  'nusiz1 0
+  'enam0 0
+  'enam1 0
+  'enabl 0
+  'touch 0
+  'seen 0
+  'i 0
+  'handled 0
+  while i < opts # [
+    'w opts at i
+    handled: 0
+    if [vcs-word-is [w !str] "playfield-reflect"] and handled = 0 [
+      handled: 1
+      if [seen band 1] > 0 [error 'vcs' "tia-setup: duplicate playfield-reflect"]
+      seen: seen bor 1
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      'ok 0
+      if [vcs-word-is [v !str] "true"] [ok: 1 ctrlpf: ctrlpf bor 1]
+      if [vcs-word-is [v !str] "false"] [ok: 1]
+      if ok = 0 [error 'vcs' "tia-setup: expected true or false"]
+      touch: touch bor 1
+      i: i + 2
+    ] if [vcs-word-is [w !str] "score-mode"] and handled = 0 [
+      handled: 1
+      if [seen band 2] > 0 [error 'vcs' "tia-setup: duplicate score-mode"]
+      seen: seen bor 2
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      'ok 0
+      if [vcs-word-is [v !str] "true"] [ok: 1 ctrlpf: ctrlpf bor 2]
+      if [vcs-word-is [v !str] "false"] [ok: 1]
+      if ok = 0 [error 'vcs' "tia-setup: expected true or false"]
+      touch: touch bor 1
+      i: i + 2
+    ] if [vcs-word-is [w !str] "playfield-priority"] and handled = 0 [
+      handled: 1
+      if [seen band 4] > 0 [error 'vcs' "tia-setup: duplicate playfield-priority"]
+      seen: seen bor 4
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      'ok 0
+      if [vcs-word-is [v !str] "true"] [ok: 1 ctrlpf: ctrlpf bor 4]
+      if [vcs-word-is [v !str] "false"] [ok: 1]
+      if ok = 0 [error 'vcs' "tia-setup: expected true or false"]
+      touch: touch bor 1
+      i: i + 2
+    ] if [vcs-word-is [w !str] "ball-width"] and handled = 0 [
+      handled: 1
+      if [seen band 8] > 0 [error 'vcs' "tia-setup: duplicate ball-width"]
+      seen: seen bor 8
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      ctrlpf: ctrlpf bor [vcs-setup-width-bits [vcs-word-number [v !str]]]
+      touch: touch bor 1
+      i: i + 2
+    ] if [vcs-word-is [w !str] "player0-width"] and handled = 0 [
+      handled: 1
+      if [seen band 16] > 0 [error 'vcs' "tia-setup: duplicate player0-width"]
+      seen: seen bor 16
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      nusiz0: nusiz0 bor [vcs-setup-player-bits [vcs-word-number [v !str]]]
+      touch: touch bor 2
+      i: i + 2
+    ] if [vcs-word-is [w !str] "missile0-width"] and handled = 0 [
+      handled: 1
+      if [seen band 32] > 0 [error 'vcs' "tia-setup: duplicate missile0-width"]
+      seen: seen bor 32
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      nusiz0: nusiz0 bor [vcs-setup-width-bits [vcs-word-number [v !str]]]
+      touch: touch bor 2
+      i: i + 2
+    ] if [vcs-word-is [w !str] "player1-width"] and handled = 0 [
+      handled: 1
+      if [seen band 64] > 0 [error 'vcs' "tia-setup: duplicate player1-width"]
+      seen: seen bor 64
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      nusiz1: nusiz1 bor [vcs-setup-player-bits [vcs-word-number [v !str]]]
+      touch: touch bor 4
+      i: i + 2
+    ] if [vcs-word-is [w !str] "missile1-width"] and handled = 0 [
+      handled: 1
+      if [seen band 128] > 0 [error 'vcs' "tia-setup: duplicate missile1-width"]
+      seen: seen bor 128
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      nusiz1: nusiz1 bor [vcs-setup-width-bits [vcs-word-number [v !str]]]
+      touch: touch bor 4
+      i: i + 2
+    ] if [vcs-word-is [w !str] "missile0-show"] and handled = 0 [
+      handled: 1
+      if [seen band 256] > 0 [error 'vcs' "tia-setup: duplicate missile0-show/hide"]
+      seen: seen bor 256
+      enam0: 2
+      touch: touch bor 8
+      inc i
+    ] if [vcs-word-is [w !str] "missile0-hide"] and handled = 0 [
+      handled: 1
+      if [seen band 256] > 0 [error 'vcs' "tia-setup: duplicate missile0-show/hide"]
+      seen: seen bor 256
+      enam0: 0
+      touch: touch bor 8
+      inc i
+    ] if [vcs-word-is [w !str] "missile1-show"] and handled = 0 [
+      handled: 1
+      if [seen band 512] > 0 [error 'vcs' "tia-setup: duplicate missile1-show/hide"]
+      seen: seen bor 512
+      enam1: 2
+      touch: touch bor 16
+      inc i
+    ] if [vcs-word-is [w !str] "missile1-hide"] and handled = 0 [
+      handled: 1
+      if [seen band 512] > 0 [error 'vcs' "tia-setup: duplicate missile1-show/hide"]
+      seen: seen bor 512
+      enam1: 0
+      touch: touch bor 16
+      inc i
+    ] if [vcs-word-is [w !str] "ball-show"] and handled = 0 [
+      handled: 1
+      if [seen band 1024] > 0 [error 'vcs' "tia-setup: duplicate ball-show/hide"]
+      seen: seen bor 1024
+      enabl: 2
+      touch: touch bor 32
+      inc i
+    ] if [vcs-word-is [w !str] "ball-hide"] and handled = 0 [
+      handled: 1
+      if [seen band 1024] > 0 [error 'vcs' "tia-setup: duplicate ball-show/hide"]
+      seen: seen bor 1024
+      enabl: 0
+      touch: touch bor 32
+      inc i
+    ]
+    if handled = 0 [error 'vcs' "tia-setup: unknown option"]
+  ]
+  'text ""
+  if [touch band 1] > 0 [text: text . "poke CTRLPF " . [ctrlpf !str] . " "]
+  if [touch band 2] > 0 [text: text . "poke NUSIZ0 " . [nusiz0 !str] . " "]
+  if [touch band 4] > 0 [text: text . "poke NUSIZ1 " . [nusiz1 !str] . " "]
+  if [touch band 8] > 0 [text: text . "poke ENAM0 " . [enam0 !str] . " "]
+  if [touch band 16] > 0 [text: text . "poke ENAM1 " . [enam1 !str] . " "]
+  if [touch band 32] > 0 [text: text . "poke ENABL " . [enabl !str] . " "]
+  text !word
+]
+
 ; Testo BYTE a blocchi di 32 valori, come righe asm quotate.
 'vcs-byte-lines :['bytes array Number
   'text ""
