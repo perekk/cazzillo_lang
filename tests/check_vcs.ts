@@ -70,6 +70,31 @@ forval colori 'v' '[last: v]
 'len colori #
 bg-color last
 `, "colori_table"],
+    ["dsl", `include "lib/vcs.cazz"
+'joy 0 !<
+'score 0 !<
+'ballx 78 !<
+'bally 66 !<
+'y0 60 !<
+tia-setup '[
+  playfield-reflect true
+  playfield-priority true
+  ball-width 4
+  player0-width 2
+  missile0-width 8
+  player1-width 1
+  missile1-width 4
+  missile1-hide
+  ball-show
+]
+joy: read-joy0
+if [joy0-up? joy] and y0 > 1 [y0: y0 - 2]
+if joy1-fire [inc-wrap score 10]
+if overlap ballx bally 4 4 16 y0 4 16 [ball-show]
+missile0-show
+missile1-show
+ball-hide
+`, "STA $0A"],
     ["playfield-asym", `include "lib/vcs.cazz"
 playfield-asym 'maze' '[
   "#......................................#"
@@ -129,6 +154,22 @@ game '[ ] '[
         "include \"lib/vcs.cazz\"\n'colori rom-array Byte [14 46]\nchange colori 0 9 !<\n"],
     ["foreach heap array rejected",
         "include \"lib/vcs.cazz\"\n'a array 4 Byte\nforeach a 'i' 'v' [bg-color v]\n"],
+    ["tia-setup unknown option rejected",
+        "include \"lib/vcs.cazz\"\ntia-setup '[ball-widt 4]\n"],
+    ["tia-setup bad width rejected",
+        "include \"lib/vcs.cazz\"\ntia-setup '[ball-width 3]\n"],
+    ["tia-setup bad player width rejected",
+        "include \"lib/vcs.cazz\"\ntia-setup '[player0-width 8]\n"],
+    ["tia-setup duplicate rejected",
+        "include \"lib/vcs.cazz\"\ntia-setup '[ball-width 4 ball-width 2]\n"],
+    ["tia-setup show/hide duplicate rejected",
+        "include \"lib/vcs.cazz\"\ntia-setup '[ball-show ball-hide]\n"],
+    ["tia-setup missing value rejected",
+        "include \"lib/vcs.cazz\"\ntia-setup '[ball-width]\n"],
+    ["tia-setup bad bool rejected",
+        "include \"lib/vcs.cazz\"\ntia-setup '[playfield-reflect yes]\n"],
+    ["tia-setup empty rejected",
+        "include \"lib/vcs.cazz\"\ntia-setup '[]\n"],
 ] as const) {
     let rejected = false;
     try {
