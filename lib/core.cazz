@@ -73,9 +73,10 @@
 ; direct-branch fusion) and simulator semantics and codegen are
 ; unchanged: comparisons accept Number/Byte/Long operands
 ; in any mix, unsigned (a Long operand widens the other
-; to 32 bit); and/or accept Bool operands and are
-; eager (both operands always evaluate) on the classic path
-; and in the simulator, as before. Priorities match the old
+; to 32 bit); and/or accept Bool operands and short-circuit: the right
+; operand evaluates only when the left does not decide the
+; result, on every path (classic, zp, simulator, FreeBSD,
+; VCS). Priorities match the old
 ; vocabulary: comparisons 70, and 60, or 50.
 '< :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Number '[ [{cmp_a}] __lt [{cmp_b}] ] ]
 '< :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Byte '[ [{cmp_a}] __lt [{cmp_b}] ] ]

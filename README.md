@@ -229,6 +229,10 @@ passage is measured instead of guessed. The report is read-only and
 off by default; hosts get the same text from the `zpFallbackReport`
 option/result of `compileCazzillo()`.
 
+Logical `and`/`or` short-circuit: the right operand evaluates only
+when the left does not decide the result, in conditions and as a
+plain Bool expression alike, on every target.
+
 Bitwise operators are words, distinct from the logical `and`/`or`/`!`:
 `band`, `bor` and `bxor` are infix, `bnot` is prefix, and `shl`/`shr`
 shift by the count on the right. Byte op Byte is a Byte wrapping modulo

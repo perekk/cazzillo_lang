@@ -214,13 +214,13 @@
     "name": "83-zp-logic-mult",
     "source": "examples/83_C64_zp_logic_mult.cazz",
     "zpRegisters": true,
-    "expectScreen": ["NYYNYNYYNYY", "57", "65530", "57", "Y", "0 7 14 21 35 42 70", "280 280 1785 1792 7000", "400", "600", "600", "144", "34464", "58392", "111", "222", "333", "2", "30", "60", "100", "5"]
+    "expectScreen": ["600", "144", "34464", "58392", "111", "222", "333", "1", "30", "60", "100", "5", "444", "2", "666", "3", "3", "6", "N", "7", "Y", "8", "Y", "10"]
   },
   {
     "name": "83-classic-stack-logic-mult",
     "source": "examples/83_C64_zp_logic_mult.cazz",
     "zpRegisters": false,
-    "expectScreen": ["NYYNYNYYNYY", "57", "65530", "57", "Y", "0 7 14 21 35 42 70", "280 280 1785 1792 7000", "400", "600", "600", "144", "34464", "58392", "111", "222", "333", "2", "30", "60", "100", "5"]
+    "expectScreen": ["600", "144", "34464", "58392", "111", "222", "333", "1", "30", "60", "100", "5", "444", "2", "666", "3", "3", "6", "N", "7", "Y", "8", "Y", "10"]
   },
   {
     "name": "bench-mult-zp-vs-stack",
@@ -400,13 +400,13 @@
     "name": "96-zp-macro-comparisons",
     "source": "examples/96_C64_macro_comparisons.cazz",
     "zpRegisters": true,
-    "expectScreen": ["YNYNYNYNYN", "Y", "Y", "Y", "N", "10", "3", "2", "N", "Y", "N", "Y", "1", "N", "2", "Y", "3"]
+    "expectScreen": ["YNYNYNYNYN", "Y", "Y", "Y", "N", "10", "3", "2", "N", "Y", "N", "Y", "1", "N", "1", "Y", "1"]
   },
   {
     "name": "96-classic-stack-macro-comparisons",
     "source": "examples/96_C64_macro_comparisons.cazz",
     "zpRegisters": false,
-    "expectScreen": ["YNYNYNYNYN", "Y", "Y", "Y", "N", "10", "3", "2", "N", "Y", "N", "Y", "1", "N", "2", "Y", "3"]
+    "expectScreen": ["YNYNYNYNYN", "Y", "Y", "Y", "N", "10", "3", "2", "N", "Y", "N", "Y", "1", "N", "1", "Y", "1"]
   },
   {
     "name": "97-zp-macro-composite-capture",
@@ -784,13 +784,13 @@
     "name": "129-zp-optimize-identities",
     "source": "examples/129_C64_optimize_identities.cazz",
     "zpRegisters": true,
-    "expectScreen": ["1000 1000 1000 1000 1000", "200 200 200 200 200", "YYNY 1000 200", "5464 63536 0 1000", "244 196 19072 14464", "0 0 0 0 0 0", "1000 200 65535 255 YN", "0 1 N 2 Y", "3 4 4"]
+    "expectScreen": ["1000 1000 1000 1000 1000", "200 200 200 200 200", "YYNY 1000 200", "5464 63536 0 1000", "244 196 19072 14464", "0 0 0 0 0 0", "1000 200 65535 255 YN", "0 1 N 2 Y", "3 4 4", "N 4 Y", "4"]
   },
   {
     "name": "129-classic-stack-optimize-identities",
     "source": "examples/129_C64_optimize_identities.cazz",
     "zpRegisters": false,
-    "expectScreen": ["1000 1000 1000 1000 1000", "200 200 200 200 200", "YYNY 1000 200", "5464 63536 0 1000", "244 196 19072 14464", "0 0 0 0 0 0", "1000 200 65535 255 YN", "0 1 N 2 Y", "3 4 4"]
+    "expectScreen": ["1000 1000 1000 1000 1000", "200 200 200 200 200", "YYNY 1000 200", "5464 63536 0 1000", "244 196 19072 14464", "0 0 0 0 0 0", "1000 200 65535 255 YN", "0 1 N 2 Y", "3 4 4", "N 4 Y", "4"]
   },
   {
     "name": "130-zp-seq-copy",

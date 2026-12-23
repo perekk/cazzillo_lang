@@ -28,9 +28,12 @@ prin [[b + 200] + 100] !n prin " " prin [[b - 250] - 10] !n prin " " prin [x * 3
 prin x * 0 prin " " prin 0 * x prin " " prin x % 1 prin " " prin [b % 1] !n prin " " prin 0 % x prin " " print [x + 5] * 0
 prin x % 0 prin " " prin b % 0 prin " " prin x / 0 prin " " prin b / 0 prin " " prin t or true print f and false
 
-; a call in the discarded position still runs
+; a call on the left still runs; a deciding left literal
+; discards even a call on the right
 'cnt 0
 'bump :[ inc cnt cnt ]
 'bumpb :[ inc cnt true ]
 prin bump * 0 prin " " prin cnt prin " " prin bumpb and false prin " " prin cnt prin " " print bumpb or true
 prin cnt prin " " prin [bump + 5] - 5 prin " " print cnt
+prin false and bumpb prin " " prin cnt prin " " print true or bumpb
+print cnt

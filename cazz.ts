@@ -6359,44 +6359,80 @@ function createVocabulary(): Vocabulary {
                 return ["bool", "bool"];
             },
             out: () => "bool",
+            // Short-circuit: the left operand decides whether
+            // the right one runs at all. The prelude consumes
+            // the left Bool; on the deciding value it pushes
+            // the result and jumps past the right operand to
+            // the end label in generateAsm, otherwise the
+            // right operand evaluates and generateAsm
+            // normalises it to 0/1.
+            simPreludeChild: (simEnv, _ast, childIndex) => {
+                if (childIndex === 1) {
+                    const left = stackPop(simEnv);
+                    if (left === 0) {
+                        simEnv.dataStack.push(0);
+                        return false;
+                    }
+                }
+                return true;
+            },
+            generateChildPreludeAsm: (_ast, n, target) => {
+                if (n !== 1) return [];
+                if (is6502Target(target)) return [
+                    "JSR POP16",
+                    "LDA STACKACCESS",
+                    "BNE eval_right@",
+                    "LDA #0",
+                    "STA STACKACCESS",
+                    "LDA #00",
+                    "STA STACKACCESS + 1",
+                    "JSR PUSH16",
+                    "JMP end@",
+                    "eval_right@:",
+                ];
+                if (target === "freebsd") return [
+                    "pop rax",
+                    "cmp rax, 0",
+                    "jne eval_right@",
+                    "push 0",
+                    "jmp end@",
+                    "eval_right@:",
+                ];
+                console.log(`target system '${target}' unknown`);
+                exit();
+            },
             generateAsm: (_token, target) => {
-                if (is6502Target(target)) {
-                    return [
-                        "LDX SP16",
-                        "LDA STACKBASE + 1,X",
-                        "AND STACKBASE + 3,X",
-                        "BEQ and_zero@",
-                        "LDA #1",
-                        "JMP result@",
-                        "and_zero@:",
-                        "LDA #0",
-                        "result@:",
-                        "STA STACKACCESS",
-                        "LDA #00",
-                        "STA STACKBASE + 2,X",
-                        "INX",
-                        "INX",
-                        "INX",
-                        "INX",
-                        "STX SP16",
-                        "JSR PUSH16",
-                    ];
-                }
-                if (target === "freebsd") {
-                    return [
-                        "pop rbx",
-                        "pop rax",
-                        "and rax, rbx",
-                        "push rax",
-                    ]
-                }
+                if (is6502Target(target)) return [
+                    "JSR POP16",
+                    "LDA STACKACCESS",
+                    "BEQ zero@",
+                    "LDA #1",
+                    "JMP result@",
+                    "zero@:",
+                    "LDA #0",
+                    "result@:",
+                    "STA STACKACCESS",
+                    "LDA #00",
+                    "STA STACKACCESS + 1",
+                    "JSR PUSH16",
+                    "end@:",
+                ];
+                if (target === "freebsd") return [
+                    "pop rax",
+                    "cmp rax, 0",
+                    "je zero@",
+                    "push 1",
+                    "jmp result@",
+                    "zero@:",
+                    "push 0",
+                    "result@:",
+                    "end@:",
+                ];
                 console.log(`target system '${target}' unknown`);
                 exit();
             },
             sim: (simEnv, _token) => {
-                const b = stackPop(simEnv);
-                const a = stackPop(simEnv);
-                simEnv.dataStack.push(a && b ? 1 : 0);
+                simEnv.dataStack.push(stackPop(simEnv) ? 1 : 0);
             }
         },
         "or": {
@@ -6412,44 +6448,80 @@ function createVocabulary(): Vocabulary {
                 return ["bool", "bool"];
             },
             out: () => "bool",
+            // Short-circuit: the left operand decides whether
+            // the right one runs at all. The prelude consumes
+            // the left Bool; on the deciding value it pushes
+            // the result and jumps past the right operand to
+            // the end label in generateAsm, otherwise the
+            // right operand evaluates and generateAsm
+            // normalises it to 0/1.
+            simPreludeChild: (simEnv, _ast, childIndex) => {
+                if (childIndex === 1) {
+                    const left = stackPop(simEnv);
+                    if (left !== 0) {
+                        simEnv.dataStack.push(1);
+                        return false;
+                    }
+                }
+                return true;
+            },
+            generateChildPreludeAsm: (_ast, n, target) => {
+                if (n !== 1) return [];
+                if (is6502Target(target)) return [
+                    "JSR POP16",
+                    "LDA STACKACCESS",
+                    "BEQ eval_right@",
+                    "LDA #1",
+                    "STA STACKACCESS",
+                    "LDA #00",
+                    "STA STACKACCESS + 1",
+                    "JSR PUSH16",
+                    "JMP end@",
+                    "eval_right@:",
+                ];
+                if (target === "freebsd") return [
+                    "pop rax",
+                    "cmp rax, 0",
+                    "je eval_right@",
+                    "push 1",
+                    "jmp end@",
+                    "eval_right@:",
+                ];
+                console.log(`target system '${target}' unknown`);
+                exit();
+            },
             generateAsm: (_token, target) => {
-                if (is6502Target(target)) {
-                    return [
-                        "LDX SP16",
-                        "LDA STACKBASE + 1,X",
-                        "ORA STACKBASE + 3,X",
-                        "BEQ or_zero@",
-                        "LDA #1",
-                        "JMP result@",
-                        "or_zero@:",
-                        "LDA #0",
-                        "result@:",
-                        "STA STACKACCESS",
-                        "LDA #00",
-                        "STA STACKBASE + 2,X",
-                        "INX",
-                        "INX",
-                        "INX",
-                        "INX",
-                        "STX SP16",
-                        "JSR PUSH16",
-                    ];
-                }
-                if (target === "freebsd") {
-                    return [
-                        "pop rbx",
-                        "pop rax",
-                        "or rax, rbx",
-                        "push rax",
-                    ]
-                }
+                if (is6502Target(target)) return [
+                    "JSR POP16",
+                    "LDA STACKACCESS",
+                    "BEQ zero@",
+                    "LDA #1",
+                    "JMP result@",
+                    "zero@:",
+                    "LDA #0",
+                    "result@:",
+                    "STA STACKACCESS",
+                    "LDA #00",
+                    "STA STACKACCESS + 1",
+                    "JSR PUSH16",
+                    "end@:",
+                ];
+                if (target === "freebsd") return [
+                    "pop rax",
+                    "cmp rax, 0",
+                    "je zero@",
+                    "push 1",
+                    "jmp result@",
+                    "zero@:",
+                    "push 0",
+                    "result@:",
+                    "end@:",
+                ];
                 console.log(`target system '${target}' unknown`);
                 exit();
             },
             sim: (simEnv, _token) => {
-                const b = stackPop(simEnv);
-                const a = stackPop(simEnv);
-                simEnv.dataStack.push(a || b ? 1 : 0);
+                simEnv.dataStack.push(stackPop(simEnv) ? 1 : 0);
             }
         },
         "if": {
@@ -14021,16 +14093,18 @@ function optimize(token: Token) {
                 foldToLiteral(token, result ? "true" : "false", "bool");
                 break;
             }
-            // Identities keep the other operand; the
-            // absorbing forms discard it, which needs purity
-            // because and/or evaluate both sides eagerly.
+            // Identities keep the other operand. A deciding
+            // left literal discards the right operand outright
+            // (short-circuit: it never runs); a deciding right
+            // literal discards the left only when pure, since
+            // the left always runs.
             const [left, right] = token.childs;
             const identity = token.type === "and";
             if (a === identity && unwrapGroup(right).out === "bool") {
                 becomeOperand(token, right);
             } else if (b === identity && unwrapGroup(left).out === "bool") {
                 becomeOperand(token, left);
-            } else if (a === !identity && unwrapGroup(right).out === "bool" && isPureExpression(right)) {
+            } else if (a === !identity && unwrapGroup(right).out === "bool") {
                 foldToLiteral(token, identity ? "false" : "true", "bool");
             } else if (b === !identity && unwrapGroup(left).out === "bool" && isPureExpression(left)) {
                 foldToLiteral(token, identity ? "false" : "true", "bool");
@@ -15700,9 +15774,12 @@ function constBoolCondition(token: Token): boolean | undefined {
         case "and":
         case "or": {
             const a = constBoolCondition(node.childs[0]);
-            const b = constBoolCondition(node.childs[1]);
-            if (a === undefined || b === undefined) return undefined;
-            return node.type === "and" ? a && b : a || b;
+            if (a === undefined) return undefined;
+            // Short-circuit: a deciding left constant settles
+            // the condition whatever the right side holds.
+            if (node.type === "and" && !a) return false;
+            if (node.type === "or" && a) return true;
+            return constBoolCondition(node.childs[1]);
         }
         case "not": {
             const a = constBoolCondition(node.childs[0]);
@@ -20716,9 +20793,7 @@ function prepareZpFunctionCalls(ast: Token): void {
     };
     const conditionFitsZp = (condition: Token): boolean => {
         if (condition.out !== "bool") return false;
-        const needed = zpIsPureExpr(condition)
-            ? zpBoolBranchRegistersNeeded(condition)
-            : zpExprRegistersNeeded(condition);
+        const needed = zpBoolBranchRegistersNeeded(condition);
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     };
     const siteZpCompiled = (site: InlineCallSite): boolean => {
@@ -21414,10 +21489,12 @@ function zpExprRegistersNeeded(ast: Token): number | undefined {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
     if ((ast.type === "and" || ast.type === "or") && ast.childs.length === 2 && ast.out === "bool") {
+        // Short-circuit: the right side reuses the left
+        // register once the left value has decided to run it.
         const left = zpExprRegistersNeeded(ast.childs[0]);
         const right = zpExprRegistersNeeded(ast.childs[1]);
         if (left === undefined || right === undefined) return undefined;
-        return Math.max(left, 1 + right);
+        return Math.max(left, right);
     }
     if (ast.type === "bnot" && ast.childs.length === 1
         && (ast.out === "byte" || ast.out === "number")) {
@@ -23773,18 +23850,30 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
         ];
     }
     if (ast.type === "and" || ast.type === "or") {
-        // Both operands evaluated, left then right, as in the
-        // classic path; the result is normalised to 0/1.
+        // Short-circuit in registers: test the left value,
+        // branch past the right operand on the deciding
+        // value with the result already in R<reg>, otherwise
+        // evaluate the right side into the same register and
+        // normalise it to 0/1.
         const id = zpLabelIndex++;
-        const zero = `zp_logic_zero_${id}`;
         const done = `zp_logic_done_${id}`;
+        const evalRight = `zp_logic_right_${id}`;
+        const zero = `zp_logic_zero_${id}`;
+        const end = `zp_logic_end_${id}`;
         const direct = zpDirectScalar(ast.childs[1]);
         return [
             ...compileExprToZpRegister(ast.childs[0], reg, false),
-            ...(direct !== undefined ? [] : compileExprToZpRegister(ast.childs[1], reg + 1, false)),
-            `; zp: R${reg} ${ast.type} ${direct !== undefined ? `zp ${direct.address}` : `R${reg + 1}`} into R${reg}, normalised to 0/1`,
+            `; zp: short-circuit ${ast.type} into R${reg}, normalised to 0/1`,
             `LDA R${reg}`,
-            `${ast.type === "and" ? "AND" : "ORA"} ${direct !== undefined ? direct.address : `R${reg + 1}`}`,
+            `${ast.type === "and" ? "BNE" : "BEQ"} ${evalRight}`,
+            `LDA #${ast.type === "and" ? 0 : 1}`,
+            `STA R${reg}`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            `JMP ${end}`,
+            `${evalRight}:`,
+            ...(direct !== undefined
+                ? [`LDA ${direct.address}`]
+                : [...compileExprToZpRegister(ast.childs[1], reg, false), `LDA R${reg}`]),
             `BEQ ${zero}`,
             "LDA #1",
             `JMP ${done}`,
@@ -23793,6 +23882,7 @@ function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
             `${done}:`,
             `STA R${reg}`,
             ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            `${end}:`,
         ];
     }
     if (ast.type === "bnot") {
@@ -28427,7 +28517,7 @@ function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
     ];
 }
 
-// Registers a pure boolean condition needs when branched on
+// Registers a boolean condition needs when branched on
 // directly: operands are evaluated one at a time into R0, so
 // and/or need the larger side, not one register per side.
 function zpBoolBranchRegistersNeeded(ast: Token): number | undefined {
@@ -28529,17 +28619,16 @@ function zpBandBitBranchAsm(
     ];
 }
 
-// Branch straight to body or end on a boolean condition. Pure
-// and/or/not short-circuit, each comparison leaf branching from
-// the three-way primitive with no boolean materialised; anything
-// else is evaluated into R0 and tested. The caller checks purity
-// before short-circuiting: the classic path evaluates both
-// operands of and/or, so a side effect must never be skipped.
+// Branch straight to body or end on a boolean condition.
+// and/or/not short-circuit (the language semantics, impure
+// operands included); a pure comparison leaf branches from
+// the three-way primitive with no boolean materialised;
+// anything else is evaluated into R0 and tested.
 function compileZpBoolBranch(condition: Token, body: string, end: string, fallthrough: "body" | "end" = "body"): Assembly {
     if ((condition.type === "block" || condition.type === "group") && condition.childs.length === 1) {
         return compileZpBoolBranch(condition.childs[0], body, end, fallthrough);
     }
-    if (zpIsPureExpr(condition)) {
+    {
         if ((condition.type === "and" || condition.type === "or") && condition.childs.length === 2) {
             const mid = `zp_logic_mid_${zpLabelIndex++}`;
             return condition.type === "and"
@@ -28558,7 +28647,8 @@ function compileZpBoolBranch(condition: Token, body: string, end: string, fallth
             return compileZpBoolBranch(condition.childs[0], end, body,
                 fallthrough === "body" ? "end" : "body");
         }
-        if (zpComparisonTruth(condition.type) !== undefined && condition.childs.length === 2) {
+        if (zpIsPureExpr(condition)
+            && zpComparisonTruth(condition.type) !== undefined && condition.childs.length === 2) {
             const bitTest = zpBandBitTestPlan(condition);
             if (bitTest !== undefined) {
                 return zpBandBitBranchAsm(bitTest, body, end, fallthrough);
@@ -28649,9 +28739,9 @@ function compileZpBoolBranch(condition: Token, body: string, end: string, fallth
     ];
 }
 
-// if/while with a register condition. A pure boolean condition
-// branches directly (comparisons from the three-way compare,
-// and/or/not short-circuiting), with no boolean materialised in
+// if/while with a register condition. and/or/not branch
+// directly short-circuiting and a pure comparison branches
+// from the three-way compare, with no boolean materialised in
 // R0; any other supported boolean expression is evaluated into
 // R0 and tested. The body compiles with the normal machinery,
 // which may itself use the register path, so nested loops and
@@ -31138,10 +31228,7 @@ function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token,
 function compileEitherZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "either" || ast.childs.length !== 3 || ast.out !== "void") return undefined;
     if (ast.childs[0].out !== "bool") return undefined;
-    const pure = zpIsPureExpr(ast.childs[0]);
-    const needed = pure
-        ? zpBoolBranchRegistersNeeded(ast.childs[0])
-        : zpExprRegistersNeeded(ast.childs[0]);
+    const needed = zpBoolBranchRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     let hasDefinition = false;
     const scan = (token: Token) => {
@@ -31173,10 +31260,7 @@ function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token, targe
     if (ast.type !== "if" && ast.type !== "while") return undefined;
     if (ast.childs.length !== 2) return undefined;
     if (ast.childs[0].out !== "bool") return undefined;
-    const pure = zpIsPureExpr(ast.childs[0]);
-    const needed = pure
-        ? zpBoolBranchRegistersNeeded(ast.childs[0])
-        : zpExprRegistersNeeded(ast.childs[0]);
+    const needed = zpBoolBranchRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     const id = zpLabelIndex++;
     const start = `zp_loop_${id}`;

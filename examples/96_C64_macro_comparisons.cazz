@@ -4,8 +4,8 @@
 ; spliced bracketed exactly once in source order into the same
 ; primitive token as before, so classic, --zp-registers
 ; (direct-branch fusion included) and simulator agree.
-; and/or are eager, as the primitives were: both operands
-; always evaluate. Priorities are unchanged: comparisons 70,
+; and/or short-circuit: the right operand evaluates only
+; when the left does not decide the result. Priorities are unchanged: comparisons 70,
 ; and 60, or 50.
 ; Compile: deno run --allow-all cazz.ts c64 compile examples/96_C64_macro_comparisons.cazz --zp-registers
 ; Run:     deno run --allow-all cazz.ts c64 run examples/96_C64_macro_comparisons.cazz --zp-registers
@@ -50,9 +50,9 @@ print true and false
 print x < y and y < 10 or x = 99
 print x = 99 or x < y and y = 99
 
-; operands evaluate exactly once, left to right;
-; and/or are eager: the right operand runs even when the
-; left already decides the result
+; operands evaluate at most once, left to right;
+; and/or short-circuit: the right operand is skipped when
+; the left already decides the result
 'count 0
 'bump :[count: count + 1 count]
 print bump < 10
