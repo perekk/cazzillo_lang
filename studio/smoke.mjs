@@ -810,6 +810,28 @@ console.log("smoke: fast-load exception fallback ok");
         fail(`emulator-vcs.html EJS config wrong: core=${vcsSandbox.EJS_core} ` +
             `url=${vcsSandbox.EJS_gameUrl} name=${vcsSandbox.EJS_gameName}`);
     }
+    // EJS_defaultControls must be complete: EmulatorJS
+    // setupKeys() loops players 0-3 and slots 0-29 and
+    // dereferences controls[player][slot]; a partial mapping
+    // throws and Stella never starts (regression: arrows-only
+    // object). Player 1 needs every slot, players 2-4 must
+    // at least exist, arrows/fire must be the VCS mapping.
+    const controls = vcsSandbox.EJS_defaultControls;
+    const controlsOk = controls &&
+        [0, 1, 2, 3].every((p) => controls[p] && typeof controls[p] === "object") &&
+        Array.from({ length: 30 }, (_, slot) => slot)
+            .every((slot) => controls[0][slot] &&
+                typeof controls[0][slot].value === "string") &&
+        controls[0][4].value === "up arrow" &&
+        controls[0][5].value === "down arrow" &&
+        controls[0][6].value === "left arrow" &&
+        controls[0][7].value === "right arrow" &&
+        controls[0][8].value === "z" &&
+        controls[0][8].value2 === "BUTTON_1";
+    if (!controlsOk) {
+        fail(`emulator-vcs.html EJS_defaultControls incomplete: ` +
+            JSON.stringify(controls));
+    }
     vcsSandbox.EJS_onGameStart();
     if (posted.length !== 1 || posted[0].type !== "cazzillo-emulator-started" ||
         posted[0].system !== "vcs") {
