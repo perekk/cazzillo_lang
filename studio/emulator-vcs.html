@@ -104,6 +104,12 @@
   // is the documented EmulatorJS callback; the system tag lets
   // the page tell this apart from a C64 start message.
   window.EJS_onGameStart = function () {
+    // Keyboard input goes to the emulator canvas/document, not
+    // just the iframe element in the parent page: focus both
+    // so arrow keys steer without a preliminary click.
+    const canvas = typeof document !== "undefined" ? document.querySelector("canvas") : null;
+    if (canvas) { canvas.tabIndex = 0; canvas.focus(); }
+    if (typeof document !== "undefined" && document.body) { document.body.tabIndex = 0; document.body.focus(); }
     parent.postMessage(
       { type: "cazzillo-emulator-started", system: "vcs" },
       "*",

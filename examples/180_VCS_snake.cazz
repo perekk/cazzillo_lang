@@ -394,7 +394,7 @@ include "lib/vcs.cazz"
 'heady 7 !<
 'tailx 13 !<
 'taily 7 !<
-'dirtick 33 !<  ; dir bit0-1, tick frame bit2-4, ultima dir bit5-6
+'dirtick 33 !<  ; dir bit0-1, tick frame bit2-4, mossa ogni 5 frame, ultima dir bit5-6
 'len 4 !<
 'headidx 3 !<
 'applex 24 !<
@@ -475,7 +475,7 @@ game '[
   score1: len
 
   dirtick: dirtick + 4
-  if [dirtick band 28] = 28 [
+  if [dirtick band 28] = 20 [
     dirtick: [dirtick band 227] bor [[dirtick band 3] shl 5]
 
     ; nuova testa
