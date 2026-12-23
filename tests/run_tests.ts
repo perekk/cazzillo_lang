@@ -335,7 +335,7 @@ async function compileSource(
             "c64", "compile", `${options.workDir}/${options.sourceName}`,
         ];
         if (options.allocReport) compileArgs.push("--alloc-report");
-        if (testCase.zpRegisters) compileArgs.push("--zp-registers");
+        compileArgs.push(testCase.zpRegisters ? "--zp-registers" : "--classic");
         const compile = await runWithTimeout(Deno.execPath(), compileArgs, {
             cwd: repoRoot,
             timeoutSeconds: options.timeoutSeconds,

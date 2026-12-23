@@ -81,8 +81,8 @@ the ROM images as above.
 ## How a case runs
 
 1. The source is copied to a temp directory and compiled in a
-   compile worker (plus `--zp-registers` when the case asks for
-   it); the asm is written to the temp directory and assembled
+   compile worker (`--zp-registers` or `--classic` per case;
+   zp is the compiler default); the asm is written to the temp directory and assembled
    with dasm there, so build artifacts never land in the
    repository. Includes resolve in the worker's virtual
    filesystem (`lib/*.cazz` read once by the runner). With
@@ -138,7 +138,7 @@ assignments and `inc`, `tests/bench_array.cazz`, nested loops
 with `change`/`at` on fixed-address arrays, and
 `tests/bench_divmod.cazz`, nested loops updating indexes with
 `% 64` and `/ 2`) is compiled and run twice, once with the
-classic stack path and once with `--zp-registers`. The program
+classic stack path (`--classic`) and once with zp registers. The program
 prints its result, then the elapsed time measured by `profile`,
 which reads the KERNAL jiffy clock (1/60 s granularity, reported
 in ms). Warp mode makes the host run as fast as it can, but it

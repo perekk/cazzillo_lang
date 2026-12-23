@@ -35631,7 +35631,8 @@ function usage() {
     console.log("        <target> should be 'c64' or 'freebsd'");
     console.log("        <action> 'run' or 'compile'");
     console.log("        <filename> must have .cazz extension");
-    console.log("        [--zp-registers] experimental zero-page register code generation (c64)");
+    console.log("        [--zp-registers] zero-page register code generation (c64 default; kept for compatibility)");
+    console.log("        [--classic] classic stack code generation (c64 escape hatch)");
     console.log("        [--no-inline] disable zp function inlining, automatic and forced (debug/benchmarks)");
     console.log("        [--zp-pool=START-END] zero-page hot slot pool interval, repeatable; declared intervals are the complete pool");
     console.log("        [--zp-pool-param=START-END] pool interval preferred for function parameter slots, repeatable");
@@ -36212,9 +36213,12 @@ async function main() {
     const optionStart = (Deno.args[0] === "sim" || Deno.args[0] === "simdebug") ? 2 : 3;
     const zpPoolSpecs: string[] = [];
     const zpPoolParamSpecs: string[] = [];
+    let zpRegistersChoice: boolean | undefined;
     for (const option of Deno.args.slice(optionStart)) {
         if (option === "--zp-registers") {
-            zpRegistersEnabled = true;
+            zpRegistersChoice = true;
+        } else if (option === "--classic") {
+            zpRegistersChoice = false;
         } else if (option === "--no-inline") {
             zpNoInline = true;
         } else if (option.startsWith("--zp-pool-param=")) {
@@ -36230,15 +36234,19 @@ async function main() {
         } else if (option === "--verbose") {
             compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
     }
 
     compileTarget = Deno.args[0];
-    // The VCS has no classic-stack room to spare: the zp
-    // register backend is the target, not an option.
+    // The zp register backend is the C64 default; --classic is
+    // the explicit escape hatch. The VCS has no classic-stack
+    // room to spare: there zp is the target, not an option.
+    zpRegistersEnabled = compileTarget === "vcs" || compileTarget === "c64"
+        ? (zpRegistersChoice ?? true)
+        : false;
     if (compileTarget === "vcs") zpRegistersEnabled = true;
     try {
         configureZpPool(zpPoolSpecs, zpPoolParamSpecs);
@@ -36443,6 +36451,8 @@ export interface CompileCazzilloOptions {
     files: Record<string, string>;
     entry: string;
     target?: Target;
+    // Zero-page register backend: default on for c64/vcs.
+    // Pass false for the classic stack escape hatch.
     zpRegisters?: boolean;
     // Disable zp function inlining, automatic and forced
     // (the CLI --no-inline flag): debug and honest call-cost
@@ -36495,7 +36505,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     resetCompilerState();
     compileTarget = target;
     compilerLogLevel = options.logLevel ?? "normal";
-    zpRegistersEnabled = target === "vcs" ? true : (options.zpRegisters ?? false);
+    zpRegistersEnabled = target === "vcs" ? true : (options.zpRegisters ?? target === "c64");
     zpNoInline = options.noInline ?? false;
     allocReportEnabled = options.allocReport ?? false;
     zpFallbackReportEnabled = options.zpFallbackReport ?? false;

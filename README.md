@@ -174,7 +174,7 @@ convention documented in the code.
 ]
 ```
 
-In the `--zp-registers` backend, small user functions are inlined at the
+The zero-page register backend is the C64 default (`--zp-registers` is kept for compatibility; `--classic` selects the classic stack escape hatch). In it, small user functions are inlined at the
 call site: the body is emitted in place of the `JSR`, arguments are
 evaluated exactly as for a call (once, in order), and a function inlined
 at every site loses its standalone body. The automatic heuristic inlines
@@ -200,7 +200,7 @@ register path cannot prove (for example the final expression of a
 caller that still emits its classic copy) keeps both entries.
 
 Hot variables and function parameter slots live in a zero-page pool in
-the `--zp-registers` backend; candidates that do not fit keep fixed
+the default zp backend; candidates that do not fit keep fixed
 absolute slots. The default pool is 31 bytes: the $94-$9F main interval
 plus parameter tape/RS232 intervals ($AB-$B1, $B2-$B6,
 $BD-$BF, $F7-$FA) that parameter slots claim first; reserve bytes no
@@ -220,8 +220,7 @@ how a program coexists with other zero-page code, or claims tape/serial
 areas it does not use.
 
 Statements the zp backend cannot compile in registers fall back to
-the classic stack path individually. `--zp-fallback-report` (with
-`--zp-registers`) prints those emitted fallback sites aggregated by
+the classic stack path individually. `--zp-fallback-report` prints those emitted fallback sites aggregated by
 category and source file/line — record construction, array-of-struct
 access, composite/string print, pair/early return, impure conditions
 and unsupported/register-pressure forms — so completing the zp
