@@ -40,6 +40,20 @@
   window.EJS_startOnLoaded = true;
   window.EJS_language = "en-US";
   window.EJS_disableLocalStorage = true;
+  // Explicit arrow-key mapping for player 1: the VCS demos
+  // are joystick games (Pong up/down, Snake four ways), and
+  // relying on the frontend default left left/right at the
+  // mercy of focus and defaults. Indices are the libretro
+  // joypad order EmulatorJS documents (4-7 = D-pad).
+  window.EJS_defaultControls = {
+    0: {
+      4: { value: "up arrow", value2: "DPAD_UP" },
+      5: { value: "down arrow", value2: "DPAD_DOWN" },
+      6: { value: "left arrow", value2: "DPAD_LEFT" },
+      7: { value: "right arrow", value2: "DPAD_RIGHT" },
+      8: { value: "z", value2: "BUTTON_1" },
+    },
+  };
   window.EJS_gameID = 26002600;
   window.EJS_cacheConfig = { enabled: true, cacheMaxSizeMB: 4096, cacheMaxAgeMins: 7200 };
 

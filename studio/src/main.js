@@ -405,7 +405,11 @@ window.addEventListener("message", async (event) => {
         const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
         const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
         log(`VCS program running in Stella (loaded in ${loadMs.toFixed(0)} ms, ` +
-            `${totalMs.toFixed(0)} ms from Run; click the screen for keyboard/audio)`);
+            `${totalMs.toFixed(0)} ms from Run; arrow keys steer the joystick)`);
+        // Give the emulator keyboard focus right away: without
+        // it the arrow keys go to the editor/divider and the
+        // joystick never sees left/right.
+        if (els.emulator.focus) els.emulator.focus();
         return;
     }
     if (emulatorSystem === "vcs") return; // stale C64 message
