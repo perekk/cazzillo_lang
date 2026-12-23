@@ -1,0 +1,150 @@
+; Snake VCS: playfield asimmetrico, kernel a bande, mela rossa.
+; Compile: deno run --allow-all cazz.ts vcs compile examples/180_VCS_snake.cazz
+; Run:     deno run --allow-all cazz.ts vcs run examples/180_VCS_snake.cazz
+; Joystick0 dirige il serpente sulla griglia playfield 24x15
+; (colonne 4..27, celle 4x8 pixel). La mela e' il missile1
+; rosso (COLUP1), il serpente e' playfield con colore per
+; riga cella. Score sinistra = mele, destra = lunghezza.
+; Muro o se stesso = reset. Lunghezza max 48 segmenti
+; (storico direzioni 2 bit/segmento a $D2-$DD).
+include "lib/vcs.cazz"
+
+'score0 0 !<
+'score1 4 !<
+'headx 16 !<
+'heady 7 !<
+'tailx 13 !<
+'taily 7 !<
+'dirtick 33 !<  ; dir bit0-1, tick frame bit2-4, ultima dir bit5-6
+'len 4 !<
+'headidx 3 !<
+'applex 24 !<
+'appley 7 !<
+
+; Reset serpente al centro, arena pulita, mela a destra.
+; Usato all'avvio e dopo la morte (len azzerata).
+'snake-reset :[
+  '[
+    score0: 0 !<
+    score1: 4 !<
+    headx: 16 !<
+    heady: 7 !<
+    tailx: 13 !<
+    taily: 7 !<
+    dirtick: 1 !<
+    len: 4 !<
+    headidx: 3 !<
+    applex: 24 !<
+    appley: 7 !<
+    snake-clear-arena
+    dirtick: 13 !<
+    while dirtick < 17 [snake-cell-set dirtick heady inc dirtick]
+    dirtick: 0 !<
+    while dirtick < 12 [poke [210 + dirtick !n] 85 !< inc dirtick]
+    dirtick: 33 !<
+    position-missile1-cell applex
+    apply-position
+  ]
+]
+
+; Nuova mela pseudo-casuale da stato gioco, riposiziona missile.
+'snake-spawn-apple :[
+  '[
+    applex: 4 + [[headx + len + score0] band 23] !<
+    appley: [heady + len + score0 + score0] band 15 !<
+    if appley = 15 [appley: 14 !<]
+    position-missile1-cell applex
+    apply-position
+  ]
+]
+
+; Posizioni score (player0/1) una volta sola: restano latched.
+dirtick: 16 !<
+position-player0 dirtick
+dirtick: 136 !<
+position-player1 dirtick
+dirtick: 112 !<
+position-missile0 dirtick
+apply-position
+snake-reset
+
+game '[
+  ; colori: sfondo blu scuro, score0 verde, score1/mela
+  ; rossi. CTRLPF reflect off (asym), missile1 largo 4.
+  poke COLUBK 132 !<
+  poke COLUP0 186 !<
+  poke COLUP1 68 !<
+  poke CTRLPF 0 !<
+  poke NUSIZ0 0 !<
+  poke NUSIZ1 32 !<
+  poke ENAM1 0 !<
+
+  ; direzione dal joystick, mai inversa all'ultima mossa
+  if joy0-up and [dirtick band 32] = 32 [dirtick: dirtick band 252 !<]
+  if joy0-right and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 1 !<]
+  if joy0-down and [dirtick band 32] = 32 [dirtick: [dirtick band 252] bor 2 !<]
+  if joy0-left and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 3 !<]
+
+  dirtick: dirtick + 4 !<
+  if [dirtick band 28] = 28 [
+    dirtick: [dirtick band 227] bor [[dirtick band 3] shl 5] !<
+
+    ; nuova testa
+    if [dirtick band 3] = 0 [heady: heady - 1 !<]
+    if [dirtick band 3] = 1 [inc headx]
+    if [dirtick band 3] = 2 [inc heady]
+    if [dirtick band 3] = 3 [headx: headx - 1 !<]
+
+    ; muro: colonne 4..27, righe 0..14 (Byte wrap incluso)
+    if headx < 4 or headx > 27 or heady > 14 [len: 0 !<]
+
+    if len > 0 [
+      ; coda: se non mangia libera la cella e avanza.
+      ; indice coda nello storico = headidx - len + 1 (mod 48),
+      ; riusa score1 come temporaneo (ripristinato sotto).
+      either headx = applex and heady = appley [] [
+        snake-cell-clear tailx taily
+        score1: headidx - len + 1 !<
+        if score1 > 47 [score1: score1 + 48 !<]
+        snake-history-dir score1
+        if [peek 163] = 0 [taily: taily - 1 !<]
+        if [peek 163] = 1 [inc tailx]
+        if [peek 163] = 2 [inc taily]
+        if [peek 163] = 3 [tailx: tailx - 1 !<]
+      ]
+
+      ; collisione con se stesso (dopo aver liberato la coda)
+      snake-cell-test headx heady
+      if snake-collided [len: 0 !<]
+    ]
+
+    if len > 0 [
+      snake-cell-set headx heady
+      inc headidx
+      if headidx = 48 [headidx: 0 !<]
+      ; storico: scrivi dir nel campo 2 bit di headidx
+      snake-history-write headidx dirtick
+
+      ; crescita, score e nuova mela
+      if headx = applex and heady = appley [
+        if len < 48 [inc len]
+        inc score0
+        if score0 = 10 [score0: 0 !<]
+        snake-spawn-apple
+      ]
+      score1: len !<
+      while score1 >= 10 [score1: score1 - 10 !<]
+    ]
+
+    if len = 0 [snake-reset]
+  ]
+  ; toggle mela kernel: riga accensione e stato iniziale
+  poke 134 appley !<
+  poke 135 0 !<
+] '[
+  score-band 24 score0 score1
+  border-band 4 14
+  snake-band 120 appley
+  border-band 4 14
+  blank-band 40 132
+]
