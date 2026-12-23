@@ -25,10 +25,10 @@ include "lib/vcs.cazz"
 ; dire che distruggere un mattone distrugge anche il suo
 ; speculare: il muro e' simmetrico per costruzione, in
 ; cambio il kernel scrive 3 registri invece di 6 e sta
-; nel budget con racchetta e ball. breakout-wall-reset
-; riempie il muro; la logica spegne i bit con peek/poke
-; agli indirizzi sopra (base 148/154/164 + riga).
-;   breakout-band 136 'paddle' 120 bally
+; nel budget con racchetta e ball. breakout-wall-reset e
+; breakout-brick-clear sono Cazzillo (VBLANK); asm solo
+; nel kernel breakout-band, cycle-exact.
+;   breakout-band 132 120 bally
 ; paddley e' un letterale (riga racchetta nella banda),
 ; bally la variabile Byte della ball. Loop mattoni circa
 ; 65 cicli/riga (71 al cambio riga), loop aperto circa 34.
@@ -40,108 +40,46 @@ include "lib/vcs.cazz"
 ; blocchi 0-3 PF0 bit4-7, 4-11 PF1 bit7-0, 12-19 PF2
 ; bit0-7. Tabella ROM invece di rom-array: una rom-array
 ; costa 4 byte di slot variabile, qui la RAM serve al gioco.
-'breakout_masks :[naked asm [
-  "RTS"
-  "BYTE 16,32,64,128,128,64,32,16,8,4,2,1,1,2,4,8,16,32,64,128"
-]]
-'breakout-brick-mask :['col Word any
-  '[ asm Byte [
-    "LDX &{col}"
-    "LDA breakout_masks+1,X"
-  ] ]
-]
-; Colpisce il mattone sotto il centro ball (ballx/bally
-; variabili Byte, ball larga 4): se c'e', lo spegne (con
-; lo speculare) e restituisce 1, altrimenti 0. Colonna
-; specchiata oltre il blocco 19, riga da bally/8: chiamare
-; solo con la ball nella zona muro (bally + 2 < 48).
-;   if breakout-brick-clear ballx bally [...]
+; Collisione mattone in Cazzillo: gira in VBLANK, non nel
+; kernel, quindi niente asm. Colonna dal centro ball,
+; asimmetrica 40 blocchi, nessun mirror; maschera e indirizzo
+; calcolati, peek/poke sullo stato RAM $94-$BF.
+; Scratch fissi $8A-$8D (col,row,addr,mask): una funzione
+; Cazzillo con locali esaurisce gli slot RAM VCS, la macro
+; con scratch no. Resta logica Cazzillo, niente asm.
 'breakout-brick-clear :['ballx Word any 'bally Word any
-  '[ asm Byte [
-    "LDA &{ballx}"
-    "CLC"
-    "ADC #2"
-    "LSR"
-    "LSR"
-    "CMP #20"
-    "BCC vcs_breakout_col_ok@"
-    "STA $AA"
-    "LDA #39"
-    "SEC"
-    "SBC $AA"
-    "vcs_breakout_col_ok@:"
-    "STA $AA"
-    "LDA &{bally}"
-    "CLC"
-    "ADC #2"
-    "LSR"
-    "LSR"
-    "LSR"
-    "CLC"
-    "ADC #148"
-    "STA $AB"
-    "LDA $AA"
-    "CMP #4"
-    "BCC vcs_breakout_reg1@"
-    "LDA $AB"
-    "CLC"
-    "ADC #6"
-    "STA $AB"
-    "vcs_breakout_reg1@:"
-    "LDA $AA"
-    "CMP #12"
-    "BCC vcs_breakout_reg2@"
-    "LDA $AB"
-    "CLC"
-    "ADC #10"
-    "STA $AB"
-    "vcs_breakout_reg2@:"
-    "LDX $AA"
-    "LDA breakout_masks+1,X"
-    "STA $AC"
-    "LDA $AB"
-    "STA $80"
-    "LDA #0"
-    "STA $81"
-    "LDY #0"
-    "LDA ($80),Y"
-    "AND $AC"
-    "BEQ vcs_breakout_miss@"
-    "LDA $AC"
-    "EOR #$FF"
-    "STA $AC"
-    "LDA ($80),Y"
-    "AND $AC"
-    "STA ($80),Y"
-    "LDA #1"
-    "JMP vcs_breakout_done@"
-    "vcs_breakout_miss@:"
-    "LDA #0"
-    "vcs_breakout_done@:"
-  ] ]
+  '[
+  poke 138 [[{ballx} + 2] shr 2] !<
+  poke 139 [[{bally} + 2] shr 3] !<
+  poke 140 [148 + [peek 139]] !<
+  poke 141 [16 shl [peek 138]] !<
+  if [peek 138] >= 4 [poke 140 [[peek 140] + 6] !< poke 141 [128 shr [[peek 138] - 4]] !<]
+  if [peek 138] >= 12 [poke 140 [[peek 140] + 10] !< poke 141 [1 shl [[peek 138] - 12]] !<]
+  if [peek 138] >= 20 [poke 140 [[peek 140] + 6] !< poke 141 [16 shl [[peek 138] - 20]] !<]
+  if [peek 138] >= 24 [poke 140 [[peek 140] + 6] !< poke 141 [128 shr [[peek 138] - 24]] !<]
+  if [peek 138] >= 32 [poke 140 [[peek 140] + 10] !< poke 141 [1 shl [[peek 138] - 32]] !<]
+  either [[peek [peek 140] !n] band [peek 141]] = 0 [
+    0 !<
+  ] [
+    poke [peek 140] !n [[peek [peek 140] !n] band [[peek 141] bxor 255]] !<
+    1 !<
+  ]
+  ]
 ]
 'breakout-wall-reset :[
-  '[ asm [
-    "JSR breakout_colors"
-    "JSR breakout_masks"
-    "LDX #11"
-    "LDA #$FF"
-    "vcs_breakout_fill@:"
-    "STA $94,X"
-    "DEX"
-    "BPL vcs_breakout_fill@"
-    "LDX #5"
-    "vcs_breakout_fill2@:"
-    "STA $A4,X"
-    "DEX"
-    "BPL vcs_breakout_fill2@"
-  ]]
+  '[
+  joy: 0
+  while joy < 44 [
+    poke [148 + joy] !n 255
+    inc joy
+  ]
+  ]
 ]
-'breakout-band :['height Number 'spr Word any
-                 'paddley Number 'bally Word any
+'breakout-band :['height Number 'paddley Number 'bally Word any
   'rows [vcs-band-height "breakout-band" height 64] - 3
   'open rows - 48
   '[ asm [
+       "JSR breakout_colors"
        "LDA #0"
        "STA $0D"
        "STA $0E"
@@ -151,10 +89,6 @@ include "lib/vcs.cazz"
        "STA $1F"
        "STA $1D"
        "STA $1E"
-       "LDA #<({spr}_table+193-{paddley})"
-       "STA $80"
-       "LDA #>({spr}_table+193-{paddley})"
-       "STA $81"
        "STA $02"
        "LDA &{bally}"
        "STA $84"
@@ -164,6 +98,8 @@ include "lib/vcs.cazz"
        "LDA #48"
        "STA $88"
        "LDY #0"
+       "LDA breakout_colors+1"
+       "STA $08"
        "STA $02"
        "vcs_breakout_brick@:"
        "STA $02"
@@ -173,8 +109,15 @@ include "lib/vcs.cazz"
        "STA $0E"
        "LDA $A4,X"
        "STA $0F"
-       "LDA breakout_colors+1,X"
-       "STA $08"
+       "LDA $AA,X"
+       "STA $0D"
+       "LDA $B0,X"
+       "STA $0E"
+       "NOP"
+       "NOP"
+       "NOP"
+       "LDA $BA,X"
+       "STA $0F"
        "TYA"
        "SEC"
        "SBC $84"
@@ -189,6 +132,8 @@ include "lib/vcs.cazz"
        "LDA #8"
        "STA $87"
        "INX"
+       "LDA breakout_colors+1,X"
+       "STA $08"
        "vcs_breakout_next@:"
        "INY"
        "DEC $88"
@@ -201,7 +146,14 @@ include "lib/vcs.cazz"
        "STA $02"
        "vcs_breakout_open@:"
        "STA $02"
-       "LDA ($80),Y"
+       "TYA"
+       "SEC"
+       "SBC #{paddley}"
+       "CMP #4"
+       "LDA #0"
+       "BCS vcs_breakout_paddle_off@"
+       "LDA #255"
+       "vcs_breakout_paddle_off@:"
        "STA $1B"
        "TYA"
        "SEC"
@@ -219,13 +171,6 @@ include "lib/vcs.cazz"
      ] ]
 ]
 
-sprite 'paddle' '[
-  "########"
-  "########"
-  "########"
-  "########"
-]
-
 'score 0 !<
 'lives 3 !<
 'paddlex 72 !<
@@ -235,7 +180,7 @@ sprite 'paddle' '[
 'balldy 0 !<  ; 0 = ball sulla racchetta, da lanciare
 'joy 0 !<
 'snd 0 !<
-'bricks 60 !<
+'bricks 120 !<
 
 breakout-wall-reset
 
@@ -244,10 +189,10 @@ game '[
   player0-color 14
   player1-color 68
   tia-setup '[
-    playfield-reflect true
+    playfield-reflect false
     ball-width 4
     player0-width 2
-    player1-width 1
+    player1-width 2
   ]
 
   sound0-tick snd
@@ -273,7 +218,7 @@ game '[
     ; pareti e soffitto
     if ballx < 4 [balldx: 1 beep0 snd 20 4]
     if ballx > 152 [balldx: 255 beep0 snd 20 4]
-    if bally < 2 [balldy: 1 beep0 snd 16 4]
+    if bally < 2 [bally: 2 balldy: 1 beep0 snd 16 4]
 
     ; mattoni: centro ball nella zona muro (righe 0-47)
     if bally + 2 < 48 and [breakout-brick-clear ballx bally] = 1 [
@@ -282,10 +227,18 @@ game '[
       joy: [bally + 2] shr 3
       joy: joy + joy + 6
       beep0 snd joy 5
-      either balldy = 255 [balldy: 1] [balldy: 255]
+      either balldy = 255 [
+        balldy: 1
+        bally: joy - 6
+        bally: bally shl 3
+      ] [
+        balldy: 255
+        bally: joy - 6
+        bally: [bally shl 3] - 4
+      ]
       if bricks = 0 [
         breakout-wall-reset
-        bricks: 60
+        bricks: 120
         laser0 snd 24 12
       ]
     ]
@@ -307,23 +260,24 @@ game '[
       if lives = 0 [
         lives: 3
         score: 0
-        bricks: 60
+        bricks: 120
         breakout-wall-reset
       ]
     ]
   ]
 
-  ; posizionamento: score vite fisso a destra, racchetta
-  ; e ball dove stanno (lo score sinistro segue la
-  ; racchetta: stesso player0, dichiarato)
+  ; posizionamento: score fisso a sinistra (player0 x=24),
+  ; vite fisse a destra (player1 x=136); la racchetta
+  ; viene riposizionata nel setup di breakout-band
   position-player1 136
-  position-player0 paddlex
+  position-player0 24
   position-ball ballx
   apply-position
 ] '[
   score-band 24 score lives
   border-band 4 14
-  breakout-band 136 'paddle' 120 bally
+  reposition0-band 4 paddlex
+  breakout-band 132 120 bally
   border-band 4 14
   blank-band 24 0
 ]
