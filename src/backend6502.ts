@@ -3566,8 +3566,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
 
             if (varDef.global) return getAsmForSetWordGlobal(varDef.internalType, getAsmVarName(token), 0, target);
 
-            //const offset = getWordOffset(token.context, varName, target);
-            //return getAsmForSetWordLocal(varDef.internalType, offset, target);
             const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, target);
 
             const ret: Assembly = [];
@@ -3632,8 +3630,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 exit();
             }
             return getAsmForGetWordLocalUsingOffsetAndLevel(valueType, token, callee, varDef.type === "function", offset, target);
-
-            //return getAsmForGetWordLocal(valueType, offset, varDef.type === "function", target);
         },
     },
     "while": {

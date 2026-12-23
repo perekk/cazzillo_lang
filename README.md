@@ -514,7 +514,7 @@ deno run --allow-all cazz.ts freebsd run examples/24_freebsd_gol.cazz
 ## How the compiler works
 
 The compiler is about 37,000 lines of TypeScript (`cazz.ts` plus
-`src/*.ts`, 37,330 lines by `wc -l` at the time of writing), split so
+`src/*.ts`, 36,966 lines by `wc -l` at the time of writing), split so
 that parsing and AST creation are separate from per-platform code
 generation. In outline:
 
@@ -541,12 +541,12 @@ hardware.
 
 | Path | What is in it |
 | --- | --- |
-| `cazz.ts` | Facade (1,215 lines): pipeline orchestration, CLI `main()`, the `compileCazzillo()` embedding API and re-exports. Nothing imports it; Studio and the tests import `compileCazzillo` from here. |
+| `cazz.ts` | Facade (855 lines): pipeline orchestration, CLI `main()`, the `compileCazzillo()` embedding API and re-exports. Nothing imports it; Studio and the tests import `compileCazzillo` from here. |
 | `src/ast.ts` | Shared types (`Token`, `ValueType`, `Context`), numeric semantics, diagnostics and the shared compiler state (2,363 lines). Imports nothing from the compiler. |
 | `src/vocabulary.ts` | Instruction definitions: position, priority, arity, `ins`/`out` typing and simulator semantics, no code generation (3,282 lines). |
 | `src/parser.ts` | Tokenizer, grouping, macro expansion, type checking, `optimize()` and dead-code elimination (5,103 lines). |
 | `src/sim.ts` | Simulator runtime: environment, heap, string table and the `sim()` driver (1,307 lines). |
-| `src/backend6502.ts` | Classic 6502 backend: dispatch table from instruction to emitter, runtime prelude/epilogue, naked bodies, peephole, VCS subset check (6,134 lines). |
+| `src/backend6502.ts` | Classic 6502 backend: dispatch table from instruction to emitter, runtime prelude/epilogue, naked bodies, peephole, VCS subset check (6,130 lines). |
 | `src/zp6502.ts` | Zero-page register backend and its analyses: range analysis, LICM, inlining, allocation (17,926 lines). |
 | `examples/` | Numbered example programs, from first sums to C64 demos. |
 | `lib/` | Libraries written in Cazzillo: `std.cazz`, `c64.cazz`, `freebsd.cazz`, `ansi.cazz`. |

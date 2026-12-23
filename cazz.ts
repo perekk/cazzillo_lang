@@ -12,13 +12,13 @@
 
 import {
     S, CazzilloCompileError, dumpAst, exit,
-    humanReadableToken, is6502Target, isArrayLikeType, isDefinitionAlias,
+    humanReadableToken, is6502Target, isDefinitionAlias,
     logError, MacroCompileError, nakedDefinitionOf, resetCompilerState,
     sizeOfValueType, tokenToString, verboseLogging,
 } from "./src/ast.ts";
 import type {
     Assembly, AST, CazzilloDiagnostic, CompileProgress, CompilerLogLevel, Context, Location,
-    Target, Token, ValueType, VarDefinitionSpec, Vocabulary,
+    Target, Token, VarDefinitionSpec, Vocabulary,
 } from "./src/ast.ts";
 import { buildLinks, createVocabulary } from "./src/vocabulary.ts";
 import {
@@ -28,7 +28,7 @@ import {
 } from "./src/parser.ts";
 import { sim } from "./src/sim.ts";
 import {
-    checkVcsSubset, compileLiteral, CTX_PAGE, emitters6502, optimizeAsm, scanCalledLabels,
+    checkVcsSubset, compileLiteral, emitters6502, optimizeAsm, scanCalledLabels,
 } from "./src/backend6502.ts";
 import {
     allocateHotVariables, analyzeAllocation, analyzeZpByteRanges, analyzeZpStaticArrays,
@@ -58,361 +58,11 @@ setCompileNode(compile);
 setBackendCompileNode(compile);
 setVocabularyTypeCheck(typeCheck);
 
-function getAsmForSetWordLocal(varType: ValueType, offset: number, target: Target): Assembly {
-
-    if (is6502Target(target)) {
-        const popAndOffsetStack = [
-            `JSR POP16`,
-            "LDX CTX_SP16",
-        ];
-        const contextPage = CTX_PAGE * 256;
-        const finalAddress = contextPage + offset + 1;
-        switch (varType) {
-            case "number":
-                return popAndOffsetStack.concat([
-                    "LDA STACKACCESS",
-                    `STA ${finalAddress},X`,
-                    "LDA STACKACCESS + 1",
-                    `STA ${finalAddress + 1},X`
-                ]);
-            case "long":
-            case "string":
-                return popAndOffsetStack.concat([
-                    "LDA STACKACCESS",
-                    `STA ${finalAddress + 0},X`,
-                    "LDA STACKACCESS + 1",
-                    `STA ${finalAddress + 1},X`,
-                    "JSR POP16",
-                    "LDX CTX_SP16",
-                    "LDA STACKACCESS",
-                    `STA ${finalAddress + 2},X`,
-                    "LDA STACKACCESS + 1",
-                    `STA ${finalAddress + 3},X`,
-                ]);
-            case "byte":
-                return popAndOffsetStack.concat([
-                    "LDA STACKACCESS",
-                    `STA ${finalAddress + 0},X`,
-                ]);
-            case "bool":
-                return popAndOffsetStack.concat([
-                    "LDA STACKACCESS",
-                    `STA ${finalAddress + 0},X`,
-                ]);
-            case "addr":
-                return popAndOffsetStack.concat([
-                    "LDA STACKACCESS",
-                    `STA ${finalAddress + 0},X`,
-                    "LDA STACKACCESS + 1",
-                    `STA ${finalAddress + 1},X`,
-                ]);
-            case "record":
-            case "void":
-                return [];
-            default:
-                if (isArrayLikeType(varType)) {
-                    return popAndOffsetStack.concat([
-                        "LDA STACKACCESS",
-                        `STA ${finalAddress + 0},X`,
-                        "LDA STACKACCESS + 1",
-                        `STA ${finalAddress + 1},X`,
-                        "JSR POP16",
-                        "LDX CTX_SP16",
-                        "LDA STACKACCESS",
-                        `STA ${finalAddress + 2},X`,
-                        "LDA STACKACCESS + 1",
-                        `STA ${finalAddress + 3},X`,
-                    ]);
-                }
-                if (varType[0] === "word") {
-                    return popAndOffsetStack.concat([
-                        "LDA STACKACCESS",
-                        `STA ${finalAddress + 0},X`,
-                        "LDA STACKACCESS + 1",
-                        `STA ${finalAddress + 1},X`,
-                        "JSR POP16",
-                        "LDX CTX_SP16",
-                        "LDA STACKACCESS",
-                        `STA ${finalAddress + 2},X`,
-                        "LDA STACKACCESS + 1",
-                        `STA ${finalAddress + 3},X`,
-                    ]);
-                }
-                return popAndOffsetStack.concat([
-                    "LDA STACKACCESS",
-                    `STA ${finalAddress + 0},X`,
-                    "LDA STACKACCESS + 1",
-                    `STA ${finalAddress + 1},X`,
-                ]);
-        }
-    }
-    if (target === "freebsd") {
-        switch (varType) {
-            case "number":
-            case "bool":
-            case "byte":
-            case "long":
-            case "addr":
-                return [
-                    "pop rbx",
-                    "mov rax, [ctx_stack_rsp]",
-                    `add rax, ${offset}`,
-                    "mov [rax], rbx",
-                ];
-            case "string":
-                return [
-                    "pop rbx",
-                    "mov rax, [ctx_stack_rsp]",
-                    `add rax, ${offset}`,
-                    "mov [rax], rbx",
-                    "pop rbx",
-                    "add rax, 8",
-                    "mov [rax], rbx",
-                ];
-            case "record":
-            case "void":
-                return [];
-            default:
-                if (isArrayLikeType(varType)) {
-                    return [
-                        "pop rbx",
-                        "mov rax, [ctx_stack_rsp]",
-                        `add rax, ${offset}`,
-                        "mov [rax], rbx",
-                        "pop rbx",
-                        "add rax, 8",
-                        "mov [rax], rbx",
-                    ];
-                }
-                if (varType[0] === "word") {
-                    return [
-                        "pop rbx",
-                        "mov rax, [ctx_stack_rsp]",
-                        `add rax, ${offset}`,
-                        "mov [rax], rbx",
-                        "pop rbx",
-                        "add rax, 8",
-                        "mov [rax], rbx",
-                    ];
-                }
-                return [
-                    "pop rbx",
-                    "mov rax, [ctx_stack_rsp]",
-                    `add rax, ${offset}`,
-                    "mov [rax], rbx",
-                ];
-        }
-    }
-    console.log(`target system '${target}' unknown`);
-    exit();
-}
-
-function getAsmForGetWordLocal(varType: ValueType, offset: number, isFunction: boolean, target: Target): Assembly {
-
-    if (is6502Target(target)) {
-        const asmOffset = [
-            "LDX CTX_SP16",
-        ];
-        const contextPage = CTX_PAGE * 256;
-        const finalAddress = contextPage + offset;
-
-        if (isFunction) {
-            return asmOffset.concat([
-                `LDA ${finalAddress + 0},X`,
-                `STA CALL_FUN_@ + 1`,
-                `LDA ${finalAddress + 1},X`,
-                `STA CALL_FUN_@ + 2`,
-                "CALL_FUN_@:",
-                `JSR $1111 ; will be overwritten`
-            ]);
-        }
-        switch (varType) {
-            case "number":
-                return asmOffset.concat([
-                    `LDA ${finalAddress + 0},X`,
-                    "STA STACKACCESS",
-                    `LDA ${finalAddress + 1},X`,
-                    "STA STACKACCESS + 1",
-                    "JSR PUSH16"
-                ]);
-            case "long":
-            case "string":
-                return asmOffset.concat([
-                    `LDA ${finalAddress + 2},X`,
-                    "STA STACKACCESS",
-                    `LDA ${finalAddress + 3},X`,
-                    "STA STACKACCESS + 1",
-                    "JSR PUSH16",
-                    "LDX CTX_SP16",
-                    `LDA ${finalAddress + 0},X`,
-                    "STA STACKACCESS",
-                    `LDA ${finalAddress + 1},X`,
-                    "STA STACKACCESS + 1",
-                    "JSR PUSH16"
-                ]);
-            case "byte":
-            case "bool":
-                return asmOffset.concat([
-                    `LDA ${finalAddress + 0},X`,
-                    "STA STACKACCESS",
-                    "LDA #0",
-                    "STA STACKACCESS + 1",
-                    "JSR PUSH16"
-                ]);
-            case "addr":
-                return asmOffset.concat([
-                    `LDA ${finalAddress + 0},X`,
-                    `STA CALL_FUN_@ + 1`,
-                    `LDA ${finalAddress + 1},X`,
-                    `STA CALL_FUN_@ + 2`,
-                    "CALL_FUN_@:",
-                    `JSR $1111 ; will be overwritten`
-                ]);
-            case "record":
-            case "void":
-                return [];
-            default:
-                if (isArrayLikeType(varType)) {
-                    return asmOffset.concat([
-                        `LDA ${finalAddress + 2},X`,
-                        "STA STACKACCESS",
-                        `LDA ${finalAddress + 3},X`,
-                        "STA STACKACCESS + 1",
-                        "JSR PUSH16",
-                        "LDX CTX_SP16",
-                        `LDA ${finalAddress + 0},X`,
-                        "STA STACKACCESS",
-                        `LDA ${finalAddress + 1},X`,
-                        "STA STACKACCESS + 1",
-                        "JSR PUSH16"
-                    ]);
-                }
-                if (varType[0] === "word") {
-                    return asmOffset.concat([
-                        `LDA ${finalAddress + 2},X`,
-                        "STA STACKACCESS",
-                        `LDA ${finalAddress + 3},X`,
-                        "STA STACKACCESS + 1",
-                        "JSR PUSH16",
-                        "LDX CTX_SP16",
-                        `LDA ${finalAddress + 0},X`,
-                        "STA STACKACCESS",
-                        `LDA ${finalAddress + 1},X`,
-                        "STA STACKACCESS + 1",
-                        "JSR PUSH16"
-                    ]);
-                }
-                return asmOffset.concat([
-                    `LDA ${finalAddress + 0},X`,
-                    "STA STACKACCESS",
-                    `LDA ${finalAddress + 1},X`,
-                    "STA STACKACCESS + 1",
-                    "JSR PUSH16",
-                ]);
-        }
-    }
-    if (target === "freebsd") {
-
-        if (isFunction) {
-            return [
-                "mov rax, [ctx_stack_rsp]",
-                `add rax, ${offset}`,
-                "mov rbx, [rax]",
-                "mov rax, rsp",
-                "mov rsp, [ret_stack_rsp]",
-                `call rbx`,
-                "mov [ret_stack_rsp], rsp",
-                "mov rsp, rax",
-            ];
-        }
-        switch (varType) {
-            case "number":
-            case "bool":
-            case "byte":
-            case "long":
-            case "addr":
-                return [
-                    "mov rax, [ctx_stack_rsp]",
-                    `add rax, ${offset}`,
-                    "mov rbx, [rax]",
-                    "push rbx",
-                ];
-            case "string":
-                return [
-                    "mov rax, [ctx_stack_rsp]",
-                    `add rax, ${offset}`,
-                    "mov rcx, [rax]",
-                    "mov rbx, [rax + 8]",
-                    "push rbx",
-                    "push rcx",
-                ];
-            case "record":
-            case "void":
-                return [];
-            default:
-                if (isArrayLikeType(varType)) {
-                    return [
-                        "mov rax, [ctx_stack_rsp]",
-                        `add rax, ${offset}`,
-                        "mov rcx, [rax]",
-                        "mov rbx, [rax + 8]",
-                        "push rbx",
-                        "push rcx"
-                    ];
-                }
-                if (varType[0] === "word") {
-                    return [
-                        "mov rax, [ctx_stack_rsp]",
-                        `add rax, ${offset}`,
-                        "mov rcx, [rax]",
-                        "mov rbx, [rax + 8]",
-                        "push rbx",
-                        "push rcx",
-                    ];
-                }
-                return [
-                    "mov rax, [ctx_stack_rsp]",
-                    `add rax, ${offset}`,
-                    "mov rbx, [rax]",
-                    "push rbx",
-                ];
-        }
-    }
-    console.log(`target system '${target}' unknown`);
-    exit();
-}
-
 function countAstNodes(token: Token): number {
     let count = 1;
     for (const child of token.childs) count += countAstNodes(child);
     return count;
 }
-
-// function memoryLayout(ast: Token, startAddress: number) {
-//     let ret: [name: string, type: ValueType, addr: number][] = [];
-//     let addr = startAddress;
-//     for (let i = 0; i < ast.childs.length; i++) {
-//         const token = ast.childs[i];
-//         let functionDefinition = false;
-//         if (token.type === "lit_word") {
-//             const worddef = getWordDefinition(token.context, token.txt)!;
-//             functionDefinition = worddef.type === "function";
-//             ret.push([token.txt, worddef?.internalType, addr]);
-//             addr += sizeForValueType(worddef?.internalType, "c64");
-//         }
-//         if (token.type === "word") {
-//             const worddef = getWordDefinition(token.context, token.txt)!;
-//             const isFunctionCall = worddef.type === "function";
-//             if (isFunctionCall) {
-//                 console.log(token.txt, "is a function call", worddef.token.childs[0].txt);
-//                 ret.concat(memoryLayout(worddef.token.childs[0], addr));
-//             }
-//         }
-//         if (!functionDefinition) ret = ret.concat(memoryLayout(token, addr));
-
-//     }
-//     return ret;
-// }
 
 // A definition with a Word parameter but no quoted-block
 // return is not a macro: it is an ordinary function whose
@@ -686,16 +336,6 @@ function addIndent(code: Assembly) {
         if (hasLabel) continue;
 
         code[i] = "\t" + code[i];
-    }
-}
-
-function dumpProgram(program: AST) {
-    if (!verboseLogging()) return;
-    console.log(`Token listing:`);
-    for (let i = 0; i < program.length; i++) {
-        const token = program[i];
-        //logError(token.loc, `istr: ${token.type}, ${token.txt}`)
-        console.log(`${token.loc.row}:${token.loc.col} \t'${token.txt}' \t${humanReadableToken(token.type)}`);
     }
 }
 
