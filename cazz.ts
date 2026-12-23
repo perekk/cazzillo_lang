@@ -1,36 +1,31 @@
-// Facade: the classic compile() dispatch, the simulator
-// driver sim() and its remaining helpers (stage 6
-// extracts src/sim.ts), the VCS subset check, the CLI
-// main() and the compileCazzillo() embedding API.
-// Instruction definitions live in src/vocabulary.ts,
-// parsing in src/parser.ts, code generation in
+// Facade: the classic compile() dispatch, the VCS subset
+// check, the CLI main() and the compileCazzillo()
+// embedding API. Instruction definitions live in
+// src/vocabulary.ts, parsing in src/parser.ts, the
+// simulator in src/sim.ts, code generation in
 // src/backend6502.ts and src/zp6502.ts, shared types and
 // state in src/ast.ts; nothing imports this file. The
-// callbacks below wire the dispatch, the simulator and
-// the type checker into the modules that must not import
-// the facade or each other. See docs/refactor-plan.md,
-// stage 5.
+// callbacks below wire the dispatch and the type checker
+// into the modules that must not import the facade or
+// each other. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, CazzilloCompileError, dumpAst, exit, getLongFromLiteral, getNumberFromLiteral,
-    humanReadableToken, humanReadableType, is6502Target, isArrayLikeType, isDefinitionAlias,
+    S, CazzilloCompileError, dumpAst, exit,
+    humanReadableToken, is6502Target, isArrayLikeType, isDefinitionAlias,
     isRomArrayType, logError, MacroCompileError, nakedDefinitionOf, resetCompilerState,
     sizeOfValueType, tokenToString, verboseLogging,
 } from "./src/ast.ts";
 import type {
     Assembly, AST, CazzilloDiagnostic, CompileProgress, CompilerLogLevel, Context, Location,
-    MacroExpansionWord, SimEnvironment, Target, Token, ValueType, VarDefinitionSpec, Vocabulary,
-    WordMetadata,
+    Target, Token, ValueType, VarDefinitionSpec, Vocabulary,
 } from "./src/ast.ts";
+import { buildLinks, createVocabulary } from "./src/vocabulary.ts";
 import {
-    bornWordMetadata, buildLinks, createVocabulary, emit, lookupWordMetadata, readNumberFromHeap,
-    readStringFromHeap, registerWordMetadata, SIM_MEMORY_INITIAL, stackPop, storeStringOnHeap,
-} from "./src/vocabulary.ts";
-import {
-    absoluteFileName, analyzeDeadInits, checkForUnusedCode, getLastTokenBlock,
+    absoluteFileName, analyzeDeadInits, checkForUnusedCode,
     optimizeSecondPass, parse, prettyPrintFunctionSignature, readFile, reportProgress,
     tokenizeProgram, typeCheck, unwrapSingleChild,
 } from "./src/parser.ts";
+import { sim } from "./src/sim.ts";
 import {
     compileLiteral, CTX_PAGE, emitters6502, optimizeAsm, scanCalledLabels,
 } from "./src/backend6502.ts";
@@ -47,8 +42,7 @@ import {
 } from "./src/zp6502.ts";
 import { setCompileNode } from "./src/zp6502.ts";
 import { setCompileNode as setBackendCompileNode } from "./src/backend6502.ts";
-import { setSim as setParserSim } from "./src/parser.ts";
-import { setSim as setVocabularySim, setTypeCheck as setVocabularyTypeCheck } from "./src/vocabulary.ts";
+import { setTypeCheck as setVocabularyTypeCheck } from "./src/vocabulary.ts";
 
 export { CazzilloCompileError };
 export type { CazzilloDiagnostic, CompilerLogLevel, CompileProgress } from "./src/ast.ts";
@@ -56,15 +50,11 @@ export type { CazzilloDiagnostic, CompilerLogLevel, CompileProgress } from "./sr
 // Register the classic dispatch for zp fallback/inlined
 // bodies and for the two classic emitters that compile a
 // nested subtree (see src/zp6502.ts, src/backend6502.ts),
-// the simulator driver for macro expansion and the one
-// nested sim body in the vocabulary, and the parser type
-// checker for incDecInstruction. compile, sim and
-// typeCheck are hoisted/imported, so this runs safely at
-// module load, before any compilation.
+// and the parser type checker for incDecInstruction.
+// compile and typeCheck are hoisted/imported, so this
+// runs safely at module load, before any compilation.
 setCompileNode(compile);
 setBackendCompileNode(compile);
-setParserSim(sim);
-setVocabularySim(sim);
 setVocabularyTypeCheck(typeCheck);
 
 function getAsmForSetWordLocal(varType: ValueType, offset: number, target: Target): Assembly {
@@ -878,250 +868,6 @@ function usage() {
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
     console.log("        [--verbose] full compiler tracing (the default)");
-}
-
-function simLiteral(simEnv: SimEnvironment, ast: Token) {
-    switch (ast.out) {
-        case "number":
-            simEnv.dataStack.push(getNumberFromLiteral(ast.txt));
-            break;
-        case "byte":
-            simEnv.dataStack.push(getNumberFromLiteral(ast.txt) & 255);
-            break;
-        case "long":
-            simEnv.dataStack.push(getLongFromLiteral(ast.txt));
-            break;
-        case "bool":
-            simEnv.dataStack.push(ast.txt === "true" ? 1 : 0);
-            break;
-
-        case "string":
-            const stringToPush = ast.txt;
-            if (ast.auxSimValue === undefined) {
-                const addr = storeStringOnHeap(simEnv, stringToPush);
-                registerWordMetadata(simEnv, addr, stringToPush.length,
-                        ast.metadata?.origin === "source" ? ast.metadata : bornWordMetadata(simEnv, ast));
-                ast.auxSimValue = [addr, stringToPush.length];
-            }
-            if (ast.auxSimValue instanceof Array && ast.auxSimValue.length === 2) {
-                simEnv.dataStack.push(ast.auxSimValue[1]);
-                simEnv.dataStack.push(ast.auxSimValue[0]);
-            } else {
-                logError(ast.loc, `'${ast.txt}' string literal does not have addr/len in auxSimValue`);
-                exit();
-            }
-            break;
-
-        default:
-            if (ast.out?.[0] === "word") {
-                //const stringToPush = ast.txt;
-                const tokenSource = tokenToString(ast);
-                const stringToPush = tokenSource[0] === "'" && tokenSource.at(-1) === "'" ? ast.txt : tokenSource;
-                if (ast.auxSimValue === undefined) {
-                    const addr = storeStringOnHeap(simEnv, stringToPush);
-                    registerWordMetadata(simEnv, addr, stringToPush.length,
-                        ast.metadata?.origin === "source" ? ast.metadata : bornWordMetadata(simEnv, ast));
-                    ast.auxSimValue = [addr, stringToPush.length];
-                }
-                if (ast.auxSimValue instanceof Array && ast.auxSimValue.length === 2) {
-                    simEnv.dataStack.push(ast.auxSimValue[1]);
-                    simEnv.dataStack.push(ast.auxSimValue[0]);
-                } else {
-                    logError(ast.loc, `'${ast.txt}' string literal does not have addr/len in auxSimValue`);
-                    exit();
-                }
-            } else {
-                logError(ast.loc, `pushing type '${humanReadableType(ast.out)}' on the stack is not supported`);
-                exit();
-            }
-
-    }
-}
-
-function localizeToken(token: Token) {
-    const loc = token.loc;
-    const line = loc.filename in S.sourceCode ? S.sourceCode[loc.filename].split("\n")[loc.row - 1] : `<cannot retrieve the source line in file ${loc.filename}>`;
-    console.log(line);
-    const info = `${humanReadableToken(token.type)} - ${token.txt}`;
-    console.log(" ".repeat(loc.col - 1) + `^ (row: ${loc.row} col: ${loc.col}) ${info}`);
-
-}
-
-// Returns the macro expansion as word+metadata when
-// returnOutput is set (metadata design step 2: the simulator
-// no longer returns a string to re-tokenise); an empty list
-// when running the program as target.
-function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location): MacroExpansionWord[] {
-
-    const simEnv: SimEnvironment = simEnvironment ?? {
-        addresses: [],
-        buffer: "",
-        dataStack: [],
-        ctxStack: [],
-        retStack: [],
-        memory: new Uint8Array(SIM_MEMORY_INITIAL),
-        heapTop: 0,
-        recordAddresses: [],
-        vars: {},
-        pc: ast,
-        compileTimeMacro,
-        wordMetadata: new Map(),
-        expansionId,
-        macroCallLoc
-    };
-
-    simEnv.pc = ast;
-
-    const nextToken = (): boolean => {
-        if (simEnv.pc?.sibling === undefined) {
-            // console.log("to the parent");
-            simEnv.pc = simEnv.pc?.parent;
-            return true;
-        } else {
-            // console.log("to the sibling");
-            simEnv.pc = simEnv.pc.sibling;
-            return false;
-        }
-    }
-
-    const interpretToken = (token: Token) => {
-        // lets' sim for real
-        if (token.type === "literal") {
-            //console.log(`Literal ${ast.txt}`);
-            simLiteral(simEnv, token);
-            //console.log("stack:", simEnv.dataStack);
-        } else {
-            const inst = vocabulary[token.type];
-            if (!inst.sim) {
-                logError(token.loc, `'${humanReadableToken(token.type)}' is not simulated yet!`);
-                exit();
-            }
-            const ret = inst.sim(simEnv, token);
-            return ret;
-        }
-    };
-
-    let returnedFromChilds = false;
-    while (simEnv.pc !== undefined) {
-        // console.log(`Execute ${humanReadableToken(simEnv.pc.type)} ${simEnv.pc.txt}`);
-        // localizeToken(simEnv.pc);
-        // if (simEnv.pc.txt === "i") {
-        //     const vardef = getWordDefinition(simEnv.pc.context, "i");
-        //     console.log("vardef offset of i", vardef?.offset);
-        // }
-
-        if (debug && verboseLogging()) console.log(`--- ${humanReadableToken(simEnv.pc.type)}  ${simEnv.pc.sourceTxt}`);
-
-
-        if (!returnedFromChilds) {
-            let simToken = true;
-            if (simEnv.pc.parent) {
-                const parentInst = vocabulary[simEnv.pc.parent.type];
-                const tokenIndex = simEnv.pc.index;
-                if (tokenIndex === undefined) {
-                    logError(simEnv.pc.loc, `'${simEnv.pc.txt}' does not have an index`);
-                    exit();
-                }
-                if (parentInst.simPreludeChild) {
-                    simToken = parentInst.simPreludeChild(simEnv, simEnv.pc.parent, tokenIndex);
-                }
-            }
-            if (!simToken && !forceExecute) {
-                //console.log("not executed");
-                returnedFromChilds = nextToken();
-                continue;
-            }
-        }
-        // PRELUDE
-        if (!returnedFromChilds && simEnv.pc.type !== "literal") {
-            const inst = vocabulary[simEnv.pc.type];
-            if (inst.simPrelude) {
-                inst.simPrelude(simEnv, simEnv.pc);
-            }
-        }
-
-        // execute child only if the current instruction is not a literal (could be a word literal with childs)
-        if (returnedFromChilds || simEnv.pc.childs.length === 0 || simEnv.pc.type === "literal") {
-            const jumpInstruction = interpretToken(simEnv.pc);
-            if (verboseLogging()) console.log(`After executing ${humanReadableToken(simEnv.pc.type)} ${simEnv.pc.sourceTxt}`, "Stack", simEnv.dataStack);
-            if (debug && verboseLogging()) {
-                console.log("CTX", simEnv.ctxStack, "len:" + simEnv.ctxStack.length);
-                console.log("DATA", simEnv.dataStack, "len:" + simEnv.dataStack.length);
-                for (let i = 0; i < simEnv.heapTop; i += 8) {
-                    const block = [];
-                    for (let j = i; j < i + 8; j++) {
-                        if (j < simEnv.heapTop) block.push(simEnv.memory[j]);
-                    }
-                    console.log(`    ${i})`, block.join(", "), ":" + block.map(code => String.fromCharCode(code)).join(" "));
-                }
-            }
-            if (simEnv.pc === ast) {
-                // the program just executed the token passed as a start
-                // we are done here
-                break;
-            }
-
-            if (jumpInstruction) {
-                const [tokenToJump, theNextOne] = jumpInstruction;
-                simEnv.pc = tokenToJump;
-                returnedFromChilds = theNextOne ? nextToken() : false;
-            } else {
-                returnedFromChilds = nextToken();
-            }
-        } else {
-            if (verboseLogging()) console.log(`  goto the child of ${simEnv.pc.sourceTxt} of type ${simEnv.pc.type}, which is ${simEnv.pc.childs[0].sourceTxt}`);
-
-            simEnv.pc = simEnv.pc.childs[0];
-        }
-    }
-    // Flush a partial prin line only at the end of the whole
-    // run: a recursive sim (a record component expression)
-    // must not break the line the program is in the middle of.
-    if (simEnvironment === undefined && simEnv.buffer !== "") emit(simEnv, 10);
-    if (returnOutput) {
-        const callElement = getLastTokenBlock(ast).childs.at(-1);
-        if (!callElement) {
-            logError({ col: 1, row: 1, filename: "" }, `the call does not return a lit block, btw cannot locate the call either`);
-            exit();
-        }
-        if (simEnv.dataStack.length !== 2) {
-            logError(callElement.loc, `the call '${callElement.txt}' did not return a lit block`);
-            exit();
-        }
-        const outType = callElement.out;
-        if (outType === undefined) {
-            logError(callElement.loc, `the return type of '${callElement.txt}' is undefined`);
-            exit();
-        }
-
-        const blockAdd = stackPop(simEnv);
-        const blockLen = stackPop(simEnv);
-
-        const fallback: WordMetadata = {
-            loc: macroCallLoc ?? callElement.loc,
-            origin: "synthetic",
-            expansionId,
-            scope: callElement.context,
-        };
-        const ret: MacroExpansionWord[] = [];
-        if (outType?.[0] === "word") {
-            ret.push({
-                text: readStringFromHeap(simEnv, blockAdd, blockLen),
-                metadata: lookupWordMetadata(simEnv, blockAdd, blockLen) ?? fallback,
-            });
-        } else {
-            for (let i = 0; i < blockLen; i++) {
-                const tokenAdd = readNumberFromHeap(simEnv, blockAdd + i * 16);
-                const tokenLen = readNumberFromHeap(simEnv, blockAdd + i * 16 + 8);
-                ret.push({
-                    text: readStringFromHeap(simEnv, tokenAdd, tokenLen),
-                    metadata: lookupWordMetadata(simEnv, tokenAdd, tokenLen) ?? fallback,
-                });
-            }
-        }
-        return ret;
-    }
-    return [];
 }
 
 async function executeShellCommand(cmd: string, args: string[] = []) {

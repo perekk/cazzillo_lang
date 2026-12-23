@@ -1,15 +1,14 @@
 // Tokenizer, grouping, macro expansion, type checking,
 // optimize() and dead-code elimination: source text in,
-// typed AST out. Imports ./ast.ts and ./vocabulary.ts;
-// macro expansion executes compile-time code through the
-// simulator driver, which still lives in the facade
-// (cazz.ts) until stage 6 and is reached through the
-// callback registered by the facade, never by importing
-// ../cazz.ts. See docs/refactor-plan.md, stage 5.
+// typed AST out. Imports ./ast.ts, ./vocabulary.ts and
+// ./sim.ts (macro expansion executes compile-time code
+// through the simulator driver); never imports the
+// facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
     S, adaptLiteralToByte, areTypesEqual, assertChildNumber, dumpAst, exit,
-    findSuitableSignature, getAsmSignature, getReturnTypeOfAWord, getWordDefinition,
+    findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord,
+    getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isDefinitionAlias, isNumericValueType,
     isParameter, isTypeToken, logError, LONG_MASK, MacroCompileError, maskForType,
     nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
@@ -17,31 +16,17 @@ import {
 } from "./ast.ts";
 import type {
     AST, CompileProgress, Context, ExpansionClonePlan, ExpansionScopeNode, FunctionSignature,
-    InstructionPosition, Location, MacroExpansionWord, SimEnvironment, SimFunction, Target,
+    InstructionPosition, Location, MacroExpansionWord, Target,
     Token, TokenType,
     ValueType, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
     Vocabulary,
 } from "./ast.ts";
 import {
     addInstrData, buildLinks, createLiteralFromToken, getReturnValueByBlock,
-    getReturnValueByGroup, getTokensByTypeRecur, getTokensRecur, getVarNamesInText,
+    getReturnValueByGroup, getTokensByTypeRecur, getTokensRecur,
     resolveErrorArity,
 } from "./vocabulary.ts";
-
-// The simulator driver sim(), registered once by the
-// facade at module load (see src/vocabulary.ts for the
-// same pattern); doMacro runs each macro body through
-// it. Unregistered use is a programming error.
-let simImpl: SimFunction | undefined;
-
-export function setSim(fn: SimFunction) {
-    simImpl = fn;
-}
-
-function simNode(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute?: boolean, debug?: boolean, compileTimeMacro?: boolean, expansionId?: number, macroCallLoc?: Location): MacroExpansionWord[] {
-    if (simImpl === undefined) throw new Error("sim not registered");
-    return simImpl(vocabulary, ast, returnOutput, simEnvironment, forceExecute, debug, compileTimeMacro, expansionId, macroCallLoc);
-}
+import { sim } from "./sim.ts";
 
 export function prettyPrintFunctionSignature(token: Token): string {
     let ins: ValueType[] | undefined;
@@ -694,18 +679,6 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
     }
     console.log(`Cannot get a default value for type '${humanReadableType(type)}'`);
     exit();
-}
-
-export function getLastTokenBlock(ast: Token): Token {
-    const lastChild = ast.childs.at(-1);
-    if (lastChild === undefined) {
-        logError(ast.loc, `Error trying to get the last child of '${ast.txt}'`);
-        exit();
-    }
-    if (lastChild.type === "block") {
-        return getLastTokenBlock(lastChild);
-    }
-    return ast;
 }
 
 // Deep clone of a token tree for macro expansion input: loc,
@@ -1517,7 +1490,7 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         }
 
         buildLinks(astProgram, undefined);
-        returnedWords = simNode(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc);
+        returnedWords = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc);
     } catch (e) {
         if (e instanceof MacroCompileError) {
             // The macro rejected its input: report at the

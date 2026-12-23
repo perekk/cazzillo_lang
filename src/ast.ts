@@ -4,7 +4,7 @@
 // helpers every phase needs (word lookup, type sizing,
 // print descriptors, operand typing). This module imports
 // nothing from the rest of the compiler; everything else
-// imports it. See docs/refactor-plan.md, stages 2, 4 and 5.
+// imports it. See docs/refactor-plan.md, stages 2, 4, 5 and 6.
 
 // Compiler log level. "verbose" is the historical behaviour: AST
 // dumps, macro-expansion tracing, address-assignment chatter and
@@ -2340,8 +2340,24 @@ export function isParameter(token: Token): boolean {
     return isTypeToken(token.childs[0]);
 }
 
-// The simulator driver signature, shared by the facade
-// implementation (sim() in cazz.ts until stage 6) and the
-// setSim callbacks in src/vocabulary.ts and
-// src/parser.ts.
-export type SimFunction = (vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute?: boolean, debug?: boolean, compileTimeMacro?: boolean, expansionId?: number, macroCallLoc?: Location) => MacroExpansionWord[];
+export function getVarNamesInText(txt: string): Array<string> {
+    const reFindVar = /{(.+?)}/gm;
+    const ret = [];
+    let findVarName;
+    while ((findVarName = reFindVar.exec(txt)) !== null) {
+        ret.push(findVarName[1]);
+    }
+    return ret;
+}
+
+export function getLastTokenBlock(ast: Token): Token {
+    const lastChild = ast.childs.at(-1);
+    if (lastChild === undefined) {
+        logError(ast.loc, `Error trying to get the last child of '${ast.txt}'`);
+        exit();
+    }
+    if (lastChild.type === "block") {
+        return getLastTokenBlock(lastChild);
+    }
+    return ast;
+}
