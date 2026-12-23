@@ -1,67 +1,44 @@
-; Plasma VCS: onde di colore scanline da tabelle ROM.
-; Compile: deno run --allow-all cazz.ts vcs compile examples/181_VCS_plasma.cazz
-; Run:     deno run --allow-all cazz.ts vcs run examples/181_VCS_plasma.cazz
-; Niente framebuffer: il kernel riscrive playfield e colori
-; a ogni riga (76 cicli), leggendo due rom-array. La fase
-; avanza di 1 a ogni riga (onde diagonali) e di 1 a ogni
-; frame (le onde si muovono). La meta' destra dello schermo
-; legge le tabelle con offset +32: pattern ha quindi 96
-; valori, un periodo di 64 piu' la prima meta' ripetuta.
-; Anche colors ha 96 valori per lo stesso motivo.
+; Plasma VCS morphing: tre tabelle PF con frequenze
+; diverse, fase temporale a velocita' variabile e palette
+; cycling. Le forme cambiano dimensione per interferenza
+; fra meta' sinistra/destra e fra registri PF.
 include "lib/vcs.cazz"
 
-; Densita' del playfield: onda triangolare 0..254..0,
-; un byte per fase, scritto in PF0/PF1/PF2 sinistri e destri.
-'pattern rom-array Byte [
-  0 0 0 0 128 128 128 128
-  192 192 192 192 224 224 224 224
-  240 240 240 240 248 248 248 248
-  252 252 252 252 254 254 254 254
-  254 254 254 254 252 252 252 252
-  248 248 248 248 240 240 240 240
-  224 224 224 224 192 192 192 192
-  128 128 128 128 0 0 0 0
-  0 0 0 0 128 128 128 128
-  192 192 192 192 224 224 224 224
-  240 240 240 240 248 248 248 248
-  252 252 252 252 254 254 254 254
+'state 0 !<
+
+'pf0pat rom-array Byte [
+  224 224 240 240 240 240 240 240
+  112 48 16 16 0 0 0 0
+  0 0 0 0 0 0 0 0
+  0 0 128 192 224 240 240 240
+  240 240 240 240 240 112 112 112
+  112 48 48 16 16 0 0 0
+  0 0 0 128 128 128 128 128
+  128 192 192 192 192 192 224 96
+  112 112 48 48 48 48 48 48
+  48 16 16 16 16 16 16 16
+  16 144 208 240 240 240 240 240
+  240 240 240 240 240 240 240 240
 ]
 
-; Colori di sfondo: hue che gira, luminosita' che respira.
-; Il playfield prende la hue opposta, a sinistra e a destra.
-'colors rom-array Byte [
-  6 10 30 22 42 46 54 58
-  78 70 90 94 102 106 126 118
-  138 142 150 154 174 166 186 190
-  198 202 222 214 234 238 246 250
-  14 6 26 30 38 42 62 54
-  74 78 86 90 110 102 122 126
-  134 138 158 150 170 174 182 186
-  206 198 218 222 230 234 254 246
-  6 10 30 22 42 46 54 58
-  78 70 90 94 102 106 126 118
-  138 142 150 154 174 166 186 190
-  198 202 222 214 234 238 246 250
+'pf1pat rom-array Byte [
+  255 255 255 255 255 255 191 63
+  63 63 63 63 63 63 63 63
+  63 62 60 56 48 32 0 0
+  0 0 128 128 0 0 0 0
+  0 0 0 0 0 0 0 0
+  4 28 60 60 124 124 252 252
+  252 252 252 252 252 255 255 255
+  255 255 255 239 207 135 15 15
+  15 15 15 15 15 15 15 15
+  14 12 8 24 16 32 96 96
+  224 224 224 224 224 192 192 192
+  192 192 192 192 128 128 131 7
 ]
 
-; Banda plasma: onde di colore scanline da due rom-array.
-;   'pattern rom-array Byte [... 96 valori ...]
-;   'colors rom-array Byte [... 96 valori ...]
-;   plasma-band 192 'pattern' 'colors' phase
-; Il kernel legge le tabelle dalla label <nome>_table che
-; il compilatore emette per la dichiarazione rom-array.
-; X e' la fase (0..63): avanza di 1 a ogni riga, quindi le
-; onde sono diagonali, e la logica la sposta di 1 a ogni
-; frame in VBLANK. La meta' destra legge pattern e colori
-; con offset +32 (per questo pattern ha 96 valori: un
-; periodo di 64 piu' la prima meta' ripetuta; anche
-; colors ha 96 valori per lo stesso offset), il colore
-; playfield e' il colore di sfondo con hue opposta, e i
-; colori cambiano anche a meta' riga. Budget riga: WSYNC 3
-; + colori sinistra 12 + PF sinistra 13 + PF destra 13 +
-; colori destra 12 + fase/loop 13 = circa 66 cicli, dentro
-; i 76. CTRLPF reflect off (asimmetrico).
-'plasma-band :['height Number 'pattern Word any 'colors Word any 'phase Word any
+
+; Kernel demo-locale: budget circa 72/76 cicli riga.
+'plasma-band :['height Number 'state Word any
   'rows height - 2
   '[ asm [
        "LDA #0"
@@ -74,26 +51,44 @@ include "lib/vcs.cazz"
        "STA $1F"
        "STA $1D"
        "STA $1E"
-       "LDA &{phase}"
+       "LDA &{state}"
+       "AND #192"
+       "STA $84"
+       "LDA &{state}"
        "AND #63"
        "TAX"
        "LDY #{rows}"
        "STA $02"
        "vcs_plasma_loop@:"
        "STA $02"
-       "LDA {colors}_table,X"
+       "TXA"
+       "ASL"
+       "ASL"
+       "EOR $84"
+       "ORA #10"
        "STA $09"
        "EOR #128"
        "STA $08"
-       "LDA {pattern}_table,X"
+       "LDA pf0pat_table,X"
        "STA $0D"
+       "LDA pf1pat_table,X"
        "STA $0E"
+       "LDA pf1pat_table,X"
+       "EOR #170"
        "STA $0F"
-       "LDA {pattern}_table+32,X"
+       "LDA pf0pat_table+32,X"
        "STA $0D"
+       "LDA pf1pat_table+32,X"
        "STA $0E"
+       "LDA pf1pat_table+32,X"
+       "EOR #85"
        "STA $0F"
-       "LDA {colors}_table+32,X"
+       "TXA"
+       "ASL"
+       "ASL"
+       "EOR #64"
+       "EOR $84"
+       "ORA #10"
        "STA $09"
        "EOR #128"
        "STA $08"
@@ -107,11 +102,8 @@ include "lib/vcs.cazz"
      ] ]
 ]
 
-
-'phase 0 !<
-
 game '[
-  inc-wrap phase 64
+  inc state
 ] '[
-  plasma-band 192 'pattern' 'colors' phase
+  plasma-band 192 state
 ]
