@@ -176,7 +176,7 @@ print m
 m: 0
 p: 10
 n: 20
-while m < [n + 10] [
+while m < n + 10 [
     change b m 12 !<
     m: m + p
 ]

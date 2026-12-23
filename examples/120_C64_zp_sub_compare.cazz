@@ -46,9 +46,9 @@ print s
 ; expression operands on both sides
 a: 500 b: 400
 s: 0
-if [a + 100] > b [s: s + 1]
-if a < [b + 100] [s: s + 2]
-if [a - 100] >= b [s: s + 4]
+if a + 100 > b [s: s + 1]
+if a < b + 100 [s: s + 2]
+if a - 100 >= b [s: s + 4]
 if a <= [b * 2] [s: s + 8]
 print s
 
