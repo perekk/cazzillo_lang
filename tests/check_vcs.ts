@@ -55,6 +55,20 @@ check("reset vector is $F000", vector === 0xf000,
 for (const [name, source, marker] of [
     ["snake", read("examples/180_VCS_snake.cazz"), "vcs_snake_inner"],
     ["plasma", read("examples/181_VCS_plasma.cazz"), "vcs_plasma_loop"],
+    ["breakout", read("examples/182_VCS_breakout.cazz"), "vcs_breakout_brick"],
+    ["sound", `include "lib/vcs.cazz"
+'snd 0 !<
+'snd1 0 !<
+sound0 4 12 8
+sound1 8 20 12
+beep0 snd 12 6
+boom1 snd1 18
+laser0 snd 20 10
+sound0-tick snd
+sound1-tick snd1
+sound0-off
+sound1-off
+`, "STA $15"],
     ["rom-array", `include "lib/vcs.cazz"
 'colori rom-array Byte [14 46 72 98]
 'idx 2 !<
