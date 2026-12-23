@@ -35,6 +35,9 @@ check("banner source has no asm string building",
 check("banner row counted in X", asm.includes("small counted loop, index in X"));
 check("poke known address is LDA/STA",
     asm.includes("poke byte through accumulator to known address $0D"));
+// Game-specific kernels live in the game file, not the
+// library: Breakout's wall/band must not spill back here.
+check("lib has no breakout spill", !/breakout/i.test(vcsLib));
 const dir = Deno.makeTempDirSync();
 Deno.writeTextFileSync(dir + "/hello.asm", asm);
 const dasm = Deno.env.get("DASM") ?? "dasm";
@@ -109,6 +112,13 @@ missile0-show
 missile1-show
 ball-hide
 `, "STA $0A"],
+    ["custom-band", `include "lib/vcs.cazz"
+'custom-band :['height Number '[ wsync-lines {height} ] ]
+game '[ ] '[
+  custom-band 100
+  blank-band 92 0
+]
+`, "STA $02"],
     ["playfield-asym", `include "lib/vcs.cazz"
 playfield-asym 'maze' '[
   "#......................................#"
@@ -150,6 +160,10 @@ game '[ ] '[
   blank-band 72 0
 ]
 `],
+    ["breakout-band height rejected",
+        read("examples/182_VCS_breakout.cazz")
+            .replace("breakout-band 136", "breakout-band 63")
+            .replace("blank-band 24", "blank-band 97")],
     ["score-band height rejected", `include "lib/vcs.cazz"
 'score0 0 !<
 'score1 0 !<
