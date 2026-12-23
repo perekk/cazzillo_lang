@@ -206,7 +206,7 @@ game '[
     ; ball appoggiata sulla racchetta, fire per lanciare
     ballx: paddlex + 6
     bally: 115
-    if joy0-fire or [joy0-up? joy] [
+    if [joy0-fire? joy] or [joy0-up? joy] [
       balldx: 1
       balldy: 255
       laser0 snd 20 10

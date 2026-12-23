@@ -131,6 +131,28 @@ def 'T1024T' 663
 
 ; Joystick: bit attivi bassi in SWCHA. Player0: su/giu/sx/dx
 ; bit 4/5/6/7; player1: bit 0/1/2/3. Fire: INPT4/INPT5 bit7.
+; Due forme, stessa parola di base:
+;   if joy0-up [...]        legge SWCHA adesso (un peek)
+;   if joy0-fire [...]      legge INPT4 adesso (un peek)
+;   joy: read-joy0          legge SWCHA una volta sola
+;   if joy0-up? joy [...]   testa la lettura salvata
+; La forma semplice basta per un controllo solo. Il
+; parametro della forma con ? e' la lettura salvata in
+; una variabile dell'utente: serve quando i controlli
+; sono piu' di uno, perche' quattro peek costano quattro
+; letture e possono perfino vedere il joystick in
+; istanti diversi, mentre lo snapshot e' coerente e
+; ogni test e' un AND/BNE. Lo snapshot e' per player:
+; read-joy0 impacchetta nel byte anche il fire (INPT4)
+; in un bit libero, read-joy1 fa lo stesso col suo, cosi'
+; anche joy0-fire? joy testa la lettura salvata e
+; l'API e' simmetrica. Non mescolare gli snapshot: le
+; parole joy1-...? sul byte di read-joy0 non hanno senso.
+; Niente stato nascosto in libreria: una variabile joy
+; di libreria costerebbe 1 byte di RAM a ogni programma
+; (128 byte in tutto) e andrebbe letta comunque con
+; read-joy0 a ogni frame, quindi il parametro esplicito
+; e' la forma onesta e a costo zero.
 'joy0-up :[ '[ [[peek SWCHA] band 16] = 0 ] ]
 'joy0-down :[ '[ [[peek SWCHA] band 32] = 0 ] ]
 'joy0-left :[ '[ [[peek SWCHA] band 64] = 0 ] ]
@@ -142,31 +164,30 @@ def 'T1024T' 663
 'joy0-fire :[ '[ [[peek INPT4] band 128] = 0 ] ]
 'joy1-fire :[ '[ [[peek INPT5] band 128] = 0 ] ]
 
-; Joystick letto una volta sola: le parole joy0-up e simili
-; fanno un peek SWCHA a testa, giusti per un controllo solo
-; ma cari quando le direzioni sono quattro (circa 50 cicli
-; a peek nel VBLANK). La forma veloce legge una volta in una
-; variabile dell'utente e testa i bit con le parole con ?:
-;   'joy read-joy0
+; Lo snapshot: read-joy0/1 leggono SWCHA nella variabile
+; dell'utente, le parole con ? testano i bit. Con and/or
+; la parola di test va tra quadre, come ogni chiamata con
+; argomento in un'espressione infissa:
 ;   if [joy0-up? joy] and y > 1 [...]
-;   if joy0-left? joy [...]
-; Con and/or la parola di test va tra quadre, come ogni
-; chiamata con argomento in un'espressione infissa.
 ; Il valore e' il byte SWCHA grezzo (bit attivi bassi), ma
 ; i bit restano nascosti nelle macro: il codice utente non
 ; li vede mai. read-joy1 legge lo stesso registro, cambiano
-; solo le parole di test. Il fire resta joy0-fire/joy1-fire:
-; sta in INPT4/INPT5, un altro registro.
-'read-joy0 :[ '[peek SWCHA] ]
-'read-joy1 :[ '[peek SWCHA] ]
+; solo le parole di test.
+; Snapshot per player: direzioni SWCHA nei bit del
+; player, fire impacchettato in un bit libero (bit0 per
+; il player0, bit7 per il player1), sempre attivo basso.
+'read-joy0 :[ '[ [[peek SWCHA] band 240] bor [[peek INPT4] shr 7] ] ]
+'read-joy1 :[ '[ [[peek SWCHA] band 15] bor [[peek INPT5] band 128] ] ]
 'joy0-up? :['joy Word any '[ [[{joy} band 16] = 0] ]]
 'joy0-down? :['joy Word any '[ [[{joy} band 32] = 0] ]]
 'joy0-left? :['joy Word any '[ [[{joy} band 64] = 0] ]]
 'joy0-right? :['joy Word any '[ [[{joy} band 128] = 0] ]]
+'joy0-fire? :['joy Word any '[ [[{joy} band 1] = 0] ]]
 'joy1-up? :['joy Word any '[ [[{joy} band 1] = 0] ]]
 'joy1-down? :['joy Word any '[ [[{joy} band 2] = 0] ]]
 'joy1-left? :['joy Word any '[ [[{joy} band 4] = 0] ]]
 'joy1-right? :['joy Word any '[ [[{joy} band 8] = 0] ]]
+'joy1-fire? :['joy Word any '[ [[{joy} band 128] = 0] ]]
 
 ; Mostra/nascondi missile e ball (ENAM0/ENAM1/ENABL, bit1):
 ;   missile1-show

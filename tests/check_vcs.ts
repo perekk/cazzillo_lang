@@ -106,6 +106,8 @@ tia-setup '[
 ]
 joy: read-joy0
 if [joy0-up? joy] and y0 > 1 [y0: y0 - 2]
+if joy0-down [y0: y0 + 2]
+if joy0-fire? joy [inc-wrap score 10]
 if joy1-fire [inc-wrap score 10]
 if overlap ballx bally 4 4 16 y0 4 16 [ball-show]
 missile0-show
