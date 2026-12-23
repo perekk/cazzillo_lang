@@ -5,14 +5,15 @@
 // live in src/ast.ts, instruction definitions in
 // src/vocabulary.ts, parsing in src/parser.ts, the
 // simulator in src/sim.ts, code generation in
-// src/backend6502.ts and src/zp6502.ts; nothing imports
+// src/backend6502.ts, src/zp6502.ts and src/x86.ts;
+// nothing imports
 // this file. The callbacks below wire the dispatch and
 // the type checker into the modules that must not import
 // the facade or each other. See docs/refactor-plan.md.
 
 import {
     S, CazzilloCompileError, dumpAst, exit,
-    humanReadableToken, is6502Target, isDefinitionAlias,
+    humanReadableToken, is6502Target, isDefinitionAlias, isX86Target,
     logError, MacroCompileError, nakedDefinitionOf, resetCompilerState,
     sizeOfValueType, tokenToString, verboseLogging,
 } from "./src/ast.ts";
@@ -30,6 +31,7 @@ import { sim } from "./src/sim.ts";
 import {
     checkVcsSubset, compileLiteral, emitters6502, optimizeAsm, scanCalledLabels,
 } from "./src/backend6502.ts";
+import { compileLiteralX86, emittersX86, gasComments } from "./src/x86.ts";
 import {
     allocateHotVariables, analyzeAllocation, analyzeZpByteRanges, analyzeZpStaticArrays,
     compileBlockZpCmpSwap, compileCallStatementZpRegister, compileChangeZpRegister,
@@ -95,12 +97,12 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         checkWordParamDefinition(ast, target);
     }
 
-    if (ast.type === "foreach") return compileForeach(vocabulary, ast, target);
+    if (ast.type === "foreach" && !isX86Target(target)) return compileForeach(vocabulary, ast, target);
 
     // A local declaration whose literal initializer is
     // dead (every read dominated by a later assignment)
     // emits nothing: no literal push, no store.
-    if (ast.deadInit) {
+    if (ast.deadInit && !isX86Target(target)) {
         return [`; dead initializer of '${ast.txt}' skipped, every read is assigned first`];
     }
 
@@ -197,7 +199,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // by normalizeEitherForms, so this is the remaining
     // shape: a written if [c] ! and the if-not an empty
     // then branch normalises to.
-    if ((ast.type === "if" || ast.type === "while") && ast.childs.length === 2) {
+    if ((ast.type === "if" || ast.type === "while") && ast.childs.length === 2 && !isX86Target(target)) {
         const condNode = unwrapSingleChild(ast.childs[0]);
         if (condNode.type === "not" && condNode.childs.length === 1
             && condNode.out === "bool") {
@@ -235,7 +237,10 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     }
 
     let ret: Assembly = [];
-    const emitter = emitters6502[ast.type];
+    // Emitter table by target family: the x86 table for
+    // linux, the classic table unchanged for everything
+    // else (freebsd keeps its dead path until stage 4).
+    const emitter = isX86Target(target) ? emittersX86[ast.type] : emitters6502[ast.type];
 
     const loc = `${ast.loc.row}: ${ast.loc.col}`;
     const wordtype = prettyPrintFunctionSignature(ast);
@@ -292,7 +297,9 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     // lets' compile for real
     if (ast.type === "literal") {
-        ret = ret.concat(compileLiteral(ast, target));
+        ret = ret.concat(isX86Target(target)
+            ? compileLiteralX86(ast, target)
+            : compileLiteral(ast, target));
     } else {
         ret.push(instructionLabel);
         if (ast.type === "prog") {
@@ -497,7 +504,7 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
 function usage() {
     console.log("USAGE:");
     console.log("    deno run --allow-all cazz.ts <target> <filename>");
-    console.log("        <target> should be 'c64' or 'freebsd'");
+    console.log("        <target> should be 'c64', 'vcs', 'linux', 'freebsd', 'sim' or 'simdebug'");
     console.log("        <action> 'run' or 'compile'");
     console.log("        <filename> must have .cazz extension");
     console.log("        [--zp-registers] zero-page register code generation (c64 default; kept for compatibility)");
@@ -511,10 +518,10 @@ function usage() {
     console.log("        [--verbose] full compiler tracing (the default)");
 }
 
-async function executeShellCommand(cmd: string, args: string[] = []) {
+async function executeShellCommand(cmd: string, args: string[] = [], inheritStdout: boolean = false) {
     const command = new Deno.Command(cmd, {
         args,
-        stdout: "piped",
+        stdout: inheritStdout ? "inherit" : "piped",
         stderr: "piped"
     });
     if (S.compilerLogLevel !== "quiet") console.log(cmd + " " + args.join(" "));
@@ -523,7 +530,7 @@ async function executeShellCommand(cmd: string, args: string[] = []) {
         // dasm writes its errors to stdout, not stderr: report
         // both, or the failure arrives with an empty message.
         const errMsg = new TextDecoder().decode(ret.stderr);
-        const outMsg = new TextDecoder().decode(ret.stdout);
+        const outMsg = inheritStdout ? "" : new TextDecoder().decode(ret.stdout);
         console.log(`ERROR: ${cmd} returned an error: ` + errMsg + outMsg);
         exit();
     }
@@ -547,8 +554,8 @@ async function main() {
         exit();
     }
 
-    if (Deno.args[0] !== "c64" && Deno.args[0] !== "vcs" && Deno.args[0] !== "freebsd" && Deno.args[0] !== "sim" && Deno.args[0] !== "simdebug") {
-        console.error(`ERROR: in the first parameter you need to specify the target 'c64', 'vcs', 'freebsd', 'sim', 'simdebug' : ${Deno.args[0]} is not a valid target`);
+    if (Deno.args[0] !== "c64" && Deno.args[0] !== "vcs" && Deno.args[0] !== "linux" && Deno.args[0] !== "freebsd" && Deno.args[0] !== "sim" && Deno.args[0] !== "simdebug") {
+        console.error(`ERROR: in the first parameter you need to specify the target 'c64', 'vcs', 'linux', 'freebsd', 'sim', 'simdebug' : ${Deno.args[0]} is not a valid target`);
         usage();
         exit();
     }
@@ -608,7 +615,7 @@ async function main() {
     const target: Target = Deno.args[0] as Target;
     // Number width of the target; the standalone simulator
     // predicts the C64, so it stays 16 bit.
-    S.targetNumberWidth = target === "freebsd" ? 64 : 16;
+    S.targetNumberWidth = target === "freebsd" || isX86Target(target) ? 64 : 16;
     const action = Deno.args[0] === "sim" || Deno.args[0] === "simdebug" ? Deno.args[0] : Deno.args[1];
     const argFilename = Deno.args[0] === "sim" || Deno.args[0] === "simdebug" ? Deno.args[1] : Deno.args[2];
 
@@ -626,7 +633,9 @@ async function main() {
     checkForUnusedCode(astProgram);
     buildLinks(astProgram, undefined);
     analyzeDeadInits(astProgram);
-    assignAddressToLocalWords(astProgram, target);
+    // x86 frame offsets are assigned inside src/x86.ts
+    // (stage 2); the fixed-address assignment is 6502 only.
+    if (!isX86Target(target)) assignAddressToLocalWords(astProgram, target);
     if (S.allocReportEnabled || (S.zpRegistersEnabled && is6502Target(target))) {
         const analysis = analyzeAllocation(astProgram, target);
         if (S.zpRegistersEnabled && is6502Target(target)) {
@@ -657,7 +666,8 @@ async function main() {
     }
 
     if (S.zpRegistersEnabled && is6502Target(target)) prepareZpFunctionCalls(astProgram);
-    const asm = compile(S.vocabulary, astProgram, target);
+    const compiled = compile(S.vocabulary, astProgram, target);
+    const asm = isX86Target(target) ? gasComments(compiled) : compiled;
     if (S.zpFallbackReportEnabled) console.log(zpFallbackReportText());
     if (S.zpAllocationComments.length > 0) asm.unshift(...S.zpAllocationComments);
     if (is6502Target(target)) {
@@ -676,6 +686,17 @@ async function main() {
         if (action === "run") {
             await executeShellCommand(target === "vcs" ? "stella" : "x64",
                 target === "vcs" ? [basename + ".bin"] : ["-silent", basename + ".prg"]);
+        }
+        if (S.compilerLogLevel !== "quiet") console.log("Done");
+    } else if (isX86Target(target)) {
+        // GNU as (Intel syntax, in the generated source)
+        // plus GNU ld: a pure static executable, no libc.
+        await executeShellCommand("as", ["-o", basename + ".o", basename + ".asm"]);
+        await executeShellCommand("ld", ["-o", basename, basename + ".o"]);
+
+        if (action === "run") {
+            const runPath = basename.startsWith("/") ? basename : "./" + basename;
+            await executeShellCommand(runPath, [], true);
         }
         if (S.compilerLogLevel !== "quiet") console.log("Done");
     } else if (target === "freebsd") {
@@ -765,12 +786,12 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     resetCompilerState();
     S.compileTarget = target;
     S.compilerLogLevel = options.logLevel ?? "normal";
-    S.zpRegistersEnabled = target === "vcs" ? true : (options.zpRegisters ?? target === "c64");
+    S.zpRegistersEnabled = target === "vcs" ? true : isX86Target(target) ? false : (options.zpRegisters ?? target === "c64");
     S.zpNoInline = options.noInline ?? false;
     S.allocReportEnabled = options.allocReport ?? false;
     S.zpFallbackReportEnabled = options.zpFallbackReport ?? false;
     configureZpPool(options.zpPool ?? [], options.zpPoolParam ?? []);
-    S.targetNumberWidth = target === "freebsd" ? 64 : 16;
+    S.targetNumberWidth = target === "freebsd" || isX86Target(target) ? 64 : 16;
     S.hostCwd = "";
     S.hostVirtualFiles = new Map();
     for (const [path, text] of Object.entries(options.files)) {
@@ -801,7 +822,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         checkForUnusedCode(astProgram);
         buildLinks(astProgram, undefined);
         analyzeDeadInits(astProgram);
-        assignAddressToLocalWords(astProgram, target);
+        if (!isX86Target(target)) assignAddressToLocalWords(astProgram, target);
         let allocReport: string | undefined;
         if (S.allocReportEnabled || (S.zpRegistersEnabled && is6502Target(target))) {
             const analysis = analyzeAllocation(astProgram, target);
@@ -816,7 +837,8 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         S.progressNodesCompiled = 0;
         S.progressNodesTotal = S.hostOnProgress ? countAstNodes(astProgram) : 0;
         reportProgress({ phase: "generating", nodesCompiled: 0, nodesTotal: S.progressNodesTotal });
-        const asm = compile(S.vocabulary, astProgram, target);
+        const compiled = compile(S.vocabulary, astProgram, target);
+        const asm = isX86Target(target) ? gasComments(compiled) : compiled;
         if (S.zpAllocationComments.length > 0) asm.unshift(...S.zpAllocationComments);
         if (is6502Target(target)) {
             reportProgress({ phase: "optimizing" });

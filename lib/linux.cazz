@@ -1,0 +1,30 @@
+; Linux x86-64 library (docs/x86-plan.md, stage 1).
+; Including this file brings in lib/core.cazz (print,
+; prin, nl, either, comparisons) plus the Linux syscall
+; numbers below, verified against the system headers in
+; the stage-0 probe. They are zero-parameter macros
+; expanding to the literal, so they work in straight-line
+; code already in stage 1.
+;
+; The syscall words themselves are not here yet: they
+; need the naked/inline asm contract on x86 (register
+; arguments, result in rax, rcx/r11 clobbered by the
+; syscall instruction), which is a stage 2/3 design
+; decision with Perekk, still open in the plan. Writing
+; them now would invent that contract. The old
+; lib/freebsd.cazz syscall3/syscall4 bodies describe the
+; dead push/pop data-stack machine and must not be
+; copied; that file is rewritten to the register
+; convention in stage 4.
+
+include "lib/core.cazz"
+
+'SYS_read :[ '[0] ]
+'SYS_write :[ '[1] ]
+'SYS_close :[ '[3] ]
+'SYS_mmap :[ '[9] ]
+'SYS_brk :[ '[12] ]
+'SYS_exit :[ '[60] ]
+'SYS_clock_gettime :[ '[228] ]
+'SYS_exit_group :[ '[231] ]
+'SYS_openat :[ '[257] ]

@@ -23,7 +23,7 @@ export type Diagnostic = {
 export type CompileRequest = {
     entry: string;
     source: string;
-    target?: "c64" | "vcs" | "freebsd" | "sim";
+    target?: "c64" | "vcs" | "linux" | "freebsd" | "sim";
     zpRegisters?: boolean;
     noInline?: boolean;
     zpPool?: string[];

@@ -44,7 +44,7 @@ export class MacroCompileError extends Error {
     }
 }
 
-export type Target = "c64" | "vcs" | "freebsd" | "sim";
+export type Target = "c64" | "vcs" | "linux" | "freebsd" | "sim";
 
 export type UserType = ["usertype", string];
 
@@ -1408,6 +1408,13 @@ export function resetCompilerState() {
 
 export function is6502Target(target: Target): boolean { return target === "c64" || target === "vcs"; }
 
+// The x86-64 backend (src/x86.ts, docs/x86-plan.md). Linux
+// is its first target; "freebsd" joins this predicate in
+// stage 4, when it becomes the x86 variant. Until then the
+// freebsd target keeps its old dead path untouched, so it
+// must not select the x86 table or its GAS data syntax.
+export function isX86Target(target: Target): boolean { return target === "linux"; }
+
 export function isRomArrayType(t: ValueType | undefined): t is RomArrayType {
     return Array.isArray(t) && t[0] === "romarray";
 }
@@ -1418,15 +1425,15 @@ export function isArrayLikeType(t: ValueType | undefined): t is ArrayType | RomA
 
 export function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfstructAsAddress = false, level = 0): number {
 
-    const ADDR_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "freebsd": 8, "sim": 1 };
-    const BOOL_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "freebsd": 8, "sim": 1 };
-    const BYTE_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "freebsd": 8, "sim": 1 };
-    const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "freebsd": 8, "sim": 1 };
+    const ADDR_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "linux": 8, "freebsd": 8, "sim": 1 };
+    const BOOL_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "linux": 8, "freebsd": 8, "sim": 1 };
+    const BYTE_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "linux": 8, "freebsd": 8, "sim": 1 };
+    const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "linux": 8, "freebsd": 8, "sim": 1 };
     // Long: two 16-bit cells on the C64 ([hi below, lo TOS]
     // on the stack, little-endian [lo16][hi16] in memory),
-    // one qword with the invariant value < 2^32 on FreeBSD,
+    // one qword with the invariant value < 2^32 on x86,
     // one JS number slot in the simulator.
-    const LONG_SIZE: Record<Target, number> = { "c64": 4, "vcs": 4, "freebsd": 8, "sim": 1 };
+    const LONG_SIZE: Record<Target, number> = { "c64": 4, "vcs": 4, "linux": 8, "freebsd": 8, "sim": 1 };
     const STRING_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
     const ARRAY_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
 
@@ -1821,7 +1828,9 @@ export function printLabelFor(name: string, target: Target): string {
     const bytes = [...upper].map(c => c.charCodeAt(0) & 255).join(",");
     S.printDescriptors.push({
         label,
-        lines: is6502Target(target) ? [`${label}:`, `    BYTE ${bytes}`] : [`${label} db ${bytes}`],
+        lines: is6502Target(target) ? [`${label}:`, `    BYTE ${bytes}`]
+            : isX86Target(target) ? [`${label}:`, `    .byte ${bytes}`]
+            : [`${label} db ${bytes}`],
     });
     return label;
 }
@@ -1847,6 +1856,8 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
             + (elemType instanceof Array && elemType[0] === "usertype" ? 2 : 0);
         entry.lines = is6502Target(target)
             ? [`${entry.label}:`, `    BYTE 5,${elemSize},${flags}`, `    WORD ${elemDesc}`]
+            : isX86Target(target)
+            ? [`${entry.label}:`, `    .byte 5,${elemSize},${flags}`, `    .quad ${elemDesc}`]
             : [`${entry.label} db 5,${elemSize},${flags}`, `    dq ${elemDesc}`];
     } else if (type instanceof Array && type[0] === "usertype") {
         const structDef = getWordDefinition(context, type[1]);
@@ -1857,6 +1868,8 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
         }
         const lines: string[] = is6502Target(target)
             ? [`${entry.label}:`, `    BYTE 6`, `    WORD ${structDef.elements.length}`]
+            : isX86Target(target)
+            ? [`${entry.label}:`, `    .byte 6`, `    .quad ${structDef.elements.length}`]
             : [`${entry.label} db 6`, `    dq ${structDef.elements.length}`];
         let offset = 0;
         for (const element of structDef.elements) {
@@ -1866,6 +1879,9 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
             if (is6502Target(target)) {
                 lines.push(`    WORD ${label}`, `    BYTE ${element.name.length}`,
                     `    WORD ${offset}`, `    WORD ${fieldDesc}`);
+            } else if (isX86Target(target)) {
+                lines.push(`    .quad ${label}`, `    .quad ${element.name.length}`,
+                    `    .quad ${offset}`, `    .quad ${fieldDesc}`);
             } else {
                 lines.push(`    dq ${label}`, `    dq ${element.name.length}`,
                     `    dq ${offset}`, `    dq ${fieldDesc}`);
@@ -1876,6 +1892,8 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
     } else {
         entry.lines = is6502Target(target)
             ? [`${entry.label}:`, `    BYTE ${kind}`]
+            : isX86Target(target)
+            ? [`${entry.label}:`, `    .byte ${kind}`]
             : [`${entry.label} db ${kind}`];
     }
     return entry.label;
