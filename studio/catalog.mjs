@@ -79,6 +79,10 @@ banner "CAZZILLO"
         id: "vcs-plasma", kind: "demo", title: "Atari VCS - Plasma (experimental)",
         target: "vcs", zpRegisters: true, file: "181_VCS_plasma.cazz",
     },
+    {
+        id: "vcs-breakout", kind: "demo", title: "Atari VCS - Breakout (experimental)",
+        target: "vcs", zpRegisters: true, file: "182_VCS_breakout.cazz",
+    },
     // Rainbow: the same frame shape written by hand. TIA write
     // registers are zero-page addresses: VSYNC $00, VBLANK $01,
     // WSYNC $02 (any write waits for the end of the scanline),

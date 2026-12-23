@@ -1,0 +1,121 @@
+; Breakout VCS: muro di mattoni a colori, racchetta, ball.
+; Compile: deno run --allow-all cazz.ts vcs compile examples/182_VCS_breakout.cazz
+; Run:     deno run --allow-all cazz.ts vcs run examples/182_VCS_breakout.cazz
+; Joystick0 sinistra/destra muove la racchetta, fire (o su) lancia
+; la ball. Score sinistra = mattoni (modulo 10), destra =
+; vite. Il muro e' playfield riflesso: distruggere un
+; mattone distrugge anche il suo speculare. L'angolo di
+; rimbalzo sulla racchetta dipende da dove la ball la
+; colpisce: terzo sinistro a sinistra, destro a destra.
+; Suoni: beep mattoni/racchetta/pareti, laser al lancio,
+; boom alla perdita della ball.
+include "lib/vcs.cazz"
+
+sprite 'paddle' '[
+  "########"
+  "########"
+  "########"
+  "########"
+]
+
+'score 0 !<
+'lives 3 !<
+'paddlex 72 !<
+'ballx 78 !<
+'bally 115 !<
+'balldx 1 !<
+'balldy 0 !<  ; 0 = ball sulla racchetta, da lanciare
+'joy 0 !<
+'snd 0 !<
+'bricks 60 !<
+
+breakout-wall-reset
+
+game '[
+  bg-color 0
+  player0-color 14
+  player1-color 68
+  tia-setup '[
+    playfield-reflect true
+    ball-width 4
+    player0-width 2
+    player1-width 1
+  ]
+
+  sound0-tick snd
+
+  ; racchetta dal joystick0, letto una volta sola
+  joy: read-joy0
+  if [joy0-left? joy] and paddlex > 8 [paddlex: paddlex - 2]
+  if [joy0-right? joy] and paddlex < 136 [paddlex: paddlex + 2]
+
+  either balldy = 0 [
+    ; ball appoggiata sulla racchetta, fire per lanciare
+    ballx: paddlex + 6
+    bally: 115
+    if joy0-fire or [joy0-up? joy] [
+      balldx: 1
+      balldy: 255
+      laser0 snd 20 10
+    ]
+  ] [
+    ballx: ballx + balldx
+    bally: bally + balldy
+
+    ; pareti e soffitto
+    if ballx < 4 [balldx: 1 beep0 snd 20 4]
+    if ballx > 152 [balldx: 255 beep0 snd 20 4]
+    if bally < 2 [balldy: 1 beep0 snd 16 4]
+
+    ; mattoni: centro ball nella zona muro (righe 0-47)
+    if bally + 2 < 48 and [breakout-brick-clear ballx bally] = 1 [
+      dec bricks
+      inc-wrap score 10
+      joy: [bally + 2] shr 3
+      joy: joy + joy + 6
+      beep0 snd joy 5
+      either balldy = 255 [balldy: 1] [balldy: 255]
+      if bricks = 0 [
+        breakout-wall-reset
+        bricks: 60
+        laser0 snd 24 12
+      ]
+    ]
+
+    ; racchetta: overlap geometrico, angolo dai terzi
+    if balldy = 1 and overlap ballx bally 4 4 paddlex 120 16 4 [
+      balldy: 255
+      bally: 115
+      if ballx + 2 < paddlex + 5 [balldx: 255]
+      if ballx + 2 > paddlex + 11 [balldx: 1]
+      beep0 snd 24 5
+    ]
+
+    ; ball persa: vita in meno, boom, si rilancia
+    if bally > 130 [
+      dec lives
+      boom0 snd 18
+      balldy: 0
+      if lives = 0 [
+        lives: 3
+        score: 0
+        bricks: 60
+        breakout-wall-reset
+      ]
+    ]
+  ]
+
+  ; posizionamento: score vite fisso a destra, racchetta
+  ; e ball dove stanno (lo score sinistro segue la
+  ; racchetta: stesso player0, dichiarato)
+  position-player1 136
+  position-player0 paddlex
+  position-ball ballx
+  apply-position
+] '[
+  score-band 24 score lives
+  border-band 4 14
+  breakout-band 136 'paddle' 120 bally
+  border-band 4 14
+  blank-band 24 0
+]
