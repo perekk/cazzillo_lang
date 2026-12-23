@@ -50,9 +50,26 @@ const vector = rom[4092] | (rom[4093] << 8);
 check("reset vector is $F000", vector === 0xf000,
     `($${vector.toString(16)})`);
 
-// Snake demo + asymmetric playfield band compile to 4 KB ROMs.
+// Snake/plasma demos, asymmetric playfield band and rom-array
+// compile to 4 KB ROMs.
 for (const [name, source, marker] of [
     ["snake", read("examples/180_VCS_snake.cazz"), "vcs_snake_inner"],
+    ["plasma", read("examples/181_VCS_plasma.cazz"), "vcs_plasma_loop"],
+    ["rom-array", `include "lib/vcs.cazz"
+rom-array 'colori' Byte '[14 46 72 98]
+'idx 2 !<
+'c colori-at idx
+bg-color c
+playfield-color colori-at 1
+player0-color 72
+player1-color idx + 68
+ball-color 14
+'last 0 !<
+colori-foreach 'i' 'v' '[last: v]
+colori-forval 'v' '[last: v]
+'len colori-length
+bg-color last
+`, "colori_table"],
     ["playfield-asym", `include "lib/vcs.cazz"
 playfield-asym 'maze' '[
   "#......................................#"
@@ -94,6 +111,17 @@ game '[ ] '[
   blank-band 72 0
 ]
 `],
+    ["rom-array empty rejected",
+        'include "lib/vcs.cazz"\nrom-array \'colori\' Byte \'[]\n'],
+    ["rom-array value rejected",
+        'include "lib/vcs.cazz"\nrom-array \'colori\' Byte \'[14 256]\n'],
+    ["rom-array type rejected",
+        'include "lib/vcs.cazz"\nrom-array \'colori\' Number \'[14 46]\n'],
+    ["rom-array name rejected",
+        'include "lib/vcs.cazz"\nrom-array \'9colori\' Byte \'[14 46]\n'],
+    ["rom-array too long rejected",
+        'include "lib/vcs.cazz"\nrom-array \'colori\' Byte \'[' +
+        "1 ".repeat(257) + "]\n"],
 ] as const) {
     let rejected = false;
     try {

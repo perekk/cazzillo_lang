@@ -75,6 +75,10 @@ banner "CAZZILLO"
         id: "vcs-snake", kind: "demo", title: "Atari VCS - Snake (experimental)",
         target: "vcs", zpRegisters: true, file: "180_VCS_snake.cazz",
     },
+    {
+        id: "vcs-plasma", kind: "demo", title: "Atari VCS - Plasma (experimental)",
+        target: "vcs", zpRegisters: true, file: "181_VCS_plasma.cazz",
+    },
     // Rainbow: the same frame shape written by hand. TIA write
     // registers are zero-page addresses: VSYNC $00, VBLANK $01,
     // WSYNC $02 (any write waits for the end of the scanline),
@@ -106,8 +110,8 @@ while true [
   poke PF2 240 !<                 ; PF2
   poke VBLANK 0 !<                    ; VBLANK off, picture starts
   while line < 232 [
-    poke COLUBK [frame + line] !<       ; COLUBK: one hue step per line
-    poke COLUPF [frame + line + 128] !< ; COLUPF: opposite hue
+    bg-color frame + line               ; one hue step per line
+    playfield-color frame + line + 128  ; opposite hue
     poke WSYNC 0 !<                  ; WSYNC
     line: line + 1
   ]
