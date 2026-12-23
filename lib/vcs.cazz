@@ -811,6 +811,59 @@ score-digits-table 'vcsdigits' '[
      ] ]
 ]
 
+; Banda plasma: onde di colore scanline da due rom-array.
+;   rom-array 'pattern' Byte '[... 96 valori ...]
+;   rom-array 'colors' Byte '[... 96 valori ...]
+;   plasma-band 192 'pattern' 'colors' phase
+; X e' la fase (0..63): avanza di 1 a ogni riga, quindi le
+; onde sono diagonali, e la logica la sposta di 1 a ogni
+; frame in VBLANK. La meta' destra legge pattern e colori
+; con offset +32 (per questo pattern ha 96 valori: un
+; periodo di 64 piu' la prima meta' ripetuta; anche
+; colors ha 96 valori per lo stesso offset), il colore
+; playfield e' il colore di sfondo con hue opposta, e i
+; colori cambiano anche a meta' riga. Budget riga: WSYNC 3
+; + colori sinistra 12 + PF sinistra 13 + PF destra 13 +
+; colori destra 12 + fase/loop 13 = circa 66 cicli, dentro
+; i 76. CTRLPF reflect off (asimmetrico).
+'plasma-band :['height Number 'pattern Word any 'colors Word any 'phase Word any
+  '[ poke GRP0 0 !< poke GRP1 0 !< poke ENABL 0 !<
+     poke ENAM0 0 !< poke ENAM1 0 !<
+     poke CTRLPF 0 !<
+     asm [
+       "JSR {pattern}_table"
+       "JSR {colors}_table"
+       "LDA &{phase}"
+       "AND #63"
+       "TAX"
+       "LDY #{height}"
+       "vcs_plasma_loop@:"
+       "STA $02"
+       "LDA {colors}_table+1,X"
+       "STA $09"
+       "EOR #128"
+       "STA $08"
+       "LDA {pattern}_table+1,X"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDA {pattern}_table+33,X"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDA {colors}_table+33,X"
+       "STA $09"
+       "EOR #128"
+       "STA $08"
+       "INX"
+       "TXA"
+       "AND #63"
+       "TAX"
+       "DEY"
+       "BNE vcs_plasma_loop@"
+     ] ]
+]
+
 ; SNAKE: griglia playfield 24x15 celle (colonne 4..27 del
 ; playfield asimmetrico, celle 4x8 pixel, campo 120 linee).
 ; L'arena PF packed vive in RAM $94-$C1 trasposta per
@@ -1095,6 +1148,7 @@ score-digits-table 'vcsdigits' '[
     if [vcs-word-is [w !str] "blank-band"] or [vcs-word-is [w !str] "border-band"] or
        [vcs-word-is [w !str] "score-band"] or [vcs-word-is [w !str] "playfield-band"] or
        [vcs-word-is [w !str] "playfield-asym-band"] or [vcs-word-is [w !str] "snake-band"] or
+       [vcs-word-is [w !str] "plasma-band"] or
        [vcs-word-is [w !str] "field-band"] [
       'bh vcs-word-number [[kernel at [i + 1]] !str]
       either [bh >= 1] and [bh <= 192] [] [error 'vcs' "game: band height must be 1..192"]
