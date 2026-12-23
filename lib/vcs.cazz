@@ -1065,9 +1065,13 @@ score-digits-table 'vcsdigits' '[
 ; WSYNC finale), con la banda successiva che
 ; sporcava l'ultima linea della cifra. Loop circa 26
 ; cicli/riga, WSYNC finale: uscita a inizio linea.
+; La cifra e' alta 20 righe: il loop ne legge 20 esatte
+; e una linea bianca con GRP azzerati chiude la banda;
+; leggerne 21 pescava la prima riga della cifra dopo,
+; l'artefatto sotto lo score.
 'score-band :['height Number 'score0 Word any 'score1 Word any
   'top [height - 24] / 2
-  'rows height - 3
+  'rows height - 4
   '[ asm [
        "JSR vcsdigits_table"
        "LDA #0"
@@ -1118,6 +1122,10 @@ score-digits-table 'vcsdigits' '[
        "INY"
        "DEX"
        "BNE vcs_score_loop@"
+       "LDA #0"
+       "STA $1B"
+       "STA $1C"
+       "STA $02"
        "STA $02"
      ] ]
 ]
