@@ -47,6 +47,8 @@
 // CAZZ_VICE_DIRECTORY to pass an extra system-file search path to
 // VICE (for example where the C64 ROM images live). See README.md.
 
+import { CompilePool, readLibFiles, type CompileOutcome } from "./compile_pool.ts";
+
 type MemoryExpectation = {
     address: number; // decimal, or use addressHex
     addressHex?: string;
@@ -139,185 +141,6 @@ async function runWithTimeout(
 
     const output = new TextDecoder().decode(stdout) + new TextDecoder().decode(stderr);
     return { code: status.code, output, timedOut };
-}
-
-// ---------------------------------------------------------------------------
-// Compilation: in-process workers by default, CLI subprocess on request.
-//
-// compileCazzillo() (cazz.ts) is not reentrant: it keeps mutable
-// global state and captures console output for the duration of a
-// call. Parallel cases therefore compile in separate Deno
-// workers, one case at a time each, exactly the isolation the
-// old subprocess-per-case runner had, minus the per-case Deno
-// startup. The lib/*.cazz sources are read once and handed to
-// each worker at spawn; a case source travels per request and
-// its asm comes back as text, which the runner writes into the
-// case temp directory for dasm, as the CLI used to.
-// ---------------------------------------------------------------------------
-
-type Diagnostic = { filename: string; row: number; col: number; message: string; warning: boolean };
-
-type CompileOutcome = {
-    ok: boolean;
-    timedOut: boolean;
-    // Failure detail text: CLI combined output, formatted
-    // diagnostics, or an internal-error message.
-    output: string;
-    asm?: string;
-    allocReport?: string;
-};
-
-function formatDiagnostics(diagnostics: Diagnostic[]): string {
-    return diagnostics
-        .map((d) => `${d.filename}:${d.row}:${d.col}: ${d.warning ? "WARNING" : "ERROR"}: ${d.message}`)
-        .join("\n");
-}
-
-type CompileRequest = {
-    entry: string;
-    source: string;
-    zpRegisters: boolean;
-    allocReport: boolean;
-    timeoutSeconds: number;
-};
-
-class CompilePool {
-    private slots: {
-        worker: Worker;
-        ready: Promise<void>;
-        pending: ((outcome: CompileOutcome) => void) | null;
-        timer: ReturnType<typeof setTimeout> | null;
-    }[] = [];
-    private waiters: ((slot: CompilePool["slots"][number]) => void)[] = [];
-    private nextId = 1;
-
-    constructor(private size: number, private libFiles: Record<string, string>) {
-        for (let i = 0; i < size; i++) {
-            const slot: CompilePool["slots"][number] = {
-                worker: undefined as unknown as Worker,
-                ready: Promise.resolve(),
-                pending: null,
-                timer: null,
-            };
-            this.wire(slot);
-            this.slots.push(slot);
-        }
-    }
-
-    // (Re)spawn the worker behind a slot and wire its replies to
-    // the slot, so replacing a hung/crashed worker keeps the
-    // slot identity the queue holds.
-    private wire(slot: CompilePool["slots"][number]) {
-        const worker = new Worker(new URL("./compile_worker.ts", import.meta.url), { type: "module" });
-        slot.worker = worker;
-        slot.ready = new Promise<void>((resolve) => {
-            const onReady = (event: MessageEvent) => {
-                if (event.data?.type === "ready") {
-                    worker.removeEventListener("message", onReady);
-                    resolve();
-                }
-            };
-            worker.addEventListener("message", onReady);
-        });
-        worker.addEventListener("message", (event: MessageEvent) => {
-            const msg = event.data;
-            if (msg?.type !== "result" || slot.pending === null) return;
-            const settle = slot.pending;
-            slot.pending = null;
-            if (slot.timer !== null) clearTimeout(slot.timer);
-            slot.timer = null;
-            settle({
-                ok: msg.ok,
-                timedOut: false,
-                output: msg.error ?? formatDiagnostics(msg.diagnostics ?? []),
-                asm: msg.asm,
-                allocReport: msg.allocReport,
-            });
-            this.release(slot);
-        });
-        worker.addEventListener("error", (event: ErrorEvent) => {
-            // The worker itself crashed outside a compile's own
-            // error handling: fail the pending case with the
-            // message and replace the worker.
-            event.preventDefault();
-            const settle = slot.pending;
-            slot.pending = null;
-            if (slot.timer !== null) clearTimeout(slot.timer);
-            slot.timer = null;
-            this.replace(slot);
-            settle?.({ ok: false, timedOut: false, output: `compile worker error: ${event.message}` });
-            this.release(slot);
-        });
-        worker.postMessage({ type: "init", files: this.libFiles });
-    }
-
-    private replace(slot: CompilePool["slots"][number]) {
-        slot.worker.terminate();
-        this.wire(slot);
-    }
-
-    private acquire(): Promise<CompilePool["slots"][number]> {
-        const idle = this.slots.find((s) => s.pending === null);
-        if (idle) {
-            // Mark busy synchronously so a second acquire in the
-            // same tick cannot take the same slot.
-            idle.pending = () => {};
-            return Promise.resolve(idle);
-        }
-        return new Promise((resolve) => this.waiters.push(resolve));
-    }
-
-    private release(slot: CompilePool["slots"][number]) {
-        const waiter = this.waiters.shift();
-        if (waiter) {
-            slot.pending = () => {};
-            waiter(slot);
-        }
-    }
-
-    async compile(request: CompileRequest): Promise<CompileOutcome> {
-        const slot = await this.acquire();
-        await slot.ready;
-        const id = this.nextId++;
-        return new Promise<CompileOutcome>((resolve) => {
-            slot.pending = resolve;
-            slot.timer = setTimeout(() => {
-                // Hung compile (macro expansion loop): the old
-                // runner killed the CLI subprocess; here the
-                // worker is terminated and respawned so later
-                // cases get a clean compiler.
-                slot.pending = null;
-                slot.timer = null;
-                this.replace(slot);
-                resolve({ ok: false, timedOut: true, output: "" });
-                this.release(slot);
-            }, request.timeoutSeconds * 1000);
-            slot.worker.postMessage({
-                type: "compile",
-                id,
-                entry: request.entry,
-                source: request.source,
-                zpRegisters: request.zpRegisters,
-                allocReport: request.allocReport,
-            });
-        });
-    }
-
-    close() {
-        for (const slot of this.slots) slot.worker.terminate();
-    }
-}
-
-// Read lib/*.cazz once for the compile workers' virtual
-// filesystem, keyed the way include "lib/..." resolves.
-async function readLibFiles(): Promise<Record<string, string>> {
-    const files: Record<string, string> = {};
-    for await (const entry of Deno.readDir(`${repoRoot}/lib`)) {
-        if (entry.isFile && entry.name.endsWith(".cazz")) {
-            files[`/lib/${entry.name}`] = await Deno.readTextFile(`${repoRoot}/lib/${entry.name}`);
-        }
-    }
-    return files;
 }
 
 // Compile one case source, in-process through the pool when one
@@ -668,7 +491,7 @@ async function main() {
         Deno.exit(2);
     }
     const pool = compileMode === "inprocess"
-        ? new CompilePool(Math.min(jobs, selected.length), await readLibFiles())
+        ? new CompilePool(Math.min(jobs, selected.length), await readLibFiles(repoRoot))
         : null;
     const tools = { x64sc, xvfbRun, dasm, pool };
 

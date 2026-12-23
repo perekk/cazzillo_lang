@@ -1,22 +1,25 @@
 /// <reference lib="deno.worker" />
-// Compile worker for tests/run_tests.ts: one Deno worker per job
-// slot, each importing the compiler once and compiling cases
-// in-process through compileCazzillo() instead of spawning
-// `deno run cazz.ts` per case. The compiler keeps mutable global
-// state, so a worker compiles one case at a time and
-// compileCazzillo() resets that state on every call; parallel
-// cases never share a worker, so isolation matches the old
-// subprocess-per-case runner. A case that hangs the compiler
-// (macro expansion loop) is stopped by the runner terminating
-// and respawning this worker.
+// Compile worker for the test harnesses (tests/run_tests.ts and
+// tests/golden_corpus.ts, through tests/compile_pool.ts): one
+// Deno worker per job slot, each importing the compiler once and
+// compiling in-process through compileCazzillo() instead of
+// spawning `deno run cazz.ts` per case. The compiler keeps
+// mutable global state, so a worker compiles one case at a time
+// and compileCazzillo() resets that state on every call;
+// parallel cases never share a worker, so isolation matches the
+// old subprocess-per-case runner. A case that hangs the compiler
+// (macro expansion loop) is stopped by the pool terminating and
+// respawning this worker.
 //
-// Protocol: the runner sends { type: "init", files } once with
+// Protocol: the pool sends { type: "init", files } once with
 // the lib/*.cazz sources for the virtual filesystem, then one
-// { type: "compile", id, entry, source, zpRegisters,
-// allocReport } per case. Replies are { type: "ready" } and
-// { type: "result", id, ok, asm?, allocReport?, diagnostics?,
-// error? }; compile errors travel as diagnostics data, never as
-// a stack trace.
+// { type: "compile", id, entry, source, target?, zpRegisters?,
+// noInline?, zpPool?, zpPoolParam?, allocReport?,
+// zpFallbackReport? } per compilation. Replies are
+// { type: "ready" } and { type: "result", id, ok, asm?,
+// allocReport?, zpFallbackReport?, diagnostics?, error? };
+// compile errors travel as diagnostics data, never as a stack
+// trace.
 
 import { CazzilloCompileError, compileCazzillo } from "../cazz.ts";
 
@@ -34,8 +37,13 @@ self.onmessage = async (event: MessageEvent) => {
         const result = await compileCazzillo({
             files: { ...libFiles, [msg.entry]: msg.source },
             entry: msg.entry,
+            target: msg.target,
             zpRegisters: msg.zpRegisters,
+            noInline: msg.noInline,
+            zpPool: msg.zpPool,
+            zpPoolParam: msg.zpPoolParam,
             allocReport: msg.allocReport,
+            zpFallbackReport: msg.zpFallbackReport,
             logLevel: "quiet",
         });
         self.postMessage({
@@ -44,6 +52,7 @@ self.onmessage = async (event: MessageEvent) => {
             ok: true,
             asm: result.asm,
             allocReport: result.allocReport,
+            zpFallbackReport: result.zpFallbackReport,
             diagnostics: result.diagnostics,
         });
     } catch (e) {

@@ -166,3 +166,39 @@ meaningful without slowing the suite down.
 - The breakpoint relies on the runtime's `END_PRG` idle loop. A
   program that never returns to it (infinite loop by design) hits
   the cycle limit and fails with "no memory dump produced".
+
+## Golden corpus
+
+`tests/golden_corpus.ts` is a characterization snapshot of the
+compiler's observable output, separate from the behavioural
+suite above. It compiles every `examples/*.cazz` program three
+ways (C64 zp registers, C64 classic, VCS) through
+`compileCazzillo()` in the shared compile pool, runs flag
+variants (no-inline, restricted zp pool, alloc report, zp
+fallback report) on a representative subset, pins exact
+diagnostics for small inline error probes, and runs a curated
+list of examples in the standalone simulator. Each entry in
+`tests/golden_corpus.json` records the outcome (ok, error or
+timeout), the asm length and SHA-256, and the normalized
+diagnostics or simulator output. Errors are data: a broken
+example must keep failing in exactly the same way.
+
+Check the current compiler against the snapshot:
+
+```sh
+deno run --allow-all tests/golden_corpus.ts
+```
+
+Exit code is 0 when the corpus is identical, 1 with a per-entry
+diff summary when anything changed. `--jobs=N` (or
+`CAZZ_TEST_JOBS`) sets the worker count.
+
+Regenerate the snapshot only after an approved semantic change:
+
+```sh
+deno run --allow-all tests/golden_corpus.ts --update
+```
+
+Never regenerate to make a refactoring pass. A refactoring that
+changes the corpus is wrong until proven otherwise; see
+`docs/refactor-plan.md`.
