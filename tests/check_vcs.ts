@@ -175,6 +175,26 @@ game '[ ] '[
   blank-band 169 0
 ]
 `],
+    ["band height zero rejected", `include "lib/vcs.cazz"
+game '[ ] '[
+  blank-band 0 0
+  blank-band 192 0
+]
+`],
+    ["band height over 192 rejected", `include "lib/vcs.cazz"
+game '[ ] '[
+  blank-band 193 0
+]
+`],
+    ["band total not 192 rejected", `include "lib/vcs.cazz"
+game '[ ] '[
+  blank-band 191 0
+]
+`],
+    ["sprite bad char rejected",
+        "include \"lib/vcs.cazz\"\nsprite 's' '[\n  \"#x#\"\n]\n"],
+    ["playfield bad char rejected",
+        "include \"lib/vcs.cazz\"\nplayfield 'p' '[\n  \"#x#\"\n]\n"],
     ["rom-array empty rejected",
         "include \"lib/vcs.cazz\"\n'colori rom-array Byte []\n"],
     ["rom-array value rejected",
