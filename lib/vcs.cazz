@@ -240,6 +240,77 @@ def 'T1024T' 663
 'ball-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
 'ball-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
 
+; Suono: due canali TIA indipendenti, ognuno con forma
+; d'onda AUDC (0-15), divisore frequenza AUDF (0-31, piu'
+; alto = piu' grave) e volume AUDV (0-15). La primitiva
+; lascia la massima liberta', registri con nome:
+;   sound0 4 12 8     ; canale 0, onda quadra, tono 12, vol 8
+;   sound1 8 20 12    ; canale 1, rumore
+;   sound0-off
+; Forme utili: 1 basso, 4/5 quadra, 6/7 dente di sega,
+; 8 rumore, 12/13 quadra grave, 14/15 sega grave.
+; Sopra la primitiva, effetti con tonalita' e durata in
+; frame. La durata vive in una variabile timer dell'utente
+; (la libreria non ruba RAM: lo stato e' dichiarato nel
+; gioco, un timer per canale usato):
+;   'snd 0 !<
+;   beep0 snd 12 6        ; tono 12 per 6 frame
+;   ; nella logica frame, una volta per frame:
+;   sound0-tick snd       ; conta giu', spegne a zero
+; boom e' rumore grave, laser sale di tono mentre dura:
+; il timer laser porta il bit 128 e lo stesso sound0-tick
+; deriva la frequenza dal conto alla rovescia (un solo
+; tick per canale, qualunque effetto stia suonando):
+;   laser0 snd 20 10
+; Un effetto nuovo sullo stesso canale sostituisce il
+; precedente (timer riscritto): per due suoni insieme si
+; usano i due canali. beep1/boom1/laser1/sound1-tick sono
+; gli stessi sul canale 1.
+'sound0 :['wave Word any 'freq Word any 'vol Word any
+  '[poke AUDC0 {wave} poke AUDF0 {freq} poke AUDV0 {vol}]
+]
+'sound1 :['wave Word any 'freq Word any 'vol Word any
+  '[poke AUDC1 {wave} poke AUDF1 {freq} poke AUDV1 {vol}]
+]
+'sound0-off :[ '[poke AUDV0 0] ]
+'sound1-off :[ '[poke AUDV1 0] ]
+'beep0 :['timer Word any 'tone Word any 'frames Word any
+  '[sound0 4 {tone} 10 {timer}: {frames}]
+]
+'beep1 :['timer Word any 'tone Word any 'frames Word any
+  '[sound1 4 {tone} 10 {timer}: {frames}]
+]
+'boom0 :['timer Word any 'frames Word any
+  '[sound0 8 24 12 {timer}: {frames}]
+]
+'boom1 :['timer Word any 'frames Word any
+  '[sound1 8 24 12 {timer}: {frames}]
+]
+'laser0 :['timer Word any 'tone Word any 'frames Word any
+  '[sound0 1 {tone} 10 {timer}: {frames} + 128]
+]
+'laser1 :['timer Word any 'tone Word any 'frames Word any
+  '[sound1 1 {tone} 10 {timer}: {frames} + 128]
+]
+'sound0-tick :['timer Word any
+  '[either {timer} > 128 [
+      dec {timer}
+      poke AUDF0 [{timer} band 127] + 8
+      if {timer} = 128 [{timer}: 0 sound0-off]
+    ] [
+      if {timer} > 0 [dec {timer} if {timer} = 0 [sound0-off]]
+    ]]
+]
+'sound1-tick :['timer Word any
+  '[either {timer} > 128 [
+      dec {timer}
+      poke AUDF1 [{timer} band 127] + 8
+      if {timer} = 128 [{timer}: 0 sound1-off]
+    ] [
+      if {timer} > 0 [dec {timer} if {timer} = 0 [sound1-off]]
+    ]]
+]
+
 ; Posizionamento orizzontale coarse+fine: routine classica
 ; WSYNC, loop SBC #15 (5 cicli = 15 color clock), EOR/ASL per
 ; il fine offset in HMPx, RESPx. Chiamare position-* per ogni
@@ -1031,6 +1102,211 @@ score-digits-table 'vcsdigits' '[
      ] ]
 ]
 
+; BREAKOUT: muro di mattoni playfield riflesso (20 blocchi
+; da 4 pixel, 6 righe da 8 scanline in testa alla banda,
+; un colore per riga), racchetta player0, ball alta 4.
+; Lo stato mattoni vive in RAM fissa $94-$A9, trasposto
+; per registro come l'arena Snake: PF0 $94-$99, PF1
+; $9A-$9F, PF2 $A4-$A9, un byte per riga. Il buco
+; $A0-$A3 evita ZPC0 ($A3), che i loop contati del
+; compilatore scrivono ogni frame (wsync-lines). Riflesso vuol
+; dire che distruggere un mattone distrugge anche il suo
+; speculare: il muro e' simmetrico per costruzione, in
+; cambio il kernel scrive 3 registri invece di 6 e sta
+; nel budget con racchetta e ball. breakout-wall-reset
+; riempie il muro; la logica spegne i bit con peek/poke
+; agli indirizzi sopra (base 148/154/164 + riga).
+;   breakout-band 136 'paddle' 120 bally
+; paddley e' un letterale (riga racchetta nella banda),
+; bally la variabile Byte della ball. Loop mattoni circa
+; 65 cicli/riga (71 al cambio riga), loop aperto circa 34.
+'breakout_colors :[naked asm [
+  "RTS"
+  "BYTE 66,42,26,198,134,86"
+]]
+; Maschera bit del blocco col (0-19) nel suo byte PF:
+; blocchi 0-3 PF0 bit4-7, 4-11 PF1 bit7-0, 12-19 PF2
+; bit0-7. Tabella ROM invece di rom-array: una rom-array
+; costa 4 byte di slot variabile, qui la RAM serve al gioco.
+'breakout_masks :[naked asm [
+  "RTS"
+  "BYTE 16,32,64,128,128,64,32,16,8,4,2,1,1,2,4,8,16,32,64,128"
+]]
+'breakout-brick-mask :['col Word any
+  '[ asm Byte [
+    "LDX &{col}"
+    "LDA breakout_masks+1,X"
+  ] ]
+]
+; Colpisce il mattone sotto il centro ball (ballx/bally
+; variabili Byte, ball larga 4): se c'e', lo spegne (con
+; lo speculare) e restituisce 1, altrimenti 0. Colonna
+; specchiata oltre il blocco 19, riga da bally/8: chiamare
+; solo con la ball nella zona muro (bally + 2 < 48).
+;   if breakout-brick-clear ballx bally [...]
+'breakout-brick-clear :['ballx Word any 'bally Word any
+  '[ asm Byte [
+    "LDA &{ballx}"
+    "CLC"
+    "ADC #2"
+    "LSR"
+    "LSR"
+    "CMP #20"
+    "BCC vcs_breakout_col_ok@"
+    "STA $AA"
+    "LDA #39"
+    "SEC"
+    "SBC $AA"
+    "vcs_breakout_col_ok@:"
+    "STA $AA"
+    "LDA &{bally}"
+    "CLC"
+    "ADC #2"
+    "LSR"
+    "LSR"
+    "LSR"
+    "CLC"
+    "ADC #148"
+    "STA $AB"
+    "LDA $AA"
+    "CMP #4"
+    "BCC vcs_breakout_reg1@"
+    "LDA $AB"
+    "CLC"
+    "ADC #6"
+    "STA $AB"
+    "vcs_breakout_reg1@:"
+    "LDA $AA"
+    "CMP #12"
+    "BCC vcs_breakout_reg2@"
+    "LDA $AB"
+    "CLC"
+    "ADC #10"
+    "STA $AB"
+    "vcs_breakout_reg2@:"
+    "LDX $AA"
+    "LDA breakout_masks+1,X"
+    "STA $AC"
+    "LDA $AB"
+    "STA $80"
+    "LDA #0"
+    "STA $81"
+    "LDY #0"
+    "LDA ($80),Y"
+    "AND $AC"
+    "BEQ vcs_breakout_miss@"
+    "LDA $AC"
+    "EOR #$FF"
+    "STA $AC"
+    "LDA ($80),Y"
+    "AND $AC"
+    "STA ($80),Y"
+    "LDA #1"
+    "JMP vcs_breakout_done@"
+    "vcs_breakout_miss@:"
+    "LDA #0"
+    "vcs_breakout_done@:"
+  ] ]
+]
+'breakout-wall-reset :[
+  '[ asm [
+    "JSR breakout_colors"
+    "JSR breakout_masks"
+    "LDX #11"
+    "LDA #$FF"
+    "vcs_breakout_fill@:"
+    "STA $94,X"
+    "DEX"
+    "BPL vcs_breakout_fill@"
+    "LDX #5"
+    "vcs_breakout_fill2@:"
+    "STA $A4,X"
+    "DEX"
+    "BPL vcs_breakout_fill2@"
+  ]]
+]
+'breakout-band :['height Number 'spr Word any
+                 'paddley Number 'bally Word any
+  'rows height - 3
+  'open rows - 48
+  '[ asm [
+       "LDA #0"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDA #<({spr}_table+193-{paddley})"
+       "STA $80"
+       "LDA #>({spr}_table+193-{paddley})"
+       "STA $81"
+       "STA $02"
+       "LDA &{bally}"
+       "STA $84"
+       "LDX #0"
+       "LDA #8"
+       "STA $87"
+       "LDA #48"
+       "STA $88"
+       "LDY #0"
+       "STA $02"
+       "vcs_breakout_brick@:"
+       "STA $02"
+       "LDA $94,X"
+       "STA $0D"
+       "LDA $9A,X"
+       "STA $0E"
+       "LDA $A4,X"
+       "STA $0F"
+       "LDA breakout_colors+1,X"
+       "STA $08"
+       "TYA"
+       "SEC"
+       "SBC $84"
+       "CMP #4"
+       "LDA #0"
+       "BCS vcs_breakout_ball_off@"
+       "LDA #2"
+       "vcs_breakout_ball_off@:"
+       "STA $1F"
+       "DEC $87"
+       "BNE vcs_breakout_next@"
+       "LDA #8"
+       "STA $87"
+       "INX"
+       "vcs_breakout_next@:"
+       "INY"
+       "DEC $88"
+       "BNE vcs_breakout_brick@"
+       "LDA #0"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDX #{open}"
+       "STA $02"
+       "vcs_breakout_open@:"
+       "STA $02"
+       "LDA ($80),Y"
+       "STA $1B"
+       "TYA"
+       "SEC"
+       "SBC $84"
+       "CMP #4"
+       "LDA #0"
+       "BCS vcs_breakout_ball_off2@"
+       "LDA #2"
+       "vcs_breakout_ball_off2@:"
+       "STA $1F"
+       "INY"
+       "DEX"
+       "BNE vcs_breakout_open@"
+       "STA $02"
+     ] ]
+]
+
 ; Banda playfield asimmetrico: sei scritture PF per riga,
 ; sinistra in HBLANK, destra dopo che il pennello ha passato
 ; la meta' schermo. Loop asm: WSYNC 3 + sinistra 21 + destra
@@ -1521,12 +1797,14 @@ score-digits-table 'vcsdigits' '[
        [vcs-word-is [w !str] "score-band"] or [vcs-word-is [w !str] "playfield-band"] or
        [vcs-word-is [w !str] "playfield-asym-band"] or [vcs-word-is [w !str] "snake-band"] or
        [vcs-word-is [w !str] "plasma-band"] or
+       [vcs-word-is [w !str] "breakout-band"] or
        [vcs-word-is [w !str] "field-band"] [
       'bh vcs-word-number [[kernel at [i + 1]] !str]
       either [bh >= 1] and [bh <= 192] [] [error 'vcs' "game: band height must be 1..192"]
       either [vcs-word-is [w !str] "score-band"] and [bh < 24] [error 'vcs' "score-band: height at least 24"] []
       either [vcs-word-is [w !str] "snake-band"] and [[bh < 121] or [bh > 121]] [error 'vcs' "snake-band: height must be 121"] []
       either [vcs-word-is [w !str] "field-band"] and [bh < 18] [error 'vcs' "field-band: height at least 18"] []
+      either [vcs-word-is [w !str] "breakout-band"] and [bh < 64] [error 'vcs' "breakout-band: height at least 64"] []
       total: total + bh
     ]
     inc i
