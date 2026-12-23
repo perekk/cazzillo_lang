@@ -4,7 +4,7 @@
 // helpers every phase needs (word lookup, type sizing,
 // print descriptors, operand typing). This module imports
 // nothing from the rest of the compiler; everything else
-// imports it. See docs/refactor-plan.md, stages 2 and 4.
+// imports it. See docs/refactor-plan.md, stages 2, 4 and 5.
 
 // Compiler log level. "verbose" is the historical behaviour: AST
 // dumps, macro-expansion tracing, address-assignment chatter and
@@ -2239,3 +2239,109 @@ export function dumpAst(ast: AST | Token, prefix = "") {
         dumpAst(element.childs, prefix + "    ");
     });
 }
+
+export function isABlock(token: Token): boolean {
+    const type = token.type;
+    return type === "block" ||
+        type === "ref_block" ||
+        type === "record" ||
+        type === "array_block" ||
+        type === "word_block";
+}
+
+export function tokenToString(token: Token): string {
+
+    if (token.type === "group") {
+        return token.childs.map(child => tokenToString(child)).join(" ");
+    }
+    if (isABlock(token)) {
+        if (token.type === "prog") return token.childs.map(child => tokenToString(child)).join(" ");
+        const prefix = token.type === "ref_block" ? ":[" : token.type === "word_block" ? "'[" : "[";
+        return prefix + token.childs.map(child => tokenToString(child)).join(" ") + "]";
+    } else if (token.type === "asm" && token.asmOut !== undefined && token.asmOut !== "void") {
+        // The result type token was consumed into asmOut
+        // at parse time: put it back in the text, so a
+        // macro template materialising this token (a
+        // generated naked or asm macro definition) keeps
+        // its declared result type through re-tokenising.
+        return "asm " + typeToStrType(token.asmOut)
+            + (token.childs.length > 0 ? " " + token.childs.map(child => tokenToString(child)).join(" ") : "");
+    } else if (token.childs.length > 0) {
+        if (token.position === "prefix") {
+            return token.sourceTxt + " " + token.childs.map(child => tokenToString(child)).join(" ");
+        } else if (token.position === "infix") {
+            return tokenToString(token.childs[0]) + " " + token.sourceTxt + " " + token.childs.filter((_token, index) => index > 0).map(child => tokenToString(child)).join(" ");
+        } else if (token.position === "postfix") {
+            return token.childs.map(child => tokenToString(child)).join(" ") + " " + token.sourceTxt;
+        }
+        logError(token.loc, `'${token.txt}' Cannot determine the instruction position`);
+        exit();
+    } else {
+        if (token.type === "literal" && token.out! === "string") {
+            return '"' + token.sourceTxt.substring(1, token.sourceTxt.length - 1).replaceAll('"', '\\"') + '"';
+        }
+        return token.sourceTxt
+    }
+
+}
+
+export function typeToStrType(type: ValueType): string {
+    switch (type) {
+        case "number": return "Number";
+        case "byte": return "Byte";
+        case "long": return "Long";
+        case "string": return "String";
+        case "bool": return "Bool";
+        case "addr": return "Addr";
+        case "void":
+        case "never":
+        case "record":
+            console.log(`Cannot get the Type of ${type}`);
+            exit();
+        default:
+            if (type[0] === "addr") {
+                console.log(`Cannot get the Type of ${type}`);
+                exit();
+            }
+            if (type[0] === "usertype") return type[1];
+            if (type[0] === "array") return "array " + typeToStrType(type[1]);
+            if (type[0] === "romarray") return "rom-array " + typeToStrType(type[1]);
+            if (type[0] === "word") {
+                return type[1] === "any" ? "Word any" : "Word " + typeToStrType(type[1]);
+            }
+    }
+    console.log(`Cannot get the Type of ${humanReadableType(type)}`);
+    exit();
+
+}
+
+// The binder definition still present in the body context, or
+// undefined when the binder is '_' or checkForUnusedCode removed
+// it because nothing in the body references it. Own-context
+// lookup on purpose: getWordDefinition would walk to the parent
+// and find an outer variable of the same name, which is exactly
+// what shadowing must prevent.
+export function foreachBinderDef(token: Token, name: string | undefined): VarDefinitionValue | undefined {
+    if (name === undefined) return undefined;
+    const body = token.childs[3];
+    const def = body?.context?.varsDefinition[name];
+    return def?.type === "value" ? def : undefined;
+}
+
+export function isTypeToken(token: Token): boolean {
+    if (token.grabFromStack) return true;
+    const varDef = getWordDefinition(token.context, token.txt);
+    return varDef?.type === "struct";
+}
+
+export function isParameter(token: Token): boolean {
+    if (token.type !== "lit_word") return false;
+    if (token.childs.length !== 1) return false;
+    return isTypeToken(token.childs[0]);
+}
+
+// The simulator driver signature, shared by the facade
+// implementation (sim() in cazz.ts until stage 6) and the
+// setSim callbacks in src/vocabulary.ts and
+// src/parser.ts.
+export type SimFunction = (vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute?: boolean, debug?: boolean, compileTimeMacro?: boolean, expansionId?: number, macroCallLoc?: Location) => MacroExpansionWord[];

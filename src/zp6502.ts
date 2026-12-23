@@ -6,13 +6,14 @@
 // for classic-entry generation; the classic dispatch is
 // reached through the compileNode callback registered
 // by the facade, never by importing ../cazz.ts.
-// See docs/refactor-plan.md, stages 3 and 4.
+// See docs/refactor-plan.md, stages 3, 4 and 5.
 
 import {
-    S, areTypesEqual, exit, findSuitableSignature, getLongFromLiteral, getNumberFromLiteral,
-    getReturnTypeOfAWord, getWordDefinition, humanReadableType, is6502Target, isArrayLikeType,
-    isDefinitionAlias, isRomArrayType, logError, printDescriptorFor, printModeOf, romArrayBytes,
-    romArrayTableFor, sizeOfContextWithMetadata, sizeOfValueType,
+    S, areTypesEqual, exit, findSuitableSignature, foreachBinderDef, getLongFromLiteral,
+    getNumberFromLiteral, getReturnTypeOfAWord, getWordDefinition, humanReadableType,
+    is6502Target, isArrayLikeType, isDefinitionAlias, isParameter, isRomArrayType, logError,
+    printDescriptorFor, printModeOf, romArrayBytes, romArrayTableFor, sizeOfContextWithMetadata,
+    sizeOfValueType,
 } from "./ast.ts";
 import type {
     ArrayType, Assembly, Context, ForeachInfo, FunctionSignature, Target, Token, TokenType,
@@ -300,19 +301,6 @@ export function zpFallbackReportText(): string {
     return lines.join("\n");
 }
 
-// The binder definition still present in the body context, or
-// undefined when the binder is '_' or checkForUnusedCode removed
-// it because nothing in the body references it. Own-context
-// lookup on purpose: getWordDefinition would walk to the parent
-// and find an outer variable of the same name, which is exactly
-// what shadowing must prevent.
-export function foreachBinderDef(token: Token, name: string | undefined): VarDefinitionValue | undefined {
-    if (name === undefined) return undefined;
-    const body = token.childs[3];
-    const def = body?.context?.varsDefinition[name];
-    return def?.type === "value" ? def : undefined;
-}
-
 export function foreachHiddenDef(token: Token, name: string): VarDefinitionValue {
     const def = token.context?.varsDefinition[name];
     if (def === undefined || def.type !== "value") {
@@ -328,12 +316,6 @@ export function foreachHiddenDef(token: Token, name: string): VarDefinitionValue
 export function foreachElementSize(token: Token, info: ForeachInfo): number {
     if (info.iterableType === "string") return 1;
     return sizeOfValueType(token.context!, info.elementType, "c64", true, 1);
-}
-
-export function isTypeToken(token: Token): boolean {
-    if (token.grabFromStack) return true;
-    const varDef = getWordDefinition(token.context, token.txt);
-    return varDef?.type === "struct";
 }
 
 export function labelNumbering(code: Assembly) {
@@ -17941,10 +17923,4 @@ export function allocateHotVariables(analysis: AllocAnalysis): void {
     ];
     const endIndex = analysis.lines.indexOf("=== end allocation report ===");
     analysis.lines.splice(endIndex, 0, ...section);
-}
-
-export function isParameter(token: Token): boolean {
-    if (token.type !== "lit_word") return false;
-    if (token.childs.length !== 1) return false;
-    return isTypeToken(token.childs[0]);
 }
