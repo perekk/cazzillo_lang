@@ -533,7 +533,6 @@ debugged without an emulator before being compiled for real hardware.
 | Path | What is in it |
 | --- | --- |
 | `cazz.ts` | The compiler and simulator (TypeScript, run with Deno). |
-| `cazz.js` | Compiled JavaScript output of `cazz.ts`. |
 | `examples/` | Numbered example programs, from first sums to C64 demos. |
 | `lib/` | Libraries written in Cazzillo: `std.cazz`, `c64.cazz`, `freebsd.cazz`, `ansi.cazz`. |
 | `test.cazz`, `foo.cazz` | Scratch programs used while developing the compiler. |
