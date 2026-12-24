@@ -3,10 +3,22 @@
 Cazzillo is an experimental programming language and compiler, inspired by
 REBOL's words and blocks and by Forth's extensible, machine-close vocabulary.
 
-It is mainly aimed at the Commodore 64: Cazzillo source is compiled to
-[dasm](https://dasm-assembler.github.io/) assembly and then to a `.prg` file.
-The compiler also has a built-in simulator, an x86-64 FreeBSD target and an
-Atari VCS (2600) target producing 4 KB ROMs.
+The same words compile to very different machines:
+
+- **Commodore 64 and VIC-20** (6502): [dasm](https://dasm-assembler.github.io/)
+  assembly, then a `.prg` file. The VIC-20 target takes a RAM expansion
+  layout, `--vic20-ram=unexpanded|3k|8k|16k|32k` (default `16k`).
+- **Atari VCS (2600)**: a 4 KB ROM for a machine with 128 bytes of RAM.
+- **x86-64 Linux and FreeBSD**: GNU `as` + `ld`, a static binary with no
+  libc, System V calling convention.
+- **Amiga A500**, two ways: a bare-metal bootable ADF that owns the
+  machine from the bootblock, no AmigaOS involved, or with `--amiga-dos`
+  a relocatable HUNK executable that runs as an ordinary Shell command.
+
+Alongside the targets there is a built-in simulator, which is the
+reference definition of the language semantics, and
+[Cazzillo Studio](https://perekk.github.io/cazzillo_lang/), the compiler
+running in the browser with emulators for trying programs on the spot.
 
 > **Status:** this is a personal research project. The language, its syntax
 > and its semantics are still evolving, and the examples double as both a
@@ -16,8 +28,11 @@ Atari VCS (2600) target producing 4 KB ROMs.
 ## Why another language?
 
 Cazzillo explores a simple question: how far can a language built out of
-*words* go when it is statically typed and compiled all the way down to a
-6502?
+*words* go when it is statically typed and compiled all the way down to
+the machine — from the 128 bytes of RAM of an Atari VCS, through the
+6502 and the 68000, to x86-64 registers? The vocabulary stays the same;
+what changes is how much machine there is underneath it, and the compiler
+is expected to use all of it rather than paper over it.
 
 A few of the ideas being explored:
 
@@ -27,15 +42,22 @@ A few of the ideas being explored:
 - **Parsing by arity, position and priority.** Every word knows how many
   arguments it takes, whether it is prefix, infix or postfix, and how tightly
   it binds. User-defined words can declare all three.
-- **Static types**: `Number`, `Byte`, `Long`, `Bool`, `String`, arrays, addresses,
-  word types and user-defined structs, checked at compile time.
+- **Static types**: `Byte`, `Number` and `Long` with their signed twins
+  `SByte`, `SNumber`, `SLong`, fixed 64-bit `2Long`/`S2Long`, `Bool`,
+  `String`, arrays, addresses, word types and user-defined structs,
+  checked at compile time. Type unions (no pipes: `'Integer [Byte Number
+  Long ...]`) let one definition accept several types, and operators can
+  be overloaded by user code.
 - **Polymorphic definitions**: the same word can be defined several times
   with different signatures, and the compiler picks the matching one.
-- **Macros as ordinary definitions** that return a block of words, so new
-  syntax (loops, constants, string interpolation, ...) can be built in
-  Cazzillo itself, in the standard library.
+- **Hygienic macros as ordinary definitions** that return a block of
+  words, so new syntax (loops, constants, string interpolation, ...) can
+  be built in Cazzillo itself, in the standard library. Captured operands
+  are typed, and temporaries introduced by a macro template are renamed
+  per expansion, so they cannot capture or collide with the caller's
+  names.
 - **Typed inline assembly** as an escape hatch, with declared input and
-  output types, for the moments when only the 6502 will do.
+  output types, for the moments when only the machine underneath will do.
 - **Lexical contexts**: blocks introduce scopes, and words can be local or
   global, on the stack or at a fixed address.
 
@@ -84,7 +106,7 @@ if 1 + 2 < 4 and 2 * 3 > 5 [ ... ]
 | 150 | `[ ... ]` grouping / blocks | — |
 | 130 | `->` struct field | infix |
 | 120 | `at` array element | infix |
-| 100 | `!` not, `!<` `!n` `!l` `!str` `!word` `!bool` `!addr` casts, `#` length | postfix |
+| 100 | `!` not, `!<` `!n` `!l` `!sb` `!sn` `!sl` `!2l` `!s2l` `!str` `!word` `!bool` `!addr` casts, `#` length | postfix |
 | 100 | `bnot` | prefix |
 | 90 | `*` `/` `%`, `.` string concatenation | infix |
 | 80 | `+` `-` | infix |
@@ -152,7 +174,8 @@ print 4 fatt
 
 A definition can also be a naked asm function, with the `naked` directive
 next to the other definition directives. The name is the emitted label, the
-body is emitted once, a call is a plain `JSR`, and a naked body is emitted
+body is emitted once, a call is a plain `JSR` (on the 6502 targets; the
+other backends emit their own call), and a naked body is emitted
 only when the generated code calls its label — the whole C64 runtime
 (print, stack and arithmetic routines, heap helpers, in
 `lib/runtime.cazz`) is built this way, so a program carries exactly the
@@ -313,7 +336,7 @@ because which byte is meant would be hidden; write the explicit
 mask there, or cast with `!<` for the low byte.
 
 `Long` is a fixed unsigned 32-bit integer on every target, wrapping
-modulo 2^32; there are no signed types. A literal is always a `Number`
+modulo 2^32. A literal is always a `Number`
 by default — a `Long` literal needs the postfix `!l` cast, with no
 adaptation from context and no promotion based on the value: `70000`
 alone is an error on the C64 (past the `Number` range), `70000 !l` is a
@@ -347,6 +370,68 @@ print -1 !l
 print [1 !l] shl 31
 ```
 
+Every unsigned integer type has a signed twin — `SByte`, `SNumber`,
+`SLong` — and there is a fixed 64-bit pair, `2Long` and `S2Long`, on
+every target, the 6502 included. The casts are `!sb`, `!sn`, `!sl`,
+`!2l` and `!s2l`. Promotion widens to the wider rank and signed wins: a
+narrower unsigned operand zero-extends, a narrower signed operand
+sign-extends, an unsigned operand of the same rank reinterprets.
+Signed division truncates toward zero, the remainder takes the
+dividend's sign, `shr` is arithmetic for signed types, and division by
+zero keeps the RISC-V rule (quotient -1 signed, remainder the dividend).
+Example `186_C64_signed_2long.cazz` exercises the whole family,
+including the minima and the wrap at both ends.
+
+A type union names a set of types a parameter accepts. There are no
+pipes: a union is declared with a fake assignment, or written inline in
+a signature, and the definition expands into one overload per member
+type. Unions can be parameterised — `array Integer` is an array of any
+integer type — and they work in macro capture signatures too, where the
+captured type is known at the call site. The core library declares
+`Integer`, every integer type:
+
+```cazzillo
+'Integer [Byte SByte Number SNumber Long SLong 2Long S2Long]
+
+'show :[ 'n Integer   print n ]
+show -5 !sb
+show 70000 !l
+show -9 !s2l
+
+'fact :[ 'n [Byte Number]   print n ]
+fact 7 !<
+fact 700
+```
+
+prints `-5`, `70000`, `-9`, `7`, `700`. A lowercase union name is a
+warning, not an error. When the body would not typecheck uniformly for
+every member, or the return type cannot be determined, the compiler
+diagnoses the exact point where the type becomes undetermined rather
+than guessing. See `examples/187_type_unions.cazz`.
+
+Operators are words, so user code can overload them: defining
+`'+ :[ infix priority 80 'a Decimal 'b Decimal ...]` adds that signature
+to the operator's dictionary, next to the built-in ones. Mixed operands
+go through a declared conversion rule — an `Integer` converts to
+`Decimal` — instead of an explosion of pairwise definitions, and
+conversions never chain silently. That is how `lib/decimal.cazz` is
+built: a `Decimal` is a library struct over an `S2Long` scaled by 10^6
+(six fractional digits), with the `!d` cast, commercial rounding (half
+away from zero) on multiplication and division, and `as-string` for
+formatting. It is ordinary Cazzillo, not compiler magic:
+
+```cazzillo
+include "lib/decimal.cazz"
+
+print 3 !d / 2 !d
+print 1 !d + 2
+print 10 !d / 3 !d
+```
+
+prints `1.500000`, `3.000000`, `3.333333`. A `Decimal` can be a struct
+field or an array element and prints like any other value; see
+`examples/188_decimal.cazz`.
+
 Structs are defined and instantiated with named components, in any order:
 
 ```cazzillo
@@ -368,8 +453,8 @@ print pt1
 A struct value is the address of its heap record, so assignment,
 parameters, returns and nested or array fields all share the
 record: writing a field through one alias is visible through the
-others. Fields may be `Byte`, `Bool`, `Number`, `Long`, `String`,
-an array type or another struct; a field type must be defined
+others. Fields may be any scalar type (`Byte` through `S2Long`, `Bool`,
+`String`), an array type or another struct; a field type must be defined
 before the struct that uses it, so recursive struct types are not
 supported, and a duplicate field name is an error. Creation takes
 the fields in any order and zero-fills the missing ones. Field
@@ -446,17 +531,70 @@ word, in Cazzillo itself:
 print 2 ++
 ```
 
+Macros are hygienic. The showcase is `clamp`, from
+`examples/103_C64_macro_clamp.cazz`: the three operands arrive
+unevaluated (`array Word Number` capture) and are typechecked in the
+caller's context, so a non-`Number` operand is a signature error at the
+call site. The template binds each operand once to a plain temporary —
+`tmp`, `a`, `b` — so every operand is evaluated exactly once even though
+the value is compared twice:
+
+```cazzillo
+include "lib/core.cazz"
+
+'clamp :['v array Word Number 'lo array Word Number 'hi array Word Number
+  '[ [ 'tmp {v} 'a {lo} 'b {hi}
+       either tmp < a [a] [either tmp > b [b] [tmp]] ] ]
+]
+
+print clamp 5 10 20
+print clamp 15 10 20
+print clamp 25 10 20
+
+'count 0
+'bump :[count: count + 1 count]
+print clamp bump 10 20
+print count
+
+'tmp 999
+print clamp tmp + 1 0 50
+print tmp
+
+print clamp [clamp 5 0 3] 1 2
+```
+
+prints `10`, `15`, `20`, then `10` and `1` (the operand ran once), then
+`50` and `999`, then `2`. The `999` is the hygiene: binders introduced
+by a macro template are renamed per expansion (phase-2 hygiene), so the
+template's `tmp` is not the caller's `tmp` — even when the captured
+operand itself names the caller's `tmp`, as `tmp + 1` does above — and
+nested expansions get distinct temporaries. Binders the caller passes
+explicitly, like the `'i'` and `'v'` of `foreach`, stay the caller's, as
+they should; for names a macro needs to generate explicitly there is
+`gensym`, whose generated names start with `__`. The splices `{v}`,
+`{lo}`, `{hi}` are structural: a captured expression keeps its subtree
+boundary, no defensive brackets needed. `examples/101_C64_macro_hygiene.cazz`
+is the full tour: template functions, loop binders, shadowing, a macro
+generating a macro.
+
 See the [`examples/`](examples/) directory for much more: N-Queens, Game of
 Life on the C64, arrays of structs, polymorphic macros, scrolling, keyboard
 input, and a fair amount of glorious nonsense.
 
 ## Getting started
 
-The compiler is TypeScript run with [Deno](https://deno.com/): `cazz.ts`
-at the repository root is the entry point and facade, and the
+The fastest way to try Cazzillo is
+[Cazzillo Studio](https://perekk.github.io/cazzillo_lang/) in the
+browser: the compiler, the examples and emulators, nothing to install.
+
+Locally, the compiler is TypeScript run with [Deno](https://deno.com/):
+`cazz.ts` at the repository root is the entry point and facade, and the
 implementation lives in `src/` (see the layout below). Clone the
 repository and run everything from its root, so that
-`include "lib/std.cazz"` and friends resolve.
+`include "lib/std.cazz"` and friends resolve. The command shape is
+`cazz.ts <target> <action> <file.cazz>`, with target one of `c64`,
+`vcs`, `vic20`, `linux`, `freebsd`, `amiga`, `sim`, `simdebug` and
+action `compile` or `run` where the target has one.
 
 ### Editor
 
@@ -473,7 +611,9 @@ is generated from the compiler vocabulary; sources and details are in
 deno run --allow-all cazz.ts sim examples/18_func.cazz
 ```
 
-Use `simdebug` instead of `sim` to trace execution word by word.
+Use `simdebug` instead of `sim` to trace execution word by word. The
+simulator is the reference definition of the semantics: what it prints
+is what every target is checked against.
 
 ### Commodore 64
 
@@ -489,6 +629,26 @@ deno run --allow-all cazz.ts c64 compile examples/30_C64_life.cazz
 deno run --allow-all cazz.ts c64 run examples/30_C64_life.cazz
 ```
 
+The zero-page register backend is the default; `--classic` selects the
+classic stack code generation as an escape hatch.
+
+### VIC-20
+
+Same toolchain as the C64 (dasm, and VICE's `xvic` to run), plus the RAM
+expansion layout the program is built for:
+`--vic20-ram=unexpanded|3k|8k|16k|32k`, default `16k`. Origin, screen,
+colour memory, slots and stack move coherently with the layout, and a
+program too big for the chosen layout is a clear compile-time error, not
+a corrupt `.prg`. The demo wants the 3k layout:
+
+```sh
+deno run --allow-all cazz.ts vic20 compile examples/184_VIC20_demo.cazz --vic20-ram=3k
+deno run --allow-all cazz.ts vic20 run examples/184_VIC20_demo.cazz --vic20-ram=3k
+```
+
+`lib/vic20.cazz` names the VIC-I registers and the charset/screen
+helpers the demo uses.
+
 ### Atari VCS (2600)
 
 The VCS target shares the C64 6502 code generation (the zp-register
@@ -499,9 +659,9 @@ compile-time macros and `rom-array` byte tables read with
 `at`/`foreach`/`forval`. `Long`, heap arrays, structs, runtime
 strings and `print` are compile-time errors there, not silent
 corruption.
-`lib/vcs.cazz` names the TIA/RIOT registers and provides `banner`, a
-compile-time macro that renders a string into an asymmetric-playfield
-NTSC frame kernel:
+`lib/vcs.cazz` names the TIA/RIOT registers and provides declarative
+sprite/playfield macros and a band kernel; the demos are a banner,
+Pong, Snake, Plasma and Breakout (examples 178-182):
 
 ```sh
 # compile only: produces examples/178_VCS_hello.asm / .bin / .sym
@@ -511,57 +671,109 @@ deno run --allow-all cazz.ts vcs compile examples/178_VCS_hello.cazz
 deno run --allow-all cazz.ts vcs run examples/178_VCS_hello.cazz
 ```
 
-### FreeBSD x86-64
+### Linux and FreeBSD x86-64
 
-You will need `nasm` and `ld` with the `elf_amd64_fbsd` emulation:
+One shared backend (`src/x86.ts`) for both: GNU `as` and `ld` assemble
+and link a static binary with no libc, System V calling convention,
+`[rbp-offset]` frames. You need binutils (`as`, `ld`) on the host; the
+FreeBSD variant differs in syscall numbers, the ELF brand note and the
+carry-flag error convention, and is cross-assembled and cross-linked
+the same way.
 
 ```sh
+deno run --allow-all cazz.ts linux compile examples/18_func.cazz
+deno run --allow-all cazz.ts linux run examples/18_func.cazz
 deno run --allow-all cazz.ts freebsd compile examples/24_freebsd_gol.cazz
-deno run --allow-all cazz.ts freebsd run examples/24_freebsd_gol.cazz
 ```
+
+Forms outside the covered set — 6502 naked/inline asm, hardware
+`poke`/`peek` below 64 KiB, indirect calls — are refused with a clear
+"not yet supported on x86" diagnostic rather than miscompiled.
+
+### Amiga
+
+Two shapes from one 68000 backend (`src/m68k.ts`). By default, a
+bare-metal A500 program: bootblock, machine takeover, no AmigaOS, a
+bootable `.adf` written beside the source. `lib/amiga.cazz` provides a
+copperlist macro and sprite/Blitter/Paula/joystick words; the raster
+demo is example 183:
+
+```sh
+deno run --allow-all cazz.ts amiga compile examples/183_AMIGA_raster.cazz
+```
+
+With `--amiga-dos` the same compiler emits a relocatable HUNK executable
+instead: an ordinary AmigaDOS Shell command, arguments and return code
+included (`lib/amiga-dos.cazz`, example 185). The `run` action boots it
+in FS-UAE with the AROS ROM, wrapped in a DOS ADF whose startup-sequence
+runs it:
+
+```sh
+deno run --allow-all cazz.ts amiga compile examples/185_AMIGA_dos_hello.cazz --amiga-dos
+deno run --allow-all cazz.ts amiga run examples/185_AMIGA_dos_hello.cazz --amiga-dos
+```
+
+Assembling needs `vasmm68k_mot`; running needs FS-UAE. No Kickstart ROM
+is required anywhere: the checks boot the built-in AROS ROM.
 
 ## How the compiler works
 
-The compiler is about 37,000 lines of TypeScript (`cazz.ts` plus
-`src/*.ts`, 36,966 lines by `wc -l` at the time of writing), split so
+The compiler is about 46,000 lines of TypeScript (`cazz.ts` plus
+`src/*.ts`, 46,458 lines by `wc -l` at the time of writing), split so
 that parsing and AST creation are separate from per-platform code
 generation. In outline:
 
 1. **Tokenize** the source, tracking file, row and column for diagnostics.
+   Type unions are expanded here, reading the type constructors from the
+   vocabulary itself, so the union grammar cannot drift from the real
+   one.
 2. **Group** tokens into blocks and contexts, then group each sequence by
    expected arity, word position (prefix/infix/postfix) and priority. This
    is where user-defined syntax takes shape.
-3. **Type-check** the resulting tree, resolving polymorphic signatures and
-   expanding macros.
+3. **Type-check** the resulting tree, resolving polymorphic signatures,
+   operator overloads and expanding macros hygienically.
 4. **Generate code** per target. The vocabulary (`src/vocabulary.ts`)
    defines each instruction's signature and simulator semantics, with no
    code generation in it; each backend owns a dispatch table from
    instruction to emitter — the classic 6502 backend
-   (`src/backend6502.ts`, which also carries the currently dead FreeBSD
-   branches) and the zero-page register backend (`src/zp6502.ts`).
+   (`src/backend6502.ts`), the zero-page register backend
+   (`src/zp6502.ts`, also serving the VIC-20 and the VCS), the shared
+   x86-64 Linux/FreeBSD backend (`src/x86.ts`) and the 68000 Amiga
+   backend (`src/m68k.ts`).
 5. **Optimize** the emitted assembly with a small peephole pass (for example,
    cancelling adjacent push/pop pairs on the C64).
 
 The simulator (`src/sim.ts`) shares the same vocabulary, so a program can
 be run and debugged without an emulator before being compiled for real
-hardware.
+hardware; it is the reference definition of the semantics, and the
+per-target checks compare native output against it.
+
+Verification is part of the repository, not an afterthought: a suite of
+224 end-to-end C64 cases (compile, assemble with dasm, run headless in
+VICE, assert on screen and RAM, benchmarks with cycle assertions
+included), per-target checks (`tests/check_x86.ts` 74 native cases,
+`check_vcs.ts`, `check_vic20.ts`, `check_amiga.ts` 60 cases booted in
+FS-UAE), and a golden corpus of generated assembly that guards compiler
+refactors.
 
 ## Repository layout
 
 | Path | What is in it |
 | --- | --- |
-| `cazz.ts` | Facade (855 lines): pipeline orchestration, CLI `main()`, the `compileCazzillo()` embedding API and re-exports. Nothing imports it; Studio and the tests import `compileCazzillo` from here. |
-| `src/ast.ts` | Shared types (`Token`, `ValueType`, `Context`), numeric semantics, diagnostics and the shared compiler state (2,363 lines). Imports nothing from the compiler. |
-| `src/vocabulary.ts` | Instruction definitions: position, priority, arity, `ins`/`out` typing and simulator semantics, no code generation (3,282 lines). |
-| `src/parser.ts` | Tokenizer, grouping, macro expansion, type checking, `optimize()` and dead-code elimination (5,103 lines). |
-| `src/sim.ts` | Simulator runtime: environment, heap, string table and the `sim()` driver (1,307 lines). |
-| `src/backend6502.ts` | Classic 6502 backend: dispatch table from instruction to emitter, runtime prelude/epilogue, naked bodies, peephole, VCS subset check (6,130 lines). |
-| `src/zp6502.ts` | Zero-page register backend and its analyses: range analysis, LICM, inlining, allocation (17,926 lines). |
-| `examples/` | Numbered example programs, from first sums to C64 demos. |
-| `lib/` | Libraries written in Cazzillo: `std.cazz`, `c64.cazz`, `freebsd.cazz`, `ansi.cazz`. |
+| `cazz.ts` | Facade (1,036 lines): pipeline orchestration, CLI `main()`, the `compileCazzillo()` embedding API and re-exports. Nothing imports it; Studio and the tests import `compileCazzillo` from here. |
+| `src/ast.ts` | Shared types (`Token`, `ValueType`, `Context`), numeric semantics, diagnostics and the shared compiler state (2,538 lines). Imports nothing from the compiler. |
+| `src/vocabulary.ts` | Instruction definitions: position, priority, arity, `ins`/`out` typing and simulator semantics, no code generation (3,290 lines). |
+| `src/parser.ts` | Tokenizer, union expansion, grouping, macro expansion and hygiene, type checking, `optimize()` and dead-code elimination (5,546 lines). |
+| `src/sim.ts` | Simulator runtime: environment, heap, string table and the `sim()` driver (1,425 lines). |
+| `src/backend6502.ts` | Classic 6502 backend: dispatch table from instruction to emitter, runtime prelude/epilogue, naked bodies, peephole, VCS subset check (5,563 lines). |
+| `src/zp6502.ts` | Zero-page register backend and its analyses: range analysis, LICM, inlining, allocation (18,010 lines). Serves C64, VIC-20 and VCS. |
+| `src/x86.ts` | Shared x86-64 Linux/FreeBSD backend: GNU `as`/`ld`, static, no libc, SysV (3,846 lines). |
+| `src/m68k.ts` | Amiga 68000 backend: bare-metal ADF and AmigaDOS HUNK command (5,204 lines). |
+| `examples/` | 192 example programs, numbered in roughly the order the language grew, from first sums to per-target demos. |
+| `lib/` | Libraries written in Cazzillo: `core`, `std`, `runtime`, `c64`, `vic20`, `vcs`, `linux`, `freebsd`, `amiga`, `amiga-dos`, `decimal`, `ansi` (all `.cazz`). |
 | `studio/` | Cazzillo Studio, the web IDE; bundles the compiler from the `cazz.ts` facade. |
 | `editors/vscode/` | VS Code syntax-highlighting extension; grammar generated from the vocabulary, packaged as a `.vsix` next to the Studio site. |
-| `tests/` | Test suite, VCS checks and the golden corpus that guards compiler refactors. |
+| `tests/` | The 224-case suite, per-target checks and the golden corpus that guards compiler refactors. |
 | `docs/` | Design and refactor documents, including `docs/refactor-plan.md`. |
 | `test.cazz`, `foo.cazz` | Scratch programs used while developing the compiler. |
 | `amiga/`, `cc65/`, `nasm/`, `wasm/`, `scrap_c/` | Experiments and reference material for other targets and toolchains. |
@@ -569,11 +781,33 @@ hardware.
 A good reading order for the examples is roughly their numeric order:
 `01`–`07` for the basics, `18`–`21` for functions, `25`–`29` for structs
 and arrays, `33` for a complete N-Queens solver, `54` and `57`–`64` for
-macros and polymorphism, and the `C64` examples whenever you want to see
-the machine underneath.
+macros and polymorphism, `101` and `103` for macro hygiene, `176` for
+`Long`, `178`–`182` for the VCS demos, `183` for the Amiga raster demo,
+`184` for the VIC-20, `185` for an AmigaDOS command, `186` for the signed
+and 64-bit integers, `187` for type unions and `188` for Decimal — and
+the `C64` examples whenever you want to see the machine underneath.
 
 ## Known limitations
 
+- Direct ordinary recursion does not exist yet: a definition's name is
+  registered after its body is parsed, so a function cannot call itself
+  by name. Iteration and macros carry the load for now.
+- Functions are not first-class values. Callbacks are expressed the
+  REBOL way, as macros receiving blocks, with explicitly named binders.
+- The string arena is never freed, and there is no `malloc`/`free` on
+  the C64: allocation is a bump pointer, sized for programs that fit
+  the machine.
+- Generated code never modifies itself; it must be able to run from
+  ROM. There are no optimisation flags to gate that behind.
+- On the 6502 zero-page backend, `Long` and the newer signed/64-bit
+  types have no register lowering yet: a statement mentioning them
+  falls back to the classic stack path whole, while neighbouring
+  statements still use registers (`--zp-fallback-report` lists the
+  sites). The output is identical classic, zp and simulator; it is a
+  speed matter, not a correctness one.
+- The VCS target is NTSC only, and its subset is deliberately narrow
+  (see above): what does not fit 128 bytes of RAM is a compile-time
+  error with a name, not silent corruption.
 - On the C64, a program banks the BASIC ROM out at startup (the LORAM
   bit of the processor port at `$01` is cleared, KERNAL and I/O stay
   mapped), so `$A000`–`$BFFF` is RAM for generated code, the runtime,
@@ -596,16 +830,8 @@ the machine underneath.
 - Parsing depends on the definitions in scope, so forward references and
   some macro/overload combinations are still tricky (see
   `examples/98_the_problem.cazz`).
-- Diagnostics exist but are uneven, and there is no automated test suite
-  or CI yet; the examples are checked by running them.
-- The FreeBSD target is FreeBSD-specific (syscalls and linker emulation);
-  there is no Linux target at the moment.
-- `Long` has no zero-page lowering yet: in the `--zp-registers`
-  backend, statements involving a `Long` fall back to the classic
-  stack path while neighbouring statements still use registers. On
-  FreeBSD, `Long` expressions and printing work, but variables keep
-  the target's pre-existing fixed-slot limitation and `!str`/`!word`
-  of a `Long` is a compile-time error.
+- Diagnostics are uneven: the common errors name the word, the expected
+  type and the place, but not every failure is that polite yet.
 
 ## License
 
