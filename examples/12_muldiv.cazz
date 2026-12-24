@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 print "MULTIPLICATION"
 nl
 'a 1

@@ -1,0 +1,582 @@
+; AmigaDOS library: the Shell-command surface of
+; the --amiga-dos mode (src/m68k.ts header has the
+; contract). Including this file brings the core
+; words (print, either, comparisons, and/or,
+; foreach helpers) and the AmigaOS words: the
+; argument line and its parsed arguments, the exit
+; code, dos.library file I/O, time/profile on
+; DateStamp, and the generic word/long access
+; words. Print is buffered (1K, whole lines) to
+; Output() through dos.library, so Shell
+; redirection works and a prin-built table is one
+; Write per line, not one per fragment; the buffer
+; flushes on newline, when full, before dos-read
+; and at exit. This is
+; the DOS-mode library: its naked words are refused
+; in the bare-metal image, and lib/amiga.cazz (the
+; chipset library) is refused here, each by name.
+; Compile a command with:
+;   deno run --allow-all cazz.ts amiga compile prog.cazz --amiga-dos
+; and copy the executable it writes (no extension)
+; to C: on the Amiga, or boot it with the run
+; action, which wraps it in a DOS ADF.
+include "lib/core.cazz"
+
+; Naked bodies carry underscore names (a hyphen is
+; not an assembler label, the lib/amiga.cazz
+; amiga_display pattern); the hyphenated public
+; word is a thin wrapper right after each body.
+
+; def: a compile-time constant (macro returning the
+; literal), so the RETURN_* names cost no RAM slot.
+; Number and Long overloads, as in lib/std.cazz and
+; lib/amiga.cazz.
+'def :['w Word any 'n Number
+  '['{w} :[ '[ {n} ] ] ]
+]
+'def :['w Word any 'n Long
+  '['{w} :[ '[ {n} ] ] ]
+]
+
+; The AmigaDOS return codes: the value a command
+; leaves in d0, what the Shell shows as $RC and
+; tests with IF WARN/ERROR/FAIL. RETURN_OK is the
+; default when a program sets nothing.
+def 'RETURN_OK' 0
+def 'RETURN_WARN' 5
+def 'RETURN_ERROR' 10
+def 'RETURN_FAIL' 20
+
+; ----------------------------------------------------------------
+; Arguments. dos-argline is the raw CLI argument
+; line as a String, trimmed of the trailing newline
+; AmigaDOS appends and of surrounding blanks; it
+; points into the Shell's own buffer, so treat it
+; as read-only and copy what must outlive the run
+; (the pair is valid for the whole run). A
+; Workbench launch has no argument line: "".
+; dos-args parses it into an array of String:
+; blanks (space/tab) separate, a double-quoted
+; segment stays together and loses its quotes, so
+;   cazzhello uno "due tre"
+; is two arguments, "uno" and "due tre". The
+; AmigaDOS * escape inside quotes is not decoded,
+; declared: a quoted argument cannot contain a
+; quote. dos-arg is the first argument or "".
+; In the simulator the argument line is "".
+; ----------------------------------------------------------------
+'dos_argline :[ naked
+  asm String [
+    "movea.l __cazz_argline,a0"
+    "move.l __cazz_argline_len,d1"
+    "dal_lead_@:"
+    "tst.l d1"
+    "beq.s dal_done_@"
+    "move.b (a0),d0"
+    "cmpi.b #32,d0"
+    "beq.s dal_adv_@"
+    "cmpi.b #9,d0"
+    "bne.s dal_trail_@"
+    "dal_adv_@:"
+    "addq.l #1,a0"
+    "subq.l #1,d1"
+    "bra.s dal_lead_@"
+    "dal_trail_@:"
+    "tst.l d1"
+    "beq.s dal_done_@"
+    "move.b -1(a0,d1.l),d0"
+    "cmpi.b #10,d0"
+    "beq.s dal_dec_@"
+    "cmpi.b #13,d0"
+    "beq.s dal_dec_@"
+    "cmpi.b #32,d0"
+    "beq.s dal_dec_@"
+    "cmpi.b #9,d0"
+    "bne.s dal_done_@"
+    "dal_dec_@:"
+    "subq.l #1,d1"
+    "bra.s dal_trail_@"
+    "dal_done_@:"
+    "move.l a0,d0"
+    "rts"
+  ]
+  sim '[ "" ] ]
+'dos-argline :[ '[dos_argline] ]
+
+'dos-args :[
+    'line dos-argline
+    'max line #
+    'buf array max String
+    'count 0
+    'cur ""
+    'inword false
+    'quoted false
+    'i 0
+    while i < max [
+        'code peek [line !addr + i] !n
+        either code = 34 [
+            quoted: quoted !
+            inword: true
+        ] [
+        either [[code = 32] or [code = 9]] and [quoted !] [
+            either inword [
+                change buf count cur
+                inc count
+                cur: ""
+                inword: false
+            ] []
+        ] [
+            cur: cur . [line at i]
+            inword: true
+        ] ]
+        inc i
+    ]
+    either inword [
+        change buf count cur
+        inc count
+    ] []
+    'args array count String
+    'j 0
+    while j < count [
+        change args j [buf at j]
+        inc j
+    ]
+    args
+]
+
+'dos-arg :[
+    'args dos-args
+    either args # > 0 [args at 0] [""]
+]
+
+; ----------------------------------------------------------------
+; Exit code. dos-set-exit-code sets what the
+; program returns when it ends (default RETURN_OK);
+; dos-exit-code reads it back; dos-exit ends the
+; program now with the given code, through the same
+; cleanup as program end (arena and stack freed,
+; dos.library closed, Workbench message replied).
+; Runtime traps (error, bounds, arena) exit
+; RETURN_FAIL on their own. In the simulator the
+; setter and dos-exit do nothing and the getter
+; reads 0, declared: the simulator has no $RC.
+; ----------------------------------------------------------------
+'dos_set_exit_code :[ naked 'code Number
+  asm [
+    "move.l d0,__cazz_exit_code"
+    "rts"
+  ]
+  sim '[ ] ]
+'dos-set-exit-code :['code Number dos_set_exit_code code]
+'dos_exit_code :[ naked
+  asm Number [
+    "move.l __cazz_exit_code,d0"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'dos-exit-code :[ dos_exit_code ]
+'dos_exit :[ naked 'code Number
+  asm [
+    "jmp __cazz_exit"
+    "rts"
+  ]
+  sim '[ ] ]
+'dos-exit :['code Number dos_exit code]
+
+; ----------------------------------------------------------------
+; Console handles and the last DOS error.
+; dos-output / dos-input are the Output()/Input()
+; file handles (0 when there is none, e.g. a
+; Workbench launch without a console); print
+; already writes to dos-output. dos-io-err is the
+; IoErr() code the file words below stored when
+; they last failed (0 before any failure).
+; ----------------------------------------------------------------
+'dos_output :[ naked
+  asm Number [
+    "movea.l a6,-(sp)"
+    "movea.l __cazz_dosbase,a6"
+    "cmpa.l #0,a6"
+    "beq.s dout_none_@"
+    "jsr -60(a6)"
+    "bra.s dout_done_@"
+    "dout_none_@:"
+    "moveq #0,d0"
+    "dout_done_@:"
+    "movea.l (sp)+,a6"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'dos-output :[ dos_output ]
+'dos_input :[ naked
+  asm Number [
+    "movea.l a6,-(sp)"
+    "movea.l __cazz_dosbase,a6"
+    "cmpa.l #0,a6"
+    "beq.s din_none_@"
+    "jsr -54(a6)"
+    "bra.s din_done_@"
+    "din_none_@:"
+    "moveq #0,d0"
+    "din_done_@:"
+    "movea.l (sp)+,a6"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'dos-input :[ dos_input ]
+'dos_io_err :[ naked
+  asm Number [
+    "move.l __cazz_dos_ioerr,d0"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'dos-io-err :[ dos_io_err ]
+
+; ----------------------------------------------------------------
+; Files. dos-open-read / dos-open-write return a
+; file handle (0 on failure, dos-io-err set);
+; dos-read / dos-write move bytes between the
+; handle and a String's bytes (the string is the
+; buffer: its length bounds the transfer, its bytes
+; are overwritten by dos-read) and return the byte
+; count, or the wrapped -1 on error (dos-io-err
+; set); dos-close closes and returns success.
+; dos-read-file is the whole-file form: the file
+; as a fresh arena String, "" on failure
+; (dos-io-err set; an empty file is also "", tell
+; them apart with dos-io-err). It sizes the file
+; with Seek, so it wants a seekable file, not a
+; pipe. dos-write-file writes a whole String,
+; truncating/creating, and returns success.
+; Names are ordinary AmigaDOS paths: "DH0:result",
+; "DF0:S/startup-sequence", "RAM:scratch", a bare
+; name in the current directory. The simulator
+; stubs fail cleanly (0 / "" / false), declared.
+; ----------------------------------------------------------------
+'dos_open_read :[ naked 'name String
+  asm Number [
+    "movem.l d4/a2/a6,-(sp)"
+    "movea.l d0,a0"
+    "move.l d1,d0"
+    "jsr __cazz_dos_cstr"
+    "move.l d0,d1"
+    "move.l #1005,d2"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -30(a6)"
+    "tst.l d0"
+    "bne.s dor_done_@"
+    "jsr -132(a6)"
+    "move.l d0,__cazz_dos_ioerr"
+    "moveq #0,d0"
+    "dor_done_@:"
+    "movem.l (sp)+,d4/a2/a6"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'dos-open-read :['name String dos_open_read name]
+'dos_open_write :[ naked 'name String
+  asm Number [
+    "movem.l d4/a2/a6,-(sp)"
+    "movea.l d0,a0"
+    "move.l d1,d0"
+    "jsr __cazz_dos_cstr"
+    "move.l d0,d1"
+    "move.l #1006,d2"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -30(a6)"
+    "tst.l d0"
+    "bne.s dow_done_@"
+    "jsr -132(a6)"
+    "move.l d0,__cazz_dos_ioerr"
+    "moveq #0,d0"
+    "dow_done_@:"
+    "movem.l (sp)+,d4/a2/a6"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'dos-open-write :['name String dos_open_write name]
+'dos_read :[ naked 'fh Number 'buf String
+  asm Number [
+    "movem.l d4/a6,-(sp)"
+    "movem.l d0-d2,-(sp)"
+    "jsr __cazz_dos_flush"
+    "movem.l (sp)+,d0-d2"
+    "move.l d2,d3"
+    "move.l d1,d2"
+    "move.l d0,d1"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -42(a6)"
+    "tst.l d0"
+    "bpl.s dread_done_@"
+    "move.l d0,d4"
+    "jsr -132(a6)"
+    "move.l d0,__cazz_dos_ioerr"
+    "move.l d4,d0"
+    "dread_done_@:"
+    "movem.l (sp)+,d4/a6"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'dos-read :['fh Number 'buf String dos_read fh buf]
+'dos_write :[ naked 'fh Number 'buf String
+  asm Number [
+    "movem.l d4/a6,-(sp)"
+    "move.l d2,d3"
+    "move.l d1,d2"
+    "move.l d0,d1"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -48(a6)"
+    "tst.l d0"
+    "bpl.s dwrite_done_@"
+    "move.l d0,d4"
+    "jsr -132(a6)"
+    "move.l d0,__cazz_dos_ioerr"
+    "move.l d4,d0"
+    "dwrite_done_@:"
+    "movem.l (sp)+,d4/a6"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'dos-write :['fh Number 'buf String dos_write fh buf]
+'dos_close :[ naked 'fh Number
+  asm Bool [
+    "movea.l a6,-(sp)"
+    "move.l d0,d1"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -36(a6)"
+    "movea.l (sp)+,a6"
+    "rts"
+  ]
+  sim '[ false ] ]
+'dos-close :['fh Number dos_close fh]
+'dos_read_file :[ naked 'name String
+  asm String [
+    "movem.l d4-d7/a2-a3/a6,-(sp)"
+    "movea.l d0,a0"
+    "move.l d1,d0"
+    "jsr __cazz_dos_cstr"
+    "move.l d0,d1"
+    "move.l #1005,d2"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -30(a6)"
+    "tst.l d0"
+    "bne.s drf_open_@"
+    "jsr -132(a6)"
+    "move.l d0,__cazz_dos_ioerr"
+    "lea __cazz_dos_empty,a0"
+    "move.l a0,d0"
+    "moveq #0,d1"
+    "movem.l (sp)+,d4-d7/a2-a3/a6"
+    "rts"
+    "drf_open_@:"
+    "move.l d0,d4"
+    "move.l d4,d1"
+    "moveq #0,d2"
+    "moveq #1,d3"
+    "jsr -66(a6)"
+    "move.l d4,d1"
+    "moveq #0,d2"
+    "moveq #-1,d3"
+    "jsr -66(a6)"
+    "move.l d0,d5"
+    "bpl.s drf_size_@"
+    "jsr -132(a6)"
+    "move.l d0,__cazz_dos_ioerr"
+    "move.l d4,d1"
+    "jsr -36(a6)"
+    "lea __cazz_dos_empty,a0"
+    "move.l a0,d0"
+    "moveq #0,d1"
+    "movem.l (sp)+,d4-d7/a2-a3/a6"
+    "rts"
+    "drf_size_@:"
+    "move.l d5,d0"
+    "jsr __cazz_alloc"
+    "movea.l d0,a2"
+    "movea.l d0,a3"
+    "move.l d5,d6"
+    "drf_loop_@:"
+    "tst.l d6"
+    "beq.s drf_done_@"
+    "move.l d4,d1"
+    "move.l a3,d2"
+    "move.l d6,d3"
+    "jsr -42(a6)"
+    "tst.l d0"
+    "bgt.s drf_got_@"
+    "bra.s drf_done_@"
+    "drf_got_@:"
+    "adda.l d0,a3"
+    "sub.l d0,d6"
+    "bra.s drf_loop_@"
+    "drf_done_@:"
+    "move.l d4,d1"
+    "jsr -36(a6)"
+    "move.l a2,d0"
+    "move.l d5,d1"
+    "sub.l d6,d1"
+    "movem.l (sp)+,d4-d7/a2-a3/a6"
+    "rts"
+  ]
+  sim '[ "" ] ]
+'dos-read-file :['name String dos_read_file name]
+'dos_write_file :[ naked 'name String 'content String
+  asm Bool [
+    "movem.l d4-d6/a2/a6,-(sp)"
+    "move.l d2,d4"
+    "move.l d3,d5"
+    "movea.l d0,a0"
+    "move.l d1,d0"
+    "jsr __cazz_dos_cstr"
+    "move.l d0,d1"
+    "move.l #1006,d2"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -30(a6)"
+    "tst.l d0"
+    "bne.s dwf_open_@"
+    "jsr -132(a6)"
+    "move.l d0,__cazz_dos_ioerr"
+    "moveq #0,d0"
+    "movem.l (sp)+,d4-d6/a2/a6"
+    "rts"
+    "dwf_open_@:"
+    "move.l d0,d6"
+    "movea.l d4,a2"
+    "dwf_loop_@:"
+    "tst.l d5"
+    "beq.s dwf_ok_@"
+    "move.l d6,d1"
+    "move.l a2,d2"
+    "move.l d5,d3"
+    "jsr -48(a6)"
+    "tst.l d0"
+    "bgt.s dwf_got_@"
+    "jsr -132(a6)"
+    "move.l d0,__cazz_dos_ioerr"
+    "move.l d6,d1"
+    "jsr -36(a6)"
+    "moveq #0,d0"
+    "movem.l (sp)+,d4-d6/a2/a6"
+    "rts"
+    "dwf_got_@:"
+    "adda.l d0,a2"
+    "sub.l d0,d5"
+    "bra.s dwf_loop_@"
+    "dwf_ok_@:"
+    "move.l d6,d1"
+    "jsr -36(a6)"
+    "moveq #1,d0"
+    "movem.l (sp)+,d4-d6/a2/a6"
+    "rts"
+  ]
+  sim '[ false ] ]
+'dos-write-file :['name String 'content String dos_write_file name content]
+
+; ----------------------------------------------------------------
+; TIME and PROFILE: dos.library DateStamp (days
+; since 1978-01-01, minutes, ticks at 50 Hz) as
+; milliseconds in a Long, wrapping modulo 2^32
+; (about 49.7 days); a difference of two readings
+; is exact for any shorter interval that does not
+; cross the wrap. Resolution is one tick, 20 ms.
+; profile runs a quoted block and returns the
+; elapsed milliseconds, the same contract as the
+; other libraries. The sim clause returns 0.
+; ----------------------------------------------------------------
+'time :[ naked
+  asm Long [
+    "movem.l d4-d6/a6,-(sp)"
+    "lea -12(sp),sp"
+    "move.l sp,d1"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -192(a6)"
+    "move.l (sp),d4"
+    "move.l 4(sp),d5"
+    "move.l 8(sp),d6"
+    "lea 12(sp),sp"
+    "move.l d4,d0"
+    "move.l #86400000,d1"
+    "jsr time_mul_@"
+    "move.l d0,d4"
+    "move.l d5,d0"
+    "move.l #60000,d1"
+    "jsr time_mul_@"
+    "add.l d4,d0"
+    "move.l d6,d1"
+    "lsl.l #4,d6"
+    "lsl.l #2,d1"
+    "add.l d1,d6"
+    "add.l d6,d0"
+    "movem.l (sp)+,d4-d6/a6"
+    "rts"
+    "time_mul_@:"
+    "move.l d1,d2"
+    "mulu.w d0,d2"
+    "move.l d0,d3"
+    "swap d3"
+    "mulu.w d1,d3"
+    "swap d3"
+    "add.l d3,d2"
+    "move.l d1,d3"
+    "swap d3"
+    "mulu.w d0,d3"
+    "swap d3"
+    "add.l d3,d2"
+    "move.l d2,d0"
+    "rts"
+  ]
+  sim '[ 0 !l ] ]
+'profile :['code array Word any
+    '[[
+        'start time
+        [{code}]
+        'end time
+        end - start
+    ]]
+]
+
+; ----------------------------------------------------------------
+; Word and long access, the generic forms of
+; lib/amiga.cazz (no chipset names here: a DOS
+; command that pokes hardware is on its own).
+; poke/peek are bytes; these do real move.w/move.l
+; access, big-endian, at an even address (an odd
+; address is a 68000 address error). The address
+; is a Long; a RAM address casts with !l. The sim
+; clauses compose the same value from bytes.
+; ----------------------------------------------------------------
+'poke16 :[ naked 'addr Long 'val Number
+  asm [
+    "movea.l d0,a0"
+    "move.w d1,(a0)"
+    "rts"
+  ]
+  sim '[ poke [addr !n] [val / 256] !< poke [[addr + 1] !n] val !< ] ]
+'peek16 :[ naked 'addr Long
+  asm Number [
+    "movea.l d0,a0"
+    "moveq #0,d0"
+    "move.w (a0),d0"
+    "rts"
+  ]
+  sim '[ [[peek [addr !n]] !n * 256] + [peek [[addr + 1] !n]] !n ] ]
+'poke32 :[ naked 'addr Long 'val Number
+  asm [
+    "movea.l d0,a0"
+    "move.l d1,(a0)"
+    "rts"
+  ]
+  sim '[ poke [addr !n] [val shr 24] !<
+         poke [[addr + 1] !n] [val shr 16] !<
+         poke [[addr + 2] !n] [val shr 8] !<
+         poke [[addr + 3] !n] val !< ] ]
+'peek32 :[ naked 'addr Long
+  asm Number [
+    "movea.l d0,a0"
+    "move.l (a0),d0"
+    "rts"
+  ]
+  sim '[ [[peek [addr !n]] !n shl 24]
+         bor [[peek [[addr + 1] !n]] !n shl 16]
+         bor [[peek [[addr + 2] !n]] !n shl 8]
+         bor [peek [[addr + 3] !n]] !n ] ]

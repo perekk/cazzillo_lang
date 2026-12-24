@@ -1,0 +1,1413 @@
+[
+  {
+    "name": "69-zp-print-literal-addition",
+    "source": "examples/69_C64_zp_print.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["3"],
+    "expectMemory": [
+      {
+        "addressHex": "0084",
+        "bytes": [3, 0]
+      }
+    ]
+  },
+  {
+    "name": "70-zp-variables",
+    "source": "examples/70_C64_zp_vars.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "42", "1040", "84"]
+  },
+  {
+    "name": "70-classic-stack-variables",
+    "source": "examples/70_C64_zp_vars.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "42", "1040", "84"]
+  },
+  {
+    "name": "69-classic-stack-print",
+    "source": "examples/69_C64_zp_print.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["3"]
+  },
+  {
+    "name": "71-zp-comparisons",
+    "source": "examples/71_C64_zp_compare.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["N", "Y", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "N", "111", "1946"]
+  },
+  {
+    "name": "71-classic-stack-comparisons",
+    "source": "examples/71_C64_zp_compare.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["N", "Y", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "N", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "N", "111", "1946"]
+  },
+  {
+    "name": "72-zp-loops",
+    "source": "examples/72_C64_zp_loop.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["5050", "101", "45", "90", "10"]
+  },
+  {
+    "name": "72-classic-stack-loops",
+    "source": "examples/72_C64_zp_loop.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["5050", "101", "45", "90", "10"]
+  },
+  {
+    "name": "bench-loop-zp-vs-stack",
+    "source": "tests/bench_loop.cazz",
+    "benchmark": true,
+    "expectScreen": ["9850"]
+  },
+  {
+    "name": "73-zp-arrays",
+    "source": "examples/73_C64_zp_array.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10000", "2500", "44", "2500", "232"]
+  },
+  {
+    "name": "73-classic-stack-arrays",
+    "source": "examples/73_C64_zp_array.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10000", "2500", "44", "2500", "232"]
+  },
+  {
+    "name": "bench-array-zp-vs-stack",
+    "source": "tests/bench_array.cazz",
+    "benchmark": true,
+    "expectScreen": ["38773"]
+  },
+  {
+    "name": "74-zp-divmod",
+    "source": "examples/74_C64_zp_divmod.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["40", "500", "232", "3", "1000", "0", "63", "32767", "32767", "1", "0", "65535", "0", "0", "44", "999", "1001"]
+  },
+  {
+    "name": "74-classic-stack-divmod",
+    "source": "examples/74_C64_zp_divmod.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["40", "500", "232", "3", "1000", "0", "63", "32767", "32767", "1", "0", "65535", "0", "0", "44", "999", "1001"]
+  },
+  {
+    "name": "bench-divmod-zp-vs-stack",
+    "source": "tests/bench_divmod.cazz",
+    "benchmark": true,
+    "expectScreen": ["14636"]
+  },
+  {
+    "name": "75-zp-byte-array",
+    "source": "examples/75_C64_byte_array.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["315", "255", "200", "220", "4", "14", "72", "236", "230", "[14 46 72 98]", "46", "230", "4", "98", "TAB: [14 46 72 98]", "N: 7", "30", "810", "72"]
+  },
+  {
+    "name": "75-classic-stack-byte-array",
+    "source": "examples/75_C64_byte_array.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["315", "255", "200", "220", "4", "14", "72", "236", "230", "[14 46 72 98]", "46", "230", "4", "98", "TAB: [14 46 72 98]", "N: 7", "30", "810", "72"]
+  },
+  {
+    "name": "76-zp-byte-arith",
+    "source": "examples/76_C64_zp_byte_arith.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["44", "156", "8", "100", "N", "Y", "1200", "44", "16", "30", "44", "114"]
+  },
+  {
+    "name": "76-classic-stack-byte-arith",
+    "source": "examples/76_C64_zp_byte_arith.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["44", "156", "8", "100", "N", "Y", "1200", "44", "16", "30", "44", "114"]
+  },
+  {
+    "name": "77-alloc-report-sharing",
+    "source": "examples/77_C64_alloc_report.cazz",
+    "expectScreen": [],
+    "allocReport": ["slot 0 offset +0 size 2: x (fa), y (fb)", "slot 1 offset +2 size 2: local (fa), other (fb)", "x (fa) x z (fc): fc can call fa", "variables: 6 (5 shareable, 1 not)", "variable bytes with sharing: 8 (saving 4)"]
+  },
+  {
+    "name": "78-zp-hot-vars",
+    "source": "examples/78_C64_zp_hot_vars.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["4960", "4970", "150", "156"],
+    "expectMemory": [
+      {
+        "addressHex": "00AE",
+        "bytes": [50, 0]
+      }
+    ]
+  },
+  {
+    "name": "78-classic-stack-hot-vars",
+    "source": "examples/78_C64_zp_hot_vars.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["4960", "4970", "150", "156"]
+  },
+  {
+    "name": "78-zp-hot-alloc-report",
+    "source": "examples/78_C64_zp_hot_vars.cazz",
+    "zpRegisters": true,
+    "expectScreen": [],
+    "allocReport": ["$94 size 2 shared slot 1: local (fa, number, score 40), other (fb, number, score 40)", "$AC size 2 shared slot 0: x (fa, number, score 21), y (fb, number, score 21)", "$AE size 2 global: acc (main, number, score 31)", "pool bytes used: 16 of 31", "hot candidates left in absolute slots: none"]
+  },
+  {
+    "name": "79-zp-byte-index",
+    "source": "examples/79_C64_zp_byte_index.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0", "127", "128", "255", "1000", "1127", "1128", "1255", "201", "7777", "201", "128"]
+  },
+  {
+    "name": "79-classic-stack-byte-index",
+    "source": "examples/79_C64_zp_byte_index.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0", "127", "128", "255", "1000", "1127", "1128", "1255", "201", "7777", "201", "128"]
+  },
+  {
+    "name": "80-zp-call",
+    "source": "examples/80_C64_zp_call.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "6", "42", "12", "10", "1042", "55", "5", "777"]
+  },
+  {
+    "name": "80-classic-stack-call",
+    "source": "examples/80_C64_zp_call.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "6", "42", "12", "10", "1042", "55", "5", "777"]
+  },
+  {
+    "name": "81-zp-call-result",
+    "source": "examples/81_C64_zp_call_result.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "84", "1055", "42", "Y", "42", "1042", "12", "10", "5"]
+  },
+  {
+    "name": "81-classic-stack-call-result",
+    "source": "examples/81_C64_zp_call_result.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "84", "1055", "42", "Y", "42", "1042", "12", "10", "5"]
+  },
+  {
+    "name": "bench-call-zp-vs-stack",
+    "source": "tests/bench_call.cazz",
+    "benchmark": true,
+    "expectScreen": ["42320"]
+  },
+  {
+    "name": "82-zp-call-pair",
+    "source": "examples/82_C64_zp_call_pair.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["HELLO", "HELLO", "2", "10", "106", "5", "30", "100", "40", "1100", "5", "HELLO", "200", "ABCDE", "3"]
+  },
+  {
+    "name": "82-classic-stack-call-pair",
+    "source": "examples/82_C64_zp_call_pair.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["HELLO", "HELLO", "2", "10", "106", "5", "30", "100", "40", "1100", "5", "HELLO", "200", "ABCDE", "3"]
+  },
+  {
+    "name": "bench-pair-zp-vs-stack",
+    "source": "tests/bench_pair.cazz",
+    "benchmark": true,
+    "expectScreen": ["25000"]
+  },
+  {
+    "name": "83-zp-logic-mult",
+    "source": "examples/83_C64_zp_logic_mult.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["600", "144", "34464", "58392", "111", "222", "333", "1", "30", "60", "100", "5", "444", "2", "666", "3", "3", "6", "N", "7", "Y", "8", "Y", "10"]
+  },
+  {
+    "name": "83-classic-stack-logic-mult",
+    "source": "examples/83_C64_zp_logic_mult.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["600", "144", "34464", "58392", "111", "222", "333", "1", "30", "60", "100", "5", "444", "2", "666", "3", "3", "6", "N", "7", "Y", "8", "Y", "10"]
+  },
+  {
+    "name": "bench-mult-zp-vs-stack",
+    "source": "tests/bench_mult.cazz",
+    "benchmark": true,
+    "expectScreen": ["6404"]
+  },
+  {
+    "name": "84-zp-byte-literal",
+    "source": "examples/84_C64_zp_byte_literal.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "41", "0", "0", "40", "1000", "69", "70", "Y", "40", "400", "340", "44", "99", "10", "65", "255", "255", "65535", "69", "70", "98", "15", "0"]
+  },
+  {
+    "name": "84-classic-stack-byte-literal",
+    "source": "examples/84_C64_zp_byte_literal.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "41", "0", "0", "40", "1000", "69", "70", "Y", "40", "400", "340", "44", "99", "10", "65", "255", "255", "65535", "69", "70", "98", "15", "0"]
+  },
+  {
+    "name": "85-zp-foreach",
+    "source": "examples/85_C64_zp_foreach.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0:10", "1:20", "2:30", "350", "CAZ", "EMPTY OK", "306", "102030", "77", "88", "1,2,30,4,", "1", "30", "567", "9", "300", "1", "999", "XY", "2", "4", "7"]
+  },
+  {
+    "name": "85-classic-stack-foreach",
+    "source": "examples/85_C64_zp_foreach.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0:10", "1:20", "2:30", "350", "CAZ", "EMPTY OK", "306", "102030", "77", "88", "1,2,30,4,", "1", "30", "567", "9", "300", "1", "999", "XY", "2", "4", "7"]
+  },
+  {
+    "name": "bench-foreach-vs-while-at",
+    "source": "tests/bench_foreach.cazz",
+    "benchmark": true,
+    "expectScreen": ["726"]
+  },
+  {
+    "name": "86-zp-forval",
+    "source": "examples/86_C64_zp_forval.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["60", "350", "CAZ", "XY", "306", "EMPTY OK", "88"]
+  },
+  {
+    "name": "86-classic-stack-forval",
+    "source": "examples/86_C64_zp_forval.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["60", "350", "CAZ", "XY", "306", "EMPTY OK", "88"]
+  },
+  {
+    "name": "87-zp-struct-void",
+    "source": "examples/87_C64_zp_struct_void.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["7", "10", "11", "9", "103", "11", "55", "103", "5", "108"]
+  },
+  {
+    "name": "87-classic-stack-struct-void",
+    "source": "examples/87_C64_zp_struct_void.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["7", "10", "11", "9", "103", "11", "55", "103", "5", "108"]
+  },
+  {
+    "name": "bench-struct-void-zp-vs-stack",
+    "source": "tests/bench_struct.cazz",
+    "benchmark": true,
+    "expectScreen": ["59595"]
+  },
+  {
+    "name": "88-zp-multdiv",
+    "source": "examples/88_C64_zp_multdiv.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["44318", "2", "100", "44318", "53", "133", "65535", "1234", "0", "600", "66", "2", "44320", "21619", "4096", "5714", "2"]
+  },
+  {
+    "name": "88-classic-stack-multdiv",
+    "source": "examples/88_C64_zp_multdiv.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["44318", "2", "100", "44318", "53", "133", "65535", "1234", "0", "600", "66", "2", "44320", "21619", "4096", "5714", "2"]
+  },
+  {
+    "name": "bench-multdiv-zp-vs-stack",
+    "source": "tests/bench_multdiv.cazz",
+    "benchmark": true,
+    "expectScreen": ["46459"]
+  },
+  {
+    "name": "bench-plasma-zp-vs-stack",
+    "source": "tests/bench_plasma.cazz",
+    "benchmark": true,
+    "expectScreen": ["10"]
+  },
+  {
+    "name": "89-zp-unroll",
+    "source": "examples/89_C64_zp_unroll.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["45", "10", "25", "3", "0", "780", "0 1 2 3 4 5 6"]
+  },
+  {
+    "name": "89-classic-stack-unroll",
+    "source": "examples/89_C64_zp_unroll.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["45", "10", "25", "3", "0", "780", "0 1 2 3 4 5 6"]
+  },
+  {
+    "name": "90-zp-byte-high",
+    "source": "examples/90_C64_zp_byte_high.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["44", "30", "1044", "Y", "N", "44", "99", "169"]
+  },
+  {
+    "name": "90-classic-stack-byte-high",
+    "source": "examples/90_C64_zp_byte_high.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["44", "30", "1044", "Y", "N", "44", "99", "169"]
+  },
+  {
+    "name": "91-zp-macro-nl",
+    "source": "examples/91_C64_macro_nl.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["A", "B", "0", "1", "2", "C"]
+  },
+  {
+    "name": "91-classic-stack-macro-nl",
+    "source": "examples/91_C64_macro_nl.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["A", "B", "0", "1", "2", "C"]
+  },
+  {
+    "name": "92-zp-macro-drop",
+    "source": "examples/92_C64_macro_drop.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1", "2", "3", "4", "5", "6"]
+  },
+  {
+    "name": "92-classic-stack-macro-drop",
+    "source": "examples/92_C64_macro_drop.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1", "2", "3", "4", "5", "6"]
+  },
+  {
+    "name": "93-zp-macro-either",
+    "source": "examples/93_C64_macro_either.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["222", "111", "69", "small", "YES", "NO", "10", "30", "first", "1", "14", "42", "14", "140"]
+  },
+  {
+    "name": "93-classic-stack-macro-either",
+    "source": "examples/93_C64_macro_either.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["222", "111", "69", "small", "YES", "NO", "10", "30", "first", "1", "14", "42", "14", "140"]
+  },
+  {
+    "name": "94-zp-macro-error",
+    "source": "examples/94_C64_macro_error.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "20"]
+  },
+  {
+    "name": "94-classic-stack-macro-error",
+    "source": "examples/94_C64_macro_error.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "20"]
+  },
+  {
+    "name": "95-zp-macro-gensym",
+    "source": "examples/95_C64_macro_gensym.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["5", "1", "9", "12", "10", "30", "1", "1", "2", "69", "10", "30", "20"]
+  },
+  {
+    "name": "95-classic-stack-macro-gensym",
+    "source": "examples/95_C64_macro_gensym.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["5", "1", "9", "12", "10", "30", "1", "1", "2", "69", "10", "30", "20"]
+  },
+  {
+    "name": "96-zp-macro-comparisons",
+    "source": "examples/96_C64_macro_comparisons.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["YNYNYNYNYN", "Y", "Y", "Y", "N", "10", "3", "2", "N", "Y", "N", "Y", "1", "N", "1", "Y", "1"]
+  },
+  {
+    "name": "96-classic-stack-macro-comparisons",
+    "source": "examples/96_C64_macro_comparisons.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["YNYNYNYNYN", "Y", "Y", "Y", "N", "10", "3", "2", "N", "Y", "N", "Y", "1", "N", "1", "Y", "1"]
+  },
+  {
+    "name": "97-zp-macro-composite-capture",
+    "source": "examples/97_C64_macro_composite_capture.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "40", "41", "3", "7", "42", "14", "12"]
+  },
+  {
+    "name": "97-classic-stack-macro-composite-capture",
+    "source": "examples/97_C64_macro_composite_capture.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "40", "41", "3", "7", "42", "14", "12"]
+  },
+  {
+    "name": "98-zp-error-never",
+    "source": "examples/98_C64_error_never.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["7", "8", "14"]
+  },
+  {
+    "name": "98-classic-stack-error-never",
+    "source": "examples/98_C64_error_never.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["7", "8", "14"]
+  },
+  {
+    "name": "100-zp-struct-new-in-loop",
+    "source": "examples/100_C64_struct_new_in_loop.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1027", "100", "3", "YES", "49", "2000", "0", "NO", "2006", "10", "1434"]
+  },
+  {
+    "name": "100-classic-stack-struct-new-in-loop",
+    "source": "examples/100_C64_struct_new_in_loop.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1027", "100", "3", "YES", "49", "2000", "0", "NO", "2006", "10", "1434"]
+  },
+  {
+    "name": "101-zp-macro-hygiene",
+    "source": "examples/101_C64_macro_hygiene.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["7", "100", "7", "100", "100", "9", "100", "2", "42", "10", "21", "0", "1", "10", "20", "429", "2", "1", "7", "42"]
+  },
+  {
+    "name": "101-classic-stack-macro-hygiene",
+    "source": "examples/101_C64_macro_hygiene.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["7", "100", "7", "100", "100", "9", "100", "2", "42", "10", "21", "0", "1", "10", "20", "429", "2", "1", "7", "42"]
+  },
+  {
+    "name": "102-zp-macro-splice-phase3",
+    "source": "examples/102_C64_macro_splice_phase3.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["140", "140", "14", "41", "7", "3", "2", "1", "99", "11", "1", "2", "3"]
+  },
+  {
+    "name": "102-classic-stack-macro-splice-phase3",
+    "source": "examples/102_C64_macro_splice_phase3.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["140", "140", "14", "41", "7", "3", "2", "1", "99", "11", "1", "2", "3"]
+  },
+  {
+    "name": "103-zp-macro-clamp",
+    "source": "examples/103_C64_macro_clamp.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "15", "20", "10", "1", "50", "999", "2"]
+  },
+  {
+    "name": "103-classic-stack-macro-clamp",
+    "source": "examples/103_C64_macro_clamp.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "15", "20", "10", "1", "50", "999", "2"]
+  },
+  {
+    "name": "104-zp-macro-param-assign",
+    "source": "examples/104_C64_macro_param_assign.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["3", "1", "22", "99", "7"]
+  },
+  {
+    "name": "104-classic-stack-macro-param-assign",
+    "source": "examples/104_C64_macro_param_assign.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["3", "1", "22", "99", "7"]
+  },
+  {
+    "name": "105-zp-licm",
+    "source": "examples/105_C64_zp_licm.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["330", "11", "41", "11", "2", "3", "4"]
+  },
+  {
+    "name": "105-classic-stack-licm",
+    "source": "examples/105_C64_zp_licm.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["330", "11", "41", "11", "2", "3", "4"]
+  },
+  {
+    "name": "106-zp-derived",
+    "source": "examples/106_C64_zp_derived.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["420", "40", "50", "7", "144", "154"]
+  },
+  {
+    "name": "106-classic-stack-derived",
+    "source": "examples/106_C64_zp_derived.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["420", "40", "50", "7", "144", "154"]
+  },
+  {
+    "name": "107-zp-xindex",
+    "source": "examples/107_C64_zp_xindex.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["150", "5", "11", "51", "5", "0", "300", "155", "5", "44850", "300"]
+  },
+  {
+    "name": "107-classic-stack-xindex",
+    "source": "examples/107_C64_zp_xindex.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["150", "5", "11", "51", "5", "0", "300", "155", "5", "44850", "300"]
+  },
+  {
+    "name": "108-zp-acc-at",
+    "source": "examples/108_C64_zp_acc_at.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["11", "44", "27", "106", "4"]
+  },
+  {
+    "name": "108-classic-stack-acc-at",
+    "source": "examples/108_C64_zp_acc_at.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["11", "44", "27", "106", "4"]
+  },
+  {
+    "name": "109-zp-foreach-fast",
+    "source": "examples/109_C64_zp_foreach_fast.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200", "600", "440", "100", "4", "179", "179"]
+  },
+  {
+    "name": "109-classic-stack-foreach-fast",
+    "source": "examples/109_C64_zp_foreach_fast.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200", "600", "440", "100", "4", "179", "179"]
+  },
+  {
+    "name": "110-zp-length-bound",
+    "source": "examples/110_C64_zp_length_bound.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["150", "5", "10", "10", "5", "60", "3"]
+  },
+  {
+    "name": "110-classic-stack-length-bound",
+    "source": "examples/110_C64_zp_length_bound.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["150", "5", "10", "10", "5", "60", "3"]
+  },
+  {
+    "name": "111-zp-foreach-counted",
+    "source": "examples/111_C64_zp_foreach_counted.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200", "3", "100", "100", "6"]
+  },
+  {
+    "name": "111-classic-stack-foreach-counted",
+    "source": "examples/111_C64_zp_foreach_counted.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200", "3", "100", "100", "6"]
+  },
+  {
+    "name": "112-zp-var-bound",
+    "source": "examples/112_C64_zp_var_bound.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "5", "3", "3", "2", "31375", "251", "10", "5"]
+  },
+  {
+    "name": "112-classic-stack-var-bound",
+    "source": "examples/112_C64_zp_var_bound.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "5", "3", "3", "2", "31375", "251", "10", "5"]
+  },
+  {
+    "name": "113-zp-seq-ptr",
+    "source": "examples/113_C64_zp_seq_ptr.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["9", "16394", "65", "16391", "17000", "3", "10", "16392", "3", "8", "17417", "52", "0", "5", "16390", "66", "16392", "67", "16389", "68", "16392", "69", "16389", "5"]
+  },
+  {
+    "name": "113-classic-stack-seq-ptr",
+    "source": "examples/113_C64_zp_seq_ptr.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["9", "16394", "65", "16391", "17000", "3", "10", "16392", "3", "8", "17417", "52", "0", "5", "16390", "66", "16392", "67", "16389", "68", "16392", "69", "16389", "5"]
+  },
+  {
+    "name": "114-zp-licm-number",
+    "source": "examples/114_C64_zp_licm_number.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["7770", "1381", "1384", "1393", "8835", "0", "8", "9", "10", "3578", "4"]
+  },
+  {
+    "name": "114-classic-stack-licm-number",
+    "source": "examples/114_C64_zp_licm_number.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["7770", "1381", "1384", "1393", "8835", "0", "8", "9", "10", "3578", "4"]
+  },
+  {
+    "name": "115-zp-counted-if",
+    "source": "examples/115_C64_zp_counted_if.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "80", "2040", "20", "10", "10", "2", "23", "10", "6", "4"]
+  },
+  {
+    "name": "115-classic-stack-counted-if",
+    "source": "examples/115_C64_zp_counted_if.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "80", "2040", "20", "10", "10", "2", "23", "10", "6", "4"]
+  },
+  {
+    "name": "116-zp-seq-array",
+    "source": "examples/116_C64_zp_seq_array.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "120", "6500", "1", "37", "361", "1080", "11", "520", "630", "270"]
+  },
+  {
+    "name": "116-classic-stack-seq-array",
+    "source": "examples/116_C64_zp_seq_array.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "120", "6500", "1", "37", "361", "1080", "11", "520", "630", "270"]
+  },
+  {
+    "name": "117-zp-direct-values",
+    "source": "examples/117_C64_zp_direct_values.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1030", "40", "30", "1030", "40", "1030", "7", "1", "4", "5", "6", "4060", "1010", "1030"]
+  },
+  {
+    "name": "117-classic-stack-direct-values",
+    "source": "examples/117_C64_zp_direct_values.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1030", "40", "30", "1030", "40", "1030", "7", "1", "4", "5", "6", "4060", "1010", "1030"]
+  },
+  {
+    "name": "118-zp-number-bound",
+    "source": "examples/118_C64_zp_number_bound.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10", "200", "28700", "60", "3", "0", "7", "900", "20", "60", "3", "100", "4"]
+  },
+  {
+    "name": "118-classic-stack-number-bound",
+    "source": "examples/118_C64_zp_number_bound.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10", "200", "28700", "60", "3", "0", "7", "900", "20", "60", "3", "100", "4"]
+  },
+  {
+    "name": "119-zp-mul-overflow",
+    "source": "examples/119_C64_mul_overflow.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["50968", "37119", "4096", "14464", "1", "65533", "2822", "11031", "21180", "42629", "27202", "49667", "50968", "33041"]
+  },
+  {
+    "name": "119-classic-stack-mul-overflow",
+    "source": "examples/119_C64_mul_overflow.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["50968", "37119", "4096", "14464", "1", "65533", "2822", "11031", "21180", "42629", "27202", "49667", "50968", "33041"]
+  },
+  {
+    "name": "120-zp-sub-compare",
+    "source": "examples/120_C64_zp_sub_compare.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["26", "3", "12", "12", "3", "26", "5", "13", "10", "0", "3", "0", "1", "4", "5"]
+  },
+  {
+    "name": "120-classic-stack-sub-compare",
+    "source": "examples/120_C64_zp_sub_compare.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["26", "3", "12", "12", "3", "26", "5", "13", "10", "0", "3", "0", "1", "4", "5"]
+  },
+  {
+    "name": "121-zp-seq-remainder",
+    "source": "examples/121_C64_zp_seq_remainder.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["150", "3", "630", "7", "150", "3", "640", "9", "0", "5"]
+  },
+  {
+    "name": "121-classic-stack-seq-remainder",
+    "source": "examples/121_C64_zp_seq_remainder.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["150", "3", "630", "7", "150", "3", "640", "9", "0", "5"]
+  },
+  {
+    "name": "122-zp-group-countdown",
+    "source": "examples/122_C64_zp_group_countdown.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["630", "7", "150", "3", "0", "10", "1430", "11", "160", "5", "1080", "11"]
+  },
+  {
+    "name": "122-classic-stack-group-countdown",
+    "source": "examples/122_C64_zp_group_countdown.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["630", "7", "150", "3", "0", "10", "1430", "11", "160", "5", "1080", "11"]
+  },
+  {
+    "name": "123-zp-cmp-swap",
+    "source": "examples/123_C64_zp_cmp_swap.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["32380", "0", "65535", "15330", "65535", "0", "529", "0", "250", "28710", "0", "65535", "65535", "65535", "0"]
+  },
+  {
+    "name": "123-classic-stack-cmp-swap",
+    "source": "examples/123_C64_zp_cmp_swap.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["32380", "0", "65535", "15330", "65535", "0", "529", "0", "250", "28710", "0", "65535", "65535", "65535", "0"]
+  },
+  {
+    "name": "124-zp-foreach-branch-range",
+    "source": "examples/124_C64_zp_foreach_branch_range.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["4036", "4736"]
+  },
+  {
+    "name": "124-classic-stack-foreach-branch-range",
+    "source": "examples/124_C64_zp_foreach_branch_range.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["4036", "4736"]
+  },
+  {
+    "name": "125-zp-static-array",
+    "source": "examples/125_C64_zp_static_array.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["285", "10", "20", "99", "20", "111", "222", "12345", "7", "300", "43", "44"]
+  },
+  {
+    "name": "125-classic-stack-static-array",
+    "source": "examples/125_C64_zp_static_array.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["285", "10", "20", "99", "20", "111", "222", "12345", "7", "300", "43", "44"]
+  },
+  {
+    "name": "126-zp-static-absolute",
+    "source": "examples/126_C64_zp_static_absolute.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1", "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "110", "10", "50", "0", "20", "90"]
+  },
+  {
+    "name": "126-classic-stack-static-absolute",
+    "source": "examples/126_C64_zp_static_absolute.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1", "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "110", "10", "50", "0", "20", "90"]
+  },
+  {
+    "name": "127-zp-num2str",
+    "source": "examples/127_C64_num2str.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0", "9", "10", "9999", "65535", "200", "42"]
+  },
+  {
+    "name": "127-classic-stack-num2str",
+    "source": "examples/127_C64_num2str.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0", "9", "10", "9999", "65535", "200", "42"]
+  },
+  {
+    "name": "128-zp-numeric-semantics",
+    "source": "examples/128_C64_numeric_semantics.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["4464 65535 65535 65496", "1048 3 65535 7 1", "144 144 254 254", "255 200", "65535 7 255 200 255", "YNYNYNYN 65532 57 10", "200 5 abcd", "4464 65535", "0 0"]
+  },
+  {
+    "name": "128-classic-stack-numeric-semantics",
+    "source": "examples/128_C64_numeric_semantics.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["4464 65535 65535 65496", "1048 3 65535 7 1", "144 144 254 254", "255 200", "65535 7 255 200 255", "YNYNYNYN 65532 57 10", "200 5 abcd", "4464 65535", "0 0"]
+  },
+  {
+    "name": "129-zp-optimize-identities",
+    "source": "examples/129_C64_optimize_identities.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1000 1000 1000 1000 1000", "200 200 200 200 200", "YYNY 1000 200", "5464 63536 0 1000", "244 196 19072 14464", "0 0 0 0 0 0", "1000 200 65535 255 YN", "0 1 N 2 Y", "3 4 4", "N 4 Y", "4"]
+  },
+  {
+    "name": "129-classic-stack-optimize-identities",
+    "source": "examples/129_C64_optimize_identities.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1000 1000 1000 1000 1000", "200 200 200 200 200", "YYNY 1000 200", "5464 63536 0 1000", "244 196 19072 14464", "0 0 0 0 0 0", "1000 200 65535 255 YN", "0 1 N 2 Y", "3 4 4", "N 4 Y", "4"]
+  },
+  {
+    "name": "130-zp-seq-copy",
+    "source": "examples/130_C64_zp_seq_copy.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["37", "1", "109", "0", "33", "0", "16", "97", "0", "29", "85", "40", "0", "52", "39", "4", "118", "118", "2497", "5", "13", "9"]
+  },
+  {
+    "name": "130-classic-stack-seq-copy",
+    "source": "examples/130_C64_zp_seq_copy.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["37", "1", "109", "0", "33", "0", "16", "97", "0", "29", "85", "40", "0", "52", "39", "4", "118", "118", "2497", "5", "13", "9"]
+  },
+  {
+    "name": "131-zp-seq-number",
+    "source": "examples/131_C64_zp_seq_number.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["600", "600", "3", "252", "3", "100", "9908", "593", "0", "58", "600", "0", "37", "100", "300", "255", "0", "1", "517", "31", "0", "3", "17", "7"]
+  },
+  {
+    "name": "131-classic-stack-seq-number",
+    "source": "examples/131_C64_zp_seq_number.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["600", "600", "3", "252", "3", "100", "9908", "593", "0", "58", "600", "0", "37", "100", "300", "255", "0", "1", "517", "31", "0", "3", "17", "7"]
+  },
+  {
+    "name": "132-zp-seq-page",
+    "source": "examples/132_C64_zp_seq_page.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["600", "253", "2", "253", "2", "181", "512", "253", "600", "131", "0", "0", "255", "248", "256", "253", "257", "2", "222", "500", "3", "9", "17"]
+  },
+  {
+    "name": "132-classic-stack-seq-page",
+    "source": "examples/132_C64_zp_seq_page.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["600", "253", "2", "253", "2", "181", "512", "253", "600", "131", "0", "0", "255", "248", "256", "253", "257", "2", "222", "500", "3", "9", "17"]
+  },
+  {
+    "name": "133-zp-foreach-dual",
+    "source": "examples/133_C64_zp_foreach_dual.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["2 253 2 217", "3 116 122 129", "10 40 0", "116 116", "6 7 6 9 30", "0 7 8", "1000 1765 1897", "3 8"]
+  },
+  {
+    "name": "133-classic-stack-foreach-dual",
+    "source": "examples/133_C64_zp_foreach_dual.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["2 253 2 217", "3 116 122 129", "10 40 0", "116 116", "6 7 6 9 30", "0 7 8", "1000 1765 1897", "3 8"]
+  },
+  {
+    "name": "134-zp-foreach-dual-guard",
+    "source": "examples/134_C64_zp_foreach_dual_guard.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["55 8", "5 0 6 8", "11 33 11", "44 5 8 7", "26", "XY", "2 6 7 0"]
+  },
+  {
+    "name": "134-classic-stack-foreach-dual-guard",
+    "source": "examples/134_C64_zp_foreach_dual_guard.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["55 8", "5 0 6 8", "11 33 11", "44 5 8 7", "26", "XY", "2 6 7 0"]
+  },
+  {
+    "name": "135-zp-foreach-dual-counted",
+    "source": "examples/135_C64_zp_foreach_dual_counted.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["3 116", "1 109 109 109", "9 5", "1000 1500 1990", "10 40 0", "21 23 5"]
+  },
+  {
+    "name": "135-classic-stack-foreach-dual-counted",
+    "source": "examples/135_C64_zp_foreach_dual_counted.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["3 116", "1 109 109 109", "9 5", "1000 1500 1990", "10 40 0", "21 23 5"]
+  },
+  {
+    "name": "136-zp-strided",
+    "source": "examples/136_C64_zp_strided.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200 200 4 1004", "1188 1000", "201 21 50", "9 9 0 95", "4 4 25", "5000", "99 88 99 1000", "1 1 1 1000", "55 1490"]
+  },
+  {
+    "name": "136-classic-stack-strided",
+    "source": "examples/136_C64_zp_strided.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200 200 4 1004", "1188 1000", "201 21 50", "9 9 0 95", "4 4 25", "5000", "99 88 99 1000", "1 1 1 1000", "55 1490"]
+  },
+  {
+    "name": "137-zp-strided-guard",
+    "source": "examples/137_C64_zp_strided_guard.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["100 1 50", "2 2 2 140", "3 0 60", "5 5 100", "6 6 30", "7 7 7 110", "3 8 30", "0 40 80 120", "42 11 42 42 30", "11 50", "12 30", "13 40"]
+  },
+  {
+    "name": "137-classic-stack-strided-guard",
+    "source": "examples/137_C64_zp_strided_guard.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["100 1 50", "2 2 2 140", "3 0 60", "5 5 100", "6 6 30", "7 7 7 110", "3 8 30", "0 40 80 120", "42 11 42 42 30", "11 50", "12 30", "13 40"]
+  },
+  {
+    "name": "138-zp-dead-branches",
+    "source": "examples/138_C64_dead_branches.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["variant-a", "if-true", "folded-if", "nested", "10", "40 42", "100 Y", "str-yes", "2", "end"]
+  },
+  {
+    "name": "138-classic-stack-dead-branches",
+    "source": "examples/138_C64_dead_branches.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["variant-a", "if-true", "folded-if", "nested", "10", "40 42", "100 Y", "str-yes", "2", "end"]
+  },
+  {
+    "name": "139-zp-mul-narrow",
+    "source": "examples/139_C64_zp_mul_narrow.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["60000", "60000", "65025", "24464", "65534", "65534", "0", "0", "600", "44", "60000", "60000", "4064", "30000", "12000", "670", "16645", "65535", "0", "65280"]
+  },
+  {
+    "name": "139-classic-stack-mul-narrow",
+    "source": "examples/139_C64_zp_mul_narrow.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["60000", "60000", "65025", "24464", "65534", "65534", "0", "0", "600", "44", "60000", "60000", "4064", "30000", "12000", "670", "16645", "65535", "0", "65280"]
+  },
+  {
+    "name": "140-zp-mul-cse",
+    "source": "examples/140_C64_zp_mul_cse.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["3794", "23", "1200", "1200", "1200", "1201", "1240", "1280", "1280", "11435", "32", "10415", "32", "100", "200"]
+  },
+  {
+    "name": "140-classic-stack-mul-cse",
+    "source": "examples/140_C64_zp_mul_cse.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["3794", "23", "1200", "1200", "1200", "1201", "1240", "1280", "1280", "11435", "32", "10415", "32", "100", "200"]
+  },
+  {
+    "name": "141-zp-strided-bcc",
+    "source": "examples/141_C64_zp_strided_bcc.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200 200 200 1001", "53560 14848 143 143 1001", "31293 65339 5 1001", "53352 56064 24448 8904 1001", "200 1000", "1000"]
+  },
+  {
+    "name": "141-classic-stack-strided-bcc",
+    "source": "examples/141_C64_zp_strided_bcc.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200 200 200 1001", "53560 14848 143 143 1001", "31293 65339 5 1001", "53352 56064 24448 8904 1001", "200 1000", "1000"]
+  },
+  {
+    "name": "142-zp-slot-direct",
+    "source": "examples/142_C64_zp_slot_direct.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["857 1004", "5964 10 1004", "253", "10 0 500", "12345", "4 65530 65535", "750 4 240", "12 105"]
+  },
+  {
+    "name": "142-classic-stack-slot-direct",
+    "source": "examples/142_C64_zp_slot_direct.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["857 1004", "5964 10 1004", "253", "10 0 500", "12345", "4 65530 65535", "750 4 240", "12 105"]
+  },
+  {
+    "name": "143-zp-licm-base",
+    "source": "examples/143_C64_zp_licm_base.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["429 1004", "999", "42 0 42 42 30", "10 6 100", "30 100", "270 10", "231 100"]
+  },
+  {
+    "name": "143-classic-stack-licm-base",
+    "source": "examples/143_C64_zp_licm_base.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["429 1004", "999", "42 0 42 42 30", "10 6 100", "30 100", "270 10", "231 100"]
+  },
+  {
+    "name": "144-zp-strided-advance",
+    "source": "examples/144_C64_zp_strided_advance.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200 200 4 1004", "201 201 201 201 13 1020", "202 202 202 202 16 1024", "203 203 203 203 1210", "4 4 0 1003", "9 9 0 95", "99 88 99 1000", "5000", "5000", "1439 1000"]
+  },
+  {
+    "name": "144-classic-stack-strided-advance",
+    "source": "examples/144_C64_zp_strided_advance.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200 200 4 1004", "201 201 201 201 13 1020", "202 202 202 202 16 1024", "203 203 203 203 1210", "4 4 0 1003", "9 9 0 95", "99 88 99 1000", "5000", "5000", "1439 1000"]
+  },
+  {
+    "name": "145-zp-strided-ldy",
+    "source": "examples/145_C64_zp_strided_ldy.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["200 200 4 1004", "99 88 99 1000", "1186 1000", "48 222 54 102", "5 5 8 5 105", "5000"]
+  },
+  {
+    "name": "145-classic-stack-strided-ldy",
+    "source": "examples/145_C64_zp_strided_ldy.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["200 200 4 1004", "99 88 99 1000", "1186 1000", "48 222 54 102", "5 5 8 5 105", "5000"]
+  },
+  {
+    "name": "146-zp-mul-short-loop",
+    "source": "examples/146_C64_zp_mul_short_loop.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["58392", "58392", "38400", "24464", "1", "3392", "40000", "0 0", "2870"]
+  },
+  {
+    "name": "146-classic-stack-mul-short-loop",
+    "source": "examples/146_C64_zp_mul_short_loop.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["58392", "58392", "38400", "24464", "1", "3392", "40000", "0 0", "2870"]
+  },
+  {
+    "name": "147-zp-naked-asm",
+    "source": "examples/147_C64_naked_asm.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "42", "15", "16", "42", "A", "DONE"]
+  },
+  {
+    "name": "147-classic-stack-naked-asm",
+    "source": "examples/147_C64_naked_asm.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "42", "15", "16", "42", "A", "DONE"]
+  },
+  {
+    "name": "148-zp-asm-macro",
+    "source": "examples/148_C64_asm_macro.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["65", "42", "42", "1", "3", "DONE"]
+  },
+  {
+    "name": "148-classic-stack-asm-macro",
+    "source": "examples/148_C64_asm_macro.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["65", "42", "42", "1", "3", "DONE"]
+  },
+  {
+    "name": "149-zp-const-propagation",
+    "source": "examples/149_C64_const_propagation.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["cfg-on", "10", "780", "44 200", "5 10", "2", "1", "20", "10", "1 2", "6", "3", "4", "end"]
+  },
+  {
+    "name": "149-classic-stack-const-propagation",
+    "source": "examples/149_C64_const_propagation.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["cfg-on", "10", "780", "44 200", "5 10", "2", "1", "20", "10", "1 2", "6", "3", "4", "end"]
+  },
+  {
+    "name": "150-zp-naked-sim",
+    "source": "examples/150_C64_naked_sim.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "15", "7", "120", "DONE", "42"]
+  },
+  {
+    "name": "150-classic-stack-naked-sim",
+    "source": "examples/150_C64_naked_sim.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "15", "7", "120", "DONE", "42"]
+  },
+  {
+    "name": "151-zp-macro-naked",
+    "source": "examples/151_C64_macro_naked.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["42", "15", "17", "DONE"]
+  },
+  {
+    "name": "151-classic-stack-macro-naked",
+    "source": "examples/151_C64_macro_naked.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["42", "15", "17", "DONE"]
+    },
+  {
+    "name": "152-zp-logic-branch",
+    "source": "examples/152_C64_zp_logic_branch.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["45 10", "111", "222", "6", "333", "444", "33 9", "100", "7", "DONE"]
+  },
+  {
+    "name": "152-classic-stack-logic-branch",
+    "source": "examples/152_C64_zp_logic_branch.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["45 10", "111", "222", "6", "333", "444", "33 9", "100", "7", "DONE"]
+    },
+  {
+    "name": "153-zp-foreach-cursor-tail",
+    "source": "examples/153_C64_zp_foreach_cursor_tail.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["19900", "19900", "0 199 19900", "3675", "4000", "7", "DONE"]
+  },
+  {
+    "name": "153-classic-stack-foreach-cursor-tail",
+    "source": "examples/153_C64_zp_foreach_cursor_tail.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["19900", "19900", "0 199 19900", "3675", "4000", "7", "DONE"]
+    },
+  {
+    "name": "154-zp-counted-tail",
+    "source": "examples/154_C64_zp_counted_tail.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["19900", "4000", "42", "140", "19900", "4000", "0 199", "0 199", "DONE"]
+  },
+  {
+    "name": "154-classic-stack-counted-tail",
+    "source": "examples/154_C64_zp_counted_tail.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["19900", "4000", "42", "140", "19900", "4000", "0 199", "0 199", "DONE"]
+    },
+  {
+    "name": "155-zp-compare-branch",
+    "source": "examples/155_C64_zp_compare_branch.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["111", "222", "222", "333", "444", "555", "666", "110001010011", "777", "777", "888", "109", "7", "20", "DONE"]
+  },
+  {
+    "name": "155-classic-stack-compare-branch",
+    "source": "examples/155_C64_zp_compare_branch.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["111", "222", "222", "333", "444", "555", "666", "110001010011", "777", "777", "888", "109", "7", "20", "DONE"]
+    },
+  {
+    "name": "156-zp-direct-far-branch",
+    "source": "examples/156_C64_zp_direct_far_branch.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["679 101", "679", "2 9", "45", "408 51", "60", "7", "DONE"]
+  },
+  {
+    "name": "156-classic-stack-direct-far-branch",
+    "source": "examples/156_C64_zp_direct_far_branch.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["679 101", "679", "2 9", "45", "408 51", "60", "7", "DONE"]
+  },
+  {
+    "name": "157-zp-strided-number",
+    "source": "examples/157_C64_zp_strided_number.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0 0 1004 1004", "13000 1000", "1 1021 50", "777 777 777 1003", "555 555 555 1200", "9 9 1234 1234 1000", "4321 4321 8 8 1000", "1234 5000", "42 42 25", "9 9 1095 95", "60000 200 60001 1202", "5 5 5 1000", "31337 40000", "45000"]
+  },
+  {
+    "name": "157-classic-stack-strided-number",
+    "source": "examples/157_C64_zp_strided_number.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0 0 1004 1004", "13000 1000", "1 1021 50", "777 777 777 1003", "555 555 555 1200", "9 9 1234 1234 1000", "4321 4321 8 8 1000", "1234 5000", "42 42 25", "9 9 1095 95", "60000 200 60001 1202", "5 5 5 1000", "31337 40000", "45000"]
+  },
+  {
+    "name": "158-zp-call-params",
+    "source": "examples/158_C64_zp_call_params.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["30", "23", "6", "68", "44", "OK=42", "42", "12", "10712", "705", "DONE"]
+  },
+  {
+    "name": "158-classic-stack-call-params",
+    "source": "examples/158_C64_zp_call_params.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["30", "23", "6", "68", "44", "OK=42", "42", "12", "10712", "705", "DONE"]
+  },
+  {
+    "name": "159-zp-immediate-chain",
+    "source": "examples/159_C64_zp_immediate_chain.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1", "1", "65530", "65530", "65526", "10", "994", "64530", "4", "26", "54", "58", "106", "106", "211", "65524", "32", "12", "1", "16", "2", "DONE"]
+  },
+  {
+    "name": "159-classic-stack-immediate-chain",
+    "source": "examples/159_C64_zp_immediate_chain.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1", "1", "65530", "65530", "65526", "10", "994", "64530", "4", "26", "54", "58", "106", "106", "211", "65524", "32", "12", "1", "16", "2", "DONE"]
+  },
+  {
+    "name": "160-zp-inline",
+    "source": "examples/160_C64_zp_inline.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["65428", "34", "68", "10", "5", "31", "22", "467", "20", "1", "105", "3", "55", "1000", "15", "103", "10", "11", "201", "Y", "N", "3351", "106", "42 41 40 22 DONE"]
+  },
+  {
+    "name": "160-classic-stack-inline",
+    "source": "examples/160_C64_zp_inline.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["65428", "34", "68", "10", "5", "31", "22", "467", "20", "1", "105", "3", "55", "1000", "15", "103", "10", "11", "201", "Y", "N", "3351", "106", "42 41 40 22 DONE"]
+  },
+  {
+    "name": "161-zp-inline-chain",
+    "source": "examples/161_C64_zp_inline_chain.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["14464", "14464", "144", "144", "65428", "65417", "41", "41", "15538", "42", "DONE"]
+  },
+  {
+    "name": "161-classic-stack-inline-chain",
+    "source": "examples/161_C64_zp_inline_chain.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["14464", "14464", "144", "144", "65428", "65417", "41", "41", "15538", "42", "DONE"]
+  },
+  {
+    "name": "162-zp-pool",
+    "source": "examples/162_C64_zp_pool.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["47895", "14011", "62153", "11337", "11854", "55328", "2419", "8292", "45116", "DONE"]
+  },
+  {
+    "name": "162-classic-stack-pool",
+    "source": "examples/162_C64_zp_pool.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["47895", "14011", "62153", "11337", "11854", "55328", "2419", "8292", "45116", "DONE"]
+  },
+  {
+    "name": "163-zp-bitwise",
+    "source": "examples/163_C64_bitwise.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["8", "207", "199", "55", "52", "4916", "45621", "60875", "144", "12", "9024", "18", "0", "0", "37280", "25", "24", "Y", "22810", "32", "19255", "YNYNNYNY 255 0 255 63", "DONE"]
+  },
+  {
+    "name": "163-classic-stack-bitwise",
+    "source": "examples/163_C64_bitwise.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["8", "207", "199", "55", "52", "4916", "45621", "60875", "144", "12", "9024", "18", "0", "0", "37280", "25", "24", "Y", "22810", "32", "19255", "YNYNNYNY 255 0 255 63", "DONE"]
+  },
+  {
+    "name": "164-zp-array-access",
+    "source": "examples/164_C64_zp_array_access.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["3346", "7968", "151", "1639", "7411", "48", "1639", "4242", "99", "132", "11", "2008", "132", "91", "1944", "252", "181", "1944", "193", "181", "26", "780", "375 640", "66 400 DONE"]
+  },
+  {
+    "name": "164-classic-stack-array-access",
+    "source": "examples/164_C64_zp_array_access.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["3346", "7968", "151", "1639", "7411", "48", "1639", "4242", "99", "132", "11", "2008", "132", "91", "1944", "252", "181", "1944", "193", "181", "26", "780", "375 640", "66 400 DONE"]
+  },
+  {
+    "name": "165-zp-affine-index",
+    "source": "examples/165_C64_zp_affine_index.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["6", "9142", "2513", "3948", "6", "9142", "2513", "3948", "109", "1616", "225", "103", "DONE"]
+  },
+  {
+    "name": "165-classic-stack-affine-index",
+    "source": "examples/165_C64_zp_affine_index.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["6", "9142", "2513", "3948", "6", "9142", "2513", "3948", "109", "1616", "225", "103", "DONE"]
+  },
+  {
+    "name": "166-zp-multiply",
+    "source": "examples/166_C64_zp_multiply.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0", "54321", "65025", "65280", "1", "35840", "0", "12345", "4608", "4608", "1517", "16960", "63897", "3000", "14496", "14496", "468", "1517", "0", "43106", "64514", "65024", "2", "DONE"]
+  },
+  {
+    "name": "166-classic-stack-multiply",
+    "source": "examples/166_C64_zp_multiply.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0", "54321", "65025", "65280", "1", "35840", "0", "12345", "4608", "4608", "1517", "16960", "63897", "3000", "14496", "14496", "468", "1517", "0", "43106", "64514", "65024", "2", "DONE"]
+  },
+  {
+    "name": "167-zp-heap-above-a000",
+    "source": "examples/167_C64_heap_above_a000.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["255", "1254", "256", "2255", "20352", "255", "3", "256", "0", "255", "40000", "17", "99", "231", "4660", "65000", "DONE"]
+  },
+  {
+    "name": "167-classic-stack-heap-above-a000",
+    "source": "examples/167_C64_heap_above_a000.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["255", "1254", "256", "2255", "20352", "255", "3", "256", "0", "255", "40000", "17", "99", "231", "4660", "65000", "DONE"]
+    },
+  {
+    "name": "bench-cbench-crc8",
+    "source": "examples/168_C64_cbench_crc8.cazz",
+    "benchmark": true,
+    "expectScreen": ["162"]
+  },
+  {
+    "name": "bench-cbench-crc16",
+    "source": "examples/169_C64_cbench_crc16.cazz",
+    "benchmark": true,
+    "expectScreen": ["65488"]
+  },
+  {
+    "name": "bench-cbench-sieve",
+    "source": "examples/170_C64_cbench_sieve.cazz",
+    "benchmark": true,
+    "expectScreen": ["1900"],
+    "limitCycles": 300000000,
+    "timeoutSeconds": 180
+  },
+  {
+    "name": "bench-cbench-sieve-bit",
+    "source": "examples/171_C64_cbench_sieve_bit.cazz",
+    "benchmark": true,
+    "expectScreen": ["3432"],
+    "limitCycles": 600000000,
+    "timeoutSeconds": 300
+    },
+  {
+    "name": "172-zp-either-statement",
+    "source": "examples/172_C64_zp_either_statement.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["11", "141", "7", "20", "31", "2", "65526", "1", "111", "222", "12", "222", "13", "3", "DONE"]
+  },
+  {
+    "name": "172-classic-stack-either-statement",
+    "source": "examples/172_C64_zp_either_statement.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["11", "141", "7", "20", "31", "2", "65526", "1", "111", "222", "12", "222", "13", "3", "DONE"]
+    },
+  {
+    "name": "173-zp-byte-bitwise-acc",
+    "source": "examples/173_C64_zp_byte_bitwise_acc.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["8", "207", "199", "128", "201", "55", "55", "144", "50", "0", "0", "222", "70", "139", "30", "0", "1000", "777", "0", "56 0 207 55 32 30 198 149", "7 33 7 66", "221 128 1651 32768 65340", "42 42 7 42 56 8", "DONE"]
+  },
+  {
+    "name": "173-classic-stack-byte-bitwise-acc",
+    "source": "examples/173_C64_zp_byte_bitwise_acc.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["8", "207", "199", "128", "201", "55", "55", "144", "50", "0", "0", "222", "70", "139", "30", "0", "1000", "777", "0", "56 0 207 55 32 30 198 149", "7 33 7 66", "221 128 1651 32768 65340", "42 42 7 42 56 8", "DONE"]
+  },
+  {
+    "name": "174-zp-divmod-cse",
+    "source": "examples/174_C64_zp_divmod_cse.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["35", "835", "40000", "65", "535", "314", "15", "1428", "1", "65535", "12345", "12846", "64", "12846", "64", "44104", "DONE"]
+  },
+  {
+    "name": "174-classic-stack-divmod-cse",
+    "source": "examples/174_C64_zp_divmod_cse.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["35", "835", "40000", "65", "535", "314", "15", "1428", "1", "65535", "12345", "12846", "64", "12846", "64", "44104", "DONE"]
+  },
+  {
+    "name": "175-zp-bitwise-bytes",
+    "source": "examples/175_C64_zp_bitwise_bytes.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0", "32768", "52", "4608", "4863", "65332", "4811", "4863", "0", "0", "4860", "4860", "0", "65332", "1", "1", "0", "0", "1", "0", "128", "0", "1", "DONE"]
+  },
+  {
+    "name": "175-classic-stack-bitwise-bytes",
+    "source": "examples/175_C64_zp_bitwise_bytes.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0", "32768", "52", "4608", "4863", "65332", "4811", "4863", "0", "0", "4860", "4860", "0", "65332", "1", "1", "0", "0", "1", "0", "128", "0", "1", "DONE"]
+  },
+  {
+    "name": "176-zp-long",
+    "source": "examples/176_C64_long.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["70000 4294967295 70001", "0 70200 74660 65340 3705032704", "605032704 571428571 3", "4294967295 100 4294967295 100", "350 66 0 2", "Y Y Y Y N Y Y N", "1 2 32768 65536 2147483648 0 0 1 0", "4464 70143 YYYYYYYY 4294897295", "4294897295 1 4294967292 32 9320", "200 4660 1 70000 112 4464 N Y 123456789", "0 1000000000 4294967295", "70000 4000000000 5 4000000000 3", "1 70000 4294967295 4294967295", "3000000000 3000000001 R 7", "NAME: R", "BIG: 3000000001", "N: 7", "140000 70005 65536 4464", "123456789 70001", "0 123 144 40000 YYYYYYYYYY 111", "300000 DROPOK YYYYYYNYYY3YY 80000", "3724541800 2222222222 3724541800 32 1163", "91931 Y 2", "2 931135450 3383 2794 485 11 Y 2 DONE"]
+  },
+  {
+    "name": "176-classic-stack-long",
+    "source": "examples/176_C64_long.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["70000 4294967295 70001", "0 70200 74660 65340 3705032704", "605032704 571428571 3", "4294967295 100 4294967295 100", "350 66 0 2", "Y Y Y Y N Y Y N", "1 2 32768 65536 2147483648 0 0 1 0", "4464 70143 YYYYYYYY 4294897295", "4294897295 1 4294967292 32 9320", "200 4660 1 70000 112 4464 N Y 123456789", "0 1000000000 4294967295", "70000 4000000000 5 4000000000 3", "1 70000 4294967295 4294967295", "3000000000 3000000001 R 7", "NAME: R", "BIG: 3000000001", "N: 7", "140000 70005 65536 4464", "123456789 70001", "0 123 144 40000 YYYYYYYYYY 111", "300000 DROPOK YYYYYYNYYY3YY 80000", "3724541800 2222222222 3724541800 32 1163", "91931 Y 2", "2 931135450 3383 2794 485 11 Y 2 DONE"]
+  },
+  {
+    "name": "186-zp-signed-2long",
+    "source": "examples/186_C64_signed_2long.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["-128 127 -32768 32767 127", "-2147483648 2147483647 2147483647", "18446744073709551615 0", "-9223372036854775808 Y Y", "-2 35 16384 -99 -69800", "-2036634592 -2147483648 Y 195", "18446744073709551614 Y 7", "-3 -1 -3 1 -1 -7 -128 -32768", "-1 -7 18446744073709551615 100", "Y N Y Y Y Y Y Y Y N Y N Y Y", "8 -5 4 4 -4 -32", "1 18446744073709551614 -1 -4 Y 0", "0 0 -4 0 6 -4 1 -4", "-128 -128 -128 Y 65408", "44 -1 -1 0 Y N -12345 -70000 20 20", "Y 0 9 -4 DROPOK 123", "-127 -128 -32767 -2147483647 Y Y", "0:18446744073709551615 1:70000 2:5 3", "-5 0 9223372036854775807 -5", "-128 -1 127 42 43", "-5 -12345 -70000 R -128 Y", "[B -128 N -12345 L -70000 U 184467440737", "09551615 S -9223372036854775807 NAME R]", "[-5 0 9223372036854775807] 111 -300000 1", "01 DONE"]
+  },
+  {
+    "name": "186-classic-signed-2long",
+    "source": "examples/186_C64_signed_2long.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["-128 127 -32768 32767 127", "-2147483648 2147483647 2147483647", "18446744073709551615 0", "-9223372036854775808 Y Y", "-2 35 16384 -99 -69800", "-2036634592 -2147483648 Y 195", "18446744073709551614 Y 7", "-3 -1 -3 1 -1 -7 -128 -32768", "-1 -7 18446744073709551615 100", "Y N Y Y Y Y Y Y Y N Y N Y Y", "8 -5 4 4 -4 -32", "1 18446744073709551614 -1 -4 Y 0", "0 0 -4 0 6 -4 1 -4", "-128 -128 -128 Y 65408", "44 -1 -1 0 Y N -12345 -70000 20 20", "Y 0 9 -4 DROPOK 123", "-127 -128 -32767 -2147483647 Y Y", "0:18446744073709551615 1:70000 2:5 3", "-5 0 9223372036854775807 -5", "-128 -1 127 42 43", "-5 -12345 -70000 R -128 Y", "[B -128 N -12345 L -70000 U 184467440737", "09551615 S -9223372036854775807 NAME R]", "[-5 0 9223372036854775807] 111 -300000 1", "01 DONE"]
+  },
+  {
+    "name": "177-zp-struct-dense",
+    "source": "examples/177_C64_struct_dense.cazz",
+    "zpRegisters": true,
+    "expectScreen": [
+      "0",
+      "[[LABEL POINT X 0 Y 0] [LABEL  X 0 Y 0]",
+      "[LABEL POINT X 99 Y 4]]",
+      "LABEL: POINT",
+      "X: 0",
+      "Y: 0",
+      "",
+      "LABEL:",
+      "X: 0",
+      "Y: 0",
+      "",
+      "LABEL: POINT",
+      "X: 99",
+      "Y: 4",
+      "[TAG 200 NAME BAG BIG 3000000001 INNER [",
+      "X 11 Y 20] ITEMS [0 0 0] OK N N 42]",
+      "INNER:",
+      "  INNER:",
+      "    V: 33",
+      "  N: 2",
+      "N: 1",
+      "[0 0 0]",
+      "[0 0 0]",
+      "DONE"
+    ]
+  },
+  {
+    "name": "177-classic-stack-struct-dense",
+    "source": "examples/177_C64_struct_dense.cazz",
+    "zpRegisters": false,
+    "expectScreen": [
+      "0",
+      "[[LABEL POINT X 0 Y 0] [LABEL  X 0 Y 0]",
+      "[LABEL POINT X 99 Y 4]]",
+      "LABEL: POINT",
+      "X: 0",
+      "Y: 0",
+      "",
+      "LABEL:",
+      "X: 0",
+      "Y: 0",
+      "",
+      "LABEL: POINT",
+      "X: 99",
+      "Y: 4",
+      "[TAG 200 NAME BAG BIG 3000000001 INNER [",
+      "X 11 Y 20] ITEMS [0 0 0] OK N N 42]",
+      "INNER:",
+      "  INNER:",
+      "    V: 33",
+      "  N: 2",
+      "N: 1",
+      "[0 0 0]",
+      "[0 0 0]",
+      "DONE"
+    ]
+  }
+]

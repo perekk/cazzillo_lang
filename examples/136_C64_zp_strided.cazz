@@ -1,0 +1,155 @@
+; Strided pointer strength reduction in the zp register
+; path: a while m < bound whose body accesses byte arrays
+; at m and ends with m: m + step gets a zero-page element
+; pointer per array, advanced by the invariant step, with
+; an end-pointer loop test under a runtime no-wrap guard.
+; Covers a strided write with a number step and the index
+; read after the loop, a strided read accumulating a sum,
+; a snapshot change whose value reads the element it
+; overwrites, a variable bound, a byte step, a literal
+; step, zero iterations with the index untouched, two
+; arrays advancing in lockstep, an alias of the first
+; advancing with them, a conditional change inside the body and a
+; single overshooting iteration. The shapes that must not
+; transform are in example 137. Same output classic and
+; --zp-registers.
+include "lib/c64.cazz"
+
+'a array 1000 Byte
+'b array 1000 Byte
+'m 0
+'p 0
+'n 0
+'sum 0
+'i 0
+
+; fill a with i mod 251, b with zeros (counted loops)
+i: 0
+while i < 1000 [
+    change a i [i % 251] !<
+    change b i 0 !<
+    inc i
+]
+
+; strided write, number step, literal bound: mark every
+; 7th element from 3, index read after the loop
+m: 3
+p: 7
+while m < 1000 [
+    change a m 200 !<
+    m: m + p
+]
+prin a at 3
+prin " "
+prin a at 10
+prin " "
+prin a at 4
+prin " "
+print m
+
+; strided read: sum a at 0, 100, ..., 900 (10 is marked)
+sum: 0
+m: 0
+p: 100
+while m < 1000 [
+    sum: sum + [[a at m] !n]
+    m: m + p
+]
+prin sum
+prin " "
+print m
+
+; snapshot: value reads the element being overwritten
+m: 10
+p: 10
+while m < 50 [
+    change a m [[a at m] + 1 !<]
+    m: m + p
+]
+prin a at 10
+prin " "
+prin a at 20
+prin " "
+print m
+
+; variable bound, byte step
+'s 30 !<
+n: 95
+m: 5
+while m < n [
+    change b m 9 !<
+    m: m + s
+]
+prin b at 5
+prin " "
+prin b at 65
+prin " "
+prin b at 95
+prin " "
+print m
+
+; literal step
+m: 1
+while m < 20 [
+    change b m 4 !<
+    m: m + 6
+]
+prin b at 1
+prin " "
+prin b at 19
+prin " "
+print m
+
+; zero iterations: index already past the bound, untouched
+m: 5000
+p: 3
+while m < 1000 [
+    change a m 1 !<
+    m: m + p
+]
+print m
+
+; two arrays in lockstep, plus an alias of the first
+; (its own pointer to the same base)
+'c a
+m: 0
+p: 250
+while m < 1000 [
+    change a m 77 !<
+    change b m 88 !<
+    change c m 99 !<
+    m: m + p
+]
+prin a at 250
+prin " "
+prin b at 250
+prin " "
+prin a at 500
+prin " "
+print m
+
+; conditional change inside the body
+m: 0
+p: 100
+while m < 1000 [
+    if [a at m] > [50 !<] [change b m 1 !<]
+    m: m + p
+]
+prin b at 0
+prin " "
+prin b at 100
+prin " "
+prin b at 200
+prin " "
+print m
+
+; single overshooting iteration: step past the bound
+m: 990
+p: 500
+while m < 1000 [
+    change a m 55 !<
+    m: m + p
+]
+prin a at 990
+prin " "
+print m

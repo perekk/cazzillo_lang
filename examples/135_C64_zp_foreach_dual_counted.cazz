@@ -1,0 +1,114 @@
+; Dual-cursor foreach, counted unrolled form for known
+; length <= 255: static absolute,Y when source and
+; destinations are static byte spans, sequential pointers
+; otherwise, straight-line remainder copies. Covers an
+; exact group multiple, a remainder tail, a small length,
+; a non-static destination, number elements, the v snapshot
+; when an earlier change writes the source, several
+; destinations with a plain binder assignment, and empty
+; and tiny iterables. Same output classic and
+; --zp-registers.
+include "lib/c64.cazz"
+
+'a array 200 Byte
+'b array 200 Byte
+'e array 37 Byte
+'f array 37 Byte
+'c array 37 Byte
+'i 0
+'last 0 !<
+
+i: 0
+while i < 200 [
+    change a i [[i * 7] + 3] !<
+    change b i 0 !<
+    inc i
+]
+; escaping b through an alias keeps it off static storage,
+; so this counted copy takes the pointer form
+'ba b
+foreach a 'idx' 'v' [
+    change b idx v
+]
+prin b at 0
+prin " "
+print ba at 199
+
+i: 0
+while i < 37 [
+    change e i [[i * 3] + 1] !<
+    change f i 0 !<
+    change c i 0 !<
+    inc i
+]
+; remainder tail: 37 = 4*8 + 5, two destinations and a
+; plain binder assignment in the streaming body
+foreach e 'idx' 'v' [
+    change f idx v
+    change c idx v
+    last: v
+]
+prin f at 0
+prin " "
+prin f at 36
+prin " "
+prin c at 36
+prin " "
+print last
+
+; small known length, one group and a remainder copy
+'p byte-array '[9 8 7 6 5]
+'q array 5 Byte
+foreach p 'idx' 'v' [
+    change q idx v
+]
+prin q at 0
+prin " "
+print q at 4
+
+; number elements, static absolute,Y over byte offsets
+'nums array 100 Number
+'nums2 array 100 Number
+i: 0
+while i < 100 [
+    change nums i [i * 10] + 1000
+    change nums2 i 0
+    inc i
+]
+foreach nums 'idx' 'v' [
+    change nums2 idx v
+]
+prin nums2 at 0
+prin " "
+prin nums2 at 50
+prin " "
+print nums2 at 99
+
+; v snapshot in the counted form: zeroing the source first
+; does not change the copied value
+'h byte-array '[10 20 30 40]
+'k array 4 Byte
+foreach h 'idx' 'v' [
+    change h idx 0 !<
+    change k idx v
+]
+prin k at 0
+prin " "
+prin k at 3
+prin " "
+print h at 2
+
+; empty and tiny iterables
+'empty array 0 Byte
+foreach empty 'idx' 'v' [
+    change q idx v
+]
+'tiny byte-array '[21 22 23]
+foreach tiny 'idx' 'v' [
+    change q idx v
+]
+prin q at 0
+prin " "
+prin q at 2
+prin " "
+print q at 4

@@ -1,0 +1,90 @@
+include "lib/core.cazz"
+
+; Zero-page register backend, third step: comparisons.
+; There is only one comparison primitive: an unsigned three-way
+; compare (less / equal / greater) of two 16-bit values. Every
+; operator below is a selection over those three outcomes, and
+; not-equal is the negation of equal: [a = b] !
+; With --zp-registers the operands are loaded into virtual
+; registers, compared there and consumed by print, assignment,
+; if and while without touching the 16-bit data stack. Without
+; the flag the same program uses the classic stack path and
+; prints the same results. Comparison is unsigned, like the
+; classic c64 code: 65535 is greater than 1, not negative.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/71_C64_zp_compare.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/71_C64_zp_compare.cazz --zp-registers
+
+'a 40
+'b 2
+'big 1000
+'max 65535
+'zero 0
+
+print a < b
+print b < a
+print a <= a
+print a <= b
+print a = a
+print a = b
+print [a = b] !
+print [a = a] !
+print a > b
+print b > a
+print a >= a
+print b >= a
+print zero < b
+print zero = zero
+print big > a
+print big = 1000
+print max > 1
+print max < 1
+print a + b > a
+print a + b = 42
+
+'r b < a
+print r
+r: a < b
+print r
+
+if b < a [print 111]
+if a < b [print 222]
+
+'i 0
+while i < 3 [
+  inc i
+]
+
+; slot against an immediate bound, every relation, values
+; below, equal and above the bound (high byte decides, then
+; low): bits 1,2,4,8 for lt/lteq/gt/gteq summed per value
+'code 0
+'n 8190
+if n < 8191 [code: code + 1]
+if n <= 8191 [code: code + 2]
+if n > 8191 [code: code + 4]
+if n >= 8191 [code: code + 8]
+code: code * 16
+n: 8191
+if n < 8191 [code: code + 1]
+if n <= 8191 [code: code + 2]
+if n > 8191 [code: code + 4]
+if n >= 8191 [code: code + 8]
+code: code * 16
+n: 8192
+if n < 8191 [code: code + 1]
+if n <= 8191 [code: code + 2]
+if n > 8191 [code: code + 4]
+if n >= 8191 [code: code + 8]
+i: 0
+while i < 1000 [
+  inc i
+]
+; byte counter against a small literal bound
+'bc 0 !<
+'bsum 0
+while bc < 4 [
+  bsum: bsum + bc
+  inc bc
+]
+print [code + i + bsum]
+

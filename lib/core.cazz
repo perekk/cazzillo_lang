@@ -1,0 +1,187 @@
+; Core library: words that used to be compiler vocabulary and
+; are now defined in Cazzillo itself. This file is deliberately
+; minimal and side-effect free (no structs, no globals), so a
+; program can include it just to get these words back without
+; importing the whole standard library: including lib/std.cazz
+; in a program that defines its own loop or asc changes overload
+; resolution (examples 64 and 57 break or change output), while
+; including this file cannot. lib/std.cazz includes this file,
+; so existing std/c64 users get these words as before.
+
+; PRINT family: surface macros over the internal __prin
+; primitive, which user source cannot name (the __ prefix is
+; reserved; this system file is the controlled exception).
+; The captured expression is spliced bracketed exactly once,
+; so it evaluates where it was written, and the literal mode
+; selects the format: prin compact with struct labels and no
+; newline, prin-values compact values only, print vertical
+; with labels and a final newline, print-values vertical
+; values only. Scalars and arrays of scalars differ only by
+; the final newline. Without this include (or std/c64, which
+; include it) print and prin are ordinary free words.
+'prin :[priority 10 'x array Word any '[__prin {x} 0]]
+'prin :[priority 10 'x Word any '[__prin {x} 0]]
+'prin-values :[priority 10 'x array Word any '[__prin {x} 1]]
+'prin-values :[priority 10 'x Word any '[__prin {x} 1]]
+'print :[priority 10 'x array Word any '[__prin {x} 2]]
+'print :[priority 10 'x Word any '[__prin {x} 2]]
+'print-values :[priority 10 'x array Word any '[__prin {x} 3]]
+'print-values :[priority 10 'x Word any '[__prin {x} 3]]
+
+; NL: newline. A zero-parameter macro expanding to printing an
+; empty string (printing an empty string prints just the
+; newline). It used to be a compiler vocabulary word emitting
+; the newline directly on each target.
+'nl :[ '[print ""] ]
+
+; DROP: evaluate a value and discard it. It used to be a
+; compiler vocabulary word popping one 16-bit stack slot, which
+; was only correct for scalars: dropping a string or array pair
+; left half the pair on the stack. As library functions the
+; overloads receive the value through the normal parameter
+; machinery, so the String overload discards the whole
+; address+length pair. There is no generic array or struct
+; overload (a parameter type cannot say "array of anything"),
+; so drop does not accept array or struct values; assign them
+; to a variable instead. Typical use: drop syscall3 ...
+'drop :['x Number ]
+'drop :['x Byte ]
+'drop :['x Bool ]
+'drop :['x String ]
+'drop :['x Long ]
+'drop :['x SByte ]
+'drop :['x SNumber ]
+'drop :['x SLong ]
+'drop :['x 2Long ]
+'drop :['x S2Long ]
+
+; EITHER: conditional expression. It used to be a compiler
+; vocabulary word; now it is a macro. The condition parameter
+; is declared `array Word Bool`: the call-site expression is
+; typechecked in the caller context (it must return Bool) and
+; captured unevaluated as an array of words, then spliced into
+; the expansion, so it evaluates at runtime where it was
+; written, exactly once. The branches are quoted blocks as
+; before; their type consistency and consumption are checked
+; by the parser/typechecker on the expanded code, as they were
+; for the primitive. __either is the internal conditional
+; primitive underneath.
+'either :['either_cond array Word Bool 'either_then array Word any 'either_else array Word any
+  '[__either {either_cond} [{either_then}] [{either_else}]]
+]
+
+; COMPARISONS and AND/OR: surface words are macros over the
+; internal __lt/__lteq/__eq/__gt/__gteq/__and/__or primitives.
+; The captured operands are spliced bracketed exactly once, in
+; source order, into the same primitive token the vocabulary
+; word used to produce, so classic, zp-register (including
+; direct-branch fusion) and simulator semantics and codegen are
+; unchanged: comparisons accept Number/Byte/Long operands
+; in any mix, unsigned (a Long operand widens the other
+; to 32 bit); and/or accept Bool operands and short-circuit: the right
+; operand evaluates only when the left does not decide the
+; result, on every path (classic, zp, simulator, FreeBSD,
+; VCS). Priorities match the old
+; vocabulary: comparisons 70, and 60, or 50.
+
+
+
+; Integer union (stage 2): every integer type. Comparison
+; macros accept any pair through the union; expansion
+; clones one signature per member pair.
+'Integer [Byte SByte Number SNumber Long SLong 2Long S2Long]
+'< :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __lt [{cmp_b}] ] ]
+'<= :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
+'= :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __eq [{cmp_b}] ] ]
+'> :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __gt [{cmp_b}] ] ]
+'>= :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
+
+'and :[ infix priority 60 'logic_a array Word Bool 'logic_b array Word Bool '[ [{logic_a}] __and [{logic_b}] ] ]
+'or :[ infix priority 50 'logic_a array Word Bool 'logic_b array Word Bool '[ [{logic_a}] __or [{logic_b}] ] ]
+
+; ZERO-ARRAY: opt-in array clearing. Array elements are not
+; initialized at creation (whatever the arena held, no
+; guaranteed value); a program that wants defined elements
+; calls zero-array explicitly and pays the O(n) loop only then:
+;   'flags array 8191 Byte
+;   zero-array flags
+; Overloads cover the scalar element types and String
+; (empty string). There is no generic array-of-struct or
+; nested-array overload, for the same reason as drop: a
+; parameter type cannot say "array of anything", and
+; zero-filling a record field by field needs the concrete
+; struct type; write that loop at the call site, or create
+; each element with new, which zero-fills missing fields.
+; Unused, the definitions cost nothing in code size
+; (dead-code elimination drops unreached functions).
+'zero-array :['arr array Number 'n arr # 'i 0 while i < n [change arr i 0 inc i]]
+'zero-array :['arr array Byte 'n arr # 'i 0 while i < n [change arr i 0 !< inc i]]
+'zero-array :['arr array Bool 'n arr # 'i 0 while i < n [change arr i false inc i]]
+'zero-array :['arr array Long 'n arr # 'i 0 while i < n [change arr i 0 !l inc i]]
+'zero-array :['arr array SByte 'n arr # 'i 0 while i < n [change arr i 0 !sb inc i]]
+'zero-array :['arr array SNumber 'n arr # 'i 0 while i < n [change arr i 0 !sn inc i]]
+'zero-array :['arr array SLong 'n arr # 'i 0 while i < n [change arr i 0 !sl inc i]]
+'zero-array :['arr array 2Long 'n arr # 'i 0 while i < n [change arr i 0 !2l inc i]]
+'zero-array :['arr array S2Long 'n arr # 'i 0 while i < n [change arr i 0 !s2l inc i]]
+'zero-array :['arr array String 'n arr # 'i 0 while i < n [change arr i "" inc i]]
+
+; FORVAL: foreach without the index binder. The body is quoted,
+; like loop, because the macro splices it into the expansion:
+;   forval arr 'v' '[print v]
+; expands to
+;   foreach arr '_' 'v' [print v]
+; v is defined by the foreach, scoped to the body, and is a copy
+; of each element (a character string for string iterables).
+; The iterable is a variable name (array or string): a Word
+; parameter binds the name itself, so the expansion refers to
+; the variable, not to its compile-time value. A string literal
+; cannot be distinguished from a string variable by signature,
+; so forval takes variables only; use foreach for literals.
+'forval :['arr Word any 'v Word any 'body array Word any
+  '[ [foreach {arr} '_' '{v}' [{body}] ]]
+]
+
+; BIT WORDS, Byte only: bit0? .. bit7? test a bit,
+; set-bit0 .. set-bit7, clear-bit0 .. clear-bit7 and
+; toggle-bit0 .. toggle-bit7 update a Byte variable
+; in place, like inc/dec. Macros over band/bor/bxor
+; with a literal mask, so the generated code is the
+; hand-written AND/ORA/EOR immediate, no call and no
+; extra instruction. Number and Long are deliberately
+; not accepted: a bit word on a wider value would
+; hide which byte is meant, so the signature error
+; names the Byte parameter; write band/bor/bxor with
+; an explicit mask there, or cast with !< to say the
+; low byte is the one intended.
+'bit0? :['x array Word Byte '[ [{x} band 1] > 0 !< ] ]
+'bit1? :['x array Word Byte '[ [{x} band 2] > 0 !< ] ]
+'bit2? :['x array Word Byte '[ [{x} band 4] > 0 !< ] ]
+'bit3? :['x array Word Byte '[ [{x} band 8] > 0 !< ] ]
+'bit4? :['x array Word Byte '[ [{x} band 16] > 0 !< ] ]
+'bit5? :['x array Word Byte '[ [{x} band 32] > 0 !< ] ]
+'bit6? :['x array Word Byte '[ [{x} band 64] > 0 !< ] ]
+'bit7? :['x array Word Byte '[ [{x} band 128] > 0 !< ] ]
+'set-bit0 :['v array Word Byte '[ {v}: {v} bor 1 ] ]
+'set-bit1 :['v array Word Byte '[ {v}: {v} bor 2 ] ]
+'set-bit2 :['v array Word Byte '[ {v}: {v} bor 4 ] ]
+'set-bit3 :['v array Word Byte '[ {v}: {v} bor 8 ] ]
+'set-bit4 :['v array Word Byte '[ {v}: {v} bor 16 ] ]
+'set-bit5 :['v array Word Byte '[ {v}: {v} bor 32 ] ]
+'set-bit6 :['v array Word Byte '[ {v}: {v} bor 64 ] ]
+'set-bit7 :['v array Word Byte '[ {v}: {v} bor 128 ] ]
+'clear-bit0 :['v array Word Byte '[ {v}: {v} band 254 ] ]
+'clear-bit1 :['v array Word Byte '[ {v}: {v} band 253 ] ]
+'clear-bit2 :['v array Word Byte '[ {v}: {v} band 251 ] ]
+'clear-bit3 :['v array Word Byte '[ {v}: {v} band 247 ] ]
+'clear-bit4 :['v array Word Byte '[ {v}: {v} band 239 ] ]
+'clear-bit5 :['v array Word Byte '[ {v}: {v} band 223 ] ]
+'clear-bit6 :['v array Word Byte '[ {v}: {v} band 191 ] ]
+'clear-bit7 :['v array Word Byte '[ {v}: {v} band 127 ] ]
+'toggle-bit0 :['v array Word Byte '[ {v}: {v} bxor 1 ] ]
+'toggle-bit1 :['v array Word Byte '[ {v}: {v} bxor 2 ] ]
+'toggle-bit2 :['v array Word Byte '[ {v}: {v} bxor 4 ] ]
+'toggle-bit3 :['v array Word Byte '[ {v}: {v} bxor 8 ] ]
+'toggle-bit4 :['v array Word Byte '[ {v}: {v} bxor 16 ] ]
+'toggle-bit5 :['v array Word Byte '[ {v}: {v} bxor 32 ] ]
+'toggle-bit6 :['v array Word Byte '[ {v}: {v} bxor 64 ] ]
+'toggle-bit7 :['v array Word Byte '[ {v}: {v} bxor 128 ] ]

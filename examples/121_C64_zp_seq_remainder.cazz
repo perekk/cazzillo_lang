@@ -1,0 +1,78 @@
+; Zero-page register backend: the remainder loop of a counted
+; form keeps the sequential element pointer, advancing it by
+; one element per iteration, instead of falling back to the
+; plain indexed form. The entry positions the pointer even
+; when the bound is below the unroll factor and no group runs.
+; Sequential poke pointers keep their plain form in the
+; remainder. Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/121_C64_zp_seq_remainder.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab array 12 Number
+'i 0
+'j 0 !<
+'limit 0 !<
+'n 0
+'sum 0
+'ptr 0
+
+while i < 12 [
+  change tab i [i + 1] * 10
+  inc i
+]
+
+; variable byte bound below the factor: remainder only
+limit: 3 !<
+j: 0 !<
+sum: 0
+while j < limit [
+  sum: sum + [tab at j] + [tab at [j + 1]]
+  inc j
+]
+print sum
+print j
+
+; variable byte bound with group plus remainder
+limit: 7 !<
+j: 0 !<
+sum: 0
+while j < limit [
+  sum: sum + [tab at j] + [tab at [j + 1]]
+  inc j
+]
+print sum
+print j
+
+; variable number bound below the factor: remainder only
+n: 3
+i: 0
+sum: 0
+while i < n [
+  sum: sum + [tab at i] + [tab at [i + 1]]
+  inc i
+]
+print sum
+print i
+
+; variable number bound, nonzero start, group plus remainder
+n: 9
+i: 5
+sum: 0
+while i < n [
+  sum: sum + [tab at i] + [tab at [i + 1]]
+  inc i
+]
+print sum
+print i
+
+; sequential poke pointer: group plus plain remainder
+ptr: 49152
+j: 0 !<
+while j < [6 !<] [
+  poke ptr j
+  inc ptr
+  inc j
+]
+print peek 49152
+print peek 49157

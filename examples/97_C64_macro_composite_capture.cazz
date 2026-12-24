@@ -1,0 +1,51 @@
+; Composite-T and struct-T macro capture, plus a macro that
+; generates another macro. No new syntax: array Word T reads
+; "code of an expression returning T", with T itself composite
+; (array Number) or a user struct (Point). The captured
+; expression is typechecked in the caller context and spliced
+; bracketed, [{e}], as with scalar T.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/97_C64_macro_composite_capture.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/97_C64_macro_composite_capture.cazz --zp-registers
+
+include "lib/core.cazz"
+
+; composite T: capture an expression returning array Number
+'first2 :['e array Word array Number '[ [{e}] at 0 ]]
+'arr array [10 20 30]
+print first2 arr
+
+; expression operand, not only a variable: a function call
+; returning an array is captured whole and evaluated once
+'buf array [0 0 0]
+'mkarr :['n Number change buf 0 n change buf 1 n + 1 buf]
+print first2 mkarr 40
+print buf at 1
+
+; struct T: capture an expression returning a Point
+struct Point [ 'x Number 'y Number ]
+'getx :['e array Word Point '[ [{e}] -> x ]]
+'p new Point [ 'x 3 'y 4 ]
+print getx p
+
+; struct-returning function call as captured expression
+'mkpoint :['n Number 'q new Point [ 'x n 'y n + 1 ] q]
+print getx mkpoint 7
+
+; macro generating a macro: def-twice takes a name and expands
+; to the definition of a new macro with that name. The generated
+; macro itself uses typed capture, so twice2 x + 4 captures the
+; whole x + 4 expression. The generated definition is built as
+; a string and converted back to words with !word; the name is
+; passed quoted on both sides, 'twice2', like def/define in std.
+'def-twice :['name Word any
+  [ "'" . [name !str] . " :['e array Word Number '[ [{e}] + [{e}] ]]" ] !word
+]
+def-twice 'twice2'
+print twice2 21
+'x 3
+print twice2 x + 4
+
+; a second generated macro with a different name, from the
+; same generator: each expansion defines its own macro
+def-twice 'double-it'
+print double-it x * 2

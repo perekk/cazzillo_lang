@@ -1,0 +1,47 @@
+; Generic multiplication and division in the register path:
+; both operands variable, computed inline by shift/add and
+; shift/subtract in virtual registers, the same unsigned
+; algorithms as the classic MUL16 and DIV16WITHMOD routines but
+; with no data stack traffic. Multiplication keeps the low 16
+; bits. Division by zero matches the classic routine: quotient
+; 65535, remainder the dividend. A constant operand still takes
+; the cheaper shift/add chain, and a power-of-two divisor still
+; takes the shift/mask path. Output is identical with and
+; without --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/88_C64_zp_multdiv.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/88_C64_zp_multdiv.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+'a 1234
+'b 567
+print a * b
+print a / b
+print a % b
+print b * a
+print 65535 / a
+print 65535 % a
+
+; division by zero, classic semantics
+'z 0
+print a / z
+print a % z
+print a * z
+
+; byte operands: product is a number, quotient and
+; remainder stay byte
+'x 200 !<
+'y 3 !<
+print x * y
+print x / y !n
+print x % y !n
+
+; nested in larger register expressions
+print a * b + a / b
+print [a + b] * [a - b]
+
+; wrap modulo 65536, and a non-power-of-two constant divisor
+'big 40000
+print big * big
+print big / 7
+print big % 7

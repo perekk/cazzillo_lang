@@ -1,0 +1,159 @@
+; Dual-cursor foreach in the zp register path: a second array
+; accessed at the index binder gets its own cursor advancing
+; in lockstep with the source, the index binder is eliminated
+; when only those accesses mention it, and a streaming byte
+; body takes the page form. Covers page boundaries, a partial
+; page, same-array identity, an alias destination, the v
+; snapshot when an earlier change writes the source, several
+; destinations, index/value used elsewhere, an if body,
+; number elements and a nested inner dual loop. The shapes
+; that must not transform are in example 134. Same output
+; classic and --zp-registers.
+include "lib/c64.cazz"
+
+'a array 300 Byte
+'b array 300 Byte
+'c array 300 Byte
+'e array 200 Byte
+'f array 200 Byte
+'i 0
+'sum 0
+'acc 0
+
+i: 0
+while i < 300 [
+    change a i [[i * 5] + 2] !<
+    change b i 0 !<
+    change c i 0 !<
+    inc i
+]
+; page streaming copy: one full page and a partial
+foreach a 'idx' 'v' [
+    change b idx v
+]
+prin b at 0
+prin " "
+prin b at 255
+prin " "
+prin b at 256
+prin " "
+print b at 299
+
+i: 0
+while i < 200 [
+    change e i [[i * 7] + 3] !<
+    change f i 0 !<
+    inc i
+]
+; partial page copy, same-array identity, alias destination
+foreach e 'idx' 'v' [
+    change f idx v
+]
+foreach e 'idx' 'v' [
+    change e idx v
+]
+'g e
+foreach e 'idx' 'v' [
+    change g idx v
+]
+prin f at 0
+prin " "
+prin f at 199
+prin " "
+prin e at 17
+prin " "
+print g at 18
+
+; v is a snapshot: zeroing the source element first does not
+; change the value copied
+'h byte-array '[10 20 30 40]
+'k array 4 Byte
+foreach h 'idx' 'v' [
+    change h idx 0 !<
+    change k idx v
+]
+prin k at 0
+prin " "
+prin k at 3
+prin " "
+print h at 2
+
+; two destinations in one streaming body
+foreach e 'idx' 'v' [
+    change f idx v
+    change c idx v
+]
+prin f at 199
+prin " "
+print c at 199
+
+'p byte-array '[5 6 7 8]
+'q array 4 Byte
+; index used elsewhere: maintained, access still dual
+sum: 0
+foreach p 'idx' 'v' [
+    change q idx v
+    sum: sum + idx
+]
+prin sum
+prin " "
+prin q at 2
+prin " "
+; value in an expression
+foreach p 'idx' 'v' [
+    change q idx [[v + 1] !<]
+]
+prin q at 0
+prin " "
+prin q at 3
+prin " "
+; reading the second array at the index
+sum: 0
+foreach p 'idx' 'v' [
+    sum: sum + [[q at idx] !n]
+]
+print sum
+
+; conditional copy
+'r array 4 Byte
+change r 0 0 !<
+foreach p 'idx' 'v' [
+    if v > [6 !<] [change r idx v]
+]
+prin r at 0
+prin " "
+prin r at 2
+prin " "
+print r at 3
+
+; number elements across pages
+'nums array 300 Number
+'nums2 array 300 Number
+i: 0
+while i < 300 [
+    change nums i [i * 3] + 1000
+    change nums2 i 0
+    inc i
+]
+foreach nums 'idx' 'v' [
+    change nums2 idx v
+]
+prin nums2 at 0
+prin " "
+prin nums2 at 255
+prin " "
+print nums2 at 299
+
+; nested foreach: the inner loop takes the dual form
+'outer byte-array '[1 2]
+'s array 4 Byte
+acc: 0
+foreach outer '_' 'x' [
+    foreach p 'idx' 'v' [
+        change s idx v
+    ]
+    acc: acc + [x !n]
+]
+prin acc
+prin " "
+print s at 3

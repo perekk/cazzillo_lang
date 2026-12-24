@@ -1,7 +1,5 @@
-'poke :[
+'poke :[ 'addr Number 'val Byte
     '[ asm [
-        "; ins: number byte" 
-        "; out:" 
         "JSR POP16"
         "LDY STACKACCESS"
         "JSR POP16"
@@ -11,10 +9,8 @@
     ]]
 ]
 
-'peek :[
-    '[ asm [
-        "; ins: number" 
-        "; out: byte" 
+'peek :[ 'addr Number
+    '[ asm Byte [
         "JSR POP16"
         "LDY #0"
         "LDA (STACKACCESS),Y"

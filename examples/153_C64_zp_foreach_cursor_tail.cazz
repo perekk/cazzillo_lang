@@ -1,0 +1,105 @@
+; Foreach zp cursor loop with the cursor < end test moved
+; to the tail: when the segment from the body label to the
+; tail test provably fits the 6502 branch range (upper bound
+; at most 114 bytes, the test itself being 14), the tail
+; branches straight back to the body and the JMP start on
+; every iteration disappears. Larger segments keep the head
+; test plus JMP start form. The entry test still runs once,
+; so zero iterations behave exactly as before. Covers a
+; small body (direct), a large body (trampoline), an empty
+; iterable, number elements, an index binder in use and a
+; dual-cursor copy. Same output classic and --zp-registers;
+; which form each loop takes is visible in the zp listing
+; comments.
+include "lib/c64.cazz"
+
+'a array 200 Byte
+'b array 200 Byte
+'nums array 50 Number
+'cur a
+'cn nums
+'i 0
+'acc 0
+
+i: 0
+while i < 200 [
+    change a i [i % 251] !<
+    inc i
+]
+i: 0
+while i < 50 [
+    change nums i [i * 3]
+    inc i
+]
+
+; small body, unknown length through the alias: direct
+cur: a
+acc: 0
+foreach cur '_' 'v' [
+    acc: acc + [v !n]
+]
+print acc
+
+; index binder in use: sum of indices 0..199 = 19900
+acc: 0
+foreach cur 'i' 'v' [
+    acc: acc + i
+]
+print acc
+
+; dual cursor copy, index also accumulated so the page
+; streaming form does not take it
+acc: 0
+foreach cur 'i' 'v' [
+    change b i v
+    acc: acc + i
+]
+prin b at 0
+prin " "
+prin b at 199
+prin " "
+print acc
+
+; number elements through the alias
+cn: nums
+acc: 0
+foreach cn '_' 'v' [
+    acc: acc + v
+]
+print acc
+
+; large body past branch range: trampoline form, 200 * 20
+acc: 0
+foreach cur '_' 'v' [
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+]
+print acc
+
+; empty iterable: zero iterations
+'e array 0 Byte
+'ce e
+acc: 7
+foreach ce '_' 'v' [
+    acc: 0
+]
+print acc
+print "DONE"

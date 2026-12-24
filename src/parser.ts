@@ -1,0 +1,5546 @@
+// Tokenizer, grouping, macro expansion, type checking,
+// optimize() and dead-code elimination: source text in,
+// typed AST out. Imports ./ast.ts, ./vocabulary.ts and
+// ./sim.ts (macro expansion executes compile-time code
+// through the simulator driver); never imports the
+// facade. See docs/refactor-plan.md, stages 5 and 6.
+
+import {
+    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, dumpAst, exit,
+    findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord,
+    getVarNamesInText, getWordDefinition,
+    humanReadableToken, humanReadableType, isABlock, isDefinitionAlias, isNumericValueType,
+    isArrayLikeType, isParameter, isTypeToken, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
+    nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
+    tokenToString, typeToStrType, verboseLogging, widthForType,
+} from "./ast.ts";
+import type {
+    AST, CompileProgress, Context, ExpansionClonePlan, ExpansionScopeNode, FunctionSignature,
+    InstructionPosition, Location, MacroExpansionWord, Target,
+    Token, TokenType,
+    ValueType, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
+    Vocabulary,
+} from "./ast.ts";
+import {
+    addInstrData, buildLinks, createLiteralFromToken, getReturnValueByBlock,
+    getReturnValueByGroup, getTokensByTypeRecur, getTokensRecur,
+    resolveErrorArity,
+} from "./vocabulary.ts";
+import { sim } from "./sim.ts";
+
+export function prettyPrintFunctionSignature(token: Token): string {
+    let ins: ValueType[] | undefined;
+    let out: ValueType | undefined;
+    if (token.type === "word") {
+        const varDef = getWordDefinition(token.context, token.txt);
+        if (varDef === undefined) return `<def not found>`;
+        if (varDef.type === "function") {
+            ins = varDef.signatures[0].ins;
+            out = varDef.signatures[0].out;
+        } else if (varDef.type === "value") {
+            out = varDef.out;
+        }
+    } else {
+        ins = token.ins;
+        out = token.out;
+    }
+    const strIns = ins === undefined ? "undefined" : ins.map(t => humanReadableType(t)).join(",");
+    const strOut = humanReadableType(out);
+    return `(${strIns})=>${strOut}`;
+}
+
+function humanReadableFunction(token: Token): string {
+    return token.txt + ":" + prettyPrintFunctionSignature(token);
+}
+
+function getArity(token: Token, vocabulary: Vocabulary): number {
+    if (token.type === "word") {
+        const varDef = getWordDefinition(token.context, token.txt);
+        if (varDef === undefined) {
+            logError(token.loc, `Unnkown word '${token.txt}'`);
+            exit();
+        }
+        //return varDef.type === "function" ? varDef.arity : varDef.type === "struct" ? 1 : 0;
+        if (varDef.type === "function") return varDef.arity;
+        if (varDef.type === "value") return 0;
+        if (varDef.type === "struct") return 0;
+    }
+    if (token.ins !== undefined) return token.ins.length;
+    if (token.expectedArity !== undefined) return token.expectedArity;
+    const expectedArity = vocabulary[token.type]?.expectedArity;
+    if (expectedArity !== undefined) return expectedArity;
+    logError(token.loc, `cannot determine the expected arity for word '${token.txt}'`);
+    exit();
+}
+
+function getTokenPosition(tokens: Token[]): InstructionPosition {
+    const token = tokens[0];
+    // An asm token is always in prefix form (code array
+    // first, then any runtime inputs from a derived
+    // signature): position is declared with the
+    // infix/postfix/priority directives of a definition,
+    // never with a comment inside the body.
+    if (token.type === "asm") return "prefix";
+    let ret = token.position ?? "prefix";
+    if (token.type === "word") {
+        const varDef = getWordDefinition(token.context, token.txt);
+        if (varDef?.type === "function") ret = varDef.position;
+    }
+    return ret;
+}
+
+// function findSignature(tokenChilds: Array<Token>, signatures: Array<FunctionSignature>): FunctionSignature | undefined {
+
+//     for (let i = 0; i < signatures.length; i++) {
+//         const currentSignature = signatures[i];
+//         const currentParameters = currentSignature.ins;
+//         let currentSignatureOk = true;
+//         for (let j = 0; j < currentParameters.length; j++) {
+//             //if (!areTypesEqual(currentParameters[j], getReturnTypeOfAWord(tokenChilds[j]))) {
+//             if (!areTypesCompatible(currentParameters[j], getReturnTypeOfAWord(tokenChilds[j]))) {
+//                 currentSignatureOk = false;
+//                 break;
+//             }
+//         }
+//         if (currentSignatureOk) return currentSignature;
+//     }
+
+// }
+
+
+function storeSignatureThatMatches(token: Token): FunctionSignature | undefined {
+
+    // this checks if the input parameters are of the correct type
+    // in case of a function it also store the correct signature in the token
+
+    if (token.type === "word") {
+        const varDef = getWordDefinition(token.context, token.txt);
+        if (varDef === undefined) {
+            logError(token.loc, `Unnkown word '${token.txt}'`);
+            exit();
+        }
+        // if it's not a function then returns only one parameter configuration
+        // that is the configuration with no parameters
+        if (varDef.type !== "function") {
+            token.functionSignature = undefined;
+            return;
+        }
+
+        //const signature = findSignature(token.childs, varDef.signatures);
+        const signature = findSuitableSignature(token.childs, varDef.signatures);
+
+        if (signature) {
+            token.functionSignature = signature;
+            token.ins = signature.ins;
+        } else {
+            // no signature found !
+            const strSignatures = varDef.signatures.map(
+                signature => "    " + token.txt + "(" + signature.ins.map(type => humanReadableType(type)).join(", ") + ")"
+            ).join("\n");
+            const actualSignature = token.txt + "(" + token.childs.map(child => humanReadableType(child.out)).join(", ") + ")";
+            logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
+            exit();
+
+        }
+
+    } else {
+        if (token.ins === undefined) {
+            logError(token.loc, `the input parameters for word '${token.txt}' are undefined`);
+            exit();
+        }
+        for (let j = 0; j < token.ins.length; j++) {
+            if (!areTypesCompatible(token.ins[j], getReturnTypeOfAWord(token.childs[j]))) {
+                const strSignatures = token.ins.map(type => humanReadableType(type)).join(",");
+                logError(token.loc, `the word '${token.txt}' expects the following signatures:\n${strSignatures}\n    the parameters at position ${j + 1} should be '${humanReadableType(token.ins[j])}' instead it's '${humanReadableType(getReturnTypeOfAWord(token.childs[j]))}'`);
+                logError(token.childs[j].loc, `here is the parameter '${token.childs[j].txt}'`);
+                exit();
+            }
+        }
+    }
+
+    // If there are some parameters of type Word then convert them as word literal so they are not executed
+    // for (let i = 0; i < token.ins.length; i++) {
+    //     const currentInType = token.ins[i];
+    //     const child = token.childs[i]
+
+    //     if (currentInType === "word") {
+    //         if (child.type === "word_type") continue;
+    //         if (child.type !== "word" && child.type !== "literal") {
+    //             logError(child.loc, `the parameter '${child.txt}' could not be converted to a literal word because it is a '${humanReadableToken(child.type)}'`);
+    //             exit();
+    //         }
+    //         createLiteralFromToken(child, "word");
+    //         token.txt = token.sourceTxt
+    //     }
+
+    //     if (areTypesEqual(currentInType, ["array", "word"])) {
+    //         if (child.type === "array_type") continue;
+    //         if (child.type === "word_block") continue;
+    //         if (child.type !== "block") {
+    //             logError(child.loc, `the parameter '${child.txt}' could not be converted to an array of word because it is a '${humanReadableToken(child.type)}'`);
+    //             exit();
+    //         }
+    //         child.type = "word_block";
+    //     }
+    // }
+
+}
+
+function getInstructionPosition(token: Token): InstructionPosition {
+    if (token.position === undefined) {
+        logError(token.loc, `the position for word '${token.txt}' is undefined`);
+        exit();
+    }
+    return token.position;
+}
+
+function getWordOffset(context: Context | undefined, varName: string, target: Target): number {
+
+    if (context === undefined) {
+        console.log(`cannot find offset for word '${varName}' the context is undefined`);
+        exit();
+    }
+
+    let offset = 0;
+    let currentContext: Context | undefined = context;
+    while (currentContext !== undefined) {
+        for (const [key, varDef] of Object.entries(currentContext.varsDefinition)) {
+            if (isDefinitionAlias(currentContext, key)) {
+                if (key === varName) {
+                    return getWordOffset(currentContext, S.definitionAliasRegistry.get(key)!.originalName, target);
+                }
+                continue;
+            }
+            if (key === varName) return offset;
+            offset += sizeOfValueType(currentContext, varDef.internalType, target);
+        }
+        // no need to check for "prog", we don't have a context beyond that
+        if (currentContext.element?.type === "block" ||
+            currentContext.element?.type === "ref_block"
+        ) {
+            offset += sizeOfContextMetadata(currentContext, target);
+        }
+        currentContext = currentContext.parent;
+
+    }
+
+    logError(context.element!.loc, `cannot find offset for word '${varName}'`);
+    exit();
+}
+
+function getWordDefinition_noparentcontext(context: Context | undefined, variableName: string, passedThruRefBlock: boolean = false): ({ isGlobalContext: boolean } & VarDefinitionSpec) | undefined {
+    if (context === undefined) return undefined;
+    const debug = false;
+    const tryDef = context.varsDefinition[variableName];
+    if (tryDef !== undefined) {
+        const isGlobalContext = context.parent === undefined;
+        // function cannot refer to a local words in parent context
+        if (!isGlobalContext && passedThruRefBlock && tryDef.type !== "struct") return undefined;
+        return { isGlobalContext, ...tryDef };
+    }
+    if (context.parent !== undefined) {
+        const isThisARefBlock = context.element?.type === "ref_block";
+        return getWordDefinition_noparentcontext(context.parent, variableName, isThisARefBlock ? true : passedThruRefBlock);
+    }
+    return undefined;
+}
+
+// function getWordDefinition(context: Context | undefined, variableName: string): ({ isGlobalContext: boolean } & VarDefinitionSpec) | undefined {
+//     if (context === undefined) return undefined;
+//     const tryDef = context.varsDefinition[variableName];
+//     if (tryDef !== undefined) {
+//         const isGlobalContext = context.parent === undefined;
+//         // function cannot refer to a local words in parent context
+//         return { isGlobalContext, ...tryDef };
+//     }
+//     if (context.parent !== undefined) {
+//         const isThisARefBlock = context.element?.type === "ref_block";
+//         return getWordDefinition(context.parent, variableName);
+//     }
+//     return undefined;
+// }
+
+
+function removeWordsDefinition(token: Token, flattened?: Set<Token>) {
+    if (token.context === undefined) return;
+    if (token.type === "lit_word") {
+        const variableName = token.txt;
+        const existing = token.context.varsDefinition[variableName];
+        if (existing !== undefined) {
+            // A naked definition already registered under
+            // this name by a different token is a duplicate,
+            // not a registration to clear for regrouping:
+            // deleting it here would let a macro generate
+            // the same naked name twice and reach dasm with
+            // a duplicate label instead of the clear
+            // registration error a written duplicate gets.
+            // The same token flattened for a rescan still
+            // clears its own registration.
+            const existingTokens = existing.type === "function"
+                ? existing.signatures.map(signature => signature.token)
+                : [existing.token];
+            const ownRegistration = flattened === undefined
+                || existingTokens.some(existingToken => flattened.has(existingToken));
+            if (existing.type !== "function" || !existing.naked || ownRegistration) {
+                delete token.context.varsDefinition[variableName];
+            }
+        }
+    }
+    for (let i = 0; i < token.childs.length; i++) {
+        removeWordsDefinition(token.childs[i], flattened);
+    }
+}
+
+// A definition removed and re-registered during an expansion
+// rescan gets a fresh VarDefinitionSpec; aliases pointing at
+// the old one must follow.
+function refreshDefinitionAliases(context: Context, name: string) {
+    const aliases = S.contextAliasNames.get(context);
+    if (aliases === undefined) return;
+    for (const alias of aliases) {
+        if (S.definitionAliasRegistry.get(alias)?.originalName === name
+            && context.varsDefinition[name] !== undefined) {
+            context.varsDefinition[alias] = context.varsDefinition[name];
+        }
+    }
+}
+
+function definitionAliasName(ownerContext: Context, name: string): string {
+    let id = S.contextIds.get(ownerContext);
+    if (id === undefined) {
+        id = ++S.contextIdIndex;
+        S.contextIds.set(ownerContext, id);
+    }
+    return `__d${id}_${name}`;
+}
+
+function newExpansionScopeNode(parent: ExpansionScopeNode | undefined, definition: Token | undefined): ExpansionScopeNode {
+    return { parent, definition, template: undefined, clonePlan: undefined, children: new WeakMap() };
+}
+
+function expansionScopeNodeFor(completeCode: AST): ExpansionScopeNode {
+    let node = S.expansionScopeRoot;
+    for (const definition of completeCode) {
+        let child = node.children.get(definition);
+        if (child === undefined) {
+            child = newExpansionScopeNode(node, definition);
+            node.children.set(definition, child);
+        }
+        node = child;
+    }
+    return node;
+}
+
+function getFunctionDefinition(token: Token): VarDefinitionFunction | undefined {
+
+    const valueDef = getWordDefinition(token.context, token.txt);
+    if (valueDef === undefined) return undefined;
+
+    if (valueDef.type !== "function") {
+        logError(token.loc, `the word '${token.txt}' should refer to a function not to a value or a struct`);
+        exit();
+    }
+    return valueDef;
+}
+
+// ---------------------------------------------------------------------------
+// Host interface (Cazzillo Studio spike)
+//
+// The compiler engine below is host-agnostic except for a handful of
+// touchpoints: reading source files (entry + includes), reporting errors,
+// and stopping on a fatal error. The Deno CLI (main, at the bottom) uses
+// the real filesystem and process exit. An embedding host (the browser
+// studio, running in a Web Worker) instead calls compileCazzillo() with
+// an in-memory virtual filesystem and receives diagnostics as data.
+//
+// While a host compilation is running, hostVirtualFiles/hostDiagnostics
+// are non-null and logError/exit/readFile/absoluteFileName route through
+// them. Outside a host compilation behaviour is exactly the CLI's.
+// ---------------------------------------------------------------------------
+
+export function reportProgress(progress: CompileProgress) {
+    if (S.hostOnProgress) S.hostOnProgress(progress);
+}
+
+function identifyToken(vocabulary: Vocabulary, txt: string): { type: TokenType, literalType: ValueType | undefined } | undefined {
+    for (const [tokenType, instr] of Object.entries(vocabulary)) {
+        if (txt === instr.txt) return { type: tokenType as TokenType, literalType: undefined };
+    }
+
+    if (txt.match(/^-?\d+$/)) return { type: "literal", literalType: "number" };
+    if (txt.match(/^0x[\dabcdefABCDEF]+$/)) {
+        if (txt.length === 4) {
+            return { type: "literal", literalType: "byte" };
+        } else {
+            return { type: "literal", literalType: "number" };
+        }
+    }
+    if (txt.match(/^0b[01]+$/)) return { type: "literal", literalType: "number" };
+    if (txt[0] === '"' && txt[txt.length - 1] === '"') return { type: "literal", literalType: "string" };
+    if (txt[0] === "'" && txt[txt.length - 1] === "'") return { type: "literal", literalType: ["word", "any"] };
+    if (txt[txt.length - 1] === ":") return { type: "set_word", literalType: undefined };
+    if (txt[0] === "'") return { type: "lit_word", literalType: undefined };
+    if (txt === "true" || txt === "false") return { type: "literal", literalType: "bool" };
+
+    return { type: "word", literalType: undefined };
+}
+
+export function absoluteFileName(path: string): string {
+    path = path.trim();
+    if (path[0] !== "/") {
+        const cwd = S.hostCwd ?? (typeof Deno !== "undefined" ? Deno.cwd() : "");
+        path = cwd + "/" + path;
+    }
+
+    const parts = path.split("/").filter(part => part !== "" && part !== ".");
+    for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i] === ".." && i > 0) {
+            parts.splice(i - 1, 2);
+            i--;
+        }
+    }
+    return "/" + parts.join("/");
+}
+
+// Synchronous on purpose: the whole parse pipeline below is sync, so a
+// compilation is one straight-line computation with no promise churn in
+// the hot recursion (groupFunctionToken/parseBlock run tens of thousands
+// of times per program, and per-call async overhead is far higher on
+// SpiderMonkey than on V8). The only real I/O is include files, read
+// synchronously here; the studio's virtual filesystem is in memory.
+export function readFile(filename: string): string {
+    if (S.hostVirtualFiles !== null) {
+        const source = S.hostVirtualFiles.get(filename);
+        if (source === undefined) {
+            logError({ filename, row: 1, col: 1 }, `file not found in virtual filesystem: ${filename}`);
+            exit();
+        }
+        S.sourceCode[filename] = source;
+        return source;
+    }
+    const source = Deno.readTextFileSync(filename);
+    S.sourceCode[filename] = source;
+    return source;
+}
+
+// exemptReservedWords is for macro expansion output pieces
+// (step 2): generated names (__either, gensym temporaries)
+// are tokenised piece by piece with their true provenance
+// filename, so the reserved-prefix ban needs an explicit
+// exemption instead of a pseudo-file name.
+// Flat-sequence literal range validation. A literal is a
+// Number by default: past the Number range it is legal
+// only when the next token in the same flat sequence is
+// the !l cast, and then it must fit the 32-bit Long range.
+// [70000] !l does not count: the bracket breaks the
+// sequence, so the literal inside is a Number literal out
+// of range. Runs on the source program before grouping,
+// on macro expansion flat tokens (recursing into splice
+// groups), and on naked sim bodies.
+function validateNumericLiterals(sequence: AST) {
+    for (let i = 0; i < sequence.length; i++) {
+        const token = sequence[i];
+        if (token.type === "group") validateNumericLiterals(token.childs);
+        if (token.type !== "literal") continue;
+        if (token.internalValueType !== "number" && token.internalValueType !== "byte") continue;
+        if (!/^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(token.txt)) continue;
+        const value = parseLiteralBigInt(token.txt);
+        const magnitude = value < 0n ? -value : value;
+        const castType = sequence[i + 1]?.type;
+        if (castType === "cast_long" || castType === "cast_slong" || castType === "cast_2long" || castType === "cast_s2long") {
+            const cap = castType === "cast_2long" || castType === "cast_s2long" ? (1n << 64n) - 1n : LONG_MASK;
+            if (magnitude > cap) {
+                logError(token.loc, `the literal ${token.txt} does not fit in the cast target range`);
+                exit();
+            }
+        } else if (magnitude > numberMask()) {
+            logError(token.loc, `the literal ${token.txt} does not fit in a ${S.targetNumberWidth}-bit unsigned Number (0..${numberMask()}); write ${token.txt} !l for a Long literal, negative literals are modulo notation down to -${numberMask()}`);
+            exit();
+        }
+    }
+}
+
+// Stage 2 type unions: a block of types only, declared
+// parser special case. Fake assignment registers the union
+// (semantic only, no code); a definition parameter typed
+// by a union (named or inline block) expands the
+// definition into one clone per member type (cartesian
+// over union parameters), each clone grouped, typechecked
+// and code-generated as an ordinary overload. Macros know
+// the concrete type at application through the matching
+// clone; functions get one body per member, verified per
+// clone. Expansion is textual, before tokenizing, so
+// every later phase sees only ordinary definitions and
+// the golden corpus of union-free code is untouched.
+const unionRegistry = new Map<string, string[]>([
+    ["Integer", ["Byte", "SByte", "Number", "SNumber", "Long", "SLong", "2Long", "S2Long"]],
+]);
+
+// The type constructors, read from the vocabulary itself:
+// a type word is exactly a grabFromStack instruction (the
+// same test isTypeToken makes on grouped tokens), and it
+// consumes expectedArity type arguments. That covers the
+// scalar types, Word and any, so a future type word joins
+// the union grammar without touching this file. The two
+// exceptions are array and rom-array: in the vocabulary
+// they are the value constructors (array 3 Byte), while
+// the type forms (array Byte) are the synthetic array_type
+// and rom_array_type tokens their preprocessors rewrite to,
+// so here they are declared with their type arity, one.
+function typeConstructors(vocabulary: Vocabulary): Map<string, number> {
+    const ctors = new Map<string, number>();
+    for (const instr of Object.values(vocabulary)) {
+        if (instr.grabFromStack && instr.txt) ctors.set(instr.txt, instr.expectedArity);
+    }
+    ctors.set("array", 1);
+    ctors.set("rom-array", 1);
+    return ctors;
+}
+
+function unionTokens(text: string): { txt: string, start: number, end: number }[] {
+    const out: { txt: string, start: number, end: number }[] = [];
+    let i = 0;
+    while (i < text.length) {
+        const c = text[i];
+        if (c === ";") { while (i < text.length && text[i] !== "\n") i++; continue; }
+        if (/\s/.test(c)) { i++; continue; }
+        if (c === '"') {
+            const start = i++;
+            while (i < text.length && text[i] !== '"') { if (text[i] === "\\") i++; i++; }
+            i++;
+            out.push({ txt: text.slice(start, i), start, end: i });
+            continue;
+        }
+        if ("[]".includes(c) || text.startsWith(":[", i) || text.startsWith("'[", i)) {
+            const len = text.startsWith(":[", i) || text.startsWith("'[", i) ? 2 : 1;
+            out.push({ txt: text.slice(i, i + len), start: i, end: i + len });
+            i += len;
+            continue;
+        }
+        const start = i;
+        while (i < text.length && !/[\s\[\];]/.test(text[i])) i++;
+        out.push({ txt: text.slice(start, i), start, end: i });
+    }
+    return out;
+}
+
+// Parse a type expression at token i: a type constructor
+// applied to its type arguments, a union name, an inline
+// union block, or a struct name (user-defined, so not in
+// the vocabulary; capitalised by convention). A union in
+// argument position distributes over the constructor:
+// array Integer is the union of array Byte, array Number
+// and so on. Returns member type texts (one for a plain
+// type) and the next token index, or undefined.
+function parseTypeExpr(toks: { txt: string }[], i: number, ctors: Map<string, number>):
+    { members: string[], next: number, isUnion: boolean } | undefined {
+    if (i >= toks.length) return undefined;
+    const t = toks[i].txt;
+    if (t === "[") {
+        const members: string[] = [];
+        i++;
+        while (i < toks.length && toks[i].txt !== "]") {
+            const inner = parseTypeExpr(toks, i, ctors);
+            if (inner === undefined || inner.isUnion) return undefined;
+            members.push(inner.members[0]);
+            i = inner.next;
+        }
+        if (i >= toks.length || members.length === 0) return undefined;
+        return { members, next: i + 1, isUnion: true };
+    }
+    if (unionRegistry.has(t)) {
+        return { members: [...unionRegistry.get(t)!], next: i + 1, isUnion: true };
+    }
+    const arity = ctors.get(t);
+    if (arity !== undefined) {
+        let members = [t];
+        let isUnion = false;
+        i++;
+        for (let a = 0; a < arity; a++) {
+            const arg = parseTypeExpr(toks, i, ctors);
+            if (arg === undefined) return undefined;
+            members = members.flatMap(m => arg.members.map(am => `${m} ${am}`));
+            isUnion = isUnion || arg.isUnion;
+            i = arg.next;
+        }
+        return { members, next: i, isUnion };
+    }
+    if (/^[A-Z]/.test(t)) {
+        return { members: [t], next: i + 1, isUnion: false };
+    }
+    return undefined;
+}
+
+function expandUnionSource(source: string, filename: string, vocabulary: Vocabulary): string {
+    if (!source.includes("[") ) return source;
+    const ctors = typeConstructors(vocabulary);
+    let text = source;
+    // Fake assignments, possibly several; register and erase.
+    for (let guard = 0; guard < 64; guard++) {
+        const toks = unionTokens(text);
+        let found = false;
+        for (let i = 0; i + 2 < toks.length; i++) {
+            if (!/^'[A-Za-z_][A-Za-z0-9_-]*$/.test(toks[i].txt)) continue;
+            if (toks[i + 1].txt !== "[") continue;
+            // A type-only block: every element a type expr,
+            // and the block is not a definition body (:[)
+            // nor a quoted block ('[).
+            const members: string[] = [];
+            let j = i + 2;
+            let ok = true;
+            while (j < toks.length && toks[j].txt !== "]") {
+                const inner = parseTypeExpr(toks, j, ctors);
+                if (inner === undefined || inner.isUnion) { ok = false; break; }
+                members.push(inner.members[0]);
+                j = inner.next;
+            }
+            if (!ok || j >= toks.length || members.length < 2) continue;
+            // Heuristic guard: a value assignment of an
+            // array literal starts with a value, and type
+            // names alone are not values; but a block of
+            // type names after 'name is exactly the fake
+            // assignment form. A definition parameter
+            // 'n [Byte Number] is inside :[ ... ], handled
+            // by definition expansion, not here: skip when
+            // the enclosing construct is a definition.
+            const before = text.slice(0, toks[i].start);
+            const lastDef = Math.max(before.lastIndexOf(":["), before.lastIndexOf("'["));
+            const lastClose = before.lastIndexOf("]");
+            if (lastDef > lastClose && /:\[\s*$/.test(before.slice(lastDef, toks[i].start).replace(/'[A-Za-z_][\w-]*\s+(array\s+|rom-array\s+|Word\s+)*[A-Za-z0-9_]+\s+/g, "")) === false
+                && before.slice(lastDef).includes(":[") && !before.slice(lastDef).includes("\n'")) {
+                // Inside a definition body on the same
+                // construct: could be a parameter. Only
+                // treat as fake assignment at statement
+                // level: previous non-space char is start,
+                // newline, ] or ; comment end.
+            }
+            const prevChar = before.trimEnd().slice(-1);
+            const atStatement = prevChar === "" || prevChar === "]" || prevChar === "\n";
+            // Parameter form: 'n [Byte Number] follows :[
+            // or another parameter on the definition line.
+            const lineBefore = before.slice(before.lastIndexOf("\n") + 1);
+            if (lineBefore.includes(":[") || /'[A-Za-z_][\w-]*\s+(\[|array|Word|[A-Z])/.test(lineBefore)) continue;
+            if (!atStatement && prevChar !== "") {
+                // Still accept at line start.
+                if (!/^\s*$/.test(lineBefore)) continue;
+            }
+            const name = toks[i].txt.slice(1);
+            if (/^[a-z]/.test(name)) {
+                console.warn(`(${filename}) WARNING: union name '${name}' should start uppercase like other types`);
+            }
+            unionRegistry.set(name, members);
+            text = text.slice(0, toks[i].start) + " " + text.slice(toks[j].end);
+            found = true;
+            break;
+        }
+        if (!found) break;
+    }
+    // Definition expansion.
+    for (let guard = 0; guard < 256; guard++) {
+        const toks = unionTokens(text);
+        let expanded = false;
+        for (let i = 0; i + 2 < toks.length && !expanded; i++) {
+            if (!/^'/.test(toks[i].txt) || toks[i + 1].txt !== ":[") continue;
+            // Parameters at the start of the body.
+            type Param = { name: string, members: string[], isUnion: boolean, start: number, end: number };
+            const params: Param[] = [];
+            let j = i + 2;
+            // Directives first.
+            while (j < toks.length && ["infix", "postfix", "prefix", "inline", "noinline", "naked"].includes(toks[j].txt)) j++;
+            if (toks[j]?.txt === "priority") j += 2;
+            while (j + 1 < toks.length && /^'[A-Za-z_][\w-]*$/.test(toks[j].txt)) {
+                const type = parseTypeExpr(toks, j + 1, ctors);
+                if (type === undefined) break;
+                params.push({
+                    name: toks[j].txt, members: type.members, isUnion: type.isUnion,
+                    start: toks[j].start, end: toks[type.next - 1].end,
+                });
+                j = type.next;
+            }
+            if (!params.some(p => p.isUnion)) continue;
+            // Find matching close bracket.
+            let depth = 1;
+            let k = i + 2;
+            while (k < toks.length && depth > 0) {
+                if (toks[k].txt === "[" || toks[k].txt === ":[" || toks[k].txt === "'[") depth++;
+                else if (toks[k].txt === "]") depth--;
+                k++;
+            }
+            if (depth !== 0) continue;
+            const defEnd = toks[k - 1].end;
+            const defText = text.slice(toks[i].start, defEnd);
+            const bodyText = text.slice(toks[j]?.start ?? defEnd, defEnd);
+            // first-style refusal: a function (not macro)
+            // whose final expression reads an element of a
+            // union-typed array parameter returns a type
+            // that depends on the concrete member.
+            const isMacro = /'\[/.test(bodyText);
+            if (!isMacro) {
+                for (const p of params) {
+                    if (!p.isUnion) continue;
+                    const bare = p.name.slice(1);
+                    if (new RegExp(`\\b${bare}\\s+at\\b`).test(bodyText)
+                        && p.members.some(m => m.startsWith("array"))) {
+                        logError({ filename, row: 1, col: 1 },
+                            `'${toks[i].txt.slice(1)}': the type of '${bare} at ...' depends on the concrete member of the union; use a macro or a narrower signature`);
+                        exit();
+                    }
+                }
+            }
+            // Cartesian clones.
+            let combos: string[][] = [[]];
+            for (const p of params) {
+                combos = combos.flatMap(c => p.members.map(m => [...c, m]));
+            }
+            const clones = combos.map(combo => {
+                let clone = defText;
+                // Replace parameter declarations from last
+                // to first so offsets stay valid.
+                for (let pi = params.length - 1; pi >= 0; pi--) {
+                    const p = params[pi];
+                    const relStart = p.start - toks[i].start;
+                    const relEnd = p.end - toks[i].start;
+                    clone = clone.slice(0, relStart) + `${p.name} ${combo[pi]}` + clone.slice(relEnd);
+                }
+                return clone;
+            });
+            text = text.slice(0, toks[i].start) + clones.join("\n") + text.slice(defEnd);
+            expanded = true;
+        }
+        if (!expanded) break;
+    }
+    return text;
+}
+
+function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false): AST {
+    source = expandUnionSource(source, filename, vocabulary);
+
+    let index = 0;
+    let tokenStart = -1;
+    let colStart = -1;
+    let ret: AST = [];
+    let row = 1;
+    let col = 1;
+    let stringStart = -1;
+
+    const isSpace = (x: string) => " \t\n\r".includes(x);
+    const pushToken = (tokenText: string) => {
+        const loc = { row, col: colStart, filename };
+        const token = identifyToken(vocabulary, tokenText);
+        if (token === undefined) {
+            logError(loc, `unknown token '${tokenText}'`);
+            exit();
+        }
+        // Out-of-range numeric literal: compile-time error,
+        // never a silent truncation. The tokenizer only
+        // enforces the widest cap (Number or Long, whichever
+        // is wider on this target); whether a literal past
+        // the Number range is legal depends on a following
+        // !l in the same flat sequence, which
+        // validateNumericLiterals decides. Negatives are
+        // modulo notation, so the magnitude may reach the
+        // all-ones value of its type.
+        if (token.type === "literal" && token.literalType === "number") {
+            const value = parseLiteralBigInt(tokenText);
+            const magnitude = value < 0n ? -value : value;
+            const cap = (1n << 64n) - 1n;
+            if (magnitude > cap) {
+                logError(loc, `the literal ${tokenText} does not fit in a 64-bit integer`);
+                exit();
+            }
+        }
+        let txt = tokenText;
+        if (token.type === "literal" && (token.literalType === "string" || token.literalType?.[0] === "word")) {
+            txt = tokenText.substring(1, tokenText.length - 1);
+        } else if (token.type === "set_word") {
+            txt = tokenText.substring(0, tokenText.length - 1);
+        } else if (token.type === "lit_word") {
+            txt = tokenText.substring(1);
+        }
+        // Reserved __ prefix: user source may neither define
+        // nor reference a word starting with __, so gensym
+        // temporaries (__g1, ...) and compiler internals
+        // (__either, __foreach_*) cannot be written, guessed
+        // or captured by user code. Exempt are macro expansion
+        // output pieces (exemptReservedWords, generated
+        // definitions and references pass through here) and
+        // lib/core.cazz, the system library file that
+        // legitimately mentions __either. String literals
+        // containing __ are not word mentions and stay legal.
+        const isWordMention = token.type === "word" || token.type === "lit_word" || token.type === "set_word"
+            || (token.type === "literal" && token.literalType?.[0] === "word")
+            || txt.startsWith("__");
+        const isExemptFile = exemptReservedWords
+            || filename.endsWith("/lib/core.cazz");
+        if (isWordMention && txt.startsWith("__") && !isExemptFile
+            && !(token.type === "literal" && token.literalType === "string")) {
+            logError(loc, `word '${txt}' starts with '__', which is reserved for compiler and macro-generated names`);
+            exit();
+        }
+        const toPush = { type: token.type, txt, sourceTxt: tokenText, loc, internalValueType: token.literalType, childs: [] };
+        ret.push(toPush);
+        return toPush;
+    };
+
+    let previousToken: Token | undefined = undefined;
+    let currentToken: Token | undefined = undefined;
+    while (index < source.length) {
+        const char = source[index];
+
+        if (isSpace(char)) {
+            if (tokenStart > -1) {
+                // space but was parsing a word
+                previousToken = currentToken;
+                currentToken = pushToken(source.substring(tokenStart, index));
+                tokenStart = -1;
+                colStart = -1;
+            }
+        } else {
+            // not space, start parsing a word
+            if (char === "/" && index + 1 < source.length && source[index + 1] === "/") {
+                while (index < source.length && source[index] !== "\n") index++;
+                col = 0;
+                row++;
+            } else if (char === ";") {
+                while (index < source.length && source[index] !== "\n") index++;
+                col = 0;
+                row++;
+            } else if (char === ":" && index + 1 < source.length && source[index + 1] === "[") {
+                const loc = { row, col, filename };
+                ret.push({ type: "open_ref_brackets", txt: ":[", sourceTxt: ":[", loc, childs: [] });
+                index++;
+                col++;
+            } else if (char === "'" && index + 1 < source.length && source[index + 1] === "[") {
+                const loc = { row, col, filename };
+                ret.push({ type: "open_lit_brackets", txt: "'[", sourceTxt: "'[", loc, childs: [] });
+                index++;
+                col++;
+            } else if (char === "[") {
+                const loc = { row, col, filename };
+                ret.push({ type: "open_brackets", txt: "[", sourceTxt: "[", loc, childs: [] });
+            } else if (char === "]") {
+                if (tokenStart > -1) {
+                    // space but was parsing a word
+                    previousToken = currentToken;
+                    currentToken = pushToken(source.substring(tokenStart, index));
+                    tokenStart = -1;
+                    colStart = -1;
+                }
+                const loc = { row, col, filename };
+                ret.push({ type: "close_brackets", txt: "]", sourceTxt: "]", loc, childs: [] });
+            } else if (char === '"' && tokenStart === -1) {
+                // starting a string
+                colStart = col;
+                stringStart = index;
+                index++;
+                col++;
+                let collectString = "\"";
+                while (index < source.length && source[index] !== '"') {
+                    if (source[index] === "\\") {
+                        index++;
+                        col++;
+                    }
+                    collectString += source[index];
+                    index++;
+                    col++;
+                }
+                collectString += "\"";
+                previousToken = currentToken;
+                //currentToken = pushToken(source.substring(stringStart, index + 1));
+                currentToken = pushToken(collectString);
+                if (previousToken?.type === "include" && currentToken.type === "literal" && currentToken.internalValueType === "string") {
+                    //do include
+                    const filename = absoluteFileName(currentToken.txt);
+                    const source = readFile(filename);
+                    const included = tokenizer(source, filename, vocabulary);
+                    ret.pop(); // pop the string
+                    ret.pop(); // ... and "include"
+                    ret = ret.concat(included);
+                }
+            } else {
+                if (tokenStart === -1) {
+                    colStart = col;
+                    tokenStart = index;
+                }
+            }
+        }
+
+        index++;
+        col++;
+        if (char === "\n") {
+            col = 1;
+            row++;
+        }
+    }
+    if (tokenStart > -1) {
+        previousToken = currentToken;
+        currentToken = pushToken(source.substring(tokenStart));
+    }
+
+    return ret;
+}
+
+// Tokenize a program entry point. On the C64 target the
+// naked runtime definitions (lib/runtime.cazz: the print
+// cluster, stack and arithmetic routines, heap helpers) are
+// prepended as an implicit include, so print and the rest
+// of the runtime work in a program that includes nothing,
+// exactly as when those routines were part of the fixed
+// runtime. They are ordinary definitions: only the ones
+// the generated code calls are emitted (see
+// nakedBodiesAsm). The simulator has its own print and
+// FreeBSD its own runtime, so neither gets the 6502 bodies.
+// Tokenizing the include separately keeps the entry file
+// locations untouched.
+export function tokenizeProgram(source: string, filename: string, vocabulary: Vocabulary, target: string): AST {
+    const program = tokenizer(source, filename, vocabulary);
+    if (target !== "c64" && target !== "vcs" && target !== "vic20") return program;
+    const runtime = tokenizer('include "lib/runtime.cazz"', filename, vocabulary);
+    return runtime.concat(program);
+}
+
+function assignTopContext(token: Token, context: Context) {
+    if (isABlock(token)) return;
+    token.context = context;
+    for (let i = 0; i < token.childs.length; i++) {
+        assignTopContext(token.childs[i], context);
+    }
+}
+
+function typeToDefaultValueCode(varName: String, type: ValueType): string {
+
+    if (type === "string") return `'${varName} ""`;
+    if (type === "bool") return `'${varName} false`;
+    if (type === "byte") return `'${varName} 0 !<`;
+    if (type === "long") return `'${varName} 0 !l`;
+    if (type === "sbyte") return `'${varName} 0 !sb`;
+    if (type === "snumber") return `'${varName} 0 !sn`;
+    if (type === "slong") return `'${varName} 0 !sl`;
+    if (type === "2long") return `'${varName} 0 !2l`;
+    if (type === "s2long") return `'${varName} 0 !s2l`;
+    if (type === "number") return `'${varName} 0`;
+    if (type === "void" || type === "never" || type === "addr" || type === "record") {
+        console.log(`Cannot get a default value for type '${humanReadableType(type)}'`);
+        exit();
+    }
+    if (type[0] === "array") {
+        const arrayType = typeToStrType(type[1]);
+        return `'${varName} array 0 ${arrayType}`;
+    }
+    if (type[0] === "romarray") {
+        return `'${varName} rom-array ${typeToStrType(type[1])} [0]`;
+    }
+    if (type[0] === "word") {
+        const auxDef = "'$$ " + typeToStrType(type);
+        return `${auxDef} '${varName} '$$'`;
+    }
+    if (type[0] === "usertype") {
+        return `'${varName} new ${typeToStrType(type)} []`;
+    }
+    console.log(`Cannot get a default value for type '${humanReadableType(type)}'`);
+    exit();
+}
+
+// Deep clone of a token tree for macro expansion input: loc,
+// txt, type and metadata are preserved (this is what lets
+// macro body tokens keep the true location of the macro
+// definition), while links into the original program
+// (parent/sibling, function signature, sim caches) are cut.
+// Contexts are cut too: the expansion program rebuilds a
+// fresh context tree (assignExpansionContexts), otherwise
+// re-registering definitions would collide with the original
+// program's definitions. Captured tokens keep their scope
+// identity in their metadata instead.
+function cloneTokenTree(token: Token): Token {
+    return {
+        ...token,
+        context: undefined,
+        childs: token.childs.map(child => cloneTokenTree(child)),
+        parent: undefined,
+        sibling: undefined,
+        index: undefined,
+        functionSignature: undefined,
+        auxSimValue: undefined,
+        // A cloned foreach token is regrouped in fresh
+        // contexts: keeping the original foreachInfo made
+        // preprocessForeach return early, so the binder
+        // synthetic definitions were never inserted into
+        // the clone's body context and the body regroup
+        // reported the binder unknown (findcopy carried
+        // into a prin expansion).
+        foreachInfo: undefined,
+    };
+}
+
+function markCapturedTokens(token: Token, expansionId: number) {
+    // Captured tokens are source relative to this expansion
+    // even when an outer template produced them (their names
+    // were already renamed by the outer expansion's hygiene):
+    // keep their true location, but this expansion must not
+    // rename them again. A binder passed to an inner macro
+    // (loop 'k' from a template) therefore stays the name
+    // the outer expansion chose.
+    token.metadata = {
+        ...token.metadata,
+        loc: token.metadata?.loc ?? token.loc,
+        origin: "source",
+        expansionId,
+        scope: token.metadata?.scope ?? token.context,
+        // A group boundary from an outer splice does not
+        // travel into this expansion through capture: the
+        // inner splice creates its own group.
+        groupId: undefined,
+        segments: undefined,
+    };
+    token.childs.forEach(child => markCapturedTokens(child, expansionId));
+}
+
+// Fresh context tree for the expansion program: blocks,
+// ref_blocks, records and array_blocks open a child context,
+// word_blocks share the enclosing one, every other token
+// belongs to the enclosing context.
+function assignExpansionContexts(token: Token, parent: Context) {
+    if (token.type === "block" || token.type === "ref_block" || token.type === "record" || token.type === "array_block") {
+        const own = createNewContext(parent);
+        token.context = own;
+        token.childs.forEach(child => assignExpansionContexts(child, own));
+    } else if (token.type === "word_block" || token.type === "group") {
+        token.context = parent;
+        token.childs.forEach(child => assignExpansionContexts(child, parent));
+    } else {
+        token.context = parent;
+        token.childs.forEach(child => assignExpansionContexts(child, parent));
+    }
+}
+
+// Definition-site aliases must also resolve inside the
+// expansion program: definitions in scope are re-grouped
+// there, and a definition whose body contains an alias
+// reference (from an earlier expansion) would otherwise fail
+// with unknown word. Register each alias at the
+// expansion-program context of the owner's level, as a
+// placeholder pointing at the caller definition;
+// refreshDefinitionAliases repoints it at the fresh
+// definition when the original registers there. Called when
+// a template is built (before grouping the appended
+// definition) and again on each expansion's clone, so
+// aliases created after the template was built are present
+// too.
+function registerDefinitionAliasPlaceholders(astProgram: Token) {
+    if (S.definitionAliasRegistry.size === 0) return;
+    const rootContext = astProgram.context!;
+    const levelContexts = new Map<number, Context>([[0, rootContext]]);
+    const collectLevels = (token: Token) => {
+        if (token.context !== undefined && !levelContexts.has(token.context.level)) {
+            levelContexts.set(token.context.level, token.context);
+        }
+        token.childs.forEach(collectLevels);
+    };
+    astProgram.childs.forEach(collectLevels);
+    for (const [alias, info] of S.definitionAliasRegistry) {
+        const ctx = levelContexts.get(info.ownerContext.level) ?? rootContext;
+        if (ctx.varsDefinition[alias] === undefined) {
+            ctx.varsDefinition[alias] = info.ownerContext.varsDefinition[info.originalName];
+            let aliases = S.contextAliasNames.get(ctx);
+            if (aliases === undefined) {
+                aliases = new Set();
+                S.contextAliasNames.set(ctx, aliases);
+            }
+            aliases.add(alias);
+        }
+    }
+}
+
+function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
+    const tokens: Token[] = [];
+    const childIndices: number[][] = [];
+    const tokenContextIndex: number[] = [];
+    const contexts: Context[] = [];
+    const contextIndex = new Map<Context, number>();
+    const tokenIndex = new Map<Token, number>();
+    const indexContext = (context: Context | undefined): number => {
+        if (context === undefined) return -1;
+        let index = contextIndex.get(context);
+        if (index === undefined) {
+            index = contexts.length;
+            contextIndex.set(context, index);
+            contexts.push(context);
+        }
+        return index;
+    };
+    const walk = (token: Token): number => {
+        const index = tokens.length;
+        tokens.push(token);
+        tokenIndex.set(token, index);
+        childIndices.push([]);
+        tokenContextIndex.push(indexContext(token.context));
+        childIndices[index] = token.childs.map(walk);
+        return index;
+    };
+    walk(template);
+    // Ancestor contexts not carried by any token.
+    for (let i = 0; i < contexts.length; i++) {
+        indexContext(contexts[i].parent);
+    }
+    return {
+        tokens,
+        childIndices,
+        tokenContextIndex,
+        contexts,
+        contextParentIndex: contexts.map(c => indexContext(c.parent)),
+        contextElementIndex: contexts.map(c =>
+            c.element === undefined ? -1 : tokenIndex.get(c.element) ?? -1),
+    };
+}
+
+function cloneExpansionProgram(node: ExpansionScopeNode, loc: Location): Token {
+    const plan = node.clonePlan!;
+    const contexts: Context[] = plan.contexts.map(context => ({
+        parent: undefined,
+        element: undefined,
+        varsDefinition: { ...context.varsDefinition },
+        level: context.level,
+    }));
+    for (let i = 0; i < contexts.length; i++) {
+        const parentIndex = plan.contextParentIndex[i];
+        if (parentIndex >= 0) contexts[i].parent = contexts[parentIndex];
+        const aliases = S.contextAliasNames.get(plan.contexts[i]);
+        if (aliases !== undefined) S.contextAliasNames.set(contexts[i], new Set(aliases));
+    }
+    const tokens: Token[] = plan.tokens.map(token => ({
+        ...token,
+        childs: [],
+        parent: undefined,
+        sibling: undefined,
+        index: undefined,
+        auxSimValue: undefined,
+    }));
+    for (let i = 0; i < tokens.length; i++) {
+        tokens[i].childs = plan.childIndices[i].map(j => tokens[j]);
+        const contextIndex = plan.tokenContextIndex[i];
+        tokens[i].context = contextIndex >= 0 ? contexts[contextIndex] : undefined;
+        if (tokens[i].expansionLevelBlock) tokens[i].loc = loc;
+    }
+    for (let i = 0; i < contexts.length; i++) {
+        const elementIndex = plan.contextElementIndex[i];
+        if (elementIndex >= 0) contexts[i].element = tokens[elementIndex];
+    }
+    tokens[0].loc = loc;
+    return tokens[0];
+}
+
+type ExpansionProgramSnapshot = {
+    childs: Array<[Token, Token[], boolean | undefined]>,
+    vars: Array<[Context, Record<string, VarDefinitionSpec>]>,
+};
+
+function snapshotExpansionProgram(astProgram: Token): ExpansionProgramSnapshot {
+    let plan = S.expansionSnapshotPlans.get(astProgram);
+    if (plan === undefined) {
+        const tokens: Token[] = [];
+        const contexts: Context[] = [];
+        const seenContexts = new Set<Context>();
+        const walk = (token: Token) => {
+            if (token === astProgram || token.expansionLevelBlock || token.type === "ref_block"
+                || token.childs.some(child => child.type === "lit_word" || child.type === "struct")) {
+                tokens.push(token);
+            }
+            let context = token.context;
+            while (context !== undefined && !seenContexts.has(context)) {
+                seenContexts.add(context);
+                contexts.push(context);
+                context = context.parent;
+            }
+            token.childs.forEach(walk);
+        };
+        walk(astProgram);
+        plan = { tokens, contexts };
+        S.expansionSnapshotPlans.set(astProgram, plan);
+    }
+    return {
+        childs: plan.tokens.map(token => [token, [...token.childs], token.parameterReversed] as [Token, Token[], boolean | undefined]),
+        vars: plan.contexts.map(context => [context, context.varsDefinition] as [Context, Record<string, VarDefinitionSpec>]),
+    };
+}
+
+function restoreExpansionProgram(snapshot: ExpansionProgramSnapshot) {
+    for (const [token, childs, parameterReversed] of snapshot.childs) {
+        token.childs = childs;
+        token.parameterReversed = parameterReversed;
+    }
+    for (const [context, varsDefinition] of snapshot.vars) {
+        context.varsDefinition = varsDefinition;
+    }
+}
+
+// Build (once) the expansion-program template for a scope
+// node: clone the nearest ancestor scope that already has a
+// template, then append every definition between there and
+// this node, grouping and typechecking each one once.
+// Batching the appends matters: grouping one definition is
+// cheap, cloning a library-sized template is not, so a scope
+// first reached 55 definitions deep costs one clone, not 55.
+// Intermediate scope nodes get no template until an
+// expansion actually asks for that exact scope (leaving a
+// block returns to a checkpoint node, which then builds from
+// its own nearest templated ancestor). Context levels become
+// nested blocks, as the old serialized form did with
+// brackets: a container's trailing expansionLevelBlock holds
+// the next level, and definitions are inserted before it.
+function buildExpansionScopeTemplate(
+    node: ExpansionScopeNode,
+    completeCode: AST,
+    vocabulary: Vocabulary,
+    loc: Location,
+): Token {
+    if (node.template !== undefined) return node.template;
+    if (node.parent === undefined) {
+        const rootContext = createNewContext(undefined);
+        const astProgram: Token = {
+            type: "prog", txt: "[PROG]", sourceTxt: "[PROG]", loc,
+            internalValueType: "void", ins: [], position: "prefix", priority: 0,
+            childs: [], context: rootContext,
+        } as Token;
+        typeCheckBlock(astProgram);
+        node.template = astProgram;
+        node.clonePlan = buildExpansionClonePlan(astProgram);
+        return astProgram;
+    }
+    // Nearest ancestor with a template (the root always
+    // builds immediately, so this terminates).
+    let ancestor = node.parent;
+    let ancestorDepth = completeCode.length - 1;
+    while (ancestor.template === undefined && ancestor.parent !== undefined) {
+        ancestor = ancestor.parent;
+        ancestorDepth--;
+    }
+    buildExpansionScopeTemplate(
+        ancestor, completeCode.slice(0, ancestorDepth), vocabulary, loc);
+    const astProgram = cloneExpansionProgram(ancestor, loc);
+
+    // Appending an overload pushes a signature into the
+    // shared function spec it finds; clone the function
+    // specs in the existing containers first so new
+    // signatures do not leak into the ancestor scope's
+    // template, where the overloads are not in scope yet.
+    // (A macro expansion inside an appended definition could
+    // also define an overload; cloning the container specs
+    // covers that too. Containers created during the batch
+    // start empty, and specs created during the batch belong
+    // to this template already.)
+    const cloneFunctionSpecs = (container: Token) => {
+        const vars = container.context!.varsDefinition;
+        for (const [name, spec] of Object.entries(vars)) {
+            if (spec.type === "function") {
+                vars[name] = { ...spec, signatures: [...spec.signatures] };
+            }
+        }
+    };
+    cloneFunctionSpecs(astProgram);
+    {
+        let container = astProgram;
+        while (container.childs.at(-1)?.expansionLevelBlock) {
+            container = container.childs.at(-1)!;
+            cloneFunctionSpecs(container);
+        }
+    }
+
+    const touchedContainers = new Set<Token>([astProgram]);
+    let aliasRegistrySize = -1;
+    for (let i = ancestorDepth; i < completeCode.length; i++) {
+        const definition = completeCode[i];
+        const level = definition.context?.level ?? 0;
+        // Navigate to (creating if needed) the container
+        // holding this context level's definitions.
+        let container = astProgram;
+        for (let l = 1; l <= level; l++) {
+            let nested = container.childs.at(-1);
+            if (nested === undefined || !nested.expansionLevelBlock) {
+                nested = {
+                    type: "block", txt: "[ ]", sourceTxt: "[ ]", loc,
+                    position: "prefix", priority: 10, ins: [], childs: [],
+                    expansionLevelBlock: true,
+                } as Token;
+                nested.context = createNewContext(container.context);
+                nested.context.element = nested;
+                container.childs.push(nested);
+            }
+            container = nested;
+            touchedContainers.add(container);
+        }
+
+        // Token input (metadata design step 1): the
+        // definition enters as cloned, flattened tokens, not
+        // serialized text, keeping its true source location.
+        const flattened = flattenTokens([cloneTokenTree(definition)]);
+        flattened.forEach(child => assignExpansionContexts(child, container.context!));
+        if (S.definitionAliasRegistry.size !== aliasRegistrySize) {
+            registerDefinitionAliasPlaceholders(astProgram);
+            aliasRegistrySize = S.definitionAliasRegistry.size;
+        }
+        // Group only the appended definition. The definitions
+        // argument is the scope prefix, so a macro call
+        // inside the new definition expands with the same
+        // scope the old whole-program regroup gave it
+        // (definitions before it, plus statements accumulated
+        // inside its own body).
+        groupByExpectedArityOutZero(flattened, vocabulary, completeCode.slice(0, i), true);
+        const insertAt = container.childs.at(-1)?.expansionLevelBlock
+            ? container.childs.length - 1
+            : container.childs.length;
+        container.childs.splice(insertAt, 0, ...flattened);
+    }
+    // Deepest container first: a container's type is its
+    // last child's, and the nested level block is that child.
+    for (const container of [...touchedContainers]
+        .sort((a, b) => (b.context?.level ?? 0) - (a.context?.level ?? 0))) {
+        typeCheckBlock(container);
+    }
+    node.template = astProgram;
+    node.clonePlan = buildExpansionClonePlan(astProgram);
+    return astProgram;
+}
+
+// Hygiene phase 2 (metadata design step 3): rename the
+// binders a macro template introduces, and the template
+// references to them, uniquely per expansion, before the
+// expansion tokens are grouped into the caller program.
+// Captured (source) tokens are never renamed, so a caller's
+// tmp inside a captured body is not captured by the
+// template's tmp, and a binder the caller passed explicitly
+// ('{var} in loop, '{v} in forval, the name in def/define)
+// keeps meeting the captured references. Gensym names are
+// already unique and synthetic (string-built) names are the
+// macro author's responsibility (computed names are the
+// deferred case of the design); both act as blocking
+// declarations that shadow an outer template binder of the
+// same name without being renamed themselves. Free template
+// references (no template binder in scope) are left alone:
+// resolving them in the macro definition context is phase 3.
+//
+// The walk is scope-aware over the flat expansion tokens:
+// bracket sequences are scopes, declarations take effect
+// from their position in their sequence (the language has
+// no forward references), nested sequences inherit a
+// snapshot, and a declaration in an inner sequence shadows
+// the outer one with a distinct renamed name. Renamed names
+// use the reserved __ prefix, which user source cannot
+// write, and keep the original name as a suffix
+// (__h<expansionId>_<n>_<name>) so errors mentioning them
+// stay readable next to the template location they carry.
+type ExpansionSeq = {
+    kind: "root" | "block" | "ref_block" | "word_block" | "group",
+    items: (Token | ExpansionSeq)[],
+};
+
+type TemplateBinding = {
+    renamed: string | undefined, // undefined: blocking declaration
+    seq: number,
+};
+
+function renameTemplateBinders(tokens: AST, expansionId: number): Token[] {
+    const isTemplate = (token: Token) =>
+        token.metadata?.origin === "template" && token.metadata.expansionId === expansionId;
+    const isWordLiteral = (item: Token | ExpansionSeq | undefined): item is Token =>
+        item !== undefined && !("items" in item) && item.type === "literal"
+        && item.internalValueType instanceof Array && item.internalValueType[0] === "word";
+    const isBinderToken = (item: Token | ExpansionSeq | undefined): item is Token =>
+        item !== undefined && !("items" in item) && (item.type === "lit_word" || isWordLiteral(item));
+
+    // Bracket tree over the flat tokens. Unbalanced brackets
+    // are left for groupSequence to report: the rename then
+    // simply sees a best-effort tree.
+    const buildSeq = (flat: AST, kind: ExpansionSeq["kind"]): ExpansionSeq => {
+        const seqRoot: ExpansionSeq = { kind, items: [] };
+        const seqStack: ExpansionSeq[] = [seqRoot];
+        for (const token of flat) {
+            if (token.type === "group") {
+                seqStack.at(-1)!.items.push(buildSeq(token.childs, "group"));
+                continue;
+            }
+            if (token.type === "open_brackets" || token.type === "open_ref_brackets" || token.type === "open_lit_brackets") {
+                const seq: ExpansionSeq = {
+                    kind: token.type === "open_ref_brackets" ? "ref_block"
+                        : token.type === "open_lit_brackets" ? "word_block" : "block",
+                    items: [token],
+                };
+                seqStack.at(-1)!.items.push(seq);
+                seqStack.push(seq);
+            } else if (token.type === "close_brackets") {
+                seqStack.at(-1)!.items.push(token);
+                if (seqStack.length > 1) seqStack.pop();
+            } else {
+                seqStack.at(-1)!.items.push(token);
+            }
+        }
+        return seqRoot;
+    };
+    const root = buildSeq(tokens, "root");
+    let seqIndex = 0;
+    let renameIndex = 0;
+    const renameToken = (token: Token, renamed: string) => {
+        token.txt = renamed;
+        token.sourceTxt = token.type === "lit_word" ? "'" + renamed
+            : token.type === "set_word" ? renamed + ":"
+            : isWordLiteral(token) ? "'" + renamed + "'"
+            : renamed;
+    };
+    // Declare `name` in `env` for sequence `seq`. A template
+    // declaration gets a fresh renamed name (reused when the
+    // same sequence redeclares it, e.g. function overloads);
+    // any other origin blocks the name without renaming.
+    const declare = (env: Map<string, TemplateBinding>, seq: number, token: Token): TemplateBinding => {
+        const name = token.txt;
+        if (isTemplate(token)) {
+            const existing = env.get(name);
+            if (existing?.renamed !== undefined && existing.seq === seq) {
+                renameToken(token, existing.renamed);
+                return existing;
+            }
+            const binding: TemplateBinding = {
+                renamed: `__h${expansionId}_${++renameIndex}_${name}`,
+                seq,
+            };
+            env.set(name, binding);
+            renameToken(token, binding.renamed!);
+            return binding;
+        }
+        const binding: TemplateBinding = { renamed: undefined, seq };
+        env.set(name, binding);
+        return binding;
+    };
+    // Free template references (phase 3): template word /
+    // set_word tokens with no template binder in scope and
+    // not inside quoted code. doMacro resolves them in the
+    // macro definition context.
+    const freeReferences: Token[] = [];
+    const renameReference = (env: Map<string, TemplateBinding>, token: Token, inWordBlock: boolean) => {
+        if (!isTemplate(token)) return;
+        const binding = env.get(token.txt);
+        if (binding?.renamed !== undefined) {
+            renameToken(token, binding.renamed);
+        } else if (binding === undefined && !inWordBlock
+            && (token.type === "word" || token.type === "set_word")) {
+            freeReferences.push(token);
+        }
+    };
+
+    const walk = (seq: ExpansionSeq, env: Map<string, TemplateBinding>, inWordBlock: boolean, fields: boolean, inheritedSeqId?: number) => {
+        const seqId = inheritedSeqId ?? ++seqIndex;
+        const items = seq.items;
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if ("items" in item) {
+                if (item.kind === "group") {
+                    // A splice group is not a scope: same env,
+                    // same sequence, declarations inside it
+                    // stay visible after it.
+                    walk(item, env, inWordBlock, fields, seqId);
+                } else {
+                    walk(item, new Map(env), inWordBlock || item.kind === "word_block", false);
+                }
+                continue;
+            }
+            const token = item;
+            // {name} placeholders inside quoted code belong to
+            // a macro generated by this template: rename them
+            // with the binder they refer to.
+            if (inWordBlock && isTemplate(token) && token.txt.includes("{")) {
+                for (const [name, binding] of env) {
+                    if (binding.renamed !== undefined) {
+                        token.txt = token.txt.split("{" + name + "}").join("{" + binding.renamed + "}");
+                        token.sourceTxt = token.sourceTxt.split("{" + name + "}").join("{" + binding.renamed + "}");
+                    }
+                }
+            }
+            // Field names after -> / ->: are not variables.
+            if (token.type === "arrow" || token.type === "set_arrow") {
+                i++; // skip the field name token
+                continue;
+            }
+            // foreach arr 'i' 'v' [body]: binders scope over
+            // the body block only.
+            if (token.type === "foreach" && isBinderToken(items[i + 2]) && isBinderToken(items[i + 3])
+                && items[i + 4] !== undefined && "items" in items[i + 4]) {
+                const bodyEnv = new Map(env);
+                const bodySeq = ++seqIndex;
+                for (const binder of [items[i + 2] as Token, items[i + 3] as Token]) {
+                    if (binder.txt !== "_") declare(bodyEnv, bodySeq, binder);
+                }
+                const iterable = items[i + 1];
+                if (iterable !== undefined && "items" in iterable) walk(iterable, new Map(env), inWordBlock, false);
+                else if (iterable !== undefined) renameReference(env, iterable, inWordBlock);
+                walk(items[i + 4] as ExpansionSeq, bodyEnv, inWordBlock, false);
+                i += 4;
+                continue;
+            }
+            // loop 'k' n '[body] / forval arr 'v' '[body]: the
+            // binder scopes over the quoted body only, it is
+            // not a definition in the enclosing sequence.
+            if (token.type === "word" && (token.txt === "loop" || token.txt === "forval")) {
+                const binderAt = token.txt === "loop" ? i + 1 : i + 2;
+                const binder = items[binderAt];
+                let bodyAt = -1;
+                for (let j = binderAt + 1; j < items.length; j++) {
+                    const candidate = items[j];
+                    if ("items" in candidate && candidate.kind === "word_block") { bodyAt = j; break; }
+                    if ("items" in candidate) break;
+                }
+                if (isBinderToken(binder) && bodyAt > 0) {
+                    renameReference(env, token, inWordBlock);
+                    const bodyEnv = new Map(env);
+                    declare(bodyEnv, ++seqIndex, binder);
+                    for (let j = i + 1; j < bodyAt; j++) {
+                        if (j === binderAt) continue;
+                        const between = items[j];
+                        if ("items" in between) walk(between, new Map(env), inWordBlock, false);
+                        else renameReference(env, between, inWordBlock);
+                    }
+                    walk(items[bodyAt] as ExpansionSeq, bodyEnv, inWordBlock, false);
+                    i = bodyAt;
+                    continue;
+                }
+            }
+            // define 'name '[body]: the defined name is a
+            // binder of the enclosing sequence.
+            if (token.type === "word" && token.txt === "define" && isWordLiteral(items[i + 1])) {
+                renameReference(env, token, inWordBlock);
+                declare(env, seqId, items[i + 1] as Token);
+                i++;
+                continue;
+            }
+            // struct Name [ 'field Type ... ]: the struct
+            // name is a binder, the field names are not.
+            if (token.type === "struct" && items[i + 1] !== undefined && !("items" in items[i + 1])) {
+                declare(env, seqId, items[i + 1] as Token);
+                const fieldSeq = items[i + 2];
+                if (fieldSeq !== undefined && "items" in fieldSeq) {
+                    walk(fieldSeq, new Map(env), inWordBlock, true);
+                    i += 2;
+                } else {
+                    i++;
+                }
+                continue;
+            }
+            // new Name [ 'field value ... ]: Name is a
+            // reference, field names are not variables but
+            // field values are ordinary code.
+            if (token.type === "new" && items[i + 1] !== undefined && !("items" in items[i + 1])) {
+                renameReference(env, items[i + 1] as Token, inWordBlock);
+                const fieldSeq = items[i + 2];
+                if (fieldSeq !== undefined && "items" in fieldSeq) {
+                    walk(fieldSeq, new Map(env), inWordBlock, true);
+                    i += 2;
+                } else {
+                    i++;
+                }
+                continue;
+            }
+            if (token.type === "lit_word") {
+                // In a struct/record field sequence a lit_word
+                // is a field name, not a binder. Everywhere
+                // else it defines a variable, a function or a
+                // parameter of the enclosing sequence.
+                if (!fields) declare(env, seqId, token);
+                continue;
+            }
+            if (token.type === "word" || token.type === "set_word") {
+                renameReference(env, token, inWordBlock);
+            }
+        }
+    };
+    walk(root, new Map(), false, false);
+    return freeReferences;
+}
+
+function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
+
+    // filter definitions and struct
+    //const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "struct");
+    // Assignments are runtime statements, not definitions:
+    // carrying a set_word into the expansion program made
+    // the simulator execute it there, where an alias target
+    // (__d1_counter from an earlier macro expansion) has no
+    // variable slot. A macro expansion needs the names and
+    // types in scope, not the runtime stores between them;
+    // a parameter assigned in the body still gets its
+    // default declaration below.
+    const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "struct");
+
+    // A variable definition carried into the expansion
+    // program is executed by the simulator there. That is
+    // fine for a pure initializer, but an initializer that
+    // calls an asm macro or a naked routine has no simulator
+    // body to run: 'i heap_start inside dump_heap made every
+    // later macro expansion in that body (prin, now a core
+    // macro) die with a stack underflow in the expansion
+    // program. Such a definition only needs its name and
+    // type in scope for the expansion, exactly like a
+    // parameter, so it becomes a default declaration.
+    // A bare word captured by a Word parameter is quoted
+    // data: the macro splices the name, it does not read
+    // the value. But the definition is carried into the
+    // expansion program and, being referenced by the
+    // capture, kept and executed there: prin pts ran the
+    // user function that built pts at expansion time, in
+    // a scope where its locals have no slots, and died.
+    // For exactly those definitions, when the initializer
+    // calls a user function, name and type in scope are
+    // enough, as with the asm-dependent case below.
+    const capturedNames = new Set<string>();
+    const macroDef = getWordDefinition(macroCall.context, macroCall.txt);
+    if (macroDef?.type === "function") {
+        macroCall.childs.forEach((child, i) => {
+            const isWordParam = macroDef.signatures.some(sig =>
+                sig.ins.length === macroCall.childs.length
+                && sig.ins[i] instanceof Array && sig.ins[i][0] === "word");
+            if (!isWordParam) return;
+            if (child.type === "word") capturedNames.add(child.txt);
+            else if (child.type === "literal"
+                && child.out instanceof Array && child.out[0] === "word") {
+                capturedNames.add(child.txt);
+            }
+        });
+    }
+    const callsUserFunction = (token: Token): boolean => {
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && !def.isMacro) return true;
+        }
+        return token.childs.some(callsUserFunction);
+    };
+    const asmDependent = (token: Token): boolean => {
+        if (token.type === "asm") return true;
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function"
+                && (def.naked || def.signatures.some(sig => sig.asmMacro))) return true;
+        }
+        return token.childs.some(asmDependent);
+    };
+    for (let i = 0; i < completeCode.length; i++) {
+        const token = completeCode[i];
+        if (token.type !== "lit_word" || isParameter(token)
+            || token.childs[0]?.type === "ref_block"
+            || token.childs[0] === undefined
+            || !(asmDependent(token.childs[0])
+                || (capturedNames.has(token.txt)
+                    && callsUserFunction(token.childs[0])))) continue;
+        let defaultDefinition = S.parameterDefaultCache.get(token);
+        if (defaultDefinition === undefined) {
+            const childType = getReturnTypeOfAWord(token.childs[0]);
+            const type = childType !== undefined && childType !== "void"
+                ? childType : token.out;
+            const declareCode = type === "addr"
+                ? `'${token.txt} 0`
+                : typeToDefaultValueCode(token.txt, type!);
+            const tokens = tokenizer(declareCode, token.loc.filename, vocabulary);
+            tokens.forEach(t => t.loc = token.loc);
+            const definition = groupSequence(token.loc.filename, tokens, vocabulary,
+                token.context ? createNewContext(token.context) : undefined);
+            groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
+            definition.childs[0].context = token.context;
+            defaultDefinition = definition.childs[0];
+            S.parameterDefaultCache.set(token, defaultDefinition);
+        }
+        completeCode[i] = defaultDefinition;
+    }
+
+    // parameters substitutions
+    // A parameter whose name is already defined by an earlier
+    // definition in the expansion program (e.g. a function
+    // parameter shadowing a global) gets no default declaration:
+    // emitting one would be a redefinition error, and the
+    // default value is irrelevant because captured/quoted
+    // arguments are not executed in the expansion program.
+    // A set_word is not a definition, though: it assigns to a
+    // variable declared elsewhere, so it must not suppress the
+    // parameter's default declaration. Counting it did exactly
+    // that, and the assignment carried into the expansion
+    // program then referenced a name that was never declared
+    // there (Life: parameter assigned, then a comparison macro).
+    const definedNames = new Set(
+        completeCode
+            .filter(token => !isParameter(token) && token.type !== "set_word")
+            .map(token => token.txt)
+    );
+    for (let i = completeCode.length - 1; i >= 0; i--) {
+        const token = completeCode[i];
+        if (isParameter(token)) {
+            if (definedNames.has(token.txt)) {
+                completeCode.splice(i, 1);
+                continue;
+            }
+            definedNames.add(token.txt);
+            let defaultDefinition = S.parameterDefaultCache.get(token);
+            if (defaultDefinition === undefined) {
+                const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
+                const tokens = tokenizer(declareCode, token.loc.filename, vocabulary);
+                tokens.forEach(t => t.loc = token.loc);
+                // Group the default declaration in a child of the
+                // parameter's context: a default that names a user
+                // type ('arr array 0 Point) must resolve that type
+                // where the parameter was declared, or any macro
+                // in the function body fails with unknown word
+                // 'Point'. The child context keeps the synthetic
+                // definition out of the parameter's own context.
+                let definition = groupSequence(token.loc.filename, tokens, vocabulary,
+                    token.context ? createNewContext(token.context) : undefined);
+                groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
+                definition.childs[0].context = token.context;
+                defaultDefinition = definition.childs[0];
+                S.parameterDefaultCache.set(token, defaultDefinition);
+            }
+            completeCode[i] = defaultDefinition;
+        }
+    }
+
+    // Incremental expansion scope: the definitions in scope
+    // are one persistent structure growing with the parser
+    // (see ExpansionScopeNode). The template for this exact
+    // scope prefix was built by appending definitions one at
+    // a time, each grouped once; this expansion runs on
+    // the template and restores it. The expansion id
+    // is allocated before building, as before, so macro calls
+    // nested inside a definition being appended expand after
+    // their outer expansion.
+    const expansionId = ++S.macroExpansionIndex;
+    reportProgress({ phase: "parsing", macrosExpanded: S.macroExpansionIndex });
+    const scopeNode = expansionScopeNodeFor(completeCode);
+    const astProgram = buildExpansionScopeTemplate(scopeNode, completeCode, vocabulary, macroCall.loc);
+    astProgram.loc = macroCall.loc;
+    registerDefinitionAliasPlaceholders(astProgram);
+
+    // Captured/quoted arguments and word literals passed by the
+    // caller carry source provenance into the expansion, so
+    // error can point at the exact captured token.
+    macroCall.childs.forEach(child => {
+        if (child.type === "word_block") child.childs.forEach(element => markCapturedTokens(element, expansionId));
+        else if (child.type === "literal" && child.out instanceof Array && child.out[0] === "word") markCapturedTokens(child, expansionId);
+    });
+    const newCall = cloneTokenTree(macroCall);
+    // A definition-site alias call executes in the expansion
+    // program under the original name: the alias entry lives
+    // in the caller program's contexts, not in the fresh
+    // expansion-program contexts.
+    const callAlias = S.definitionAliasRegistry.get(macroCall.txt);
+    if (callAlias !== undefined) {
+        newCall.txt = callAlias.originalName;
+        newCall.sourceTxt = callAlias.originalName;
+    }
+    const block = getLastTokenBlock(astProgram);
+    assignTopContext(newCall, block.context!);
+    newCall.childs.forEach(child => {
+        if (child.type === "word_block") assignExpansionContexts(child, block.context!);
+    });
+    typeCheck(newCall, vocabulary);
+    // Run on the shared template, restoring it afterwards:
+    // the call append, unused-definition removal, link
+    // building and simulator caches must not leak into the
+    // next expansion with this scope.
+    const snapshot = snapshotExpansionProgram(astProgram);
+    let returnedWords: MacroExpansionWord[];
+    try {
+        block.childs.push(newCall);
+        checkForUnusedCode(astProgram);
+
+        if (verboseLogging()) {
+            console.log("------------------------");
+            console.log(tokenToString(astProgram));
+        }
+
+        buildLinks(astProgram, undefined);
+        returnedWords = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc);
+    } catch (e) {
+        if (e instanceof MacroCompileError) {
+            // The macro rejected its input: report at the
+            // provenance location carried by the error (the
+            // exact captured token, or the macro definition).
+            logError(e.loc, e.message);
+            exit();
+        }
+        throw e;
+    } finally {
+        restoreExpansionProgram(snapshot);
+    }
+
+    // Expansion output as word+metadata (step 2): each
+    // returned word is tokenised on its own and every token
+    // inherits the provenance of the segment it came from,
+    // so errors in the expansion point at true locations
+    // (template at the macro definition, captured tokens at
+    // the caller source, synthetic words at the call site)
+    // and no macro_expanded_at_... pseudo-file exists. A
+    // multi-token word is tokenised as one piece and its
+    // tokens inherit that word's metadata.
+    const flatTokens: AST = [];
+    for (const word of returnedWords) {
+        const pieceTokens = tokenizer(word.text, word.metadata.loc.filename, vocabulary, true);
+        if (pieceTokens.length === 0 && word.metadata.groupId !== undefined) {
+            // Splice of an empty array Word: an empty group,
+            // a no-op as statement and a void type error in
+            // expression position.
+            flatTokens.push({
+                type: "group", txt: "", sourceTxt: "", loc: word.metadata.loc,
+                position: "prefix", priority: 150, ins: [], out: "void",
+                expectedArity: 0, expectedArityOut: 0, childs: [],
+                metadata: word.metadata,
+            } as Token);
+            continue;
+        }
+        const lines = word.text.split("\n");
+        for (const token of pieceTokens) {
+            let offset = token.loc.col - 1;
+            for (let row = 1; row < token.loc.row; row++) offset += lines[row - 1].length + 1;
+            // Provenance of the token name, not of leading
+            // punctuation: in '{var} the quote is a template
+            // chunk but the binder name carries the passed
+            // word's provenance, and hygiene must see that.
+            const nameAt = word.text.substring(offset, offset + token.sourceTxt.length).search(/[A-Za-z0-9_]/);
+            if (nameAt > 0) offset += nameAt;
+            const segment = word.metadata.segments?.find(seg => offset >= seg.start && offset < seg.end);
+            const metadata = segment?.metadata ?? word.metadata;
+            token.loc = metadata.loc;
+            token.metadata = metadata;
+            if (token.type === "asm" && metadata.asmIns !== undefined) {
+                token.asmIns = metadata.asmIns;
+            }
+            flatTokens.push(token);
+        }
+    }
+    validateNumericLiterals(flatTokens);
+    // Structural splice (step 4): wrap each maximal run of
+    // tokens carrying the same groupId in a transparent
+    // group node. The group has no scope and no context of
+    // its own; it only stops priority grouping from crossing
+    // the splice boundary. Duplicating a splice duplicates
+    // the group (each {name} occurrence materialised with a
+    // fresh groupId).
+    const tokens: AST = [];
+    for (let i = 0; i < flatTokens.length; i++) {
+        const groupId = flatTokens[i].metadata?.groupId;
+        if (groupId === undefined || flatTokens[i].type === "group") {
+            tokens.push(flatTokens[i]);
+            continue;
+        }
+        const childs: AST = [];
+        while (i < flatTokens.length && flatTokens[i].metadata?.groupId === groupId
+            && flatTokens[i].type !== "group") {
+            childs.push(flatTokens[i]);
+            i++;
+        }
+        i--;
+        tokens.push({
+            type: "group", txt: childs.map(t => t.txt).join(" "),
+            sourceTxt: childs.map(t => t.sourceTxt).join(" "),
+            loc: childs[0].loc, position: "prefix", priority: 150,
+            ins: [], expectedArity: 0, childs,
+            metadata: { ...childs[0].metadata!, groupId },
+        } as Token);
+    }
+    // Hygiene phase 2: rename template binders (and their
+    // template references) uniquely for this expansion.
+    const freeReferences = renameTemplateBinders(tokens, expansionId);
+    // Hygiene phase 3: free template references resolve in
+    // the context where the macro was defined, not at the
+    // call site. Each is renamed to a reserved alias
+    // registered in the owning context of the definition
+    // visible there (see definitionAliasRegistry), so caller
+    // shadowing of the same name does not capture the
+    // template, while captured (source) references keep
+    // resolving at the call site. A free template reference
+    // with no definition in the definition context is an
+    // error: a dependency on the caller must be passed
+    // explicitly (binder-explicit principle, no introduce).
+    // Resolution happens at expansion time in the definition
+    // context, so a definition added to that same context
+    // after the macro definition but before the call (or an
+    // overload added then) is the one seen; there is no
+    // snapshot at definition time.
+    if (freeReferences.length > 0) {
+        const macroAlias = S.definitionAliasRegistry.get(macroCall.txt);
+        let definitionContext: Context | undefined;
+        if (macroAlias !== undefined) {
+            definitionContext = macroAlias.ownerContext;
+        } else {
+            const candidates = sequence.filter(token =>
+                token.type === "lit_word" && token.txt === macroCall.txt
+                && token.childs[0]?.type === "ref_block");
+            definitionContext = candidates.at(-1)?.context ?? macroCall.context;
+        }
+        for (const token of freeReferences) {
+            const name = token.txt;
+            if (name.startsWith("__")) continue;
+            let ownerContext: Context | undefined = definitionContext;
+            while (ownerContext !== undefined
+                && ownerContext.varsDefinition[name] === undefined) {
+                ownerContext = ownerContext.parent;
+            }
+            if (ownerContext === undefined) {
+                logError(token.loc, `macro '${macroCall.txt}': template reference '${name}' is not defined where the macro is defined; pass it explicitly from the call site`);
+                exit();
+            }
+            const alias = definitionAliasName(ownerContext, name);
+            if (ownerContext.varsDefinition[alias] === undefined) {
+                ownerContext.varsDefinition[alias] = ownerContext.varsDefinition[name];
+                S.definitionAliasRegistry.set(alias, { originalName: name, ownerContext });
+                let aliases = S.contextAliasNames.get(ownerContext);
+                if (aliases === undefined) {
+                    aliases = new Set();
+                    S.contextAliasNames.set(ownerContext, aliases);
+                }
+                aliases.add(alias);
+            }
+            token.txt = alias;
+            token.sourceTxt = token.type === "set_word" ? alias + ":" : alias;
+        }
+    }
+    if (verboseLogging()) {
+        const callStr = (macroCall.txt + " " + macroCall.childs.map(t => tokenToString(t)).join(" ")).trim();
+        const expandStr = tokens.map(token => tokenToString(token)).join(" ");
+        console.log(`macro ${callStr} expanded as ${expandStr}`);
+    }
+    const ast = groupSequence(macroCall.loc.filename, tokens, vocabulary, macroCall.context);
+    // The expansion tokens were re-tokenised from text, so
+    // the parse-time asm/naked marks are gone: re-derive
+    // them on the grouped expansion, exactly as parse()
+    // does on the source. This is what lets a macro
+    // generate a whole naked definition (or an asm macro
+    // or gotoxy-form definition) that reaches
+    // registration in the same shape as a written one.
+    prepareAsmClauses(ast);
+    return ast.childs;
+}
+
+function flattenTokens(tokens: AST): AST {
+    const ret: AST = [];
+    for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i];
+        if (token === undefined) continue;
+        const childs = token.childs;
+        token.ins = token.type === "literal" ? token.ins : undefined;
+        // token.ins = undefined;
+        // A record is block-like: its childs are the field
+        // definitions, already grouped. Flattening it as a leaf
+        // would empty the record and scatter the fields into the
+        // surrounding sequence, where checkForUnusedCode then
+        // removes them as unused definitions (new Entity inside
+        // a loop macro expansion lost every field this way).
+        // Flattening inside instead restores the source form
+        // ('pos 1024 'life 100 ...), which regroups as fields.
+        if (token.type === "block" || token.type === "ref_block" || token.type === "prog" || token.type === "array_block" || token.type === "word_block" || token.type === "record") {
+            token.childs = flattenTokens(token.childs);
+            ret.push(token);
+        } else if (token.type === "group") {
+            // A group is block-like for flattening (its childs
+            // are a sequence), but it is not a scope: the node
+            // itself is kept so the splice boundary survives
+            // a macro-expansion rescan. A simBody group is
+            // opaque: its childs are grouped statements
+            // analysed at registration, not a flat sequence
+            // to regroup (see groupByExpectedArityOutZero).
+            if (!token.simBody) token.childs = flattenTokens(token.childs);
+            ret.push(token);
+        } else {
+            token.childs = [];
+            if (token.position === "infix") {
+                ret.push(...flattenTokens([childs[0]]));
+                ret.push(token);
+                ret.push(...flattenTokens(childs.slice(1)));
+            } else if (token.position === "postfix") {
+                ret.push(...flattenTokens(childs));
+                ret.push(token);
+            } else {
+                ret.push(token);
+                ret.push(...flattenTokens(childs));
+            }
+        }
+    }
+    return ret;
+};
+
+type ReturnGroupFunctionToken = {
+    macroExpansion: false;
+    result: Token;
+} | {
+    macroExpansion: true;
+    result: Token[];
+}
+
+function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitionFunction): FunctionSignature {
+
+    const signature = findSuitableSignature(functionCall.childs, funcDef.signatures);
+    if (signature === undefined) {
+        const strSignatures = funcDef.signatures.map(
+            signature => "    " + functionCall.txt + "(" + signature.ins.map(type => humanReadableType(type)).join(", ") + ")"
+        ).join("\n");
+
+        const actualSignature = functionCall.txt + "(" + functionCall.childs.map(child => humanReadableType(getReturnTypeOfAWord(child))).join(", ") + ")";
+        logError(functionCall.loc, `the word '${functionCall.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
+        exit();
+    }
+
+    const currentParameters = signature.ins;
+
+    // modify any word in literal and any block in word block
+    for (let i = 0; i < currentParameters.length; i++) {
+        const currentSignatureType = currentParameters[i];
+        const child = functionCall.childs[i];
+        const childOuputType = getReturnTypeOfAWord(child);
+
+        if (currentSignatureType instanceof Array) {
+            const [sign1, sign2] = currentSignatureType;
+            if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any"
+                && !areTypesEqual(currentSignatureType, childOuputType)) {
+                // Expression capture (see findSuitableSignature):
+                // wrap the unevaluated expression in a word_block
+                // so the macro receives it as an array of words
+                // and splices it with {param}; it is not executed
+                // in the expansion program. Tokens are flattened
+                // so the macro can also inspect them one by one.
+                if (child.type === "word_block") {
+                    // already quoted: '[expr]
+                    child.out = currentSignatureType;
+                } else if (isABlock(child)) {
+                    // cloneTokenTree, not structuredClone: tokens now
+                    // carry metadata whose scope references whole
+                    // context graphs, and structuredClone would
+                    // drag (and blow up) that graph. Contexts are
+                    // rebuilt by doMacro for captured tokens.
+                    child.childs = flattenTokens(child.childs.map(cloneTokenTree));
+                    child.type = "word_block";
+                    child.out = currentSignatureType;
+                } else {
+                    functionCall.childs[i] = {
+                        type: "word_block",
+                        txt: "",
+                        sourceTxt: "'[",
+                        loc: child.loc,
+                        context: child.context,
+                        childs: flattenTokens([cloneTokenTree(child)]),
+                        out: currentSignatureType,
+                        position: "prefix",
+                    } as Token;
+                }
+            } else if (isABlock(child)) {
+                if (areTypesEqual(currentSignatureType, ["array", ["word", "any"]])) {
+                    functionCall.childs[i].type = "word_block";
+                }
+            } else {
+                if (sign1 === "word" && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
+                    if (child.childs.length > 0 && child.type !== "literal") {
+                        // A complex captured expression (a macro
+                        // call, an operator tree) must travel as
+                        // flattened words with a splice group
+                        // boundary, like an array Word capture:
+                        // as a single literal word its structure
+                        // is lost and regrouping the expansion
+                        // rebinds its operators (print twice
+                        // g 3 + 4 doubled the wrong sum).
+                        functionCall.childs[i] = {
+                            type: "word_block",
+                            txt: "",
+                            sourceTxt: "'[",
+                            loc: child.loc,
+                            context: child.context,
+                            childs: (() => {
+                                // Bracket every complex subexpression:
+                                // flattening g 7 + g 7 to bare words
+                                // regroups as g [7 + g 7], because a
+                                // prefix call grabs a whole following
+                                // expression. Brackets keep the AST
+                                // the caller wrote.
+                                const bracket = (txt: string): Token => ({
+                                    type: txt === "[" ? "open_brackets" : "close_brackets",
+                                    txt, sourceTxt: txt, loc: child.loc,
+                                    context: child.context, childs: [],
+                                } as Token);
+                                const walk = (token: Token): AST => {
+                                    if (token.childs.length === 0 || token.type === "literal" || isABlock(token) || token.type === "group") {
+                                        return flattenTokens([cloneTokenTree(token)]);
+                                    }
+                                    const parts: AST = [];
+                                    const pushChild = (c: Token) => {
+                                        if (c.childs.length > 0 && c.type !== "literal" && !isABlock(c)) {
+                                            parts.push(bracket("["), ...walk(c), bracket("]"));
+                                        } else {
+                                            parts.push(...walk(c));
+                                        }
+                                    };
+                                    const self = cloneTokenTree(token);
+                                    self.childs = [];
+                                    if (token.position === "infix" && token.childs.length >= 2) {
+                                        pushChild(token.childs[0]);
+                                        parts.push(self);
+                                        token.childs.slice(1).forEach(pushChild);
+                                    } else if (token.position === "postfix" && token.childs.length >= 1) {
+                                        token.childs.forEach(pushChild);
+                                        parts.push(self);
+                                    } else {
+                                        parts.push(self);
+                                        token.childs.forEach(pushChild);
+                                    }
+                                    return parts;
+                                };
+                                return walk(child);
+                            })(),
+                            out: ["array", ["word", "any"]],
+                            position: "prefix",
+                        } as Token;
+                    } else {
+                        functionCall.childs[i].type = "literal";
+                        functionCall.childs[i].out = ["word", childOuputType];
+                    }
+                }
+            }
+        }
+
+
+    }
+
+    return signature;
+}
+
+// The quoted body of an asm macro, in either shape it
+// reaches registration: grouped (asm + code block) or
+// still flat inside the word_block (asm, open bracket,
+// string literals, close bracket), which is how a
+// definition body is stored before its quoted block is
+// ever grouped. Returns the asm token, the code lines
+// and a code token holding those lines.
+function asmMacroBody(wordBlock: Token): { asmToken: Token, codeLines: string[], codeToken: Token } | undefined {
+    const asmToken = wordBlock.childs[0];
+    if (asmToken?.type !== "asm") return undefined;
+    const codeToken = wordBlock.childs[1];
+    if (wordBlock.childs.length === 2 && codeToken !== undefined
+        && (codeToken.type === "array_block" || codeToken.type === "block" || codeToken.type === "literal")) {
+        const codeLines = codeToken.type === "literal"
+            ? [codeToken.txt]
+            : codeToken.childs.map(line => line.txt);
+        return { asmToken, codeLines, codeToken };
+    }
+    if (codeToken?.type === "open_brackets"
+        && wordBlock.childs.at(-1)?.type === "close_brackets"
+        && wordBlock.childs.slice(2, -1).every(line => line.type === "literal")) {
+        const lines = wordBlock.childs.slice(2, -1);
+        return {
+            asmToken,
+            codeLines: lines.map(line => line.txt),
+            codeToken: {
+                type: "array_block",
+                txt: "[" + lines.map(line => line.txt).join(" ") + "]",
+                sourceTxt: "[",
+                loc: asmToken.loc,
+                childs: lines,
+            } as Token,
+        };
+    }
+    return undefined;
+}
+
+// Expand an asm macro call: the quoted asm block is
+// inserted at the call site, with the call arguments as
+// the asm token's runtime inputs. The arguments are
+// never evaluated at compile time:
+// the classic parameters in the definition are a runtime
+// signature, exactly as in a naked definition. The asm
+// token is in prefix form (code first, then inputs)
+// whatever position the definition declared, because the
+// call grouping has already consumed the operands in
+// declaration order. The expansion counter advances as
+// for an ordinary macro expansion, so hygiene names in
+// later expansions keep their numbering.
+function expandAsmMacro(vocabulary: Vocabulary, macroCall: Token, signature: FunctionSignature): Token {
+    const refBlock = signature.token.childs[0];
+    const wordBlock = refBlock.childs.find(child => child.type === "word_block")!;
+    const body = asmMacroBody(wordBlock)!;
+    const asmToken = cloneTokenTree(body.asmToken);
+    const codeToken = cloneTokenTree(body.codeToken);
+    // The code array gets its own child context: an
+    // array_block in the call context would make the
+    // unused-code walk reset that context's references.
+    const codeContext = createNewContext(macroCall.context);
+    const assignContext = (token: Token) => {
+        token.context = codeContext;
+        token.childs.forEach(assignContext);
+    };
+    assignContext(codeToken);
+    codeToken.ins = [];
+    codeToken.out = "addr";
+    codeToken.expectedArity = 0;
+    codeToken.expectedArityOut = 1;
+    codeToken.position = "prefix";
+    codeToken.priority = vocabulary["array_block"].priority;
+    asmToken.context = macroCall.context;
+    asmToken.childs = [codeToken, ...macroCall.childs];
+    asmToken.position = "prefix";
+    asmToken.priority = vocabulary["asm"].priority;
+    asmToken.asmIns = [...signature.ins];
+    asmToken.ins = ["addr", ...signature.ins];
+    asmToken.out = signature.out;
+    asmToken.expectedArity = signature.ins.length + 1;
+    asmToken.expectedArityOut = signature.out === "void" ? 0 : 1;
+    S.macroExpansionIndex++;
+    reportProgress({ phase: "parsing", macrosExpanded: S.macroExpansionIndex });
+    return asmToken;
+}
+
+
+// as-string protocol in composite print: a struct/array
+// containing a user type with an as-string overload cannot
+// go through the descriptor walker (it would print the
+// raw fields), so __prin expands at parse time into
+// ordinary prin/foreach code that formats the composite
+// exactly like the walker (modes, labels, indent) and
+// calls as-string at the leaves. Every target and the
+// simulator inherit the same expansion; composites with
+// no as-string type inside keep the descriptor path, so
+// existing code and golden output are untouched.
+function hasAsString(context: Context | undefined, type: ValueType): boolean {
+    if (!(type instanceof Array) || type[0] !== "usertype") return false;
+    const asDef = getWordDefinition(context, "as-string");
+    return asDef?.type === "function" && asDef.signatures.some(sig =>
+        sig.ins.length === 1 && areTypesEqual(sig.ins[0], type));
+}
+function containsAsString(context: Context | undefined, type: ValueType, seen = new Set<string>()): boolean {
+    if (hasAsString(context, type)) return true;
+    if (isArrayLikeType(type)) return containsAsString(context, type[1], seen);
+    if (type instanceof Array && type[0] === "usertype" && !seen.has(type[1])) {
+        seen.add(type[1]);
+        const def = getWordDefinition(context, type[1]);
+        if (def?.type === "struct") {
+            return def.elements.some(el =>
+                containsAsString(context, el.def.out ?? el.type, seen));
+        }
+    }
+    return false;
+}
+function expandCompositeAsStringPrint(
+    context: Context | undefined, type: ValueType, mode: number,
+): string {
+    let counter = S.gensymIndex;
+    const labels = mode === 0 || mode === 2;
+    const vertical = mode >= 2;
+    const gen = (expr: string, t: ValueType, indent: number): string => {
+        if (hasAsString(context, t)) return `prin as-string [${expr}] `;
+        if (!containsAsString(context, t)) return `__prin [${expr}] ${printIsComposite(t) ? mode : mode & 1} `;
+        const v = `__pv${counter++}`;
+        let out = `'${v} ${expr} `;
+        if (isArrayLikeType(t)) {
+            const elem = t[1];
+            const i = `__pvi${counter++}`;
+            const e = `__pvv${counter++}`;
+            const vertArray = vertical && printIsComposite(elem);
+            const sep = !vertArray ? `prin " " `
+                : elem instanceof Array && elem[0] === "usertype" ? `nl nl ` : `nl `;
+            if (!vertArray) out += `prin "[" `;
+            out += `foreach ${v} '${i}' '${e}' [ if ${i} > 0 [${sep}] ${gen(e, elem, indent)} ] `;
+            if (!vertArray) out += `prin "]" `;
+            return out;
+        }
+        // struct containing an as-string type
+        const def = getWordDefinition(context, (t as ["usertype", string])[1]);
+        if (def?.type !== "struct") return `__prin [${expr}] ${mode} `;
+        const pad = indent > 0 ? `prin "${"  ".repeat(indent)}" ` : "";
+        if (!vertical) {
+            out += `prin "[" `;
+            def.elements.forEach((el, idx) => {
+                const ft = el.def.out ?? el.type;
+                if (idx > 0) out += `prin " " `;
+                if (labels) out += `prin "${el.name.toUpperCase()} " `;
+                out += gen(`${v} -> ${el.name}`, ft, indent);
+            });
+            out += `prin "]" `;
+            return out;
+        }
+        def.elements.forEach((el, idx) => {
+            const ft = el.def.out ?? el.type;
+            if (idx > 0) out += `nl `;
+            if (printIsComposite(ft) && !hasAsString(context, ft)) {
+                if (labels) out += `${pad}prin "${el.name.toUpperCase()}:" nl `;
+                out += gen(`${v} -> ${el.name}`, ft, indent + 1);
+            } else {
+                out += pad;
+                if (labels) out += `prin "${el.name.toUpperCase()}: " `;
+                out += gen(`${v} -> ${el.name}`, ft, indent + 1);
+            }
+        });
+        return out;
+    };
+    const out = gen("__PV_VALUE", type, 0) + (vertical ? "nl " : "");
+    S.gensymIndex = counter;
+    return out;
+}
+
+function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, sequence: AST): ReturnGroupFunctionToken {
+    const functionElement = ast[index];
+    // Stage 3 operator overloading: a user definition of a
+    // core operator word (+ - * / mod inc dec) whose
+    // signature matches the operand types turns the
+    // operator token into an ordinary function call. Core
+    // signatures are the vocabulary ones; a user signature
+    // over core types only is refused at registration, so
+    // existing code grouping is unchanged.
+    if (["+", "-", "*", "/", "%", "inc", "dec"].includes(functionElement.txt)
+        && functionElement.type !== "word") {
+        const def = getWordDefinition(functionElement.context, functionElement.txt);
+        if (def?.type === "function") {
+            const left = ast[index - 1];
+            const right = ast[index + 1];
+            // Field access a -> raw: the operand type is
+            // the field's, not the struct's; do not
+            // convert on the struct type.
+            if (ast[index - 2]?.type === "arrow" || ast[index + 2]?.type === "arrow") {
+                // fall through to core operator
+            } else {
+            const types = [left, right].filter(Boolean)
+                .map(t => getReturnTypeOfAWord(t!));
+            // Right operand may carry a postfix user
+            // conversion not yet grouped (2 !d): its type
+            // is that conversion's return type.
+            const postfix = ast[index + 2];
+            if (postfix !== undefined && types.length === 2) {
+                const pdef = getWordDefinition(postfix.context, postfix.txt);
+                if (pdef?.type === "function" && pdef.position === "postfix"
+                    && pdef.signatures.length > 0) {
+                    types[1] = pdef.signatures[0].out;
+                }
+            }
+            const matches = types.some(t => t instanceof Array) && def.signatures.some(sig =>
+                sig.ins.length === types.length
+                && sig.ins.every((t, i) => areTypesEqual(t, types[i])
+                    || (t instanceof Array && t[0] === "array" && t[1] instanceof Array
+                        && t[1][0] === "word" && areTypesEqual(t[1][1] as ValueType, types[i]))));
+            if (matches) {
+                functionElement.type = "word";
+                functionElement.isUserFunction = true;
+                functionElement.ins = undefined;
+                functionElement.out = undefined;
+            }
+            }
+        }
+    }
+    if (functionElement.type === "word") {
+        const funcDef = getWordDefinition(functionElement.context, functionElement.txt);
+        if (funcDef?.type === "function") {
+            functionElement.position = funcDef.position;
+        }
+    }
+    let functionPosition = getInstructionPosition(functionElement);
+
+    // asm arity is defined in the word block that follows
+    if (functionElement.type === "asm") {
+        if (functionElement.asmIns === undefined && ast[index + 1].type === "literal" && ast[index + 1].out === "string") {
+            functionElement.ins = ["string"];
+            functionElement.expectedArity = 1;
+            functionElement.out = functionElement.asmOut ?? "void";
+            functionElement.expectedArityOut = functionElement.out === "void" ? 0 : 1;
+        } else {
+            const { ins, out } = getAsmSignature(ast[index + 1], functionElement);
+            functionElement.position = functionPosition;
+            if (functionElement.nakedBody) {
+                // Naked definition body: the declared
+                // parameters are classic declarations before
+                // the asm, not tokens for the asm to group.
+                // The asm token takes only its code array;
+                // the result type is the type after asm,
+                // already consumed into asmOut by parse().
+                functionElement.ins = ["addr"];
+                functionElement.expectedArity = 1;
+            } else {
+                functionElement.expectedArity = ins.length;
+            }
+            functionElement.out = out;
+            functionElement.expectedArityOut = out === "void" ? 0 : 1;
+        }
+
+    }
+
+    // error arity depends on the form (see resolveErrorArity)
+    if (functionElement.type === "error" && functionElement.childs.length === 0) {
+        functionElement.expectedArity = resolveErrorArity(functionElement, ast[index + 1], ast[index + 2]);
+        functionElement.expectedArityOut = 1;
+        functionElement.out = "never";
+    }
+
+    let arity = getArity(functionElement, vocabulary);
+    const currentNumOfChilds = isABlock(functionElement) || functionElement.type === "group" ? 0 : functionElement.childs.length;
+
+    // already grouped
+    //if (currentNumOfChilds === arity) return functionElement;
+
+    let childs: AST = [];
+    let startPos: number = index;
+    // NB. function element could already have childs ( from one-word macro substitution )
+
+    const arityNeeded = arity - currentNumOfChilds;
+
+    if (functionPosition === "infix") {
+        // p1 <op> p2 p3 ... pn
+        if (arityNeeded > 0) {
+            if (currentNumOfChilds === 0) {
+                if (index === 0) {
+                    logError(functionElement.loc, `cannot find the left parameters of the operator '${functionElement.txt}'`);
+                    exit();
+                }
+                childs = [ast[index - 1]];
+                startPos = index - 1;
+            }
+            childs = childs.concat(ast.slice(index + 1, index + 1 + arityNeeded - childs.length));
+            const lastChild = childs.at(-1);
+            if (lastChild === undefined) {
+                logError(functionElement.loc, `cannot find childs of '${functionElement.txt}'`);
+                exit();
+            }
+
+            const lastParameterArity = getArity(lastChild, vocabulary);
+            if (lastParameterArity > 0 && lastChild.childs.length !== lastParameterArity) {
+                const ret = groupFunctionToken(ast, index + arity - 1, vocabulary, sequence);
+                if (ret.macroExpansion) return ret;
+            }
+            if (arityNeeded !== childs.length) {
+                logError(functionElement.loc, `the operator ${functionElement.txt} expects ${arity} parameters, but got ${currentNumOfChilds}!`);
+                exit();
+            }
+        }
+    } else if (functionPosition === "postfix") {
+        if (arityNeeded > 0) {
+            if (index === 0) {
+                logError(functionElement.loc, `postfix operator '${humanReadableFunction(functionElement)}' does not have a left parameters`);
+                exit();
+            }
+            //childs = [ast[index - 1]];
+            childs = ast.slice(index - arityNeeded, index)
+            startPos = index - arityNeeded;
+
+            if (childs.length !== arityNeeded) {
+                logError(functionElement.loc, `the word ${humanReadableFunction(functionElement)} expects ${arityNeeded} parameters, but got only ${childs.length}!`);
+                dumpAst(functionElement);
+                exit();
+            }
+
+        }
+
+    } else {
+        childs = ast.slice(index + 1, index + 1 + arityNeeded);
+        if (arityNeeded > 0) {
+            const lastChild = childs.at(-1);
+            if (lastChild === undefined) {
+                logError(functionElement.loc, `cannot find childs of '${functionElement.txt}'`);
+                exit();
+            }
+            const lastParameterArity = getArity(lastChild, vocabulary);
+            if (lastParameterArity > 0 && lastChild.childs.length !== lastParameterArity) {
+                const ret = groupFunctionToken(ast, index + arity, vocabulary, sequence);
+                if (ret.macroExpansion) return ret;
+                childs = ast.slice(index + 1, index + 1 + arityNeeded);
+            }
+        }
+
+        if (childs.length !== arityNeeded) {
+            logError(functionElement.loc, `the word ${humanReadableFunction(functionElement)} expects ${arity} parameters, but got only ${childs.length}!`);
+            dumpAst(functionElement);
+            exit();
+        }
+
+        startPos = index;
+    }
+
+    functionElement.childs = functionElement.childs.concat(childs);
+
+    // Composite print containing an as-string type:
+    // expand to ordinary code (see above) instead of the
+    // descriptor walker, which would print raw fields.
+    if (functionElement.txt === "__prin" && functionElement.childs.length === 2) {
+        const valueType = getReturnTypeOfAWord(functionElement.childs[0]);
+        const mode = Number(functionElement.childs[1].txt);
+        if (valueType !== undefined && containsAsString(functionElement.childs[0].context, valueType)) {
+            const source = expandCompositeAsStringPrint(functionElement.childs[0].context, valueType, mode);
+            const tokens = groupSequence(functionElement.childs[0].loc.filename,
+                tokenizer(source, functionElement.childs[0].loc.filename, vocabulary, true),
+                vocabulary, functionElement.childs[0].context).childs;
+            const value = functionElement.childs[0];
+            const replace = (list: Token[]) => {
+                for (let k = 0; k < list.length; k++) {
+                    if (list[k].txt === "__PV_VALUE") {
+                        list[k] = {
+                            type: "group", txt: "", sourceTxt: "",
+                            loc: functionElement.loc, context: functionElement.context,
+                            childs: [value], position: "prefix",
+                        } as Token;
+                    } else replace(list[k].childs ?? []);
+                }
+            };
+            replace(tokens);
+            const stamp = (list: Token[]) => list.forEach(t => {
+                if (t.type === "group") return;
+                t.loc = functionElement.childs[0].loc;
+                stamp(t.childs ?? []);
+            });
+            stamp(tokens);
+            ast.splice(startPos, childs.length + 1, ...tokens);
+            return { macroExpansion: true, result: ast };
+        }
+    }
+
+    // old macro call was here!
+    // as-string protocol: print/prin of a user type with
+    // an as-string overload prints that string.
+    if (functionElement.type === "word"
+        && ["print", "prin"].includes(functionElement.txt)
+        && functionElement.childs.length === 1) {
+        const childType = getReturnTypeOfAWord(functionElement.childs[0]);
+        const asDef = getWordDefinition(functionElement.context, "as-string");
+        if (childType instanceof Array && childType[0] === "usertype"
+            && asDef?.type === "function"
+            && asDef.signatures.some(sig => sig.ins.length === 1
+                && areTypesEqual(sig.ins[0], childType))) {
+            const call: Token = {
+                type: "word", txt: "as-string", sourceTxt: "as-string",
+                loc: functionElement.loc, context: functionElement.context,
+                childs: functionElement.childs, position: "prefix",
+            } as Token;
+            functionElement.childs = [call];
+        }
+    }
+    if (functionElement.type === "word") {
+        const wordDef = getWordDefinition(functionElement.context, functionElement.txt);
+        if (wordDef?.type === "function" && wordDef.isMacro) {
+
+            const signature = changeMacroTokensBasedBySign(functionElement, wordDef);
+
+            const tokensExpanded = signature.asmMacro
+                ? [expandAsmMacro(vocabulary, functionElement, signature)]
+                : doMacro(vocabulary, sequence, functionElement);
+            ast.splice(startPos, childs.length + 1, ...tokensExpanded);
+            return {
+                macroExpansion: true,
+                result: ast
+            }
+        }
+    }
+
+    ast.splice(startPos, childs.length + 1, functionElement);
+    if (functionElement.type !== "word_block") {
+        functionElement.childs.forEach(token => {
+            if (token.ins === undefined) token.ins = vocabulary[token.type]?.ins(token);
+            if (token.ins === undefined) {
+                logError(token.loc, `'cannot determine the parameter list for function ${token.txt}'`);
+                exit();
+            }
+            if (token.out === undefined) token.out = vocabulary[token.type]?.out(token);
+            if (token.out === undefined) {
+                logError(token.loc, `'cannot determine the return type for function ${token.txt}'`);
+                exit();
+            }
+        });
+    }
+    if (functionElement.ins === undefined) functionElement.ins = vocabulary[functionElement.type]?.ins(functionElement);
+    if (functionElement.ins === undefined) {
+        logError(functionElement.loc, `'cannot determine the parameter list for function ${functionElement.txt}'`);
+        exit();
+    }
+
+    if (functionElement.out === undefined) functionElement.out = vocabulary[functionElement.type]?.out(functionElement);
+    if (functionElement.out === undefined) {
+        logError(functionElement.loc, `'cannot determine the return type for function ${functionElement.txt}'`);
+        exit();
+    }
+
+    optimize(functionElement);
+
+    if (functionElement.type === "lit_word") {
+        setWordDefinition(functionElement);
+    } else if (functionElement.type === "struct") {
+        setStructDefinition(functionElement);
+    }
+
+    return {
+        macroExpansion: false,
+        result: functionElement
+    };
+}
+
+function getFunctionPositionFromARefBlock(block: Token): InstructionPosition {
+    const positionToken = block.childs.filter(token => token.type === "postfix" || token.type === "prefix" || token.type === "infix");
+    if (positionToken.length > 1) {
+        logError(positionToken[1].loc, `position '${positionToken[1].txt}' should not be here, since '${positionToken[0].txt}' was already specified before`);
+        exit();
+    }
+    if (positionToken.length === 0) return "prefix";
+    switch (positionToken[0].type) {
+        case "postfix":
+            return "postfix";
+        case "infix":
+            return "infix";
+        case "prefix":
+            return "prefix";
+        default:
+            logError(positionToken[0].loc, `position '${positionToken[1].txt}' is not handled yet`);
+            exit();
+    }
+}
+
+function getPriorityFromARefBlock(block: Token): number {
+    const positionToken = block.childs.filter(token => token.type === "priority");
+    if (positionToken.length > 0) {
+        assertChildNumber(positionToken[0], 1);
+        return parseInt(positionToken[0].childs[0].txt);
+    }
+    // default priority for a function
+    return 10;
+}
+
+function getParametersRequestedByBlock(block: Token) {
+
+    if (block.type !== "block" && block.type !== "ref_block" && block.type !== "prog"
+        && block.type !== "record" && block.type !== "word_block") {
+        logError(block.loc, `the token '${block.txt}' is not a BLOCK or REF_BLOCK or PROG!`);
+        exit();
+    }
+
+    let ins: ValueType[] = [];
+
+    // let's search for something like ['x Number 'y Number] where Number accepts a value but does not have child
+    ins = block.childs
+        .filter(token => {
+            if (token.type !== "lit_word") return false;
+            if (token.childs.length !== 1) return false;
+            if (!isTypeToken(token.childs[0])) return false;
+            if (token.childs[0].out === undefined) {
+                logError(token.childs[0].loc, `the value of '${token.childs[0].txt}' is undefined`);
+                exit();
+            }
+            if (block.type !== "ref_block" && block.type !== "record") {
+                logError(token.childs[0].loc, `'${token.childs[0].txt}' should be used only as parameter type in functions or in a struct definition`);
+                exit();
+            }
+            return true;
+        }
+        ).map(token => token.childs[0].out!);
+
+    return ins;
+
+}
+
+function typeCheckGroup(group: Token) {
+    group.ins = [];
+    group.expectedArity = 0;
+    group.out = getReturnValueByGroup(group);
+    group.expectedArityOut = group.out === "void" ? 0 : 1;
+}
+
+function typeCheckBlock(block: Token) {
+
+    if (block.type !== "block" && block.type !== "ref_block" && block.type !== "prog"
+        && block.type !== "record" && block.type !== "word_block") {
+        logError(block.loc, `the token '${block.txt}' is not a BLOCK or REF_BLOCK or PROG!`);
+        exit();
+    }
+
+    // let's search for something like ['x Number 'y Number] where Number accepts a value but does not have child
+    // this will become a function
+    const ins = getParametersRequestedByBlock(block);
+
+    block.ins = [];
+    block.expectedArity = ins.length;
+    block.out = block.type === "ref_block" ? "addr" : getReturnValueByBlock(block);
+    block.expectedArityOut = block.out === "void" ? 0 : 1;
+
+}
+
+function typeCheckArrayBlock(block: Token) {
+    if (block.type !== "array_block") {
+        logError(block.loc, `the token '${block.txt}' is not a '${humanReadableToken("array_block")}'`);
+        exit();
+    }
+    if (block.childs.length === 0) {
+        logError(block.loc, `'${block.txt}' is empty. Cannot infer its type`);
+        exit();
+    }
+    let elementType;
+    for (let i = 0; i < block.childs.length; i++) {
+        const child = block.childs[i];
+        const currentType = getReturnTypeOfAWord(child);
+        if (elementType === undefined) elementType = currentType;
+        if (!areTypesEqual(elementType, currentType)) {
+            logError(child.loc, `'${child.txt}' should be ${humanReadableType(elementType)} but it's a ${humanReadableType(currentType)}`);
+            exit();
+        }
+    }
+}
+
+// Constant folding, run from groupFunctionToken as each node
+// is grouped (macro expansions fold when the expanded
+// tokens regroup; the only later pass is the dead-branch
+// elimination after parse). Folding follows the
+// numeric semantics exactly: results wrap modulo 2^w at the
+// target width for Number and modulo 256 for Byte, the type
+// already computed by ins/out is preserved (byte op byte
+// stays byte), division is integer division and division by
+// zero folds to the defined RISC-V value, so a folded
+// expression can never diverge from the runtime. The plus
+// folds under --zp-registers too: leaving it unfolded made
+// macro capture see different tokens per backend and kept
+// addresses like 1024 + 24 from becoming known literals.
+const CAST_SUFFIX: Record<string,string> = { byte:"!<", long:"!l", sbyte:"!sb", snumber:"!sn", slong:"!sl", "2long":"!2l", s2long:"!s2l" };
+function foldToLiteral(token: Token, txt: string, outType: ValueType, sourceTxt: string = txt) {
+    token.type = "literal";
+    token.txt = txt;
+    // A folded Long literal materialises as its !l form,
+    // so re-tokenising it (macro template, C2 clone) keeps
+    // the Long type past the Number range.
+    token.sourceTxt = sourceTxt === txt && CAST_SUFFIX[String(outType)] ? txt + " " + CAST_SUFFIX[String(outType)] : sourceTxt;
+    token.expectedArity = 0;
+    token.expectedArityOut = 1;
+    token.internalValueType = outType;
+    token.originalOutType = token.out;
+    token.out = outType;
+    token.ins = [];
+    token.position = "prefix";
+    token.priority = 1000;
+    token.isUserFunction = false;
+    token.childs = [];
+}
+
+// A literal operand, unwrapping the transparent group a
+// macro splice puts around a captured expression: after a
+// comparison macro expands, __lt sees [{65535}] __lt [{1}],
+// and the fold must still see the literals inside.
+function literalOperand(token: Token): Token | undefined {
+    if (token.type === "group" && token.childs.length === 1) {
+        return literalOperand(token.childs[0]);
+    }
+    return token.type === "literal" ? token : undefined;
+}
+
+function numericLiteralValue(token: Token): bigint | undefined {
+    const literal = literalOperand(token);
+    if (literal === undefined) return undefined;
+    if (!isNumericValueType(literal.out)) return undefined;
+    if (!/^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(literal.txt)) return undefined;
+    return parseLiteralBigInt(literal.txt) & maskForType(literal.out);
+}
+
+function boolLiteralValue(token: Token): boolean | undefined {
+    const literal = literalOperand(token);
+    if (literal === undefined || literal.out !== "bool") return undefined;
+    return literal.txt === "true";
+}
+
+function stringLiteralValue(token: Token): string | undefined {
+    const literal = literalOperand(token);
+    if (literal === undefined || literal.out !== "string") return undefined;
+    return literal.txt;
+}
+
+// Step B: identities, reassociation with a literal and
+// discarding a pure operand. Every rewrite preserves the
+// type already computed by ins/out exactly: byte op byte
+// stays byte, multiplication still promotes to number (so
+// byte x * 1 becomes x !n, never x), and constants combine
+// modulo the result width. Reassociation only covers the
+// shapes macro expansions generate in address and index
+// arithmetic, (x + c1) + c2 and (x * c1) * c2 and their
+// minus variants; division and modulo do not reassociate
+// under integer division with a defined zero divisor.
+function unwrapGroup(token: Token): Token {
+    let current = token;
+    while (current.type === "group" && current.childs.length === 1) {
+        current = current.childs[0];
+    }
+    return current;
+}
+
+// The token becomes its kept operand, in place: the parent
+// already holds this object, so its fields are replaced by
+// the operand's. A single-child splice group is unwrapped
+// so codegen shapes see the operand itself.
+function becomeOperand(token: Token, operand: Token) {
+    const kept = unwrapGroup(operand);
+    for (const key of Object.keys(token)) {
+        delete (token as Record<string, unknown>)[key];
+    }
+    Object.assign(token, kept);
+}
+
+function isNumericType(type: ValueType | undefined): boolean {
+    return isNumericValueType(type);
+}
+
+// Conservative purity for discarding an operand: and/or are
+// eager and calls have effects, so only literals, variable
+// reads and pure operations over pure operands qualify.
+// peek is volatile, at/change/arrow read through pointers
+// whose aliasing is not proven here, string join allocates
+// on the arena: all excluded, with calls, inc, assignments,
+// asm, error and control flow.
+function isPureExpression(token: Token): boolean {
+    const node = unwrapGroup(token);
+    switch (node.type) {
+        case "literal":
+            return true;
+        case "word": {
+            if (node.childs.length !== 0) return false;
+            const definition = getWordDefinition(node.context, node.txt);
+            return definition?.type === "value";
+        }
+        case "group":
+            return node.childs.every(isPureExpression);
+        case "plus":
+        case "minus":
+        case "mult":
+        case "div":
+        case "mod":
+        case "band":
+        case "bor":
+        case "bxor":
+        case "bnot":
+        case "shl":
+        case "shr":
+        case "lt":
+        case "lteq":
+        case "eq":
+        case "gt":
+        case "gteq":
+        case "and":
+        case "or":
+        case "not":
+        case "cast_byte":
+        case "cast_number":
+        case "cast_long":
+        case "lenght":
+            return node.childs.every(isPureExpression);
+        default:
+            return false;
+    }
+}
+
+function combinedLiteral(template: Token, value: bigint, outType: ValueType): Token {
+    const literal = literalOperand(template) ?? template;
+    return {
+        ...literal,
+        type: "literal",
+        txt: String(value),
+        sourceTxt: CAST_SUFFIX[String(outType)] ? String(value) + " " + CAST_SUFFIX[String(outType)] : String(value),
+        internalValueType: outType,
+        originalOutType: undefined,
+        out: outType,
+        ins: [],
+        expectedArity: 0,
+        expectedArityOut: 1,
+        position: "prefix",
+        priority: 1000,
+        isUserFunction: false,
+        metadata: undefined,
+        childs: [],
+    };
+}
+
+function rewriteBinary(token: Token, type: TokenType, left: Token, right: Token) {
+    token.type = type;
+    token.txt = type === "plus" ? "+" : type === "minus" ? "-" : "*";
+    token.sourceTxt = token.txt;
+    token.childs = [left, right];
+    token.ins = [getReturnTypeOfAWord(left), getReturnTypeOfAWord(right)];
+    token.expectedArity = 2;
+    token.expectedArityOut = 1;
+    token.position = "infix";
+    token.priority = type === "mult" ? 90 : 80;
+    token.isUserFunction = false;
+    token.internalValueType = undefined;
+    token.originalOutType = undefined;
+    token.functionIndex = undefined;
+}
+
+// (x +/- c1) +/- c2 and c2 + (x +/- c1) become x +/- c with
+// c combined modulo the result width. The minus form is
+// kept when a subtraction produced a small negative total,
+// so decrement shapes survive; a wrapped sum of two plus
+// constants stays a plus, so index+constant shapes survive.
+function reassociateAddSub(token: Token): boolean {
+    const [left, right] = token.childs;
+    const a = numericLiteralValue(left);
+    const b = numericLiteralValue(right);
+    let inner: Token;
+    let outerConstant: bigint;
+    let outerTemplate: Token;
+    if (b !== undefined) {
+        inner = unwrapGroup(left);
+        outerConstant = token.type === "plus" ? b : -b;
+        outerTemplate = right;
+    } else if (a !== undefined && token.type === "plus") {
+        inner = unwrapGroup(right);
+        outerConstant = a;
+        outerTemplate = left;
+    } else {
+        return false;
+    }
+    if (inner.type !== "plus" && inner.type !== "minus") return false;
+    const innerA = numericLiteralValue(inner.childs[0]);
+    const innerB = numericLiteralValue(inner.childs[1]);
+    let x: Token;
+    let innerConstant: bigint;
+    if (innerB !== undefined) {
+        x = inner.childs[0];
+        innerConstant = inner.type === "plus" ? innerB : -innerB;
+    } else if (innerA !== undefined && inner.type === "plus") {
+        x = inner.childs[1];
+        innerConstant = innerA;
+    } else {
+        return false;
+    }
+    if (!isNumericType(token.out)) return false;
+    const outType = token.out!;
+    const mask = maskForType(outType);
+    if (!isNumericType(unwrapGroup(x).out)) return false;
+    const combined = (innerConstant + outerConstant) & mask;
+    if (combined === 0n) {
+        if (token.out !== unwrapGroup(x).out) return false;
+        becomeOperand(token, x);
+        return true;
+    }
+    const signed = combined > mask / 2n ? combined - (mask + 1n) : combined;
+    const hadMinus = inner.type === "minus" || token.type === "minus";
+    if (signed < 0n && hadMinus) {
+        rewriteBinary(token, "minus", unwrapGroup(x),
+            combinedLiteral(outerTemplate, -signed, outType));
+    } else {
+        rewriteBinary(token, "plus", unwrapGroup(x),
+            combinedLiteral(outerTemplate, combined, outType));
+    }
+    return true;
+}
+
+// (x * c1) * c2 becomes x * (c1 * c2) modulo the result
+// width (Number, or Long when an operand is Long). A
+// combined 1 is the multiplication identity (with byte
+// promotion to !n, or widening to !l), a combined 0
+// discards x only when x is pure.
+function reassociateMult(token: Token): boolean {
+    const [left, right] = token.childs;
+    const a = numericLiteralValue(left);
+    const b = numericLiteralValue(right);
+    let inner: Token;
+    let outerConstant: bigint;
+    let outerTemplate: Token;
+    if (b !== undefined) {
+        inner = unwrapGroup(left);
+        outerConstant = b;
+        outerTemplate = right;
+    } else if (a !== undefined) {
+        inner = unwrapGroup(right);
+        outerConstant = a;
+        outerTemplate = left;
+    } else {
+        return false;
+    }
+    if (inner.type !== "mult") return false;
+    const innerA = numericLiteralValue(inner.childs[0]);
+    const innerB = numericLiteralValue(inner.childs[1]);
+    let x: Token;
+    let innerConstant: bigint;
+    if (innerB !== undefined) {
+        x = inner.childs[0];
+        innerConstant = innerB;
+    } else if (innerA !== undefined) {
+        x = inner.childs[1];
+        innerConstant = innerA;
+    } else {
+        return false;
+    }
+    if (!isNumericType(unwrapGroup(x).out) || !isNumericType(token.out)) return false;
+    const outType = token.out!;
+    const combined = (innerConstant * outerConstant) & maskForType(outType);
+    if (combined === 1n) {
+        return multByOne(token, x);
+    }
+    if (combined === 0n && isPureExpression(x)) {
+        foldToLiteral(token, "0", outType);
+        return true;
+    }
+    rewriteBinary(token, "mult", unwrapGroup(x),
+        combinedLiteral(outerTemplate, combined, outType));
+    return true;
+}
+
+// x * 1: identity for a number, the !n promotion for a
+// byte, since multiplication always promotes to number.
+// x * 1: identity at the result type, the !n promotion
+// for a byte multiplied into a number, the !l widening
+// for a byte/number multiplied into a Long.
+function multByOne(token: Token, x: Token): boolean {
+    const kept = unwrapGroup(x);
+    if (kept.out === token.out && isNumericType(token.out)) {
+        becomeOperand(token, x);
+        return true;
+    }
+    const castMap: Record<string, readonly [TokenType, string]> = {
+        number: ["cast_number", "!n"], long: ["cast_long", "!l"],
+        sbyte: ["cast_sbyte", "!sb"], snumber: ["cast_snumber", "!sn"],
+        slong: ["cast_slong", "!sl"], "2long": ["cast_2long", "!2l"], s2long: ["cast_s2long", "!s2l"],
+    };
+    const cast = isNumericType(kept.out) && isNumericType(token.out) ? castMap[token.out as string] : undefined;
+    if (cast === undefined) return false;
+    token.type = cast[0];
+    token.txt = cast[1];
+    token.sourceTxt = cast[1];
+    token.childs = [kept];
+    token.ins = [kept.out!];
+    token.expectedArity = 1;
+    token.expectedArityOut = 1;
+    token.position = "postfix";
+    token.priority = 100;
+    token.isUserFunction = false;
+    token.internalValueType = undefined;
+    token.originalOutType = undefined;
+    token.functionIndex = undefined;
+    return true;
+}
+
+function optimize(token: Token) {
+    switch (token.type) {
+        case "plus":
+        case "minus":
+        case "mult":
+        case "div":
+        case "mod": {
+            const a = numericLiteralValue(token.childs[0]);
+            const b = numericLiteralValue(token.childs[1]);
+            const outType = isNumericType(token.out) ? token.out! : "number";
+            const mask = maskForType(outType);
+            if (a !== undefined && b !== undefined) {
+                // A Long result truncates a wider Number
+                // operand modulo 2^32 before dividing, like
+                // the runtime epilogue; plus/minus/mult are
+                // already exact under the result mask.
+                const t1 = unwrapGroup(token.childs[0]).out!, t2 = unwrapGroup(token.childs[1]).out!;
+                const conv = (t: ValueType, v: bigint) => signedValue(outType, signedValue(t, v) & maskForType(outType));
+                const dividend = conv(t1, a);
+                const divisor = conv(t2, b);
+                const aa = dividend, bb = divisor;
+                let result: bigint;
+                switch (token.type) {
+                    case "plus": result = aa + bb; break;
+                    case "minus": result = aa - bb; break;
+                    case "mult": result = aa * bb; break;
+                    // Division by zero folds to the defined
+                    // value: quotient all ones, remainder the
+                    // dividend, exactly like the runtime.
+                    case "div": result = divisor === 0n ? mask : dividend / divisor; break;
+                    case "mod": result = divisor === 0n ? dividend : dividend % divisor; break;
+                }
+                foldToLiteral(token, String(signedValue(outType, result & mask)), outType);
+                break;
+            }
+            const [left, right] = token.childs;
+            if (token.type === "plus" || token.type === "minus") {
+                if (reassociateAddSub(token)) break;
+                // x + 0, 0 + x, x - 0: the literal already
+                // adapted to a byte operand where needed, so
+                // the result type is the kept operand type.
+                if (b === 0n && token.out === unwrapGroup(left).out
+                    && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (token.type === "plus" && a === 0n
+                    && token.out === unwrapGroup(right).out
+                    && isNumericType(token.out)) {
+                    becomeOperand(token, right);
+                }
+            } else if (token.type === "mult") {
+                if (reassociateMult(token)) break;
+                if (b === 1n) multByOne(token, left);
+                else if (a === 1n) multByOne(token, right);
+                else if (b === 0n && isNumericType(unwrapGroup(left).out) && isPureExpression(left)) {
+                    foldToLiteral(token, "0", outType);
+                } else if (a === 0n && isNumericType(unwrapGroup(right).out) && isPureExpression(right)) {
+                    foldToLiteral(token, "0", outType);
+                }
+            } else if (token.type === "div") {
+                // x / 1 keeps the dividend type (byte stays
+                // byte); x / 0 is the defined all-ones value
+                // and discards x only when x is pure. 0 / x
+                // is not 0 in general (0 / 0 is all ones).
+                if (b === 1n && token.out === unwrapGroup(left).out
+                    && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (b === 0n && isNumericType(unwrapGroup(left).out) && isPureExpression(left)) {
+                    foldToLiteral(token, String(signedValue(outType, mask)), outType);
+                }
+            } else if (token.type === "mod") {
+                // x % 0 is x by the defined semantics, x % 1
+                // is 0 discarding a pure x, and 0 % x is 0
+                // for every x, zero included, discarding a
+                // pure x.
+                if (b === 0n && token.out === unwrapGroup(left).out
+                    && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (b === 1n && isNumericType(unwrapGroup(left).out) && isPureExpression(left)) {
+                    foldToLiteral(token, "0", outType);
+                } else if (a === 0n && isNumericType(unwrapGroup(right).out) && isPureExpression(right)) {
+                    foldToLiteral(token, "0", outType);
+                }
+            }
+            break;
+        }
+        case "band":
+        case "bor":
+        case "bxor":
+        case "shl":
+        case "shr": {
+            const a = numericLiteralValue(token.childs[0]);
+            const b = numericLiteralValue(token.childs[1]);
+            const outType = isNumericType(token.out) ? token.out! : "number";
+            const mask = maskForType(outType);
+            const width = BigInt(widthForType(outType));
+            if (a !== undefined && b !== undefined) {
+                let result = 0n;
+                switch (token.type) {
+                    case "band": result = a & b; break;
+                    case "bor": result = a | b; break;
+                    case "bxor": result = a ^ b; break;
+                    case "shl": result = b >= width ? 0n : a << b; break;
+                    case "shr": result = b >= width ? 0n : isSignedType(outType) ? signedValue(outType, a) >> b : a >> b; break;
+                }
+                foldToLiteral(token, String(signedValue(outType, result & mask)), outType);
+                break;
+            }
+            const [left, right] = token.childs;
+            const leftType = unwrapGroup(left).out;
+            const rightType = unwrapGroup(right).out;
+            if (token.type === "shl" || token.type === "shr") {
+                // Shift by 0 is the identity at the left type;
+                // a literal count at or past the width is the
+                // defined 0, discarding a pure left operand.
+                if (b === 0n && token.out === leftType && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (b !== undefined && b >= width
+                    && isNumericType(leftType) && isPureExpression(left)) {
+                    foldToLiteral(token, "0", outType);
+                }
+            } else if (token.type === "band") {
+                // x band 0 is 0 (pure x discarded); x band
+                // all-ones is x widened, kept only when the
+                // result type already is the kept type.
+                if ((a === 0n && isPureExpression(right)) || (b === 0n && isPureExpression(left))) {
+                    foldToLiteral(token, "0", outType);
+                } else if (b === mask && token.out === leftType && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (a === mask && token.out === rightType && isNumericType(token.out)) {
+                    becomeOperand(token, right);
+                }
+            } else {
+                // bor/bxor with 0 is the other operand widened;
+                // keep it only at its own type. bor with
+                // all-ones is all-ones, discarding a pure side.
+                if (b === 0n && token.out === leftType && isNumericType(token.out)) {
+                    becomeOperand(token, left);
+                } else if (a === 0n && token.out === rightType && isNumericType(token.out)) {
+                    becomeOperand(token, right);
+                } else if (token.type === "bor"
+                    && ((a === mask && isPureExpression(right)) || (b === mask && isPureExpression(left)))) {
+                    foldToLiteral(token, String(signedValue(outType, mask)), outType);
+                }
+            }
+            break;
+        }
+        case "bnot": {
+            const a = numericLiteralValue(token.childs[0]);
+            if (a !== undefined) {
+                const outType = isNumericType(token.out) ? token.out! : "number";
+                foldToLiteral(token, String(signedValue(outType, (~a) & maskForType(outType))), outType);
+            }
+            break;
+        }
+        case "lt":
+        case "lteq":
+        case "eq":
+        case "gt":
+        case "gteq": {
+            const rawA = numericLiteralValue(token.childs[0]);
+            const rawB = numericLiteralValue(token.childs[1]);
+            if (rawA === undefined || rawB === undefined) break;
+            // Mixed Number/Long truncates the Number
+            // operand modulo 2^32, like the runtime.
+            const ct1 = unwrapGroup(token.childs[0]).out!, ct2 = unwrapGroup(token.childs[1]).out!;
+            const promoted = promoteNumeric(ct1, ct2);
+            const a = signedValue(promoted, signedValue(ct1, rawA) & maskForType(promoted));
+            const b = signedValue(promoted, signedValue(ct2, rawB) & maskForType(promoted));
+            const result = token.type === "lt" ? a < b
+                : token.type === "lteq" ? a <= b
+                : token.type === "eq" ? a === b
+                : token.type === "gt" ? a > b
+                : a >= b;
+            foldToLiteral(token, result ? "true" : "false", "bool");
+            break;
+        }
+        case "and":
+        case "or": {
+            const a = boolLiteralValue(token.childs[0]);
+            const b = boolLiteralValue(token.childs[1]);
+            if (a !== undefined && b !== undefined) {
+                const result = token.type === "and" ? a && b : a || b;
+                foldToLiteral(token, result ? "true" : "false", "bool");
+                break;
+            }
+            // Identities keep the other operand. A deciding
+            // left literal discards the right operand outright
+            // (short-circuit: it never runs); a deciding right
+            // literal discards the left only when pure, since
+            // the left always runs.
+            const [left, right] = token.childs;
+            const identity = token.type === "and";
+            if (a === identity && unwrapGroup(right).out === "bool") {
+                becomeOperand(token, right);
+            } else if (b === identity && unwrapGroup(left).out === "bool") {
+                becomeOperand(token, left);
+            } else if (a === !identity && unwrapGroup(right).out === "bool") {
+                foldToLiteral(token, identity ? "false" : "true", "bool");
+            } else if (b === !identity && unwrapGroup(left).out === "bool" && isPureExpression(left)) {
+                foldToLiteral(token, identity ? "false" : "true", "bool");
+            }
+            break;
+        }
+        case "not": {
+            const boolValue = boolLiteralValue(token.childs[0]);
+            if (boolValue !== undefined) {
+                foldToLiteral(token, boolValue ? "false" : "true", "bool");
+                break;
+            }
+            const value = numericLiteralValue(token.childs[0]);
+            if (value !== undefined) {
+                // ! on a number, byte or Long is 1 - x at
+                // the operand width, not a bitwise NOT.
+                const outType = isNumericType(token.out) ? token.out! : "number";
+                foldToLiteral(token, String(signedValue(outType, (1n - signedValue(outType, value)) & maskForType(outType))), outType);
+                break;
+            }
+            // x ! ! is x: bool flips twice, and numerically
+            // 1 - (1 - x) is x modulo the operand width.
+            const inner = unwrapGroup(token.childs[0]);
+            if (inner.type === "not" && inner.childs.length === 1) {
+                const kept = unwrapGroup(inner.childs[0]);
+                if ((kept.out === "bool" || isNumericType(kept.out))
+                    && token.out === kept.out) {
+                    becomeOperand(token, inner.childs[0]);
+                }
+            }
+            break;
+        }
+        case "cast_byte": case "cast_number": case "cast_long":
+        case "cast_sbyte": case "cast_snumber": case "cast_slong":
+        case "cast_2long": case "cast_s2long": {
+            const outType = token.out!;
+            const boolValue = boolLiteralValue(token.childs[0]);
+            if (boolValue !== undefined) {
+                foldToLiteral(token, boolValue ? "1" : "0", outType);
+                break;
+            }
+            const literal = literalOperand(token.childs[0]);
+            const raw = literal !== undefined && /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(literal.txt)
+                ? parseLiteralBigInt(literal.txt)
+                : numericLiteralValue(token.childs[0]);
+            if (raw === undefined) break;
+            const from = unwrapGroup(token.childs[0]).out!;
+            const value = literal !== undefined ? raw : signedValue(from, raw & maskForType(from));
+            foldToLiteral(token, String(signedValue(outType, value & maskForType(outType))), outType,
+                token.childs[0].sourceTxt + " " + (CAST_SUFFIX[String(outType)] ?? "!n"));
+            break;
+        }
+        case "lenght": {
+            const value = stringLiteralValue(token.childs[0]);
+            if (value === undefined) break;
+            foldToLiteral(token, String(value.length), "number");
+            break;
+        }
+        case "str_join": {
+            const a = stringLiteralValue(token.childs[0]);
+            const b = stringLiteralValue(token.childs[1]);
+            if (a === undefined || b === undefined) break;
+            foldToLiteral(token, a + b, "string", '"' + a + b + '"');
+            break;
+        }
+    }
+}
+
+function areTypesCompatible(signatureType: ValueType, actualParameter: ValueType): boolean {
+    // never is the bottom type: an error expression is
+    // compatible with any expected type, never the reverse.
+    if (actualParameter === "never") return true;
+    if (signatureType instanceof Array && signatureType[0] === "word") {
+        if (signatureType[1] === "any" || areTypesEqual(signatureType[1], actualParameter)) return true;
+    }
+    return areTypesEqual(signatureType, actualParameter);
+}
+
+function getTokenByName(name: string, tokens: Token[]): Token | undefined {
+    for (let i = 0; i < tokens.length; i++) {
+        if (tokens[i].txt === name) return tokens[i];
+    }
+    return undefined;
+}
+
+export function typeCheck(token: Token, vocabulary: Vocabulary) {
+
+    // A simBody group was typechecked at registration, in
+    // the definition context where the naked name resolves
+    // for recursion. A clone regrouped in a macro expansion
+    // program is typechecked before that name registers
+    // there, so recursing into it reported the recursive
+    // call unknown (fact carried into a print expansion).
+    if (token.simBody) return;
+
+    // if some of the childs has no childs we shuld typecheck them because
+    // they could be a function with lower priority not grouped and checked yet
+    if (token.type !== "word_block"
+        && !(token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) {
+        for (let i = 0; i < token.childs.length; i++) {
+            typeCheck(token.childs[i], vocabulary);
+        }
+    }
+
+    if (token.out === undefined || token.ins === undefined) {
+        const instr = vocabulary[token.type];
+        if (instr === undefined) {
+            logError(token.loc, `unknown keyword '${token.txt}', can't do the typecheck`);
+            exit();
+        }
+        if (token.ins === undefined) token.ins = instr.ins(token);
+        if (token.out === undefined) token.out = instr.out(token);
+
+    }
+
+    const arity = getArity(token, vocabulary);
+    if (isABlock(token) || token.type === "group") {
+        // in block/group the number of ins is not the number of childs
+    } else {
+        if (arity !== token.childs.length && !(token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) {
+            logError(token.loc, `the word '${token.txt}' expects ${arity} parameters, but got ${token.childs.length}`);
+            dumpAst(token);
+            exit();
+        }
+    }
+
+    storeSignatureThatMatches(token);
+
+    if (token.type === "new") {
+        assertChildNumber(token, 2);
+        const childName = token.childs[0];
+        const structDef = getWordDefinition(token.context, childName.txt);
+        if (structDef?.type !== "struct") {
+            logError(childName.loc, `cannot find the definition for '${childName.txt}'`);
+            exit();
+        }
+
+        const varDefElements = structDef.elements;
+        const childRecord = token.childs[1];
+        if (childRecord.context === undefined) {
+            logError(childRecord.loc, `'${childRecord.txt}' does not have a context`);
+            exit();
+        }
+
+        // check if all of the record entries are in the struct definition
+        for (let i = 0; i < childRecord.childs.length; i++) {
+            const child = childRecord.childs[i];
+            if (child.type !== "lit_word") {
+                logError(child.loc, `'${child.txt}' should be a LIT_WORD`);
+                exit();
+            }
+            let found = false;
+            for (let j = 0; j < varDefElements.length; j++) {
+                if (child.txt === varDefElements[j].name) {
+                    if (isNumericValueType(varDefElements[j].def.out) &&
+                        adaptLiteralToType(child.childs[0], varDefElements[j].def.out, `the field '${child.txt}'`)) {
+                        child.ins = [varDefElements[j].def.out];
+                        const recordVarDef = childRecord.context.varsDefinition[child.txt];
+                        if (recordVarDef?.type === "value") {
+                            recordVarDef.out = varDefElements[j].def.out;
+                            recordVarDef.internalType = varDefElements[j].def.out;
+                        }
+                    }
+                    const childType = getReturnTypeOfAWord(child.childs[0]);
+                    if (areTypesEqual(varDefElements[j].def.out, childType)) {
+                        found = true;
+                        break;
+                    }
+                    logError(child.loc, `in struct '${childName.txt}' the component '${child.txt}' is supposed to be '${humanReadableType(varDefElements[j].def.out)}' but here it is '${humanReadableType(childType)}'`);
+                    exit();
+                }
+            }
+            if (!found) {
+                logError(child.loc, `'${child.txt}' is not part of '${childName.txt}' struct`);
+                exit();
+            }
+        }
+
+        const childNotRecognized = childRecord.childs.find(
+            child => !structDef.elements
+                .map(component => component.name)
+                .includes(child.txt)
+        );
+
+        if (childNotRecognized) {
+            logError(childNotRecognized.loc, `${childNotRecognized.txt} is not a part of '${childName.txt}'`);
+            exit();
+        }
+
+
+    } // end check struct
+
+}
+
+// Labels the compiler still emits itself after END_PRG
+// (END_PRG, HEAPSTART), plus the scratch data labels the
+// runtime routines own at the end of their naked bodies in
+// lib/runtime.cazz (BCD, ASCIIBCD, HEAPSAVE, AUXMUL). A
+// naked definition emits its name as a label, so reusing
+// one of these names would produce a duplicate label in
+// dasm; reject it here with a clear error instead. The
+// runtime routine names are not in this list: they are
+// naked definitions in lib/runtime.cazz, and redefining one
+// is already the duplicate-naked error.
+const FIXED_RUNTIME_LABELS = new Set([
+    "END_PRG", "HEAPSTART", "BCD", "ASCIIBCD", "HEAPSAVE", "AUXMUL",
+    "BCD32", "ASCIIBCD32", "AUXMUL32", "LONGVAL32",
+]);
+
+// Groups and typechecks the sim '[ ... ] body of a naked
+// definition, at registration time, in the definition
+// context: parameters read like in a normal function and
+// free names resolve at the definition site, not at the
+// caller. The quoted tokens arrive flat (brackets are
+// tokens, nested blocks are block tokens whose contents
+// are flat sequences in child contexts); grouping them
+// with the definitions in scope at this point of the
+// program -- every definition registered so far, plus
+// the parameters -- gives macro calls inside the body
+// the same expansion scope they would have in a normal
+// function body written here. The grouped statements
+// replace the word_block as the sim token's single
+// child, a group marked simBody: the simulator executes
+// it as the function body, code generation never emits
+// it. A local declared in the body registers in the
+// definition context like a normal function local and
+// shares the activation frame with the parameters; it
+// is marked simOnly so DCE and address assignment leave
+// it alone.
+function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueType) {
+    const functionName = definitionToken.txt;
+    const refBlock = definitionToken.childs[0];
+    const wordBlock = simToken.childs[0];
+    validateNumericLiterals(wordBlock.childs);
+    // The quoted tokens are flat, brackets included:
+    // form the nested blocks first, in the definition
+    // context, exactly as groupSequence formed the
+    // definition body itself at parse time.
+    const tokens = groupSequence(
+        simToken.loc.filename, wordBlock.childs, S.vocabulary, refBlock.context).childs;
+
+    const rejectAsm = (t: Token) => {
+        if (t.type === "asm") {
+            logError(t.loc, `'asm' is not allowed inside the sim body of '${functionName}': the sim body is pure Cazzillo, the assembler belongs in the asm clause`);
+            exit();
+        }
+        for (const child of t.childs) rejectAsm(child);
+    };
+    tokens.forEach(rejectAsm);
+
+    const definitions: Token[] = [];
+    for (const [name, def] of Object.entries(definitionToken.context!.varsDefinition)) {
+        if (isDefinitionAlias(definitionToken.context!, name)) continue;
+        if (def.type === "function") {
+            for (const signature of def.signatures) {
+                if (signature.token !== definitionToken) definitions.push(signature.token);
+            }
+        } else {
+            definitions.push(def.token);
+        }
+    }
+    definitions.push(...refBlock.childs.filter(isParameter));
+
+    const contextBefore = new Set(Object.keys(refBlock.context!.varsDefinition));
+    groupByExpectedArityOutZero(tokens, S.vocabulary, definitions, true);
+    for (const [name, def] of Object.entries(refBlock.context!.varsDefinition)) {
+        if (!contextBefore.has(name)) def.simOnly = true;
+    }
+
+    const group: Token = {
+        type: "group",
+        txt: wordBlock.txt,
+        sourceTxt: wordBlock.sourceTxt,
+        loc: simToken.loc,
+        childs: tokens,
+        context: refBlock.context,
+        ins: [],
+        out: undefined,
+        expectedArity: 0,
+        expectedArityOut: 0,
+        position: "prefix",
+        priority: 150,
+        simBody: true,
+    };
+
+    // A return inside the body must agree with the asm
+    // result type; a return inside a nested function
+    // definition belongs to that function.
+    const checkReturns = (t: Token) => {
+        if (t.type === "ref_block") return;
+        if (t.type === "return") {
+            const returnOut = t.childs[0]?.out ?? "void";
+            if (asmOut === "byte" && t.childs[0] !== undefined) {
+                adaptLiteralToByte(t.childs[0], `the sim body of '${functionName}'`);
+            }
+            const adaptedOut = t.childs[0]?.out ?? "void";
+            if (!areTypesEqual(asmOut, adaptedOut) && adaptedOut !== "never") {
+                logError(t.loc, `the sim body of '${functionName}' returns ${humanReadableType(returnOut)} but its asm clause declares ${humanReadableType(asmOut)}`);
+                exit();
+            }
+        }
+        for (const child of t.childs) checkReturns(child);
+    };
+    tokens.forEach(checkReturns);
+
+    if (asmOut === "byte" && tokens.length > 0) {
+        adaptLiteralToByte(tokens[tokens.length - 1], `the sim body of '${functionName}'`);
+    }
+    const simOut = getReturnValueByGroup(group);
+    if (!areTypesEqual(asmOut, simOut) && simOut !== "never") {
+        logError(simToken.loc, `the sim body of '${functionName}' has type ${humanReadableType(simOut)} but its asm clause declares ${humanReadableType(asmOut)}: the two bodies must agree on the result type`);
+        exit();
+    }
+    group.out = simOut;
+    group.expectedArityOut = simOut === "void" ? 0 : 1;
+    simToken.childs = [group];
+    simToken.ins = [simOut];
+    simToken.out = "void";
+}
+
+function setFunctionDefinition(token: Token) {
+
+    const functionName = token.txt;
+    const refBlock = token.childs[0];
+
+    if (token.context === undefined) {
+        logError(token.loc, `The token '${token.txt}' does not have a context`);
+        exit();
+    }
+
+    assertChildNumber(token, [["token", "ref_block"]]);
+
+    // Naked asm function: 'name :[ naked 'x Byte asm Byte [...] ].
+    // Input parameters use the classic Cazzillo declaration
+    // syntax, exactly like a normal function (the gotoxy
+    // form in lib/c64.cazz, whose asm body pops its declared
+    // parameters from the data stack); the result type is
+    // written after the asm word (asm Byte [...], no type
+    // meaning void), uniformly in naked definitions, asm
+    // macros and inline asm; no comment inside the body
+    // carries signature meaning. Code generation stays
+    // naked: arguments are evaluated as usual (on the
+    // Cazzillo data stack in the classic path) and then a
+    // plain JSR, no prologue or copies; the body pops and
+    // pushes exactly what its convention declares, and the
+    // parameter names are signature only.
+    //
+    // A naked definition may also carry one sim clause,
+    // sim '[ ... ], a pure Cazzillo body the simulator
+    // executes in place of the assembler (the asm clause
+    // is ignored there, the sim clause is ignored by code
+    // generation). Besides parameters and directives the
+    // definition contains uniquely the asm word and
+    // optionally the sim word, in either order. The sim
+    // body is grouped and typechecked here, at
+    // registration, in the definition context, so an
+    // error in it is a compile error even when nobody
+    // simulates the program.
+    const nakedTokens = refBlock.childs.filter(child => child.type === "naked");
+    const naked = nakedTokens.length > 0;
+    // inline/noinline directives bypassing the zp inlining
+    // heuristic. Validated here, in both backends, so the
+    // same source compiles everywhere; classic code
+    // generation and the simulator then ignore them. A naked
+    // body is one labelled routine and an asm macro is
+    // already inserted at every call, so a directive on
+    // either is a clear error, as on a true macro.
+    const inlineTokens = refBlock.childs.filter(child => child.type === "inline");
+    const noinlineTokens = refBlock.childs.filter(child => child.type === "noinline");
+    if (inlineTokens.length > 1 || noinlineTokens.length > 1) {
+        const dup = inlineTokens.length > 1 ? inlineTokens[1] : noinlineTokens[1];
+        logError(dup.loc, `duplicate '${dup.type}' directive in the definition of '${functionName}'`);
+        exit();
+    }
+    if (inlineTokens.length > 0 && noinlineTokens.length > 0) {
+        logError(noinlineTokens[0].loc, `'${functionName}' cannot be both 'inline' and 'noinline'`);
+        exit();
+    }
+    const inlineDirective: "inline" | "noinline" | undefined =
+        inlineTokens.length > 0 ? "inline"
+        : noinlineTokens.length > 0 ? "noinline" : undefined;
+    if (naked && inlineDirective !== undefined) {
+        logError(refBlock.childs.find(child => child.type === inlineDirective)!.loc,
+            `'${inlineDirective}' does not apply to naked function '${functionName}': a naked body is emitted once and called by label`);
+        exit();
+    }
+    if (naked) {
+        if (nakedTokens.length > 1) {
+            logError(nakedTokens[1].loc, `duplicate 'naked' directive in the definition of '${functionName}'`);
+            exit();
+        }
+        if (token.context.parent !== undefined) {
+            logError(token.loc, `naked function '${functionName}' must be defined at top level: its name is a global label`);
+            exit();
+        }
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(functionName)) {
+            logError(token.loc, `naked function name '${functionName}' is not a valid assembler label`);
+            exit();
+        }
+        if (FIXED_RUNTIME_LABELS.has(functionName)) {
+            logError(token.loc, `naked function '${functionName}' would duplicate the fixed runtime label '${functionName}'`);
+            exit();
+        }
+        const asmTokens = refBlock.childs.filter(child => child.type === "asm");
+        const simTokens = refBlock.childs.filter(child => child.type === "sim");
+        if (simTokens.length > 1) {
+            logError(simTokens[1].loc, `duplicate 'sim' clause in the definition of '${functionName}': a naked function has at most one sim body`);
+            exit();
+        }
+        if (simTokens.length === 1 && simTokens[0].childs[0]?.type !== "word_block"
+            && simTokens[0].childs[0]?.simBody !== true) {
+            logError(simTokens[0].loc, `'sim' must precede a quoted block: sim '[ ... ]`);
+            exit();
+        }
+        // naked composes with the other definition
+        // directives: infix/postfix/prefix and priority are
+        // read from the ref_block exactly as for a normal
+        // definition (getFunctionPositionFromARefBlock and
+        // getPriorityFromARefBlock below), so a naked
+        // function can be an operator. The name still has
+        // to be a valid assembler label, so symbolic
+        // operator names cannot be naked.
+        const otherTokens = refBlock.childs.filter(child =>
+            child.type !== "naked" && child.type !== "asm" && child.type !== "sim" && !isParameter(child)
+            && child.type !== "infix" && child.type !== "postfix"
+            && child.type !== "prefix" && child.type !== "priority"
+            && child.type !== "inline" && child.type !== "noinline");
+        if (asmTokens.length !== 1 || otherTokens.length > 0) {
+            logError(token.loc, `naked function '${functionName}' must contain exactly one asm block and at most one sim '[ ... ] clause, plus optional classic parameter declarations and infix/postfix/priority directives`);
+            exit();
+        }
+        const asmToken = asmTokens[0];
+        const codeToken = asmToken.childs[0];
+        if (codeToken === undefined || (codeToken.type !== "array_block" && codeToken.type !== "literal")) {
+            logError(asmToken.loc, `naked function '${functionName}' needs an asm array of strings`);
+            exit();
+        }
+        // Reading the signature here also rejects any
+        // leftover signature comment in the body.
+        getAsmSignature(codeToken, asmToken);
+    }
+
+    const ins = getParametersRequestedByBlock(refBlock);
+    // Stage 3: core operator signatures cannot be
+    // redefined. A user overload must mention at least
+    // one non-core type (a struct such as Decimal).
+    if (["+", "-", "*", "/", "%", "inc", "dec"].includes(functionName)
+        && ins.every(t => typeof t === "string")) {
+        logError(token.loc, `'${functionName}' with core types only would redefine the core signature; an overload must mention a user type`);
+        exit();
+    }
+
+    // Asm macro: 'poke :[ 'addr Number 'val Byte '[ asm [...] ] ].
+    // The same classic parameter syntax as a naked
+    // definition, with the asm body quoted instead of
+    // direct and no naked directive: the code is inserted
+    // at every call instead of living in one place. The
+    // recognition is deliberately narrow, so true macros
+    // keep their compile-time semantics:
+    // - the body is only parameter declarations, optional
+    //   infix/postfix/priority directives and one quoted
+    //   block holding a single asm;
+    // - no parameter is a Word / array Word capture (dec
+    //   with 'w Word Number stays a true macro);
+    // - the asm text contains no {name} interpolation
+    //   (a scalar parameter interpolated at compile time
+    //   stays a true macro, as before).
+    // Anything else is an ordinary macro or function.
+    // In a recognized asm macro the parameters are a
+    // runtime signature, checked at the call site like a
+    // naked definition, and the result type is written
+    // after the asm word.
+    // Parameter names are signature only: !name / &name
+    // in the body is a clear error, no hidden staging.
+    let asmMacroOut: ValueType | undefined;
+    if (!naked) {
+        const wordBlocks = refBlock.childs.filter(child => child.type === "word_block");
+        const otherTokens = refBlock.childs.filter(child =>
+            child.type !== "word_block" && !isParameter(child)
+            && child.type !== "infix" && child.type !== "postfix"
+            && child.type !== "prefix" && child.type !== "priority"
+            && child.type !== "inline" && child.type !== "noinline");
+        const isWordCapture = (t: ValueType) => t instanceof Array
+            && (t[0] === "word" || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word"));
+        if (wordBlocks.length === 1 && otherTokens.length === 0
+            && !ins.some(isWordCapture)) {
+            const body = asmMacroBody(wordBlocks[0]);
+            if (body !== undefined) {
+                const { asmToken, codeLines, codeToken } = body;
+                const interpolated = codeLines.some(line => /\{[A-Za-z_][A-Za-z0-9_]*\}/.test(line));
+                if (!interpolated) {
+                    const parameterNames = refBlock.childs.filter(isParameter).map(child => child.txt);
+                    for (const line of codeLines) {
+                        const match = line.split(";")[0].match(/[!&]([A-Za-z_][A-Za-z0-9_]*)\b/);
+                        if (match !== null && parameterNames.includes(match[1])) {
+                            logError(asmToken.loc, `asm macro '${functionName}': parameter '${match[1]}' is signature only and is not addressable in the asm body`);
+                            exit();
+                        }
+                    }
+                    const signature = getAsmSignature(codeToken, asmToken);
+                    asmMacroOut = signature.out;
+                }
+            }
+        }
+    }
+
+    // A naked definition's result type is the type after
+    // its asm word (void when absent), wherever the sim
+    // clause sits: deriving it from the last child would
+    // read the sim clause when it comes after the asm.
+    const nakedOut: ValueType | undefined = naked
+        ? refBlock.childs.find(child => child.type === "asm")!.asmOut ?? "void"
+        : undefined;
+    const outType = asmMacroOut ?? nakedOut ?? getReturnValueByBlock(refBlock);
+    const isMacro = asmMacroOut !== undefined
+        || (!naked && (outType?.[0] === "word" || (outType?.[0] === "array" && outType?.[1][0] === "word")));
+    if (inlineDirective !== undefined && isMacro) {
+        logError(refBlock.childs.find(child => child.type === inlineDirective)!.loc,
+            asmMacroOut !== undefined
+                ? `'${inlineDirective}' does not apply to asm macro '${functionName}': its body is already inserted at every call`
+                : `'${inlineDirective}' does not apply to macro '${functionName}': a macro already expands at every call`);
+        exit();
+    }
+    const arityOut = outType === "void" ? 0 : 1;
+    const position = getFunctionPositionFromARefBlock(refBlock);
+    const priority = getPriorityFromARefBlock(refBlock);
+
+    const presentDefinition = getFunctionDefinition(token);
+    if (presentDefinition !== undefined && (naked || presentDefinition.naked)) {
+        logError(token.loc, `naked function '${functionName}' cannot be overloaded or redefined`);
+        exit();
+    }
+    if (presentDefinition !== undefined && asmMacroOut !== undefined && !presentDefinition.isMacro) {
+        logError(token.loc, `asm macro '${functionName}' cannot overload a normal function`);
+        exit();
+    }
+    if (presentDefinition !== undefined) {
+        if (presentDefinition.arity !== ins.length) {
+            logError(token.loc, `The function '${functionName}' needs to have arity ${presentDefinition.arity}, but currently it is ${ins.length}`);
+            exit();
+        }
+        if (presentDefinition.arityOut !== arityOut && asmMacroOut !== undefined) {
+            // The call site is segmented by arityOut before
+            // a signature is chosen, so asm macro overloads
+            // must agree on returning a value or not.
+            logError(token.loc, `asm macro '${functionName}' overloads must agree on returning a value or not`);
+            exit();
+        }
+        if (presentDefinition.arityOut !== arityOut && !isMacro) {
+            if (arityOut === 0) {
+                logError(token.loc, `The function '${functionName}' needs to return a value (as defined before)`);
+                exit();
+            }
+            logError(token.loc, `The function '${functionName}' must not return a value (as defined before)`);
+            exit();
+        }
+        if (presentDefinition.position !== position) {
+            logError(token.loc, `The function '${functionName}' must be '${presentDefinition.position}' as the previous definition`);
+            exit();
+        }
+    }
+    const wordParamIndex = !isMacro && !naked
+        ? ins.findIndex(t => t instanceof Array
+            && (t[0] === "word"
+                || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word")))
+        : -1;
+    const signatureToStore: FunctionSignature = {
+        index: 0,
+        ins,
+        out: outType,
+        token,
+        address: -1,
+        asmMacro: asmMacroOut !== undefined,
+        inlineDirective,
+        wordParam: wordParamIndex >= 0
+            ? {
+                name: refBlock.childs.filter(isParameter)[wordParamIndex]?.txt ?? "?",
+                type: ins[wordParamIndex],
+            }
+            : undefined,
+    };
+
+    if (presentDefinition !== undefined) {
+        signatureToStore.index = presentDefinition.signatures.length;
+        presentDefinition.signatures.push(signatureToStore);
+    } else {
+        token.context.varsDefinition[functionName] = {
+            type: "function",
+            global: token.context.parent === undefined,
+            arity: ins.length,
+            arityOut,
+            position,
+            internalType: "addr",
+            priority,
+            isMacro,
+            naked,
+            reference: [],
+            signatures: [signatureToStore]
+        }
+    }
+    refreshDefinitionAliases(token.context, functionName);
+    token.functionSignature = signatureToStore;
+
+    // The sim body is processed after the spec is stored,
+    // so the body can call the function itself
+    // (recursion): the signature is already known from
+    // the parameters and the asm result type.
+    if (naked) {
+        const simToken = refBlock.childs.find(child => child.type === "sim");
+        if (simToken !== undefined && simToken.childs[0]?.simBody !== true) {
+            processSimBody(token, simToken, nakedOut!);
+        }
+    }
+}
+
+function setWordDefinition(token: Token) {
+
+    if (token.type !== "lit_word") {
+        logError(token.loc, `'${token.txt}' is not a 'LIT WORD'`);
+        exit();
+    }
+
+    if (token.context === undefined) {
+        logError(token.loc, `The token '${token.txt}' does not have a context`);
+        exit();
+    }
+
+    assertChildNumber(token, 1);
+
+    const child = token.childs[0];
+    if (child.out === undefined) {
+        logError(child.loc, `The word '${child.txt}' does not have a return value`);
+        exit();
+    }
+
+    const isUserFunction = child.type === "ref_block";
+    if (isUserFunction) {
+        setFunctionDefinition(token);
+    } else {
+        // if (child.internalValueType === undefined) {
+        //     logError(child.loc, `the internal type of '${child.txt}' is undefined`);
+        //     exit();
+        // }
+        const varDef = getWordDefinition(token.context, token.txt);
+        if (varDef !== undefined) {
+            if (varDef.type === "function" || varDef.token.context === token.context) {
+                const structName = enclosingStructName(token);
+                if (structName !== undefined && varDef.type === "value" && varDef.token.context === token.context) {
+                    logError(token.loc, `duplicate field '${token.txt}' in struct '${structName}'`);
+                } else {
+                    logError(token.loc, `Can't redefine the word '${token.txt}'`);
+                }
+                exit();
+            }
+            // else {
+            //     logError(token.loc, `Can't overshadow the word '${token.txt}'`);
+            // }
+        }
+
+        token.context.varsDefinition[token.txt] = {
+            type: "value",
+            global: token.context.parent === undefined,
+            out: child.out,
+            token,
+            priority: child.priority!,
+            internalType: child.internalValueType ?? child.out,
+            reference: [],
+            address: -1
+        };
+        refreshDefinitionAliases(token.context, token.txt);
+
+    }
+
+
+}
+
+function setStructDefinition(token: Token) {
+
+    if (token.type !== "struct") {
+        logError(token.loc, `'${token.txt}' is not a 'STRUCT'`);
+        exit();
+    }
+
+    if (token.context === undefined) {
+        logError(token.loc, `The token '${token.txt}' does not have a context`);
+        exit();
+    }
+
+    assertChildNumber(token, 2);
+    if (token.childs[0].internalValueType?.[0] !== "word") {
+        logError(token.childs[0].loc, `struct expects the first parameters to be a 'word' but '${token.childs[0].txt}' is a ${humanReadableType(token.childs[0].internalValueType)}`);
+        exit();
+    }
+    if (token.childs[1].type !== "record") {
+        logError(token.childs[1].loc, `struct expects the second parameters to be a 'BLOCK' but '${token.childs[1].txt}' is a ${humanReadableToken(token.childs[1].type)}`);
+        exit();
+    }
+
+    const name = token.childs[0].txt;
+    const block = token.childs[1];
+
+    const structDefPresent = getWordDefinition(token.context, name);
+    if (structDefPresent !== undefined) {
+        logError(token.childs[0].loc, `the word '${name}' was already defined`);
+        exit();
+    }
+
+    if (block.context === undefined) {
+        logError(block.loc, `The context for the block is undefined`);
+        exit();
+    }
+
+    const elements = [];
+    for (const [name, varDef] of Object.entries(block.context.varsDefinition)) {
+        if (isDefinitionAlias(block.context, name)) continue;
+        if (varDef.type !== "function") {
+            elements.push({
+                name,
+                type: varDef.internalType,
+                def: varDef,
+            });
+        }
+    }
+
+    if (elements.length === 0) {
+        logError(block.loc, `struct '${name}' must declare at least one field: empty structs are not supported`);
+        exit();
+    }
+
+    const structDef: VarDefinitionStruct = {
+        type: "struct",
+        global: token.context.parent === undefined,
+        out: ["usertype", name],
+        token,
+        position: "prefix",
+        priority: 100,
+        internalType: "addr",
+        elements,
+        reference: []
+    };
+    token.context.varsDefinition[name] = structDef;
+    refreshDefinitionAliases(token.context, name);
+    if (verboseLogging()) console.log("created struct word " + name);
+}
+
+type ReturnParseBlock = {
+    macroExpansion: boolean,
+    result: AST
+}
+
+function getTokenPriority(token: Token): number {
+
+    if (token.type === "word") {
+        const wordDef = getWordDefinition(token.context, token.txt);
+        if (wordDef?.type === "function") {
+            return wordDef.priority;
+        }
+    }
+    if (token.priority === undefined) {
+        logError(token.loc, `'${token.txt}' does not have a priority`);
+        exit();
+    }
+
+    return token.priority;
+}
+
+function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTypeCheck: boolean): ReturnParseBlock {
+
+    const priorityList = [...new Set(
+        ast.filter(element => element.priority !== undefined)
+            .map(element => getTokenPriority(element))
+            .sort((a, b) => b - a)
+    )];
+
+    for (let i = 0; i < priorityList.length; i++) {
+        const priority = priorityList[i];
+        for (let j = 0; j < ast.length; j++) {
+            //for (let j = ast.length - 1; j >= 0; j--) {
+            const token = ast[j];
+            //const tokenPosition = token.position; // save the token position since the original token could be replaced by optimization
+            if (getTokenPriority(token) !== priority) continue;
+            if (token.type === "literal") {
+                if (token.out instanceof Array && token.out[0] === "word" && token.out[1] === "any") {
+                    const varDef = getWordDefinition(token.context, token.txt);
+                    if (varDef?.type === "value") {
+                        token.out = ["word", varDef.out];
+                    }
+                }
+                continue;
+            }
+
+            if (token.type === "open_brackets" || token.type === "close_brackets") {
+                logError(token.loc, `found open or closed brackets in parse, compiler error`);
+                exit();
+            }
+
+            const group = groupFunctionToken(ast, j, vocabulary, sequence);
+            if (group.macroExpansion) {
+                return {
+                    macroExpansion: true,
+                    result: group.result
+                }
+            }
+
+            if (j > 0 && ast[j - 1] === group.result) j = j - 1;
+            //if (tokenPosition !== "prefix") j = j - 1; // we already take as child the token before this
+        }
+    }
+
+    if (doTypeCheck) {
+        for (let i = 0; i < ast.length; i++) {
+            typeCheck(ast[i], vocabulary);
+            // optimize(ast[i]);
+        }
+    }
+
+    return {
+        macroExpansion: false,
+        result: ast
+    };
+}
+
+// Name of the struct whose field block contains this token, when
+// the token sits in a struct declaration: through the parent
+// chain once grouping has linked it, or through the context
+// chain while the block is still being parsed.
+function enclosingStructName(token: Token): string | undefined {
+    for (let t: Token | undefined = token; t !== undefined; t = t.parent) {
+        if (t.type === "record" && t.structName !== undefined) return t.structName;
+        if (t.type === "record" && t.parent?.type === "struct") {
+            return t.parent.childs[0]?.txt;
+        }
+    }
+    for (let ctx = token.context; ctx !== undefined; ctx = ctx.parent) {
+        const element = ctx.element;
+        if (element?.type === "record" && element.structName !== undefined) {
+            return element.structName;
+        }
+        if (element?.type === "record" && element.parent?.type === "struct") {
+            return element.parent.childs[0]?.txt;
+        }
+    }
+    return undefined;
+}
+
+function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
+    const token = sequence[0];
+    if (token.type === "literal") return { ins: 0, out: 1 };
+    if (token.type === "word") {
+        const varDef = getWordDefinition(token.context, token.txt);
+        if (varDef === undefined) {
+            const structName = enclosingStructName(token);
+            if (structName !== undefined && structName === token.txt) {
+                logError(token.loc, `struct '${structName}' cannot contain a field of its own type: recursive struct types are not supported`);
+            } else if (structName !== undefined) {
+                logError(token.loc, `unknown type '${token.txt}' for a field of struct '${structName}': a field type must be defined before the struct that uses it`);
+            } else {
+                logError(token.loc, `unknown word '${token.txt}'`);
+            }
+            exit();
+        }
+        if (varDef.type === "function") {
+            return { ins: varDef.arity, out: varDef.arityOut };
+        } else {
+            return { ins: 0, out: varDef.out === "void" ? 0 : 1 };
+        }
+    }
+
+    // asm arity is defined in the word block that follows;
+    // in a naked definition body the asm takes only its
+    // code array, the parameters being classic declarations.
+    if (token.type === "asm") {
+        const { ins, out } = getAsmSignature(sequence[1], token);
+        if (token.nakedBody) return { ins: 1, out: out === "void" ? 0 : 1 };
+        return { ins: ins.length, out: out === "void" ? 0 : 1 };
+    }
+
+    if (token.type === "ref_block" || token.type === "block" ||
+        token.type === "record" || token.type === "word_block") {
+        return { ins: 0, out: 1 };
+    }
+    if (token.type === "group") {
+        // Out is known once the group childs are grouped
+        // (groupByExpectedArityOutZero does that first); an
+        // empty/statement group produces no value. A sim
+        // body group counts as the sim clause's one child
+        // even when its type is void, like the quoted
+        // block it replaced: a definition carrying it can
+        // be flattened and regrouped in a macro expansion
+        // scope, where sim must still take its body.
+        if (token.simBody) return { ins: 0, out: 1 };
+        return { ins: 0, out: token.out === undefined || token.out === "void" ? 0 : 1 };
+    }
+    // instruction
+    if (token.expectedArity === undefined) {
+        logError(token.loc, `the arity of '${token.txt}' is undefined`);
+        exit();
+    }
+    if (token.expectedArityOut === undefined) {
+        logError(token.loc, `the type result of '${token.txt}' is undefined`);
+        exit();
+    }
+
+    if (token.type === "either") return { ins: token.expectedArity, out: 0 };
+    if (token.type === "error") return { ins: token.expectedArity ?? 1, out: 0 };
+    return { ins: token.expectedArity, out: token.expectedArityOut };
+}
+
+function getWordUsedButNotDefinedInABlock(token: Token): string[] {
+    if (token.type === "word_block") return [];
+
+    const wordsUsed = getTokensRecur(token, (token) => token.type === "word" || token.type === "set_word").map(token => token.txt);
+
+    const wordsDefined = getTokensByTypeRecur(token, "lit_word").map(token => token.txt);
+    const wordsUsedButNotDefined = wordsUsed.filter(x => !wordsDefined.includes(x));
+    const freeWords = wordsUsedButNotDefined.filter(name => getWordDefinition(token.context, name) === undefined);
+    return freeWords;
+}
+
+function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean) {
+    let childLeft = 0;
+    let lastPointer = 0;
+    let startingNewSequence = true;
+    const currentDefinitions: AST = [];
+    for (let j = 0; j < sequence.length; j++) {
+        let token = sequence[j];
+
+        if (token.type === "word") {
+            const wordDef = getWordDefinition(token.context, token.txt);
+
+            // preprocess macro with no params
+            if (wordDef?.type === "function" && wordDef.isMacro && wordDef.arity === 0) {
+                const signature = findSuitableSignature([], wordDef.signatures);
+                const tokensExpanded = signature?.asmMacro
+                    ? flattenTokens([expandAsmMacro(vocabulary, token, signature)])
+                    : doMacro(vocabulary, definitions.concat(currentDefinitions), token);
+                // groupByExpectedArityOutZero(tokensExpanded, vocabulary, sequence, true);
+                sequence.splice(j, 1, ...tokensExpanded);
+                token = sequence[j];
+                j--;
+                continue;
+            }
+
+        }
+
+
+        if (token.type === "group" && !token.simBody) {
+            // Group childs are grouped in the enclosing
+            // context (no scope): definitions inside the
+            // splice register where the splice sits and stay
+            // visible after it, so they join currentDefinitions
+            // for a later macro call in this sequence.
+            // A simBody group is already grouped and
+            // typechecked at registration, in the definition
+            // context where the naked name itself resolves
+            // for recursion: regrouping a clone carried into
+            // a macro expansion program, where that name is
+            // not registered yet, reported it unknown
+            // (fact carried into a print expansion).
+            groupByExpectedArityOutZero(token.childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            typeCheckGroup(token);
+            currentDefinitions.push(...token.childs);
+        }
+
+        token.position = getTokenPosition(sequence.slice(j));
+        const startingIndex = token.position === "prefix" ? j : token.position === "infix" ? j - 1 : j - (token.expectedArity ?? 0);
+
+        // preprocess token
+        changeTokenTypeOnContext(vocabulary, token, sequence.slice(startingIndex));
+        let { ins, out } = getInsOutArity(sequence.slice(j));
+        token = sequence[j];
+
+        if (token.type === "ref_block" || token.type === "block" || token.type === "record") {
+            const childs = token.childs;
+            groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            typeCheckBlock(token);
+        }
+        if (token.type === "array_block") {
+            const childs = token.childs;
+            groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            typeCheckArrayBlock(token);
+        }
+        if (token.type === "either") out = (childLeft > 0 ? 1 : 0);
+        // error returns never: it counts as a value only where
+        // a value is expected, as a statement it produces none.
+        if (token.type === "error") out = (childLeft > 0 ? 1 : 0);
+
+        if (childLeft > 0 && out === 0) {
+            logError(token.loc, `expected a value but '${token.txt}' returns 'void'`);
+            exit();
+        }
+
+        // at the start of a new sequence, we dont count out values
+        childLeft = childLeft + ins - (startingNewSequence && ins > 0 ? 0 : out);
+        if (token.position === "prefix") {
+            if (ins > 0 && childLeft < ins) childLeft = ins;
+        } else if (token.position === "infix") {
+            if (ins > 1 && childLeft < ins - 1) childLeft = ins - 1;
+        } else if (token.position === "postfix") {
+            // no check for additional parameters
+        }
+
+        // naive one:
+        // childLeft = childLeft + ins - out;
+
+        //console.log(`${token.txt} ins: ${ins} out: ${out} childleft: ${childLeft}`);
+        if ((childLeft <= 0 && !startingNewSequence) || j === sequence.length - 1) {
+            let endOfBlock = true;
+            if (j < sequence.length - 1) {
+                const nextTokenPosition = getTokenPosition(sequence.slice(j + 1));
+                if (nextTokenPosition === "infix" || nextTokenPosition === "postfix") {
+                    // example 'a 1 + 1 and j is 1
+                    endOfBlock = false;
+                } else if (ins > 0 && token.position !== "postfix") {
+                    endOfBlock = false;
+                }
+
+                // check if the next token is a macro call (that could return an infix or postfix operator)
+                // example:
+                // '++ :[ '[ + ]]
+                // print 1 ++ 2
+                const nextToken = sequence[j + 1];
+                if (nextToken.type === "word") {
+                    const wordDef = getWordDefinition(nextToken.context, nextToken.txt);
+                    if (wordDef?.type === "function" && wordDef.isMacro && wordDef.position !== "prefix") {
+                        endOfBlock = false;
+                    }
+                }
+
+            }
+            // if there is one more token that give one result on the stack before the end
+            // this could be part of current sequence as return value of the block
+            if (j === sequence.length - 2) {
+                const nextToken = sequence[j + 1];
+                if (nextToken.type === "ref_block" || nextToken.type === "block" ||
+                    nextToken.type === "record" || nextToken.type === "word_block" || nextToken.type === "word") {
+
+                    const freeWords = nextToken.type === "word" ? [nextToken.txt] : getWordUsedButNotDefinedInABlock(nextToken);
+                    const currentlyDefinedWords = sequence.slice(lastPointer, j + 1)
+                        .filter(token => token.type === "lit_word" || (token.type === "literal" && token.internalValueType?.[0] === "word"))
+                        .map(token => token.txt);
+                    const wordsInBlockDefinedCurrently = freeWords.filter(x => currentlyDefinedWords.includes(x));
+
+                    // If there are words in the block that are defined in the current sequence
+                    // we must parse it before the block.
+                    // If there are not such words we can grab the last item in the sequence as child
+                    if (wordsInBlockDefinedCurrently.length === 0) {
+                        endOfBlock = false;
+                    }
+                } else {
+                    const { ins, out } = getInsOutArity(sequence.slice(j + 1));
+                    if (ins === 0 && out === 1) endOfBlock = false
+                }
+            }
+
+            // we check if the remaning part of the sequence yield a value, it could be the
+            // return value for the block
+            // as in the example :['tio Termios syscall4 54 0 21505 tio !addr]
+            // in this case we get childLeft = 0 at token "21505" but the last two tokens are needed
+            // if (j < sequence.length - 2) {
+            //     if (sequence[j + 2].position === "infix" || sequence[j + 2].position === "postfix") {
+            //         endOfBlock = false;
+            //     } else if (ins > 0 && token.position !== "postfix") {
+            //         endOfBlock = false;
+            //     }
+            // }
+
+            if (endOfBlock) {
+                childLeft = 0;
+                //console.log("----------");
+                let toParse = sequence.slice(lastPointer, j + 1);
+                const numberToParse = toParse.length;
+                //dumpSequence(toParse, `from ${lastPointer} to ${j} :`);
+                if (toParse.length === 1 && toParse[0].type === "block") {
+                    // already parsed
+                    sequence.splice(lastPointer, numberToParse, ...toParse);
+                    j = lastPointer + toParse.length - 1;
+                    lastPointer = lastPointer + toParse.length;
+                } else {
+                    const parseResult = parseBlock(toParse, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+                    if (parseResult.macroExpansion) {
+                        const flattenedTokens = flattenTokens(parseResult.result);
+                        const flattenedSet = new Set<Token>();
+                        const collectFlattened = (t: Token) => {
+                            flattenedSet.add(t);
+                            t.childs.forEach(collectFlattened);
+                        };
+                        flattenedTokens.forEach(collectFlattened);
+                        for (let i = 0; i < flattenedTokens.length; i++) {
+                            removeWordsDefinition(flattenedTokens[i], flattenedSet);
+                        }
+                        sequence.splice(lastPointer, numberToParse, ...flattenedTokens);
+                        j = lastPointer - 1;
+                    } else {
+                        currentDefinitions.push(...toParse);
+                        sequence.splice(lastPointer, numberToParse, ...toParse);
+                        j = lastPointer + toParse.length - 1;
+                        lastPointer = lastPointer + toParse.length;
+                    }
+
+                }
+                startingNewSequence = true;
+            }
+        } else {
+            startingNewSequence = false;
+        }
+    }
+}
+
+function createNewContext(parent: Context | undefined): Context {
+    return {
+        parent,
+        element: undefined,
+        varsDefinition: {},
+        level: parent === undefined ? 0 : parent.level + 1
+    };
+}
+
+function groupSequence(filename: string, program: AST, vocabulary: Vocabulary, startingContext?: Context): Token {
+
+    let currentContext: Context = startingContext ? startingContext : createNewContext(undefined);
+    const ast: AST = [];
+    const stack: { pos: number, context: Context, loc: Location, type: TokenType }[] = [];
+    let inLitBlock: "NO" | Number = "NO";
+    for (let j = 0; j < program.length; j++) {
+        const token = program[j];
+        if (token.type === "open_brackets") {
+            stack.push({ pos: ast.length, context: currentContext, loc: token.loc, type: token.type });
+            if (inLitBlock !== "NO") {
+                ast.push(token);
+                continue;
+            }
+            currentContext = createNewContext(currentContext);
+        } else if (token.type === "open_ref_brackets") {
+            stack.push({ pos: ast.length, context: currentContext, loc: token.loc, type: token.type });
+            if (inLitBlock !== "NO") {
+                ast.push(token);
+                continue;
+            }
+            currentContext = createNewContext(currentContext);
+        } else if (token.type === "open_lit_brackets") {
+            const pos = ast.length;
+            stack.push({ pos, context: currentContext, loc: token.loc, type: token.type });
+            if (inLitBlock !== "NO") {
+                ast.push(token);
+                continue;
+            }
+            // dont need new context here !
+            //currentContext = createNewContext(currentContext);
+            inLitBlock = pos;
+        } else if (token.type === "close_brackets") {
+            const state = stack.pop();
+            if (state === undefined) {
+                logError(token.loc, "close brackets not bilanced");
+                exit();
+            }
+            const matchingType = state.type;
+            if (matchingType === "open_lit_brackets" && inLitBlock === state.pos) inLitBlock = "NO";
+            if (inLitBlock !== "NO") {
+                ast.push(token);
+                continue;
+            }
+
+            const matchingIndex = state.pos;
+            const matchingLoc = state.loc;
+            const sequence = ast.splice(matchingIndex, j - matchingIndex + 1);
+            // in word block every word context is the context of the block
+            if (matchingType === "open_lit_brackets") sequence.forEach(token => token.context = currentContext);
+            const blockToken: Token = {
+                type: matchingType === "open_ref_brackets" ? "ref_block" :
+                    (matchingType === "open_lit_brackets" ? "word_block" : "block"),
+                loc: matchingLoc,
+                txt: (matchingType === "open_ref_brackets" ? ":" : "") + "[" + sequence.map(t => t.txt).join(" ") + "]",
+                sourceTxt: (matchingType === "open_ref_brackets" ? ":" : matchingType === "open_lit_brackets" ? "'" : "") + "[" + sequence.map(t => t.sourceTxt).join(" ") + "]",
+                childs: sequence,
+                position: "prefix",
+                context: currentContext,
+                ins: [],
+                out: undefined,
+                priority: 10,
+                functionIndex: undefined,
+                internalValueType: undefined,
+                isUserFunction: undefined
+            };
+            currentContext.element = blockToken;
+            ast.push(blockToken);
+            currentContext = state.context;
+        } else if (token.type === "group" && inLitBlock === "NO") {
+            // Transparent group: childs are grouped with the
+            // enclosing context (brackets inside still open
+            // their own contexts), no new context for the
+            // group itself.
+            const inner = groupSequence(filename, token.childs, vocabulary, currentContext);
+            const tokenToPush = { ...token, childs: inner.childs };
+            addInstrData(tokenToPush, vocabulary);
+            tokenToPush.context = currentContext;
+            ast.push(tokenToPush);
+        } else {
+            const tokenToPush = { ...token };
+            if (token.type === "literal") {
+                createLiteralFromToken(tokenToPush, token.internalValueType);
+            } else {
+                addInstrData(tokenToPush, vocabulary);
+            }
+            tokenToPush.context = currentContext;
+            ast.push(tokenToPush);
+        }
+    }
+
+    const state = stack.pop();
+    if (state !== undefined) {
+        const token = program[state.pos];
+        logError(token.loc, "open brackets not bilanced");
+        exit();
+    }
+
+    const prog: Token = {
+        loc: { col: 1, row: 1, filename },
+        txt: "[PROG]",
+        sourceTxt: "[PROG]",
+        type: "prog",
+        internalValueType: "void",
+        ins: [],
+        out: undefined,
+        isUserFunction: false,
+        priority: 0,
+        position: "prefix",
+        functionIndex: undefined,
+        childs: ast,
+        context: currentContext
+    };
+
+    return prog;
+}
+
+function changeTokenTypeOnContext(vocabulary: Vocabulary, token: Token, ast: AST) {
+    if (ast.length === 0) return;
+    const instr = vocabulary[token.type];
+    if (instr === undefined) return;
+    if (instr.preprocessTokens) instr.preprocessTokens(ast, vocabulary);
+}
+
+// Parse-time preparation of asm clauses and naked/sim
+// placement, on the grouped-but-not-yet-regrouped token
+// sequences groupSequence produces. Runs in parse() on
+// the source program and again in doMacro() on a macro
+// expansion, whose tokens are re-tokenised from the
+// expansion text and would otherwise lose every mark
+// made here (asm result type, naked body, gotoxy input
+// signature): a macro may generate a whole naked
+// definition, an asm macro definition or a gotoxy-form
+// definition, and the generated definition must reach
+// registration in the same shape as a written one.
+function prepareAsmClauses(astProgram: Token) {
+    // The asm result type is syntax after the asm word:
+    // asm Byte [...] returns a byte, asm [...] with no
+    // type is void. Consume the type token here, on the
+    // flat sequences groupSequence produced (definition
+    // bodies, quoted macro bodies still flat with their
+    // brackets, ordinary code), before grouping needs the
+    // asm arity and before the naked/gotoxy shape checks
+    // below look at what follows the asm token. The type
+    // token is removed from the sequence and recorded on
+    // the asm token; clones and macro splices carry it.
+    const asmOutTypes: Record<string, ValueType> = {
+        Byte: "byte", Number: "number", Long: "long", SByte: "sbyte", SNumber: "snumber", SLong: "slong", "2Long": "2long", S2Long: "s2long", Bool: "bool", String: "string", Addr: "addr",
+    };
+    const consumeAsmOutTypes = (token: Token) => {
+        const isCodeStart = (t: Token | undefined) => t !== undefined
+            && (t.type === "block" || t.type === "array_block" || t.type === "open_brackets"
+                || (t.type === "literal" && t.out === "string"));
+        for (let i = 0; i < token.childs.length; i++) {
+            const child = token.childs[i];
+            if (child.type !== "asm") continue;
+            const next = token.childs[i + 1];
+            const after = token.childs[i + 2];
+            if (isCodeStart(next)) continue; // asm [...] : void
+            if (next !== undefined && isCodeStart(after)) {
+                if (next.txt === "Void") {
+                    logError(next.loc, `'asm Void' is not a result type: write asm [...] with no type for a void result`);
+                    exit();
+                }
+                const out = asmOutTypes[next.txt];
+                if (out === undefined) {
+                    logError(next.loc, `unsupported asm result type '${next.txt}': use Byte, Number, Long, Bool, String or Addr after asm, or no type for void`);
+                    exit();
+                }
+                child.asmOut = out;
+                token.childs.splice(i + 1, 1);
+            } else if (next !== undefined && asmOutTypes[next.txt] !== undefined) {
+                logError(child.loc, `asm ${next.txt} expects its code array after the result type: asm ${next.txt} [...]`);
+                exit();
+            }
+            // Anything else after asm is left to the
+            // existing grouping errors (missing code array).
+        }
+        for (const child of token.childs) consumeAsmOutTypes(child);
+    };
+    consumeAsmOutTypes(astProgram);
+    // The naked directive is only meaningful inside a
+    // function definition body: 'name :[ naked asm [...] ].
+    // Anywhere else it would silently do nothing, so reject
+    // it with a clear error. A macro may generate a whole
+    // naked definition: inside a quoted template the
+    // tokens are still flat (brackets are tokens, nothing
+    // is grouped), so the definition shape is recognised
+    // in the flat sequence -- a naked/sim direct child of
+    // a :[ ... ] sequence preceded by the definition name,
+    // at any depth. A naked/sim among the first-level
+    // children of the macro body is a fragment, not a
+    // definition, and stays an error: the generated
+    // definition is validated at registration after the
+    // expansion (top level, label name, duplicates), and
+    // prepareAsmClauses runs again on the expansion
+    // tokens, so the marks made here in the template are
+    // only shape validation; the expansion re-derives
+    // them on its own re-tokenised tokens.
+    const checkQuotedPlacement = (wordBlock: Token) => {
+        const flattenGroups = (seq: Token[]): Token[] =>
+            seq.flatMap(t => t.type === "group" ? flattenGroups(t.childs) : [t]);
+        const seq = flattenGroups(wordBlock.childs);
+        const isOpen = (t: Token) => t.type === "open_brackets"
+            || t.type === "open_ref_brackets" || t.type === "open_lit_brackets";
+        type Frame = { definition: boolean, hasNaked: boolean };
+        const stack: Frame[] = [];
+        for (let i = 0; i < seq.length; i++) {
+            const token = seq[i];
+            if (token.type === "ref_block") {
+                // Grouped definition body inside the quoted
+                // sequence (captured/flattened forms): the
+                // generic check with the preceding name as
+                // grandparent recognises the shape.
+                for (const child of token.childs) {
+                    checkNakedPlacement(child, token, seq[i - 1]);
+                }
+                continue;
+            }
+            if (token.type === "block" || token.type === "word_block" || token.type === "record") {
+                checkNakedPlacement(token, wordBlock, undefined);
+                continue;
+            }
+            if (isOpen(token)) {
+                const definition = token.type === "open_ref_brackets"
+                    && seq[i - 1]?.type === "lit_word";
+                let hasNaked = false;
+                if (definition) {
+                    let depth = 1;
+                    for (let j = i + 1; j < seq.length && depth > 0; j++) {
+                        if (isOpen(seq[j])) depth++;
+                        else if (seq[j].type === "close_brackets") depth--;
+                        else if (depth === 1 && seq[j].type === "naked") hasNaked = true;
+                    }
+                }
+                stack.push({ definition, hasNaked });
+                continue;
+            }
+            if (token.type === "close_brackets") {
+                stack.pop();
+                continue;
+            }
+            const frame = stack.at(-1);
+            if (token.type === "naked" && !frame?.definition) {
+                logError(token.loc, `'naked' is only allowed in a function definition: a macro may generate a whole naked definition, not a naked fragment: 'name :[ naked asm [...] ]`);
+                exit();
+            }
+            if ((token.type === "inline" || token.type === "noinline") && !frame?.definition) {
+                logError(token.loc, `'${token.type}' is only allowed in a function definition: a macro may generate a whole definition carrying it, not a fragment: 'name :[ ${token.type} 'x Number x + 1 ]`);
+                exit();
+            }
+            if (token.type === "sim") {
+                if (!frame?.definition || !frame.hasNaked) {
+                    logError(token.loc, `'sim' is only allowed in a naked function definition: 'name :[ naked sim '[ ... ] asm [...] ]`);
+                    exit();
+                }
+                if (seq[i + 1]?.type !== "open_lit_brackets") {
+                    logError(token.loc, `'sim' must precede a quoted block: sim '[ ... ]`);
+                    exit();
+                }
+            }
+            if (token.type === "asm" && frame?.definition && frame.hasNaked) {
+                token.nakedBody = true;
+            }
+        }
+    };
+    const checkNakedPlacement = (token: Token, parent: Token | undefined, grandparent: Token | undefined) => {
+        if (token.type === "word_block") {
+            checkQuotedPlacement(token);
+            return;
+        }
+        if (token.type === "ref_block" && token.childs.some(child => child.type === "naked")) {
+            for (const child of token.childs) {
+                if (child.type === "asm") child.nakedBody = true;
+            }
+        }
+        // Direct asm in a normal function definition, the
+        // gotoxy form: classic parameters, one asm block,
+        // then the parameter names feeding it
+        // ('gotoxy :[ 'x Byte 'y Byte asm [...] x y ]).
+        // The asm inputs are the declared parameters;
+        // mark the asm token with the derived signature
+        // before grouping needs its arity. The shape is
+        // narrow on purpose: simple scalar parameter types
+        // only, the trailing names exactly the parameters
+        // in order, and no naked directive. This runs on
+        // the flat token
+        // sequence, before grouping, so parameters are
+        // still lit_word + type token pairs.
+        if (token.type === "ref_block" && !token.childs.some(child => child.type === "naked")) {
+            const siblings = parent?.childs ?? [];
+            const tokenIndex = siblings.indexOf(token);
+            const definitionName = parent?.type === "lit_word" ? parent.txt
+                : siblings[tokenIndex - 1]?.type === "lit_word" ? siblings[tokenIndex - 1].txt
+                : undefined;
+            if (definitionName !== undefined) {
+                const childs = token.childs;
+                let i = 0;
+                while (i < childs.length
+                    && (childs[i].type === "infix" || childs[i].type === "postfix" || childs[i].type === "prefix"
+                        || childs[i].type === "inline" || childs[i].type === "noinline")) i++;
+                if (childs[i]?.type === "priority") i += 2;
+                const parameterNames: string[] = [];
+                const parameterTypes: ValueType[] = [];
+                while (childs[i]?.type === "lit_word"
+                    && ["number", "byte", "long", "sbyte", "snumber", "slong", "2long", "s2long", "bool", "string"].includes(childs[i + 1]?.type)) {
+                    parameterNames.push(childs[i].txt);
+                    parameterTypes.push(childs[i + 1].type as ValueType);
+                    i += 2;
+                }
+                const asmToken = childs[i];
+                const codeToken = childs[i + 1];
+                const trailing = childs.slice(i + 2);
+                if (parameterNames.length > 0 && asmToken?.type === "asm"
+                    && (codeToken?.type === "array_block" || codeToken?.type === "block")
+                    && trailing.length === parameterNames.length
+                    && trailing.every((child, j) => child.type === "word" && child.txt === parameterNames[j])) {
+                    asmToken.asmIns = parameterTypes;
+                }
+            }
+        }
+        if (token.type === "sim") {
+            // sim is only meaningful in a naked definition,
+            // before a quoted block: 'name :[ naked
+            // sim '[ ... ] asm [...] ]. The sequence is
+            // still flat here, so the quoted block is the
+            // next sibling; anything else (an unquoted
+            // block, which would execute as a statement of
+            // the definition, or no block at all) is a
+            // clear error before grouping mangles it.
+            const siblings = grandparent?.childs ?? [];
+            const parentIndex = parent === undefined ? -1 : siblings.indexOf(parent);
+            const inDefinition = parent?.type === "ref_block"
+                && (grandparent?.type === "lit_word"
+                    || siblings[parentIndex - 1]?.type === "lit_word");
+            if (!inDefinition || !parent!.childs.some(child => child.type === "naked")) {
+                logError(token.loc, `'sim' is only allowed in a naked function definition: 'name :[ naked sim '[ ... ] asm [...] ]`);
+                exit();
+            }
+            const index = parent!.childs.indexOf(token);
+            if (parent!.childs[index + 1]?.type !== "word_block") {
+                logError(token.loc, `'sim' must precede a quoted block: sim '[ ... ]`);
+                exit();
+            }
+        }
+        if (token.type === "naked" || token.type === "inline" || token.type === "noinline") {
+            // A definition body at this stage is a ref_block
+            // either already grouped under its lit_word or
+            // still sitting right after it in the sequence;
+            // an anonymous ref_block is neither.
+            const siblings = grandparent?.childs ?? [];
+            const parentIndex = parent === undefined ? -1 : siblings.indexOf(parent);
+            const inDefinition = parent?.type === "ref_block"
+                && (grandparent?.type === "lit_word"
+                    || siblings[parentIndex - 1]?.type === "lit_word");
+            if (!inDefinition) {
+                logError(token.loc, token.type === "naked"
+                    ? `'naked' is only allowed in a function definition: 'name :[ naked asm [...] ]`
+                    : `'${token.type}' is only allowed in a function definition: 'name :[ ${token.type} 'x Number x + 1 ]`);
+                exit();
+            }
+        }
+        for (const child of token.childs) checkNakedPlacement(child, token, parent);
+    };
+    checkNakedPlacement(astProgram, undefined, undefined);
+}
+
+export function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
+
+    validateNumericLiterals(program);
+    let astProgram = groupSequence(filename, program, vocabulary);
+    prepareAsmClauses(astProgram);
+    groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
+    typeCheckBlock(astProgram);
+    return astProgram;
+}
+
+// Step C1: a second AST pass, run after parse() and before
+// checkForUnusedCode in the two main pipelines (CLI and
+// compileCazzillo), collapsing if/either/while whose
+// condition is a compile-time constant. The shapes it sees
+// are the post-expansion ones: `if` and `while` are
+// vocabulary primitives with childs [condition, block], and
+// the surface `either` is a lib/core macro over the
+// __either primitive (type "either", childs [condition,
+// then block, else block]). It deliberately does not run
+// on a macro expansion program: those ASTs are shared
+// templates restored after each expansion, and a macro
+// body is already executed conditionally by the simulator
+// at expansion time.
+//
+// The dead branch was grouped and typechecked during
+// parse, so a type error or unknown word inside it stays a
+// compile error, as in C; this pass only removes code
+// that could never run. Definitions inside a dead branch
+// cannot be referenced from outside it (the block context
+// is not visible there, verified: the reference is an
+// unknown word at parse time), so removing the branch
+// cannot break a live reference, and checkForUnusedCode
+// right after cleans the orphaned definitions up. The
+// live branch keeps its block token (and its context) in
+// statement position; in expression position a
+// single-statement either branch is unwrapped so codegen
+// shapes see the value itself. Quoted word_block contents
+// are data a macro can observe, never rewritten here.
+
+// A condition that is a compile-time constant: a bool
+// literal, a comparison of numeric literals, and/or/not
+// over constant conditions, or a nested either with a
+// constant condition and constant branches. The bracketed
+// operands the comparison/and/or macros splice in arrive
+// as single-child blocks or splice groups around the
+// literal, which is why optimize() alone cannot fold
+// `either 1 < 2 [10] [20]`: __lt sees [1] and [2].
+export function unwrapSingleChild(token: Token): Token {
+    let current = token;
+    while ((current.type === "group" || current.type === "block") && current.childs.length === 1) {
+        current = current.childs[0];
+    }
+    return current;
+}
+
+function constBoolCondition(token: Token): boolean | undefined {
+    const node = unwrapSingleChild(token);
+    switch (node.type) {
+        case "literal":
+            return node.out === "bool" ? node.txt === "true" : undefined;
+        case "lt":
+        case "lteq":
+        case "eq":
+        case "gt":
+        case "gteq": {
+            const a = numericLiteralValue(unwrapSingleChild(node.childs[0]));
+            const b = numericLiteralValue(unwrapSingleChild(node.childs[1]));
+            if (a === undefined || b === undefined) return undefined;
+            if (node.type === "lt") return a < b;
+            if (node.type === "lteq") return a <= b;
+            if (node.type === "eq") return a === b;
+            if (node.type === "gt") return a > b;
+            return a >= b;
+        }
+        case "and":
+        case "or": {
+            const a = constBoolCondition(node.childs[0]);
+            if (a === undefined) return undefined;
+            // Short-circuit: a deciding left constant settles
+            // the condition whatever the right side holds.
+            if (node.type === "and" && !a) return false;
+            if (node.type === "or" && a) return true;
+            return constBoolCondition(node.childs[1]);
+        }
+        case "not": {
+            const a = constBoolCondition(node.childs[0]);
+            return a === undefined ? undefined : !a;
+        }
+        case "either": {
+            const condition = constBoolCondition(node.childs[0]);
+            if (condition === undefined) return undefined;
+            return constBoolCondition(node.childs[condition ? 1 : 2]);
+        }
+        default:
+            return undefined;
+    }
+}
+
+// Either normalisation: the shapes a programmer writes
+// for a one-sided or negated conditional compile to the
+// same code as the direct form, on every backend.
+//   either [c] ! [a] [b]  ->  either c [b] [a]
+//     (the not never materialises: classic and value
+//     either used to flip the stacked bool, +22 bytes)
+//   either c [a] []       ->  if c [a]
+//   either c [] [b]       ->  if [c] ! [b]
+//     (an empty branch used to cost the jump over it;
+//     the if-not form branches inverted in classic and
+//     FreeBSD codegen, and already did in zp)
+// The condition still evaluates exactly once, in place,
+// and branch blocks keep their context. Quoted code is
+// data and struct records are declarations: neither is
+// rewritten. A value either never has an empty branch
+// (the branch types must agree), so the if forms only
+// fire on a void either.
+function isEmptyBranch(token: Token): boolean {
+    if (token.type !== "block" && token.type !== "group") return false;
+    return token.childs.every(isEmptyBranch);
+}
+
+function normalizeEitherForms(ast: Token): boolean {
+    if (ast.type === "word_block" || ast.type === "record") return false;
+    let changed = false;
+    for (const child of ast.childs) {
+        if (normalizeEitherForms(child)) changed = true;
+    }
+    if (ast.type !== "either" || ast.childs.length !== 3) return changed;
+    let [condition, thenBranch, elseBranch] = ast.childs;
+    const condNode = unwrapSingleChild(condition);
+    if (condNode.type === "not" && condNode.childs.length === 1
+        && condNode.out === "bool") {
+        // Strip the not inside its wrapper, swap branches.
+        // Walk the wrapper chain instead of trusting the
+        // parent pointer: macro splicing leaves it stale,
+        // and a missed replacement would swap the branches
+        // back and forth on every pass round.
+        const inner = condNode.childs[0];
+        if (condition === condNode) {
+            condition = inner;
+            inner.parent = ast;
+        } else {
+            let holder = condition;
+            while (holder.childs[0] !== condNode) holder = holder.childs[0];
+            holder.childs[0] = inner;
+            inner.parent = holder;
+        }
+        ast.childs = [condition, elseBranch, thenBranch];
+        return true;
+    }
+    if (ast.out !== "void") return changed;
+    const toIf = (cond: Token, branch: Token) => {
+        ast.type = "if";
+        ast.txt = "if";
+        ast.childs = [cond, branch];
+        ast.out = "void";
+        ast.expectedArity = 2;
+        ast.expectedArityOut = 0;
+        cond.parent = ast;
+        branch.parent = ast;
+    };
+    if (isEmptyBranch(elseBranch)) {
+        toIf(condition, thenBranch);
+        return true;
+    }
+    if (isEmptyBranch(thenBranch)) {
+        const negated: Token = {
+            type: "not",
+            txt: "!",
+            sourceTxt: "!",
+            loc: condition.loc,
+            context: condition.context ?? ast.context,
+            out: "bool",
+            childs: [condition],
+            parent: ast,
+        };
+        toIf(negated, elseBranch);
+        return true;
+    }
+    return changed;
+}
+
+function eliminateDeadBranches(ast: Token, inSimBody = false): boolean {
+    // Quoted code is data, struct records are declarations:
+    // neither is a statement sequence to rewrite.
+    if (ast.type === "word_block" || ast.type === "record") return false;
+    let changed = false;
+    for (let i = 0; i < ast.childs.length; i++) {
+        const child = ast.childs[i];
+        // Bottom-up, so a nested constant either inside a
+        // condition collapses before the condition is read,
+        // and nested dead branches inside the live branch
+        // are already gone.
+        if (eliminateDeadBranches(child, inSimBody || ast.simBody === true)) changed = true;
+        if (child.type === "if" && child.childs.length === 2) {
+            const condition = constBoolCondition(child.childs[0]);
+            if (condition === undefined) continue;
+            changed = true;
+            if (condition) {
+                // The live block runs inline, keeping its
+                // context and the definitions inside it.
+                ast.childs[i] = child.childs[1];
+            } else {
+                ast.childs.splice(i, 1);
+                i--;
+            }
+        } else if (child.type === "while" && child.childs.length === 2) {
+            // while true is a legitimate infinite loop and
+            // stays; only while false is dead.
+            if (constBoolCondition(child.childs[0]) === false) {
+                changed = true;
+                ast.childs.splice(i, 1);
+                i--;
+            }
+        } else if (child.type === "either" && child.childs.length === 3) {
+            const condition = constBoolCondition(child.childs[0]);
+            if (condition === undefined) continue;
+            changed = true;
+            const branch = child.childs[condition ? 1 : 2];
+            // A single-statement branch unwraps to the value
+            // itself (splice group included); a branch with
+            // several statements keeps its block, whose out
+            // type is the branch type either already checked
+            // and whose context frame the simulator and the
+            // allocator reserve for its definitions. The
+            // multi-statement shape is block > group >
+            // statements, so a group candidate means keep
+            // the block.
+            const single = branch.type === "block" && branch.childs.length === 1
+                ? unwrapGroup(branch.childs[0])
+                : undefined;
+            // Inside a sim body the branch block stays:
+            // unwrapping orphans the statement tokens from
+            // the block context they resolve locals
+            // through, and the simulator reserves no frame
+            // for a block that is no longer there.
+            ast.childs[i] = !inSimBody && ast.simBody !== true && single !== undefined && single.type !== "group" ? single : branch;
+        }
+    }
+    return changed;
+}
+
+// Step C2: constant propagation for scalar definitions,
+// in the same second pass as C1. A definition whose
+// initializer is a number/byte/bool literal and which is
+// never assigned, incremented or address-taken anywhere
+// in the program has every read replaced by the literal,
+// preserving the type exactly (a byte constant stays a
+// byte literal); checkForUnusedCode then removes the
+// definition and its storage. This is what makes C1
+// fire on configuration definitions: 'cfg true followed
+// by if cfg collapses, and 'width 40 used as a loop
+// bound becomes the literal bound the zp counted and
+// sequential forms recognise. Strings are excluded
+// (substituting would duplicate the literal and the
+// arena identity of the pair is a separate question),
+// as are arrays, structs and parameters.
+//
+// The proof is per definition spec, never per name, so
+// shadowing is respected: a local cfg is a different
+// spec from the global cfg and only its own reads are
+// substituted, and a definition-site alias from macro
+// hygiene resolves to the same spec object. Substitution
+// is all-or-nothing per spec: one blocking form leaves
+// every read a variable read. Blocking forms are an
+// assignment (set_word), inc, !addr, a word mention
+// (literal Word value, lit_word that is not the
+// definition itself, the word argument of error), a
+// mention inside quoted word_block data (including
+// {name} interpolation) and a mention in inline asm
+// text, where the name could be read or written behind
+// the compiler's back. Struct field names after -> and
+// in records are not reads of a same-named variable and
+// are skipped by position. A use before the definition
+// cannot exist: definitions register sequentially during
+// parse, so a forward reference is an unknown word.
+//
+// The pass iterates to a fixed point with C1 and with
+// refolding through optimize(): propagation makes
+// expressions constant ('b a + 3 folds once a is a
+// literal, and b then propagates in the next round) and
+// makes conditions constant for C1. An assignment in a
+// branch C1 has already proven dead therefore does not
+// block propagation; that is sound because each step is
+// sound on its own: the condition was proven constant
+// without the blocked variable, the branch could never
+// run, and in the remaining program the variable is
+// never assigned. An assignment in a branch that is not
+// yet proven dead blocks, as it must.
+type ConstScalarCandidate = {
+    spec: VarDefinitionValue,
+    name: string,
+    literal: Token,
+    blocked: boolean,
+    uses: Array<{ parent: Token, index: number, token: Token }>,
+};
+
+function collectConstScalars(ast: Token, candidates: Map<VarDefinitionSpec, ConstScalarCandidate>) {
+    // Quoted code is data and record fields are not
+    // variable definitions: no candidates inside either.
+    if (ast.type === "word_block" || ast.type === "record") return;
+    if (ast.type === "lit_word" && ast.childs.length === 1 && !ast.childs[0].grabFromStack) {
+        const spec = getWordDefinition(ast.context, ast.txt);
+        const initializer = unwrapGroup(ast.childs[0]);
+        if (spec?.type === "value" && spec.token === ast
+            && (spec.out === "number" || spec.out === "byte" || spec.out === "long" || spec.out === "bool")
+            && spec.internalType === spec.out
+            && initializer.type === "literal" && initializer.out === spec.out) {
+            candidates.set(spec, {
+                spec,
+                name: ast.txt,
+                literal: initializer,
+                blocked: false,
+                uses: [],
+            });
+        }
+    }
+    for (const child of ast.childs) {
+        collectConstScalars(child, candidates);
+    }
+}
+
+function scanConstScalarUses(
+    token: Token,
+    candidates: Map<VarDefinitionSpec, ConstScalarCandidate>,
+    parent: Token | undefined,
+    index: number,
+    inAsm: boolean,
+) {
+    if (token.type === "word_block") {
+        // Quoted tokens are data a macro can observe and
+        // asm text can reference a variable by name: a
+        // mention of the name anywhere inside blocks the
+        // candidate, conservatively by name, since name
+        // resolution inside quoted data is not the spec
+        // resolution of the surrounding program.
+        const mention = (node: Token) => {
+            for (const candidate of candidates.values()) {
+                if (node.txt === candidate.name
+                    || node.txt.includes("{" + candidate.name + "}")
+                    || (inAsm && new RegExp("\\b" + candidate.name + "\\b").test(node.txt))) {
+                    candidate.blocked = true;
+                }
+            }
+            for (const child of node.childs) mention(child);
+        };
+        mention(token);
+        return;
+    }
+    if (token.type === "set_word") {
+        const candidate = candidates.get(getWordDefinition(token.context, token.txt)!);
+        if (candidate !== undefined) candidate.blocked = true;
+    } else if (token.type === "word" && token.childs.length === 0) {
+        const spec = getWordDefinition(token.context, token.txt);
+        const candidate = spec !== undefined ? candidates.get(spec) : undefined;
+        if (candidate !== undefined && parent !== undefined) {
+            // inc and !addr take the variable itself, not
+            // its value: they block and are never
+            // substituted. Every other position is a read.
+            if (parent.type === "inc" || parent.type === "dec" || parent.type === "addr") {
+                candidate.blocked = true;
+            } else {
+                candidate.uses.push({ parent, index, token });
+            }
+        }
+        return;
+    } else if (token.type === "literal" && token.out instanceof Array && token.out[0] === "word") {
+        const name = token.txt.startsWith("'") ? token.txt.substring(1) : token.txt;
+        const spec = getWordDefinition(token.context, name);
+        const candidate = spec !== undefined ? candidates.get(spec) : undefined;
+        if (candidate !== undefined) candidate.blocked = true;
+        return;
+    } else if (token.type === "lit_word") {
+        // A lit_word resolving to a candidate but not
+        // being its definition token is a word mention
+        // (binder and parameter lit_words resolve to
+        // their own spec, so they never reach this).
+        const spec = getWordDefinition(token.context, token.txt);
+        const candidate = spec !== undefined ? candidates.get(spec) : undefined;
+        if (candidate !== undefined && token !== candidate.spec.token) {
+            candidate.blocked = true;
+        }
+    }
+    for (let i = 0; i < token.childs.length; i++) {
+        // Positions that hold a name, not a read: the
+        // struct field after -> / set_arrow, the struct
+        // name in struct/new, the foreach binders, and
+        // the word argument of error.
+        if ((token.type === "arrow" || token.type === "set_arrow") && i === 1) continue;
+        if ((token.type === "struct" || token.type === "new") && i === 0) continue;
+        if (token.type === "foreach" && (i === 1 || i === 2)) continue;
+        if (token.type === "error" && i === 0) {
+            const child = token.childs[i];
+            const spec = getWordDefinition(child.context, child.txt);
+            const candidate = spec !== undefined ? candidates.get(spec) : undefined;
+            if (candidate !== undefined) candidate.blocked = true;
+            continue;
+        }
+        scanConstScalarUses(token.childs[i], candidates, token, i, inAsm || token.type === "asm");
+    }
+}
+
+function propagateConstScalars(ast: Token): boolean {
+    const candidates = new Map<VarDefinitionSpec, ConstScalarCandidate>();
+    collectConstScalars(ast, candidates);
+    if (candidates.size === 0) return false;
+    scanConstScalarUses(ast, candidates, undefined, 0, false);
+    let substituted = false;
+    for (const candidate of candidates.values()) {
+        if (candidate.blocked) continue;
+        for (const use of candidate.uses) {
+            use.parent.childs[use.index] = {
+                ...candidate.literal,
+                loc: use.token.loc,
+                context: use.token.context,
+                metadata: undefined,
+                childs: [],
+            };
+            substituted = true;
+        }
+    }
+    return substituted;
+}
+
+// Dead initializer elimination for local scalars: a
+// declaration 'tmp 0 inside a function whose every read
+// is dominated by a later assignment never needs its
+// entry store (MixColumns declares base/t/tmp/tm and
+// assigns all four inside the column loop before any
+// read; the four entry stores run per call for nothing).
+// Dominance here is syntactic: an assignment covers a
+// read when the assignment sits in a block that is an
+// ancestor of the read and precedes the child on the
+// path to the read, so an assignment inside a while
+// body covers reads later in the same body (each
+// iteration reassigns before reading) but not reads in
+// the condition or after the loop, and an assignment in
+// an either branch covers only its own branch. The
+// assignment never covers reads inside its own right
+// hand side. Mentions in quoted data, asm text, !addr
+// or a word literal block the candidate, as in the
+// constant propagation above. Globals keep their
+// initializer: it runs once and other contexts may
+// read before any assignment the analysis can see.
+// The declaration token is stamped deadInit; compile()
+// and the simulator skip the store, the type and slot
+// stay exactly as declared.
+export function analyzeDeadInits(ast: Token): void {
+    type Candidate = {
+        spec: VarDefinitionValue,
+        name: string,
+        declaration: Token,
+        blocked: boolean,
+        reads: Token[],
+        assigns: Token[],
+    };
+    const candidates = new Map<VarDefinitionSpec, Candidate>();
+    const collect = (token: Token, inFunction: boolean) => {
+        if (token.type === "word_block" || token.type === "record"
+            || token.simBody) return;
+        const inside = inFunction || token.type === "ref_block";
+        if (inside && token.type === "lit_word" && token.childs.length === 1
+            && !token.childs[0].grabFromStack && !isParameter(token)) {
+            const spec = getWordDefinition(token.context, token.txt);
+            const initializer = unwrapGroup(token.childs[0]);
+            if (spec?.type === "value" && spec.token === token && !spec.global
+                && (spec.out === "number" || spec.out === "byte"
+                    || spec.out === "long" || spec.out === "bool")
+                && spec.internalType === spec.out
+                && initializer.type === "literal"
+                && initializer.out === spec.out) {
+                candidates.set(spec, {
+                    spec, name: token.txt, declaration: token,
+                    blocked: false, reads: [], assigns: [],
+                });
+            }
+        }
+        for (const child of token.childs) collect(child, inside);
+    };
+    collect(ast, false);
+    if (candidates.size === 0) return;
+    const scan = (token: Token, parent: Token | undefined, inAsm: boolean) => {
+        if (token.simBody) return;
+        if (token.type === "word_block") {
+            const mention = (node: Token) => {
+                for (const candidate of candidates.values()) {
+                    if (node.txt === candidate.name
+                        || node.txt.includes("{" + candidate.name + "}")) {
+                        candidate.blocked = true;
+                    }
+                }
+                for (const child of node.childs) mention(child);
+            };
+            mention(token);
+            return;
+        }
+        if (inAsm) {
+            for (const candidate of candidates.values()) {
+                if (new RegExp("\\b" + candidate.name + "\\b").test(token.txt)) {
+                    candidate.blocked = true;
+                }
+            }
+        }
+        if (token.type === "set_word") {
+            const candidate = candidates.get(
+                getWordDefinition(token.context, token.txt)!);
+            if (candidate !== undefined) candidate.assigns.push(token);
+        } else if (token.type === "word" && token.childs.length === 0) {
+            const spec = getWordDefinition(token.context, token.txt);
+            const candidate = spec !== undefined
+                ? candidates.get(spec) : undefined;
+            if (candidate !== undefined && parent !== undefined) {
+                if (parent.type === "addr") candidate.blocked = true;
+                else if (parent.type === "inc" || parent.type === "dec") candidate.reads.push(parent);
+                else candidate.reads.push(token);
+            }
+            return;
+        } else if (token.type === "literal"
+            && token.out instanceof Array && token.out[0] === "word") {
+            const name = token.txt.startsWith("'")
+                ? token.txt.substring(1) : token.txt;
+            const spec = getWordDefinition(token.context, name);
+            const candidate = spec !== undefined
+                ? candidates.get(spec) : undefined;
+            if (candidate !== undefined) candidate.blocked = true;
+            return;
+        } else if (token.type === "lit_word") {
+            const spec = getWordDefinition(token.context, token.txt);
+            const candidate = spec !== undefined
+                ? candidates.get(spec) : undefined;
+            if (candidate !== undefined && token !== candidate.declaration) {
+                candidate.blocked = true;
+            }
+        }
+        for (let i = 0; i < token.childs.length; i++) {
+            if ((token.type === "arrow" || token.type === "set_arrow")
+                && i === 1) continue;
+            if ((token.type === "struct" || token.type === "new")
+                && i === 0) continue;
+            if (token.type === "foreach" && (i === 1 || i === 2)) continue;
+            if (token.type === "error" && i === 0) {
+                const child = token.childs[i];
+                const spec = getWordDefinition(child.context, child.txt);
+                const candidate = spec !== undefined
+                    ? candidates.get(spec) : undefined;
+                if (candidate !== undefined) candidate.blocked = true;
+                continue;
+            }
+            scan(token.childs[i], token, inAsm || token.type === "asm");
+        }
+    };
+    scan(ast, undefined, false);
+    const covers = (assign: Token, read: Token): boolean => {
+        const block = assign.parent;
+        if (block === undefined) return false;
+        const assignIndex = block.childs.indexOf(assign);
+        let node: Token | undefined = read;
+        while (node !== undefined && node !== assign) {
+            if (node.parent === block
+                && block.childs.indexOf(node) > assignIndex) {
+                return true;
+            }
+            node = node.parent;
+        }
+        return false;
+    };
+    for (const candidate of candidates.values()) {
+        if (candidate.blocked || candidate.assigns.length === 0) continue;
+        if (candidate.reads.every(read =>
+            candidate.assigns.some(assign => covers(assign, read)))) {
+            candidate.declaration.deadInit = true;
+        }
+    }
+}
+
+// Refolding after substitution and dead-branch removal:
+// the same optimize() that ran as each node was grouped
+// runs bottom-up over the whole AST, so expressions that
+// became constant fold and identities apply. It is
+// idempotent on untouched nodes; quoted word_block data
+// is never rewritten.
+function refoldConstants(ast: Token): boolean {
+    if (ast.type === "word_block") return false;
+    let changed = false;
+    for (const child of ast.childs) {
+        if (refoldConstants(child)) changed = true;
+    }
+    const signature = (token: Token) =>
+        token.type + "|" + token.txt + "|" + token.childs.length + "|"
+        + token.childs.map(child => child.type + ":" + child.txt).join(",");
+    const before = signature(ast);
+    optimize(ast);
+    return changed || signature(ast) !== before;
+}
+
+// The second AST pass (steps C1 and C2), run after
+// parse() and before checkForUnusedCode in the CLI and
+// compileCazzillo pipelines, not on macro expansion
+// programs. Iterated to a fixed point: each round can
+// only remove branches, replace reads with literals or
+// fold nodes, so it converges; the cap is a guard, not
+// an expected path.
+export function optimizeSecondPass(ast: Token) {
+    for (let round = 0; round < 100; round++) {
+        let changed = eliminateDeadBranches(ast);
+        if (normalizeEitherForms(ast)) changed = true;
+        if (propagateConstScalars(ast)) changed = true;
+        if (refoldConstants(ast)) changed = true;
+        if (!changed) break;
+    }
+}
+
+export function checkForUnusedCode(ast: Token) {
+    // Naked definitions are exempt from removal here: their
+    // liveness is decided after code generation, by scanning
+    // the generated asm for calls to their labels (see
+    // nakedBodiesAsm). That covers references no word call
+    // expresses -- print/emit/error and the rest of the
+    // runtime are reached by JSRs the codegen emits directly,
+    // and an explicit JSR in user asm lands in the generated
+    // code too -- with one rule instead of a root list per
+    // codegen path.
+    // References from a naked definition's sim body keep
+    // nothing alive for code generation: a helper used
+    // only there must not reach the asm. They are not
+    // ordinary references. Value and struct definitions
+    // the body reads still count, so a global the
+    // simulator needs stays initialised and registered;
+    // function specs the body calls survive in the
+    // registry (simReferencedDefs) even though their
+    // definition statements are removed, and the
+    // simulator calls them directly. A scalar constant
+    // used only in the body has usually been propagated
+    // into it by optimize() before this pass, so its
+    // definition can go and the simulation stays right.
+    const simReferencedDefs = new Set<VarDefinitionSpec>();
+    const scanSimReferences = (token: Token) => {
+        if (token.type === "word_block") return;
+        if (token.type === "word" || token.type === "set_word"
+            || (token.type === "literal" && token.out?.[0] === "word")) {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def) {
+                simReferencedDefs.add(def);
+                if (def.type !== "function") def.reference.push(token);
+            }
+        }
+        for (const child of token.childs) scanSimReferences(child);
+    };
+    const setWordRefInContexts = (token: Token) => {
+        if (token.type === "literal" && token.out instanceof Array && token.out[0] === "word") return;
+        if (token.simBody) {
+            scanSimReferences(token);
+            return;
+        }
+        if (token.type === "block"
+            || token.type === "ref_block"
+            || token.type === "prog"
+            || token.type === "array_block"
+            // || token.type === "word_block"
+        ) {
+            const context = token.context;
+            if (!context) {
+                logError(token.loc, `'${token.txt}' does not have a context`);
+                exit();
+            }
+            for (const [name, def] of Object.entries(context.varsDefinition)) {
+                def.reference = [];
+            }
+        }
+
+        for (let i = 0; i < token.childs.length; i++) {
+            const child = token.childs[i];
+            // A bare word captured by a macro Word parameter
+            // is quoted data, exactly like the contents of a
+            // word_block capture: it must not keep the
+            // caller's definition alive in the expansion
+            // program, or the simulator executes its
+            // initializer there (prin pts ran the function
+            // that built pts at expansion time, in a scope
+            // where its locals have no slots). The name and
+            // type stay in scope through the definition
+            // registry; only the initializer execution goes.
+            const captureSignature = token.type === "word"
+                ? token.functionSignature : undefined;
+            const isWordCapture = captureSignature !== undefined
+                && captureSignature.ins[i] instanceof Array
+                && captureSignature.ins[i][0] === "word";
+            if (!isWordCapture && (child.type === "word"
+                || child.type === "set_word"
+                || (child.type === "literal" && child.out?.[0] === "word" && token.type !== "struct")
+            )) {
+                const def = getWordDefinition(child.context, child.txt);
+                // todo: find component definition in case of a struct
+                // print a -> name , name as word is not found
+                // if (def === undefined) {
+                //     logError(child.loc, `cannot find the definition of word '${child.txt}'`);
+                //     exit();
+                // }
+                if (def) def.reference.push(child);
+            }
+
+            if (child.type === "word_block" || child.type === "array_block") {
+                for (let i = 0; i < child.childs.length; i++) {
+                    const wordToken = child.childs[i];
+                    const varNames = wordToken.txt.includes("{") ? getVarNamesInText(wordToken.txt) : [];
+                    if (varNames.length > 0) {
+                        for (let j = 0; j < varNames.length; j++) {
+                            const varName = varNames[j];
+                            const varDef = getWordDefinition(child.context, varName);
+                            // if (varDef === undefined) {
+                            //     logError(wordToken.loc, `${varName} is undefined in the context of '${wordToken.txt}'`);
+                            //     exit();
+                            // }
+                            if (varDef) varDef.reference.push(wordToken);
+
+                        }
+                    }
+
+                    // in case of asm block check if there is a word reference with ! prefix
+                    if (token.type === "asm" && (wordToken.txt.includes("!") || wordToken.txt.includes("&"))) {
+                        const regex = /[\!\&](\w+)\b/m;
+                        const result = regex.exec(wordToken.txt);
+                        if (result) {
+                            const varName = result[1];
+                            const varDef = getWordDefinition(child.context, varName);
+                            // if (varDef === undefined) {
+                            //     logError(wordToken.loc, `${varName} is undefined in the context of '${wordToken.txt}'`);
+                            //     exit();
+                            // }
+                            if (varDef) varDef.reference.push(child);
+                        }
+                    }
+                }
+            }
+
+
+            // Quoted word_block contents are data, not
+            // references: captured tokens must not keep caller
+            // definitions alive in a macro expansion program
+            // (interpolated {var} names are counted above).
+            if (child.type !== "word_block") setWordRefInContexts(child);
+        }
+    }
+    const removeUnusedWord = (token: Token) => {
+        if (token.type === "record" || token.type === "word_block" || token.simBody
+            || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
+        let ret = 0;
+        // depth first
+        for (let i = token.childs.length - 1; i >= 0; i--) {
+            const child = token.childs[i];
+            ret += removeUnusedWord(child);
+            if (child.type === "lit_word") {
+                if (child.childs.length === 1 && child.childs[0].grabFromStack) continue;
+                // Naked definitions stay: nakedBodiesAsm
+                // decides liveness from the generated code.
+                if (nakedDefinitionOf(child) !== undefined) continue;
+                // A rom-array declaration is a data asset,
+                // like a naked table: a kernel may read the
+                // emitted <name>_table label from asm with
+                // no Cazzillo word referencing the variable
+                // (the plasma band does exactly that), so
+                // the declaration is a root.
+                if (child.childs[0]?.type === "rom_array") continue;
+                const def = getWordDefinition(child.context, child.txt);
+                if (def === undefined) {
+                    logError(child.loc, `cannot find the definition of word '${child.txt}'`);
+                    exit();
+                }
+                if (def.reference.length === 0) {
+                    if (isTypeToken(child.childs[0])) {
+                        logError(child.loc, `unused parameter '${child.txt}'`, true);
+                    } else {
+                        //logError(child.loc, `removed definition of unused word '${child.txt}'`, true);
+                        token.childs.splice(i, 1);
+                        ret++;
+                    }
+
+                }
+            }
+            if (child.type === "struct") {
+                const structName = child.childs[0].txt;
+                const def = getWordDefinition(child.context, structName);
+                if (def === undefined) {
+                    logError(child.loc, `cannot find the definition of struct '${structName}'`);
+                    exit();
+                }
+                if (def.reference.length === 0) {
+                    token.childs.splice(i, 1);
+                    ret++;
+                }
+            }
+        }
+        return ret;
+    }
+    const removeUnusedDefinitions = (token: Token) => {
+        if (token.type === "record" || token.type === "word_block" || token.simBody
+            || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
+        // Only a block-like token owns the context whose
+        // definitions this pass may drop. A word token in a
+        // macro expansion program still carries its caller
+        // context: filtering that registry by the references
+        // counted inside the expansion deleted caller
+        // definitions referenced only from captured material
+        // (fact in an either branch, the foreach binder idx
+        // next to a comparison macro), and regrouping the
+        // expansion then reported them unknown.
+        const ownsContext = token.type === "prog" || token.type === "block"
+            || token.type === "ref_block" || token.type === "array_block";
+        const context = token.context;
+        if (ownsContext && !context) {
+            logError(token.loc, `'${token.txt}' does not have a context`);
+            exit();
+        }
+        if (ownsContext && context) context.varsDefinition = Object.fromEntries(
+            Object.entries(context.varsDefinition)
+                .filter(([key, def]) => {
+                    // Definition-site aliases are not variables
+                    // and must survive unused-definition removal
+                    // (including removal walks over expansion
+                    // programs that leak into caller contexts);
+                    // refreshDefinitionAliases repoints them
+                    // when the original is re-registered.
+                    if (isDefinitionAlias(context, key)) return true;
+                    // Sim-only locals and definitions a sim
+                    // body references stay registered for
+                    // the simulator (see scanSimReferences).
+                    if (def.simOnly || simReferencedDefs.has(def)) return true;
+                    if (def.type === "function") {
+                        // Naked definitions stay registered:
+                        // nakedBodiesAsm decides liveness from
+                        // the generated code.
+                        return def.naked || def.reference.length > 0
+                    } else {
+                        // Hidden foreach scan state: no source word
+                        // references it, but the loop needs the slots.
+                        if (def.token.type === "foreach") return true;
+                        // Rom-array declarations are roots
+                        // (see removeUnusedWord).
+                        if (def.token.childs[0]?.type === "rom_array") return true;
+                        return (def.token.childs.length === 1 && def.token.childs[0].grabFromStack) || def.reference.length > 0
+                    }
+                })
+        );
+        for (let i = token.childs.length - 1; i >= 0; i--) {
+            const child = token.childs[i];
+            removeUnusedDefinitions(child);
+        }
+    }
+
+    let tryToRemove = true;
+    while (tryToRemove) {
+        setWordRefInContexts(ast);
+        const numRemoved = removeUnusedWord(ast);
+        tryToRemove = numRemoved > 0;
+    }
+
+    // A function only a sim body references gets no
+    // codegen address either: its definition statement
+    // is gone and nothing in the asm may name it.
+    for (const def of simReferencedDefs) {
+        if (def.type === "function" && def.reference.length === 0) def.simOnly = true;
+    }
+    removeUnusedDefinitions(ast);
+
+}

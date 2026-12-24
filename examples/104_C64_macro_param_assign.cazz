@@ -1,0 +1,45 @@
+; Regression: assigning to a function parameter, then using
+; a macro with typed capture (=, <, either, a user macro).
+; The set-word used to count as a definition when doMacro
+; built the expansion program, so the parameter's default
+; declaration was suppressed and the assignment carried into
+; the expansion referenced an undeclared name:
+; "unknown word 'index'" at the assignment. This broke the
+; Life examples (30, 41) when comparisons and either became
+; lib/core.cazz macros. A set-word assigns, it does not
+; define; the parameter must stay resolvable afterwards.
+; Same output on the classic path, the --zp-registers
+; path and the simulator.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/104_C64_macro_param_assign.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/104_C64_macro_param_assign.cazz --zp-registers
+
+include "lib/core.cazz"
+
+'f :['index Number
+    'n 0 !<
+    index: index - 41
+    if 81 = index [inc n]
+    if index < 100 [inc n]
+    either 81 = index [inc n] [inc n]
+    n
+]
+print f 122
+print f 2000
+
+; a user macro with typed capture after the assignment
+'twice :['e array Word Number '[ {e} + {e} ]]
+'g :['v Number
+    v: v + 1
+    twice v
+]
+print g 10
+
+; the parameter shadows the global of the same name, and
+; assigning to it does not touch the global
+'index 7
+'h :['index Number
+    index: index + 1
+    either index = 8 [99] [0]
+]
+print h 7
+print index

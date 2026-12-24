@@ -5,9 +5,17 @@ def 'SCREEN_SIZE' '1000'
 
 define 'cls' '[emit 147 !<]
 
-'time :[[ 256 * peek 161] + peek 162]
+; KERNAL jiffy clock $A0-$A2 (160 high, 161 mid, 162
+; low), read as a Long tick count: no 16-bit wrap at
+; 65536 ticks. The extra peek/shift sits outside any
+; profiled block (start is read before it, end after).
+'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
 
-; returns the timings in milliseconds
+; returns the timing in milliseconds as a Long (ticks *
+; 16), so it no longer wraps past 4096 ticks. Assigning
+; the result declares a Long variable; storing it into a
+; Number variable is a type error, never a silent wrap
+; (cast with !n to truncate explicitly).
 'profile :['code array Word any
     '[[
         'start time
@@ -26,9 +34,7 @@ define 'start_random' '[
   poke 0xd412 0x80
 ]
 
-'rand_bit :[ '[ asm [
-    "; ins:"
-    "; out: number"
+'rand_bit :[ '[ asm Number [
     "LDA $D41B" 
     "AND #1" 
     "STA STACKACCESS"
@@ -37,9 +43,7 @@ define 'start_random' '[
     "JSR PUSH16"
 ]]]
 
-'rand_bool :['[ asm [
-    "; ins:"
-    "; out: bool"
+'rand_bool :['[ asm Bool [
     "LDA $D41B" 
     "AND #1" 
     "STA STACKACCESS"
@@ -112,9 +116,7 @@ define 'rand_word' '[[rand_byte * 256 + rand_byte]]
 ; ]
 
 'gotoxy :[ 'x Byte 'y Byte 
-    asm [            
-        "; ins: byte byte"
-        "; out:"
+    asm [
         "JSR POP16"
         "LDA STACKACCESS"
         "STA CURY"
@@ -246,6 +248,24 @@ define 'scroll_up' '[asm "JSR SCROLL_UP"]
     ]]
 ]
 
+; Heap bounds for dump_heap, as asm macros: the old stack
+; vocabulary word (stack 2 = heap start, stack 3 = heap
+; top) is gone, the name is free for user code again.
+'heap_start :[ '[ asm Number [
+    "LDA #<HEAPSTART"
+    "STA STACKACCESS"
+    "LDA #>HEAPSTART"
+    "STA STACKACCESS+1"
+    "JSR PUSH16"
+]]]
+'heap_top :[ '[ asm Number [
+    "LDA HEAPTOP"
+    "STA STACKACCESS"
+    "LDA HEAPTOP+1"
+    "STA STACKACCESS+1"
+    "JSR PUSH16"
+]]]
+
 ; 2024-04-03 heap dump
 'dump_heap :[
     'hex :['n Number
@@ -259,8 +279,8 @@ define 'scroll_up' '[asm "JSR SCROLL_UP"]
         ret
     ]
 
-    'i stack 2 ; - 64 ; heap start
-    'end stack 3 ; heap top
+    'i heap_start
+    'end heap_top
     'j 0
     'buff ""
     while i < end [

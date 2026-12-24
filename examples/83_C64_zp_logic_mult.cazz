@@ -1,0 +1,165 @@
+include "lib/core.cazz"
+
+; Logical operators and multiplication by a constant in the
+; zero-page register path. The language has and, or and the
+; postfix ! ; there is no xor, shift or negation word. and/or
+; normalise to 0/1, ! is 1 - x modulo the type width (bool
+; negation, same byte/number arithmetic as the classic path).
+; Boolean conditions branch directly with short-circuit,
+; side effects included: and/or never evaluate the right
+; operand once the left decides the result.
+; expr * K with K a literal is a shift/add/subtract chain, no
+; MUL16: the result is number even for a byte operand, wrapping
+; modulo 65536 exactly like the classic path. Output is
+; identical with and without the flag.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/83_C64_zp_logic_mult.cazz --zp-registers
+
+'a 7
+'b 200 !<
+'big 1000
+'flag true
+
+prin true and false    ; N
+prin true and true    ; Y
+prin false or true    ; Y
+prin false or false   ; N
+prin false !          ; Y
+prin true !           ; N
+prin a > 3 and a < 10 ; Y
+prin a > 10 or a = 7  ; Y
+prin [a = 7] !        ; N
+prin flag and true    ; Y
+flag: false
+print flag or true     ; Y, end of the bool line: NYYNYNYYNYY
+print b !              ; 57, 1 - 200 modulo 256
+print a !              ; 65530, 1 - 7 modulo 65536
+'c b !
+print c                ; 57, byte assignment
+'r a > 3 and a < 10
+print r                ; Y, bool assignment
+
+prin a * 0 prin " " ; 0
+prin a * 1 prin " " ; 7
+prin a * 2 prin " " ; 14
+prin a * 3 prin " " ; 21
+prin a * 5 prin " " ; 35
+prin a * 6 prin " " ; 42
+print a * 10           ; 70
+prin a * 40 prin " " ; 280
+prin 40 * a prin " " ; 280, constant on the left
+prin a * 255 prin " " ; 1785
+prin a * 256 prin " " ; 1792
+print a * 1000         ; 7000
+print b * 2            ; 400, byte operand, number result
+print b * 3            ; 600
+'d b * 3
+print d                ; 600
+'e 0 !<
+e: [b * 2] !<
+print e                ; 144, cast truncates into a byte variable
+print big * 100        ; 34464, wraps modulo 65536
+print big * 255        ; 58392, wraps modulo 65536
+
+if a * 6 = 42 and b * 2 = 400 [print 111]
+if a < 3 or a > 5 [print 222]
+'done a = 8
+if done ! [print 333]
+
+'calls 0
+'side :['v Number inc calls v > 0]
+if [side 0] and [side 1] [print 999]
+print calls            ; 1, right call skipped by short-circuit and
+
+'bigbody 0
+if [a = 9] or [a = 7] [
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+]
+print bigbody          ; 30, or branch over a body past branch range
+if done ! [
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+  inc bigbody
+]
+print bigbody          ; 60, not branch over a body past branch range
+
+'i 0
+'sum 0
+while i < 5 and sum < 100 [
+  sum: sum + i * 10
+  inc i
+]
+print sum              ; 100
+print i                ; 5
+
+; or short-circuits too, in if, either, while and as a
+; plain Bool expression; calls counts every side call run
+if [side 1] or [side 0] [print 444]
+print calls            ; 2
+print either [side 0] and [side 1] [555] [666]
+print calls            ; 3
+'j 0
+while j < 3 and [side 1] [inc j]
+print j                ; 3
+print calls            ; 6, side skipped once j reaches 3
+print [side 0] and [side 1] ; N
+print calls            ; 7
+print [side 1] or [side 0]  ; Y
+print calls            ; 8
+print [side 1] and [side 1] or [side 0] ; Y, nested
+print calls            ; 10

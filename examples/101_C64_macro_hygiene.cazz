@@ -1,0 +1,51 @@
+; Hygiene phase 2: binders introduced by a macro template
+; are renamed per expansion, so they neither capture names
+; in the captured body nor collide with the caller's names
+; or with other expansions. Binders the caller passes
+; explicitly (loop 'k', forval 'w' in a template would be
+; the caller's; here k and w are the template's own) and
+; captured references keep meeting as written.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/101_C64_macro_hygiene.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/101_C64_macro_hygiene.cazz --zp-registers
+
+include "lib/std.cazz"
+
+; template temporary tmp, captured body uses caller's tmp
+'with-tmp :['body array Word any '[ [ 'tmp 100 {body} print tmp ] ] ]
+'tmp 7
+with-tmp '[print tmp]
+; nested expansions with the same template temporary
+with-tmp '[with-tmp '[print tmp]]
+; a source binder inside the captured body shadows locally
+with-tmp '[ [ 'tmp 9 print tmp ] ]
+
+; assignment, inc, a template function with a parameter,
+; template foreach/loop/forval binders: none of these may
+; touch the caller's variables of the same name
+'scratch :['arr Word any
+  '[ [ 'tmp 0 tmp: tmp + 1 inc tmp print tmp
+       'helper :['x Number x + tmp] print helper 40
+       foreach {arr} 'i' 'v' [print i + v]
+       loop 'k' 2 '[print k]
+       forval {arr} 'w' '[print w] ] ]
+]
+'nums array [10 20]
+'v 99
+'i 88
+'k 77
+'w 66
+'helper 55
+'x 44
+scratch 'nums'
+print v + i + k + w + helper + x
+
+; shadowing inside the template, and a free template
+; reference after the block still sees the caller's tmp
+'shadow :[ '[ [ 'tmp 1 [ 'tmp 2 print tmp ] print tmp ] print tmp ] ]
+shadow
+
+; a macro generating a macro: the generated parameter is a
+; template binder, its {e} placeholders rename with it
+'def-twice :['name Word any '[ '{name} :['e array Word Number '[ [{e}] + [{e}] ]] ] ]
+def-twice 'twice2'
+print twice2 21

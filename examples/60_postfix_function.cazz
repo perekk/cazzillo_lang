@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 'fatt :[postfix 'n Number
     'acc 1    
     while n > 1 [

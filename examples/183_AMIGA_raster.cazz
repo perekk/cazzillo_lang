@@ -1,0 +1,162 @@
+; Amiga raster demo (docs/amiga-plan.md stage 4):
+; Copper rasterbars over a striped bitplane, a sprite
+; ball bouncing across them, a Paula square wave
+; whose period follows the animation, and the
+; joystick steering the ball. Bare metal: no AmigaOS,
+; the program owns the display from amiga-screen on
+; and never returns -- a demo, not a test. Compile:
+;   deno run --allow-all cazz.ts amiga compile examples/183_AMIGA_raster.cazz
+; and boot the .adf it writes beside the source.
+include "lib/amiga.cazz"
+
+; One bitplane, 320x256, in the arena: diagonal
+; stripes, so the rasterbar background shows through
+; between white bands.
+'screen array 2560 Number
+'screen_addr screen !addr
+'y 0
+while y < 256 [
+    'x 0
+    while x < 40 [
+        either [[x + y] band 7] < 2 [
+            poke [screen_addr + y * 40 + x] 0xff !<
+        ] [
+            poke [screen_addr + y * 40 + x] 0 !<
+        ]
+        inc x
+    ]
+    inc y
+]
+
+; Sprite 0: a 16x16 ball. POS/CTL longword first
+; (rewritten every frame), then data plane pairs,
+; then the terminating zero longword.
+'sprite array [
+    0
+    0x07e00000 0x00000000
+    0x1ff80000 0x07e00000
+    0x3ffc0000 0x1ff80000
+    0x7ffe0000 0x3ffc0000
+    0x7ffe0000 0x7ffe0000
+    0xffff0000 0x7ffe0000
+    0xffff0000 0xffff0000
+    0xffff0000 0xffff0000
+    0xffff0000 0xffff0000
+    0xffff0000 0xffff0000
+    0x7ffe0000 0xffff0000
+    0x7ffe0000 0x7ffe0000
+    0x3ffc0000 0x7ffe0000
+    0x1ff80000 0x3ffc0000
+    0x07e00000 0x1ff80000
+    0x00000000 0x07e00000
+    0
+]
+'sprite_addr sprite !addr
+'screen_hi screen_addr shr 16
+'screen_lo screen_addr band 0xffff
+'sprite_hi sprite_addr shr 16
+'sprite_lo sprite_addr band 0xffff
+
+; The Copper list, declaratively: bitplane and
+; sprite pointers reset every frame, white stripes,
+; then sixteen rasterbars and a dark blue rest of
+; frame. The bar colours are rewritten each vertical
+; blank from the gradient below, rotating the phase:
+; bar k's move is entry 8 + 2k in the list.
+'cop copperlist '[
+    move BPL1PTH screen_hi
+    move BPL1PTL screen_lo
+    move SPR0PTH sprite_hi
+    move SPR0PTL sprite_lo
+    move COLOR01 0xfff
+    wait 56
+    move COLOR00 0x002
+    wait 64
+    move COLOR00 0x00f
+    wait 72
+    move COLOR00 0x02f
+    wait 80
+    move COLOR00 0x04f
+    wait 88
+    move COLOR00 0x06f
+    wait 96
+    move COLOR00 0x08f
+    wait 104
+    move COLOR00 0x0af
+    wait 112
+    move COLOR00 0x0cf
+    wait 120
+    move COLOR00 0x0ef
+    wait 128
+    move COLOR00 0x0fe
+    wait 136
+    move COLOR00 0x0fd
+    wait 144
+    move COLOR00 0x0fb
+    wait 152
+    move COLOR00 0x0f9
+    wait 160
+    move COLOR00 0x0f7
+    wait 168
+    move COLOR00 0x0f5
+    wait 176
+    move COLOR00 0x0f3
+    wait 184
+    move COLOR00 0x0f1
+    wait 192
+    move COLOR00 0x002
+    end
+]
+'gradient array [
+    0x00f 0x02f 0x04f 0x06f 0x08f 0x0af 0x0cf 0x0ef
+    0x0fe 0x0fd 0x0fb 0x0f9 0x0f7 0x0f5 0x0f3 0x0f1
+]
+
+; A square-wave sample, eight words (16 bytes: the
+; 8 positive bytes then the 8 negative ones) looped
+; on Paula channel 0; the period slides with the phase.
+'sample array [
+    0x7f7f7f7f 0x7f7f7f7f 0x80808080 0x80808080
+]
+
+amiga-screen 1
+sprite-colors 0 0xf0f 0xff0 0x0ff
+copper-start cop
+amiga-dma DMAF_SPRITE
+audio-play 0 sample !addr 8 200 24
+
+; Animation: one step per vertical blank. The ball
+; bounces on its own; the joystick adds its say.
+'phase 0
+'ball_x 40
+'ball_y 120
+'ball_dx 2
+'ball_dy 1
+while true [
+    wait-vblank
+
+    'bar 0
+    while bar < 16 [
+        change cop [8 + bar * 2]
+            [[0x180 shl 16]
+             bor [gradient at [[bar + phase] band 15]]]
+        inc bar
+    ]
+    phase: phase + 1
+
+    ball_x: ball_x + ball_dx
+    ball_y: ball_y + ball_dy
+    if ball_x > 280 [ball_dx: 0 - 2]
+    if ball_x < 24 [ball_dx: 2]
+    if ball_y > 210 [ball_dy: 0 - 1]
+    if ball_y < 64 [ball_dy: 1]
+
+    'joy joy1
+    if joy-right? joy [ball_x: ball_x + 2]
+    if joy-left? joy [ball_x: ball_x - 2]
+    if joy-down? joy [ball_y: ball_y + 1]
+    if joy-up? joy [ball_y: ball_y - 1]
+
+    change sprite 0 sprite-pos-value ball_x ball_y 16
+    audio-period 0 [160 + [phase band 63]]
+]

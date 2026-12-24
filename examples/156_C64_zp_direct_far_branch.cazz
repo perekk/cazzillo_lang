@@ -1,0 +1,104 @@
+; Plain zp if/while condition tests branch directly to the
+; far label when the body between the test and that label
+; provably fits the 6502 branch range (upper bound at most
+; 127 bytes), inverting the branch-over-JMP tail; larger
+; bodies keep the branch-over-JMP form. Covers a relational
+; while, an impure call condition, an equality while, an
+; and condition, a large body and zero iterations. Same
+; output classic and --zp-registers; the direct form is
+; visible in the zp listing comments.
+include "lib/c64.cazz"
+
+'more :[ 'n Number n < 100 ]
+'acc 0
+'m 0
+'i 0
+
+; relational while, small body: direct branch to end
+acc: 0
+m: 3
+while m < 100 [
+    acc: acc + m
+    m: m + 7
+]
+prin acc
+prin " "
+print m
+
+; impure call condition, small body
+acc: 0
+m: 3
+while [more m] [
+    acc: acc + m
+    m: m + 7
+]
+print acc
+
+; equality while: runs while acc = 8, twice
+acc: 8
+i: 0
+while acc = 8 [
+    inc i
+    either i = 2 [acc: 9] [acc: 8]
+]
+prin i
+prin " "
+print acc
+
+; negated equality while, small body: the high-byte test
+; also branches to the skip label, so this form must keep
+; its branch-over-JMP tail
+acc: 0
+m: 0
+while [m = 10]! [
+    acc: acc + m
+    inc m
+]
+print acc
+
+; and condition, small body
+acc: 0
+m: 0
+while [m < 50] and [acc < 1000] [
+    acc: acc + m
+    m: m + 3
+]
+prin acc
+prin " "
+print m
+
+; large body past branch range: branch-over-JMP form
+acc: 0
+m: 0
+while m < 3 [
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    inc m
+]
+print acc
+
+; zero iterations
+acc: 7
+while acc < 7 [
+    acc: 0
+]
+print acc
+print "DONE"

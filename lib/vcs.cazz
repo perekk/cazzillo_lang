@@ -1,0 +1,1234 @@
+; Atari VCS (2600) library: deliberately minimal, no print,
+; no std, no heap. Including this file brings the core words
+; (either, comparisons, and/or) and the TIA/RIOT register
+; addresses as constants to poke/peek:
+;   playfield-color 28
+;   'joy peek SWCHA
+; The VCS subset is Byte/Number/Bool scalars, functions,
+; if/while/either, poke/peek, naked asm, compile-time
+; macros and rom-array byte tables: read-only data in the
+; ROM image, read with the ordinary at/foreach/forval
+; forms, so tables cost no RAM. The compiler rejects
+; Long/array/struct/string/print on this target instead of
+; corrupting the 128-byte RAM.
+include "lib/core.cazz"
+
+; def: a compile-time constant (macro returning the literal),
+; so register names cost no RAM slot. Same shape as lib/std.
+'def :['w Word any 'n Number
+  '['{w} :[ '[ {n} ] ] ]
+]
+
+; TIA write registers
+def 'VSYNC' 0
+def 'VBLANK' 1
+def 'WSYNC' 2
+def 'RSYNC' 3
+def 'NUSIZ0' 4
+def 'NUSIZ1' 5
+def 'COLUP0' 6
+def 'COLUP1' 7
+def 'COLUPF' 8
+def 'COLUBK' 9
+def 'CTRLPF' 10
+def 'REFP0' 11
+def 'REFP1' 12
+def 'PF0' 13
+def 'PF1' 14
+def 'PF2' 15
+def 'RESP0' 16
+def 'RESP1' 17
+def 'RESM0' 18
+def 'RESM1' 19
+def 'RESBL' 20
+def 'AUDC0' 21
+def 'AUDC1' 22
+def 'AUDF0' 23
+def 'AUDF1' 24
+def 'AUDV0' 25
+def 'AUDV1' 26
+def 'GRP0' 27
+def 'GRP1' 28
+def 'ENAM0' 29
+def 'ENAM1' 30
+def 'ENABL' 31
+def 'HMP0' 32
+def 'HMP1' 33
+def 'HMM0' 34
+def 'HMM1' 35
+def 'HMBL' 36
+def 'VDELP0' 37
+def 'VDELP1' 38
+def 'VDELBL' 39
+def 'RESMP0' 40
+def 'RESMP1' 41
+def 'HMOVE' 42
+def 'HMCLR' 43
+def 'CXCLR' 44
+
+; TIA read registers (collision/input latches)
+def 'CXM0P' 0
+def 'CXM1P' 1
+def 'CXP0FB' 2
+def 'CXP1FB' 3
+def 'CXM0FB' 4
+def 'CXM1FB' 5
+def 'CXBLPF' 6
+def 'CXPPMM' 7
+def 'INPT0' 8
+def 'INPT1' 9
+def 'INPT2' 10
+def 'INPT3' 11
+def 'INPT4' 12
+def 'INPT5' 13
+
+; RIOT registers
+def 'SWCHA' 640
+def 'SWACNT' 641
+def 'SWCHB' 642
+def 'SWBCNT' 643
+def 'INTIM' 644
+def 'TIM1T' 660
+def 'TIM8T' 661
+def 'TIM64T' 662
+def 'T1024T' 663
+
+; Compile-time character helper for asset macros (macro bodies run
+; in the simulator, so string/array work here costs no ROM
+; and no RAM; only the generated kernel reaches the cartridge).
+'vcs-char-code :['s String [peek s !addr] !n]
+
+; Wait n scanlines: any write to WSYNC halts the CPU until
+; the end of the current line, so a counted loop of pokes is
+; a line counter. The loop body is far shorter than the 76
+; cycles of a scanline, which is all the timing this needs.
+; The counter is one shared scratch byte for every expansion
+; (128 bytes of RAM cannot afford a fresh variable per call
+; site), so wsync-lines does not nest inside a loop that is
+; itself counting with wsync-i.
+'wsync-i 0 !<
+'wsync-lines :['n Number
+  '[ wsync-i: 0
+     while wsync-i < {n} [poke WSYNC 0 inc wsync-i] ]
+]
+
+; ----------------------------------------------------------------
+; Kernel a bande, sprite/playfield dichiarativi.
+;
+; Filosofia: gli asset sono righe di testo elaborate a compile
+; time dalle macro; a runtime resta solo il kernel scanline.
+; Le tabelle stanno in ROM come BYTE in coda a una naked
+; definition (label = nome asset + _table / _pf0..2, primo BYTE
+; a label+1 dopo RTS). Nessuna modifica al compilatore: solo
+; macro, naked e asm inline di libreria.
+;
+; Budget: 76 cicli/scanline, 192 linee visibili NTSC, logica
+; in VBLANK+overscan con timer RIOT (circa 5000 cicli/frame).
+; RAM scratch: puntatori kernel in TOS/NOS ($80-$83, temporanei
+; compilatore riusati fuori dalle espressioni), wsync-i riusato
+; come temporaneo score. Il resto e' dell'utente;
+; --alloc-report mostra slot/pool dentro i 128 byte.
+
+; Joystick: bit attivi bassi in SWCHA. Player0: su/giu/sx/dx
+; bit 4/5/6/7; player1: bit 0/1/2/3. Fire: INPT4/INPT5 bit7.
+; Due forme, stessa parola di base:
+;   if joy0-up [...]        legge SWCHA adesso (un peek)
+;   if joy0-fire [...]      legge INPT4 adesso (un peek)
+;   joy: read-joy0          legge SWCHA una volta sola
+;   if joy0-up? joy [...]   testa la lettura salvata
+; La forma semplice basta per un controllo solo. Il
+; parametro della forma con ? e' la lettura salvata in
+; una variabile dell'utente: serve quando i controlli
+; sono piu' di uno, perche' quattro peek costano quattro
+; letture e possono perfino vedere il joystick in
+; istanti diversi, mentre lo snapshot e' coerente e
+; ogni test e' un AND/BNE. Lo snapshot e' per player:
+; read-joy0 impacchetta nel byte anche il fire (INPT4)
+; in un bit libero, read-joy1 fa lo stesso col suo, cosi'
+; anche joy0-fire? joy testa la lettura salvata e
+; l'API e' simmetrica. Non mescolare gli snapshot: le
+; parole joy1-...? sul byte di read-joy0 non hanno senso.
+; Niente stato nascosto in libreria: una variabile joy
+; di libreria costerebbe 1 byte di RAM a ogni programma
+; (128 byte in tutto) e andrebbe letta comunque con
+; read-joy0 a ogni frame, quindi il parametro esplicito
+; e' la forma onesta e a costo zero.
+'joy0-up :[ '[ [[peek SWCHA] band 16] = 0 ] ]
+'joy0-down :[ '[ [[peek SWCHA] band 32] = 0 ] ]
+'joy0-left :[ '[ [[peek SWCHA] band 64] = 0 ] ]
+'joy0-right :[ '[ [[peek SWCHA] band 128] = 0 ] ]
+'joy1-up :[ '[ [[peek SWCHA] band 1] = 0 ] ]
+'joy1-down :[ '[ [[peek SWCHA] band 2] = 0 ] ]
+'joy1-left :[ '[ [[peek SWCHA] band 4] = 0 ] ]
+'joy1-right :[ '[ [[peek SWCHA] band 8] = 0 ] ]
+'joy0-fire :[ '[ [[peek INPT4] band 128] = 0 ] ]
+'joy1-fire :[ '[ [[peek INPT5] band 128] = 0 ] ]
+
+; Lo snapshot: read-joy0/1 leggono SWCHA nella variabile
+; dell'utente, le parole con ? testano i bit. Con and/or
+; la parola di test va tra quadre, come ogni chiamata con
+; argomento in un'espressione infissa:
+;   if [joy0-up? joy] and y > 1 [...]
+; Il valore e' il byte SWCHA grezzo (bit attivi bassi), ma
+; i bit restano nascosti nelle macro: il codice utente non
+; li vede mai. read-joy1 legge lo stesso registro, cambiano
+; solo le parole di test.
+; Snapshot per player: direzioni SWCHA nei bit del
+; player, fire impacchettato in un bit libero (bit0 per
+; il player0, bit7 per il player1), sempre attivo basso.
+'read-joy0 :[ '[ [[peek SWCHA] band 240] bor [[peek INPT4] shr 7] ] ]
+'read-joy1 :[ '[ [[peek SWCHA] band 15] bor [[peek INPT5] band 128] ] ]
+'joy0-up? :['joy Word any '[ [[{joy} band 16] = 0] ]]
+'joy0-down? :['joy Word any '[ [[{joy} band 32] = 0] ]]
+'joy0-left? :['joy Word any '[ [[{joy} band 64] = 0] ]]
+'joy0-right? :['joy Word any '[ [[{joy} band 128] = 0] ]]
+'joy0-fire? :['joy Word any '[ [[{joy} band 1] = 0] ]]
+'joy1-up? :['joy Word any '[ [[{joy} band 1] = 0] ]]
+'joy1-down? :['joy Word any '[ [[{joy} band 2] = 0] ]]
+'joy1-left? :['joy Word any '[ [[{joy} band 4] = 0] ]]
+'joy1-right? :['joy Word any '[ [[{joy} band 8] = 0] ]]
+'joy1-fire? :['joy Word any '[ [[{joy} band 128] = 0] ]]
+
+; Mostra/nascondi missile e ball (ENAM0/ENAM1/ENABL, bit1):
+;   missile1-show
+;   ball-hide
+; Un registro a testa, nessun bit condiviso: si possono
+; usare in qualunque momento, anche dentro la logica frame.
+; Per il setup completo degli oggetti vedi tia-setup sotto.
+'missile0-show :[ '[poke ENAM0 2] ]
+'missile0-hide :[ '[poke ENAM0 0] ]
+'missile1-show :[ '[poke ENAM1 2] ]
+'missile1-hide :[ '[poke ENAM1 0] ]
+'ball-show :[ '[poke ENABL 2] ]
+'ball-hide :[ '[poke ENABL 0] ]
+
+; Rettangoli che si toccano, la condizione geometrica dei
+; giochi con sprite (la TIA non ha un registro ball-player):
+;   if overlap ballx bally 4 4 16 y0 4 16 [...]
+; Argomenti: x y larghezza altezza del primo rettangolo,
+; poi x y larghezza altezza del secondo. Si espande nei
+; quattro confronti legati da and con cortocircuito, branch
+; diretti come scritti a mano: nessun costo in piu'. Gli
+; argomenti sono valutati due volte, quindi variabili o
+; letterali, non espressioni con effetti.
+'overlap :['ax Word any 'ay Word any 'aw Word any 'ah Word any
+           'bx Word any 'by Word any 'bw Word any 'bh Word any
+  '[ [{ax} + {aw} > {bx}] and [{ax} < {bx} + {bw}]
+     and [{ay} + {ah} > {by}] and [{ay} < {by} + {bh}] ]
+]
+
+; Incremento con wrap, il pattern score/fase/indice:
+;   inc-wrap score0 10
+;   inc-wrap phase 64
+; Equivale a inc seguito da if = N [x: 0], stessa forma.
+'inc-wrap :['v Word any 'n Number
+  '[ inc {v} if {v} = {n} [{v}: 0] ]
+]
+
+; Collisioni TIA (bit7, latch da azzerare con CXCLR).
+; Nota: ball-player non ha un registro diretto (la ball e'
+; playfield-like); per le racchette si usa la geometria,
+; CXBLPF copre ball-playfield.
+'collision-ball-playfield :[ '[ [[peek CXBLPF] band 128] = 128 ] ]
+'collision-player0-playfield :[ '[ [[peek CXP0FB] band 128] = 128 ] ]
+'collision-player1-playfield :[ '[ [[peek CXP1FB] band 128] = 128 ] ]
+'collision-players :[ '[ [[peek CXPPMM] band 128] = 128 ] ]
+'clear-collisions :[ '[poke CXCLR 0] ]
+
+; Colori con nome chiaro, invece di poke ai registri TIA:
+;   bg-color 200
+;   playfield-color 46
+;   player0-color 72
+;   player1-color 68
+;   ball-color 14
+; Accettano letterali, variabili Byte ed espressioni Number
+; (viene scritto il byte basso). Nota TIA: la ball
+; condivide il colore del playfield (COLUPF), quindi
+; ball-color e playfield-color scrivono lo stesso registro;
+; allo stesso modo COLUP0/COLUP1 colorano anche i missile.
+; Macro asm, non funzioni: una funzione normale in libreria
+; prenota slot RAM per i parametri anche se mai chiamata, e
+; 128 byte non possono permetterselo. L'argomento arriva
+; sullo stack classico e viene scritto nel registro TIA.
+'bg-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $09"] ] ]
+'bg-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $09"] ] ]
+'playfield-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
+'playfield-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
+'player0-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $06"] ] ]
+'player0-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $06"] ] ]
+'player1-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $07"] ] ]
+'player1-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $07"] ] ]
+'ball-color :['c Byte '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
+'ball-color :['c Number '[ asm ["JSR POP16" "LDA STACKACCESS" "STA $08"] ] ]
+
+; Suono: due canali TIA indipendenti, ognuno con forma
+; d'onda AUDC (0-15), divisore frequenza AUDF (0-31, piu'
+; alto = piu' grave) e volume AUDV (0-15). La primitiva
+; lascia la massima liberta', registri con nome:
+;   sound0 4 12 8     ; canale 0, onda quadra, tono 12, vol 8
+;   sound1 8 20 12    ; canale 1, rumore
+;   sound0-off
+; Forme utili: 1 basso, 4/5 quadra, 6/7 dente di sega,
+; 8 rumore, 12/13 quadra grave, 14/15 sega grave.
+; Sopra la primitiva, effetti con tonalita' e durata in
+; frame. La durata vive in una variabile timer dell'utente
+; (la libreria non ruba RAM: lo stato e' dichiarato nel
+; gioco, un timer per canale usato):
+;   'snd 0 !<
+;   beep0 snd 12 6        ; tono 12 per 6 frame
+;   ; nella logica frame, una volta per frame:
+;   sound0-tick snd       ; conta giu', spegne a zero
+; boom e' rumore grave, laser sale di tono mentre dura:
+; il timer laser porta il bit 128 e lo stesso sound0-tick
+; deriva la frequenza dal conto alla rovescia (un solo
+; tick per canale, qualunque effetto stia suonando):
+;   laser0 snd 20 10
+; Un effetto nuovo sullo stesso canale sostituisce il
+; precedente (timer riscritto): per due suoni insieme si
+; usano i due canali. beep1/boom1/laser1/sound1-tick sono
+; gli stessi sul canale 1.
+'sound0 :['wave Word any 'freq Word any 'vol Word any
+  '[poke AUDC0 {wave} poke AUDF0 {freq} poke AUDV0 {vol}]
+]
+'sound1 :['wave Word any 'freq Word any 'vol Word any
+  '[poke AUDC1 {wave} poke AUDF1 {freq} poke AUDV1 {vol}]
+]
+'sound0-off :[ '[poke AUDV0 0] ]
+'sound1-off :[ '[poke AUDV1 0] ]
+'beep0 :['timer Word any 'tone Word any 'frames Word any
+  '[sound0 4 {tone} 10 {timer}: {frames}]
+]
+'beep1 :['timer Word any 'tone Word any 'frames Word any
+  '[sound1 4 {tone} 10 {timer}: {frames}]
+]
+'boom0 :['timer Word any 'frames Word any
+  '[sound0 8 24 12 {timer}: {frames}]
+]
+'boom1 :['timer Word any 'frames Word any
+  '[sound1 8 24 12 {timer}: {frames}]
+]
+'laser0 :['timer Word any 'tone Word any 'frames Word any
+  '[sound0 1 {tone} 10 {timer}: {frames} + 128]
+]
+'laser1 :['timer Word any 'tone Word any 'frames Word any
+  '[sound1 1 {tone} 10 {timer}: {frames} + 128]
+]
+'sound0-tick :['timer Word any
+  '[either {timer} > 128 [
+      dec {timer}
+      poke AUDF0 [{timer} band 127] + 8
+      if {timer} = 128 [{timer}: 0 sound0-off]
+    ] [
+      if {timer} > 0 [dec {timer} if {timer} = 0 [sound0-off]]
+    ]]
+]
+'sound1-tick :['timer Word any
+  '[either {timer} > 128 [
+      dec {timer}
+      poke AUDF1 [{timer} band 127] + 8
+      if {timer} = 128 [{timer}: 0 sound1-off]
+    ] [
+      if {timer} > 0 [dec {timer} if {timer} = 0 [sound1-off]]
+    ]]
+]
+
+; Posizionamento orizzontale coarse+fine: routine classica
+; WSYNC, loop SBC #15 (5 cicli = 15 color clock), EOR/ASL per
+; il fine offset in HMPx, RESPx. Chiamare position-* per ogni
+; oggetto in VBLANK, poi apply-position una volta: WSYNC +
+; HMOVE applica tutti i fine offset insieme, HMCLR li azzera
+; per il frame dopo. Ogni position-* consuma circa 2 linee.
+'position-player0 :['x Byte
+  '[ asm [
+    "JSR POP16"
+    "LDA STACKACCESS"
+    "STA $02"
+    "SEC"
+    "vcs_pos0_loop@:"
+    "SBC #15"
+    "BCS vcs_pos0_loop@"
+    "EOR #7"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $20"
+    "STA $10"
+  ]]
+]
+'position-player1 :['x Byte
+  '[ asm [
+    "JSR POP16"
+    "LDA STACKACCESS"
+    "STA $02"
+    "SEC"
+    "vcs_pos1_loop@:"
+    "SBC #15"
+    "BCS vcs_pos1_loop@"
+    "EOR #7"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $21"
+    "STA $11"
+  ]]
+]
+'position-ball :['x Byte
+  '[ asm [
+    "JSR POP16"
+    "LDA STACKACCESS"
+    "STA $02"
+    "SEC"
+    "vcs_posbl_loop@:"
+    "SBC #15"
+    "BCS vcs_posbl_loop@"
+    "EOR #7"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $24"
+    "STA $14"
+  ]]
+]
+; Missile positioning reads the x variable directly (no
+; classic-stack argument), so it does not touch SP16, which
+; matters for kernels that pack state across scratch RAM.
+'position-missile0 :['xpos Word any
+  '[ asm [
+    "LDA &{xpos}"
+    "STA $02"
+    "SEC"
+    "vcs_posm0_loop@:"
+    "SBC #15"
+    "BCS vcs_posm0_loop@"
+    "EOR #7"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $34"
+    "STA $12"
+  ]]
+]
+'position-missile1 :['xpos Word any
+  '[ asm [
+    "LDA &{xpos}"
+    "STA $02"
+    "SEC"
+    "vcs_posm1_loop@:"
+    "SBC #15"
+    "BCS vcs_posm1_loop@"
+    "EOR #7"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $35"
+    "STA $13"
+  ]]
+]
+'apply-position :[
+  '[ poke WSYNC 0
+     poke HMOVE 0
+     wsync-lines 1
+     poke HMCLR 0 ]
+]
+
+; Helper compile-time per le macro asset/bande. Girano nel
+; simulatore durante l'espansione: zero ROM, zero RAM.
+'vcs-quote '"'
+'vcs-word-is :['t String 's String
+  'ok 1
+  either t # = s # [
+    'i 0
+    while i < t # [
+      either [vcs-char-code [t at i]] = [vcs-char-code [s at i]] [] [ok: 0]
+      inc i
+    ]
+  ] [ok: 0]
+  ok = 1
+]
+; Una banda utente e' una macro il cui nome finisce in
+; -band e il cui primo argomento e' l'altezza letterale:
+; game la conta nelle 192 linee senza conoscere il gioco.
+; Le bande specifiche di un gioco stanno nel file del
+; gioco, non in libreria.
+'vcs-band-word :['t String
+  'ok 0
+  if t # > 5 [
+    'suffix "-band"
+    'i 0
+    'match 1
+    while i < 5 [
+      either [vcs-char-code [t at [t # - 5 + i]]] = [vcs-char-code [suffix at i]] [] [match: 0]
+      inc i
+    ]
+    ok: match
+  ]
+  ok = 1
+]
+; Validazione altezza minima per una banda utente: la
+; banda locale dichiara il suo minimo, la libreria non
+; conosce il gioco. Gira a compile time, zero ROM/RAM.
+'vcs-band-height :['name String 'height Number 'min Number
+  if height < min [error 'vcs' name . ": height at least " . [min !str]]
+  height
+]
+'vcs-band-height-exact :['name String 'height Number 'exact Number
+  if height < exact or height > exact [error 'vcs' name . ": height must be " . [exact !str]]
+  height
+]
+'vcs-word-number :['t String
+  'n 0
+  'i 0
+  while i < t # [
+    'c vcs-char-code [t at i]
+    either c >= 48 and c <= 57 [n: n * 10 + c - 48] [error 'vcs' "vcs: band height must be a number literal"]
+    inc i
+  ]
+  n
+]
+; SETUP TIA dichiarativo: i registri CTRLPF/NUSIZ0/NUSIZ1
+; mescolano bit di oggetti diversi (reflect e larghezza
+; ball in CTRLPF, copie player e larghezza missile in
+; NUSIZ) e sono write-only, quindi parole singole tipo
+; ball-width 4 non possono comporsi a runtime senza uno
+; stato ombra in RAM. tia-setup compone a compile time:
+;   tia-setup '[
+;     playfield-reflect true
+;     ball-width 4
+;     missile1-width 4
+;     missile1-hide
+;   ]
+; e si espande negli stessi poke letterali scritti a mano
+; (CTRLPF/NUSIZ0/NUSIZ1/ENAM0/ENAM1/ENABL, in quest'ordine,
+; solo i registri toccati): zero RAM, zero cicli in piu'.
+; Ogni registro toccato viene scritto per intero, i bit
+; non nominati valgono il default (reflect/priority/score
+; off, larghezze 1). Opzioni:
+;   playfield-reflect true|false   CTRLPF bit0
+;   score-mode true|false          CTRLPF bit1
+;   playfield-priority true|false  CTRLPF bit2
+;   ball-width 1|2|4|8             CTRLPF bit4-5
+;   player0-width 1|2|4            NUSIZ0 bit0-2 (size)
+;   missile0-width 1|2|4|8         NUSIZ0 bit4-5
+;   player1-width 1|2|4            NUSIZ1 bit0-2
+;   missile1-width 1|2|4|8         NUSIZ1 bit4-5
+;   missile0-show|missile0-hide    ENAM0
+;   missile1-show|missile1-hide    ENAM1
+;   ball-show|ball-hide            ENABL
+; player-width e' la dimensione sprite (1 normale, 2
+; doppia, 4 quadrupla); le copie multiple NUSIZ non sono
+; ancora esposte, nessun demo le usa. Opzione sconosciuta,
+; duplicata, valore mancante o larghezza impossibile sono
+; errori a compile time, non bit sbagliati a runtime.
+'vcs-setup-width-bits :['n Number
+  either n = 1 [0] [
+    either n = 2 [16] [
+      either n = 4 [32] [
+        either n = 8 [48] [
+          error 'vcs' "tia-setup: width must be 1, 2, 4 or 8"
+        ]
+      ]
+    ]
+  ]
+]
+'vcs-setup-player-bits :['n Number
+  either n = 1 [0] [
+    either n = 2 [5] [
+      either n = 4 [7] [
+        error 'vcs' "tia-setup: player width must be 1, 2 or 4"
+      ]
+    ]
+  ]
+]
+'tia-setup :['opts array Word any
+  if opts # = 0 [error 'vcs' "tia-setup: at least one option"]
+  'ctrlpf 0
+  'nusiz0 0
+  'nusiz1 0
+  'enam0 0
+  'enam1 0
+  'enabl 0
+  'touch 0
+  'seen 0
+  'i 0
+  'handled 0
+  while i < opts # [
+    'w opts at i
+    handled: 0
+    if [vcs-word-is [w !str] "playfield-reflect"] and handled = 0 [
+      handled: 1
+      if [seen band 1] > 0 [error 'vcs' "tia-setup: duplicate playfield-reflect"]
+      seen: seen bor 1
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      'ok 0
+      if [vcs-word-is [v !str] "true"] [ok: 1 ctrlpf: ctrlpf bor 1]
+      if [vcs-word-is [v !str] "false"] [ok: 1]
+      if ok = 0 [error 'vcs' "tia-setup: expected true or false"]
+      touch: touch bor 1
+      i: i + 2
+    ] if [vcs-word-is [w !str] "score-mode"] and handled = 0 [
+      handled: 1
+      if [seen band 2] > 0 [error 'vcs' "tia-setup: duplicate score-mode"]
+      seen: seen bor 2
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      'ok 0
+      if [vcs-word-is [v !str] "true"] [ok: 1 ctrlpf: ctrlpf bor 2]
+      if [vcs-word-is [v !str] "false"] [ok: 1]
+      if ok = 0 [error 'vcs' "tia-setup: expected true or false"]
+      touch: touch bor 1
+      i: i + 2
+    ] if [vcs-word-is [w !str] "playfield-priority"] and handled = 0 [
+      handled: 1
+      if [seen band 4] > 0 [error 'vcs' "tia-setup: duplicate playfield-priority"]
+      seen: seen bor 4
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      'ok 0
+      if [vcs-word-is [v !str] "true"] [ok: 1 ctrlpf: ctrlpf bor 4]
+      if [vcs-word-is [v !str] "false"] [ok: 1]
+      if ok = 0 [error 'vcs' "tia-setup: expected true or false"]
+      touch: touch bor 1
+      i: i + 2
+    ] if [vcs-word-is [w !str] "ball-width"] and handled = 0 [
+      handled: 1
+      if [seen band 8] > 0 [error 'vcs' "tia-setup: duplicate ball-width"]
+      seen: seen bor 8
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      ctrlpf: ctrlpf bor [vcs-setup-width-bits [vcs-word-number [v !str]]]
+      touch: touch bor 1
+      i: i + 2
+    ] if [vcs-word-is [w !str] "player0-width"] and handled = 0 [
+      handled: 1
+      if [seen band 16] > 0 [error 'vcs' "tia-setup: duplicate player0-width"]
+      seen: seen bor 16
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      nusiz0: nusiz0 bor [vcs-setup-player-bits [vcs-word-number [v !str]]]
+      touch: touch bor 2
+      i: i + 2
+    ] if [vcs-word-is [w !str] "missile0-width"] and handled = 0 [
+      handled: 1
+      if [seen band 32] > 0 [error 'vcs' "tia-setup: duplicate missile0-width"]
+      seen: seen bor 32
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      nusiz0: nusiz0 bor [vcs-setup-width-bits [vcs-word-number [v !str]]]
+      touch: touch bor 2
+      i: i + 2
+    ] if [vcs-word-is [w !str] "player1-width"] and handled = 0 [
+      handled: 1
+      if [seen band 64] > 0 [error 'vcs' "tia-setup: duplicate player1-width"]
+      seen: seen bor 64
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      nusiz1: nusiz1 bor [vcs-setup-player-bits [vcs-word-number [v !str]]]
+      touch: touch bor 4
+      i: i + 2
+    ] if [vcs-word-is [w !str] "missile1-width"] and handled = 0 [
+      handled: 1
+      if [seen band 128] > 0 [error 'vcs' "tia-setup: duplicate missile1-width"]
+      seen: seen bor 128
+      if i + 1 >= opts # [error 'vcs' "tia-setup: missing value"]
+      'v opts at [i + 1]
+      nusiz1: nusiz1 bor [vcs-setup-width-bits [vcs-word-number [v !str]]]
+      touch: touch bor 4
+      i: i + 2
+    ] if [vcs-word-is [w !str] "missile0-show"] and handled = 0 [
+      handled: 1
+      if [seen band 256] > 0 [error 'vcs' "tia-setup: duplicate missile0-show/hide"]
+      seen: seen bor 256
+      enam0: 2
+      touch: touch bor 8
+      inc i
+    ] if [vcs-word-is [w !str] "missile0-hide"] and handled = 0 [
+      handled: 1
+      if [seen band 256] > 0 [error 'vcs' "tia-setup: duplicate missile0-show/hide"]
+      seen: seen bor 256
+      enam0: 0
+      touch: touch bor 8
+      inc i
+    ] if [vcs-word-is [w !str] "missile1-show"] and handled = 0 [
+      handled: 1
+      if [seen band 512] > 0 [error 'vcs' "tia-setup: duplicate missile1-show/hide"]
+      seen: seen bor 512
+      enam1: 2
+      touch: touch bor 16
+      inc i
+    ] if [vcs-word-is [w !str] "missile1-hide"] and handled = 0 [
+      handled: 1
+      if [seen band 512] > 0 [error 'vcs' "tia-setup: duplicate missile1-show/hide"]
+      seen: seen bor 512
+      enam1: 0
+      touch: touch bor 16
+      inc i
+    ] if [vcs-word-is [w !str] "ball-show"] and handled = 0 [
+      handled: 1
+      if [seen band 1024] > 0 [error 'vcs' "tia-setup: duplicate ball-show/hide"]
+      seen: seen bor 1024
+      enabl: 2
+      touch: touch bor 32
+      inc i
+    ] if [vcs-word-is [w !str] "ball-hide"] and handled = 0 [
+      handled: 1
+      if [seen band 1024] > 0 [error 'vcs' "tia-setup: duplicate ball-show/hide"]
+      seen: seen bor 1024
+      enabl: 0
+      touch: touch bor 32
+      inc i
+    ]
+    if handled = 0 [error 'vcs' "tia-setup: unknown option"]
+  ]
+  'text ""
+  if [touch band 1] > 0 [text: text . "poke CTRLPF " . [ctrlpf !str] . " "]
+  if [touch band 2] > 0 [text: text . "poke NUSIZ0 " . [nusiz0 !str] . " "]
+  if [touch band 4] > 0 [text: text . "poke NUSIZ1 " . [nusiz1 !str] . " "]
+  if [touch band 8] > 0 [text: text . "poke ENAM0 " . [enam0 !str] . " "]
+  if [touch band 16] > 0 [text: text . "poke ENAM1 " . [enam1 !str] . " "]
+  if [touch band 32] > 0 [text: text . "poke ENABL " . [enabl !str] . " "]
+  text !word
+]
+
+; Testo BYTE a blocchi di 32 valori, come righe asm quotate.
+'vcs-byte-lines :['bytes array Number
+  'text ""
+  'i 0
+  while i < bytes # [
+    either i % 32 = 0 [
+      if i > 0 [text: text . vcs-quote . " "]
+      text: text . vcs-quote . "BYTE "
+    ] [text: text . ","]
+    text: text . [bytes at i !str]
+    inc i
+  ]
+  text . vcs-quote
+]
+; Definizione naked tabella ROM: label, RTS, BYTE...
+'vcs-table-def :['label String 'bytes array Number
+  "'" . label . " :[naked asm [" . vcs-quote . "RTS" . vcs-quote . " "
+    . [vcs-byte-lines bytes] . "]] "
+]
+
+; SPRITE dichiarativo, max 8 pixel larghezza, # e ./spazio:
+;   sprite 'paddle' '[
+;     "##......"
+;     "##......"
+;   ]
+; Genera paddle_table in ROM: 192 zeri, righe sprite, zeri
+; fino a 384 byte. Il padding prima/dopo lascia indicizzare
+; la tabella con la scanline assoluta tramite un puntatore
+; offsetato di -y (kernel classico): fuori dallo sprite si
+; leggono zeri, niente confronti per riga. paddle-height e'
+; una macro costante. La JSR di keepalive all'avvio impedisce
+; alla DCE naked di buttare la tabella (riferita solo da asm).
+'vcs-sprite-text :['name String 'rows array Word any
+  'h rows #
+  if h = 0 [error 'vcs' "sprite: at least one row"]
+  if h > 192 [error 'vcs' "sprite: height over 192 scanlines"]
+  'bytes array 384 Number
+  'i 0
+  while i < 384 [change bytes i 0 inc i]
+  'r 0
+  while r < h [
+    'row [rows at r] !str
+    'off either [vcs-char-code [row at 0]] = 34 [1] [0]
+    'width row # - off - off
+    if width > 8 [error 'vcs' "sprite: row wider than 8 pixels"]
+    'byte 0
+    'x 0
+    while x < width [
+      'c vcs-char-code [row at [x + off]]
+      either c = 35 [byte: byte bor [128 shr x]] [
+        either c = 46 or c = 32 [] [error 'vcs' "sprite: rows use # . and space only"]
+      ]
+      inc x
+    ]
+    change bytes [192 + r] byte
+    inc r
+  ]
+  'label name . "_table"
+  [vcs-table-def label bytes]
+    . "'" . name . "-height :[ '[" . [h !str] . "] ] "
+    . "asm [" . vcs-quote . "JSR " . label . vcs-quote . "]"
+]
+'sprite :['name Word any 'rows array Word any [vcs-sprite-text [name !str] rows] !word]
+
+; PLAYFIELD dichiarativo simmetrico (reflect, CTRLPF bit0):
+; 20 blocchi da 4 pixel, righe # ./spazio, pattern ripetuto
+; per le 192 linee visibili nelle tre tabelle PF0/PF1/PF2.
+;   playfield 'court' '[
+;     "...................#"
+;   ]
+; Genera court_pf0/pf1/pf2 in ROM (192 byte ciascuna) e
+; court-height. Asimmetrico 40px non in questa forma: costa
+; meta' budget riga e non convive con player+ball in banda.
+'vcs-playfield-text :['name String 'rows array Word any
+  'h rows #
+  if h = 0 [error 'vcs' "playfield: at least one row"]
+  if h > 192 [error 'vcs' "playfield: height over 192 scanlines"]
+  'pf0 array 192 Number
+  'pf1 array 192 Number
+  'pf2 array 192 Number
+  'line 0
+  while line < 192 [
+    'row [rows at [line % h]] !str
+    'off either [vcs-char-code [row at 0]] = 34 [1] [0]
+    'width row # - off - off
+    if width > 20 [error 'vcs' "playfield: row wider than 20 blocks (symmetric)"]
+    'b0 0 'b1 0 'b2 0
+    'x 0
+    while x < width [
+      'c vcs-char-code [row at [x + off]]
+      either c = 35 [
+        either x < 4 [b0: b0 bor [16 shl x]] [
+          either x < 12 [b1: b1 bor [128 shr [x - 4]]] [b2: b2 bor [1 shl [x - 12]]]
+        ]
+      ] [
+        either c = 46 or c = 32 [] [error 'vcs' "playfield: rows use # . and space only"]
+      ]
+      inc x
+    ]
+    change pf0 line b0
+    change pf1 line b1
+    change pf2 line b2
+    inc line
+  ]
+  'base name
+  [vcs-table-def [base . "_pf0"] pf0]
+    . [vcs-table-def [base . "_pf1"] pf1]
+    . [vcs-table-def [base . "_pf2"] pf2]
+    . "'" . base . "-height :[ '[" . [h !str] . "] ] "
+    . "asm [" . vcs-quote . "JSR " . base . "_pf0" . vcs-quote . " "
+    . vcs-quote . "JSR " . base . "_pf1" . vcs-quote . " "
+    . vcs-quote . "JSR " . base . "_pf2" . vcs-quote . "]"
+]
+'playfield :['name Word any 'rows array Word any [vcs-playfield-text [name !str] rows] !word]
+
+; PLAYFIELD ASIMMETRICO dichiarativo: 40 blocchi da 4 pixel,
+; righe # ./spazio, pattern ripetuto sulle 192 linee nelle
+; sei tabelle PF0/PF1/PF2 sinistra e destra. Il kernel
+; riscrive i tre registri a meta' riga (CTRLPF reflect off),
+; da tabelle ROM:
+;   playfield-asym 'maze' '[
+;     "#......................................#"
+;   ]
+; Genera maze_l0/l1/l2/r0/r1/r2 (192 byte ciascuna, 1152
+; byte ROM: l'asimmetrico si paga) e maze-height.
+'vcs-playfield-asym-text :['name String 'rows array Word any
+  'h rows #
+  if h = 0 [error 'vcs' "playfield-asym: at least one row"]
+  if h > 192 [error 'vcs' "playfield-asym: height over 192 scanlines"]
+  'l0 array 192 Number
+  'l1 array 192 Number
+  'l2 array 192 Number
+  'r0 array 192 Number
+  'r1 array 192 Number
+  'r2 array 192 Number
+  'line 0
+  while line < 192 [
+    'row [rows at [line % h]] !str
+    'off either [vcs-char-code [row at 0]] = 34 [1] [0]
+    'width row # - off - off
+    if width > 40 [error 'vcs' "playfield-asym: row wider than 40 blocks"]
+    'b0 0 'b1 0 'b2 0 'b3 0 'b4 0 'b5 0
+    'x 0
+    while x < width [
+      'c vcs-char-code [row at [x + off]]
+      either c = 35 [
+        either x < 4 [b0: b0 bor [16 shl x]] [
+          either x < 12 [b1: b1 bor [128 shr [x - 4]]] [
+            either x < 20 [b2: b2 bor [1 shl [x - 12]]] [
+              either x < 24 [b3: b3 bor [16 shl [x - 20]]] [
+                either x < 32 [b4: b4 bor [128 shr [x - 24]]] [b5: b5 bor [1 shl [x - 32]]]
+              ]
+            ]
+          ]
+        ]
+      ] [
+        either c = 46 or c = 32 [] [error 'vcs' "playfield-asym: rows use # . and space only"]
+      ]
+      inc x
+    ]
+    change l0 line b0
+    change l1 line b1
+    change l2 line b2
+    change r0 line b3
+    change r1 line b4
+    change r2 line b5
+    inc line
+  ]
+  'base name
+  [vcs-table-def [base . "_l0"] l0]
+    . [vcs-table-def [base . "_l1"] l1]
+    . [vcs-table-def [base . "_l2"] l2]
+    . [vcs-table-def [base . "_r0"] r0]
+    . [vcs-table-def [base . "_r1"] r1]
+    . [vcs-table-def [base . "_r2"] r2]
+    . "'" . base . "-height :[ '[" . [h !str] . "] ] "
+    . "asm [" . vcs-quote . "JSR " . base . "_l0" . vcs-quote . " "
+    . vcs-quote . "JSR " . base . "_l1" . vcs-quote . " "
+    . vcs-quote . "JSR " . base . "_l2" . vcs-quote . " "
+    . vcs-quote . "JSR " . base . "_r0" . vcs-quote . " "
+    . vcs-quote . "JSR " . base . "_r1" . vcs-quote . " "
+    . vcs-quote . "JSR " . base . "_r2" . vcs-quote . "]"
+]
+'playfield-asym :['name Word any 'rows array Word any [vcs-playfield-asym-text [name !str] rows] !word]
+
+; Cifre score 0-9, font 3x5 scalato x4 in verticale (20
+; linee per cifra), tabella interna senza keepalive: la
+; score-band la tiene viva con JSR nel setup. Se nessuna
+; banda score la usa, DCE la rimuove.
+'vcs-score-digits-text :['name String 'rows array Word any
+  'h rows #
+  'bytes array 200 Number
+  'i 0
+  while i < 200 [change bytes i 0 inc i]
+  'r 0
+  while r < h [
+    'row [rows at r] !str
+    'off either [vcs-char-code [row at 0]] = 34 [1] [0]
+    'width row # - off - off
+    'byte 0
+    'x 0
+    while x < width [
+      if [vcs-char-code [row at [x + off]]] = 35 [byte: byte bor [128 shr x]]
+      inc x
+    ]
+    'k 0
+    while k < 4 [
+      change bytes [r * 4 + k] byte
+      inc k
+    ]
+    inc r
+  ]
+  vcs-table-def [name . "_table"] bytes
+]
+'score-digits-table :['name Word any 'rows array Word any [vcs-score-digits-text [name !str] rows] !word]
+score-digits-table 'vcsdigits' '[
+  "###" "#.#" "#.#" "#.#" "###"
+  ".#." "##." ".#." ".#." "###"
+  "##." "..#" ".#." "#.." "###"
+  "##." "..#" ".#." "..#" "##."
+  "#.#" "#.#" "###" "..#" "..#"
+  "###" "#.." "##." "..#" "##."
+  ".##" "#.." "##." "#.#" ".#."
+  "###" "..#" ".#." ".#." ".#."
+  ".#." "#.#" ".#." "#.#" ".#."
+  ".#." "#.#" ".##" "..#" "##."
+]
+
+; BANDE: altezza in scanline + contenuto. La somma delle
+; bande kernel deve fare 192 (validata da game). Contratto
+; di timing: ogni banda entra a inizio scanline (subito dopo
+; un WSYNC), consuma esattamente height linee, setup
+; incluso, ed esce a inizio della linea successiva. Le
+; scritture di setup sono asm ordinato per il pennello:
+; prima i registri che il fascio incontra per primi, cosi'
+; nessuna scrittura cade a meta' della linea precedente
+; (era la causa dei pixel score spostati e dei segmenti di
+; bordo sfasati: i poke di setup della banda successiva
+; sporcavano l'ultima linea della banda prima).
+; Blank/border: setup nella prima linea, PF scritto per
+; primo (prima che il pennello raggiunga il segmento
+; sinistro), loop contato che termina con WSYNC: la banda
+; successiva entra a inizio linea senza l'overhead di
+; wsync-lines, che ritardava le sue scritture PF e
+; lasciava segmenti residui della banda precedente.
+'blank-band :['height Number 'color Number
+  'rows [vcs-band-height "blank-band" height 2] - 2
+  '[ asm [
+       "LDA #0"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDA #{color}"
+       "STA $09"
+       "LDA #0"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDX #{rows}"
+       "STA $02"
+       "vcs_blank_loop@:"
+       "STA $02"
+       "DEX"
+       "BNE vcs_blank_loop@"
+       "STA $02"
+     ] ]
+]
+; Banda di riposizionamento sprite tra bande: stesso
+; player riusato con posizione diversa (es. score fisso
+; sopra, racchetta sotto). Prima linea: loop coarse/fine
+; + HMOVE; resto WSYNC. player: 0 o 1 (letterale).
+; Banda di riposizionamento sprite tra bande: stesso
+; player riusato con posizione diversa (es. score fisso
+; sopra, racchetta sotto). Prima linea: loop coarse/fine
+; + HMOVE; resto WSYNC. player: 0 o 1 (letterale).
+; Bande di riposizionamento sprite tra bande: stesso
+; player riusato con posizione diversa (es. score fisso
+; sopra, racchetta sotto). Prima linea: loop coarse/fine
+; + HMOVE; resto WSYNC.
+'reposition0-band :['height Number 'pxpos Word any
+  'rows [vcs-band-height "reposition0-band" height 2] - 2
+  '[ asm [
+       "LDA #0" "STA $0D" "STA $0E" "STA $0F" "STA $1B" "STA $1C"
+       "LDA &{pxpos}" "SEC"
+       "vcs_repos0_loop@:" "SBC #15" "BCS vcs_repos0_loop@"
+       "EOR #7" "ASL" "ASL" "ASL" "ASL"
+       "STA $20" "STA $10" "STA $2A"
+       "LDX #{rows}" "STA $02"
+       "vcs_repos0_wait@:" "STA $02" "DEX" "BNE vcs_repos0_wait@"
+       "STA $02"
+     ] ]
+]
+'reposition1-band :['height Number 'pxpos Word any
+  'rows [vcs-band-height "reposition1-band" height 2] - 2
+  '[ asm [
+       "LDA #0" "STA $0D" "STA $0E" "STA $0F" "STA $1B" "STA $1C"
+       "LDA &{pxpos}" "SEC"
+       "vcs_repos1_loop@:" "SBC #15" "BCS vcs_repos1_loop@"
+       "EOR #7" "ASL" "ASL" "ASL" "ASL"
+       "STA $21" "STA $11" "STA $2A"
+       "LDX #{rows}" "STA $02"
+       "vcs_repos1_wait@:" "STA $02" "DEX" "BNE vcs_repos1_wait@"
+       "STA $02"
+     ] ]
+]
+'border-band :['height Number 'color Number
+  'rows [vcs-band-height "border-band" height 2] - 2
+  '[ asm [
+       "LDA #255"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDA #{color}"
+       "STA $08"
+       "LDA #0"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDX #{rows}"
+       "STA $02"
+       "vcs_border_loop@:"
+       "STA $02"
+       "DEX"
+       "BNE vcs_border_loop@"
+       "STA $02"
+     ] ]
+]
+'playfield-band :['height Number 'court Word any
+  'rows height - 2
+  '[ asm [
+       "LDA #0"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDY #0"
+       "LDX #{rows}"
+       "STA $02"
+       "vcs_pf_loop@:"
+       "STA $02"
+       "LDA {court}_pf0+1,Y"
+       "STA $0D"
+       "LDA {court}_pf1+1,Y"
+       "STA $0E"
+       "LDA {court}_pf2+1,Y"
+       "STA $0F"
+       "INY"
+       "DEX"
+       "BNE vcs_pf_loop@"
+       "STA $02"
+     ] ]
+]
+; Score: due cifre player0/player1 alle x dei player gia'
+; posizionati in VBLANK, altezza >= 24, cifra centrata.
+; Le prime 2 linee sono setup (clear registri + puntatori,
+; una cifra per linea) e contano nell'altezza: prima il
+; setup cadeva sulle prime linee visibili e la banda
+; consumava height+1 linee (il WSYNC in testa al loop
+; sposta le scritture alla linea dopo: setup + righe +
+; WSYNC finale), con la banda successiva che
+; sporcava l'ultima linea della cifra. Loop circa 26
+; cicli/riga, WSYNC finale: uscita a inizio linea.
+; La cifra e' alta 20 righe: il loop ne legge 20 esatte
+; e una linea bianca con GRP azzerati chiude la banda;
+; leggerne 21 pescava la prima riga della cifra dopo,
+; l'artefatto sotto lo score.
+'score-band :['height Number 'score0 Word any 'score1 Word any
+  'top [height - 24] / 2
+  'rows height - 4
+  '[ asm [
+       "JSR vcsdigits_table"
+       "LDA #0"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDA &{score0}"
+       "ASL"
+       "ASL"
+       "STA $84"
+       "ASL"
+       "ASL"
+       "CLC"
+       "ADC $84"
+       "CLC"
+       "ADC #<(vcsdigits_table+1-{top})"
+       "STA $80"
+       "LDA #>(vcsdigits_table+1-{top})"
+       "ADC #0"
+       "STA $81"
+       "STA $02"
+       "LDA &{score1}"
+       "ASL"
+       "ASL"
+       "STA $84"
+       "ASL"
+       "ASL"
+       "CLC"
+       "ADC $84"
+       "CLC"
+       "ADC #<(vcsdigits_table+1-{top})"
+       "STA $82"
+       "LDA #>(vcsdigits_table+1-{top})"
+       "ADC #0"
+       "STA $83"
+       "LDY #0"
+       "LDX #{rows}"
+       "STA $02"
+       "vcs_score_loop@:"
+       "STA $02"
+       "LDA ($80),Y"
+       "STA $1B"
+       "LDA ($82),Y"
+       "STA $1C"
+       "INY"
+       "DEX"
+       "BNE vcs_score_loop@"
+       "LDA #0"
+       "STA $1B"
+       "STA $1C"
+       "STA $02"
+       "STA $02"
+     ] ]
+]
+; Banda playfield asimmetrico: sei scritture PF per riga,
+; sinistra in HBLANK, destra dopo che il pennello ha passato
+; la meta' schermo. Loop asm: WSYNC 3 + sinistra 21 + destra
+; PF0/PF1 14 + ritardo PF2 13 + INY/DEX/BNE 7 = circa 58
+; cicli, dentro i 76. CTRLPF reflect off (ball 1 pixel).
+'playfield-asym-band :['height Number 'court Word any 'color Number
+  'rows height - 2
+  '[ asm [
+       "LDA #{color}"
+       "STA $08"
+       "LDA #0"
+       "STA $0A"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDY #0"
+       "LDX #{rows}"
+       "STA $02"
+       "vcs_pfa_loop@:"
+       "STA $02"
+       "LDA {court}_l0+1,Y"
+       "STA $0D"
+       "LDA {court}_l1+1,Y"
+       "STA $0E"
+       "LDA {court}_l2+1,Y"
+       "STA $0F"
+       "NOP"
+       "NOP"
+       "LDA {court}_r0+1,Y"
+       "STA $0D"
+       "LDA {court}_r1+1,Y"
+       "STA $0E"
+       "NOP"
+       "NOP"
+       "NOP"
+       "NOP"
+       "NOP"
+       "NOP"
+       "LDA {court}_r2+1,Y"
+       "STA $0F"
+       "INY"
+       "DEX"
+       "BNE vcs_pfa_loop@"
+       "STA $02"
+     ] ]
+]
+
+; GAME: frame loop NTSC 262 linee. La logica gira in VBLANK
+; (timer RIOT TIM64T, circa 3100 cicli), le bande disegnano
+; le 192 visibili, overscan timer circa 1900 cicli. Se la
+; logica sfora il VBLANK il kernel parte in ritardo e il
+; frame supera le 262 linee: glitch/roll su Stella e TV. Somma
+; altezze bande validata a compile time = 192.
+;   game '[
+;     ; logica frame: joystick, movimento, collisioni,
+;     ; position-player0/1/ball, apply-position, colori
+;   ] '[
+;     score-band 24 score0 score1
+;     border-band 4 14
+;     custom-band 136
+;     border-band 4 14
+;     blank-band 24 0
+;   ]
+'game :['frame array Word any 'kernel array Word any
+  'total 0
+  'i 0
+  while i < kernel # [
+    'w kernel at i
+    if vcs-band-word [w !str] [
+      'bh vcs-word-number [[kernel at [i + 1]] !str]
+      if bh < 1 or bh > 192 [error 'vcs' "game: band height must be 1..192"]
+      if [vcs-word-is [w !str] "score-band"] and bh < 24 [error 'vcs' "score-band: height at least 24"]
+      total: total + bh
+    ]
+    inc i
+  ]
+  if total < 192 or total > 192 [error 'vcs' "game: kernel bands must sum to 192 visible scanlines"]
+  '[ poke VBLANK 2
+     poke CTRLPF 1
+     poke PF0 0 poke PF1 0 poke PF2 0
+     poke GRP0 0 poke GRP1 0 poke ENABL 0 poke ENAM0 0 poke ENAM1 0
+     while true [
+       poke VSYNC 2
+       wsync-lines 3
+       poke VSYNC 0
+       poke VBLANK 2
+       poke TIM64T 48
+       {frame}
+       while [peek INTIM] > 0 []
+       poke WSYNC 0
+       poke VBLANK 0
+       {kernel}
+       poke VBLANK 2
+       poke TIM64T 30
+       while [peek INTIM] > 0 []
+       poke WSYNC 0
+     ] ]
+]

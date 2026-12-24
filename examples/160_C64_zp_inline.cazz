@@ -1,0 +1,171 @@
+; Function inlining in the zp backend. Small functions are
+; inlined automatically at hot call sites (and tiny ones at
+; cold sites); the inline directive forces it, noinline
+; prevents it, --no-inline switches both off. The classic
+; backend parses the directives and ignores them, so output
+; is identical with and without --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/160_C64_zp_inline.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/160_C64_zp_inline.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+; automatic inline, hot loop: acc = 2*acc + i + 7, 100 times
+'add2 :['a Number 'b Number a + a + b + 7]
+'acc 0
+'i 0
+while i < 100 [
+  acc: add2 acc i
+  inc i
+]
+print acc
+
+; nested automatic inline: inner(10, 3) = 30, outer = 34
+'inner :['a Number 'b Number a + a + b + 7]
+'outer :['a Number 'b Number [inner a [b + 1]] + 3]
+print outer 10 3
+print inner [inner 10 3] 1
+
+; early return in an inlined body
+'clamp :[inline 'x Number if x > 10 [return 10] x]
+print clamp 20
+print clamp 5
+
+; noinline: shared body, plain call, same result
+'mul3 :[noinline 'x Number x * 3 + 1]
+print mul3 10
+print mul3 [mul3 2]
+
+; forced inline on a large body the heuristic would refuse
+'big :[inline 'x Number
+  't x + 1
+  t: t * 3
+  t: t + x
+  t: t * 5
+  t: t - 7
+  t: t + x + x
+  t: t * 2
+  t + 11
+]
+print big 10
+
+; side effects once, in order: bump increments cnt
+'cnt 0
+'bump :[inline 'a Number [cnt: cnt + 1] a + cnt]
+print add2 1 [bump 10]
+print cnt
+print bump [bump 100]
+print cnt
+
+; parameter assigned in the body, local shadowing a global
+'x 1000
+'countdown :[inline 'n Number
+  'x 0
+  while n > 0 [
+    x: x + n
+    n: n - 1
+  ]
+  x
+]
+print countdown 10
+print x
+
+; infix operator function, inlined: (10 + 20) / 2 = 15
+'avg2 :[inline infix priority 70 'a Number 'b Number [a + b] / 2]
+print 10 avg2 20
+
+; void inline with a struct parameter, field written through
+struct Point [
+  'x Number
+  'y Number
+]
+'p1 new Point [
+  'x 3
+  'y 4
+]
+'shift :[inline 'p Point 'd Number
+  p -> x: p -> x + d
+]
+shift p1 100
+print p1 -> x
+
+; struct result from an inlined body
+'make :[inline 'n Number
+  'q new Point [
+    'x n
+    'y n + 1
+  ]
+  q
+]
+'p2 make 10
+print p2 -> x
+print p2 -> y
+
+; byte and bool results
+'byteinc :[inline 'b Byte b + 1 !<]
+print byteinc 200 !< !n
+'isbig :[inline 'n Number n > 100]
+print isbig 200
+print isbig 5
+
+; automatic inline: a void bit-clear body over the old
+; 20-token hot threshold at a single hot site
+'bflags array 20 Byte
+'bbitv byte-array '[1 2 4 8 16 32 64 128]
+'clearbit :['idx Number
+  change bflags [idx shr 3] [[bflags at [idx shr 3]] band [bnot [bbitv at [idx band 7]]]]
+]
+'bi 0
+while bi < 20 [
+  change bflags bi 255 !<
+  inc bi
+]
+bi: 0
+while bi < 160 [
+  clearbit bi
+  bi: bi + 3
+]
+'bsum 0
+bi: 0
+while bi < 20 [
+  bsum: bsum + [bflags at bi]
+  inc bi
+]
+print bsum
+'flaggedbit :['idx Number
+  [bflags at [idx shr 3]] band [bbitv at [idx band 7]]
+]
+'bcount 0
+bi: 0
+while bi < 160 [
+  if [flaggedbit bi] > 0 !< [
+    inc bcount
+  ]
+  inc bi
+]
+print bcount
+
+; dead classic entry: noinline void, scalar and nested
+; functions reached only through zp calls emit no classic
+; copy in the zp build; cdfb stays classic-reachable
+; through cdwrap, whose return keeps it on the shared body
+; with a classic final expression: 42 41 40 22
+'cdacc 0
+'cdvoid :[noinline 'x Number cdacc: cdacc + x]
+'cdscalar :[noinline 'x Number x * 2 + 1]
+'cdouter :[noinline 'n Number
+  'cdinner :[noinline 'x Number x * 3]
+  'y cdinner n
+  y + 1
+]
+'cdfb :[noinline 'x Number x * 2]
+'cdwrap :[noinline 'x Number if x > 100 [return cdfb x] cdfb [x + 1]]
+cdvoid 40
+cdvoid 2
+prin cdacc
+prin " "
+prin cdscalar 20
+prin " "
+prin cdouter 13
+prin " "
+prin cdwrap 10
+print " DONE"

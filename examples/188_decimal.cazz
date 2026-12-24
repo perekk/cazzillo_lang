@@ -1,0 +1,30 @@
+; Stage 4 Decimal library over S2Long scaled 10^6.
+include "lib/decimal.cazz"
+
+'a 3 !d / 2 !d
+print a
+print 1 !d + 2
+print 2 + 1 !d
+print 10 !d / 3 !d
+print 0 !d - 5 !d / 2 !d
+print 7 !d % 2 !d
+'x 5 !d
+inc x
+print x
+dec x
+print x
+either x > a [print "gt"] [print "le"]
+print dec-to-int a
+prin 1 !d / 8 !d
+print ""
+struct Fattura [ 'totale Decimal 'righe Number ]
+'tot 3 !d / 2 !d
+'fat new Fattura ['totale tot 'righe 7]
+print fat
+prin fat
+nl
+'prezzi array [1 !d 2 !d]
+print prezzi
+print 1 !d < 2 !d
+print 2 !d < 1 !d
+either 3 !d / 2 !d > 1 !d [print "gt"] [print "le"]

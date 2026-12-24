@@ -1,0 +1,45 @@
+include "lib/core.cazz"
+
+; Zero-page register backend, sixth step: division and modulo.
+; With --zp-registers, expr / K and expr % K with K a literal
+; power of two compile to a logical shift right / a mask on the
+; virtual register, with no DIV16/MOD16 routine and no 16-bit
+; data stack: constant specialisation, the same principle as the
+; element-size scaling in at/change. Any other divisor falls back
+; to the classic stack path. Subtraction is included as the
+; obvious arithmetic complement. Without the flag the same
+; program uses the classic stack path and prints the same results.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/74_C64_zp_divmod.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/74_C64_zp_divmod.cazz --zp-registers
+
+'a 1000
+'b 65535
+'c 0
+
+print [a % 64]        ; 40
+print [a / 2]         ; 500
+print [a % 256]       ; 232
+print [a / 256]       ; 3
+print [a % 1024]      ; 1000, mask on the high byte only
+print [a / 1024]      ; 0
+print [b % 64]        ; 63
+print [b / 2]         ; 32767, unsigned shift
+print [b % 32768]     ; 32767
+print [b / 32768]     ; 1
+print [b % 1]         ; 0
+print [b / 1]         ; 65535
+print [c % 64]        ; 0
+print [c / 2]         ; 0
+
+; index update in a loop, the plasma pattern: i = (i + 3) % 64
+'i 0
+'n 0
+while n < 100 [
+  i: [i + 3] % 64
+  inc n
+]
+print i               ; 300 % 64 = 44
+
+; subtraction, including wrap-around modulo 65536
+print [a - 1]         ; 999
+print [a - b]         ; 1001

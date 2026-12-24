@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 prin "F AND F = " print false and false
 prin "F AND T = " print false and true
 prin "T AND F = " print true and false

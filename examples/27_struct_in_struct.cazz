@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 struct Coord [
   'x Number
   'y Number

@@ -1,0 +1,66 @@
+; Zero-page register backend: foreach cursor in a reserved
+; ZPC pointer slot. Nested foreach takes the next slot, a body
+; with a call keeps the classic cursor, change to a future
+; element is seen when the cursor reaches it, and reassigning
+; the iterable variable does not move the scan.
+; Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/109_C64_zp_foreach_fast.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'bytes byte-array '[10 20 30 40]
+'nums array [100 200 300]
+'other byte-array '[1 2 3 4]
+'sum 0
+'calls 0
+'cur bytes
+
+'bump :[calls: calls + 1]
+
+; byte elements with index: 0*10+1*20+2*30+3*40 = 200
+foreach bytes 'i' 'v' [
+  sum: sum + i * [v !n]
+]
+print sum
+
+; number elements: 600
+sum: 0
+foreach nums '_' 'v' [
+  sum: sum + v
+]
+print sum
+
+; nested foreach, distinct cursor slots: 4*100 + 4*10 = 440
+sum: 0
+foreach bytes '_' 'a' [
+  foreach other '_' 'b' [
+    sum: sum + [a !n] + [b !n]
+  ]
+]
+print sum
+
+; call in the body: classic cursor, still correct: 100, 4
+sum: 0
+foreach bytes '_' 'v' [
+  bump
+  sum: sum + [v !n]
+]
+print sum
+print calls
+
+; change to a future element is seen: 10 + 99 + 30 + 40 = 179
+sum: 0
+foreach bytes 'i' 'v' [
+  if i = 0 [change bytes [1 !<] [99 !<]]
+  sum: sum + [v !n]
+]
+print sum
+
+; reassigning the iterable does not move the scan: 179 again
+sum: 0
+cur: bytes
+foreach cur '_' 'v' [
+  cur: other
+  sum: sum + [v !n]
+]
+print sum

@@ -1,0 +1,65 @@
+; Short multiplication loop in the zp register path. When
+; the multiplier's high byte is zero (provably byte-range
+; operand, or the runtime high-byte test), the eight
+; shift/add iterations shift the multiplier's low byte
+; alone: LSR lo is exactly LSR hi / ROR lo when hi is
+; zero. Covers a runtime byte-range multiplier with bit 7
+; set, the swapped runtime form, a full 16x16 product, a
+; byte-typed operand, wrap at 16 bits, zero, and a
+; multiplication in a loop. Same output classic and
+; --zp-registers.
+include "lib/c64.cazz"
+
+'x 0
+'y 0
+'i 0
+'sum 0
+'b 200 !<
+
+; runtime byte-range multiplier, bit 7 set
+x: 1000
+y: 255
+print x * y
+
+; swapped runtime form: byte-range multiplicand
+x: 255
+y: 1000
+print x * y
+
+; multiplier 128: only the last iteration adds
+x: 300
+y: 128
+print x * y
+
+; full 16x16, wrap modulo 65536
+x: 300
+y: 300
+print x * y
+
+; full 16x16 with high bits both sides
+x: 65535
+y: 65535
+print x * y
+
+; byte-typed operand, compile-time short form
+x: 1000
+print x * b
+
+; byte times byte promotes to number
+print b * b
+
+; zero both ways
+x: 0
+y: 12345
+prin x * y
+prin " "
+print y * x
+
+; multiplication in a loop, runtime short form
+sum: 0
+i: 1
+while i <= 20 [
+    sum: sum + [i * i]
+    i: i + 1
+]
+print sum

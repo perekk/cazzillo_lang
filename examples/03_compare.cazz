@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 prin 20 < 30 print 40 <  50                // should print YY
 prin 1 = 0   print 255 = 255               // should print NY
 print 90 - 32 > 33                         // should print Y

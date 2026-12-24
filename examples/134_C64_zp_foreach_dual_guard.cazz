@@ -1,0 +1,114 @@
+; Dual-cursor foreach, the shapes that must not transform
+; (see example 133 for the transforming forms): assigning
+; the index binder, reassigning the destination, and the
+; snapshot rules for the iterable. Plus access at idx+1, a
+; value read from a third array, forval/string foreach in
+; their existing forms, and return in the body after a dual
+; access. Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+'p byte-array '[5 6 7 8]
+'r byte-array '[5 6 7 0]
+'sum 0
+
+; assigning the index binder must not transform: every
+; write lands at index 99
+'t array 100 Byte
+change t 0 [55 !<]
+foreach p 'idx' 'v' [
+    idx: 99
+    change t idx v
+]
+prin t at 0
+prin " "
+print t at 99
+
+; reassigning the destination must not transform: the first
+; write goes to u, the rest to w
+'u array 4 Byte
+'w array 4 Byte
+change u 0 0 !<
+change u 1 0 !<
+change u 2 0 !<
+change u 3 0 !<
+change w 0 0 !<
+change w 1 0 !<
+change w 2 0 !<
+change w 3 0 !<
+'u0 u
+foreach p 'idx' 'v' [
+    change u idx v
+    u: w
+]
+prin u0 at 0
+prin " "
+prin u0 at 1
+prin " "
+prin w at 1
+prin " "
+print w at 3
+
+; reassigning the iterable does not move the scan, and an
+; empty iterable writes nothing
+'src1 byte-array '[11 22 33]
+'src2 byte-array '[99 98]
+'dst3 array 3 Byte
+'cur src1
+foreach cur 'idx' 'v' [
+    change dst3 idx v
+    cur: src2
+]
+'empty array 0 Byte
+foreach empty 'idx' 'v' [
+    change dst3 idx v
+]
+prin dst3 at 0
+prin " "
+prin dst3 at 2
+prin " "
+print dst3 at 0
+
+; access at idx+1, and a value read from a third array
+'q5 array 5 Byte
+change q5 0 [44 !<]
+foreach p 'idx' 'v' [
+    change q5 [idx + 1] v
+]
+prin q5 at 0
+prin " "
+prin q5 at 1
+prin " "
+prin q5 at 4
+prin " "
+foreach p 'idx' 'v' [
+    change q5 idx [r at idx]
+]
+print q5 at 2
+
+; forval and string foreach keep their existing forms
+sum: 0
+forval p 'v' '[sum: sum + [v !n]]
+print sum
+foreach "XY" '_' 'ch' [prin ch]
+print ""
+
+; return in the body after a dual access
+'findcopy :['target Byte
+    foreach p 'idx' 'v' [
+        change r idx v
+        if v = target [return idx]
+    ]
+    999
+]
+change r 0 0 !<
+change r 1 0 !<
+change r 2 0 !<
+change r 3 0 !<
+prin findcopy 7 !<
+prin " "
+prin r at 1
+prin " "
+prin r at 2
+prin " "
+print r at 3
+

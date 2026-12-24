@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 'add1 :[ '[ 1 +] ]
 prin "ADD1 SHOULD BE 3: " print add1 2
 
@@ -8,10 +9,8 @@ prin "++ SHOULD BE 3: " print 2 ++
 prin "ADDN SHOULD BE 3: " print addn 1 2
 prin "ADDN SHOULD BE 5: " print addn 1 + 1 3
 
-'add1lm :[ 
-    '[asm [
-        "; ins: byte" 
-        "; out: byte"
+'add1lm :[ 'n Byte
+    '[asm Byte [
         "JSR POP16"
         "INC STACKACCESS"        
         "JSR PUSH16"
@@ -20,13 +19,17 @@ prin "ADDN SHOULD BE 5: " print addn 1 + 1 3
 
 'k 2 !<
 prin "ADDLM SHOULD BE 3: " print add1lm k 
-prin "ADDLM IN PLACE SHOULD BE 3: " print asm [
-    "; ins: byte"
-    "; out: byte"
-    "JSR POP16"
-    "INC STACKACCESS"
+; inline asm has no typed inputs and no signature
+; comments: it reads k through !k and pushes the result
+prin "ADDLM IN PLACE SHOULD BE 3: " print asm Byte [
+    "LDA !k"
+    "CLC"
+    "ADC #1"
+    "STA STACKACCESS"
+    "LDA #0"
+    "STA STACKACCESS+1"
     "JSR PUSH16"
-] k
+]
 
 print "----- NESTED MACROS -----"
 prin "10 ADD1 SHOULD BE 10: " print add1 add1 add1 add1 add1 add1 add1 add1 add1 1

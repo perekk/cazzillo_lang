@@ -1,0 +1,47 @@
+; x86 stage-5 benchmark: 96x96 matrix multiply,
+; same algorithm and data as matmul.c.
+include "lib/core.cazz"
+
+'a array 9216 Number
+'b array 9216 Number
+'c array 9216 Number
+'i 0
+'j 0
+'k 0
+'sum 0
+'rep 0
+'check 0
+
+i: 0
+while i < 9216 [
+  change a i [[i * 7] + 3] % 97
+  change b i [[i * 13] + 5] % 89
+  inc i
+]
+
+while rep < 20 [
+  i: 0
+  while i < 96 [
+    j: 0
+    while j < 96 [
+      sum: 0
+      k: 0
+      while k < 96 [
+        sum: sum + [[a at [[i * 96] + k]] * [b at [[k * 96] + j]]]
+        inc k
+      ]
+      change c [i * 96] + j sum
+      inc j
+    ]
+    inc i
+  ]
+  inc rep
+]
+
+check: 0
+i: 0
+while i < 9216 [
+  check: check + [c at i] % 1000003
+  inc i
+]
+print check % 1000000007

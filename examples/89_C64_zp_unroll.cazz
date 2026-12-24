@@ -1,0 +1,74 @@
+; Partial inner-loop unrolling in the register path: an
+; innermost counted loop (while var < literal, body ending in
+; inc var, no nested loop, return or definition inside) is
+; compiled four iterations at a time, testing the condition
+; once per group, with a remainder loop for whatever is left.
+; Any starting value and trip count behave exactly as the plain
+; loop; only the condition tests and loop jumps are saved.
+; Output is identical with and without --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/89_C64_zp_unroll.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/89_C64_zp_unroll.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+; trip count not a multiple of four: sum 0..9 = 45
+'sum 0
+'i 0
+while i < 10 [
+  sum: sum + i
+  inc i
+]
+print sum
+print i
+
+; starting value offset, remainder of one: 3+4+5+6+7 = 25
+sum: 0
+i: 3
+while i < 8 [
+  sum: sum + i
+  inc i
+]
+print sum
+
+; fewer iterations than the unroll factor: 0+1+2 = 3
+sum: 0
+i: 0
+while i < 3 [
+  sum: sum + i
+  inc i
+]
+print sum
+
+; zero iterations
+sum: 0
+i: 10
+while i < 10 [
+  sum: sum + i
+  inc i
+]
+print sum
+
+; byte counter, array fill and read back through the
+; unrolled loop: 0+1+...+39 = 780
+'tab array 40 Number
+'x 0 !<
+while x < [40 !<] [
+  change tab x x !n
+  inc x
+]
+sum: 0
+i: 0
+while i < 40 [
+  sum: sum + tab at i
+  inc i
+]
+print sum
+
+; side effects stay in order: 0 1 2 3 4 5 6
+i: 0
+while i < 7 [
+  prin i
+  prin " "
+  inc i
+]
+print ""

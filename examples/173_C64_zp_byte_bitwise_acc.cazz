@@ -1,0 +1,169 @@
+; Byte bitwise expressions assigned to a byte variable compile
+; straight through the accumulator in the zp path: band, bor,
+; bxor with variable and literal operands, bnot, and shl/shr
+; by a literal count (including past the width). Same output
+; classic and --zp-registers.
+include "lib/c64.cazz"
+
+'a 200 !<
+'b 15 !<
+'c 0 !<
+
+c: a band b
+print c !n
+c: a bor b
+print c !n
+c: a bxor b
+print c !n
+c: a band 128 !<
+print c !n
+c: a bor 1 !<
+print c !n
+c: a bxor 255 !<
+print c !n
+c: bnot a
+print c !n
+c: a shl 1 !<
+print c !n
+c: a shr 2 !<
+print c !n
+c: a shl 8 !<
+print c !n
+c: a shr 9 !<
+print c !n
+c: [a band 240 !<] bor [b shl 1 !<]
+print c !n
+
+; in a counted loop, the CRC carry-bit shape
+'crc 0 !<
+'i 0
+while i < 16 [
+  crc: crc bxor [i + 65] !<
+  'j 0 !<
+  while j < 8 !< [
+    c: crc band 128 !<
+    crc: crc shl 1 !<
+    if c = 128 !< [crc: crc bxor 29 !<]
+    inc j
+  ]
+  inc i
+]
+print crc !n
+
+; multiply a provably 0-or-1 operand by a constant: the xtime
+; carry term, a band with 1, and a bool, both values each
+'xtime :['x Byte
+  [x shl 1] bxor [[[x shr 7] !n * 27] !<]
+]
+print [xtime a] !n
+print [xtime b] !n
+print [[a band 1 !<] !n * 1000]
+print [[b band 1 !<] !n * 1000]
+print [[a > 100 !<] !n * 777]
+print [[b > 100 !<] !n * 777]
+; associative chains forwarded leaf by leaf in the accumulator,
+; byte multiply cast, inlined byte call forwarding: one line
+c: a bxor [b bxor 255 !<]
+prin c !n
+prin " "
+c: [a band b] band 240 !<
+prin c !n
+prin " "
+c: a bor [b bor 1 !<]
+prin c !n
+prin " "
+c: [[a bxor b] bxor 255 !<] bxor b
+prin c !n
+prin " "
+c: [a * 4] !<
+prin c !n
+prin " "
+c: [b * 2] !<
+prin c !n
+prin " "
+'flip :['x Byte
+  x bxor 1 !<
+]
+c: flip [a bxor b]
+prin c !n
+prin " "
+c: xtime [a bxor b]
+print c !n
+; dead initializer: tmp is assigned in the loop before every
+; read, so its entry store is skipped (also on the second call,
+; with a stale slot); keep is only assigned conditionally, so
+; its initializer stays and reads back 7
+'acc2 0
+'deadf :['tmp 0 !< 'keep 7 !< 'n 0
+  while n < 3 [tmp: [n + 10] !< acc2: acc2 + tmp !n inc n]
+  if n > 10 [keep: 9 !<]
+  keep]
+prin deadf !n
+prin " "
+prin acc2
+prin " "
+prin deadf !n
+prin " "
+print acc2
+; carry-shift idiom: mix captures the top bit, the shift
+; leaves it in carry, the conditional xor branches on it;
+; mixb/mixn are read after the loop, so their capture
+; stores stay and read back the last captured bit
+'crcb 200 !<
+'mixb 0 !<
+'n2 0
+while n2 < 8 [
+  mixb: crcb band 128 !<
+  crcb: crcb shl 1 !<
+  if mixb = 128 !< [crcb: crcb bxor 29 !<]
+  inc n2
+]
+prin crcb !n
+prin " "
+prin mixb !n
+prin " "
+'crcn 4660
+'mixn 0
+'n3 0
+while n3 < 8 [
+  mixn: crcn band 32768
+  crcn: crcn shl 1
+  if mixn = 32768 [crcn: crcn bxor 4129]
+  inc n3
+]
+prin crcn
+prin " "
+prin mixn
+prin " "
+; Long minus a narrow operand borrowing into byte 2:
+; the borrow chain must stop when byte 2 goes 1 -> 0
+print 70000 !l - 4660
+; typeof/stack/debug/syscall3 are ordinary user names
+; vocabulary words behind them
+'typeof :['n Number n + 1]
+'stack :['n Number n * 2]
+'debug :[7]
+'syscall3 :['n Number n + 3]
+prin typeof 41
+prin " "
+prin stack 21
+prin " "
+prin debug
+prin " "
+prin syscall3 39
+prin " "
+; small counted loop from a nonzero start, mix dead: the
+; hot Byte stays in the accumulator, index ends at limit
+'crcd 200 !<
+'mixd 0 !<
+'n4 3 !<
+while n4 < 8 !< [
+  mixd: crcd band 128 !<
+  crcd: crcd shl 1 !<
+  if mixd = 128 !< [crcd: crcd bxor 29 !<]
+  inc n4
+]
+prin crcd !n
+prin " "
+print n4 !n
+print "DONE"

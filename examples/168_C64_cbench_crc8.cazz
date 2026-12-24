@@ -1,0 +1,33 @@
+; Independent Cazzillo reimplementation of the CRC-8 benchmark
+; from C-Bench-64 (thred/c-bench-64, benchmarks initially by
+; GG Labs): same algorithm, data size and expected result,
+; written idiomatically for this language. CRC-8/GSM-A (polynomial 0x1D, init 0) over the 8192 KERNAL bytes at $E000, read with peek; expected 162 (0xA2) on the standard KERNAL ROM.
+; Prints the result, then the elapsed KERNAL jiffy ticks
+; (elapsed ticks are a Long; profile returns Long milliseconds, no 16-bit wrap). Compile/run with or without
+; --zp-registers; the result is identical either way.
+include "lib/c64.cazz"
+
+
+'crc 0 !<
+'i 0
+'j 0 !<
+'mix 0 !<
+
+'start time
+  crc: 0 !<
+  i: 0
+  while i < 8192 [
+    crc: crc bxor [peek 0xE000 + i]
+    j: 0 !<
+    while j < 8 !< [
+      mix: crc band 128 !<
+      crc: crc shl 1 !<
+      if mix = 128 !< [crc: crc bxor 29 !<]
+      inc j
+    ]
+    inc i
+  ]
+'elapsed time - start
+
+print crc !n
+print elapsed

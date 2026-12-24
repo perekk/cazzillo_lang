@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 [
   'k 0 
   while k < 0b1010 [

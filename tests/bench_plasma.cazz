@@ -1,0 +1,88 @@
+; CAZZILLO PLASMA BENCHMARK - pure Cazzillo, no inline asm
+; Same effect as 66_C64_demo.cazz (full-screen colour plasma), but the
+; per-frame rendering is plain Cazzillo: arrays, at, change and poke.
+; Renders 10 frames and reports the measured time, so compiler work
+; can be measured against a realistic hot loop instead of a guess.
+; Tables are byte arrays declared with the byte-array macro (lib/std.cazz),
+; and the per-frame indexes and coordinates are byte variables: byte op
+; byte is a byte, wrapping modulo 256. t stays number on purpose: as a
+; byte it would wrap at 256 and [t / 2] % 64 would change period, while
+; % 64 and % 16 alone would not notice. ptr is an address, so number.
+; Integer literals adapt to byte where a byte type is already
+; declared (assignment to a byte variable, plus with a byte
+; operand), so those casts are gone; declarations, comparisons
+; and poke values keep the explicit !< cast.
+; Suite benchmark form: prints the frame count as the result
+; line and the 10-frame time in ms (profile, KERNAL jiffy clock,
+; 1/60 s granularity) as the time line.
+
+include "lib/c64.cazz"
+
+'sine byte-array '[16 17 19 20 21 23 24 25 26 27 28 29 30 30 31 31 31 31 31 30 30 29 28 27 26 25 24 23 21 20 19 17 16 14 12 11 10 8 7 6 5 4 3 2 1 1 0 0 0 0 0 1 1 2 3 4 5 6 7 8 10 11 12 14]
+'fold byte-array '[0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5 0 6 4 14 3 13 1 7 10 2 8 9 11 12]
+'palette byte-array '[0 6 4 14 3 13 1 7 10 2 8 9 11 12 15 5]
+'col byte-array '[0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
+'t 0
+'frame 0 !<
+'x 0 !<
+'y 0 !<
+'i 0
+'i1 0 !<
+'i2 0 !<
+'rowidx 0 !<
+'rowval 0 !<
+'ptr 0
+'idx 0 !<
+
+cls
+poke 53280 0 !<   ; border black
+poke 53281 0 !<   ; background black
+
+; fill the screen once with solid blocks; only colours change
+while i < 1000 [
+  poke SCREEN_START + i 160 !<
+  inc i
+]
+
+'plasma_time profile '[
+  frame: 0
+  while frame < [10 !<] [
+
+    ; build the column wave: sine[i1] + sine[i2] for x = 0..39
+    i1: [t % 64] !<
+    i2: [t % 64] !<
+    x: 0
+    while x < [40 !<] [
+      change col x [sine at i1] + [sine at i2]
+      i1: [i1 + 2] % 64
+      i2: [i2 + 1] % 64
+      inc x
+    ]
+
+    ; render 25 rows into colour RAM at 55296 ($D800)
+    rowidx: [[t / 2] % 64] !<
+    ptr: 55296
+    y: 0
+    while y < [25 !<] [
+      rowval: sine at rowidx
+      rowidx: [rowidx + 3] % 64
+      x: 0
+      while x < [40 !<] [
+        idx: [col at x] + rowval
+        poke ptr fold at idx
+        inc ptr
+        inc x
+      ]
+      inc y
+    ]
+
+    ; cycle the border colour, advance time
+    poke 53280 palette at t % 16
+    inc t
+    inc frame
+  ]
+]
+
+cls
+print 10
+print plasma_time

@@ -1,9 +1,7 @@
 include "lib/c64.cazz"
 
-'poke4 :[
+'poke4 :[ 'addr Number 'val Byte
     '[ asm [
-        "; ins: number byte" 
-        "; out:" 
         "JSR POP16"
         "LDY STACKACCESS"
         "JSR POP16"
@@ -13,10 +11,8 @@ include "lib/c64.cazz"
     ]]
 ]
 
-'peek4 :[
-    '[ asm [
-        "; ins: number" 
-        "; out: byte" 
+'peek4 :[ 'addr Number
+    '[ asm Byte [
         "JSR POP16"
         "LDY #0"
         "LDA (STACKACCESS),Y"

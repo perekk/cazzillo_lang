@@ -1,0 +1,89 @@
+; Impure boolean conditions in the zp register path: a
+; condition that is not a pure comparison (here a function
+; call returning bool) is evaluated into R0 and tested with
+; a branch over the JMP to the far label, falling through
+; to the body (or the mid label in and/or), instead of the
+; old BNE/JMP/JMP trampoline pair. Both outcomes, and/or/not
+; combinations, a body far past the 6502 branch range and
+; zero iterations. Same output classic and --zp-registers.
+include "lib/c64.cazz"
+
+'more :[ 'n Number n < 10 ]
+'m 0
+'acc 0
+
+; while on a call: sum 0..9 = 45, exit on the false outcome
+m: 0
+acc: 0
+while [more m] [
+    acc: acc + m
+    inc m
+]
+prin acc
+prin " "
+print m
+
+; either on a call, both outcomes
+print either [more 3] [111] [222]
+print either [more 30] [111] [222]
+
+; and: call first (mid fallthrough), comparison second
+m: 0
+acc: 0
+while [[more m] and [m < 4]] [
+    acc: acc + m
+    inc m
+]
+print acc
+
+; or: call first (mid is the end side), call second
+print either [[more 30] or [more 3]] [333] [444]
+print either [[more 30] or [more 40]] [333] [444]
+
+; not on a call: runs while m >= 10, three iterations
+m: 12
+acc: 0
+while [[more m] !] [
+    acc: acc + m
+    m: m - 1
+]
+prin acc
+prin " "
+print m
+
+; large body past branch range, still correct: 5 * 20 = 100
+m: 0
+acc: 0
+while [more m] [
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    m: m + 2
+]
+print acc
+
+; zero iterations
+m: 99
+acc: 7
+while [more m] [
+    acc: 0
+]
+print acc
+print "DONE"

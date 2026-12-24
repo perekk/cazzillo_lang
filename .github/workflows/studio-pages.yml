@@ -1,0 +1,59 @@
+name: Cazzillo Studio (GitHub Pages)
+
+on:
+  push:
+    branches: [zp-registers]
+    paths:
+      - "studio/**"
+      - "cazz.ts"
+      - "lib/**"
+      - "examples/**"
+      - "editors/vscode/**"
+      - ".github/workflows/studio-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - name: Build studio
+        working-directory: studio
+        run: |
+          npm ci
+          npm run build
+      - name: Smoke test (compile demo in worker bundle, assemble with browser dasm)
+        working-directory: studio
+        run: node smoke.mjs
+      - name: Package VS Code extension next to the Studio
+        run: |
+          sh editors/vscode/package.sh
+          cp editors/vscode/cazzillo-*.vsix studio/dist/cazzillo.vsix
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: studio/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

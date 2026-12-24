@@ -1,0 +1,88 @@
+; Decimal: library type over S2Long scaled by 10^6
+; (six fractional digits, range about +/-9.2e12).
+; Operators are stage-3 overloads; mixed Integer
+; operands convert through the declared !d conversion.
+; Multiplication/division rescale with commercial
+; rounding (half away from zero). Overflow wraps like
+; S2Long. Bitwise and poke/peek on Decimal are refused
+; by the core type rules (Decimal is a struct).
+include "lib/std.cazz"
+
+struct Decimal [
+  'raw S2Long
+]
+
+'dec-scale :[ 1000000 !s2l ]
+'dec-from-raw :[ 'r S2Long   new Decimal [ 'raw r ] ]
+
+'!d :[ postfix priority 120 'n Integer   dec-from-raw [n !s2l * dec-scale] ]
+
+'dec-round-div :[ 'num S2Long 'den S2Long
+  'res num / den
+  'rem num % den
+  'arem either rem < 0 !s2l [0 !s2l - rem] [rem]
+  'aden either den < 0 !s2l [0 !s2l - den] [den]
+  if arem * 2 !s2l >= aden [
+    either num < 0 !s2l
+      [ either den < 0 !s2l [inc res] [dec res] ]
+      [ either den < 0 !s2l [dec res] [inc res] ]
+  ]
+  res ]
+
+'+ :[ infix priority 80 'a Decimal 'b Decimal
+  dec-from-raw [a -> raw + b -> raw] ]
+'+ :[ infix priority 80 'a Decimal 'b Integer   dec-from-raw [a -> raw + b !s2l * dec-scale] ]
+'+ :[ infix priority 80 'a Integer 'b Decimal   dec-from-raw [a !s2l * dec-scale + b -> raw] ]
+'- :[ infix priority 80 'a Decimal 'b Decimal
+  dec-from-raw [a -> raw - b -> raw] ]
+'- :[ infix priority 80 'a Decimal 'b Integer   dec-from-raw [a -> raw - b !s2l * dec-scale] ]
+'- :[ infix priority 80 'a Integer 'b Decimal   dec-from-raw [a !s2l * dec-scale - b -> raw] ]
+
+'* :[ infix priority 90 'a Decimal 'b Decimal
+  dec-from-raw [dec-round-div [a -> raw * b -> raw] dec-scale] ]
+'* :[ infix priority 90 'a Decimal 'b Integer   dec-from-raw [a -> raw * b !s2l] ]
+'* :[ infix priority 90 'a Integer 'b Decimal   dec-from-raw [a !s2l * b -> raw] ]
+
+'% :[ infix priority 90 'a Decimal 'b Decimal
+  dec-from-raw [a -> raw % b -> raw] ]
+'% :[ infix priority 90 'a Decimal 'b Integer   dec-from-raw [a -> raw % [b !s2l * dec-scale]] ]
+'mod :[ infix priority 90 'a Decimal 'b Decimal   a % b ]
+'mod :[ infix priority 90 'a Integer 'b Integer   a % b ]
+
+'/ :[ infix priority 90 'a Decimal 'b Decimal
+  'q a -> raw / b -> raw
+  'r a -> raw % b -> raw
+  dec-from-raw [q * dec-scale + [dec-round-div [r * dec-scale] b -> raw]] ]
+'/ :[ infix priority 90 'a Decimal 'b Integer   dec-from-raw [dec-round-div a -> raw [b !s2l * dec-scale]] ]
+'/ :[ infix priority 90 'a Integer 'b Decimal   dec-from-raw [dec-round-div [a !s2l * dec-scale * dec-scale] b -> raw] ]
+
+'< :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw < [{b}] -> raw ] ]
+'<= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw <= [{b}] -> raw ] ]
+'= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw = [{b}] -> raw ] ]
+'> :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw > [{b}] -> raw ] ]
+'>= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw >= [{b}] -> raw ] ]
+
+; inc/dec step 1.000000, on the variable itself.
+'inc :[ 'x array Word Decimal   '[ {x} -> raw: {x} -> raw + 1000000 !s2l ] ]
+'dec :[ 'x array Word Decimal   '[ {x} -> raw: {x} -> raw - 1000000 !s2l ] ]
+
+'dec-to-int :[ 'd Decimal   d -> raw / dec-scale ]
+
+'as-string :[ 'd Decimal
+  'raw d -> raw
+  'neg raw < 0 !s2l
+  'abs either neg [0 !s2l - raw] [raw]
+  'whole abs / dec-scale
+  'frac abs % dec-scale
+  'frac-str frac !str
+  'pad ""
+  if frac < 100000 !s2l [pad: "0"]
+  if frac < 10000 !s2l [pad: "00"]
+  if frac < 1000 !s2l [pad: "000"]
+  if frac < 100 !s2l [pad: "0000"]
+  if frac < 10 !s2l [pad: "00000"]
+  either neg ["-" . whole !str . "." . pad . frac-str]
+             [whole !str . "." . pad . frac-str] ]
+
+'print :[ priority 10 'd array Word Decimal   '[ print as-string {d} ] ]
+'prin :[ priority 10 'd array Word Decimal   '[ prin as-string {d} ] ]

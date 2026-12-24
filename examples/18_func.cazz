@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 'a :[print 69]
 
 'const :[69]

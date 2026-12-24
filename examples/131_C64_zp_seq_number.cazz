@@ -1,0 +1,97 @@
+; Sequential element pointers in counted loops with a
+; number index: literal bound past 255 and variable number
+; bound, index advanced by the unroll factor per group when
+; dead in the body. Covers page crossings, a remainder
+; tail, a nonzero start, an index read in the body (the
+; slot stays exact per copy), small and zero runtime
+; bounds, and the observable index after each loop.
+include "lib/c64.cazz"
+
+'a array 600 Byte
+'b array 600 Byte
+'i 0
+'limit 0
+'sum 0
+
+i: 0
+while i < 600 [
+    change a i [[i * 7] + 3] !<
+    change b i 0 !<
+    inc i
+]
+print i
+; literal bound copy across page boundaries
+i: 0
+while i < 600 [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 0
+print b at 255
+print b at 256
+print b at 599
+; summing scan, literal bound
+sum: 0
+i: 0
+while i < 600 [
+    sum: sum + [b at i]
+    inc i
+]
+print sum
+; remainder tail: 593 = 74*8 + 1
+i: 0
+while i < 593 [
+    change b i 0 !<
+    inc i
+]
+print i
+print b at 592
+print b at 593
+; nonzero start near the end
+i: 590
+while i < 600 [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 589
+print b at 590
+print b at 599
+; index read in the body: no group advance, slot exact
+i: 0
+while i < 300 [
+    change b i [i % 256] !<
+    inc i
+]
+print i
+print b at 255
+print b at 256
+print b at 257
+; variable number bound
+limit: 517
+i: 0
+while i < limit [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 516
+print b at 517
+; small runtime bound, remainder only
+limit: 3
+i: 0
+while i < limit [
+    change b i [a at i]
+    inc i
+]
+print i
+print b at 2
+; zero runtime bound leaves the index untouched
+limit: 0
+i: 7
+while i < limit [
+    change b i [a at i]
+    inc i
+]
+print i

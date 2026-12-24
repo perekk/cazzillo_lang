@@ -1,0 +1,48 @@
+; Zero-page register backend: direct hot operands and array
+; base LICM. Hot variables are used as zero-page operands
+; (ADC/LDY address, STA (address),Y) instead of being copied
+; into expression registers, and inside a while body with no
+; call, no inline asm and no reassignment of the array
+; variable, a byte array's data pointer is hoisted into a
+; ZPC0-ZPC3 pointer cache before the loop, so at/change are
+; LDA/STA (ZPCn),Y with no base reload. A loop that reassigns
+; the array variable keeps the reload, so it never reads a
+; stale base. Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/105_C64_zp_licm.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab byte-array '[10 20 30 40]
+'other byte-array '[1 2 3 4]
+'sum 0
+'i 0 !<
+'j 0 !<
+
+; nested loops over two cached bases: 3 * (100 + 10) = 330
+while i < [3 !<] [
+  j: 0 !<
+  while j < [4 !<] [
+    sum: sum + [tab at j] !n + [other at j] !n
+    inc j
+  ]
+  inc i
+]
+print sum
+
+; change through the cached base, read back: 11, 41
+j: 0 !<
+while j < [4 !<] [
+  change tab j [tab at j] + [1 !<]
+  inc j
+]
+print tab at [0 !<]
+print tab at [3 !<]
+
+; reassignment inside the loop: no stale base, 11, 2, 3, 4
+'cur tab
+i: 0 !<
+while i < [4 !<] [
+  print cur at i
+  cur: other
+  inc i
+]

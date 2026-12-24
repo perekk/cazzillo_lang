@@ -1,0 +1,90 @@
+; Zero-page register backend: divmod CSE. The generic
+; division loop produces quotient and remainder in one pass,
+; so q: x / d followed by r: x % d in the same block (or the
+; other way round) divides once: the first evaluation stores
+; the other result and the matching operation loads it, as
+; long as neither operand is written in between. Changing an
+; operand, a call, or a loop boundary between the pair keeps
+; two divisions. Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/174_C64_zp_divmod_cse.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+'x 40000
+'d 1119
+'q 0
+'r 0
+
+; div then mod on the same operands
+q: x / d
+r: x % d
+print q
+print r
+print q * d + r
+
+; mod then div
+x: 65535
+d: 1000
+r: x % d
+q: x / d
+print q
+print r
+
+; literal divisor
+x: 31415
+q: x / 100
+r: x % 100
+print q
+print r
+
+; operand written between the pair: no reuse, both results
+; still correct
+x: 10000
+d: 7
+q: x / d
+x: 20000
+r: x % d
+print q
+print r
+
+; division by zero is defined: quotient 65535, remainder
+; the dividend, fused or not
+x: 12345
+d: 0
+q: x / d
+r: x % d
+print q
+print r
+
+; pairs inside a function body divide once per call
+'split :['n Number 'm Number
+  'qq n / m
+  'rr n % m
+  qq * 1000 + rr
+]
+print split 50000 123
+print split 65535 999
+
+; the same pair in a forced-inline body divides once per
+; expansion
+'split2 :[inline 'n Number 'm Number
+  'qq n / m
+  'rr n % m
+  qq * 1000 + rr
+]
+print split2 50000 123
+print split2 65535 999
+
+; pairs inside a loop body divide once per iteration
+'i 0
+'sum 0
+while i < 100 [
+  x: 50000 - i * 137
+  d: i + 3
+  q: x / d
+  r: x % d
+  sum: sum + q + r
+  inc i
+]
+print sum
+print "DONE"

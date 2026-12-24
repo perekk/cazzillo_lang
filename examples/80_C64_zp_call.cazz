@@ -1,0 +1,31 @@
+include "lib/core.cazz"
+
+; Function calls inside register expressions under
+; --zp-registers: arguments are evaluated in registers and
+; written into the callee parameter slots, the callee is entered
+; after its classic parameter pops, and its scalar result is
+; popped from the data stack into the destination register.
+; Caller temporaries live across a call are spilled to a static
+; slot private to the call site. Output is identical with and
+; without the flag.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/80_C64_zp_call.cazz --zp-registers
+
+'add2 :['x Number 'y Number x + y]
+'sum3 :['a Number 'b Number 'c Number a + b + c]
+'nextb :['b Byte [b + 1 !<]]
+'quad :['x Number 'r 0 r: add2 [add2 x x] [add2 x x] r]
+'poly :['x Number 'acc 0 while x > 0 [acc: acc + x x: x - 1] acc]
+'less_than :['x Number 'limit Number x < limit]
+
+print add2 20 22
+print sum3 1 2 3
+print nextb 41 !<
+print quad 3
+print add2 [add2 1 2] [add2 3 4]
+print 1000 + add2 20 22
+print poly 10
+
+'i 0
+while [less_than i 5] [inc i]
+print i
+if [less_than i 10] [print 777]

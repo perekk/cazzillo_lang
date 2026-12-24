@@ -1,0 +1,85 @@
+; Linux x86-64 library (docs/x86-plan.md, stages 1-3).
+; Including this file brings in lib/core.cazz (print,
+; prin, nl, either, comparisons) plus the Linux syscall
+; numbers below, verified against the system headers in
+; the stage-0 probe, and the syscall3/syscall4 words.
+;
+; The syscall words are asm macros in the register
+; convention of src/x86.ts: the arguments arrive in
+; rdi (number), rsi, rdx, rcx; the body moves them to
+; the syscall registers (rax, rdi, rsi, rdx), executes
+; syscall and leaves the result in rax. The syscall
+; instruction clobbers rcx and r11. The result is the
+; raw kernel return: a negative value in the unsigned
+; Number sense is -errno. Same names and signatures as
+; lib/freebsd.cazz, so a program using them ports by
+; changing the include (and the numbers). The FreeBSD
+; file was rewritten to this convention in stage 4;
+; its syscall words also normalise the FreeBSD
+; carry-flag error return to the -errno shape below.
+;
+; The numbers are zero-parameter macros expanding to
+; the literal.
+
+include "lib/core.cazz"
+
+'syscall3 :['n Number 'a Number 'b Number
+  '[ asm Number [
+    "mov rax, rdi"
+    "mov rdi, rsi"
+    "mov rsi, rdx"
+    "syscall"
+  ]]]
+'syscall4 :['n Number 'a Number 'b Number 'c Number
+  '[ asm Number [
+    "mov rax, rdi"
+    "mov rdi, rsi"
+    "mov rsi, rdx"
+    "mov rdx, rcx"
+    "syscall"
+  ]]]
+
+'SYS_read :[ '[0] ]
+'SYS_write :[ '[1] ]
+'SYS_close :[ '[3] ]
+'SYS_mmap :[ '[9] ]
+'SYS_brk :[ '[12] ]
+'SYS_exit :[ '[60] ]
+'SYS_clock_gettime :[ '[228] ]
+'SYS_exit_group :[ '[231] ]
+'SYS_openat :[ '[257] ]
+
+; TIME and PROFILE (stage 3): clock_gettime with
+; CLOCK_MONOTONIC (1), the plan's mapping. time returns
+; nanoseconds since an unspecified monotonic epoch as
+; a Long, so the absolute value wraps modulo 2^32 every
+; 4.295 seconds; a difference of two readings is exact
+; for any interval shorter than that. The nominal
+; resolution is one nanosecond; the real granularity
+; is the kernel's. profile runs a quoted block and
+; returns the elapsed milliseconds as a Long, the same
+; contract as lib/c64.cazz. The sim clause returns 0,
+; so a simulator run of a profiled program prints a
+; zero elapsed time instead of failing.
+'time :[ naked
+  asm Long [
+    "sub rsp, 24"
+    "mov edi, 1"
+    "mov rsi, rsp"
+    "mov eax, 228"
+    "syscall"
+    "mov rax, QWORD PTR [rsp]"
+    "imul rax, rax, 1000000000"
+    "add rax, QWORD PTR [rsp + 8]"
+    "add rsp, 24"
+    "ret"
+  ]
+  sim '[ 0 !l ] ]
+'profile :['code array Word any
+    '[[
+        'start time
+        [{code}]
+        'end time
+        [end - start] / [1000000 !l]
+    ]]
+]

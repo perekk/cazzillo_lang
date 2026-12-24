@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 'a "CAZZ"
 'b 209
 'c 211 + b

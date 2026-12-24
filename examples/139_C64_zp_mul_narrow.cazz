@@ -1,0 +1,90 @@
+; Narrowed generic multiplication in the zp register path:
+; when an operand's high byte is zero the shift/add loop runs
+; eight iterations instead of sixteen, selected at compile
+; time for a provably byte-range operand (byte variable,
+; remainder modulo 256, known length) and by a runtime
+; high-byte test otherwise, swapping the registers when only
+; the left operand is byte-range. The result stays number,
+; exact modulo 65536: byte times byte promotes, byte plus
+; byte stays byte. Full 16x16 products, wrap included, keep
+; the sixteen-iteration form. Same output classic and
+; --zp-registers.
+include "lib/c64.cazz"
+
+'arr array 100 Byte
+'a 0
+'b 0
+'i 0
+'sum 0
+'u 200 !<
+'v 3 !<
+
+; byte-range left, runtime test and swap
+a: 200
+b: 300
+print a * b
+; byte-range right, runtime test
+a: 300
+b: 200
+print a * b
+; both byte-range at runtime, exact number result
+a: 255
+b: 255
+print a * b
+; full 16x16 with wrap
+a: 300
+b: 300
+print a * b
+a: 65535
+b: 2
+print a * b
+a: 2
+b: 65535
+print a * b
+; zero on either side
+a: 0
+b: 12345
+print a * b
+a: 12345
+b: 0
+print a * b
+; byte times byte promotes to number, byte plus byte is byte
+print u * v
+v: 100 !<
+print u + v
+; provably byte-range operands, no runtime test
+a: 300
+print u * a
+print a * u
+a: 1000
+b: 300
+print [a % 256] * b
+print [arr #] * b
+; multiplication by a constant still takes its chain
+a: 300
+print a * 40
+; narrowed products in a loop, p*p shape
+sum: 0
+i: 0
+while i < 100 [
+    sum: sum + [i * i]
+    inc i
+]
+print sum
+; general products in a loop
+sum: 0
+i: 0
+while i < 50 [
+    sum: sum + [[300 + i] * [400 + i]]
+    inc i
+]
+print sum
+; boundary values
+a: 1
+b: 65535
+print a * b
+a: 256
+b: 256
+print a * b
+b: 255
+print a * b

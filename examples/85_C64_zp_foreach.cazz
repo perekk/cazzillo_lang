@@ -1,0 +1,151 @@
+; foreach: sequential scan with index and element binders.
+;   foreach arr 'i' 'v' [ body ]
+; The binders are literal words defined by the construct itself:
+; i is a Number, v has the element type (a one-character String
+; when iterating a string), and both exist only inside the body,
+; shadowing any outer variables of the same name. '_' as the
+; index binder defines no index. v is a copy of the element:
+; assigning it does not write back, writes go through change,
+; and a change to a future element is seen when the scan reaches
+; it. The iterable address and length are snapshotted at the
+; start, so reassigning the iterable variable in the body does
+; not change the scan. In this first version the iterable is a
+; single token: an array or string variable, or a string
+; literal. The scan is a sequential cursor in both the classic
+; path and --zp-registers (where the body statements also use
+; the register path), so the output is identical either way.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/85_C64_zp_foreach.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/85_C64_zp_foreach.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+; outer i and v, shadowed by every foreach below
+'i 77
+'v 88
+
+; index and element over a number array: 0:10 1:20 2:30
+'arr array [10 20 30]
+foreach arr 'i' 'v' [
+  prin i
+  prin ":"
+  print v
+]
+
+; byte array, no index: 200 + 100 + 50 = 350
+'bytes byte-array '[200 100 50]
+'sum 0
+foreach bytes '_' 'b' [
+  sum: sum + b !n
+]
+print sum
+
+; string variable, element is a character string: CAZ
+'txt "CAZ"
+foreach txt '_' 'c' [
+  prin c
+]
+print ""
+
+; empty array: zero iterations
+'empty array 0 Number
+foreach empty 'i' 'v' [
+  print 999
+]
+print "EMPTY OK"
+
+; nested foreach reusing the same binder names: the inner v
+; shadows the outer v, which is intact after the inner loop.
+; (1 + 2) + 100 + (1 + 2) + 200 = 306
+'outer array [100 200]
+'inner array [1 2]
+'acc 0
+foreach outer 'i' 'v' [
+  foreach inner 'i' 'v' [
+    acc: acc + v
+  ]
+  acc: acc + v
+]
+print acc
+
+; shadowing: body sees the elements, outer i/v survive
+foreach arr 'i' 'v' [
+  prin v
+]
+print ""
+print i
+print v
+
+; v is a copy and assigning i does not steer the scan; change
+; to a future element is visible when reached: 1,2,30,4,
+'mut array [1 2 3 4]
+foreach mut 'k' 'v' [
+  prin v
+  prin ","
+  v: 99
+  k: 99
+  change mut 2 30
+]
+print ""
+print mut at 0
+print mut at 2
+
+; iterable snapshot: reassigning snap in the body does not
+; change the scan, which still reads 5 6 7
+'snap array [5 6 7]
+'other array [9 9]
+foreach snap '_' 'v' [
+  prin v
+  snap: other
+]
+print ""
+print snap at 0
+
+; more than 256 elements, across pages: 300 ones sum to 300
+'big array 300 Number
+i: 0
+while i < 300 [
+  change big i 1
+  inc i
+]
+sum: 0
+foreach big '_' 'v' [
+  sum: sum + v
+]
+print sum
+
+; return inside the body, and the loop state is fresh on the
+; next call: find 20 at index 1, 99 is not there
+'find :['target Number
+  foreach arr 'i' 'v' [
+    if v = target [return i]
+  ]
+  999
+]
+print find 20
+print find 99
+
+; string literal iterable: XY
+foreach "XY" '_' 'c' [
+  prin c
+]
+print ""
+
+; array of arrays: the element is the inner array pair
+'rows array [array [1 2] array [3 4]]
+foreach rows '_' 'row' [
+  print row at 1
+]
+
+; array of structs: the element is the struct reference
+struct Point [
+  'x Number
+  'y Number
+]
+'p1 new Point [
+  'x 7
+  'y 8
+]
+'points array [p1]
+foreach points '_' 'p' [
+  print p -> x
+]

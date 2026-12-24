@@ -1,0 +1,28 @@
+; Generic multiply/divide benchmark: 1000 iterations computing
+; a * b + a / b + a % b with both operands variable and
+; changing, accumulated with an overflow guard. Prints the
+; result and the elapsed time measured by profile (the KERNAL
+; jiffy clock, 1/60 s granularity, reported in ms). The suite
+; runs it with the classic stack path and with --zp-registers;
+; in VICE warp mode the emulated time is deterministic.
+
+include "lib/c64.cazz"
+
+'a 0
+'b 0
+'acc 0
+'i 0
+
+'bench_time profile '[
+  i: 0
+  while i < 1000 [
+    a: i + 100
+    b: i % 97 + 3
+    acc: acc + a * b + a / b + a % b
+    if acc > 60000 [acc: 0]
+    inc i
+  ]
+]
+
+print acc
+print bench_time

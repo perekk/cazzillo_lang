@@ -1,0 +1,112 @@
+; Zero-page register backend: sequential element pointer.
+; In a counted X loop, an array whose every at/change indexes
+; with the loop index or index+constant gets a ZPC pointer to
+; element[index] at entry; unrolled copy k addresses
+; index+constant at ptr+(k+constant)*elementSize with an
+; immediate Y, the pointer advances once per group, and the
+; remainder loop keeps the plain indexed form. Adjacent
+; accesses share the one pointer. An access with any other
+; index, or reassigning the array, keeps the plain form.
+; Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/116_C64_zp_seq_array.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab array 12 Number
+'src byte-array '[0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19]
+'dst array 20 Byte
+'i 0
+'j 0 !<
+'pass 0 !<
+'limit 0 !<
+'n 0 !<
+'x 0
+'y 0
+'sum 0
+
+; tab = 120 110 ... 10, bubble sort: sorted 10..120,
+; weighted checksum 6500
+while i < 12 [
+  change tab i [12 - i] * 10
+  inc i
+]
+while pass < [11 !<] [
+  limit: 11 - pass
+  j: 0 !<
+  while j < limit [
+    x: tab at j
+    y: tab at [j + 1]
+    if x > y [
+      change tab j y
+      change tab [j + 1] x
+    ]
+    inc j
+  ]
+  inc pass
+]
+print tab at [0 !<]
+print tab at [11 !<]
+sum: 0
+foreach tab 'idx' 'v' [
+  sum: sum + [[idx + 1] * v]
+]
+print sum
+
+; adjacent byte accesses: dst[j] = src[j] + src[j+1]
+; dst[0] = 1, dst[18] = 37, sum 361 (dst[19] stays 0:
+; the foreach below sums the whole array, so set it
+; explicitly instead of relying on heap contents)
+change dst [19 !<] [0 !<]
+j: 0 !<
+while j < [19 !<] [
+  change dst j [src at j] + [src at [j + 1]]
+  inc j
+]
+print dst at [0 !<]
+print dst at [18 !<]
+sum: 0
+foreach dst '_' 'v' [
+  sum: sum + v
+]
+print sum
+
+; nonzero start index, remainder trip: sum over j=5..10 of
+; tab[j]+tab[j+1] on the sorted tab = 1080, j ends 11
+sum: 0
+j: 5 !<
+while j < [11 !<] [
+  sum: sum + [tab at j] + [tab at [j + 1]]
+  inc j
+]
+print sum
+print j
+
+; constant offset 2 with a literal bound: 520
+sum: 0
+j: 0 !<
+while j < [8 !<] [
+  sum: sum + [tab at [j + 2]]
+  inc j
+]
+print sum
+
+; constant offset 2 with a variable bound keeps the plain
+; form (a byte index could wrap): 630
+sum: 0
+n: 9 !<
+j: 0 !<
+while j < n [
+  sum: sum + [tab at [j + 2]]
+  inc j
+]
+print sum
+
+; an access with a non-sequential index disqualifies the
+; array: tab[0] read every iteration, 6*10 + sum tab[0..5]
+sum: 0
+j: 0 !<
+while j < [6 !<] [
+  sum: sum + [tab at j] + [tab at [0 !<]]
+  inc j
+]
+print sum

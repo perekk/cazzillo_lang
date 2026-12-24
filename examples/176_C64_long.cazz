@@ -1,0 +1,282 @@
+; Long: fixed unsigned 32-bit integers on every target,
+; wrapping modulo 2^32. A literal is a Number by default;
+; only the postfix !l cast makes it a Long (no context
+; adaptation, no value promotion), so 70000 !l and
+; -1 !l = 4294967295 are Longs while a bare 70000 is an
+; error on the C64. Mixing Byte/Number with Long widens
+; the smaller operand and yields Long (division and
+; modulo included); Byte+Byte stays Byte, Number+Number
+; stays Number, Byte*Byte is Number. Comparisons,
+; division, modulo and printing are unsigned 32-bit;
+; division by zero is RISC-V style at 32 bits (quotient
+; 4294967295, remainder the dividend) in the simulator,
+; in macro folding and at runtime. Shift counts may be
+; Byte, Number or Long, a count >= 32 yields 0, and the
+; result keeps the left type. Under --zp-registers a Long
+; lives in a register pair (low 16 bits in R<reg>, high 16
+; in R<reg+1>) or a 4-byte slot, hot Long variables compete
+; for the zero-page pool, and forms with no Long lowering
+; (a struct Long field, for example) fall back to the
+; classic stack path statement by statement, so the output
+; is identical classic, --zp-registers and in the simulator. One dense
+; file on purpose: many Long operations together, no
+; file per operation. time/profile return Long too
+; (jiffy ticks / milliseconds, no 16-bit wrap).
+; Compile: deno run --allow-all cazz.ts c64 compile examples/176_C64_long.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/176_C64_long.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+struct Rec [
+  'name String
+  'big Long
+  'n Number
+]
+
+'p :['v Long prin v prin " "]
+'pb :['v Bool prin v prin " "]
+'dbl :['v Long v + v]
+'mix :['a Long 'b Number a + b]
+'localtest :[ 't 65535 !l inc t t]
+'trunc :[ 't 70000 !l t !n]
+'showbig :['v Long print v]
+
+'x 70000 !l
+'y -1 !l
+'b 200 !<
+'n 4660
+'near 100
+
+; literals, wrap, mixed widening, function param/return
+p x p y print x + 1
+p y + 1 !l p x + b p n + x p x - n print dbl 4000000000 !l
+; multiply, divide, modulo, division by zero (both orders)
+p 70000 !l * 70000 !l p 4000000000 !l / 7 print 4000000000 !l % 7
+p 100 !l / 0 p 100 !l % 0 p 100 / 0 !l print 100 % 0 !l
+; mixed division/modulo with Byte on each side
+p x / b p [200 !<] / 3 !l p x % b print [200 !<] % 3 !l
+; unsigned comparisons, every operator, mixed types
+pb x > 69999 !l pb x < 70001 !l pb [4660 !l] = n pb x >= 70000 !l pb x <= 69999 !l pb b < x pb n < y print [x = 70000 !l] !
+; shifts 0/1/15/16/31/32/past, Long count, shr
+p [1 !l] shl 0 p [1 !l] shl 1 p [1 !l] shl 15 p [1 !l] shl 16 p [1 !l] shl 31 p [1 !l] shl 32 p [1 !l] shl 100 !l p y shr 31 print y shr 32
+; bitwise, bnot, not; Byte/Number shifted by a Long count
+p x band 65535 p x bor 255
+; shifted narrow operand into a slot: Byte !l shl 24/8 in
+; bxor/bor, Number !l shl 16 in plus, plus carry chain
+; through two bytes, Number !l shl 24 truncation, peek
+; byte into the top byte, Number slot bxor/plus forms
+x: 305419896 !l
+b: 171 !<
+x: x bxor [b !l shl 24]
+prin [x = 3107214968 !l]
+x: x bor [b !l shl 8]
+prin [x = 3107258232 !l]
+x: x + [n !l shl 16]
+prin [x = 3412655992 !l]
+x: 16776960 !l
+b: 1 !<
+x: x + [b !l shl 8]
+prin [x = 16777216 !l]
+x: 0 !l
+x: x bxor [n !l shl 24]
+prin [x = 872415232 !l]
+poke 49152 171 !<
+near: 49152
+x: 0 !l
+x: x bxor [[peek near] !l shl 24]
+prin [x = 2868903936 !l]
+near: 100
+b: 171 !<
+n: n bxor [b !n shl 8]
+prin [n = 47412]
+n: 255
+b: 1 !<
+n: n + [b !n]
+prin [n = 256]
+prin " "
+x: 70000 !l
+b: 200 !<
+n: 4660
+print x bxor y
+p bnot [x] p [0 !l] ! p [5 !l] ! prin b shl 2 !l prin " " print n shl 1 !l
+; casts from Byte/Number/Bool/Long and back down
+p b !l p n !l p [1 = 1] !l p x !l prin [70000 !l] !< prin " " prin [70000 !l] !n prin " " prin [0 !l] !bool prin " " prin [5 !l] !bool prin " " print [123456789 !l] !str
+; printing: zero, ten digits, leading-zero suppression
+p 0 !l p 1000000000 !l print 4294967295 !l
+; sized Long array: change, at, foreach, length; then a
+; literal Long array block, same line budget
+'arr array 3 Long
+change arr 0 70000 !l
+change arr 1 4000000000 !l
+change arr 2 5 !l
+foreach arr '_' 'v' [p v]
+prin ""
+p arr at 1
+print arr #
+'arr2 array [1 !l 70000 !l 4294967295 !l]
+foreach arr2 '_' 'v' [p v]
+print arr2 at 2
+; struct with a Long field: arrow, set_arrow, print
+'r new Rec [
+  'name "R"
+  'big 3000000000 !l
+  'n 7
+]
+p r -> big
+r -> big: r -> big + 1
+p r -> big
+prin r -> name prin " " print r -> n
+print r
+; functions: mixed params, local Long inc across 65535,
+; Number function with a Long local, void Long function
+p dbl x p mix x 5 p localtest print trunc
+; global Long inc, then inc wrapping past 2^32-1
+inc x
+prin 123456789 !l prin " "
+showbig x
+x: 4294967295 !l
+inc x
+p x
+; zp neighbours stay register-path, Long condition and
+; Long accumulator in a loop fall back statement by
+; statement; Byte+Byte=Byte, Byte*Byte=Number
+near: near + 23
+prin near prin " " prin b + b prin " " prin b * b prin " "
+; shift fused into a slot bitwise op: Long shl/bxor with
+; a zero immediate byte, mirrored, shr, band identity and
+; annihilator bytes, bor annihilator, other operand the
+; slot itself, shl 2; Number and Byte forms. Each prin is
+; the equality check against the modelled value.
+x: 305419896 !l
+x: [x shl 1] bxor 79757495 !l
+prin [x = 547990599 !l]
+x: 305419896 !l
+x: 255 !l bxor [x shl 1]
+prin [x = 610839567 !l]
+x: 2147483649 !l
+x: [x shr 1] bxor 79764919 !l
+prin [x = 1153506743 !l]
+x: 305419896 !l
+x: [x shl 1] band 4278255360 !l
+prin [x = 604023808 !l]
+x: 305419896 !l
+x: [x shl 1] bor 65535 !l
+prin [x = 610861055 !l]
+x: 305419896 !l
+x: [x shl 1] bxor x
+prin [x = 912063112 !l]
+x: 305419896 !l
+x: [x shl 2] bxor 255 !l
+prin [x = 1221679391 !l]
+n: 32769
+n: [n shl 1] bxor 4608
+prin [n = 4610]
+b: 129 !<
+b: [b shl 1] bxor 16 !<
+prin [b = 18 !<]
+b: 129 !<
+b: [b shr 1] bor 128 !<
+prin [b = 192 !<]
+prin " "
+x: 0 !l
+either x = 0 !l [print 111] [print 222]
+'i 0
+'acc 0 !l
+while i < 3 [
+  acc: acc + 100000 !l
+  inc i
+]
+prin acc prin " "
+drop 999999 !l
+prin "DROPOK" prin " "
+; single-bit band conditions branch off the slot byte:
+; Long bits 31/30/8, =0 and not negations, Number bits
+; 15/6, Byte bits 7/3 mirrored, and-combination, while
+; on bit 0 counting the trailing ones of 7
+x: 2147483648 !l
+either [x band 2147483648 !l] > 0 !l [prin "Y"] [prin "N"]
+x: 0 !l
+either [x band 2147483648 !l] = 0 !l [prin "Y"] [prin "N"]
+x: 1073741824 !l
+either [x band 1073741824 !l] > 0 !l [prin "Y"] [prin "N"]
+x: 256 !l
+either [x band 256] > 0 [prin "Y"] [prin "N"]
+either [[x band 512] > 0] ! [prin "Y"] [prin "N"]
+n: 32768
+either [n band 32768] > 0 [prin "Y"] [prin "N"]
+n: 64
+either [n band 64] = 0 [prin "Y"] [prin "N"]
+b: 128 !<
+either [b band 128 !<] > 0 !< [prin "Y"] [prin "N"]
+b: 8 !<
+either 0 < [b band 8] [prin "Y"] [prin "N"]
+x: 2 !l
+either [x band 2 !l] > 0 !l and [n band 64] > 0 [prin "Y"] [prin "N"]
+x: 7 !l
+i: 0
+while [x band 1 !l] > 0 !l [x: x shr 1 inc i]
+prin i
+; counted loop with an either body: the counter takes
+; the X/countdown form, eight CRC bit steps on acc
+acc: 305419896 !l
+i: 0
+while i < 8 [
+  either [acc band 2147483648 !l] > 0 !l [
+    acc: [acc shl 1] bxor 79764919 !l
+  ] [
+    acc: acc shl 1
+  ]
+  inc i
+]
+prin [acc = 1908774942 !l]
+prin [i = 8]
+prin " "
+print 5000 !l * 16
+; zp Long forms: slot-direct bxor/shr-8/plus/minus/shl-1,
+; byte-index Long table change/at, variable Long shift
+; counts, branch comparisons against a literal
+'crc 305419896 !l
+crc: crc bxor 2271560481 !l
+crc: [crc shr 8] bxor [arr at 1]
+crc: crc + 100000 !l
+crc: crc - 1
+crc: crc shl 1
+p crc
+'tab array 4 Long
+change tab 0 !< 1111111111 !l
+change tab 3 !< 2222222222 !l
+'idx 3 !<
+p tab at idx
+change tab idx crc
+p tab at 3
+'sh 5 !l
+p [1 !l] shl sh
+p crc shr sh
+prin crc > 1000000000 !l prin " "
+either crc = 0 !l [print 1] [print 2]
+'cnt 0
+while crc > 1000000000 !l [crc: crc shr 1 inc cnt]
+prin cnt prin " "
+p crc
+; Pi group-extraction shape: a Long pair held across a Long
+; division (carry + sum / 10000, then sum % 10000 divmod CSE)
+'grp array 3 Number
+'carry2 3382 !l
+'sum2 12794 !l
+change grp 0 [carry2 + sum2 / 10000] !n
+carry2: sum2 % 10000
+prin grp at 0 prin " " prin carry2 prin " "
+'j2 560
+prin sum2 % [j2 * 2 - 1] prin " " prin sum2 / [j2 * 2 - 1] prin " "
+; profile returns Long milliseconds (value not asserted);
+; time reads all three jiffy bytes, past the old wrap
+'ms profile [
+  'q 0
+  while q < 10 [inc q]
+]
+prin ms >= 0 !l prin " "
+poke 160 2 !<
+poke 161 0 !<
+poke 162 0 !<
+prin time shr 16 prin " "
+print "DONE"

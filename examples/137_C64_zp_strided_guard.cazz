@@ -1,0 +1,196 @@
+; Shapes that must not take the strided pointer form of
+; example 136 and keep the plain loop, with identical
+; output classic and --zp-registers: the index read
+; elsewhere in the body, the step assigned in the body,
+; the bound assigned in the body, a nested loop, an index expression mentioning the index,
+; an extra index assignment, a call in the body, a print
+; in the body, the array variable reassigned in the body,
+; a step expression, a bound expression and a <= bound.
+include "lib/c64.cazz"
+
+'a array 100 Byte
+'b array 100 Byte
+'m 0
+'p 0
+'n 0
+'sum 0
+'i 0
+
+i: 0
+while i < 100 [
+    change a i [i + 1] !<
+    change b i 0 !<
+    inc i
+]
+
+; index read elsewhere in the body
+sum: 0
+m: 0
+p: 10
+while m < 50 [
+    sum: sum + m
+    change b m 1 !<
+    m: m + p
+]
+prin sum
+prin " "
+prin b at 40
+prin " "
+print m
+
+; step assigned in the body
+m: 0
+p: 10
+while m < 100 [
+    change b m 2 !<
+    p: p + 10
+    m: m + p
+]
+prin b at 0
+prin " "
+prin b at 20
+prin " "
+prin b at 50
+prin " "
+print m
+
+; bound assigned in the body
+m: 0
+p: 10
+n: 30
+while m < n [
+    change b m 3 !<
+    n: n + 5
+    m: m + p
+]
+prin b at 50
+prin " "
+prin b at 60
+prin " "
+print m
+
+; nested loop in the body
+m: 0
+p: 50
+while m < 100 [
+    i: 0
+    while i < 3 [
+        change b [m + i] 5 !<
+        inc i
+    ]
+    m: m + p
+]
+prin b at 2
+prin " "
+prin b at 52
+prin " "
+print m
+
+; index expression mentioning the index
+m: 0
+p: 10
+while m < 30 [
+    change b [m + 1] 6 !<
+    m: m + p
+]
+prin b at 1
+prin " "
+prin b at 21
+prin " "
+print m
+
+; extra index assignment in the body
+m: 0
+p: 10
+while m < 100 [
+    change b m 7 !<
+    m: m + 1
+    m: m + p
+]
+prin b at 0
+prin " "
+prin b at 11
+prin " "
+prin b at 22
+prin " "
+print m
+
+; call in the body
+'f :['x Number x + 1]
+sum: 0
+m: 0
+p: 10
+while m < 30 [
+    sum: f sum
+    change b m 8 !<
+    m: m + p
+]
+prin sum
+prin " "
+prin b at 20
+prin " "
+print m
+
+; print in the body
+m: 0
+p: 40
+while m < 100 [
+    prin m
+    prin " "
+    m: m + p
+]
+print m
+
+; array variable reassigned in the body: writes switch
+; from a to b after the first iteration
+'g a
+m: 0
+p: 10
+while m < 30 [
+    change g m 42 !<
+    g: b
+    m: m + p
+]
+prin a at 0
+prin " "
+prin a at 10
+prin " "
+prin b at 10
+prin " "
+prin b at 20
+prin " "
+print m
+
+; step expression
+m: 0
+p: 9
+while m < 50 [
+    change b m 11 !<
+    m: m + [p + 1]
+]
+prin b at 40
+prin " "
+print m
+
+; bound expression
+m: 0
+p: 10
+n: 20
+while m < n + 10 [
+    change b m 12 !<
+    m: m + p
+]
+prin b at 20
+prin " "
+print m
+
+; <= bound
+m: 0
+p: 10
+while m <= 30 [
+    change b m 13 !<
+    m: m + p
+]
+prin b at 30
+prin " "
+print m

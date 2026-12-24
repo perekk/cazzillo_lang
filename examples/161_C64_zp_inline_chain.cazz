@@ -1,0 +1,76 @@
+; Doubled operands by shift, in-place add chains, transitive
+; inlining from the leaves with copy propagation, and
+; single-use arguments written straight into the parameter
+; cell. Output identical with and without --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/161_C64_zp_inline_chain.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+; doubled operand, number wrap: 40000 + 40000 mod 65536
+'x 0
+'i 0
+while i < 4 [
+  x: x + 10000
+  inc i
+]
+print x + x
+x: x + x
+print x
+
+; byte doubled operand wraps modulo 256: 200 + 200 = 144
+'b 0 !<
+i: 0
+while i < 2 [
+  b: b + 100 !<
+  inc i
+]
+print [b + b] !n
+b: b + b !<
+print b !n
+
+; in-place add chain written out: acc = 2*acc + i + 7, 100 times
+'acc 1
+i: 0
+while i < 100 [
+  acc: acc + acc + i + 7
+  inc i
+]
+print acc
+
+; transitive inline chain: h in g, g in f, literals folded
+'h :['a Number 'b Number a + a + b + 7]
+'g :['a Number 'b Number [h a [b + 1]] + 3]
+'f :['a Number 'b Number [g a [b + 2]] + 5]
+acc: 1
+i: 0
+while i < 100 [
+  acc: f acc i
+  inc i
+]
+print acc
+print f 10 3
+
+; noinline chain, same results through real calls
+'h2 :[noinline 'a Number 'b Number a + a + b + 7]
+'g2 :[noinline 'a Number 'b Number [h2 a [b + 1]] + 3]
+'f2 :[noinline 'a Number 'b Number [g2 a [b + 2]] + 5]
+print f2 10 3
+
+; single-use arguments straight into the parameter cell:
+; add chain, array element, peek
+'tab array 10 Number
+'sum2 :[noinline 'a Number 'b Number a + b]
+'byteinc :[noinline 'a Byte a + 1 !<]
+'y 0
+i: 0
+while i < 3 [
+  y: y + 23
+  inc i
+]
+change tab 3 1000
+print sum2 [x + y + 5] [tab at i]
+'p 49152
+poke p 41 !<
+print [byteinc [peek p]] !n
+
+print "DONE"

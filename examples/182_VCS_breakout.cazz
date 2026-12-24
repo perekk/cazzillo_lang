@@ -1,0 +1,283 @@
+; Breakout VCS: muro di mattoni a colori, racchetta, ball.
+; Compile: deno run --allow-all cazz.ts vcs compile examples/182_VCS_breakout.cazz
+; Run:     deno run --allow-all cazz.ts vcs run examples/182_VCS_breakout.cazz
+; Joystick0 sinistra/destra muove la racchetta, fire (o su) lancia
+; la ball. Score sinistra = mattoni (modulo 10), destra =
+; vite. Il muro e' playfield riflesso: distruggere un
+; mattone distrugge anche il suo speculare. L'angolo di
+; rimbalzo sulla racchetta dipende da dove la ball la
+; colpisce: terzo sinistro a sinistra, destro a destra.
+; Suoni: beep mattoni/racchetta/pareti, laser al lancio,
+; boom alla perdita della ball.
+; Kernel, stato mattoni e collisioni con i mattoni sono
+; definiti in questo file: lib/vcs.cazz fornisce solo le
+; primitive generiche (game, bande, sprite, suono, input).
+include "lib/vcs.cazz"
+
+; BREAKOUT: muro di mattoni playfield riflesso (20 blocchi
+; da 4 pixel, 6 righe da 8 scanline in testa alla banda,
+; un colore per riga), racchetta player0, ball alta 4.
+; Lo stato mattoni vive in RAM fissa $94-$A9, trasposto
+; per registro come l'arena Snake: PF0 $94-$99, PF1
+; $9A-$9F, PF2 $A4-$A9, un byte per riga. Il buco
+; $A0-$A3 evita ZPC0 ($A3), che i loop contati del
+; compilatore scrivono ogni frame (wsync-lines). Riflesso vuol
+; dire che distruggere un mattone distrugge anche il suo
+; speculare: il muro e' simmetrico per costruzione, in
+; cambio il kernel scrive 3 registri invece di 6 e sta
+; nel budget con racchetta e ball. breakout-wall-reset e
+; breakout-brick-clear sono Cazzillo (VBLANK); asm solo
+; nel kernel breakout-band, cycle-exact.
+;   breakout-band 132 120 bally
+; paddley e' un letterale (riga racchetta nella banda),
+; bally la variabile Byte della ball. Loop mattoni circa
+; 65 cicli/riga (71 al cambio riga), loop aperto circa 34.
+'breakout_colors :[naked asm [
+  "RTS"
+  "BYTE 66,42,26,198,134,86"
+]]
+; Maschera bit del blocco col (0-19) nel suo byte PF:
+; blocchi 0-3 PF0 bit4-7, 4-11 PF1 bit7-0, 12-19 PF2
+; bit0-7. Tabella ROM invece di rom-array: una rom-array
+; costa 4 byte di slot variabile, qui la RAM serve al gioco.
+; Collisione mattone in Cazzillo: gira in VBLANK, non nel
+; kernel, quindi niente asm. Colonna dal centro ball,
+; asimmetrica 40 blocchi, nessun mirror; maschera e indirizzo
+; calcolati, peek/poke sullo stato RAM $94-$BF.
+; Scratch fissi $8A-$8D (col,row,addr,mask): una funzione
+; Cazzillo con locali esaurisce gli slot RAM VCS, la macro
+; con scratch no. Resta logica Cazzillo, niente asm.
+'breakout-brick-clear :['ballx Word any 'bally Word any
+  '[
+  poke 138 [[{ballx} + 2] shr 2] !<
+  poke 139 [[{bally} + 2] shr 3] !<
+  poke 140 [148 + [peek 139]] !<
+  poke 141 [16 shl [peek 138]] !<
+  if [peek 138] >= 4 [poke 140 [[peek 140] + 6] !< poke 141 [128 shr [[peek 138] - 4]] !<]
+  if [peek 138] >= 12 [poke 140 [[peek 140] + 10] !< poke 141 [1 shl [[peek 138] - 12]] !<]
+  if [peek 138] >= 20 [poke 140 [[peek 140] + 6] !< poke 141 [16 shl [[peek 138] - 20]] !<]
+  if [peek 138] >= 24 [poke 140 [[peek 140] + 6] !< poke 141 [128 shr [[peek 138] - 24]] !<]
+  if [peek 138] >= 32 [poke 140 [[peek 140] + 10] !< poke 141 [1 shl [[peek 138] - 32]] !<]
+  either [[peek [peek 140] !n] band [peek 141]] = 0 [
+    0 !<
+  ] [
+    poke [peek 140] !n [[peek [peek 140] !n] band [[peek 141] bxor 255]] !<
+    1 !<
+  ]
+  ]
+]
+'breakout-wall-reset :[
+  '[
+  joy: 0
+  while joy < 44 [
+    poke [148 + joy] !n 255
+    inc joy
+  ]
+  ]
+]
+'breakout-band :['height Number 'paddley Number 'bally Word any
+  'rows [vcs-band-height "breakout-band" height 64] - 3
+  'open rows - 48
+  '[ asm [
+       "JSR breakout_colors"
+       "LDA #0"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "STA $02"
+       "LDA &{bally}"
+       "STA $84"
+       "LDX #0"
+       "LDA #8"
+       "STA $87"
+       "LDA #48"
+       "STA $88"
+       "LDY #0"
+       "LDA breakout_colors+1"
+       "STA $08"
+       "STA $02"
+       "vcs_breakout_brick@:"
+       "STA $02"
+       "LDA $94,X"
+       "STA $0D"
+       "LDA $9A,X"
+       "STA $0E"
+       "LDA $A4,X"
+       "STA $0F"
+       "LDA $AA,X"
+       "STA $0D"
+       "LDA $B0,X"
+       "STA $0E"
+       "NOP"
+       "NOP"
+       "NOP"
+       "LDA $BA,X"
+       "STA $0F"
+       "TYA"
+       "SEC"
+       "SBC $84"
+       "CMP #4"
+       "LDA #0"
+       "BCS vcs_breakout_ball_off@"
+       "LDA #2"
+       "vcs_breakout_ball_off@:"
+       "STA $1F"
+       "DEC $87"
+       "BNE vcs_breakout_next@"
+       "LDA #8"
+       "STA $87"
+       "INX"
+       "LDA breakout_colors+1,X"
+       "STA $08"
+       "vcs_breakout_next@:"
+       "INY"
+       "DEC $88"
+       "BNE vcs_breakout_brick@"
+       "LDA #0"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDX #{open}"
+       "STA $02"
+       "vcs_breakout_open@:"
+       "STA $02"
+       "TYA"
+       "SEC"
+       "SBC #{paddley}"
+       "CMP #4"
+       "LDA #0"
+       "BCS vcs_breakout_paddle_off@"
+       "LDA #255"
+       "vcs_breakout_paddle_off@:"
+       "STA $1B"
+       "TYA"
+       "SEC"
+       "SBC $84"
+       "CMP #4"
+       "LDA #0"
+       "BCS vcs_breakout_ball_off2@"
+       "LDA #2"
+       "vcs_breakout_ball_off2@:"
+       "STA $1F"
+       "INY"
+       "DEX"
+       "BNE vcs_breakout_open@"
+       "STA $02"
+     ] ]
+]
+
+'score 0 !<
+'lives 3 !<
+'paddlex 72 !<
+'ballx 78 !<
+'bally 115 !<
+'balldx 1 !<
+'balldy 0 !<  ; 0 = ball sulla racchetta, da lanciare
+'joy 0 !<
+'snd 0 !<
+'bricks 120 !<
+
+breakout-wall-reset
+
+game '[
+  bg-color 0
+  player0-color 14
+  player1-color 68
+  tia-setup '[
+    playfield-reflect false
+    ball-width 4
+    player0-width 2
+    player1-width 2
+  ]
+
+  sound0-tick snd
+
+  ; racchetta dal joystick0, letto una volta sola
+  joy: read-joy0
+  if [joy0-left? joy] and paddlex > 8 [paddlex: paddlex - 2]
+  if [joy0-right? joy] and paddlex < 136 [paddlex: paddlex + 2]
+
+  either balldy = 0 [
+    ; ball appoggiata sulla racchetta, fire per lanciare
+    ballx: paddlex + 6
+    bally: 115
+    if [joy0-fire? joy] or [joy0-up? joy] [
+      balldx: 1
+      balldy: 255
+      laser0 snd 20 10
+    ]
+  ] [
+    ballx: ballx + balldx
+    bally: bally + balldy
+
+    ; pareti e soffitto
+    if ballx < 4 [balldx: 1 beep0 snd 20 4]
+    if ballx > 152 [balldx: 255 beep0 snd 20 4]
+    if bally < 2 [bally: 2 balldy: 1 beep0 snd 16 4]
+
+    ; mattoni: centro ball nella zona muro (righe 0-47)
+    if bally + 2 < 48 and [breakout-brick-clear ballx bally] = 1 [
+      dec bricks
+      inc-wrap score 10
+      joy: [bally + 2] shr 3
+      joy: joy + joy + 6
+      beep0 snd joy 5
+      either balldy = 255 [
+        balldy: 1
+        bally: joy - 6
+        bally: bally shl 3
+      ] [
+        balldy: 255
+        bally: joy - 6
+        bally: [bally shl 3] - 4
+      ]
+      if bricks = 0 [
+        breakout-wall-reset
+        bricks: 120
+        laser0 snd 24 12
+      ]
+    ]
+
+    ; racchetta: overlap geometrico, angolo dai terzi
+    if balldy = 1 and overlap ballx bally 4 4 paddlex 120 16 4 [
+      balldy: 255
+      bally: 115
+      if ballx + 2 < paddlex + 5 [balldx: 255]
+      if ballx + 2 > paddlex + 11 [balldx: 1]
+      beep0 snd 24 5
+    ]
+
+    ; ball persa: vita in meno, boom, si rilancia
+    if bally > 130 [
+      dec lives
+      boom0 snd 18
+      balldy: 0
+      if lives = 0 [
+        lives: 3
+        score: 0
+        bricks: 120
+        breakout-wall-reset
+      ]
+    ]
+  ]
+
+  ; posizionamento: score fisso a sinistra (player0 x=24),
+  ; vite fisse a destra (player1 x=136); la racchetta
+  ; viene riposizionata nel setup di breakout-band
+  position-player1 136
+  position-player0 24
+  position-ball ballx
+  apply-position
+] '[
+  score-band 24 score lives
+  border-band 4 14
+  reposition0-band 4 paddlex
+  breakout-band 132 120 bally
+  border-band 4 14
+  blank-band 24 0
+]

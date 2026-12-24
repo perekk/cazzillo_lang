@@ -1,0 +1,32 @@
+include "lib/core.cazz"
+
+; Function result in a register under --zp-registers: when the
+; final expression of a scalar function body is supported by the
+; register path, the zp entry point compiles it into R0 and the
+; caller takes the result from there, with no data-stack push in
+; the callee and no POP16 in the caller. The classic entry still
+; leaves the result on the data stack, so the same function can
+; be called from both paths. A final expression the register
+; path does not support (multiplication here), or a body with
+; an early return, keeps the old result-on-stack convention. Output is identical with and
+; without the flag.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/81_C64_zp_call_result.cazz --zp-registers
+
+'add2 :['x Number 'y Number x + y]
+'accum :['n Number 'acc 0 while n > 0 [acc: acc + n n: n - 1] acc + 1000]
+'nextb :['b Byte [b + 1 !<]]
+'is_big :['x Number x > 100]
+'mul2 :['x Number 'y Number x * y]
+'quad :['x Number add2 [add2 x x] [add2 x x]]
+'clamp :['x Number if x > 10 [return 10] x]
+
+print add2 20 22
+print [add2 20 22] * 2
+print accum 10
+print nextb 41 !<
+print is_big 200
+print mul2 6 7
+print 1000 + add2 20 22
+print quad 3
+print clamp 20
+print clamp 5

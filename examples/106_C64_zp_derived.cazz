@@ -1,0 +1,68 @@
+; Zero-page register backend: derived-pointer strength
+; reduction. Inside a while body with no call and no inline
+; asm, arr at [expr + invariant] becomes LDA (derived),Y with
+; derived = arr base + invariant hoisted before the loop, but
+; only when whole-program byte range analysis proves
+; exprMax + invariantMax <= 255 (the source byte addition
+; wraps modulo 256, the pointer addition does not). The
+; cross-statement form idx: [col at x] + rowval / fold at idx
+; fuses when every read of idx in the program is such an
+; access, so the assignment is dead and skipped. A sum that
+; can wrap is not transformed and keeps wrapping. Same output
+; classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/106_C64_zp_derived.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'sine byte-array '[0 10 20 30]
+'fold byte-array '[0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159]
+'col byte-array '[0 0 0 0]
+'out byte-array '[0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
+'rowval 0 !<
+'idx 0 !<
+'x 0 !<
+'y 0 !<
+'sum 0
+
+; col[x] <= 60 (sine + sine), rowval <= 30: no wrap, fused.
+; Per row idx sums: 60 + 140 + 220 = 420.
+while y < [3 !<] [
+  rowval: sine at y
+  x: 0 !<
+  while x < [4 !<] [
+    change col x [sine at x] + [sine at y]
+    idx: [col at x] + rowval
+    sum: sum + [fold at idx] !n
+    inc x
+  ]
+  inc y
+]
+print sum
+
+; Direct form in a loop: col = 20 30 40 50, rowval = 20.
+rowval: sine at [2 !<]
+x: 0 !<
+while x < [2 !<] [
+  print fold at [[col at x] + rowval]
+  inc x
+]
+
+; Change through a derived pointer: out[20 + 20] = 7.
+x: 0 !<
+while x < [1 !<] [
+  change out [col at x] + rowval [7 !<]
+  inc x
+]
+print out at [40 !<]
+
+; Wrap case: big[j] + 200 wraps modulo 256 (144, 154) and
+; must not be strength-reduced.
+'big byte-array '[200 210]
+'v 200 !<
+'w 0 !<
+'j 0 !<
+while j < [2 !<] [
+  w: [big at j] + v
+  print fold at w
+  inc j
+]

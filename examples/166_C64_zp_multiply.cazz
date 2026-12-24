@@ -1,0 +1,48 @@
+; Generic multiplication in the zp register path: early
+; termination by highest set bit, byte-range short form,
+; full 16x16 in two byte phases, wrap modulo 65536.
+; Byte times Byte promotes to Number, mixed Byte/Number
+; widens. Expected values from an independent Python model.
+include "lib/c64.cazz"
+
+'A array [0 1 255 256 65535 40000 12345 12345 200 40000 37 1000]
+'B array [12345 54321 255 255 65535 30000 0 1 40000 200 41 1000]
+
+'b 200 !<
+'c 15 !<
+'n 4660
+'m 12345
+'i 0
+'acc 0
+
+while i < 12 [
+  print [A at i] * [B at i]
+  acc: acc + [[A at i] * [B at i]]
+  inc i
+]
+print acc
+print b * c
+print b * n
+print n * b
+print [n band 255] * [m band 15]
+print 37 * 41
+
+; Multiply-accumulate on a sequential element, twice over
+; the same five elements (unrolled group plus remainder).
+'C array [0 0 0 0 0]
+i: 0
+while i < 5 [
+  change C i [C at i] + [[A at i] * [B at i]]
+  inc i
+]
+i: 0
+while i < 5 [
+  change C i [C at i] + [[A at i] * [B at i]]
+  inc i
+]
+i: 0
+while i < 5 [
+  print C at i
+  inc i
+]
+print "DONE"

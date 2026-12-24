@@ -1,0 +1,83 @@
+; Zero-page register backend: relational Number comparisons
+; consumed by a branch compile to one unsigned 16-bit
+; subtraction decided on the carry (left-right for < and >=,
+; right-left for > and <=), equality included, instead of the
+; three-way compare with a jump per outcome. Equality keeps
+; the three-way form. Boundary values 0 and 65535, equal
+; operands, literal and expression operands, while conditions
+; and and/or short-circuiting all keep their meaning.
+; Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/120_C64_zp_sub_compare.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'a 0
+'b 0
+'s 0
+'i 0
+
+; bitmask of < <= > >= = for the current a, b: 1 2 4 8 16
+'check :[
+  s: 0
+  if a < b [s: s + 1]
+  if a <= b [s: s + 2]
+  if a > b [s: s + 4]
+  if a >= b [s: s + 8]
+  if a = b [s: s + 16]
+  print s
+]
+
+a: 0 b: 0 check
+a: 0 b: 65535 check
+a: 65535 b: 0 check
+a: 256 b: 255 check
+a: 255 b: 256 check
+a: 1000 b: 1000 check
+
+; literal right operand
+a: 1000
+s: 0
+if a > 999 [s: s + 1]
+if a < 1000 [s: s + 2]
+if a >= 1000 [s: s + 4]
+if a <= 999 [s: s + 8]
+print s
+
+; expression operands on both sides
+a: 500 b: 400
+s: 0
+if a + 100 > b [s: s + 1]
+if a < b + 100 [s: s + 2]
+if a - 100 >= b [s: s + 4]
+if a <= [b * 2] [s: s + 8]
+print s
+
+; while conditions, all four relations
+i: 0 s: 0
+while i < 5 [
+  s: s + i
+  inc i
+]
+print s
+while i > 0 [
+  i: i - 1
+]
+print i
+i: 0
+while i <= 2 [
+  inc i
+]
+print i
+i: 3
+while i >= 1 [
+  i: i - 1
+]
+print i
+
+; and/or over relational leaves
+a: 15
+if [a > 10] and [a < 20] [print 1]
+if [a < 10] or [a > 20] [print 2]
+if [a <= 20] and [a >= 15] [print 4]
+if [a < 10] or [a > 10] [print 5]
+if [a > 10] and [a > 20] [print 6]

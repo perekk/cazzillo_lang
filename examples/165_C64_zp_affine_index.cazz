@@ -1,0 +1,105 @@
+; Affine index strength reduction in the zp register path:
+; a 6x6 matrix multiply in ijk order (row cursor coeff 1,
+; column cursor coeff 6) and ikj order (row cursors, the
+; change-at-plus pair sharing one derived pointer), with a
+; remainder tail (limit 6, unroll factor 4), the loop index
+; live after the inner loop, and a fallback loop whose
+; invariant variable is assigned in the body.
+include "lib/c64.cazz"
+
+'A array [4 11 18 25 32 39 46 3 10 17 24 31 38 45 2 9 16 23 30 37 44 1 8 15 22 29 36 43 50 7 14 21 28 35 42 49]
+'B array [7 18 29 40 11 22 33 4 15 26 37 8 19 30 41 12 23 34 5 16 27 38 9 20 31 2 13 24 35 6 17 28 39 10 21 32]
+'C array [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
+'D array [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
+
+'i 0
+'j 0
+'k 0
+'acc 0
+'aik 0
+'idx 0
+'chk 0
+
+i: 0
+while i < 6 [
+  j: 0
+  while j < 6 [
+    acc: 0
+    k: 0
+    while k < 6 [
+      acc: acc + [[A at [i * 6 + k]] * [B at [k * 6 + j]]]
+      inc k
+    ]
+    change C [i * 6 + j] acc
+    inc j
+  ]
+  inc i
+]
+print k
+idx: 0
+while idx < 36 [
+  chk: chk + [[idx + 1] * [C at idx]]
+  inc idx
+]
+print chk
+print C at 0
+print C at 35
+
+i: 0
+while i < 6 [
+  k: 0
+  while k < 6 [
+    aik: A at [i * 6 + k]
+    j: 0
+    while j < 6 [
+      change D [i * 6 + j] [D at [i * 6 + j]] + [aik * [B at [k * 6 + j]]]
+      inc j
+    ]
+    inc k
+  ]
+  inc i
+]
+print j
+chk: 0
+idx: 0
+while idx < 36 [
+  chk: chk + [[idx + 1] * [D at idx]]
+  inc idx
+]
+print chk
+print D at 0
+print D at 35
+
+; Invariant assigned in the body: no derived pointer, the
+; plain form must still read the moving row.
+acc: 0
+i: 0
+k: 0
+while k < 6 [
+  acc: acc + [A at [i * 6 + k]]
+  i: i + 1
+  inc k
+]
+print acc
+
+; A lone affine read at a small limit: the plain form
+; recomputes base+k and the element address every element,
+; so the sequential pointer pays even for 16 elements.
+'dst byte-array '[0 3 6 9 12 15 18 21 24 27 30 33 36 39 42 45]
+'src byte-array '[1 8 15 22 29 36 43 50 57 64 71 78 85 92 99 106 113 120 127 134 141 148 155 162 169 176 183 190 197 204 211 218 225 232 239 246 253 4 11 18 25 32 39 46 53 60 67 74 81 88 95 102 109 116 123 130 137 144 151 158 165 172 179 186]
+'base 32
+'k2 0 !<
+while k2 < 16 [
+  change dst k2 [[dst at k2] bxor [src at [base + k2]]]
+  inc k2
+]
+chk: 0
+idx: 0
+while idx < 16 [
+  chk: chk + [dst at idx]
+  inc idx
+]
+print chk
+print dst at 0
+print dst at 15
+print "DONE"

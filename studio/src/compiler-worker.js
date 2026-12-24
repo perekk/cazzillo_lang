@@ -1,0 +1,162 @@
+// Compiler worker: one fresh worker per compilation.
+//
+// The Cazzillo compiler keeps mutable global state and executes macros
+// at compile time, so the studio spawns a new worker for every Run and
+// terminates it afterwards. That gives isolation between compilations,
+// a hard timeout (the main thread terminates a hung worker), and no
+// need to trust the compiler's state reset alone -- though
+// compileCazzillo() resets state too.
+//
+// Message in:  { files: {"/main.cazz": "...", "/lib/core.cazz": "..."},
+//                entry: "/main.cazz", zpRegisters: boolean,
+//                target: "c64" | "vcs" | "vic20" | "amiga",
+//                vic20Ram: layout name for vic20,
+//                amigaDos: boolean (amiga target only: emit an
+//                AmigaDOS HUNK command instead of the bare-metal
+//                ADF), dosCommand/dosArgs: the command name and
+//                argument line the DOS ADF startup-sequence runs }
+//                (target defaults to "c64";
+//                the VCS backend only exists as zp-registers, so
+//                zpRegisters is forced on for it here as well as
+//                in the page, whatever the caller asked)
+// Messages out: { type: "progress", progress } zero or more times,
+//               throttled, then exactly one result:
+//               { type: "result", ok: true, asm, diagnostics, ms }
+//               (the amiga target also carries adf: the bootable
+//               880K image, assembled here because the browser
+//               has no vasmm68k_mot -- see m68k-assembler.js;
+//               amigaDos mode carries hunk, the relocatable
+//               command executable, plus adf, a DOS disk whose
+//               startup-sequence runs it in the Shell)
+//            or { type: "result", ok: false, diagnostics, message, ms }
+//
+// Compilation runs at logLevel "quiet": the compiler's AST dumps,
+// macro-expansion tracing and simulator step tracing are not even
+// formatted (they used to be generated and then suppressed --
+// 2,468 lines for the plasma demo). What the user sees instead is
+// the phase/progress stream below plus diagnostics as data.
+
+import { compileCazzillo, CazzilloCompileError } from "../../cazz.ts";
+import { parseAmigaHunk, wrapAmigaAdf, wrapAmigaDosAdf } from "../../src/m68k.ts";
+import { assembleM68k, assembleM68kHunk } from "./m68k-assembler.js";
+
+self.onmessage = async (event) => {
+    const { files, entry, zpRegisters } = event.data;
+    const target = event.data.target === "vcs" || event.data.target === "vic20" ||
+        event.data.target === "amiga" ? event.data.target : "c64";
+    const started = performance.now();
+    // Progress arrives synchronously from inside the compilation;
+    // forwarding every callback would flood the main thread with
+    // postMessages. Send phase changes immediately and counter
+    // updates at most every 100 ms.
+    let lastPhase = null;
+    let lastSentAt = 0;
+    // Per-phase wall time, reported with the result so ?debug=1 can
+    // show where compilation time goes on a given browser/engine
+    // (Firefox once compiled the pure plasma demo ~16x slower than
+    // Chrome while assembling/loading matched; the phase split is
+    // what makes that diagnosable from a pasted console log).
+    const phaseMs = {};
+    let phaseStartedAt = started;
+    let currentPhase = null;
+    const onProgress = (progress) => {
+        const now = performance.now();
+        if (progress.phase !== currentPhase) {
+            if (currentPhase) {
+                phaseMs[currentPhase] = (phaseMs[currentPhase] || 0) + (now - phaseStartedAt);
+            }
+            currentPhase = progress.phase;
+            phaseStartedAt = now;
+        }
+        if (progress.phase !== lastPhase || now - lastSentAt >= 100) {
+            lastPhase = progress.phase;
+            lastSentAt = now;
+            self.postMessage({ type: "progress", progress });
+        }
+    };
+    try {
+        const result = await compileCazzillo({
+            files,
+            entry,
+            target,
+            zpRegisters: target === "vcs" ? true : zpRegisters,
+            vic20Ram: event.data.vic20Ram,
+            amigaDos: target === "amiga" && event.data.amigaDos === true,
+            logLevel: "quiet",
+            onProgress,
+        });
+        if (currentPhase) {
+            phaseMs[currentPhase] = (phaseMs[currentPhase] || 0) + (performance.now() - phaseStartedAt);
+        }
+        // Amiga: assemble the m68k output and wrap it into
+        // the bootable ADF here, in the worker, so the main
+        // thread only ever handles the finished image. An
+        // assembly failure (hand-written asm outside the
+        // assembler's subset) is a result error like a
+        // compile failure, with the .asm still attached.
+        let adf = null;
+        let hunk = null;
+        let assembleMs = null;
+        if (target === "amiga") {
+            const assembleStarted = performance.now();
+            try {
+                if (event.data.amigaDos === true) {
+                    // AmigaDOS command: assemble the sections
+                    // to a relocatable HUNK, validate it with
+                    // the compiler's own HUNK parser, and wrap
+                    // it in a DOS ADF whose startup-sequence
+                    // runs it from C: and echoes the return
+                    // code -- the CLI --amiga-dos run shape.
+                    hunk = assembleM68kHunk(result.asm).hunk;
+                    parseAmigaHunk(hunk);
+                    const command = /^[A-Za-z0-9_.-]{1,30}$/
+                        .test(event.data.dosCommand || "")
+                        ? event.data.dosCommand : "cazzillo";
+                    const args = typeof event.data.dosArgs === "string"
+                        ? event.data.dosArgs.replace(/[^\w .-]/g, "") : "";
+                    const startup = new TextEncoder().encode(
+                        `${command}${args ? " " + args : ""}\n` +
+                        `echo "RC=$RC"\n`);
+                    adf = wrapAmigaDosAdf([
+                        { path: `C/${command}`, data: hunk },
+                        { path: "S/startup-sequence", data: startup },
+                    ]);
+                } else {
+                    const { image } = assembleM68k(result.asm);
+                    adf = wrapAmigaAdf(image);
+                }
+            } catch (e) {
+                self.postMessage({
+                    type: "result",
+                    ok: false,
+                    phaseMs,
+                    asm: result.asm,
+                    diagnostics: result.diagnostics,
+                    message: String(e && e.message ? e.message : e),
+                    ms: performance.now() - started,
+                });
+                return;
+            }
+            assembleMs = performance.now() - assembleStarted;
+        }
+        self.postMessage({
+            type: "result",
+            ok: true,
+            phaseMs,
+            asm: result.asm,
+            adf,
+            hunk,
+            assembleMs,
+            diagnostics: result.diagnostics,
+            ms: performance.now() - started,
+        });
+    } catch (e) {
+        self.postMessage({
+            type: "result",
+            ok: false,
+            diagnostics: e instanceof CazzilloCompileError ? e.diagnostics : [],
+            message: String(e && e.message ? e.message : e),
+            ms: performance.now() - started,
+        });
+    }
+};

@@ -1,0 +1,36 @@
+; Zero-page register backend: counted foreach with a heavy body.
+; The known-length counted form used to branch straight over
+; the body (BCS end with an index binder, BEQ end and a
+; backward BNE start without one), which exceeds the 6502
+; branch range once the body compiles to more than about 120
+; bytes: dasm rejected the program with "Branch out of
+; range". Entry and exit are trampolined now, so the body can
+; be any size. Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/124_C64_zp_foreach_branch_range.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab byte-array '[3 1 4 1 5 9 2 6 5 3 5 8 9 7 9 3 2 3 8 4]
+'chk 0
+
+; index binder, counted up in X, body far past branch range
+chk: 0
+foreach tab 'idx' 'v' [
+  chk: chk + [idx * v]
+  chk: chk + [idx * v]
+  chk: chk + [idx * v]
+  chk: chk + [idx * v]
+]
+print chk
+
+; no index binder, short known length keeps the plain counted
+; form (countdown in X), heavy body again
+'small byte-array '[5 4 3 2 1 9 8]
+chk: 0
+foreach small '_' 'v' [
+  chk: chk + [v * 37]
+  chk: chk + [v * 37]
+  chk: chk + [v * 37]
+  chk: chk + [v * 37]
+]
+print chk

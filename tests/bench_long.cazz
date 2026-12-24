@@ -1,0 +1,86 @@
+; Long micro-benchmark (declared performance file, not a
+; regression case): hot Long loops for add, bitwise, shift,
+; compare, multiply by a small Number, divmod by a small
+; Number with CSE, and a byte-index Long table read in the
+; CRC shape. Each section prints its checksum then the
+; profile milliseconds; jiffy granularity is 16 ms, so
+; cycles/op are estimates from ms and iteration count.
+; Compile classic and --zp-registers and compare.
+
+include "lib/c64.cazz"
+
+'acc 123456789 !l
+'step 987654321 !l
+'i 0
+'t profile '[
+  i: 0
+  while i < 20000 [
+    acc: acc + step
+    inc i
+  ]
+]
+prin "ADD " prin acc prin " " print t
+t: profile '[
+  i: 0
+  while i < 20000 [
+    acc: acc bxor step
+    acc: acc band 305419896 !l
+    inc i
+  ]
+]
+prin "BIT " prin acc prin " " print t
+t: profile '[
+  i: 0
+  while i < 20000 [
+    acc: acc shl 1
+    acc: acc shr 1
+    inc i
+  ]
+]
+prin "SHF " prin acc prin " " print t
+'cnt 0
+t: profile '[
+  i: 0
+  cnt: 0
+  while i < 20000 [
+    if acc > step [inc cnt]
+    inc i
+  ]
+]
+prin "CMP " prin cnt prin " " print t
+'small 97
+t: profile '[
+  i: 0
+  while i < 5000 [
+    acc: acc * small
+    inc i
+  ]
+]
+prin "MUL " prin acc prin " " print t
+'q 0 !l
+'r 0 !l
+t: profile '[
+  i: 0
+  while i < 2000 [
+    q: acc / small
+    r: acc % small
+    acc: q + r
+    inc i
+  ]
+]
+prin "DIV " prin acc prin " " print t
+'tab array 256 Long
+i: 0
+while i < 256 [
+  change tab i [i !l] * 2654435761 !l
+  inc i
+]
+'crc 4294967295 !l
+t: profile '[
+  i: 0
+  while i < 20000 [
+    crc: [crc shr 8] bxor [tab at [[crc band 255] !<]]
+    inc i
+  ]
+]
+prin "CRC " prin crc prin " " print t

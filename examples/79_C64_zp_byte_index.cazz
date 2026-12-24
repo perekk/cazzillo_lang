@@ -1,0 +1,58 @@
+include "lib/core.cazz"
+
+; Zero-page register backend: byte-indexed array access.
+; With --zp-registers, an at/change whose index is byte-typed
+; loads the index into Y and accesses through LDA/STA (base),Y,
+; with no element-address computation. For number elements the
+; byte offset is 2*index, which passes 255 from index 128 on:
+; the doubled offset carries into the base page, so indexes
+; 0, 127, 128 and 255 all land on the right element. Without
+; the flag the classic stack path prints the same results.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/79_C64_zp_byte_index.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/79_C64_zp_byte_index.cazz --zp-registers
+
+'bytes array 256 Byte
+'nums array 256 Number
+
+; fill both arrays with a number index: bytes[i] = i, nums[i] = 1000 + i
+'i 0
+while i < 256 [
+  change bytes i i !<
+  change nums i 1000 + i
+  inc i
+]
+
+; byte index at the boundaries, byte elements: 0, 127, 128, 255
+'b 0 !<
+print bytes at b
+b: 127 !<
+print bytes at b
+b: 128 !<
+print bytes at b
+b: 255 !<
+print bytes at b
+
+; byte index at the boundaries, number elements:
+; 1000, 1127, 1128, 1255
+b: 0 !<
+print nums at b
+b: 127 !<
+print nums at b
+b: 128 !<
+print nums at b
+b: 255 !<
+print nums at b
+
+; change through a byte index, read back: 200, then 7777
+b: 200 !<
+change bytes b 201 !<
+print bytes at b
+change nums b 7777
+print nums at b
+
+; nested at with byte indexes: bytes[bytes[200]] = bytes[201] = 201
+print bytes at [bytes at b]
+
+; byte index from a byte expression: bytes[100 + 28] = 128
+b: 100 !<
+print bytes at [b + 28 !<]

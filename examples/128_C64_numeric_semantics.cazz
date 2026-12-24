@@ -1,0 +1,52 @@
+; Numeric semantics: Byte unsigned 8 bit wrapping modulo
+; 256, Number unsigned wrapping modulo 65536 on the C64,
+; unsigned comparisons, RISC-V division by zero (quotient
+; all ones, remainder the dividend), negative literals as
+; modulo notation. Constant folding in optimize() follows
+; the same rules and preserves the computed type, on the
+; classic path, the --zp-registers path and in the
+; simulator, whose macro arithmetic wraps like the runtime.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/128_C64_numeric_semantics.cazz --zp-registers
+
+include "lib/core.cazz"
+
+; folded arithmetic wraps at the target width
+prin 60000 + 10000 prin " " prin 0 - 1 prin " " prin -1 prin " " print -40
+prin 1024 + 24 prin " " prin 7 / 2 prin " " prin 1 / 0 prin " " prin 7 % 0 prin " " print 7 % 3
+
+; byte arithmetic stays byte, folded and at runtime
+'b 200 !<
+prin b + b prin " " prin 200 !< + 200 !< prin " " prin 3 !< - 5 prin " " print [3 !< - 5] !n
+prin 200 !< / 0 prin " " print 200 !< % 0
+
+; division by zero with variables, number and byte
+'y 7
+'z 0
+prin y / z prin " " prin y % z prin " " prin b / z prin " " prin b % z prin " " print [b / z] !n
+
+; folded unsigned comparisons and logic
+prin 65535 > 1 prin 1 > 65535 prin 3 < 4 prin 4 <= 3 prin 5 = 5
+prin true and false prin true or false prin true ! prin " " prin 5 ! prin " " prin 200 !< ! prin " " print either 1 < 2 [10] [20]
+
+; folded casts, string length and join
+prin 200 !< !n prin " " prin "hello" # prin " " print "ab" . "cd"
+
+; macro arithmetic wraps like the runtime
+'big :['x Number
+  'n x + 10000
+  n !str !word
+]
+prin big 60000 prin " "
+'q :['x Number
+  'n x / 0
+  n !str !word
+]
+print q 7
+
+; inc wraps at the variable width
+'w 65535
+inc w
+prin w prin " "
+'bb 255 !<
+inc bb
+print bb

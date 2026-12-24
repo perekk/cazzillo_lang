@@ -1,19 +1,16 @@
-'def :['w Word any 'n Number
+include "lib/core.cazz"
+
+'def :['w Word any 'n [Number Bool Word any]
   '['{w} :[ '[ {n} ] ] ]
 ]
 'def :['w Word any 'n String
   '['{w} :[ '[ "{n}" ] ] ]
 ]
-'def :['w Word any 'n Bool  
-  '['{w} :[ '[ {n} ] ] ]
-]
-'def :['w Word any 'n Word any
-  '['{w} :[ '[ {n} ] ] ]
-]
 
 'define :['w Word any 'n array Word any
   '[ '{w} :[ '[{n}] ] ]  
 ]
+
 
 ; LOOP
 ; def loop [( 'i 0 while ( i < ]
@@ -142,4 +139,36 @@ struct Stack [
 
 'max :['x Number 'y Number 
   if x > y [return x] y
+]
+
+; BYTE-ARRAY macro: declare an array of bytes from plain literals
+;   'arr byte-array '[1 2 3 4]
+; expands to
+;   'arr array [1 !< 2 !< 3 !< 4 !<]
+; Elements must be single numeric literals (no expressions): the macro
+; scans the quoted block at compile time, checks each literal is in
+; 0..255 and builds the expansion as a string converted back to words.
+; A literal out of range stops compilation with error pointing
+; at the exact offending literal in the quoted block, instead of
+; being silently truncated by the !< cast.
+'byte-array :['vals array Word any
+  'buffer "array ["
+  'i 0
+  while i < vals # [
+    's [vals at i] !str
+    'n 0
+    'j 0
+    while j < s # [
+      'cc s at j
+      n: n * 10 + [asc 'cc'] - 48
+      inc j
+    ]
+    if n > 255 [
+      error vals at i "byte-array: literal " . s . " at index " . [i !str] . " out of range 0..255"
+    ]
+    buffer: buffer . s . " !< "
+    inc i
+  ]
+  buffer: buffer . "]"
+  buffer !word
 ]

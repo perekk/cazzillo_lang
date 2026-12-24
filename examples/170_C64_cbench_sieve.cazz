@@ -1,0 +1,45 @@
+; Independent Cazzillo reimplementation of the Sieve benchmark
+; from C-Bench-64 (thred/c-bench-64, benchmarks initially by
+; GG Labs): same algorithm, data size and expected result,
+; written idiomatically for this language. Odd-only sieve of Eratosthenes, 8191 flags, 10 iterations; expected count 1900 (the prime 2 plus 1899 odd primes).
+; Prints the result, then the elapsed KERNAL jiffy ticks
+; (elapsed ticks are a Long; profile returns Long milliseconds, no 16-bit wrap). Compile/run with or without
+; --zp-registers; the result is identical either way.
+include "lib/c64.cazz"
+
+
+'flags array 8191 Byte
+'count 0
+'i 0
+'k 0
+'prime 0
+'rep 0
+
+'start time
+  rep: 0
+  while rep < 10 [
+    i: 0
+    while i < 8191 [
+      change flags i 1 !<
+      inc i
+    ]
+    count: 1
+    i: 0
+    while i < 8191 [
+      if [flags at i] = 1 !< [
+        prime: [i + i] + 3
+        k: i + prime
+        while k < 8191 [
+          change flags k 0 !<
+          k: k + prime
+        ]
+        inc count
+      ]
+      inc i
+    ]
+    inc rep
+  ]
+'elapsed time - start
+
+print count
+print elapsed

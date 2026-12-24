@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cazzillo Studio</title>
+<link rel="preconnect" href="https://cdn.emulatorjs.org" crossorigin>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #1a1a2e; color: #e0e0e0; }
+  header { display: flex; flex-wrap: wrap; gap: 0.6em 1em; align-items: center; padding: 0.5em 1em; background: #16213e; }
+  header h1 { font-size: 1.1em; margin: 0; }
+  #version { color: #9db2d5; font-size: 0.85em; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 0.6em 1em; align-items: center; padding: 0.5em 1em; background: #11172e; border-bottom: 1px solid #334; }
+  .toolbar label { display: inline-flex; gap: 0.4em; align-items: center; }
+  select { max-width: min(22em, 70vw); background: #0f0f1e; color: #d6e4ff; border: 1px solid #445; padding: 0.3em; }
+  #current { color: #9db2d5; font-size: 0.9em; }
+  main { display: flex; gap: 0.5em; padding: 0.5em; align-items: flex-start; }
+  .left { display: flex; flex-direction: column; gap: 0.5em; min-width: 0; }
+  .right { flex: 1 1 auto; min-width: 0; }
+  #divider { flex: 0 0 8px; align-self: stretch; cursor: col-resize; border-radius: 4px;
+             background: #232a4a; touch-action: none; }
+  #divider:hover, #divider:focus-visible { background: #3a4678; outline: none; }
+  /* Collapsing hides the emulator panel with CSS only: the iframe
+     stays in the DOM with its src untouched, so the running
+     program is preserved (its frame loop may pause while hidden)
+     and resumes on restore. */
+  body.emulator-collapsed .right, body.emulator-collapsed #divider { display: none; }
+  body.emulator-collapsed .left { flex: 1 1 auto; }
+  @media (min-width: 901px) {
+    .left { flex: 0 0 var(--editor-width, 55%); }
+  }
+  #editor { min-height: 55vh; }
+  textarea { width: 100%; height: 55vh; box-sizing: border-box; background: #0f0f1e; color: #d6e4ff;
+             border: 1px solid #334; font-family: ui-monospace, monospace; font-size: 13px; }
+  #console { background: #0a0a14; border: 1px solid #334; padding: 0.5em; height: 18vh; overflow: auto;
+             font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; margin: 0; }
+  #asm { max-height: 30vh; overflow: auto; font-size: 11px; background: #0a0a14; padding: 0.5em; }
+  .emulator-wrap { position: relative; }
+  iframe { width: 100%; aspect-ratio: 4 / 3; border: 1px solid #334; background: #000; display: block; }
+  #emulator-status { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+                     background: rgba(0, 0, 0, 0.72); color: #d6e4ff; font-size: 1.05em; pointer-events: none; }
+  #emulator-status[hidden] { display: none; }
+  button { font-size: 1em; padding: 0.3em 1.2em; cursor: pointer; }
+  a { color: #8ab4ff; }
+  footer { padding: 0.6em 1em 1em; color: #9db2d5; font-size: 0.82em; line-height: 1.45; }
+  @media (max-width: 900px) {
+    main { flex-direction: column; }
+    .left, .right { width: 100%; }
+    #divider { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cazzillo Studio</h1>
+  <span id="version">loading compiler info...</span>
+  <label>Target
+    <select id="target">
+      <option value="c64" selected>Commodore 64</option>
+      <option value="vcs">Atari VCS (2600, experimental)</option>
+      <option value="vic20">Commodore VIC-20</option>
+      <option value="amiga">Commodore Amiga (A500, AROS)</option>
+    </select>
+  </label>
+  <label id="vic20-ram-label" hidden>VIC-20 RAM
+    <select id="vic20-ram">
+      <option value="unexpanded">unexpanded (5K)</option>
+      <option value="3k">+3K</option>
+      <option value="8k">+8K</option>
+      <option value="16k" selected>+16K</option>
+      <option value="32k">+32K</option>
+    </select>
+  </label>
+  <label id="amiga-mode-label" hidden>Amiga mode
+    <select id="amiga-mode">
+      <option value="bare" selected>Bare-metal (ADF)</option>
+      <option value="dos">AmigaDOS command (Shell)</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="zp" checked> zp registers (default; uncheck for classic)</label>
+  <button id="run">Run</button>
+  <a id="download" href="#" download="cazzillo.prg" hidden>download .prg</a>
+  <a id="download-asm" href="#" download="cazzillo.asm" hidden>download .asm</a>
+  <a id="download-hunk" href="#" download="cazzillo" hidden>download AmigaDOS command (HUNK)</a>
+</header>
+<nav class="toolbar" aria-label="Examples and demos">
+  <label>Demo
+    <select id="demo-menu">
+      <option value="">Choose a demo...</option>
+    </select>
+  </label>
+  <label>Examples
+    <select id="example-menu">
+      <option value="">Choose an example...</option>
+    </select>
+  </label>
+  <span id="current">Plasma demo</span>
+  <span>Ctrl/Cmd+Enter runs</span>
+  <button id="toggle-emulator" type="button" aria-expanded="true">Hide emulator</button>
+</nav>
+<main id="layout">
+  <section class="left" id="editor-pane">
+    <div id="editor"></div>
+    <textarea id="source" spellcheck="false" aria-label="Cazzillo source"></textarea>
+    <pre id="console"></pre>
+    <details>
+      <summary>generated assembly</summary>
+      <pre id="asm"></pre>
+    </details>
+  </section>
+  <div id="divider" role="separator" aria-orientation="vertical" tabindex="0"
+       aria-label="Resize editor and emulator panels" title="Drag to resize"></div>
+  <section class="right" id="emulator-pane">
+    <div class="emulator-wrap">
+      <iframe id="emulator" title="Commodore 64 emulator (VICE x64sc via EmulatorJS)"
+              allow="autoplay; gamepad; pointer-lock; fullscreen"></iframe>
+      <div id="emulator-status" hidden>Loading program...</div>
+    </div>
+  </section>
+</main>
+<footer>
+  Assembler: <a href="https://dasm-assembler.github.io/">dasm</a> (GPL-2.0; source at the
+  linked project and in the npm <code>dasm</code> package). Emulator:
+  <a href="https://emulatorjs.org/">EmulatorJS</a> (GPL-3.0) with the VICE x64sc core
+  for the C64 and the Stella 2014 core for the Atari VCS (both GPL-2.0), loaded from
+  the EmulatorJS CDN. Commodore 64 system ROMs remain the
+  property of their respective rights holders (Cloanto) and are served by that CDN,
+  not hosted here. The VCS target is experimental: if the in-browser Stella core
+  does not start, download the 4 KB <code>.bin</code> ROM and run it in a desktop
+  Stella instead. The Amiga target boots on the free AROS Kickstart
+  replacement built into the PUAE core (AROS Public License 1.1;
+  provenance and licence in <a href="AROS-NOTICE.md">AROS-NOTICE.md</a>):
+  no proprietary Kickstart ROM is hosted here or loaded. In AmigaDOS
+  mode the example list is generated at build time from every example
+  that compiles as a Shell command; Run boots a DOS disk whose
+  startup-sequence executes the command and echoes its return code.
+  Later Amiga Runs swap the floppy image inside the resident PUAE
+  core and reset only the machine (no iframe or core reload).
+  Click the emulator screen to give it the keyboard: C64, VIC-20
+  and Amiga receive direct keyboard input (BASIC/Shell typing;
+  arrow keys are the machine cursor keys, a gamepad still steers
+  the joystick), the VCS keeps arrow keys + Z as joystick/fire.
+</footer>
+<script type="module" src="main.js"></script>
+</body>
+</html>

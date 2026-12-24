@@ -1,0 +1,138 @@
+; Counted zp foreach loops with a direct branch back at
+; the tail when the segment provably fits the 6502 branch
+; range (upper bound plus tail bytes at most 128), keeping
+; the trampoline form otherwise: counted with an index
+; binder (tail test INX/CPX/BCC), counted without one at
+; factor 1 (DEX/BNE), group-countdown unrolled by 8
+; (DEX/BNE per group, straight-line remainder), the
+; dual-cursor counted copy, and the counted while group
+; countdown. Large bodies keep the previous form. Same
+; output classic and --zp-registers; the form each loop
+; takes is visible in the zp listing comments.
+include "lib/c64.cazz"
+
+'big byte-array '[0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199]
+'small byte-array '[3 4 5 6 7 8 9]
+'b array 200 Byte
+'acc 0
+'i 0
+
+; counted with index binder, small body: direct tail test
+acc: 0
+foreach big 'i' 'v' [
+    acc: acc + i
+]
+print acc
+
+; counted with index binder, large body: trampoline form
+acc: 0
+foreach big 'i' 'v' [
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+]
+print acc
+
+; counted without index, length 7 factor 1: direct
+acc: 0
+foreach small '_' 'v' [
+    acc: acc + [v !n]
+]
+print acc
+
+; counted without index, large body: trampoline form
+acc: 0
+foreach small '_' 'v' [
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+]
+print acc
+
+; unrolled group countdown, 200 = 25 groups of 8
+acc: 0
+foreach big '_' 'v' [
+    acc: acc + [v !n]
+]
+print acc
+
+; unrolled with a large body: trampoline form
+acc: 0
+foreach big '_' 'v' [
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+    acc: acc + 1
+]
+print acc
+
+; dual-cursor counted copy
+foreach big 'i' 'v' [
+    change b i v
+]
+prin b at 0
+prin " "
+prin b at 199
+nl
+
+; counted while group countdown copy back
+i: 0
+while i < 200 [
+    change b i [big at i]
+    inc i
+]
+prin b at 0
+prin " "
+prin b at 199
+nl
+print "DONE"

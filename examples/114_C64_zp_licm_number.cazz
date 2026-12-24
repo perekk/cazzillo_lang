@@ -1,0 +1,84 @@
+; Zero-page register backend: array base LICM for number
+; elements. Inside a while body with no call, no inline asm,
+; no poke to a cache slot and no reassignment of the array
+; variable, a number array's data pointer is hoisted into a
+; ZPC slot, and base+256 into a second slot when one is free:
+; a byte index doubles to an offset that carries into the
+; next page from index 128 on, and the access branches on
+; that carry instead of advancing the cached pointer. A loop
+; that reassigns the array or calls a function keeps the
+; reload. Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/114_C64_zp_licm_number.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'tab array 300 Number
+'other array 4 Number
+'i 0
+'j 0 !<
+'sum 0
+'calls 0
+
+'bump :[calls: calls + 1]
+
+; tab[i] = 3*i, other = 7 8 9 10
+while i < 300 [
+  change tab i i * 3
+  inc i
+]
+i: 0
+while i < 4 [
+  change other i 7 + i
+  inc i
+]
+
+; byte-index sum crossing the 128 page boundary:
+; 3*(120+...+139) = 7770
+j: 120 !<
+while j < [140 !<] [
+  sum: sum + [tab at j]
+  inc j
+]
+print sum
+
+; change through the cached base across the boundary,
+; read back 127, 128, 131: 1381, 1384, 1393
+j: 126 !<
+while j < [132 !<] [
+  change tab j [tab at j] + 1000
+  inc j
+]
+print tab at [127 !<]
+print tab at [128 !<]
+print tab at [131 !<]
+
+; number-index loop over the cached base:
+; 3*(290+...+299) = 8835
+sum: 0
+i: 290
+while i < 300 [
+  sum: sum + [tab at i]
+  inc i
+]
+print sum
+
+; reassignment inside the loop: no stale base, 0, 8, 9, 10
+'cur tab
+j: 0 !<
+while j < [4 !<] [
+  print cur at j
+  cur: other
+  inc j
+]
+
+; call in the body: no cache, still correct.
+; tab[130]+tab[131]+tab[132]+tab[133] = 1390+1393+396+399
+sum: 0
+j: 130 !<
+while j < [134 !<] [
+  bump
+  sum: sum + [tab at j]
+  inc j
+]
+print sum
+print calls

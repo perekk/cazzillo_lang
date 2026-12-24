@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atari VCS emulator</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; }
+  #screen { width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<div id="screen"></div>
+<script>
+  // Atari VCS (2600) counterpart of emulator.html, deliberately
+  // much simpler than the C64 page: no prewarm, no snapshot
+  // capture, no RAM injection. A VCS program is a 4 KB cartridge
+  // ROM with no autostart dance, so every Run reloads this iframe
+  // with a fresh Blob URL and the machine boots from the reset
+  // vector, exactly like powering on a console.
+  //
+  // EmulatorJS documents the atari2600 system (core stella2014,
+  // the Stella libretro core, no BIOS needed):
+  // https://emulatorjs.org/docs/systems/atari-2600/
+  // EJS_core accepts either the system name or the core name; the
+  // core name is used directly, mirroring vice_x64sc on the C64
+  // page. This has NOT been verified live against the pinned
+  // 4.2.3 CDN yet: if the core fails to start, the studio page
+  // says so after a timeout and the downloaded .bin ROM runs in
+  // a desktop Stella. Nothing here is committed to the
+  // repository; the core is loaded from the EmulatorJS CDN,
+  // pinned to the same release as the C64 page.
+  const params = new URLSearchParams(location.search);
+  window.EJS_player = "#screen";
+  window.EJS_core = "stella2014";
+  window.EJS_gameUrl = params.get("rom") || "";
+  // The .bin name matters: the ROM arrives as an extensionless
+  // Blob URL, and the core identifies cartridges by extension.
+  window.EJS_gameName = "cazzillo.bin";
+  window.EJS_pathtodata = "https://cdn.emulatorjs.org/4.2.3/data/";
+  window.EJS_startOnLoaded = true;
+  window.EJS_language = "en-US";
+  // Without this the loader still fetches localization/en-US.json
+  // (which does not exist) because the system locale is set.
+  window.EJS_disableAutoLang = true;
+  window.EJS_disableLocalStorage = true;
+  // Explicit arrow-key mapping for player 1: the VCS demos
+  // are joystick games (Pong up/down, Snake four ways,
+  // Breakout left/right + fire), and relying on the frontend
+  // default left left/right at the mercy of focus and
+  // defaults. Indices are the libretro joypad order
+  // EmulatorJS documents (4-7 = D-pad, 8 = A/fire).
+  //
+  // The object must be COMPLETE: all four players, and every
+  // slot 0-29 for player 1. EmulatorJS setupKeys() loops
+  // players 0-3 and slots 0-29 and dereferences
+  // controls[player][slot] without guarding a missing
+  // player, so a partial mapping (only the slots we care
+  // about) throws "Cannot read properties of undefined"
+  // and Stella never starts. This is the documented default
+  // mapping verbatim, arrows and Z fire included:
+  // https://emulatorjs.org/docs4devs/control-mapping/
+  window.EJS_defaultControls = {
+    0: {
+      0: { value: "x", value2: "BUTTON_2" },
+      1: { value: "s", value2: "BUTTON_4" },
+      2: { value: "v", value2: "SELECT" },
+      3: { value: "enter", value2: "START" },
+      4: { value: "up arrow", value2: "DPAD_UP" },
+      5: { value: "down arrow", value2: "DPAD_DOWN" },
+      6: { value: "left arrow", value2: "DPAD_LEFT" },
+      7: { value: "right arrow", value2: "DPAD_RIGHT" },
+      8: { value: "z", value2: "BUTTON_1" },
+      9: { value: "a", value2: "BUTTON_3" },
+      10: { value: "q", value2: "LEFT_TOP_SHOULDER" },
+      11: { value: "e", value2: "RIGHT_TOP_SHOULDER" },
+      12: { value: "tab", value2: "LEFT_BOTTOM_SHOULDER" },
+      13: { value: "r", value2: "RIGHT_BOTTOM_SHOULDER" },
+      14: { value: "", value2: "LEFT_STICK" },
+      15: { value: "", value2: "RIGHT_STICK" },
+      16: { value: "h", value2: "LEFT_STICK_X:+1" },
+      17: { value: "f", value2: "LEFT_STICK_X:-1" },
+      18: { value: "g", value2: "LEFT_STICK_Y:+1" },
+      19: { value: "t", value2: "LEFT_STICK_Y:-1" },
+      20: { value: "l", value2: "RIGHT_STICK_X:+1" },
+      21: { value: "j", value2: "RIGHT_STICK_X:-1" },
+      22: { value: "k", value2: "RIGHT_STICK_Y:+1" },
+      23: { value: "i", value2: "RIGHT_STICK_Y:-1" },
+      24: { value: "1" },
+      25: { value: "2" },
+      26: { value: "3" },
+      27: { value: "add" },
+      28: { value: "space" },
+      29: { value: "subtract" },
+    },
+    1: {},
+    2: {},
+    3: {},
+  };
+  window.EJS_gameID = 26002600;
+  window.EJS_cacheConfig = { enabled: true, cacheMaxSizeMB: 4096, cacheMaxAgeMins: 7200 };
+
+  // Tell the studio page when the cartridge actually starts, so
+  // its loading phase and overlay end at the right moment. This
+  // is the documented EmulatorJS callback; the system tag lets
+  // the page tell this apart from a C64 start message.
+  window.EJS_onGameStart = function () {
+    // Keyboard input goes to the emulator canvas/document, not
+    // just the iframe element in the parent page: focus both
+    // so arrow keys steer without a preliminary click.
+    // EmulatorJS binds its keyboard listeners on the
+    // .ejs_parent element (and focuses it on mousedown);
+    // focus that same element so typing reaches the
+    // machine without a preliminary click.
+    const ejsParent = typeof document !== "undefined"
+      ? document.querySelector(".ejs_parent") : null;
+    if (ejsParent) ejsParent.focus();
+    parent.postMessage(
+      { type: "cazzillo-emulator-started", system: "vcs" },
+      "*",
+    );
+  };
+  // Marker for the headless end-to-end check.
+  window.__emulatorPage = {
+    system: "vcs",
+    core: window.EJS_core,
+    programUrl: window.EJS_gameUrl,
+    loadedAt: Date.now(),
+  };
+</script>
+<script src="https://cdn.emulatorjs.org/4.2.3/data/loader.js"></script>
+</body>
+</html>

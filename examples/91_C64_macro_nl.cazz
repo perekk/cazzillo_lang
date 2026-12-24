@@ -1,0 +1,20 @@
+; nl as a library macro. It used to be a compiler vocabulary
+; word emitting a newline directly; now lib/core.cazz defines it
+; as a zero-parameter macro expanding to print "" (printing an
+; empty string prints just the newline). Same output on the
+; classic path, the --zp-registers path and the simulator.
+; Programs using nl now include lib/core.cazz (lib/std.cazz and lib/c64.cazz
+; includes it already).
+; Compile: deno run --allow-all cazz.ts c64 compile examples/91_C64_macro_nl.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/91_C64_macro_nl.cazz --zp-registers
+
+include "lib/core.cazz"
+
+prin "A" nl
+prin "B" nl
+'i 0
+while i < 3 [
+  prin i nl
+  inc i
+]
+print "C"

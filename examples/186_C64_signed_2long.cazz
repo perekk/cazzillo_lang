@@ -1,0 +1,121 @@
+; Signed integers and 2Long: SByte/SNumber/SLong are the
+; signed twins of Byte/Number/Long, 2Long/S2Long are fixed
+; 64-bit. Promotion widens to the wider rank and signed
+; wins (an unsigned operand of the same rank reinterprets,
+; a narrower unsigned operand zero-extends, a narrower
+; signed operand sign-extends). Division truncates toward
+; zero, remainder takes the dividend's sign, division by
+; zero is RISC-V style (quotient -1 signed, remainder the
+; dividend), shr is arithmetic for signed types, and a
+; shift count at/past the width or negative yields 0.
+; On the 6502 these types live on the classic stack
+; (SByte sign-extended in its cell, 2Long in four cells)
+; and every zp statement mentioning them falls back to
+; the classic path whole, so the output is identical
+; classic, --zp-registers and in the simulator.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/186_C64_signed_2long.cazz --zp-registers
+; Sim:     deno run --allow-all cazz.ts sim examples/186_C64_signed_2long.cazz --quiet
+
+include "lib/c64.cazz"
+
+struct Rec [
+  'b SByte
+  'n SNumber
+  'l SLong
+  'u 2Long
+  's S2Long
+  'name String
+]
+
+'psb :['v SByte prin v prin " "]
+'psn :['v SNumber prin v prin " "]
+'psl :['v SLong prin v prin " "]
+'pu :['v 2Long prin v prin " "]
+'pss :['v S2Long prin v prin " "]
+'pb :['v Bool prin v prin " "]
+'add64 :['a 2Long 'b S2Long a + b]
+'clamp64 :['v S2Long if v < 0 !s2l [return 0 !s2l] v]
+'localtest :[ 't -5 !s2l inc t t]
+
+'sb -128 !sb
+'sn -32768 !sn
+'sl -2147483648 !sl
+'u 18446744073709551615 !2l
+'ss -9223372036854775808 !s2l
+'near 100
+
+; literals, minima, maxima, wrap
+psb sb psb 127 !sb psn sn psn 32767 !sn print sb - 1
+psl sl psl 2147483647 !sl print sl - 1
+pu u print u + 1
+pss ss pb 9223372036854775807 !s2l > ss print ss - 1 = 9223372036854775807 !s2l
+; arithmetic, mixed widening, signed-wins reinterpretation
+psb -5 !sb + 3 psn -5 !sn * -7 psn sb * sb psn -100 !sn - -1 print -70000 !sl + 200
+psl 100000 !sl * -3 psl sl / -1 !sl pb -5 !s2l + 200 !< = 195 !s2l print -5 !s2l + 200
+pu 18446744073709551615 !2l * 2 pb ss + 1 = -9223372036854775807 !s2l print add64 10 !2l -3 !s2l
+; division/modulo signs, division by zero, min / -1
+psn -7 !sn / 2 psn -7 !sn % 2 psn 7 !sn / -2 psn 7 !sn % -2 psl -7 !sl / 0 psl -7 !sl % 0 psb sb / -1 !sb print sn / -1 !sn
+pss -7 !s2l / 0 pss -7 !s2l % 0 pu 100 !2l / 0 print 100 !2l % 0
+; comparisons, every operator, mixed ranks and signs
+pb -5 !sb < 3 pb -5 !sn > 3 pb sl < 1 pb u > ss pb ss < 0 pb -1 !s2l = u pb 200 !< < -5 !sb pb -5 !sb <= -5 pb 5 !s2l >= 5 pb 5 !s2l <= 4 pb sn = -32768 pb ss > u pb ss - 1 = 9223372036854775807 !s2l print u - 1 = 18446744073709551614 !2l
+; bitwise, bnot, not, arithmetic/logical shr, bad counts
+psb -5 !sb band 12 psb -5 !sb bor 8 psn -5 !sn bxor -1 psb bnot -5 !sb psl -16 !sl shr 2 print -16 !sl shl 1
+pu u shr 63 pu u shl 1 pss ss shr 63 pss -16 !s2l shr 2 pb 1 !s2l shl 63 = ss print -1 !s2l shr 64
+psn -16 !sn shr -1 psn 1 !sn shl 16 psb -16 !sb shr 2 psb -16 !sb shr 8 psb [-5 !sb] ! psn [5 !sn] ! pss [0 !s2l] ! print [5 !s2l] !
+; casts between ranks/signs, bool and string conversion
+psn sb !sn psl sb !sl pss sb !s2l pb sb !2l = 18446744073709551488 !2l print sb !n
+psb [300 !sn] !sb psb [-1 !sn] !sb psn u !sn psl ss !sl prin -5 !sb !bool prin " " prin 0 !2l !bool prin " " prin -12345 !sn !str prin " " prin -70000 !sl !str prin " " prin [-9223372036854775808 !s2l !str] # prin " " print [18446744073709551615 !2l !str] #
+; functions: params, return, early return, local, drop
+pb [add64 u 1 !s2l] = 0 !s2l pss clamp64 -9 !s2l pss clamp64 9 !s2l pss localtest
+drop -1 !sb drop -1 !sn drop -1 !sl drop u drop ss
+prin "DROPOK" prin " " print near + 23
+; inc/dec on every width, wrapping at the edges
+inc sb psb sb dec sb psb sb inc sn psn sn inc sl psl sl dec u pb u = 18446744073709551614 !2l inc ss print ss = -9223372036854775807 !s2l
+; sized and literal arrays: change, at, foreach, length
+'arr array 3 2Long
+change arr 0 18446744073709551615 !2l
+change arr 1 70000 !2l
+change arr 2 5 !2l
+foreach arr 'i' 'v' [prin i prin ":" pu v]
+print arr #
+'arr2 array [-5 !s2l 0 !s2l 9223372036854775807 !s2l]
+foreach arr2 '_' 'v' [pss v]
+print arr2 at 0
+'sbs array [-128 !sb -1 !sb 127 !sb]
+foreach sbs '_' 'v' [psb v]
+change sbs 1 42 !sb
+psb sbs at 1
+inc sbs at 1
+print sbs at 1
+; struct fields: arrow, set_arrow, inc, whole print
+'r new Rec [
+  'b -5 !sb
+  'n -12345 !sn
+  'l -70000 !sl
+  'u 18446744073709551615 !2l
+  's -9223372036854775808 !s2l
+  'name "R"
+]
+psb r -> b psn r -> n psl r -> l prin r -> name prin " "
+r -> b: 127 !sb
+inc r -> b
+psb r -> b
+r -> s: r -> s + 1
+print r -> s = -9223372036854775807 !s2l
+prin r
+print ""
+; composite print of arrays; either/if/while signed
+prin arr2
+prin " "
+either ss < 0 [prin 111] [prin 222]
+prin " "
+'i 0
+'acc 0 !s2l
+while i < 3 [
+  acc: acc + -100000 !s2l
+  inc i
+]
+pss acc
+near: near + 1
+prin near prin " "
+prin "DONE"

@@ -1,5 +1,4 @@
-print stack 0
+include "lib/core.cazz"
 print "HELLO CAZZ"
 print 12345
 print "----------"
-print stack 0

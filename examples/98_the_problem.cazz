@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 ; this is the problem:
 ; first try : first parse, then typecheck, the rebalance the ast with user definition 
 ; second try : with bottom up parsing we encounter a before it's definition

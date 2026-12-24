@@ -1,0 +1,87 @@
+; Struct values and void calls in the register path. A struct
+; value is the address of its record, one 16-bit word, so it
+; travels in one virtual register like a number: struct
+; parameters are written straight into the callee parameter
+; slot, a struct result comes back in R0, and p -> x
+; dereferences the address in the register. A void call as a
+; statement also stays off the data stack: arguments in
+; registers, JSR, no result to collect. Records are shared,
+; exactly as in the classic convention: assigning a struct
+; variable copies the address, not the record. Output is
+; identical with and without --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/87_C64_zp_struct_void.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/87_C64_zp_struct_void.cazz --zp-registers
+
+include "lib/c64.cazz"
+
+struct Point [
+  'x Number
+  'y Number
+  'tag Byte
+]
+
+'p1 new Point [
+  'x 3
+  'y 4
+  'tag 7 !<
+]
+
+; struct parameter, scalar fields read in registers: 3 + 4 = 7
+'sumxy :['p Point
+  p -> x + p -> y
+]
+print sumxy p1
+
+; struct result in R0, stored into p2: 10, 11, 9
+'make :['n Number
+  'q new Point [
+    'x n
+    'y n + 1
+    'tag 9 !<
+  ]
+  q
+]
+'p2 make 10
+print p2 -> x
+print p2 -> y
+print p2 -> tag !n
+
+; void call as a statement, struct + number parameters,
+; field assignment inside: 3 + 100 = 103
+'bump :['p Point 'd Number
+  p -> x: p -> x + d
+]
+bump p1 100
+print p1 -> x
+
+; void call printing a field: 11
+'show :['p Point
+  print p -> y
+]
+show p2
+
+; struct assignment shares the record: writing through p3
+; is visible through p2
+'p3 p2
+p3 -> y: 55
+print p2 -> y
+
+; nested struct field: b -> inner is a Point, then -> x
+struct Box [
+  'inner Point
+  'n Number
+]
+'b new Box [
+  'inner p1
+  'n 5
+]
+print b -> inner -> x
+print b -> n
+
+; void calls in a loop: 103 + 5 = 108
+'i 0
+while i < 5 [
+  bump p1 1
+  inc i
+]
+print p1 -> x

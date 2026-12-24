@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 print stack 0
 'txt "CAZZILLO"
 'i 0

@@ -1,3 +1,4 @@
+include "lib/core.cazz"
 'salute :['name String print "HELLO " . name]
 salute "CAZZILLER"
 

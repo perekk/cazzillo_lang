@@ -1,0 +1,55 @@
+; gensym: macro temporaries that cannot collide.
+; A macro author asks gensym for a fresh Word (__g1, __g2,
+; ... unique across the whole compilation) and splices it
+; both as the temporary definition and as its uses. The __
+; prefix is reserved: user source may neither define nor
+; reference a word starting with __, so a generated name
+; cannot be written, guessed or captured by caller code,
+; and nested expansions each get their own temporaries.
+; The block around the expansion is written by the macro
+; author: it contains the temporary definitions and makes
+; the expansion usable in value position.
+; max lives here rather than in lib/core.cazz because
+; lib/std.cazz already defines a max function; a capturing
+; macro overload with the same arity would be ambiguous.
+; Same output on the classic path, the --zp-registers
+; path and the simulator.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/95_C64_macro_gensym.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/95_C64_macro_gensym.cazz --zp-registers
+
+include "lib/core.cazz"
+
+; operands are captured unevaluated (array Word Number),
+; bound once to gensym temporaries, so each operand is
+; evaluated exactly once even though the result uses both
+'max :['a array Word Number 'b array Word Number
+  'ta gensym 'tb gensym
+  '[ [ '{ta} [{a}] '{tb} [{b}] either {ta} > {tb} [{ta}] [{tb}] ] ]
+]
+
+'count 0
+'bump :[count: count + 1 count]
+print max bump 5
+print count
+
+; nested max: inner and outer temporaries are distinct
+print max [max 3 9] 7
+print max 4 [max 12 6]
+
+; max inside a function, on its parameter
+'f :['x Number max x 10]
+print f 3
+print f 30
+
+; max inside a while loop
+'n 0
+while n < 3 [
+  print max n 1
+  inc n
+]
+
+; either (core macro over the internal primitive) and
+; foreach still work under the reserved-prefix rule
+print either 2 < 3 [69] [420]
+'arr array [10 30 20]
+foreach arr 'i' 'v' [print v]

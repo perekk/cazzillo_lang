@@ -1,0 +1,37 @@
+; x86 stage-5 benchmark: CRC-16/XMODEM bitwise, same
+; algorithm and generated data as crc16.c (example 169
+; scaled, data generated instead of KERNAL peek).
+include "lib/core.cazz"
+
+'data array 8192 Byte
+'crc 0
+'i 0
+'j 0
+'mix 0
+'rep 0
+
+i: 0
+while i < 8192 [
+  change data i [i * 37 + 11] !<
+  inc i
+]
+
+while rep < 200 [
+  crc: 0
+  i: 0
+  while i < 8192 [
+    crc: crc bxor [[data at i] !n shl 8]
+    j: 0
+    while j < 8 [
+      mix: crc band 32768
+      crc: crc shl 1
+      crc: crc band 65535
+      if mix = 32768 [crc: crc bxor 4129]
+      inc j
+    ]
+    inc i
+  ]
+  inc rep
+]
+
+print crc

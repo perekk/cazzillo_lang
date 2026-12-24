@@ -1,0 +1,40 @@
+include "lib/core.cazz"
+
+; Zero-page register backend, fifth step: arrays.
+; With --zp-registers, at/change on a fixed-address array of
+; number/byte load only the data pointer (never the length+address
+; pair), scale the index with a shift and go through the TOS
+; indirect pointer, with no 16-bit data stack. poke/peek use the
+; same pointer. Without the flag the same program uses the classic
+; stack path and prints the same results.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/73_C64_zp_array.cazz --zp-registers
+; Run:     deno run --allow-all cazz.ts c64 run examples/73_C64_zp_array.cazz --zp-registers
+
+'tab array [1000 2000 3000 4000]
+'bytes array [10 !< 20 !< 30 !<]
+'idx array [3 1 0 2]
+
+; sum of tab = 10000, accumulated as acc + tab at i
+'acc 0
+'i 0
+while i < 4 [
+  acc: [tab at i] + acc
+  inc i
+]
+print acc
+
+; change a number element, read it back: 2500
+change tab 1 2500
+print tab at 1
+
+; change a byte element with an oversized value: truncated to
+; 300 mod 256 = 44, exactly like the classic path
+change bytes 1 300 !<
+print bytes at 1
+
+; nested at: tab at [idx at 1] = tab at 1 = 2500
+print tab at [idx at 1]
+
+; poke/peek through the same pointer: 1000 mod 256 = 232
+poke 49152 [tab at 0] !<
+print peek 49152

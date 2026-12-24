@@ -1,0 +1,192 @@
+; Pong VCS: kernel a bande, sprite/playfield dichiarativi.
+; Compile: deno run --allow-all cazz.ts vcs compile examples/179_VCS_pong.cazz
+; Run:     deno run --allow-all cazz.ts vcs run examples/179_VCS_pong.cazz
+; Joystick0 su/giu muove la racchetta sinistra; la destra e'
+; CPU (insegue la palla a velocita' limitata). Score 0-9.
+include "lib/vcs.cazz"
+
+sprite 'paddle' '[
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+  "##......"
+]
+
+playfield 'court' '[
+  "...................#"
+]
+
+; Kernel del campo Pong: vive nel demo, non in libreria.
+; Campo: playfield simmetrico + 2 player stesso sprite +
+; ball 2x4. y0/y1/bally variabili Byte relative alle 133
+; righe di loop. Le 3 linee di setup disegnano il bordo
+; superiore (PF pieno), cosi' la palla a bally=0 tocca il
+; bordo senza gap; il bordo inferiore e' alto 7 come
+; quello superiore totale (4 + 3 setup). Loop asm: WSYNC
+; 3 + PF 3x7 + GRP 2x8 + ball circa 17 + INY/DEX/BNE 7 =
+; circa 64 cicli, dentro i 76.
+'pong-field-band :['height Number 'court Word any 'spr Word any
+              'y0 Word any 'y1 Word any 'bally Word any
+  'rows [vcs-band-height "pong-field-band" height 18] - 3
+  '[ asm [
+       "LDY #0"
+       "LDA #255"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDA #0"
+       "STA $1B"
+       "STA $1C"
+       "STA $1F"
+       "STA $1D"
+       "STA $1E"
+       "LDA &{y0}"
+       "STA $84"
+       "LDA #<({spr}_table+193)"
+       "SEC"
+       "SBC $84"
+       "STA $80"
+       "LDA #>({spr}_table+193)"
+       "SBC #0"
+       "STA $81"
+       "STA $02"
+       "LDA #255"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDA &{y1}"
+       "STA $84"
+       "LDA #<({spr}_table+193)"
+       "SEC"
+       "SBC $84"
+       "STA $82"
+       "LDA #>({spr}_table+193)"
+       "SBC #0"
+       "STA $83"
+       "LDA &{bally}"
+       "STA $84"
+       "LDY #0"
+       "LDX #{rows}"
+       "STA $02"
+       "vcs_field_loop@:"
+       "STA $02"
+       "LDA {court}_pf0+1,Y"
+       "STA $0D"
+       "LDA {court}_pf1+1,Y"
+       "STA $0E"
+       "LDA {court}_pf2+1,Y"
+       "STA $0F"
+       "LDA ($80),Y"
+       "STA $1B"
+       "LDA ($82),Y"
+       "STA $1C"
+       "TYA"
+       "SEC"
+       "SBC $84"
+       "CMP #4"
+       "LDA #0"
+       "BCS vcs_ball_off@"
+       "LDA #2"
+       "vcs_ball_off@:"
+       "STA $1F"
+       "INY"
+       "DEX"
+       "BNE vcs_field_loop@"
+       "STA $02"
+     ] ]
+]
+
+
+'score0 0 !<
+'score1 0 !<
+'y0 60 !<
+'y1 60 !<
+'ballx 78 !<
+'bally 66 !<
+'balldx 1 !<
+'balldy 1 !<
+'joy 0 !<
+
+game '[
+  ; colori: sfondo nero, campo/ball grigio chiaro,
+  ; racchette/score arancio e verde. Playfield riflesso,
+  ; ball larga 2 pixel, racchette larghezza normale.
+  bg-color 0
+  playfield-color 14
+  player0-color 46
+  player1-color 194
+  tia-setup '[
+    playfield-reflect true
+    ball-width 2
+    player0-width 1
+    player1-width 1
+  ]
+
+  ; racchetta sinistra dal joystick0 (letto una volta),
+  ; clamp esatto nel campo: y 0..117 (133 righe - 16)
+  joy: read-joy0
+  if joy0-up? joy [either y0 >= 2 [y0: y0 - 2] [y0: 0]]
+  if joy0-down? joy [either y0 <= 115 [y0: y0 + 2] [y0: 117]]
+
+  ; racchetta destra CPU: insegue il centro palla, 1px/frame
+  if bally + 2 > y1 + 8 and y1 < 117 [inc y1]
+  if bally + 2 < y1 + 8 and y1 > 0 [dec y1]
+
+  ; palla: dx/dy sono Byte 1 o 255 (-1 modulo 256)
+  ballx: ballx + balldx
+  bally: bally + balldy
+  if bally = 0 [balldy: 1]
+  if bally = 129 [balldy: 255]
+
+  ; collisione racchette a contatto, dimensioni reali:
+  ; ball 2x4, racchette 2x16 a x 16 e x 136. Il test e'
+  ; sul contatto (ballx 18 a sinistra, 134 a destra, con
+  ; sovrapposizione y reale), cosi' la palla rimbalza
+  ; toccando la racchetta, mai prima e mai dentro.
+  if balldx = 255 and ballx <= 18 and ballx >= 16 and [bally + 4 > y0] and [bally < y0 + 16] [balldx: 1]
+  if balldx = 1 and ballx >= 134 and ballx <= 136 and [bally + 4 > y1] and [bally < y1 + 16] [balldx: 255]
+
+  ; punto e reset al centro, score modulo 10
+  if ballx < 4 [
+    inc-wrap score1 10
+    ballx: 78
+    bally: 66
+    balldx: 1
+  ]
+  if ballx > 154 [
+    inc-wrap score0 10
+    ballx: 78
+    bally: 66
+    balldx: 255
+  ]
+
+  ; collisione TIA ball-playfield letta e azzerata ogni
+  ; frame (linea centrale/bordi); il rimbalzo racchette e'
+  ; geometrico sopra, i bordi y sono clamp logici.
+  if collision-ball-playfield [clear-collisions]
+  clear-collisions
+
+  ; posizionamento orizzontale in VBLANK
+  position-player0 16
+  position-player1 136
+  position-ball ballx
+  apply-position
+] '[
+  score-band 24 score0 score1
+  border-band 4 14
+  pong-field-band 136 'court' 'paddle' y0 y1 bally
+  border-band 7 14
+  blank-band 21 0
+]

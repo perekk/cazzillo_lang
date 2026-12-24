@@ -1,0 +1,540 @@
+; Snake VCS: playfield asimmetrico, kernel a bande, mela rossa.
+; Compile: deno run --allow-all cazz.ts vcs compile examples/180_VCS_snake.cazz
+; Run:     deno run --allow-all cazz.ts vcs run examples/180_VCS_snake.cazz
+; Joystick0 dirige il serpente sulla griglia playfield 24x15
+; (colonne 4..27, celle 4x8 pixel). La mela e' il missile1
+; rosso (COLUP1), il serpente e' playfield con colore per
+; riga cella. Score sinistra = mele, destra = lunghezza.
+; Muro o se stesso = reset. Lunghezza max 48 segmenti
+; (storico direzioni 2 bit/segmento a $DD-$EC).
+; Joystick: la direzione inversa all'ultima mossa e'
+; ignorata (anti-inversione): a inizio partita il
+; serpente va a destra, quindi sinistra non gira finche'
+; non si svolta prima su o giu'.
+include "lib/vcs.cazz"
+
+; Kernel e helper specifici Snake: vivono nel demo.
+; Missile at a playfield cell column (x cell * 4 pixel).
+'position-missile1-cell :['x Word any
+  '[ asm [
+    "LDA &{x}"
+    "ASL"
+    "ASL"
+    "STA $02"
+    "SEC"
+    "vcs_posm1c_loop@:"
+    "SBC #15"
+    "BCS vcs_posm1c_loop@"
+    "EOR #7"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $35"
+    "STA $13"
+  ]]
+]
+
+; SNAKE: griglia playfield 24x15 celle (colonne 4..27 del
+; playfield asimmetrico, celle 4x8 pixel, campo 120 linee).
+; L'arena PF packed vive in RAM trasposta per registro:
+; PF1 sinistra $94-$A2, buco a $A3 (ZPC0, usato da
+; wsync-lines), PF2 sinistra $A4-$B2, PF0 destra $B3-$C1,
+; slot variabili $C2-$CD, PF1 destra $CE-$DC, storico
+; direzioni $DD-$EC, stack hardware sopra $EC. PF0/PF1
+; destri separati (prima un byte impacchettato con shift
+; nel kernel): la riga kernel scende da 56 a 46 cicli e il
+; setup della riga successiva sta nelle linee interne.
+; La logica aggiorna l'arena cella per cella
+; (snake-cell-set/clear/test), il kernel la legge riga per
+; riga con X = riga cella. Muro sinistro colonna 3 (PF0
+; $80), muro destro colonna 28 = missile0. Colore PF per
+; riga cella (arcobaleno), mela = missile1 (COLUP1)
+; acceso solo nelle righe cella della mela.
+'snake_mask_table :[naked asm [
+  "RTS"
+  "BYTE 0,0,0,0,128,64,32,16,8,4,2,1,1,2,4,8,16,32,64,128,16,32,64,128,128,64,32,16"
+]]
+'snake_base_table :[naked asm [
+  "RTS"
+  "BYTE 0,0,0,0,0,0,0,0,0,0,0,0,16,16,16,16,16,16,16,16,31,31,31,31,58,58,58,58"
+]]
+'snake-clear-arena :[
+  '[ asm [
+    "JSR snake_mask_table"
+    "JSR snake_base_table"
+    "JSR snake_colors_table"
+    "LDX #45"
+    "LDA #0"
+    "vcs_snake_clear@:"
+    "STA $94,X"
+    "DEX"
+    "BPL vcs_snake_clear@"
+    "LDX #14"
+    "vcs_snake_clear_r@:"
+    "STA $CE,X"
+    "DEX"
+    "BPL vcs_snake_clear_r@"
+  ]]
+]
+'snake-cell-set :['x Word any 'y Word any
+  '[ asm [
+    "LDA &{x}"
+    "TAX"
+    "LDA snake_base_table+1,X"
+    "STA $84"
+    "LDA &{y}"
+    "CLC"
+    "ADC $84"
+    "TAX"
+    "LDA &{x}"
+    "TAY"
+    "LDA snake_mask_table+1,Y"
+    "ORA $94,X"
+    "STA $94,X"
+  ]]
+]
+'snake-cell-clear :['x Word any 'y Word any
+  '[ asm [
+    "LDA &{x}"
+    "TAX"
+    "LDA snake_base_table+1,X"
+    "STA $84"
+    "LDA &{y}"
+    "CLC"
+    "ADC $84"
+    "TAX"
+    "LDA &{x}"
+    "TAY"
+    "LDA snake_mask_table+1,Y"
+    "EOR #$FF"
+    "AND $94,X"
+    "STA $94,X"
+  ]]
+]
+; Se la cella e' occupata alza il flag a $A3:
+; snake-collided lo legge con peek 163.
+'snake-cell-test :['x Word any 'y Word any
+  '[ asm [
+    "LDA &{x}"
+    "TAX"
+    "LDA snake_base_table+1,X"
+    "STA $84"
+    "LDA &{y}"
+    "CLC"
+    "ADC $84"
+    "TAX"
+    "LDA &{x}"
+    "TAY"
+    "LDA snake_mask_table+1,Y"
+    "AND $94,X"
+    "STA $A3"
+    "vcs_snake_free@:"
+  ]]
+]
+; Storico direzioni tutto a destra (85 = 01 01 01 01):
+; loop asm, il while con poke costava circa 900 cicli e
+; faceva sforare il VBLANK nel frame di reset.
+'snake-history-clear :[
+  '[ asm [
+    "LDA #85"
+    "LDX #11"
+    "vcs_snake_hist_clear@:"
+    "STA $DD,X"
+    "DEX"
+    "BPL vcs_snake_hist_clear@"
+  ]]
+]
+
+; Kernel snake a loop, altezza fissa 121 scanline
+; (1 linea setup + 15 righe cella x 8): X = riga cella, Y = linee nella
+; riga. Contratto bande: entrata a inizio linea, uscita a
+; inizio linea dopo la 120a. Il setup della riga
+; successiva e' preparato nelle linee interne, dove c'e'
+; margine: colore nella linea 6, toggle mela nella linea
+; 7; colore e ENAM1 sono scritti nell'ultima linea
+; della riga, dopo che il pennello ha passato il campo
+; (scriverli a inizio riga ritardava le scritture PF
+; sinistre e lasciava una striscia del colore prima). Prima il toggle mela stava nel
+; setup dopo l'ultima linea e sforava i 76 cicli di circa
+; 19: la linea successiva partiva in ritardo e si vedeva
+; il buco/striscia nella colonna verticale. Budget:
+; linea interna circa 53 cicli, linea toggle circa 67,
+; ultima linea circa 58, tutti dentro i 76. I NOP prima
+; delle scritture PF destre le ritardano oltre il disegno
+; della meta' sinistra (scritte troppo presto cancellavano
+; il muro sinistro).
+; Protocollo mela con la logica (scratch $86/$87/$88):
+; $86 = appley-1 (prep accensione, 255 se appley=0 gia'
+; accesa), $89 = appley (prep spegnimento), $87 = stato
+; contatore (bit0 = mela accesa, ENAM1 = stato << 1),
+; $88 = colore riga successiva.
+; La logica li imposta a ogni frame prima della banda.
+; Muro destro colonna 28 = missile0 (COLUP0), acceso dalla
+; banda e spento dalla border-band successiva; la logica
+; lo posiziona una volta a x=112.
+'snake_colors_table :[naked asm [
+  "RTS"
+  "BYTE 186,202,218,234,26,42,58,74,90,106,122,138,154,170,186"
+]]
+'snake-band :['height Number 'appley Word any
+  'checked vcs-band-height-exact "snake-band" height 121
+  '[ asm [
+       "; snake-band height {checked}"
+       "LDX #0"
+       "LDA #0"
+       "STA $0D"
+       "STA $0E"
+       "STA $0F"
+       "LDA #2"
+       "STA $1D"
+       "LDA #186"
+       "STA $08"
+       "LDA $87"
+       "STA $1E"
+       "LDY #8"
+       "STA $02"
+       "JMP vcs_snake_pf@"
+       "vcs_snake_row@:"
+       "STA $02"
+       "LDY #8"
+       "JMP vcs_snake_pf@"
+       "vcs_snake_inner@:"
+       "STA $02"
+       "vcs_snake_pf@:"
+       "LDA #$80"
+       "STA $0D"
+       "LDA $94,X"
+       "STA $0E"
+       "LDA $A4,X"
+       "STA $0F"
+       "NOP"
+       "NOP"
+       "LDA $B3,X"
+       "STA $0D"
+       "LDA $CE,X"
+       "STA $0E"
+       "NOP"
+       "NOP"
+       "NOP"
+       "LDA #0"
+       "STA $0F"
+       "DEY"
+       "CPY #4"
+       "BCS vcs_snake_inner@"
+       "STA $02"
+       "LDA #$80"
+       "STA $0D"
+       "LDA $94,X"
+       "STA $0E"
+       "LDA $A4,X"
+       "STA $0F"
+       "NOP"
+       "NOP"
+       "LDA $B3,X"
+       "STA $0D"
+       "LDA $CE,X"
+       "STA $0E"
+       "NOP"
+       "NOP"
+       "NOP"
+       "LDA #0"
+       "STA $0F"
+       "LDA snake_colors_table+2,X"
+       "STA $88"
+       "STA $02"
+       "LDA #$80"
+       "STA $0D"
+       "LDA $94,X"
+       "STA $0E"
+       "LDA $A4,X"
+       "STA $0F"
+       "NOP"
+       "NOP"
+       "LDA $B3,X"
+       "STA $0D"
+       "LDA $CE,X"
+       "STA $0E"
+       "NOP"
+       "NOP"
+       "NOP"
+       "LDA #0"
+       "STA $0F"
+       "CPX $86"
+       "BEQ vcs_snake_toggle@"
+       "CPX $89"
+       "BNE vcs_snake_last@"
+       "vcs_snake_toggle@:"
+       "LDA $87"
+       "EOR #2"
+       "STA $87"
+       "vcs_snake_last@:"
+       "STA $02"
+       "LDA #$80"
+       "STA $0D"
+       "LDA $94,X"
+       "STA $0E"
+       "LDA $A4,X"
+       "STA $0F"
+       "NOP"
+       "NOP"
+       "LDA $B3,X"
+       "STA $0D"
+       "LDA $CE,X"
+       "STA $0E"
+       "NOP"
+       "NOP"
+       "NOP"
+       "LDA #0"
+       "STA $0F"
+       "LDA $88"
+       "STA $08"
+       "LDA $87"
+       "STA $1E"
+       "INX"
+       "CPX #15"
+       "BEQ vcs_snake_done@"
+       "JMP vcs_snake_row@"
+       "vcs_snake_done@:"
+       "STA $02"
+     ] ]
+]
+; Flag collisione/direzione a $A3: peek 132 caricherebbe
+; l'indirizzo in R0=$84 sovrascrivendo il flag stesso.
+'snake-collided :[ '[ [peek 163] > 0 ] ]
+; Storico direzioni 2 bit/segmento a $DD-$EC (48 segmenti):
+; lettura direzione dal segmento idx al successivo
+; (history[idx+1]) in $A3, scrittura campo 2 bit. In asm
+; perche' gli shift variabili in logica costano troppo
+; VBLANK (misurato: frame che rotola in Stella).
+'snake_shift_table :[naked asm [
+  "RTS"
+  "BYTE 0,1,2,3"
+]]
+'snake-history-dir :['idx Word any
+  '[ asm [
+    "JSR snake_shift_table"
+    "LDA &{idx}"
+    "CLC"
+    "ADC #1"
+    "CMP #48"
+    "BCC vcs_hist_dir_idx@"
+    "LDA #0"
+    "vcs_hist_dir_idx@:"
+    "STA $85"
+    "LSR"
+    "LSR"
+    "TAX"
+    "LDA $DD,X"
+    "STA $84"
+    "LDA $85"
+    "AND #3"
+    "TAY"
+    "LDA snake_shift_table+1,Y"
+    "TAY"
+    "BEQ vcs_hist_dir_done@"
+    "vcs_hist_dir_loop@:"
+    "LSR $84"
+    "LSR $84"
+    "DEY"
+    "BNE vcs_hist_dir_loop@"
+    "vcs_hist_dir_done@:"
+    "LDA $84"
+    "AND #3"
+    "STA $A3"
+  ]]
+]
+'snake-history-write :['idx Word any 'dirtick Word any
+  '[ asm [
+    "JSR snake_shift_table"
+    "LDA &{idx}"
+    "LSR"
+    "LSR"
+    "STA $86"
+    "TAX"
+    "LDA $DD,X"
+    "STA $84"
+    "LDA &{idx}"
+    "AND #3"
+    "TAY"
+    "LDA snake_shift_table+1,Y"
+    "STA $85"
+    "LDA #3"
+    "LDY $85"
+    "BEQ vcs_hist_wr_mask@"
+    "vcs_hist_wr_mloop@:"
+    "ASL"
+    "ASL"
+    "DEY"
+    "BNE vcs_hist_wr_mloop@"
+    "vcs_hist_wr_mask@:"
+    "EOR #$FF"
+    "AND $84"
+    "STA $84"
+    "LDA &{dirtick}"
+    "AND #3"
+    "LDY $85"
+    "BEQ vcs_hist_wr_dir@"
+    "vcs_hist_wr_dloop@:"
+    "ASL"
+    "ASL"
+    "DEY"
+    "BNE vcs_hist_wr_dloop@"
+    "vcs_hist_wr_dir@:"
+    "ORA $84"
+    "LDX $86"
+    "STA $DD,X"
+  ]]
+]
+
+
+'score0 0 !<
+'score1 4 !<
+'headx 16 !<
+'heady 7 !<
+'tailx 13 !<
+'taily 7 !<
+'dirtick 33 !<  ; dir bit0-1, tick frame bit2-4, mossa ogni 5 frame, ultima dir bit5-6
+'len 4 !<
+'headidx 3 !<
+'applex 24 !<
+'appley 7 !<
+
+; Reset serpente al centro, arena pulita, mela a destra.
+; Usato all'avvio e dopo la morte (len azzerata).
+'snake-reset :[
+  '[
+    score0: 0
+    score1: 4
+    headx: 16
+    heady: 7
+    tailx: 13
+    taily: 7
+    dirtick: 1
+    len: 4
+    headidx: 3
+    applex: 24
+    appley: 7
+    snake-clear-arena
+    dirtick: 13
+    while dirtick < 17 [snake-cell-set dirtick heady inc dirtick]
+    snake-history-clear
+    dirtick: 33
+    position-missile1-cell applex
+    apply-position
+  ]
+]
+
+; Nuova mela pseudo-casuale da stato gioco, riposiziona missile.
+'snake-spawn-apple :[
+  '[
+    applex: 4 + [[headx + len + score0] band 23]
+    appley: [heady + len + score0 + score0] band 15
+    if appley = 15 [appley: 14]
+    position-missile1-cell applex
+    apply-position
+  ]
+]
+
+; Posizioni score (player0/1) una volta sola: restano latched.
+dirtick: 16
+position-player0 dirtick
+dirtick: 136
+position-player1 dirtick
+dirtick: 112
+position-missile0 dirtick
+apply-position
+snake-reset
+
+game '[
+  ; colori: sfondo blu scuro, score0 verde, score1/mela
+  ; rossi. Playfield asimmetrico (niente reflect), mela
+  ; missile1 larga 4 e nascosta fuori dalle sue righe
+  ; (la accende il kernel), muro destro missile0 sottile.
+  bg-color 132
+  player0-color 186
+  player1-color 68
+  tia-setup '[
+    playfield-reflect false
+    player0-width 1
+    missile0-width 1
+    missile1-width 4
+    missile1-hide
+  ]
+
+  ; direzione dal joystick, mai inversa all'ultima mossa.
+  ; Letto una volta sola in score1 temporaneo (poi
+  ; ripristinato a len: la RAM e' piena, niente variabile
+  ; joy dedicata): quattro peek costavano circa 200 cicli
+  ; di VBLANK a frame.
+  score1: read-joy0
+  if [joy0-up? score1] and [dirtick band 32] = 32 [dirtick: dirtick band 252]
+  if [joy0-right? score1] and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 1]
+  if [joy0-down? score1] and [dirtick band 32] = 32 [dirtick: [dirtick band 252] bor 2]
+  if [joy0-left? score1] and [dirtick band 32] = 0 [dirtick: [dirtick band 252] bor 3]
+  score1: len
+
+  dirtick: dirtick + 4
+  if [dirtick band 28] = 20 [
+    dirtick: [dirtick band 227] bor [[dirtick band 3] shl 5]
+
+    ; nuova testa
+    if [dirtick band 3] = 0 [dec heady]
+    if [dirtick band 3] = 1 [inc headx]
+    if [dirtick band 3] = 2 [inc heady]
+    if [dirtick band 3] = 3 [dec headx]
+
+    ; muro: colonne 4..27, righe 0..14 (Byte wrap incluso)
+    if headx < 4 or headx > 27 or heady > 14 [len: 0]
+
+    if len > 0 [
+      ; coda: se non mangia libera la cella e avanza.
+      ; indice coda nello storico = headidx - len + 1 (mod 48),
+      ; riusa score1 come temporaneo (ripristinato sotto).
+      either headx = applex and heady = appley [] [
+        snake-cell-clear tailx taily
+        score1: headidx - len + 1
+        if score1 > 47 [score1: score1 + 48]
+        snake-history-dir score1
+        if [peek 163] = 0 [dec taily]
+        if [peek 163] = 1 [inc tailx]
+        if [peek 163] = 2 [inc taily]
+        if [peek 163] = 3 [dec tailx]
+      ]
+
+      ; collisione con se stesso (dopo aver liberato la coda)
+      snake-cell-test headx heady
+      if snake-collided [len: 0]
+    ]
+
+    if len > 0 [
+      snake-cell-set headx heady
+      inc-wrap headidx 48
+      ; storico: scrivi dir nel campo 2 bit di headidx
+      snake-history-write headidx dirtick
+
+      ; crescita, score e nuova mela
+      if headx = applex and heady = appley [
+        if len < 48 [inc len]
+        inc-wrap score0 10
+        snake-spawn-apple
+      ]
+      score1: len
+      while score1 >= 10 [score1: score1 - 10]
+    ]
+
+    if len = 0 [snake-reset]
+  ]
+  ; protocollo mela kernel: $86 = appley-1 (prep
+  ; accensione), $89 = appley (prep spegnimento), $87
+  ; valore ENAM1 (2 = accesa se appley=0).
+  poke 134 appley - 1
+  poke 137 appley
+  either appley = 0 [poke 135 2] [poke 135 0]
+] '[
+  score-band 24 score0 score1
+  border-band 4 14
+  snake-band 121 appley
+  border-band 4 14
+  blank-band 39 132
+]

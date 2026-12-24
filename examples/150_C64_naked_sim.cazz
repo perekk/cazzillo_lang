@@ -1,0 +1,120 @@
+; Naked asm functions with a sim body: the same definition
+; carries the target assembler (asm clause, the only part
+; code generation emits) and a pure Cazzillo body (sim
+; '[ ... ], the only part the simulator executes). sim is
+; a keyword and must precede a quoted block; besides
+; parameters and directives a naked definition contains
+; uniquely the asm word and optionally the sim word, in
+; either order. The sim body is analysed and typechecked
+; at registration, in the definition context, and its
+; type must agree with the type after asm. It emits
+; nothing, roots nothing and allocates no slot: a helper
+; used only there never reaches the asm. A naked
+; function without a sim body still cannot be called in
+; the simulator. Same output in the simulator and on the
+; C64, classic and --zp-registers:
+;   deno run --allow-all cazz.ts sim examples/150_C64_naked_sim.cazz
+include "lib/c64.cazz"
+
+; prefix, asm clause first: number -> number
+'double_it :[ naked 'n Number
+    asm Number [
+        "JSR POP16"
+        "ASL STACKACCESS"
+        "ROL STACKACCESS+1"
+        "JSR PUSH16"
+        "RTS"
+    ]
+    sim '[ n * 2 ] ]
+
+; infix with priority, sim clause first
+'avg2 :[ naked infix priority 70 'a Number 'b Number
+    sim '[ [a + b] / 2 ]
+    asm Number [
+        "JSR ADD16"
+        "JSR POP16"
+        "LSR STACKACCESS+1"
+        "ROR STACKACCESS"
+        "JSR PUSH16"
+        "RTS"
+    ] ]
+
+; void with a side effect: prints its argument
+'shout :[ naked 'n Number
+    sim '[ print n ]
+    asm [
+        "JSR POP16"
+        "JSR PRINT_INT"
+        "LDA #13"
+        "JSR EMIT"
+        "RTS"
+    ] ]
+
+; recursion in the sim body; the asm side computes the
+; same factorial iteratively (n is small, the counter
+; lives in the scratch data after the RTS)
+'fact :[ naked 'n Number
+    sim '[ either n <= 1 [1] [n * fact [n - 1]] ]
+    asm Number [
+        "JSR POP16"
+        "LDA STACKACCESS"
+        "STA fact_n"
+        "LDA #1"
+        "STA fact_r"
+        "LDA #0"
+        "STA fact_r+1"
+        "fact_loop:"
+        "LDA fact_n"
+        "CMP #2"
+        "BCC fact_done"
+        "LDA fact_r"
+        "STA STACKACCESS"
+        "LDA fact_r+1"
+        "STA STACKACCESS+1"
+        "JSR PUSH16"
+        "LDA fact_n"
+        "STA STACKACCESS"
+        "LDA #0"
+        "STA STACKACCESS+1"
+        "JSR PUSH16"
+        "JSR MUL16"
+        "JSR POP16"
+        "LDA STACKACCESS"
+        "STA fact_r"
+        "LDA STACKACCESS+1"
+        "STA fact_r+1"
+        "DEC fact_n"
+        "JMP fact_loop"
+        "fact_done:"
+        "LDA fact_r"
+        "STA STACKACCESS"
+        "LDA fact_r+1"
+        "STA STACKACCESS+1"
+        "JSR PUSH16"
+        "RTS"
+        "fact_n DS 1"
+        "fact_r DS 2"
+    ] ]
+
+; postfix, priority 100 like the built-in postfix words
+'inc2 :[ naked postfix priority 100 'n Number
+    sim '[ n + 2 ]
+    asm Number [
+        "JSR POP16"
+        "CLC"
+        "LDA STACKACCESS"
+        "ADC #2"
+        "STA STACKACCESS"
+        "BCC inc2_done"
+        "INC STACKACCESS+1"
+        "inc2_done:"
+        "JSR PUSH16"
+        "RTS"
+    ] ]
+
+print double_it 21
+print 10 avg2 20
+shout 7
+print fact 5
+print "DONE"
+print 40 inc2

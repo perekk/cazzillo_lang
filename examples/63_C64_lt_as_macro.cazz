@@ -1,11 +1,7 @@
 include "lib/c64.cazz"
 
-'<< :[ infix 'a Word Byte 'b Word Byte '[
-    {a}
-    asm [
-        "; infix"
-        "; ins: byte byte"
-        "; out: bool"
+'<< :[ infix 'a Byte 'b Byte '[
+    asm Bool [
         "LDX SP16"
         "LDA STACKBASE + 3,X"
         "CMP STACKBASE + 1,X"
@@ -23,15 +19,12 @@ include "lib/c64.cazz"
         "INX"
         "INX"
         "STX SP16"
-        "JSR PUSH16" 
-    ] 
-    {b}
+        "JSR PUSH16"
+    ]
 ] ]
 
-'<< :[ infix 'a Word Number 'b Word Number '[    
-    asm [
-        "; ins: number number"
-        "; out: bool"
+'<< :[ infix 'a Number 'b Number '[
+    asm Bool [
         "LDX SP16"
         "LDA STACKBASE + 4,X"
         "CMP STACKBASE + 2,X"
@@ -56,7 +49,6 @@ include "lib/c64.cazz"
         "STX SP16"
         "JSR PUSH16"
     ]
-    {a} {b}    
 ] ]
 
 'lt_profiler :[

@@ -1,3 +1,5 @@
+include "lib/core.cazz"
+
 'asc :['s Word String
     prin "WS "
   '[peek [{s}] !addr]

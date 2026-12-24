@@ -1,0 +1,18 @@
+include "lib/core.cazz"
+; Number to string conversion (NUM2STR) digit counts 1 to 5,
+; byte and number, plus the !str cast. The digit copy to the
+; heap used to go through COPYMEM, which patched its own
+; LDA/STA operands (self-modifying code); it uses COPYMEM2
+; with zero-page pointers now, so the generated code stays
+; ROM-able. Same output classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/127_C64_num2str.cazz --zp-registers
+
+print 0
+print 9
+print 10
+print 9999
+print 65535
+'b 200 !<
+print b
+'s 42 !str
+print s
