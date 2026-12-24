@@ -2,7 +2,7 @@ name: Cazzillo Studio (GitHub Pages)
 
 on:
   push:
-    branches: [zp-registers]
+    branches: [main]
     paths:
       - "studio/**"
       - "cazz.ts"
