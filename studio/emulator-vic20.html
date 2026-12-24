@@ -63,14 +63,26 @@
     "32k": "24kB",
   }[ramLayout] || "16kB";
   window.EJS_defaultOptions = {
+    // Direct keyboard input: without this EmulatorJS maps
+    // the keyboard to the RetroPad only (arrows steer the
+    // joystick, typing never reaches BASIC), because no
+    // pinned core declares useKeyboard. With it enabled,
+    // keys go to the machine keyboard (BASIC typing, cursor
+    // keys); a gamepad still steers the joystick.
+    keyboardInput: "enabled",
+    altKeyboardInput: "enabled",
     vice_vic20_memory_expansions: memoryExpansion,
   };
   window.EJS_cacheConfig = { enabled: true, cacheMaxSizeMB: 4096, cacheMaxAgeMins: 7200 };
 
   window.EJS_onGameStart = function () {
-    const canvas = typeof document !== "undefined" ? document.querySelector("canvas") : null;
-    if (canvas) { canvas.tabIndex = 0; canvas.focus(); }
-    if (typeof document !== "undefined" && document.body) { document.body.tabIndex = 0; document.body.focus(); }
+    // EmulatorJS binds its keyboard listeners on the
+    // .ejs_parent element (and focuses it on mousedown);
+    // focus that same element so typing reaches the
+    // machine without a preliminary click.
+    const ejsParent = typeof document !== "undefined"
+      ? document.querySelector(".ejs_parent") : null;
+    if (ejsParent) ejsParent.focus();
     parent.postMessage(
       { type: "cazzillo-emulator-started", system: "vic20" },
       "*",

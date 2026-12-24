@@ -107,9 +107,13 @@
     // Keyboard input goes to the emulator canvas/document, not
     // just the iframe element in the parent page: focus both
     // so arrow keys steer without a preliminary click.
-    const canvas = typeof document !== "undefined" ? document.querySelector("canvas") : null;
-    if (canvas) { canvas.tabIndex = 0; canvas.focus(); }
-    if (typeof document !== "undefined" && document.body) { document.body.tabIndex = 0; document.body.focus(); }
+    // EmulatorJS binds its keyboard listeners on the
+    // .ejs_parent element (and focuses it on mousedown);
+    // focus that same element so typing reaches the
+    // machine without a preliminary click.
+    const ejsParent = typeof document !== "undefined"
+      ? document.querySelector(".ejs_parent") : null;
+    if (ejsParent) ejsParent.focus();
     parent.postMessage(
       { type: "cazzillo-emulator-started", system: "vcs" },
       "*",

@@ -113,7 +113,7 @@
   <section class="right" id="emulator-pane">
     <div class="emulator-wrap">
       <iframe id="emulator" title="Commodore 64 emulator (VICE x64sc via EmulatorJS)"
-              allow="autoplay; gamepad"></iframe>
+              allow="autoplay; gamepad; pointer-lock; fullscreen"></iframe>
       <div id="emulator-status" hidden>Loading program...</div>
     </div>
   </section>
@@ -133,8 +133,13 @@
   no proprietary Kickstart ROM is hosted here or loaded. In AmigaDOS
   mode the example list is generated at build time from every example
   that compiles as a Shell command; Run boots a DOS disk whose
-  startup-sequence executes the command and echoes its return code
-  (the machine reboots on every Run).
+  startup-sequence executes the command and echoes its return code.
+  Later Amiga Runs swap the floppy image inside the resident PUAE
+  core and reset only the machine (no iframe or core reload).
+  Click the emulator screen to give it the keyboard: C64, VIC-20
+  and Amiga receive direct keyboard input (BASIC/Shell typing;
+  arrow keys are the machine cursor keys, a gamepad still steers
+  the joystick), the VCS keeps arrow keys + Z as joystick/fire.
 </footer>
 <script type="module" src="main.js"></script>
 </body>

@@ -13,10 +13,14 @@
 <script>
   // Commodore Amiga counterpart of emulator.html, simple
   // like emulator-vcs.html: no prewarm, no snapshot, no RAM
-  // injection. Every Run reloads this iframe with a fresh
-  // Blob URL holding the bootable .adf the compiler worker
-  // produced, and the machine boots it from the bootblock,
-  // exactly like inserting the floppy in a real A500.
+  // injection. The first Run (or the idle boot on target
+  // selection) loads this iframe with a Blob URL holding
+  // the bootable .adf; later Runs keep the PUAE core
+  // resident and swap the floppy image in place through
+  // window.__cazzilloAmiga.swapAdf below, resetting only
+  // the machine. Reloading the whole iframe on every Run
+  // also re-downloaded/re-instantiated the core and, in
+  // Firefox, the second AROS boot could stay black.
   //
   // No Kickstart ROM is hosted here or anywhere in this
   // repository, and none is loaded: the libretro PUAE core
@@ -66,16 +70,73 @@
     // black screen past 90 s). "0" is the core's turbo
     // value; the bare-metal trackdisk load benefits too.
     puae_floppy_speed: "0",
+    // Direct keyboard input: without this EmulatorJS maps
+    // the keyboard to the RetroPad only (arrow keys steer
+    // the joystick, typing never reaches the Shell), because
+    // no pinned core declares useKeyboard. With it enabled,
+    // keys go to the Amiga keyboard (Shell typing, cursor
+    // keys); a gamepad still steers the joystick. The mouse
+    // is captured by pointer lock on click (the core
+    // declares supportsMouse; the Studio iframe allows
+    // pointer-lock), Esc releases it.
+    keyboardInput: "enabled",
+    altKeyboardInput: "enabled",
   };
 
   window.EJS_onGameStart = function () {
-    const canvas = typeof document !== "undefined" ? document.querySelector("canvas") : null;
-    if (canvas) { canvas.tabIndex = 0; canvas.focus(); }
-    if (typeof document !== "undefined" && document.body) { document.body.tabIndex = 0; document.body.focus(); }
+    // EmulatorJS binds its keyboard listeners on the
+    // .ejs_parent element (and focuses it on mousedown);
+    // focus that same element so typing reaches the
+    // machine without a preliminary click.
+    const ejsParent = typeof document !== "undefined"
+      ? document.querySelector(".ejs_parent") : null;
+    if (ejsParent) ejsParent.focus();
     parent.postMessage(
       { type: "cazzillo-emulator-started", system: "amiga" },
       "*",
     );
+  };
+  // Resident floppy swap, used by the Studio page on every
+  // Amiga Run after the core has started. A true eject/
+  // insert is not available in the pinned EmulatorJS/PUAE:
+  // gameManager.setCurrentDisk throws (RuntimeError:
+  // unreachable, measured headless with one disk and with
+  // an .m3u pair, which also fails to start), and merely
+  // overwriting the .adf in the core filesystem is invisible
+  // to the running machine (the core holds the image in
+  // memory; the Shell keeps answering from the old disk,
+  // also after a save-state reload). What works, measured
+  // headless end to end, is overwriting the image file and
+  // resetting only the machine: no iframe reload, no core
+  // re-download, no EmulatorJS cache round-trip, and the
+  // new disk boots (bare-metal bootblock or AmigaDOS
+  // startup-sequence). AROS itself does reboot; keeping
+  // the Shell alive across Runs would need a resident
+  // runner plus a host-to-guest channel the core does not
+  // expose (see the Marta report, 2026-12-24).
+  window.__cazzilloAmiga = {
+    ready: function () {
+      return !!(window.EJS_emulator && window.EJS_emulator.started &&
+        window.EJS_emulator.gameManager &&
+        window.EJS_emulator.gameManager.FS);
+    },
+    swapAdf: function (bytes) {
+      if (!this.ready() || !bytes || bytes.length !== 901120) return false;
+      const emu = window.EJS_emulator;
+      try {
+        emu.gameManager.FS.writeFile("/" + emu.fileName, bytes);
+        emu.gameManager.restart();
+      } catch (e) {
+        return false;
+      }
+      const ejsParent = document.querySelector(".ejs_parent");
+      if (ejsParent) ejsParent.focus();
+      parent.postMessage(
+        { type: "cazzillo-emulator-swapped", system: "amiga" },
+        "*",
+      );
+      return true;
+    },
   };
   // Marker for the headless end-to-end check.
   window.__emulatorPage = {

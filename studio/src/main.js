@@ -488,6 +488,17 @@ function clearEmulatorLoadTimer() {
 window.addEventListener("message", async (event) => {
     if (!event.data || event.source !== els.emulator.contentWindow) return;
     if (event.data.system === "amiga") {
+        if (event.data.type === "cazzillo-emulator-swapped") {
+            // Resident floppy swap: the core stayed loaded,
+            // only the machine reset with the new disk.
+            clearEmulatorLoadTimer();
+            emulatorReady = true;
+            els.emulatorStatus.hidden = true;
+            log("floppy swapped in the resident PUAE core (machine reset, " +
+                "no core reload; click the screen for keyboard/mouse capture)");
+            if (els.emulator.focus) els.emulator.focus();
+            return;
+        }
         if (event.data.type !== "cazzillo-emulator-started") return;
         clearEmulatorLoadTimer();
         emulatorReady = true;
@@ -495,8 +506,9 @@ window.addEventListener("message", async (event) => {
         const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
         const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
         log(`Amiga program booting in PUAE on AROS (core started in ${loadMs.toFixed(0)} ms, ` +
-            `${totalMs.toFixed(0)} ms from Run; the floppy boot takes a few seconds, ` +
-            "click the screen for keyboard/audio, arrow keys steer the joystick)");
+            `${totalMs.toFixed(0)} ms from Run; the floppy boot takes a few seconds; ` +
+            "click the screen for keyboard/mouse capture, Esc releases the mouse, " +
+            "arrow keys are the Amiga cursor keys, a gamepad steers the joystick)");
         if (els.emulator.focus) els.emulator.focus();
         return;
     }
@@ -508,7 +520,8 @@ window.addEventListener("message", async (event) => {
         const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
         const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
         log(`VIC-20 program running in xvic (loaded in ${loadMs.toFixed(0)} ms, ` +
-            `${totalMs.toFixed(0)} ms from Run; click the screen for keyboard/audio)`);
+            `${totalMs.toFixed(0)} ms from Run; click the screen and type in BASIC, ` +
+            "arrow keys are the cursor keys, a gamepad steers the joystick)");
         if (els.emulator.focus) els.emulator.focus();
         return;
     }
@@ -520,7 +533,8 @@ window.addEventListener("message", async (event) => {
         const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
         const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
         log(`VCS program running in Stella (loaded in ${loadMs.toFixed(0)} ms, ` +
-            `${totalMs.toFixed(0)} ms from Run; arrow keys steer the joystick)`);
+            `${totalMs.toFixed(0)} ms from Run; click the screen, arrow keys steer ` +
+            "the joystick, Z is fire)");
         // Give the emulator keyboard focus right away: without
         // it the arrow keys go to the editor/divider and the
         // joystick never sees left/right.
@@ -716,6 +730,26 @@ function idleAdfBytes() {
 }
 
 let idleAmigaUrl = null;
+
+// Resident Amiga Run: when the PUAE core is already
+// running in the iframe, hand the new .adf to the page's
+// swapAdf (overwrite the image in the core filesystem +
+// reset only the machine) instead of reloading the whole
+// iframe. Reloading on every Run re-instantiated the core
+// and the second AROS boot could stay black in Firefox.
+// Returns false when no resident core is available, so the
+// caller falls back to the classic iframe boot.
+function tryResidentAmigaSwap(adfBytes) {
+    if (!emulatorReady || emulatorSystem !== "amiga") return false;
+    try {
+        const api = els.emulator.contentWindow &&
+            els.emulator.contentWindow.__cazzilloAmiga;
+        if (!api || !api.ready()) return false;
+        return api.swapAdf(adfBytes) === true;
+    } catch (e) {
+        return false;
+    }
+}
 
 // Amiga boot: reload the iframe with the PUAE page and the
 // .adf Blob URL, like the VCS cartridge boot. The firmware
@@ -940,7 +974,9 @@ async function run() {
             els.emulatorStatus.textContent = "Loading program...";
             els.emulatorStatus.hidden = false;
             emulatorStartedAt = performance.now();
-            bootAmigaEmulator(lastProgramUrl);
+            if (!tryResidentAmigaSwap(compiled.adf)) {
+                bootAmigaEmulator(lastProgramUrl);
+            }
             log(runAmigaDos
                 ? `booting the DOS .adf in PUAE on AROS: the startup-sequence ` +
                   `runs C:${dosCommand} in the Shell and echoes RC ` +

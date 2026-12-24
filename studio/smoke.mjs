@@ -1060,6 +1060,32 @@ console.log("smoke: fast-load exception fallback ok");
     }
     console.log("smoke: Amiga page Run ok (worker ADF, .adf download, PUAE iframe, zp locked)");
 
+    // Resident floppy swap: with the core started, later
+    // Amiga Runs hand the ADF to the iframe page's swapAdf
+    // and must not reload the iframe src (the reload path
+    // re-instantiated the core and could boot black).
+    const swapCalls = [];
+    els.emulator.contentWindow.__cazzilloAmiga = {
+        ready: () => true,
+        swapAdf: (bytes) => { swapCalls.push(bytes.length); return true; },
+    };
+    const srcBeforeSwap = els.emulator.src;
+    await els.run.listeners.click();
+    if (swapCalls.length !== 1 || swapCalls[0] !== 901120 ||
+        els.emulator.src !== srcBeforeSwap) {
+        fail(`resident Amiga swap not used: calls=${JSON.stringify(swapCalls)} ` +
+            `srcChanged=${els.emulator.src !== srcBeforeSwap}`);
+    }
+    pageListeners.message({
+        data: { type: "cazzillo-emulator-swapped", system: "amiga" },
+        source: els.emulator.contentWindow,
+    });
+    if (!pageSandbox.__studio.emulatorReady || !els["emulator-status"].hidden ||
+        !els.console.textContent.includes("floppy swapped in the resident PUAE core")) {
+        fail(`Amiga swap message not recorded; console:\n${els.console.textContent}`);
+    }
+    console.log("smoke: resident Amiga floppy swap ok (no iframe reload on later Runs)");
+
     // AmigaDOS mode through the page: the mode selector
     // swaps the menus to the build-swept command list
     // (demo 185 plus every compilable example), Run of
@@ -1164,6 +1190,12 @@ console.log("smoke: fast-load exception fallback ok");
         amigaSandbox.EJS_defaultOptions.puae_kickstart !== "aros" ||
         amigaSandbox.EJS_defaultOptions.puae_model !== "A500" ||
         amigaSandbox.EJS_defaultOptions.puae_floppy_speed !== "0" ||
+        amigaSandbox.EJS_defaultOptions.keyboardInput !== "enabled" ||
+        amigaSandbox.EJS_defaultOptions.altKeyboardInput !== "enabled" ||
+        !amigaSandbox.__cazzilloAmiga ||
+        typeof amigaSandbox.__cazzilloAmiga.swapAdf !== "function" ||
+        amigaSandbox.__cazzilloAmiga.ready() !== false ||
+        amigaSandbox.__cazzilloAmiga.swapAdf(new Uint8Array(901120)) !== false ||
         !amigaSandbox.EJS_pathtodata.includes("cdn.emulatorjs.org/4.2.3")) {
         fail(`emulator-amiga.html EJS config wrong: core=${amigaSandbox.EJS_core} ` +
             `options=${JSON.stringify(amigaSandbox.EJS_defaultOptions)}`);
@@ -1173,7 +1205,30 @@ console.log("smoke: fast-load exception fallback ok");
         posted[0].system !== "amiga") {
         fail(`emulator-amiga.html start message wrong: ${JSON.stringify(posted)}`);
     }
-    console.log("smoke: emulator-amiga.html ok (puae, AROS firmware option, no BIOS, amiga start message)");
+    console.log("smoke: emulator-amiga.html ok (puae, AROS firmware option, no BIOS, " +
+        "direct keyboard, resident swap API, amiga start message)");
+
+    // Input wiring on every emulator page: direct keyboard
+    // on the computer targets (C64/VIC-20/Amiga), never on
+    // the VCS (arrows+Z stay joystick/fire there), focus on
+    // the .ejs_parent element EmulatorJS listens on, and
+    // pointer-lock allowed for the Amiga mouse.
+    for (const [page, direct] of [
+        ["emulator.html", true], ["emulator-vic20.html", true],
+        ["emulator-amiga.html", true], ["emulator-vcs.html", false],
+    ]) {
+        const pageHtml = readFileSync(join(distDir, page), "utf8");
+        if (pageHtml.includes('keyboardInput: "enabled"') !== direct ||
+            !pageHtml.includes('querySelector(".ejs_parent")')) {
+            fail(`${page} input wiring wrong: directKeyboard expected ${direct}`);
+        }
+    }
+    const indexHtml = readFileSync(join(distDir, "index.html"), "utf8");
+    if (!indexHtml.includes("pointer-lock") || !indexHtml.includes("fullscreen")) {
+        fail("index.html iframe does not allow pointer-lock/fullscreen");
+    }
+    console.log("smoke: input wiring ok (direct keyboard C64/VIC-20/Amiga, " +
+        "VCS joystick keys, .ejs_parent focus, pointer-lock allowed)");
 }
 
 // ---- Layer 3: every catalog entry compiles + assembles ----
