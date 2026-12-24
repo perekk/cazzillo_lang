@@ -59,6 +59,7 @@
       <option value="c64" selected>Commodore 64</option>
       <option value="vcs">Atari VCS (2600, experimental)</option>
       <option value="vic20">Commodore VIC-20</option>
+      <option value="amiga">Commodore Amiga (A500, AROS)</option>
     </select>
   </label>
   <label id="vic20-ram-label" hidden>VIC-20 RAM
@@ -96,7 +97,7 @@
     <textarea id="source" spellcheck="false" aria-label="Cazzillo source"></textarea>
     <pre id="console"></pre>
     <details>
-      <summary>generated dasm assembly</summary>
+      <summary>generated assembly</summary>
       <pre id="asm"></pre>
     </details>
   </section>
@@ -119,7 +120,10 @@
   property of their respective rights holders (Cloanto) and are served by that CDN,
   not hosted here. The VCS target is experimental: if the in-browser Stella core
   does not start, download the 4 KB <code>.bin</code> ROM and run it in a desktop
-  Stella instead.
+  Stella instead. The Amiga target boots on the free AROS Kickstart
+  replacement built into the PUAE core (AROS Public License 1.1;
+  provenance and licence in <a href="AROS-NOTICE.md">AROS-NOTICE.md</a>):
+  no proprietary Kickstart ROM is hosted here or loaded.
 </footer>
 <script type="module" src="main.js"></script>
 </body>

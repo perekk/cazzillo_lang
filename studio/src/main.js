@@ -4,7 +4,10 @@
 //   editor source
 //     -> fresh Web Worker running the Cazzillo compiler (cazz.ts)
 //        over a virtual filesystem (project file + lib/*.cazz),
-//        for the selected target ("c64" or "vcs")
+//        for the selected target ("c64", "vcs", "vic20" or
+//        "amiga"; the Amiga worker also assembles the m68k
+//        output and wraps the bootable .adf, see
+//        m68k-assembler.js)
 //     -> dasm assembly text
 //     -> dasm (Emscripten build, npm package "dasm") in this thread
 //     -> .prg bytes (C64, dasm format 1) or a raw 4 KB .bin ROM
@@ -153,7 +156,7 @@ let target = "c64";
 
 function setTarget(next, { announce = true } = {}) {
     const previous = target;
-    target = next === "vcs" || next === "vic20" ? next : "c64";
+    target = next === "vcs" || next === "vic20" || next === "amiga" ? next : "c64";
     const changed = target !== previous;
     if (changed) {
         // Downloads from the other target would be mislabelled
@@ -166,15 +169,20 @@ function setTarget(next, { announce = true } = {}) {
     // The VCS backend only exists as zp-registers: force it on
     // and lock the checkbox there, without forgetting the C64
     // setting (the checkbox state itself is left untouched and
-    // run() forces zp on for vcs regardless).
-    els.zp.disabled = target === "vcs";
-    els.download.textContent = target === "vcs" ? "download .bin ROM" : "download .prg";
+    // run() forces zp on for vcs regardless). The Amiga
+    // backend has no zero-page mode at all, so the checkbox
+    // is locked there too.
+    els.zp.disabled = target === "vcs" || target === "amiga";
+    els.download.textContent = target === "vcs" ? "download .bin ROM"
+        : target === "amiga" ? "download .adf" : "download .prg";
     els.vic20RamLabel.hidden = target !== "vic20";
     els.emulator.title = target === "vcs"
         ? "Atari VCS emulator (Stella via EmulatorJS, experimental)"
         : target === "vic20"
             ? "Commodore VIC-20 emulator (VICE xvic via EmulatorJS)"
-            : "Commodore 64 emulator (VICE x64sc via EmulatorJS)";
+            : target === "amiga"
+                ? "Commodore Amiga emulator (PUAE via EmulatorJS, AROS firmware)"
+                : "Commodore 64 emulator (VICE x64sc via EmulatorJS)";
     if (!changed) return;
     populateMenus();
     switchEmulator(target);
@@ -195,10 +203,17 @@ function setTarget(next, { announce = true } = {}) {
         log((target === "vcs"
             ? "target: Atari VCS (experimental; zp-registers forced on, Stella emulator, VCS demos in the menu). " +
               "Press Run to compile for the VCS; the ROM is also offered as a .bin download."
-            : "target: Commodore 64 (VICE emulator, C64 demos and examples in the menus)") +
+            : target === "vic20"
+                ? "target: Commodore VIC-20 (xvic emulator; the RAM selector sets both the " +
+                  "compile layout and the emulated machine's memory expansion). Press Run."
+                : target === "amiga"
+                    ? "target: Commodore Amiga (A500, PUAE emulator on the free AROS firmware; " +
+                      "Run compiles, assembles and boots an .adf, also offered as download). Press Run."
+                    : "target: Commodore 64 (VICE emulator, C64 demos and examples in the menus)") +
             (keptSource
                 ? "; the editor still holds your unsaved " +
-                  (entryTarget === "vcs" ? "VCS" : entryTarget === "vic20" ? "VIC-20" : "C64") +
+                  (entryTarget === "vcs" ? "VCS" : entryTarget === "vic20" ? "VIC-20"
+                      : entryTarget === "amiga" ? "Amiga" : "C64") +
                   " source, pick a demo or example to replace it"
                 : ""));
     }
@@ -402,6 +417,19 @@ function clearEmulatorLoadTimer() {
 // instead of hanging forever.
 window.addEventListener("message", async (event) => {
     if (!event.data || event.source !== els.emulator.contentWindow) return;
+    if (event.data.system === "amiga") {
+        if (event.data.type !== "cazzillo-emulator-started") return;
+        clearEmulatorLoadTimer();
+        emulatorReady = true;
+        els.emulatorStatus.hidden = true;
+        const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
+        const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
+        log(`Amiga program booting in PUAE on AROS (core started in ${loadMs.toFixed(0)} ms, ` +
+            `${totalMs.toFixed(0)} ms from Run; the floppy boot takes a few seconds, ` +
+            "click the screen for keyboard/audio, arrow keys steer the joystick)");
+        if (els.emulator.focus) els.emulator.focus();
+        return;
+    }
     if (event.data.system === "vic20") {
         if (event.data.type !== "cazzillo-emulator-started") return;
         clearEmulatorLoadTimer();
@@ -429,7 +457,8 @@ window.addEventListener("message", async (event) => {
         if (els.emulator.focus) els.emulator.focus();
         return;
     }
-    if (emulatorSystem === "vcs" || emulatorSystem === "vic20") return; // stale C64 message
+    if (emulatorSystem === "vcs" || emulatorSystem === "vic20" ||
+        emulatorSystem === "amiga") return; // stale C64 message
     if (event.data.type === "cazzillo-injection-ready") {
         log("direct RAM injection ready (clean BASIC READY snapshot captured)");
         return;
@@ -575,13 +604,12 @@ function idleRomBytes() {
 let idleVcsUrl = null;
 
 // VIC-20 boot: reload the iframe with the xvic page and the
-// .prg Blob URL, like the VCS cartridge boot. The layout
-// selector chooses the compile-time memory layout; the
-// in-browser core's own RAM configuration is whatever
-// vice_xvic defaults to, declared in emulator-vic20.html,
-// so a layout the core does not match may not run there --
-// the .prg download is set before this is called and runs
-// in a desktop xvic with the matching -memory profile.
+// .prg Blob URL, like the VCS cartridge boot. The selected
+// RAM layout travels with the boot (?ram=): the layout is
+// part of the machine, and emulator-vic20.html turns it
+// into the vice_xvic memory-expansion core option, whose
+// default (none, an unexpanded machine) cannot run a
+// program compiled for any expanded layout.
 function bootVic20Emulator(prgUrl, { idle = false } = {}) {
     emulatorSystem = "vic20";
     emulatorReady = false;
@@ -599,7 +627,35 @@ function bootVic20Emulator(prgUrl, { idle = false } = {}) {
                 ? "press Run and download the .prg for a desktop xvic"
                 : "download the .prg above and run it in a desktop xvic"));
     }, 20000);
-    els.emulator.src = "emulator-vic20.html?prg=" + encodeURIComponent(prgUrl);
+    els.emulator.src = "emulator-vic20.html?ram=" +
+        encodeURIComponent(els.vic20Ram.value) +
+        "&prg=" + encodeURIComponent(prgUrl);
+}
+
+// Amiga boot: reload the iframe with the PUAE page and the
+// .adf Blob URL, like the VCS cartridge boot. The firmware
+// is the AROS replacement built into the core, selected in
+// emulator-amiga.html; no Kickstart file is involved. The
+// idle boot passes no floppy: AROS shows its insert-disk
+// screen, which is also the honest proof the firmware runs.
+function bootAmigaEmulator(adfUrl, { idle = false } = {}) {
+    emulatorSystem = "amiga";
+    emulatorReady = false;
+    emulatorPrewarming = false;
+    classicLoadPending = false;
+    pendingProgram = null;
+    pendingProgramUrl = null;
+    emulatorStartedAt = performance.now();
+    clearEmulatorLoadTimer();
+    emulatorLoadTimer = setTimeout(() => {
+        emulatorLoadTimer = null;
+        els.emulatorStatus.hidden = true;
+        log("the in-browser PUAE core did not report a start; " +
+            (idle
+                ? "press Run and download the .adf for a desktop FS-UAE/WinUAE"
+                : "download the .adf above and boot it in a desktop FS-UAE/WinUAE"));
+    }, 30000);
+    els.emulator.src = "emulator-amiga.html?adf=" + encodeURIComponent(adfUrl);
 }
 
 // Swap the emulator iframe to the selected target's machine.
@@ -610,6 +666,12 @@ function bootVic20Emulator(prgUrl, { idle = false } = {}) {
 // switch always boots its own program, so no stale program
 // from the other machine can be fast-loaded or injected.
 function switchEmulator(next) {
+    if (next === "amiga") {
+        els.emulatorStatus.textContent = "Loading PUAE emulator (AROS)...";
+        els.emulatorStatus.hidden = false;
+        bootAmigaEmulator("", { idle: true });
+        return;
+    }
     if (next === "vic20") {
         els.emulatorStatus.textContent = "Loading xvic emulator...";
         els.emulatorStatus.hidden = false;
@@ -717,6 +779,14 @@ async function run() {
         }
         showDiagnostics(compiled.diagnostics);
         if (!compiled.ok) {
+            if (compiled.asm) {
+                els.asm.textContent = compiled.asm;
+                lastAsmUrl = setDownload(
+                    els.downloadAsm, lastAsmUrl,
+                    new Blob([compiled.asm], { type: "text/plain" }),
+                    downloadName("asm"),
+                );
+            }
             log(`compilation failed in ${compiled.ms.toFixed(0)} ms: ${compiled.message}`);
             if (/out of memory|memory/i.test(compiled.message || "")) {
                 log("the browser ran out of memory compiling this program" +
@@ -738,6 +808,33 @@ async function run() {
             new Blob([compiled.asm], { type: "text/plain" }),
             downloadName("asm"),
         );
+
+        if (runTarget === "amiga") {
+            // The worker already assembled the m68k output
+            // and wrapped the bootable ADF (the browser has
+            // no vasmm68k_mot); dasm is a 6502 assembler and
+            // never sees this target.
+            if (!compiled.adf || compiled.adf.length !== 901120) {
+                log("assembly produced no bootable .adf; " +
+                    "the .asm download above has the generated assembly");
+                return;
+            }
+            log(`assembled in ${compiled.assembleMs.toFixed(0)} ms ` +
+                `(${compiled.adf.length} bytes .adf)`);
+            lastProgramUrl = setDownload(
+                els.download, lastProgramUrl,
+                new Blob([compiled.adf], { type: "application/octet-stream" }),
+                downloadName("adf"),
+            );
+            logStatus("loading program into the emulator...");
+            els.emulatorStatus.textContent = "Loading program...";
+            els.emulatorStatus.hidden = false;
+            emulatorStartedAt = performance.now();
+            bootAmigaEmulator(lastProgramUrl);
+            log("booting the .adf in PUAE on the free AROS firmware " +
+                "(the .adf download boots in a desktop FS-UAE/WinUAE too)...");
+            return;
+        }
 
         logStatus("assembling with dasm...");
         const { result, ms, errorLines } = await assemble(compiled.asm, runTarget);
@@ -770,7 +867,8 @@ async function run() {
 
         if (runTarget === "vic20") {
             bootVic20Emulator(lastProgramUrl);
-            log(`loading the .prg into xvic (layout ${els.vic20Ram.value}; ` +
+            log(`loading the .prg into xvic (RAM layout ${els.vic20Ram.value}, ` +
+                "core memory expansion set to match; " +
                 "the .prg download works in a desktop xvic too)...");
             return;
         }
@@ -847,8 +945,8 @@ function loadEntry(entry, { announce = true } = {}) {
     currentEntry = entry;
     loadedSource = entry.source;
     setSource(entry.source);
-    setTarget(entry.target || "c64", { announce: false });
     if (entry.vic20Ram) els.vic20Ram.value = entry.vic20Ram;
+    setTarget(entry.target || "c64", { announce: false });
     els.zp.checked = entry.zpRegisters;
     els.current.textContent = `${entry.kind === "demo" ? "Demo" : "Example"}: ${entry.title}` +
         (entry.file ? ` (${entry.file})` : " (inline source)");

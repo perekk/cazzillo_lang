@@ -9,7 +9,7 @@
 //
 // Message in:  { files: {"/main.cazz": "...", "/lib/core.cazz": "..."},
 //                entry: "/main.cazz", zpRegisters: boolean,
-//                target: "c64" | "vcs" | "vic20",
+//                target: "c64" | "vcs" | "vic20" | "amiga",
 //                vic20Ram: layout name for vic20 }  (target defaults to "c64";
 //                the VCS backend only exists as zp-registers, so
 //                zpRegisters is forced on for it here as well as
@@ -17,6 +17,9 @@
 // Messages out: { type: "progress", progress } zero or more times,
 //               throttled, then exactly one result:
 //               { type: "result", ok: true, asm, diagnostics, ms }
+//               (the amiga target also carries adf: the bootable
+//               880K image, assembled here because the browser
+//               has no vasmm68k_mot -- see m68k-assembler.js)
 //            or { type: "result", ok: false, diagnostics, message, ms }
 //
 // Compilation runs at logLevel "quiet": the compiler's AST dumps,
@@ -26,10 +29,13 @@
 // the phase/progress stream below plus diagnostics as data.
 
 import { compileCazzillo, CazzilloCompileError } from "../../cazz.ts";
+import { wrapAmigaAdf } from "../../src/m68k.ts";
+import { assembleM68k } from "./m68k-assembler.js";
 
 self.onmessage = async (event) => {
     const { files, entry, zpRegisters } = event.data;
-    const target = event.data.target === "vcs" || event.data.target === "vic20" ? event.data.target : "c64";
+    const target = event.data.target === "vcs" || event.data.target === "vic20" ||
+        event.data.target === "amiga" ? event.data.target : "c64";
     const started = performance.now();
     // Progress arrives synchronously from inside the compilation;
     // forwarding every callback would flood the main thread with
@@ -73,11 +79,40 @@ self.onmessage = async (event) => {
         if (currentPhase) {
             phaseMs[currentPhase] = (phaseMs[currentPhase] || 0) + (performance.now() - phaseStartedAt);
         }
+        // Amiga: assemble the m68k output and wrap it into
+        // the bootable ADF here, in the worker, so the main
+        // thread only ever handles the finished image. An
+        // assembly failure (hand-written asm outside the
+        // assembler's subset) is a result error like a
+        // compile failure, with the .asm still attached.
+        let adf = null;
+        let assembleMs = null;
+        if (target === "amiga") {
+            const assembleStarted = performance.now();
+            try {
+                const { image } = assembleM68k(result.asm);
+                adf = wrapAmigaAdf(image);
+            } catch (e) {
+                self.postMessage({
+                    type: "result",
+                    ok: false,
+                    phaseMs,
+                    asm: result.asm,
+                    diagnostics: result.diagnostics,
+                    message: String(e && e.message ? e.message : e),
+                    ms: performance.now() - started,
+                });
+                return;
+            }
+            assembleMs = performance.now() - assembleStarted;
+        }
         self.postMessage({
             type: "result",
             ok: true,
             phaseMs,
             asm: result.asm,
+            adf,
+            assembleMs,
             diagnostics: result.diagnostics,
             ms: performance.now() - started,
         });

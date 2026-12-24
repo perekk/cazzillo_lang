@@ -25,6 +25,10 @@ export type CompileRequest = {
     source: string;
     target?: "c64" | "vcs" | "vic20" | "linux" | "freebsd" | "amiga" | "sim";
     vic20Ram?: "unexpanded" | "3k" | "8k" | "16k" | "32k";
+    // AmigaDOS command mode (compileCazzillo amigaDos):
+    // target "amiga" only, sectioned HUNK asm instead of
+    // the bare-metal image.
+    amigaDos?: boolean;
     zpRegisters?: boolean;
     noInline?: boolean;
     zpPool?: string[];
@@ -180,6 +184,8 @@ export class CompilePool {
                 entry: request.entry,
                 source: request.source,
                 target: request.target,
+                vic20Ram: request.vic20Ram,
+                amigaDos: request.amigaDos,
                 zpRegisters: request.zpRegisters,
                 noInline: request.noInline,
                 zpPool: request.zpPool,

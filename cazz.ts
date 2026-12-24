@@ -33,7 +33,7 @@ import {
     checkVcsSubset, compileLiteral, emitters6502, optimizeAsm, scanCalledLabels,
 } from "./src/backend6502.ts";
 import { compileLiteralX86, emittersX86, gasComments } from "./src/x86.ts";
-import { compileLiteralM68k, emittersM68k, wrapAmigaAdf } from "./src/m68k.ts";
+import { compileLiteralM68k, emittersM68k, parseAmigaHunk, wrapAmigaAdf, wrapAmigaDosAdf } from "./src/m68k.ts";
 import {
     allocateHotVariables, analyzeAllocation, analyzeZpByteRanges, analyzeZpStaticArrays,
     compileBlockZpCmpSwap, compileCallStatementZpRegister, compileChangeZpRegister,
@@ -520,6 +520,7 @@ function usage() {
     console.log("        [--zp-pool=START-END] zero-page hot slot pool interval, repeatable; declared intervals are the complete pool");
     console.log("        [--zp-pool-param=START-END] pool interval preferred for function parameter slots, repeatable");
     console.log("        [--vic20-ram=unexpanded|3k|8k|16k|32k] VIC-20 RAM expansion layout (default 16k)");
+    console.log("        [--amiga-dos] AmigaDOS Shell command: relocatable HUNK executable instead of the bare-metal ADF (amiga target only; run boots it from a DOS ADF)");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
@@ -578,6 +579,7 @@ async function main() {
     const zpPoolSpecs: string[] = [];
     const zpPoolParamSpecs: string[] = [];
     let zpRegistersChoice: boolean | undefined;
+    let amigaDosChoice = false;
     for (const option of Deno.args.slice(optionStart)) {
         if (option === "--zp-registers") {
             zpRegistersChoice = true;
@@ -597,6 +599,8 @@ async function main() {
                 exit();
             }
             S.vic20Ram = ram as Vic20Ram;
+        } else if (option === "--amiga-dos") {
+            amigaDosChoice = true;
         } else if (option === "--alloc-report") {
             S.allocReportEnabled = true;
         } else if (option === "--zp-fallback-report") {
@@ -606,7 +610,7 @@ async function main() {
         } else if (option === "--verbose") {
             S.compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
@@ -625,6 +629,12 @@ async function main() {
         usage();
         exit();
     }
+    if (amigaDosChoice && S.compileTarget !== "amiga") {
+        console.error("ERROR: '--amiga-dos' is an amiga option: it makes the amiga target emit an AmigaDOS HUNK command instead of the bare-metal ADF");
+        usage();
+        exit();
+    }
+    S.amigaDos = amigaDosChoice;
     try {
         configureZpPool(zpPoolSpecs, zpPoolParamSpecs);
     } catch (e) {
@@ -750,19 +760,65 @@ async function main() {
             console.error("ERROR: VASM is not set; source ~/workspace/cazzillo-amiga-env/setup.sh first (vasm and FS-UAE live in that cache)");
             exit();
         }
-        await executeShellCommand(vasm,
-            ["-Fbin", "-m68000", "-o", basename + ".bin", basename + ".asm"]);
-        const image = await Deno.readFile(basename + ".bin");
-        await Deno.writeFile(basename + ".adf", wrapAmigaAdf(image));
-        if (S.compilerLogLevel !== "quiet") {
-            console.log(`ADF: ${basename}.adf (${image.length} byte image)`);
+        // The DOS mode assembles the same source to a
+        // relocatable HUNK executable (the command file
+        // itself, no extension, as AmigaDOS commands
+        // are named) and validates its structure; the
+        // bare-metal mode keeps the raw image + ADF.
+        // Run boots either ADF: the DOS one carries the
+        // command in C: and a startup-sequence that
+        // runs it and echoes its return code.
+        let adfSuffix = ".adf";
+        if (S.amigaDos) {
+            await executeShellCommand(vasm,
+                ["-Fhunkexe", "-kick1hunks", "-nosym", "-m68000",
+                    "-o", basename, basename + ".asm"]);
+            const executable = await Deno.readFile(basename);
+            const hunks = parseAmigaHunk(executable);
+            const relocations = hunks.reduce(
+                (sum, hunk) => sum + hunk.relocations.reduce(
+                    (inner, group) => inner + group.offsets.length, 0),
+                0);
+            if (S.compilerLogLevel !== "quiet") {
+                console.log(
+                    `HUNK: ${basename} (${executable.length} bytes, ` +
+                    hunks.map(hunk => `${hunk.type} ${hunk.size}`).join(", ") +
+                    `, ${relocations} RELOC32)`);
+            }
+            if (action === "run") {
+                const commandName = basename.split("/").pop() ?? basename;
+                if (commandName.length > 30) {
+                    console.error(
+                        `ERROR: '${commandName}' is past the 30-char AmigaDOS name limit; rename the source to run it from the DOS ADF`);
+                    exit();
+                }
+                const startup = new TextEncoder().encode(
+                    `${commandName}\necho "RC=$RC"\n`);
+                await Deno.writeFile(basename + "-dos.adf",
+                    wrapAmigaDosAdf([
+                        { path: `C/${commandName}`, data: executable },
+                        { path: "S/startup-sequence", data: startup },
+                    ]));
+                adfSuffix = "-dos.adf";
+                if (S.compilerLogLevel !== "quiet") {
+                    console.log(`DOS ADF: ${basename}-dos.adf (C/${commandName} + startup-sequence)`);
+                }
+            }
+        } else {
+            await executeShellCommand(vasm,
+                ["-Fbin", "-m68000", "-o", basename + ".bin", basename + ".asm"]);
+            const image = await Deno.readFile(basename + ".bin");
+            await Deno.writeFile(basename + ".adf", wrapAmigaAdf(image));
+            if (S.compilerLogLevel !== "quiet") {
+                console.log(`ADF: ${basename}.adf (${image.length} byte image)`);
+            }
         }
 
         if (action === "run") {
             const fsUae = Deno.env.get("FS_UAE");
             const adfPath = basename.startsWith("/")
-                ? basename + ".adf"
-                : Deno.cwd() + "/" + basename + ".adf";
+                ? basename + adfSuffix
+                : Deno.cwd() + "/" + basename + adfSuffix;
             if (fsUae === undefined || fsUae === "") {
                 console.log(`FS_UAE is not set; boot ${adfPath} with:`);
                 console.log("  . ~/workspace/cazzillo-amiga-env/setup.sh");
@@ -826,6 +882,11 @@ export interface CompileCazzilloOptions {
     // VIC-20 RAM expansion layout (the CLI --vic20-ram flag);
     // default "16k". Unknown names throw.
     vic20Ram?: Vic20Ram;
+    // AmigaDOS command mode (the CLI --amiga-dos flag):
+    // target "amiga" emits sectioned source for a
+    // relocatable HUNK executable instead of the
+    // bare-metal image. Other targets throw.
+    amigaDos?: boolean;
     zpPoolParam?: string[];
     // Allocation analysis (the CLI --alloc-report flag): the
     // report lines come back in the result instead of being
@@ -876,6 +937,11 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     }
     S.vic20Ram = options.vic20Ram !== undefined && options.vic20Ram in VIC20_LAYOUTS
         ? options.vic20Ram : "16k";
+    if (options.amigaDos && target !== "amiga") {
+        throw new Error(
+            "amigaDos is an amiga option: it makes the amiga target emit an AmigaDOS HUNK command instead of the bare-metal ADF");
+    }
+    S.amigaDos = options.amigaDos ?? false;
     S.zpNoInline = options.noInline ?? false;
     S.allocReportEnabled = options.allocReport ?? false;
     S.zpFallbackReportEnabled = options.zpFallbackReport ?? false;

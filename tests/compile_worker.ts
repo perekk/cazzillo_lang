@@ -14,8 +14,8 @@
 // Protocol: the pool sends { type: "init", files } once with
 // the lib/*.cazz sources for the virtual filesystem, then one
 // { type: "compile", id, entry, source, target?, zpRegisters?,
-// vic20Ram?, noInline?, zpPool?, zpPoolParam?, allocReport?,
-// zpFallbackReport? } per compilation. Replies are
+// vic20Ram?, amigaDos?, noInline?, zpPool?, zpPoolParam?,
+// allocReport?, zpFallbackReport? } per compilation. Replies are
 // { type: "ready" } and { type: "result", id, ok, asm?,
 // allocReport?, zpFallbackReport?, diagnostics?, error? };
 // compile errors travel as diagnostics data, never as a stack
@@ -39,6 +39,7 @@ self.onmessage = async (event: MessageEvent) => {
             entry: msg.entry,
             target: msg.target,
             vic20Ram: msg.vic20Ram,
+            amigaDos: msg.amigaDos,
             zpRegisters: msg.zpRegisters,
             noInline: msg.noInline,
             zpPool: msg.zpPool,

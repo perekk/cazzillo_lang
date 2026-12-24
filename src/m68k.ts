@@ -194,6 +194,52 @@
 // lib/amiga.cazz words on the CIA-A time-of-day clock
 // (see that file for the declared resolution).
 //
+// AmigaDOS command mode (--amiga-dos, S.amigaDos,
+// approved 2026-12-24): the same code generation
+// emits a relocatable HUNK executable for the Shell
+// instead of the bare-metal ADF image. The source
+// carries three vasm sections (CODE, DATA, BSS) and
+// vasm -Fhunkexe -kick1hunks turns every absolute
+// label reference (globals, string literals, rom
+// tables, print descriptors) into RELOC32 entries,
+// so the command is position-independent wherever
+// AmigaOS LoadSeg places it; calls and branches stay
+// PC-relative inside CODE. Entry is the CLI contract:
+// a0 = argument line, d0 = its length (usually with
+// a trailing LF, not NUL-terminated); a Workbench
+// launch (pr_CLI = 0) is recognised, its startup
+// message waited for and replied to at exit, and the
+// argument line is empty. Startup saves the caller's
+// d2-d7/a2-a6, zeroes the BSS, opens dos.library,
+// allocates the arena (256K, falling back to 128K
+// then 64K, MEMF_PUBLIC, freed at exit; the arena
+// trap is the same clear failure past its end) and
+// a private 64K stack (the Shell stack is often
+// 4-8K, too small for print recursion), and sets
+// a6 = ExecBase: that is the DOS-mode naked/inline
+// contract, replacing the bare-metal a6 = $DFF000.
+// Generated code still never touches a6; the runtime
+// and lib/amiga-dos.cazz switch a6 to the DOSBase
+// global (__cazz_dosbase) for dos.library calls and
+// restore ExecBase after. Print/prin/nl/emit write
+// through dos.library Write to Output() -- the
+// Shell console, or wherever the user redirected it
+// -- with no bitmap screen and no font. Program end
+// returns the exit code in d0 (RETURN_OK 0 by
+// default, lib words set it; RETURN_WARN 5,
+// RETURN_ERROR 10, RETURN_FAIL 20); error, bounds
+// and arena traps print their message and exit
+// RETURN_FAIL instead of painting the screen red.
+// The two modes refuse each other's forms by name:
+// bare-metal hardware asm ($DFF/$BFE/$BFD absolute
+// access, the screen-ready flag, naked words from
+// lib/amiga.cazz) is a compile error in DOS mode,
+// and DOS forms (the __cazz_dos* runtime labels,
+// naked words from lib/amiga-dos.cazz) are a compile
+// error in bare-metal mode. poke/peek stay plain
+// memory access in both modes: what a DOS command
+// pokes is its own responsibility, as in C.
+//
 // Coverage is incremental and refusal is explicit:
 // stage 1 is straight-line code (literals, arithmetic,
 // comparisons, casts, print/prin/nl/emit of scalars
@@ -358,7 +404,15 @@ const usedRuntime = new Set<
 // Reset by the prog prelude.
 const romTables: { label: string, bytes: number[] }[] = [];
 
-// Whether the text-screen runtime (font, putc, write)
+// AmigaDOS command mode (see the header): the same
+// emitters, a different startup, print sink, trap
+// exit and section layout.
+function dosMode(): boolean {
+    return S.amigaDos;
+}
+
+// Whether the text runtime (putc/write: the bitmap
+// screen bare-metal, dos.library Write in DOS mode)
 // is needed: printing, or a trap that must show its
 // message (allocation, bounds, error).
 function screenNeeded(): boolean {
@@ -907,6 +961,7 @@ function progPreludeAsm(token: Token, _target: Target): Assembly {
     romTables.length = 0;
     prepareLayouts(token);
     frameStack.push(progFrame);
+    if (dosMode()) return dosProgPreludeAsm();
 
     return [
         "; Cazzillo Amiga A500 bare metal (docs/amiga-plan.md)",
@@ -950,12 +1005,127 @@ function progPreludeAsm(token: Token, _target: Target): Assembly {
     ];
 }
 
+
+// AmigaDOS startup (see the header for the contract):
+// save the caller's registers, zero the BSS, take the
+// CLI argument line (or the Workbench message), open
+// dos.library, allocate arena and stack, a6 =
+// ExecBase, program frame. Every failure is a clear
+// exit RETURN_FAIL, with a message when dos.library
+// is there to print it.
+function dosProgPreludeAsm(): Assembly {
+    const arenaTries = [262144, 131072, 65536];
+    const arenaAsm: Assembly = [];
+    arenaTries.forEach((size, index) => {
+        arenaAsm.push(
+            `\tmove.l #${size},d7\t; arena size tried`,
+            "\tmove.l d7,d0",
+            "\tmoveq #1,d1\t; MEMF_PUBLIC",
+            "\tjsr -198(a6)\t; AllocMem",
+            "\ttst.l d0",
+            index + 1 < arenaTries.length
+                ? "\tbne.s __cazz_dos_arena_got"
+                : "\tbeq __cazz_dos_arena_fail",
+        );
+    });
+
+    return [
+        "; Cazzillo AmigaDOS command: HUNK executable,",
+        "; position-independent (RELOC32), Shell entry",
+        "; a0 = argument line, d0 = length. Assemble:",
+        "; vasm -Fhunkexe -kick1hunks -nosym -m68000",
+        "\tsection __cazz_code,CODE",
+        "__cazz_start:",
+        "\tmovem.l d2-d7/a2-a6,-(sp)\t; caller's registers",
+        "\tmove.l d0,d7\t; argument line length",
+        "\tmovea.l a0,a4\t; argument line",
+        "",
+        "\t; zero the BSS (globals and runtime state);",
+        "\t; LoadSeg zeroes it too, this keeps a resident",
+        "\t; re-run honest",
+        "\tlea __cazz_bss_start,a0",
+        "\tlea __cazz_bss_end,a1",
+        "\tbra.s __cazz_dos_bss_check",
+        "__cazz_dos_bss_loop:",
+        "\tclr.l (a0)+",
+        "__cazz_dos_bss_check:",
+        "\tcmpa.l a1,a0",
+        "\tblo.s __cazz_dos_bss_loop",
+        "",
+        "\tmove.l sp,__cazz_dos_sp\t; exit restores this sp",
+        "\tmove.l d7,__cazz_argline_len",
+        "\tmove.l a4,__cazz_argline",
+        "\tmovea.l $4.w,a6\t; ExecBase",
+        "\tmove.l a6,__cazz_execbase",
+        "",
+        "\t; Workbench launch? pr_CLI (172) is 0 there:",
+        "\t; wait for the startup message, reply at exit,",
+        "\t; argument line empty",
+        "\tsuba.l a1,a1",
+        "\tjsr -294(a6)\t; FindTask(NULL)",
+        "\tmovea.l d0,a4\t; our Process",
+        "\ttst.l 172(a4)\t; pr_CLI",
+        "\tbne.s __cazz_dos_cli",
+        "\tlea 92(a4),a0\t; pr_MsgPort",
+        "\tjsr -384(a6)\t; WaitPort",
+        "\tlea 92(a4),a0",
+        "\tjsr -372(a6)\t; GetMsg",
+        "\tmove.l d0,__cazz_wbmsg",
+        "\tclr.l __cazz_argline_len",
+        "\tlea __cazz_dos_empty,a0",
+        "\tmove.l a0,__cazz_argline",
+        "__cazz_dos_cli:",
+        "",
+        "\tlea __cazz_dos_name,a1",
+        "\tmoveq #0,d0\t; any version: 1.x calls only",
+        "\tjsr -552(a6)\t; OpenLibrary",
+        "\tmove.l d0,__cazz_dosbase",
+        "\ttst.l d0",
+        "\tbeq __cazz_dos_no_dos",
+        "",
+        "\t; arena: bump allocation, never freed during",
+        "\t; the run, freed whole at exit; 256K falling",
+        "\t; back to 128K then 64K on a small machine",
+        ...arenaAsm,
+        "__cazz_dos_arena_got:",
+        "\tmove.l d0,__cazz_arena_base",
+        "\tmove.l d0,__cazz_arena_top",
+        "\tmove.l d7,__cazz_arena_size",
+        "\tadd.l d7,d0",
+        "\tmove.l d0,__cazz_arena_end",
+        "",
+        "\t; private 64K stack: the Shell stack is often",
+        "\t; 4-8K, too small for print recursion; if the",
+        "\t; allocation fails the Shell stack is used",
+        "\tmove.l #65536,d0",
+        "\tmoveq #1,d1\t; MEMF_PUBLIC",
+        "\tjsr -198(a6)\t; AllocMem",
+        "\ttst.l d0",
+        "\tbeq.s __cazz_dos_stack_done",
+        "\tmove.l d0,__cazz_stack_base",
+        "\tmove.l #65536,__cazz_stack_size",
+        "\tmovea.l d0,a0",
+        "\tlea 65536(a0),sp\t; stack top",
+        "__cazz_dos_stack_done:",
+        "",
+        "\tmovea.l __cazz_execbase,a6\t; a6 = ExecBase here",
+        `\tlink a5,#-${progFrame.size}\t; program frame`,
+        "\tmove.l a5,-4(a5)\t; static link: itself",
+        "",
+        "\t; user program",
+    ];
+}
+
 // Runtime routines, emitted only when used. All of
 // them preserve the callee-saved registers (d4-d7,
 // a2-a3, a5, a6) and clobber only d0-d3/a0-a1, the
 // caller-saved set of the convention.
 function runtimeAsm(): Assembly {
     const lines: Assembly = [];
+
+    if (dosMode()) {
+        lines.push(...dosRuntimeAsm());
+    }
 
     if (usedRuntime.has("mul")) {
         lines.push(
@@ -1014,14 +1184,19 @@ function runtimeAsm(): Assembly {
         );
     }
 
-    if (usedRuntime.has("alloc") || usedRuntime.has("join")
+    // In DOS mode the allocator is always there: the
+    // dos.library name copy (__cazz_dos_cstr) builds
+    // on it whether the program allocates or not.
+    if (dosMode() || usedRuntime.has("alloc") || usedRuntime.has("join")
         || usedRuntime.has("num2str") || usedRuntime.has("bool2str")) {
         lines.push(
             "",
             "\t; __cazz_alloc: d0 = byte count, returns the",
             "\t; arena bump pointer in d0 and advances it,",
             "\t; zero-filled. Sizes round up to 4, minimum",
-            "\t; 4. Past the $70000 ceiling is the arena",
+            dosMode()
+                ? "\t; 4. Past the allocated arena end is the"
+                : "\t; 4. Past the $70000 ceiling is the arena",
             "\t; trap, never a wrap. Preserves d1 and d3.",
             "__cazz_alloc:",
             "\taddq.l #3,d0",
@@ -1033,7 +1208,9 @@ function runtimeAsm(): Assembly {
             "__cazz_alloc_size_ok:",
             "\tmovea.l __cazz_arena_top,a0",
             "\tlea (a0,d0.l),a1",
-            "\tcmpa.l #$70000,a1",
+            dosMode()
+                ? "\tcmpa.l __cazz_arena_end,a1"
+                : "\tcmpa.l #$70000,a1",
             "\tbhi __cazz_arena_fail",
             "\tmove.l a1,__cazz_arena_top",
             "\tmove.l d0,d2",
@@ -1155,15 +1332,20 @@ function runtimeAsm(): Assembly {
         );
     }
 
-    if (usedRuntime.has("alloc") || usedRuntime.has("join")
+    if (dosMode() || usedRuntime.has("alloc") || usedRuntime.has("join")
         || usedRuntime.has("num2str") || usedRuntime.has("bool2str")
         || usedRuntime.has("trap")) {
         lines.push(
             "",
-            "\t; Failure traps: message on the text screen",
-            "\t; (initialising it if a display takeover or",
-            "\t; no print left it down), red background,",
-            "\t; halt. Never silent corruption.",
+            ...(dosMode() ? [
+                "\t; Failure traps: message on the DOS console,",
+                "\t; exit RETURN_FAIL. Never silent corruption.",
+            ] : [
+                "\t; Failure traps: message on the text screen",
+                "\t; (initialising it if a display takeover or",
+                "\t; no print left it down), red background,",
+                "\t; halt. Never silent corruption.",
+            ]),
             "__cazz_arena_fail:",
             `\tlea __cazz_arena_msg,a0`,
             `\tmove.l #${"CAZZILLO: ARENA EXHAUSTED".length},d0`,
@@ -1174,19 +1356,164 @@ function runtimeAsm(): Assembly {
             "__cazz_trap:",
             "\tjsr __cazz_write",
             "\tjsr __cazz_print_lf",
-            "__cazz_error_halt:",
-            "\tmove.w #$0f00,$1280a\t; runtime Copper COLOR00",
-            "\tmove.w #$0f00,$180(a6)\t; COLOR00 red",
-            "__cazz_trap_halt:",
-            "\tbra.s __cazz_trap_halt",
+            ...(dosMode() ? [
+                "__cazz_error_halt:",
+                "\tmoveq #20,d0\t; RETURN_FAIL",
+                "\tjmp __cazz_exit",
+            ] : [
+                "__cazz_error_halt:",
+                "\tmove.w #$0f00,$1280a\t; runtime Copper COLOR00",
+                "\tmove.w #$0f00,$180(a6)\t; COLOR00 red",
+                "__cazz_trap_halt:",
+                "\tbra.s __cazz_trap_halt",
+            ]),
         );
     }
 
-    if (screenNeeded()) {
+    // The DOS text sink is always emitted: startup
+    // failures and traps print through it even when
+    // the program itself never prints.
+    if (dosMode()) {
+        lines.push(...dosTextRuntimeAsm());
+    } else if (screenNeeded()) {
         lines.push(...printRuntimeAsm());
     }
 
     return lines;
+}
+
+
+// AmigaDOS runtime helpers, always emitted in DOS
+// mode: the exit path every ending goes through
+// (program end, dos-exit, traps, startup failures)
+// and the C-string copy the dos.library file words
+// of lib/amiga-dos.cazz build their names with.
+function dosRuntimeAsm(): Assembly {
+    return [
+        "",
+        "\t; __cazz_exit: d0 = return code (RETURN_OK 0,",
+        "\t; WARN 5, ERROR 10, FAIL 20). Terminal: restores",
+        "\t; the Shell stack, frees arena and stack, closes",
+        "\t; dos.library, replies the Workbench message,",
+        "\t; restores the caller's registers, returns d0.",
+        "__cazz_exit:",
+        "\tmove.l d0,__cazz_exit_code",
+        "\tmovea.l __cazz_dos_sp,sp\t; the Shell stack",
+        "\tmovea.l $4.w,a6\t; ExecBase",
+        "\tmovea.l __cazz_arena_base,a1",
+        "\tcmpa.l #0,a1",
+        "\tbeq.s __cazz_exit_no_arena",
+        "\tmove.l __cazz_arena_size,d0",
+        "\tjsr -210(a6)\t; FreeMem",
+        "__cazz_exit_no_arena:",
+        "\tmovea.l __cazz_stack_base,a1",
+        "\tcmpa.l #0,a1",
+        "\tbeq.s __cazz_exit_no_stack",
+        "\tmove.l __cazz_stack_size,d0",
+        "\tjsr -210(a6)\t; FreeMem",
+        "__cazz_exit_no_stack:",
+        "\tmovea.l __cazz_dosbase,a1",
+        "\tcmpa.l #0,a1",
+        "\tbeq.s __cazz_exit_no_dos",
+        "\tjsr -414(a6)\t; CloseLibrary",
+        "__cazz_exit_no_dos:",
+        "\tmovea.l __cazz_wbmsg,a1",
+        "\tcmpa.l #0,a1",
+        "\tbeq.s __cazz_exit_no_wb",
+        "\tjsr -378(a6)\t; ReplyMsg",
+        "__cazz_exit_no_wb:",
+        "\tmovem.l (sp)+,d2-d7/a2-a6\t; caller's registers",
+        "\tmove.l __cazz_exit_code,d0",
+        "\trts",
+        "",
+        "\t; Startup failures land here (dos.library or",
+        "\t; arena missing): RETURN_FAIL, message when",
+        "\t; dos.library is open to print it.",
+        "__cazz_dos_no_dos:",
+        "\tmoveq #20,d0\t; RETURN_FAIL",
+        "\tjmp __cazz_exit",
+        "__cazz_dos_arena_fail:",
+        "\tlea __cazz_dos_arena_msg,a0",
+        `\tmove.l #${"CAZZILLO: NO MEMORY FOR ARENA".length},d0`,
+        "\tjsr __cazz_write",
+        "\tjsr __cazz_print_lf",
+        "\tmoveq #20,d0\t; RETURN_FAIL",
+        "\tjmp __cazz_exit",
+        "",
+        "\t; __cazz_dos_cstr: a0 = address, d0 = length;",
+        "\t; returns an arena copy NUL-terminated in d0,",
+        "\t; the shape dos.library names want. Preserves",
+        "\t; d1, d3-d7, a2-a3, a5, a6.",
+        "__cazz_dos_cstr:",
+        "\tmovem.l d4/a2,-(sp)",
+        "\tmovea.l a0,a2",
+        "\tmove.l d0,d4",
+        "\taddq.l #1,d0\t; room for the NUL",
+        "\tjsr __cazz_alloc",
+        "\tmovea.l d0,a0\t; destination",
+        "\tmovea.l a2,a1\t; source",
+        "\tmove.l d4,d0\t; length",
+        "\tjsr __cazz_memcpy",
+        "\tclr.b (a0,d4.l)\t; the NUL",
+        "\tmove.l a0,d0",
+        "\tmovem.l (sp)+,d4/a2",
+        "\trts",
+    ];
+}
+
+// The DOS text sink: the same __cazz_write /
+// __cazz_putc / __cazz_print_lf / __cazz_emit labels
+// the print runtime and traps call bare-metal, over
+// dos.library Write to Output() instead of the
+// bitmap screen. Output() is asked every time, so
+// Shell redirection is honoured. With no dos.library
+// (startup failure) writes are dropped, never a
+// crash. Preserves d4-d7, a2-a3, a5 and a6
+// (ExecBase); clobbers d0-d3, a0-a1.
+function dosTextRuntimeAsm(): Assembly {
+    return [
+        "",
+        "\t; __cazz_write: a0 = address, d0 = length,",
+        "\t; to Output() through dos.library Write.",
+        "__cazz_write:",
+        "\tmovem.l d4/a2/a6,-(sp)",
+        "\tmovea.l a0,a2",
+        "\tmove.l d0,d4",
+        "\ttst.l d4",
+        "\tbeq.s __cazz_write_done",
+        "\tmovea.l __cazz_dosbase,a6",
+        "\tcmpa.l #0,a6",
+        "\tbeq.s __cazz_write_done",
+        "\tjsr -60(a6)\t; Output",
+        "\ttst.l d0",
+        "\tbeq.s __cazz_write_done",
+        "\tmove.l d0,d1\t; file handle",
+        "\tmove.l a2,d2\t; buffer",
+        "\tmove.l d4,d3\t; length",
+        "\tjsr -48(a6)\t; Write",
+        "__cazz_write_done:",
+        "\tmovem.l (sp)+,d4/a2/a6",
+        "\trts",
+        "",
+        "\t; __cazz_putc: d0 = character byte, written",
+        "\t; as a one-byte Write from the stack.",
+        "__cazz_putc:",
+        "\tsubq.l #4,sp",
+        "\tmove.b d0,(sp)",
+        "\tlea (sp),a0",
+        "\tmoveq #1,d0",
+        "\tjsr __cazz_write",
+        "\tlea 4(sp),sp",
+        "\trts",
+        "",
+        "\t; __cazz_print_lf / __cazz_emit: newline, and",
+        "\t; the low byte of d0, through __cazz_putc.",
+        "__cazz_print_lf:",
+        "\tmoveq #10,d0",
+        "\tbra __cazz_putc",
+        "__cazz_emit:",
+        "\tbra __cazz_putc",
+    ];
 }
 
 // The text-screen runtime: lazy screen setup, one
@@ -1706,19 +2033,47 @@ function indentAsmLines(lines: string[]): string[] {
 }
 
 function checkAsmInterpolation(token: Token, lines: string[], where: string): void {
+    // The two Amiga modes refuse each other's asm
+    // forms by name (see the header): bare-metal
+    // hardware access under AmigaOS would trash the
+    // system display, and DOS runtime labels do not
+    // exist in the bare-metal image.
+    for (const line of lines) {
+        const code = line.split(";")[0];
+        if (dosMode()) {
+            const hardware = code.match(
+                /\$0*(?:dff|bfe|bfd)[0-9a-f]*/i)
+                ?? code.match(/__cazz_(?:screen_ready|screen_init|font)\b/);
+            if (hardware !== null) {
+                logError(token.loc,
+                    `${where}: '${hardware[0]}' is bare-metal Amiga hardware access, not available in --amiga-dos mode: the command runs under AmigaOS, use lib/amiga-dos.cazz (lib/amiga.cazz is the bare-metal library)`);
+                exit();
+            }
+        } else {
+            const dosForm = code.match(
+                /__cazz_(?:dos|execbase|argline|exit)\w*|dos\.library/i);
+            if (dosForm !== null) {
+                logError(token.loc,
+                    `${where}: '${dosForm[0]}' is an AmigaDOS form, not available in the bare-metal image: compile with --amiga-dos for a Shell command (lib/amiga-dos.cazz)`);
+                exit();
+            }
+        }
+    }
+
     // 6502 and x86 mnemonics with no m68k namesake: an
     // asm body written for the C64/VCS or for x86 (a
     // lib/c64.cazz or lib/linux.cazz macro) refuses
     // here by name instead of reaching vasm as garbage.
-    // Shared mnemonics (jmp, cmp, lea, nop) are not
+    // Shared mnemonics (jmp, cmp, lea, nop, and the
+    // conditional branches beq/bne/bcc/bcs/bmi/bpl/
+    // bvc/bvs, which are m68k branches too) are not
     // listed; x86 register names are refused too.
     const foreign = new Set([
         "lda", "ldx", "ldy", "sta", "stx", "sty", "rti", "brk",
         "pha", "pla", "php", "plp", "tax", "tay", "txa", "tya",
         "tsx", "txs", "inx", "iny", "dex", "dey", "adc", "sbc",
         "ora", "asl", "lsr", "rol", "ror", "clc", "sec", "cld",
-        "sed", "cli", "sei", "clv", "beq", "bne", "bcc", "bcs",
-        "bmi", "bpl", "bvc", "bvs", "bit",
+        "sed", "cli", "sei", "clv", "bit",
         "mov", "push", "pop", "call", "ret", "syscall", "xor",
         "imul", "idiv", "shl", "shr", "test", "je", "jne", "ja",
         "jb", "jae", "jbe", "inc", "dec",
@@ -1820,6 +2175,20 @@ function nakedBodiesAsm(prog: Token): Assembly {
             exit();
         }
         const asmToken = child.childs[0].childs.find(c => c.type === "asm")!;
+        // The libraries are mode-specific: a live naked
+        // word from the other mode's library is refused
+        // by name, whichever registers it touches.
+        const origin = child.loc.filename;
+        if (dosMode() && /(^|\/)lib\/amiga\.cazz$/.test(origin)) {
+            logError(child.loc,
+                `naked function '${child.txt}' comes from lib/amiga.cazz, the bare-metal library: in --amiga-dos mode use lib/amiga-dos.cazz`);
+            exit();
+        }
+        if (!dosMode() && /(^|\/)lib\/amiga-dos\.cazz$/.test(origin)) {
+            logError(child.loc,
+                `naked function '${child.txt}' comes from lib/amiga-dos.cazz: compile with --amiga-dos for a Shell command, the bare-metal image has no AmigaOS`);
+            exit();
+        }
         checkAsmInterpolation(asmToken, lines, `naked function '${child.txt}'`);
 
         const codeLines = lines.filter(line =>
@@ -1848,6 +2217,114 @@ function nakedBodiesAsm(prog: Token): Assembly {
     return ret;
 }
 
+
+// AmigaDOS epilogue: return the exit code through
+// __cazz_exit, the runtime and naked bodies in CODE,
+// then DATA (dos.library name, print constants, trap
+// messages, rom tables, print descriptors, string
+// literals -- every label reference among them a
+// RELOC32) and BSS (globals and runtime state, zeroed
+// by startup). No font, no screen, no halt loop.
+function dosProgEmitAsm(token: Token): Assembly {
+    const globals: Assembly = [];
+    for (const [def, label] of globalLabels) {
+        globals.push(
+            `${label}:\t; global '${def.token.txt}'`,
+            `\tds.l ${longwordCount(def.out)}`,
+        );
+    }
+    const bytes = (text: string) =>
+        [...text].map(c => c.charCodeAt(0)).join(",");
+
+    return [
+        "",
+        "\t; program end: the exit code lib/amiga-dos",
+        "\t; words set (RETURN_OK 0 by default)",
+        "\tunlk a5",
+        "\tmove.l __cazz_exit_code,d0",
+        "\tjmp __cazz_exit",
+        ...runtimeAsm(),
+        ...(usedRuntime.has("print") ? printValueRuntimeAsm() : []),
+        ...nakedBodiesAsm(token),
+        "",
+        "\tsection __cazz_data,DATA",
+        "\tcnop 0,4",
+        "__cazz_dos_name:",
+        `\tdc.b ${bytes("dos.library")},0`,
+        "__cazz_dos_empty:",
+        "\tdc.b 0\t; the empty argument line",
+        "__cazz_dos_arena_msg:",
+        `\tdc.b ${bytes("CAZZILLO: NO MEMORY FOR ARENA")}`,
+        ...(usedRuntime.has("print") ? [
+            "",
+            "__cazz_lf:",
+            "\tdc.b 10",
+            "__cazz_lflf:",
+            "\tdc.b 10,10",
+            "__cazz_lbracket:",
+            "\tdc.b 91\t; [",
+            "__cazz_rbracket:",
+            "\tdc.b 93\t; ]",
+            "__cazz_space:",
+            "\tdc.b 32",
+            "__cazz_colon_space:",
+            "\tdc.b 58,32",
+            "__cazz_colon_lf:",
+            "\tdc.b 58,10",
+        ] : []),
+        "",
+        "__cazz_arena_msg:",
+        `\tdc.b ${bytes("CAZZILLO: ARENA EXHAUSTED")}`,
+        "__cazz_bounds_msg:",
+        `\tdc.b ${bytes("CAZZILLO: CHANGE INDEX OUT OF RANGE")}`,
+        ...romTables.flatMap(table => [
+            "",
+            "\tcnop 0,4",
+            `${table.label}:\t; rom-array, one longword per element`,
+            ...table.bytes.map(byte => `\tdc.l ${byte}`),
+        ]),
+        "",
+        ...S.printDescriptors.flatMap(d => d.lines),
+        ...stringTableAsm(),
+        "",
+        "\tsection __cazz_bss,BSS",
+        "\tcnop 0,4",
+        "__cazz_bss_start:",
+        ...globals,
+        "__cazz_arena_top:",
+        "\tds.l 1",
+        "__cazz_arena_base:",
+        "\tds.l 1",
+        "__cazz_arena_size:",
+        "\tds.l 1",
+        "__cazz_arena_end:",
+        "\tds.l 1",
+        "__cazz_stack_base:",
+        "\tds.l 1",
+        "__cazz_stack_size:",
+        "\tds.l 1",
+        "__cazz_dos_sp:",
+        "\tds.l 1",
+        "__cazz_execbase:",
+        "\tds.l 1",
+        "__cazz_dosbase:",
+        "\tds.l 1",
+        "__cazz_wbmsg:",
+        "\tds.l 1",
+        "__cazz_argline:",
+        "\tds.l 1",
+        "__cazz_argline_len:",
+        "\tds.l 1",
+        "__cazz_exit_code:",
+        "\tds.l 1",
+        "__cazz_dos_ioerr:",
+        "\tds.l 1",
+        "__cazz_bss_end:",
+        "\tcnop 0,4",
+        "__cazz_image_end:",
+    ];
+}
+
 // Program epilogue: exit-by-halt (dark green
 // background), the runtime routines the program used,
 // read-only data (font, print descriptors in vasm
@@ -1856,6 +2333,7 @@ function nakedBodiesAsm(prog: Token): Assembly {
 // loader brings zeros and startup zeroes again --
 // declared, the image stays one raw binary).
 function progEmitAsm(token: Token): Assembly {
+    if (dosMode()) return dosProgEmitAsm(token);
     const globals: Assembly = [];
     for (const [def, label] of globalLabels) {
         globals.push(
@@ -2417,7 +2895,7 @@ function arrayEmitter(): M68kEmitter {
             const shift = size === 8 ? 3 : 2;
             usedRuntime.add("alloc");
             return [
-                `\tcmpi.l #${Math.floor(0x70000 / size)},d0\t; array length`,
+                `\tcmpi.l #${Math.floor((dosMode() ? 262144 : 0x70000) / size)},d0\t; array length`,
                 "\tbhi __cazz_arena_fail",
                 "\tmove.l d0,d1\t; length, preserved by alloc",
                 `\tlsl.l #${shift},d0\t; bytes`,
@@ -3300,5 +3778,412 @@ export function wrapAmigaAdf(image: Uint8Array): Uint8Array {
     adf[7] = checksum & 255;
 
     adf.set(image, 1024);
+    return adf;
+}
+
+// ---------------------------------------------------------------------------
+// HUNK executable inspection
+// ---------------------------------------------------------------------------
+
+export type AmigaHunk = {
+    // "CODE", "DATA" or "BSS".
+    type: string,
+    // Size in bytes (the header table size).
+    size: number,
+    // RELOC32 groups: offsets inside this hunk whose
+    // longword must gain the load address of the named
+    // target hunk.
+    relocations: { hunk: number, offsets: number[] }[],
+};
+
+// Parse and validate an AmigaOS HUNK executable (the
+// -Fhunkexe -kick1hunks output of the DOS mode):
+// HUNK_HEADER with its size table, then per hunk a
+// CODE/DATA/BSS block, its RELOC32 groups and
+// HUNK_END. SYMBOL and DEBUG blocks are skipped by
+// their declared sizes; anything else, a truncated
+// file or a relocation past its hunk is a clear
+// error naming the offset. The CLI runs this on what
+// vasm produced, the check harness asserts on it.
+export function parseAmigaHunk(data: Uint8Array): AmigaHunk[] {
+    const longAt = (offset: number): number => {
+        if (offset + 4 > data.length) {
+            throw new Error(
+                `hunk file truncated at offset ${offset} (${data.length} bytes)`);
+        }
+        return ((data[offset] << 24) | (data[offset + 1] << 16)
+            | (data[offset + 2] << 8) | data[offset + 3]) >>> 0;
+    };
+
+    let pos = 0;
+    const next = (): number => {
+        const value = longAt(pos);
+        pos += 4;
+        return value;
+    };
+
+    if (next() !== 0x3f3) {
+        throw new Error("not a HUNK executable: no HUNK_HEADER");
+    }
+    // Resident library names: longword count, then
+    // that many longwords, terminated by a zero count
+    // in the classic form vasm writes (one zero).
+    let nameLongs = next();
+    while (nameLongs !== 0) {
+        pos += nameLongs * 4;
+        nameLongs = next();
+    }
+    const tableSize = next();
+    const firstHunk = next();
+    const lastHunk = next();
+    if (firstHunk !== 0 || lastHunk !== tableSize - 1 || tableSize === 0) {
+        throw new Error(
+            `hunk header table ${firstHunk}..${lastHunk} of ${tableSize} is not the whole file`);
+    }
+    const sizes: number[] = [];
+    for (let i = 0; i < tableSize; i++) {
+        // The two flag bits (chip/fast) ride on the size.
+        sizes.push((next() & 0x3fffffff) * 4);
+    }
+
+    const hunks: AmigaHunk[] = [];
+    for (let index = 0; index < tableSize; index++) {
+        const kind = next();
+        const type = kind === 0x3e9 ? "CODE"
+            : kind === 0x3ea ? "DATA"
+            : kind === 0x3eb ? "BSS"
+            : undefined;
+        if (type === undefined) {
+            throw new Error(
+                `hunk ${index}: expected CODE/DATA/BSS at offset ${pos - 4}, found $${kind.toString(16)}`);
+        }
+        const declared = next() * 4;
+        if (declared > sizes[index]) {
+            throw new Error(
+                `hunk ${index} (${type}) declares ${declared} bytes past its header size ${sizes[index]}`);
+        }
+        if (type !== "BSS") pos += declared;
+        if (pos > data.length) {
+            throw new Error(`hunk ${index} (${type}) runs past the file end`);
+        }
+
+        const relocations: AmigaHunk["relocations"] = [];
+        for (;;) {
+            const block = next();
+            if (block === 0x3f2) break; // HUNK_END
+            if (block === 0x3ec) { // HUNK_RELOC32
+                for (;;) {
+                    const count = next();
+                    if (count === 0) break;
+                    const target = next();
+                    if (target >= tableSize) {
+                        throw new Error(
+                            `hunk ${index}: RELOC32 target ${target} is past the ${tableSize} hunks`);
+                    }
+                    const offsets: number[] = [];
+                    for (let i = 0; i < count; i++) {
+                        const offset = next();
+                        if (offset + 4 > sizes[index]) {
+                            throw new Error(
+                                `hunk ${index}: RELOC32 offset ${offset} is past its size ${sizes[index]}`);
+                        }
+                        offsets.push(offset);
+                    }
+                    relocations.push({ hunk: target, offsets });
+                }
+            } else if (block === 0x3f0) { // HUNK_SYMBOL
+                for (;;) {
+                    const nameSize = next();
+                    if (nameSize === 0) break;
+                    pos += nameSize * 4 + 4;
+                }
+            } else if (block === 0x3f1) { // HUNK_DEBUG
+                pos += next() * 4;
+            } else {
+                throw new Error(
+                    `hunk ${index}: unexpected block $${block.toString(16)} at offset ${pos - 4}`);
+            }
+        }
+        hunks.push({ type, size: sizes[index], relocations });
+    }
+    if (pos !== data.length) {
+        throw new Error(
+            `hunk file has ${data.length - pos} trailing bytes after the last hunk`);
+    }
+    return hunks;
+}
+
+// ---------------------------------------------------------------------------
+// AmigaDOS bootable ADF (OFS filesystem)
+// ---------------------------------------------------------------------------
+
+// Wrap files into a bootable 880K AmigaDOS ADF (OFS,
+// DOS\0): the classic bootblock code (FindResident
+// dos.library, return its init to the ROM), a root
+// block at 880 with its bitmap at 881, directories
+// and files by path ("C/cazzhello",
+// "S/startup-sequence"), hash-table directory
+// entries, OFS data blocks of 488 payload bytes and
+// extension blocks past 72 data blocks per header.
+// The CLI --amiga-dos run action boots a command this
+// way (startup-sequence runs it), the check harness
+// captures its output through a host directory hard
+// drive. Declared limit, measured under the AROS ROM
+// in FS-UAE: the disk boots and reads fine, but
+// writing to it from AmigaOS raises AFFS "Read error
+// 25 on block 882" (the same write on the official
+// AROS boot disk works; the cause in this layout was
+// not isolated), so treat the image as read-only and
+// write results to RAM: or a hard drive.
+export function wrapAmigaDosAdf(
+    files: { path: string, data: Uint8Array }[],
+    volumeName = "CazzilloDOS",
+): Uint8Array {
+    const BLOCKS = 1760;
+    const ROOT = 880;
+    const BITMAP = 881;
+    const adf = new Uint8Array(BLOCKS * 512);
+    const used = new Set([0, 1, ROOT, BITMAP]);
+
+    const putLong = (block: number, index: number, value: number) => {
+        const offset = block * 512 + index * 4;
+        adf[offset] = (value >>> 24) & 255;
+        adf[offset + 1] = (value >>> 16) & 255;
+        adf[offset + 2] = (value >>> 8) & 255;
+        adf[offset + 3] = value & 255;
+    };
+    const getLong = (block: number, index: number): number => {
+        const offset = block * 512 + index * 4;
+        return ((adf[offset] << 24) | (adf[offset + 1] << 16)
+            | (adf[offset + 2] << 8) | adf[offset + 3]) | 0;
+    };
+    const checksum = (block: number, index: number) => {
+        putLong(block, index, 0);
+        let sum = 0;
+        for (let i = 0; i < 128; i++) {
+            sum = (sum + (getLong(block, i) >>> 0)) % 0x100000000;
+        }
+        putLong(block, index, (-sum) >>> 0);
+    };
+
+    let nextBlock = 2;
+    const alloc = (): number => {
+        while (nextBlock < BLOCKS && used.has(nextBlock)) nextBlock++;
+        if (nextBlock >= BLOCKS) {
+            throw new Error(
+                "amiga DOS ADF is full: the files do not fit an 880K disk");
+        }
+        used.add(nextBlock);
+        return nextBlock++;
+    };
+
+    // AmigaDOS name hash: length, then hash*13+upper
+    // per character, masked to 11 bits, modulo the 72
+    // hash slots of a 512-byte block.
+    const hashName = (name: string): number => {
+        let hash = name.length;
+        for (const ch of name.toUpperCase()) {
+            hash = (hash * 13 + ch.charCodeAt(0)) & 0x7ff;
+        }
+        return hash % 72;
+    };
+
+    const checkName = (name: string) => {
+        if (name.length === 0 || name.length > 30
+            || /[/:]/.test(name)) {
+            throw new Error(
+                `amiga DOS name '${name}' is not a valid file name (1-30 chars, no / or :)`);
+        }
+    };
+
+    const setName = (block: number, name: string) => {
+        adf[block * 512 + 432] = name.length;
+        for (let i = 0; i < name.length; i++) {
+            adf[block * 512 + 433 + i] = name.charCodeAt(i) & 255;
+        }
+    };
+
+    // One fixed date for every entry (days since
+    // 1978-01-01, minutes, ticks): deterministic
+    // images, no host clock in the disk.
+    const setDate = (block: number, index: number) => {
+        putLong(block, index, 19000);
+        putLong(block, index + 1, 600);
+        putLong(block, index + 2, 1000);
+    };
+
+    const addEntry = (parent: number, block: number, name: string) => {
+        const slot = 6 + hashName(name);
+        let current = getLong(parent, slot);
+        if (current === 0) {
+            putLong(parent, slot, block);
+            return;
+        }
+        while (getLong(current, 124) !== 0) {
+            current = getLong(current, 124);
+        }
+        putLong(current, 124, block); // hash chain
+    };
+
+    const header = (
+        parent: number, secondaryType: number, name: string,
+    ): number => {
+        checkName(name);
+        const block = alloc();
+        putLong(block, 0, 2); // T_HEADER
+        putLong(block, 1, block); // own key
+        setDate(block, 105);
+        setName(block, name);
+        putLong(block, 125, parent);
+        putLong(block, 127, secondaryType);
+        addEntry(parent, block, name);
+        return block;
+    };
+
+    const directories = new Map<string, number>([["", ROOT]]);
+    const ensureDirectory = (path: string): number => {
+        const existing = directories.get(path);
+        if (existing !== undefined) return existing;
+        const slash = path.lastIndexOf("/");
+        const parentPath = slash < 0 ? "" : path.slice(0, slash);
+        const name = slash < 0 ? path : path.slice(slash + 1);
+        const block = header(ensureDirectory(parentPath), 2, name);
+        directories.set(path, block);
+        return block;
+    };
+
+    const makeFile = (path: string, data: Uint8Array) => {
+        const slash = path.lastIndexOf("/");
+        const parent = ensureDirectory(
+            slash < 0 ? "" : path.slice(0, slash));
+        const name = slash < 0 ? path : path.slice(slash + 1);
+        const head = header(parent, -3, name);
+        putLong(head, 81, data.length); // byte size
+
+        const chunks: Uint8Array[] = [];
+        for (let i = 0; i < data.length; i += 488) {
+            chunks.push(data.slice(i, i + 488));
+        }
+        // Groups of 72 data blocks: the header carries
+        // the first group, extension blocks the rest,
+        // pointers in reverse order from slot 77 down.
+        const groups: Uint8Array[][] = [];
+        for (let i = 0; i < chunks.length; i += 72) {
+            groups.push(chunks.slice(i, i + 72));
+        }
+        if (groups.length === 0) groups.push([]);
+
+        const allData: { block: number, chunk: Uint8Array }[] = [];
+        let currentHead = head;
+        groups.forEach((group, groupIndex) => {
+            if (groupIndex > 0) {
+                const extension = alloc();
+                putLong(extension, 0, 16); // T_LIST
+                putLong(extension, 1, extension);
+                putLong(extension, 125, parent);
+                putLong(extension, 127, -3);
+                putLong(currentHead, 126, extension);
+                currentHead = extension;
+            }
+            putLong(currentHead, 2, group.length); // high seq
+            const blocks = group.map(chunk => {
+                const block = alloc();
+                allData.push({ block, chunk });
+                return block;
+            });
+            if (blocks.length > 0) {
+                putLong(currentHead, 4, blocks[0]);
+            }
+            blocks.forEach((block, i) =>
+                putLong(currentHead, 77 - i, block));
+        });
+
+        allData.forEach(({ block, chunk }, seq) => {
+            putLong(block, 0, 8); // T_DATA
+            putLong(block, 1, head);
+            putLong(block, 2, seq + 1);
+            putLong(block, 3, chunk.length);
+            putLong(block, 4,
+                seq + 1 < allData.length ? allData[seq + 1].block : 0);
+            adf.set(chunk, block * 512 + 24);
+        });
+    };
+
+    // Bootblock: "DOS\0", checksum, root block 880,
+    // then the classic code -- lea dos.library name,
+    // FindResident (-96), return rt_Init in a0 with
+    // d0 = 0 to the ROM, which starts AmigaDOS.
+    const bootCode = [
+        0x43, 0xfa, 0x00, 0x18, 0x4e, 0xae, 0xff, 0xa0,
+        0x4a, 0x80, 0x67, 0x0a, 0x20, 0x40, 0x20, 0x68,
+        0x00, 0x16, 0x70, 0x00, 0x4e, 0x75, 0x70, 0xff,
+        0x60, 0xfa,
+    ];
+    adf.set([0x44, 0x4f, 0x53, 0x00], 0); // "DOS",0 = OFS
+    putLong(0, 2, ROOT);
+    adf.set(bootCode, 12);
+    const dosName = "dos.library";
+    for (let i = 0; i < dosName.length; i++) {
+        adf[12 + bootCode.length + i] = dosName.charCodeAt(i);
+    }
+
+    // Root block: hash table size, bitmap flag and
+    // page, volume name, the three root dates.
+    checkName(volumeName);
+    putLong(ROOT, 0, 2);
+    putLong(ROOT, 3, 72);
+    putLong(ROOT, 78, -1); // bitmap valid
+    putLong(ROOT, 79, BITMAP);
+    setDate(ROOT, 105);
+    setName(ROOT, volumeName);
+    setDate(ROOT, 118);
+    setDate(ROOT, 121);
+    putLong(ROOT, 127, 1); // ST_ROOT
+
+    for (const file of files) makeFile(file.path, file.data);
+
+    // Bitmap: bit (block-2) set means free, padding
+    // bits past the disk set as a formatter leaves
+    // them, checksum in the first longword.
+    const markFree = (bit: number) => {
+        const offset = BITMAP * 512 + 4 + Math.floor(bit / 32) * 4;
+        const word = ((adf[offset] << 24) | (adf[offset + 1] << 16)
+            | (adf[offset + 2] << 8) | adf[offset + 3]) >>> 0;
+        const marked = (word | (1 << (bit % 32))) >>> 0;
+        adf[offset] = (marked >>> 24) & 255;
+        adf[offset + 1] = (marked >>> 16) & 255;
+        adf[offset + 2] = (marked >>> 8) & 255;
+        adf[offset + 3] = marked & 255;
+    };
+    for (let block = 2; block < BLOCKS; block++) {
+        if (!used.has(block)) markFree(block - 2);
+    }
+    for (let bit = BLOCKS - 2; bit < 127 * 32; bit++) {
+        markFree(bit);
+    }
+    checksum(BITMAP, 0);
+
+    // Header, directory, extension and data block
+    // checksums (longword 5), root included.
+    for (const block of used) {
+        if (block === 0 || block === 1 || block === BITMAP) continue;
+        checksum(block, 5);
+    }
+
+    // Bootblock checksum: the 256 longwords with
+    // end-around carry must sum to $FFFFFFFF.
+    let total = 0;
+    for (let i = 0; i < 1024; i += 4) {
+        const word = ((adf[i] << 24) | (adf[i + 1] << 16)
+            | (adf[i + 2] << 8) | adf[i + 3]) >>> 0;
+        total += word;
+        total = (total % 0x100000000) + Math.floor(total / 0x100000000);
+    }
+    const bootChecksum = (~total) >>> 0;
+    adf[4] = (bootChecksum >>> 24) & 255;
+    adf[5] = (bootChecksum >>> 16) & 255;
+    adf[6] = (bootChecksum >>> 8) & 255;
+    adf[7] = bootChecksum & 255;
+
     return adf;
 }

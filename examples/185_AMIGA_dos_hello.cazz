@@ -1,0 +1,25 @@
+; AmigaDOS command demo: a Shell greeting with its
+; argument, the first --amiga-dos program. Compile
+; the HUNK executable with:
+;   deno run --allow-all cazz.ts amiga compile examples/185_AMIGA_dos_hello.cazz --amiga-dos
+; copy the executable it writes beside the source
+; (no extension) to C: on the Amiga and run
+;   185_AMIGA_dos_hello Perekk
+; or boot it in FS-UAE/AROS with the run action,
+; which wraps it in a DOS ADF whose
+; startup-sequence runs it and echoes $RC:
+;   deno run --allow-all cazz.ts amiga run examples/185_AMIGA_dos_hello.cazz --amiga-dos
+; With a name it greets and returns RETURN_OK (0);
+; without, it prints the usage and returns
+; RETURN_WARN (5), what the Shell shows as RC=5.
+include "lib/amiga-dos.cazz"
+
+'args dos-args
+either args # = 0 [
+    print "Usage: cazzhello NAME"
+    dos-set-exit-code RETURN_WARN
+] [
+    prin "Ciao, "
+    prin args at 0
+    print "!"
+]

@@ -80,6 +80,14 @@ export const CATALOG = [
         id: "vic20-demo", kind: "demo", title: "VIC-20 - Charset, colours, sound (3k)",
         target: "vic20", vic20Ram: "3k", zpRegisters: true, file: "184_VIC20_demo.cazz",
     },
+    // Amiga demo: bare-metal A500, booted from the ADF the
+    // compiler worker assembles, on the PUAE core's built-in
+    // AROS Kickstart replacement (no Kickstart ROM hosted).
+    // The m68k backend has no zero-page mode.
+    {
+        id: "amiga-raster", kind: "demo", title: "Amiga - Copper rasterbars, sprite, Paula",
+        target: "amiga", zpRegisters: false, file: "183_AMIGA_raster.cazz",
+    },
     // Rainbow: one hue step per visible scanline. The band
     // kernel is demo-local asm (a Cazzillo loop iteration is
     // far longer than the 76 cycles of a scanline, so the

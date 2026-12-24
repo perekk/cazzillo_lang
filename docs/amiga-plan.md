@@ -1035,3 +1035,63 @@ at stage 3 (73/73); stage 4 touches only
 `lib/amiga.cazz`, the demo example,
 `tests/check_amiga.ts` and this log, no shared hook.
 Golden corpus untouched and not regenerated.
+
+### AmigaDOS command mode (Jole Bianca, 2026-12-24)
+
+Approved by Perekk as the OS-friendly counterpart of
+the bare-metal ADF: `--amiga-dos` on the amiga target
+(default stays bare-metal) emits sectioned
+CODE/DATA/BSS source, assembled by vasm
+`-Fhunkexe -kick1hunks -nosym` into a relocatable
+HUNK executable (RELOC32 for every absolute label
+reference; demo 185: 3092 bytes, CODE 2604, DATA
+144, BSS 64, 63 RELOC32, CODE->DATA, CODE->BSS and
+DATA->DATA groups on the check program). CLI entry
+a0 = argument line, d0 = length, Workbench launch
+recognised (pr_CLI) and its message replied at exit;
+startup saves d2-d7/a2-a6, zeroes BSS, opens
+dos.library, allocates the arena (256K falling back
+to 128K/64K) and a private 64K stack, a6 = ExecBase
+(the DOS naked contract). Print writes through
+dos.library Write to Output(); traps print and exit
+RETURN_FAIL; program end returns the exit code in d0
+(RETURN_OK/WARN/ERROR/FAIL). `lib/amiga-dos.cazz`:
+dos-argline/dos-args/dos-arg (quoted segments),
+exit-code words, console handles, IoErr, file I/O
+(open/read/write/close, whole-file read/write),
+DateStamp time/profile, generic poke16/32. The two
+modes refuse each other's library words and asm
+forms by name. Demo `185_AMIGA_dos_hello.cazz`
+greets its argument, RETURN_WARN without one.
+
+Verification: `check_amiga` DOS section boots a
+DOS ADF (OFS filesystem built by `wrapAmigaDosAdf`,
+command in C:, startup-sequence) under the AROS ROM
+and captures the Shell session through a host
+directory hard drive (DH0:): greeting RC=0, usage
+RC=5, argument parsing, composite print, a
+40000-byte DF0 file through the OFS extension chain,
+file write reaching the host, IoErr, RETURN_ERROR
+echoed RC=10. Screenshot evidence outside the repo
+in `~/workspace/cazzillo-amiga-dos-evidence/`.
+Declared limit: writing to the boot ADF from
+AmigaOS raises AFFS "Read error 25 on block 882"
+under this AROS (the same write on the official
+AROS boot disk works; cause in this layout not
+isolated), so the image is read-only in practice
+and results go to DH0:/RAM:. Hot-swap workflow
+(Perekk): a resident runner command polls
+DH0:trigger.txt (Delay), LoadSeg/RunCommands
+DH0:cazztest and writes DH0:rc.txt, so changing
+test is overwriting the HUNK in the shared directory
+plus a new trigger, no reboot -- measured in the
+check at boot+first run 27 s, swap+second run
+1.5 s, two different binaries in one boot. Print
+goes to the Shell console (AROS RunCommand resets
+the output handle there whatever pr_COS says), so
+capture is rc.txt plus files the command writes.
+Sweep, DOS compile-only over all examples: 158/189
+compile and assemble to HUNK, 31 refused by name
+(foreign asm bodies, unknown words, the bare-metal
+demo 183 among them). Golden corpus untouched and
+not regenerated.

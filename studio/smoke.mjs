@@ -126,6 +126,37 @@ async function compileCatalogEntry(entry) {
             diagnostics: (reply && reply.diagnostics) || [],
         };
     }
+    if (entry.target === "amiga") {
+        // The worker assembled the m68k output itself and
+        // wrapped the bootable ADF; validate the image the
+        // page would boot: 880K, DOS bootblock, checksum
+        // longwords summing to $ffffffff, payload present.
+        const adf = reply.adf;
+        let checksumOk = false;
+        if (adf && adf.length === 901120 &&
+            adf[0] === 0x44 && adf[1] === 0x4f && adf[2] === 0x53) {
+            let total = 0;
+            for (let i = 0; i < 1024; i += 4) {
+                total += ((adf[i] << 24) | (adf[i + 1] << 16) |
+                    (adf[i + 2] << 8) | adf[i + 3]) >>> 0;
+                total = (total % 0x100000000) + Math.floor(total / 0x100000000);
+            }
+            checksumOk = total === 0xffffffff &&
+                adf.slice(1024, 2048).some((b) => b !== 0);
+        }
+        if (!checksumOk) {
+            return {
+                id: entry.id, ok: false, ms: Date.now() - started,
+                error: `amiga ADF invalid: ${adf ? adf.length : "no"} bytes`,
+                diagnostics: reply.diagnostics,
+            };
+        }
+        return {
+            id: entry.id, ok: true, ms: Date.now() - started,
+            asmBytes: reply.asm.length, programBytes: adf.length,
+            progressPhases,
+        };
+    }
     const assembled = dasm(reply.asm, entry.target === "vcs"
         ? { format: 3, quick: true, machine: "atari2600" }
         : { format: 1, quick: true });
@@ -842,6 +873,206 @@ console.log("smoke: fast-load exception fallback ok");
     console.log("smoke: emulator-vcs.html ok (stella2014 config, vcs start message; CDN core not exercised)");
 }
 
+// VIC-20 target through the page: the demo entry carries its
+// 3k RAM layout, and the layout must reach the emulator
+// iframe (?ram=3k), not just the compiler -- the vice_xvic
+// core defaults to an unexpanded machine, where a 3k-layout
+// program (load address $0401) shows a white screen with
+// garbled text. Regression test for that live bug: switch
+// to the VIC-20, load the demo from the menu, Run, and
+// check the xvic iframe boot carries the layout, the .prg
+// download is offered, and the start message lands. The
+// emulator-vic20.html half (layout -> core option) is
+// checked with a fake window below.
+{
+    const vic20Demo = catalog.find((e) => e.id === "vic20-demo");
+    if (!vic20Demo || vic20Demo.target !== "vic20" || vic20Demo.vic20Ram !== "3k") {
+        fail(`vic20 demo missing/malformed in catalog: ${JSON.stringify(vic20Demo && { ...vic20Demo, source: undefined })}`);
+    }
+    confirmAnswer = true;
+    els.target.value = "vic20";
+    els.target.listeners.change();
+    if (pageSandbox.__studio.target !== "vic20" ||
+        pageSandbox.__studio.emulatorSystem !== "vic20" ||
+        !els.emulator.src.startsWith("emulator-vic20.html?ram=") ||
+        !els.console.textContent.includes("target: Commodore VIC-20")) {
+        fail(`target selector did not switch to VIC-20; ` +
+            `emulator=${JSON.stringify(els.emulator.src)} console:\n${els.console.textContent}`);
+    }
+    els["demo-menu"].value = "vic20-demo";
+    els["demo-menu"].listeners.change();
+    if (els["vic20-ram"].value !== "3k" ||
+        els.source.value !== vic20Demo.source) {
+        fail(`vic20 demo load did not set the 3k layout: ram=${els["vic20-ram"].value}`);
+    }
+    await els.run.listeners.click();
+    for (const expected of [
+        "target vic20", "RAM layout 3k",
+    ]) {
+        if (!els.console.textContent.includes(expected)) {
+            fail(`VIC-20 Run console missing ${JSON.stringify(expected)}; console:\n${els.console.textContent}`);
+        }
+    }
+    if (!els.emulator.src.startsWith("emulator-vic20.html?ram=3k&prg=") ||
+        !decodeURIComponent(els.emulator.src.slice("emulator-vic20.html?ram=3k&prg=".length)).startsWith("blob:")) {
+        fail(`VIC-20 Run did not boot xvic with the 3k layout: ${JSON.stringify(els.emulator.src)}`);
+    }
+    if (els.download.hidden || els.download.download !== "vic20-demo.prg") {
+        fail(`VIC-20 download not offered as .prg: hidden=${els.download.hidden} ` +
+            `name=${JSON.stringify(els.download.download)}`);
+    }
+    pageListeners.message({
+        data: { type: "cazzillo-emulator-started", system: "vic20" },
+        source: els.emulator.contentWindow,
+    });
+    if (!pageSandbox.__studio.emulatorReady || !els["emulator-status"].hidden ||
+        !els.console.textContent.includes("VIC-20 program running in xvic")) {
+        fail(`xvic start message not recorded; console:\n${els.console.textContent}`);
+    }
+    console.log("smoke: VIC-20 page Run ok (3k layout reaches compiler and xvic iframe, .prg download)");
+    // Back to the C64 so later layers see the startup machine.
+    els.target.value = "c64";
+    els.target.listeners.change();
+}
+
+// emulator-vic20.html wiring, fake window: every studio RAM
+// layout maps to the vice_xvic memory-expansion core option
+// (32k layout = blocks 1-3 = the core's 24kB), local
+// storage stays off so EmulatorJS keeps defaultOptions,
+// and the start callback is tagged system vic20.
+{
+    const html = readFileSync(join(distDir, "emulator-vic20.html"), "utf8");
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const expected = {
+        "unexpanded": "none", "3k": "3kB", "8k": "8kB",
+        "16k": "16kB", "32k": "24kB",
+    };
+    for (const [layout, expansion] of Object.entries(expected)) {
+        const posted = [];
+        const vic20Sandbox = {
+            console, URLSearchParams,
+            location: { search: `?ram=${layout}&prg=blob:smoke-prg` },
+            parent: { postMessage: (message) => posted.push(message) },
+        };
+        vic20Sandbox.window = vic20Sandbox;
+        vic20Sandbox.globalThis = vic20Sandbox;
+        vm.runInNewContext(script, vic20Sandbox);
+        if (vic20Sandbox.EJS_core !== "vice_xvic" ||
+            vic20Sandbox.EJS_gameUrl !== "blob:smoke-prg" ||
+            vic20Sandbox.EJS_gameName !== "cazzillo.prg" ||
+            vic20Sandbox.EJS_disableLocalStorage !== true ||
+            !vic20Sandbox.EJS_defaultOptions ||
+            vic20Sandbox.EJS_defaultOptions.vice_vic20_memory_expansions !== expansion) {
+            fail(`emulator-vic20.html config wrong for layout ${layout}: ` +
+                JSON.stringify(vic20Sandbox.EJS_defaultOptions));
+        }
+        vic20Sandbox.EJS_onGameStart();
+        if (posted.length !== 1 || posted[0].system !== "vic20") {
+            fail(`emulator-vic20.html start message wrong: ${JSON.stringify(posted)}`);
+        }
+    }
+    console.log("smoke: emulator-vic20.html ok (layout -> vice_vic20_memory_expansions for all 5 layouts)");
+}
+
+// Amiga target through the page: switch to the Amiga, load
+// the raster demo from the menu, Run, and check the worker
+// produced the ADF (no dasm on this path), the .adf
+// download is offered, the PUAE iframe boots it, and the
+// start message lands. zp-registers is locked off: the
+// m68k backend has no zero-page mode.
+{
+    const amigaDemo = catalog.find((e) => e.id === "amiga-raster");
+    if (!amigaDemo || amigaDemo.target !== "amiga" || amigaDemo.zpRegisters !== false) {
+        fail(`amiga demo missing/malformed in catalog: ${JSON.stringify(amigaDemo && { ...amigaDemo, source: undefined })}`);
+    }
+    confirmAnswer = true;
+    els.target.value = "amiga";
+    els.target.listeners.change();
+    if (pageSandbox.__studio.target !== "amiga" ||
+        pageSandbox.__studio.emulatorSystem !== "amiga" ||
+        els.zp.disabled !== true ||
+        !els.emulator.src.startsWith("emulator-amiga.html?adf=") ||
+        !els.console.textContent.includes("target: Commodore Amiga")) {
+        fail(`target selector did not switch to Amiga; ` +
+            `emulator=${JSON.stringify(els.emulator.src)} console:\n${els.console.textContent}`);
+    }
+    els["demo-menu"].value = "amiga-raster";
+    els["demo-menu"].listeners.change();
+    if (els.source.value !== amigaDemo.source) {
+        fail("amiga demo load did not put its source in the editor");
+    }
+    await els.run.listeners.click();
+    for (const expected of [
+        "target amiga", "901120 bytes .adf", "booting the .adf in PUAE",
+    ]) {
+        if (!els.console.textContent.includes(expected)) {
+            fail(`Amiga Run console missing ${JSON.stringify(expected)}; console:\n${els.console.textContent}`);
+        }
+    }
+    if (!els.emulator.src.startsWith("emulator-amiga.html?adf=") ||
+        !decodeURIComponent(els.emulator.src.slice("emulator-amiga.html?adf=".length)).startsWith("blob:")) {
+        fail(`Amiga Run did not boot PUAE with the ADF: ${JSON.stringify(els.emulator.src)}`);
+    }
+    if (els.download.hidden || els.download.download !== "amiga-raster.adf" ||
+        els.download.textContent !== "download .adf") {
+        fail(`Amiga download not offered as .adf: hidden=${els.download.hidden} ` +
+            `name=${JSON.stringify(els.download.download)} label=${JSON.stringify(els.download.textContent)}`);
+    }
+    const adfBlob = capturedBlobs[capturedBlobs.length - 1];
+    const adfBytes = Buffer.concat(adfBlob.parts.map((part) => Buffer.from(part)));
+    if (adfBytes.length !== 901120 ||
+        adfBytes.toString("latin1", 0, 3) !== "DOS") {
+        fail(`Amiga ADF Blob is ${adfBytes.length} bytes without a DOS bootblock`);
+    }
+    pageListeners.message({
+        data: { type: "cazzillo-emulator-started", system: "amiga" },
+        source: els.emulator.contentWindow,
+    });
+    if (!pageSandbox.__studio.emulatorReady || !els["emulator-status"].hidden ||
+        !els.console.textContent.includes("Amiga program booting in PUAE on AROS")) {
+        fail(`PUAE start message not recorded; console:\n${els.console.textContent}`);
+    }
+    console.log("smoke: Amiga page Run ok (worker ADF, .adf download, PUAE iframe, zp locked)");
+    els.target.value = "c64";
+    els.target.listeners.change();
+}
+
+// emulator-amiga.html wiring, fake window: PUAE core, .adf
+// game name, the free AROS firmware selected by core option
+// (no BIOS URL anywhere), A500 model, local storage off so
+// EmulatorJS keeps defaultOptions, start tagged amiga.
+{
+    const html = readFileSync(join(distDir, "emulator-amiga.html"), "utf8");
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const posted = [];
+    const amigaSandbox = {
+        console, URLSearchParams,
+        location: { search: "?adf=blob:smoke-adf" },
+        parent: { postMessage: (message) => posted.push(message) },
+    };
+    amigaSandbox.window = amigaSandbox;
+    amigaSandbox.globalThis = amigaSandbox;
+    vm.runInNewContext(script, amigaSandbox);
+    if (amigaSandbox.EJS_core !== "puae" ||
+        amigaSandbox.EJS_gameUrl !== "blob:smoke-adf" ||
+        amigaSandbox.EJS_gameName !== "cazzillo.adf" ||
+        amigaSandbox.EJS_biosUrl !== undefined ||
+        amigaSandbox.EJS_disableLocalStorage !== true ||
+        !amigaSandbox.EJS_defaultOptions ||
+        amigaSandbox.EJS_defaultOptions.puae_kickstart !== "AROS" ||
+        amigaSandbox.EJS_defaultOptions.puae_model !== "A500" ||
+        !amigaSandbox.EJS_pathtodata.includes("cdn.emulatorjs.org/4.2.3")) {
+        fail(`emulator-amiga.html EJS config wrong: core=${amigaSandbox.EJS_core} ` +
+            `options=${JSON.stringify(amigaSandbox.EJS_defaultOptions)}`);
+    }
+    amigaSandbox.EJS_onGameStart();
+    if (posted.length !== 1 || posted[0].type !== "cazzillo-emulator-started" ||
+        posted[0].system !== "amiga") {
+        fail(`emulator-amiga.html start message wrong: ${JSON.stringify(posted)}`);
+    }
+    console.log("smoke: emulator-amiga.html ok (puae, AROS firmware option, no BIOS, amiga start message)");
+}
+
 // ---- Layer 3: every catalog entry compiles + assembles ----
 
 {
@@ -851,7 +1082,8 @@ console.log("smoke: fast-load exception fallback ok");
         ids.add(entry.id);
         if (!entry.title || !entry.source ||
             (entry.kind !== "demo" && entry.kind !== "example") ||
-            (entry.target !== "c64" && entry.target !== "vcs" && entry.target !== "vic20") ||
+            (entry.target !== "c64" && entry.target !== "vcs" &&
+             entry.target !== "vic20" && entry.target !== "amiga") ||
             (entry.file !== null && typeof entry.file !== "string") ||
             typeof entry.zpRegisters !== "boolean") {
             fail(`malformed catalog entry: ${JSON.stringify({ ...entry, source: undefined })}`);

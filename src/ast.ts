@@ -812,6 +812,12 @@ export type CompilerState = {
     zpRegistersEnabled: boolean;
     compileTarget: string;
     vic20Ram: Vic20Ram;
+    // AmigaDOS command mode (the --amiga-dos CLI flag /
+    // compileCazzillo amigaDos option): target "amiga"
+    // emits a relocatable HUNK executable for the Shell
+    // instead of the bare-metal ADF image. Compilation-
+    // wide like vic20Ram, set before tokenizing.
+    amigaDos: boolean;
     targetNumberWidth: number;
     zpPoolConfigured: ZpPoolInterval[] | undefined;
     zpAllocationComments: string[];
@@ -958,6 +964,7 @@ export const S: CompilerState = {
     // is the memory map: 128 bytes of RAM at $80-$FF, TIA registers
     // at $00-$2C, a 4 KB ROM at $F000-$FFFF, no heap, no print.
     compileTarget: "c64",
+    amigaDos: false,
     // VIC-20 RAM expansion layout (docs/vic20-plan.md);
     // default 16k, set by --vic20-ram / compileCazzillo.
     vic20Ram: "16k",
@@ -1347,6 +1354,7 @@ export const S: CompilerState = {
 export function resetCompilerState() {
     S.zpRegistersEnabled = false;
     S.compileTarget = "c64";
+    S.amigaDos = false;
     S.vic20Ram = "16k";
     S.zpNoInline = false;
     S.zpPoolConfigured = undefined;

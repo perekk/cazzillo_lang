@@ -69,6 +69,8 @@ cpSync(join(studioDir, "index.html"), join(distDir, "index.html"));
 cpSync(join(studioDir, "emulator.html"), join(distDir, "emulator.html"));
 cpSync(join(studioDir, "emulator-vcs.html"), join(distDir, "emulator-vcs.html"));
 cpSync(join(studioDir, "emulator-vic20.html"), join(distDir, "emulator-vic20.html"));
+cpSync(join(studioDir, "emulator-amiga.html"), join(distDir, "emulator-amiga.html"));
+cpSync(join(studioDir, "AROS-NOTICE.md"), join(distDir, "AROS-NOTICE.md"));
 
 // Virtual filesystem snapshot: the system libraries the compiler's
 // include directives resolve against, plus the demo shown at startup.
@@ -102,7 +104,7 @@ const catalog = CATALOG.map((entry) => {
         throw new Error(`catalog entry ${entry.id} has unknown kind ${entry.kind}`);
     }
     const target = entry.target ?? "c64";
-    if (target !== "c64" && target !== "vcs" && target !== "vic20") {
+    if (target !== "c64" && target !== "vcs" && target !== "vic20" && target !== "amiga") {
         throw new Error(`catalog entry ${entry.id} has unknown target ${entry.target}`);
     }
     // Exactly one of file (under examples/) or inline source
@@ -127,6 +129,7 @@ console.log(
     catalog.filter((e) => e.kind === "demo").length, "demos,",
     catalog.filter((e) => e.kind === "example").length, "examples,",
     catalog.filter((e) => e.target === "vcs").length, "vcs",
+    catalog.filter((e) => e.target === "amiga").length, "amiga",
 );
 
 for (const name of readdirSync(distDir).sort()) {

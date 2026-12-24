@@ -2,18 +2,22 @@
 // observable output, used to prove that a refactoring changed
 // nothing.
 //
-// Every examples/*.cazz program is compiled seven ways through
+// Every examples/*.cazz program is compiled eight ways through
 // compileCazzillo() in the shared compile pool
 // (tests/compile_pool.ts): C64 with the zp register backend, C64
 // classic, VCS, VIC-20 on the default 16k RAM layout, the x86-64
-// linux and freebsd variants, and Amiga (freebsd and amiga are
-// compile-only here; running them is the native/emulator test).
-// The x86 modes joined in stage 4 of docs/x86-plan.md, the
-// approved semantic change that deleted the dead FreeBSD
-// push/pop branches; vic20 and amiga joined at the integration
-// of the 2026-12-24 overnight branches. For each compilation the corpus records the
-// outcome (ok, error or timeout), the asm length and its full
-// SHA-256, and the normalized diagnostics. Errors are data: a
+// linux and freebsd variants, Amiga bare-metal and AmigaDOS
+// (freebsd, amiga and amiga-dos are compile-only here; running
+// them is the native/emulator test). The x86 modes joined in
+// stage 4 of docs/x86-plan.md, the approved semantic change that
+// deleted the dead FreeBSD push/pop branches; vic20 and amiga
+// joined at the integration of the 2026-12-24 overnight
+// branches; amiga-dos joined with the Amiga Studio+DOS closure,
+// pinning the sectioned HUNK asm of every example the way the
+// bare-metal amiga mode pins the raw image. For each
+// compilation the corpus records the outcome (ok, error or
+// timeout), the asm length and its full SHA-256, and the
+// normalized diagnostics. Errors are data: a
 // broken example must keep failing in exactly the same way.
 // Flag variants (noInline, a restricted zp pool, alloc report,
 // zp fallback report) run on a representative subset, small
@@ -333,6 +337,7 @@ async function buildCorpus(jobs: number): Promise<{ entries: Entry[]; slowestCom
         { mode: "linux", options: { target: "linux" } },
         { mode: "freebsd", options: { target: "freebsd" } },
         { mode: "amiga", options: { target: "amiga" } },
+        { mode: "amiga-dos", options: { target: "amiga", amigaDos: true } },
     ];
     for (const name of exampleNames) {
         for (const { mode, options } of modes) {

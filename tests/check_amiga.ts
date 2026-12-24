@@ -25,7 +25,7 @@
 //   . ~/workspace/cazzillo-amiga-env/setup.sh
 //   deno run --allow-all tests/check_amiga.ts
 import { compileCazzillo } from "../cazz.ts";
-import { AMIGA_FONT, wrapAmigaAdf } from "../src/m68k.ts";
+import { AMIGA_FONT, parseAmigaHunk, wrapAmigaAdf, wrapAmigaDosAdf } from "../src/m68k.ts";
 
 const root = new URL("..", import.meta.url).pathname;
 const read = (path: string) => Deno.readTextFileSync(root + path);
@@ -514,12 +514,16 @@ async function checkTrap(name: string, source: string, expectedText: string) {
     }
 }
 
-async function checkRefusal(name: string, source: string, needle: string) {
+async function checkRefusal(
+    name: string, source: string, needle: string,
+    amigaDos = false,
+) {
     if (!wanted(name)) return;
     try {
         await compileCazzillo({
             files: { ...libFiles, "/main.cazz": source },
             entry: "/main.cazz", target: "amiga", logLevel: "quiet",
+            amigaDos,
         });
         check(name, false, "(compiled, expected refusal)");
     } catch (e) {
@@ -1215,6 +1219,534 @@ print 40 + 2
             got.distance === 0 && sameLines(got.lines, ["CLI AMIGA", "42"]),
             `(boot ${got.seconds.toFixed(0)}s, screen ${JSON.stringify(got.lines)})`);
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// AmigaDOS mode (--amiga-dos): HUNK executable for
+// the Shell. Compile to a HUNK, validate its
+// structure and RELOC32 groups with the parser, boot
+// a DOS ADF (command in C:, startup-sequence) under
+// AROS and capture the Shell session through a host
+// directory hard drive (DH0:): the startup-sequence
+// redirects each command to DH0:result.txt and echoes
+// $RC after it, the harness polls that host file
+// until DONE, then screenshots the Shell as evidence.
+// Writing to the boot ADF itself is not used: AFFS
+// under this AROS raises a read error on it (declared
+// in wrapAmigaDosAdf), DH0: is the capture channel.
+// ---------------------------------------------------------------------------
+
+async function compileToHunk(source: string) {
+    const id = caseIndex++;
+    const files = { ...libFiles, "/main.cazz": source };
+    const { asm } = await compileCazzillo({
+        files, entry: "/main.cazz", target: "amiga",
+        logLevel: "quiet", amigaDos: true,
+    });
+    const asmPath = `${dir}/dos${id}.asm`;
+    const exePath = `${dir}/dos${id}`;
+    Deno.writeTextFileSync(asmPath, asm);
+    const assembled = await runCommand(VASM,
+        ["-Fhunkexe", "-kick1hunks", "-nosym", "-m68000",
+            "-o", exePath, asmPath]);
+    if (!assembled.success) {
+        throw new Error(`vasm hunkexe failed: ${assembled.stderr}`);
+    }
+    const executable = Deno.readFileSync(exePath);
+    return { asm, exePath, executable, hunks: parseAmigaHunk(executable) };
+}
+
+async function bootDosAndCapture(
+    adfPath: string, hostDir: string, timeoutMs = 90000,
+): Promise<{ result: string, seconds: number, screenshot: string }> {
+    const id = caseIndex++;
+    const configPath = `${dir}/dos${id}.fs-uae`;
+    Deno.writeTextFileSync(configPath, [
+        "[fs-uae]",
+        "amiga_model = A500",
+        "chip_memory = 512",
+        "slow_memory = 512",
+        "fast_memory = 0",
+        `floppy_drive_0 = ${adfPath}`,
+        `hard_drive_0 = ${hostDir}`,
+        "floppy_drive_speed = 800",
+        "video_format = pal",
+        "window_width = 800",
+        "window_height = 600",
+        "window_x = 112",
+        "window_y = 84",
+        "fullscreen = 0",
+        "",
+    ].join("\n"));
+    const resultPath = `${hostDir}/result.txt`;
+    const screenshotPath = `${dir}/dos${id}-shell.png`;
+    const uae = new Deno.Command(FS_UAE, {
+        args: [configPath], env: emuEnv,
+        stdout: "null", stderr: "null",
+    }).spawn();
+    const start = Date.now();
+    let result = "";
+    try {
+        while (Date.now() - start < timeoutMs) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            try {
+                result = Deno.readTextFileSync(resultPath);
+            } catch { /* not written yet */ }
+            if (result.split("\n").includes("DONE")) break;
+        }
+        // Shell screenshot as evidence, whatever the
+        // captured result says.
+        await runCommand("ffmpeg", [
+            "-y", "-loglevel", "error", "-f", "x11grab",
+            "-video_size", "1024x768", "-i", display,
+            "-frames:v", "1", screenshotPath,
+        ], undefined, emuEnv);
+    } finally {
+        try { uae.kill("SIGKILL"); } catch { /* already gone */ }
+        await uae.status.catch(() => undefined);
+    }
+    return {
+        result,
+        seconds: (Date.now() - start) / 1000,
+        screenshot: screenshotPath,
+    };
+}
+
+const dosCheckSource = `
+include "lib/amiga-dos.cazz"
+print dos-argline
+print dos-args
+print dos-arg
+'nums array [10 20 30]
+print nums
+struct Coord [
+    'x Number
+    'y Byte
+]
+'p new Coord [
+    'x 1
+    'y 2 !<
+]
+print p
+print dos-write-file "DH0:from-cazz.txt" "scritto da cazzillo"
+print dos-read-file "DH0:from-cazz.txt"
+'big dos-read-file "DF0:big.txt"
+print big #
+print peek big !addr !n
+print peek [big !addr + 39999] !n
+'sum 0
+'i 0
+while i < big # [
+    sum: sum + [peek [big !addr + i] !n]
+    inc i
+]
+print sum
+'fh dos-open-read "DF0:big.txt"
+'buf "0123456789"
+print dos-read fh buf
+print buf
+print dos-close fh
+'missing dos-read-file "DF0:non-esiste.txt"
+print missing #
+print dos-io-err > 0
+print time >= 0 !l
+dos-set-exit-code RETURN_ERROR
+print dos-exit-code
+`;
+
+if (wanted("DOS")) {
+    try {
+        const hello = await compileToHunk(
+            read("examples/185_AMIGA_dos_hello.cazz"));
+        const relocTotal = hello.hunks.reduce(
+            (sum, hunk) => sum + hunk.relocations.reduce(
+                (inner, group) => inner + group.offsets.length, 0), 0);
+        check("DOS HUNK structure (demo 185)",
+            hello.hunks.map(hunk => hunk.type).join(",")
+                === "CODE,DATA,BSS"
+            && relocTotal > 0
+            && hello.asm.includes("section __cazz_code,CODE")
+            && hello.asm.includes("section __cazz_data,DATA")
+            && hello.asm.includes("section __cazz_bss,BSS"),
+            `(${hello.executable.length} bytes, ` +
+            hello.hunks.map(hunk => `${hunk.type} ${hunk.size}`).join(", ") +
+            `, ${relocTotal} RELOC32)`);
+
+        const dosCheck = await compileToHunk(dosCheckSource);
+        const relocPairs = new Set<string>();
+        dosCheck.hunks.forEach((hunk, index) => {
+            for (const group of hunk.relocations) {
+                relocPairs.add(
+                    `${hunk.type}->${dosCheck.hunks[group.hunk].type}`);
+                void index;
+            }
+        });
+        check("DOS RELOC32 across hunks",
+            relocPairs.has("CODE->DATA")
+            && relocPairs.has("CODE->BSS")
+            && relocPairs.has("DATA->DATA"),
+            `(${[...relocPairs].sort().join(", ")})`);
+
+        // A 40000-byte file on the boot disk: past 72
+        // OFS data blocks, so its header extension
+        // chain is exercised by dos-read-file.
+        const big = new Uint8Array(40000);
+        let bigSum = 0;
+        for (let i = 0; i < big.length; i++) {
+            big[i] = 65 + (i % 26);
+            bigSum += big[i];
+        }
+        // failat 21: RC=10 (RETURN_ERROR) would
+        // otherwise stop the script at the default
+        // fail level 10, before the DONE echo.
+        const startup = new TextEncoder().encode([
+            "failat 21",
+            "cazzhello Perekk >DH0:result.txt",
+            'echo "RC=$RC" >>DH0:result.txt',
+            "cazzhello >>DH0:result.txt",
+            'echo "RC=$RC" >>DH0:result.txt',
+            'cazzcheck uno "due tre" >>DH0:result.txt',
+            'echo "RC=$RC" >>DH0:result.txt',
+            "echo DONE >>DH0:result.txt",
+            "",
+        ].join("\n"));
+        const adfPath = `${dir}/dos-boot.adf`;
+        Deno.writeFileSync(adfPath, wrapAmigaDosAdf([
+            { path: "C/cazzhello", data: hello.executable },
+            { path: "C/cazzcheck", data: dosCheck.executable },
+            { path: "S/startup-sequence", data: startup },
+            { path: "big.txt", data: big },
+        ]));
+        const hostDir = `${dir}/dos-host`;
+        Deno.mkdirSync(hostDir, { recursive: true });
+        const got = await bootDosAndCapture(adfPath, hostDir);
+        const expected = [
+            "Ciao, Perekk!",
+            "RC=0",
+            "Usage: cazzhello NAME",
+            "RC=5",
+            'uno "due tre"',
+            "[uno due tre]",
+            "uno",
+            "[10 20 30]",
+            "X: 1",
+            "Y: 2",
+            "Y",
+            "scritto da cazzillo",
+            "40000",
+            "65",
+            `${65 + (39999 % 26)}`,
+            `${bigSum}`,
+            "10",
+            "ABCDEFGHIJ",
+            "Y",
+            "0",
+            "Y",
+            "Y",
+            "10",
+            "RC=10",
+            "DONE",
+            "",
+        ].join("\n");
+        check("DOS Shell boot, args, files, return codes",
+            got.result === expected,
+            `(boot ${got.seconds.toFixed(0)}s, screenshot ${got.screenshot}, ` +
+            `result ${JSON.stringify(got.result)})`);
+        let fromCazz = "";
+        try {
+            fromCazz = Deno.readTextFileSync(`${hostDir}/from-cazz.txt`);
+        } catch { /* checked below */ }
+        check("DOS dos-write-file reached the host",
+            fromCazz === "scritto da cazzillo",
+            `(${JSON.stringify(fromCazz)})`);
+    } catch (e) {
+        check("DOS Shell boot", false, `(${(e as Error).message})`);
+    }
+}
+
+
+// Hot-swap workflow (Perekk, 2026-12-24): the
+// emulator stays up, the test command is swapped
+// through the shared DH0: directory without a
+// reboot. A resident runner command (source below,
+// test-harness code, not library surface) polls
+// DH0:trigger.txt with dos.library Delay; the host
+// writes the compiled HUNK to DH0:cazztest and the
+// argument line to DH0:trigger.txt, the runner
+// LoadSeg/RunCommands it, writes the return code to
+// DH0:rc.txt and loops. Changing test is overwriting
+// cazztest and writing a new trigger: measured here
+// with two different binaries in one boot. Print
+// goes to the Shell console (AROS RunCommand resets
+// the output handle to the console whatever pr_COS
+// says, measured), so the harness asserts on rc.txt
+// and on files the command itself writes.
+const dosRunnerSource = `
+include "lib/amiga-dos.cazz"
+'runner_loadseg :[ naked 'name String
+  asm Number [
+    "movem.l d4/a2/a6,-(sp)"
+    "movea.l d0,a0"
+    "move.l d1,d0"
+    "jsr __cazz_dos_cstr"
+    "move.l d0,d1"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -150(a6)"
+    "movem.l (sp)+,d4/a2/a6"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'runner_unloadseg :[ naked 'seg Number
+  asm [
+    "movea.l a6,-(sp)"
+    "move.l d0,d1"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -156(a6)"
+    "movea.l (sp)+,a6"
+    "rts"
+  ]
+  sim '[ ] ]
+'runner_run :[ naked 'seg Number 'args String
+  asm Number [
+    "movem.l d4/a6,-(sp)"
+    "move.l d2,d4"
+    "move.l d1,d3"
+    "move.l #32768,d2"
+    "move.l d0,d1"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -504(a6)"
+    "movem.l (sp)+,d4/a6"
+    "rts"
+  ]
+  sim '[ 0 ] ]
+'runner_delay :[ naked 'ticks Number
+  asm [
+    "movea.l a6,-(sp)"
+    "move.l d0,d1"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -198(a6)"
+    "movea.l (sp)+,a6"
+    "rts"
+  ]
+  sim '[ ] ]
+'runner_delete :[ naked 'name String
+  asm Bool [
+    "movem.l d4/a2/a6,-(sp)"
+    "movea.l d0,a0"
+    "move.l d1,d0"
+    "jsr __cazz_dos_cstr"
+    "move.l d0,d1"
+    "movea.l __cazz_dosbase,a6"
+    "jsr -72(a6)"
+    "movem.l (sp)+,d4/a2/a6"
+    "rts"
+  ]
+  sim '[ false ] ]
+print "CAZZRUNNER READY"
+'quit false
+while quit ! [
+    'trigger dos-read-file "DH0:trigger.txt"
+    either trigger # > 0 [
+        drop runner_delete "DH0:trigger.txt"
+        'seg runner_loadseg "DH0:cazztest"
+        either seg = 0 [
+            drop dos-write-file "DH0:rc.txt" "LOADFAIL"
+        ] [
+            'rc runner_run seg trigger
+            runner_unloadseg seg
+            drop dos-write-file "DH0:rc.txt" rc !str
+        ]
+    ] [
+        runner_delay 25
+    ]
+    'q dos-read-file "DH0:quit.txt"
+    either q # > 0 [quit: true] []
+]
+print "CAZZRUNNER DONE"
+`;
+
+if (wanted("DOS hot-swap")) {
+    try {
+        const runner = await compileToHunk(dosRunnerSource);
+        const first = await compileToHunk(
+            read("examples/185_AMIGA_dos_hello.cazz"));
+        const second = await compileToHunk(`
+include "lib/amiga-dos.cazz"
+print "Hola, " . dos-arg . "!"
+drop dos-write-file "DH0:result.txt" "hola-result"
+dos-set-exit-code RETURN_WARN
+`);
+        const startup = new TextEncoder().encode(
+            "failat 21\ncazzrunner\necho RUNNER-EXITED\n");
+        const adfPath = `${dir}/dos-hotswap.adf`;
+        Deno.writeFileSync(adfPath, wrapAmigaDosAdf([
+            { path: "C/cazzrunner", data: runner.executable },
+            { path: "S/startup-sequence", data: startup },
+        ]));
+        const hostDir = `${dir}/dos-hotswap-host`;
+        Deno.mkdirSync(hostDir, { recursive: true });
+        const configPath = `${dir}/dos-hotswap.fs-uae`;
+        Deno.writeTextFileSync(configPath, [
+            "[fs-uae]",
+            "amiga_model = A500",
+            "chip_memory = 512",
+            "slow_memory = 512",
+            "fast_memory = 0",
+            `floppy_drive_0 = ${adfPath}`,
+            `hard_drive_0 = ${hostDir}`,
+            "floppy_drive_speed = 800",
+            "video_format = pal",
+            "window_width = 800",
+            "window_height = 600",
+            "window_x = 112",
+            "window_y = 84",
+            "fullscreen = 0",
+            "",
+        ].join("\n"));
+        const uae = new Deno.Command(FS_UAE, {
+            args: [configPath], env: emuEnv,
+            stdout: "null", stderr: "null",
+        }).spawn();
+        const waitRc = async (timeoutMs: number) => {
+            const start = Date.now();
+            while (Date.now() - start < timeoutMs) {
+                try {
+                    const rc = Deno.readTextFileSync(
+                        `${hostDir}/rc.txt`);
+                    if (rc.length > 0) {
+                        return {
+                            rc,
+                            seconds: (Date.now() - start) / 1000,
+                        };
+                    }
+                } catch { /* not run yet */ }
+                await new Promise(resolve => setTimeout(resolve, 500));
+            }
+            return { rc: "", seconds: timeoutMs / 1000 };
+        };
+        let firstRun = { rc: "", seconds: 0 };
+        let secondRun = { rc: "", seconds: 0 };
+        let result = "";
+        const bootStart = Date.now();
+        try {
+            // First test: written before the runner is
+            // even up; its poll picks it up after boot.
+            Deno.writeFileSync(`${hostDir}/cazztest`, first.executable);
+            Deno.writeTextFileSync(`${hostDir}/trigger.txt`, "Perekk\n");
+            firstRun = await waitRc(90000);
+            Deno.removeSync(`${hostDir}/rc.txt`);
+            // Second test, different binary, same boot:
+            // overwrite the HUNK, write a new trigger.
+            Deno.writeFileSync(`${hostDir}/cazztest`, second.executable);
+            Deno.writeTextFileSync(`${hostDir}/trigger.txt`, "Marti\n");
+            secondRun = await waitRc(30000);
+            try {
+                result = Deno.readTextFileSync(`${hostDir}/result.txt`);
+            } catch { /* asserted below */ }
+            await runCommand("ffmpeg", [
+                "-y", "-loglevel", "error", "-f", "x11grab",
+                "-video_size", "1024x768", "-i", display,
+                "-frames:v", "1", `${dir}/dos-hotswap-shell.png`,
+            ], undefined, emuEnv);
+            Deno.writeTextFileSync(`${hostDir}/quit.txt`, "quit\n");
+            await new Promise(resolve => setTimeout(resolve, 2000));
+        } finally {
+            try { uae.kill("SIGKILL"); } catch { /* already gone */ }
+            await uae.status.catch(() => undefined);
+        }
+        check("DOS hot-swap two binaries one boot",
+            firstRun.rc === "0" && secondRun.rc === "5"
+            && result === "hola-result",
+            `(boot+first ${firstRun.seconds.toFixed(0)}s, ` +
+            `swap+second ${secondRun.seconds.toFixed(1)}s, ` +
+            `total ${((Date.now() - bootStart) / 1000).toFixed(0)}s, ` +
+            `rc ${firstRun.rc}/${secondRun.rc}, result ${JSON.stringify(result)}, ` +
+            `screenshot ${dir}/dos-hotswap-shell.png)`);
+    } catch (e) {
+        check("DOS hot-swap two binaries one boot", false,
+            `(${(e as Error).message})`);
+    }
+}
+
+// Cross-mode refusals, each named.
+await checkRefusal("DOS refuses bare-metal library word", `
+include "lib/amiga.cazz"
+print time
+`, "bare-metal library", true);
+await checkRefusal("bare-metal refuses DOS library word", `
+include "lib/amiga-dos.cazz"
+print dos-arg
+`, "compile with --amiga-dos");
+await checkRefusal("DOS refuses chipset asm", `
+include "lib/core.cazz"
+'chip :[asm Number [
+        "move.w $dff180,d0"
+    ]]
+print chip
+`, "bare-metal Amiga hardware access", true);
+await checkRefusal("bare-metal refuses DOS asm form", `
+include "lib/core.cazz"
+'base :[asm Number [
+        "move.l __cazz_dosbase,d0"
+    ]]
+print base
+`, "AmigaDOS form");
+
+// Curated examples compile and assemble as DOS
+// commands too (compile-only sweep of the set the
+// bare-metal checks boot).
+if (wanted("DOS sweep")) {
+    let swept = 0;
+    const refused: string[] = [];
+    for (const example of [
+        "02_vars", "04_if", "06_while", "07_context",
+        "10_heap", "14_string_join", "18_func",
+        "25_struct", "26_struct_accessor",
+        "27_struct_in_struct", "28_array",
+        "38_logical_operators", "85_C64_zp_foreach",
+        "86_C64_zp_forval", "98_C64_error_never",
+        "185_AMIGA_dos_hello",
+    ]) {
+        try {
+            await compileToHunk(read(`examples/${example}.cazz`));
+            swept++;
+        } catch (e) {
+            refused.push(`${example}: ${(e as Error).message.split("\n")[0]}`);
+        }
+    }
+    check("DOS sweep curated examples compile to HUNK",
+        refused.length === 0,
+        `(${swept} compiled${refused.length ? ", refused " + refused.join("; ") : ""})`);
+}
+
+// The CLI path: --amiga-dos writes the HUNK command
+// beside the source, and is refused off-target.
+if (wanted("DOS CLI")) {
+    const path = `${dir}/cli-dos.cazz`;
+    Deno.writeTextFileSync(path,
+        read("examples/185_AMIGA_dos_hello.cazz"));
+    const ran = await runCommand(Deno.execPath(), [
+        "run", "--allow-all", root + "cazz.ts",
+        "amiga", "compile", path, "--amiga-dos", "--quiet",
+    ], root, { ...Deno.env.toObject(), VASM, FS_UAE });
+    let hunks = "";
+    if (ran.success) {
+        hunks = parseAmigaHunk(Deno.readFileSync(`${dir}/cli-dos`))
+            .map(hunk => hunk.type).join(",");
+    }
+    check("CLI --amiga-dos writes HUNK command",
+        ran.success && hunks === "CODE,DATA,BSS",
+        `(exit ${ran.code}, hunks ${hunks}, ${ran.stderr.split("\n")[0]})`);
+    const wrong = await runCommand(Deno.execPath(), [
+        "run", "--allow-all", root + "cazz.ts",
+        "c64", "compile", path, "--amiga-dos", "--quiet",
+    ], root, { ...Deno.env.toObject(), VASM, FS_UAE });
+    check("CLI --amiga-dos refused off-target",
+        !wrong.success
+        && (wrong.stderr + decoder.decode(wrong.stdout))
+            .includes("'--amiga-dos' is an amiga option"),
+        `(exit ${wrong.code})`);
 }
 
 try { xvfb.kill("SIGKILL"); } catch { /* already gone */ }

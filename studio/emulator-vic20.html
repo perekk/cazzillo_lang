@@ -18,14 +18,21 @@
   // its BASIC stub, exactly like loading it on the real
   // machine.
   //
-  // The libretro vice_xvic core exists (VICE's VIC-20); this
-  // has NOT been verified live against the pinned 4.2.3
-  // EmulatorJS CDN yet, and the core's own RAM-expansion
-  // configuration is its default, which may not match the
-  // layout selected in the studio: if the core fails to
-  // start or the layout does not run, the studio page says
-  // so after a timeout and the downloaded .prg runs in a
-  // desktop xvic with the matching -memory profile.
+  // The RAM layout is part of the machine, not just of the
+  // compilation: a program compiled for the 3k layout loads
+  // at $0401, where an unexpanded machine has no RAM, and
+  // autostarting it there shows a white screen with garbled
+  // text (verified live against the pinned 4.2.3 core: the
+  // vice_xvic default is vice_vic20_memory_expansions=none).
+  // The studio therefore passes the selected layout as
+  // ?ram= and this page sets the matching core option
+  // through EJS_defaultOptions before the loader runs.
+  // EJS_disableLocalStorage below matters: with local
+  // storage on and no saved settings, EmulatorJS 4.2.3
+  // drops defaultOptions from the core settings file.
+  // The filename tag form ("cazzillo (3k).prg") does NOT
+  // work here: the core never sees EJS_gameName as its
+  // content path, only the Blob URL. Verified the same way.
   // Nothing here is committed to the repository; the core
   // is loaded from the EmulatorJS CDN, pinned to the same
   // release as the C64 page.
@@ -43,6 +50,21 @@
   window.EJS_disableAutoLang = true;
   window.EJS_disableLocalStorage = true;
   window.EJS_gameID = 20202020;
+  // Studio layout -> vice_xvic memory-expansion option.
+  // The 32k layout uses expansion blocks 1-3 ($2000-$7fff),
+  // which the core calls 24kB; its 35kB would also map
+  // block 5 at $a000, which no layout here uses.
+  const ramLayout = params.get("ram") || "16k";
+  const memoryExpansion = {
+    "unexpanded": "none",
+    "3k": "3kB",
+    "8k": "8kB",
+    "16k": "16kB",
+    "32k": "24kB",
+  }[ramLayout] || "16kB";
+  window.EJS_defaultOptions = {
+    vice_vic20_memory_expansions: memoryExpansion,
+  };
   window.EJS_cacheConfig = { enabled: true, cacheMaxSizeMB: 4096, cacheMaxAgeMins: 7200 };
 
   window.EJS_onGameStart = function () {
@@ -59,6 +81,8 @@
     system: "vic20",
     core: window.EJS_core,
     programUrl: window.EJS_gameUrl,
+    ramLayout,
+    memoryExpansion,
     loadedAt: Date.now(),
   };
 </script>
