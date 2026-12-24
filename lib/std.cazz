@@ -1,16 +1,10 @@
 include "lib/core.cazz"
 
-'def :['w Word any 'n Number
+'def :['w Word any 'n [Number Bool Word any]
   '['{w} :[ '[ {n} ] ] ]
 ]
 'def :['w Word any 'n String
   '['{w} :[ '[ "{n}" ] ] ]
-]
-'def :['w Word any 'n Bool  
-  '['{w} :[ '[ {n} ] ] ]
-]
-'def :['w Word any 'n Word any
-  '['{w} :[ '[ {n} ] ] ]
 ]
 
 'define :['w Word any 'n array Word any

@@ -475,8 +475,27 @@ function validateNumericLiterals(sequence: AST) {
 const unionRegistry = new Map<string, string[]>([
     ["Integer", ["Byte", "SByte", "Number", "SNumber", "Long", "SLong", "2Long", "S2Long"]],
 ]);
-const TYPE_NAMES = new Set(["Byte", "SByte", "Number", "SNumber", "Long", "SLong",
-    "2Long", "S2Long", "Bool", "String", "Addr"]);
+
+// The type constructors, read from the vocabulary itself:
+// a type word is exactly a grabFromStack instruction (the
+// same test isTypeToken makes on grouped tokens), and it
+// consumes expectedArity type arguments. That covers the
+// scalar types, Word and any, so a future type word joins
+// the union grammar without touching this file. The two
+// exceptions are array and rom-array: in the vocabulary
+// they are the value constructors (array 3 Byte), while
+// the type forms (array Byte) are the synthetic array_type
+// and rom_array_type tokens their preprocessors rewrite to,
+// so here they are declared with their type arity, one.
+function typeConstructors(vocabulary: Vocabulary): Map<string, number> {
+    const ctors = new Map<string, number>();
+    for (const instr of Object.values(vocabulary)) {
+        if (instr.grabFromStack && instr.txt) ctors.set(instr.txt, instr.expectedArity);
+    }
+    ctors.set("array", 1);
+    ctors.set("rom-array", 1);
+    return ctors;
+}
 
 function unionTokens(text: string): { txt: string, start: number, end: number }[] {
     const out: { txt: string, start: number, end: number }[] = [];
@@ -505,42 +524,56 @@ function unionTokens(text: string): { txt: string, start: number, end: number }[
     return out;
 }
 
-// Parse a type expression at token i: prefixes array /
-// rom-array / Word, then a type name, a union name, or an
-// inline union block. Returns member type texts (one for
-// a plain type) and the next token index, or undefined.
-function parseTypeExpr(toks: { txt: string }[], i: number):
+// Parse a type expression at token i: a type constructor
+// applied to its type arguments, a union name, an inline
+// union block, or a struct name (user-defined, so not in
+// the vocabulary; capitalised by convention). A union in
+// argument position distributes over the constructor:
+// array Integer is the union of array Byte, array Number
+// and so on. Returns member type texts (one for a plain
+// type) and the next token index, or undefined.
+function parseTypeExpr(toks: { txt: string }[], i: number, ctors: Map<string, number>):
     { members: string[], next: number, isUnion: boolean } | undefined {
-    let prefix = "";
-    while (i < toks.length && ["array", "rom-array", "Word"].includes(toks[i].txt)) {
-        prefix += toks[i].txt + " ";
-        i++;
-    }
     if (i >= toks.length) return undefined;
     const t = toks[i].txt;
     if (t === "[") {
         const members: string[] = [];
         i++;
         while (i < toks.length && toks[i].txt !== "]") {
-            const inner = parseTypeExpr(toks, i);
+            const inner = parseTypeExpr(toks, i, ctors);
             if (inner === undefined || inner.isUnion) return undefined;
-            members.push(prefix + inner.members[0]);
+            members.push(inner.members[0]);
             i = inner.next;
         }
         if (i >= toks.length || members.length === 0) return undefined;
         return { members, next: i + 1, isUnion: true };
     }
     if (unionRegistry.has(t)) {
-        return { members: unionRegistry.get(t)!.map(m => prefix + m), next: i + 1, isUnion: true };
+        return { members: [...unionRegistry.get(t)!], next: i + 1, isUnion: true };
     }
-    if (TYPE_NAMES.has(t) || /^[A-Z]/.test(t)) {
-        return { members: [prefix + t], next: i + 1, isUnion: false };
+    const arity = ctors.get(t);
+    if (arity !== undefined) {
+        let members = [t];
+        let isUnion = false;
+        i++;
+        for (let a = 0; a < arity; a++) {
+            const arg = parseTypeExpr(toks, i, ctors);
+            if (arg === undefined) return undefined;
+            members = members.flatMap(m => arg.members.map(am => `${m} ${am}`));
+            isUnion = isUnion || arg.isUnion;
+            i = arg.next;
+        }
+        return { members, next: i, isUnion };
+    }
+    if (/^[A-Z]/.test(t)) {
+        return { members: [t], next: i + 1, isUnion: false };
     }
     return undefined;
 }
 
-function expandUnionSource(source: string, filename: string): string {
+function expandUnionSource(source: string, filename: string, vocabulary: Vocabulary): string {
     if (!source.includes("[") ) return source;
+    const ctors = typeConstructors(vocabulary);
     let text = source;
     // Fake assignments, possibly several; register and erase.
     for (let guard = 0; guard < 64; guard++) {
@@ -556,7 +589,7 @@ function expandUnionSource(source: string, filename: string): string {
             let j = i + 2;
             let ok = true;
             while (j < toks.length && toks[j].txt !== "]") {
-                const inner = parseTypeExpr(toks, j);
+                const inner = parseTypeExpr(toks, j, ctors);
                 if (inner === undefined || inner.isUnion) { ok = false; break; }
                 members.push(inner.members[0]);
                 j = inner.next;
@@ -616,7 +649,7 @@ function expandUnionSource(source: string, filename: string): string {
             while (j < toks.length && ["infix", "postfix", "prefix", "inline", "noinline", "naked"].includes(toks[j].txt)) j++;
             if (toks[j]?.txt === "priority") j += 2;
             while (j + 1 < toks.length && /^'[A-Za-z_][\w-]*$/.test(toks[j].txt)) {
-                const type = parseTypeExpr(toks, j + 1);
+                const type = parseTypeExpr(toks, j + 1, ctors);
                 if (type === undefined) break;
                 params.push({
                     name: toks[j].txt, members: type.members, isUnion: type.isUnion,
@@ -680,7 +713,7 @@ function expandUnionSource(source: string, filename: string): string {
 }
 
 function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false): AST {
-    source = expandUnionSource(source, filename);
+    source = expandUnionSource(source, filename, vocabulary);
 
     let index = 0;
     let tokenStart = -1;
