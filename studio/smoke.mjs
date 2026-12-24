@@ -992,6 +992,10 @@ console.log("smoke: fast-load exception fallback ok");
         pageSandbox.__studio.emulatorSystem !== "amiga" ||
         els.zp.disabled !== true ||
         !els.emulator.src.startsWith("emulator-amiga.html?adf=") ||
+        // The idle boot must carry a real blank-ADF Blob:
+        // an empty gameUrl makes EmulatorJS download the
+        // page HTML as game data and die with ErrnoError.
+        !decodeURIComponent(els.emulator.src.slice("emulator-amiga.html?adf=".length)).startsWith("blob:") ||
         !els.console.textContent.includes("target: Commodore Amiga")) {
         fail(`target selector did not switch to Amiga; ` +
             `emulator=${JSON.stringify(els.emulator.src)} console:\n${els.console.textContent}`);

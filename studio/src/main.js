@@ -632,12 +632,26 @@ function bootVic20Emulator(prgUrl, { idle = false } = {}) {
         "&prg=" + encodeURIComponent(prgUrl);
 }
 
+// A blank idle floppy for switching to the Amiga before any
+// Run: 880 KB of zeroes, a valid ADF size with no bootblock,
+// so AROS shows its insert-disk screen -- the honest proof
+// the firmware runs. Passing no floppy at all (an empty
+// gameUrl) is not an option: EmulatorJS 4.2.3 downloads the
+// empty URL, gets this page's HTML back, and dies in
+// downloadRom with an uncaught ErrnoError from the WASM
+// filesystem, leaving the frame stuck on "Decompress Game
+// Data" (reported live 2026-12-24, reproduced headless).
+function idleAdfBytes() {
+    return new Uint8Array(901120);
+}
+
+let idleAmigaUrl = null;
+
 // Amiga boot: reload the iframe with the PUAE page and the
 // .adf Blob URL, like the VCS cartridge boot. The firmware
 // is the AROS replacement built into the core, selected in
 // emulator-amiga.html; no Kickstart file is involved. The
-// idle boot passes no floppy: AROS shows its insert-disk
-// screen, which is also the honest proof the firmware runs.
+// idle boot passes the blank floppy above.
 function bootAmigaEmulator(adfUrl, { idle = false } = {}) {
     emulatorSystem = "amiga";
     emulatorReady = false;
@@ -667,9 +681,13 @@ function bootAmigaEmulator(adfUrl, { idle = false } = {}) {
 // from the other machine can be fast-loaded or injected.
 function switchEmulator(next) {
     if (next === "amiga") {
+        if (idleAmigaUrl) URL.revokeObjectURL(idleAmigaUrl);
+        idleAmigaUrl = URL.createObjectURL(
+            new Blob([idleAdfBytes()], { type: "application/octet-stream" }),
+        );
         els.emulatorStatus.textContent = "Loading PUAE emulator (AROS)...";
         els.emulatorStatus.hidden = false;
-        bootAmigaEmulator("", { idle: true });
+        bootAmigaEmulator(idleAmigaUrl, { idle: true });
         return;
     }
     if (next === "vic20") {
