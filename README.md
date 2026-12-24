@@ -458,6 +458,15 @@ implementation lives in `src/` (see the layout below). Clone the
 repository and run everything from its root, so that
 `include "lib/std.cazz"` and friends resolve.
 
+### Editor
+
+Syntax highlighting for VS Code and OSS Code is a small extension:
+download [cazzillo.vsix](https://perekk.github.io/cazzillo_lang/cazzillo.vsix)
+and install it with **Extensions: Install from VSIX...**, or from a
+terminal with `code --install-extension cazzillo.vsix`. The grammar
+is generated from the compiler vocabulary; sources and details are in
+[`editors/vscode/`](editors/vscode/README.md).
+
 ### Simulate (no hardware or emulator needed)
 
 ```sh
@@ -551,6 +560,7 @@ hardware.
 | `examples/` | Numbered example programs, from first sums to C64 demos. |
 | `lib/` | Libraries written in Cazzillo: `std.cazz`, `c64.cazz`, `freebsd.cazz`, `ansi.cazz`. |
 | `studio/` | Cazzillo Studio, the web IDE; bundles the compiler from the `cazz.ts` facade. |
+| `editors/vscode/` | VS Code syntax-highlighting extension; grammar generated from the vocabulary, packaged as a `.vsix` next to the Studio site. |
 | `tests/` | Test suite, VCS checks and the golden corpus that guards compiler refactors. |
 | `docs/` | Design and refactor documents, including `docs/refactor-plan.md`. |
 | `test.cazz`, `foo.cazz` | Scratch programs used while developing the compiler. |

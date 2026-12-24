@@ -1,0 +1,36 @@
+{
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "grammars": [
+      {
+        "language": "cazzillo",
+        "path": "./syntaxes/cazzillo.tmLanguage.json",
+        "scopeName": "source.cazzillo"
+      }
+    ],
+    "languages": [
+      {
+        "aliases": [
+          "Cazzillo",
+          "cazzillo"
+        ],
+        "configuration": "./language-configuration.json",
+        "extensions": [
+          ".cazz"
+        ],
+        "id": "cazzillo"
+      }
+    ]
+  },
+  "description": "Syntax highlighting for Cazzillo Lang (.cazz)",
+  "displayName": "Cazzillo Lang",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "license": "SEE LICENSE IN README.md",
+  "name": "cazzillo",
+  "publisher": "perekk",
+  "version": "0.1.0"
+}

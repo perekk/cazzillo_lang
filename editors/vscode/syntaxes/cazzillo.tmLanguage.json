@@ -1,0 +1,189 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Cazzillo",
+  "scopeName": "source.cazzillo",
+  "patterns": [
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#string"
+    },
+    {
+      "include": "#splice"
+    },
+    {
+      "include": "#quoted-word"
+    },
+    {
+      "include": "#definition"
+    },
+    {
+      "include": "#type-definition"
+    },
+    {
+      "include": "#lit-word"
+    },
+    {
+      "include": "#set-word"
+    },
+    {
+      "include": "#number"
+    },
+    {
+      "include": "#constant"
+    },
+    {
+      "include": "#type"
+    },
+    {
+      "include": "#keyword"
+    },
+    {
+      "include": "#builtin"
+    },
+    {
+      "include": "#cast"
+    },
+    {
+      "include": "#type-name"
+    },
+    {
+      "include": "#operator"
+    },
+    {
+      "include": "#bracket"
+    },
+    {
+      "include": "#variable"
+    }
+  ],
+  "repository": {
+    "comment": {
+      "patterns": [
+        {
+          "name": "comment.line.semicolon.cazzillo",
+          "match": ";.*$"
+        },
+        {
+          "name": "comment.line.double-slash.cazzillo",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "string": {
+      "name": "string.quoted.double.cazzillo",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.cazzillo",
+          "match": "\\\\."
+        },
+        {
+          "include": "#splice"
+        }
+      ]
+    },
+    "splice": {
+      "name": "variable.interpolation.cazzillo",
+      "match": "\\{[A-Za-z_][A-Za-z0-9_?!<>=-]*\\}"
+    },
+    "quoted-word": {
+      "patterns": [
+        {
+          "name": "constant.other.word.cazzillo",
+          "match": "'[A-Za-z_][A-Za-z0-9_?!<>=-]*'"
+        },
+        {
+          "name": "constant.other.word.cazzillo",
+          "match": "'-?(?:0x[0-9a-fA-F]+|0b[01]+|\\d+)'"
+        }
+      ]
+    },
+    "definition": {
+      "name": "entity.name.function.cazzillo",
+      "match": "'[A-Za-z_][A-Za-z0-9_?!<>=-]*(?=\\s*:\\[)"
+    },
+    "type-definition": {
+      "name": "entity.name.type.cazzillo",
+      "match": "'[A-Z][A-Za-z0-9_-]*(?=\\s*\\[)"
+    },
+    "lit-word": {
+      "name": "variable.language.cazzillo",
+      "match": "'[A-Za-z_][A-Za-z0-9_?!<>=-]*"
+    },
+    "set-word": {
+      "name": "variable.other.assignment.cazzillo",
+      "match": "(?<![A-Za-z0-9_?!<>=-])[A-Za-z_][A-Za-z0-9_?!<>=-]*:(?!\\[)"
+    },
+    "number": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.cazzillo",
+          "match": "(?<![A-Za-z0-9_])-?0x[0-9a-fA-F]+(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.binary.cazzillo",
+          "match": "(?<![A-Za-z0-9_])-?0b[01]+(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.cazzillo",
+          "match": "(?<![A-Za-z0-9_])-?\\d+(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.hex.cazzillo",
+          "match": "\\$[0-9a-fA-F]+(?![A-Za-z0-9_])"
+        }
+      ]
+    },
+    "constant": {
+      "name": "constant.language.cazzillo",
+      "match": "(?<![A-Za-z0-9_?!<>=-])(?:false|true)(?![A-Za-z0-9_?!<>=-])"
+    },
+    "type": {
+      "name": "support.type.cazzillo",
+      "match": "(?<![A-Za-z0-9_?!<>=-])(?:rom-array|SNumber|Number|String|S2Long|SByte|SLong|2Long|array|Word|Byte|Bool|Long|any)(?![A-Za-z0-9_?!<>=-])"
+    },
+    "keyword": {
+      "name": "keyword.control.cazzillo",
+      "match": "(?<![A-Za-z0-9_?!<>=-])(?:priority|noinline|include|foreach|postfix|either|forval|struct|return|prefix|inline|gensym|define|global|while|naked|infix|error|local|loop|new|asm|sim|def|if)(?![A-Za-z0-9_?!<>=-])"
+    },
+    "builtin": {
+      "name": "support.function.cazzillo",
+      "match": "(?<![A-Za-z0-9_?!<>=-])(?:print-values|prin-values|toggle-bit0|toggle-bit1|toggle-bit2|toggle-bit3|toggle-bit4|toggle-bit5|toggle-bit6|toggle-bit7|zero-array|clear-bit0|clear-bit1|clear-bit2|clear-bit3|clear-bit4|clear-bit5|clear-bit6|clear-bit7|byte-array|new_stack|set-bit0|set-bit1|set-bit2|set-bit3|set-bit4|set-bit5|set-bit6|set-bit7|is_empty|change|print|bit0\\?|bit1\\?|bit2\\?|bit3\\?|bit4\\?|bit5\\?|bit6\\?|bit7\\?|emit|band|bxor|bnot|poke|peek|prin|drop|push|bor|shl|shr|inc|dec|and|pop|asc|hex|max|at|nl|or|si)(?![A-Za-z0-9_?!<>=-])"
+    },
+    "cast": {
+      "name": "keyword.operator.cast.cazzillo",
+      "match": "(?<![A-Za-z0-9_?!<>=-])(?:!word|!bool|!addr|!str|!s2l|!sb|!sn|!sl|!2l|!<|!n|!l|!)(?![A-Za-z0-9_?!<>=-])"
+    },
+    "operator": {
+      "name": "keyword.operator.cazzillo",
+      "match": "<=|>=|<>|!=|->|[+\\-*/%=<>!#.]"
+    },
+    "type-name": {
+      "name": "entity.name.type.cazzillo",
+      "match": "(?<![A-Za-z0-9_?!<>=-])[A-Z][a-z][A-Za-z0-9]*(?![A-Za-z0-9_?!<>=-])"
+    },
+    "variable": {
+      "name": "variable.other.cazzillo",
+      "match": "[A-Za-z_][A-Za-z0-9_?!<>=-]*"
+    },
+    "bracket": {
+      "patterns": [
+        {
+          "name": "punctuation.section.block.begin.cazzillo",
+          "match": "'\\[|:\\[|\\["
+        },
+        {
+          "name": "punctuation.section.block.end.cazzillo",
+          "match": "\\]"
+        },
+        {
+          "name": "punctuation.parenthesis.cazzillo",
+          "match": "[()]"
+        }
+      ]
+    }
+  }
+}
