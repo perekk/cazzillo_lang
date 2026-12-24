@@ -8,6 +8,7 @@ on:
       - "cazz.ts"
       - "lib/**"
       - "examples/**"
+      - "editors/vscode/**"
       - ".github/workflows/studio-pages.yml"
   workflow_dispatch:
 
@@ -38,6 +39,10 @@ jobs:
       - name: Smoke test (compile demo in worker bundle, assemble with browser dasm)
         working-directory: studio
         run: node smoke.mjs
+      - name: Package VS Code extension next to the Studio
+        run: |
+          sh editors/vscode/package.sh
+          cp editors/vscode/cazzillo-*.vsix studio/dist/cazzillo.vsix
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
