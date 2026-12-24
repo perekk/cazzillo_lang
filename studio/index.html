@@ -58,6 +58,16 @@
     <select id="target">
       <option value="c64" selected>Commodore 64</option>
       <option value="vcs">Atari VCS (2600, experimental)</option>
+      <option value="vic20">Commodore VIC-20</option>
+    </select>
+  </label>
+  <label id="vic20-ram-label" hidden>VIC-20 RAM
+    <select id="vic20-ram">
+      <option value="unexpanded">unexpanded (5K)</option>
+      <option value="3k">+3K</option>
+      <option value="8k">+8K</option>
+      <option value="16k" selected>+16K</option>
+      <option value="32k">+32K</option>
     </select>
   </label>
   <label><input type="checkbox" id="zp" checked> zp registers (default; uncheck for classic)</label>

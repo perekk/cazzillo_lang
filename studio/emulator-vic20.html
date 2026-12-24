@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Commodore VIC-20 emulator</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; }
+  #screen { width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<div id="screen"></div>
+<script>
+  // Commodore VIC-20 counterpart of emulator.html, simple
+  // like emulator-vcs.html: no prewarm, no snapshot, no RAM
+  // injection. Every Run reloads this iframe with a fresh
+  // Blob URL and the machine autostarts the .prg through
+  // its BASIC stub, exactly like loading it on the real
+  // machine.
+  //
+  // The libretro vice_xvic core exists (VICE's VIC-20); this
+  // has NOT been verified live against the pinned 4.2.3
+  // EmulatorJS CDN yet, and the core's own RAM-expansion
+  // configuration is its default, which may not match the
+  // layout selected in the studio: if the core fails to
+  // start or the layout does not run, the studio page says
+  // so after a timeout and the downloaded .prg runs in a
+  // desktop xvic with the matching -memory profile.
+  // Nothing here is committed to the repository; the core
+  // is loaded from the EmulatorJS CDN, pinned to the same
+  // release as the C64 page.
+  const params = new URLSearchParams(location.search);
+  window.EJS_player = "#screen";
+  window.EJS_core = "vice_xvic";
+  window.EJS_gameUrl = params.get("prg") || "";
+  // The .prg name matters: the program arrives as an
+  // extensionless Blob URL, and the core identifies the
+  // content by extension.
+  window.EJS_gameName = "cazzillo.prg";
+  window.EJS_pathtodata = "https://cdn.emulatorjs.org/4.2.3/data/";
+  window.EJS_startOnLoaded = true;
+  window.EJS_language = "en-US";
+  window.EJS_disableAutoLang = true;
+  window.EJS_disableLocalStorage = true;
+  window.EJS_gameID = 20202020;
+  window.EJS_cacheConfig = { enabled: true, cacheMaxSizeMB: 4096, cacheMaxAgeMins: 7200 };
+
+  window.EJS_onGameStart = function () {
+    const canvas = typeof document !== "undefined" ? document.querySelector("canvas") : null;
+    if (canvas) { canvas.tabIndex = 0; canvas.focus(); }
+    if (typeof document !== "undefined" && document.body) { document.body.tabIndex = 0; document.body.focus(); }
+    parent.postMessage(
+      { type: "cazzillo-emulator-started", system: "vic20" },
+      "*",
+    );
+  };
+  // Marker for the headless end-to-end check.
+  window.__emulatorPage = {
+    system: "vic20",
+    core: window.EJS_core,
+    programUrl: window.EJS_gameUrl,
+    loadedAt: Date.now(),
+  };
+</script>
+<script src="https://cdn.emulatorjs.org/4.2.3/data/loader.js"></script>
+</body>
+</html>

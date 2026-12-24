@@ -68,6 +68,7 @@ await build({ ...common, entryPoints: [join(studioDir, "src/compiler-worker.js")
 cpSync(join(studioDir, "index.html"), join(distDir, "index.html"));
 cpSync(join(studioDir, "emulator.html"), join(distDir, "emulator.html"));
 cpSync(join(studioDir, "emulator-vcs.html"), join(distDir, "emulator-vcs.html"));
+cpSync(join(studioDir, "emulator-vic20.html"), join(distDir, "emulator-vic20.html"));
 
 // Virtual filesystem snapshot: the system libraries the compiler's
 // include directives resolve against, plus the demo shown at startup.
@@ -101,7 +102,7 @@ const catalog = CATALOG.map((entry) => {
         throw new Error(`catalog entry ${entry.id} has unknown kind ${entry.kind}`);
     }
     const target = entry.target ?? "c64";
-    if (target !== "c64" && target !== "vcs") {
+    if (target !== "c64" && target !== "vcs" && target !== "vic20") {
         throw new Error(`catalog entry ${entry.id} has unknown target ${entry.target}`);
     }
     // Exactly one of file (under examples/) or inline source

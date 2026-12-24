@@ -116,6 +116,7 @@ async function compileCatalogEntry(entry) {
             entry: "/main.cazz",
             zpRegisters: entry.zpRegisters,
             target: entry.target || "c64",
+            vic20Ram: entry.vic20Ram,
         },
     });
     if (!reply || !reply.ok) {
@@ -288,7 +289,7 @@ const els = {};
 for (const id of [
     "editor", "source", "run", "zp", "target", "console", "asm", "emulator", "emulator-status",
     "download", "download-asm", "version", "demo-menu", "example-menu", "current",
-    "layout", "divider", "toggle-emulator",
+    "layout", "divider", "toggle-emulator", "vic20-ram", "vic20-ram-label",
 ]) {
     els[id] = makeElement(id);
 }
@@ -302,6 +303,7 @@ const fakeLocalStorage = {
     setItem: (key, value) => { fakeStorage.set(key, String(value)); },
 };
 // The menus start with their placeholder option in index.html.
+els["vic20-ram"].value = "16k";
 els["demo-menu"].children.push({ value: "", textContent: "Choose a demo..." });
 els["example-menu"].children.push({ value: "", textContent: "Choose an example..." });
 
@@ -849,7 +851,7 @@ console.log("smoke: fast-load exception fallback ok");
         ids.add(entry.id);
         if (!entry.title || !entry.source ||
             (entry.kind !== "demo" && entry.kind !== "example") ||
-            (entry.target !== "c64" && entry.target !== "vcs") ||
+            (entry.target !== "c64" && entry.target !== "vcs" && entry.target !== "vic20") ||
             (entry.file !== null && typeof entry.file !== "string") ||
             typeof entry.zpRegisters !== "boolean") {
             fail(`malformed catalog entry: ${JSON.stringify({ ...entry, source: undefined })}`);

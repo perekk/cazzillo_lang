@@ -13,13 +13,14 @@
 
 import {
     S, CazzilloCompileError, dumpAst, exit,
-    humanReadableToken, is6502Target, isDefinitionAlias, isX86Target,
+    humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isX86Target,
+    numberWidthForTarget,
     logError, MacroCompileError, nakedDefinitionOf, resetCompilerState,
-    sizeOfValueType, tokenToString, verboseLogging,
+    sizeOfValueType, tokenToString, verboseLogging, VIC20_LAYOUTS, VIC20_RAM_NAMES, vic20Layout,
 } from "./src/ast.ts";
 import type {
     Assembly, AST, CazzilloDiagnostic, CompileProgress, CompilerLogLevel, Context, Location,
-    Target, Token, VarDefinitionSpec, Vocabulary,
+    Target, Token, VarDefinitionSpec, Vic20Ram, Vocabulary,
 } from "./src/ast.ts";
 import { buildLinks, createVocabulary } from "./src/vocabulary.ts";
 import {
@@ -32,6 +33,7 @@ import {
     checkVcsSubset, compileLiteral, emitters6502, optimizeAsm, scanCalledLabels,
 } from "./src/backend6502.ts";
 import { compileLiteralX86, emittersX86, gasComments } from "./src/x86.ts";
+import { compileLiteralM68k, emittersM68k, wrapAmigaAdf } from "./src/m68k.ts";
 import {
     allocateHotVariables, analyzeAllocation, analyzeZpByteRanges, analyzeZpStaticArrays,
     compileBlockZpCmpSwap, compileCallStatementZpRegister, compileChangeZpRegister,
@@ -97,12 +99,12 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         checkWordParamDefinition(ast, target);
     }
 
-    if (ast.type === "foreach" && !isX86Target(target)) return compileForeach(vocabulary, ast, target);
+    if (ast.type === "foreach" && !isX86Target(target) && !isAmigaTarget(target)) return compileForeach(vocabulary, ast, target);
 
     // A local declaration whose literal initializer is
     // dead (every read dominated by a later assignment)
     // emits nothing: no literal push, no store.
-    if (ast.deadInit && !isX86Target(target)) {
+    if (ast.deadInit && !isX86Target(target) && !isAmigaTarget(target)) {
         return [`; dead initializer of '${ast.txt}' skipped, every read is assigned first`];
     }
 
@@ -112,6 +114,10 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // runtime after END_PRG (see nakedBodiesAsm); a body no
     // generated code calls is simply not there.
     if (nakedDefinitionOf(ast) !== undefined) {
+        // VIC-20 screen bodies are runtime definitions on
+        // every 6502 target; off-target they emit not even
+        // the comment, so C64/VCS assembly stays identical.
+        if (target !== "vic20" && ast.txt.endsWith("_VIC20")) return [];
         return [`; naked definition '${ast.txt}' (body emitted with the runtime)`];
     }
 
@@ -190,8 +196,8 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         recordZpFallback(ast);
     }
 
-    // if/while on a negated condition, classic and
-    // FreeBSD: compile the inner condition and branch
+    // if/while on a negated condition, classic only:
+    // compile the inner condition and branch
     // inverted, instead of materialising the not on the
     // stack and flipping it (+22 bytes on 6502). The zp
     // path above already branches inverted, and either
@@ -199,7 +205,8 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // by normalizeEitherForms, so this is the remaining
     // shape: a written if [c] ! and the if-not an empty
     // then branch normalises to.
-    if ((ast.type === "if" || ast.type === "while") && ast.childs.length === 2 && !isX86Target(target)) {
+    if ((ast.type === "if" || ast.type === "while") && ast.childs.length === 2
+        && !isX86Target(target) && !isAmigaTarget(target)) {
         const condNode = unwrapSingleChild(ast.childs[0]);
         if (condNode.type === "not" && condNode.childs.length === 1
             && condNode.out === "bool") {
@@ -214,21 +221,13 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
                     "JMP endblock@ ; if not all zero",
                     "trueblock@:",
                 );
-            } else if (target === "freebsd") {
-                ret.push(
-                    "pop rax",
-                    "cmp rax, 0",
-                    "je trueblock@",
-                    "jmp endblock@",
-                    "trueblock@:",
-                );
             } else {
                 console.log(`target system '${target}' unknown`);
                 exit();
             }
             ret.push(...compile(vocabulary, ast.childs[1], target));
             if (ast.type === "while") {
-                ret.push(is6502Target(target) ? "JMP startloop@" : "jmp startloop@");
+                ret.push("JMP startloop@");
             }
             ret.push("endblock@:");
             labelNumbering(ret);
@@ -238,9 +237,11 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     let ret: Assembly = [];
     // Emitter table by target family: the x86 table for
-    // linux, the classic table unchanged for everything
-    // else (freebsd keeps its dead path until stage 4).
-    const emitter = isX86Target(target) ? emittersX86[ast.type] : emitters6502[ast.type];
+    // linux and freebsd, the m68k table for amiga, the
+    // classic table unchanged for the 6502 targets.
+    const emitter = isX86Target(target) ? emittersX86[ast.type]
+        : isAmigaTarget(target) ? emittersM68k[ast.type]
+        : emitters6502[ast.type];
 
     const loc = `${ast.loc.row}: ${ast.loc.col}`;
     const wordtype = prettyPrintFunctionSignature(ast);
@@ -299,6 +300,8 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (ast.type === "literal") {
         ret = ret.concat(isX86Target(target)
             ? compileLiteralX86(ast, target)
+            : isAmigaTarget(target)
+            ? compileLiteralM68k(ast, target)
             : compileLiteral(ast, target));
     } else {
         ret.push(instructionLabel);
@@ -364,10 +367,14 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
     // $C100-$CFFF is RAM the KERNAL never touches, and
     // exhaustion is a compile error instead of a silent
     // overwrite of the I/O area at $D000.
-    let address = target === "c64" ? 0xC100 : target === "vcs" ? 0xC2 : 256 * 2 + 1;
+    let address = target === "c64" ? 0xC100 : target === "vcs" ? 0xC2 : target === "vic20" ? vic20Layout().slotBase : 256 * 2 + 1;
     const claimSlot = (size: number, loc: Location, key: string): number => {
         if (target === "c64" && address + size > 0xD000) {
             logError(loc, `too many variables: the absolute slot area $C100-$CFFF is exhausted at '${key}' (the I/O area starts at $D000); reduce variables/functions or split the program`);
+            exit();
+        }
+        if (target === "vic20" && address + size > vic20Layout().stackBase) {
+            logError(loc, `too many variables for the VIC-20 ${vic20Layout().ram} layout: the absolute slot area $${vic20Layout().slotBase.toString(16).toUpperCase()}-$${(vic20Layout().stackBase - 1).toString(16).toUpperCase()} is exhausted at '${key}'; reduce variables/functions or choose a larger --vic20-ram layout`);
             exit();
         }
         if (target === "vcs" && address + size > 0xD2) {
@@ -504,7 +511,7 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
 function usage() {
     console.log("USAGE:");
     console.log("    deno run --allow-all cazz.ts <target> <filename>");
-    console.log("        <target> should be 'c64', 'vcs', 'linux', 'freebsd', 'sim' or 'simdebug'");
+    console.log("        <target> should be 'c64', 'vcs', 'vic20', 'linux', 'freebsd', 'amiga', 'sim' or 'simdebug'");
     console.log("        <action> 'run' or 'compile'");
     console.log("        <filename> must have .cazz extension");
     console.log("        [--zp-registers] zero-page register code generation (c64 default; kept for compatibility)");
@@ -512,6 +519,7 @@ function usage() {
     console.log("        [--no-inline] disable zp function inlining, automatic and forced (debug/benchmarks)");
     console.log("        [--zp-pool=START-END] zero-page hot slot pool interval, repeatable; declared intervals are the complete pool");
     console.log("        [--zp-pool-param=START-END] pool interval preferred for function parameter slots, repeatable");
+    console.log("        [--vic20-ram=unexpanded|3k|8k|16k|32k] VIC-20 RAM expansion layout (default 16k)");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
@@ -554,8 +562,8 @@ async function main() {
         exit();
     }
 
-    if (Deno.args[0] !== "c64" && Deno.args[0] !== "vcs" && Deno.args[0] !== "linux" && Deno.args[0] !== "freebsd" && Deno.args[0] !== "sim" && Deno.args[0] !== "simdebug") {
-        console.error(`ERROR: in the first parameter you need to specify the target 'c64', 'vcs', 'linux', 'freebsd', 'sim', 'simdebug' : ${Deno.args[0]} is not a valid target`);
+    if (Deno.args[0] !== "c64" && Deno.args[0] !== "vcs" && Deno.args[0] !== "vic20" && Deno.args[0] !== "linux" && Deno.args[0] !== "freebsd" && Deno.args[0] !== "amiga" && Deno.args[0] !== "sim" && Deno.args[0] !== "simdebug") {
+        console.error(`ERROR: in the first parameter you need to specify the target 'c64', 'vcs', 'vic20', 'linux', 'freebsd', 'amiga', 'sim', 'simdebug' : ${Deno.args[0]} is not a valid target`);
         usage();
         exit();
     }
@@ -581,6 +589,14 @@ async function main() {
             zpPoolParamSpecs.push(option.slice("--zp-pool-param=".length));
         } else if (option.startsWith("--zp-pool=")) {
             zpPoolSpecs.push(option.slice("--zp-pool=".length));
+        } else if (option.startsWith("--vic20-ram=")) {
+            const ram = option.slice("--vic20-ram=".length);
+            if (!(ram in VIC20_LAYOUTS)) {
+                console.error(`ERROR: unknown VIC-20 RAM layout '${ram}', supported layouts are ${VIC20_RAM_NAMES.join(", ")}`);
+                usage();
+                exit();
+            }
+            S.vic20Ram = ram as Vic20Ram;
         } else if (option === "--alloc-report") {
             S.allocReportEnabled = true;
         } else if (option === "--zp-fallback-report") {
@@ -590,7 +606,7 @@ async function main() {
         } else if (option === "--verbose") {
             S.compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
@@ -600,10 +616,15 @@ async function main() {
     // The zp register backend is the C64 default; --classic is
     // the explicit escape hatch. The VCS has no classic-stack
     // room to spare: there zp is the target, not an option.
-    S.zpRegistersEnabled = S.compileTarget === "vcs" || S.compileTarget === "c64"
+    S.zpRegistersEnabled = S.compileTarget === "vcs" || S.compileTarget === "c64" || S.compileTarget === "vic20"
         ? (zpRegistersChoice ?? true)
         : false;
     if (S.compileTarget === "vcs") S.zpRegistersEnabled = true;
+    if (S.compileTarget === "amiga" && zpRegistersChoice !== undefined) {
+        console.error("ERROR: '--zp-registers' and '--classic' are 6502 options; the amiga backend has no zero-page mode");
+        usage();
+        exit();
+    }
     try {
         configureZpPool(zpPoolSpecs, zpPoolParamSpecs);
     } catch (e) {
@@ -615,7 +636,7 @@ async function main() {
     const target: Target = Deno.args[0] as Target;
     // Number width of the target; the standalone simulator
     // predicts the C64, so it stays 16 bit.
-    S.targetNumberWidth = target === "freebsd" || isX86Target(target) ? 64 : 16;
+    S.targetNumberWidth = numberWidthForTarget(target);
     const action = Deno.args[0] === "sim" || Deno.args[0] === "simdebug" ? Deno.args[0] : Deno.args[1];
     const argFilename = Deno.args[0] === "sim" || Deno.args[0] === "simdebug" ? Deno.args[1] : Deno.args[2];
 
@@ -633,9 +654,10 @@ async function main() {
     checkForUnusedCode(astProgram);
     buildLinks(astProgram, undefined);
     analyzeDeadInits(astProgram);
-    // x86 frame offsets are assigned inside src/x86.ts
-    // (stage 2); the fixed-address assignment is 6502 only.
-    if (!isX86Target(target)) assignAddressToLocalWords(astProgram, target);
+    // x86 and m68k frame offsets are assigned inside
+    // their backends; the fixed-address assignment is
+    // 6502 only.
+    if (!isX86Target(target) && !isAmigaTarget(target)) assignAddressToLocalWords(astProgram, target);
     if (S.allocReportEnabled || (S.zpRegistersEnabled && is6502Target(target))) {
         const analysis = analyzeAllocation(astProgram, target);
         if (S.zpRegistersEnabled && is6502Target(target)) {
@@ -684,29 +706,86 @@ async function main() {
         await executeShellCommand("dasm", args);
 
         if (action === "run") {
-            await executeShellCommand(target === "vcs" ? "stella" : "x64",
-                target === "vcs" ? [basename + ".bin"] : ["-silent", basename + ".prg"]);
+            if (target === "vic20") {
+                const memory = S.vic20Ram === "unexpanded" ? "none" : S.vic20Ram === "32k" ? "all" : S.vic20Ram;
+                await executeShellCommand("xvic",
+                    ["-memory", memory, "-autostart", basename + ".prg"]);
+            } else {
+                await executeShellCommand(target === "vcs" ? "stella" : "x64",
+                    target === "vcs" ? [basename + ".bin"] : ["-silent", basename + ".prg"]);
+            }
         }
         if (S.compilerLogLevel !== "quiet") console.log("Done");
     } else if (isX86Target(target)) {
         // GNU as (Intel syntax, in the generated source)
         // plus GNU ld: a pure static executable, no libc.
+        // For freebsd the same commands cross-link here:
+        // the generated source carries the FreeBSD brand
+        // note, and the generic ELF the local ld produces
+        // is declared as such (docs/x86-plan.md stage 4);
+        // on a FreeBSD host the base as/ld link it natively.
         await executeShellCommand("as", ["-o", basename + ".o", basename + ".asm"]);
         await executeShellCommand("ld", ["-o", basename, basename + ".o"]);
 
         if (action === "run") {
+            if (target !== Deno.build.os) {
+                console.error(
+                    `ERROR: cannot run a ${target} binary on this ${Deno.build.os} host; ` +
+                    `${basename} was assembled and linked, run it on ${target}`);
+                exit();
+            }
             const runPath = basename.startsWith("/") ? basename : "./" + basename;
             await executeShellCommand(runPath, [], true);
         }
         if (S.compilerLogLevel !== "quiet") console.log("Done");
-    } else if (target === "freebsd") {
-        const args = ["-f", "elf64", "-w-db-empty", basename + ".asm"];
-        await executeShellCommand("nasm", args);
-        await executeShellCommand("ld", ["-m", "elf_amd64_fbsd", "-o", basename, basename + ".o"]);
-
-        if (action === "run") {            
-            await executeShellCommand("./" + basename);
+    } else if (isAmigaTarget(target)) {
+        // vasm Motorola syntax to a raw image at $20000,
+        // wrapped with the trackdisk bootblock loader
+        // into a bootable 880K ADF (docs/amiga-plan.md
+        // decisions 1-2). Tool paths come from the
+        // environment cache setup; absent tools are a
+        // clear error naming the cache, never a skip.
+        const vasm = Deno.env.get("VASM");
+        if (vasm === undefined || vasm === "") {
+            console.error("ERROR: VASM is not set; source ~/workspace/cazzillo-amiga-env/setup.sh first (vasm and FS-UAE live in that cache)");
+            exit();
         }
+        await executeShellCommand(vasm,
+            ["-Fbin", "-m68000", "-o", basename + ".bin", basename + ".asm"]);
+        const image = await Deno.readFile(basename + ".bin");
+        await Deno.writeFile(basename + ".adf", wrapAmigaAdf(image));
+        if (S.compilerLogLevel !== "quiet") {
+            console.log(`ADF: ${basename}.adf (${image.length} byte image)`);
+        }
+
+        if (action === "run") {
+            const fsUae = Deno.env.get("FS_UAE");
+            const adfPath = basename.startsWith("/")
+                ? basename + ".adf"
+                : Deno.cwd() + "/" + basename + ".adf";
+            if (fsUae === undefined || fsUae === "") {
+                console.log(`FS_UAE is not set; boot ${adfPath} with:`);
+                console.log("  . ~/workspace/cazzillo-amiga-env/setup.sh");
+                console.log(`  fs-uae --amiga_model=A500 --chip_memory=512 --slow_memory=0 --floppy_drive_0=${adfPath}`);
+            } else {
+                const configPath = basename + ".fs-uae";
+                await Deno.writeTextFile(configPath, [
+                    "[fs-uae]",
+                    "amiga_model = A500",
+                    "chip_memory = 512",
+                    "slow_memory = 0",
+                    "fast_memory = 0",
+                    `floppy_drive_0 = ${adfPath}`,
+                    "floppy_drive_speed = 800",
+                    "video_format = pal",
+                    "window_width = 800",
+                    "window_height = 600",
+                    "",
+                ].join("\n"));
+                await executeShellCommand(fsUae, [configPath], true);
+            }
+        }
+        if (S.compilerLogLevel !== "quiet") console.log("Done");
     }
 }
 
@@ -744,6 +823,9 @@ export interface CompileCazzilloOptions {
     // Declared intervals are the complete pool; omitted means the
     // default pool. Invalid intervals throw.
     zpPool?: string[];
+    // VIC-20 RAM expansion layout (the CLI --vic20-ram flag);
+    // default "16k". Unknown names throw.
+    vic20Ram?: Vic20Ram;
     zpPoolParam?: string[];
     // Allocation analysis (the CLI --alloc-report flag): the
     // report lines come back in the result instead of being
@@ -786,12 +868,19 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     resetCompilerState();
     S.compileTarget = target;
     S.compilerLogLevel = options.logLevel ?? "normal";
-    S.zpRegistersEnabled = target === "vcs" ? true : isX86Target(target) ? false : (options.zpRegisters ?? target === "c64");
+    S.zpRegistersEnabled = target === "vcs" ? true
+        : isX86Target(target) || isAmigaTarget(target) ? false
+        : (options.zpRegisters ?? (target === "c64" || target === "vic20"));
+    if (target === "vic20" && options.vic20Ram !== undefined && !(options.vic20Ram in VIC20_LAYOUTS)) {
+        throw new Error(`unknown VIC-20 RAM layout '${options.vic20Ram}', supported layouts are ${VIC20_RAM_NAMES.join(", ")}`);
+    }
+    S.vic20Ram = options.vic20Ram !== undefined && options.vic20Ram in VIC20_LAYOUTS
+        ? options.vic20Ram : "16k";
     S.zpNoInline = options.noInline ?? false;
     S.allocReportEnabled = options.allocReport ?? false;
     S.zpFallbackReportEnabled = options.zpFallbackReport ?? false;
     configureZpPool(options.zpPool ?? [], options.zpPoolParam ?? []);
-    S.targetNumberWidth = target === "freebsd" || isX86Target(target) ? 64 : 16;
+    S.targetNumberWidth = numberWidthForTarget(target);
     S.hostCwd = "";
     S.hostVirtualFiles = new Map();
     for (const [path, text] of Object.entries(options.files)) {
@@ -822,7 +911,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         checkForUnusedCode(astProgram);
         buildLinks(astProgram, undefined);
         analyzeDeadInits(astProgram);
-        if (!isX86Target(target)) assignAddressToLocalWords(astProgram, target);
+        if (!isX86Target(target) && !isAmigaTarget(target)) assignAddressToLocalWords(astProgram, target);
         let allocReport: string | undefined;
         if (S.allocReportEnabled || (S.zpRegistersEnabled && is6502Target(target))) {
             const analysis = analyzeAllocation(astProgram, target);

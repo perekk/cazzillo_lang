@@ -44,7 +44,38 @@ export class MacroCompileError extends Error {
     }
 }
 
-export type Target = "c64" | "vcs" | "linux" | "freebsd" | "sim";
+export type Target = "c64" | "vcs" | "vic20" | "linux" | "freebsd" | "amiga" | "sim";
+
+// VIC-20 memory layouts, one per RAM expansion (see
+// docs/vic20-plan.md): installing RAM moves BASIC and the
+// screen so BASIC keeps the largest contiguous run. A layout
+// fixes the program origin (BASIC stub), screen and colour
+// RAM bases, and the reserved top of the contiguous area:
+// 768 bytes of absolute variable slots below one data-stack
+// page. Code, runtime, strings, BSS and the heap must stay
+// below slotBase (the heap guard). On unexpanded/3k the
+// reserved block ends at $1C00, leaving $1C00-$1DFF for the
+// classic redefinable charset under the $1E00 screen.
+export type Vic20Ram = "unexpanded" | "3k" | "8k" | "16k" | "32k";
+export type Vic20Layout = {
+    ram: Vic20Ram, origin: number, screen: number, colorRam: number,
+    slotBase: number, stackBase: number, top: number,
+    // $9005 high nibble (screen address bits 13-10) and
+    // $9002 bit 7 (screen address bit 9).
+    vicScreenReg: number, vicColsReg: number,
+};
+export const VIC20_LAYOUTS: Record<Vic20Ram, Vic20Layout> = {
+    "unexpanded": { ram: "unexpanded", origin: 0x1001, screen: 0x1e00, colorRam: 0x9600, slotBase: 0x1800, stackBase: 0x1b00, top: 0x1e00, vicScreenReg: 0xf0, vicColsReg: 0x96 },
+    "3k": { ram: "3k", origin: 0x0401, screen: 0x1e00, colorRam: 0x9600, slotBase: 0x1800, stackBase: 0x1b00, top: 0x1e00, vicScreenReg: 0xf0, vicColsReg: 0x96 },
+    "8k": { ram: "8k", origin: 0x1201, screen: 0x1000, colorRam: 0x9400, slotBase: 0x3c00, stackBase: 0x3f00, top: 0x4000, vicScreenReg: 0xc0, vicColsReg: 0x16 },
+    "16k": { ram: "16k", origin: 0x1201, screen: 0x1000, colorRam: 0x9400, slotBase: 0x5c00, stackBase: 0x5f00, top: 0x6000, vicScreenReg: 0xc0, vicColsReg: 0x16 },
+    "32k": { ram: "32k", origin: 0x1201, screen: 0x1000, colorRam: 0x9400, slotBase: 0x7c00, stackBase: 0x7f00, top: 0x8000, vicScreenReg: 0xc0, vicColsReg: 0x16 },
+};
+export const VIC20_RAM_NAMES = Object.keys(VIC20_LAYOUTS) as Vic20Ram[];
+export function vic20Layout(): Vic20Layout {
+    return VIC20_LAYOUTS[S.vic20Ram];
+}
+
 
 export type UserType = ["usertype", string];
 
@@ -659,8 +690,8 @@ export type ExpansionSnapshotPlan = {
 //                WORD label / BYTE labelLen / WORD offset
 //                / WORD fieldDesc   (7 bytes per field)
 //         flags bit0: element composite, bit1: element struct
-// FreeBSD: same shape with db/dq (8-byte pointers, lengths
-//         and offsets; 32 bytes per field).
+// x86:    same shape in GAS form (.byte/.quad, 8-byte
+//         pointers, lengths and offsets; 32 bytes/field).
 export type PrintDescriptor = { label: string, lines: string[] };
 
 // Sequential pointer strength reduction (see zpSeqPtrPlan):
@@ -763,7 +794,7 @@ export type ZpInterval = { lo: number, hi: number };
 // self-modifying code, so the generated code stays ROM-able.
 // Poke and inline asm are assumed not to write compiler-managed
 // storage, the same assumption the base cache makes. Classic,
-// simulator and FreeBSD keep heap allocation and identical
+// simulator and x86 keep heap allocation and identical
 // output semantics.
 export type ZpStaticArray = {
     defToken: Token, name: string, slotAddress: number,
@@ -780,6 +811,7 @@ export type ZpStaticArray = {
 export type CompilerState = {
     zpRegistersEnabled: boolean;
     compileTarget: string;
+    vic20Ram: Vic20Ram;
     targetNumberWidth: number;
     zpPoolConfigured: ZpPoolInterval[] | undefined;
     zpAllocationComments: string[];
@@ -926,11 +958,14 @@ export const S: CompilerState = {
     // is the memory map: 128 bytes of RAM at $80-$FF, TIA registers
     // at $00-$2C, a 4 KB ROM at $F000-$FFFF, no heap, no print.
     compileTarget: "c64",
+    // VIC-20 RAM expansion layout (docs/vic20-plan.md);
+    // default 16k, set by --vic20-ram / compileCazzillo.
+    vic20Ram: "16k",
     // Numeric semantics (decided 2026-12-21, Long added
     // 2026-12-22): Byte is unsigned
     // 8 bit wrapping modulo 256; Number is an unsigned machine
     // word wrapping modulo 2^w at the target width (16 on the
-    // C64, 64 on FreeBSD). Comparisons, division, modulo and
+    // C64, 64 on x86). Comparisons, division, modulo and
     // printing are unsigned on every target. Division by zero is
     // defined RISC-V style everywhere, simulator and macro engine
     // included: quotient all ones at the type width, remainder
@@ -956,7 +991,7 @@ export const S: CompilerState = {
     zpUnsafeSignatures: new Set<FunctionSignature>(),
     zpSpillSlotDefinitions: [],
     // Labels the generated code (prelude/init plus user code) calls
-    // with JSR/JMP (call on FreeBSD), collected by compile() for the
+    // with JSR/JMP (call on x86), collected by compile() for the
     // prog token just before its generateAsm emits the runtime.
     // nakedBodiesAsm emits exactly the naked bodies reachable from
     // these roots. Undefined outside that window; reset between
@@ -1312,6 +1347,7 @@ export const S: CompilerState = {
 export function resetCompilerState() {
     S.zpRegistersEnabled = false;
     S.compileTarget = "c64";
+    S.vic20Ram = "16k";
     S.zpNoInline = false;
     S.zpPoolConfigured = undefined;
     S.zpInlineSites = new Map();
@@ -1406,14 +1442,33 @@ export function resetCompilerState() {
 // them here so backend6502.ts and zp6502.ts both import
 // only this module (zp also imports the emitter table).
 
-export function is6502Target(target: Target): boolean { return target === "c64" || target === "vcs"; }
+export function is6502Target(target: Target): boolean { return target === "c64" || target === "vcs" || target === "vic20"; }
 
-// The x86-64 backend (src/x86.ts, docs/x86-plan.md). Linux
-// is its first target; "freebsd" joins this predicate in
-// stage 4, when it becomes the x86 variant. Until then the
-// freebsd target keeps its old dead path untouched, so it
-// must not select the x86 table or its GAS data syntax.
-export function isX86Target(target: Target): boolean { return target === "linux"; }
+// The x86-64 backend (src/x86.ts, docs/x86-plan.md): one
+// backend, two operating-system variants. Linux came
+// first (stage 1); "freebsd" joined this predicate in
+// stage 4, when it stopped being the old dead push/pop
+// path and became the FreeBSD variant of the same table.
+export function isX86Target(target: Target): boolean {
+    return target === "linux" || target === "freebsd";
+}
+
+// The Amiga backend (src/m68k.ts, docs/amiga-plan.md):
+// A500 bare metal, 68000. Number is 32 bit there, the
+// register width, so Number and Long coincide in size
+// while staying distinct types (plan decision 4).
+export function isAmigaTarget(target: Target): boolean {
+    return target === "amiga";
+}
+
+// Number width of a target: 64 on x86-64, 32 on Amiga,
+// 16 on the 6502 targets and in the standalone
+// simulator (which predicts the C64).
+export function numberWidthForTarget(target: Target): number {
+    if (isX86Target(target)) return 64;
+    if (isAmigaTarget(target)) return 32;
+    return 16;
+}
 
 export function isRomArrayType(t: ValueType | undefined): t is RomArrayType {
     return Array.isArray(t) && t[0] === "romarray";
@@ -1425,15 +1480,17 @@ export function isArrayLikeType(t: ValueType | undefined): t is ArrayType | RomA
 
 export function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfstructAsAddress = false, level = 0): number {
 
-    const ADDR_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "linux": 8, "freebsd": 8, "sim": 1 };
-    const BOOL_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "linux": 8, "freebsd": 8, "sim": 1 };
-    const BYTE_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "linux": 8, "freebsd": 8, "sim": 1 };
-    const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "linux": 8, "freebsd": 8, "sim": 1 };
+    const ADDR_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "vic20": 2, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
+    const BOOL_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "vic20": 1, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
+    const BYTE_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "vic20": 1, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
+    const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "vic20": 2, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
     // Long: two 16-bit cells on the C64 ([hi below, lo TOS]
     // on the stack, little-endian [lo16][hi16] in memory),
     // one qword with the invariant value < 2^32 on x86,
+    // one longword on Amiga (every scalar slot there is
+    // 4 bytes, so every generated long access is even),
     // one JS number slot in the simulator.
-    const LONG_SIZE: Record<Target, number> = { "c64": 4, "vcs": 4, "linux": 8, "freebsd": 8, "sim": 1 };
+    const LONG_SIZE: Record<Target, number> = { "c64": 4, "vcs": 4, "vic20": 4, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
     const STRING_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
     const ARRAY_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
 
@@ -1829,8 +1886,8 @@ export function printLabelFor(name: string, target: Target): string {
     S.printDescriptors.push({
         label,
         lines: is6502Target(target) ? [`${label}:`, `    BYTE ${bytes}`]
-            : isX86Target(target) ? [`${label}:`, `    .byte ${bytes}`]
-            : [`${label} db ${bytes}`],
+            : isAmigaTarget(target) ? [`${label}:`, `    dc.b ${bytes}`]
+            : [`${label}:`, `    .byte ${bytes}`],
     });
     return label;
 }
@@ -1854,11 +1911,15 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
         const elemSize = sizeOfValueType(context, elemType, target, true, 1);
         const flags = (printIsComposite(elemType) ? 1 : 0)
             + (elemType instanceof Array && elemType[0] === "usertype" ? 2 : 0);
+        // Amiga layout: kind/elemSize/flags/pad bytes,
+        // then the element descriptor pointer as a
+        // longword at +4, the descriptor itself aligned
+        // to 4 so every longword read is even.
         entry.lines = is6502Target(target)
             ? [`${entry.label}:`, `    BYTE 5,${elemSize},${flags}`, `    WORD ${elemDesc}`]
-            : isX86Target(target)
-            ? [`${entry.label}:`, `    .byte 5,${elemSize},${flags}`, `    .quad ${elemDesc}`]
-            : [`${entry.label} db 5,${elemSize},${flags}`, `    dq ${elemDesc}`];
+            : isAmigaTarget(target)
+            ? [`    cnop 0,4`, `${entry.label}:`, `    dc.b 5,${elemSize},${flags},0`, `    dc.l ${elemDesc}`]
+            : [`${entry.label}:`, `    .byte 5,${elemSize},${flags}`, `    .quad ${elemDesc}`];
     } else if (type instanceof Array && type[0] === "usertype") {
         const structDef = getWordDefinition(context, type[1]);
         if (structDef === undefined || structDef.type !== "struct") {
@@ -1866,11 +1927,14 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
                 `cannot find struct definition '${type[1]}' for printing`);
             exit();
         }
+        // Amiga layout: kind byte plus three pad bytes,
+        // field count longword at +4, then 16-byte field
+        // entries (label, length, offset, descriptor).
         const lines: string[] = is6502Target(target)
             ? [`${entry.label}:`, `    BYTE 6`, `    WORD ${structDef.elements.length}`]
-            : isX86Target(target)
-            ? [`${entry.label}:`, `    .byte 6`, `    .quad ${structDef.elements.length}`]
-            : [`${entry.label} db 6`, `    dq ${structDef.elements.length}`];
+            : isAmigaTarget(target)
+            ? [`    cnop 0,4`, `${entry.label}:`, `    dc.b 6,0,0,0`, `    dc.l ${structDef.elements.length}`]
+            : [`${entry.label}:`, `    .byte 6`, `    .quad ${structDef.elements.length}`];
         let offset = 0;
         for (const element of structDef.elements) {
             const fieldType = element.def.out ?? element.type;
@@ -1879,12 +1943,12 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
             if (is6502Target(target)) {
                 lines.push(`    WORD ${label}`, `    BYTE ${element.name.length}`,
                     `    WORD ${offset}`, `    WORD ${fieldDesc}`);
-            } else if (isX86Target(target)) {
+            } else if (isAmigaTarget(target)) {
+                lines.push(`    dc.l ${label}`, `    dc.l ${element.name.length}`,
+                    `    dc.l ${offset}`, `    dc.l ${fieldDesc}`);
+            } else {
                 lines.push(`    .quad ${label}`, `    .quad ${element.name.length}`,
                     `    .quad ${offset}`, `    .quad ${fieldDesc}`);
-            } else {
-                lines.push(`    dq ${label}`, `    dq ${element.name.length}`,
-                    `    dq ${offset}`, `    dq ${fieldDesc}`);
             }
             offset += sizeOfValueType(context, element.type, target, true, 1);
         }
@@ -1892,9 +1956,9 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
     } else {
         entry.lines = is6502Target(target)
             ? [`${entry.label}:`, `    BYTE ${kind}`]
-            : isX86Target(target)
-            ? [`${entry.label}:`, `    .byte ${kind}`]
-            : [`${entry.label} db ${kind}`];
+            : isAmigaTarget(target)
+            ? [`    cnop 0,4`, `${entry.label}:`, `    dc.b ${kind}`]
+            : [`${entry.label}:`, `    .byte ${kind}`];
     }
     return entry.label;
 }
@@ -1962,7 +2026,7 @@ export function areTypesEqual(signatureType: ValueType, actualParameter: ValueTy
 // The value of a numeric literal at the target width:
 // negative literals are modulo notation, so -1 reads back as
 // 65535 on the C64 (and as 2^64-1, rounded to a double, on
-// FreeBSD). Range checking happened at tokenize time.
+// x86). Range checking happened at tokenize time.
 export function getNumberFromLiteral(txt: string): number {
     return Number(parseLiteralBigInt(txt) & numberMask());
 }

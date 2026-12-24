@@ -1,0 +1,207 @@
+; VIC-20 library: VIC-I (6560/6561) and VIA registers as
+; named constants, colours, sound voices, joystick,
+; redefinable charset helpers, jiffy time/profile.
+;
+; The screen is 22x23 text; print/emit write it directly
+; (runtime CLS/EMIT/SCROLL_UP, no KERNAL CHROUT). Where the
+; screen and colour RAM sit depends on the RAM expansion
+; layout chosen at compile time (--vic20-ram, default 16k;
+; docs/vic20-plan.md): screen_start/color_ram read the
+; layout back from the KERNAL screen-page cell 648, which
+; the program prelude sets, so library code is layout
+; independent. The redefinable charset must live in the
+; first 5K the VIC-I can see; on unexpanded/3k layouts
+; $1C00-$1DFF is reserved for it by the layout itself.
+include "lib/std.cazz"
+
+; VIC-I registers ($9000-$900F)
+def 'VIC_HORIGIN' 36864
+def 'VIC_VORIGIN' 36865
+def 'VIC_COLS' 36866
+def 'VIC_ROWS' 36867
+def 'VIC_RASTER' 36868
+def 'VIC_SCREEN_CHARSET' 36869
+def 'VIC_LIGHTPEN_X' 36870
+def 'VIC_LIGHTPEN_Y' 36871
+def 'VIC_PADDLE_X' 36872
+def 'VIC_PADDLE_Y' 36873
+def 'VIC_VOICE_BASS' 36874
+def 'VIC_VOICE_ALTO' 36875
+def 'VIC_VOICE_SOPRANO' 36876
+def 'VIC_VOICE_NOISE' 36877
+def 'VIC_VOLUME_AUX' 36878
+def 'VIC_BG_BORDER' 36879
+
+; VIA registers: VIA1 $9110 (joystick up/down/left/fire,
+; RESTORE NMI), VIA2 $9120 (keyboard, joystick right, IRQ)
+def 'VIA1_PORTB' 37136
+def 'VIA1_PORTA' 37137
+def 'VIA1_DDRB' 37138
+def 'VIA1_DDRA' 37139
+def 'VIA2_PORTB' 37152
+def 'VIA2_PORTA' 37153
+def 'VIA2_DDRB' 37154
+def 'VIA2_DDRA' 37155
+
+; Colours 0-15 (character colour uses 0-7, plus the
+; multicolour bit 8; background/border/aux use all 16)
+def 'BLACK' 0
+def 'WHITE' 1
+def 'RED' 2
+def 'CYAN' 3
+def 'PURPLE' 4
+def 'GREEN' 5
+def 'BLUE' 6
+def 'YELLOW' 7
+def 'ORANGE' 8
+def 'LIGHT_ORANGE' 9
+def 'PINK' 10
+def 'LIGHT_CYAN' 11
+def 'LIGHT_PURPLE' 12
+def 'LIGHT_GREEN' 13
+def 'LIGHT_BLUE' 14
+def 'LIGHT_YELLOW' 15
+
+def 'SCREEN_COLS' 22
+def 'SCREEN_ROWS' 23
+def 'SCREEN_SIZE' 506
+
+; Screen base of the running layout ($1E00 unexpanded/3k,
+; $1000 on 8k and up), from KERNAL cell 648.
+'screen_start :[ [peek 648] * 256]
+'color_ram :[ either screen_start = 7680 [38400] [37888]]
+
+define 'cls' '[emit 147 !<]
+
+; Move the print cursor (CURX/CURY/CURSOR zero page).
+'gotoxy :['x Byte 'y Byte
+  'cursor screen_start + y * 22 + x
+  'cursorlo cursor !<
+  'cursorhi [cursor / 256] !<
+  asm [
+    "LDA &x"
+    "STA CURX"
+    "LDA &y"
+    "STA CURY"
+    "LDA &cursorlo"
+    "STA CURSOR"
+    "LDA &cursorhi"
+    "STA CURSOR+1"
+  ]
+]
+
+; Write one screen code + colour at (x, y).
+'screen_put :['x Number 'y Number 'code Byte 'color Byte
+  'offset y * 22 + x
+  poke screen_start + offset code
+  poke color_ram + offset color
+]
+
+; Border colour 0-7, background colour 0-15, keeping the
+; other field and the inverse bit of $900F.
+'vic_border :['c Byte
+  poke VIC_BG_BORDER [[peek VIC_BG_BORDER] band 248] bor c
+]
+'vic_background :['c Byte
+  poke VIC_BG_BORDER [[peek VIC_BG_BORDER] band 15] bor [c shl 4]
+]
+
+; Sound: volume 0-15 (aux colour kept), one word per
+; voice; frequency 0-127, 0 silences the voice. The three
+; square voices sit half an octave apart, noise is white.
+'vic_volume :['v Byte
+  poke VIC_VOLUME_AUX [[peek VIC_VOLUME_AUX] band 240] bor v
+]
+'vic_aux_color :['c Byte
+  poke VIC_VOLUME_AUX [[peek VIC_VOLUME_AUX] band 15] bor [c shl 4]
+]
+'voice_bass :['f Byte
+  either f = 0 !< [poke VIC_VOICE_BASS 0] [poke VIC_VOICE_BASS f bor 128]
+]
+'voice_alto :['f Byte
+  either f = 0 !< [poke VIC_VOICE_ALTO 0] [poke VIC_VOICE_ALTO f bor 128]
+]
+'voice_soprano :['f Byte
+  either f = 0 !< [poke VIC_VOICE_SOPRANO 0] [poke VIC_VOICE_SOPRANO f bor 128]
+]
+'voice_noise :['f Byte
+  either f = 0 !< [poke VIC_VOICE_NOISE 0] [poke VIC_VOICE_NOISE f bor 128]
+]
+'sound_off :[
+  poke VIC_VOICE_BASS 0
+  poke VIC_VOICE_ALTO 0
+  poke VIC_VOICE_SOPRANO 0
+  poke VIC_VOICE_NOISE 0
+  vic_volume 0 !<
+]
+
+; Joystick: up/down/left/fire on VIA1 port A bits 2/3/4/5,
+; right on VIA2 port B bit 7, all active low. The DDRs are
+; set for input on first read of each direction group.
+'joy_up :[
+  poke VIA1_DDRA [peek VIA1_DDRA] band 251
+  [peek VIA1_PORTA] band 4 = 0
+]
+'joy_down :[
+  poke VIA1_DDRA [peek VIA1_DDRA] band 247
+  [peek VIA1_PORTA] band 8 = 0
+]
+'joy_left :[
+  poke VIA1_DDRA [peek VIA1_DDRA] band 239
+  [peek VIA1_PORTA] band 16 = 0
+]
+'joy_fire :[
+  poke VIA1_DDRA [peek VIA1_DDRA] band 223
+  [peek VIA1_PORTA] band 32 = 0
+]
+'joy_right :[
+  poke VIA2_DDRB [peek VIA2_DDRB] band 127
+  [peek VIA2_PORTB] band 128 = 0
+]
+
+; Redefinable charset: copy count bytes of character ROM
+; ($8000) to a RAM charset area in the first 5K, point
+; $9005 at it, then redefine glyphs with charset_glyph.
+; charset_value is the $9005 low nibble for the area:
+; $1C00 -> 15, $1800 -> 14, $1400 -> 13, $1000 -> 12,
+; $0C00 -> 11, $0800 -> 10, $0400 -> 9, $0000 -> 8.
+'charset_copy :['dest Number 'count Number
+  'i 0
+  while i < count [
+    poke dest + i peek 32768 + i
+    inc i
+  ]
+]
+'charset_use :['value Byte
+  poke VIC_SCREEN_CHARSET [[peek VIC_SCREEN_CHARSET] band 240] bor value
+]
+'charset_rom :[charset_use 0 !<]
+'charset_glyph :['base Number 'code Number 'row0 Byte 'row1 Byte 'row2 Byte 'row3 Byte 'row4 Byte 'row5 Byte 'row6 Byte 'row7 Byte
+  'glyph base + code * 8
+  poke glyph row0
+  poke glyph + 1 row1
+  poke glyph + 2 row2
+  poke glyph + 3 row3
+  poke glyph + 4 row4
+  poke glyph + 5 row5
+  poke glyph + 6 row6
+  poke glyph + 7 row7
+]
+
+; KERNAL jiffy clock $A0-$A2, as on the C64 (lib/c64.cazz):
+; time is a Long tick count, profile milliseconds.
+'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
+'profile :['code array Word any
+    '[[
+        'start time
+        [{code}]
+        'end time
+        [end - start] * 16
+    ]]
+]
+
+; Wait n jiffy ticks (1/50 PAL, 1/60 NTSC).
+'wait_ticks :['n Number
+  'start time
+  while [time - start] < n !l []
+]

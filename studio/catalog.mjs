@@ -76,6 +76,10 @@ export const CATALOG = [
         id: "vcs-breakout", kind: "demo", title: "Atari VCS - Breakout (experimental)",
         target: "vcs", zpRegisters: true, file: "182_VCS_breakout.cazz",
     },
+    {
+        id: "vic20-demo", kind: "demo", title: "VIC-20 - Charset, colours, sound (3k)",
+        target: "vic20", vic20Ram: "3k", zpRegisters: true, file: "184_VIC20_demo.cazz",
+    },
     // Rainbow: one hue step per visible scanline. The band
     // kernel is demo-local asm (a Cazzillo loop iteration is
     // far longer than the 76 cycles of a scanline, so the

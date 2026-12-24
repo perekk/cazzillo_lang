@@ -59,6 +59,8 @@ const els = {
     run: document.getElementById("run"),
     zp: document.getElementById("zp"),
     target: document.getElementById("target"),
+    vic20Ram: document.getElementById("vic20-ram"),
+    vic20RamLabel: document.getElementById("vic20-ram-label"),
     console: document.getElementById("console"),
     asm: document.getElementById("asm"),
     emulator: document.getElementById("emulator"),
@@ -151,7 +153,7 @@ let target = "c64";
 
 function setTarget(next, { announce = true } = {}) {
     const previous = target;
-    target = next === "vcs" ? "vcs" : "c64";
+    target = next === "vcs" || next === "vic20" ? next : "c64";
     const changed = target !== previous;
     if (changed) {
         // Downloads from the other target would be mislabelled
@@ -167,9 +169,12 @@ function setTarget(next, { announce = true } = {}) {
     // run() forces zp on for vcs regardless).
     els.zp.disabled = target === "vcs";
     els.download.textContent = target === "vcs" ? "download .bin ROM" : "download .prg";
+    els.vic20RamLabel.hidden = target !== "vic20";
     els.emulator.title = target === "vcs"
         ? "Atari VCS emulator (Stella via EmulatorJS, experimental)"
-        : "Commodore 64 emulator (VICE x64sc via EmulatorJS)";
+        : target === "vic20"
+            ? "Commodore VIC-20 emulator (VICE xvic via EmulatorJS)"
+            : "Commodore 64 emulator (VICE x64sc via EmulatorJS)";
     if (!changed) return;
     populateMenus();
     switchEmulator(target);
@@ -193,7 +198,7 @@ function setTarget(next, { announce = true } = {}) {
             : "target: Commodore 64 (VICE emulator, C64 demos and examples in the menus)") +
             (keptSource
                 ? "; the editor still holds your unsaved " +
-                  (entryTarget === "vcs" ? "VCS" : "C64") +
+                  (entryTarget === "vcs" ? "VCS" : entryTarget === "vic20" ? "VIC-20" : "C64") +
                   " source, pick a demo or example to replace it"
                 : ""));
     }
@@ -301,7 +306,7 @@ function compileInWorker(files, zpRegisters, compileTarget, onProgress) {
             worker.terminate();
             reject(new Error("compiler worker error: " + (event.message || "unknown")));
         };
-        worker.postMessage({ files, entry: "/main.cazz", zpRegisters, target: compileTarget });
+        worker.postMessage({ files, entry: "/main.cazz", zpRegisters, target: compileTarget, vic20Ram: els.vic20Ram.value });
     });
 }
 
@@ -397,6 +402,18 @@ function clearEmulatorLoadTimer() {
 // instead of hanging forever.
 window.addEventListener("message", async (event) => {
     if (!event.data || event.source !== els.emulator.contentWindow) return;
+    if (event.data.system === "vic20") {
+        if (event.data.type !== "cazzillo-emulator-started") return;
+        clearEmulatorLoadTimer();
+        emulatorReady = true;
+        els.emulatorStatus.hidden = true;
+        const loadMs = emulatorStartedAt ? performance.now() - emulatorStartedAt : 0;
+        const totalMs = runStartedAt ? performance.now() - runStartedAt : 0;
+        log(`VIC-20 program running in xvic (loaded in ${loadMs.toFixed(0)} ms, ` +
+            `${totalMs.toFixed(0)} ms from Run; click the screen for keyboard/audio)`);
+        if (els.emulator.focus) els.emulator.focus();
+        return;
+    }
     if (event.data.system === "vcs") {
         if (event.data.type !== "cazzillo-emulator-started") return;
         clearEmulatorLoadTimer();
@@ -412,7 +429,7 @@ window.addEventListener("message", async (event) => {
         if (els.emulator.focus) els.emulator.focus();
         return;
     }
-    if (emulatorSystem === "vcs") return; // stale C64 message
+    if (emulatorSystem === "vcs" || emulatorSystem === "vic20") return; // stale C64 message
     if (event.data.type === "cazzillo-injection-ready") {
         log("direct RAM injection ready (clean BASIC READY snapshot captured)");
         return;
@@ -557,6 +574,34 @@ function idleRomBytes() {
 
 let idleVcsUrl = null;
 
+// VIC-20 boot: reload the iframe with the xvic page and the
+// .prg Blob URL, like the VCS cartridge boot. The layout
+// selector chooses the compile-time memory layout; the
+// in-browser core's own RAM configuration is whatever
+// vice_xvic defaults to, declared in emulator-vic20.html,
+// so a layout the core does not match may not run there --
+// the .prg download is set before this is called and runs
+// in a desktop xvic with the matching -memory profile.
+function bootVic20Emulator(prgUrl, { idle = false } = {}) {
+    emulatorSystem = "vic20";
+    emulatorReady = false;
+    emulatorPrewarming = false;
+    classicLoadPending = false;
+    pendingProgram = null;
+    pendingProgramUrl = null;
+    emulatorStartedAt = performance.now();
+    clearEmulatorLoadTimer();
+    emulatorLoadTimer = setTimeout(() => {
+        emulatorLoadTimer = null;
+        els.emulatorStatus.hidden = true;
+        log("the in-browser xvic core did not report a start; " +
+            (idle
+                ? "press Run and download the .prg for a desktop xvic"
+                : "download the .prg above and run it in a desktop xvic"));
+    }, 20000);
+    els.emulator.src = "emulator-vic20.html?prg=" + encodeURIComponent(prgUrl);
+}
+
 // Swap the emulator iframe to the selected target's machine.
 // Switching is explicit user intent, so the new core loads
 // even on iOS (where the C64 core is not prewarmed at page
@@ -565,6 +610,12 @@ let idleVcsUrl = null;
 // switch always boots its own program, so no stale program
 // from the other machine can be fast-loaded or injected.
 function switchEmulator(next) {
+    if (next === "vic20") {
+        els.emulatorStatus.textContent = "Loading xvic emulator...";
+        els.emulatorStatus.hidden = false;
+        bootVic20Emulator("", { idle: true });
+        return;
+    }
     if (next === "vcs") {
         if (idleVcsUrl) URL.revokeObjectURL(idleVcsUrl);
         idleVcsUrl = URL.createObjectURL(
@@ -717,6 +768,12 @@ async function run() {
         els.emulatorStatus.hidden = false;
         emulatorStartedAt = performance.now();
 
+        if (runTarget === "vic20") {
+            bootVic20Emulator(lastProgramUrl);
+            log(`loading the .prg into xvic (layout ${els.vic20Ram.value}; ` +
+                "the .prg download works in a desktop xvic too)...");
+            return;
+        }
         if (runTarget === "vcs") {
             // Cartridge boot in the Stella iframe; the start
             // message (or the declared timeout in bootVcsEmulator)
@@ -791,6 +848,7 @@ function loadEntry(entry, { announce = true } = {}) {
     loadedSource = entry.source;
     setSource(entry.source);
     setTarget(entry.target || "c64", { announce: false });
+    if (entry.vic20Ram) els.vic20Ram.value = entry.vic20Ram;
     els.zp.checked = entry.zpRegisters;
     els.current.textContent = `${entry.kind === "demo" ? "Demo" : "Example"}: ${entry.title}` +
         (entry.file ? ` (${entry.file})` : " (inline source)");

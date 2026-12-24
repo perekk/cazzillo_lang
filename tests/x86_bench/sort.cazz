@@ -1,0 +1,43 @@
+; x86 stage-5 benchmark: bubble sort of LCG data,
+; same algorithm and data as sort.c.
+include "lib/core.cazz"
+
+'arr array 2000 Number
+'i 0
+'j 0
+'tmp 0
+'seed 0
+'rep 0
+'check 0
+
+while rep < 20 [
+  seed: 12345
+  i: 0
+  while i < 2000 [
+    seed: [[seed * 1103515245] + 12345] band 2147483647
+    change arr i seed % 100000
+    inc i
+  ]
+  i: 0
+  while i < 1999 [
+    j: 0
+    while j < [1999 - i] [
+      if [arr at j] > [arr at [j + 1]] [
+        tmp: arr at j
+        change arr j [arr at [j + 1]]
+        change arr [j + 1] tmp
+      ]
+      inc j
+    ]
+    inc i
+  ]
+  inc rep
+]
+
+check: 0
+i: 0
+while i < 2000 [
+  check: check + [[arr at i] * [i + 1]]
+  inc i
+]
+print check % 1000000007

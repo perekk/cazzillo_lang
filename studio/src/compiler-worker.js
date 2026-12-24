@@ -9,7 +9,8 @@
 //
 // Message in:  { files: {"/main.cazz": "...", "/lib/core.cazz": "..."},
 //                entry: "/main.cazz", zpRegisters: boolean,
-//                target: "c64" | "vcs" }  (target defaults to "c64";
+//                target: "c64" | "vcs" | "vic20",
+//                vic20Ram: layout name for vic20 }  (target defaults to "c64";
 //                the VCS backend only exists as zp-registers, so
 //                zpRegisters is forced on for it here as well as
 //                in the page, whatever the caller asked)
@@ -28,7 +29,7 @@ import { compileCazzillo, CazzilloCompileError } from "../../cazz.ts";
 
 self.onmessage = async (event) => {
     const { files, entry, zpRegisters } = event.data;
-    const target = event.data.target === "vcs" ? "vcs" : "c64";
+    const target = event.data.target === "vcs" || event.data.target === "vic20" ? event.data.target : "c64";
     const started = performance.now();
     // Progress arrives synchronously from inside the compilation;
     // forwarding every callback would flood the main thread with
@@ -65,6 +66,7 @@ self.onmessage = async (event) => {
             entry,
             target,
             zpRegisters: target === "vcs" ? true : zpRegisters,
+            vic20Ram: event.data.vic20Ram,
             logLevel: "quiet",
             onProgress,
         });

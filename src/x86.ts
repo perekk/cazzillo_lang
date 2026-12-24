@@ -1,49 +1,221 @@
-// x86-64 backend, stage 1 of docs/x86-plan.md: skeleton
-// emitter dispatch table, target "linux", first program
-// runs. GNU as in Intel syntax plus GNU ld, pure static
-// executable, no libc: our own _start, direct syscalls,
-// string arena on mmap. FreeBSD becomes a variant of this
-// same backend in stage 4; until then the freebsd target
-// does not select this table (see isX86Target in ast.ts).
+// x86-64 backend, stages 1-4 of docs/x86-plan.md:
+// emitter dispatch table, targets "linux" and "freebsd"
+// (one backend, two operating-system variants; stage 4
+// made freebsd select this table instead of the old dead
+// push/pop path in backend6502.ts). GNU as in Intel
+// syntax plus GNU ld, pure static executable, no libc:
+// our own _start, direct syscalls, string arena on mmap.
+// What differs between the variants is declared in the
+// stage-4 section below the naked contract: syscall
+// numbers, the error convention shim, mmap flags, the
+// FreeBSD ELF brand note and the _start entry state.
 //
-// Register convention declared for this stage (the frame
-// and call convention proper arrive with stage 2):
+// Register and frame convention declared for stage 2:
 //
-//   - A scalar value (Byte, Bool, Number, Long) travels
-//     in rax, always masked to its type width: Byte/Bool
-//     below 256, Long below 2^32, Number the full 64-bit
-//     word. Consumers never need to re-mask.
-//   - A string value travels as a pair: rax = address,
-//     rdx = length. Stage 1 string literals live in
-//     .rodata; arena strings are stage 3.
+//   - A scalar value (Byte, Bool, Number, Long, addr)
+//     travels in rax, always masked to its type width:
+//     Byte/Bool below 256, Long below 2^32, Number the
+//     full 64-bit word. A pair value (String, and the
+//     array/rom-array pairs stage 3 operates on) travels
+//     as rax = address, rdx = length. Consumers never
+//     need to re-mask.
 //   - A binary operator spills its left operand with one
 //     push rax between the two children and pops it in
 //     its emit, the right operand arriving in rax. That
 //     is expression evaluation in registers with a
 //     hardware-stack spill, not the old push/pop data
 //     stack: no value is stack-resident across a
-//     statement, and statement results are simply left
-//     in rax and overwritten.
-//   - Runtime routines (__cazz_*) clobber the caller-saved
-//     registers and consume their argument; syscall
-//     clobbers rcx and r11, accounted for in each routine.
+//     statement. The compiler tracks the spill depth at
+//     every point, so call sites can keep rsp 16-byte
+//     aligned before the call instruction whatever
+//     expression they sit inside.
+//   - Frames: push rbp; mov rbp, rsp; sub rsp, size
+//     (a multiple of 16, so rsp is 16-aligned at every
+//     statement boundary). [rbp-8] is the static link,
+//     the frame pointer of the lexically enclosing
+//     function (the program frame at top level, whose
+//     static link points to itself). Parameters and
+//     locals live at [rbp-offset], one 8-byte slot per
+//     scalar, 16 bytes per pair (address at [rbp-offset],
+//     length at [rbp-offset-8]). Block locals are slots
+//     of the enclosing function frame, allocated once per
+//     context; re-entering a block re-runs its
+//     initializers into the same slots. Global variables
+//     live in .bss, zero-initialised. Every activation
+//     has its own frame, so calls are reentrant and
+//     nested functions capture outer locals and
+//     parameters by walking the static-link chain: a
+//     captured variable is the enclosing activation's
+//     slot, shared and assignable, exactly the language
+//     semantics settled 2026-12-22 (implicit capture,
+//     shadowing allowed).
+//   - Calls follow System V at the boundary: argument
+//     qwords (a pair is two: address, then length) go in
+//     rdi, rsi, rdx, rcx, r8, r9 in order; further
+//     qwords go on the stack, the first at [rsp] at the
+//     call, the next at [rsp+8], and so on, with rsp
+//     16-aligned before the call (so rsp % 16 == 8 at
+//     callee entry, the SysV invariant). Arguments are
+//     evaluated left to right and staged on the stack
+//     before any register is loaded, so a nested call in
+//     an argument cannot clobber an earlier one. The
+//     result returns in rax (pair: rax/rdx). One
+//     addition to SysV, declared: r10 carries the static
+//     link of the defining scope. Caller-saved registers
+//     are clobbered by a call; rbp and the frame slots
+//     are the only survivors, which is all the expression
+//     convention above relies on.
+//   - Direct self-recursion is not in the language today:
+//     a function name is registered after its body is
+//     parsed, so naming it inside the body is an unknown
+//     word on every target (only a naked sim body can
+//     call itself). Nothing here precludes it: frames
+//     are per-activation and a recursive naked body runs
+//     today. Adding self-reference would be a parser /
+//     language decision, not a backend one, and is not
+//     smuggled into this stage.
 //
-// Coverage is incremental and refusal is explicit: every
-// instruction outside the stage-1 set (straight-line
-// literals, arithmetic on Byte/Number/Long, casts between
-// them, print/prin of those types and of string literals,
-// emit) fails with a compile error naming the instruction
-// and the stage that brings it. Nothing compiles to
-// silently wrong code. Imports only ./ast.ts, like the
-// other backends; the facade selects this table by target
-// family and never the other way round.
+// Naked and inline asm contract (the plan's stage 2/3
+// open question, settled here as the minimal contract
+// coherent with the convention above; no new language
+// surface, the existing forms ported):
+//
+//   - A naked definition ('name :[ naked 'n Number
+//     asm Number [ ... ] ]) emits its body verbatim
+//     under the definition name as label, once, only
+//     when generated code calls it (the same liveness
+//     rule as the 6502 backend). Parameters arrive in
+//     the SysV registers above (pair = two registers),
+//     extra qwords on the stack at [rsp+8], [rsp+16],
+//     ... at entry (the return address is at [rsp]),
+//     r10 is the static link, rsp % 16 == 8 at entry.
+//     The result goes in rax (pair: rax/rdx); the caller
+//     masks a scalar result to its declared width. No
+//     prologue, frame or generated return: the body owns
+//     its convention and must end with its own ret (or
+//     jmp), optionally followed by data directives.
+//     Callee-saved registers (rbx, rbp, r12-r15) must be
+//     preserved, as in SysV. Parameter names are
+//     signature only, not addressable in the body, and
+//     !var/&var interpolation is refused, as on 6502.
+//   - Inline asm (asm [...] / asm Type [...], including
+//     the asm-macro form where the call arguments are
+//     the asm inputs) is inserted verbatim at the point
+//     of use. Inputs arrive in the SysV registers (extra
+//     qwords at [rsp], [rsp+8], ...), rsp is 16-aligned
+//     at entry, the result is taken from rax (pair:
+//     rax/rdx) and masked to the declared type. The
+//     body must balance the stack and preserve
+//     callee-saved registers. '@' in an asm line is
+//     replaced by a per-token unique number by the
+//     facade label numbering, so local labels can be
+//     written label_@ as on the 6502 targets; in a naked
+//     body '@' is replaced per body. ';' starts a
+//     comment, as everywhere in the generated assembly.
+//
+// Stage 3 representation, declared: every array element
+// and struct field occupies whole qwords -- 8 bytes for
+// a scalar or a struct reference (a struct value is the
+// address of its arena record), 16 for a pair (string,
+// word, array: address then length). That is the
+// simulator's slot layout and the print descriptors'
+// element size, so at/change/foreach/arrow/print all
+// read the same offsets. Byte arrays and rom-arrays are
+// therefore qword-per-element on x86, not packed bytes
+// as on the C64; a rom-array table lives in .rodata and
+// change refuses it by type, as everywhere. Strings
+// themselves are packed bytes. Array, record and string
+// storage comes from the mmap arena, bump-allocated and
+// never freed (the language's arena semantics); fresh
+// arena pages are zero, so sized arrays and omitted
+// record fields read as zero, and allocation past the
+// 16 MiB arena is a clear runtime trap (message on
+// stderr, exit 1), never silent corruption. str_join
+// always copies into a fresh arena string. The one
+// character string of a string at/foreach element is a
+// fresh arena copy, so poking it cannot reach the
+// original. change checks its index against the length
+// before evaluating the value, as the simulator does,
+// and traps clearly out of range; at does not check,
+// also as the simulator. poke/peek take a real 64-bit
+// process address and read/write one byte there --
+// arena, stack, .bss and syscall buffers are the
+// intended targets, and an address below 64 KiB (the
+// C64/VCS hardware space, never mapped here) traps
+// clearly instead of segfaulting; any other unmapped
+// address faults, as in C. error prints its message
+// and source position and exits 1. profile/time live
+// in lib/linux.cazz / lib/freebsd.cazz on
+// clock_gettime(CLOCK_MONOTONIC).
+//
+// Stage 4 operating-system variant, declared. The
+// emitter table, frames and calling convention above are
+// shared; the variant is data plus three shims:
+//
+//   - Syscall numbers: the table beside SYS_* below.
+//     Linux numbers were verified against the system
+//     headers in the stage-0 probe; FreeBSD numbers
+//     against the FreeBSD sys/syscall.h table generated
+//     from sys/kern/syscalls.master (exit 1, read 3,
+//     write 4, open 5, close 6, ioctl 54,
+//     clock_gettime 232, nanosleep 240, mmap 477,
+//     openat 499). lib/linux.cazz and lib/freebsd.cazz
+//     carry the same numbers as SYS_* constants.
+//   - Error convention: Linux returns -errno in rax;
+//     FreeBSD sets the carry flag and returns errno
+//     positive in rax. The runtime and the lib syscall
+//     words normalise FreeBSD to the Linux shape
+//     (carry -> neg rax), so generated code and user
+//     programs see -errno in the unsigned Number sense
+//     on both. The mmap failure check is js on Linux
+//     and jc on FreeBSD; the write loop stops on carry
+//     (FreeBSD) or a non-positive return (both).
+//   - mmap flags: PROT_READ|PROT_WRITE is 3 on both;
+//     MAP_PRIVATE|MAP_ANONYMOUS is 0x22 on Linux and
+//     MAP_PRIVATE|MAP_ANON is 0x1002 on FreeBSD
+//     (sys/mman.h values differ; do not copy one to
+//     the other).
+//   - FreeBSD brand note: the prelude emits a
+//     .note.tag section in the shape of FreeBSD's own
+//     lib/csu/common/crtbrand.S -- namesz 8 ("FreeBSD"
+//     with its NUL), descsz 4, type 1
+//     (NT_FREEBSD_ABI_TAG), vendor "FreeBSD", descriptor
+//     the __FreeBSD_version floor this code needs
+//     (1000000, FreeBSD 10: openat is the newest syscall
+//     in the table). Whether a given kernel accepts the
+//     cross-linked generic ELF is for the native test on
+//     a FreeBSD machine to confirm; brandelf is the
+//     declared fallback there.
+//   - _start entry: Linux puts argc/argv/envp on the
+//     stack at rsp, 16-aligned. FreeBSD amd64 enters
+//     with rdi pointing at the argc/argv/envp vector,
+//     rsi the cleanup function, and rsp offset 8 from
+//     16-alignment; ps_strings sits above the argument
+//     strings. Both are ignored beyond the declared
+//     layout (exposing them is still undecided): the
+//     prelude pushes rbp and aligns rsp itself, so the
+//     entry alignment difference cannot leak into
+//     frames or call sites.
+//
+// Coverage is incremental and refusal is explicit:
+// variables, functions, naked/inline asm, scalar
+// control flow, arrays, structs, string operations,
+// foreach/forval, poke/peek and composite print are
+// covered; compile-time-only forms (word blocks,
+// gensym, any) refuse by name. Nothing compiles to
+// silently wrong code. Imports only ./ast.ts, like
+// the other backends; the facade selects this table by
+// target family and never the other way round.
 
 import {
-    S, exit, getLongFromLiteral, getReturnTypeOfAWord, humanReadableType,
-    logError, numberMask, parseLiteralBigInt, printDescriptorFor, printModeOf,
+    S, exit, foreachBinderDef, getLongFromLiteral, getReturnTypeOfAWord,
+    getWordDefinition, humanReadableType, isArrayLikeType, logError,
+    nakedDefinitionOf, numberMask, parseLiteralBigInt, printDescriptorFor,
+    printModeOf, romArrayBytes,
 } from "./ast.ts";
 import type {
-    Assembly, Target, Token, TokenType, ValueType,
+    Assembly, Context, FunctionSignature, Target, Token, TokenType,
+    ValueType, VarDefinitionValue,
 } from "./ast.ts";
 
 // Same shape as the classic backend's Emitter (the facade
@@ -57,22 +229,56 @@ export type X86Emitter = {
     emit: (token: Token, target: Target) => Assembly;
 };
 
-// Linux syscall numbers, verified against the system
-// headers in the stage-0 probe (docs/x86-plan.md).
-const SYS_WRITE = 1;
-const SYS_MMAP = 9;
-const SYS_EXIT = 60;
+// The operating-system variant being compiled. Set by
+// the prog prelude, which the facade runs before any
+// child; every emitter and runtime routine of that
+// program reads it. Compilations are sequential per
+// process (the compile pool is one program per worker),
+// and the prelude resets it each time, so no variant
+// can leak into the next program.
+let osTarget: "linux" | "freebsd" = "linux";
+
+// Syscall numbers per variant. Linux: verified against
+// the system headers in the stage-0 probe. FreeBSD:
+// verified against sys/syscall.h as generated from
+// sys/kern/syscalls.master (see the stage-4 section in
+// the header). Only the three the runtime itself uses
+// live here; the full tables are the SYS_* constants in
+// lib/linux.cazz and lib/freebsd.cazz.
+const SYS_NUMBERS = {
+    linux: { write: 1, mmap: 9, exit: 60 },
+    freebsd: { write: 4, mmap: 477, exit: 1 },
+} as const;
+
+function sysNumber(name: "write" | "mmap" | "exit"): number {
+    return SYS_NUMBERS[osTarget][name];
+}
+
+// MAP_PRIVATE|MAP_ANONYMOUS (Linux) / MAP_PRIVATE|MAP_ANON
+// (FreeBSD): same request, different flag values.
+function mmapFlags(): string {
+    return osTarget === "freebsd" ? "0x1002" : "0x22";
+}
 
 // String arena: one anonymous mmap, bump allocation from
 // stage 3 on. 16 MiB of address space; untouched pages
 // are never resident.
 const ARENA_SIZE = 16 * 1024 * 1024;
 
+// System V argument registers, in order.
+const ARG_REGS = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+
 // Which runtime routines the program being compiled uses,
 // so a program that never prints carries no print code.
 // Reset by the prog prelude, which the facade runs before
 // any child; read by the prog emit, after every child.
-const usedRuntime = new Set<"print" | "lf" | "emit">();
+const usedRuntime = new Set<
+    "print" | "lf" | "emit" | "alloc" | "join" | "num2str" | "bool2str">();
+
+// rom-array tables collected during emission, emitted
+// as qword rows in .rodata by the prog emit. Reset by
+// the prog prelude.
+const romTables: { label: string, bytes: number[] }[] = [];
 
 function unsupported(token: Token, stage: string): never {
     logError(token.loc,
@@ -80,12 +286,10 @@ function unsupported(token: Token, stage: string): never {
     exit();
 }
 
-// An instruction outside the stage-1 set. The child
+// An instruction outside the covered set. The child
 // prelude returns undefined for every child, so the
 // facade generates no code for the subtree and the error
-// names this instruction, not something inside it: a
-// variable definition is refused as a definition, not as
-// the block that holds its initializer.
+// names this instruction, not something inside it.
 function notYet(stage: string): X86Emitter {
     return {
         childPrelude: () => undefined,
@@ -93,33 +297,616 @@ function notYet(stage: string): X86Emitter {
     };
 }
 
-const STAGE2 = "variables, frames and functions arrive in stage 2";
-const STAGE3 = "control flow, arrays, structs and strings arrive in stage 3";
+const COMPILE_TIME_ONLY =
+    "a compile-time form with no runtime representation";
+
+// A pair value travels as address+length in rax/rdx and
+// occupies two qwords everywhere (registers, stack,
+// slots). String is the stage-2 pair; array and
+// rom-array pairs travel the same way mechanically, so
+// a parameter or variable of those types is not refused
+// at the boundary -- the operations on them are stage 3.
+function isPairType(type: ValueType): boolean {
+    return type === "string"
+        || (type instanceof Array
+            && (type[0] === "array" || type[0] === "romarray" || type[0] === "word"));
+}
+
+function qwordCount(type: ValueType): number {
+    return isPairType(type) ? 2 : 1;
+}
 
 // Mask rax to the width of a result type, restoring the
 // register invariant after an operation that can exceed
-// it. Number is the full word and needs nothing.
+// it. Number and addr are the full word and need nothing.
 function maskResultAsm(type: ValueType): Assembly {
     if (type === "byte" || type === "bool") return ["\tand eax, 255"];
     if (type === "long") return ["\tmov eax, eax\t; mask Long result to 32 bit"];
     return [];
 }
 
-// The four arithmetic operators that share one shape:
-// left operand spilled, right in rax, combine, mask.
-// Division and modulo have their own emitter below
-// (defined division by zero, operand truncation).
-function arithmeticEmitter(op: "add" | "sub" | "imul"): X86Emitter {
-    return {
-        childEpilogue: (_token, childIndex) =>
-            childIndex === 0 ? ["\tpush rax\t; spill left operand"] : [],
+// ---------------------------------------------------------------------------
+// Frame layouts
+//
+// One layout pass over the whole program, run from the
+// prog prelude before any code is emitted: every function
+// context gets a frame (parameter slots first, then the
+// locals of the function and of every block inside it),
+// globals get .bss labels, signatures get code labels.
+// Emission then only reads the layouts, so a call site
+// never needs to know whether the definition was emitted
+// yet.
+// ---------------------------------------------------------------------------
 
-        emit: (token) => [
-            "\tmov rcx, rax",
-            "\tpop rax",
-            `\t${op} rax, rcx`,
-            ...maskResultAsm(getReturnTypeOfAWord(token)),
-        ],
+type Slot = {
+    // Distance below rbp of the slot's first qword; a
+    // pair's length qword is 8 bytes further down.
+    offset: number,
+    type: ValueType,
+};
+
+type FrameInfo = {
+    context: Context,
+    // The lexically enclosing function's frame, reached
+    // through the static link; undefined for the program.
+    parentFrame: FrameInfo | undefined,
+    slots: Map<VarDefinitionValue, Slot>,
+    nextOffset: number,
+    size: number,
+    // Function frames only.
+    name?: string,
+    signature?: FunctionSignature,
+    label?: string,
+    endLabel?: string,
+    afterLabel?: string,
+    paramDecls?: Set<Token>,
+};
+
+let progFrame: FrameInfo;
+
+// Per-foreach scan state (cursor, end, index qwords in
+// the owning frame), assigned by the layout walk. Frame
+// slots, not the simulator's hidden variables, so a
+// recursive call re-entering the same foreach gets its
+// own scan and a return inside the body leaves the
+// stack balanced.
+const foreachSlots = new Map<Token,
+    { cursor: number, end: number, index: number }>();
+const frameByContext = new Map<Context, FrameInfo>();
+const globalLabels = new Map<VarDefinitionValue, string>();
+
+// Stage 5 hot-variable promotion, zp philosophy: the
+// most-referenced scalar globals live in callee-saved
+// registers (rbx, r12-r15) for the whole program,
+// instead of .bss slots. Safe because generated code
+// otherwise never touches those registers, the runtime
+// saves/restores every one it uses, and the naked/inline
+// asm contract already requires preserving them -- so a
+// promoted global survives calls, runtime routines and
+// asm bodies, and a function writing it writes the
+// register, which is the global. A global whose address
+// is taken (!addr) is never promoted: its slot stays
+// the storage. Chosen in prepareLayouts by reference
+// count; zeroed in the prog prelude, matching .bss.
+const PROMOTED_REGS = ["rbx", "r12", "r13", "r14", "r15"];
+const promotedRegs = new Map<VarDefinitionValue, string>();
+const signatureLabels = new Map<FunctionSignature, string>();
+let functionCounter = 0;
+let globalCounter = 0;
+
+// The frame stack during emission: the program frame at
+// the bottom, one entry per function body being emitted.
+// The facade compiles depth-first, so prelude/emit push
+// and pop in exact nesting order. savedDepth is the
+// expression spill depth of the enclosing body, restored
+// when the definition point is passed.
+const frameStack: { frame: FrameInfo, savedDepth: number }[] = [];
+let spillDepth = 0;
+
+function currentFrame(): FrameInfo {
+    return frameStack[frameStack.length - 1].frame;
+}
+
+function newFrame(context: Context, parentFrame: FrameInfo | undefined): FrameInfo {
+    const frame: FrameInfo = {
+        context,
+        parentFrame,
+        slots: new Map(),
+        nextOffset: 16, // [rbp-8] is the static link
+        size: 16,
+    };
+    frameByContext.set(context, frame);
+    return frame;
+}
+
+function assignSlot(frame: FrameInfo, def: VarDefinitionValue): Slot {
+    let slot = frame.slots.get(def);
+    if (slot === undefined) {
+        slot = { offset: frame.nextOffset, type: def.out };
+        frame.nextOffset += 8 * qwordCount(def.out);
+        frame.slots.set(def, slot);
+    }
+    return slot;
+}
+
+// Register every value definition of one context in the
+// frame that owns it. Called once per context, when the
+// layout walk first meets it; definitions are allocated
+// whether or not their initializer has been reached, so
+// slot offsets never depend on statement order.
+const registeredContexts = new Set<Context>();
+
+function registerContextVars(context: Context, frame: FrameInfo): void {
+    if (registeredContexts.has(context)) return;
+    registeredContexts.add(context);
+
+    for (const def of Object.values(context.varsDefinition)) {
+        if (def.type !== "value" || def.simOnly) continue;
+        if (def.global && frame === progFrame) {
+            if (!globalLabels.has(def)) {
+                globalLabels.set(def, `__cazz_var${globalCounter++}`);
+            }
+        } else if (!frame.slots.has(def)) {
+            assignSlot(frame, def);
+        }
+    }
+}
+
+// The frame context that owns a context: the nearest
+// enclosing function body context, or the program root.
+function owningFrameContext(context: Context): Context {
+    let current: Context | undefined = context;
+    while (current !== undefined) {
+        if (current.element?.type === "ref_block") return current;
+        if (current.parent === undefined) return current;
+        current = current.parent;
+    }
+    return context;
+}
+
+function prepareLayouts(prog: Token): void {
+    frameByContext.clear();
+    globalLabels.clear();
+    signatureLabels.clear();
+    registeredContexts.clear();
+    foreachSlots.clear();
+    frameStack.length = 0;
+    spillDepth = 0;
+    functionCounter = 0;
+    globalCounter = 0;
+
+    progFrame = newFrame(prog.context!, undefined);
+    registerContextVars(prog.context!, progFrame);
+
+    const walk = (token: Token, frame: FrameInfo): void => {
+        if (token.simBody) return;
+
+        // A struct declaration's fields are not variables;
+        // the declaration itself is refused at compile time
+        // (stage 3), its subtree claims no slots.
+        if (token.type === "struct") return;
+
+        if (token.type === "lit_word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function") {
+                // Macros and asm macros expand at the call
+                // site; a naked body is emitted verbatim
+                // with the runtime. None has a frame here.
+                if (def.isMacro || token.functionSignature?.asmMacro) return;
+                if (def.naked) {
+                    if (token.functionSignature !== undefined) {
+                        signatureLabels.set(token.functionSignature, token.txt);
+                    }
+                    return;
+                }
+
+                const signature = token.functionSignature;
+                const body = token.childs[0];
+                if (signature === undefined || body?.type !== "ref_block"
+                    || body.context === undefined) {
+                    return;
+                }
+                if (!signatureLabels.has(signature)) {
+                    signatureLabels.set(signature, `__cazz_fn${functionCounter++}`);
+                }
+
+                let fnFrame = frameByContext.get(body.context);
+                if (fnFrame === undefined) {
+                    fnFrame = newFrame(body.context, frame);
+                    fnFrame.name = token.txt;
+                    fnFrame.signature = signature;
+                    fnFrame.label = signatureLabels.get(signature);
+                    fnFrame.endLabel = `${fnFrame.label}_end`;
+                    fnFrame.afterLabel = `${fnFrame.label}_after`;
+
+                    // Parameter declarations are the first
+                    // ins.length children, in reverse source
+                    // order; slots follow signature order.
+                    const decls = body.childs.slice(0, signature.ins.length);
+                    fnFrame.paramDecls = new Set(decls);
+                    const names = decls.map(decl => decl.txt).reverse();
+                    names.forEach((name, index) => {
+                        const paramDef = body.context!.varsDefinition[name];
+                        if (paramDef?.type === "value" && !fnFrame!.slots.has(paramDef)) {
+                            const slot = assignSlot(fnFrame!, paramDef);
+                            slot.type = signature.ins[index];
+                        }
+                    });
+                    registerContextVars(body.context, fnFrame);
+                }
+                for (const child of body.childs) walk(child, fnFrame);
+                return;
+            }
+
+            // A value definition: its context's variables
+            // belong to the current frame, its initializer
+            // is walked in the same frame.
+            if (token.context !== undefined
+                && owningFrameContext(token.context) === frame.context) {
+                registerContextVars(token.context, frame);
+            }
+            for (const child of token.childs) walk(child, frame);
+            return;
+        }
+
+        if (token.type === "foreach" && !foreachSlots.has(token)) {
+            foreachSlots.set(token, {
+                cursor: frame.nextOffset,
+                end: frame.nextOffset + 8,
+                index: frame.nextOffset + 16,
+            });
+            frame.nextOffset += 24;
+        }
+
+        if (token.context !== undefined
+            && owningFrameContext(token.context) === frame.context) {
+            registerContextVars(token.context, frame);
+        }
+        for (const child of token.childs) walk(child, frame);
+    };
+
+    for (const child of prog.childs) walk(child, progFrame);
+
+    promotedRegs.clear();
+    {
+        const refs = new Map<VarDefinitionValue, number>();
+        const addrTaken = new Set<string>();
+        const countWalk = (token: Token): void => {
+            if (token.type === "addr") {
+                const child = unwrapSingle(token.childs[0]);
+                if (child.type === "word") addrTaken.add(child.txt);
+            }
+            const refToken = token.type === "word" || token.type === "set_word"
+                ? token
+                : (token.type === "inc" || token.type === "dec")
+                    ? token.childs[0] : undefined;
+            if (refToken !== undefined && refToken.childs.length === 0) {
+                const def = getWordDefinition(refToken.context, refToken.txt);
+                if (def?.type === "value" && globalLabels.has(def)) {
+                    refs.set(def, (refs.get(def) ?? 0) + 1);
+                }
+            }
+            for (const child of token.childs) countWalk(child);
+        };
+        for (const child of prog.childs) countWalk(child);
+
+        const candidates = [...globalLabels.keys()]
+            .filter(def => !isPairType(def.out)
+                && !(def.out instanceof Array && def.out[0] === "usertype")
+                && !addrTaken.has(def.token.txt)
+                && (refs.get(def) ?? 0) > 0)
+            .sort((a, b) => (refs.get(b) ?? 0) - (refs.get(a) ?? 0));
+        candidates.slice(0, PROMOTED_REGS.length).forEach((def, index) => {
+            promotedRegs.set(def, PROMOTED_REGS[index]);
+        });
+    }
+
+    for (const frame of frameByContext.values()) {
+        frame.size = Math.max(16,
+            Math.ceil((frame.nextOffset - 8) / 16) * 16);
+    }
+}
+
+// Steps of static-link walking from the current frame to
+// the frame that owns a definition, or undefined when
+// that frame is not a lexical ancestor (which scope
+// rules should already have prevented).
+function frameStepsTo(target: FrameInfo): number | undefined {
+    let steps = 0;
+    let frame: FrameInfo | undefined = currentFrame();
+    while (frame !== undefined) {
+        if (frame === target) return steps;
+        frame = frame.parentFrame;
+        steps++;
+    }
+    return undefined;
+}
+
+// The memory operand of a variable's slot (part 0 is
+// the first qword, part 1 a pair's length), with any
+// setup lines it needs. Stage 5 measured codegen: a
+// global is a direct RIP-relative operand and a slot of
+// the current frame a direct [rbp-offset] operand, so
+// the common load/store is one instruction; only a
+// captured variable walks the static-link chain into
+// rcx (the one scratch register slot access uses; it
+// never holds a value across a statement). A global
+// pair is address at the label, length 8 bytes above
+// it; a frame pair is address at [rbp-offset], length
+// 8 bytes below it.
+function slotOperand(
+    token: Token, def: VarDefinitionValue, part: 0 | 1,
+): { lines: Assembly, operand: string } {
+    const globalLabel = globalLabels.get(def);
+    if (globalLabel !== undefined) {
+        const disp = part === 0 ? "" : " + 8";
+        return { lines: [], operand: `QWORD PTR [rip + ${globalLabel}${disp}]` };
+    }
+
+    const ownerContext = owningFrameContext(def.token.context ?? token.context!);
+    const ownerFrame = frameByContext.get(ownerContext);
+    const slot = ownerFrame?.slots.get(def);
+    if (ownerFrame === undefined || slot === undefined) {
+        logError(token.loc,
+            `cannot find the frame slot of '${token.txt}' on x86, compiler error`);
+        exit();
+    }
+
+    const steps = frameStepsTo(ownerFrame);
+    if (steps === undefined) {
+        logError(token.loc,
+            `'${token.txt}' is not in a lexically enclosing frame on x86, compiler error`);
+        exit();
+    }
+
+    const offset = slot.offset + part * 8;
+    if (steps === 0) {
+        return { lines: [], operand: `QWORD PTR [rbp - ${offset}]` };
+    }
+
+    const lines: Assembly = ["\tmov rcx, rbp"];
+    for (let i = 0; i < steps; i++) {
+        lines.push("\tmov rcx, QWORD PTR [rcx - 8]\t; static link");
+    }
+    return { lines, operand: `QWORD PTR [rcx - ${offset}]` };
+}
+
+function loadVarAsm(token: Token, def: VarDefinitionValue): Assembly {
+    const promoted = promotedRegs.get(def);
+    if (promoted !== undefined) {
+        return [`\tmov rax, ${promoted}\t; promoted global '${token.txt}'`];
+    }
+    const first = slotOperand(token, def, 0);
+    const lines = [...first.lines, `\tmov rax, ${first.operand}`];
+    if (isPairType(def.out)) {
+        const second = slotOperand(token, def, 1);
+        lines.push(...second.lines, `\tmov rdx, ${second.operand}`);
+    }
+    return lines;
+}
+
+function storeVarAsm(token: Token, def: VarDefinitionValue): Assembly {
+    const promoted = promotedRegs.get(def);
+    if (promoted !== undefined) {
+        return [`\tmov ${promoted}, rax\t; promoted global '${token.txt}'`];
+    }
+    const first = slotOperand(token, def, 0);
+    const lines = [...first.lines, `\tmov ${first.operand}, rax`];
+    if (isPairType(def.out)) {
+        const second = slotOperand(token, def, 1);
+        lines.push(...second.lines, `\tmov ${second.operand}, rdx`);
+    }
+    return lines;
+}
+
+// ---------------------------------------------------------------------------
+// Call argument placement
+//
+// Arguments are evaluated left to right, each result
+// pushed (a pair pushes address, then length). Placement
+// then loads the first six qwords into the SysV
+// registers from their stack slots and copies any
+// further qwords to the outgoing stack area, keeping
+// rsp 16-aligned at the call. depth0 is the spill depth
+// before the argument pushes; the returned cleanup is
+// the byte count to add back to rsp after the call (or
+// after an inline asm body, which sees the same layout
+// with stack qwords at [rsp], [rsp+8], ...).
+// ---------------------------------------------------------------------------
+
+function placementAsm(qwords: number, depth0: number): { lines: Assembly, cleanup: number } {
+    const lines: Assembly = [];
+    const inRegs = Math.min(qwords, ARG_REGS.length);
+
+    for (let i = 0; i < inRegs; i++) {
+        lines.push(`\tmov ${ARG_REGS[i]}, QWORD PTR [rsp + ${(qwords - 1 - i) * 8}]`);
+    }
+
+    if (qwords > ARG_REGS.length) {
+        const onStack = qwords - ARG_REGS.length;
+        const pad = depth0 % 2;
+        lines.push(`\tsub rsp, ${(onStack + pad) * 8}\t; outgoing stack arguments`);
+        for (let i = ARG_REGS.length; i < qwords; i++) {
+            const source = (onStack + pad + qwords - 1 - i) * 8;
+            const dest = (i - ARG_REGS.length) * 8;
+            lines.push(`\tmov rax, QWORD PTR [rsp + ${source}]`);
+            lines.push(`\tmov QWORD PTR [rsp ${dest === 0 ? "" : `+ ${dest}`}], rax`);
+        }
+        return { lines, cleanup: (qwords + onStack + pad) * 8 };
+    }
+
+    lines.push(`\tadd rsp, ${qwords * 8}\t; staged arguments consumed`);
+    const pad = depth0 % 2;
+    if (pad === 1) lines.push("\tsub rsp, 8\t; align rsp for the call");
+    return { lines, cleanup: pad * 8 };
+}
+
+// A call to a runtime routine from wherever the
+// expression spill depth happens to be: pad to the SysV
+// alignment, call, unpad.
+function runtimeCallAsm(label: string): Assembly {
+    if (spillDepth % 2 === 0) return [`\tcall ${label}`];
+    return [
+        "\tsub rsp, 8\t; align rsp for the call",
+        `\tcall ${label}`,
+        "\tadd rsp, 8",
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic, comparisons, logic
+// ---------------------------------------------------------------------------
+
+// Stage 5 branch fusion: when an if/either/while
+// condition is directly a comparison, the comparison
+// emits cmp + conditional jump to the control form's
+// label instead of materialising 0/1 in rax for a
+// test/je pair. The control emitter registers the
+// pending branch before the condition child compiles;
+// the comparison emitter consumes it. Labels are this
+// backend's own counter, because the facade's '@'
+// numbering is per compile node and a comparison and
+// its control form are different nodes. Reset by the
+// prog prelude.
+let branchCounter = 0;
+const branchLabels = new Map<Token, string>();
+const pendingBranches: {
+    cond: Token, label: string, jumpWhenTrue: boolean,
+}[] = [];
+
+function branchLabel(token: Token, prefix: string): string {
+    let label = branchLabels.get(token);
+    if (label === undefined) {
+        label = `.L${prefix}_${branchCounter++}`;
+        branchLabels.set(token, label);
+    }
+    return label;
+}
+
+const COMPARISON_TYPES = new Set(["lt", "lteq", "eq", "gt", "gteq"]);
+
+// Register a fused branch for a control form whose
+// condition child is directly a comparison. Returns
+// true when fusion applies, so the control emitter
+// skips its test/je.
+function registerBranch(token: Token, label: string, jumpWhenTrue: boolean): boolean {
+    const cond = unwrapSingle(token.childs[0]);
+    if (!COMPARISON_TYPES.has(cond.type)) return false;
+    pendingBranches.push({ cond, label, jumpWhenTrue });
+    return true;
+}
+
+// Stage 5 measured codegen: a right operand that is a
+// scalar literal or a plain scalar variable needs no
+// spill -- the left operand stays in rax and the
+// operator takes an immediate or memory operand
+// directly. The right child is then not compiled at
+// all (child prelude undefined); evaluation order is
+// preserved because a variable operand is read by the
+// operator instruction itself, after the left operand
+// has evaluated, exactly where the load would have run.
+// Immediates must fit the sign-extended imm32 encoding.
+type SimpleOperand =
+    | { kind: "imm", value: bigint }
+    | { kind: "mem", lines: Assembly, operand: string };
+
+function unwrapSingle(token: Token): Token {
+    let current = token;
+    while ((current.type === "group" || current.type === "block")
+        && current.childs.length === 1) {
+        current = current.childs[0];
+    }
+    return current;
+}
+
+function simpleRightOperand(token: Token): SimpleOperand | undefined {
+    const child = unwrapSingle(token.childs[1]);
+
+    if (child.type === "literal") {
+        if (child.out === "bool") {
+            return { kind: "imm", value: child.txt === "true" ? 1n : 0n };
+        }
+        if (child.out !== "number" && child.out !== "long"
+            && child.out !== "byte") {
+            return undefined;
+        }
+        let value = parseLiteralBigInt(child.txt);
+        if (child.out === "byte") value &= 255n;
+        if (child.out === "long") value &= 0xffffffffn;
+        const signed = value >= (1n << 63n) ? value - (1n << 64n) : value;
+        if (signed < -(1n << 31n) || signed >= (1n << 31n)) return undefined;
+        return { kind: "imm", value: signed };
+    }
+
+    if (child.type === "word" && child.childs.length === 0) {
+        const def = getWordDefinition(child.context, child.txt);
+        if (def?.type === "value" && !isPairType(def.out)) {
+            const promoted = promotedRegs.get(def);
+            if (promoted !== undefined) {
+                return { kind: "mem", lines: [], operand: promoted };
+            }
+            const { lines, operand } = slotOperand(child, def, 0);
+            return { kind: "mem", lines, operand };
+        }
+    }
+
+    return undefined;
+}
+
+// The operand text of a simple right operand, with its
+// setup lines (a captured variable's static-link walk).
+function simpleOperandAsm(simple: SimpleOperand): { lines: Assembly, text: string } {
+    if (simple.kind === "imm") return { lines: [], text: `${simple.value}` };
+    return { lines: simple.lines, text: simple.operand };
+}
+
+// Shared shape of the binary emitters below: spill the
+// left operand only when the right one is not simple,
+// and skip compiling a simple right child.
+function binaryShape(token: Token): {
+    simple: SimpleOperand | undefined,
+    childPrelude: (token: Token, childIndex: number) => Assembly | undefined,
+    childEpilogue: (token: Token, childIndex: number) => Assembly,
+} {
+    const simple = simpleRightOperand(token);
+    return {
+        simple,
+        childPrelude: (_token, childIndex) =>
+            childIndex === 1 && simple !== undefined ? undefined : [],
+        childEpilogue: (_token, childIndex) => {
+            if (childIndex !== 0 || simple !== undefined) return [];
+            spillDepth++;
+            return ["\tpush rax\t; spill left operand"];
+        },
+    };
+}
+
+// The operators that share one shape: combine, mask.
+function arithmeticEmitter(op: "add" | "sub" | "imul" | "and" | "or" | "xor"): X86Emitter {
+    return {
+        childPrelude: (token, childIndex) =>
+            binaryShape(token).childPrelude(token, childIndex),
+        childEpilogue: (token, childIndex) =>
+            binaryShape(token).childEpilogue(token, childIndex),
+
+        emit: (token) => {
+            const simple = simpleRightOperand(token);
+            const mask = maskResultAsm(getReturnTypeOfAWord(token));
+            if (simple !== undefined) {
+                const { lines, text } = simpleOperandAsm(simple);
+                const instruction = op === "imul"
+                    ? `\timul rax, ${simple.kind === "imm" ? `rax, ${text}` : text}`
+                    : `\t${op} rax, ${text}`;
+                return [...lines, instruction, ...mask];
+            }
+            spillDepth--;
+            return [
+                "\tmov rcx, rax",
+                "\tpop rax",
+                `\t${op} rax, rcx`,
+                ...mask,
+            ];
+        },
     };
 }
 
@@ -132,8 +919,10 @@ function arithmeticEmitter(op: "add" | "sub" | "imul"): X86Emitter {
 // for division it is not.
 function divModEmitter(isMod: boolean): X86Emitter {
     return {
-        childEpilogue: (_token, childIndex) =>
-            childIndex === 0 ? ["\tpush rax\t; spill left operand"] : [],
+        childPrelude: (token, childIndex) =>
+            binaryShape(token).childPrelude(token, childIndex),
+        childEpilogue: (token, childIndex) =>
+            binaryShape(token).childEpilogue(token, childIndex),
 
         emit: (token) => {
             const resultType = getReturnTypeOfAWord(token);
@@ -141,9 +930,16 @@ function divModEmitter(isMod: boolean): X86Emitter {
                 ? ["\tmov eax, eax\t; truncate operands to Long",
                     "\tmov ecx, ecx"]
                 : [];
+            const simple = simpleRightOperand(token);
+            const loadDivisor: Assembly = simple !== undefined
+                ? (() => {
+                    const { lines, text } = simpleOperandAsm(simple);
+                    return [...lines, `\tmov rcx, ${text}\t; divisor`];
+                })()
+                : ["\tmov rcx, rax", "\tpop rax"];
+            if (simple === undefined) spillDepth--;
             return [
-                "\tmov rcx, rax",
-                "\tpop rax",
+                ...loadDivisor,
                 ...truncate,
                 "\ttest rcx, rcx",
                 "\tje .Ldiv_zero_@",
@@ -162,35 +958,170 @@ function divModEmitter(isMod: boolean): X86Emitter {
     };
 }
 
-// Program prelude: entry point, frame pointer and stack
-// alignment declared now so stage 2 frames land on a
-// known layout, then the arena mmap. _start receives
-// argc/argv/envp on the stack; stage 1 ignores them
-// beyond aligning rsp, as the plan declares.
-function progPreludeAsm(): Assembly {
+// Unsigned comparisons. A Long operand widens the other
+// to 32 bit (truncation), the same rule as division;
+// Byte/Bool operands already travel masked.
+function comparisonEmitter(setcc: string, jumpTrue: string, jumpFalse: string): X86Emitter {
+    return {
+        childPrelude: (token, childIndex) =>
+            binaryShape(token).childPrelude(token, childIndex),
+        childEpilogue: (token, childIndex) =>
+            binaryShape(token).childEpilogue(token, childIndex),
+
+        emit: (token) => {
+            const leftType = getReturnTypeOfAWord(token.childs[0]);
+            const rightType = getReturnTypeOfAWord(token.childs[1]);
+            const isLong = leftType === "long" || rightType === "long";
+            const simple = simpleRightOperand(token);
+
+            const pendingIndex = pendingBranches.findIndex(
+                entry => entry.cond === token);
+            const pending = pendingIndex >= 0
+                ? pendingBranches.splice(pendingIndex, 1)[0] : undefined;
+            const finish = pending !== undefined
+                ? [`\t${pending.jumpWhenTrue ? jumpTrue : jumpFalse} ${pending.label}`]
+                : [`\t${setcc} al`, "\tmovzx rax, al"];
+
+            if (simple !== undefined && !isLong) {
+                const { lines, text } = simpleOperandAsm(simple);
+                return [
+                    ...lines,
+                    `\tcmp rax, ${text}`,
+                    ...finish,
+                ];
+            }
+
+            const truncate = isLong
+                ? ["\tmov eax, eax\t; Long comparison truncates to 32 bit",
+                    "\tmov ecx, ecx"]
+                : [];
+            const loadRight: Assembly = simple !== undefined
+                ? (() => {
+                    const { lines, text } = simpleOperandAsm(simple);
+                    return [...lines, `\tmov rcx, ${text}`];
+                })()
+                : ["\tmov rcx, rax", "\tpop rax"];
+            if (simple === undefined) spillDepth--;
+            return [
+                ...loadRight,
+                ...truncate,
+                "\tcmp rax, rcx",
+                ...finish,
+            ];
+        },
+    };
+}
+
+// Shifts: a count at or past the result width yields 0,
+// the language rule; the hardware count masking to 6
+// bits must not leak through.
+function shiftEmitter(op: "shl" | "shr"): X86Emitter {
+    return {
+        childPrelude: (token, childIndex) =>
+            binaryShape(token).childPrelude(token, childIndex),
+        childEpilogue: (token, childIndex) =>
+            binaryShape(token).childEpilogue(token, childIndex),
+
+        emit: (token) => {
+            const resultType = getReturnTypeOfAWord(token);
+            const width = resultType === "byte" ? 8
+                : resultType === "long" ? 32 : 64;
+            const mask = maskResultAsm(resultType);
+            const simple = simpleRightOperand(token);
+
+            if (simple?.kind === "imm") {
+                if (simple.value < 0n || simple.value >= BigInt(width)) {
+                    return ["\txor eax, eax\t; shift at or past the width is 0", ...mask];
+                }
+                return [`\t${op} rax, ${simple.value}`, ...mask];
+            }
+
+            const loadCount: Assembly = simple !== undefined
+                ? (() => {
+                    const { lines, text } = simpleOperandAsm(simple);
+                    return [...lines, `\tmov rcx, ${text}\t; shift count`];
+                })()
+                : ["\tmov rcx, rax", "\tpop rax"];
+            if (simple === undefined) spillDepth--;
+            return [
+                ...loadCount,
+                `\tcmp rcx, ${width}`,
+                "\tjae .Lshift_zero_@",
+                `\t${op} rax, cl`,
+                "\tjmp .Lshift_end_@",
+                ".Lshift_zero_@:",
+                "\txor eax, eax\t; shift at or past the width is 0",
+                ".Lshift_end_@:",
+                ...mask,
+            ];
+        },
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Program prelude, runtime, epilogue
+// ---------------------------------------------------------------------------
+
+// Program prelude: entry point, program frame, arena
+// mmap. _start receives argc/argv/envp (Linux: on the
+// stack at rsp; FreeBSD amd64: rdi points at the vector,
+// rsi is the cleanup function); they are ignored beyond
+// the declared layout (the plan leaves exposing them
+// undecided). The FreeBSD variant first emits the ELF
+// brand note (see the stage-4 header section).
+function progPreludeAsm(token: Token, target: Target): Assembly {
+    osTarget = target === "freebsd" ? "freebsd" : "linux";
     usedRuntime.clear();
+    romTables.length = 0;
+    branchCounter = 0;
+    branchLabels.clear();
+    pendingBranches.length = 0;
+    prepareLayouts(token);
+    frameStack.push({ frame: progFrame, savedDepth: 0 });
+
+    const brandNote: Assembly = osTarget === "freebsd" ? [
+        "\t; FreeBSD ELF brand note (NT_FREEBSD_ABI_TAG),",
+        "\t; shape of lib/csu/common/crtbrand.S",
+        "\t.section .note.tag,\"a\",%note",
+        "\t.p2align 2",
+        "\t.4byte 8\t; namesz: \"FreeBSD\" plus NUL",
+        "\t.4byte 4\t; descsz",
+        "\t.4byte 1\t; NT_FREEBSD_ABI_TAG",
+        "\t.asciz \"FreeBSD\"",
+        "\t.p2align 2",
+        "\t.4byte 1000000\t; __FreeBSD_version floor: 10.0",
+        "",
+    ] : [];
+
     return [
-        "; Cazzillo x86-64, Linux, static, no libc (stage 1)",
+        `; Cazzillo x86-64, ${osTarget === "freebsd" ? "FreeBSD" : "Linux"}, static, no libc (stages 1-${osTarget === "freebsd" ? 4 : 3})`,
         "\t.intel_syntax noprefix",
+        ...brandNote,
         "\t.text",
         "\t.globl _start",
         "_start:",
         "\tpush rbp",
         "\tmov rbp, rsp",
         "\tand rsp, -16",
+        `\tsub rsp, ${progFrame.size}\t; program frame`,
+        "\tmov QWORD PTR [rbp - 8], rbp\t; static link: itself",
         "",
         "\t; string arena: mmap(NULL, size, PROT_READ|PROT_WRITE,",
         "\t; MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)",
         "\txor edi, edi",
         `\tmov esi, ${ARENA_SIZE}`,
         "\tmov edx, 3",
-        "\tmov r10d, 0x22",
+        osTarget === "freebsd"
+            ? `\tmov r10d, ${mmapFlags()}\t; MAP_PRIVATE|MAP_ANON`
+            : `\tmov r10d, ${mmapFlags()}`,
         "\tmov r8, -1",
         "\txor r9d, r9d",
-        `\tmov eax, ${SYS_MMAP}`,
+        `\tmov eax, ${sysNumber("mmap")}`,
         "\tsyscall",
-        "\ttest rax, rax",
-        "\tjs __cazz_fail\t; mmap error is -errno",
+        ...(osTarget === "freebsd"
+            ? ["\tjc __cazz_fail\t; FreeBSD: carry set, errno in rax"]
+            : ["\ttest rax, rax",
+               "\tjs __cazz_fail\t; Linux: mmap error is -errno"]),
         "\tmov QWORD PTR [rip + __cazz_arena_base], rax",
         "\tmov QWORD PTR [rip + __cazz_arena_top], rax",
         "",
@@ -198,21 +1129,29 @@ function progPreludeAsm(): Assembly {
     ];
 }
 
-// Runtime routines, emitted only when used. All of them
-// write to stdout with the write syscall and ignore
-// output errors (a closed stdout ends the program by
-// SIGPIPE before that matters; declared stage-1 limit).
+// Runtime routines. __cazz_write and the failure traps
+// are always emitted; print/emit/alloc/join/num2str
+// only when used, so a program that never prints
+// carries no print code. All of them follow the same
+// convention as user functions: entered with
+// rsp % 16 == 8, caller-saved clobbered, rbp and the
+// callee-saved registers preserved. Output errors are
+// ignored (a closed stdout ends the program by SIGPIPE
+// before that matters; declared limit).
 function runtimeAsm(): Assembly {
-    const lines: Assembly = [];
-
-    if (usedRuntime.size === 0) return lines;
-
-    lines.push(
+    const lines: Assembly = [
         "",
-        "\t; __cazz_write: rsi = address, rdx = length.",
+        "\t; __cazz_write: rsi = address, rdx = length,",
+        "\t; to stdout; __cazz_write_err: same to stderr.",
         "\t; Loops over partial writes. Clobbers rax, rdi,",
-        "\t; rsi, rdx, rcx, r11, r8, r9.",
+        "\t; rsi, rdx, rcx, r11, r8, r9, r10.",
         "__cazz_write:",
+        "\tmov edi, 1",
+        "\tjmp __cazz_write_fd",
+        "__cazz_write_err:",
+        "\tmov edi, 2",
+        "__cazz_write_fd:",
+        "\tmov r10d, edi",
         "\tmov r8, rsi",
         "\tmov r9, rdx",
         ".Lwrite_loop:",
@@ -220,9 +1159,12 @@ function runtimeAsm(): Assembly {
         "\tje .Lwrite_done",
         "\tmov rsi, r8",
         "\tmov rdx, r9",
-        "\tmov edi, 1",
-        `\tmov eax, ${SYS_WRITE}`,
+        "\tmov edi, r10d",
+        `\tmov eax, ${sysNumber("write")}`,
         "\tsyscall",
+        ...(osTarget === "freebsd"
+            ? ["\tjc .Lwrite_done\t; FreeBSD: carry set on error"]
+            : []),
         "\ttest rax, rax",
         "\tjle .Lwrite_done",
         "\tadd r8, rax",
@@ -230,66 +1172,164 @@ function runtimeAsm(): Assembly {
         "\tjmp .Lwrite_loop",
         ".Lwrite_done:",
         "\tret",
-    );
+        "",
+        "\t; Failure traps: message on stderr, exit 1.",
+        "__cazz_arena_fail:",
+        "\tlea rsi, [rip + __cazz_arena_msg]",
+        "\tmov edx, OFFSET __cazz_arena_msg_len",
+        "\tjmp __cazz_fail_msg",
+        "__cazz_bounds_fail:",
+        "\tlea rsi, [rip + __cazz_bounds_msg]",
+        "\tmov edx, OFFSET __cazz_bounds_msg_len",
+        "\tjmp __cazz_fail_msg",
+        "__cazz_lowaddr_fail:",
+        "\tlea rsi, [rip + __cazz_lowaddr_msg]",
+        "\tmov edx, OFFSET __cazz_lowaddr_msg_len",
+        "__cazz_fail_msg:",
+        "\tcall __cazz_write_err",
+        "\tmov edi, 1",
+        `\tmov eax, ${sysNumber("exit")}`,
+        "\tsyscall",
+    ];
 
-    if (usedRuntime.has("print")) {
+    if (usedRuntime.has("alloc") || usedRuntime.has("join")
+        || usedRuntime.has("num2str") || usedRuntime.has("bool2str")) {
         lines.push(
             "",
-            "\t; __cazz_print_uint: rax = unsigned value,",
-            "\t; printed in decimal, no newline. Digits are",
-            "\t; built backwards on the stack (20 at most).",
-            "__cazz_print_uint:",
+            "\t; __cazz_alloc: rdi = byte count, returns the",
+            "\t; arena bump pointer in rax and advances it.",
+            "\t; Sizes round up to 8, minimum 8. Past the",
+            "\t; arena end is the arena trap, never a wrap.",
+            "__cazz_alloc:",
+            "\tmov rax, rdi",
+            "\tadd rax, 7",
+            "\tjc __cazz_arena_fail",
+            "\tand rax, -8",
+            "\tcmp rax, 8",
+            "\tjae .Lalloc_size_ok",
+            "\tmov eax, 8",
+            ".Lalloc_size_ok:",
+            `\tcmp rax, ${ARENA_SIZE}`,
+            "\tja __cazz_arena_fail",
+            "\tmov rcx, QWORD PTR [rip + __cazz_arena_top]",
+            "\tlea rdx, [rcx + rax]",
+            "\tmov rsi, QWORD PTR [rip + __cazz_arena_base]",
+            `\tadd rsi, ${ARENA_SIZE}`,
+            "\tcmp rdx, rsi",
+            "\tja __cazz_arena_fail",
+            "\tmov QWORD PTR [rip + __cazz_arena_top], rdx",
+            "\tmov rax, rcx",
+            "\tret",
+            "",
+            "\t; __cazz_memcpy: rdi = destination, rsi =",
+            "\t; source, rdx = length; returns destination.",
+            "__cazz_memcpy:",
+            "\tmov rax, rdi",
+            "\tmov rcx, rdx",
+            "\trep movsb",
+            "\tret",
+        );
+    }
+
+    if (usedRuntime.has("join")) {
+        lines.push(
+            "",
+            "\t; __cazz_str_join: rdi/rsi and rdx/rcx are the",
+            "\t; two string pairs; returns a fresh arena",
+            "\t; string in rax/rdx. Always copies.",
+            "__cazz_str_join:",
+            "\tpush rbx",
+            "\tpush r12",
+            "\tpush r13",
+            "\tpush r14",
+            "\tpush r15",
+            "\tmov rbx, rdi",
+            "\tmov r12, rsi",
+            "\tmov r13, rdx",
+            "\tmov r14, rcx",
+            "\tlea rdi, [r12 + r14]",
+            "\tcmp rdi, r12",
+            "\tjb __cazz_arena_fail",
+            "\tcall __cazz_alloc",
+            "\tmov r15, rax",
+            "\tmov rdi, rax",
+            "\tmov rsi, rbx",
+            "\tmov rdx, r12",
+            "\tcall __cazz_memcpy",
+            "\tlea rdi, [r15 + r12]",
+            "\tmov rsi, r13",
+            "\tmov rdx, r14",
+            "\tcall __cazz_memcpy",
+            "\tmov rax, r15",
+            "\tlea rdx, [r12 + r14]",
+            "\tpop r15",
+            "\tpop r14",
+            "\tpop r13",
+            "\tpop r12",
+            "\tpop rbx",
+            "\tret",
+        );
+    }
+
+    if (usedRuntime.has("num2str")) {
+        lines.push(
+            "",
+            "\t; __cazz_num_to_str: rax = unsigned value,",
+            "\t; returns its decimal string in rax/rdx,",
+            "\t; copied into the arena.",
+            "__cazz_num_to_str:",
+            "\tpush rbx",
+            "\tpush r12",
             "\tsub rsp, 40",
-            "\tlea rsi, [rsp + 40]",
+            "\tlea r12, [rsp + 40]",
             "\tmov ecx, 10",
-            ".Luint_digit:",
+            ".Lnum2str_digit:",
             "\txor edx, edx",
             "\tdiv rcx",
             "\tadd dl, 48\t; '0'",
-            "\tdec rsi",
-            "\tmov BYTE PTR [rsi], dl",
+            "\tdec r12",
+            "\tmov BYTE PTR [r12], dl",
             "\ttest rax, rax",
-            "\tjne .Luint_digit",
-            "\tlea rdx, [rsp + 40]",
-            "\tsub rdx, rsi",
-            "\tcall __cazz_write",
+            "\tjne .Lnum2str_digit",
+            "\tlea rbx, [rsp + 40]",
+            "\tsub rbx, r12\t; length",
+            "\tmov rdi, rbx",
+            "\tcall __cazz_alloc",
+            "\tmov rdi, rax",
+            "\tmov rsi, r12",
+            "\tmov rdx, rbx",
+            "\tcall __cazz_memcpy",
+            "\tmov rdx, rbx",
             "\tadd rsp, 40",
+            "\tpop r12",
+            "\tpop rbx",
             "\tret",
-            "",
-            "\t; __cazz_print_value: rdi = static print",
-            "\t; descriptor (kind byte, see printKindOf in",
-            "\t; ast.ts), rsi = value or string address,",
-            "\t; rdx = string length. Scalar kinds only in",
-            "\t; stage 1; array/struct descriptors are refused",
-            "\t; at compile time and trap here if ever reached.",
-            "__cazz_print_value:",
-            "\tmovzx eax, BYTE PTR [rdi]",
-            "\tcmp eax, 1\t; bool",
-            "\tje .Lpv_bool",
-            "\tcmp eax, 4\t; string",
-            "\tje __cazz_write",
-            "\tcmp eax, 8\t; word, printed as its string",
-            "\tje __cazz_write",
-            "\tcmp eax, 7\t; addr, printed as a number",
-            "\tje .Lpv_uint",
-            "\tcmp eax, 3",
-            "\tja .Lpv_bad\t; 5 array, 6 struct: stage 3",
-            ".Lpv_uint:\t; 0 byte, 2 number, 3 long, 7 addr",
-            "\tmov rax, rsi",
-            "\tjmp __cazz_print_uint",
-            ".Lpv_bool:",
-            "\ttest rsi, rsi",
-            "\tlea rsi, [rip + __cazz_no]",
-            "\tje .Lpv_bool_write",
-            "\tlea rsi, [rip + __cazz_yes]",
-            ".Lpv_bool_write:",
-            "\tmov edx, 1",
-            "\tjmp __cazz_write",
-            ".Lpv_bad:",
-            "\tmov edi, 70",
-            `\tmov eax, ${SYS_EXIT}`,
-            "\tsyscall",
         );
+    }
+
+    if (usedRuntime.has("bool2str")) {
+        lines.push(
+            "",
+            "\t; __cazz_bool_to_str: rax = bool, returns the",
+            "\t; one-character string Y or N in rax/rdx.",
+            "__cazz_bool_to_str:",
+            "\tpush rbx",
+            "\tmov ebx, eax",
+            "\tmov edi, 1",
+            "\tcall __cazz_alloc",
+            "\ttest ebx, ebx",
+            "\tmov BYTE PTR [rax], 78\t; 'N'",
+            "\tje .Lbool2str_done",
+            "\tmov BYTE PTR [rax], 89\t; 'Y'",
+            ".Lbool2str_done:",
+            "\tmov edx, 1",
+            "\tpop rbx",
+            "\tret",
+        );
+    }
+
+    if (usedRuntime.has("print")) {
+        lines.push(...printRuntimeAsm());
     }
 
     if (usedRuntime.has("lf")) {
@@ -319,8 +1359,346 @@ function runtimeAsm(): Assembly {
     return lines;
 }
 
+// The recursive print runtime. __cazz_print_value:
+// rdi = static print descriptor (kind byte, see
+// printKindOf in ast.ts), rsi = value or address,
+// rdx = pair length, rcx = mode (0/1 compact prin with
+// or without struct labels, 2/3 vertical print), r8 =
+// indent level. The formatting is simFormatPrintValue
+// in sim.ts, the shared semantics: a struct is
+// [X 1 Y 2] compact and labelled field lines vertical,
+// an array of structs is [[X 1] [X 3]] compact and
+// blank-line separated blocks vertical, nested fields
+// indent two spaces per level, labels uppercase.
+// Descriptor layout on x86 (ast.ts): array is
+// .byte 5,elemSize,flags then .quad elemDescriptor
+// (flags bit 0: element composite, bit 1: element is
+// a struct); struct is .byte 6, .quad fieldCount, then
+// per field .quad label, labelLength, byteOffset,
+// fieldDescriptor. Callee-saved registers hold the
+// descriptor (rbx), value (r12), length (r13), mode
+// (r14) and indent (r15) across the recursion; loop
+// state lives in the stack frame.
+function printRuntimeAsm(): Assembly {
+    const writeConst = (label: string, length: number): Assembly => [
+        `\tlea rsi, [rip + ${label}]`,
+        `\tmov edx, ${length}`,
+        "\tcall __cazz_write",
+    ];
+
+    return [
+        "",
+        "\t; __cazz_print_uint: rax = unsigned value,",
+        "\t; printed in decimal, no newline. Digits are",
+        "\t; built backwards on the stack (20 at most).",
+        "__cazz_print_uint:",
+        "\tsub rsp, 40",
+        "\tlea rsi, [rsp + 40]",
+        "\tmov ecx, 10",
+        ".Luint_digit:",
+        "\txor edx, edx",
+        "\tdiv rcx",
+        "\tadd dl, 48\t; '0'",
+        "\tdec rsi",
+        "\tmov BYTE PTR [rsi], dl",
+        "\ttest rax, rax",
+        "\tjne .Luint_digit",
+        "\tlea rdx, [rsp + 40]",
+        "\tsub rdx, rsi",
+        "\tcall __cazz_write",
+        "\tadd rsp, 40",
+        "\tret",
+        "",
+        "__cazz_print_value:",
+        "\tpush rbx",
+        "\tpush r12",
+        "\tpush r13",
+        "\tpush r14",
+        "\tpush r15",
+        "\tsub rsp, 48\t; locals: index, cursor, entry",
+        "\tmov rbx, rdi",
+        "\tmov r12, rsi",
+        "\tmov r13, rdx",
+        "\tmov r14, rcx",
+        "\tmov r15, r8",
+        "\tmovzx eax, BYTE PTR [rbx]",
+        "\tcmp eax, 1\t; bool",
+        "\tje .Lpv_bool",
+        "\tcmp eax, 4\t; string",
+        "\tje .Lpv_pair",
+        "\tcmp eax, 8\t; word, printed as its string",
+        "\tje .Lpv_pair",
+        "\tcmp eax, 5\t; array",
+        "\tje .Lpv_array",
+        "\tcmp eax, 6\t; struct",
+        "\tje .Lpv_struct",
+        "\t; 0 byte, 2 number, 3 long, 7 addr",
+        "\tmov rax, r12",
+        "\tcall __cazz_print_uint",
+        "\tjmp .Lpv_done",
+        ".Lpv_pair:",
+        "\tmov rsi, r12",
+        "\tmov rdx, r13",
+        "\tcall __cazz_write",
+        "\tjmp .Lpv_done",
+        ".Lpv_bool:",
+        "\ttest r12, r12",
+        "\tlea rsi, [rip + __cazz_no]",
+        "\tje .Lpv_bool_write",
+        "\tlea rsi, [rip + __cazz_yes]",
+        ".Lpv_bool_write:",
+        "\tmov edx, 1",
+        "\tcall __cazz_write",
+        "\tjmp .Lpv_done",
+
+        // Array: bracket form unless vertical with a
+        // composite element, which joins the items with
+        // a newline (blank line between structs).
+        ".Lpv_array:",
+        "\tcmp r14, 2",
+        "\tjb .Lpv_array_bracket",
+        "\ttest BYTE PTR [rbx + 2], 1\t; element composite?",
+        "\tje .Lpv_array_bracket",
+        "\tmov QWORD PTR [rsp], 0\t; index",
+        "\tmov QWORD PTR [rsp + 8], r12\t; cursor",
+        ".Lpv_array_v_loop:",
+        "\tmov rax, QWORD PTR [rsp]",
+        "\tcmp rax, r13",
+        "\tjae .Lpv_done",
+        "\ttest rax, rax",
+        "\tje .Lpv_array_v_item",
+        "\ttest BYTE PTR [rbx + 2], 2\t; element is a struct?",
+        "\tje .Lpv_array_v_nl",
+        ...writeConst("__cazz_lflf", 2),
+        "\tjmp .Lpv_array_v_item",
+        ".Lpv_array_v_nl:",
+        ...writeConst("__cazz_lf", 1),
+        ".Lpv_array_v_item:",
+        "\tmov rdi, QWORD PTR [rbx + 3]\t; element descriptor",
+        "\tmov rcx, QWORD PTR [rsp + 8]",
+        "\tmov rsi, QWORD PTR [rcx]",
+        "\txor edx, edx",
+        "\tmovzx eax, BYTE PTR [rdi]",
+        "\tcmp eax, 4",
+        "\tje .Lpv_array_v_len",
+        "\tcmp eax, 5",
+        "\tje .Lpv_array_v_len",
+        "\tcmp eax, 8",
+        "\tjne .Lpv_array_v_call",
+        ".Lpv_array_v_len:",
+        "\tmov rdx, QWORD PTR [rcx + 8]",
+        ".Lpv_array_v_call:",
+        "\tmov rcx, r14",
+        "\tmov r8, r15",
+        "\tcall __cazz_print_value",
+        "\tmovzx eax, BYTE PTR [rbx + 1]\t; element size",
+        "\tadd QWORD PTR [rsp + 8], rax",
+        "\tinc QWORD PTR [rsp]",
+        "\tjmp .Lpv_array_v_loop",
+
+        ".Lpv_array_bracket:",
+        ...writeConst("__cazz_lbracket", 1),
+        "\tmov QWORD PTR [rsp], 0",
+        "\tmov QWORD PTR [rsp + 8], r12",
+        ".Lpv_array_b_loop:",
+        "\tmov rax, QWORD PTR [rsp]",
+        "\tcmp rax, r13",
+        "\tjae .Lpv_array_b_done",
+        "\ttest rax, rax",
+        "\tje .Lpv_array_b_item",
+        ...writeConst("__cazz_space", 1),
+        ".Lpv_array_b_item:",
+        "\tmov rdi, QWORD PTR [rbx + 3]",
+        "\tmov rcx, QWORD PTR [rsp + 8]",
+        "\tmov rsi, QWORD PTR [rcx]",
+        "\txor edx, edx",
+        "\tmovzx eax, BYTE PTR [rdi]",
+        "\tcmp eax, 4",
+        "\tje .Lpv_array_b_len",
+        "\tcmp eax, 5",
+        "\tje .Lpv_array_b_len",
+        "\tcmp eax, 8",
+        "\tjne .Lpv_array_b_call",
+        ".Lpv_array_b_len:",
+        "\tmov rdx, QWORD PTR [rcx + 8]",
+        ".Lpv_array_b_call:",
+        "\tmov rcx, r14",
+        "\tmov r8, r15",
+        "\tcall __cazz_print_value",
+        "\tmovzx eax, BYTE PTR [rbx + 1]",
+        "\tadd QWORD PTR [rsp + 8], rax",
+        "\tinc QWORD PTR [rsp]",
+        "\tjmp .Lpv_array_b_loop",
+        ".Lpv_array_b_done:",
+        ...writeConst("__cazz_rbracket", 1),
+        "\tjmp .Lpv_done",
+
+        // Struct: compact bracket form, or vertical
+        // field lines with the indent pad.
+        ".Lpv_struct:",
+        "\tcmp r14, 2",
+        "\tjae .Lpv_struct_vertical",
+        ...writeConst("__cazz_lbracket", 1),
+        "\tmov QWORD PTR [rsp], 0\t; field index",
+        ".Lpv_struct_c_loop:",
+        "\tmov rax, QWORD PTR [rsp]",
+        "\tcmp rax, QWORD PTR [rbx + 1]\t; field count",
+        "\tjae .Lpv_struct_c_done",
+        "\ttest rax, rax",
+        "\tje .Lpv_struct_c_field",
+        ...writeConst("__cazz_space", 1),
+        ".Lpv_struct_c_field:",
+        "\tmov rax, QWORD PTR [rsp]",
+        "\tshl rax, 5\t; 32 bytes per field entry",
+        "\tlea rax, [rbx + rax + 9]",
+        "\tmov QWORD PTR [rsp + 16], rax\t; entry",
+        "\ttest r14, 1\t; odd modes drop the labels",
+        "\tjne .Lpv_struct_c_value",
+        "\tmov rsi, QWORD PTR [rax]\t; label",
+        "\tmov rdx, QWORD PTR [rax + 8]\t; label length",
+        "\tcall __cazz_write",
+        ...writeConst("__cazz_space", 1),
+        ".Lpv_struct_c_value:",
+        "\tmov rax, QWORD PTR [rsp + 16]",
+        "\tmov rdi, QWORD PTR [rax + 24]\t; field descriptor",
+        // A zero struct address is the zero-filled
+        // missing field of a record: print zero fields
+        // instead of dereferencing address 0.
+        "\ttest r12, r12",
+        "\tjne .Lpv_struct_c_load",
+        "\txor esi, esi",
+        "\txor edx, edx",
+        "\tjmp .Lpv_struct_c_call",
+        ".Lpv_struct_c_load:",
+        "\tmov rcx, QWORD PTR [rax + 16]\t; field offset",
+        "\tadd rcx, r12\t; record address",
+        "\tmov rsi, QWORD PTR [rcx]",
+        "\txor edx, edx",
+        "\tmovzx eax, BYTE PTR [rdi]",
+        "\tcmp eax, 4",
+        "\tje .Lpv_struct_c_len",
+        "\tcmp eax, 5",
+        "\tje .Lpv_struct_c_len",
+        "\tcmp eax, 8",
+        "\tjne .Lpv_struct_c_call",
+        ".Lpv_struct_c_len:",
+        "\tmov rdx, QWORD PTR [rcx + 8]",
+        ".Lpv_struct_c_call:",
+        "\tmov rcx, r14",
+        "\tlea r8, [r15 + 1]",
+        "\tcall __cazz_print_value",
+        "\tinc QWORD PTR [rsp]",
+        "\tjmp .Lpv_struct_c_loop",
+        ".Lpv_struct_c_done:",
+        ...writeConst("__cazz_rbracket", 1),
+        "\tjmp .Lpv_done",
+
+        ".Lpv_struct_vertical:",
+        "\tmov QWORD PTR [rsp], 0",
+        ".Lpv_struct_v_loop:",
+        "\tmov rax, QWORD PTR [rsp]",
+        "\tcmp rax, QWORD PTR [rbx + 1]",
+        "\tjae .Lpv_done",
+        "\ttest rax, rax",
+        "\tje .Lpv_struct_v_field",
+        ...writeConst("__cazz_lf", 1),
+        ".Lpv_struct_v_field:",
+        "\tmov rax, QWORD PTR [rsp]",
+        "\tshl rax, 5",
+        "\tlea rax, [rbx + rax + 9]",
+        "\tmov QWORD PTR [rsp + 16], rax",
+        // Composite field? kind 6, or kind 5 with the
+        // composite flag on its element.
+        "\tmov rcx, QWORD PTR [rax + 24]",
+        "\tmovzx eax, BYTE PTR [rcx]",
+        "\tcmp eax, 6",
+        "\tje .Lpv_struct_v_composite",
+        "\tcmp eax, 5",
+        "\tjne .Lpv_struct_v_scalar",
+        "\ttest BYTE PTR [rcx + 2], 1",
+        "\tje .Lpv_struct_v_scalar",
+        ".Lpv_struct_v_composite:",
+        "\ttest r14, 1",
+        "\tjne .Lpv_struct_v_value",
+        "\tcall __cazz_print_pad",
+        "\tmov rax, QWORD PTR [rsp + 16]",
+        "\tmov rsi, QWORD PTR [rax]",
+        "\tmov rdx, QWORD PTR [rax + 8]",
+        "\tcall __cazz_write",
+        ...writeConst("__cazz_colon_lf", 2),
+        "\tjmp .Lpv_struct_v_value",
+        ".Lpv_struct_v_scalar:",
+        "\tcall __cazz_print_pad",
+        "\ttest r14, 1",
+        "\tjne .Lpv_struct_v_value",
+        "\tmov rax, QWORD PTR [rsp + 16]",
+        "\tmov rsi, QWORD PTR [rax]",
+        "\tmov rdx, QWORD PTR [rax + 8]",
+        "\tcall __cazz_write",
+        ...writeConst("__cazz_colon_space", 2),
+        ".Lpv_struct_v_value:",
+        "\tmov rax, QWORD PTR [rsp + 16]",
+        "\tmov rdi, QWORD PTR [rax + 24]",
+        // A zero struct address is the zero-filled
+        // missing field of a record: print zero fields
+        // instead of dereferencing address 0.
+        "\ttest r12, r12",
+        "\tjne .Lpv_struct_v_load",
+        "\txor esi, esi",
+        "\txor edx, edx",
+        "\tjmp .Lpv_struct_v_call",
+        ".Lpv_struct_v_load:",
+        "\tmov rcx, QWORD PTR [rax + 16]",
+        "\tadd rcx, r12",
+        "\tmov rsi, QWORD PTR [rcx]",
+        "\txor edx, edx",
+        "\tmovzx eax, BYTE PTR [rdi]",
+        "\tcmp eax, 4",
+        "\tje .Lpv_struct_v_len",
+        "\tcmp eax, 5",
+        "\tje .Lpv_struct_v_len",
+        "\tcmp eax, 8",
+        "\tjne .Lpv_struct_v_call",
+        ".Lpv_struct_v_len:",
+        "\tmov rdx, QWORD PTR [rcx + 8]",
+        ".Lpv_struct_v_call:",
+        "\tmov rcx, r14",
+        "\tlea r8, [r15 + 1]",
+        "\tcall __cazz_print_value",
+        "\tinc QWORD PTR [rsp]",
+        "\tjmp .Lpv_struct_v_loop",
+
+        ".Lpv_done:",
+        "\tadd rsp, 48",
+        "\tpop r15",
+        "\tpop r14",
+        "\tpop r13",
+        "\tpop r12",
+        "\tpop rbx",
+        "\tret",
+        "",
+        "\t; __cazz_print_pad: two spaces per indent level",
+        "\t; in r15, preserved across the call.",
+        "__cazz_print_pad:",
+        "\tpush rbx",
+        "\tlea rbx, [r15 + r15]",
+        ".Lpad_loop:",
+        "\ttest rbx, rbx",
+        "\tje .Lpad_done",
+        "\tlea rsi, [rip + __cazz_space]",
+        "\tmov edx, 1",
+        "\tcall __cazz_write",
+        "\tdec rbx",
+        "\tjmp .Lpad_loop",
+        ".Lpad_done:",
+        "\tpop rbx",
+        "\tret",
+    ];
+}
+
 // String literals registered during compilation, as byte
-// rows in .rodata. Bytes are the character codes masked
+// rows in .data: writable, so poke into a string works
+// as it does on the simulator heap and the C64 image. Bytes are the character codes masked
 // to 8 bit, exactly the image the 6502 table emits, and
 // the length the literal loaded is the character count.
 function stringTableAsm(): Assembly {
@@ -339,35 +1717,213 @@ function stringTableAsm(): Assembly {
     return lines;
 }
 
+// The lines of an asm body: one string literal, or an
+// array block of string literals.
+function asmBodyLines(token: Token): string[] {
+    const code = token.childs[0];
+    return code.type === "array_block"
+        ? code.childs.map(child => child.txt)
+        : [code.txt];
+}
+
+function checkAsmInterpolation(token: Token, lines: string[], where: string): void {
+    // 6502 mnemonics with no x86 namesake: an asm body
+    // written for the C64/VCS (a lib/c64.cazz macro, a
+    // screen fill) refuses here by name instead of
+    // reaching GNU as as garbage. Shared mnemonics
+    // (jmp, cmp, inc, dec, nop) are not listed.
+    const mnemonics6502 = new Set([
+        "lda", "ldx", "ldy", "sta", "stx", "sty", "jsr", "rts",
+        "rti", "brk", "pha", "pla", "php", "plp", "tax", "tay",
+        "txa", "tya", "tsx", "txs", "inx", "iny", "dex", "dey",
+        "adc", "sbc", "ora", "eor", "beq", "bne", "bcc", "bcs",
+        "bmi", "bpl", "bvc", "bvs", "rol", "ror", "asl", "lsr",
+        "bit", "clc", "sec", "cld", "sed", "cli", "sei", "clv",
+    ]);
+    for (const line of lines) {
+        if (/[!&][A-Za-z_]/.test(line.split(";")[0])) {
+            logError(token.loc,
+                `${where}: !var/&var interpolation is not supported on x86; parameters arrive in registers (see the contract in src/x86.ts)`);
+            exit();
+        }
+        const code = line.split(";")[0].trim()
+            .replace(/^[A-Za-z_][A-Za-z0-9_]*:\s*/, "");
+        const mnemonic = code.match(/^[A-Za-z]+/)?.[0].toLowerCase();
+        if (mnemonic !== undefined && mnemonics6502.has(mnemonic)) {
+            logError(token.loc,
+                `${where}: 6502 instruction '${mnemonic}' is not x86 assembly; the body was written for a 6502 target (see the contract in src/x86.ts)`);
+            exit();
+        }
+    }
+}
+
+// Bodies of the live naked definitions, emitted once
+// after the runtime. Liveness is the 6502 rule: a body
+// is emitted exactly when the generated code calls its
+// label (the facade scans it into S.nakedCodegenRoots
+// before the prog emit), or another live naked body
+// does, transitively. The body is verbatim under the
+// definition name; '@' becomes a per-body unique number
+// so local labels cannot collide between bodies.
+function nakedBodiesAsm(prog: Token): Assembly {
+    const definitions: { child: Token, lines: string[] }[] = [];
+    for (const child of prog.childs) {
+        if (nakedDefinitionOf(child) === undefined) continue;
+        const asmToken = child.childs[0].childs.find(c => c.type === "asm")!;
+        definitions.push({ child, lines: asmBodyLines(asmToken) });
+    }
+    if (definitions.length === 0) return [];
+
+    const scanCalls = (lines: string[]): Set<string> => {
+        const called = new Set<string>();
+        for (const line of lines) {
+            const code = line.split(";")[0];
+            for (const match of code.matchAll(/\b(?:call|jmp)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+                called.add(match[1]);
+            }
+        }
+        return called;
+    };
+
+    const byName = new Map<string, { child: Token, lines: string[] }>();
+    const ownerByLabel = new Map<string, string>();
+    for (const definition of definitions) {
+        if (!byName.has(definition.child.txt)) {
+            byName.set(definition.child.txt, definition);
+        }
+        ownerByLabel.set(definition.child.txt, definition.child.txt);
+        for (const line of definition.lines) {
+            const label = line.trim().match(/^([A-Za-z_][A-Za-z0-9_]*):/);
+            if (label !== null && !ownerByLabel.has(label[1])) {
+                ownerByLabel.set(label[1], definition.child.txt);
+            }
+        }
+    }
+
+    const live = new Set<string>();
+    if (S.nakedCodegenRoots === undefined) {
+        for (const { child } of definitions) live.add(child.txt);
+    } else {
+        const worklist = [...S.nakedCodegenRoots]
+            .map(name => ownerByLabel.get(name))
+            .filter((name): name is string => name !== undefined);
+        while (worklist.length > 0) {
+            const name = worklist.pop()!;
+            if (live.has(name)) continue;
+            live.add(name);
+            for (const called of scanCalls(byName.get(name)!.lines)) {
+                const owner = ownerByLabel.get(called);
+                if (owner !== undefined && !live.has(owner)) worklist.push(owner);
+            }
+        }
+    }
+
+    const ret: Assembly = [];
+    let bodyIndex = 0;
+    for (const { child, lines } of definitions) {
+        if (!live.has(child.txt)) continue;
+        if (byName.get(child.txt)!.child !== child) {
+            logError(child.loc,
+                `naked function '${child.txt}' is defined more than once: the name is the label on x86, overloads cannot share it`);
+            exit();
+        }
+        const asmToken = child.childs[0].childs.find(c => c.type === "asm")!;
+        checkAsmInterpolation(asmToken, lines, `naked function '${child.txt}'`);
+
+        const codeLines = lines.filter(line =>
+            line.trim() !== "" && !line.trim().startsWith(";"));
+        const isDataLine = (line: string) =>
+            /^([A-Za-z_][A-Za-z0-9_]*:\s*)?\.(byte|quad|skip|ascii|asciz|align|balign)\b/
+                .test(line.trim());
+        let coreEnd = codeLines.length;
+        while (coreEnd > 0 && isDataLine(codeLines[coreEnd - 1])) coreEnd--;
+        const coreLines = codeLines.slice(0, coreEnd);
+        const isReturn = (line: string) =>
+            /^(ret|jmp)\b/.test(line.trim());
+        const last = coreLines[coreLines.length - 1] ?? "";
+        if (!isReturn(last)) {
+            logError(asmToken.loc,
+                `naked function '${child.txt}' must end with its own ret: no fall-through into the next routine`);
+            exit();
+        }
+
+        ret.push("", `\t; naked function '${child.txt}'`);
+        ret.push(`${child.txt}:`);
+        ret.push(...lines.map(line =>
+            line.replaceAll("@", `_naked${bodyIndex}`)));
+        bodyIndex++;
+    }
+    return ret;
+}
+
 // Program epilogue: exit 0, the runtime routines the
-// program used, read-only data (print descriptors in GAS
-// form, string literals) and the arena globals in .bss,
-// each aligned to its size (stage-0 probe lesson).
-function progEmitAsm(): Assembly {
+// program used, the live naked bodies, read-only data
+// (print descriptors in GAS form, string literals) and
+// .bss (global variables, arena globals), each object
+// aligned to its size (stage-0 probe lesson).
+function progEmitAsm(token: Token): Assembly {
+    const globals: Assembly = [];
+    for (const [def, label] of globalLabels) {
+        globals.push(
+            "\t.balign 8",
+            `${label}:\t; global '${def.token.txt}'`,
+            `\t.skip ${8 * qwordCount(def.out)}`,
+        );
+    }
+
     return [
         "",
         "\t; exit 0",
         "\txor edi, edi",
-        `\tmov eax, ${SYS_EXIT}`,
+        `\tmov eax, ${sysNumber("exit")}`,
         "\tsyscall",
         "",
         "__cazz_fail:",
         "\tmov edi, 1",
-        `\tmov eax, ${SYS_EXIT}`,
+        `\tmov eax, ${sysNumber("exit")}`,
         "\tsyscall",
         ...runtimeAsm(),
+        ...nakedBodiesAsm(token),
         "",
         "\t.section .rodata",
         "__cazz_lf:",
         "\t.byte 10",
+        "__cazz_lflf:",
+        "\t.byte 10, 10",
+        "__cazz_lbracket:",
+        "\t.ascii \"[\"",
+        "__cazz_rbracket:",
+        "\t.ascii \"]\"",
+        "__cazz_space:",
+        "\t.ascii \" \"",
+        "__cazz_colon_space:",
+        "\t.ascii \": \"",
+        "__cazz_colon_lf:",
+        "\t.byte 58, 10",
         "__cazz_yes:",
         "\t.ascii \"Y\"",
         "__cazz_no:",
         "\t.ascii \"N\"",
-        ...stringTableAsm(),
+        "__cazz_arena_msg:",
+        "\t.ascii \"cazzillo: arena exhausted\\n\"",
+        "\t.set __cazz_arena_msg_len, . - __cazz_arena_msg",
+        "__cazz_bounds_msg:",
+        "\t.ascii \"cazzillo: change index out of range\\n\"",
+        "\t.set __cazz_bounds_msg_len, . - __cazz_bounds_msg",
+        "__cazz_lowaddr_msg:",
+        "\t.ascii \"cazzillo: poke/peek below 64 KiB is not mapped on x86\\n\"",
+        "\t.set __cazz_lowaddr_msg_len, . - __cazz_lowaddr_msg",
+        ...romTables.flatMap(table => [
+            `${table.label}:\t; rom-array, one qword per element`,
+            ...table.bytes.map(byte => `\t.quad ${byte}`),
+        ]),
         ...S.printDescriptors.flatMap(d => d.lines),
         "",
+        "\t.section .data\t; string literals are writable, as on the heap",
+        ...stringTableAsm(),
+        "",
         "\t.section .bss",
+        ...globals,
         "\t.balign 8",
         "__cazz_arena_base:",
         "\t.skip 8",
@@ -394,31 +1950,1101 @@ function printEmitter(): X86Emitter {
                 logError(token.loc, `printing '${humanReadableType(valueType)}' is not implemented`);
                 exit();
             }
-            if (valueType instanceof Array
-                && valueType[0] !== "word" && valueType[0] !== "addr") {
-                logError(token.loc,
-                    `print of ${humanReadableType(valueType)} is not yet supported on x86: ${STAGE3} (docs/x86-plan.md)`);
-                exit();
-            }
             const descriptor = printDescriptorFor(token.context!, valueType, target);
             usedRuntime.add("print");
             const lines: Assembly = [
                 `\t; __prin mode ${mode} of ${humanReadableType(valueType)} via descriptor ${descriptor}`,
                 "\tmov rsi, rax",
                 `\tlea rdi, [rip + ${descriptor}]`,
-                "\tcall __cazz_print_value",
+                `\tmov ecx, ${mode}\t; print mode`,
+                "\txor r8d, r8d\t; indent level 0",
+                ...runtimeCallAsm("__cazz_print_value"),
             ];
             if (mode >= 2) {
                 usedRuntime.add("lf");
-                lines.push("\tcall __cazz_print_lf");
+                lines.push(...runtimeCallAsm("__cazz_print_lf"));
             }
             return lines;
         },
     };
 }
 
+// ---------------------------------------------------------------------------
+// Definitions, calls, returns
+// ---------------------------------------------------------------------------
+
+// A definition. A value definition stores its
+// initializer (already compiled) into its slot or .bss
+// global. A function definition emits nothing here: the
+// body was emitted by the ref_block child, jumped over
+// at the definition point. A parameter declaration
+// emits nothing: the prologue copied the argument into
+// the slot. Macro and asm-macro definitions expand at
+// call sites and emit nothing; their bodies are not
+// compiled (child prelude).
+function litWordEmitter(): X86Emitter {
+    const isSkippedBody = (token: Token): boolean => {
+        const def = getWordDefinition(token.context, token.txt);
+        return def?.type === "function"
+            && (def.isMacro || def.naked
+                || token.functionSignature?.asmMacro === true);
+    };
+    const isParamDecl = (token: Token): boolean => {
+        const frame = frameByContext.get(token.context!);
+        return frame?.paramDecls?.has(token) === true;
+    };
+
+    return {
+        childPrelude: (token) =>
+            isSkippedBody(token) || isParamDecl(token) ? undefined : [],
+
+        emit: (token) => {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def === undefined) {
+                logError(token.loc,
+                    `cannot find declaration for '${token.txt}', compiler error`);
+                exit();
+            }
+            if (def.type === "function") {
+                return [`\t; definition of '${token.txt}' (body above, jumped over)`];
+            }
+            if (def.type === "struct") {
+                return [`\t; struct declaration '${token.txt}'`];
+            }
+            if (isParamDecl(token)) return [];
+
+            // A record field definition: the record
+            // address is on top of the stack (the record
+            // prelude pushed it), the value in rax/rdx.
+            if (token.parent?.type === "record") {
+                const field = fieldInfo(token,
+                    token.parent.parent?.out, token.txt);
+                return [
+                    "\tmov rcx, QWORD PTR [rsp]\t; record being built",
+                    ...storeToSlotAsm(field.type, field.offset),
+                ];
+            }
+            return storeVarAsm(token, def);
+        },
+    };
+}
+
+// A function body: jump over it at the definition point,
+// prologue with frame and parameter copies, body
+// statements (children, compiled by the facade), and an
+// epilogue the early-return jumps also target. The
+// body's last value is already in rax (pair: rax/rdx).
+function refBlockEmitter(): X86Emitter {
+    return {
+        prelude: (token) => {
+            const frame = frameByContext.get(token.context!);
+            if (frame === undefined || frame.signature === undefined) {
+                logError(token.loc,
+                    `a function body without a definition is not yet supported on x86 (docs/x86-plan.md)`);
+                exit();
+            }
+
+            frameStack.push({ frame, savedDepth: spillDepth });
+            spillDepth = 0;
+
+            const lines: Assembly = [
+                `\tjmp ${frame.afterLabel}\t; jump over the body of '${frame.name}'`,
+                `${frame.label}:\t; '${frame.name}' (${frame.signature.ins.map(humanReadableType).join(", ")}) -> ${humanReadableType(frame.signature.out)}`,
+                "\tpush rbp",
+                "\tmov rbp, rsp",
+                `\tsub rsp, ${frame.size}\t; frame`,
+                "\tmov QWORD PTR [rbp - 8], r10\t; static link",
+            ];
+
+            // Copy the arguments into their slots: SysV
+            // registers first, then the stack qwords at
+            // [rbp+16], [rbp+24], ... A scalar copy masks
+            // to the parameter width, so the slot invariant
+            // holds whoever the caller was.
+            const decls = token.childs.slice(0, frame.signature.ins.length);
+            const names = decls.map(decl => decl.txt).reverse();
+            let qword = 0;
+            names.forEach((name, index) => {
+                const type = frame.signature!.ins[index];
+                const paramDef = token.context!.varsDefinition[name];
+                const slot = paramDef?.type === "value"
+                    ? frame.slots.get(paramDef) : undefined;
+                if (slot === undefined) return;
+                for (let part = 0; part < qwordCount(type); part++) {
+                    const source = qword < ARG_REGS.length
+                        ? ARG_REGS[qword]
+                        : `QWORD PTR [rbp + ${16 + (qword - ARG_REGS.length) * 8}]`;
+                    lines.push(`\tmov rax, ${source}\t; parameter '${name}'`);
+                    if (part === 0 && !isPairType(type)) {
+                        lines.push(...maskResultAsm(type));
+                    }
+                    lines.push(`\tmov QWORD PTR [rbp - ${slot.offset + part * 8}], rax`);
+                    qword++;
+                }
+            });
+
+            return lines;
+        },
+
+        emit: (token) => {
+            const frame = frameByContext.get(token.context!)!;
+            const entry = frameStack.pop()!;
+            spillDepth = entry.savedDepth;
+            return [
+                `${frame.endLabel}:`,
+                "\tleave",
+                "\tret",
+                `${frame.afterLabel}:`,
+            ];
+        },
+    };
+}
+
+// A word use: a variable load, or a call. Call arguments
+// are compiled by the facade and staged by the child
+// epilogue; the emit places them, loads the static link
+// into r10, calls, and cleans the outgoing area up.
+function wordEmitter(): X86Emitter {
+    return {
+        childEpilogue: (token, childIndex) => {
+            const signature = token.functionSignature;
+            if (signature === undefined) return [];
+            const type = signature.ins[childIndex];
+            if (isPairType(type)) {
+                spillDepth += 2;
+                return [
+                    "\tpush rax\t; stage argument (address)",
+                    "\tpush rdx\t; stage argument (length)",
+                ];
+            }
+            spillDepth++;
+            return ["\tpush rax\t; stage argument"];
+        },
+
+        emit: (token) => {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def === undefined) {
+                logError(token.loc,
+                    `cannot find declaration for '${token.txt}', compiler error`);
+                exit();
+            }
+            if (def.type === "value") {
+                return loadVarAsm(token, def);
+            }
+            if (def.type === "struct") {
+                logError(token.loc,
+                    `struct name '${token.txt}' used as a value is not supported on x86 (docs/x86-plan.md)`);
+                exit();
+            }
+
+            const signature = token.functionSignature;
+            if (signature === undefined) {
+                logError(token.loc,
+                    `'${token.txt}' used as a value: indirect calls are not yet supported on x86 (docs/x86-plan.md)`);
+                exit();
+            }
+            if (def.naked && signature.token.context?.parent !== undefined) {
+                logError(token.loc,
+                    `naked function '${token.txt}' defined inside a function is not yet supported on x86: naked bodies live at program level (docs/x86-plan.md)`);
+                exit();
+            }
+
+            const label = signatureLabels.get(signature);
+            if (label === undefined) {
+                logError(token.loc,
+                    `cannot find the code label of '${token.txt}' on x86, compiler error`);
+                exit();
+            }
+
+            const qwords = signature.ins.reduce(
+                (sum, type) => sum + qwordCount(type), 0);
+            const depth0 = spillDepth - qwords;
+            const placement = placementAsm(qwords, depth0);
+
+            // Static link: the frame of the scope the
+            // function was defined in, reached by walking
+            // the current frame's chain. The defining
+            // frame is the current frame or a lexical
+            // ancestor of it, because the definition is in
+            // scope at the call site.
+            const definingContext = owningFrameContext(
+                signature.token.context ?? token.context!);
+            const definingFrame = frameByContext.get(definingContext);
+            const steps = definingFrame === undefined
+                ? undefined : frameStepsTo(definingFrame);
+            if (steps === undefined) {
+                logError(token.loc,
+                    `'${token.txt}' is not defined in a lexically enclosing frame on x86, compiler error`);
+                exit();
+            }
+            const staticLink: Assembly = ["\tmov r10, rbp\t; static link"];
+            for (let i = 0; i < steps; i++) {
+                staticLink.push("\tmov r10, QWORD PTR [r10 - 8]");
+            }
+
+            spillDepth = depth0;
+            return [
+                ...placement.lines,
+                ...staticLink,
+                `\tcall ${label}\t; '${token.txt}'`,
+                ...(placement.cleanup > 0
+                    ? [`\tadd rsp, ${placement.cleanup}\t; outgoing arguments`] : []),
+                ...maskResultAsm(signature.out),
+            ];
+        },
+    };
+}
+
+// Inline asm, including the asm-macro form: the code
+// child is never compiled, the input children are staged
+// like call arguments and placed in the SysV registers,
+// the body is verbatim, the result is rax (pair:
+// rax/rdx) masked to the declared type.
+function asmEmitter(): X86Emitter {
+    return {
+        childPrelude: (_token, childIndex) =>
+            childIndex === 0 ? undefined : [],
+
+        childEpilogue: (token, childIndex) => {
+            if (childIndex === 0) return [];
+            const type = token.asmIns?.[childIndex - 1] ?? "number";
+            if (isPairType(type)) {
+                spillDepth += 2;
+                return [
+                    "\tpush rax\t; stage asm input (address)",
+                    "\tpush rdx\t; stage asm input (length)",
+                ];
+            }
+            spillDepth++;
+            return ["\tpush rax\t; stage asm input"];
+        },
+
+        emit: (token) => {
+            if (token.nakedBody) {
+                logError(token.loc,
+                    `a naked asm body outside its definition is not yet supported on x86 (docs/x86-plan.md)`);
+                exit();
+            }
+            const lines = asmBodyLines(token);
+            checkAsmInterpolation(token, lines, "inline asm");
+
+            const inputs = token.asmIns ?? [];
+            const qwords = inputs.reduce(
+                (sum, type) => sum + qwordCount(type), 0);
+            const depth0 = spillDepth - qwords;
+            const placement = placementAsm(qwords, depth0);
+            spillDepth = depth0;
+
+            return [
+                ...placement.lines,
+                "\t; inline asm (inputs in SysV registers, result in rax)",
+                ...lines,
+                ...(placement.cleanup > 0
+                    ? [`\tadd rsp, ${placement.cleanup}\t; asm inputs`] : []),
+                ...maskResultAsm(token.asmOut ?? "void"),
+            ];
+        },
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: arrays, structs, strings, foreach, poke/peek
+//
+// Element and field layout is declared in the header:
+// whole qwords, 8 bytes scalar/struct-reference, 16
+// pair. The helpers below are the one place that knows
+// it, so at/change/foreach/arrow/record/print agree.
+// ---------------------------------------------------------------------------
+
+function elemSize(type: ValueType): number {
+    return isPairType(type) ? 16 : 8;
+}
+
+// Load the value at [rcx + offset] into rax (pair:
+// rax/rdx), leaving rcx at the slot address, which the
+// addr emitter reads back for a field/element address.
+function loadFromSlotAsm(type: ValueType, offset = 0): Assembly {
+    const at = offset === 0 ? "[rcx]" : `[rcx + ${offset}]`;
+    const lines: Assembly = [`\tmov rax, QWORD PTR ${at}`];
+    if (isPairType(type)) {
+        lines.push(`\tmov rdx, QWORD PTR [rcx + ${offset + 8}]`);
+    }
+    if (offset !== 0) lines.push(`\tlea rcx, [rcx + ${offset}]`);
+    return lines;
+}
+
+// Store rax (pair: rax/rdx) at [rcx + offset],
+// preserving all three registers.
+function storeToSlotAsm(type: ValueType, offset = 0): Assembly {
+    const at = offset === 0 ? "[rcx]" : `[rcx + ${offset}]`;
+    const lines: Assembly = [`\tmov QWORD PTR ${at}, rax`];
+    if (isPairType(type)) {
+        lines.push(`\tmov QWORD PTR [rcx + ${offset + 8}], rdx`);
+    }
+    return lines;
+}
+
+// Allocate rax * size bytes is the caller's job; this
+// is the plain byte-count form: rdi already loaded.
+function allocCallAsm(): Assembly {
+    usedRuntime.add("alloc");
+    return runtimeCallAsm("__cazz_alloc");
+}
+
+// The field of a struct type by name: byte offset and
+// value type, from the declaration. The offset sums
+// the declared field sizes, exactly the print
+// descriptor's offsets.
+function fieldInfo(
+    token: Token, structType: ValueType | undefined, fieldName: string,
+): { offset: number, type: ValueType } {
+    if (structType === undefined || typeof structType === "string"
+        || structType[0] !== "usertype") {
+        logError(token.loc,
+            `'${fieldName}' of a non-struct value on x86, compiler error`);
+        exit();
+    }
+    const def = getWordDefinition(token.context, structType[1]);
+    if (def?.type !== "struct") {
+        logError(token.loc,
+            `cannot find struct definition '${structType[1]}' on x86, compiler error`);
+        exit();
+    }
+    let offset = 0;
+    for (const element of def.elements) {
+        if (element.name === fieldName) {
+            return { offset, type: element.def.out ?? element.type };
+        }
+        offset += elemSize(element.type);
+    }
+    logError(token.loc,
+        `'${fieldName}' is not a field of ${structType[1]} on x86, compiler error`);
+    exit();
+}
+
+function structSize(token: Token, structType: ValueType | undefined): number {
+    if (structType === undefined || typeof structType === "string"
+        || structType[0] !== "usertype") {
+        logError(token.loc, `record of a non-struct type on x86, compiler error`);
+        exit();
+    }
+    const def = getWordDefinition(token.context, structType[1]);
+    if (def?.type !== "struct") {
+        logError(token.loc,
+            `cannot find struct definition '${structType[1]}' on x86, compiler error`);
+        exit();
+    }
+    return def.elements.reduce(
+        (sum, element) => sum + elemSize(element.type), 0);
+}
+
+// array [elements]: the array_block stages each element
+// on the stack as it evaluates (source order, nested
+// allocations first, as in the simulator), then the
+// block allocates and stores them back in reverse.
+function arrayBlockEmitter(): X86Emitter {
+    const elementType = (token: Token): ValueType => {
+        if (token.childs.length === 0) {
+            logError(token.loc,
+                `an empty array block has no element type on x86`);
+            exit();
+        }
+        return getReturnTypeOfAWord(token.childs[0]);
+    };
+
+    return {
+        childEpilogue: (token) => {
+            const type = elementType(token);
+            if (isPairType(type)) {
+                spillDepth += 2;
+                return [
+                    "\tpush rax\t; stage array element (address)",
+                    "\tpush rdx\t; stage array element (length)",
+                ];
+            }
+            spillDepth++;
+            return ["\tpush rax\t; stage array element"];
+        },
+
+        emit: (token) => {
+            const type = elementType(token);
+            const count = token.childs.length;
+            const size = elemSize(type);
+            const lines: Assembly = [
+                `\tmov edi, ${count * size}\t; array of ${count} ${humanReadableType(type)}`,
+                ...allocCallAsm(),
+                "\tmov rcx, rax\t; array base",
+            ];
+            for (let i = count - 1; i >= 0; i--) {
+                if (isPairType(type)) {
+                    lines.push(
+                        "\tpop rdx",
+                        "\tpop rax",
+                        `\tmov QWORD PTR [rcx + ${i * size}], rax`,
+                        `\tmov QWORD PTR [rcx + ${i * size + 8}], rdx`,
+                    );
+                } else {
+                    lines.push(
+                        "\tpop rax",
+                        `\tmov QWORD PTR [rcx + ${i * size}], rax`,
+                    );
+                }
+            }
+            spillDepth -= count * qwordCount(type);
+            lines.push(
+                "\tmov rax, rcx",
+                `\tmov edx, ${count}\t; array length`,
+            );
+            return lines;
+        },
+    };
+}
+
+// array n Type: sized allocation, zero-filled by the
+// fresh arena. array [elements] delegates to the block.
+function arrayEmitter(): X86Emitter {
+    return {
+        childPrelude: (token, childIndex) =>
+            token.childs.length === 2 && childIndex === 1
+                ? undefined : [],
+
+        emit: (token) => {
+            if (token.childs.length === 1) return [];
+            const type = (token.out as [string, ValueType])[1];
+            const size = elemSize(type);
+            spillDepth++;
+            const lines: Assembly = [
+                "\tpush rax\t; array length",
+                `\tcmp rax, ${Math.floor(ARENA_SIZE / size)}`,
+                "\tja __cazz_arena_fail",
+                `\timul rdi, rax, ${size}`,
+                ...allocCallAsm(),
+                "\tpop rdx\t; array length",
+            ];
+            spillDepth--;
+            return lines;
+        },
+    };
+}
+
+// rom-array Byte [values]: a read-only qword table in
+// .rodata, read through the ordinary pair. The value
+// block is data and is never compiled.
+function romArrayEmitter(): X86Emitter {
+    return {
+        childPrelude: () => undefined,
+
+        emit: (token) => {
+            const bytes = romArrayBytes(token);
+            const label = `__cazz_rom${romTables.length}`;
+            romTables.push({ label, bytes });
+            return [
+                `\tlea rax, [rip + ${label}]\t; rom-array table`,
+                `\tmov edx, ${bytes.length}`,
+            ];
+        },
+    };
+}
+
+// arr at i / string at i. No bounds check, as in the
+// simulator. A string element is a fresh one-character
+// arena copy. rcx is left at the element slot (or the
+// character) for the addr emitter.
+// Stage 5 LICM-shaped codegen: when at/change reads a
+// plain pair variable and the index (and, for change,
+// the value) is a pure expression -- no calls, no
+// assignment, no asm, nothing that can rebind the
+// variable -- the array base and length are loaded
+// directly from the variable's slot at the point of
+// use instead of evaluating the pair and spilling it
+// across the index. In a loop this is the invariant
+// base/length reload reduced to the one load the
+// addressing mode needs.
+function plainPairVar(token: Token): { child: Token, def: VarDefinitionValue } | undefined {
+    const child = unwrapSingle(token);
+    if (child.type !== "word" || child.childs.length !== 0) return undefined;
+    const def = getWordDefinition(child.context, child.txt);
+    return def?.type === "value" && isPairType(def.out)
+        ? { child, def } : undefined;
+}
+
+const PURE_TYPES = new Set([
+    "literal", "group", "block", "plus", "minus", "mult",
+    "div", "mod", "lt", "lteq", "eq", "gt", "gteq",
+    "and", "or", "not", "band", "bor", "bxor", "bnot",
+    "shl", "shr", "cast_byte", "cast_number", "cast_long",
+    "cast_bool", "at", "arrow", "lenght",
+]);
+
+function isPureExpr(token: Token): boolean {
+    if (token.type === "word") {
+        return token.childs.length === 0
+            && getWordDefinition(token.context, token.txt)?.type === "value";
+    }
+    if (!PURE_TYPES.has(token.type)) return false;
+    return token.childs.every(isPureExpr);
+}
+
+function atEmitter(): X86Emitter {
+    const direct = (token: Token) => {
+        const pair = plainPairVar(token.childs[0]);
+        return pair !== undefined && isPureExpr(token.childs[1])
+            ? pair : undefined;
+    };
+
+    return {
+        childPrelude: (token, childIndex) =>
+            childIndex === 0 && direct(token) !== undefined ? undefined : [],
+
+        childEpilogue: (token, childIndex) => {
+            if (childIndex !== 0 || direct(token) !== undefined) return [];
+            spillDepth++;
+            return ["\tpush rax\t; spill array/string address"];
+        },
+
+        emit: (token) => {
+            const pair = direct(token);
+            if (pair === undefined) spillDepth--;
+            const baseLines: Assembly = pair !== undefined
+                ? (() => {
+                    const { lines, operand } = slotOperand(pair.child, pair.def, 0);
+                    return [...lines, `\tmov rcx, ${operand}\t; array/string base`];
+                })()
+                : ["\tpop rcx\t; array/string address"];
+            const childType = getReturnTypeOfAWord(token.childs[0]);
+            if (childType === "string"
+                || (childType instanceof Array && childType[0] === "word")) {
+                spillDepth += 2;
+                const lines: Assembly = [
+                    ...baseLines,
+                    "\tlea rcx, [rcx + rax]\t; character address",
+                    "\tmovzx eax, BYTE PTR [rcx]",
+                    "\tpush rcx",
+                    "\tpush rax",
+                    "\tmov edi, 1",
+                    ...allocCallAsm(),
+                    "\tpop rcx\t; the character",
+                    "\tmov BYTE PTR [rax], cl",
+                    "\tpop rcx\t; character address in the original",
+                    "\tmov edx, 1",
+                ];
+                spillDepth -= 2;
+                return lines;
+            }
+            if (!isArrayLikeType(childType)) {
+                logError(token.loc,
+                    `'at' of ${humanReadableType(childType)} on x86, compiler error`);
+                exit();
+            }
+            const type = childType[1];
+            if (elemSize(type) === 8) {
+                // Scaled-index addressing folds index*8
+                // into the load; rcx is left at the
+                // element slot for the addr emitter.
+                return [
+                    ...baseLines,
+                    "\tlea rcx, [rcx + rax * 8]\t; element slot",
+                    ...loadFromSlotAsm(type),
+                ];
+            }
+            return [
+                ...baseLines,
+                "\tshl rax, 4\t; index * element size",
+                "\tadd rcx, rax",
+                ...loadFromSlotAsm(type),
+            ];
+        },
+    };
+}
+
+// change arr i value: the index is checked against the
+// length before the value evaluates (the simulator's
+// order), trapping clearly out of range.
+function changeEmitter(): X86Emitter {
+    const direct = (token: Token) => {
+        const pair = plainPairVar(token.childs[0]);
+        return pair !== undefined && isPureExpr(token.childs[1])
+            && isPureExpr(token.childs[2]) ? pair : undefined;
+    };
+
+    return {
+        childPrelude: (token, childIndex) => {
+            if (childIndex === 0) {
+                return direct(token) !== undefined ? undefined : [];
+            }
+            if (childIndex !== 2) return [];
+            spillDepth++;
+            const pair = direct(token);
+            if (pair !== undefined) {
+                const { lines, operand } = slotOperand(pair.child, pair.def, 1);
+                return [
+                    ...lines,
+                    `\tcmp rax, ${operand}\t; index against length`,
+                    "\tjae __cazz_bounds_fail",
+                    "\tpush rax\t; spill index",
+                ];
+            }
+            return [
+                "\tcmp rax, QWORD PTR [rsp]\t; index against length",
+                "\tjae __cazz_bounds_fail",
+                "\tpush rax\t; spill index",
+            ];
+        },
+
+        childEpilogue: (token, childIndex) => {
+            if (childIndex !== 0 || direct(token) !== undefined) return [];
+            spillDepth += 2;
+            return [
+                "\tpush rax\t; spill array address",
+                "\tpush rdx\t; spill array length",
+            ];
+        },
+
+        emit: (token) => {
+            const childType = getReturnTypeOfAWord(token.childs[0]);
+            if (!isArrayLikeType(childType)) {
+                logError(token.loc,
+                    `'change' of ${humanReadableType(childType)} on x86, compiler error`);
+                exit();
+            }
+            const type = childType[1];
+            const pair = direct(token);
+            if (pair !== undefined) {
+                spillDepth -= 1;
+                const { lines, operand } = slotOperand(pair.child, pair.def, 0);
+                if (elemSize(type) === 8) {
+                    return [
+                        "\tmov r8, rax\t; value",
+                        "\tpop rcx\t; index",
+                        ...lines,
+                        `\tmov rax, ${operand}\t; array base`,
+                        "\tmov QWORD PTR [rax + rcx * 8], r8",
+                    ];
+                }
+                return [
+                    "\tmov r8, rax\t; value",
+                    "\tmov r9, rdx",
+                    "\tpop rcx\t; index",
+                    ...lines,
+                    `\tmov rax, ${operand}\t; array base`,
+                    "\tlea rax, [rax + rcx * 8]",
+                    "\tlea rax, [rax + rcx * 8]\t; element slot, 16-byte elements",
+                    "\tmov QWORD PTR [rax], r8",
+                    "\tmov QWORD PTR [rax + 8], r9",
+                ];
+            }
+            spillDepth -= 3;
+            if (elemSize(type) === 8) {
+                return [
+                    "\tmov r8, rax\t; value",
+                    "\tpop rcx\t; index",
+                    "\tpop rdx\t; length, checked already",
+                    "\tpop rax\t; array address",
+                    "\tmov QWORD PTR [rax + rcx * 8], r8",
+                ];
+            }
+            return [
+                "\tmov r8, rax\t; value",
+                "\tmov r9, rdx",
+                "\tpop rcx\t; index",
+                "\tpop rdx\t; length, checked already",
+                "\tpop rax\t; array address",
+                "\tshl rcx, 4",
+                "\tadd rcx, rax",
+                "\tmov QWORD PTR [rcx], r8",
+                "\tmov QWORD PTR [rcx + 8], r9",
+            ];
+        },
+    };
+}
+
+// foreach arr 'i' 'v' [body]: the iterable pair is
+// snapshotted into frame state slots, the binders are
+// copies written before each body run, a change to a
+// future element is seen when the scan reaches it, and
+// assigning a binder steers nothing. The string form
+// binds a fresh one-character copy per element.
+function foreachEmitter(): X86Emitter {
+    return {
+        childPrelude: (token, childIndex) => {
+            if (childIndex === 1 || childIndex === 2) return undefined;
+            if (childIndex !== 3) return [];
+
+            const info = token.foreachInfo!;
+            const slots = foreachSlots.get(token)!;
+            const isString = info.iterableType === "string";
+            const size = isString ? 1 : elemSize(info.elementType);
+            const lines: Assembly = [
+                `\tmov QWORD PTR [rbp - ${slots.cursor}], rax\t; foreach cursor`,
+                ...(size === 1 ? [] : [`\timul rdx, rdx, ${size}`]),
+                "\tadd rdx, rax",
+                `\tmov QWORD PTR [rbp - ${slots.end}], rdx\t; foreach end`,
+                `\tmov QWORD PTR [rbp - ${slots.index}], 0`,
+                ".Lforeach_start_@:",
+                `\tmov rcx, QWORD PTR [rbp - ${slots.cursor}]`,
+                `\tcmp rcx, QWORD PTR [rbp - ${slots.end}]`,
+                "\tjae .Lforeach_end_@",
+            ];
+
+            const valueDef = foreachBinderDef(token, info.valueName);
+            if (valueDef !== undefined) {
+                if (isString) {
+                    spillDepth += 1;
+                    lines.push(
+                        "\tmovzx eax, BYTE PTR [rcx]",
+                        "\tpush rax",
+                        "\tmov edi, 1",
+                        ...allocCallAsm(),
+                        "\tpop rcx\t; the character",
+                        "\tmov BYTE PTR [rax], cl",
+                        "\tmov edx, 1",
+                    );
+                    spillDepth -= 1;
+                } else {
+                    lines.push(...loadFromSlotAsm(info.elementType));
+                }
+                lines.push(...storeVarAsm(token, valueDef));
+            }
+
+            const indexDef = foreachBinderDef(token, info.indexName);
+            if (indexDef !== undefined) {
+                lines.push(
+                    `\tmov rax, QWORD PTR [rbp - ${slots.index}]`,
+                    ...storeVarAsm(token, indexDef),
+                );
+            }
+            return lines;
+        },
+
+        emit: (token) => {
+            const info = token.foreachInfo!;
+            const slots = foreachSlots.get(token)!;
+            const size = info.iterableType === "string"
+                ? 1 : elemSize(info.elementType);
+            return [
+                `\tadd QWORD PTR [rbp - ${slots.cursor}], ${size}`,
+                `\tinc QWORD PTR [rbp - ${slots.index}]`,
+                "\tjmp .Lforeach_start_@",
+                ".Lforeach_end_@:",
+            ];
+        },
+    };
+}
+
+// struct Name [fields]: a declaration, no code. The
+// field block is data for the layout and descriptors.
+function structEmitter(): X86Emitter {
+    return {
+        childPrelude: () => undefined,
+        emit: (token) => [`\t; struct '${token.childs[0].txt}' declared`],
+    };
+}
+
+// new Name [fields]: the name child is data, the record
+// child builds the value.
+function newEmitter(): X86Emitter {
+    return {
+        childPrelude: (_token, childIndex) =>
+            childIndex === 0 ? undefined : [],
+        emit: () => [],
+    };
+}
+
+// A record under new: allocate zero-filled arena space
+// and push its address for the field definitions to
+// store through (see litWordEmitter); the emit pops it
+// back as the struct value. Missing fields stay zero.
+function recordEmitter(): X86Emitter {
+    return {
+        prelude: (token) => {
+            const size = structSize(token, token.parent?.out);
+            const lines: Assembly = [
+                `\tmov edi, ${size}\t; record of ${humanReadableType(token.parent?.out)}`,
+                ...allocCallAsm(),
+                "\tpush rax\t; record being built",
+            ];
+            spillDepth++;
+            return lines;
+        },
+
+        emit: () => {
+            spillDepth--;
+            return ["\tpop rax\t; the record address"];
+        },
+    };
+}
+
+// record -> field: load from the field slot, rcx left
+// at the slot for the addr emitter.
+function arrowEmitter(): X86Emitter {
+    return {
+        childPrelude: (_token, childIndex) =>
+            childIndex === 1 ? undefined : [],
+
+        emit: (token) => {
+            const structType = getReturnTypeOfAWord(token.childs[0]);
+            const field = fieldInfo(token, structType, token.childs[1].txt);
+            return [
+                "\tmov rcx, rax\t; record address",
+                ...loadFromSlotAsm(field.type, field.offset),
+            ];
+        },
+    };
+}
+
+// record -> field: value. The record address is
+// spilled while the value evaluates.
+function setArrowEmitter(): X86Emitter {
+    return {
+        childPrelude: (_token, childIndex) =>
+            childIndex === 1 ? undefined : [],
+
+        childEpilogue: (_token, childIndex) => {
+            if (childIndex !== 0) return [];
+            spillDepth++;
+            return ["\tpush rax\t; spill record address"];
+        },
+
+        emit: (token) => {
+            spillDepth--;
+            const structType = getReturnTypeOfAWord(token.childs[0]);
+            const field = fieldInfo(token, structType, token.childs[1].txt);
+            return [
+                "\tpop rcx\t; record address",
+                ...storeToSlotAsm(field.type, field.offset),
+            ];
+        },
+    };
+}
+
+// poke/peek: one byte at a real 64-bit process
+// address, with the declared low-64-KiB trap (the
+// C64/VCS hardware space is never mapped here).
+function pokeEmitter(): X86Emitter {
+    return {
+        childEpilogue: (_token, childIndex) => {
+            if (childIndex !== 0) return [];
+            spillDepth++;
+            return ["\tpush rax\t; spill poke address"];
+        },
+
+        emit: () => {
+            spillDepth--;
+            return [
+                "\tpop rcx",
+                "\tcmp rcx, 65536",
+                "\tjb __cazz_lowaddr_fail",
+                "\tmov BYTE PTR [rcx], al",
+            ];
+        },
+    };
+}
+
+function peekEmitter(): X86Emitter {
+    return {
+        emit: () => [
+            "\tcmp rax, 65536",
+            "\tjb __cazz_lowaddr_fail",
+            "\tmovzx eax, BYTE PTR [rax]",
+        ],
+    };
+}
+
+// !str / !word: identity on a string/word, decimal
+// digits for a number, Y/N for a bool, both fresh
+// arena strings.
+function castStringEmitter(): X86Emitter {
+    return {
+        emit: (token) => {
+            const type = getReturnTypeOfAWord(token.childs[0]);
+            if (type === "string"
+                || (type instanceof Array && type[0] === "word")) {
+                return ["\t; already a string pair"];
+            }
+            if (type === "bool") {
+                usedRuntime.add("bool2str");
+                return runtimeCallAsm("__cazz_bool_to_str");
+            }
+            if (type === "number" || type === "byte"
+                || type === "long" || type === "addr") {
+                usedRuntime.add("num2str");
+                return runtimeCallAsm("__cazz_num_to_str");
+            }
+            logError(token.loc,
+                `'${token.txt}' of ${humanReadableType(type)} cannot convert to a string on x86`);
+            exit();
+        },
+    };
+}
+
+// left . right: fresh arena concatenation, always a
+// copy (the simulator's in-place extension is an
+// optimisation, not semantics a program may rely on
+// beyond the resulting pair).
+function strJoinEmitter(): X86Emitter {
+    return {
+        childEpilogue: (_token, childIndex) => {
+            if (childIndex !== 0) return [];
+            spillDepth += 2;
+            return [
+                "\tpush rax\t; spill left string address",
+                "\tpush rdx\t; spill left string length",
+            ];
+        },
+
+        emit: () => {
+            spillDepth -= 2;
+            usedRuntime.add("join");
+            return [
+                "\tmov rcx, rdx\t; right length",
+                "\tmov rdx, rax\t; right address",
+                "\tpop rsi\t; left length",
+                "\tpop rdi\t; left address",
+                ...runtimeCallAsm("__cazz_str_join"),
+            ];
+        },
+    };
+}
+
+// error "message": print the message and this token's
+// source position, exit 1. The Word form is compile
+// time only, as on every target.
+function errorEmitter(): X86Emitter {
+    return {
+        childPrelude: (token, childIndex) => {
+            if (token.childs.length === 2) {
+                logError(token.loc,
+                    "error with a Word argument can only be used inside a macro at compile time");
+                exit();
+            }
+            return childIndex === 0 ? [] : undefined;
+        },
+
+        emit: (token) => {
+            const loc = `${token.loc.filename}:${token.loc.row}:${token.loc.col}`;
+            const labelIndex = S.stringTable.length;
+            S.stringTable.push(loc);
+            usedRuntime.add("lf");
+            return [
+                "\tmov rsi, rax\t; error message",
+                ...runtimeCallAsm("__cazz_write"),
+                ...runtimeCallAsm("__cazz_print_lf"),
+                `\tlea rsi, [rip + __cazz_str${labelIndex}]`,
+                `\tmov edx, ${loc.length}`,
+                ...runtimeCallAsm("__cazz_write"),
+                ...runtimeCallAsm("__cazz_print_lf"),
+                "\tmov edi, 1",
+                `\tmov eax, ${sysNumber("exit")}`,
+                "\tsyscall",
+            ];
+        },
+    };
+}
+
+// !addr: a pair or struct value already carries its
+// data/record address in rax. A scalar variable's
+// address is its slot (poking it writes the variable,
+// as in example 40); a scalar field/element address is
+// the slot rcx the arrow/at emitter left behind. A
+// scalar expression has no address to take.
+function addrEmitter(): X86Emitter {
+    const scalarVarDef = (token: Token) => {
+        let child = token.childs[0];
+        while ((child.type === "group" || child.type === "block") && child.childs.length === 1) {
+            child = child.childs[0];
+        }
+        if (child.type !== "word" || child.childs.length !== 0) {
+            return undefined;
+        }
+        const def = getWordDefinition(child.context, child.txt);
+        return def?.type === "value" && !isPairType(def.out)
+            && !(def.out instanceof Array && def.out[0] === "usertype")
+            ? { child, def } : undefined;
+    };
+
+    return {
+        childPrelude: (token) =>
+            scalarVarDef(token) !== undefined ? undefined : [],
+
+        emit: (token) => {
+            const scalar = scalarVarDef(token);
+            if (scalar !== undefined) {
+                const { lines, operand } = slotOperand(scalar.child, scalar.def, 0);
+                lines.push(
+                    `\tlea rax, ${operand.replace("QWORD PTR ", "")}\t; address of '${scalar.child.txt}'`);
+                return lines;
+            }
+            const child = token.childs[0];
+            const type = getReturnTypeOfAWord(child);
+            if (isPairType(type)
+                || (type instanceof Array && type[0] === "usertype")) {
+                return ["\t; !addr: the address is already in rax"];
+            }
+            let inner = child;
+            while ((inner.type === "group" || inner.type === "block") && inner.childs.length === 1) {
+                inner = inner.childs[0];
+            }
+            if (inner.type === "arrow" || inner.type === "at") {
+                return ["\tmov rax, rcx\t; address of the field/element slot"];
+            }
+            logError(token.loc,
+                `!addr of a ${humanReadableType(type)} expression is not supported on x86: assign it to a variable first (docs/x86-plan.md)`);
+            exit();
+        },
+    };
+}
+
+// x: x <op> <simple right> where x is a promoted
+// global: the fused register operation, or undefined
+// when the shape does not apply. The right operand is
+// read by the operator instruction itself, after
+// nothing else evaluates, so order is preserved.
+function promotedSelfOp(token: Token): Assembly | undefined {
+    const def = getWordDefinition(token.context, token.txt);
+    if (def?.type !== "value") return undefined;
+    const reg = promotedRegs.get(def);
+    if (reg === undefined) return undefined;
+
+    const child = unwrapSingle(token.childs[0]);
+    const ops: Record<string, string> = {
+        plus: "add", minus: "sub", mult: "imul",
+        band: "and", bor: "or", bxor: "xor",
+        shl: "shl", shr: "shr",
+    };
+    const op = ops[child.type];
+    if (op === undefined || child.childs.length !== 2) return undefined;
+
+    const left = unwrapSingle(child.childs[0]);
+    if (left.type !== "word" || left.childs.length !== 0
+        || getWordDefinition(left.context, left.txt) !== def) {
+        return undefined;
+    }
+
+    const simple = simpleRightOperand(child);
+    if (simple === undefined) return undefined;
+    const { lines, text } = simpleOperandAsm(simple);
+    const reg32 = reg === "rbx" ? "ebx" : reg + "d";
+    const mask: Assembly = def.out === "byte" || def.out === "bool"
+        ? [`\tand ${reg32}, 255`]
+        : def.out === "long" ? [`\tmov ${reg32}, ${reg32}`] : [];
+
+    if (op === "shl" || op === "shr") {
+        if (simple.kind !== "imm") return undefined;
+        const width = def.out === "byte" ? 8 : def.out === "long" ? 32 : 64;
+        if (simple.value < 0n || simple.value >= BigInt(width)) {
+            return [`\txor ${reg32}, ${reg32}\t; shift at or past the width is 0`];
+        }
+        return [`\t${op} ${reg}, ${simple.value}\t; promoted self-operation`, ...mask];
+    }
+
+    const instruction = op === "imul"
+        ? `\timul ${reg}, ${simple.kind === "imm" ? `${reg}, ${text}` : text}`
+        : `\t${op} ${reg}, ${text}`;
+    return [...lines, instruction + "\t; promoted self-operation", ...mask];
+}
+
 export const emittersX86: Record<TokenType, X86Emitter> = {
-    // Covered in stage 1.
+    // Covered since stage 1.
     "literal": {
         // Compiled by compileLiteralX86, selected by the
         // facade exactly as compileLiteral is for 6502.
@@ -428,7 +3054,7 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
     "emit": {
         emit: () => {
             usedRuntime.add("emit");
-            return ["\tcall __cazz_emit"];
+            return runtimeCallAsm("__cazz_emit");
         },
     },
     "plus": arithmeticEmitter("add"),
@@ -460,97 +3086,287 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
         emit: () => [],
     },
     "block": {
-        // A statement block with no definitions of its
-        // own (a definition inside is refused at the
-        // definition): children ran in order.
+        // A statement block: children ran in order, the
+        // last value (if any) is in rax (or rax/rdx).
+        // Locals are frame slots, initialised at their
+        // definition point inside the block.
         emit: () => [],
     },
     "prog": {
-        prelude: () => progPreludeAsm(),
-        emit: () => progEmitAsm(),
+        prelude: (token, target) => progPreludeAsm(token, target),
+        emit: (token) => progEmitAsm(token),
     },
 
     // Stage 2: variables, frames, functions, recursion.
-    "lit_word": notYet(STAGE2),
-    "set_word": notYet(STAGE2),
-    "word": notYet(STAGE2),
-    "ref_block": notYet(STAGE2),
-    "return": notYet(STAGE2),
-    "inc": notYet(STAGE2),
-    "dec": notYet(STAGE2),
-    "addr": notYet(STAGE2),
-    "asm": notYet("the naked/inline asm contract on x86 is a stage 2/3 design decision"),
-    "naked": notYet("the naked/inline asm contract on x86 is a stage 2/3 design decision"),
+    "lit_word": litWordEmitter(),
+    "set_word": {
+        // Stage 5 peephole: x: x <op> <simple> on a
+        // promoted global fuses into one register
+        // operation; the child is not compiled at all.
+        childPrelude: (token) =>
+            promotedSelfOp(token) !== undefined ? undefined : [],
 
-    // Stage 3: control flow, arrays, structs, strings,
-    // bitwise words, comparisons, poke/peek, profile/time.
-    "if": notYet(STAGE3),
-    "while": notYet(STAGE3),
-    "either": notYet(STAGE3),
-    "foreach": notYet(STAGE3),
-    "lt": notYet(STAGE3),
-    "lteq": notYet(STAGE3),
-    "eq": notYet(STAGE3),
-    "gt": notYet(STAGE3),
-    "gteq": notYet(STAGE3),
-    "and": notYet(STAGE3),
-    "or": notYet(STAGE3),
-    "not": notYet(STAGE3),
-    "band": notYet(STAGE3),
-    "bor": notYet(STAGE3),
-    "bxor": notYet(STAGE3),
-    "bnot": notYet(STAGE3),
-    "shl": notYet(STAGE3),
-    "shr": notYet(STAGE3),
-    "poke": notYet(STAGE3),
-    "peek": notYet(STAGE3),
-    "cast_string": notYet(STAGE3),
-    "cast_word": notYet(STAGE3),
-    "str_join": notYet(STAGE3),
-    "lenght": notYet(STAGE3),
-    "array": notYet(STAGE3),
-    "array_block": notYet(STAGE3),
-    "rom_array": notYet(STAGE3),
-    "at": notYet(STAGE3),
-    "change": notYet(STAGE3),
-    "struct": notYet(STAGE3),
-    "new": notYet(STAGE3),
-    "record": notYet(STAGE3),
-    "arrow": notYet(STAGE3),
-    "set_arrow": notYet(STAGE3),
-    "error": notYet(STAGE3),
+        emit: (token) => {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type !== "value") {
+                logError(token.loc,
+                    `cannot assign to '${token.txt}' on x86, compiler error`);
+                exit();
+            }
+            const fused = promotedSelfOp(token);
+            if (fused !== undefined) return fused;
+            return storeVarAsm(token, def);
+        },
+    },
+    "word": wordEmitter(),
+    "ref_block": refBlockEmitter(),
+    "return": {
+        emit: (token) => {
+            const frame = currentFrame();
+            if (frame === progFrame || frame.endLabel === undefined) {
+                logError(token.loc,
+                    `'return' outside a function is not yet supported on x86 (docs/x86-plan.md)`);
+                exit();
+            }
+            return [`\tjmp ${frame.endLabel}\t; early return`];
+        },
+    },
+    "inc": {
+        childPrelude: () => undefined,
+        emit: (token) => {
+            const child = token.childs[0];
+            const def = getWordDefinition(child.context, child.txt);
+            if (def?.type !== "value") {
+                logError(token.loc,
+                    `'inc' of '${child.txt}' is not yet supported on x86 (docs/x86-plan.md)`);
+                exit();
+            }
+            const promoted = promotedRegs.get(def);
+            if (promoted !== undefined) {
+                const mask = def.out === "byte" || def.out === "bool"
+                    ? [`\tand ${promoted === "rbx" ? "ebx" : promoted + "d"}, 255`]
+                    : def.out === "long"
+                        ? [`\tmov ${promoted === "rbx" ? "ebx" : promoted + "d"}, ${promoted === "rbx" ? "ebx" : promoted + "d"}`]
+                        : [];
+                return [`\tinc ${promoted}\t; promoted global`, ...mask];
+            }
+            const { lines, operand } = slotOperand(child, def, 0);
+            lines.push(
+                `\tmov rax, ${operand}`,
+                "\tinc rax",
+                ...maskResultAsm(def.out),
+                `\tmov ${operand}, rax`,
+            );
+            return lines;
+        },
+    },
+    "dec": {
+        childPrelude: () => undefined,
+        emit: (token) => {
+            const child = token.childs[0];
+            const def = getWordDefinition(child.context, child.txt);
+            if (def?.type !== "value") {
+                logError(token.loc,
+                    `'dec' of '${child.txt}' is not yet supported on x86 (docs/x86-plan.md)`);
+                exit();
+            }
+            const promoted = promotedRegs.get(def);
+            if (promoted !== undefined) {
+                const mask = def.out === "byte" || def.out === "bool"
+                    ? [`\tand ${promoted === "rbx" ? "ebx" : promoted + "d"}, 255`]
+                    : def.out === "long"
+                        ? [`\tmov ${promoted === "rbx" ? "ebx" : promoted + "d"}, ${promoted === "rbx" ? "ebx" : promoted + "d"}`]
+                        : [];
+                return [`\tdec ${promoted}\t; promoted global`, ...mask];
+            }
+            const { lines, operand } = slotOperand(child, def, 0);
+            lines.push(
+                `\tmov rax, ${operand}`,
+                "\tdec rax",
+                ...maskResultAsm(def.out),
+                `\tmov ${operand}, rax`,
+            );
+            return lines;
+        },
+    },
+    "addr": addrEmitter(),
+    "lenght": {
+        // Length of a pair value: rdx becomes the result.
+        emit: () => ["\tmov rax, rdx\t; length of the pair value"],
+    },
+    "asm": asmEmitter(),
+    "naked": {
+        // The directive inside a naked definition, which
+        // the facade intercepts before dispatch; reaching
+        // here means it stood somewhere else.
+        emit: (token) => unsupported(token,
+            "the naked directive outside a naked definition"),
+    },
+    "sim": {
+        // The sim clause of a naked definition, likewise
+        // intercepted with the definition; never emitted.
+        childPrelude: () => undefined,
+        emit: () => [],
+    },
+    "inline": { emit: () => ["\t; inline directive (no inlining on x86 yet)"] },
+    "noinline": { emit: () => ["\t; noinline directive"] },
+    "infix": { emit: () => [] },
+    "postfix": { emit: () => [] },
+    "prefix": { emit: () => [] },
+    "priority": {
+        childPrelude: () => undefined,
+        emit: () => [],
+    },
 
-    // Compile-time and declaration forms that never reach
-    // code generation in a stage-1 program; refused by
-    // name rather than silently dropped if one does.
-    "open_brackets": notYet(STAGE3),
-    "open_ref_brackets": notYet(STAGE2),
-    "open_lit_brackets": notYet(STAGE3),
-    "close_brackets": notYet(STAGE3),
-    "word_block": notYet(STAGE2),
-    "number": notYet(STAGE2),
-    "string": notYet(STAGE2),
-    "word_type": notYet(STAGE2),
-    "byte": notYet(STAGE2),
-    "bool": notYet(STAGE2),
-    "long": notYet(STAGE2),
-    "array_type": notYet(STAGE3),
-    "rom_array_type": notYet(STAGE3),
-    "include": notYet(STAGE3),
-    "gensym": notYet(STAGE3),
-    "any": notYet(STAGE2),
-    "postfix": notYet(STAGE2),
-    "infix": notYet(STAGE2),
-    "prefix": notYet(STAGE2),
-    "priority": notYet(STAGE2),
-    "sim": notYet(STAGE2),
-    "inline": notYet(STAGE2),
-    "noinline": notYet(STAGE2),
+    // Scalar control flow, comparisons, logic and
+    // bitwise words, pulled forward from stage 3 (see
+    // the header): the same register shapes as the
+    // arithmetic above.
+    "if": {
+        childPrelude: (token, childIndex) => {
+            const end = branchLabel(token, "if_end");
+            if (childIndex === 0) {
+                registerBranch(token, end, false);
+                return [];
+            }
+            if (childIndex === 1) {
+                const fused = !pendingBranches.some(
+                    entry => entry.cond === unwrapSingle(token.childs[0]))
+                    && COMPARISON_TYPES.has(unwrapSingle(token.childs[0]).type);
+                return fused ? [] : ["\ttest rax, rax", `\tje ${end}`];
+            }
+            return [];
+        },
+        emit: (token) => [`${branchLabel(token, "if_end")}:`],
+    },
+    "either": {
+        childPrelude: (token, childIndex) => {
+            const label = branchLabel(token, "either");
+            if (childIndex === 0) {
+                registerBranch(token, `${label}_else`, false);
+                return [];
+            }
+            if (childIndex === 1) {
+                const fused = !pendingBranches.some(
+                    entry => entry.cond === unwrapSingle(token.childs[0]))
+                    && COMPARISON_TYPES.has(unwrapSingle(token.childs[0]).type);
+                return fused ? [] : ["\ttest rax, rax", `\tje ${label}_else`];
+            }
+            if (childIndex === 2) {
+                return [`\tjmp ${label}_end`, `${label}_else:`];
+            }
+            return [];
+        },
+        emit: (token) => [`${branchLabel(token, "either")}_end:`],
+    },
+    "while": {
+        childPrelude: (token, childIndex) => {
+            const label = branchLabel(token, "while");
+            if (childIndex === 0) {
+                registerBranch(token, `${label}_end`, false);
+                return [`${label}_start:`];
+            }
+            const fused = !pendingBranches.some(
+                entry => entry.cond === unwrapSingle(token.childs[0]))
+                && COMPARISON_TYPES.has(unwrapSingle(token.childs[0]).type);
+            return fused ? [] : ["\ttest rax, rax", `\tje ${label}_end`];
+        },
+        emit: (token) => {
+            const label = branchLabel(token, "while");
+            return [`\tjmp ${label}_start`, `${label}_end:`];
+        },
+    },
+    "lt": comparisonEmitter("setb", "jb", "jae"),
+    "lteq": comparisonEmitter("setbe", "jbe", "ja"),
+    "eq": comparisonEmitter("sete", "je", "jne"),
+    "gt": comparisonEmitter("seta", "ja", "jbe"),
+    "gteq": comparisonEmitter("setae", "jae", "jb"),
+    "and": {
+        // Short-circuit: a false left operand is the
+        // result, the right operand never evaluates.
+        childPrelude: (_token, childIndex) =>
+            childIndex === 1
+                ? ["\ttest rax, rax", "\tje .Land_end_@"]
+                : [],
+        emit: () => [".Land_end_@:"],
+    },
+    "or": {
+        childPrelude: (_token, childIndex) =>
+            childIndex === 1
+                ? ["\ttest rax, rax", "\tjne .Lor_end_@"]
+                : [],
+        emit: () => [".Lor_end_@:"],
+    },
+    "not": {
+        emit: () => [
+            "\ttest rax, rax",
+            "\tsete al",
+            "\tmovzx rax, al",
+        ],
+    },
+    "band": arithmeticEmitter("and"),
+    "bor": arithmeticEmitter("or"),
+    "bxor": arithmeticEmitter("xor"),
+    "bnot": {
+        emit: (token) => [
+            "\tnot rax",
+            ...maskResultAsm(getReturnTypeOfAWord(token)),
+        ],
+    },
+    "shl": shiftEmitter("shl"),
+    "shr": shiftEmitter("shr"),
+
+    // Stage 3: arrays, structs, string operations,
+    // foreach, poke/peek, error. profile/time are
+    // lib/linux.cazz / lib/freebsd.cazz words on clock_gettime.
+    "foreach": foreachEmitter(),
+    "poke": pokeEmitter(),
+    "peek": peekEmitter(),
+    "cast_string": castStringEmitter(),
+    "cast_word": castStringEmitter(),
+    "str_join": strJoinEmitter(),
+    "array": arrayEmitter(),
+    "array_block": arrayBlockEmitter(),
+    "rom_array": romArrayEmitter(),
+    "at": atEmitter(),
+    "change": changeEmitter(),
+    "struct": structEmitter(),
+    "new": newEmitter(),
+    "record": recordEmitter(),
+    "arrow": arrowEmitter(),
+    "set_arrow": setArrowEmitter(),
+    "error": errorEmitter(),
+
+    // Declaration forms that reach the table only as
+    // data (parameter and field types, includes already
+    // expanded): no code, as in the classic table.
+    "number": { emit: () => [] },
+    "string": { emit: () => [] },
+    "word_type": { emit: () => [] },
+    "byte": { emit: () => [] },
+    "bool": { emit: () => [] },
+    "long": { emit: () => [] },
+    "array_type": { emit: () => [] },
+    "rom_array_type": { emit: () => [] },
+    "include": {
+        childPrelude: () => undefined,
+        emit: () => [],
+    },
+
+    // Compile-time forms with no runtime representation:
+    // refused by name rather than silently dropped.
+    "open_brackets": notYet(COMPILE_TIME_ONLY),
+    "open_ref_brackets": notYet(COMPILE_TIME_ONLY),
+    "open_lit_brackets": notYet(COMPILE_TIME_ONLY),
+    "close_brackets": notYet(COMPILE_TIME_ONLY),
+    "word_block": notYet(COMPILE_TIME_ONLY),
+    "gensym": notYet(COMPILE_TIME_ONLY),
+    "any": notYet(COMPILE_TIME_ONLY),
 };
 
 // Literals into the register convention: scalar in rax
 // masked to its width, string pair in rax/rdx with the
-// bytes registered for .rodata. Number immediates go
+// bytes registered for .data (writable, like the heap). Number immediates go
 // through hex so a value past 2^63 assembles as the
 // exact 64-bit pattern (negatives are modulo notation).
 export function compileLiteralX86(ast: Token, _target: Target): Assembly {

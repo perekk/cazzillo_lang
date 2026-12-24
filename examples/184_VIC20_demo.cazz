@@ -1,0 +1,64 @@
+; VIC-20 demo: redefined charset, colours, sound.
+; Compile: deno run --allow-all cazz.ts vic20 compile examples/184_VIC20_demo.cazz --vic20-ram=3k
+; Run:     deno run --allow-all cazz.ts vic20 run examples/184_VIC20_demo.cazz --vic20-ram=3k
+; Requires the 3k layout: the charset area $1C00-$1DFF
+; under the $1E00 screen is reserved by the unexpanded
+; and 3k layouts, and this program is too big for the
+; unexpanded machine's ~2 KB below the slot/stack block
+; (the compiler says so, clearly). Larger layouts put the
+; screen at $1000 and need a different charset area, see
+; lib/vic20.cazz.
+include "lib/vic20.cazz"
+
+vic_background BLACK !<
+vic_border CYAN !<
+
+; Copy the first 64 ROM glyphs to $1C00 and redefine
+; code 42 ('*') as a heart, then point the VIC-I at RAM.
+charset_copy 7168 512
+poke 7168 + 336 0
+poke 7168 + 337 102
+poke 7168 + 338 255
+poke 7168 + 339 255
+poke 7168 + 340 255
+poke 7168 + 341 126
+poke 7168 + 342 60
+poke 7168 + 343 24
+charset_use 15 !<
+
+print ""
+print "     CAZZILLO VIC-20"
+print ""
+print "       * * * * *"
+print ""
+print "   22X23, 16 COLORI"
+print ""
+
+; A rainbow row: screen code 81 (solid block in the ROM
+; charset, copied above) in every character colour.
+'x 0
+while x < 22 [
+  poke screen_start + 198 + x 81
+  poke color_ram + 198 + x [x % 8] !<
+  inc x
+]
+
+; Arpeggio on the soprano voice, bass underneath.
+; Values stay within the 7-bit voice field: the
+; last note is 121, not a wrapping 128.
+vic_volume 12 !<
+voice_bass 60 !<
+'note 0
+while note < 8 [
+  voice_soprano [100 + note * 3] !<
+  't peek 162
+  while [peek 162] - t < 6 !< []
+  inc note
+]
+sound_off
+
+print ""
+print ""
+print ""
+print ""
+print "   SUONO E CUORI OK"

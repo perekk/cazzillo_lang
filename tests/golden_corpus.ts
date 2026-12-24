@@ -2,10 +2,16 @@
 // observable output, used to prove that a refactoring changed
 // nothing.
 //
-// Every examples/*.cazz program is compiled three ways through
+// Every examples/*.cazz program is compiled seven ways through
 // compileCazzillo() in the shared compile pool
 // (tests/compile_pool.ts): C64 with the zp register backend, C64
-// classic, and VCS. For each compilation the corpus records the
+// classic, VCS, VIC-20 on the default 16k RAM layout, the x86-64
+// linux and freebsd variants, and Amiga (freebsd and amiga are
+// compile-only here; running them is the native/emulator test).
+// The x86 modes joined in stage 4 of docs/x86-plan.md, the
+// approved semantic change that deleted the dead FreeBSD
+// push/pop branches; vic20 and amiga joined at the integration
+// of the 2026-12-24 overnight branches. For each compilation the corpus records the
 // outcome (ok, error or timeout), the asm length and its full
 // SHA-256, and the normalized diagnostics. Errors are data: a
 // broken example must keep failing in exactly the same way.
@@ -323,6 +329,10 @@ async function buildCorpus(jobs: number): Promise<{ entries: Entry[]; slowestCom
         { mode: "c64-zp", options: { target: "c64", zpRegisters: true } },
         { mode: "c64-classic", options: { target: "c64", zpRegisters: false } },
         { mode: "vcs", options: { target: "vcs" } },
+        { mode: "vic20-16k", options: { target: "vic20", vic20Ram: "16k" } },
+        { mode: "linux", options: { target: "linux" } },
+        { mode: "freebsd", options: { target: "freebsd" } },
+        { mode: "amiga", options: { target: "amiga" } },
     ];
     for (const name of exampleNames) {
         for (const { mode, options } of modes) {

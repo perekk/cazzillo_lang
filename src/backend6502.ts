@@ -1,5 +1,6 @@
-// Classic 6502 backend (C64/VCS, plus the dead FreeBSD
-// branches riding along verbatim until the x86 stage):
+// Classic 6502 backend (C64/VCS; the dead FreeBSD
+// push/pop branches were deleted in x86 stage 4, when
+// the freebsd target moved to src/x86.ts):
 // the dispatch table from TokenType to Emitter, the
 // classic runtime prelude/epilogue (the prog emitter),
 // naked-body emission, literal compilation, the asm
@@ -17,7 +18,7 @@ import {
     humanReadableType, is6502Target, isArrayLikeType, isDefinitionAlias, isRomArrayType, logError,
     nakedDefinitionOf, numberMask, numericOperandTypes, parseLiteralBigInt, printDescriptorFor,
     printModeOf, promoteNumeric, romArrayTableFor, sizeOfContext, sizeOfContextWithMetadata,
-    sizeOfValueType, widthForType,
+    sizeOfValueType, vic20Layout, widthForType,
 } from "./ast.ts";
 import type {
     Assembly, Context, Target, Token, TokenType, ValueType, VarDefinitionValue, Vocabulary,
@@ -50,9 +51,6 @@ function compileNode(vocabulary: Vocabulary, ast: Token, target: Target): Assemb
     return compileNodeImpl(vocabulary, ast, target);
 }
 
-const RET_STACK_CAPACITY = 640 * 1024;
-const CTX_STACK_CAPACITY = 640 * 1024;
-const MEM_CAPACITY = 640 * 1024;
 const NO_PEEPHOLE_OPT_DIRECTIVE = ";no-peephole-opt";
 
 export const CTX_PAGE = 3;
@@ -160,7 +158,26 @@ export const VCS_ZP_EQU_DEFINITIONS = [
 ];
 
 export function zpEquDefinitions(): string[] {
-    return S.compileTarget === "vcs" ? VCS_ZP_EQU_DEFINITIONS : ZP_EQU_DEFINITIONS;
+    if (S.compileTarget === "vcs") return VCS_ZP_EQU_DEFINITIONS;
+    if (S.compileTarget === "vic20") {
+        // Same zero-page map as the C64 (the VIC-20 KERNAL
+        // IRQ writes the same jiffy/keyboard cells the map
+        // avoids); what moves per RAM layout is the data
+        // stack page, reserved at the top of the contiguous
+        // area, plus the screen/colour bases the VIC-20
+        // runtime bodies address through these equates.
+        const layout = vic20Layout();
+        const hex = (n: number) => "$" + n.toString(16).toUpperCase().padStart(4, "0");
+        return ZP_EQU_DEFINITIONS
+            .map(line => line.startsWith("STACKBASE =")
+                ? `STACKBASE = ${hex(layout.stackBase)} ; vic20 ${layout.ram} layout`
+                : line)
+            .concat([
+                `SCREENBASE = ${hex(layout.screen)}`,
+                `COLORRAM = ${hex(layout.colorRam)}`,
+            ]);
+    }
+    return ZP_EQU_DEFINITIONS;
 }
 
 //const CTX_PAGE = 159; // 9F00 - 9FFF last page of basic
@@ -198,24 +215,17 @@ function c64IndexTimesElementSizeAsm(sizeOfElement: number): Assembly {
 }
 
 // The registered tables as data in the program image: BYTE
-// rows after the string table on the 6502 targets, db rows
-// in .data on FreeBSD. Emitted once per table however many
+// rows after the string table. Emitted once per table
+// however many
 // times the declaring expression compiles (duplicated
 // function bodies share the one table).
-function romArrayTablesAsm(target: Target): Assembly {
+function romArrayTablesAsm(_target: Target): Assembly {
     const lines: Assembly = [];
     for (const table of S.romArrayTables.values()) {
         lines.push(`; rom-array table, ${table.bytes.length} byte(s), read-only`);
-        if (is6502Target(target)) {
-            lines.push(`${table.label}:`);
-            for (let i = 0; i < table.bytes.length; i += 32) {
-                lines.push(`    BYTE ${table.bytes.slice(i, i + 32).join(",")}`);
-            }
-        } else {
-            for (let i = 0; i < table.bytes.length; i += 32) {
-                const chunk = table.bytes.slice(i, i + 32).join(",");
-                lines.push(i === 0 ? `${table.label} db ${chunk}` : `    db ${chunk}`);
-            }
+        lines.push(`${table.label}:`);
+        for (let i = 0; i < table.bytes.length; i += 32) {
+            lines.push(`    BYTE ${table.bytes.slice(i, i + 32).join(",")}`);
         }
     }
     return lines;
@@ -397,55 +407,6 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
                 ]);
         }
     }
-    if (target === "freebsd") {
-        switch (varType) {
-            case "number":
-            case "byte":
-            case "long":
-            case "addr":
-            case "bool":
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    `mov [rax + ${offset}], rbx`,
-                ];
-            case "string":
-                return [
-                    "pop rbx",
-                    "pop rcx",
-                    "pop rax",
-                    `mov [rax + ${offset}], rbx`,
-                    `mov [rax + ${offset + 8}], rcx`,
-                ];
-            case "record":
-            case "void":
-                return [];
-            default:
-                if (isArrayLikeType(varType)) {
-                    return [
-                        "pop rbx", // array add
-                        "pop rcx", // array len
-                        "pop rax", // dest address
-                        `mov [rax + ${offset}], rbx`,
-                        `mov [rax + ${offset + 8}], rcx`,
-                    ];
-                }
-                if (varType[0] === "word") {
-                    return [
-                        "pop rbx",
-                        "pop rcx",
-                        "pop rax",
-                        `mov [rax + ${offset}], rbx`,
-                        `mov [rax + ${offset + 8}], rcx`,
-                    ];
-                }
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    `mov [rax + ${offset}], rbx`,
-                ];
-        }
-    }
     console.log(`target system '${target}' unknown`);
     exit();
 
@@ -587,56 +548,6 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                 ];
         }
     }
-    if (target === "freebsd") {
-        switch (varType) {
-            case "number":
-            case "bool":
-            case "byte":
-            case "long":
-            case "addr":
-                return [
-                    "pop rax",
-                    `mov rbx, [rax + ${offset}]`,
-                    "push rbx",
-                ];
-            case "string":
-                return [
-                    "pop rax",
-                    `mov rbx, [rax + ${offset + 8}]`,
-                    "push rbx",
-                    `mov rbx, [rax + ${offset}]`,
-                    "push rbx",
-                ];
-            case "record":
-            case "void":
-                return [];
-            default:
-                if (isArrayLikeType(varType)) {
-                    return [
-                        "pop rax",
-                        `mov rbx, [rax + ${offset + 8}]`,
-                        "push rbx",
-                        `mov rbx, [rax + ${offset}]`,
-                        "push rbx",
-                    ]
-                }
-                if (varType[0] === "word") {
-                    return [
-                        "pop rax",
-                        `mov rbx, [rax + ${offset + 8}]`,
-                        "push rbx",
-                        `mov rbx, [rax + ${offset}]`,
-                        "push rbx",
-                    ];
-                }
-                return [
-                    "pop rax",
-                    `mov rbx, [rax + ${offset}]`,
-                    "push rbx",
-                ];
-        }
-
-    }
     console.log(`target system '${target}' unknown`);
     exit();
 
@@ -734,68 +645,6 @@ function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: 
             //exit();
         }
     }
-    if (target === "freebsd") {
-        if (offset > 0) {
-            console.log("cannot store with offset yet");
-            exit();
-        }
-        switch (varType) {
-            case "number":
-            case "long":
-                return [
-                    "pop rax",
-                    `mov [${asmVarName}], rax`,
-                ]
-            case "byte":
-                return [
-                    "pop rax",
-                    `mov [${asmVarName}], rax`,
-                ]
-
-            case "string":
-                return [
-                    "pop rax",
-                    `mov [${asmVarName}], rax`,
-                    "pop rax",
-                    `mov [${asmVarName}+8], rax`,
-                ]
-            case "bool":
-                return [
-                    "pop rax",
-                    `mov [${asmVarName}], rax`,
-                ]
-            case "addr":
-                return [
-                    "pop rax",
-                    `mov [${asmVarName}], rax`,
-                ]
-            case "record":
-            case "void":
-                return [];
-            default:
-                if (isArrayLikeType(varType)) {
-                    return [
-                        "pop rax",
-                        `mov [${asmVarName}], rax`,
-                        "pop rax",
-                        `mov [${asmVarName}+8], rax`,
-                    ];
-                }
-                if (varType[0] === "word") {
-                    return [
-                        "pop rax",
-                        `mov [${asmVarName}], rax`,
-                        "pop rax",
-                        `mov [${asmVarName}+8], rax`,
-                    ]
-                }
-                return [
-                    "pop rax",
-                    `mov [${asmVarName}], rax`,
-                ]
-
-        }
-    }
     console.log(`target system '${target}' unknown`);
     exit();
 }
@@ -836,10 +685,6 @@ function getAsmForSetWordFixed(token: Token, address: number, varType: ValueType
                 logError(token.loc, `size ${size} is not correct for '${token.txt}' of '${humanReadableType(varType)}' type`);
                 exit();
         }
-    }
-    if (target === "freebsd") {
-        console.log(`target system '${target}' not yet implemented`);
-        exit();
     }
 
     console.log(`target system '${target}' unknown`);
@@ -1103,63 +948,6 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
 
         }
     }
-    if (target === "freebsd") {
-        if (isFunction) {
-            return [
-                `mov rbx, [${asmVarName}]`,
-                "mov rax, rsp",
-                "mov rsp, [ret_stack_rsp]",
-                `call rbx`,
-                "mov [ret_stack_rsp], rsp",
-                "mov rsp, rax",
-            ];
-        }
-        switch (varType) {
-            case "number":
-            case "bool":
-            case "byte":
-            case "long":
-            case "addr":
-                return [
-                    `mov rax, [${asmVarName}]`,
-                    `push rax`,
-                ]
-            case "string":
-                return [
-                    `mov rax, [${asmVarName} + 8]`,
-                    `push rax`,
-                    `mov rax, [${asmVarName}]`,
-                    `push rax`,
-                ]
-            case "void":
-            case "record":
-                logError(token.loc, `cannot compile asm to retrieve value for '${token.txt}' of '${humanReadableType(varType)}' type`);
-                exit();
-            default:
-                if (isArrayLikeType(varType)) {
-                    return [
-                        `mov rax, [${asmVarName} + 8]`,
-                        `push rax`,
-                        `mov rax, [${asmVarName}]`,
-                        `push rax`,
-                    ]
-                }
-                if (varType[0] === "word") {
-                    return [
-                        `mov rax, [${asmVarName} + 8]`,
-                        `push rax`,
-                        `mov rax, [${asmVarName}]`,
-                        `push rax`,
-                    ]
-                }
-                return [
-                    //`mov rax, ${asmVarName}`,
-                    `mov rax, [${asmVarName}]`,
-                    `push rax`,
-                ];
-
-        }
-    }
     console.log(`target system '${target}' unknown`);
     exit();
 }
@@ -1213,10 +1001,6 @@ function getAsmForGetWordFixed(token: Token, address: number, varType: ValueType
         }
     }
 
-    if (target === "freebsd") {
-        logError(token.loc, `getwordfixed for ${target} is not implemented yet`);
-        exit();
-    }
 
     console.log(`target system '${target}' unknown`);
     exit();
@@ -1342,69 +1126,6 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
                 }
         }
     }
-    if (target === "freebsd") {
-        const newLineAsm = newLine ? ["call print_lf"] : [];
-        switch (type) {
-            case "number":
-            case "byte":
-            case "long":
-            case "addr":
-                return [
-                    "pop rax",
-                    "call print_uint",
-                    ...newLineAsm
-                ]
-            case "string":
-                return [
-                    "pop rax",
-                    "mov rsi, rax",
-                    "pop rax",
-                    "mov rdx, rax",
-                    "mov rax, 4",
-                    "mov rdi, 1",
-                    "syscall",
-                    ...newLineAsm
-                ];
-            case "bool":
-                return [
-                    "pop rax",
-                    "cmp rax, 0",
-                    "jne .not_zero@",
-                    "push 'N'",
-                    "jmp .print@",
-                    ".not_zero@:",
-                    "push 'Y'",
-                    ".print@:",
-                    "mov rsi, rsp",
-                    "mov rdx, 1",
-                    "mov rax, 4",
-                    "mov rdi, 1",
-                    "syscall",
-                    "pop rax",
-                    ...newLineAsm
-                ]
-            case "void":
-            case "record":
-                console.log(`printing '${humanReadableType(type)}' is not implemented`);
-                exit();
-
-            default:
-                if (type[0] === "word") {
-                    return [
-                        "pop rax",
-                        "mov rsi, rax",
-                        "pop rax",
-                        "mov rdx, rax",
-                        "mov rax, 4",
-                        "mov rdi, 1",
-                        "syscall",
-                        ...newLineAsm
-                    ];
-                }
-                console.log(`internal: scalar print of '${humanReadableType(type)}'`);
-                exit();
-        }
-    }
     console.log(`target system '${target}' unknown`);
     exit();
 }
@@ -1477,10 +1198,6 @@ function getAsmAddressOfLiteral(context: Context, type: ValueType, target: Targe
                     exit();
                 }
         }
-    }
-    if (target === "freebsd") {
-        console.log(`address of literal is not implemented yet!`);
-        exit();
     }
     console.log(`target system '${target}' unknown`);
     exit();
@@ -1576,18 +1293,6 @@ function getAsmAddressOfWord(token: Token, varDef: VarDefinitionValue, varName: 
                     console.log(`unable to get address for word '${token.txt}' of type ${humanReadableType(varDef.internalType)}`);
                     exit();
             }
-        }
-    } else if (target === "freebsd") {
-        if (WORD_ADDRESSING_SCHEME === "FIXED") {
-            console.log(`FIXED addressing mode for '${target}' is not implemented yet`);
-            exit();
-        } else {
-            const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, target);
-            return [
-                "mov rax, [ctx_stack_rsp]",
-                `add rax, ${offset}`,
-                "push rax",
-            ];
         }
     } else {
         console.log(`target system '${target}' unknown`);
@@ -1689,32 +1394,16 @@ function widenCellToLongAsm(): Assembly {
 }
 
 // Child epilogue widening a Byte/Number operand to Long
-// when the operator works at 32 bit. On FreeBSD the operand
-// already travels in a qword: a Byte is zero-extended by
-// construction and a Number is truncated modulo 2^32, the
-// declared mixed Number/Long rule on that target.
+// when the operator works at 32 bit.
 function widenOperandToLongEpilogue(token: Token, childIndex: number, target: Target, widen: boolean): Assembly {
     if (!widen) return [];
     const childType = getReturnTypeOfAWord(token.childs[childIndex]);
-    if (childType === "long" || childType === "byte" && target === "freebsd") return [];
+    if (childType === "long") return [];
     if (is6502Target(target)) return widenCellToLongAsm();
-    if (target === "freebsd") {
-        return childType === "number"
-            ? ["pop rax", "mov eax, eax ; truncate Number operand to Long", "push rax"]
-            : [];
-    }
     console.log(`target system '${target}' unknown`);
     exit();
 }
 
-// FreeBSD result mask at the operator width: Byte wraps
-// modulo 256, Long keeps the qword invariant value < 2^32,
-// Number is the full 64-bit word.
-function freeBsdMaskAsm(outType: ValueType): Assembly {
-    if (outType === "byte" || outType === "bool") return ["and rax, 0xff"];
-    if (outType === "long") return ["mov eax, eax ; mask Long result to 32 bit"];
-    return [];
-}
 
 // Classic unsigned 32-bit comparison: both operands are
 // Long pairs by now (the epilogues widened Byte/Number),
@@ -1848,29 +1537,6 @@ function bitwiseClassicAsm(token: Token): Assembly {
     ];
 }
 
-function bitwiseFreeBsdAsm(token: Token): Assembly {
-    const outType = bitwiseOutType(token);
-    const width = widthForType(outType);
-    const maskByte = freeBsdMaskAsm(outType);
-    if (token.type === "band" || token.type === "bor" || token.type === "bxor") {
-        const op = token.type === "band" ? "and" : token.type === "bor" ? "or" : "xor";
-        return ["pop rcx", "pop rax", `${op} rax, rcx`, ...maskByte, "push rax"];
-    }
-    const op = token.type === "shl" ? "shl" : "shr";
-    return [
-        "pop rcx",
-        "pop rax",
-        `cmp rcx, ${width}`,
-        "jb .bit_shift_@",
-        "xor rax, rax",
-        "jmp .bit_done_@",
-        ".bit_shift_@:",
-        `${op} rax, cl`,
-        ...maskByte,
-        ".bit_done_@:",
-        "push rax",
-    ];
-}
 
 // The single asm token of a naked definition body, validated
 // by setFunctionDefinition when the definition was registered.
@@ -1894,7 +1560,6 @@ function bitwiseEmitter(): Emitter {
             token.type !== "shl" && token.type !== "shr" && bitwiseOutType(token) === "long"),
         emit: (token, target) => {
         if (is6502Target(target)) return bitwiseClassicAsm(token);
-        if (target === "freebsd") return bitwiseFreeBsdAsm(token);
         console.log(`target system '${target}' unknown`);
         exit();
     },
@@ -2012,39 +1677,6 @@ function incDecEmitter(delta: 1 | -1): Emitter {
             }
             return ret;
         }
-        if (target === "freebsd") {
-            if (varDef.global) {
-                const asmVarName = getAsmVarName(child);
-                if (varDef.internalType === "long") return [
-                    `mov eax, [${asmVarName}]`,
-                    delta > 0 ? "inc eax" : "dec eax",
-                    `mov [${asmVarName}], rax`,
-                ];
-                return [
-                    `${delta > 0 ? "add" : "sub"} qword [${asmVarName}], 1`,
-                ];
-            }
-
-            // LOCAL CONTEXT
-
-            if (offset === undefined) {
-                logError(token.loc, `${name} generateAsm can't compute the offset of '${varName}' onto the stack, compiler error`);
-                exit();
-            }
-            if (varDef.internalType === "long") return [
-                "mov rax, [ctx_stack_rsp]",
-                `add rax, ${offset}`,
-                "mov ecx, [rax]",
-                delta > 0 ? "inc ecx" : "dec ecx",
-                "mov [rax], rcx",
-            ];
-            return [
-                "mov rax, [ctx_stack_rsp]",
-                `add rax, ${offset}`,
-                `${delta > 0 ? "add" : "sub"} qword [rax], 1`,
-            ];
-
-        }
         console.log(`target system '${target}' unknown`);
         exit();
     },
@@ -2096,16 +1728,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     ...(newLine ? ["LDA #13", "JSR EMIT"] : []),
                 ];
             }
-            if (target === "freebsd") {
-                return [
-                    `; __prin mode ${mode} of ${humanReadableType(valueType)} via descriptor ${descriptor}`,
-                    `mov rdi, ${descriptor}`,
-                    `mov rsi, ${mode}`,
-                    "xor rdx, rdx",
-                    "call print_value",
-                    ...(newLine ? ["call print_lf"] : []),
-                ];
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -2118,12 +1740,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "LDA STACKACCESS",
                     "JSR EMIT",
                 ];
-            }
-            if (target === "freebsd") {
-                return [
-                    "pop rcx",
-                    "call emit",
-                ]
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -2140,9 +1756,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     return undefined;
                 }
                 return [];
-            }
-            if (target === "freebsd") {
-                return []
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -2220,15 +1833,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "JSR PUSH16",
                 ];
             }
-            if (target === "freebsd") {
-                return [
-                    "pop rax",
-                    "pop rbx",
-                    "add rax, rbx",
-                    ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
-                    "push rax",
-                ]
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -2261,15 +1865,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 }
                 return ["JSR SUB16"];
             }
-            if (target === "freebsd") {
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    "sub rax, rbx",
-                    ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
-                    "push rax"
-                ];
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -2281,15 +1876,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
         emit: (token, target) => {
             if (is6502Target(target)) {
                 return getReturnTypeOfAWord(token) === "long" ? ["JSR MUL32"] : ["JSR MUL16"];
-            }
-            if (target === "freebsd") {
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    "mul rbx",
-                    ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
-                    "push rax"
-                ];
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -2368,25 +1954,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     : ["JSR DIV16"];
             }
 
-            if (target === "freebsd") {
-                // Unsigned division; by zero the quotient
-                // is all ones (255 after the byte mask),
-                // matching the C64 routine.
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    "test rbx, rbx",
-                    "jnz .div@",
-                    "mov rax, -1",
-                    "jmp .end@",
-                    ".div@:",
-                    "xor rdx, rdx",
-                    "div rbx",
-                    ".end@:",
-                    ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
-                    "push rax"
-                ]
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -2398,22 +1965,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
         emit: (token, target) => {
             if (is6502Target(target)) {
                 return getReturnTypeOfAWord(token) === "long" ? ["JSR MOD32"] : ["JSR MOD16"];
-            }
-            if (target === "freebsd") {
-                // Unsigned modulo; by zero the remainder
-                // is the dividend, matching the C64.
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    "test rbx, rbx",
-                    "jz .end@",
-                    "xor rdx, rdx",
-                    "div rbx",
-                    "mov rax, rdx", // modulo in rdx
-                    ".end@:",
-                    ...freeBsdMaskAsm(getReturnTypeOfAWord(token)),
-                    "push rax",
-                ];
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -2489,22 +2040,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     exit();
                 }
             }
-            if (target === "freebsd") {
-                if (valueType === "number" || valueType === "byte" || valueType === "bool" || valueType === "long") {
-                    return [
-                        "pop rax",
-                        "xor rax, 0xFFFFFFFFFFFFFFFF",
-                        "inc rax",
-                        "inc rax",
-                        // ! is 1 - x at the operand width
-                        ...freeBsdMaskAsm(valueType),
-                        "push rax"
-                    ]
-                } else {
-                    logError(token.loc, `'not' operator is not implemented for ${humanReadableType(valueType)}`);
-                    exit();
-                }
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -2531,14 +2066,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                         : outType === "number"
                             ? ["LDA STACKBASE + 2,X", "EOR #$FF", "STA STACKBASE + 2,X"]
                             : ["LDA #0", "STA STACKBASE + 2,X"]),
-                ];
-            }
-            if (target === "freebsd") {
-                return [
-                    "pop rax",
-                    "not rax",
-                    ...freeBsdMaskAsm(outType),
-                    "push rax",
                 ];
             }
             console.log(`target system '${target}' unknown`);
@@ -2605,19 +2132,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
 
                     "JSR PUSH16",
 
-                ];
-            }
-            if (target === "freebsd") {
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    "cmp rax, rbx",
-                    "jb .less@",
-                    "push 0",
-                    "jmp .end@",
-                    ".less@:",
-                    "push 1",
-                    ".end@:",
                 ];
             }
             console.log(`target system '${target}' unknown`);
@@ -2688,19 +2202,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
 
                 ];
             }
-            if (target === "freebsd") {
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    "cmp rax, rbx",
-                    "jbe .less_or_eq@",
-                    "push 0",
-                    "jmp .end@",
-                    ".less_or_eq@:",
-                    "push 1",
-                    ".end@:",
-                ];
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -2713,9 +2214,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
             if (is6502Target(target)) {
                 if (n === 0 && token.childs[0].type === "literal"
                     && !numericOperandTypes(token).includes("long")) return undefined
-                return [];
-            }
-            if (target === "freebsd") {
                 return [];
             }
             console.log(`target system '${target}' unknown`);
@@ -2822,19 +2320,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     ]
                 }
             }
-            if (target === "freebsd") {
-                return [
-                    "pop rax",
-                    "pop rbx",
-                    "cmp rax, rbx",
-                    "jne .not_equal@",
-                    "push 1",
-                    "jmp .end@",
-                    ".not_equal@:",
-                    "push 0",
-                    ".end@:",
-                ]
-            }
             console.log(`target system '${target}' unknown`);
             exit();
 
@@ -2873,19 +2358,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "STX SP16",
                 ]
             };
-            if (target === "freebsd") {
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    "cmp rax, rbx",
-                    "ja .greater@",
-                    "push 0",
-                    "jmp .end@",
-                    ".greater@:",
-                    "push 1",
-                    ".end@:",
-                ];
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -2941,19 +2413,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "STX SP16",
                 ]
             };
-            if (target === "freebsd") {
-                return [
-                    "pop rbx",
-                    "pop rax",
-                    "cmp rax, rbx",
-                    "jae .greater_or_equal@",
-                    "push 0",
-                    "jmp .end@",
-                    ".greater_or_equal@:",
-                    "push 1",
-                    ".end@:",
-                ];
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -2973,14 +2432,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 "JMP end@",
                 "eval_right@:",
             ];
-            if (target === "freebsd") return [
-                "pop rax",
-                "cmp rax, 0",
-                "jne eval_right@",
-                "push 0",
-                "jmp end@",
-                "eval_right@:",
-            ];
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -2998,17 +2449,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 "LDA #00",
                 "STA STACKACCESS + 1",
                 "JSR PUSH16",
-                "end@:",
-            ];
-            if (target === "freebsd") return [
-                "pop rax",
-                "cmp rax, 0",
-                "je zero@",
-                "push 1",
-                "jmp result@",
-                "zero@:",
-                "push 0",
-                "result@:",
                 "end@:",
             ];
             console.log(`target system '${target}' unknown`);
@@ -3030,14 +2470,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 "JMP end@",
                 "eval_right@:",
             ];
-            if (target === "freebsd") return [
-                "pop rax",
-                "cmp rax, 0",
-                "je eval_right@",
-                "push 1",
-                "jmp end@",
-                "eval_right@:",
-            ];
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -3057,17 +2489,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 "JSR PUSH16",
                 "end@:",
             ];
-            if (target === "freebsd") return [
-                "pop rax",
-                "cmp rax, 0",
-                "je zero@",
-                "push 1",
-                "jmp result@",
-                "zero@:",
-                "push 0",
-                "result@:",
-                "end@:",
-            ];
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -3083,16 +2504,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     // "LDA STACKACCESS + 1",
                     // "BNE trueblock@",
                     "JMP endblock@ ; if all zero",
-                    "trueblock@:",
-                ];
-                return [];
-            }
-            if (target === "freebsd") {
-                if (n === 1) return [
-                    "pop rax",
-                    "cmp rax, 0",
-                    "jne trueblock@",
-                    "jmp endblock@",
                     "trueblock@:",
                 ];
                 return [];
@@ -3124,23 +2535,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 // prelude for else branch
                 return [
                     "JMP endblock@",
-                    "elseblock@:"
-                ];
-            }
-            if (target === "freebsd") {
-                if (n === 0) return [];
-
-                // prelude for true branch
-                if (n === 1) return [
-                    "pop rax",
-                    "cmp rax, 0",
-                    "jne trueblock@",
-                    "jmp elseblock@",
-                    "trueblock@:"
-                ]
-                // prelude for else branch
-                return [
-                    "jmp endblock@",
                     "elseblock@:"
                 ];
             }
@@ -3186,14 +2580,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "CLC",
                     `ADC #${sizeToRelease}`,
                     "STA CTX_SP16",
-                ];
-            }
-            if (target === "freebsd") {
-                return [
-                    `; release ${sizeToRelease} on the stack`,
-                    "mov rax, [ctx_stack_rsp]",
-                    `add rax, ${sizeToRelease}`,
-                    "mov [ctx_stack_rsp], rax",
                 ];
             }
             console.log(`target system '${target}' unknown`);
@@ -3256,13 +2642,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "STA CTX_SP16"
                 ]);
                 return ret;
-            }
-            if (target === "freebsd") {
-                return [
-                    "mov rax, [ctx_stack_rsp]",
-                    `sub rax, ${sizeToReserve}`,
-                    "mov [ctx_stack_rsp], rax",
-                ];
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -3329,18 +2708,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     `${asmFunctionName}:`,
                 ].concat(asmReserveStackSpace);
             }
-            if (target === "freebsd") {
-                return [
-                    `jmp ${asmAfterFunctionName}`,
-                    `${asmFunctionName}:`,
-                    `mov [ret_stack_rsp], rsp`,
-                    "mov rsp, rax", // data stack was in rax before the call
-                ].concat((sizeToReserve > 0 ? [
-                    `mov rbx, [ctx_stack_rsp]`,
-                    `sub rbx, ${sizeToReserve}`,
-                    "mov [ctx_stack_rsp], rbx",
-                ] : []));
-            }
             console.log(`target system '${target}' unknown`);
             exit();
 
@@ -3385,20 +2752,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     `LDA #>${asmFunctionName}`,
                     "STA STACKACCESS + 1",
                     "JSR PUSH16",
-                ]);
-            }
-            if (target === "freebsd") {
-
-                return (sizeToRelease > 0 ? [
-                    "mov rax, [ctx_stack_rsp]",
-                    `add rax, ${sizeToRelease}`,
-                    "mov [ctx_stack_rsp], rax",
-                ] : []).concat([
-                    "mov rax, rsp",
-                    "mov rsp, [ret_stack_rsp]",
-                    "ret",
-                    `${asmAfterFunctionName}:`,
-                    `push ${asmFunctionName}`
                 ]);
             }
             console.log(`target system '${target}' unknown`);
@@ -3455,9 +2808,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
 
                     "JSR PUSH16",
                 ];
-            }
-            if (target === "freebsd") {
-                return [];
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -3602,7 +2952,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
             // result handling: the body owns its convention.
             if (varDef.type === "function" && varDef.naked) {
                 if (is6502Target(target)) return [`JSR ${varName}`];
-                if (target === "freebsd") return [`call ${varName}`];
                 console.log(`target system '${target}' unknown`);
                 exit();
             }
@@ -3652,34 +3001,12 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     ];
                 }
             }
-            if (target === "freebsd") {
-                // prelude for the true branch
-                if (n === 0) {
-                    return [
-                        "startloop@:"
-                    ];
-                } else {
-                    return [
-                        "pop rax",
-                        "cmp rax, 0",
-                        "jne trueblock@",
-                        "jmp endblock@",
-                        "trueblock@:",
-                    ];
-                }
-            }
 
         },
         emit: (_token, target) => {
             if (is6502Target(target)) {
                 return [
                     "JMP startloop@",
-                    "endblock@:",
-                ]
-            }
-            if (target === "freebsd") {
-                return [
-                    "jmp startloop@",
                     "endblock@:",
                 ]
             }
@@ -3752,13 +3079,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "STA STACKBASE + 2,X",
                 ];
             }
-            if (target === "freebsd") {
-                return [
-                    "pop rax",
-                    "and rax, 0xff",
-                    "push rax",
-                ];
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -3766,10 +3086,8 @@ export const emitters6502: Record<TokenType, Emitter> = {
     "cast_number": {
         emit: (token, target) => {
             // Byte/Bool already travel zero-extended in
-            // their cell/qword. A Long drops its hi cell
-            // on the C64 (truncation to 16 bit); on
-            // FreeBSD the qword invariant makes it the
-            // identity at 64-bit Number width.
+            // their cell. A Long drops its hi cell
+            // (truncation to 16 bit).
             if (is6502Target(target) && getReturnTypeOfAWord(token.childs[0]) === "long") {
                 return [
                     "LDX SP16",
@@ -3811,22 +3129,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     ]
                 }
             }
-            if (target === "freebsd") {
-                if (valueType === "long") {
-                    logError(token.loc, `'${token.txt}' of a Long is not implemented on FreeBSD yet`);
-                    exit();
-                }
-                if (valueType === "addr" || valueType === "number" || valueType === "byte") {
-                    return [
-                        "JSR num2str",
-                    ]
-                }
-                if (valueType === "bool") {
-                    return [
-                        "JSR bool2str",
-                    ]
-                }
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -3854,22 +3156,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 if (valueType === "bool") {
                     return [
                         "JSR BOOL2STR",
-                    ]
-                }
-            }
-            if (target === "freebsd") {
-                if (valueType === "long") {
-                    logError(token.loc, `'${token.txt}' of a Long is not implemented on FreeBSD yet`);
-                    exit();
-                }
-                if (valueType === "addr" || valueType === "number" || valueType === "byte") {
-                    return [
-                        "JSR num2str",
-                    ]
-                }
-                if (valueType === "bool") {
-                    return [
-                        "JSR bool2str",
                     ]
                 }
             }
@@ -3901,15 +3187,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "STX SP16",
                 ];
             }
-            if (target === "freebsd" && getReturnTypeOfAWord(token.childs[0]) === "long") {
-                return [
-                    "pop rax",
-                    "test rax, rax",
-                    "setne al",
-                    "movzx rax, al",
-                    "push rax",
-                ];
-            }
             return [];
         },
     },
@@ -3918,11 +3195,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
             const type = getReturnTypeOfAWord(token.childs[0]);
             if (type === "long") return [];
             if (is6502Target(target)) return widenCellToLongAsm();
-            if (target === "freebsd") {
-                // Truncate a 64-bit Number modulo 2^32;
-                // Byte/Bool are already zero-extended.
-                return ["pop rax", "mov eax, eax", "push rax"];
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -4071,26 +3343,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "STA HEAPTOP + 1",
                 ];
             }
-            if (target === "freebsd") {
-                return [
-                    "pop r8", // add2
-                    "pop r9", // len2
-                    "pop r10", // add1
-                    "pop r11", // len1
-                    "mov rax, r9",
-                    "add rax, r11",
-                    "call allocate",
-                    "mov rsi, r10",
-                    "mov rdi, rbx",
-                    "mov rcx, r11",
-                    "rep movsb",
-                    "mov rsi, r8",
-                    "mov rcx, r9",
-                    "rep movsb",
-                    "push rax",
-                    "push rbx",
-                ];
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -4099,9 +3351,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
         emit: (_token, target) => {
             if (is6502Target(target)) {
                 return ["JSR POP16"];
-            }
-            if (target === "freebsd") {
-                return ["pop rax"];
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -4200,6 +3449,17 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "ERR",
                     "ENDIF",
                     "HEAPSTART:",
+                ] : target === "vic20" ? [
+                    "HEAPSTART:",
+                    // The static layout must end below the
+                    // reserved slot/stack block of the chosen
+                    // RAM expansion layout (docs/vic20-plan.md);
+                    // past it lie the slots, the data stack,
+                    // the charset area and the screen.
+                    `IF HEAPSTART > $${vic20Layout().slotBase.toString(16).toUpperCase()}`,
+                    `ECHO "Cazzillo VIC-20 ${vic20Layout().ram}: static layout exceeds the layout area below $${vic20Layout().slotBase.toString(16).toUpperCase()}; reduce code/static data or choose a larger --vic20-ram layout"`,
+                    "ERR",
+                    "ENDIF",
                 ] : [
                     "HEAPSTART:",
                     // The static layout (code, runtime,
@@ -4260,381 +3520,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     .concat(printDescriptorAsm())
                     .concat(bss).concat(vectors);
             }
-            if (target === "freebsd") {
-                const lib = [
-                    "mov rax, 1",
-                    "mov rdi, 0",
-                    "syscall",
-
-                    "print_uint:",
-                    "; division in 64bit save the quotient into rax and the reminder in rdx",
-                    "xor rcx, rcx",
-                    "mov r8, 10",
-                    ".loop:",
-                    "xor rdx, rdx; clearing the register that is going to be used as holder for the reminder",
-                    "div r8",
-                    "add dl, 0x30; make the reminder printable in ascii conversion 0x30 is '0'",
-                    "dec rsp; reduce one byte from the address placed in rsp(freeing one byte of memory)",
-                    "mov[rsp], dl; pour one byte into the address pointed",
-                    "inc rcx",
-                    "test rax, rax",
-                    "jnz .loop",
-                    ".print_chars_on_stack:",
-                    "xor rax, rax",
-                    "mov rsi, rsp;",
-                    "mov rdx, rcx",
-                    "push rcx",
-                    "mov rax, 4",
-                    "mov rdi, 1",
-                    "syscall; rsi e rdx are respectively buffer starting point and length in byte",
-                    "; the syscall is going to look at what is in memory at the address loaded in rsi(BE CAREFULL) and not at the content of rdi",
-                    "pop rcx",
-                    "add rsp, rcx; when printed we can free the stack",
-                    "ret",
-
-                    "print_lf:",
-                    "mov rcx, 10",
-                    "call emit",
-                    "ret",
-
-                    "emit:", // emit ascii char in rcx
-                    "push rdx",
-                    "push rax",
-                    "push rdi",
-                    "push rsi",
-                    "push rcx",
-                    "mov rsi, rsp",
-                    "mov rdx, 1",
-                    "mov rax, 4",
-                    "mov rdi, 1",
-                    "syscall",
-                    "pop rcx",
-                    "pop rsi",
-                    "pop rdi",
-                    "pop rax",
-                    "pop rdx",
-                    "ret",
-
-                    "allocate:",          // rax: number of bytes to allocate
-                    "mov rbx, [mem_top]", // return the starting address in rbx
-                    "add [mem_top], rax",
-                    "ret",
-                ];
-                // Recursive print interpreter, emitted
-                // only when a composite print registered
-                // a descriptor. print_value is the entry
-                // the print site calls with the value on
-                // the stack (record address, or length
-                // below address for an array pair), rdi
-                // descriptor, rsi mode, rdx indent; it
-                // pops the value into rcx/r8 and tail
-                // jumps to print_value_rec, which is the
-                // recursive core with that register
-                // convention. Descriptor layout matches
-                // printDescriptorFor: kind byte, array
-                // elemSize/flags bytes then dq elemDesc
-                // at +3, struct dq count at +1 then
-                // 32-byte field entries at +9 (label,
-                // labelLen, offset, fieldDesc).
-                const printValueAsm = S.printDescriptors.length === 0 ? [] : [
-                    "print_value:",
-                    "pop r11",
-                    "cmp byte [rdi], 5",
-                    "jne .single",
-                    "pop rcx",
-                    "pop r8",
-                    "jmp .go",
-                    ".single:",
-                    "pop rcx",
-                    "xor r8, r8",
-                    ".go:",
-                    "push r11",
-                    "jmp print_value_rec",
-                    "print_value_rec:",
-                    "push rbx",
-                    "push r12",
-                    "push r13",
-                    "push r14",
-                    "push r15",
-                    "sub rsp, 48",
-                    "mov rbx, rdi",
-                    "mov r12, rsi",
-                    "mov r13, rdx",
-                    "mov r14, rcx",
-                    "mov r15, r8",
-                    "movzx rax, byte [rbx]",
-                    "cmp rax, 5",
-                    "je .array",
-                    "cmp rax, 6",
-                    "je .struct",
-                    "cmp rax, 1",
-                    "je .bool",
-                    "cmp rax, 4",
-                    "je .string",
-                    "cmp rax, 8",
-                    "je .string",
-                    "mov rax, r14",
-                    "call print_uint",
-                    "jmp .ret",
-                    ".bool:",
-                    "mov rcx, 'N'",
-                    "cmp r14, 0",
-                    "je .bool_emit",
-                    "mov rcx, 'Y'",
-                    ".bool_emit:",
-                    "call emit",
-                    "jmp .ret",
-                    ".string:",
-                    "mov rsi, r14",
-                    "mov rdx, r15",
-                    "mov rax, 4",
-                    "mov rdi, 1",
-                    "syscall",
-                    "jmp .ret",
-                    ".array:",
-                    "mov qword [rsp], 0",
-                    "mov qword [rsp+8], 1",
-                    "mov qword [rsp+16], 0",
-                    "cmp r12, 2",
-                    "jb .array_open",
-                    "test byte [rbx+2], 1",
-                    "jz .array_open",
-                    "mov qword [rsp+16], 1",
-                    "jmp .array_loop",
-                    ".array_open:",
-                    "mov rcx, '['",
-                    "call emit",
-                    ".array_loop:",
-                    "mov rax, [rsp]",
-                    "cmp rax, r15",
-                    "jae .array_done",
-                    "cmp qword [rsp+8], 0",
-                    "jne .array_no_sep",
-                    "cmp qword [rsp+16], 0",
-                    "je .array_space",
-                    "mov rcx, 10",
-                    "call emit",
-                    "test byte [rbx+2], 2",
-                    "jz .array_no_sep",
-                    "mov rcx, 10",
-                    "call emit",
-                    "jmp .array_no_sep",
-                    ".array_space:",
-                    "mov rcx, ' '",
-                    "call emit",
-                    ".array_no_sep:",
-                    "mov qword [rsp+8], 0",
-                    "movzx rax, byte [rbx+1]",
-                    "imul rax, [rsp]",
-                    "add rax, r14",
-                    "mov rdi, [rbx+3]",
-                    "call .load_slot",
-                    "mov rsi, r12",
-                    "mov rdx, r13",
-                    "call print_value_rec",
-                    "inc qword [rsp]",
-                    "jmp .array_loop",
-                    ".array_done:",
-                    "cmp qword [rsp+16], 0",
-                    "jne .ret",
-                    "mov rcx, ']'",
-                    "call emit",
-                    "jmp .ret",
-                    ".struct:",
-                    "mov qword [rsp], 0",
-                    "mov qword [rsp+8], 1",
-                    "mov qword [rsp+16], 0",
-                    "cmp r12, 2",
-                    "jb .struct_open",
-                    "mov qword [rsp+16], 1",
-                    "jmp .struct_loop",
-                    ".struct_open:",
-                    "mov rcx, '['",
-                    "call emit",
-                    ".struct_loop:",
-                    "mov rax, [rsp]",
-                    "cmp rax, [rbx+1]",
-                    "jae .struct_done",
-                    "cmp qword [rsp+8], 0",
-                    "jne .struct_no_sep",
-                    "cmp qword [rsp+16], 0",
-                    "je .struct_space",
-                    "mov rcx, 10",
-                    "call emit",
-                    "jmp .struct_no_sep",
-                    ".struct_space:",
-                    "mov rcx, ' '",
-                    "call emit",
-                    ".struct_no_sep:",
-                    "mov qword [rsp+8], 0",
-                    "mov rax, [rsp]",
-                    "shl rax, 5",
-                    "lea rax, [rbx+rax+9]",
-                    "mov [rsp+24], rax",
-                    "mov rax, [rax+24]",
-                    "mov [rsp+32], rax",
-                    "mov qword [rsp+40], 0",
-                    "movzx rax, byte [rax]",
-                    "cmp rax, 6",
-                    "je .struct_composite",
-                    "cmp rax, 5",
-                    "jne .struct_format",
-                    "mov rax, [rsp+32]",
-                    "test byte [rax+2], 1",
-                    "jz .struct_format",
-                    ".struct_composite:",
-                    "mov qword [rsp+40], 1",
-                    ".struct_format:",
-                    "cmp qword [rsp+16], 0",
-                    "je .struct_compact",
-                    "cmp qword [rsp+40], 0",
-                    "jne .struct_vert_composite",
-                    "call .emit_indent",
-                    "test r12, 1",
-                    "jnz .struct_value",
-                    "call .print_label",
-                    "mov rcx, ':'",
-                    "call emit",
-                    "mov rcx, ' '",
-                    "call emit",
-                    "jmp .struct_value",
-                    ".struct_vert_composite:",
-                    "test r12, 1",
-                    "jnz .struct_value",
-                    "call .emit_indent",
-                    "call .print_label",
-                    "mov rcx, ':'",
-                    "call emit",
-                    "mov rcx, 10",
-                    "call emit",
-                    "jmp .struct_value",
-                    ".struct_compact:",
-                    "test r12, 1",
-                    "jnz .struct_value",
-                    "call .print_label",
-                    "mov rcx, ' '",
-                    "call emit",
-                    ".struct_value:",
-                    "mov rax, [rsp+24]",
-                    "mov rax, [rax+16]",
-                    "add rax, r14",
-                    "mov rdi, [rsp+32]",
-                    "call .load_slot",
-                    "mov rsi, r12",
-                    "mov rdx, r13",
-                    "cmp qword [rsp+16], 0",
-                    "je .struct_recurse",
-                    "inc rdx",
-                    ".struct_recurse:",
-                    "call print_value_rec",
-                    "inc qword [rsp]",
-                    "jmp .struct_loop",
-                    ".struct_done:",
-                    "cmp qword [rsp+16], 0",
-                    "jne .ret",
-                    "mov rcx, ']'",
-                    "call emit",
-                    ".ret:",
-                    "add rsp, 48",
-                    "pop r15",
-                    "pop r14",
-                    "pop r13",
-                    "pop r12",
-                    "pop rbx",
-                    "ret",
-                    ".emit_indent:",
-                    "mov rax, r13",
-                    "test rax, rax",
-                    "jz .indent_done",
-                    ".indent_loop:",
-                    "mov rcx, ' '",
-                    "call emit",
-                    "mov rcx, ' '",
-                    "call emit",
-                    "dec rax",
-                    "jnz .indent_loop",
-                    ".indent_done:",
-                    "ret",
-                    ".print_label:",
-                    "mov rax, [rsp+32]",
-                    "mov rsi, [rax]",
-                    "mov rdx, [rax+8]",
-                    "mov rax, 4",
-                    "mov rdi, 1",
-                    "syscall",
-                    "ret",
-                    ".load_slot:",
-                    "movzx r9, byte [rdi]",
-                    "cmp r9, 1",
-                    "jbe .load_byte",
-                    "cmp r9, 4",
-                    "je .load_pair",
-                    "cmp r9, 5",
-                    "je .load_pair",
-                    "cmp r9, 8",
-                    "je .load_pair",
-                    "mov rcx, [rax]",
-                    "xor r8, r8",
-                    "ret",
-                    ".load_byte:",
-                    "movzx rcx, byte [rax]",
-                    "xor r8, r8",
-                    "ret",
-                    ".load_pair:",
-                    "mov rcx, [rax]",
-                    "mov r8, [rax+8]",
-                    "ret",
-                ];
-                const literalStrings = ["section .data"]
-                    .concat(
-                        S.stringTable.map((str, index) => {
-                            const bytes = [];
-                            for (let i = 0; i < str.length; i++) {
-                                bytes.push(String(str[i].charCodeAt(0) & 255));
-                            }
-                            const strBytes = bytes.join(",");
-                            return `str${index} db ${strBytes}`;
-                        })
-                    );
-                // hello	db	'Hello, World!', 0Ah
-                // Print descriptors for composite types
-                // actually printed; empty when none are.
-                literalStrings.push(...romArrayTablesAsm(target));
-                literalStrings.push(...printDescriptorAsm());
-
-                const vars = ["section .bss"];
-                if (token.context !== undefined) {
-                    for (let i = 0; i < Object.entries(token.context.varsDefinition).length; i++) {
-                        const [name, varDef] = Object.entries(token.context.varsDefinition)[i];
-                        if (isDefinitionAlias(token.context, name)) continue;
-                        if (varDef.simOnly) continue;
-                        if (varDef.type === "function") {
-                            if (varDef.naked) continue;
-                            const size = sizeOfValueType(token.context, "addr", target);
-                            for (let i = 0; i < varDef.signatures.length; i++) {
-                                const variableName = getAsmVarName(varDef.signatures[i].token);
-                                vars.push(`${variableName}: resb ${size}`);
-                            }
-                        } else if (varDef.type === "value") {
-                            const variableName = getAsmVarName(varDef.token);
-                            const size = sizeOfValueType(token.context, varDef.out, target);
-                            vars.push(`${variableName}: resb ${size}`);
-                        }
-                    }
-                }
-
-                vars.push("mem_top: resb 8");
-                vars.push("ctx_stack_rsp: resb 8");
-                vars.push("ret_stack_rsp: resb 8");
-                vars.push(`ret_stack: resb ${CTX_STACK_CAPACITY}`);
-                vars.push("ctx_stack_end:");
-                vars.push(`ctx_stack: resb ${RET_STACK_CAPACITY}`);
-                vars.push("ret_stack_end:");
-                vars.push(`mem: resb ${MEM_CAPACITY}`);
-                return lib.concat(printValueAsm)
-                    .concat(nakedBodiesAsm(token, target))
-                    .concat(literalStrings).concat(vars);
-            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -4667,6 +3552,56 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 "LDA #0",
                 "STA HEAPTOP+1",
             ];
+            if (target === "vic20") {
+                const layout = vic20Layout();
+                const hex = (n: number) => "$" + n.toString(16).toUpperCase().padStart(4, "0");
+                // BASIC stub: 10 SYS <entry>, entry right
+                // after the stub at the layout origin.
+                const entryDigits = String(layout.origin + 13).length;
+                const entry = layout.origin + 9 + entryDigits;
+                const digits = String(entry).split("").map(d => (0x30 + Number(d)).toString(16).toUpperCase().padStart(2, "0"));
+                const link = layout.origin + 7 + entryDigits;
+                const stub = [
+                    link & 0xff, link >> 8, 0x0a, 0x00, 0x9e, 0x20,
+                    ...digits.map(d => parseInt(d, 16)), 0x00, 0x00, 0x00,
+                ].map(b => b.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+                return [
+                    `processor 6502 ; VIC-20 ${layout.ram} layout`,
+                    ...zpEquDefinitions(),
+                    "SEG CODE",
+                    `ORG ${hex(layout.origin)} ; BASIC STARTS HERE (${layout.ram})`,
+                    `HEX ${stub}`,
+                    `ORG ${hex(entry)} ; MY PROGRAM STARTS HERE`,
+                    "; VIC-I: 22x23 screen at the layout base,",
+                    "; charset ROM, white background/cyan border.",
+                    `LDA #$${layout.vicColsReg.toString(16).toUpperCase()}`,
+                    "STA $9002",
+                    "LDA #$AE",
+                    "STA $9003",
+                    `LDA #$${layout.vicScreenReg.toString(16).toUpperCase()}`,
+                    "STA $9005",
+                    "LDA #$1B",
+                    "STA $900F",
+                    "; KERNAL screen-page cell, read back by",
+                    "; lib/vic20.cazz screen_start/color_ram",
+                    `LDA #$${(layout.screen >> 8).toString(16).toUpperCase()}`,
+                    "STA 648",
+                    "LDA #0",
+                    "STA $900A",
+                    "STA $900B",
+                    "STA $900C",
+                    "STA $900D",
+                    "STA $900E",
+                    "; INIT HEAP",
+                    "LDA #<HEAPSTART",
+                    "STA HEAPTOP",
+                    "LDA #>HEAPSTART",
+                    "STA HEAPTOP+1",
+                    "JSR INITSTACK",
+                    "JSR CTX_INITSTACK",
+                    "JSR CLS",
+                ];
+            }
             if (is6502Target(target)) return [
                 "processor 6502 ; TEH BEAST",
                 ...zpEquDefinitions(),
@@ -4700,19 +3635,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 "JSR INITSTACK",
                 "JSR CTX_INITSTACK",
                 "JSR CLS",
-            ];
-            if (target === "freebsd") return [
-                "BITS 64",
-                "section .text",
-                "global	_start",
-                "_start:",
-                // init ret_stack_rsp and ctx_stack_rsp
-                "mov rax, ret_stack_end",
-                "mov [ret_stack_rsp], rax",
-                "mov rax, ctx_stack_end",
-                "mov [ctx_stack_rsp], rax",
-                "mov rax, mem",
-                "mov [mem_top], rax",
             ];
             console.log(`target system '${target}' unknown`);
             exit();
@@ -4788,37 +3710,17 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     "STA STACKBASE + 2,X",
                 ].concat(getAsmForGetWordPointedByTOS(type.internalType, 0, target));
             }
-            if (target === "freebsd") {
-                return [
-                    "pop rax",
-                    `add rax, ${offset}`,
-                    "push rax",
-                ].concat(getAsmForGetWordPointedByTOS(type.internalType, 0, target));
-            }
             console.log(`target system '${target}' unknown`);
             exit();
 
         },
     },
     "set_arrow": {
-        childPrelude: (token, n, target) => {
-            if (n === 0) {
-                // A plain struct variable is loaded by
-                // generateAsm itself, after the value. Any
-                // other struct expression ([bag -> inner],
-                // [pts at i], a call) is evaluated here on
-                // FreeBSD, where the store expects the
-                // address below the value; on the C64 it is
-                // evaluated in generateAsm, on top of it.
-                const structChild = token.childs[0];
-                const varDef = structChild.type === "word" && structChild.childs.length === 0
-                    ? getWordDefinition(structChild.context, structChild.txt)
-                    : undefined;
-                if (target === "freebsd" && varDef?.type !== "value") return [];
-                return undefined;
-            }
-            if (n === 1) return undefined; //set word
+        childPrelude: (_token, n, _target) => {
+            // The struct expression is evaluated in
+            // generateAsm, on top of the value.
             if (n === 2) return [];
+            return undefined;
         },
         emit: (token, target) => {
             const structChild = token.childs[0];
@@ -4870,14 +3772,12 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 // Struct expression, not a plain variable:
                 // [bag -> inner] -> x:, [pts at i] -> x:, a
                 // call returning a struct. The value is
-                // already on the stack; on the C64 evaluate
-                // the expression now so its record address
+                // already on the stack; evaluate the
+                // expression now so its record address
                 // lands on top of the value, the order the
-                // pointed store pops. On FreeBSD the prelude
-                // already evaluated it below the value.
-                const evaluateStruct = is6502Target(target)
-                    ? compileNode(S.vocabulary, structChild, target)
-                    : [];
+                // pointed store pops.
+                const evaluateStruct =
+                    compileNode(S.vocabulary, structChild, target);
                 return evaluateStruct.concat(
                     getAsmForSetWordPointedByTOS(type.internalType, offset, "NO", target));
             }
@@ -5142,16 +4042,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                         "STA HEAPTOP + 1", // the array address is on the stack
                     ];
                 }
-                if (target === "freebsd") {
-                    return [
-                        // size is on the stack
-                        "pop rax", // the size
-                        "push rax", // the len will be returned
-                        `imul rax, ${structSize}`,
-                        "call allocate",
-                        "push rbx", // the array address is on the stack
-                    ];
-                }
                 console.log(`target system '${target}' unknown`);
                 exit();
             } else {
@@ -5184,14 +4074,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     `LDA #>${table.label}`,
                     "STA STACKACCESS + 1",
                     "JSR PUSH16",
-                ];
-            }
-            if (target === "freebsd") {
-                return [
-                    `; rom-array ${table.label}: push length, then table address`,
-                    `push ${table.bytes.length}`,
-                    `mov rax, ${table.label}`,
-                    "push rax",
                 ];
             }
             console.log(`target system '${target}' unknown`);
@@ -5233,18 +4115,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                         "INX",
                         "INX",
                         "STX SP16"                  // empty the stack
-                    ];
-                }
-                if (target === "freebsd") {
-                    return [
-                        // len, address, index on the stack
-                        "pop rcx", // index
-                        "pop rax", // address
-                        "pop rbx", // len
-
-                        `imul rcx, ${sizeOfElement}`, // index * sizeof(el)
-                        "add rax, rcx",               // address + index * sizeof(el)
-                        "push rax",                   // push on the stack
                     ];
                 }
                 console.log(`target system '${target}' unknown`);
@@ -5291,18 +4161,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     ].concat(getAsmForGetWordPointedByTOS(childType[1], 0, target));
                 }
 
-                if (target === "freebsd") {
-                    return [
-                        // len, address and index on the stack
-                        "pop rbx", // index
-                        "pop rax", // address
-                        "pop rcx", // len
-                        `imul rbx, ${sizeOfElement}`,
-                        "add rax, rbx",
-                        "push rax",
-                        `; now get the ${humanReadableType(childType[1])} pointed by the tos`
-                    ].concat(getAsmForGetWordPointedByTOS(childType[1], 0, target));
-                }
 
                 console.log(`target system '${target}' unknown`);
                 exit();
@@ -5335,20 +4193,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                         "INC STACKACCESS+1",
                         "AT_STRING_NO_CARRY_@:",
                     ];
-                }
-                if (target === "freebsd") {
-                    return [
-                        "pop rbx", // index
-                        "pop rax", // address
-                        "pop rcx", // len
-                        `add rax, rbx`,
-                        "mov rcx, [rax]",
-                        "mov rax, 1",
-                        "push rax",             // push len = 1
-                        "call allocate",
-                        "push rbx",             // push address
-                        "mov [rbx], rcx",       // save the char
-                    ]
                 }
                 console.log(`target system '${target}' unknown`);
                 exit();
@@ -5393,16 +4237,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 return asmReleaseSpace.concat([
                     `RTS`,
                 ]);
-            }
-            if (target === "freebsd") {
-                return [
-                    "mov rax, [ctx_stack_rsp]",
-                    `add rax, ${sizeToRelease}`,
-                    "mov [ctx_stack_rsp], rax",
-                    "mov rax, rsp",
-                    "mov rsp, [ret_stack_rsp]",
-                    "ret",
-                ]
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -5596,10 +4430,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
 
                         }
                     }
-                } else if (target === "freebsd") {
-                    const asmGetAddr = getAsmAddressOfWord(token, varDef, varName, target);
-                    logError(token.loc, `'${token.txt}' asm in freebsd tbd`);
-                    exit();
                 } else {
                     console.log(`target system '${target}' unknown`);
                     exit();
@@ -5624,8 +4454,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
             ];
             if (is6502Target(target)) {
                 ret.push("error_halt@:", "JMP error_halt@");
-            } else if (target === "freebsd") {
-                ret.push("mov rax, 1", "mov rdi, 1", "syscall");
             } else {
                 console.log(`target system '${target}' unknown`);
                 exit();
@@ -5687,7 +4515,7 @@ export const emitters6502: Record<TokenType, Emitter> = {
 };
 
 // Labels called from a block of generated asm: JSR/JMP name
-// (call name on FreeBSD), comment part after ';' excluded, so
+// (call name on x86), comment part after ';' excluded, so
 // a mention in a comment roots nothing. A bare name is not a
 // call and counts for nothing.
 export function scanCalledLabels(asm: Assembly): Set<string> {
@@ -5702,8 +4530,7 @@ export function scanCalledLabels(asm: Assembly): Set<string> {
 }
 
 // Bodies of the live naked definitions, emitted once with
-// the runtime after END_PRG (C64) or at the end of .text
-// (FreeBSD), in definition order. Liveness is one rule for
+// the runtime after END_PRG, in definition order. Liveness is one rule for
 // runtime and user naked definitions alike: a body is
 // emitted exactly when the generated code (prelude/init plus
 // user code, scanned by compile() into nakedCodegenRoots)
@@ -5733,6 +4560,11 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
     // Reachability closure from the generated-code roots.
     // Roots undefined means a caller outside compile(prog):
     // emit every body rather than risk a dangling JSR.
+    const vic20Aliases: Record<string, string> = target === "vic20"
+        ? { CLS: "CLS_VIC20", EMIT: "EMIT_VIC20", SCROLL_UP: "SCROLL_UP_VIC20" }
+        : {};
+    const aliasLabel = (name: string) =>
+        Object.entries(vic20Aliases).find(([, body]) => body === name)?.[0] ?? name;
     const live = new Set<string>();
     if (S.nakedCodegenRoots === undefined) {
         for (const { child } of definitions) live.add(child.txt);
@@ -5742,6 +4574,8 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
         // (PRINT_STRING_REG, PV_ARRAY_REG: register entries
         // past the classic stack pops) roots that body too.
         const ownerByLabel = new Map<string, string>();
+        // (vic20Aliases above: CLS/EMIT/SCROLL_UP calls root
+        // the *_VIC20 bodies, emitted under the plain labels.)
         for (const { child, lines } of definitions) {
             ownerByLabel.set(child.txt, child.txt);
             for (const line of lines) {
@@ -5752,14 +4586,14 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
             }
         }
         const worklist = [...S.nakedCodegenRoots]
-            .map(name => ownerByLabel.get(name))
+            .map(name => ownerByLabel.get(vic20Aliases[name] ?? name))
             .filter((name): name is string => name !== undefined);
         while (worklist.length > 0) {
             const name = worklist.pop()!;
             if (live.has(name)) continue;
             live.add(name);
             for (const called of scanCalledLabels(byName.get(name)!.lines)) {
-                const owner = ownerByLabel.get(called);
+                const owner = ownerByLabel.get(vic20Aliases[called] ?? called);
                 if (owner !== undefined && !live.has(owner)) worklist.push(owner);
             }
         }
@@ -5803,7 +4637,7 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
             exit();
         }
         ret.push(`; naked function '${child.txt}'`);
-        ret.push(`${child.txt}:`);
+        ret.push(`${aliasLabel(child.txt)}:`);
         ret.push(...lines);
     }
     return ret;
@@ -5888,60 +4722,6 @@ export function compileLiteral(ast: Token, target: Target): Assembly {
         }
         return ret;
 
-    } else if (target === "freebsd") {
-        if (ast.out === "number") {
-            ret.push(`; ${ast.loc.row}:${ast.loc.col} NUMBER ${ast.txt}`);
-            // Exact 64-bit value (negatives are modulo
-            // notation): push only takes a sign-extended
-            // imm32, anything else goes through rax.
-            const num = parseLiteralBigInt(ast.txt) & numberMask();
-            if (num <= 0x7fffffffn) {
-                ret.push(`push ${num}`);
-            } else if (num >= (1n << 64n) - 0x80000000n) {
-                ret.push(`push ${num - (1n << 64n)}`);
-            } else {
-                ret.push(`mov rax, ${num}`);
-                ret.push(`push rax`);
-            }
-        } else if (ast.out === "long") {
-            ret.push(`; ${ast.loc.row}:${ast.loc.col} LONG ${ast.txt} !l`);
-            // Zero-extended qword, value < 2^32: push only
-            // takes a sign-extended imm32, so a high-bit
-            // value goes through rax.
-            const num = getLongFromLiteral(ast.txt);
-            if (num <= 0x7fffffff) {
-                ret.push(`push ${num}`);
-            } else {
-                ret.push(`mov rax, ${num}`);
-                ret.push(`push rax`);
-            }
-        } else if (ast.out === "byte") {
-            ret.push(`; ${ast.loc.row}:${ast.loc.col} BYTE ${ast.txt}`);
-            const LSB = getNumberFromLiteral(ast.txt) & 255;
-            ret.push(`push ${LSB}`);
-        } else if (ast.out === "string" || ast.out?.[0] === "word") {
-            ret.push(`; ${ast.loc.row}:${ast.loc.col} STRING "${ast.txt}"`);
-            // push lenght
-            const stringToPush = ast.txt;
-            ret.push(`push ${ast.txt.length}`);
-            // push address
-            const labelIndex = S.stringTable.length;
-            S.stringTable.push(ast.txt);
-            ret.push(`push str${labelIndex}`);
-        } else if (ast.out === "bool") {
-            ret.push(`; ${ast.loc.row}:${ast.loc.col} BOOL ${ast.txt}`);
-            ret.push(`push ${ast.txt === "true" ? "1" : "0"}`);
-        } else if (ast.out === "addr") {
-            logError(ast.loc, `'Addr' should not be compiled as a value, compiler error`);
-            exit();
-        } else if (ast.out === "void") {
-            logError(ast.loc, `'Void' should not be compiled as a value, compiler error`);
-            exit();
-        } else {
-            logError(ast.loc, `compiling the type '${ast.out}' is not supported yet`);
-            exit();
-        }
-        return ret;
     }
     console.log(`target system unknown ${target}`);
     exit();
@@ -6024,14 +4804,6 @@ export function optimizeAsm(asm: Assembly, target: Target) {
                             asm[i] = "; " + asm[i] + " ; peephole: redundant reload";
                         }
                     }
-                }
-                break;
-            }
-            case "freebsd": {
-                if (instruction[0] === ";") continue;
-                if (instruction === "pop rax" && lastInstruction === "push rax") {
-                    asm[lastInstructionIndex] = "; " + asm[lastInstructionIndex];
-                    asm[i] = "; " + asm[i];
                 }
                 break;
             }

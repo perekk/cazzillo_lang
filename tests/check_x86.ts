@@ -1,12 +1,29 @@
-// Native x86-64 checks (docs/x86-plan.md, stage 1):
+// Native x86-64 checks (docs/x86-plan.md, stages 1-4):
 // compile curated programs for target "linux", assemble
 // with GNU as, link with GNU ld, run the static binary
 // and compare stdout and exit code with the simulator
 // (or with a declared expected output where the 64-bit
 // Number width or the simulator's console encoding makes
 // the outputs differ by design). Refusals are checked
-// too: forms outside stage 1 must fail with a clear
-// "not yet supported on x86" diagnostic naming the stage.
+// too: forms outside the covered set must fail with a
+// clear "not yet supported on x86" diagnostic naming
+// the stage. Stage-3 coverage recorded here: the
+// array/struct/string/foreach examples below run
+// native and match the simulator byte for byte; the
+// full 186-example sweep is recorded in the stage log
+// (157 compile and assemble; 97 match the simulator
+// byte for byte, 27 differ only by 64-bit Number width,
+// printed addresses or console encoding, 31 trap
+// clearly on C64/VCS hardware poke/peek below 64 KiB,
+// one runs where the simulator fails, one is the
+// non-terminating FreeBSD Game of Life; the 29 refusals
+// are pre-existing target-specific forms: 6502
+// naked/inline asm, !var/&var interpolation and unknown
+// words). Stage 4 adds FreeBSD compile-only checks at
+// the end: the variant's asm (brand note, syscall
+// numbers, carry-flag error shim) is assembled and
+// cross-linked here but never executed -- running it is
+// the native test on a FreeBSD machine.
 // Run with the test-environment cache:
 //   . ~/workspace/cazzillo-test-env/setup.sh
 //   deno run --allow-all tests/check_x86.ts
@@ -69,6 +86,7 @@ async function compileAndRun(source: string) {
     return {
         asm,
         stdout: ran.stdout,
+        stderr: ran.stderr,
         code: ran.code,
         size: Deno.statSync(binPath).size,
         binPath,
@@ -122,7 +140,9 @@ async function checkExpected(name: string, source: string, expected: string) {
     }
 }
 
-// Curated examples that are straight-line already.
+// Curated examples: straight-line (01, 05) and the
+// stage-2 set (variables, comparisons, if/either,
+// while, contexts, functions).
 const hello = await checkAgainstSimulator(
     "example 05_string", read("examples/05_string.cazz"));
 
@@ -220,15 +240,227 @@ print 7 % 0
 print [70000 !l] !n
 `, "65536\n18446744073709551615\n18446744073709551615\n7\n70000\n");
 
-// Refusals: outside stage 1, named with their stage.
-// (A bitwise word on constants folds to a literal and
-// prints fine, checked above; on variables it is
-// refused at the variable until stage 3.)
-async function checkRefusal(name: string, source: string, needle: string) {
+
+// Stage-2 curated examples, each compared with the
+// simulator byte for byte.
+for (const example of [
+    "02_vars", "03_compare", "04_if", "06_while",
+    "07_context", "18_func", "19_func2", "20_func3",
+]) {
+    await checkAgainstSimulator(`example ${example}`,
+        read(`examples/${example}.cazz`));
+}
+
+// Variables: globals, block locals with shadowing,
+// string and Byte variables, assignment, inc/dec.
+await checkAgainstSimulator("variables and shadowing", `
+include "lib/core.cazz"
+'x 5
+'s "CAZZ"
+'b 250 !<
+x: x + 1
+inc x
+dec x
+inc b
+print x
+print s
+print b
+s: "ILLO"
+print s
+[
+    'x 99
+    print x
+    x: x + 1
+    print x
+]
+print x
+`);
+
+// Functions: typed parameters, overloads, infix and
+// postfix definitions, early return, void functions,
+// string parameter and return, drop of every scalar.
+await checkAgainstSimulator("functions and overloads", `
+include "lib/core.cazz"
+'f :['v Number 'w Byte v + w]
+print f 41 1 !<
+'ov :['v Number v + 1]
+'ov :['v Byte v + 2 !<]
+print ov 10
+print ov 10 !<
+'neg :[postfix 'n Number 100 - n]
+print [5 neg]
+'dbl :[infix priority 70 'a Number 'b Number a * b]
+print [6 dbl 7]
+'early :['n Number if n < 100 [return n + 1] 999]
+print early 41
+print early 200
+'echo :['msg String msg]
+print echo "CAZZILLO"
+drop 42
+drop 1 !<
+drop true
+drop "x"
+drop 7 !l
+print "done"
+`);
+
+// Parameters past the SysV registers go on the stack:
+// eight Numbers, and a String pair straddling the
+// register/stack boundary (five Numbers, then the pair
+// in r9 and on the stack, then one more Number).
+await checkAgainstSimulator("stack parameters", `
+include "lib/core.cazz"
+'many :['a Number 'b Number 'c Number 'd Number 'e Number 'f2 Number 'g2 Number 'h2 Number a + b + c + d + e + f2 + g2 + h2]
+print many 1 2 3 4 5 6 7 8
+'straddle :['a Number 'b Number 'c Number 'd Number 'e Number 'msg String 'z Number
+    prin msg
+    print a + b + c + d + e + z]
+straddle 1 2 3 4 5 "SUM=" 100
+'add2 :['a Number 'b Number a + b]
+print add2 [add2 10 20] [add2 1 2]
+print many 1 2 3 4 5 6 7 [add2 4 4]
+`);
+
+// Nested functions with lexical capture: reading and
+// assigning the enclosing activation's variables,
+// shadowing, and reentrant activations of the same
+// function (the language has no direct self-reference
+// yet; frames are per-activation regardless).
+await checkAgainstSimulator("capture and reentrancy", `
+include "lib/core.cazz"
+'x 7
+'h :['n Number
+    'inner :['m Number m + n + x]
+    inner 10]
+print h 100
+'counter 0
+'bump :[counter: counter + 1 counter]
+print bump
+print bump
+print counter
+'make :['base Number
+    'add :['v Number base: base + v base]
+    print add 1
+    print add 2]
+make 100
+make 200
+'inc1 :['n Number n + 1]
+print inc1 [inc1 [inc1 10]]
+'mul2 :['a Number 'b Number a * b]
+print mul2 2 [mul2 3 [mul2 4 5]]
+'outer :['a Number
+    'mid :['b Number
+        'inner :['c Number a + b + c]
+        inner 3]
+    mid 20]
+print outer 100
+`);
+
+// Scalar control flow pulled forward from stage 3:
+// if/either/while, short-circuit and/or with an
+// observable side effect, Long comparison truncation,
+// bitwise words and shifts at the width.
+await checkAgainstSimulator("scalar control flow", `
+include "lib/core.cazz"
+'i 0
+'sum 0
+while i < 10 [
+    inc i
+    sum: sum + i
+]
+print sum
+print either sum = 55 [111] [222]
+if sum > 100 [print "big"]
+'side :[print "side" true]
+print [false and side]
+print [true or side]
+print [true and side]
+print 6 band 3
+print 6 bor 3
+print 6 bxor 3
+print bnot [0 !<]
+print 1 shl 8
+print 256 shr 8
+print 1 shl 64
+print 8 shr 100
+`);
+
+// Long comparison truncates a Number operand to 32
+// bit; 2^32 does not fit the simulator's Number, so
+// this declares the linux result.
+await checkExpected("long comparison truncation", `
+include "lib/core.cazz"
+'big 4294967296
+print [big = 0 !l]
+print [big > 0 !l]
+`, "Y\nN\n");
+
+// A recursive naked function: the body calls itself,
+// each activation on the hardware stack. The sim
+// clause gives the simulator the same definition, so
+// the outputs compare directly.
+await checkAgainstSimulator("naked recursion (factorial)", `
+include "lib/core.cazz"
+'fact :[ naked 'n Number
+    asm Number [
+        "cmp rdi, 1"
+        "ja fact_rec_@"
+        "mov eax, 1"
+        "ret"
+        "fact_rec_@:"
+        "push rdi"
+        "dec rdi"
+        "call fact"
+        "pop rcx"
+        "imul rax, rcx"
+        "ret"
+    ]
+    sim '[ either n <= 1 [1] [n * fact [n - 1]] ] ]
+print fact 8
+`);
+
+// Stack alignment at call sites is observable: a naked
+// body entered by the SysV convention sees rsp % 16
+// == 8, at statement level and inside an expression
+// with a spilled operand alike.
+await checkExpected("call-site stack alignment", `
+include "lib/core.cazz"
+'aligncheck :[ naked
+    asm Number [
+        "mov rax, rsp"
+        "and rax, 15"
+        "ret"
+    ]
+    sim '[ 8 ] ]
+print aligncheck
+'f :['n Number n + aligncheck]
+print f 100
+`, "8\n108\n");
+
+// Inline asm with typed inputs, and the lib/linux.cazz
+// syscall words writing through the kernel directly.
+await checkExpected("inline asm and syscall write", `
+include "lib/linux.cazz"
+'msg "CIAO SYSCALL"
+drop syscall4 SYS_write 1 [msg !addr] [msg #]
+nl
+'addasm :['a Number 'b Number
+    asm Number [
+        "mov rax, rdi"
+        "add rax, rsi"
+    ] a b]
+print addasm 40 2
+`, "CIAO SYSCALL\n42\n");
+
+// Refusals: outside the covered set, named with their
+// stage. (A bitwise word on constants folds to a
+// literal and prints fine, checked above.)
+async function checkRefusal(name: string, source: string, needle: string,
+    target: "linux" | "freebsd" = "linux") {
     try {
         await compileCazzillo({
             files: { ...libFiles, "/main.cazz": source },
-            entry: "/main.cazz", target: "linux", logLevel: "quiet",
+            entry: "/main.cazz", target, logLevel: "quiet",
         });
         check(name, false, "(compiled, expected refusal)");
     } catch (e) {
@@ -236,38 +468,281 @@ async function checkRefusal(name: string, source: string, needle: string) {
             .diagnostics ?? [];
         const text = diagnostics.map(d => d.message).join("\n")
             || (e as Error).message;
-        check(name, text.includes("not yet supported on x86")
-            && text.includes(needle), `(${text.split("\n")[0]})`);
+        check(name, text.includes(needle), `(${text.split("\n")[0]})`);
     }
 }
 
-await checkRefusal("variable refused (stage 2)", `
-include "lib/core.cazz"
-'x 5
-print x
-`, "stage 2");
+// Stage-3 curated examples, each compared with the
+// simulator byte for byte: arrays, structs, nested
+// structs, the std stack, string join, foreach/forval
+// and the dense struct program.
+for (const example of [
+    "14_string_join", "21_func4", "25_struct",
+    "26_struct_accessor", "27_struct_in_struct",
+    "28_array", "31_stack",
+    "85_C64_zp_foreach", "86_C64_zp_forval",
+    "98_C64_error_never", "177_C64_struct_dense",
+]) {
+    await checkAgainstSimulator(`example ${example}`,
+        read(`examples/${example}.cazz`));
+}
 
-await checkRefusal("function refused (stage 2)", `
+// Arrays of every element class: literal and sized
+// creation, at/change, length, nested arrays, passing
+// and returning, zero-array, rom-array.
+await checkAgainstSimulator("arrays dense", `
 include "lib/core.cazz"
-'f :['v Number v + 1]
-print f 41
-`, "stage 2");
+'nums array [10 20 30]
+print nums at 0 + nums at 2
+change nums 1 99
+print nums
+print nums #
+'bytes array [200 !< 100 !< 50 !<]
+print bytes
+'longs array [70000 !l 5 !l]
+print longs at 0 + longs at 1
+'strs array ["CAZ" "ILLO"]
+print strs
+'grid array [array [1 2] array [3 4]]
+print grid at 1 at 0
+change grid 0 array [9 9]
+print grid
+'sized array 4 Number
+zero-array sized
+change sized 3 44
+print sized
+'rom rom-array Byte [14 46 72]
+print rom
+print rom at 2
+'sumarr :['a array Number
+  'total 0
+  foreach a '_' 'v' [total: total + v]
+  total]
+print sumarr nums
+'mk :['n Number
+  'a array n Number
+  'i 0
+  while i < n [change a i i * i inc i]
+  a]
+print mk 5
+'empty array 0 Number
+print empty
+print empty #
+`);
 
-await checkRefusal("while refused (stage 3)", `
+// Structs: nested records, array fields, missing-field
+// zero fill, field writes of every class, inc on a
+// field, aliasing through assignment and parameters.
+await checkAgainstSimulator("structs dense", `
 include "lib/core.cazz"
-while true [print 1]
-`, "stage 3");
+struct Coord [ 'x Number 'y Number ]
+struct Bag [
+  'tag Byte 'name String 'big Long 'inner Coord
+  'items array Number 'ok Bool 'n Number
+]
+'nums array [10 20 30]
+'bag new Bag [
+  'n 5 'inner new Coord [ 'y 20 'x 10 ] 'name "LOC"
+  'tag 3 !< 'big 3000000000 !l 'items nums 'ok true
+]
+print bag
+bag -> tag: 200 !<
+inc bag -> n
+bag -> name: "BAG"
+change bag -> items 1 99
+print nums at 1
+print bag -> inner -> x + bag -> n
+'bare new Bag [ 'n 9 'inner new Coord [ 'x 0 'y 0 ] ]
+print bare
+'alias bag
+alias -> n: 42
+print bag -> n
+prin-values bag print ""
+print-values bag
+`);
 
-await checkRefusal("comparison refused (stage 3)", `
+// Strings: join chains, casts, at, length, foreach
+// over a string, poke/peek through !addr.
+await checkAgainstSimulator("strings dense", `
 include "lib/core.cazz"
-print 1 < 2
-`, "stage 3");
+'a "CAZ"
+'b a . "IL" . "LO"
+print b
+print b #
+print b at 0 . b at 6
+print 42 !str . "!"
+print [70000 !l] !str
+print 200 !< !str
+foreach b 'i' 'c' [prin c]
+print ""
+poke [b !addr] 88 !<
+print b
+print peek [b !addr]
+`);
 
-await checkRefusal("array refused", `
+// foreach/forval: nested same-name binders, snapshot
+// semantics, future-element mutation, return in body,
+// empty iterable, array of structs.
+await checkAgainstSimulator("foreach dense", `
+include "lib/std.cazz"
+'arr array [1 2 3 4]
+'acc 0
+foreach arr 'i' 'v' [
+  foreach arr 'i' 'v' [acc: acc + v]
+  acc: acc + v
+]
+print acc
+foreach arr 'k' 'v' [
+  prin v prin ","
+  v: 99
+  change arr 2 30
+]
+print ""
+'snap array [5 6 7]
+'other array [9 9]
+foreach snap '_' 'v' [prin v snap: other]
+print ""
+'find :['target Number
+  foreach arr 'i' 'v' [if v = target [return i]]
+  999]
+print find 30
+print find 77
+forval arr 'v' '[prin v]
+print ""
+struct Point [ 'x Number 'y Number ]
+'pts array [new Point [ 'x 7 'y 8 ] new Point [ 'x 9 'y 10 ]]
+foreach pts '_' 'p' [print p -> x + p -> y]
+print pts
+`);
+
+// Native-only: a missing struct field is zero-filled
+// (a zero struct address prints zero fields), and
+// cast_word, whose simulator form underflows.
+await checkExpected("bare struct zero fields", `
+include "lib/core.cazz"
+struct Coord [ 'x Number 'y Number ]
+struct Bag [ 'inner Coord 'n Number ]
+'bare new Bag [ 'n 9 ]
+print bare
+prin bare
+print ""
+`, "INNER:\n  X: 0\n  Y: 0\nN: 9\n[INNER [X 0 Y 0] N 9]\n");
+await checkExpected("scalar addr poke native", `
+include "lib/core.cazz"
+'n69 69
+poke [n69 !addr] 240 !<
+print n69
+print peek [n69 !addr]
+`, "240\n240\n");
+await checkExpected("field and element addr native", `
+include "lib/core.cazz"
+struct Point [ 'x Number 'y Number ]
+'p new Point [ 'x 1 'y 2 ]
+poke [[p -> x] !addr] 77 !<
+print p -> x
+'arr array [10 20]
+poke [[arr at 1] !addr] 99 !<
+print arr
+`, "77\n[10 99]\n");
+await checkExpected("cast_bool string native", `
+include "lib/core.cazz"
+print true !str . false !str
+`, "YN\n");
+await checkExpected("cast_word native", `
+include "lib/core.cazz"
+'w 123 !word
+print w
+`, "123\n");
+
+// Runtime traps: clear message on stderr, exit 1.
+async function checkTrap(name: string, source: string, needle: string) {
+    try {
+        const native = await compileAndRun(source);
+        check(name, native.code === 1 && (decoder.decode(native.stdout) + native.stderr).includes(needle),
+            `(exit ${native.code}, out ${JSON.stringify(decoder.decode(native.stdout) + native.stderr)})`);
+    } catch (e) {
+        check(name, false, `(${(e as Error).message})`);
+    }
+}
+
+await checkTrap("change out of range traps", `
 include "lib/core.cazz"
 'arr array [1 2 3]
-print arr
-`, "not yet supported on x86");
+change arr 3 99
+`, "change index out of range");
+
+await checkTrap("poke below 64 KiB traps", `
+include "lib/core.cazz"
+poke 1024 65 !<
+`, "below 64 KiB");
+
+await checkTrap("peek below 64 KiB traps", `
+include "lib/core.cazz"
+print peek 160
+`, "below 64 KiB");
+
+await checkTrap("arena exhaustion traps", `
+include "lib/core.cazz"
+'big array 3000000 Number
+print big #
+`, "arena exhausted");
+
+await checkTrap("error traps with position", `
+include "lib/core.cazz"
+print "before"
+error "boom"
+`, "boom");
+
+// profile/time on clock_gettime: monotonic readings
+// and a profiled busy loop in plausible milliseconds;
+// absolute values are not asserted.
+await checkExpected("time and profile", `
+include "lib/linux.cazz"
+'t1 time
+'t2 time
+print [t2 >= t1]
+'ms profile [
+  'i 0
+  'sum 0
+  while i < 200000 [sum: sum + i inc i]
+  print sum
+]
+print [ms >= 0 !l]
+print [ms < 10000 !l]
+`, "Y\n19999900000\nY\nY\n");
+
+// Stage 5 hot-global promotion: the most-referenced
+// scalar globals live in callee-saved registers across
+// calls and print runtime; a global whose address is
+// taken stays in memory, so poking it writes the
+// variable the program then reads.
+await checkExpected("promoted globals across calls and print", `
+include "lib/core.cazz"
+'counter 0
+'total 0
+'poked 7
+'bump :[inc counter total: total + counter]
+'i 0
+while i < 1000 [bump inc i]
+print counter
+print total
+poke poked !addr 99
+print poked
+print counter + total
+`, "1000\n500500\n99\n501500\n");
+
+// Refusals that remain: compile-time forms and the
+// scalar-expression address, named clearly.
+await checkRefusal("gensym refused (compile-time)", `
+include "lib/core.cazz"
+'x gensym
+print x
+`, "compile-time");
+
+await checkRefusal("addr of scalar expression refused", `
+include "lib/core.cazz"
+print [40 + 2] !addr
+`, "assign it to a variable");
 
 // Direct emitter execution: constant folding means a
 // stage-1 program rarely reaches the arithmetic
@@ -283,15 +758,21 @@ async function checkEmitter(
     expectedExit: number,
 ) {
     const loc = { row: 1, col: 1, filename: "check_x86" };
-    const child = (out: string) =>
-        ({ type: "literal", txt: "0", sourceTxt: "0", loc, childs: [], out });
+    const child = (out: string, value: number) =>
+        ({ type: "literal", txt: `${value}`, sourceTxt: `${value}`, loc, childs: [], out });
     const token = {
         type, txt: type, sourceTxt: type, loc,
-        childs: type === "cast_bool" ? [child(leftType)]
-            : [child(leftType), child(rightType)],
+        childs: type === "cast_bool" ? [child(leftType, left)]
+            : [child(leftType, left), child(rightType, right)],
         out: outType,
     } as unknown as Token;
     const emitter = emittersX86[type];
+    // Stage 5: a simple right operand (here a literal) is
+    // not compiled at all -- the child prelude says so --
+    // and the operator takes it as an immediate instead
+    // of reading it from rax.
+    const rightCompiled = type === "cast_bool"
+        || emitter.childPrelude?.(token, 1, "linux") !== undefined;
     const lines = [
         "\t.intel_syntax noprefix",
         "\t.text",
@@ -299,7 +780,7 @@ async function checkEmitter(
         "_start:",
         `\tmov rax, ${left}`,
         ...(emitter.childEpilogue?.(token, 0, "linux") ?? []),
-        ...(type === "cast_bool" ? [] : [`\tmov rax, ${right}`]),
+        ...(rightCompiled && type !== "cast_bool" ? [`\tmov rax, ${right}`] : []),
         ...emitter.emit(token, "linux"),
         "\tmov rdi, rax",
         "\tmov eax, 60",
@@ -355,6 +836,129 @@ print SYS_write + 41
     check("CLI linux run", ran.success
         && decoder.decode(ran.stdout) === "CLI\n42\n",
         `(exit ${ran.code}, stdout ${JSON.stringify(decoder.decode(ran.stdout))})`);
+}
+
+
+// Stage 4: the FreeBSD variant, compile-only. The asm
+// is assembled and cross-linked with the local GNU
+// as/ld (generic ELF emulation; the brand note is in
+// the generated source), inspected with readelf, and
+// never run here.
+async function compileFreeBsd(source: string) {
+    const id = caseIndex++;
+    const files = { ...libFiles, "/main.cazz": source };
+    const { asm } = await compileCazzillo({
+        files, entry: "/main.cazz", target: "freebsd", logLevel: "quiet",
+    });
+    const asmPath = `${dir}/fbsd${id}.asm`;
+    const objPath = `${dir}/fbsd${id}.o`;
+    const binPath = `${dir}/fbsd${id}`;
+    Deno.writeTextFileSync(asmPath, asm);
+    const assembled = await runCommand("as", ["-o", objPath, asmPath]);
+    if (!assembled.success) throw new Error(`as failed: ${assembled.stderr}`);
+    const linked = await runCommand("ld", ["-o", binPath, objPath]);
+    if (!linked.success) throw new Error(`ld failed: ${linked.stderr}`);
+    const notes = await runCommand("readelf", ["-h", "-l", "-n", binPath]);
+    return {
+        asm,
+        size: Deno.statSync(binPath).size,
+        readelf: decoder.decode(notes.stdout),
+    };
+}
+
+{
+    // Representative program: print, a direct syscall
+    // write twice (the shim label must not collide),
+    // time/profile, arena allocation.
+    const probe = await compileFreeBsd(`
+include "lib/freebsd.cazz"
+print "CIAO FREEBSD"
+'msg "VIA SYSCALL"
+drop syscall4 SYS_write 1 [msg !addr] [msg #]
+nl
+drop syscall4 SYS_write 1 [msg !addr] [msg #]
+nl
+'arr array [10 20 30]
+print arr
+'t1 time
+print [t1 >= 0 !l]
+'ms profile [print "PROFILED"]
+print [ms >= 0 !l]
+`);
+    const asm = probe.asm;
+    check("freebsd brand note in asm",
+        asm.includes('.section .note.tag,"a",%note')
+        && asm.includes('.asciz "FreeBSD"')
+        && asm.includes(".4byte 1000000")
+        && asm.includes("NT_FREEBSD_ABI_TAG"));
+    check("freebsd syscall numbers in asm",
+        asm.includes("mov eax, 477")          // mmap
+        && asm.includes("mov r10d, 0x1002")   // MAP_PRIVATE|MAP_ANON
+        && asm.includes("mov eax, 232")       // clock_gettime
+        && asm.includes("mov edi, 4")         // CLOCK_MONOTONIC
+        && asm.includes("mov eax, 1"));       // exit
+    check("freebsd carry error shim in asm",
+        asm.includes("jc __cazz_fail")
+        && asm.includes("jc .Lwrite_done")
+        && (asm.match(/neg rax/g) ?? []).length >= 2);
+    check("freebsd cross-linked ELF has PT_NOTE, no INTERP",
+        probe.readelf.includes("NOTE")
+        && probe.readelf.includes("FreeBSD")
+        && !probe.readelf.includes("INTERP"),
+        `(${probe.size} bytes)`);
+}
+
+// The SYS_* constants of lib/freebsd.cazz fold to the
+// verified FreeBSD numbers.
+{
+    const { asm } = await compileFreeBsd(`
+include "lib/freebsd.cazz"
+print SYS_exit
+print SYS_read
+print SYS_write
+print SYS_open
+print SYS_close
+print SYS_break
+print SYS_ioctl
+print SYS_clock_gettime
+print SYS_nanosleep
+print SYS_mmap
+print SYS_openat
+`);
+    const numbers = [1, 3, 4, 5, 6, 17, 54, 232, 240, 477, 499];
+    check("freebsd SYS_* constants",
+        numbers.every(n => asm.includes(`# NUMBER ${n}`)),
+        `(${numbers.join(" ")})`);
+}
+
+// nanosleep and the Termios surface kept from the old
+// lib file still compile on the variant.
+{
+    const { asm } = await compileFreeBsd(`
+include "lib/freebsd.cazz"
+nanosleep 1
+'tio new Termios []
+'r syscall4 SYS_ioctl 0 9999 [tio !addr]
+print r
+`);
+    check("freebsd nanosleep and Termios compile",
+        asm.includes("240"));
+}
+
+// Refusals name the same reasons on freebsd.
+await checkRefusal("freebsd gensym refused (compile-time)", `
+include "lib/core.cazz"
+'x gensym
+print x
+`, "compile-time", "freebsd");
+
+// Linux regression: no brand note, Linux numbers.
+if (hello !== undefined) {
+    check("linux asm has no brand note, Linux numbers",
+        !hello.asm.includes(".note.tag")
+        && hello.asm.includes("mov eax, 9")
+        && hello.asm.includes("mov r10d, 0x22")
+        && hello.asm.includes("mov eax, 60"));
 }
 
 console.log(failures === 0

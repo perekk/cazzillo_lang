@@ -1,0 +1,701 @@
+; Amiga (A500, bare metal) library: the chipset
+; register names and declarative demo words of
+; docs/amiga-plan.md stage 4, plus time/profile from
+; stage 3. Including this file brings the core words
+; (print, either, comparisons, and/or, foreach
+; helpers) and the Amiga hardware surface: custom-chip
+; registers at $DFF000 to poke/peek, Copper list
+; construction, bitplane/palette setup, sprites,
+; Blitter, Paula audio, joystick/mouse and
+; vertical-blank sync. There is no AmigaOS here: the
+; program owns the machine (interrupts and DMA off at
+; entry, a6 = $DFF000 in generated and naked code),
+; and the runtime text screen is lazily initialised
+; on the first printed character, so a demo that sets
+; up its own display and never prints pays nothing
+; for it. The display hand-off is declared at
+; amiga-display below.
+include "lib/core.cazz"
+
+; def: a compile-time constant (macro returning the
+; literal), so register names cost no RAM slot. Same
+; shape as lib/vcs.cazz and lib/std.cazz, except the
+; value is a Long: chipset addresses are past the
+; simulator's 16-bit Number, and a Long literal keeps
+; this file includable there (time/profile sim).
+'def :['w Word any 'n Long
+  '['{w} :[ '[ {n} ] ] ]
+]
+
+; TIME and PROFILE (stage 3): the CIA-A time-of-day
+; clock at $BFE801/$BFE901/$BFEA01, a 24-bit binary
+; counter ticking at the 50 Hz PAL vertical blank.
+; The runtime zeroes it at takeover (epoch is program
+; start) and sets the 50 Hz TODIN bit; reading TODHI
+; latches all three bytes until TODLO is read, so the
+; three reads below are one snapshot. time returns
+; milliseconds since program start as a Long, so the
+; resolution is one tick, 20 ms -- the same order as
+; the C64 jiffy profile -- and the counter wraps
+; after 2^24 ticks, about 3.9 days; a difference of
+; two readings is exact for any shorter interval that
+; does not cross the wrap. profile runs a quoted block
+; and returns the elapsed milliseconds as a Long, the
+; same contract as lib/c64.cazz and lib/linux.cazz.
+; The sim clause returns 0, so a simulator run of a
+; profiled program prints a zero elapsed time instead
+; of failing. A program that reprograms the CIA-A TOD
+; or CRA TODIN bit owns the consequences: time then
+; reads whatever it set up.
+'time :[ naked
+  asm Long [
+    "moveq #0,d0"
+    "move.b $bfea01,d0"
+    "lsl.l #8,d0"
+    "move.b $bfe901,d0"
+    "lsl.l #8,d0"
+    "move.b $bfe801,d0"
+    "move.l d0,d1"
+    "lsl.l #4,d0"
+    "lsl.l #2,d1"
+    "add.l d1,d0"
+    "rts"
+  ]
+  sim '[ 0 !l ] ]
+'profile :['code array Word any
+    '[[
+        'start time
+        [{code}]
+        'end time
+        end - start
+    ]]
+]
+
+; ----------------------------------------------------------------
+; Register names. Absolute addresses, compile-time
+; constants: poke/peek take them directly, poke16/
+; peek16 below do the word access the chipset wants,
+; and copper-move masks an absolute address down to
+; the register offset a Copper instruction carries.
+; ----------------------------------------------------------------
+
+; Read-only chipset registers
+def 'BLTDDAT' 0xdff000 !l
+def 'DMACONR' 0xdff002 !l
+def 'VPOSR' 0xdff004 !l
+def 'VHPOSR' 0xdff006 !l
+def 'DSKDATR' 0xdff008 !l
+def 'JOY0DAT' 0xdff00a !l
+def 'JOY1DAT' 0xdff00c !l
+def 'CLXDAT' 0xdff00e !l
+def 'ADKCONR' 0xdff010 !l
+def 'POT0DAT' 0xdff012 !l
+def 'POT1DAT' 0xdff014 !l
+def 'POTGOR' 0xdff016 !l
+def 'SERDATR' 0xdff018 !l
+def 'DSKBYTR' 0xdff01a !l
+def 'INTENAR' 0xdff01c !l
+def 'INTREQR' 0xdff01e !l
+
+; Disk, refresh, serial, pot and strobes
+def 'DSKPTH' 0xdff020 !l
+def 'DSKPTL' 0xdff022 !l
+def 'DSKLEN' 0xdff024 !l
+def 'DSKDAT' 0xdff026 !l
+def 'REFPTR' 0xdff028 !l
+def 'VPOSW' 0xdff02a !l
+def 'VHPOSW' 0xdff02c !l
+def 'COPCON' 0xdff02e !l
+def 'SERDAT' 0xdff030 !l
+def 'SERPER' 0xdff032 !l
+def 'POTGO' 0xdff034 !l
+def 'JOYTEST' 0xdff036 !l
+def 'STREQU' 0xdff038 !l
+def 'STRVBL' 0xdff03a !l
+def 'STRHOR' 0xdff03c !l
+def 'STRLONG' 0xdff03e !l
+
+; Blitter
+def 'BLTCON0' 0xdff040 !l
+def 'BLTCON1' 0xdff042 !l
+def 'BLTAFWM' 0xdff044 !l
+def 'BLTALWM' 0xdff046 !l
+def 'BLTCPTH' 0xdff048 !l
+def 'BLTCPTL' 0xdff04a !l
+def 'BLTBPTH' 0xdff04c !l
+def 'BLTBPTL' 0xdff04e !l
+def 'BLTAPTH' 0xdff050 !l
+def 'BLTAPTL' 0xdff052 !l
+def 'BLTDPTH' 0xdff054 !l
+def 'BLTDPTL' 0xdff056 !l
+def 'BLTSIZE' 0xdff058 !l
+def 'BLTCMOD' 0xdff060 !l
+def 'BLTBMOD' 0xdff062 !l
+def 'BLTAMOD' 0xdff064 !l
+def 'BLTDMOD' 0xdff066 !l
+def 'BLTCDAT' 0xdff070 !l
+def 'BLTBDAT' 0xdff072 !l
+def 'BLTADAT' 0xdff074 !l
+def 'DSKSYNC' 0xdff07e !l
+
+; Copper, display window and DMA/interrupt control
+def 'COP1LCH' 0xdff080 !l
+def 'COP1LCL' 0xdff082 !l
+def 'COP2LCH' 0xdff084 !l
+def 'COP2LCL' 0xdff086 !l
+def 'COPJMP1' 0xdff088 !l
+def 'COPJMP2' 0xdff08a !l
+def 'COPINS' 0xdff08c !l
+def 'DIWSTRT' 0xdff08e !l
+def 'DIWSTOP' 0xdff090 !l
+def 'DDFSTRT' 0xdff092 !l
+def 'DDFSTOP' 0xdff094 !l
+def 'DMACON' 0xdff096 !l
+def 'CLXCON' 0xdff098 !l
+def 'INTENA' 0xdff09a !l
+def 'INTREQ' 0xdff09c !l
+def 'ADKCON' 0xdff09e !l
+
+; Paula audio channels: AUD0 at $DFF0A0, each next
+; channel 16 bytes on (AUD1 $B0, AUD2 $C0, AUD3 $D0);
+; the audio words below take the channel number.
+def 'AUD0LCH' 0xdff0a0 !l
+def 'AUD0LCL' 0xdff0a2 !l
+def 'AUD0LEN' 0xdff0a4 !l
+def 'AUD0PER' 0xdff0a6 !l
+def 'AUD0VOL' 0xdff0a8 !l
+def 'AUD0DAT' 0xdff0aa !l
+def 'AUD1LCH' 0xdff0b0 !l
+def 'AUD2LCH' 0xdff0c0 !l
+def 'AUD3LCH' 0xdff0d0 !l
+
+; Bitplane pointers and control
+def 'BPL1PTH' 0xdff0e0 !l
+def 'BPL1PTL' 0xdff0e2 !l
+def 'BPL2PTH' 0xdff0e4 !l
+def 'BPL2PTL' 0xdff0e6 !l
+def 'BPL3PTH' 0xdff0e8 !l
+def 'BPL3PTL' 0xdff0ea !l
+def 'BPL4PTH' 0xdff0ec !l
+def 'BPL4PTL' 0xdff0ee !l
+def 'BPL5PTH' 0xdff0f0 !l
+def 'BPL5PTL' 0xdff0f2 !l
+def 'BPL6PTH' 0xdff0f4 !l
+def 'BPL6PTL' 0xdff0f6 !l
+def 'BPLCON0' 0xdff100 !l
+def 'BPLCON1' 0xdff102 !l
+def 'BPLCON2' 0xdff104 !l
+def 'BPL1MOD' 0xdff108 !l
+def 'BPL2MOD' 0xdff10a !l
+def 'BPL1DAT' 0xdff110 !l
+def 'BPL2DAT' 0xdff112 !l
+def 'BPL3DAT' 0xdff114 !l
+def 'BPL4DAT' 0xdff116 !l
+def 'BPL5DAT' 0xdff118 !l
+def 'BPL6DAT' 0xdff11a !l
+
+; Sprite pointers (SPR0 at $DFF120, each next sprite
+; 4 bytes on) and sprite control (SPR0POS $DFF140,
+; each next sprite 8 bytes on: POS, CTL, DATA, DATB)
+def 'SPR0PTH' 0xdff120 !l
+def 'SPR0PTL' 0xdff122 !l
+def 'SPR1PTH' 0xdff124 !l
+def 'SPR2PTH' 0xdff128 !l
+def 'SPR3PTH' 0xdff12c !l
+def 'SPR4PTH' 0xdff130 !l
+def 'SPR5PTH' 0xdff134 !l
+def 'SPR6PTH' 0xdff138 !l
+def 'SPR7PTH' 0xdff13c !l
+def 'SPR0POS' 0xdff140 !l
+def 'SPR0CTL' 0xdff142 !l
+def 'SPR0DATA' 0xdff144 !l
+def 'SPR0DATB' 0xdff146 !l
+
+; Palette: COLOR00 background, COLOR01..31 after it
+def 'COLOR00' 0xdff180 !l
+def 'COLOR01' 0xdff182 !l
+def 'COLOR02' 0xdff184 !l
+def 'COLOR03' 0xdff186 !l
+def 'COLOR04' 0xdff188 !l
+def 'COLOR05' 0xdff18a !l
+def 'COLOR06' 0xdff18c !l
+def 'COLOR07' 0xdff18e !l
+def 'COLOR08' 0xdff190 !l
+def 'COLOR09' 0xdff192 !l
+def 'COLOR10' 0xdff194 !l
+def 'COLOR11' 0xdff196 !l
+def 'COLOR12' 0xdff198 !l
+def 'COLOR13' 0xdff19a !l
+def 'COLOR14' 0xdff19c !l
+def 'COLOR15' 0xdff19e !l
+def 'COLOR16' 0xdff1a0 !l
+def 'COLOR17' 0xdff1a2 !l
+def 'COLOR18' 0xdff1a4 !l
+def 'COLOR19' 0xdff1a6 !l
+def 'COLOR20' 0xdff1a8 !l
+def 'COLOR21' 0xdff1aa !l
+def 'COLOR22' 0xdff1ac !l
+def 'COLOR23' 0xdff1ae !l
+def 'COLOR24' 0xdff1b0 !l
+def 'COLOR25' 0xdff1b2 !l
+def 'COLOR26' 0xdff1b4 !l
+def 'COLOR27' 0xdff1b6 !l
+def 'COLOR28' 0xdff1b8 !l
+def 'COLOR29' 0xdff1ba !l
+def 'COLOR30' 0xdff1bc !l
+def 'COLOR31' 0xdff1be !l
+
+; CIA-A ($BFE001, registers every 256 bytes: fire
+; buttons and TOD live here) and CIA-B ($BFD000)
+def 'CIAA_PRA' 0xbfe001 !l
+def 'CIAA_PRB' 0xbfe101 !l
+def 'CIAA_DDRA' 0xbfe201 !l
+def 'CIAA_DDRB' 0xbfe301 !l
+def 'CIAA_TALO' 0xbfe401 !l
+def 'CIAA_TAHI' 0xbfe501 !l
+def 'CIAA_TBLO' 0xbfe601 !l
+def 'CIAA_TBHI' 0xbfe701 !l
+def 'CIAA_TODLO' 0xbfe801 !l
+def 'CIAA_TODMID' 0xbfe901 !l
+def 'CIAA_TODHI' 0xbfea01 !l
+def 'CIAA_SDR' 0xbfec01 !l
+def 'CIAA_ICR' 0xbfed01 !l
+def 'CIAA_CRA' 0xbfee01 !l
+def 'CIAA_CRB' 0xbfef01 !l
+def 'CIAB_PRA' 0xbfd000 !l
+def 'CIAB_PRB' 0xbfd100 !l
+def 'CIAB_DDRA' 0xbfd200 !l
+def 'CIAB_DDRB' 0xbfd300 !l
+def 'CIAB_TALO' 0xbfd400 !l
+def 'CIAB_TAHI' 0xbfd500 !l
+def 'CIAB_TBLO' 0xbfd600 !l
+def 'CIAB_TBHI' 0xbfd700 !l
+def 'CIAB_TODLO' 0xbfd800 !l
+def 'CIAB_TODMID' 0xbfd900 !l
+def 'CIAB_TODHI' 0xbfda00 !l
+def 'CIAB_SDR' 0xbfdc00 !l
+def 'CIAB_ICR' 0xbfdd00 !l
+def 'CIAB_CRA' 0xbfde00 !l
+def 'CIAB_CRB' 0xbfdf00 !l
+
+; DMACON bits, for amiga-dma / amiga-dma-off
+def 'DMAF_AUD0' 0x0001 !l
+def 'DMAF_AUD1' 0x0002 !l
+def 'DMAF_AUD2' 0x0004 !l
+def 'DMAF_AUD3' 0x0008 !l
+def 'DMAF_DISK' 0x0010 !l
+def 'DMAF_SPRITE' 0x0020 !l
+def 'DMAF_BLITTER' 0x0040 !l
+def 'DMAF_COPPER' 0x0080 !l
+def 'DMAF_BITPLANE' 0x0100 !l
+def 'DMAF_MASTER' 0x0200 !l
+def 'DMAF_BLITHOG' 0x0400 !l
+
+; ----------------------------------------------------------------
+; Word and long access. poke/peek are bytes; the
+; chipset wants words, and pointers want longs, so
+; these do real move.w/move.l access, big-endian.
+; The address is a Long (chipset constants are Long
+; literals, see def above); a RAM address casts with
+; !l, as in poke16 [[buf !addr] !l] value.
+; Alignment is declared and required: the address
+; must be even, an odd address is a 68000 address
+; error (the machine stops; there is no recovery
+; handler in these stages). The sim clauses compose
+; the same value from bytes, so simulator programs
+; using them on RAM agree with the hardware.
+; ----------------------------------------------------------------
+'poke16 :[ naked 'addr Long 'val Number
+  asm [
+    "movea.l d0,a0"
+    "move.w d1,(a0)"
+    "rts"
+  ]
+  sim '[ poke [addr !n] [val / 256] !< poke [[addr + 1] !n] val !< ] ]
+'peek16 :[ naked 'addr Long
+  asm Number [
+    "movea.l d0,a0"
+    "moveq #0,d0"
+    "move.w (a0),d0"
+    "rts"
+  ]
+  sim '[ [[peek [addr !n]] !n * 256] + [peek [[addr + 1] !n]] !n ] ]
+'poke32 :[ naked 'addr Long 'val Number
+  asm [
+    "movea.l d0,a0"
+    "move.l d1,(a0)"
+    "rts"
+  ]
+  sim '[ poke [addr !n] [val shr 24] !<
+         poke [[addr + 1] !n] [val shr 16] !<
+         poke [[addr + 2] !n] [val shr 8] !<
+         poke [[addr + 3] !n] val !< ] ]
+'peek32 :[ naked 'addr Long
+  asm Number [
+    "movea.l d0,a0"
+    "move.l (a0),d0"
+    "rts"
+  ]
+  sim '[ [[peek [addr !n]] !n shl 24]
+         bor [[peek [[addr + 1] !n]] !n shl 16]
+         bor [[peek [[addr + 2] !n]] !n shl 8]
+         bor [peek [[addr + 3] !n]] !n ] ]
+
+; ----------------------------------------------------------------
+; Display hand-off, declared. The runtime text screen
+; (print) initialises lazily on the first character
+; and owns the display from then on. A program that
+; sets up its own display calls amiga-display (the
+; screen/copper words below call it for you): that
+; clears the runtime's screen-ready flag, so the next
+; print -- or a runtime trap message -- re-initialises
+; the text screen and takes the display back, erasing
+; whatever the demo drew. amiga-text-screen is the
+; same announcement under the name of what happens
+; next: call it when the demo is done and printing
+; should resume on a fresh text screen. Taking over
+; the display without either word and then printing
+; draws into the old runtime bitplane, invisible
+; under the demo's Copper list: declared, not magic.
+; ----------------------------------------------------------------
+'amiga_display :[ naked
+  asm [
+    "clr.l __cazz_screen_ready"
+    "rts"
+  ]
+  sim '[ ] ]
+'amiga-display :[ '[amiga_display] ]
+'amiga-text-screen :[ '[amiga-display] ]
+
+; ----------------------------------------------------------------
+; Raster position and vertical blank. raster-line is
+; the current PAL line, 0..311: the low bit of VPOSR
+; is line bit 8, the high byte of VHPOSR is the low
+; byte. wait-vblank waits for the start of the
+; vertical blank (line 300, past the visible picture
+; and the Copper list's usual work): called during
+; the visible frame it waits for this frame's blank,
+; called inside the blank it waits for the next one,
+; so a main loop calling it once per frame runs at
+; 50 Hz and never twice in one blank.
+; ----------------------------------------------------------------
+'raster-line :[
+    [[[peek16 VPOSR] band 1] shl 8]
+    bor [[peek16 VHPOSR] shr 8]
+]
+'wait-vblank :[
+    while raster-line >= 300 []
+    while raster-line < 300 []
+]
+'wait-raster :['line Number
+    while raster-line < line []
+]
+
+; ----------------------------------------------------------------
+; Copper list construction. A list is an array of
+; Number, one longword per instruction: a move is
+; register-offset in the high word, value in the low;
+; a wait is the raster position encoding with the
+; $FFFE mask. The words take the list and the index
+; to write at and return the next index, so building
+; a list in a loop threads the index through:
+;   'n 0
+;   n: copper-move cop n COLOR00 0x002
+;   n: copper-wait cop n 100
+;   n: copper-move cop n COLOR00 0x00f
+;   n: copper-end cop n
+; copper-move accepts the absolute register address
+; (COLOR00) or the bare offset: it masks to the
+; offset the Copper carries. copper-wait takes a PAL
+; line 0..311 and emits the two-instruction form
+; past line 255 itself. The copperlist macro below
+; is the declarative form of the same thing.
+; ----------------------------------------------------------------
+'copper-move :['list array Number 'index Number
+               'reg Long 'val Number
+    change list index
+        [[[[reg band 0x1fe] shl 16] bor [val band 0xffff]] !n]
+    index + 1
+]
+'copper-wait :['list array Number 'index Number
+               'line Number
+    either line > 255 [
+        change list index [0xffdffffe !l !n]
+        change list [index + 1]
+            [[[[[line - 256] band 255] shl 24] bor [0x1fffe !l]] !n]
+        index + 2
+    ] [
+        change list index
+            [[[[line band 255] shl 24] bor [0x1fffe !l]] !n]
+        index + 1
+    ]
+]
+'copper-end :['list array Number 'index Number
+    change list index [0xfffffffe !l !n]
+    index + 1
+]
+'copper-start :['list array Number
+    amiga-display
+    poke32 COP1LCH list !addr
+    poke16 COPJMP1 0
+    poke16 DMACON 0x8380
+]
+
+; copperlist: the declarative form. The spec is a
+; quoted sequence of move/wait/end entries, each
+; value one token (a literal, a variable or a
+; register constant: precompute anything wider into
+; a variable first):
+;   'cop copperlist '[
+;       move BPL1PTH screen_hi
+;       move BPL1PTL screen_lo
+;       move COLOR01 0xfff
+;       wait 100
+;       move COLOR00 0x00f
+;       wait 180
+;       move COLOR00 0x002
+;       end
+;   ]
+; It expands to allocating the list and threading
+; copper-move/copper-wait/copper-end through it, and
+; the value of the form is the list. move, wait and
+; end are reserved words inside the spec.
+'copperlist :['spec array Word any
+    'buffer "[ 'copper_list array "
+        . [spec # + 2] !str
+        . " Number 'copper_i 0 "
+    'i 0
+    while i < spec # [
+        'word [spec at i] !str
+        'first word at 0
+        'code peek first !addr
+        either code = 109 [
+            buffer: buffer
+                . "copper_i: copper-move copper_list copper_i "
+                . [[spec at [i + 1]] !str] . " "
+                . [[spec at [i + 2]] !str] . " "
+            i: i + 3
+        ] [
+        either code = 119 [
+            buffer: buffer
+                . "copper_i: copper-wait copper_list copper_i "
+                . [[spec at [i + 1]] !str] . " "
+            i: i + 2
+        ] [
+        either code = 101 [
+            buffer: buffer
+                . "copper_i: copper-end copper_list copper_i "
+            i: i + 1
+        ] [
+            error spec at i
+                "copperlist: expected move, wait or end"
+        ] ] ]
+    ]
+    buffer: buffer . "copper_list ]"
+    buffer !word
+]
+
+; ----------------------------------------------------------------
+; Bitplane screen setup. amiga-screen programs the
+; display window and data fetch for a 320-wide
+; low-resolution PAL screen of the given plane count
+; (1..5; 6 is extra-halfbrite/hires territory and
+; BPLCON0 bit 7, set it yourself if you go there),
+; with no scroll and no modulo: planes are 40 bytes
+; per row, one after another or interleaved by your
+; own modulo pokes. It announces the display
+; takeover (amiga-display). The bitplane pointers
+; themselves belong in the Copper list, written by
+; amiga-bitplanes or by move entries in a copperlist
+; spec, so they reset every frame.
+; ----------------------------------------------------------------
+'amiga-screen :['planes Number
+    amiga-display
+    poke16 DIWSTRT 0x2c81
+    poke16 DIWSTOP 0x2cc1
+    poke16 DDFSTRT 0x0038
+    poke16 DDFSTOP 0x00d0
+    poke16 BPLCON0 [[[planes band 7] shl 12] bor 0x0200]
+    poke16 BPLCON1 0
+    poke16 BPLCON2 0
+    poke16 BPL1MOD 0
+    poke16 BPL2MOD 0
+]
+'amiga-bitplanes :['list array Number 'index Number
+                   'screen Number 'planes Number
+                   'stride Number
+    'plane 0
+    'addr screen
+    'n index
+    while plane < planes [
+        n: copper-move list n [BPL1PTH + plane * 4]
+            [addr shr 16]
+        n: copper-move list n [BPL1PTL + plane * 4]
+            [addr band 0xffff]
+        addr: addr + stride
+        inc plane
+    ]
+    n
+]
+'amiga-palette :['index Number 'rgb Number
+    poke16 [COLOR00 + index * 2] rgb
+]
+'amiga-dma :['bits Long
+    poke16 DMACON [[0x8000 bor bits] !n]
+]
+'amiga-dma-off :['bits Long
+    poke16 DMACON [bits !n]
+]
+
+; ----------------------------------------------------------------
+; Sprites. A sprite image in chip RAM is the POS/CTL
+; longword, then height pairs of data words (plane A,
+; plane B: two bits per pixel, colours 17-19 for
+; sprite 0, 21-23 for sprite 1, and so on in pairs),
+; then a zero longword. The Copper list resets the
+; sprite pointer every frame (move SPR0PTH/SPR0PTL,
+; or sprite-pointer below while building the list);
+; moving the sprite is rewriting its POS/CTL longword
+; with sprite-pos-value during the vertical blank.
+; Coordinates: x is a display-window pixel, 0..319
+; (the hardware HSTART counts from the start of the
+; line, 128 pixels before the window amiga-screen
+; opens, and sprite-pos-value adds that offset), y
+; is the raster line of the top (the window top is
+; line 44).
+; ----------------------------------------------------------------
+'sprite-pos-value :['x Number 'y Number 'height Number
+    'pos [[[y band 255] shl 8] bor [[[x + 128] shr 1] band 255]]
+    'ctl [[[[y + height] band 255] shl 8]
+          bor [[y band 256] shr 6]
+          bor [[[y + height] band 256] shr 7]
+          bor [x band 1]]
+    [pos shl 16] bor ctl
+]
+'sprite-pointer :['list array Number 'index Number
+                  'sprite Number 'addr Number
+    'n copper-move list index [SPR0PTH + sprite * 4]
+        [addr shr 16]
+    copper-move list n [SPR0PTL + sprite * 4]
+        [addr band 0xffff]
+]
+'sprite-colors :['sprite Number 'c1 Number
+                 'c2 Number 'c3 Number
+    'base COLOR00 + 34 + [sprite band 6] * 4
+    poke16 base c1
+    poke16 [base + 2] c2
+    poke16 [base + 4] c3
+]
+
+; ----------------------------------------------------------------
+; Blitter. blitter-wait polls the busy bit; every
+; blit below waits first, so callers never queue onto
+; a running blit, and enables the blitter DMA itself
+; (a blit started with DMA off never finishes). Sizes are the OCS limits: width in
+; bytes (even, at most 128), height in rows (at most
+; 1024, 0 means 1024 in the hardware encoding and is
+; not special-cased here). blitter-clear zeroes a
+; rectangle (D channel only, minterm 0);
+; blitter-copy copies A to D with the given row
+; modulos (bytes skipped at each row end, for
+; blitting a rectangle out of a wider bitplane).
+; Addresses and modulos are the caller's: chip RAM,
+; even alignment.
+; ----------------------------------------------------------------
+'blitter-wait :[
+    while [[peek16 DMACONR] band 0x4000] > 0 []
+]
+'blitter-clear :['addr Number 'width Number
+                 'height Number
+    blitter-wait
+    amiga-dma DMAF_MASTER bor DMAF_BLITTER
+    poke16 BLTCON0 0x0100
+    poke16 BLTCON1 0
+    poke32 BLTDPTH addr
+    poke16 BLTDMOD 0
+    poke16 BLTSIZE [[height shl 6] bor [width shr 1]]
+]
+'blitter-copy :['src Number 'dst Number
+                'width Number 'height Number
+                'srcmod Number 'dstmod Number
+    blitter-wait
+    amiga-dma DMAF_MASTER bor DMAF_BLITTER
+    poke16 BLTCON0 0x09f0
+    poke16 BLTCON1 0
+    poke16 BLTAFWM 0xffff
+    poke16 BLTALWM 0xffff
+    poke32 BLTAPTH src
+    poke32 BLTDPTH dst
+    poke16 BLTAMOD srcmod
+    poke16 BLTDMOD dstmod
+    poke16 BLTSIZE [[height shl 6] bor [width shr 1]]
+]
+
+; ----------------------------------------------------------------
+; Paula audio, the base form: one sample looped on
+; one channel. audio-play points the channel at a
+; sample in chip RAM (length in words, period in
+; Paula clocks: 3546895 / period is the sample rate
+; in Hz PAL, so period 200 is about 17.7 kHz),
+; sets the volume (0..64) and enables the channel
+; DMA; the sample then loops until audio-stop.
+; Changing period or volume while it plays is the
+; vibrato/envelope primitive. No tracker, no
+; interrupt-driven refill: that depth is declared
+; future work in the plan.
+; ----------------------------------------------------------------
+'audio-play :['channel Number 'addr Number
+              'length Number 'period Number
+              'volume Number
+    'base AUD0LCH + channel * 16
+    poke32 base addr
+    poke16 [base + 4] length
+    poke16 [base + 6] period
+    poke16 [base + 8] volume
+    poke16 DMACON [0x8200 bor [1 shl channel]]
+]
+'audio-stop :['channel Number
+    poke16 DMACON [1 shl channel]
+]
+'audio-period :['channel Number 'period Number
+    poke16 [AUD0LCH + channel * 16 + 6] period
+]
+'audio-volume :['channel Number 'volume Number
+    poke16 [AUD0LCH + channel * 16 + 8] volume
+]
+
+; ----------------------------------------------------------------
+; Joystick and mouse. JOY1DAT is the joystick port,
+; JOY0DAT the mouse port; the direction decoders take
+; a dat value read once (joy1 / joy0) so a frame's
+; logic tests one snapshot: right is bit 1, left is
+; bit 9, down is bit 1 xor bit 0, up is bit 9 xor
+; bit 8 (the Hardware Reference Manual table: the
+; switches drive the mouse quadrature counters).
+; Fire buttons are CIA-A port A, active low: bit 7
+; joystick, bit 6 mouse. The mouse counters are the
+; low bytes of JOY0DAT, wrapping at 256: keep the
+; previous reading and take the signed difference.
+; ----------------------------------------------------------------
+'joy0 :[ peek16 JOY0DAT ]
+'joy1 :[ peek16 JOY1DAT ]
+'joy-right? :['dat Number
+    [[dat shr 1] band 1] > 0
+]
+'joy-left? :['dat Number
+    [[dat shr 9] band 1] > 0
+]
+'joy-down? :['dat Number
+    [[[dat shr 1] bxor dat] band 1] > 0
+]
+'joy-up? :['dat Number
+    [[[dat shr 9] bxor [dat shr 8]] band 1] > 0
+]
+'joy1-fire? :[
+    [[peek [CIAA_PRA !n]] !n band 128] = 0
+]
+'joy0-fire? :[
+    [[peek [CIAA_PRA !n]] !n band 64] = 0
+]
+'mouse-x :[ [joy0 band 255] ]
+'mouse-y :[ [joy0 shr 8] ]

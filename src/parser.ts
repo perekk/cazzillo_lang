@@ -639,7 +639,7 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
 // locations untouched.
 export function tokenizeProgram(source: string, filename: string, vocabulary: Vocabulary, target: string): AST {
     const program = tokenizer(source, filename, vocabulary);
-    if (target !== "c64" && target !== "vcs") return program;
+    if (target !== "c64" && target !== "vcs" && target !== "vic20") return program;
     const runtime = tokenizer('include "lib/runtime.cazz"', filename, vocabulary);
     return runtime.concat(program);
 }
