@@ -71,10 +71,17 @@
       <option value="32k">+32K</option>
     </select>
   </label>
+  <label id="amiga-mode-label" hidden>Amiga mode
+    <select id="amiga-mode">
+      <option value="bare" selected>Bare-metal (ADF)</option>
+      <option value="dos">AmigaDOS command (Shell)</option>
+    </select>
+  </label>
   <label><input type="checkbox" id="zp" checked> zp registers (default; uncheck for classic)</label>
   <button id="run">Run</button>
   <a id="download" href="#" download="cazzillo.prg" hidden>download .prg</a>
   <a id="download-asm" href="#" download="cazzillo.asm" hidden>download .asm</a>
+  <a id="download-hunk" href="#" download="cazzillo" hidden>download AmigaDOS command (HUNK)</a>
 </header>
 <nav class="toolbar" aria-label="Examples and demos">
   <label>Demo
@@ -123,7 +130,11 @@
   Stella instead. The Amiga target boots on the free AROS Kickstart
   replacement built into the PUAE core (AROS Public License 1.1;
   provenance and licence in <a href="AROS-NOTICE.md">AROS-NOTICE.md</a>):
-  no proprietary Kickstart ROM is hosted here or loaded.
+  no proprietary Kickstart ROM is hosted here or loaded. In AmigaDOS
+  mode the example list is generated at build time from every example
+  that compiles as a Shell command; Run boots a DOS disk whose
+  startup-sequence executes the command and echoes its return code
+  (the machine reboots on every Run).
 </footer>
 <script type="module" src="main.js"></script>
 </body>

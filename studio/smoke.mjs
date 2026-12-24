@@ -79,7 +79,9 @@ const dasm = typeof dasmModule === "function" ? dasmModule : dasmModule.default;
 const studioDir = dirname(fileURLToPath(import.meta.url));
 const distDir = join(studioDir, "dist");
 const vfs = JSON.parse(readFileSync(join(distDir, "vfs.json"), "utf8"));
-const catalog = JSON.parse(readFileSync(join(distDir, "examples.json"), "utf8")).entries;
+const catalogData = JSON.parse(readFileSync(join(distDir, "examples.json"), "utf8"));
+const catalog = catalogData.entries;
+const amigaDosRefusals = catalogData.amigaDosRefusals || [];
 
 function fail(message) {
     console.error("smoke: " + message);
@@ -117,6 +119,9 @@ async function compileCatalogEntry(entry) {
             zpRegisters: entry.zpRegisters,
             target: entry.target || "c64",
             vic20Ram: entry.vic20Ram,
+            amigaDos: entry.amigaMode === "dos",
+            dosCommand: entry.id.replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 30),
+            dosArgs: entry.dosArgs || "",
         },
     });
     if (!reply || !reply.ok) {
@@ -150,6 +155,21 @@ async function compileCatalogEntry(entry) {
                 error: `amiga ADF invalid: ${adf ? adf.length : "no"} bytes`,
                 diagnostics: reply.diagnostics,
             };
+        }
+        if (entry.amigaMode === "dos") {
+            // The HUNK command itself: HUNK_HEADER magic,
+            // present beside the DOS ADF that runs it.
+            const hunk = reply.hunk;
+            const hunkOk = hunk && hunk.length > 40 &&
+                hunk[0] === 0 && hunk[1] === 0 && hunk[2] === 0x03 &&
+                hunk[3] === 0xf3;
+            if (!hunkOk) {
+                return {
+                    id: entry.id, ok: false, ms: Date.now() - started,
+                    error: `amiga-dos HUNK invalid: ${hunk ? hunk.length : "no"} bytes`,
+                    diagnostics: reply.diagnostics,
+                };
+            }
         }
         return {
             id: entry.id, ok: true, ms: Date.now() - started,
@@ -321,6 +341,7 @@ for (const id of [
     "editor", "source", "run", "zp", "target", "console", "asm", "emulator", "emulator-status",
     "download", "download-asm", "version", "demo-menu", "example-menu", "current",
     "layout", "divider", "toggle-emulator", "vic20-ram", "vic20-ram-label",
+    "amiga-mode", "amiga-mode-label", "download-hunk",
 ]) {
     els[id] = makeElement(id);
 }
@@ -335,6 +356,7 @@ const fakeLocalStorage = {
 };
 // The menus start with their placeholder option in index.html.
 els["vic20-ram"].value = "16k";
+els["amiga-mode"].value = "bare";
 els["demo-menu"].children.push({ value: "", textContent: "Choose a demo..." });
 els["example-menu"].children.push({ value: "", textContent: "Choose an example..." });
 
@@ -1037,6 +1059,82 @@ console.log("smoke: fast-load exception fallback ok");
         fail(`PUAE start message not recorded; console:\n${els.console.textContent}`);
     }
     console.log("smoke: Amiga page Run ok (worker ADF, .adf download, PUAE iframe, zp locked)");
+
+    // AmigaDOS mode through the page: the mode selector
+    // swaps the menus to the build-swept command list
+    // (demo 185 plus every compilable example), Run of
+    // the demo and of 33 n-queens produces HUNK + DOS ADF
+    // downloads and boots the Shell disk, and switching
+    // back restores the bare-metal demo list.
+    const dosEntries = catalog.filter((e) => e.amigaMode === "dos");
+    const dosDemo = catalog.find((e) => e.id === "amiga-dos-hello");
+    const dosQueens = catalog.find((e) => e.id === "amiga-dos-33_n_queens");
+    if (!dosDemo || dosDemo.kind !== "demo" || dosDemo.dosArgs !== "Perekk" ||
+        !dosQueens || dosQueens.kind !== "example" ||
+        dosEntries.length + amigaDosRefusals.length !== 189 ||
+        !amigaDosRefusals.every((r) => r.file && r.error) ||
+        !amigaDosRefusals.some((r) => r.file === "183_AMIGA_raster.cazz")) {
+        fail(`amiga-dos catalog malformed: ${dosEntries.length} entries, ` +
+            `${amigaDosRefusals.length} refusals, demo=${!!dosDemo}, queens=${!!dosQueens}`);
+    }
+    els["amiga-mode"].value = "dos";
+    els["amiga-mode"].listeners.change();
+    const dosDemoCount = dosEntries.filter((e) => e.kind === "demo").length;
+    const dosExampleCount = dosEntries.filter((e) => e.kind === "example").length;
+    if (pageSandbox.__studio.amigaMode !== "dos" ||
+        els["amiga-mode-label"].hidden ||
+        els["demo-menu"].children.length !== dosDemoCount + 1 ||
+        els["example-menu"].children.length !== dosExampleCount + 1 ||
+        els.source.value !== dosDemo.source ||
+        !els.console.textContent.includes("Amiga mode: AmigaDOS command")) {
+        fail(`amiga-dos mode switch wrong: mode=${pageSandbox.__studio.amigaMode} ` +
+            `menus=${els["demo-menu"].children.length}/${els["example-menu"].children.length} ` +
+            `console:\n${els.console.textContent}`);
+    }
+    await els.run.listeners.click();
+    for (const expected of [
+        "mode amiga-dos", "bytes HUNK command",
+        "startup-sequence runs C:amiga-dos-hello in the Shell",
+    ]) {
+        if (!els.console.textContent.includes(expected)) {
+            fail(`AmigaDOS demo Run console missing ${JSON.stringify(expected)}; console:\n${els.console.textContent}`);
+        }
+    }
+    if (els["download-hunk"].hidden ||
+        els["download-hunk"].download !== "amiga-dos-hello" ||
+        els.download.hidden || els.download.download !== "amiga-dos-hello.adf") {
+        fail(`AmigaDOS downloads wrong: hunk hidden=${els["download-hunk"].hidden} ` +
+            `name=${JSON.stringify(els["download-hunk"].download)} ` +
+            `adf=${JSON.stringify(els.download.download)}`);
+    }
+    const hunkBlob = capturedBlobs[capturedBlobs.length - 1];
+    const hunkBytes = Buffer.concat(hunkBlob.parts.map((part) => Buffer.from(part)));
+    if (hunkBytes.readUInt32BE(0) !== 0x3f3) {
+        fail("AmigaDOS HUNK download has no HUNK_HEADER");
+    }
+    els["example-menu"].value = "amiga-dos-33_n_queens";
+    els["example-menu"].listeners.change();
+    if (els.source.value !== dosQueens.source) {
+        fail("amiga-dos queens load did not put its source in the editor");
+    }
+    await els.run.listeners.click();
+    if (!els.console.textContent.includes(
+            "startup-sequence runs C:amiga-dos-33_n_queens in the Shell") ||
+        els["download-hunk"].download !== "amiga-dos-33_n_queens") {
+        fail(`AmigaDOS queens Run wrong; console:\n${els.console.textContent}`);
+    }
+    console.log(
+        `smoke: AmigaDOS page ok (mode selector, ${dosEntries.length} swept ` +
+        `commands in menus, ${amigaDosRefusals.length} named refusals, ` +
+        "185 + n-queens HUNK/DOS ADF downloads, Shell boot)");
+    els["amiga-mode"].value = "bare";
+    els["amiga-mode"].listeners.change();
+    if (pageSandbox.__studio.amigaMode !== "bare" ||
+        els["demo-menu"].children.length !== 2 ||
+        els["example-menu"].children.length !== 1 ||
+        els.source.value !== amigaDemo.source) {
+        fail("switching back to bare-metal did not restore the 183 demo list");
+    }
     els.target.value = "c64";
     els.target.listeners.change();
 }
@@ -1063,8 +1161,9 @@ console.log("smoke: fast-load exception fallback ok");
         amigaSandbox.EJS_biosUrl !== undefined ||
         amigaSandbox.EJS_disableLocalStorage !== true ||
         !amigaSandbox.EJS_defaultOptions ||
-        amigaSandbox.EJS_defaultOptions.puae_kickstart !== "AROS" ||
+        amigaSandbox.EJS_defaultOptions.puae_kickstart !== "aros" ||
         amigaSandbox.EJS_defaultOptions.puae_model !== "A500" ||
+        amigaSandbox.EJS_defaultOptions.puae_floppy_speed !== "0" ||
         !amigaSandbox.EJS_pathtodata.includes("cdn.emulatorjs.org/4.2.3")) {
         fail(`emulator-amiga.html EJS config wrong: core=${amigaSandbox.EJS_core} ` +
             `options=${JSON.stringify(amigaSandbox.EJS_defaultOptions)}`);
@@ -1089,16 +1188,30 @@ console.log("smoke: fast-load exception fallback ok");
             (entry.target !== "c64" && entry.target !== "vcs" &&
              entry.target !== "vic20" && entry.target !== "amiga") ||
             (entry.file !== null && typeof entry.file !== "string") ||
+            (entry.amigaMode !== undefined &&
+             entry.amigaMode !== "bare" && entry.amigaMode !== "dos") ||
             typeof entry.zpRegisters !== "boolean") {
             fail(`malformed catalog entry: ${JSON.stringify({ ...entry, source: undefined })}`);
         }
     }
     if (!ids.has(vfs.startupId)) fail(`startup id ${vfs.startupId} missing from catalog`);
 
+    // The generated AmigaDOS entries were already compiled
+    // end-to-end by the build sweep through this same
+    // worker pipeline (that is how they entered the
+    // catalog); recompiling all of them here would double
+    // the gate for no new evidence. Layer 3 recompiles the
+    // curated catalog plus the DOS demo and n-queens as
+    // representatives, and asserts the sweep accounting
+    // above (entries + named refusals = every example).
+    const checked = catalog.filter((entry) =>
+        entry.amigaMode !== "dos" ||
+        entry.id === "amiga-dos-hello" ||
+        entry.id === "amiga-dos-33_n_queens");
     const started = Date.now();
-    const concurrency = Math.min(4, catalog.length);
+    const concurrency = Math.min(4, checked.length);
     const chunks = Array.from({ length: concurrency }, () => []);
-    catalog.forEach((entry, i) => chunks[i % concurrency].push(entry.id));
+    checked.forEach((entry, i) => chunks[i % concurrency].push(entry.id));
     const runChunk = (chunk) => new Promise((resolve, reject) => {
         const child = spawn(
             process.execPath,
@@ -1129,8 +1242,8 @@ console.log("smoke: fast-load exception fallback ok");
         });
     });
     const results = (await Promise.all(chunks.map(runChunk))).flat();
-    if (results.length !== catalog.length) {
-        fail(`catalog check returned ${results.length} results for ${catalog.length} entries`);
+    if (results.length !== checked.length) {
+        fail(`catalog check returned ${results.length} results for ${checked.length} entries`);
     }
     const failures = results.filter((r) => !r.ok);
     for (const failure of failures) {
@@ -1140,10 +1253,11 @@ console.log("smoke: fast-load exception fallback ok");
         }
     }
     if (failures.length > 0) {
-        fail(`${failures.length}/${catalog.length} catalog entries do not compile+assemble`);
+        fail(`${failures.length}/${checked.length} catalog entries do not compile+assemble`);
     }
     console.log(
-        `smoke: catalog ok (${catalog.length} entries compile+assemble with their target/zp flag, ` +
+        `smoke: catalog ok (${checked.length} entries compile+assemble with their target/zp flag ` +
+        `(${catalog.length} in catalog; generated amiga-dos entries sweep-proved at build), ` +
         `${concurrency} parallel chunks, ${((Date.now() - started) / 1000).toFixed(1)} s)`,
     );
 }

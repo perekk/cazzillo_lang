@@ -16,6 +16,11 @@
 // to open, read, edit and run on the C64, and smoke.mjs compiles and
 // assembles every entry below with its declared zpRegisters flag.
 //
+// AmigaDOS entries are not curated here: build.mjs sweeps
+// every examples/*.cazz through the AmigaDOS Run pipeline
+// and generates the list (target "amiga", amigaMode "dos")
+// from what actually compiles, demo 185 included.
+//
 // Excluded on purpose:
 // - simulator/FreeBSD/ANSI-terminal programs (24, editor.cazz);
 // - regression fixtures for zp registers, macros and hygiene
@@ -86,7 +91,8 @@ export const CATALOG = [
     // The m68k backend has no zero-page mode.
     {
         id: "amiga-raster", kind: "demo", title: "Amiga - Copper rasterbars, sprite, Paula",
-        target: "amiga", zpRegisters: false, file: "183_AMIGA_raster.cazz",
+        target: "amiga", amigaMode: "bare", zpRegisters: false,
+        file: "183_AMIGA_raster.cazz",
     },
     // Rainbow: one hue step per visible scanline. The band
     // kernel is demo-local asm (a Cazzillo loop iteration is

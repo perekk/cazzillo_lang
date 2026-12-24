@@ -10,7 +10,12 @@
 // Message in:  { files: {"/main.cazz": "...", "/lib/core.cazz": "..."},
 //                entry: "/main.cazz", zpRegisters: boolean,
 //                target: "c64" | "vcs" | "vic20" | "amiga",
-//                vic20Ram: layout name for vic20 }  (target defaults to "c64";
+//                vic20Ram: layout name for vic20,
+//                amigaDos: boolean (amiga target only: emit an
+//                AmigaDOS HUNK command instead of the bare-metal
+//                ADF), dosCommand/dosArgs: the command name and
+//                argument line the DOS ADF startup-sequence runs }
+//                (target defaults to "c64";
 //                the VCS backend only exists as zp-registers, so
 //                zpRegisters is forced on for it here as well as
 //                in the page, whatever the caller asked)
@@ -19,7 +24,10 @@
 //               { type: "result", ok: true, asm, diagnostics, ms }
 //               (the amiga target also carries adf: the bootable
 //               880K image, assembled here because the browser
-//               has no vasmm68k_mot -- see m68k-assembler.js)
+//               has no vasmm68k_mot -- see m68k-assembler.js;
+//               amigaDos mode carries hunk, the relocatable
+//               command executable, plus adf, a DOS disk whose
+//               startup-sequence runs it in the Shell)
 //            or { type: "result", ok: false, diagnostics, message, ms }
 //
 // Compilation runs at logLevel "quiet": the compiler's AST dumps,
@@ -29,8 +37,8 @@
 // the phase/progress stream below plus diagnostics as data.
 
 import { compileCazzillo, CazzilloCompileError } from "../../cazz.ts";
-import { wrapAmigaAdf } from "../../src/m68k.ts";
-import { assembleM68k } from "./m68k-assembler.js";
+import { parseAmigaHunk, wrapAmigaAdf, wrapAmigaDosAdf } from "../../src/m68k.ts";
+import { assembleM68k, assembleM68kHunk } from "./m68k-assembler.js";
 
 self.onmessage = async (event) => {
     const { files, entry, zpRegisters } = event.data;
@@ -73,6 +81,7 @@ self.onmessage = async (event) => {
             target,
             zpRegisters: target === "vcs" ? true : zpRegisters,
             vic20Ram: event.data.vic20Ram,
+            amigaDos: target === "amiga" && event.data.amigaDos === true,
             logLevel: "quiet",
             onProgress,
         });
@@ -86,12 +95,36 @@ self.onmessage = async (event) => {
         // assembler's subset) is a result error like a
         // compile failure, with the .asm still attached.
         let adf = null;
+        let hunk = null;
         let assembleMs = null;
         if (target === "amiga") {
             const assembleStarted = performance.now();
             try {
-                const { image } = assembleM68k(result.asm);
-                adf = wrapAmigaAdf(image);
+                if (event.data.amigaDos === true) {
+                    // AmigaDOS command: assemble the sections
+                    // to a relocatable HUNK, validate it with
+                    // the compiler's own HUNK parser, and wrap
+                    // it in a DOS ADF whose startup-sequence
+                    // runs it from C: and echoes the return
+                    // code -- the CLI --amiga-dos run shape.
+                    hunk = assembleM68kHunk(result.asm).hunk;
+                    parseAmigaHunk(hunk);
+                    const command = /^[A-Za-z0-9_.-]{1,30}$/
+                        .test(event.data.dosCommand || "")
+                        ? event.data.dosCommand : "cazzillo";
+                    const args = typeof event.data.dosArgs === "string"
+                        ? event.data.dosArgs.replace(/[^\w .-]/g, "") : "";
+                    const startup = new TextEncoder().encode(
+                        `${command}${args ? " " + args : ""}\n` +
+                        `echo "RC=$RC"\n`);
+                    adf = wrapAmigaDosAdf([
+                        { path: `C/${command}`, data: hunk },
+                        { path: "S/startup-sequence", data: startup },
+                    ]);
+                } else {
+                    const { image } = assembleM68k(result.asm);
+                    adf = wrapAmigaAdf(image);
+                }
             } catch (e) {
                 self.postMessage({
                     type: "result",
@@ -112,6 +145,7 @@ self.onmessage = async (event) => {
             phaseMs,
             asm: result.asm,
             adf,
+            hunk,
             assembleMs,
             diagnostics: result.diagnostics,
             ms: performance.now() - started,

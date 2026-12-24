@@ -24,6 +24,17 @@
 // assembled all 158 examples that compile for Amiga and
 // booted the demo image in the PUAE core; the smoke gate
 // validates the demo ADF's bootblock and checksum.
+//
+// AmigaDOS mode (assembleM68kHunk below) assembles the
+// same instruction subset from the backend's three vasm
+// sections (CODE, DATA, BSS) into a relocatable HUNK
+// executable: every absolute label reference becomes a
+// RELOC32 entry, the browser counterpart of
+// vasm -Fhunkexe -kick1hunks. Section bases are encoded
+// in the label values during assembly (CODE at 0, DATA
+// at $10000000, BSS at $20000000) so a reference knows
+// which hunk it points into; the emitted longword holds
+// the offset inside that hunk, as LoadSeg expects.
 
 const CONDITIONS = {
     t: 0, f: 1, hi: 2, ls: 3, cc: 4, hs: 4, cs: 5, lo: 5,
@@ -33,6 +44,22 @@ const CONDITIONS = {
 
 function fail(lineNo, message) {
     throw new Error(`m68k assembler, line ${lineNo}: ${message}`);
+}
+
+// HUNK assembly only: while the final pass emits, every
+// absolute/immediate label reference records a RELOC32
+// candidate here ({ label, at }, at = offset of the
+// extension longword inside its section). Null in the
+// bare-metal raw-image assembly, where label values are
+// final addresses and nothing relocates.
+let relocSink = null;
+
+// The label an operand text references, if any: a bare
+// label or label +/- number, optionally immediate (#).
+function referencedLabel(text, labels) {
+    const match = text.trim().replace(/^#/, "")
+        .match(/^([A-Za-z_.$][\w.$]*)(?:\s*[+-]\s*.+)?$/);
+    return match && labels.has(match[1]) ? match[1] : null;
 }
 
 // Split an operand list on top-level commas (parentheses and
@@ -149,12 +176,20 @@ function parseEA(text, labels, lineNo, final) {
         return {
             mode: 5,
             reg: base === "sp" ? 7 : +base[1],
+            disp, lineNo,
             ext: () => [disp & 0xffff],
         };
     }
+    // Absolute short (ExecBase at $4.w in the DOS
+    // startup): mode 7 reg 0, one extension word.
+    if ((m = s.match(/^(\$[0-9a-f]+|\d+)\.w$/))) {
+        const value = evaluate(m[1], labels, lineNo, final);
+        return { mode: 7, reg: 0, ext: () => [value & 0xffff] };
+    }
     if (s.startsWith("#")) {
         return {
-            mode: 7, reg: 4, immediate: true,
+            mode: 7, reg: 4, immediate: true, lineNo,
+            relocLabel: referencedLabel(original, labels),
             value: evaluate(original.slice(1), labels, lineNo, final),
             ext: () => [],
         };
@@ -164,7 +199,8 @@ function parseEA(text, labels, lineNo, final) {
     // and for the chipset addresses.
     const value = evaluate(original, labels, lineNo, final);
     return {
-        mode: 7, reg: 1, absolute: value,
+        mode: 7, reg: 1, absolute: value, lineNo,
+        relocLabel: referencedLabel(original, labels),
         ext: () => [(value >>> 16) & 0xffff, value & 0xffff],
     };
 }
@@ -176,6 +212,20 @@ function eaBits(ea) {
 // Extension words for an EA, sizing an immediate by the
 // instruction size (byte immediates occupy a word).
 function eaExt(ea, size, at) {
+    if (relocSink && ea.relocLabel) {
+        // A label reference in a HUNK must travel as a
+        // relocatable longword; a word/byte form cannot
+        // hold the load address LoadSeg adds.
+        if (ea.immediate && size !== "l") {
+            fail(ea.lineNo,
+                `label '${ea.relocLabel}' used as a .${size} immediate in a HUNK executable`);
+        }
+        relocSink.push({ label: ea.relocLabel, at });
+    }
+    if (ea.mode === 5 && (ea.disp < -32768 || ea.disp > 32767)) {
+        fail(ea.lineNo ?? 0,
+            `displacement ${ea.disp} does not fit the word displacement form`);
+    }
     if (ea.immediate) {
         if (size === "l") {
             return [(ea.value >>> 16) & 0xffff, ea.value & 0xffff];
@@ -292,6 +342,18 @@ function encode(mnemonic, operandText, labels, lineNo, final, at) {
         need(2);
         const reg = ea(1);
         if (reg.mode !== 1) fail(lineNo, "lea needs an address register destination");
+        if (dest.mode === 5 && (dest.disp < -32768 || dest.disp > 32767)) {
+            // vasm rewrites a wide lea displacement as
+            // move/add (the DOS startup's stack top,
+            // lea 65536(a0),sp); wrapping the displacement
+            // to a word would silently point sp at the
+            // stack base instead of its top.
+            return [
+                0x2000 | (reg.reg << 9) | (1 << 6) | (1 << 3) | dest.reg,
+                0xd000 | (reg.reg << 9) | 0x1fc,
+                (dest.disp >>> 16) & 0xffff, dest.disp & 0xffff,
+            ];
+        }
         return [0x41c0 | (reg.reg << 9) | eaBits(dest),
             ...eaExt(dest, "l", at + 2)];
     }
@@ -305,8 +367,9 @@ function encode(mnemonic, operandText, labels, lineNo, final, at) {
             fail(lineNo, "movea needs an address register destination");
         }
         const moveSize = sz === "b" ? 1 : sz === "w" ? 3 : 2;
+        const srcExt = eaExt(src, sz, at + 2);
         return [(moveSize << 12) | (dest.reg << 9) | (dest.mode << 6) | eaBits(src),
-            ...eaExt(src, sz, at + 2), ...eaExt(dest, sz, at + 2)];
+            ...srcExt, ...eaExt(dest, sz, at + 2 + srcExt.length * 2)];
     }
     case "moveq": {
         need(2);
@@ -391,8 +454,9 @@ function encode(mnemonic, operandText, labels, lineNo, final, at) {
             ori: 0x0000, andi: 0x0200, subi: 0x0400,
             addi: 0x0600, eori: 0x0a00, cmpi: 0x0c00,
         }[base];
+        const srcExt = eaExt(src, sz, at + 2);
         return [opcode | (sizeBits(sz) << 6) | eaBits(dest),
-            ...eaExt(src, sz, at + 2), ...eaExt(dest, sz, at + 2)];
+            ...srcExt, ...eaExt(dest, sz, at + 2 + srcExt.length * 2)];
     }
     case "add": case "sub": case "and": case "or":
     case "eor": case "cmp":
@@ -420,8 +484,9 @@ function encode(mnemonic, operandText, labels, lineNo, final, at) {
                 or: 0x0000, and: 0x0200, sub: 0x0400,
                 add: 0x0600, eor: 0x0a00, cmp: 0x0c00,
             }[base];
+            const srcExt = eaExt(src, sz, at + 2);
             return [opcode | (sizeBits(sz) << 6) | eaBits(dest),
-                ...eaExt(src, sz, at + 2), ...eaExt(dest, sz, at + 2)];
+                ...srcExt, ...eaExt(dest, sz, at + 2 + srcExt.length * 2)];
         }
         if (dest.mode === 0) {
             // EA op Dn -> Dn (eor only has this direction
@@ -523,101 +588,270 @@ function encode(mnemonic, operandText, labels, lineNo, final, at) {
     }
 }
 
-// Assemble Motorola-syntax source to a raw image. The org
-// directive sets the load address; the image starts there.
-// Returns { image: Uint8Array, origin }.
-export function assembleM68k(source) {
+// Section bases for HUNK assembly (see the header): a
+// label value is base + offset, so the section a
+// reference points into is recoverable from the value.
+const HUNK_SECTIONS = [
+    { name: "CODE", base: 0x00000000, kind: 0x3e9 },
+    { name: "DATA", base: 0x10000000, kind: 0x3ea },
+    { name: "BSS", base: 0x20000000, kind: 0x3eb },
+];
+
+// Assemble Motorola-syntax source. Without hunkMode the
+// result is one raw image at the org address (the
+// bare-metal ADF payload). With hunkMode the source's
+// section directives split it into CODE/DATA/BSS byte
+// arrays and the final pass collects RELOC32 candidates.
+// Returns { image, origin } or { sections, relocs,
+// labels } where relocs carry their source section.
+function assemble(source, hunkMode) {
     const lines = source.split("\n");
     let origin = null;
 
     const runPass = (labels, final) => {
-        let pc = origin === null ? 0 : origin;
-        const bytes = [];
-        const emit = (value) => { bytes.push(value & 0xff); };
+        const sections = HUNK_SECTIONS.map((section) => ({
+            ...section, bytes: [],
+        }));
+        let current = sections[0];
+        let pc = hunkMode ? current.base
+            : origin === null ? 0 : origin;
+        const bytes = () => hunkMode ? current.bytes : sections[0].bytes;
+        const emit = (value) => { bytes().push(value & 0xff); };
         const emitWord = (value) => {
             emit(value >> 8);
             emit(value);
         };
-        for (let i = 0; i < lines.length; i++) {
-            const lineNo = i + 1;
-            let text = stripComment(lines[i]).trim();
-            if (text === "") continue;
-            // Label definitions, possibly followed by code.
-            let labelMatch;
-            while ((labelMatch = text.match(/^([A-Za-z_.$][\w.$]*):\s*(.*)$/))) {
-                if (!final) {
-                    if (labels.has(labelMatch[1])) {
-                        fail(lineNo, `duplicate label '${labelMatch[1]}'`);
+        const relocs = [];
+        relocSink = hunkMode && final ? [] : null;
+        try {
+            for (let i = 0; i < lines.length; i++) {
+                const lineNo = i + 1;
+                let text = stripComment(lines[i]).trim();
+                if (text === "") continue;
+                // Label definitions, possibly followed by code.
+                let labelMatch;
+                while ((labelMatch = text.match(/^([A-Za-z_.$][\w.$]*):\s*(.*)$/))) {
+                    if (!final) {
+                        if (labels.has(labelMatch[1])) {
+                            fail(lineNo, `duplicate label '${labelMatch[1]}'`);
+                        }
+                        labels.set(labelMatch[1], pc);
                     }
-                    labels.set(labelMatch[1], pc);
+                    text = labelMatch[2].trim();
+                    if (text === "") break;
                 }
-                text = labelMatch[2].trim();
-                if (text === "") break;
-            }
-            if (text === "") continue;
-            const splitAt = text.search(/[\s\t]/);
-            const mnemonic = (splitAt < 0 ? text : text.slice(0, splitAt)).toLowerCase();
-            const operandText = splitAt < 0 ? "" : text.slice(splitAt).trim();
+                if (text === "") continue;
+                const splitAt = text.search(/[\s\t]/);
+                const mnemonic = (splitAt < 0 ? text : text.slice(0, splitAt)).toLowerCase();
+                const operandText = splitAt < 0 ? "" : text.slice(splitAt).trim();
 
-            if (mnemonic === "org") {
-                const address = evaluate(operandText, labels, lineNo, final);
-                if (origin === null) {
-                    origin = address;
-                    pc = address;
-                } else if (address > pc) {
-                    // Forward org pads with zeros.
-                    while (pc < address) { emit(0); pc++; }
-                } else if (address !== pc) {
-                    fail(lineNo, `org $${address.toString(16)} goes backwards`);
+                if (mnemonic === "section") {
+                    if (!hunkMode) {
+                        fail(lineNo, "section directive outside AmigaDOS mode");
+                    }
+                    const type = (splitOperands(operandText)[1] || "")
+                        .trim().toUpperCase();
+                    const next = sections.find((s) => s.name === type);
+                    if (!next) {
+                        fail(lineNo, `unknown section type '${type}' (CODE, DATA or BSS)`);
+                    }
+                    current = next;
+                    pc = current.base + current.bytes.length;
+                    continue;
                 }
-                continue;
-            }
-            if (mnemonic === "even") {
-                if (pc % 2) { emit(0); pc++; }
-                continue;
-            }
-            if (mnemonic === "cnop") {
-                const [offsetText, alignText] = splitOperands(operandText);
-                const offset = evaluate(offsetText, labels, lineNo, final);
-                const align = evaluate(alignText, labels, lineNo, final);
-                while ((pc + offset) % align !== 0) { emit(0); pc++; }
-                continue;
-            }
-            if (mnemonic === "dc.b" || mnemonic === "dc.w" || mnemonic === "dc.l") {
-                const width = mnemonic === "dc.b" ? 1 : mnemonic === "dc.w" ? 2 : 4;
-                for (const item of splitOperands(operandText)) {
-                    if (width === 1 && /^".*"$/.test(item.trim())) {
-                        for (const ch of item.trim().slice(1, -1)) {
-                            emit(ch.charCodeAt(0));
+                if (mnemonic === "org") {
+                    if (hunkMode) {
+                        fail(lineNo, "org directive in a HUNK executable");
+                    }
+                    const address = evaluate(operandText, labels, lineNo, final);
+                    if (origin === null) {
+                        origin = address;
+                        pc = address;
+                    } else if (address > pc) {
+                        // Forward org pads with zeros.
+                        while (pc < address) { emit(0); pc++; }
+                    } else if (address !== pc) {
+                        fail(lineNo, `org $${address.toString(16)} goes backwards`);
+                    }
+                    continue;
+                }
+                if (mnemonic === "even") {
+                    if (pc % 2) { emit(0); pc++; }
+                    continue;
+                }
+                if (mnemonic === "cnop") {
+                    const [offsetText, alignText] = splitOperands(operandText);
+                    const offset = evaluate(offsetText, labels, lineNo, final);
+                    const align = evaluate(alignText, labels, lineNo, final);
+                    while ((pc + offset) % align !== 0) { emit(0); pc++; }
+                    continue;
+                }
+                if (mnemonic === "dc.b" || mnemonic === "dc.w" || mnemonic === "dc.l") {
+                    if (hunkMode && current.name === "BSS") {
+                        fail(lineNo, "dc directive in the BSS section");
+                    }
+                    const width = mnemonic === "dc.b" ? 1 : mnemonic === "dc.w" ? 2 : 4;
+                    for (const item of splitOperands(operandText)) {
+                        if (width === 1 && /^".*"$/.test(item.trim())) {
+                            for (const ch of item.trim().slice(1, -1)) {
+                                emit(ch.charCodeAt(0));
+                                pc++;
+                            }
+                            continue;
+                        }
+                        if (hunkMode && final && width === 4) {
+                            const label = referencedLabel(item, labels);
+                            if (label) {
+                                relocs.push({
+                                    label,
+                                    at: pc - current.base,
+                                    section: current.name,
+                                });
+                            }
+                        }
+                        const value = evaluate(item, labels, lineNo, final);
+                        for (let b = width - 1; b >= 0; b--) {
+                            emit(value >> (b * 8));
                             pc++;
                         }
-                        continue;
                     }
-                    const value = evaluate(item, labels, lineNo, final);
-                    for (let b = width - 1; b >= 0; b--) {
-                        emit(value >> (b * 8));
-                        pc++;
-                    }
+                    continue;
                 }
-                continue;
-            }
-            if (mnemonic === "ds.b" || mnemonic === "ds.w" || mnemonic === "ds.l") {
-                const width = mnemonic === "ds.b" ? 1 : mnemonic === "ds.w" ? 2 : 4;
-                const count = evaluate(splitOperands(operandText)[0], labels, lineNo, final);
-                for (let n = 0; n < count * width; n++) { emit(0); pc++; }
-                continue;
-            }
-            if (mnemonic === "end") break;
+                if (mnemonic === "ds.b" || mnemonic === "ds.w" || mnemonic === "ds.l") {
+                    const width = mnemonic === "ds.b" ? 1 : mnemonic === "ds.w" ? 2 : 4;
+                    const count = evaluate(splitOperands(operandText)[0], labels, lineNo, final);
+                    for (let n = 0; n < count * width; n++) { emit(0); pc++; }
+                    continue;
+                }
+                if (mnemonic === "end") break;
 
-            if (pc % 2) fail(lineNo, "instruction at an odd address");
-            const words = encode(mnemonic, operandText, labels, lineNo, final, pc);
-            for (const word of words) { emitWord(word); pc += 2; }
+                if (pc % 2) fail(lineNo, "instruction at an odd address");
+                const sinkBefore = relocSink ? relocSink.length : 0;
+                const words = encode(mnemonic, operandText, labels, lineNo, final, pc);
+                if (relocSink) {
+                    // Extension offsets were recorded against
+                    // the section base; normalise to offsets
+                    // inside the section and tag the source.
+                    for (let r = sinkBefore; r < relocSink.length; r++) {
+                        relocs.push({
+                            label: relocSink[r].label,
+                            at: relocSink[r].at - current.base,
+                            section: current.name,
+                        });
+                    }
+                    relocSink.length = sinkBefore;
+                }
+                for (const word of words) { emitWord(word); pc += 2; }
+            }
+        } finally {
+            relocSink = null;
         }
-        return new Uint8Array(bytes);
+        return { sections, relocs };
     };
 
     const labels = new Map();
     runPass(labels, false);
-    const image = runPass(labels, true);
-    return { image, origin: origin === null ? 0 : origin };
+    const { sections, relocs } = runPass(labels, true);
+    if (!hunkMode) {
+        return {
+            image: new Uint8Array(sections[0].bytes),
+            origin: origin === null ? 0 : origin,
+        };
+    }
+    return { sections, relocs, labels };
+}
+
+// Assemble to a raw image. The org directive sets the
+// load address; the image starts there.
+// Returns { image: Uint8Array, origin }.
+export function assembleM68k(source) {
+    return assemble(source, false);
+}
+
+// Assemble AmigaDOS-mode source (CODE/DATA/BSS sections)
+// to a relocatable HUNK executable, the browser
+// counterpart of vasm -Fhunkexe -kick1hunks: header with
+// the three hunk sizes, then per hunk its block, its
+// RELOC32 groups and HUNK_END. The longword at each
+// relocation offset holds the offset inside the target
+// hunk; LoadSeg adds that hunk's load address.
+// Returns { hunk: Uint8Array, relocations, sizes }.
+export function assembleM68kHunk(source) {
+    const { sections, relocs, labels } = assemble(source, true);
+    for (const section of sections) {
+        while (section.bytes.length % 4 !== 0) section.bytes.push(0);
+    }
+    const sectionIndex = (value) => {
+        for (let i = sections.length - 1; i >= 0; i--) {
+            if (value >= sections[i].base &&
+                value < sections[i].base + 0x10000000) return i;
+        }
+        return 0;
+    };
+    // Patch each relocated longword from base+offset to
+    // the plain offset LoadSeg expects, and group the
+    // offsets by source hunk then target hunk.
+    const groups = sections.map(() => new Map());
+    for (const reloc of relocs) {
+        const sourceIndex = sections.findIndex(
+            (s) => s.name === reloc.section);
+        const targetIndex = sectionIndex(labels.get(reloc.label));
+        const bytes = sections[sourceIndex].bytes;
+        const value = ((bytes[reloc.at] << 24) |
+            (bytes[reloc.at + 1] << 16) |
+            (bytes[reloc.at + 2] << 8) |
+            bytes[reloc.at + 3]) >>> 0;
+        const offset = (value - sections[targetIndex].base) >>> 0;
+        bytes[reloc.at] = (offset >>> 24) & 255;
+        bytes[reloc.at + 1] = (offset >>> 16) & 255;
+        bytes[reloc.at + 2] = (offset >>> 8) & 255;
+        bytes[reloc.at + 3] = offset & 255;
+        if (!groups[sourceIndex].has(targetIndex)) {
+            groups[sourceIndex].set(targetIndex, []);
+        }
+        groups[sourceIndex].get(targetIndex).push(reloc.at);
+    }
+
+    const longs = [];
+    const putLong = (value) => longs.push(value >>> 0);
+    putLong(0x3f3); // HUNK_HEADER
+    putLong(0); // no resident library names
+    putLong(sections.length);
+    putLong(0); // first hunk
+    putLong(sections.length - 1); // last hunk
+    for (const section of sections) {
+        putLong(section.bytes.length / 4);
+    }
+    const body = [];
+    const flushLongs = () => {
+        for (const value of longs.splice(0)) {
+            body.push((value >>> 24) & 255, (value >>> 16) & 255,
+                (value >>> 8) & 255, value & 255);
+        }
+    };
+    flushLongs(); // the header, before any section bytes
+    sections.forEach((section, index) => {
+        putLong(section.kind);
+        putLong(section.bytes.length / 4);
+        flushLongs();
+        if (section.name !== "BSS") body.push(...section.bytes);
+        const byTarget = groups[index];
+        if (byTarget.size > 0) {
+            putLong(0x3ec); // HUNK_RELOC32
+            for (const target of [...byTarget.keys()].sort()) {
+                const offsets = byTarget.get(target).sort((a, b) => a - b);
+                putLong(offsets.length);
+                putLong(target);
+                for (const offset of offsets) putLong(offset);
+            }
+            putLong(0);
+        }
+        putLong(0x3f2); // HUNK_END
+        flushLongs();
+    });
+    return {
+        hunk: new Uint8Array(body),
+        relocations: relocs.length,
+        sizes: sections.map((s) => s.bytes.length),
+    };
 }

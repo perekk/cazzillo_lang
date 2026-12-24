@@ -52,8 +52,20 @@
   window.EJS_defaultOptions = {
     // The free AROS replacement built into the core, on the
     // A500 model the backend targets (512K chip, PAL).
-    puae_kickstart: "AROS",
+    // The value is lowercase "aros": the uppercase form is
+    // not a valid core-option value, the core falls back
+    // to looking for kick34005.A500, and an AmigaDOS disk
+    // never reaches the Shell (measured headless; the
+    // bare-metal bootblock still ran on the fallback).
+    puae_kickstart: "aros",
     puae_model: "A500",
+    // Turbo floppy: an AmigaDOS boot reads the disk
+    // through the filesystem, and at real floppy speed
+    // the AROS Shell takes minutes to appear in a
+    // software-rendered browser (measured headless:
+    // black screen past 90 s). "0" is the core's turbo
+    // value; the bare-metal trackdisk load benefits too.
+    puae_floppy_speed: "0",
   };
 
   window.EJS_onGameStart = function () {

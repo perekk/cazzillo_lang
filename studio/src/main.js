@@ -64,12 +64,15 @@ const els = {
     target: document.getElementById("target"),
     vic20Ram: document.getElementById("vic20-ram"),
     vic20RamLabel: document.getElementById("vic20-ram-label"),
+    amigaMode: document.getElementById("amiga-mode"),
+    amigaModeLabel: document.getElementById("amiga-mode-label"),
     console: document.getElementById("console"),
     asm: document.getElementById("asm"),
     emulator: document.getElementById("emulator"),
     emulatorStatus: document.getElementById("emulator-status"),
     download: document.getElementById("download"),
     downloadAsm: document.getElementById("download-asm"),
+    downloadHunk: document.getElementById("download-hunk"),
     version: document.getElementById("version"),
     demoMenu: document.getElementById("demo-menu"),
     exampleMenu: document.getElementById("example-menu"),
@@ -139,6 +142,7 @@ let currentEntry = null; // catalog entry currently loaded, if any
 let loadedSource = ""; // source as loaded, for unsaved-changes detection
 let lastProgramUrl = null;
 let lastAsmUrl = null;
+let lastHunkUrl = null;
 let runCount = 0;
 // Compile target: "c64" (default, startup demo) or "vcs" (Atari
 // VCS, experimental). Session-only on purpose: persisting it
@@ -153,6 +157,60 @@ let runCount = 0;
 // Unsaved edits are never destroyed by a switch: the source
 // stays, and the log says it is still the other target's.
 let target = "c64";
+// Amiga output mode: "bare" (bootable ADF, the 183 demo)
+// or "dos" (AmigaDOS HUNK command run from the Shell on
+// a DOS ADF; the example menu then lists every example
+// the build sweep proved compilable as a command).
+// Session-only like the target, preserved across target
+// switches so returning to the Amiga keeps the mode.
+let amigaMode = "bare";
+
+function entryAmigaMode(entry) {
+    return entry && entry.amigaMode === "dos" ? "dos" : "bare";
+}
+
+function entryVisible(entry) {
+    if ((entry.target || "c64") !== target) return false;
+    return target !== "amiga" || entryAmigaMode(entry) === amigaMode;
+}
+
+function setAmigaMode(next, { announce = true } = {}) {
+    const previous = amigaMode;
+    amigaMode = next === "dos" ? "dos" : "bare";
+    els.amigaMode.value = amigaMode;
+    if (amigaMode === previous) return;
+    // Downloads from the other mode would be mislabelled.
+    els.download.hidden = true;
+    els.downloadAsm.hidden = true;
+    els.downloadHunk.hidden = true;
+    if (target !== "amiga") return;
+    populateMenus();
+    let keptSource = false;
+    if (currentEntry && (currentEntry.target || "c64") === "amiga" &&
+        entryAmigaMode(currentEntry) !== amigaMode) {
+        if (getSource() === loadedSource) {
+            const first = catalog.find((e) =>
+                e.kind === "demo" && entryVisible(e));
+            if (first) loadEntry(first, { announce: false });
+        } else {
+            keptSource = true;
+            els.demoMenu.value = "";
+            els.exampleMenu.value = "";
+        }
+    }
+    if (announce) {
+        log((amigaMode === "dos"
+            ? "Amiga mode: AmigaDOS command (the Examples menu lists every " +
+              "example that compiles as a Shell command; Run boots a DOS " +
+              "disk and executes it in the AROS Shell, echoing RC; the " +
+              "HUNK command and the DOS .adf are offered as downloads)"
+            : "Amiga mode: bare-metal (Run boots the .adf floppy image)") +
+            (keptSource
+                ? "; the editor still holds your unsaved source from the " +
+                  "other mode, pick a demo or example to replace it"
+                : ""));
+    }
+}
 
 function setTarget(next, { announce = true } = {}) {
     const previous = target;
@@ -164,6 +222,7 @@ function setTarget(next, { announce = true } = {}) {
         // next Run produces this target's artifacts.
         els.download.hidden = true;
         els.downloadAsm.hidden = true;
+        els.downloadHunk.hidden = true;
     }
     els.target.value = target;
     // The VCS backend only exists as zp-registers: force it on
@@ -176,6 +235,7 @@ function setTarget(next, { announce = true } = {}) {
     els.download.textContent = target === "vcs" ? "download .bin ROM"
         : target === "amiga" ? "download .adf" : "download .prg";
     els.vic20RamLabel.hidden = target !== "vic20";
+    els.amigaModeLabel.hidden = target !== "amiga";
     els.emulator.title = target === "vcs"
         ? "Atari VCS emulator (Stella via EmulatorJS, experimental)"
         : target === "vic20"
@@ -191,7 +251,7 @@ function setTarget(next, { announce = true } = {}) {
     if (entryTarget !== null && entryTarget !== target) {
         if (getSource() === loadedSource) {
             const first = catalog.find((e) =>
-                e.kind === "demo" && (e.target || "c64") === target);
+                e.kind === "demo" && entryVisible(e));
             if (first) loadEntry(first, { announce: false });
         } else {
             keptSource = true;
@@ -208,7 +268,11 @@ function setTarget(next, { announce = true } = {}) {
                   "compile layout and the emulated machine's memory expansion). Press Run."
                 : target === "amiga"
                     ? "target: Commodore Amiga (A500, PUAE emulator on the free AROS firmware; " +
-                      "Run compiles, assembles and boots an .adf, also offered as download). Press Run."
+                      (amigaMode === "dos"
+                          ? "AmigaDOS mode: Run compiles a HUNK command and executes it " +
+                            "in the AROS Shell from a DOS .adf). Press Run."
+                          : "bare-metal mode: Run compiles, assembles and boots an .adf, " +
+                            "also offered as download). Press Run.")
                     : "target: Commodore 64 (VICE emulator, C64 demos and examples in the menus)") +
             (keptSource
                 ? "; the editor still holds your unsaved " +
@@ -300,7 +364,7 @@ function showDiagnostics(diagnostics) {
     editor.setDiagnostics(own);
 }
 
-function compileInWorker(files, zpRegisters, compileTarget, onProgress) {
+function compileInWorker(files, zpRegisters, compileTarget, onProgress, dos = null) {
     return new Promise((resolve, reject) => {
         const worker = new Worker("compiler-worker.js", { type: "module" });
         const timer = setTimeout(() => {
@@ -321,7 +385,13 @@ function compileInWorker(files, zpRegisters, compileTarget, onProgress) {
             worker.terminate();
             reject(new Error("compiler worker error: " + (event.message || "unknown")));
         };
-        worker.postMessage({ files, entry: "/main.cazz", zpRegisters, target: compileTarget, vic20Ram: els.vic20Ram.value });
+        worker.postMessage({
+            files, entry: "/main.cazz", zpRegisters, target: compileTarget,
+            vic20Ram: els.vic20Ram.value,
+            amigaDos: !!(dos && dos.amigaDos),
+            dosCommand: dos ? dos.command : undefined,
+            dosArgs: dos ? dos.args : undefined,
+        });
     });
 }
 
@@ -783,15 +853,25 @@ async function run() {
     els.run.disabled = true;
     clearDiagnostics();
     const runTarget = target;
+    const runAmigaDos = runTarget === "amiga" && amigaMode === "dos";
     const zpRegisters = runTarget === "vcs" ? true : els.zp.checked;
     runStartedAt = performance.now();
-    log(`--- run #${runCount} (target ${runTarget}, zp-registers ${zpRegisters ? "on" : "off"}) ---`);
+    log(`--- run #${runCount} (target ${runTarget}` +
+        `${runTarget === "amiga" ? `, mode ${runAmigaDos ? "amiga-dos" : "bare-metal"}` : ""}` +
+        `, zp-registers ${zpRegisters ? "on" : "off"}) ---`);
     try {
         logStatus("compiling...");
         const files = { ...vfs.files, "/main.cazz": getSource() };
+        const dosCommand = (currentEntry ? currentEntry.id : "cazzillo")
+            .replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 30);
         const compiled = await compileInWorker(files, zpRegisters, runTarget, (progress) => {
             logStatus(describeProgress(progress));
-        });
+        }, runAmigaDos ? {
+            amigaDos: true,
+            command: dosCommand,
+            args: currentEntry && currentEntry.dosArgs
+                ? currentEntry.dosArgs : "",
+        } : null);
         for (const d of compiled.diagnostics) {
             log(`${d.filename}:${d.row}:${d.col}: ${d.warning ? "warning" : "error"}: ${d.message}`);
         }
@@ -838,19 +918,36 @@ async function run() {
                 return;
             }
             log(`assembled in ${compiled.assembleMs.toFixed(0)} ms ` +
-                `(${compiled.adf.length} bytes .adf)`);
+                `(${compiled.adf.length} bytes .adf` +
+                `${runAmigaDos && compiled.hunk
+                    ? `, ${compiled.hunk.length} bytes HUNK command` : ""})`);
             lastProgramUrl = setDownload(
                 els.download, lastProgramUrl,
                 new Blob([compiled.adf], { type: "application/octet-stream" }),
                 downloadName("adf"),
             );
+            if (runAmigaDos && compiled.hunk) {
+                lastHunkUrl = setDownload(
+                    els.downloadHunk, lastHunkUrl,
+                    new Blob([compiled.hunk],
+                        { type: "application/octet-stream" }),
+                    dosCommand,
+                );
+            } else {
+                els.downloadHunk.hidden = true;
+            }
             logStatus("loading program into the emulator...");
             els.emulatorStatus.textContent = "Loading program...";
             els.emulatorStatus.hidden = false;
             emulatorStartedAt = performance.now();
             bootAmigaEmulator(lastProgramUrl);
-            log("booting the .adf in PUAE on the free AROS firmware " +
-                "(the .adf download boots in a desktop FS-UAE/WinUAE too)...");
+            log(runAmigaDos
+                ? `booting the DOS .adf in PUAE on AROS: the startup-sequence ` +
+                  `runs C:${dosCommand} in the Shell and echoes RC ` +
+                  "(the HUNK download is the command itself, for C: on a " +
+                  "real Amiga; the .adf boots in a desktop FS-UAE/WinUAE too)..."
+                : "booting the .adf in PUAE on the free AROS firmware " +
+                  "(the .adf download boots in a desktop FS-UAE/WinUAE too)...");
             return;
         }
 
@@ -964,7 +1061,11 @@ function loadEntry(entry, { announce = true } = {}) {
     loadedSource = entry.source;
     setSource(entry.source);
     if (entry.vic20Ram) els.vic20Ram.value = entry.vic20Ram;
+    if ((entry.target || "c64") === "amiga") {
+        setAmigaMode(entryAmigaMode(entry), { announce: false });
+    }
     setTarget(entry.target || "c64", { announce: false });
+    populateMenus();
     els.zp.checked = entry.zpRegisters;
     els.current.textContent = `${entry.kind === "demo" ? "Demo" : "Example"}: ${entry.title}` +
         (entry.file ? ` (${entry.file})` : " (inline source)");
@@ -1011,7 +1112,7 @@ function populateMenus() {
         head.textContent = placeholder;
         options.push(head);
         for (const entry of catalog) {
-            if (entry.kind !== kind || (entry.target || "c64") !== target) continue;
+            if (entry.kind !== kind || !entryVisible(entry)) continue;
             const option = document.createElement("option");
             option.value = entry.id;
             option.textContent = entry.title;
@@ -1019,7 +1120,7 @@ function populateMenus() {
         }
         menu.replaceChildren(...options);
         menu.value = currentEntry && currentEntry.kind === kind &&
-            (currentEntry.target || "c64") === target ? currentEntry.id : "";
+            entryVisible(currentEntry) ? currentEntry.id : "";
     };
     build(els.demoMenu, "demo", "Choose a demo...");
     build(els.exampleMenu, "example", "Choose an example...");
@@ -1089,6 +1190,8 @@ async function init() {
         get emulatorSystem() { return emulatorSystem; },
         get target() { return target; },
         setTarget,
+        get amigaMode() { return amigaMode; },
+        setAmigaMode,
         get editorPercent() { return editorPercent; },
         get emulatorCollapsed() { return emulatorCollapsed; },
     };
@@ -1127,6 +1230,7 @@ els.divider.addEventListener("keydown", (event) => {
     }
 });
 els.target.addEventListener("change", () => setTarget(els.target.value));
+els.amigaMode.addEventListener("change", () => setAmigaMode(els.amigaMode.value));
 els.run.addEventListener("click", run);
 els.demoMenu.addEventListener("change", () => onMenuChange(els.demoMenu));
 els.exampleMenu.addEventListener("change", () => onMenuChange(els.exampleMenu));
