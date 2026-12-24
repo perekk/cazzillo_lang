@@ -19,10 +19,15 @@
 // of record, from the plan; stage 1 implements the
 // straight-line subset, stage 2 the frames and calls):
 //
-//   - A scalar value (Byte, Bool, Number, Long, addr)
-//     travels in d0, always masked to its type width.
-//     A pair value (String, array/rom-array) travels
-//     as d0 = address, d1 = length. Consumers never
+//   - A scalar value (Byte, Bool, Number, Long, addr,
+//     and the stage-1 signed SByte/SNumber/SLong)
+//     travels in d0, always masked to its type width
+//     (SByte raw 8 bit, the rest 32 bit here). A pair
+//     value (String, array/rom-array) travels as
+//     d0 = address, d1 = length; a 64-bit integer
+//     (2Long/S2Long) is also a pair, d0 = low longword,
+//     d1 = high longword, stored low-first in memory
+//     (the simulator's heap order). Consumers never
 //     need to re-mask.
 //   - A binary operator spills its left operand with
 //     one move.l d0,-(sp) between the two children and
@@ -36,9 +41,9 @@
 //     frame's static link points to itself).
 //     Parameters and locals live at a5-relative
 //     offsets, one 4-byte slot per scalar, 8 bytes
-//     per pair (address at the lower address, length
-//     above it). Block locals are slots of the
-//     enclosing function frame, allocated once per
+//     per pair (address/low longword at the lower
+//     address, length/high longword above it). Block
+//     locals are slots of the enclosing function frame, allocated once per
 //     context; re-entering a block re-runs its
 //     initializers into the same slots. Globals live
 //     in the image BSS, zeroed by startup. Every
@@ -49,7 +54,7 @@
 //     every generated word/long access is even (the
 //     68000 address-errors on odd word accesses).
 //   - Calls: argument longwords (a pair is two:
-//     address, then length) go in d0,d1,d2,d3 in
+//     address/low, then length/high) go in d0,d1,d2,d3 in
 //     order; further longwords go on the stack, first
 //     at (sp) at the jsr. Arguments are evaluated
 //     left to right and staged on the stack before
@@ -221,10 +226,16 @@
 // Generated code still never touches a6; the runtime
 // and lib/amiga-dos.cazz switch a6 to the DOSBase
 // global (__cazz_dosbase) for dos.library calls and
-// restore ExecBase after. Print/prin/nl/emit write
-// through dos.library Write to Output() -- the
-// Shell console, or wherever the user redirected it
-// -- with no bitmap screen and no font. Program end
+// restore ExecBase after. Print/prin/nl/emit are
+// buffered in a 1K BSS buffer and reach dos.library
+// Write to Output() -- the Shell console, or wherever
+// the user redirected it -- in whole lines (flush on
+// LF, when the buffer fills, before a dos-read, and
+// at exit/trap), never a Write per prin fragment:
+// the AROS console redraws and scrolls per Write at
+// A500 speed, so fragment writes are modem-slow.
+// Output bytes are unchanged; no bitmap screen, no
+// font. Program end
 // returns the exit code in d0 (RETURN_OK 0 by
 // default, lib words set it; RETURN_WARN 5,
 // RETURN_ERROR 10, RETURN_FAIL 20); error, bounds
@@ -261,8 +272,8 @@ import {
     S, exit, foreachBinderDef, getLongFromLiteral,
     getReturnTypeOfAWord, getWordDefinition,
     humanReadableType, isArrayLikeType, logError,
-    nakedDefinitionOf, numberMask, parseLiteralBigInt,
-    printDescriptorFor, printModeOf, romArrayBytes,
+    isSignedType, nakedDefinitionOf, numberMask, parseLiteralBigInt,
+    printDescriptorFor, printModeOf, promoteNumeric, romArrayBytes,
 } from "./ast.ts";
 import type {
     Assembly, Context, FunctionSignature, Target, Token, TokenType,
@@ -396,8 +407,10 @@ export const AMIGA_FONT: number[][] = [
 // facade runs before any child; read by the prog
 // emit, after every child.
 const usedRuntime = new Set<
-    "print" | "lf" | "emit" | "mul" | "divmod" | "alloc"
-    | "join" | "num2str" | "bool2str" | "trap">();
+    "print" | "print_signed32" | "print_int64" | "lf" | "emit"
+    | "mul" | "smul32" | "mul64" | "divmod" | "divmod64" | "sdivmod32"
+    | "sdivmod64" | "alloc" | "join" | "num2str" | "num2str64"
+    | "snum2str64" | "bool2str" | "trap">();
 
 // rom-array tables collected during emission, emitted
 // as longword rows in the image by the prog emit.
@@ -419,6 +432,7 @@ function screenNeeded(): boolean {
     return usedRuntime.has("print") || usedRuntime.has("lf")
         || usedRuntime.has("emit") || usedRuntime.has("alloc")
         || usedRuntime.has("join") || usedRuntime.has("num2str")
+        || usedRuntime.has("num2str64") || usedRuntime.has("snum2str64")
         || usedRuntime.has("bool2str") || usedRuntime.has("trap");
 }
 
@@ -442,22 +456,162 @@ function notYet(stage: string): M68kEmitter {
 const COMPILE_TIME_ONLY =
     "a compile-time form with no runtime representation";
 
-// A pair value travels as address+length in d0/d1.
+// A pair value travels in d0/d1: address+length for a
+// string/array/word, low+high longword for the stage-1
+// 64-bit integers 2Long/S2Long (memory layout [lo][hi],
+// the simulator's pair order). Every pair mechanism --
+// slots, call staging, array elements, struct fields,
+// foreach binders -- therefore carries a 2Long as it
+// carries a string pair; only the operations interpret
+// the two longwords.
 function isPairType(type: ValueType): boolean {
-    return type === "string"
+    return type === "string" || type === "2long" || type === "s2long"
         || (type instanceof Array
             && (type[0] === "array" || type[0] === "romarray" || type[0] === "word"));
 }
 
+function isPair64Type(type: ValueType | undefined): boolean {
+    return type === "2long" || type === "s2long";
+}
+
+// The stage-1 types: signed variants (SByte raw masked
+// to 8 bit in d0, SNumber/SLong the full 32-bit
+// register, signed interpretation at the use site) and
+// the 64-bit pair. A binary operator involving one
+// takes the conversion path below; existing unsigned
+// code keeps its exact instruction sequences (golden).
+function isNewIntType(type: ValueType | undefined): boolean {
+    return type === "sbyte" || type === "snumber" || type === "slong"
+        || isPair64Type(type);
+}
+
+function widthM68k(type: ValueType): number {
+    if (type === "byte" || type === "sbyte" || type === "bool") return 8;
+    if (isPair64Type(type)) return 64;
+    return 32;
+}
+
 // Mask d0 to the width of a result type, restoring
 // the register invariant after an operation that can
-// exceed it. Number, Long and addr are the full
-// 32-bit register and need nothing.
+// exceed it. Number, Long, SNumber, SLong and addr are
+// the full 32-bit register and need nothing; a pair64
+// result is already both longwords.
 function maskResultAsm(type: ValueType): Assembly {
     if (type === "byte" || type === "bool") {
         return ["\tandi.l #$ff,d0\t; mask Byte/Bool result"];
     }
+    if (type === "sbyte") {
+        return ["\tandi.l #$ff,d0\t; mask SByte result"];
+    }
     return [];
+}
+
+// Sign-extend an SByte in reg to the full longword
+// (68000 ext.w then ext.l; extb.l is 68020).
+function extSByteAsm(reg: string): Assembly {
+    return [`\text.w ${reg}\t; sign-extend SByte`, `\text.l ${reg}`];
+}
+
+// Convert a scalar operand in reg to a scalar result
+// type: sign-extend SByte into a 32-bit result, mask a
+// 32-bit (or pair64 low) source into an 8-bit result.
+// A pair64 source arrives with its low longword in reg.
+function convertScalarAsm(reg: string, from: ValueType, to: ValueType): Assembly {
+    if (from === "sbyte" && widthM68k(to) === 32) return extSByteAsm(reg);
+    if (widthM68k(from) > 8 && widthM68k(to) === 8) {
+        return [`\tandi.l #$ff,${reg}\t; truncate to ${humanReadableType(to)}`];
+    }
+    return [];
+}
+
+// Convert an operand to a pair64 result in lo/hi: a
+// pair64 source is already there, a signed scalar
+// sign-extends (hi is 0 or -1 by the sign), an unsigned
+// scalar zero-extends.
+function convertPairAsm(
+    lo: string, hi: string, from: ValueType,
+): Assembly {
+    if (isPair64Type(from)) return [];
+    const lines: Assembly = [];
+    if (from === "sbyte") lines.push(...extSByteAsm(lo));
+    if (isSignedType(from)) {
+        lines.push(
+            `\tmoveq #0,${hi}\t; sign extension high longword`,
+            `\ttst.l ${lo}`,
+            `\tsmi ${hi}\t; $ff if negative`,
+            `\text.w ${hi}`,
+            `\text.l ${hi}`,
+        );
+    } else {
+        lines.push(`\tmoveq #0,${hi}\t; zero extension high longword`);
+    }
+    return lines;
+}
+
+// Whether printing this type can reach a signed-32 kind
+// (9/10/11) or a 64-bit kind (12/13), through arrays
+// and struct fields: those print dispatches and helpers
+// are emitted only then, so a program printing only the
+// old types keeps its exact runtime (golden corpus).
+function printNeedsInt(
+    context: Context, type: ValueType,
+): { signed32: boolean, int64: boolean } {
+    const found = { signed32: false, int64: false };
+    const seen = new Set<string>();
+    const walk = (t: ValueType): void => {
+        if (t === "sbyte" || t === "snumber" || t === "slong") {
+            found.signed32 = true;
+        }
+        if (isPair64Type(t)) found.int64 = true;
+        if (isArrayLikeType(t)) walk(t[1]);
+        if (t instanceof Array && t[0] === "usertype" && !seen.has(t[1])) {
+            seen.add(t[1]);
+            const def = getWordDefinition(context, t[1]);
+            if (def?.type === "struct") {
+                for (const element of def.elements) {
+                    walk(element.def.out ?? element.type);
+                }
+            }
+        }
+    };
+    walk(type);
+    return found;
+}
+
+// Spill the left operand of a binary operator: one
+// longword, or both of a pair64 (hi on top).
+function spillLeftAsm(token: Token): Assembly {
+    return isPair64Type(getReturnTypeOfAWord(token.childs[0]))
+        ? ["\tmove.l d0,-(sp)\t; spill left operand (low)",
+            "\tmove.l d1,-(sp)\t; spill left operand (high)"]
+        : ["\tmove.l d0,-(sp)\t; spill left operand"];
+}
+
+function binaryChildEpilogue(token: Token, childIndex: number): Assembly {
+    return childIndex === 0 ? spillLeftAsm(token) : [];
+}
+
+// Retrieve both operands of a binary operator over a
+// stage-1 type: right (arrived in d0/d1) moves to
+// d2/d3, left pops into d0/d1. Scalar operands occupy
+// d0 and d2; pair64 operands d0/d1 and d2/d3.
+function retrieveOperandsAsm(token: Token): Assembly {
+    const leftType = getReturnTypeOfAWord(token.childs[0]);
+    const rightType = getReturnTypeOfAWord(token.childs[1]);
+    const lines: Assembly = [`\tmove.l d0,d2\t; right operand`];
+    if (isPair64Type(rightType)) lines.push("\tmove.l d1,d3");
+    if (isPair64Type(leftType)) {
+        lines.push("\tmove.l (sp)+,d1\t; left operand (high)",
+            "\tmove.l (sp)+,d0\t; left operand (low)");
+    } else {
+        lines.push("\tmove.l (sp)+,d0\t; left operand");
+    }
+    return lines;
+}
+
+function hasNewOperand(token: Token): boolean {
+    return isNewIntType(getReturnTypeOfAWord(token.childs[0]))
+        || isNewIntType(getReturnTypeOfAWord(token.childs[1]));
 }
 
 
@@ -824,17 +978,42 @@ function placementAsm(longwords: number): { lines: Assembly, cleanup: number } {
 // Arithmetic and comparisons
 // ---------------------------------------------------------------------------
 
-// plus/minus: left operand spilled, right in d0.
+// plus/minus: left operand spilled, right in d0. A
+// stage-1 operand converts both sides to the result
+// type first: a pair64 result adds/subtracts low then
+// high with the carry (addx/subx), a scalar result
+// sign-extends an SByte operand into 32 bit.
 function addSubEmitter(op: "add" | "sub"): M68kEmitter {
     return {
-        childEpilogue: (_token, childIndex) =>
-            childIndex === 0 ? ["\tmove.l d0,-(sp)\t; spill left operand"] : [],
+        childEpilogue: binaryChildEpilogue,
 
         emit: (token) => {
-            const lines: Assembly = op === "add"
-                ? ["\tmove.l (sp)+,d1", "\tadd.l d1,d0"]
-                : ["\tmove.l (sp)+,d1", "\tsub.l d0,d1", "\tmove.l d1,d0"];
-            lines.push(...maskResultAsm(getReturnTypeOfAWord(token)));
+            const resultType = getReturnTypeOfAWord(token);
+            if (!hasNewOperand(token)) {
+                const lines: Assembly = op === "add"
+                    ? ["\tmove.l (sp)+,d1", "\tadd.l d1,d0"]
+                    : ["\tmove.l (sp)+,d1", "\tsub.l d0,d1", "\tmove.l d1,d0"];
+                lines.push(...maskResultAsm(resultType));
+                return lines;
+            }
+            const leftType = getReturnTypeOfAWord(token.childs[0]);
+            const rightType = getReturnTypeOfAWord(token.childs[1]);
+            const lines = retrieveOperandsAsm(token);
+            if (isPair64Type(resultType)) {
+                lines.push(
+                    ...convertPairAsm("d0", "d1", leftType),
+                    ...convertPairAsm("d2", "d3", rightType),
+                    `\t${op}.l d2,d0`,
+                    `\t${op}x.l d3,d1\t; high longword with carry`,
+                );
+            } else {
+                lines.push(
+                    ...convertScalarAsm("d0", leftType, resultType),
+                    ...convertScalarAsm("d2", rightType, resultType),
+                    `\t${op}.l d2,d0`,
+                    ...maskResultAsm(resultType),
+                );
+            }
             return lines;
         },
     };
@@ -842,107 +1021,342 @@ function addSubEmitter(op: "add" | "sub"): M68kEmitter {
 
 // Multiply through the 32x32 runtime helper (the
 // 68000 mulu is 16x16->32). Commutative, so the
-// spilled left operand goes straight into d1.
+// spilled left operand goes straight into d1. A
+// pair64 result goes through the 64-bit helper; a
+// scalar stage-1 result sign-extends SByte operands
+// first (SByte*SByte is SNumber, the low 32 bits of
+// the signed product).
 function multEmitter(): M68kEmitter {
     return {
-        childEpilogue: (_token, childIndex) =>
-            childIndex === 0 ? ["\tmove.l d0,-(sp)\t; spill left operand"] : [],
+        childEpilogue: binaryChildEpilogue,
 
         emit: (token) => {
-            usedRuntime.add("mul");
-            return [
-                "\tmove.l (sp)+,d1",
-                "\tjsr __cazz_mul32",
-                ...maskResultAsm(getReturnTypeOfAWord(token)),
-            ];
+            const resultType = getReturnTypeOfAWord(token);
+            if (!hasNewOperand(token)) {
+                usedRuntime.add("mul");
+                return [
+                    "\tmove.l (sp)+,d1",
+                    "\tjsr __cazz_mul32",
+                    ...maskResultAsm(resultType),
+                ];
+            }
+            const leftType = getReturnTypeOfAWord(token.childs[0]);
+            const rightType = getReturnTypeOfAWord(token.childs[1]);
+            const lines = retrieveOperandsAsm(token);
+            if (isPair64Type(resultType)) {
+                usedRuntime.add("mul64");
+                lines.push(
+                    ...convertPairAsm("d0", "d1", leftType),
+                    ...convertPairAsm("d2", "d3", rightType),
+                    "\tjsr __cazz_mul64",
+                );
+            } else {
+                // Signed scalar product: negative operands
+                // carry $FFFF high halves, whose partial
+                // products overflow 16 bit before the
+                // <<16 truncation, so this path uses the
+                // explicitly truncating helper below.
+                usedRuntime.add("smul32");
+                lines.push(
+                    ...convertScalarAsm("d0", leftType, resultType),
+                    ...convertScalarAsm("d2", rightType, resultType),
+                    "\tmove.l d2,d1",
+                    "\tjsr __cazz_smul32",
+                    ...maskResultAsm(resultType),
+                );
+            }
+            return lines;
         },
     };
 }
 
-// Unsigned division and modulo through the runtime
-// helper, with the defined division-by-zero rule
-// inside it. Number and Long are both 32 bit here,
-// so no operand truncation is needed (the declared
-// width coincidence of plan decision 4).
+// Division and modulo through the runtime helpers,
+// with the defined division-by-zero rule inside them
+// (quotient all ones, remainder the dividend, at the
+// result width). Number and Long are both 32 bit here,
+// so the unsigned path needs no operand truncation
+// (the declared width coincidence of plan decision 4).
+// A signed scalar result sign-extends both operands to
+// 32 bit and divides truncated toward zero through
+// __cazz_sdivmod32 (an SByte quotient masks back to 8
+// bit, so -128 / -1 wraps); a pair64 result converts
+// both operands to the pair and uses the 64-bit
+// helpers, signed for S2Long.
 function divModEmitter(isMod: boolean): M68kEmitter {
     return {
-        childEpilogue: (_token, childIndex) =>
-            childIndex === 0 ? ["\tmove.l d0,-(sp)\t; spill left operand"] : [],
+        childEpilogue: binaryChildEpilogue,
 
         emit: (token) => {
-            usedRuntime.add("divmod");
-            return [
-                "\tmove.l d0,d1\t; divisor",
-                "\tmove.l (sp)+,d0\t; dividend",
-                "\tjsr __cazz_udivmod32",
-                ...(isMod ? ["\tmove.l d1,d0\t; remainder"] : []),
-                ...maskResultAsm(getReturnTypeOfAWord(token)),
-            ];
+            const resultType = getReturnTypeOfAWord(token);
+            if (!hasNewOperand(token)) {
+                usedRuntime.add("divmod");
+                return [
+                    "\tmove.l d0,d1\t; divisor",
+                    "\tmove.l (sp)+,d0\t; dividend",
+                    "\tjsr __cazz_udivmod32",
+                    ...(isMod ? ["\tmove.l d1,d0\t; remainder"] : []),
+                    ...maskResultAsm(resultType),
+                ];
+            }
+            const leftType = getReturnTypeOfAWord(token.childs[0]);
+            const rightType = getReturnTypeOfAWord(token.childs[1]);
+            const lines = retrieveOperandsAsm(token);
+            if (isPair64Type(resultType)) {
+                const signed = isSignedType(resultType);
+                usedRuntime.add(signed ? "sdivmod64" : "divmod64");
+                lines.push(
+                    ...convertPairAsm("d0", "d1", leftType),
+                    ...convertPairAsm("d2", "d3", rightType),
+                    `\tjsr __cazz_${signed ? "s" : "u"}divmod64`,
+                );
+                if (isMod) {
+                    lines.push("\tmove.l d2,d0\t; remainder (low)",
+                        "\tmove.l d3,d1\t; remainder (high)");
+                }
+            } else {
+                // A scalar result with a stage-1 operand
+                // is always signed (promotion: signed
+                // wins), so the signed helper serves all.
+                usedRuntime.add("sdivmod32");
+                // Convert to the result type first (a
+                // Byte operand of an SByte division
+                // reinterprets at 8 bit), then
+                // sign-extend the result width to 32.
+                lines.push(
+                    ...convertScalarAsm("d0", leftType, resultType),
+                    ...convertScalarAsm("d2", rightType, resultType),
+                    ...(resultType === "sbyte"
+                        ? [...extSByteAsm("d0"), ...extSByteAsm("d2")] : []),
+                    "\tmove.l d2,d1\t; divisor",
+                    "\tjsr __cazz_sdivmod32",
+                    ...(isMod ? ["\tmove.l d1,d0\t; remainder"] : []),
+                    ...maskResultAsm(resultType),
+                );
+            }
+            return lines;
         },
     };
 }
 
-// Unsigned comparisons: cmp.l d0,d1 computes left -
-// right, so the unsigned branches read directly.
+// Comparisons: cmp.l d0,d1 computes left - right, so
+// the unsigned branches read directly. With a stage-1
+// operand both sides convert to the promoted type
+// (signed wins at equal rank): a scalar promotion
+// sign-extends to 32 bit and branches signed, a pair64
+// promotion compares the high longwords (signed for
+// S2Long, unsigned for 2Long) and then the low
+// longwords unsigned.
 function comparisonEmitter(branch: string): M68kEmitter {
+    const signedBranch: Record<string, string> = {
+        blo: "blt", bls: "ble", beq: "beq", bhi: "bgt", bhs: "bge",
+    };
     return {
-        childEpilogue: (_token, childIndex) =>
-            childIndex === 0 ? ["\tmove.l d0,-(sp)\t; spill left operand"] : [],
+        childEpilogue: binaryChildEpilogue,
 
-        emit: () => [
-            "\tmove.l (sp)+,d1",
-            "\tcmp.l d0,d1",
-            `\t${branch} __cazz_cmp_true_@`,
-            "\tmoveq #0,d0",
-            "\tbra __cazz_cmp_end_@",
-            "__cazz_cmp_true_@:",
-            "\tmoveq #1,d0",
-            "__cazz_cmp_end_@:",
-        ],
+        emit: (token) => {
+            if (!hasNewOperand(token)) {
+                return [
+                    "\tmove.l (sp)+,d1",
+                    "\tcmp.l d0,d1",
+                    `\t${branch} __cazz_cmp_true_@`,
+                    "\tmoveq #0,d0",
+                    "\tbra __cazz_cmp_end_@",
+                    "__cazz_cmp_true_@:",
+                    "\tmoveq #1,d0",
+                    "__cazz_cmp_end_@:",
+                ];
+            }
+            const leftType = getReturnTypeOfAWord(token.childs[0]);
+            const rightType = getReturnTypeOfAWord(token.childs[1]);
+            const promoted = promoteNumeric(leftType, rightType);
+            const lines = retrieveOperandsAsm(token);
+            if (isPair64Type(promoted)) {
+                lines.push(
+                    ...convertPairAsm("d0", "d1", leftType),
+                    ...convertPairAsm("d2", "d3", rightType),
+                );
+                if (branch === "beq") {
+                    lines.push(
+                        "\tcmp.l d2,d0",
+                        "\tbne __cazz_cmp_false_@",
+                        "\tcmp.l d3,d1",
+                        "\tbeq __cazz_cmp_true_@",
+                        "__cazz_cmp_false_@:",
+                        "\tmoveq #0,d0",
+                        "\tbra __cazz_cmp_end_@",
+                        "__cazz_cmp_true_@:",
+                        "\tmoveq #1,d0",
+                        "__cazz_cmp_end_@:",
+                    );
+                } else {
+                    const hiLess = isSignedType(promoted) ? "blt" : "blo";
+                    const hiGreater = isSignedType(promoted) ? "bgt" : "bhi";
+                    // branch is the unsigned low-longword
+                    // test; the high test decides first
+                    // unless the highs are equal. lt/lteq
+                    // are true when hi is less, gt/gteq
+                    // when hi is greater.
+                    const trueOnLess = branch === "blo" || branch === "bls";
+                    lines.push(
+                        "\tcmp.l d3,d1\t; high longwords",
+                        `\t${trueOnLess ? hiLess : hiGreater} __cazz_cmp_true_@`,
+                        `\t${trueOnLess ? hiGreater : hiLess} __cazz_cmp_false_@`,
+                        "\tcmp.l d2,d0\t; low longwords, unsigned",
+                        `\t${branch} __cazz_cmp_true_@`,
+                        "__cazz_cmp_false_@:",
+                        "\tmoveq #0,d0",
+                        "\tbra __cazz_cmp_end_@",
+                        "__cazz_cmp_true_@:",
+                        "\tmoveq #1,d0",
+                        "__cazz_cmp_end_@:",
+                    );
+                }
+            } else {
+                // Convert to the promoted type first (a
+                // Byte operand of an SByte comparison
+                // reinterprets at 8 bit), then
+                // sign-extend the promoted width to 32.
+                lines.push(
+                    ...convertScalarAsm("d0", leftType, promoted),
+                    ...convertScalarAsm("d2", rightType, promoted),
+                    ...(promoted === "sbyte"
+                        ? [...extSByteAsm("d0"), ...extSByteAsm("d2")] : []),
+                    "\tcmp.l d2,d0",
+                    `\t${signedBranch[branch]} __cazz_cmp_true_@`,
+                    "\tmoveq #0,d0",
+                    "\tbra __cazz_cmp_end_@",
+                    "__cazz_cmp_true_@:",
+                    "\tmoveq #1,d0",
+                    "__cazz_cmp_end_@:",
+                );
+            }
+            return lines;
+        },
     };
 }
 
 
 // Bitwise band/bor/bxor: left operand spilled, right
 // in d0, mask to the result width (Byte op Byte stays
-// Byte, mixed widens, as everywhere).
+// Byte, mixed widens, as everywhere). A stage-1
+// operand converts to the result type first (an SByte
+// sign-extends into a 32-bit or pair64 result, as the
+// simulator's conversion does).
 function bitwiseEmitter(op: "and" | "or" | "eor"): M68kEmitter {
     return {
-        childEpilogue: (_token, childIndex) =>
-            childIndex === 0 ? ["\tmove.l d0,-(sp)\t; spill left operand"] : [],
+        childEpilogue: binaryChildEpilogue,
 
-        emit: (token) => [
-            "\tmove.l (sp)+,d1",
-            `\t${op}.l d1,d0`,
-            ...maskResultAsm(getReturnTypeOfAWord(token)),
-        ],
+        emit: (token) => {
+            const resultType = getReturnTypeOfAWord(token);
+            if (!hasNewOperand(token)) {
+                return [
+                    "\tmove.l (sp)+,d1",
+                    `\t${op}.l d1,d0`,
+                    ...maskResultAsm(resultType),
+                ];
+            }
+            const leftType = getReturnTypeOfAWord(token.childs[0]);
+            const rightType = getReturnTypeOfAWord(token.childs[1]);
+            const lines = retrieveOperandsAsm(token);
+            if (isPair64Type(resultType)) {
+                lines.push(
+                    ...convertPairAsm("d0", "d1", leftType),
+                    ...convertPairAsm("d2", "d3", rightType),
+                    `\t${op}.l d2,d0`,
+                    `\t${op}.l d3,d1`,
+                );
+            } else {
+                lines.push(
+                    ...convertScalarAsm("d0", leftType, resultType),
+                    ...convertScalarAsm("d2", rightType, resultType),
+                    `\t${op}.l d2,d0`,
+                    ...maskResultAsm(resultType),
+                );
+            }
+            return lines;
+        },
     };
 }
 
 // Shifts keep the left type; a count at or past the
 // result width yields 0, the language rule. The
 // hardware count is modulo 64, so the guard is what
-// keeps that from leaking through.
+// keeps that from leaking through. A signed shr is
+// arithmetic (asr; a pair64 shifts through the carry
+// in a loop, as does shl and the unsigned shr). A
+// negative count reads as its raw masked value, at
+// least 128, so the unsigned guard already yields 0;
+// a pair64 count with a nonzero high longword is past
+// every width too.
 function shiftEmitter(op: "lsl" | "lsr"): M68kEmitter {
     return {
-        childEpilogue: (_token, childIndex) =>
-            childIndex === 0 ? ["\tmove.l d0,-(sp)\t; spill left operand"] : [],
+        childEpilogue: binaryChildEpilogue,
 
         emit: (token) => {
             const resultType = getReturnTypeOfAWord(token);
-            const width = resultType === "byte" ? 8 : 32;
-            return [
-                "\tmove.l d0,d2\t; shift count",
-                "\tmove.l (sp)+,d0\t; value",
+            if (!hasNewOperand(token)) {
+                const width = resultType === "byte" ? 8 : 32;
+                return [
+                    "\tmove.l d0,d2\t; shift count",
+                    "\tmove.l (sp)+,d0\t; value",
+                    `\tcmpi.l #${width},d2`,
+                    "\tbhs __cazz_shift_zero_@",
+                    `\t${op}.l d2,d0`,
+                    "\tbra __cazz_shift_end_@",
+                    "__cazz_shift_zero_@:",
+                    "\tmoveq #0,d0\t; shift at or past the width is 0",
+                    "__cazz_shift_end_@:",
+                    ...maskResultAsm(resultType),
+                ];
+            }
+            const leftType = getReturnTypeOfAWord(token.childs[0]);
+            const countType = getReturnTypeOfAWord(token.childs[1]);
+            const width = widthM68k(resultType);
+            const spillBytes = isPair64Type(leftType) ? 8 : 4;
+            const lines: Assembly = [
+                "\tmove.l d0,d2\t; shift count (low)",
+                ...(isPair64Type(countType)
+                    ? ["\ttst.l d1\t; count high longword",
+                        "\tbne __cazz_shift_zero_@"]
+                    : []),
                 `\tcmpi.l #${width},d2`,
                 "\tbhs __cazz_shift_zero_@",
-                `\t${op}.l d2,d0`,
+                ...(isPair64Type(leftType)
+                    ? ["\tmove.l (sp)+,d1\t; value (high)",
+                        "\tmove.l (sp)+,d0\t; value (low)"]
+                    : ["\tmove.l (sp)+,d0\t; value"]),
+            ];
+            if (isPair64Type(resultType)) {
+                const step = op === "lsl"
+                    ? ["\tadd.l d0,d0", "\taddx.l d1,d1"]
+                    : isSignedType(resultType)
+                        ? ["\tasr.l #1,d1", "\troxr.l #1,d0"]
+                        : ["\tlsr.l #1,d1", "\troxr.l #1,d0"];
+                lines.push(
+                    "\tbra.s __cazz_shift_check_@",
+                    "__cazz_shift_loop_@:",
+                    ...step,
+                    "__cazz_shift_check_@:",
+                    "\tdbra d2,__cazz_shift_loop_@",
+                );
+            } else if (op === "lsr" && isSignedType(resultType)) {
+                lines.push(
+                    ...convertScalarAsm("d0", leftType, "slong"),
+                    "\tasr.l d2,d0\t; arithmetic shift",
+                );
+            } else {
+                lines.push(`\t${op}.l d2,d0`);
+            }
+            lines.push(
                 "\tbra __cazz_shift_end_@",
                 "__cazz_shift_zero_@:",
+                `\tlea ${spillBytes}(sp),sp\t; drop the spilled value`,
                 "\tmoveq #0,d0\t; shift at or past the width is 0",
+                ...(isPair64Type(resultType) ? ["\tmoveq #0,d1"] : []),
                 "__cazz_shift_end_@:",
                 ...maskResultAsm(resultType),
-            ];
+            );
+            return lines;
         },
     };
 }
@@ -1152,8 +1566,38 @@ function runtimeAsm(): Assembly {
         );
     }
 
-    if (usedRuntime.has("divmod") || usedRuntime.has("print")
-        || usedRuntime.has("num2str")) {
+    if (usedRuntime.has("smul32")) {
+        lines.push(
+            "",
+            "\t; __cazz_smul32: d0 * d1 -> d0, low 32 bits",
+            "\t; of the signed product (the same bits as",
+            "\t; unsigned). The cross partials are shifted",
+            "\t; left 16 with the bits that fall off the",
+            "\t; top explicitly discarded: swap alone would",
+            "\t; fold them into the low word, which a",
+            "\t; negative operand's $FFFF high half reaches.",
+            "__cazz_smul32:",
+            "\tmove.l d1,d2",
+            "\tmulu.w d0,d2\t; a_lo * b_lo",
+            "\tmove.l d0,d3",
+            "\tswap d3",
+            "\tmulu.w d1,d3\t; a_hi * b_lo",
+            "\tswap d3\t; << 16",
+            "\tandi.l #$ffff0000,d3\t; truncated to 32 bit",
+            "\tadd.l d3,d2",
+            "\tmove.l d1,d3",
+            "\tswap d3",
+            "\tmulu.w d0,d3\t; b_hi * a_lo",
+            "\tswap d3",
+            "\tandi.l #$ffff0000,d3",
+            "\tadd.l d3,d2",
+            "\tmove.l d2,d0",
+            "\trts",
+        );
+    }
+
+    if (usedRuntime.has("divmod") || usedRuntime.has("sdivmod32")
+        || usedRuntime.has("print") || usedRuntime.has("num2str")) {
         lines.push(
             "",
             "\t; __cazz_udivmod32: d0 / d1 -> d0 quotient,",
@@ -1184,11 +1628,192 @@ function runtimeAsm(): Assembly {
         );
     }
 
+    if (usedRuntime.has("mul64")) {
+        lines.push(
+            "",
+            "\t; __cazz_mul64: d0/d1 * d2/d3 -> d0/d1,",
+            "\t; low 64 bits (lo/hi pairs). Shift-and-add",
+            "\t; over the multiplier: correct first, the",
+            "\t; measured optimisation candidate if 64-bit",
+            "\t; multiply ever proves hot here.",
+            "__cazz_mul64:",
+            "\tmovem.l d4-d7,-(sp)",
+            "\tmove.l d0,d6\t; multiplicand low",
+            "\tmove.l d1,d7\t; multiplicand high",
+            "\tmoveq #0,d4\t; result low",
+            "\tmoveq #0,d5\t; result high",
+            "\tmoveq #63,d0\t; bit counter",
+            "__cazz_mul64_loop:",
+            "\tbtst #0,d2",
+            "\tbeq.s __cazz_mul64_skip",
+            "\tadd.l d6,d4",
+            "\taddx.l d7,d5",
+            "__cazz_mul64_skip:",
+            "\tlsl.l #1,d6",
+            "\troxl.l #1,d7\t; multiplicand <<= 1",
+            "\tlsr.l #1,d3",
+            "\troxr.l #1,d2\t; multiplier >>= 1",
+            "\tdbra d0,__cazz_mul64_loop",
+            "\tmove.l d4,d0",
+            "\tmove.l d5,d1",
+            "\tmovem.l (sp)+,d4-d7",
+            "\trts",
+        );
+    }
+
+    if (usedRuntime.has("divmod64") || usedRuntime.has("sdivmod64")
+        || usedRuntime.has("print_int64")
+        || usedRuntime.has("num2str64")
+        || usedRuntime.has("snum2str64")) {
+        lines.push(
+            "",
+            "\t; __cazz_udivmod64: d0/d1 / d2/d3 ->",
+            "\t; d0/d1 quotient, d2/d3 remainder, unsigned",
+            "\t; 64/64 (lo/hi pairs). Division by zero is",
+            "\t; the defined rule: quotient all ones,",
+            "\t; remainder the dividend.",
+            "__cazz_udivmod64:",
+            "\ttst.l d2",
+            "\tbne.s __cazz_div64_go",
+            "\ttst.l d3",
+            "\tbne.s __cazz_div64_go",
+            "\tmove.l d0,d2\t; remainder is the dividend",
+            "\tmove.l d1,d3",
+            "\tmoveq #-1,d0\t; quotient all ones",
+            "\tmove.l d0,d1",
+            "\trts",
+            "__cazz_div64_go:",
+            "\tmovem.l d4-d6,-(sp)",
+            "\tmoveq #0,d4\t; remainder low",
+            "\tmoveq #0,d5\t; remainder high",
+            "\tmoveq #63,d6\t; bit counter",
+            "__cazz_div64_loop:",
+            "\tadd.l d0,d0\t; shift quotient/dividend,",
+            "\taddx.l d1,d1\t; carry is the next bit,",
+            "\taddx.l d4,d4\t; into the remainder",
+            "\taddx.l d5,d5",
+            "\tcmp.l d3,d5\t; remainder >= divisor?",
+            "\tbhi.s __cazz_div64_sub",
+            "\tblo.s __cazz_div64_skip",
+            "\tcmp.l d2,d4",
+            "\tblo.s __cazz_div64_skip",
+            "__cazz_div64_sub:",
+            "\tsub.l d2,d4",
+            "\tsubx.l d3,d5",
+            "\taddq.l #1,d0\t; quotient bit",
+            "__cazz_div64_skip:",
+            "\tdbra d6,__cazz_div64_loop",
+            "\tmove.l d4,d2\t; remainder low",
+            "\tmove.l d5,d3\t; remainder high",
+            "\tmovem.l (sp)+,d4-d6",
+            "\trts",
+        );
+    }
+
+    if (usedRuntime.has("sdivmod32")) {
+        lines.push(
+            "",
+            "\t; __cazz_sdivmod32: d0 / d1 -> d0 quotient,",
+            "\t; d1 remainder, signed 32/32 truncated",
+            "\t; toward zero (remainder takes the",
+            "\t; dividend's sign), over the unsigned",
+            "\t; helper on magnitudes. Division by zero:",
+            "\t; quotient -1, remainder the dividend.",
+            "\t; INT32_MIN / -1 wraps to itself.",
+            "__cazz_sdivmod32:",
+            "\ttst.l d1",
+            "\tbne.s __cazz_sdiv32_go",
+            "\tmove.l d0,d1\t; remainder is the dividend",
+            "\tmoveq #-1,d0\t; quotient all ones",
+            "\trts",
+            "__cazz_sdiv32_go:",
+            "\tmovem.l d4-d5,-(sp)",
+            "\tmoveq #0,d4\t; quotient sign",
+            "\tmoveq #0,d5\t; remainder sign",
+            "\ttst.l d0",
+            "\tbpl.s __cazz_sdiv32_dvd",
+            "\tneg.l d0\t; magnitude (INT32_MIN wraps to itself)",
+            "\tmoveq #1,d4",
+            "\tmoveq #1,d5",
+            "__cazz_sdiv32_dvd:",
+            "\ttst.l d1",
+            "\tbpl.s __cazz_sdiv32_dvs",
+            "\tneg.l d1",
+            "\tbchg #0,d4\t; quotient sign flips",
+            "__cazz_sdiv32_dvs:",
+            "\tjsr __cazz_udivmod32",
+            "\ttst.l d4",
+            "\tbeq.s __cazz_sdiv32_quot",
+            "\tneg.l d0",
+            "__cazz_sdiv32_quot:",
+            "\ttst.l d5",
+            "\tbeq.s __cazz_sdiv32_rem",
+            "\tneg.l d1",
+            "__cazz_sdiv32_rem:",
+            "\tmovem.l (sp)+,d4-d5",
+            "\trts",
+        );
+    }
+
+    if (usedRuntime.has("sdivmod64")) {
+        lines.push(
+            "",
+            "\t; __cazz_sdivmod64: d0/d1 / d2/d3 ->",
+            "\t; d0/d1 quotient, d2/d3 remainder, signed",
+            "\t; 64/64 truncated toward zero, over the",
+            "\t; unsigned helper on magnitudes. Division",
+            "\t; by zero: quotient all ones, remainder",
+            "\t; the dividend. INT64_MIN / -1 wraps.",
+            "__cazz_sdivmod64:",
+            "\ttst.l d2",
+            "\tbne.s __cazz_sdiv64_go",
+            "\ttst.l d3",
+            "\tbne.s __cazz_sdiv64_go",
+            "\tmove.l d0,d2\t; remainder is the dividend",
+            "\tmove.l d1,d3",
+            "\tmoveq #-1,d0\t; quotient all ones",
+            "\tmove.l d0,d1",
+            "\trts",
+            "__cazz_sdiv64_go:",
+            "\tmovem.l d4-d5,-(sp)",
+            "\tmoveq #0,d4\t; quotient sign",
+            "\tmoveq #0,d5\t; remainder sign",
+            "\ttst.l d1\t; dividend sign is the high longword",
+            "\tbpl.s __cazz_sdiv64_dvd",
+            "\tneg.l d0\t; negate the pair: magnitude",
+            "\tnegx.l d1",
+            "\tmoveq #1,d4",
+            "\tmoveq #1,d5",
+            "__cazz_sdiv64_dvd:",
+            "\ttst.l d3",
+            "\tbpl.s __cazz_sdiv64_dvs",
+            "\tneg.l d2",
+            "\tnegx.l d3",
+            "\tbchg #0,d4\t; quotient sign flips",
+            "__cazz_sdiv64_dvs:",
+            "\tjsr __cazz_udivmod64",
+            "\ttst.l d4",
+            "\tbeq.s __cazz_sdiv64_quot",
+            "\tneg.l d0",
+            "\tnegx.l d1",
+            "__cazz_sdiv64_quot:",
+            "\ttst.l d5",
+            "\tbeq.s __cazz_sdiv64_rem",
+            "\tneg.l d2",
+            "\tnegx.l d3",
+            "__cazz_sdiv64_rem:",
+            "\tmovem.l (sp)+,d4-d5",
+            "\trts",
+        );
+    }
+
     // In DOS mode the allocator is always there: the
     // dos.library name copy (__cazz_dos_cstr) builds
     // on it whether the program allocates or not.
     if (dosMode() || usedRuntime.has("alloc") || usedRuntime.has("join")
-        || usedRuntime.has("num2str") || usedRuntime.has("bool2str")) {
+        || usedRuntime.has("num2str") || usedRuntime.has("num2str64")
+        || usedRuntime.has("snum2str64")
+        || usedRuntime.has("bool2str")) {
         lines.push(
             "",
             "\t; __cazz_alloc: d0 = byte count, returns the",
@@ -1312,6 +1937,77 @@ function runtimeAsm(): Assembly {
         );
     }
 
+    if (usedRuntime.has("num2str64") || usedRuntime.has("snum2str64")) {
+        const signedEntry: Assembly = usedRuntime.has("snum2str64") ? [
+            "",
+            "\t; __cazz_snum_to_str64: d0/d1 = signed",
+            "\t; 64-bit value, returns its decimal string",
+            "\t; in d0/d1, copied into the arena.",
+            "__cazz_snum_to_str64:",
+            "\tmovem.l d4-d6/a2,-(sp)",
+            "\tlea -24(sp),sp\t; digit buffer",
+            "\tlea 24(sp),a2\t; buffer end, digits go backwards",
+            "\tmove.l d0,d4",
+            "\tmove.l d1,d5",
+            "\tmoveq #0,d6\t; negative flag",
+            "\ttst.l d5",
+            "\tbpl.s __cazz_snum64_digits",
+            "\tneg.l d4\t; magnitude (INT64_MIN wraps to itself)",
+            "\tnegx.l d5",
+            "\tmoveq #1,d6",
+            "\tbra.s __cazz_snum64_digits",
+        ] : [];
+        const unsignedEntry: Assembly = usedRuntime.has("num2str64") ? [
+            "",
+            "\t; __cazz_num_to_str64: d0/d1 = unsigned",
+            "\t; 64-bit value, returns its decimal string",
+            "\t; in d0/d1, copied into the arena.",
+            "__cazz_num_to_str64:",
+            "\tmovem.l d4-d6/a2,-(sp)",
+            "\tlea -24(sp),sp\t; digit buffer",
+            "\tlea 24(sp),a2\t; buffer end, digits go backwards",
+            "\tmove.l d0,d4",
+            "\tmove.l d1,d5",
+            "\tmoveq #0,d6\t; negative flag",
+        ] : [];
+        lines.push(
+            ...signedEntry,
+            ...unsignedEntry,
+            "__cazz_snum64_digits:",
+            "\tmove.l d4,d0",
+            "\tmove.l d5,d1",
+            "\tmoveq #10,d2",
+            "\tmoveq #0,d3",
+            "\tjsr __cazz_udivmod64",
+            "\tmove.l d0,d4\t; quotient low",
+            "\tmove.l d1,d5\t; quotient high",
+            "\taddi.l #48,d2\t; remainder + '0'",
+            "\tmove.b d2,-(a2)",
+            "\ttst.l d4",
+            "\tbne.s __cazz_snum64_digits",
+            "\ttst.l d5",
+            "\tbne.s __cazz_snum64_digits",
+            "\ttst.l d6",
+            "\tbeq.s __cazz_snum64_copy",
+            "\tmove.b #45,-(a2)\t; '-'",
+            "__cazz_snum64_copy:",
+            "\tlea 24(sp),a0",
+            "\tsuba.l a2,a0\t; length",
+            "\tmove.l a0,d4",
+            "\tmove.l a0,d0",
+            "\tjsr __cazz_alloc",
+            "\tmovea.l d0,a0",
+            "\tmovea.l a2,a1",
+            "\tmove.l d4,d0",
+            "\tjsr __cazz_memcpy",
+            "\tmove.l a0,d0",
+            "\tmove.l d4,d1",
+            "\tlea 24(sp),sp",
+            "\tmovem.l (sp)+,d4-d6/a2",
+            "\trts",
+        );
+    }
+
     if (usedRuntime.has("bool2str")) {
         lines.push(
             "",
@@ -1333,7 +2029,8 @@ function runtimeAsm(): Assembly {
     }
 
     if (dosMode() || usedRuntime.has("alloc") || usedRuntime.has("join")
-        || usedRuntime.has("num2str") || usedRuntime.has("bool2str")
+        || usedRuntime.has("num2str") || usedRuntime.has("num2str64")
+        || usedRuntime.has("snum2str64") || usedRuntime.has("bool2str")
         || usedRuntime.has("trap")) {
         lines.push(
             "",
@@ -1398,6 +2095,7 @@ function dosRuntimeAsm(): Assembly {
         "\t; restores the caller's registers, returns d0.",
         "__cazz_exit:",
         "\tmove.l d0,__cazz_exit_code",
+        "\tjsr __cazz_dos_flush\t; buffered print out first",
         "\tmovea.l __cazz_dos_sp,sp\t; the Shell stack",
         "\tmovea.l $4.w,a6\t; ExecBase",
         "\tmovea.l __cazz_arena_base,a1",
@@ -1465,38 +2163,127 @@ function dosRuntimeAsm(): Assembly {
 // __cazz_putc / __cazz_print_lf / __cazz_emit labels
 // the print runtime and traps call bare-metal, over
 // dos.library Write to Output() instead of the
-// bitmap screen. Output() is asked every time, so
-// Shell redirection is honoured. With no dos.library
+// bitmap screen -- but buffered (2026-12-24, the
+// 12_muldiv modem): fragments accumulate in a 1K
+// BSS buffer and one Write carries a whole line.
+// Flush points: a chunk containing LF (so nl, print
+// and any newline inside a string), a full buffer, a
+// chunk of 1K or more (flushed, then written direct,
+// partial writes looped), __cazz_dos_flush called by
+// lib/amiga-dos.cazz before dos-read and by
+// __cazz_exit for every ending (program end,
+// dos-exit, traps). Output bytes are identical to
+// the unbuffered sink; only the Write count changes.
+// Output() is asked at flush time, so Shell
+// redirection is honoured. With no dos.library
 // (startup failure) writes are dropped, never a
 // crash. Preserves d4-d7, a2-a3, a5 and a6
 // (ExecBase); clobbers d0-d3, a0-a1.
 function dosTextRuntimeAsm(): Assembly {
     return [
         "",
+        "\t; __cazz_dos_flush: buffered print bytes to",
+        "\t; Output() in one Write (looped over partial",
+        "\t; writes); a no-op when the buffer is empty",
+        "\t; or dos.library is not open.",
+        "__cazz_dos_flush:",
+        "\tmovem.l d4-d5/a2/a6,-(sp)",
+        "\tmove.l __cazz_dos_outlen,d4",
+        "\tbeq.s __cazz_dos_flush_done",
+        "\tclr.l __cazz_dos_outlen",
+        "\tlea __cazz_dos_outbuf,a2",
+        "\tmovea.l __cazz_dosbase,a6",
+        "\tcmpa.l #0,a6",
+        "\tbeq.s __cazz_dos_flush_done",
+        "\tjsr -60(a6)\t; Output",
+        "\ttst.l d0",
+        "\tbeq.s __cazz_dos_flush_done",
+        "\tmove.l d0,d5\t; file handle",
+        "__cazz_dos_flush_loop:",
+        "\ttst.l d4",
+        "\tbeq.s __cazz_dos_flush_done",
+        "\tmove.l d5,d1",
+        "\tmove.l a2,d2\t; buffer",
+        "\tmove.l d4,d3\t; length",
+        "\tjsr -48(a6)\t; Write",
+        "\ttst.l d0",
+        "\tble.s __cazz_dos_flush_done\t; error: drop the rest",
+        "\tadda.l d0,a2",
+        "\tsub.l d0,d4",
+        "\tbra.s __cazz_dos_flush_loop",
+        "__cazz_dos_flush_done:",
+        "\tmovem.l (sp)+,d4-d5/a2/a6",
+        "\trts",
+        "",
         "\t; __cazz_write: a0 = address, d0 = length,",
-        "\t; to Output() through dos.library Write.",
+        "\t; appended to the print buffer (see above).",
         "__cazz_write:",
-        "\tmovem.l d4/a2/a6,-(sp)",
+        "\tmovem.l d4-d5/a2/a6,-(sp)",
         "\tmovea.l a0,a2",
         "\tmove.l d0,d4",
         "\ttst.l d4",
+        "\tbeq __cazz_write_done",
+        "\tcmpi.l #1024,d4",
+        "\tbhs __cazz_write_large\t; 1K or more: direct",
+        "\tmove.l #1024,d0",
+        "\tsub.l __cazz_dos_outlen,d0\t; free space",
+        "\tcmp.l d4,d0",
+        "\tbhs.s __cazz_write_copy\t; it fits",
+        "\tjsr __cazz_dos_flush\t; full: out with the line",
+        "__cazz_write_copy:",
+        "\tlea __cazz_dos_outbuf,a0",
+        "\tadda.l __cazz_dos_outlen,a0",
+        "\tmovea.l a2,a1",
+        "\tmove.l d4,d5",
+        "__cazz_write_copy_loop:",
+        "\ttst.l d5",
+        "\tbeq.s __cazz_write_copied",
+        "\tmove.b (a1)+,(a0)+",
+        "\tsubq.l #1,d5",
+        "\tbra.s __cazz_write_copy_loop",
+        "__cazz_write_copied:",
+        "\tadd.l d4,__cazz_dos_outlen",
+        "\t; a newline in the chunk ends the line: flush",
+        "\tmovea.l a2,a1",
+        "\tmove.l d4,d5",
+        "__cazz_write_scan:",
+        "\ttst.l d5",
         "\tbeq.s __cazz_write_done",
+        "\tcmpi.b #10,(a1)+",
+        "\tbeq.s __cazz_write_flush",
+        "\tsubq.l #1,d5",
+        "\tbra.s __cazz_write_scan",
+        "__cazz_write_flush:",
+        "\tjsr __cazz_dos_flush",
+        "\tbra.s __cazz_write_done",
+        "__cazz_write_large:",
+        "\tjsr __cazz_dos_flush\t; order: buffer first",
         "\tmovea.l __cazz_dosbase,a6",
         "\tcmpa.l #0,a6",
         "\tbeq.s __cazz_write_done",
         "\tjsr -60(a6)\t; Output",
         "\ttst.l d0",
         "\tbeq.s __cazz_write_done",
-        "\tmove.l d0,d1\t; file handle",
-        "\tmove.l a2,d2\t; buffer",
-        "\tmove.l d4,d3\t; length",
+        "\tmove.l d0,d5\t; file handle",
+        "__cazz_write_large_loop:",
+        "\ttst.l d4",
+        "\tbeq.s __cazz_write_done",
+        "\tmove.l d5,d1",
+        "\tmove.l a2,d2",
+        "\tmove.l d4,d3",
         "\tjsr -48(a6)\t; Write",
+        "\ttst.l d0",
+        "\tble.s __cazz_write_done",
+        "\tadda.l d0,a2",
+        "\tsub.l d0,d4",
+        "\tbra.s __cazz_write_large_loop",
         "__cazz_write_done:",
-        "\tmovem.l (sp)+,d4/a2/a6",
+        "\tmovem.l (sp)+,d4-d5/a2/a6",
         "\trts",
         "",
-        "\t; __cazz_putc: d0 = character byte, written",
-        "\t; as a one-byte Write from the stack.",
+        "\t; __cazz_putc: d0 = character byte, into the",
+        "\t; print buffer through __cazz_write (an LF",
+        "\t; byte flushes the line).",
         "__cazz_putc:",
         "\tsubq.l #4,sp",
         "\tmove.b d0,(sp)",
@@ -1703,6 +2490,12 @@ function printValueRuntimeAsm(): Assembly {
         "\tbeq.s __cazz_pv_slot_len",
         "\tcmpi.l #5,d2\t; array",
         "\tbeq.s __cazz_pv_slot_len",
+        ...(usedRuntime.has("print_int64") ? [
+            "\tcmpi.l #12,d2\t; 2long: high longword follows",
+            "\tbeq.s __cazz_pv_slot_len",
+            "\tcmpi.l #13,d2\t; s2long",
+            "\tbeq.s __cazz_pv_slot_len",
+        ] : []),
         "\tcmpi.l #8,d2\t; word",
         "\tbne.s __cazz_pv_slot_call",
         "__cazz_pv_slot_len:",
@@ -1768,6 +2561,54 @@ function printValueRuntimeAsm(): Assembly {
         "\tlea 16(sp),sp",
         "\tmovem.l (sp)+,d4/a2",
         "\trts",
+        ...(usedRuntime.has("print_signed32") ? [
+            "",
+            "\t; __cazz_print_sint32: d0 = signed value,",
+            "\t; printed in decimal, no newline.",
+            "__cazz_print_sint32:",
+            "\ttst.l d0",
+            "\tbpl __cazz_print_uint",
+            "\tmove.l d0,-(sp)",
+            "\tmoveq #45,d0\t; '-'",
+            "\tjsr __cazz_putc",
+            "\tmove.l (sp)+,d0",
+            "\tneg.l d0\t; magnitude (INT32_MIN wraps to itself)",
+            "\tjmp __cazz_print_uint",
+        ] : []),
+        ...(usedRuntime.has("print_int64") ? [
+            "",
+            "\t; __cazz_print_uint64: d0/d1 = unsigned",
+            "\t; 64-bit value (lo/hi), printed in decimal,",
+            "\t; no newline, through the 64-bit divider.",
+            "__cazz_print_uint64:",
+            "\tmovem.l d4-d5/a2,-(sp)",
+            "\tlea -24(sp),sp\t; digit buffer",
+            "\tlea 24(sp),a2\t; buffer end, digits go backwards",
+            "\tmove.l d0,d4",
+            "\tmove.l d1,d5",
+            "__cazz_uint64_digit:",
+            "\tmove.l d4,d0",
+            "\tmove.l d5,d1",
+            "\tmoveq #10,d2",
+            "\tmoveq #0,d3",
+            "\tjsr __cazz_udivmod64",
+            "\tmove.l d0,d4\t; quotient low",
+            "\tmove.l d1,d5\t; quotient high",
+            "\taddi.l #48,d2\t; remainder + '0'",
+            "\tmove.b d2,-(a2)",
+            "\ttst.l d4",
+            "\tbne.s __cazz_uint64_digit",
+            "\ttst.l d5",
+            "\tbne.s __cazz_uint64_digit",
+            "\tlea 24(sp),a0",
+            "\tsuba.l a2,a0\t; length",
+            "\tmove.l a0,d0",
+            "\tmovea.l a2,a0\t; first digit",
+            "\tjsr __cazz_write",
+            "\tlea 24(sp),sp",
+            "\tmovem.l (sp)+,d4-d5/a2",
+            "\trts",
+        ] : []),
         ...callSlot,
         "",
         "\t; __cazz_print_value: a0 = static descriptor",
@@ -1796,6 +2637,20 @@ function printValueRuntimeAsm(): Assembly {
         "\tbeq __cazz_pv_array",
         "\tcmpi.l #6,d0\t; struct",
         "\tbeq __cazz_pv_struct",
+        ...(usedRuntime.has("print_signed32") ? [
+            "\tcmpi.l #9,d0\t; sbyte",
+            "\tbeq __cazz_pv_sbyte",
+            "\tcmpi.l #10,d0\t; snumber",
+            "\tbeq __cazz_pv_sint32",
+            "\tcmpi.l #11,d0\t; slong",
+            "\tbeq __cazz_pv_sint32",
+        ] : []),
+        ...(usedRuntime.has("print_int64") ? [
+            "\tcmpi.l #12,d0\t; 2long",
+            "\tbeq __cazz_pv_uint64",
+            "\tcmpi.l #13,d0\t; s2long",
+            "\tbeq __cazz_pv_sint64",
+        ] : []),
         "\t; byte, number, long, addr: unsigned decimal",
         "\tmove.l d4,d0",
         "\tjsr __cazz_print_uint",
@@ -1813,6 +2668,32 @@ function printValueRuntimeAsm(): Assembly {
         "\tmove.l d5,d0",
         "\tjsr __cazz_write",
         "\tbra __cazz_pv_done",
+        ...(usedRuntime.has("print_signed32") ? [
+            "__cazz_pv_sbyte:",
+            "\tmove.l d4,d0",
+            "\text.w d0\t; sign-extend SByte",
+            "\text.l d0",
+            "\tjsr __cazz_print_sint32",
+            "\tbra __cazz_pv_done",
+            "__cazz_pv_sint32:",
+            "\tmove.l d4,d0\t; SNumber/SLong, already 32 bit",
+            "\tjsr __cazz_print_sint32",
+            "\tbra __cazz_pv_done",
+        ] : []),
+        ...(usedRuntime.has("print_int64") ? [
+            "__cazz_pv_sint64:",
+            "\ttst.l d5\t; sign is the high longword",
+            "\tbpl.s __cazz_pv_uint64",
+            "\tmoveq #45,d0\t; '-'",
+            "\tjsr __cazz_putc",
+            "\tneg.l d4\t; magnitude (INT64_MIN wraps to itself)",
+            "\tnegx.l d5",
+            "__cazz_pv_uint64:",
+            "\tmove.l d4,d0",
+            "\tmove.l d5,d1",
+            "\tjsr __cazz_print_uint64",
+            "\tbra __cazz_pv_done",
+        ] : []),
 
         // Array: bracket form unless vertical with a
         // composite element, which joins the items
@@ -2319,6 +3200,10 @@ function dosProgEmitAsm(token: Token): Assembly {
         "\tds.l 1",
         "__cazz_dos_ioerr:",
         "\tds.l 1",
+        "__cazz_dos_outlen:",
+        "\tds.l 1",
+        "__cazz_dos_outbuf:",
+        "\tds.b 1024\t; the print buffer (dosTextRuntimeAsm)",
         "__cazz_bss_end:",
         "\tcnop 0,4",
         "__cazz_image_end:",
@@ -2344,7 +3229,8 @@ function progEmitAsm(token: Token): Assembly {
 
     const prints = screenNeeded();
     const traps = usedRuntime.has("alloc") || usedRuntime.has("join")
-        || usedRuntime.has("num2str") || usedRuntime.has("bool2str")
+        || usedRuntime.has("num2str") || usedRuntime.has("num2str64")
+        || usedRuntime.has("snum2str64") || usedRuntime.has("bool2str")
         || usedRuntime.has("trap");
     const bytes = (text: string) =>
         [...text].map(c => c.charCodeAt(0)).join(",");
@@ -2442,6 +3328,9 @@ function printEmitter(): M68kEmitter {
             }
             const descriptor = printDescriptorFor(token.context!, valueType, target);
             usedRuntime.add("print");
+            const needsInt = printNeedsInt(token.context!, valueType);
+            if (needsInt.signed32) usedRuntime.add("print_signed32");
+            if (needsInt.int64) usedRuntime.add("print_int64");
             const lines: Assembly = [
                 `; __prin mode ${mode} of ${humanReadableType(valueType)} via descriptor ${descriptor}`,
                 `\tlea ${descriptor},a0`,
@@ -2574,7 +3463,7 @@ function refBlockEmitter(): M68kEmitter {
                     }
                     longword++;
                 }
-                if (type === "byte" || type === "bool") {
+                if (type === "byte" || type === "bool" || type === "sbyte") {
                     lines.push(`\tandi.l #$ff,${-slot.offset}(a5)\t; mask parameter '${name}'`);
                 }
             });
@@ -3227,6 +4116,17 @@ function castStringEmitter(): M68kEmitter {
                 usedRuntime.add("num2str");
                 return ["\tjsr __cazz_num_to_str"];
             }
+            if (type === "2long") {
+                usedRuntime.add("num2str64");
+                return ["\tjsr __cazz_num_to_str64"];
+            }
+            if (isSignedType(type)) {
+                usedRuntime.add("snum2str64");
+                return [
+                    ...convertPairAsm("d0", "d1", type),
+                    "\tjsr __cazz_snum_to_str64",
+                ];
+            }
             logError(token.loc,
                 `'${token.txt}' of ${humanReadableType(type)} cannot convert to a string on amiga`);
             exit();
@@ -3316,7 +4216,8 @@ function addrEmitter(): M68kEmitter {
             return undefined;
         }
         const def = getWordDefinition(child.context, child.txt);
-        return def?.type === "value" && !isPairType(def.out)
+        return def?.type === "value"
+            && (!isPairType(def.out) || isPair64Type(def.out))
             && !(def.out instanceof Array && def.out[0] === "usertype")
             ? { child, def } : undefined;
     };
@@ -3336,7 +4237,7 @@ function addrEmitter(): M68kEmitter {
                 return lines;
             }
             const type = getReturnTypeOfAWord(token.childs[0]);
-            if (isPairType(type)
+            if ((isPairType(type) && !isPair64Type(type))
                 || (type instanceof Array && type[0] === "usertype")) {
                 return ["; !addr: the address is already in d0"];
             }
@@ -3377,6 +4278,17 @@ function incDecEmitter(delta: 1 | -1): M68kEmitter {
             const child = token.childs[0];
             if (isSlotChild(token)) {
                 const type = getReturnTypeOfAWord(child);
+                if (isPair64Type(type)) {
+                    return [
+                        "\tmove.l (a0),d0\t; low longword",
+                        "\tmove.l 4(a0),d1\t; high longword",
+                        "\tmoveq #0,d2",
+                        delta === 1 ? "\taddq.l #1,d0" : "\tsubq.l #1,d0",
+                        delta === 1 ? "\taddx.l d2,d1" : "\tsubx.l d2,d1",
+                        "\tmove.l d0,(a0)",
+                        "\tmove.l d1,4(a0)",
+                    ];
+                }
                 if (isPairType(type)) {
                     logError(token.loc,
                         `'${token.txt}' of a ${humanReadableType(type)} is not supported on amiga`);
@@ -3396,7 +4308,19 @@ function incDecEmitter(delta: 1 | -1): M68kEmitter {
                     `'${token.txt}' of '${child.txt}' is not supported on amiga: a variable, struct field or array element is expected`);
                 exit();
             }
-            const { lines, disp } = slotBaseAsm(child, def);
+            const { lines, disp, lenDisp } = slotBaseAsm(child, def);
+            if (isPair64Type(def.out)) {
+                lines.push(
+                    `\tmove.l ${disp}(a0),d0\t; low longword`,
+                    `\tmove.l ${lenDisp}(a0),d1\t; high longword`,
+                    "\tmoveq #0,d2",
+                    delta === 1 ? "\taddq.l #1,d0" : "\tsubq.l #1,d0",
+                    delta === 1 ? "\taddx.l d2,d1" : "\tsubx.l d2,d1",
+                    `\tmove.l d0,${disp}(a0)`,
+                    `\tmove.l d1,${lenDisp}(a0)`,
+                );
+                return lines;
+            }
             lines.push(
                 `\tmove.l ${disp}(a0),d0`,
                 delta === 1 ? "\taddq.l #1,d0" : "\tsubq.l #1,d0",
@@ -3439,13 +4363,50 @@ export const emittersM68k: Record<TokenType, M68kEmitter> = {
     "cast_number": {
         // Byte/Bool/Long already travel zero-extended
         // in d0; at 32-bit Number width !n is identity.
-        emit: () => ["; !n is the identity at 32-bit Number width"],
+        // An SByte source sign-extends, a pair64 source
+        // truncates to its low longword.
+        emit: (token) => getReturnTypeOfAWord(token.childs[0]) === "sbyte"
+            ? extSByteAsm("d0")
+            : ["; !n is the identity at 32-bit Number width"],
     },
     "cast_long": {
-        emit: () => ["; !l is the identity: Long and Number are both 32 bit here"],
+        emit: (token) => getReturnTypeOfAWord(token.childs[0]) === "sbyte"
+            ? extSByteAsm("d0")
+            : ["; !l is the identity: Long and Number are both 32 bit here"],
+    },
+    "cast_sbyte": {
+        emit: () => ["\tandi.l #$ff,d0\t; !sb truncates to SByte"],
+    },
+    "cast_snumber": {
+        emit: (token) => getReturnTypeOfAWord(token.childs[0]) === "sbyte"
+            ? extSByteAsm("d0")
+            : ["; !sn is the identity at 32-bit SNumber width"],
+    },
+    "cast_slong": {
+        emit: (token) => getReturnTypeOfAWord(token.childs[0]) === "sbyte"
+            ? extSByteAsm("d0")
+            : ["; !sl is the identity: SLong and SNumber are both 32 bit here"],
+    },
+    "cast_2long": {
+        emit: (token) => {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            return isPair64Type(from)
+                ? ["; !2l is the identity: the pair already holds it"]
+                : convertPairAsm("d0", "d1", from);
+        },
+    },
+    "cast_s2long": {
+        emit: (token) => {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            return isPair64Type(from)
+                ? ["; !s2l is the identity: the pair already holds it"]
+                : convertPairAsm("d0", "d1", from);
+        },
     },
     "cast_bool": {
-        emit: () => [
+        emit: (token) => [
+            ...(isPair64Type(getReturnTypeOfAWord(token.childs[0]))
+                ? ["\tor.l d1,d0\t; either longword nonzero"] : []),
             "\ttst.l d0",
             "\tsne d0\t; low byte $ff if nonzero, else 0",
             "\tandi.l #1,d0\t; !bool is 0 or 1",
@@ -3559,20 +4520,44 @@ export const emittersM68k: Record<TokenType, M68kEmitter> = {
         emit: () => ["__cazz_or_end_@:"],
     },
     "not": {
-        emit: () => [
-            "\ttst.l d0",
-            "\tseq d0\t; low byte $ff if zero, else 0",
-            "\tandi.l #1,d0",
-        ],
+        emit: (token) => {
+            const type = getReturnTypeOfAWord(token);
+            if (isPair64Type(type)) {
+                // ! is 1 - x at 64 bit.
+                return [
+                    "\tmoveq #0,d2",
+                    "\tneg.l d0",
+                    "\tnegx.l d1",
+                    "\taddq.l #1,d0\t; ! is 1 - x",
+                    "\taddx.l d2,d1",
+                ];
+            }
+            if (isNewIntType(type)) {
+                return [
+                    "\tneg.l d0",
+                    "\taddq.l #1,d0\t; ! is 1 - x",
+                    ...maskResultAsm(type),
+                ];
+            }
+            return [
+                "\ttst.l d0",
+                "\tseq d0\t; low byte $ff if zero, else 0",
+                "\tandi.l #1,d0",
+            ];
+        },
     },
     "band": bitwiseEmitter("and"),
     "bor": bitwiseEmitter("or"),
     "bxor": bitwiseEmitter("eor"),
     "bnot": {
-        emit: (token) => [
-            "\tnot.l d0",
-            ...maskResultAsm(getReturnTypeOfAWord(token)),
-        ],
+        emit: (token) => {
+            const type = getReturnTypeOfAWord(token);
+            return [
+                "\tnot.l d0",
+                ...(isPair64Type(type) ? ["\tnot.l d1"] : []),
+                ...maskResultAsm(type),
+            ];
+        },
     },
     "shl": shiftEmitter("lsl"),
     "shr": shiftEmitter("lsr"),
@@ -3623,6 +4608,11 @@ export const emittersM68k: Record<TokenType, M68kEmitter> = {
     "byte": { emit: () => [] },
     "bool": { emit: () => [] },
     "long": { emit: () => [] },
+    "sbyte": { emit: () => [] },
+    "snumber": { emit: () => [] },
+    "slong": { emit: () => [] },
+    "2long": { emit: () => [] },
+    "s2long": { emit: () => [] },
     "array_type": { emit: () => [] },
     "rom_array_type": { emit: () => [] },
     "include": {
@@ -3670,6 +4660,31 @@ export function compileLiteralM68k(ast: Token, _target: Target): Assembly {
             return [
                 `; BYTE ${ast.txt}`,
                 `\tmove.l #${value},d0`,
+            ];
+        }
+        case "sbyte": {
+            const value = Number(parseLiteralBigInt(ast.txt) & 255n);
+            return [
+                `; SBYTE ${ast.txt}`,
+                `\tmove.l #${value},d0`,
+            ];
+        }
+        case "snumber":
+        case "slong": {
+            const value = parseLiteralBigInt(ast.txt) & 0xffffffffn;
+            return [
+                `; ${ast.out.toUpperCase()} ${ast.txt}`,
+                `\tmove.l #${hex32(value)},d0`,
+            ];
+        }
+        case "2long":
+        case "s2long": {
+            const value = parseLiteralBigInt(ast.txt)
+                & ((1n << 64n) - 1n);
+            return [
+                `; ${ast.out.toUpperCase()} ${ast.txt}`,
+                `\tmove.l #${hex32(value)},d0\t; low longword`,
+                `\tmove.l #${hex32(value >> 32n)},d1\t; high longword`,
             ];
         }
         case "bool": {

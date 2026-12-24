@@ -6,8 +6,12 @@
 ; argument line and its parsed arguments, the exit
 ; code, dos.library file I/O, time/profile on
 ; DateStamp, and the generic word/long access
-; words. Print writes to Output() through
-; dos.library, so Shell redirection works. This is
+; words. Print is buffered (1K, whole lines) to
+; Output() through dos.library, so Shell
+; redirection works and a prin-built table is one
+; Write per line, not one per fragment; the buffer
+; flushes on newline, when full, before dos-read
+; and at exit. This is
 ; the DOS-mode library: its naked words are refused
 ; in the bare-metal image, and lib/amiga.cazz (the
 ; chipset library) is refused here, each by name.
@@ -294,6 +298,9 @@ def 'RETURN_FAIL' 20
 'dos_read :[ naked 'fh Number 'buf String
   asm Number [
     "movem.l d4/a6,-(sp)"
+    "movem.l d0-d2,-(sp)"
+    "jsr __cazz_dos_flush"
+    "movem.l (sp)+,d0-d2"
     "move.l d2,d3"
     "move.l d1,d2"
     "move.l d0,d1"

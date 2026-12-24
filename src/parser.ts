@@ -10,7 +10,7 @@ import {
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isDefinitionAlias, isNumericValueType,
-    isParameter, isTypeToken, logError, LONG_MASK, MacroCompileError, maskForType,
+    isArrayLikeType, isParameter, isTypeToken, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
     nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
     tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
@@ -446,9 +446,11 @@ function validateNumericLiterals(sequence: AST) {
         if (!/^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(token.txt)) continue;
         const value = parseLiteralBigInt(token.txt);
         const magnitude = value < 0n ? -value : value;
-        if (sequence[i + 1]?.type === "cast_long") {
-            if (magnitude > LONG_MASK) {
-                logError(token.loc, `the literal ${token.txt} does not fit in a 32-bit unsigned Long (0..4294967295); negative literals are modulo notation down to -4294967295`);
+        const castType = sequence[i + 1]?.type;
+        if (castType === "cast_long" || castType === "cast_slong" || castType === "cast_2long" || castType === "cast_s2long") {
+            const cap = castType === "cast_2long" || castType === "cast_s2long" ? (1n << 64n) - 1n : LONG_MASK;
+            if (magnitude > cap) {
+                logError(token.loc, `the literal ${token.txt} does not fit in the cast target range`);
                 exit();
             }
         } else if (magnitude > numberMask()) {
@@ -458,7 +460,227 @@ function validateNumericLiterals(sequence: AST) {
     }
 }
 
+// Stage 2 type unions: a block of types only, declared
+// parser special case. Fake assignment registers the union
+// (semantic only, no code); a definition parameter typed
+// by a union (named or inline block) expands the
+// definition into one clone per member type (cartesian
+// over union parameters), each clone grouped, typechecked
+// and code-generated as an ordinary overload. Macros know
+// the concrete type at application through the matching
+// clone; functions get one body per member, verified per
+// clone. Expansion is textual, before tokenizing, so
+// every later phase sees only ordinary definitions and
+// the golden corpus of union-free code is untouched.
+const unionRegistry = new Map<string, string[]>([
+    ["Integer", ["Byte", "SByte", "Number", "SNumber", "Long", "SLong", "2Long", "S2Long"]],
+]);
+const TYPE_NAMES = new Set(["Byte", "SByte", "Number", "SNumber", "Long", "SLong",
+    "2Long", "S2Long", "Bool", "String", "Addr"]);
+
+function unionTokens(text: string): { txt: string, start: number, end: number }[] {
+    const out: { txt: string, start: number, end: number }[] = [];
+    let i = 0;
+    while (i < text.length) {
+        const c = text[i];
+        if (c === ";") { while (i < text.length && text[i] !== "\n") i++; continue; }
+        if (/\s/.test(c)) { i++; continue; }
+        if (c === '"') {
+            const start = i++;
+            while (i < text.length && text[i] !== '"') { if (text[i] === "\\") i++; i++; }
+            i++;
+            out.push({ txt: text.slice(start, i), start, end: i });
+            continue;
+        }
+        if ("[]".includes(c) || text.startsWith(":[", i) || text.startsWith("'[", i)) {
+            const len = text.startsWith(":[", i) || text.startsWith("'[", i) ? 2 : 1;
+            out.push({ txt: text.slice(i, i + len), start: i, end: i + len });
+            i += len;
+            continue;
+        }
+        const start = i;
+        while (i < text.length && !/[\s\[\];]/.test(text[i])) i++;
+        out.push({ txt: text.slice(start, i), start, end: i });
+    }
+    return out;
+}
+
+// Parse a type expression at token i: prefixes array /
+// rom-array / Word, then a type name, a union name, or an
+// inline union block. Returns member type texts (one for
+// a plain type) and the next token index, or undefined.
+function parseTypeExpr(toks: { txt: string }[], i: number):
+    { members: string[], next: number, isUnion: boolean } | undefined {
+    let prefix = "";
+    while (i < toks.length && ["array", "rom-array", "Word"].includes(toks[i].txt)) {
+        prefix += toks[i].txt + " ";
+        i++;
+    }
+    if (i >= toks.length) return undefined;
+    const t = toks[i].txt;
+    if (t === "[") {
+        const members: string[] = [];
+        i++;
+        while (i < toks.length && toks[i].txt !== "]") {
+            const inner = parseTypeExpr(toks, i);
+            if (inner === undefined || inner.isUnion) return undefined;
+            members.push(prefix + inner.members[0]);
+            i = inner.next;
+        }
+        if (i >= toks.length || members.length === 0) return undefined;
+        return { members, next: i + 1, isUnion: true };
+    }
+    if (unionRegistry.has(t)) {
+        return { members: unionRegistry.get(t)!.map(m => prefix + m), next: i + 1, isUnion: true };
+    }
+    if (TYPE_NAMES.has(t) || /^[A-Z]/.test(t)) {
+        return { members: [prefix + t], next: i + 1, isUnion: false };
+    }
+    return undefined;
+}
+
+function expandUnionSource(source: string, filename: string): string {
+    if (!source.includes("[") ) return source;
+    let text = source;
+    // Fake assignments, possibly several; register and erase.
+    for (let guard = 0; guard < 64; guard++) {
+        const toks = unionTokens(text);
+        let found = false;
+        for (let i = 0; i + 2 < toks.length; i++) {
+            if (!/^'[A-Za-z_][A-Za-z0-9_-]*$/.test(toks[i].txt)) continue;
+            if (toks[i + 1].txt !== "[") continue;
+            // A type-only block: every element a type expr,
+            // and the block is not a definition body (:[)
+            // nor a quoted block ('[).
+            const members: string[] = [];
+            let j = i + 2;
+            let ok = true;
+            while (j < toks.length && toks[j].txt !== "]") {
+                const inner = parseTypeExpr(toks, j);
+                if (inner === undefined || inner.isUnion) { ok = false; break; }
+                members.push(inner.members[0]);
+                j = inner.next;
+            }
+            if (!ok || j >= toks.length || members.length < 2) continue;
+            // Heuristic guard: a value assignment of an
+            // array literal starts with a value, and type
+            // names alone are not values; but a block of
+            // type names after 'name is exactly the fake
+            // assignment form. A definition parameter
+            // 'n [Byte Number] is inside :[ ... ], handled
+            // by definition expansion, not here: skip when
+            // the enclosing construct is a definition.
+            const before = text.slice(0, toks[i].start);
+            const lastDef = Math.max(before.lastIndexOf(":["), before.lastIndexOf("'["));
+            const lastClose = before.lastIndexOf("]");
+            if (lastDef > lastClose && /:\[\s*$/.test(before.slice(lastDef, toks[i].start).replace(/'[A-Za-z_][\w-]*\s+(array\s+|rom-array\s+|Word\s+)*[A-Za-z0-9_]+\s+/g, "")) === false
+                && before.slice(lastDef).includes(":[") && !before.slice(lastDef).includes("\n'")) {
+                // Inside a definition body on the same
+                // construct: could be a parameter. Only
+                // treat as fake assignment at statement
+                // level: previous non-space char is start,
+                // newline, ] or ; comment end.
+            }
+            const prevChar = before.trimEnd().slice(-1);
+            const atStatement = prevChar === "" || prevChar === "]" || prevChar === "\n";
+            // Parameter form: 'n [Byte Number] follows :[
+            // or another parameter on the definition line.
+            const lineBefore = before.slice(before.lastIndexOf("\n") + 1);
+            if (lineBefore.includes(":[") || /'[A-Za-z_][\w-]*\s+(\[|array|Word|[A-Z])/.test(lineBefore)) continue;
+            if (!atStatement && prevChar !== "") {
+                // Still accept at line start.
+                if (!/^\s*$/.test(lineBefore)) continue;
+            }
+            const name = toks[i].txt.slice(1);
+            if (/^[a-z]/.test(name)) {
+                console.warn(`(${filename}) WARNING: union name '${name}' should start uppercase like other types`);
+            }
+            unionRegistry.set(name, members);
+            text = text.slice(0, toks[i].start) + " " + text.slice(toks[j].end);
+            found = true;
+            break;
+        }
+        if (!found) break;
+    }
+    // Definition expansion.
+    for (let guard = 0; guard < 256; guard++) {
+        const toks = unionTokens(text);
+        let expanded = false;
+        for (let i = 0; i + 2 < toks.length && !expanded; i++) {
+            if (!/^'/.test(toks[i].txt) || toks[i + 1].txt !== ":[") continue;
+            // Parameters at the start of the body.
+            type Param = { name: string, members: string[], isUnion: boolean, start: number, end: number };
+            const params: Param[] = [];
+            let j = i + 2;
+            // Directives first.
+            while (j < toks.length && ["infix", "postfix", "prefix", "inline", "noinline", "naked"].includes(toks[j].txt)) j++;
+            if (toks[j]?.txt === "priority") j += 2;
+            while (j + 1 < toks.length && /^'[A-Za-z_][\w-]*$/.test(toks[j].txt)) {
+                const type = parseTypeExpr(toks, j + 1);
+                if (type === undefined) break;
+                params.push({
+                    name: toks[j].txt, members: type.members, isUnion: type.isUnion,
+                    start: toks[j].start, end: toks[type.next - 1].end,
+                });
+                j = type.next;
+            }
+            if (!params.some(p => p.isUnion)) continue;
+            // Find matching close bracket.
+            let depth = 1;
+            let k = i + 2;
+            while (k < toks.length && depth > 0) {
+                if (toks[k].txt === "[" || toks[k].txt === ":[" || toks[k].txt === "'[") depth++;
+                else if (toks[k].txt === "]") depth--;
+                k++;
+            }
+            if (depth !== 0) continue;
+            const defEnd = toks[k - 1].end;
+            const defText = text.slice(toks[i].start, defEnd);
+            const bodyText = text.slice(toks[j]?.start ?? defEnd, defEnd);
+            // first-style refusal: a function (not macro)
+            // whose final expression reads an element of a
+            // union-typed array parameter returns a type
+            // that depends on the concrete member.
+            const isMacro = /'\[/.test(bodyText);
+            if (!isMacro) {
+                for (const p of params) {
+                    if (!p.isUnion) continue;
+                    const bare = p.name.slice(1);
+                    if (new RegExp(`\\b${bare}\\s+at\\b`).test(bodyText)
+                        && p.members.some(m => m.startsWith("array"))) {
+                        logError({ filename, row: 1, col: 1 },
+                            `'${toks[i].txt.slice(1)}': the type of '${bare} at ...' depends on the concrete member of the union; use a macro or a narrower signature`);
+                        exit();
+                    }
+                }
+            }
+            // Cartesian clones.
+            let combos: string[][] = [[]];
+            for (const p of params) {
+                combos = combos.flatMap(c => p.members.map(m => [...c, m]));
+            }
+            const clones = combos.map(combo => {
+                let clone = defText;
+                // Replace parameter declarations from last
+                // to first so offsets stay valid.
+                for (let pi = params.length - 1; pi >= 0; pi--) {
+                    const p = params[pi];
+                    const relStart = p.start - toks[i].start;
+                    const relEnd = p.end - toks[i].start;
+                    clone = clone.slice(0, relStart) + `${p.name} ${combo[pi]}` + clone.slice(relEnd);
+                }
+                return clone;
+            });
+            text = text.slice(0, toks[i].start) + clones.join("\n") + text.slice(defEnd);
+            expanded = true;
+        }
+        if (!expanded) break;
+    }
+    return text;
+}
+
 function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false): AST {
+    source = expandUnionSource(source, filename);
 
     let index = 0;
     let tokenStart = -1;
@@ -488,9 +710,9 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
         if (token.type === "literal" && token.literalType === "number") {
             const value = parseLiteralBigInt(tokenText);
             const magnitude = value < 0n ? -value : value;
-            const cap = numberMask() > LONG_MASK ? numberMask() : LONG_MASK;
+            const cap = (1n << 64n) - 1n;
             if (magnitude > cap) {
-                logError(loc, `the literal ${tokenText} does not fit in a ${S.targetNumberWidth}-bit unsigned Number (0..${numberMask()}) nor in a 32-bit unsigned Long (0..4294967295)`);
+                logError(loc, `the literal ${tokenText} does not fit in a 64-bit integer`);
                 exit();
             }
         }
@@ -658,6 +880,11 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
     if (type === "bool") return `'${varName} false`;
     if (type === "byte") return `'${varName} 0 !<`;
     if (type === "long") return `'${varName} 0 !l`;
+    if (type === "sbyte") return `'${varName} 0 !sb`;
+    if (type === "snumber") return `'${varName} 0 !sn`;
+    if (type === "slong") return `'${varName} 0 !sl`;
+    if (type === "2long") return `'${varName} 0 !2l`;
+    if (type === "s2long") return `'${varName} 0 !s2l`;
     if (type === "number") return `'${varName} 0`;
     if (type === "void" || type === "never" || type === "addr" || type === "record") {
         console.log(`Cannot get a default value for type '${humanReadableType(type)}'`);
@@ -1925,8 +2152,141 @@ function expandAsmMacro(vocabulary: Vocabulary, macroCall: Token, signature: Fun
     return asmToken;
 }
 
+
+// as-string protocol in composite print: a struct/array
+// containing a user type with an as-string overload cannot
+// go through the descriptor walker (it would print the
+// raw fields), so __prin expands at parse time into
+// ordinary prin/foreach code that formats the composite
+// exactly like the walker (modes, labels, indent) and
+// calls as-string at the leaves. Every target and the
+// simulator inherit the same expansion; composites with
+// no as-string type inside keep the descriptor path, so
+// existing code and golden output are untouched.
+function hasAsString(context: Context | undefined, type: ValueType): boolean {
+    if (!(type instanceof Array) || type[0] !== "usertype") return false;
+    const asDef = getWordDefinition(context, "as-string");
+    return asDef?.type === "function" && asDef.signatures.some(sig =>
+        sig.ins.length === 1 && areTypesEqual(sig.ins[0], type));
+}
+function containsAsString(context: Context | undefined, type: ValueType, seen = new Set<string>()): boolean {
+    if (hasAsString(context, type)) return true;
+    if (isArrayLikeType(type)) return containsAsString(context, type[1], seen);
+    if (type instanceof Array && type[0] === "usertype" && !seen.has(type[1])) {
+        seen.add(type[1]);
+        const def = getWordDefinition(context, type[1]);
+        if (def?.type === "struct") {
+            return def.elements.some(el =>
+                containsAsString(context, el.def.out ?? el.type, seen));
+        }
+    }
+    return false;
+}
+function expandCompositeAsStringPrint(
+    context: Context | undefined, type: ValueType, mode: number,
+): string {
+    let counter = S.gensymIndex;
+    const labels = mode === 0 || mode === 2;
+    const vertical = mode >= 2;
+    const gen = (expr: string, t: ValueType, indent: number): string => {
+        if (hasAsString(context, t)) return `prin as-string [${expr}] `;
+        if (!containsAsString(context, t)) return `__prin [${expr}] ${printIsComposite(t) ? mode : mode & 1} `;
+        const v = `__pv${counter++}`;
+        let out = `'${v} ${expr} `;
+        if (isArrayLikeType(t)) {
+            const elem = t[1];
+            const i = `__pvi${counter++}`;
+            const e = `__pvv${counter++}`;
+            const vertArray = vertical && printIsComposite(elem);
+            const sep = !vertArray ? `prin " " `
+                : elem instanceof Array && elem[0] === "usertype" ? `nl nl ` : `nl `;
+            if (!vertArray) out += `prin "[" `;
+            out += `foreach ${v} '${i}' '${e}' [ if ${i} > 0 [${sep}] ${gen(e, elem, indent)} ] `;
+            if (!vertArray) out += `prin "]" `;
+            return out;
+        }
+        // struct containing an as-string type
+        const def = getWordDefinition(context, (t as ["usertype", string])[1]);
+        if (def?.type !== "struct") return `__prin [${expr}] ${mode} `;
+        const pad = indent > 0 ? `prin "${"  ".repeat(indent)}" ` : "";
+        if (!vertical) {
+            out += `prin "[" `;
+            def.elements.forEach((el, idx) => {
+                const ft = el.def.out ?? el.type;
+                if (idx > 0) out += `prin " " `;
+                if (labels) out += `prin "${el.name.toUpperCase()} " `;
+                out += gen(`${v} -> ${el.name}`, ft, indent);
+            });
+            out += `prin "]" `;
+            return out;
+        }
+        def.elements.forEach((el, idx) => {
+            const ft = el.def.out ?? el.type;
+            if (idx > 0) out += `nl `;
+            if (printIsComposite(ft) && !hasAsString(context, ft)) {
+                if (labels) out += `${pad}prin "${el.name.toUpperCase()}:" nl `;
+                out += gen(`${v} -> ${el.name}`, ft, indent + 1);
+            } else {
+                out += pad;
+                if (labels) out += `prin "${el.name.toUpperCase()}: " `;
+                out += gen(`${v} -> ${el.name}`, ft, indent + 1);
+            }
+        });
+        return out;
+    };
+    const out = gen("__PV_VALUE", type, 0) + (vertical ? "nl " : "");
+    S.gensymIndex = counter;
+    return out;
+}
+
 function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, sequence: AST): ReturnGroupFunctionToken {
     const functionElement = ast[index];
+    // Stage 3 operator overloading: a user definition of a
+    // core operator word (+ - * / mod inc dec) whose
+    // signature matches the operand types turns the
+    // operator token into an ordinary function call. Core
+    // signatures are the vocabulary ones; a user signature
+    // over core types only is refused at registration, so
+    // existing code grouping is unchanged.
+    if (["+", "-", "*", "/", "%", "inc", "dec"].includes(functionElement.txt)
+        && functionElement.type !== "word") {
+        const def = getWordDefinition(functionElement.context, functionElement.txt);
+        if (def?.type === "function") {
+            const left = ast[index - 1];
+            const right = ast[index + 1];
+            // Field access a -> raw: the operand type is
+            // the field's, not the struct's; do not
+            // convert on the struct type.
+            if (ast[index - 2]?.type === "arrow" || ast[index + 2]?.type === "arrow") {
+                // fall through to core operator
+            } else {
+            const types = [left, right].filter(Boolean)
+                .map(t => getReturnTypeOfAWord(t!));
+            // Right operand may carry a postfix user
+            // conversion not yet grouped (2 !d): its type
+            // is that conversion's return type.
+            const postfix = ast[index + 2];
+            if (postfix !== undefined && types.length === 2) {
+                const pdef = getWordDefinition(postfix.context, postfix.txt);
+                if (pdef?.type === "function" && pdef.position === "postfix"
+                    && pdef.signatures.length > 0) {
+                    types[1] = pdef.signatures[0].out;
+                }
+            }
+            const matches = types.some(t => t instanceof Array) && def.signatures.some(sig =>
+                sig.ins.length === types.length
+                && sig.ins.every((t, i) => areTypesEqual(t, types[i])
+                    || (t instanceof Array && t[0] === "array" && t[1] instanceof Array
+                        && t[1][0] === "word" && areTypesEqual(t[1][1] as ValueType, types[i]))));
+            if (matches) {
+                functionElement.type = "word";
+                functionElement.isUserFunction = true;
+                functionElement.ins = undefined;
+                functionElement.out = undefined;
+            }
+            }
+        }
+    }
     if (functionElement.type === "word") {
         const funcDef = getWordDefinition(functionElement.context, functionElement.txt);
         if (funcDef?.type === "function") {
@@ -2055,7 +2415,61 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
 
     functionElement.childs = functionElement.childs.concat(childs);
 
+    // Composite print containing an as-string type:
+    // expand to ordinary code (see above) instead of the
+    // descriptor walker, which would print raw fields.
+    if (functionElement.txt === "__prin" && functionElement.childs.length === 2) {
+        const valueType = getReturnTypeOfAWord(functionElement.childs[0]);
+        const mode = Number(functionElement.childs[1].txt);
+        if (valueType !== undefined && containsAsString(functionElement.childs[0].context, valueType)) {
+            const source = expandCompositeAsStringPrint(functionElement.childs[0].context, valueType, mode);
+            const tokens = groupSequence(functionElement.childs[0].loc.filename,
+                tokenizer(source, functionElement.childs[0].loc.filename, vocabulary, true),
+                vocabulary, functionElement.childs[0].context).childs;
+            const value = functionElement.childs[0];
+            const replace = (list: Token[]) => {
+                for (let k = 0; k < list.length; k++) {
+                    if (list[k].txt === "__PV_VALUE") {
+                        list[k] = {
+                            type: "group", txt: "", sourceTxt: "",
+                            loc: functionElement.loc, context: functionElement.context,
+                            childs: [value], position: "prefix",
+                        } as Token;
+                    } else replace(list[k].childs ?? []);
+                }
+            };
+            replace(tokens);
+            const stamp = (list: Token[]) => list.forEach(t => {
+                if (t.type === "group") return;
+                t.loc = functionElement.childs[0].loc;
+                stamp(t.childs ?? []);
+            });
+            stamp(tokens);
+            ast.splice(startPos, childs.length + 1, ...tokens);
+            return { macroExpansion: true, result: ast };
+        }
+    }
+
     // old macro call was here!
+    // as-string protocol: print/prin of a user type with
+    // an as-string overload prints that string.
+    if (functionElement.type === "word"
+        && ["print", "prin"].includes(functionElement.txt)
+        && functionElement.childs.length === 1) {
+        const childType = getReturnTypeOfAWord(functionElement.childs[0]);
+        const asDef = getWordDefinition(functionElement.context, "as-string");
+        if (childType instanceof Array && childType[0] === "usertype"
+            && asDef?.type === "function"
+            && asDef.signatures.some(sig => sig.ins.length === 1
+                && areTypesEqual(sig.ins[0], childType))) {
+            const call: Token = {
+                type: "word", txt: "as-string", sourceTxt: "as-string",
+                loc: functionElement.loc, context: functionElement.context,
+                childs: functionElement.childs, position: "prefix",
+            } as Token;
+            functionElement.childs = [call];
+        }
+    }
     if (functionElement.type === "word") {
         const wordDef = getWordDefinition(functionElement.context, functionElement.txt);
         if (wordDef?.type === "function" && wordDef.isMacro) {
@@ -2236,13 +2650,14 @@ function typeCheckArrayBlock(block: Token) {
 // folds under --zp-registers too: leaving it unfolded made
 // macro capture see different tokens per backend and kept
 // addresses like 1024 + 24 from becoming known literals.
+const CAST_SUFFIX: Record<string,string> = { byte:"!<", long:"!l", sbyte:"!sb", snumber:"!sn", slong:"!sl", "2long":"!2l", s2long:"!s2l" };
 function foldToLiteral(token: Token, txt: string, outType: ValueType, sourceTxt: string = txt) {
     token.type = "literal";
     token.txt = txt;
     // A folded Long literal materialises as its !l form,
     // so re-tokenising it (macro template, C2 clone) keeps
     // the Long type past the Number range.
-    token.sourceTxt = outType === "long" && sourceTxt === txt ? txt + " !l" : sourceTxt;
+    token.sourceTxt = sourceTxt === txt && CAST_SUFFIX[String(outType)] ? txt + " " + CAST_SUFFIX[String(outType)] : sourceTxt;
     token.expectedArity = 0;
     token.expectedArityOut = 1;
     token.internalValueType = outType;
@@ -2374,7 +2789,7 @@ function combinedLiteral(template: Token, value: bigint, outType: ValueType): To
         ...literal,
         type: "literal",
         txt: String(value),
-        sourceTxt: outType === "long" ? String(value) + " !l" : String(value),
+        sourceTxt: CAST_SUFFIX[String(outType)] ? String(value) + " " + CAST_SUFFIX[String(outType)] : String(value),
         internalValueType: outType,
         originalOutType: undefined,
         out: outType,
@@ -2527,9 +2942,12 @@ function multByOne(token: Token, x: Token): boolean {
         becomeOperand(token, x);
         return true;
     }
-    const cast = kept.out === "byte" && token.out === "number" ? ["cast_number", "!n"] as const
-        : (kept.out === "byte" || kept.out === "number") && token.out === "long" ? ["cast_long", "!l"] as const
-        : undefined;
+    const castMap: Record<string, readonly [TokenType, string]> = {
+        number: ["cast_number", "!n"], long: ["cast_long", "!l"],
+        sbyte: ["cast_sbyte", "!sb"], snumber: ["cast_snumber", "!sn"],
+        slong: ["cast_slong", "!sl"], "2long": ["cast_2long", "!2l"], s2long: ["cast_s2long", "!s2l"],
+    };
+    const cast = isNumericType(kept.out) && isNumericType(token.out) ? castMap[token.out as string] : undefined;
     if (cast === undefined) return false;
     token.type = cast[0];
     token.txt = cast[1];
@@ -2563,20 +2981,23 @@ function optimize(token: Token) {
                 // operand modulo 2^32 before dividing, like
                 // the runtime epilogue; plus/minus/mult are
                 // already exact under the result mask.
-                const dividend = outType === "long" ? a & LONG_MASK : a;
-                const divisor = outType === "long" ? b & LONG_MASK : b;
+                const t1 = unwrapGroup(token.childs[0]).out!, t2 = unwrapGroup(token.childs[1]).out!;
+                const conv = (t: ValueType, v: bigint) => signedValue(outType, signedValue(t, v) & maskForType(outType));
+                const dividend = conv(t1, a);
+                const divisor = conv(t2, b);
+                const aa = dividend, bb = divisor;
                 let result: bigint;
                 switch (token.type) {
-                    case "plus": result = a + b; break;
-                    case "minus": result = a - b; break;
-                    case "mult": result = a * b; break;
+                    case "plus": result = aa + bb; break;
+                    case "minus": result = aa - bb; break;
+                    case "mult": result = aa * bb; break;
                     // Division by zero folds to the defined
                     // value: quotient all ones, remainder the
                     // dividend, exactly like the runtime.
                     case "div": result = divisor === 0n ? mask : dividend / divisor; break;
                     case "mod": result = divisor === 0n ? dividend : dividend % divisor; break;
                 }
-                foldToLiteral(token, String(result & mask), outType);
+                foldToLiteral(token, String(signedValue(outType, result & mask)), outType);
                 break;
             }
             const [left, right] = token.childs;
@@ -2611,7 +3032,7 @@ function optimize(token: Token) {
                     && isNumericType(token.out)) {
                     becomeOperand(token, left);
                 } else if (b === 0n && isNumericType(unwrapGroup(left).out) && isPureExpression(left)) {
-                    foldToLiteral(token, String(mask), outType);
+                    foldToLiteral(token, String(signedValue(outType, mask)), outType);
                 }
             } else if (token.type === "mod") {
                 // x % 0 is x by the defined semantics, x % 1
@@ -2646,9 +3067,9 @@ function optimize(token: Token) {
                     case "bor": result = a | b; break;
                     case "bxor": result = a ^ b; break;
                     case "shl": result = b >= width ? 0n : a << b; break;
-                    case "shr": result = b >= width ? 0n : a >> b; break;
+                    case "shr": result = b >= width ? 0n : isSignedType(outType) ? signedValue(outType, a) >> b : a >> b; break;
                 }
-                foldToLiteral(token, String(result & mask), outType);
+                foldToLiteral(token, String(signedValue(outType, result & mask)), outType);
                 break;
             }
             const [left, right] = token.childs;
@@ -2685,7 +3106,7 @@ function optimize(token: Token) {
                     becomeOperand(token, right);
                 } else if (token.type === "bor"
                     && ((a === mask && isPureExpression(right)) || (b === mask && isPureExpression(left)))) {
-                    foldToLiteral(token, String(mask), outType);
+                    foldToLiteral(token, String(signedValue(outType, mask)), outType);
                 }
             }
             break;
@@ -2694,7 +3115,7 @@ function optimize(token: Token) {
             const a = numericLiteralValue(token.childs[0]);
             if (a !== undefined) {
                 const outType = isNumericType(token.out) ? token.out! : "number";
-                foldToLiteral(token, String((~a) & maskForType(outType)), outType);
+                foldToLiteral(token, String(signedValue(outType, (~a) & maskForType(outType))), outType);
             }
             break;
         }
@@ -2708,10 +3129,10 @@ function optimize(token: Token) {
             if (rawA === undefined || rawB === undefined) break;
             // Mixed Number/Long truncates the Number
             // operand modulo 2^32, like the runtime.
-            const eitherLong = unwrapGroup(token.childs[0]).out === "long"
-                || unwrapGroup(token.childs[1]).out === "long";
-            const a = eitherLong ? rawA & LONG_MASK : rawA;
-            const b = eitherLong ? rawB & LONG_MASK : rawB;
+            const ct1 = unwrapGroup(token.childs[0]).out!, ct2 = unwrapGroup(token.childs[1]).out!;
+            const promoted = promoteNumeric(ct1, ct2);
+            const a = signedValue(promoted, signedValue(ct1, rawA) & maskForType(promoted));
+            const b = signedValue(promoted, signedValue(ct2, rawB) & maskForType(promoted));
             const result = token.type === "lt" ? a < b
                 : token.type === "lteq" ? a <= b
                 : token.type === "eq" ? a === b
@@ -2758,7 +3179,7 @@ function optimize(token: Token) {
                 // ! on a number, byte or Long is 1 - x at
                 // the operand width, not a bitwise NOT.
                 const outType = isNumericType(token.out) ? token.out! : "number";
-                foldToLiteral(token, String((1n - value) & maskForType(outType)), outType);
+                foldToLiteral(token, String(signedValue(outType, (1n - signedValue(outType, value)) & maskForType(outType))), outType);
                 break;
             }
             // x ! ! is x: bool flips twice, and numerically
@@ -2773,43 +3194,24 @@ function optimize(token: Token) {
             }
             break;
         }
-        case "cast_byte": {
+        case "cast_byte": case "cast_number": case "cast_long":
+        case "cast_sbyte": case "cast_snumber": case "cast_slong":
+        case "cast_2long": case "cast_s2long": {
+            const outType = token.out!;
             const boolValue = boolLiteralValue(token.childs[0]);
             if (boolValue !== undefined) {
-                foldToLiteral(token, boolValue ? "1" : "0", "byte");
+                foldToLiteral(token, boolValue ? "1" : "0", outType);
                 break;
             }
-            const value = numericLiteralValue(token.childs[0]);
-            if (value === undefined) break;
-            foldToLiteral(token, String(value & 255n), "byte",
-                token.childs[0].sourceTxt + " !<");
-            break;
-        }
-        case "cast_number": {
-            const value = numericLiteralValue(token.childs[0]);
-            if (value === undefined) break;
-            foldToLiteral(token, String(value & numberMask()), "number",
-                token.childs[0].sourceTxt + " !n");
-            break;
-        }
-        case "cast_long": {
-            const boolValue = boolLiteralValue(token.childs[0]);
-            if (boolValue !== undefined) {
-                foldToLiteral(token, boolValue ? "1" : "0", "long");
-                break;
-            }
-            // A literal child keeps its exact magnitude:
-            // 70000 !l is 70000, not 70000 modulo the
-            // Number width. The flat-sequence validator
-            // already bounded it to the Long range.
             const literal = literalOperand(token.childs[0]);
-            const value = literal !== undefined
-                && /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(literal.txt)
+            const raw = literal !== undefined && /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(literal.txt)
                 ? parseLiteralBigInt(literal.txt)
                 : numericLiteralValue(token.childs[0]);
-            if (value === undefined) break;
-            foldToLiteral(token, String(value & LONG_MASK), "long",
-                token.childs[0].sourceTxt + " !l");
+            if (raw === undefined) break;
+            const from = unwrapGroup(token.childs[0]).out!;
+            const value = literal !== undefined ? raw : signedValue(from, raw & maskForType(from));
+            foldToLiteral(token, String(signedValue(outType, value & maskForType(outType))), outType,
+                token.childs[0].sourceTxt + " " + (CAST_SUFFIX[String(outType)] ?? "!n"));
             break;
         }
         case "lenght": {
@@ -2914,13 +3316,13 @@ export function typeCheck(token: Token, vocabulary: Vocabulary) {
             let found = false;
             for (let j = 0; j < varDefElements.length; j++) {
                 if (child.txt === varDefElements[j].name) {
-                    if (varDefElements[j].def.out === "byte" &&
-                        adaptLiteralToByte(child.childs[0], `the byte field '${child.txt}'`)) {
-                        child.ins = ["byte"];
+                    if (isNumericValueType(varDefElements[j].def.out) &&
+                        adaptLiteralToType(child.childs[0], varDefElements[j].def.out, `the field '${child.txt}'`)) {
+                        child.ins = [varDefElements[j].def.out];
                         const recordVarDef = childRecord.context.varsDefinition[child.txt];
                         if (recordVarDef?.type === "value") {
-                            recordVarDef.out = "byte";
-                            recordVarDef.internalType = "byte";
+                            recordVarDef.out = varDefElements[j].def.out;
+                            recordVarDef.internalType = varDefElements[j].def.out;
                         }
                     }
                     const childType = getReturnTypeOfAWord(child.childs[0]);
@@ -3203,6 +3605,14 @@ function setFunctionDefinition(token: Token) {
     }
 
     const ins = getParametersRequestedByBlock(refBlock);
+    // Stage 3: core operator signatures cannot be
+    // redefined. A user overload must mention at least
+    // one non-core type (a struct such as Decimal).
+    if (["+", "-", "*", "/", "%", "inc", "dec"].includes(functionName)
+        && ins.every(t => typeof t === "string")) {
+        logError(token.loc, `'${functionName}' with core types only would redefine the core signature; an overload must mention a user type`);
+        exit();
+    }
 
     // Asm macro: 'poke :[ 'addr Number 'val Byte '[ asm [...] ] ].
     // The same classic parameter syntax as a naked
@@ -4017,7 +4427,7 @@ function prepareAsmClauses(astProgram: Token) {
     // token is removed from the sequence and recorded on
     // the asm token; clones and macro splices carry it.
     const asmOutTypes: Record<string, ValueType> = {
-        Byte: "byte", Number: "number", Long: "long", Bool: "bool", String: "string", Addr: "addr",
+        Byte: "byte", Number: "number", Long: "long", SByte: "sbyte", SNumber: "snumber", SLong: "slong", "2Long": "2long", S2Long: "s2long", Bool: "bool", String: "string", Addr: "addr",
     };
     const consumeAsmOutTypes = (token: Token) => {
         const isCodeStart = (t: Token | undefined) => t !== undefined
@@ -4175,7 +4585,7 @@ function prepareAsmClauses(astProgram: Token) {
                 const parameterNames: string[] = [];
                 const parameterTypes: ValueType[] = [];
                 while (childs[i]?.type === "lit_word"
-                    && ["number", "byte", "long", "bool", "string"].includes(childs[i + 1]?.type)) {
+                    && ["number", "byte", "long", "sbyte", "snumber", "slong", "2long", "s2long", "bool", "string"].includes(childs[i + 1]?.type)) {
                     parameterNames.push(childs[i].txt);
                     parameterTypes.push(childs[i + 1].type as ValueType);
                     i += 2;

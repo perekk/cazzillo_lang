@@ -21,7 +21,7 @@ import type {
     Vocabulary, ZpInlinePlan, ZpInlineRedirect, ZpInterval, ZpPoolInterval, ZpSeqArray, ZpSeqPtr,
     ZpStaticArray,
 } from "./ast.ts";
-import { CTX_PAGE, emitters6502 } from "./backend6502.ts";
+import { CTX_PAGE, emitters6502, isNewIntegerType, typeContainsNewInteger } from "./backend6502.ts";
 
 // The classic dispatch, registered once by the facade
 // (cazz.ts) at module load. The zp backend calls it for
@@ -194,6 +194,72 @@ export function configureZpPool(generalSpecs: string[], parameterSpecs: string[]
     }
     S.zpPoolConfigured = intervals;
 }
+
+// Stage-1 integers (SByte/SNumber/SLong/2Long/S2Long)
+// never take the zp register path: no native 64-bit zp
+// form, and no signed compare/divide/shift/print lowering
+// in registers. Every statement mentioning one falls back
+// to the classic stack path whole, under the declared
+// signed-or-2long-classic-fallback category. The cost is
+// the classic one: values in fixed absolute slots (never
+// hot-pool candidates, so the 31-byte default pool and its
+// 19-byte parameter reserve are untouched), 8 stack bytes
+// per 2Long value, runtime routines for 64-bit and signed
+// division and printing, DCE'd when unreached. Neighbour
+// statements with only Byte/Number/Long keep the register
+// path exactly as before.
+const zpNewIntegerCache = new WeakMap<Token, boolean>();
+export function zpTokenContainsNewInteger(ast: Token): boolean {
+    const cached = zpNewIntegerCache.get(ast);
+    if (cached !== undefined) return cached;
+    // Provisional false breaks any token cycle; the real
+    // answer replaces it below.
+    zpNewIntegerCache.set(ast, false);
+    let found = false;
+    if (ast.type !== "ref_block" && ast.type !== "word_block") {
+        if (isNewIntegerType(ast.out)
+            || isNewIntegerType(ast.internalValueType)
+            || typeContainsNewInteger(ast.context, ast.out)
+            || typeContainsNewInteger(ast.context, ast.internalValueType)
+            || ast.type === "sbyte" || ast.type === "snumber"
+            || ast.type === "slong" || ast.type === "2long"
+            || ast.type === "s2long"
+            || ast.type === "cast_sbyte" || ast.type === "cast_snumber"
+            || ast.type === "cast_slong" || ast.type === "cast_2long"
+            || ast.type === "cast_s2long") {
+            found = true;
+        } else if (ast.type === "word" || ast.type === "set_word"
+            || ast.type === "lit_word" || ast.type === "inc"
+            || ast.type === "dec") {
+            const nameToken = ast.type === "inc" || ast.type === "dec"
+                ? ast.childs[0] : ast;
+            if (nameToken !== undefined) {
+                const def = getWordDefinition(nameToken.context, nameToken.txt);
+                if (def?.type === "value"
+                    && typeContainsNewInteger(nameToken.context, def.internalType)) {
+                    found = true;
+                } else if (def?.type === "function"
+                    && ast.functionSignature !== undefined
+                    && (typeContainsNewInteger(ast.context, ast.functionSignature.out)
+                        || ast.functionSignature.ins.some(t =>
+                            typeContainsNewInteger(ast.context, t)))) {
+                    found = true;
+                }
+            }
+        }
+        if (!found && ast.type === "foreach" && ast.foreachInfo !== undefined
+            && (typeContainsNewInteger(ast.context, ast.foreachInfo.elementType)
+                || typeContainsNewInteger(ast.context, ast.foreachInfo.iterableType))) {
+            found = true;
+        }
+        if (!found) {
+            found = ast.childs.some(child => zpTokenContainsNewInteger(child));
+        }
+    }
+    zpNewIntegerCache.set(ast, found);
+    return found;
+}
+
 export function zpFallbackCategory(ast: Token): string | undefined {
     const statementTypes = new Set([
         "set_word", "lit_word", "change", "poke", "inc", "dec", "__prin",
@@ -213,6 +279,9 @@ export function zpFallbackCategory(ast: Token): string | undefined {
     if (ast.type === "lit_word"
         && (isParameter(ast) || ast.childs[0]?.type === "ref_block")) {
         return undefined;
+    }
+    if (zpTokenContainsNewInteger(ast)) {
+        return "signed-or-2long-classic-fallback";
     }
     let hasRecord = false;
     let hasArrayStruct = false;
@@ -2004,6 +2073,7 @@ export function zpDerivedPlusParts(ast: Token): {
 }
 
 export function zpStatementZpCompilable(ast: Token): boolean {
+    if (zpTokenContainsNewInteger(ast)) return false;
     // A splice group/block around statements is transparent:
     // either branches arrive as block[group[statement]],
     // and compile() already walks through the group.
@@ -3520,11 +3590,14 @@ export function prepareZpFunctionCalls(ast: Token): void {
     // before.
     const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool"
         || t === "long";
-    const eligible = (t: ValueType) => scalar(t) || zpIsPairType(t) || zpIsStructType(t);
+    const eligible = (t: ValueType, context: Context | undefined) =>
+        (scalar(t) || zpIsPairType(t) || zpIsStructType(t))
+        && !typeContainsNewInteger(context, t);
     for (const signature of allSignatures) {
         if (S.zpUnsafeSignatures.has(signature)) continue;
-        if (!(eligible(signature.out) || signature.out === "void")) continue;
-        if (!signature.ins.every(eligible)) continue;
+        if (!(eligible(signature.out, signature.token.context)
+            || signature.out === "void")) continue;
+        if (!signature.ins.every(t => eligible(t, signature.token.context))) continue;
         const body = signature.token.childs[0];
         if (body?.type !== "ref_block" || body.context === undefined) continue;
         const nonParams = body.childs.filter(child => !isParameter(child)
@@ -3635,8 +3708,9 @@ export function prepareZpFunctionCalls(ast: Token): void {
         if (S.zpUnsafeSignatures.has(signature)) continue;
         const def = getWordDefinition(signature.token.context, signature.token.txt);
         if (def?.type !== "function" || def.isMacro || def.naked) continue;
-        if (!(eligible(signature.out) || signature.out === "void")) continue;
-        if (!signature.ins.every(eligible)) continue;
+        if (!(eligible(signature.out, signature.token.context)
+            || signature.out === "void")) continue;
+        if (!signature.ins.every(t => eligible(t, signature.token.context))) continue;
         const body = signature.token.childs[0];
         if (body?.type !== "ref_block" || body.context === undefined) continue;
         const hasForbidden = (t: Token): boolean =>
@@ -3719,8 +3793,11 @@ export function prepareZpFunctionCalls(ast: Token): void {
         }
     }
     const defSize = (def: VarDefinitionValue): number =>
-        zpIsPairType(def.internalType) || def.internalType === "long" ? 4
-        : zpIsStructType(def.internalType) || def.internalType === "number" ? 2 : 1;
+        def.internalType === "2long" || def.internalType === "s2long" ? 8
+        : zpIsPairType(def.internalType) || def.internalType === "long"
+            || def.internalType === "slong" ? 4
+        : zpIsStructType(def.internalType) || def.internalType === "number"
+            || def.internalType === "snumber" ? 2 : 1;
     const writesOverlap = (signature: FunctionSignature,
         address: number, size: number): boolean => {
         if (writePoisoned.has(signature)) return true;
@@ -4310,8 +4387,9 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         : findSuitableSignature(ast.childs, def.signatures);
     if (signature === undefined || S.zpUnsafeSignatures.has(signature)) return undefined;
     const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
-    const eligible = (t: ValueType) => scalar(t) || t === "long"
-        || zpIsPairType(t) || zpIsStructType(t);
+    const eligible = (t: ValueType) => (scalar(t) || t === "long"
+        || zpIsPairType(t) || zpIsStructType(t))
+        && !typeContainsNewInteger(ast.context, t);
     if (!(eligible(signature.out) || signature.out === "void")) return undefined;
     if (!signature.ins.every(eligible)) return undefined;
     if (ast.childs.length !== signature.ins.length) return undefined;
@@ -4394,6 +4472,7 @@ export function zpPairExprRegistersNeeded(ast: Token): number | undefined {
         return zpPairExprRegistersNeeded(ast.childs[0]);
     }
     if (!zpIsPairType(ast.out)) return undefined;
+    if (typeContainsNewInteger(ast.context, ast.out)) return undefined;
     if (zpPairVariable(ast) !== undefined) return 2;
     if (ast.type === "literal" && ast.out === "string") return 2;
     if (ast.type === "arrow") {
@@ -4501,6 +4580,7 @@ export function zpStructExprRegistersNeeded(ast: Token): number | undefined {
         return zpStructExprRegistersNeeded(ast.childs[0]);
     }
     if (!zpIsStructType(ast.out)) return undefined;
+    if (typeContainsNewInteger(ast.context, ast.out)) return undefined;
     if (zpStructVariable(ast) !== undefined) return 1;
     if (ast.type === "arrow") {
         const field = zpStructField(ast);
@@ -4676,6 +4756,9 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         // A bracketed sub-expression, [tab at j]: transparent.
         return zpExprRegistersNeeded(ast.childs[0]);
+    }
+    if (isNewIntegerType(ast.out) || zpTokenContainsNewInteger(ast)) {
+        return undefined;
     }
     if (ast.out === "long") {
         return zpLongRegistersNeeded(ast);
@@ -8783,6 +8866,7 @@ export function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
 export function compilePrintZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "__prin") return undefined;
     if (ast.childs.length !== 2) return undefined;
+    if (zpTokenContainsNewInteger(ast)) return undefined;
     const valueType = getReturnTypeOfAWord(ast.childs[0]);
     const mode = printModeOf(ast);
     const newLineAsm = mode >= 2 ? ["LDA #13", "JSR EMIT"] : [];

@@ -6,7 +6,7 @@
   "description": "Cazzillo Studio: CodeMirror editor, curated demos/examples, compile Cazzillo in the browser, assemble with dasm, run in VICE x64sc (EmulatorJS).",
   "scripts": {
     "build": "node build.mjs",
-    "smoke": "node smoke.mjs",
+    "smoke": "node --max-old-space-size=4096 smoke.mjs",
     "serve": "python3 -m http.server 8137 --directory dist"
   },
   "dependencies": {

@@ -1,0 +1,26 @@
+; Stage 2 type unions: fake assignment registers the
+; union (no code), a parameter typed by a union expands
+; the definition into one overload per member type.
+include "lib/std.cazz"
+
+'ListaInteri [array Byte array Number array Long]
+
+'show :[ 'n Integer   print n ]
+show 5 !<
+show -5 !sb
+show 70000 !l
+show -9 !s2l
+
+'lunghezza :[ 'l ListaInteri   l # ]
+'a array 3 Byte
+'b array 5 Long
+print lunghezza a
+print lunghezza b
+
+'fact :[ 'n [Byte Number]   print n ]
+fact 7 !<
+fact 700
+
+'doppio :[ 'x array Word Integer   '[ {x} + {x} ] ]
+print doppio 21
+print doppio -5 !sl

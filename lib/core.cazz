@@ -49,6 +49,11 @@
 'drop :['x Bool ]
 'drop :['x String ]
 'drop :['x Long ]
+'drop :['x SByte ]
+'drop :['x SNumber ]
+'drop :['x SLong ]
+'drop :['x 2Long ]
+'drop :['x S2Long ]
 
 ; EITHER: conditional expression. It used to be a compiler
 ; vocabulary word; now it is a macro. The condition parameter
@@ -78,52 +83,18 @@
 ; result, on every path (classic, zp, simulator, FreeBSD,
 ; VCS). Priorities match the old
 ; vocabulary: comparisons 70, and 60, or 50.
-'< :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Number '[ [{cmp_a}] __lt [{cmp_b}] ] ]
-'< :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Byte '[ [{cmp_a}] __lt [{cmp_b}] ] ]
-'< :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Number '[ [{cmp_a}] __lt [{cmp_b}] ] ]
-'< :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Byte '[ [{cmp_a}] __lt [{cmp_b}] ] ]
-'<= :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Number '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
-'<= :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Byte '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
-'<= :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Number '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
-'<= :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Byte '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
-'= :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Number '[ [{cmp_a}] __eq [{cmp_b}] ] ]
-'= :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Byte '[ [{cmp_a}] __eq [{cmp_b}] ] ]
-'= :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Number '[ [{cmp_a}] __eq [{cmp_b}] ] ]
-'= :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Byte '[ [{cmp_a}] __eq [{cmp_b}] ] ]
-'> :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Number '[ [{cmp_a}] __gt [{cmp_b}] ] ]
-'> :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Byte '[ [{cmp_a}] __gt [{cmp_b}] ] ]
-'> :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Number '[ [{cmp_a}] __gt [{cmp_b}] ] ]
-'> :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Byte '[ [{cmp_a}] __gt [{cmp_b}] ] ]
-'>= :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Number '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
-'>= :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Byte '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
-'>= :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Number '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
-'>= :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Byte '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
 
-'< :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Long '[ [{cmp_a}] __lt [{cmp_b}] ] ]
-'< :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Number '[ [{cmp_a}] __lt [{cmp_b}] ] ]
-'< :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Long '[ [{cmp_a}] __lt [{cmp_b}] ] ]
-'< :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Byte '[ [{cmp_a}] __lt [{cmp_b}] ] ]
-'< :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Long '[ [{cmp_a}] __lt [{cmp_b}] ] ]
-'<= :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Long '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
-'<= :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Number '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
-'<= :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Long '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
-'<= :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Byte '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
-'<= :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Long '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
-'= :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Long '[ [{cmp_a}] __eq [{cmp_b}] ] ]
-'= :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Number '[ [{cmp_a}] __eq [{cmp_b}] ] ]
-'= :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Long '[ [{cmp_a}] __eq [{cmp_b}] ] ]
-'= :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Byte '[ [{cmp_a}] __eq [{cmp_b}] ] ]
-'= :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Long '[ [{cmp_a}] __eq [{cmp_b}] ] ]
-'> :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Long '[ [{cmp_a}] __gt [{cmp_b}] ] ]
-'> :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Number '[ [{cmp_a}] __gt [{cmp_b}] ] ]
-'> :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Long '[ [{cmp_a}] __gt [{cmp_b}] ] ]
-'> :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Byte '[ [{cmp_a}] __gt [{cmp_b}] ] ]
-'> :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Long '[ [{cmp_a}] __gt [{cmp_b}] ] ]
-'>= :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Long '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
-'>= :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Number '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
-'>= :[ infix priority 70 'cmp_a array Word Number 'cmp_b array Word Long '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
-'>= :[ infix priority 70 'cmp_a array Word Long 'cmp_b array Word Byte '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
-'>= :[ infix priority 70 'cmp_a array Word Byte 'cmp_b array Word Long '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
+
+
+; Integer union (stage 2): every integer type. Comparison
+; macros accept any pair through the union; expansion
+; clones one signature per member pair.
+'Integer [Byte SByte Number SNumber Long SLong 2Long S2Long]
+'< :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __lt [{cmp_b}] ] ]
+'<= :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __lteq [{cmp_b}] ] ]
+'= :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __eq [{cmp_b}] ] ]
+'> :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __gt [{cmp_b}] ] ]
+'>= :[ infix priority 70 'cmp_a array Word Integer 'cmp_b array Word Integer '[ [{cmp_a}] __gteq [{cmp_b}] ] ]
 
 'and :[ infix priority 60 'logic_a array Word Bool 'logic_b array Word Bool '[ [{logic_a}] __and [{logic_b}] ] ]
 'or :[ infix priority 50 'logic_a array Word Bool 'logic_b array Word Bool '[ [{logic_a}] __or [{logic_b}] ] ]
@@ -147,6 +118,11 @@
 'zero-array :['arr array Byte 'n arr # 'i 0 while i < n [change arr i 0 !< inc i]]
 'zero-array :['arr array Bool 'n arr # 'i 0 while i < n [change arr i false inc i]]
 'zero-array :['arr array Long 'n arr # 'i 0 while i < n [change arr i 0 !l inc i]]
+'zero-array :['arr array SByte 'n arr # 'i 0 while i < n [change arr i 0 !sb inc i]]
+'zero-array :['arr array SNumber 'n arr # 'i 0 while i < n [change arr i 0 !sn inc i]]
+'zero-array :['arr array SLong 'n arr # 'i 0 while i < n [change arr i 0 !sl inc i]]
+'zero-array :['arr array 2Long 'n arr # 'i 0 while i < n [change arr i 0 !2l inc i]]
+'zero-array :['arr array S2Long 'n arr # 'i 0 while i < n [change arr i 0 !s2l inc i]]
 'zero-array :['arr array String 'n arr # 'i 0 while i < n [change arr i "" inc i]]
 
 ; FORVAL: foreach without the index binder. The body is quoted,

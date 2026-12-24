@@ -118,6 +118,10 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         // every 6502 target; off-target they emit not even
         // the comment, so C64/VCS assembly stays identical.
         if (target !== "vic20" && ast.txt.endsWith("_VIC20")) return [];
+        // Stage-1 signed/2Long runtime bodies: no comment
+        // either, so programs that never mention the new
+        // types keep byte-identical assembly.
+        if (/^(ADD64|SUB64|MUL64|DIV64|MOD64|SDIV|SMOD|BINBCD64|PRINT_SBYTE|PRINT_SNUMBER|PRINT_SLONG|PRINT_S2LONG|PRINT_2LONG|NUM2STR_S|NUM2STR_U64|PRINT_VALUE2)/.test(ast.txt)) return [];
         return [`; naked definition '${ast.txt}' (body emitted with the runtime)`];
     }
 

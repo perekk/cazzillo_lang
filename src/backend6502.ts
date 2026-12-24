@@ -15,8 +15,9 @@ import {
     S, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType, bnotOperandType,
     exit, getAsmSignature, getAsmVarName, getFunctionIndex, getLongFromLiteral,
     getNumberFromLiteral, getReturnTypeOfAWord, getWordDefinition, getWordOffsetAndLevel,
-    humanReadableType, is6502Target, isArrayLikeType, isDefinitionAlias, isRomArrayType, logError,
-    nakedDefinitionOf, numberMask, numericOperandTypes, parseLiteralBigInt, printDescriptorFor,
+    humanReadableType, is6502Target, isArrayLikeType, isDefinitionAlias, isRomArrayType,
+    isSignedType, logError, nakedDefinitionOf, numberMask, numericOperandTypes, numericRank,
+    parseLiteralBigInt, printDescriptorFor,
     printModeOf, promoteNumeric, romArrayTableFor, sizeOfContext, sizeOfContextWithMetadata,
     sizeOfValueType, vic20Layout, widthForType,
 } from "./ast.ts";
@@ -271,6 +272,174 @@ function c64AddFarOffsetToAux(offset: number): Assembly {
     ];
 }
 
+
+// Stage-1 integer family on the classic stack. SByte and
+// SNumber travel in one 16-bit cell (SByte sign-extended,
+// exactly as Byte is zero-extended), SLong in the Long pair
+// shape, 2Long/S2Long in four cells with the most
+// significant cell deepest: byte offsets +1..+8 from SP16
+// are little-endian, the direct extension of the Long pair.
+// In memory the widths are the declared ones (1/2/4/8
+// bytes); only the stack cell for SByte carries the sign
+// extension, so every consumer can treat the cell as the
+// 16-bit sign-extended value. New types never take the zp
+// register path (see zp6502.ts): statements containing
+// them fall back here whole, which is the declared cost --
+// an 8-byte value is 8 stack bytes, a binary 2Long
+// operation holds 16 stack bytes plus runtime scratch, and
+// no zero-page pool byte is spent on them.
+export const NEW_INTEGER_TYPES: ValueType[] = ["sbyte", "snumber", "slong", "2long", "s2long"];
+
+export function isNewIntegerType(type: ValueType | undefined): boolean {
+    return type !== undefined && NEW_INTEGER_TYPES.includes(type);
+}
+
+// Does this type mention a stage-1 integer anywhere inside
+// it (array element, struct field, word/addr payload)?
+// Struct fields are walked with a visited set so a struct
+// containing itself through an array field terminates.
+export function typeContainsNewInteger(
+    context: Context | undefined, type: ValueType | undefined,
+    seen: Set<string> = new Set(),
+): boolean {
+    if (type === undefined) return false;
+    if (isNewIntegerType(type)) return true;
+    if (typeof type === "string") return false;
+    if (type[0] === "array" || type[0] === "romarray"
+        || type[0] === "addr" || type[0] === "word") {
+        return typeContainsNewInteger(context, type[1] as ValueType, seen);
+    }
+    if (type[0] === "usertype") {
+        if (seen.has(type[1]) || context === undefined) return false;
+        seen.add(type[1]);
+        const def = getWordDefinition(context, type[1]);
+        if (def?.type !== "struct") return false;
+        return def.elements.some(element =>
+            typeContainsNewInteger(context, element.type, seen));
+    }
+    return false;
+}
+
+// Bytes a value occupies on the classic data stack.
+function classicStackBytes(type: ValueType): number {
+    if (type === "2long" || type === "s2long") return 8;
+    if (type === "long" || type === "slong" || type === "string"
+        || isArrayLikeType(type)
+        || (Array.isArray(type) && type[0] === "word")) return 4;
+    return 2;
+}
+
+// Re-establish the rank-1 cell invariant on the stack top:
+// Byte zero-extends, SByte sign-extends from its low byte.
+function normalizeRank1CellAsm(type: ValueType): Assembly {
+    if (type === "byte" || type === "bool") {
+        return ["LDX SP16", "LDA #0", "STA STACKBASE + 2,X"];
+    }
+    if (type === "sbyte") {
+        return [
+            "LDX SP16",
+            "LDA STACKBASE + 1,X",
+            "BPL sbyte_pos@",
+            "LDA #$FF",
+            "JMP sbyte_store@",
+            "sbyte_pos@:",
+            "LDA #0",
+            "sbyte_store@:",
+            "STA STACKBASE + 2,X",
+        ];
+    }
+    return [];
+}
+
+// Convert the value on top of the classic stack from one
+// integer type to another, with the simulator's convertRaw
+// semantics: signed sources sign-extend, unsigned sources
+// zero-extend, narrowing keeps the low bytes, same-width
+// signed/unsigned is a bit reinterpretation. The old
+// Byte/Number/Bool -> Long widening keeps its exact
+// existing asm (golden corpus); every other combination
+// goes through the general cell move below.
+export function convertClassicTopAsm(from: ValueType, to: ValueType): Assembly {
+    if (from === to) return [];
+    if (to === "long" && (from === "byte" || from === "number" || from === "bool")) {
+        return widenCellToLongAsm();
+    }
+    const fromBytes = classicStackBytes(from);
+    const toBytes = classicStackBytes(to);
+    if (fromBytes === toBytes) {
+        return normalizeRank1CellAsm(to);
+    }
+    if (toBytes < fromBytes) {
+        // Keep the low cells, moved to the deepest position,
+        // and drop the rest from the top.
+        const asm: Assembly = ["LDX SP16"];
+        for (let i = 0; i < toBytes; i++) {
+            asm.push(`LDA STACKBASE + ${1 + i},X`,
+                `STA STACKBASE + ${fromBytes - toBytes + 1 + i},X`);
+        }
+        for (let i = 0; i < fromBytes - toBytes; i++) asm.push("INX");
+        asm.push("STX SP16", ...normalizeRank1CellAsm(to));
+        return asm;
+    }
+    // Widen: push the added cells, slide the original bytes
+    // to the top, fill the deep cells with the extension.
+    const added = toBytes - fromBytes;
+    const asm: Assembly = [
+        `; widen ${humanReadableType(from)} to ${humanReadableType(to)} (${isSignedType(from) ? "sign" : "zero"} extension)`,
+    ];
+    for (let i = 0; i < added / 2; i++) {
+        asm.push("LDA #0", "STA STACKACCESS", "STA STACKACCESS + 1", "JSR PUSH16");
+    }
+    asm.push("LDX SP16");
+    for (let i = 0; i < fromBytes; i++) {
+        asm.push(`LDA STACKBASE + ${added + 1 + i},X`,
+            `STA STACKBASE + ${1 + i},X`);
+    }
+    if (isSignedType(from)) {
+        asm.push(
+            `LDA STACKBASE + ${fromBytes},X`,
+            "BPL widen_zero@",
+            "LDA #$FF",
+            "JMP widen_fill@",
+            "widen_zero@:",
+            "LDA #0",
+            "widen_fill@:",
+        );
+        for (let i = 0; i < added; i++) {
+            asm.push(`STA STACKBASE + ${fromBytes + 1 + i},X`);
+        }
+    } else {
+        // Zero extension: fill every deep byte, including
+        // the ones the original value occupied before the
+        // slide (only the pushed cells start out zero).
+        asm.push("LDA #0");
+        for (let i = 0; i < added; i++) {
+            asm.push(`STA STACKBASE + ${fromBytes + 1 + i},X`);
+        }
+    }
+    return asm;
+}
+
+// Child epilogue converting one binary operand to the
+// operation's result/promoted type. Byte/Number -> Long
+// keeps the historical widening asm through
+// convertClassicTopAsm; operands already at the target
+// type emit nothing, exactly as before.
+function convertOperandEpilogue(
+    token: Token, childIndex: number, target: Target,
+    to: ValueType, adaptLiteral = false, bitwise = false,
+): Assembly {
+    const types = bitwise ? bitwiseOperandTypes(token)
+        : numericOperandTypes(token, adaptLiteral);
+    const from = types[childIndex];
+    if (from === to) return [];
+    if (!is6502Target(target)) {
+        console.log(`target system '${target}' unknown`);
+        exit();
+    }
+    return convertClassicTopAsm(from, to);
+}
+
 function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, dereference: "YES" | "NO" | "AUXISONSTACK", target: Target): Assembly {
     if (is6502Target(target)) {
 
@@ -314,6 +483,7 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
         switch (varType) {
             case "bool":
             case "byte":
+            case "sbyte":
                 return getAddress.concat([
                     // NO_PEEPHOLE_OPT_DIRECTIVE,
                     "JSR POP16",
@@ -322,6 +492,7 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
                     `STA (AUX),Y`,
                 ]);
             case "number":
+            case "snumber":
             case "addr":
                 return getAddress.concat([
                     // NO_PEEPHOLE_OPT_DIRECTIVE,
@@ -334,6 +505,7 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
                     `STA (AUX),Y`,
                 ]);
             case "long":
+            case "slong":
             case "string":
                 return getAddress.concat([
                     `LDY #${offset}`,
@@ -352,7 +524,18 @@ function getAsmForSetWordPointedByTOS(varType: ValueType, offset: number, derefe
                     `LDA STACKACCESS + 1`,
                     `STA (AUX),Y`,
                 ]);
-
+            case "2long":
+            case "s2long": {
+                // Four cells popped low first, eight bytes
+                // little-endian at the pointed slot.
+                const asm = getAddress.concat([`LDY #${offset}`]);
+                for (let cell = 0; cell < 4; cell++) {
+                    asm.push("JSR POP16", "LDA STACKACCESS", "STA (AUX),Y",
+                        "INY", "LDA STACKACCESS + 1", "STA (AUX),Y");
+                    if (cell < 3) asm.push("INY");
+                }
+                return asm;
+            }
             case "record":
             case "void":
                 console.log(`cannot compile set word for type ${varType}`);
@@ -417,6 +600,26 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
         const effectiveOffset = offset > 252 ? 0 : offset;
         const addFarOffset = c64AddFarOffsetToAux(offset);
         switch (varType) {
+            case "sbyte":
+                return [
+                    "JSR POP16",
+                    "LDA STACKACCESS",
+                    "STA AUX",
+                    "LDA STACKACCESS + 1",
+                    "STA AUX + 1",
+                    ...addFarOffset,
+                    `LDY #${effectiveOffset}`,
+                    `LDA (AUX),Y`,
+                    `STA STACKACCESS`,
+                    "BMI sbyte_neg@",
+                    `LDA #0`,
+                    "JMP sbyte_hi@",
+                    "sbyte_neg@:",
+                    `LDA #$FF`,
+                    "sbyte_hi@:",
+                    `STA STACKACCESS + 1`,
+                    `JSR PUSH16`,
+                ];
             case "bool":
             case "byte":
                 return [
@@ -434,6 +637,7 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                     `JSR PUSH16`,
                 ];
             case "number":
+            case "snumber":
             case "addr":
                 return [
                     "JSR POP16",
@@ -452,6 +656,7 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                     `JSR PUSH16`,
                 ];
             case "long":
+            case "slong":
             case "string":
                 return [
                     "JSR POP16",
@@ -476,6 +681,25 @@ function getAsmForGetWordPointedByTOS(varType: ValueType, offset: number, target
                     `STA STACKACCESS + 0`,
                     `JSR PUSH16`,
                 ];
+            case "2long":
+            case "s2long": {
+                // Push the four cells most significant first.
+                const asm: Assembly = [
+                    "JSR POP16",
+                    "LDA STACKACCESS",
+                    "STA AUX",
+                    "LDA STACKACCESS + 1",
+                    "STA AUX + 1",
+                    ...addFarOffset,
+                    `LDY #${effectiveOffset + 7}`,
+                ];
+                for (let cell = 0; cell < 4; cell++) {
+                    asm.push("LDA (AUX),Y", "STA STACKACCESS + 1", "DEY",
+                        "LDA (AUX),Y", "STA STACKACCESS + 0", "JSR PUSH16");
+                    if (cell < 3) asm.push("DEY");
+                }
+                return asm;
+            }
             case "record":
             case "void":
                 return [];
@@ -564,6 +788,7 @@ function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: 
                     `STA ${asmVarName} + ${offset}`,
                 ];
             case "number":
+            case "snumber":
                 return [
                     `JSR POP16`,
                     `LDA STACKACCESS`,
@@ -572,12 +797,14 @@ function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: 
                     `STA ${asmVarName} + ${offset + 1}`,
                 ];
             case "byte":
+            case "sbyte":
                 return [
                     `JSR POP16`,
                     `LDA STACKACCESS`,
                     `STA ${asmVarName} + ${offset}`,
                 ];
             case "long":
+            case "slong":
             case "string":
                 return [
                     `JSR POP16`,
@@ -592,6 +819,17 @@ function getAsmForSetWordGlobal(varType: ValueType, asmVarName: string, offset: 
                     `LDA STACKACCESS + 1`,
                     `STA ${asmVarName} + ${offset + 3}`,
                 ];
+            case "2long":
+            case "s2long": {
+                const asm: Assembly = [];
+                for (let cell = 0; cell < 4; cell++) {
+                    asm.push("JSR POP16", "LDA STACKACCESS",
+                        `STA ${asmVarName} + ${offset + cell * 2}`,
+                        "LDA STACKACCESS + 1",
+                        `STA ${asmVarName} + ${offset + cell * 2 + 1}`);
+                }
+                return asm;
+            }
             case "addr":
                 return [
                     `JSR POP16`,
@@ -681,6 +919,16 @@ function getAsmForSetWordFixed(token: Token, address: number, varType: ValueType
                     `LDA STACKACCESS + 1`,
                     `STA ${address + offset + 3}`,
                 ];
+            case 8: {
+                const asm: Assembly = [];
+                for (let cell = 0; cell < 4; cell++) {
+                    asm.push("JSR POP16", "LDA STACKACCESS",
+                        `STA ${address + offset + cell * 2}`,
+                        "LDA STACKACCESS + 1",
+                        `STA ${address + offset + cell * 2 + 1}`);
+                }
+                return asm;
+            }
             default:
                 logError(token.loc, `size ${size} is not correct for '${token.txt}' of '${humanReadableType(varType)}' type`);
                 exit();
@@ -858,10 +1106,24 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
                     `JSR PUSH16`
                 ];
             case "number":
+            case "snumber":
                 return [
                     `LDA ${asmVarName}`,
                     `STA STACKACCESS`,
                     `LDA ${asmVarName} + 1`,
+                    `STA STACKACCESS + 1`,
+                    `JSR PUSH16`
+                ];
+            case "sbyte":
+                return [
+                    `LDA ${asmVarName}`,
+                    `STA STACKACCESS`,
+                    "BMI sbyte_neg@",
+                    `LDA #0`,
+                    "JMP sbyte_hi@",
+                    "sbyte_neg@:",
+                    `LDA #$FF`,
+                    "sbyte_hi@:",
                     `STA STACKACCESS + 1`,
                     `JSR PUSH16`
                 ];
@@ -874,6 +1136,7 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
                     `JSR PUSH16`
                 ];
             case "long":
+            case "slong":
             case "string":
                 return [
                     `LDA ${asmVarName} + 2`,
@@ -887,6 +1150,17 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
                     `STA STACKACCESS + 1`,
                     `JSR PUSH16`
                 ];
+            case "2long":
+            case "s2long": {
+                const asm: Assembly = [];
+                for (let cell = 3; cell >= 0; cell--) {
+                    asm.push(`LDA ${asmVarName} + ${cell * 2}`,
+                        "STA STACKACCESS",
+                        `LDA ${asmVarName} + ${cell * 2 + 1}`,
+                        "STA STACKACCESS + 1", "JSR PUSH16");
+                }
+                return asm;
+            }
             case "addr":
                 return [
                     `LDA ${asmVarName}`,
@@ -967,6 +1241,20 @@ function getAsmForGetWordFixed(token: Token, address: number, varType: ValueType
         const size = sizeOfValueType(token.context!, varType, target, true, 1);
         switch (size) {
             case 1:
+                if (varType === "sbyte") {
+                    return [
+                        `LDA ${address}`,
+                        `STA STACKACCESS`,
+                        "BMI sbyte_neg@",
+                        `LDA #0`,
+                        "JMP sbyte_hi@",
+                        "sbyte_neg@:",
+                        `LDA #$FF`,
+                        "sbyte_hi@:",
+                        `STA STACKACCESS + 1`,
+                        `JSR PUSH16`
+                    ];
+                }
                 return [
                     `LDA ${address}`,
                     `STA STACKACCESS`,
@@ -995,6 +1283,16 @@ function getAsmForGetWordFixed(token: Token, address: number, varType: ValueType
                     `STA STACKACCESS + 1`,
                     `JSR PUSH16`
                 ];
+            case 8: {
+                const asm: Assembly = [];
+                for (let cell = 3; cell >= 0; cell--) {
+                    asm.push(`LDA ${address + cell * 2}`,
+                        "STA STACKACCESS",
+                        `LDA ${address + cell * 2 + 1}`,
+                        "STA STACKACCESS + 1", "JSR PUSH16");
+                }
+                return asm;
+            }
             default:
                 logError(token.loc, `size ${size} not correct for token '${token.txt}' of '${humanReadableType(varType)}' type`);
                 exit();
@@ -1064,6 +1362,16 @@ function getAsmPrintTopOfStack(type: ValueType, newLine: boolean, target: Target
                     "JSR PRINT_LONG",
                     ...newLineAsm
                 ]
+            case "sbyte":
+                return ["JSR PRINT_SBYTE", ...newLineAsm]
+            case "snumber":
+                return ["JSR PRINT_SNUMBER", ...newLineAsm]
+            case "slong":
+                return ["JSR PRINT_SLONG", ...newLineAsm]
+            case "2long":
+                return ["JSR PRINT_2LONG", ...newLineAsm]
+            case "s2long":
+                return ["JSR PRINT_S2LONG", ...newLineAsm]
             case "string":
                 return [
                     "JSR PRINT_STRING",
@@ -1140,7 +1448,9 @@ function getAsmAddressOfLiteral(context: Context, type: ValueType, target: Targe
             case "addr":
             case "bool":
             case "byte":
+            case "sbyte":
             case "number":
+            case "snumber":
                 const size = sizeOfValueType(context, type, target);
                 const ret: Assembly = [];
                 ret.push(...[
@@ -1157,6 +1467,7 @@ function getAsmAddressOfLiteral(context: Context, type: ValueType, target: Targe
                 return ret;
             case "record":
             case "long":
+            case "slong":
             case "string":
                 return [
                     "LDX SP16",
@@ -1166,6 +1477,17 @@ function getAsmAddressOfLiteral(context: Context, type: ValueType, target: Targe
                     "STA STACKBASE + 4,X",
                     "INX",
                     "INX",
+                    "STX SP16",
+                ];
+            case "2long":
+            case "s2long":
+                return [
+                    "LDX SP16",
+                    "LDA STACKBASE + 1,X",
+                    "STA STACKBASE + 7,X",
+                    "LDA STACKBASE + 2,X",
+                    "STA STACKBASE + 8,X",
+                    "INX", "INX", "INX", "INX", "INX", "INX",
                     "STX SP16",
                 ];
             default:
@@ -1208,7 +1530,7 @@ function getAsmAddressOfWord(token: Token, varDef: VarDefinitionValue, varName: 
     if (is6502Target(target)) {
         if (WORD_ADDRESSING_SCHEME === "FIXED") {
             const address = varDef.address;
-            if (varDef.internalType === "addr" || varDef.internalType === "bool" || varDef.internalType === "byte" || varDef.internalType === "number" || varDef.internalType === "long") {
+            if (varDef.internalType === "addr" || varDef.internalType === "bool" || varDef.internalType === "byte" || varDef.internalType === "number" || varDef.internalType === "long" || isNewIntegerType(varDef.internalType)) {
                 return [
                     `; get address of ${token.txt} which is ${address}`,
                     `LDA #<${address}`,
@@ -1360,6 +1682,20 @@ function getAsmCtxToHeap(size: Number, target: Target, label: number): Assembly 
             ]
         }
 
+        if (size === 8) {
+            const asm: Assembly = [];
+            for (let cell = 0; cell < 4; cell++) {
+                asm.push("JSR POP16", `LDY #${cell * 2}`,
+                    "LDA STACKACCESS", "STA (HEAPADD),Y", "INY",
+                    "LDA STACKACCESS + 1", "STA (HEAPADD),Y");
+            }
+            asm.push(
+                "LDA HEAPADD", "CLC", "ADC #8", "STA HEAPADD",
+                "LDA HEAPADD + 1", "ADC #0", "STA HEAPADD + 1",
+            );
+            return asm;
+        }
+
         console.log(`Error in getAsmCtxToHeap, size of ${size} is not handled!`);
         exit();
     }
@@ -1392,18 +1728,6 @@ function widenCellToLongAsm(): Assembly {
         "STA STACKBASE + 2,X",
     ];
 }
-
-// Child epilogue widening a Byte/Number operand to Long
-// when the operator works at 32 bit.
-function widenOperandToLongEpilogue(token: Token, childIndex: number, target: Target, widen: boolean): Assembly {
-    if (!widen) return [];
-    const childType = getReturnTypeOfAWord(token.childs[childIndex]);
-    if (childType === "long") return [];
-    if (is6502Target(target)) return widenCellToLongAsm();
-    console.log(`target system '${target}' unknown`);
-    exit();
-}
-
 
 // Classic unsigned 32-bit comparison: both operands are
 // Long pairs by now (the epilogues widened Byte/Number),
@@ -1454,6 +1778,70 @@ function classicLongComparisonAsm(type: TokenType): Assembly {
     return asm;
 }
 
+
+// General classic comparison at the promoted type: both
+// operands already converted to that type (right on top,
+// left below, each classicStackBytes wide). Signed
+// relational comparisons flip both sign bits first, which
+// turns the signed order into the unsigned byte order;
+// equality needs no flip. SByte compares its sign-extended
+// cell, whose order is the SByte order. Long keeps the
+// historical function above byte for byte.
+function classicComparisonAsm(type: TokenType, promoted: ValueType): Assembly {
+    if (promoted === "long") return classicLongComparisonAsm(type);
+    const bytes = classicStackBytes(promoted);
+    const left = Array.from({ length: bytes }, (_, i) => 2 * bytes - i);
+    const right = Array.from({ length: bytes }, (_, i) => bytes - i);
+    const asm: Assembly = ["LDX SP16",
+        `; ${isSignedType(promoted) ? "signed" : "unsigned"} ${widthForType(promoted)}-bit ${type}`];
+    if (isSignedType(promoted) && type !== "eq") {
+        asm.push(
+            `LDA STACKBASE + ${left[0]},X`, "EOR #$80",
+            `STA STACKBASE + ${left[0]},X`,
+            `LDA STACKBASE + ${right[0]},X`, "EOR #$80",
+            `STA STACKBASE + ${right[0]},X`,
+        );
+    }
+    const compare = (a: number[], b: number[], lessLabel: string, greaterLabel: string) => {
+        for (let i = 0; i < bytes; i++) {
+            asm.push(`LDA STACKBASE + ${a[i]},X`, `CMP STACKBASE + ${b[i]},X`,
+                `BCC ${lessLabel}`, `BNE ${greaterLabel}`);
+        }
+    };
+    if (type === "lt") {
+        compare(left, right, "cmp_true@", "cmp_false@");
+        asm.push("JMP cmp_false@");
+    } else if (type === "lteq") {
+        compare(left, right, "cmp_true@", "cmp_false@");
+        asm.push("JMP cmp_true@");
+    } else if (type === "gt") {
+        compare(right, left, "cmp_true@", "cmp_false@");
+        asm.push("JMP cmp_false@");
+    } else if (type === "gteq") {
+        compare(left, right, "cmp_false@", "cmp_true@");
+        asm.push("JMP cmp_true@");
+    } else {
+        for (let i = 0; i < bytes; i++) {
+            asm.push(`LDA STACKBASE + ${left[i]},X`,
+                `CMP STACKBASE + ${right[i]},X`, "BNE cmp_false@");
+        }
+        asm.push("JMP cmp_true@");
+    }
+    asm.push(
+        "cmp_true@:", "LDA #01", "JMP cmp_store@",
+        "cmp_false@:", "LDA #00",
+        "cmp_store@:",
+        "STA STACKACCESS",
+        "LDA #00",
+        "STA STACKACCESS + 1",
+        "LDX SP16",
+        ...Array(2 * bytes).fill("INX"),
+        "STX SP16",
+        "JSR PUSH16",
+    );
+    return asm;
+}
+
 function bitwiseClassicAsm(token: Token): Assembly {
     const [type1, type2] = bitwiseOperandTypes(token);
     const outType = bitwiseOutType(token);
@@ -1470,6 +1858,32 @@ function bitwiseClassicAsm(token: Token): Assembly {
             asm.push("INX", "INX", "INX", "INX", "STX SP16");
             return asm;
         }
+        if (isNewIntegerType(outType)) {
+            // Operands converted to the promoted type by the
+            // epilogues: right at +1.., left below it, result
+            // replaces the left. SByte works on the low byte
+            // and re-sign-extends its cell.
+            const bytes = classicStackBytes(outType);
+            const asm: Assembly = ["LDX SP16",
+                `; ${token.txt} ${humanReadableType(outType)}, result replaces the deeper value`];
+            const workBytes = outType === "sbyte" ? 1 : bytes;
+            for (let i = 0; i < workBytes; i++) {
+                asm.push(`LDA STACKBASE + ${bytes + 1 + i},X`,
+                    `${op} STACKBASE + ${1 + i},X`,
+                    `STA STACKBASE + ${bytes + 1 + i},X`);
+            }
+            if (outType === "sbyte") {
+                asm.push(
+                    "LDA STACKBASE + 3,X", "BPL sbyte_pos@",
+                    "LDA #$FF", "JMP sbyte_store@",
+                    "sbyte_pos@:", "LDA #0",
+                    "sbyte_store@:", "STA STACKBASE + 4,X",
+                );
+            }
+            for (let i = 0; i < bytes; i++) asm.push("INX");
+            asm.push("STX SP16");
+            return asm;
+        }
         return [
             "LDX SP16",
             `; ${token.txt} top two stack values, result replaces the deeper one`,
@@ -1484,34 +1898,44 @@ function bitwiseClassicAsm(token: Token): Assembly {
             "STX SP16",
         ];
     }
-    // Shifts: count is the stack top (one cell, or a Long
-    // pair), value below it (one cell, or a Long pair when
-    // the left operand is Long). A count at or past the
-    // width (any count byte above the low one set, or the
-    // low byte >= width) yields 0 without looping;
-    // otherwise Y counts the single-bit shifts down.
-    const width = widthForType(outType) === 64 ? 16 : widthForType(outType);
-    const countLong = type2 === "long";
-    const valueOffset = countLong ? 5 : 3;
-    const valueBytes = outType === "long" ? 4 : 2;
+    // Shifts: count is the stack top, value below it, each
+    // at its own classic width. A count at or past the
+    // width (any count byte above the low one set -- a
+    // negative signed count has them all set -- or the low
+    // byte >= width) yields 0 without looping; otherwise Y
+    // counts the single-bit shifts down. Signed shr fills
+    // from the sign bit (CMP #$80 sets carry exactly when
+    // the byte is negative, and ROR shifts that carry in).
+    const width = widthForType(outType);
+    const countBytes = classicStackBytes(type2);
+    const valueOffset = countBytes + 1;
+    const valueBytes = classicStackBytes(outType);
+    const workBytes = outType === "byte" || outType === "sbyte" ? 1 : valueBytes;
     const shiftAsm: Assembly = [];
     if (token.type === "shl") {
         shiftAsm.push(`ASL STACKBASE + ${valueOffset},X`);
-        if (outType !== "byte") {
-            for (let i = 1; i < valueBytes; i++) shiftAsm.push(`ROL STACKBASE + ${valueOffset + i},X`);
+        for (let i = 1; i < workBytes; i++) {
+            shiftAsm.push(`ROL STACKBASE + ${valueOffset + i},X`);
+        }
+    } else if (isSignedType(outType)) {
+        const msb = valueOffset + workBytes - 1;
+        shiftAsm.push(`LDA STACKBASE + ${msb},X`, "CMP #$80",
+            `ROR STACKBASE + ${msb},X`);
+        for (let i = workBytes - 2; i >= 0; i--) {
+            shiftAsm.push(`ROR STACKBASE + ${valueOffset + i},X`);
         }
     } else {
-        if (outType === "byte") {
-            shiftAsm.push(`LSR STACKBASE + ${valueOffset},X`);
-        } else {
-            shiftAsm.push(`LSR STACKBASE + ${valueOffset + valueBytes - 1},X`);
-            for (let i = valueBytes - 2; i >= 0; i--) shiftAsm.push(`ROR STACKBASE + ${valueOffset + i},X`);
+        shiftAsm.push(`LSR STACKBASE + ${valueOffset + workBytes - 1},X`);
+        for (let i = workBytes - 2; i >= 0; i--) {
+            shiftAsm.push(`ROR STACKBASE + ${valueOffset + i},X`);
         }
     }
     const zeroAsm: Assembly = ["LDA #0"];
-    for (let i = 0; i < valueBytes; i++) zeroAsm.push(`STA STACKBASE + ${valueOffset + i},X`);
+    for (let i = 0; i < valueBytes; i++) {
+        zeroAsm.push(`STA STACKBASE + ${valueOffset + i},X`);
+    }
     const countCheck: Assembly = [];
-    for (const byteOffset of countLong ? [2, 3, 4] : [2]) {
+    for (let byteOffset = 2; byteOffset <= countBytes; byteOffset++) {
         countCheck.push(`LDA STACKBASE + ${byteOffset},X`, "BNE bit_zero_@");
     }
     return [
@@ -1531,8 +1955,15 @@ function bitwiseClassicAsm(token: Token): Assembly {
         "bit_zero_@:",
         ...zeroAsm,
         "bit_done_@:",
-        ...(outType === "byte" ? ["LDA #0", `STA STACKBASE + ${valueOffset + 1},X`] : []),
-        ...Array(countLong ? 4 : 2).fill("INX"),
+        ...(outType === "byte"
+            ? ["LDA #0", `STA STACKBASE + ${valueOffset + 1},X`]
+            : outType === "sbyte"
+                ? [`LDA STACKBASE + ${valueOffset},X`, "BPL sbyte_pos@",
+                    "LDA #$FF", "JMP sbyte_store@",
+                    "sbyte_pos@:", "LDA #0",
+                    "sbyte_store@:", `STA STACKBASE + ${valueOffset + 1},X`]
+                : []),
+        ...Array(countBytes).fill("INX"),
         "STX SP16",
     ];
 }
@@ -1556,8 +1987,9 @@ function getAfterFunctionName(n: number): string {
 function bitwiseEmitter(): Emitter {
     return {
         childEpilogue: (token, childIndex, target) =>
-        widenOperandToLongEpilogue(token, childIndex, target,
-            token.type !== "shl" && token.type !== "shr" && bitwiseOutType(token) === "long"),
+            token.type === "shl" || token.type === "shr" ? []
+                : convertOperandEpilogue(token, childIndex, target,
+                    bitwiseOutType(token), false, true),
         emit: (token, target) => {
         if (is6502Target(target)) return bitwiseClassicAsm(token);
         console.log(`target system '${target}' unknown`);
@@ -1615,15 +2047,17 @@ function incDecEmitter(delta: 1 | -1): Emitter {
         const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, target);
         if (is6502Target(target)) {
             if (WORD_ADDRESSING_SCHEME === "FIXED") {
-                const size = varDef.internalType === "byte" ? 1
-                    : varDef.internalType === "long" ? 4 : 2;
+                const size = varDef.internalType === "byte" || varDef.internalType === "sbyte" ? 1
+                    : varDef.internalType === "long" || varDef.internalType === "slong" ? 4
+                    : varDef.internalType === "2long" || varDef.internalType === "s2long" ? 8 : 2;
                 return chain(`${varDef.address}`, size);
             }
 
 
             if (varDef.global) {
-                const size = varDef.internalType === "byte" ? 1
-                    : varDef.internalType === "long" ? 4 : 2;
+                const size = varDef.internalType === "byte" || varDef.internalType === "sbyte" ? 1
+                    : varDef.internalType === "long" || varDef.internalType === "slong" ? 4
+                    : varDef.internalType === "2long" || varDef.internalType === "s2long" ? 8 : 2;
                 return chain(getAsmVarName(child), size);
             }
 
@@ -1631,49 +2065,17 @@ function incDecEmitter(delta: 1 | -1): Emitter {
             const ret: Assembly = [];
             ret.push(...getAsmPutWordAddressOnTOS(varDef.internalType, token, varDef.token, offset, false, target));
 
-            if (varDef.internalType === "byte") {
-                ret.push(...[
-                    "JSR POP16",
-                    "LDY #0",
-                    delta > 0 ? "CLC" : "SEC",
-                    "LDA (STACKACCESS),Y",
-                    delta > 0 ? "ADC #1" : "SBC #1",
-                    "STA (STACKACCESS),Y",
-                ]);
-            } else if (varDef.internalType === "long") {
-                ret.push(...[
-                    "JSR POP16",
-                    "LDY #0",
-                    delta > 0 ? "CLC" : "SEC",
-                    "LDA (STACKACCESS),Y",
-                    delta > 0 ? "ADC #1" : "SBC #1",
-                    "STA (STACKACCESS),Y",
-                    "INY",
-                    "LDA (STACKACCESS),Y",
-                    delta > 0 ? "ADC #0" : "SBC #0",
-                    "STA (STACKACCESS),Y",
-                    "INY",
-                    "LDA (STACKACCESS),Y",
-                    delta > 0 ? "ADC #0" : "SBC #0",
-                    "STA (STACKACCESS),Y",
-                    "INY",
-                    "LDA (STACKACCESS),Y",
-                    delta > 0 ? "ADC #0" : "SBC #0",
-                    "STA (STACKACCESS),Y"
-                ]);
-            } else {
-                ret.push(...[
-                    "JSR POP16",
-                    "LDY #0",
-                    delta > 0 ? "CLC" : "SEC",
-                    "LDA (STACKACCESS),Y",
-                    delta > 0 ? "ADC #1" : "SBC #1",
-                    "STA (STACKACCESS),Y",
-                    "INY",
-                    "LDA (STACKACCESS),Y",
-                    delta > 0 ? "ADC #0" : "SBC #0",
-                    "STA (STACKACCESS),Y"
-                ]);
+            {
+                const size = varDef.internalType === "byte" || varDef.internalType === "sbyte" ? 1
+                    : varDef.internalType === "long" || varDef.internalType === "slong" ? 4
+                    : varDef.internalType === "2long" || varDef.internalType === "s2long" ? 8 : 2;
+                ret.push("JSR POP16", "LDY #0", delta > 0 ? "CLC" : "SEC");
+                for (let k = 0; k < size; k++) {
+                    if (k > 0) ret.push("INY");
+                    ret.push("LDA (STACKACCESS),Y",
+                        delta > 0 ? `ADC #${k === 0 ? 1 : 0}` : `SBC #${k === 0 ? 1 : 0}`,
+                        "STA (STACKACCESS),Y");
+                }
             }
             return ret;
         }
@@ -1714,17 +2116,25 @@ export const emitters6502: Record<TokenType, Emitter> = {
             // so scalar-only programs carry none of it.
             const descriptor = printDescriptorFor(token.context!, valueType, target);
             if (is6502Target(target)) {
+                // A composite mentioning a stage-1 integer
+                // goes through PRINT_VALUE2, the interpreter
+                // twin that knows descriptor kinds 9-13 and
+                // 8-byte elements; PRINT_VALUE itself is
+                // untouched, so existing composite print code
+                // stays byte-identical.
+                const pv = typeContainsNewInteger(token.context, valueType)
+                    ? "PV2" : "PV";
                 return [
                     `; __prin mode ${mode} of ${humanReadableType(valueType)} via descriptor ${descriptor}`,
                     "LDA #0",
-                    "STA PV_INDENT",
+                    `STA ${pv}_INDENT`,
                     `LDA #${mode}`,
-                    "STA PV_MODE",
+                    `STA ${pv}_MODE`,
                     `LDA #<${descriptor}`,
-                    "STA PV_DESC",
+                    `STA ${pv}_DESC`,
                     `LDA #>${descriptor}`,
-                    "STA PV_DESC+1",
-                    "JSR PRINT_VALUE",
+                    `STA ${pv}_DESC+1`,
+                    pv === "PV2" ? "JSR PRINT_VALUE2" : "JSR PRINT_VALUE",
                     ...(newLine ? ["LDA #13", "JSR EMIT"] : []),
                 ];
             }
@@ -1752,7 +2162,8 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 // 16-bit form: a Long sum generates both
                 // operands and widens them to pairs.
                 if (n === 0 && token.childs[0].type === "literal"
-                    && promoteNumeric(...numericOperandTypes(token, true)) !== "long") {
+                    && (promoteNumeric(...numericOperandTypes(token, true)) === "byte"
+                        || promoteNumeric(...numericOperandTypes(token, true)) === "number")) {
                     return undefined;
                 }
                 return [];
@@ -1761,16 +2172,28 @@ export const emitters6502: Record<TokenType, Emitter> = {
             exit();
         },
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                promoteNumeric(...numericOperandTypes(token, true)) === "long"),
+            convertOperandEpilogue(token, childIndex, target,
+                promoteNumeric(...numericOperandTypes(token, true)), true),
         emit: (token, target) => {
             console.assert(token.childs.length === 2, "The childs of a plus operand should be 2, compiler error");
             const type1 = getReturnTypeOfAWord(token.childs[0]);
             const type2 = getReturnTypeOfAWord(token.childs[1]);
 
             if (is6502Target(target)) {
-                if (promoteNumeric(type1, type2) === "long") {
-                    return ["JSR ADD32"];
+                const promoted = promoteNumeric(...numericOperandTypes(token, true));
+                if (numericRank(promoted) === 4) return ["JSR ADD64"];
+                if (numericRank(promoted) === 3) return ["JSR ADD32"];
+                if (promoted === "sbyte") {
+                    return [
+                        "LDX SP16", "CLC",
+                        "LDA STACKBASE + 3,X", "ADC STACKBASE + 1,X",
+                        "STA STACKBASE + 3,X",
+                        "LDA STACKBASE + 3,X", "BPL sbyte_pos@",
+                        "LDA #$FF", "JMP sbyte_store@",
+                        "sbyte_pos@:", "LDA #0",
+                        "sbyte_store@:", "STA STACKBASE + 4,X",
+                        "INX", "INX", "STX SP16",
+                    ];
                 }
                 if (token.childs[0].type === "literal") {
                     const childValue = getNumberFromLiteral(token.childs[0].txt);
@@ -1839,12 +2262,15 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "minus": {
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                promoteNumeric(...numericOperandTypes(token, true)) === "long"),
+            convertOperandEpilogue(token, childIndex, target,
+                promoteNumeric(...numericOperandTypes(token, true)), true),
         emit: (token, target) => {
             if (is6502Target(target)) {
-                if (getReturnTypeOfAWord(token) === "long") {
-                    return ["JSR SUB32"];
+                const out = getReturnTypeOfAWord(token);
+                if (numericRank(out) === 4) return ["JSR SUB64"];
+                if (numericRank(out) === 3) return ["JSR SUB32"];
+                if (out === "sbyte") {
+                    return ["JSR SUB16", ...normalizeRank1CellAsm("sbyte")];
                 }
                 if (getReturnTypeOfAWord(token) === "byte") {
                     return [
@@ -1871,11 +2297,13 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "mult": {
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                getReturnTypeOfAWord(token) === "long"),
+            convertOperandEpilogue(token, childIndex, target,
+                getReturnTypeOfAWord(token)),
         emit: (token, target) => {
             if (is6502Target(target)) {
-                return getReturnTypeOfAWord(token) === "long" ? ["JSR MUL32"] : ["JSR MUL16"];
+                const out = getReturnTypeOfAWord(token);
+                return numericRank(out) === 4 ? ["JSR MUL64"]
+                    : numericRank(out) === 3 ? ["JSR MUL32"] : ["JSR MUL16"];
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -1883,15 +2311,27 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "div": {
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                getReturnTypeOfAWord(token) === "long"),
+            convertOperandEpilogue(token, childIndex, target,
+                getReturnTypeOfAWord(token)),
         emit: (token, target) => {
             if (is6502Target(target)) {
                 assertChildNumber(token, 2);
-                // The power-of-two shift form below is a
-                // 16-bit form: a Long quotient divides
-                // through DIV32 whatever the divisor is.
-                if (getReturnTypeOfAWord(token) === "long") return ["JSR DIV32"];
+                // The power-of-two shift form below is an
+                // unsigned 16-bit form: wide or signed
+                // quotients divide through the runtime
+                // whatever the divisor is.
+                const out = getReturnTypeOfAWord(token);
+                if (numericRank(out) === 4) {
+                    return [isSignedType(out) ? "JSR SDIV64" : "JSR DIV64"];
+                }
+                if (numericRank(out) === 3) {
+                    return [isSignedType(out) ? "JSR SDIV32" : "JSR DIV32"];
+                }
+                if (isSignedType(out)) {
+                    return out === "sbyte"
+                        ? ["JSR SDIV16", ...normalizeRank1CellAsm("sbyte")]
+                        : ["JSR SDIV16"];
+                }
                 const divisor = token.childs[1];
                 if (divisor.type === "literal") {
                     const divisorValue = divisor.txt;
@@ -1960,11 +2400,23 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "mod": {
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                getReturnTypeOfAWord(token) === "long"),
+            convertOperandEpilogue(token, childIndex, target,
+                getReturnTypeOfAWord(token)),
         emit: (token, target) => {
             if (is6502Target(target)) {
-                return getReturnTypeOfAWord(token) === "long" ? ["JSR MOD32"] : ["JSR MOD16"];
+                const out = getReturnTypeOfAWord(token);
+                if (numericRank(out) === 4) {
+                    return [isSignedType(out) ? "JSR SMOD64" : "JSR MOD64"];
+                }
+                if (numericRank(out) === 3) {
+                    return [isSignedType(out) ? "JSR SMOD32" : "JSR MOD32"];
+                }
+                if (isSignedType(out)) {
+                    return out === "sbyte"
+                        ? ["JSR SMOD16", ...normalizeRank1CellAsm("sbyte")]
+                        : ["JSR SMOD16"];
+                }
+                return ["JSR MOD16"];
             }
             console.log(`target system '${target}' unknown`);
             exit();
@@ -1974,7 +2426,7 @@ export const emitters6502: Record<TokenType, Emitter> = {
         emit: (token, target) => {
             const valueType = getReturnTypeOfAWord(token.childs[0]);
             if (is6502Target(target)) {
-                if (valueType === "long") {
+                if (valueType === "long" || valueType === "slong") {
                     return [
                         "LDX SP16",
                         "LDA STACKBASE + 1,X",
@@ -2001,7 +2453,21 @@ export const emitters6502: Record<TokenType, Emitter> = {
                         "JSR PUSH16",
                         "JSR ADD32",
                     ]
-                } else if (valueType === "number") {
+                } else if (valueType === "2long" || valueType === "s2long") {
+                    const asm: Assembly = ["LDX SP16"];
+                    for (let i = 1; i <= 8; i++) {
+                        asm.push(`LDA STACKBASE + ${i},X`, "EOR #$FF",
+                            `STA STACKBASE + ${i},X`);
+                    }
+                    // ~x + 2 is 1 - x modulo 2^64
+                    for (let cell = 0; cell < 3; cell++) {
+                        asm.push("LDA #0", "STA STACKACCESS",
+                            "STA STACKACCESS + 1", "JSR PUSH16");
+                    }
+                    asm.push("LDA #2", "STA STACKACCESS", "LDA #0",
+                        "STA STACKACCESS + 1", "JSR PUSH16", "JSR ADD64");
+                    return asm;
+                } else if (valueType === "number" || valueType === "snumber") {
                     return [
                         "LDX SP16",
                         "LDA STACKBASE + 1,X",
@@ -2017,7 +2483,7 @@ export const emitters6502: Record<TokenType, Emitter> = {
                         "JSR PUSH16",
                         "JSR ADD16",
                     ]
-                } else if (valueType === "byte") {
+                } else if (valueType === "byte" || valueType === "bool") {
                     return [
                         "LDX SP16",
                         "LDA STACKBASE + 1,X",
@@ -2026,14 +2492,15 @@ export const emitters6502: Record<TokenType, Emitter> = {
                         "INC STACKBASE + 1,X",
                         "INC STACKBASE + 1,X"
                     ]
-                } else if (valueType === "bool") {
+                } else if (valueType === "sbyte") {
                     return [
                         "LDX SP16",
                         "LDA STACKBASE + 1,X",
                         "EOR #$FF",
                         "STA STACKBASE + 1,X",
                         "INC STACKBASE + 1,X",
-                        "INC STACKBASE + 1,X"
+                        "INC STACKBASE + 1,X",
+                        ...normalizeRank1CellAsm("sbyte"),
                     ]
                 } else {
                     logError(token.loc, `'not' operator for value ${humanReadableType(valueType)} is not implemented`);
@@ -2053,6 +2520,22 @@ export const emitters6502: Record<TokenType, Emitter> = {
         emit: (token, target) => {
             const outType = bnotOperandType(token);
             if (is6502Target(target)) {
+                if (isNewIntegerType(outType)) {
+                    const bytes = classicStackBytes(outType);
+                    const workBytes = outType === "sbyte" ? 1 : bytes;
+                    const asm: Assembly = [
+                        "LDX SP16",
+                        `; bnot stack top at the ${humanReadableType(outType)} width`,
+                    ];
+                    for (let i = 1; i <= workBytes; i++) {
+                        asm.push(`LDA STACKBASE + ${i},X`, "EOR #$FF",
+                            `STA STACKBASE + ${i},X`);
+                    }
+                    if (outType === "sbyte") {
+                        asm.push(...normalizeRank1CellAsm("sbyte"));
+                    }
+                    return asm;
+                }
                 return [
                     "LDX SP16",
                     "; bnot stack top at the operand width",
@@ -2074,13 +2557,16 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "lt": {
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                numericOperandTypes(token).includes("long")),
+            convertOperandEpilogue(token, childIndex, target,
+                promoteNumeric(...numericOperandTypes(token))),
         emit: (token, target) => {
             const type1 = getReturnTypeOfAWord(token.childs[0]);
             const type2 = getReturnTypeOfAWord(token.childs[1]);
             if (is6502Target(target)) {
-                if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
+                const promoted = promoteNumeric(type1, type2);
+                if (isNewIntegerType(promoted) || numericRank(promoted) >= 3) {
+                    return classicComparisonAsm(token.type, promoted);
+                }
                 if (type1 === "byte" && type2 === "byte") {
                     return [
                         "LDX SP16",
@@ -2140,13 +2626,16 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "lteq": {
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                numericOperandTypes(token).includes("long")),
+            convertOperandEpilogue(token, childIndex, target,
+                promoteNumeric(...numericOperandTypes(token))),
         emit: (token, target) => {
             const type1 = getReturnTypeOfAWord(token.childs[0]);
             const type2 = getReturnTypeOfAWord(token.childs[1]);
             if (is6502Target(target)) {
-                if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
+                const promoted = promoteNumeric(type1, type2);
+                if (isNewIntegerType(promoted) || numericRank(promoted) >= 3) {
+                    return classicComparisonAsm(token.type, promoted);
+                }
                 if (type1 === "byte" && type2 === "byte") {
                     return [
                         "LDX SP16",
@@ -2208,12 +2697,13 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "eq": {
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                numericOperandTypes(token).includes("long")),
+            convertOperandEpilogue(token, childIndex, target,
+                promoteNumeric(...numericOperandTypes(token))),
         childPrelude: (token, n, target) => {
             if (is6502Target(target)) {
                 if (n === 0 && token.childs[0].type === "literal"
-                    && !numericOperandTypes(token).includes("long")) return undefined
+                    && (promoteNumeric(...numericOperandTypes(token)) === "byte"
+                        || promoteNumeric(...numericOperandTypes(token)) === "number")) return undefined
                 return [];
             }
             console.log(`target system '${target}' unknown`);
@@ -2225,7 +2715,10 @@ export const emitters6502: Record<TokenType, Emitter> = {
             const isChild1Literal = token.childs[0].type === "literal";
             const type2 = getReturnTypeOfAWord(token.childs[1]);
             if (is6502Target(target)) {
-                if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
+                const promoted = promoteNumeric(type1, type2);
+                if (isNewIntegerType(promoted) || numericRank(promoted) >= 3) {
+                    return classicComparisonAsm(token.type, promoted);
+                }
                 if (isChild1Literal) {
                     // only the second child on the stack
                     const child1Value = getNumberFromLiteral(token.childs[0].txt);
@@ -2327,11 +2820,14 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "gt": {
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                numericOperandTypes(token).includes("long")),
+            convertOperandEpilogue(token, childIndex, target,
+                promoteNumeric(...numericOperandTypes(token))),
         emit: (token, target) => {
             if (is6502Target(target)) {
-                if (numericOperandTypes(token).includes("long")) return classicLongComparisonAsm(token.type);
+                const promoted = promoteNumeric(...numericOperandTypes(token));
+                if (isNewIntegerType(promoted) || numericRank(promoted) >= 3) {
+                    return classicComparisonAsm(token.type, promoted);
+                }
                 return [
                     "LDX SP16",
                     "LDA STACKBASE + 2,X",
@@ -2364,13 +2860,16 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "gteq": {
         childEpilogue: (token, childIndex, target) =>
-            widenOperandToLongEpilogue(token, childIndex, target,
-                numericOperandTypes(token).includes("long")),
+            convertOperandEpilogue(token, childIndex, target,
+                promoteNumeric(...numericOperandTypes(token))),
         emit: (token, target) => {
             const type1 = getReturnTypeOfAWord(token.childs[0]);
             const type2 = getReturnTypeOfAWord(token.childs[1]);
             if (is6502Target(target)) {
-                if (type1 === "long" || type2 === "long") return classicLongComparisonAsm(token.type);
+                const promoted = promoteNumeric(type1, type2);
+                if (isNewIntegerType(promoted) || numericRank(promoted) >= 3) {
+                    return classicComparisonAsm(token.type, promoted);
+                }
                 if (type1 === "byte" && type2 === "byte") {
                     return [
                         "LDX SP16",
@@ -3059,7 +3558,11 @@ export const emitters6502: Record<TokenType, Emitter> = {
             // clear what sits above it, so a following !n
             // or print sees 44 for 300 !<, not 300.
             if (is6502Target(target)) {
-                if (getReturnTypeOfAWord(token.childs[0]) === "long") {
+                const from = getReturnTypeOfAWord(token.childs[0]);
+                if (isNewIntegerType(from)) {
+                    return convertClassicTopAsm(from, "byte");
+                }
+                if (from === "long") {
                     // Drop the hi cell, keep the low byte
                     // of the lo cell zero-extended.
                     return [
@@ -3088,7 +3591,11 @@ export const emitters6502: Record<TokenType, Emitter> = {
             // Byte/Bool already travel zero-extended in
             // their cell. A Long drops its hi cell
             // (truncation to 16 bit).
-            if (is6502Target(target) && getReturnTypeOfAWord(token.childs[0]) === "long") {
+            const fromNumber = getReturnTypeOfAWord(token.childs[0]);
+            if (is6502Target(target) && isNewIntegerType(fromNumber)) {
+                return convertClassicTopAsm(fromNumber, "number");
+            }
+            if (is6502Target(target) && fromNumber === "long") {
                 return [
                     "LDX SP16",
                     "LDA STACKBASE + 1,X",
@@ -3113,6 +3620,18 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 exit();
             }
             if (is6502Target(target)) {
+                if (valueType === "sbyte" || valueType === "snumber") {
+                    return ["JSR NUM2STR_S16"]
+                }
+                if (valueType === "slong") {
+                    return ["JSR NUM2STR_S32"]
+                }
+                if (valueType === "2long") {
+                    return ["JSR NUM2STR_U64"]
+                }
+                if (valueType === "s2long") {
+                    return ["JSR NUM2STR_S64"]
+                }
                 if (valueType === "long") {
                     return [
                         "JSR NUM2STR32",
@@ -3143,6 +3662,18 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 exit();
             }
             if (is6502Target(target)) {
+                if (valueType === "sbyte" || valueType === "snumber") {
+                    return ["JSR NUM2STR_S16"]
+                }
+                if (valueType === "slong") {
+                    return ["JSR NUM2STR_S32"]
+                }
+                if (valueType === "2long") {
+                    return ["JSR NUM2STR_U64"]
+                }
+                if (valueType === "s2long") {
+                    return ["JSR NUM2STR_S64"]
+                }
                 if (valueType === "long") {
                     return [
                         "JSR NUM2STR32",
@@ -3165,7 +3696,25 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
     "cast_bool": {
         emit: (token, target) => {
-            if (is6502Target(target) && getReturnTypeOfAWord(token.childs[0]) === "long") {
+            const fromBool = getReturnTypeOfAWord(token.childs[0]);
+            if (is6502Target(target) && isNewIntegerType(fromBool)) {
+                const bytes = classicStackBytes(fromBool);
+                const workBytes = fromBool === "sbyte" ? 1 : bytes;
+                const asm: Assembly = ["LDX SP16", "LDA STACKBASE + 1,X"];
+                for (let i = 2; i <= workBytes; i++) {
+                    asm.push(`ORA STACKBASE + ${i},X`);
+                }
+                asm.push(
+                    "BEQ bool_false@", "LDA #01", "JMP bool_store@",
+                    "bool_false@:", "LDA #00", "bool_store@:",
+                    `STA STACKBASE + ${bytes - 1},X`,
+                    "LDA #00", `STA STACKBASE + ${bytes},X`,
+                );
+                for (let i = 0; i < bytes - 2; i++) asm.push("INX");
+                asm.push("STX SP16");
+                return asm;
+            }
+            if (is6502Target(target) && fromBool === "long") {
                 // OR the four bytes into one bool cell.
                 return [
                     "LDX SP16",
@@ -3194,7 +3743,57 @@ export const emitters6502: Record<TokenType, Emitter> = {
         emit: (token, target) => {
             const type = getReturnTypeOfAWord(token.childs[0]);
             if (type === "long") return [];
-            if (is6502Target(target)) return widenCellToLongAsm();
+            if (is6502Target(target)) return convertClassicTopAsm(type, "long");
+            console.log(`target system '${target}' unknown`);
+            exit();
+        },
+    },
+    "cast_sbyte": {
+        emit: (token, target) => {
+            if (is6502Target(target)) {
+                return convertClassicTopAsm(
+                    getReturnTypeOfAWord(token.childs[0]), "sbyte");
+            }
+            console.log(`target system '${target}' unknown`);
+            exit();
+        },
+    },
+    "cast_snumber": {
+        emit: (token, target) => {
+            if (is6502Target(target)) {
+                return convertClassicTopAsm(
+                    getReturnTypeOfAWord(token.childs[0]), "snumber");
+            }
+            console.log(`target system '${target}' unknown`);
+            exit();
+        },
+    },
+    "cast_slong": {
+        emit: (token, target) => {
+            if (is6502Target(target)) {
+                return convertClassicTopAsm(
+                    getReturnTypeOfAWord(token.childs[0]), "slong");
+            }
+            console.log(`target system '${target}' unknown`);
+            exit();
+        },
+    },
+    "cast_2long": {
+        emit: (token, target) => {
+            if (is6502Target(target)) {
+                return convertClassicTopAsm(
+                    getReturnTypeOfAWord(token.childs[0]), "2long");
+            }
+            console.log(`target system '${target}' unknown`);
+            exit();
+        },
+    },
+    "cast_s2long": {
+        emit: (token, target) => {
+            if (is6502Target(target)) {
+                return convertClassicTopAsm(
+                    getReturnTypeOfAWord(token.childs[0]), "s2long");
+            }
             console.log(`target system '${target}' unknown`);
             exit();
         },
@@ -3219,6 +3818,21 @@ export const emitters6502: Record<TokenType, Emitter> = {
         emit: () => [],
     },
     "long": {
+        emit: () => [],
+    },
+    "sbyte": {
+        emit: () => [],
+    },
+    "snumber": {
+        emit: () => [],
+    },
+    "slong": {
+        emit: () => [],
+    },
+    "2long": {
+        emit: () => [],
+    },
+    "s2long": {
         emit: () => [],
     },
     "addr": {
@@ -3978,6 +4592,17 @@ export const emitters6502: Record<TokenType, Emitter> = {
                             "ADC #0",
                             "STA HEAPADD + 1",
                         ]);
+                    } else if (size === 8) {
+                        const zeroAsm: Assembly = ["LDY #0", "LDA #0"];
+                        for (let k = 0; k < 8; k++) {
+                            if (k > 0) zeroAsm.push("INY");
+                            zeroAsm.push("STA (HEAPADD),Y");
+                        }
+                        zeroAsm.push(
+                            "LDA HEAPADD", "CLC", "ADC #8", "STA HEAPADD",
+                            "LDA HEAPADD + 1", "ADC #0", "STA HEAPADD + 1",
+                        );
+                        ret = ret.concat(zeroAsm);
                     } else {
                         console.log(`Error compiling RECORD, size of ${size} is not handled!`);
                         exit();
@@ -4683,6 +5308,27 @@ export function compileLiteral(ast: Token, target: Target): Assembly {
             ret.push(`STA STACKACCESS+1`);
             ret.push(`JSR PUSH16`);
 
+        } else if (ast.out === "sbyte" || ast.out === "snumber"
+            || ast.out === "slong" || ast.out === "2long" || ast.out === "s2long") {
+            const mask = ast.out === "sbyte" ? 255n
+                : ast.out === "snumber" ? 65535n
+                : ast.out === "slong" ? (1n << 32n) - 1n
+                : (1n << 64n) - 1n;
+            const value = parseLiteralBigInt(ast.txt) & mask;
+            ret.push(`; ${ast.loc.row}:${ast.loc.col} ${humanReadableType(ast.out)} ${ast.txt}`);
+            const bytes = classicStackBytes(ast.out);
+            // Cells pushed most significant first; the SByte
+            // cell carries the sign extension in its high byte.
+            for (let cell = bytes / 2 - 1; cell >= 0; cell--) {
+                const lo = ast.out === "sbyte"
+                    ? Number(value & 255n)
+                    : Number((value >> BigInt(cell * 16)) & 255n);
+                const hi = ast.out === "sbyte"
+                    ? (value & 128n) !== 0n ? 255 : 0
+                    : Number((value >> BigInt(cell * 16 + 8)) & 255n);
+                ret.push(`LDA #${lo}`, "STA STACKACCESS",
+                    `LDA #${hi}`, "STA STACKACCESS+1", "JSR PUSH16");
+            }
         } else if (ast.out === "string" || ast.out?.[0] === "word") {
             ret.push(`; ${ast.loc.row}:${ast.loc.col} STRING "${ast.txt}"`);
 
@@ -4859,9 +5505,21 @@ export function optimizeAsm(asm: Assembly, target: Target) {
 // Byte/Number/Bool subset; anything heap-backed, Long,
 // struct or print is refused before address assignment.
 export function checkVcsSubset(ast: Token, entryFilename: string): void {
+    // SByte/SNumber are accepted: they travel in the same
+    // classic cell as Byte/Number, their statements fall
+    // back from the zp path to the classic stack (the
+    // signed-or-2long-classic-fallback category), and the
+    // only extra runtime they can pull in is the signed
+    // 16-bit divide/print pair, DCE'd when unreached. The
+    // wide types are refused by name: SLong/2Long/S2Long
+    // values and their runtime do not fit the 128-byte RAM
+    // budget beside a kernel.
     const banned: Record<string, string> = {
         "__prin": "print/prin", "emit": "emit", "long": "Long",
-        "cast_long": "Long", "struct": "struct", "new": "struct construction",
+        "cast_long": "Long", "slong": "SLong", "cast_slong": "SLong",
+        "2long": "2Long", "cast_2long": "2Long",
+        "s2long": "S2Long", "cast_s2long": "S2Long",
+        "struct": "struct", "new": "struct construction",
         "record": "struct construction", "array": "arrays", "array_type": "arrays",
         "string": "runtime strings", "str_join": "string join",
         "arrow": "struct fields", "set_arrow": "struct fields",
@@ -4878,6 +5536,9 @@ export function checkVcsSubset(ast: Token, entryFilename: string): void {
         // a heap array, whatever its array-of-word type.
         const badType = token.type === "word_block" ? undefined
             : type === "long" ? "Long"
+            : type === "slong" ? "SLong"
+            : type === "2long" ? "2Long"
+            : type === "s2long" ? "S2Long"
             : Array.isArray(type) && type[0] === "array" ? "arrays"
             : Array.isArray(type) && type[0] === "usertype" ? "structs"
             : undefined;
@@ -4891,7 +5552,7 @@ export function checkVcsSubset(ast: Token, entryFilename: string): void {
             ?? foreachBad;
         if (!inQuote && (token.loc.filename === entryFilename
             || token.type === "__prin" || token.type === "emit") && what !== undefined) {
-            logError(token.loc, `VCS subset: ${what} is not available on the VCS target (128-byte RAM, no heap, no print); use Byte/Number/Bool, rom-array tables, poke/peek, naked asm and compile-time macros like banner`);
+            logError(token.loc, `VCS subset: ${what} is not available on the VCS target (128-byte RAM, no heap, no print); use Byte/SByte/Number/SNumber/Bool, rom-array tables, poke/peek, naked asm and compile-time macros like banner`);
             exit();
         }
         const quoted = inQuote || token.type === "ref_block"

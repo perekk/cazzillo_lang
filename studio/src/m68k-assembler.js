@@ -422,11 +422,12 @@ function encode(mnemonic, operandText, labels, lineNo, final, at) {
     case "clr":
     case "tst":
     case "neg":
+    case "negx":
     case "not": {
         need(1);
         const dest = ea(0);
         const sz = size || "w";
-        const opcode = { clr: 0x4200, tst: 0x4a00, neg: 0x4400, not: 0x4600 }[base];
+        const opcode = { clr: 0x4200, tst: 0x4a00, neg: 0x4400, negx: 0x4000, not: 0x4600 }[base];
         return [opcode | (sizeBits(sz) << 6) | eaBits(dest),
             ...eaExt(dest, sz, at + 2)];
     }
@@ -535,11 +536,14 @@ function encode(mnemonic, operandText, labels, lineNo, final, at) {
             ...eaExt(src, "w", at + 2)];
     }
     case "lsl": case "lsr": case "asl": case "asr":
-    case "rol": case "ror": {
+    case "rol": case "ror": case "roxl": case "roxr": {
         need(2);
         const dest = ea(1);
         const sz = size || "w";
-        const type = { asr: 0, asl: 1, lsr: 2, lsl: 3, ror: 6, rol: 7 }[base];
+        // Shift/rotate type field (bits 4-3): AS 00, LS 01,
+        // ROX 10, RO 11; direction is bit 8, i/r bit 5.
+        const type = { asr: 0, asl: 0, lsr: 1, lsl: 1,
+            roxr: 2, roxl: 2, ror: 3, rol: 3 }[base];
         const direction = base.endsWith("l") ? 1 : 0;
         if (dest.mode !== 0) {
             // Memory shift: word only, one bit.

@@ -345,6 +345,47 @@ if ("error" in demo) {
     }
 }
 
+// Signed and 64-bit integers on the default 16k layout:
+// scalar print at every width, signed division, arithmetic
+// shift, and a vertical composite print (descriptor kinds
+// 12/13) through the VIC-20 EMIT alias. The 20-digit values
+// fit the 22-column screen exactly.
+const signed64 = `include "lib/vic20.cazz"
+struct Pair [
+  's S2Long
+  'u 2Long
+]
+prin -5 !sb prin " " print -12345 !sn
+print -70000 !sl
+print 18446744073709551615 !2l
+print -9223372036854775808 !s2l
+prin -7 !s2l / 2 prin " " print -16 !s2l shr 2
+'p new Pair ['s -70000 !s2l 'u 18446744073709551615 !2l]
+print p
+`;
+const signedBuilt = await build("signed64", signed64, "16k");
+if ("error" in signedBuilt) {
+    check("signed/2Long builds (16k)", false,
+        signedBuilt.error.split("\n").slice(-3).join(" "));
+} else {
+    const memory = await runInXvic(signedBuilt, "16k");
+    if (memory === null) {
+        check("signed/2Long runs in xvic", false, "never reached END_PRG");
+    } else {
+        const lines = screenLines(memory, VIC20_LAYOUTS["16k"].screen);
+        check("signed/2Long screen", JSON.stringify(lines) === JSON.stringify([
+            "-5 -12345",
+            "-70000",
+            "18446744073709551615",
+            "-9223372036854775808",
+            "-3 -4",
+            "S: -70000",
+            "U: 1844674407370955161",
+            "5",
+        ]), JSON.stringify(lines));
+    }
+}
+
 // Refusals are clear and named, never wrong code.
 try {
     await compileCazzillo({

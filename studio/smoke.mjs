@@ -65,7 +65,7 @@ if (typeof vm.SourceTextModule !== "function") {
     }
     const child = spawnSync(
         process.execPath,
-        ["--experimental-vm-modules", fileURLToPath(import.meta.url)],
+        ["--experimental-vm-modules", "--max-old-space-size=4096", fileURLToPath(import.meta.url)],
         { stdio: "inherit", env: { ...process.env, CAZZILLO_SMOKE_VM: "1" } },
     );
     process.exit(child.status ?? 1);
@@ -1097,7 +1097,7 @@ console.log("smoke: fast-load exception fallback ok");
     const dosQueens = catalog.find((e) => e.id === "amiga-dos-33_n_queens");
     if (!dosDemo || dosDemo.kind !== "demo" || dosDemo.dosArgs !== "Perekk" ||
         !dosQueens || dosQueens.kind !== "example" ||
-        dosEntries.length + amigaDosRefusals.length !== 189 ||
+        dosEntries.length + amigaDosRefusals.length !== 192 ||
         !amigaDosRefusals.every((r) => r.file && r.error) ||
         !amigaDosRefusals.some((r) => r.file === "183_AMIGA_raster.cazz")) {
         fail(`amiga-dos catalog malformed: ${dosEntries.length} entries, ` +
@@ -1264,13 +1264,19 @@ console.log("smoke: fast-load exception fallback ok");
         entry.id === "amiga-dos-hello" ||
         entry.id === "amiga-dos-33_n_queens");
     const started = Date.now();
-    const concurrency = Math.min(4, checked.length);
-    const chunks = Array.from({ length: concurrency }, () => []);
-    checked.forEach((entry, i) => chunks[i % concurrency].push(entry.id));
+    // Small sequential chunks, recycled per chunk: each
+    // catalog child accumulates compiler cache across its
+    // entries (heap past 2 GB after the Decimal campaign),
+    // so no child may compile the whole catalog.
+    const concurrency = 1;
+    const chunks = [];
+    for (let i = 0; i < checked.length; i += 6) {
+        chunks.push(checked.slice(i, i + 6).map((entry) => entry.id));
+    }
     const runChunk = (chunk) => new Promise((resolve, reject) => {
         const child = spawn(
             process.execPath,
-            ["--experimental-vm-modules", fileURLToPath(import.meta.url)],
+            ["--experimental-vm-modules", "--max-old-space-size=4096", fileURLToPath(import.meta.url)],
             {
                 env: {
                     ...process.env,
@@ -1296,7 +1302,8 @@ console.log("smoke: fast-load exception fallback ok");
             }
         });
     });
-    const results = (await Promise.all(chunks.map(runChunk))).flat();
+    const results = [];
+    for (const chunk of chunks) results.push(...await runChunk(chunk));
     if (results.length !== checked.length) {
         fail(`catalog check returned ${results.length} results for ${checked.length} entries`);
     }

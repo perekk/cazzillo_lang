@@ -135,8 +135,12 @@ if (!catalog.some((entry) => entry.id === vfs.startupId)) {
 const exampleFiles = readdirSync(join(repoDir, "examples"))
     .filter((n) => n.endsWith(".cazz")).sort();
 const sweepStarted = Date.now();
-const sweepChunks = Array.from({ length: 4 }, () => []);
-exampleFiles.forEach((file, i) => sweepChunks[i % 4].push(file));
+// Two chunks, not four: each sweep process accumulates
+// compiler cache across its examples (RSS past 1.4 GB
+// after the Decimal campaign), and four in parallel
+// OOM-killed the build on an 8 GB host.
+const sweepChunks = Array.from({ length: 2 }, () => []);
+exampleFiles.forEach((file, i) => sweepChunks[i % 2].push(file));
 const sweepResults = (await Promise.all(sweepChunks.map((chunk) =>
     new Promise((resolve, reject) => {
         execFile(process.execPath,

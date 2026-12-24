@@ -12,10 +12,13 @@
 //
 // Register and frame convention declared for stage 2:
 //
-//   - A scalar value (Byte, Bool, Number, Long, addr)
+//   - A scalar value (Byte, Bool, Number, Long, addr,
+//     and the stage-1 SByte/SNumber/SLong/2Long/S2Long)
 //     travels in rax, always masked to its type width:
-//     Byte/Bool below 256, Long below 2^32, Number the
-//     full 64-bit word. A pair value (String, and the
+//     Byte/Bool/SByte below 256, Long/SLong below 2^32,
+//     Number/SNumber/2Long/S2Long the full 64-bit word
+//     (2Long/S2Long native qword arithmetic, idiv for
+//     signed division). A pair value (String, and the
 //     array/rom-array pairs stage 3 operates on) travels
 //     as rax = address, rdx = length. Consumers never
 //     need to re-mask.
@@ -210,8 +213,8 @@
 import {
     S, exit, foreachBinderDef, getLongFromLiteral, getReturnTypeOfAWord,
     getWordDefinition, humanReadableType, isArrayLikeType, logError,
-    nakedDefinitionOf, numberMask, parseLiteralBigInt, printDescriptorFor,
-    printModeOf, romArrayBytes,
+    isSignedType, nakedDefinitionOf, numberMask, parseLiteralBigInt,
+    printDescriptorFor, printModeOf, promoteNumeric, romArrayBytes,
 } from "./ast.ts";
 import type {
     Assembly, Context, FunctionSignature, Target, Token, TokenType,
@@ -273,7 +276,8 @@ const ARG_REGS = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
 // Reset by the prog prelude, which the facade runs before
 // any child; read by the prog emit, after every child.
 const usedRuntime = new Set<
-    "print" | "lf" | "emit" | "alloc" | "join" | "num2str" | "bool2str">();
+    "print" | "print_signed" | "lf" | "emit" | "alloc" | "join"
+    | "num2str" | "snum2str" | "bool2str">();
 
 // rom-array tables collected during emission, emitted
 // as qword rows in .rodata by the prog emit. Reset by
@@ -319,10 +323,96 @@ function qwordCount(type: ValueType): number {
 // Mask rax to the width of a result type, restoring the
 // register invariant after an operation that can exceed
 // it. Number and addr are the full word and need nothing.
+// Stage 1 signed/64 types keep the same invariant: the
+// raw bits masked to the type width in the qword (SByte
+// below 256, SLong below 2^32, SNumber/2Long/S2Long the
+// full qword); signed interpretation sign-extends at the
+// use site (comparison, division, arithmetic shift,
+// printing, widening conversion).
 function maskResultAsm(type: ValueType): Assembly {
     if (type === "byte" || type === "bool") return ["\tand eax, 255"];
+    if (type === "sbyte") return ["\tand eax, 255\t; mask SByte result to 8 bit"];
     if (type === "long") return ["\tmov eax, eax\t; mask Long result to 32 bit"];
+    if (type === "slong") return ["\tmov eax, eax\t; mask SLong result to 32 bit"];
     return [];
+}
+
+// The stage-1 types this backend gained: signed variants
+// and the 64-bit pair. Binary operators involving one of
+// them take the plain spill path (no simple right
+// operand), so the conversion below always has both
+// operands in registers; existing unsigned code keeps
+// its exact instruction sequences (golden corpus).
+function isNewIntType(type: ValueType | undefined): boolean {
+    return type === "sbyte" || type === "snumber" || type === "slong"
+        || type === "2long" || type === "s2long";
+}
+
+function widthX86(type: ValueType): number {
+    if (type === "byte" || type === "sbyte" || type === "bool") return 8;
+    if (type === "long" || type === "slong") return 32;
+    return 64;
+}
+
+const REG32: Record<string, string> = {
+    rax: "eax", rcx: "ecx", rbx: "ebx",
+    r12: "r12d", r13: "r13d", r14: "r14d", r15: "r15d",
+};
+const REG8: Record<string, string> = {
+    rax: "al", rcx: "cl", rbx: "bl",
+    r12: "r12b", r13: "r13b", r14: "r14b", r15: "r15b",
+};
+
+// Convert the raw masked value in reg from one integer
+// type to another: sign-extend a narrower signed source,
+// zero-extension is already the invariant for unsigned,
+// truncate a wider source, equal width reinterprets.
+function convertAsm(reg: string, from: ValueType, to: ValueType): Assembly {
+    const fromWidth = widthX86(from), toWidth = widthX86(to);
+    if (fromWidth < toWidth && isSignedType(from)) {
+        return fromWidth === 8
+            ? [`\tmovsx ${reg}, ${REG8[reg]}\t; sign-extend ${humanReadableType(from)}`]
+            : [`\tmovsxd ${reg}, ${REG32[reg]}\t; sign-extend ${humanReadableType(from)}`];
+    }
+    if (fromWidth > toWidth) {
+        return toWidth === 8
+            ? [`\tand ${REG32[reg]}, 255\t; truncate to ${humanReadableType(to)}`]
+            : [`\tmov ${REG32[reg]}, ${REG32[reg]}\t; truncate to ${humanReadableType(to)}`];
+    }
+    return [];
+}
+
+// Sign-extend reg from a signed type's width to the full
+// qword, for signed comparison/division/shift/printing.
+function signExtendAsm(reg: string, type: ValueType): Assembly {
+    if (!isSignedType(type)) return [];
+    const width = widthX86(type);
+    if (width === 8) return [`\tmovsx ${reg}, ${REG8[reg]}`];
+    if (width === 32) return [`\tmovsxd ${reg}, ${REG32[reg]}`];
+    return [];
+}
+
+// Whether printing this type can reach a signed kind
+// (9/10/11/13), through arrays and struct fields: the
+// signed print dispatch is emitted only then, so a
+// program printing only the old types keeps its exact
+// runtime (golden corpus).
+function printNeedsSigned(context: Context, type: ValueType): boolean {
+    const seen = new Set<string>();
+    const walk = (t: ValueType): boolean => {
+        if (isSignedType(t)) return true;
+        if (isArrayLikeType(t)) return walk(t[1]);
+        if (t instanceof Array && t[0] === "usertype") {
+            if (seen.has(t[1])) return false;
+            seen.add(t[1]);
+            const def = getWordDefinition(context, t[1]);
+            if (def?.type !== "struct") return false;
+            return def.elements.some(element =>
+                walk(element.def.out ?? element.type));
+        }
+        return false;
+    };
+    return walk(type);
 }
 
 // ---------------------------------------------------------------------------
@@ -820,6 +910,14 @@ function unwrapSingle(token: Token): Token {
 }
 
 function simpleRightOperand(token: Token): SimpleOperand | undefined {
+    // A binary operator over a stage-1 type takes the
+    // spill path, where both operands are converted in
+    // registers (see isNewIntType).
+    if (token.childs.length === 2
+        && (isNewIntType(getReturnTypeOfAWord(token.childs[0]))
+            || isNewIntType(getReturnTypeOfAWord(token.childs[1])))) {
+        return undefined;
+    }
     const child = unwrapSingle(token.childs[1]);
 
     if (child.type === "literal") {
@@ -900,9 +998,21 @@ function arithmeticEmitter(op: "add" | "sub" | "imul" | "and" | "or" | "xor"): X
                 return [...lines, instruction, ...mask];
             }
             spillDepth--;
+            const resultType = getReturnTypeOfAWord(token);
+            const leftType = getReturnTypeOfAWord(token.childs[0]);
+            const rightType = getReturnTypeOfAWord(token.childs[1]);
+            // Widening into the result: only a narrower
+            // signed operand needs work (sign extension);
+            // truncation to the result width is the mask
+            // after the operation, for these operators.
+            const widen = (reg: string, from: ValueType): Assembly =>
+                isSignedType(from) && widthX86(from) < widthX86(resultType)
+                    ? convertAsm(reg, from, resultType) : [];
             return [
                 "\tmov rcx, rax",
                 "\tpop rax",
+                ...widen("rax", leftType),
+                ...widen("rcx", rightType),
                 `\t${op} rax, rcx`,
                 ...mask,
             ];
@@ -910,13 +1020,20 @@ function arithmeticEmitter(op: "add" | "sub" | "imul" | "and" | "or" | "xor"): X
     };
 }
 
-// Unsigned division and modulo. Division by zero is the
-// defined RISC-V rule at the result width (quotient all
-// ones, remainder the dividend), matching the simulator.
-// A Long result truncates a mixed Number operand modulo
+// Division and modulo. Division by zero is the defined
+// RISC-V rule at the result width (quotient all ones,
+// remainder the dividend), matching the simulator. A
+// Long result truncates a mixed Number operand modulo
 // 2^32 before dividing, the declared widening rule; for
 // plus/minus/mult the result mask alone is equivalent,
-// for division it is not.
+// for division it is not. A signed result converts both
+// operands to the result type, sign-extends them to the
+// qword and divides truncated toward zero with idiv
+// (remainder takes the dividend's sign); the one
+// overflowing quotient, INT64_MIN / -1 at 64-bit signed
+// width, wraps to itself instead of trapping, as the
+// simulator wraps (narrower signed widths divide in the
+// qword and mask, so they cannot trap).
 function divModEmitter(isMod: boolean): X86Emitter {
     return {
         childPrelude: (token, childIndex) =>
@@ -926,6 +1043,7 @@ function divModEmitter(isMod: boolean): X86Emitter {
 
         emit: (token) => {
             const resultType = getReturnTypeOfAWord(token);
+            const signed = isSignedType(resultType);
             const truncate = resultType === "long"
                 ? ["\tmov eax, eax\t; truncate operands to Long",
                     "\tmov ecx, ecx"]
@@ -938,13 +1056,73 @@ function divModEmitter(isMod: boolean): X86Emitter {
                 })()
                 : ["\tmov rcx, rax", "\tpop rax"];
             if (simple === undefined) spillDepth--;
+
+            if (!signed && !isNewIntType(resultType)) {
+                return [
+                    ...loadDivisor,
+                    ...truncate,
+                    "\ttest rcx, rcx",
+                    "\tje .Ldiv_zero_@",
+                    "\txor edx, edx",
+                    "\tdiv rcx",
+                    ...(isMod ? ["\tmov rax, rdx\t; remainder"] : []),
+                    "\tjmp .Ldiv_end_@",
+                    ".Ldiv_zero_@:",
+                    ...(isMod
+                        ? ["\t; modulo by zero: remainder is the dividend, already in rax"]
+                        : ["\tmov rax, -1\t; division by zero: quotient all ones"]),
+                    ".Ldiv_end_@:",
+                    ...maskResultAsm(resultType),
+                ];
+            }
+
+            const leftType = getReturnTypeOfAWord(token.childs[0]);
+            const rightType = getReturnTypeOfAWord(token.childs[1]);
+            const convert: Assembly = [
+                ...convertAsm("rax", leftType, resultType),
+                ...convertAsm("rcx", rightType, resultType),
+                ...(signed ? signExtendAsm("rax", resultType) : []),
+                ...(signed ? signExtendAsm("rcx", resultType) : []),
+            ];
+            if (!signed) {
+                // 2Long: native unsigned qword division.
+                return [
+                    ...loadDivisor,
+                    ...convert,
+                    "\ttest rcx, rcx",
+                    "\tje .Ldiv_zero_@",
+                    "\txor edx, edx",
+                    "\tdiv rcx",
+                    ...(isMod ? ["\tmov rax, rdx\t; remainder"] : []),
+                    "\tjmp .Ldiv_end_@",
+                    ".Ldiv_zero_@:",
+                    ...(isMod
+                        ? ["\t; modulo by zero: remainder is the dividend, already in rax"]
+                        : ["\tmov rax, -1\t; division by zero: quotient all ones"]),
+                    ".Ldiv_end_@:",
+                    ...maskResultAsm(resultType),
+                ];
+            }
+            const overflowGuard: Assembly = widthX86(resultType) === 64
+                ? [
+                    "\tcmp rcx, -1",
+                    "\tjne .Ldiv_go_@",
+                    "\tmov r8, rax",
+                    "\tadd r8, r8\t; zero only for 0 and INT64_MIN",
+                    "\tjne .Ldiv_go_@",
+                    "\txor edx, edx\t; remainder 0, quotient wraps to the dividend",
+                    "\tjmp .Ldiv_done_@",
+                    ".Ldiv_go_@:",
+                ] : [];
             return [
                 ...loadDivisor,
-                ...truncate,
+                ...convert,
                 "\ttest rcx, rcx",
                 "\tje .Ldiv_zero_@",
-                "\txor edx, edx",
-                "\tdiv rcx",
+                ...overflowGuard,
+                "\tcqo\t; sign-extend dividend into rdx:rax",
+                "\tidiv rcx",
+                ".Ldiv_done_@:",
                 ...(isMod ? ["\tmov rax, rdx\t; remainder"] : []),
                 "\tjmp .Ldiv_end_@",
                 ".Ldiv_zero_@:",
@@ -958,10 +1136,21 @@ function divModEmitter(isMod: boolean): X86Emitter {
     };
 }
 
-// Unsigned comparisons. A Long operand widens the other
-// to 32 bit (truncation), the same rule as division;
-// Byte/Bool operands already travel masked.
+// Comparisons. A Long operand widens the other to 32
+// bit (truncation), the same rule as division;
+// Byte/Bool operands already travel masked. When a
+// stage-1 type takes part, both operands convert to the
+// promoted type (signed wins at equal rank) and a signed
+// promotion sign-extends to the qword and compares
+// signed; equality is bit equality either way.
 function comparisonEmitter(setcc: string, jumpTrue: string, jumpFalse: string): X86Emitter {
+    const signedForms: Record<string, [string, string, string]> = {
+        lt: ["setl", "jl", "jge"],
+        lteq: ["setle", "jle", "jg"],
+        eq: ["sete", "je", "jne"],
+        gt: ["setg", "jg", "jle"],
+        gteq: ["setge", "jge", "jl"],
+    };
     return {
         childPrelude: (token, childIndex) =>
             binaryShape(token).childPrelude(token, childIndex),
@@ -978,6 +1167,27 @@ function comparisonEmitter(setcc: string, jumpTrue: string, jumpFalse: string): 
                 entry => entry.cond === token);
             const pending = pendingIndex >= 0
                 ? pendingBranches.splice(pendingIndex, 1)[0] : undefined;
+
+            if (isNewIntType(leftType) || isNewIntType(rightType)) {
+                const promoted = promoteNumeric(leftType, rightType);
+                const [sSetcc, sJumpTrue, sJumpFalse] = isSignedType(promoted)
+                    ? signedForms[token.type] : [setcc, jumpTrue, jumpFalse];
+                const finish = pending !== undefined
+                    ? [`\t${pending.jumpWhenTrue ? sJumpTrue : sJumpFalse} ${pending.label}`]
+                    : [`\t${sSetcc} al`, "\tmovzx rax, al"];
+                spillDepth--;
+                return [
+                    "\tmov rcx, rax",
+                    "\tpop rax",
+                    ...convertAsm("rax", leftType, promoted),
+                    ...convertAsm("rcx", rightType, promoted),
+                    ...signExtendAsm("rax", promoted),
+                    ...signExtendAsm("rcx", promoted),
+                    "\tcmp rax, rcx",
+                    ...finish,
+                ];
+            }
+
             const finish = pending !== undefined
                 ? [`\t${pending.jumpWhenTrue ? jumpTrue : jumpFalse} ${pending.label}`]
                 : [`\t${setcc} al`, "\tmovzx rax, al"];
@@ -1014,7 +1224,10 @@ function comparisonEmitter(setcc: string, jumpTrue: string, jumpFalse: string): 
 
 // Shifts: a count at or past the result width yields 0,
 // the language rule; the hardware count masking to 6
-// bits must not leak through.
+// bits must not leak through. A signed shr is arithmetic
+// (sar after sign extension); a negative count reads as
+// its raw masked value, at least 128, so the unsigned
+// count guard already yields 0 for it.
 function shiftEmitter(op: "shl" | "shr"): X86Emitter {
     return {
         childPrelude: (token, childIndex) =>
@@ -1024,16 +1237,17 @@ function shiftEmitter(op: "shl" | "shr"): X86Emitter {
 
         emit: (token) => {
             const resultType = getReturnTypeOfAWord(token);
-            const width = resultType === "byte" ? 8
-                : resultType === "long" ? 32 : 64;
+            const width = widthX86(resultType);
             const mask = maskResultAsm(resultType);
             const simple = simpleRightOperand(token);
+            const instruction = op === "shr" && isSignedType(resultType)
+                ? "sar" : op;
 
             if (simple?.kind === "imm") {
                 if (simple.value < 0n || simple.value >= BigInt(width)) {
                     return ["\txor eax, eax\t; shift at or past the width is 0", ...mask];
                 }
-                return [`\t${op} rax, ${simple.value}`, ...mask];
+                return [`\t${instruction} rax, ${simple.value}`, ...mask];
             }
 
             const loadCount: Assembly = simple !== undefined
@@ -1047,7 +1261,9 @@ function shiftEmitter(op: "shl" | "shr"): X86Emitter {
                 ...loadCount,
                 `\tcmp rcx, ${width}`,
                 "\tjae .Lshift_zero_@",
-                `\t${op} rax, cl`,
+                ...(instruction === "sar"
+                    ? signExtendAsm("rax", resultType) : []),
+                `\t${instruction} rax, cl`,
                 "\tjmp .Lshift_end_@",
                 ".Lshift_zero_@:",
                 "\txor eax, eax\t; shift at or past the width is 0",
@@ -1193,7 +1409,8 @@ function runtimeAsm(): Assembly {
     ];
 
     if (usedRuntime.has("alloc") || usedRuntime.has("join")
-        || usedRuntime.has("num2str") || usedRuntime.has("bool2str")) {
+        || usedRuntime.has("num2str") || usedRuntime.has("snum2str")
+        || usedRuntime.has("bool2str")) {
         lines.push(
             "",
             "\t; __cazz_alloc: rdi = byte count, returns the",
@@ -1301,6 +1518,56 @@ function runtimeAsm(): Assembly {
             "\tcall __cazz_memcpy",
             "\tmov rdx, rbx",
             "\tadd rsp, 40",
+            "\tpop r12",
+            "\tpop rbx",
+            "\tret",
+        );
+    }
+
+    if (usedRuntime.has("snum2str")) {
+        lines.push(
+            "",
+            "\t; __cazz_snum_to_str: rax = signed value,",
+            "\t; returns its decimal string in rax/rdx,",
+            "\t; copied into the arena. INT64_MIN negates",
+            "\t; to itself, the exact unsigned magnitude.",
+            "__cazz_snum_to_str:",
+            "\tpush rbx",
+            "\tpush r12",
+            "\tpush r13",
+            "\tsub rsp, 40",
+            "\tlea r12, [rsp + 40]",
+            "\txor r13d, r13d\t; negative flag",
+            "\ttest rax, rax",
+            "\tjns .Lsnum2str_digits",
+            "\tneg rax",
+            "\tmov r13d, 1",
+            ".Lsnum2str_digits:",
+            "\tmov ecx, 10",
+            ".Lsnum2str_digit:",
+            "\txor edx, edx",
+            "\tdiv rcx",
+            "\tadd dl, 48\t; '0'",
+            "\tdec r12",
+            "\tmov BYTE PTR [r12], dl",
+            "\ttest rax, rax",
+            "\tjne .Lsnum2str_digit",
+            "\ttest r13d, r13d",
+            "\tje .Lsnum2str_copy",
+            "\tdec r12",
+            "\tmov BYTE PTR [r12], 45\t; '-'",
+            ".Lsnum2str_copy:",
+            "\tlea rbx, [rsp + 40]",
+            "\tsub rbx, r12\t; length",
+            "\tmov rdi, rbx",
+            "\tcall __cazz_alloc",
+            "\tmov rdi, rax",
+            "\tmov rsi, r12",
+            "\tmov rdx, rbx",
+            "\tcall __cazz_memcpy",
+            "\tmov rdx, rbx",
+            "\tadd rsp, 40",
+            "\tpop r13",
             "\tpop r12",
             "\tpop rbx",
             "\tret",
@@ -1432,6 +1699,16 @@ function printRuntimeAsm(): Assembly {
         "\tje .Lpv_array",
         "\tcmp eax, 6\t; struct",
         "\tje .Lpv_struct",
+        ...(usedRuntime.has("print_signed") ? [
+            "\tcmp eax, 9\t; sbyte",
+            "\tje .Lpv_sbyte",
+            "\tcmp eax, 11\t; slong",
+            "\tje .Lpv_slong",
+            "\tcmp eax, 10\t; snumber",
+            "\tje .Lpv_sint64",
+            "\tcmp eax, 13\t; s2long",
+            "\tje .Lpv_sint64",
+        ] : []),
         "\t; 0 byte, 2 number, 3 long, 7 addr",
         "\tmov rax, r12",
         "\tcall __cazz_print_uint",
@@ -1450,6 +1727,30 @@ function printRuntimeAsm(): Assembly {
         "\tmov edx, 1",
         "\tcall __cazz_write",
         "\tjmp .Lpv_done",
+        ...(usedRuntime.has("print_signed") ? [
+            ".Lpv_sbyte:",
+            "\tmov rax, r12",
+            "\tmovsx rax, al\t; sign-extend SByte",
+            "\tjmp .Lpv_sint",
+            ".Lpv_slong:",
+            "\tmov rax, r12",
+            "\tmovsxd rax, eax\t; sign-extend SLong",
+            "\tjmp .Lpv_sint",
+            ".Lpv_sint64:",
+            "\tmov rax, r12\t; SNumber/S2Long, already the qword",
+            ".Lpv_sint:",
+            "\ttest rax, rax",
+            "\tjns .Lpv_sint_pos",
+            "\tneg rax\t; magnitude (INT64_MIN negates to itself)",
+            "\tmov r13, rax\t; length slot is free for a scalar",
+            "\tlea rsi, [rip + __cazz_minus]",
+            "\tmov edx, 1",
+            "\tcall __cazz_write",
+            "\tmov rax, r13",
+            ".Lpv_sint_pos:",
+            "\tcall __cazz_print_uint",
+            "\tjmp .Lpv_done",
+        ] : []),
 
         // Array: bracket form unless vertical with a
         // composite element, which joins the items with
@@ -1904,6 +2205,10 @@ function progEmitAsm(token: Token): Assembly {
         "\t.ascii \"Y\"",
         "__cazz_no:",
         "\t.ascii \"N\"",
+        ...(usedRuntime.has("print_signed") ? [
+            "__cazz_minus:",
+            "\t.ascii \"-\"",
+        ] : []),
         "__cazz_arena_msg:",
         "\t.ascii \"cazzillo: arena exhausted\\n\"",
         "\t.set __cazz_arena_msg_len, . - __cazz_arena_msg",
@@ -1952,6 +2257,9 @@ function printEmitter(): X86Emitter {
             }
             const descriptor = printDescriptorFor(token.context!, valueType, target);
             usedRuntime.add("print");
+            if (printNeedsSigned(token.context!, valueType)) {
+                usedRuntime.add("print_signed");
+            }
             const lines: Assembly = [
                 `\t; __prin mode ${mode} of ${humanReadableType(valueType)} via descriptor ${descriptor}`,
                 "\tmov rsi, rax",
@@ -2473,7 +2781,8 @@ const PURE_TYPES = new Set([
     "div", "mod", "lt", "lteq", "eq", "gt", "gteq",
     "and", "or", "not", "band", "bor", "bxor", "bnot",
     "shl", "shr", "cast_byte", "cast_number", "cast_long",
-    "cast_bool", "at", "arrow", "lenght",
+    "cast_sbyte", "cast_snumber", "cast_slong", "cast_2long",
+    "cast_s2long", "cast_bool", "at", "arrow", "lenght",
 ]);
 
 function isPureExpr(token: Token): boolean {
@@ -2866,9 +3175,17 @@ function castStringEmitter(): X86Emitter {
                 return runtimeCallAsm("__cazz_bool_to_str");
             }
             if (type === "number" || type === "byte"
-                || type === "long" || type === "addr") {
+                || type === "long" || type === "addr"
+                || type === "2long") {
                 usedRuntime.add("num2str");
                 return runtimeCallAsm("__cazz_num_to_str");
+            }
+            if (isSignedType(type)) {
+                usedRuntime.add("snum2str");
+                return [
+                    ...signExtendAsm("rax", type),
+                    ...runtimeCallAsm("__cazz_snum_to_str"),
+                ];
             }
             logError(token.loc,
                 `'${token.txt}' of ${humanReadableType(type)} cannot convert to a string on x86`);
@@ -3020,6 +3337,12 @@ function promotedSelfOp(token: Token): Assembly | undefined {
         return undefined;
     }
 
+    // A stage-1 type needs operand conversion the fused
+    // form does not do; the plain path handles it.
+    if (isNewIntType(def.out)
+        || isNewIntType(getReturnTypeOfAWord(child.childs[1]))) {
+        return undefined;
+    }
     const simple = simpleRightOperand(child);
     if (simple === undefined) return undefined;
     const { lines, text } = simpleOperandAsm(simple);
@@ -3068,10 +3391,50 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
     "cast_number": {
         // Byte/Bool/Long already travel zero-extended in
         // rax; at 64-bit Number width !n is the identity.
-        emit: () => ["\t; !n is the identity at 64-bit Number width"],
+        // A narrower signed source sign-extends.
+        emit: (token) => {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            const ext = signExtendAsm("rax", from);
+            return ext.length > 0 ? ext
+                : ["\t; !n is the identity at 64-bit Number width"];
+        },
     },
     "cast_long": {
-        emit: () => ["\tmov eax, eax\t; !l truncates to Long"],
+        emit: (token) => getReturnTypeOfAWord(token.childs[0]) === "sbyte"
+            ? ["\tmovsx eax, al\t; !l sign-extends SByte to Long"]
+            : ["\tmov eax, eax\t; !l truncates to Long"],
+    },
+    "cast_sbyte": {
+        emit: () => ["\tand eax, 255\t; !sb truncates to SByte"],
+    },
+    "cast_snumber": {
+        emit: (token) => {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            const ext = signExtendAsm("rax", from);
+            return ext.length > 0 ? ext
+                : ["\t; !sn is the identity at 64-bit SNumber width"];
+        },
+    },
+    "cast_slong": {
+        emit: (token) => getReturnTypeOfAWord(token.childs[0]) === "sbyte"
+            ? ["\tmovsx eax, al\t; !sl sign-extends SByte to SLong"]
+            : ["\tmov eax, eax\t; !sl truncates to SLong"],
+    },
+    "cast_2long": {
+        emit: (token) => {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            const ext = signExtendAsm("rax", from);
+            return ext.length > 0 ? ext
+                : ["\t; !2l is the identity: the qword already holds it"];
+        },
+    },
+    "cast_s2long": {
+        emit: (token) => {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            const ext = signExtendAsm("rax", from);
+            return ext.length > 0 ? ext
+                : ["\t; !s2l is the identity: the qword already holds it"];
+        },
     },
     "cast_bool": {
         emit: () => [
@@ -3144,8 +3507,9 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
             const promoted = promotedRegs.get(def);
             if (promoted !== undefined) {
                 const mask = def.out === "byte" || def.out === "bool"
+                        || def.out === "sbyte"
                     ? [`\tand ${promoted === "rbx" ? "ebx" : promoted + "d"}, 255`]
-                    : def.out === "long"
+                    : def.out === "long" || def.out === "slong"
                         ? [`\tmov ${promoted === "rbx" ? "ebx" : promoted + "d"}, ${promoted === "rbx" ? "ebx" : promoted + "d"}`]
                         : [];
                 return [`\tinc ${promoted}\t; promoted global`, ...mask];
@@ -3173,8 +3537,9 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
             const promoted = promotedRegs.get(def);
             if (promoted !== undefined) {
                 const mask = def.out === "byte" || def.out === "bool"
+                        || def.out === "sbyte"
                     ? [`\tand ${promoted === "rbx" ? "ebx" : promoted + "d"}, 255`]
-                    : def.out === "long"
+                    : def.out === "long" || def.out === "slong"
                         ? [`\tmov ${promoted === "rbx" ? "ebx" : promoted + "d"}, ${promoted === "rbx" ? "ebx" : promoted + "d"}`]
                         : [];
                 return [`\tdec ${promoted}\t; promoted global`, ...mask];
@@ -3298,11 +3663,22 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
         emit: () => [".Lor_end_@:"],
     },
     "not": {
-        emit: () => [
-            "\ttest rax, rax",
-            "\tsete al",
-            "\tmovzx rax, al",
-        ],
+        emit: (token) => {
+            const type = getReturnTypeOfAWord(token);
+            if (isNewIntType(type)) {
+                // ! is 1 - x at the operand width.
+                return [
+                    "\tneg rax",
+                    "\tinc rax\t; ! is 1 - x",
+                    ...maskResultAsm(type),
+                ];
+            }
+            return [
+                "\ttest rax, rax",
+                "\tsete al",
+                "\tmovzx rax, al",
+            ];
+        },
     },
     "band": arithmeticEmitter("and"),
     "bor": arithmeticEmitter("or"),
@@ -3346,6 +3722,11 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
     "byte": { emit: () => [] },
     "bool": { emit: () => [] },
     "long": { emit: () => [] },
+    "sbyte": { emit: () => [] },
+    "snumber": { emit: () => [] },
+    "slong": { emit: () => [] },
+    "2long": { emit: () => [] },
+    "s2long": { emit: () => [] },
     "array_type": { emit: () => [] },
     "rom_array_type": { emit: () => [] },
     "include": {
@@ -3390,6 +3771,30 @@ export function compileLiteralX86(ast: Token, _target: Target): Assembly {
             return [
                 `\t; BYTE ${ast.txt}`,
                 `\tmov eax, ${value}`,
+            ];
+        }
+        case "sbyte": {
+            const value = Number(parseLiteralBigInt(ast.txt) & 255n);
+            return [
+                `\t; SBYTE ${ast.txt}`,
+                `\tmov eax, ${value}`,
+            ];
+        }
+        case "slong": {
+            const value = parseLiteralBigInt(ast.txt) & 0xffffffffn;
+            return [
+                `\t; SLONG ${ast.txt} !sl`,
+                `\tmov eax, 0x${value.toString(16)}`,
+            ];
+        }
+        case "snumber":
+        case "2long":
+        case "s2long": {
+            const value = parseLiteralBigInt(ast.txt)
+                & ((1n << 64n) - 1n);
+            return [
+                `\t; ${ast.out.toUpperCase()} ${ast.txt}`,
+                `\tmov rax, 0x${value.toString(16)}`,
             ];
         }
         case "bool": {

@@ -9,13 +9,13 @@
 // docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType,
+    S, adaptLiteralToByte, adaptLiteralToType, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType,
     bnotOperandType, dumpAst, exit, findSuitableSignature, getAsmSignature,
     getAsmVarName, getFunctionIndex, getReturnTypeOfAWord, getVarNamesInText, getWordDefinition,
     getWordOffsetAndLevel, humanReadableToken, humanReadableType, isArrayLikeType,
     isParameter, isRomArrayType, isTypeToken, logError, LONG_MASK, MacroCompileError,
-    maskForType, nakedDefinitionOf, numericOperandTypes, parseLiteralBigInt,
-    printModeOf, promoteNumeric, romArrayBytes, sizeOfContext, sizeOfContextWithMetadata,
+    maskForType, nakedDefinitionOf, numericOperandTypes, numericRank, parseLiteralBigInt,
+    printModeOf, promoteNumeric, isNumericValueType, isPair64Type, isSignedType, signedValue, widthForType, romArrayBytes, sizeOfContext, sizeOfContextWithMetadata,
     sizeOfValueType, tokenToString, wrapByte, wrapForType, wrapLong,
     wrapNumber,
 } from "./ast.ts";
@@ -30,7 +30,7 @@ import {
     readStringFromHeap, registerWordMetadata, sim, simGetAddressOfStaticContext,
     simGetIndexFromOffsetAndLevel, simGetValueFromOffsetAndLevel, simGetWordGlobal,
     simGetWordLocal, simGetWordPointedByTOS, simGetWordValue, simPrintValue, simSetWordGlobal,
-    simSetWordLocal, simSetWordPointedByTOS, SIM_MEMORY_INITIAL, SIM_MEMORY_MAX, stackPop,
+    simSetWordLocal, simSetWordPointedByTOS, SIM_MEMORY_INITIAL, SIM_MEMORY_MAX, stackPop, simPopTyped, simPushTyped, convertRaw,
     storeNumberOnHeap, storeStringOnHeap, stringTableHeapImage, syntheticWordMetadata,
 } from "./sim.ts";
 
@@ -282,9 +282,23 @@ function bitwiseInstruction(txt: string, priority: number): Instruction {
         ins: token => bitwiseOperandTypes(token),
         out: token => bitwiseOutType(token),
         sim: (simEnv, token) => {
-            const b = stackPop(simEnv);
-            const a = stackPop(simEnv);
-            simEnv.dataStack.push(bitwiseSimValue(token.type, a, b, getReturnTypeOfAWord(token)));
+            const [t1, t2] = bitwiseOperandTypes(token);
+            const out = getReturnTypeOfAWord(token);
+            const bRaw = simPopTyped(simEnv, t2);
+            const aRaw = simPopTyped(simEnv, t1);
+            const mask = maskForType(out);
+            let result: bigint;
+            if (token.type === "shl" || token.type === "shr") {
+                const count = signedValue(t2, bRaw);
+                const a = convertRaw(t1, out, aRaw);
+                if (count < 0n || count >= BigInt(widthForType(out))) result = 0n;
+                else if (token.type === "shl") result = a << count;
+                else result = isSignedType(out) ? signedValue(out, a) >> count : a >> count;
+            } else {
+                const a = convertRaw(t1, out, aRaw), b = convertRaw(t2, out, bRaw);
+                result = token.type === "band" ? a & b : token.type === "bor" ? a | b : a ^ b;
+            }
+            simPushTyped(simEnv, out, result & mask);
         },
     };
 }
@@ -355,8 +369,8 @@ function incDecInstruction(delta: 1 | -1): Instruction {
                 logError(child.loc, `unknown word '${child.txt}'`);
                 exit();
             }
-            if (wordDef.internalType !== "number" && wordDef.internalType !== "byte" && wordDef.internalType !== "long") {
-                logError(child.loc, `'${name}' expects a word of type 'number', 'byte' or 'long', but word '${child.txt}' has type '${humanReadableType(wordDef.internalType)}'`);
+            if (!isNumericValueType(wordDef.internalType)) {
+                logError(child.loc, `'${name}' expects an integer word, but word '${child.txt}' has type '${humanReadableType(wordDef.internalType)}'`);
                 exit();
             }
             return [wordDef.internalType];
@@ -375,7 +389,12 @@ function incDecInstruction(delta: 1 | -1): Instruction {
             }
             if (varDef.global) {
                 const addr = simEnv.vars[getAsmVarName(child)];
-                storeNumberOnHeap(simEnv, wrapForType(varDef.internalType, readNumberFromHeap(simEnv, addr) + delta), addr);
+                if (isPair64Type(varDef.internalType)) {
+                    const raw = (BigInt(readNumberFromHeap(simEnv, addr + 8) >>> 0) << 32n) | BigInt(readNumberFromHeap(simEnv, addr) >>> 0);
+                    const v = (raw + BigInt(delta)) & ((1n << 64n) - 1n);
+                    storeNumberOnHeap(simEnv, Number(v & 0xffffffffn), addr);
+                    storeNumberOnHeap(simEnv, Number(v >> 32n), addr + 8);
+                } else storeNumberOnHeap(simEnv, wrapForType(varDef.internalType, readNumberFromHeap(simEnv, addr) + delta), addr);
             } else {
                 // LOCAL CONTEXT
                 // const offset = getWordOffset(token.context, varName, "sim");
@@ -383,10 +402,96 @@ function incDecInstruction(delta: 1 | -1): Instruction {
 
                 const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
                 const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
-                simEnv.ctxStack[addressInStack] = wrapForType(varDef.internalType, simEnv.ctxStack[addressInStack] + delta);
+                if (isPair64Type(varDef.internalType)) {
+                    const raw = (BigInt(simEnv.ctxStack[addressInStack - 1] >>> 0) << 32n) | BigInt(simEnv.ctxStack[addressInStack] >>> 0);
+                    const v = (raw + BigInt(delta)) & ((1n << 64n) - 1n);
+                    simEnv.ctxStack[addressInStack] = Number(v & 0xffffffffn);
+                    simEnv.ctxStack[addressInStack - 1] = Number(v >> 32n);
+                } else simEnv.ctxStack[addressInStack] = wrapForType(varDef.internalType, simEnv.ctxStack[addressInStack] + delta);
             }
         },
     };
+}
+
+
+// Generic integer arithmetic sim (stage 1): operands pop
+// typed (2Long pair = two cells), convert to result type
+// with sign/zero extension, BigInt exact, wrap at width.
+// Division truncated, remainder dividend sign, div-by-zero
+// quotient all-ones / remainder dividend (RISC-V style).
+function arithSim(simEnv: any, token: Token, op: string) {
+    const [t1, t2] = numericOperandTypes(token, op === "+" || op === "-");
+    const out = getReturnTypeOfAWord(token);
+    const bRaw = simPopTyped(simEnv, t2);
+    const aRaw = simPopTyped(simEnv, t1);
+    const a = signedValue(out, convertRaw(t1, out, aRaw));
+    const b = signedValue(out, convertRaw(t2, out, bRaw));
+    let r: bigint;
+    switch (op) {
+        case "+": r = a + b; break;
+        case "-": r = a - b; break;
+        case "*": r = a * b; break;
+        case "/": r = b === 0n ? -1n : a / b; break;
+        default: r = b === 0n ? a : a % b;
+    }
+    simPushTyped(simEnv, out, r & maskForType(out));
+}
+function compareSim(simEnv: any, token: Token, op: string) {
+    const [t1, t2] = numericOperandTypes(token);
+    const promoted = promoteNumeric(t1, t2);
+    const bRaw = simPopTyped(simEnv, t2);
+    const aRaw = simPopTyped(simEnv, t1);
+    const a = signedValue(promoted, convertRaw(t1, promoted, aRaw));
+    const b = signedValue(promoted, convertRaw(t2, promoted, bRaw));
+    const r = op === "<" ? a < b : op === "<=" ? a <= b : op === "=" ? a === b : op === ">" ? a > b : a >= b;
+    simEnv.dataStack.push(r ? 1 : 0);
+}
+function castInstruction(txt: string, outType: ValueType): Instruction {
+    return {
+        txt, expectedArity: 1, expectedArityOut: 1, grabFromStack: false,
+        position: "postfix", priority: 100, userFunction: false,
+        ins: token => {
+            assertChildNumber(token, 1);
+            const child = token.childs[0];
+            const type = getReturnTypeOfAWord(child);
+            if (!(isNumericValueType(type) || type === "bool")) {
+                logError(child.loc, `expected an integer or Boolean, but '${child.txt}' is ${humanReadableType(type)}`);
+                exit();
+            }
+            if (child.type === "literal" && /^-?\d+$/.test(child.txt)) {
+                const v = parseLiteralBigInt(child.txt);
+                const w = BigInt(widthForType(outType));
+                // Signed cast literal: signed range.
+                // Unsigned cast literal keeps historical
+                // modulo/truncation (300 !< is 44).
+                const lo = isSignedType(outType) ? -(1n << (w - 1n)) : -((1n << 64n) - 1n);
+                const hi = isSignedType(outType) ? (1n << (w - 1n)) - 1n : (1n << 64n) - 1n;
+                if (v < lo || v > hi) {
+                    logError(child.loc, `the literal ${child.txt} does not fit in ${humanReadableType(outType)} (${lo}..${hi})`);
+                    exit();
+                }
+            }
+            return [type];
+        },
+        out: () => outType,
+        sim: (simEnv, token) => {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            const child = token.childs[0];
+            const raw = child.type === "literal" && /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(child.txt)
+                ? (simPopTyped(simEnv, from), parseLiteralBigInt(child.txt) & maskForType(outType))
+                : from === "bool" ? BigInt(stackPop(simEnv) !== 0 ? 1 : 0) : simPopTyped(simEnv, from);
+            if (child.type === "literal" && /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(child.txt)) {
+                simPushTyped(simEnv, outType, raw);
+                return;
+            }
+            simPushTyped(simEnv, outType, convertRaw(from === "bool" ? "byte" : from, outType, raw));
+        },
+    };
+}
+function typeInstruction(txt: string, outType: ValueType): Instruction {
+    return { txt, expectedArity: 0, expectedArityOut: 1, grabFromStack: true,
+        position: "prefix", priority: 100, userFunction: false,
+        ins: () => [], out: () => outType, sim: () => {} };
 }
 
 export function createVocabulary(): Vocabulary {
@@ -453,10 +558,7 @@ export function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: token => numericOperandTypes(token, true),
             out: token => promoteNumeric(...numericOperandTypes(token, true)),
-            sim: (simEnv, token) => {
-                const result = stackPop(simEnv) + stackPop(simEnv);
-                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), result));
-            },
+            sim: (simEnv, token) => arithSim(simEnv, token, "+"),
         },
         "minus": {
             txt: "-",
@@ -474,10 +576,7 @@ export function createVocabulary(): Vocabulary {
                 // Long operand widens the other and yields Long.
                 return promoteNumeric(...numericOperandTypes(token, true));
             },
-            sim: (simEnv, token) => {
-                const result = - stackPop(simEnv) + stackPop(simEnv);
-                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), result));
-            },
+            sim: (simEnv, token) => arithSim(simEnv, token, "-"),
         },
         "mult": {
             txt: "*",
@@ -492,16 +591,12 @@ export function createVocabulary(): Vocabulary {
                 // Byte * Byte is Number; a Long operand
                 // widens the other and yields Long.
                 const [type1, type2] = numericOperandTypes(token);
-                return type1 === "long" || type2 === "long" ? "long" : "number";
+                const promoted = promoteNumeric(type1, type2);
+                if (promoted === "byte") return "number";
+                if (promoted === "sbyte") return "snumber";
+                return promoted;
             },
-            sim: (simEnv, token) => {
-                // BigInt product: exact at width 16 and 32,
-                // and at width 64 it does not add rounding
-                // beyond what the double operands carry.
-                const a = BigInt(Math.trunc(stackPop(simEnv)));
-                const b = BigInt(Math.trunc(stackPop(simEnv)));
-                simEnv.dataStack.push(Number((a * b) & maskForType(getReturnTypeOfAWord(token))));
-            },
+            sim: (simEnv, token) => arithSim(simEnv, token, "*"),
         },
         "div": {
             txt: "/",
@@ -517,21 +612,17 @@ export function createVocabulary(): Vocabulary {
                 // never exceed it. No promotion to number. A
                 // Long operand on either side yields Long.
                 const [type1, type2] = numericOperandTypes(token);
-                if (type1 === "long" || type2 === "long") return "long";
-                return type1 === "byte" ? "byte" : "number";
+                // Historical rule, generalized: a Byte/SByte
+                // dividend stays Byte/SByte even against a
+                // Number divisor (quotient/remainder cannot
+                // exceed it, div-by-zero is all-ones at byte
+                // width); Long/2Long on either side promotes.
+                if (numericRank(type1) >= 3 || numericRank(type2) >= 3)
+                    return promoteNumeric(type1, type2);
+                if (type1 === "byte" || type1 === "sbyte") return type1;
+                return promoteNumeric(type1, type2);
             },
-            sim: (simEnv, token) => {
-                const divisor = BigInt(Math.trunc(stackPop(simEnv)));
-                const dividend = BigInt(Math.trunc(stackPop(simEnv)));
-                // Division by zero is defined: quotient all
-                // ones at the result width (255 byte, 65535
-                // number on the C64, 4294967295 Long).
-                const mask = maskForType(getReturnTypeOfAWord(token));
-                const dividendMasked = dividend & (getReturnTypeOfAWord(token) === "long" ? LONG_MASK : maskForType(numericOperandTypes(token)[0]));
-                const divisorMasked = getReturnTypeOfAWord(token) === "long" ? divisor & LONG_MASK : divisor;
-                const quotient = divisorMasked === 0n ? mask : dividendMasked / divisorMasked;
-                simEnv.dataStack.push(Number(quotient & mask));
-            },
+            sim: (simEnv, token) => arithSim(simEnv, token, "/"),
         },
         "mod": {
             txt: "%",
@@ -547,19 +638,17 @@ export function createVocabulary(): Vocabulary {
                 // never exceed it. No promotion to number. A
                 // Long operand on either side yields Long.
                 const [type1, type2] = numericOperandTypes(token);
-                if (type1 === "long" || type2 === "long") return "long";
-                return type1 === "byte" ? "byte" : "number";
+                // Historical rule, generalized: a Byte/SByte
+                // dividend stays Byte/SByte even against a
+                // Number divisor (quotient/remainder cannot
+                // exceed it, div-by-zero is all-ones at byte
+                // width); Long/2Long on either side promotes.
+                if (numericRank(type1) >= 3 || numericRank(type2) >= 3)
+                    return promoteNumeric(type1, type2);
+                if (type1 === "byte" || type1 === "sbyte") return type1;
+                return promoteNumeric(type1, type2);
             },
-            sim: (simEnv, token) => {
-                const rawDivisor = BigInt(Math.trunc(stackPop(simEnv)));
-                const rawDividend = BigInt(Math.trunc(stackPop(simEnv)));
-                const divisor = getReturnTypeOfAWord(token) === "long" ? rawDivisor & LONG_MASK : rawDivisor;
-                const dividend = rawDividend & (getReturnTypeOfAWord(token) === "long" ? LONG_MASK : maskForType(numericOperandTypes(token)[0]));
-                // Modulo by zero is defined: remainder is the
-                // dividend, like the C64 routine.
-                const remainder = divisor === 0n ? dividend : dividend % divisor;
-                simEnv.dataStack.push(Number(remainder & maskForType(getReturnTypeOfAWord(token))));
-            },
+            sim: (simEnv, token) => arithSim(simEnv, token, "%"),
         },
         "not": {
             txt: "!",
@@ -572,13 +661,13 @@ export function createVocabulary(): Vocabulary {
             ins: token => {
                 console.assert(token.childs.length === 1, "The childs of a not operand should be 1, compiler error");
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (valueType === "byte" || valueType === "number" || valueType === "bool" || valueType === "long") return [valueType];
+                if (isNumericValueType(valueType) || valueType === "bool") return [valueType];
                 return ["number"];
             },
             out: token => {
                 console.assert(token.childs.length === 1, "The childs of a not operand should be 1, compiler error");
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (valueType === "byte" || valueType === "number" || valueType === "bool" || valueType === "long") return valueType;
+                if (isNumericValueType(valueType) || valueType === "bool") return valueType;
                 return "number";
             },
             sim: (simEnv, token) => {
@@ -586,7 +675,8 @@ export function createVocabulary(): Vocabulary {
                 // bitwise NOT: bool flips, byte wraps modulo
                 // 256, number wraps modulo 2^w, Long modulo
                 // 2^32.
-                simEnv.dataStack.push(wrapForType(getReturnTypeOfAWord(token), 1 - stackPop(simEnv)));
+                const t = getReturnTypeOfAWord(token);
+                simPushTyped(simEnv, t, (1n - signedValue(t, simPopTyped(simEnv, t))) & maskForType(t));
             },
         },
         "band": bitwiseInstruction("band", 75),
@@ -607,8 +697,8 @@ export function createVocabulary(): Vocabulary {
             sim: (simEnv, token) => {
                 const outType = getReturnTypeOfAWord(token);
                 const mask = maskForType(outType);
-                const value = BigInt(Math.trunc(stackPop(simEnv))) & mask;
-                simEnv.dataStack.push(Number((~value) & mask));
+                const value = simPopTyped(simEnv, outType) & mask;
+                simPushTyped(simEnv, outType, (~value) & mask);
             },
         },
         "lt": {
@@ -621,12 +711,7 @@ export function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: token => numericOperandTypes(token),
             out: () => "bool",
-            sim: (simEnv, token) => {
-                const bRaw = stackPop(simEnv);
-                const aRaw = stackPop(simEnv);
-                const [a, b] = comparisonSimOperands(token, aRaw, bRaw);
-                simEnv.dataStack.push(a < b ? 1 : 0);
-            },
+            sim: (simEnv, token) => compareSim(simEnv, token, "<"),
         },
         "lteq": {
             txt: "__lteq",
@@ -638,12 +723,7 @@ export function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: token => numericOperandTypes(token),
             out: () => "bool",
-            sim: (simEnv, token) => {
-                const bRaw = stackPop(simEnv);
-                const aRaw = stackPop(simEnv);
-                const [a, b] = comparisonSimOperands(token, aRaw, bRaw);
-                simEnv.dataStack.push(a <= b ? 1 : 0);
-            },
+            sim: (simEnv, token) => compareSim(simEnv, token, "<="),
         },
         "eq": {
             txt: "__eq",
@@ -655,10 +735,7 @@ export function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: token => numericOperandTypes(token),
             out: () => "bool",
-            sim: (simEnv, token) => {
-                const [a, b] = comparisonSimOperands(token, stackPop(simEnv), stackPop(simEnv));
-                simEnv.dataStack.push(a === b ? 1 : 0);
-            },
+            sim: (simEnv, token) => compareSim(simEnv, token, "="),
         },
         "gt": {
             txt: "__gt",
@@ -670,12 +747,7 @@ export function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: token => numericOperandTypes(token),
             out: () => "bool",
-            sim: (simEnv, token) => {
-                const bRaw = stackPop(simEnv);
-                const aRaw = stackPop(simEnv);
-                const [a, b] = comparisonSimOperands(token, aRaw, bRaw);
-                simEnv.dataStack.push(a > b ? 1 : 0);
-            },
+            sim: (simEnv, token) => compareSim(simEnv, token, ">"),
         },
         "gteq": {
             txt: "__gteq",
@@ -687,12 +759,7 @@ export function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: token => numericOperandTypes(token),
             out: () => "bool",
-            sim: (simEnv, token) => {
-                const bRaw = stackPop(simEnv);
-                const aRaw = stackPop(simEnv);
-                const [a, b] = comparisonSimOperands(token, aRaw, bRaw);
-                simEnv.dataStack.push(a >= b ? 1 : 0);
-            },
+            sim: (simEnv, token) => compareSim(simEnv, token, ">="),
         },
         "and": {
             txt: "__and",
@@ -1178,7 +1245,7 @@ export function createVocabulary(): Vocabulary {
                 // never assigned to a variable declared in
                 // advance is fine: the trap never returns.
                 const varDef = getValueDefinition(token);
-                if (varDef.out === "byte") adaptLiteralToByte(child, `the assignment to byte variable '${token.txt}'`);
+                if (isNumericValueType(varDef.out)) adaptLiteralToType(child, varDef.out, `the assignment to ${humanReadableType(varDef.out)} variable '${token.txt}'`);
                 return [varDef.out];
             },
             out: () => "void",
@@ -1570,50 +1637,8 @@ export function createVocabulary(): Vocabulary {
                 simEnv.dataStack.push(simEnv.memory[addr]);
             },
         },
-        "cast_byte": {
-            txt: "!<",
-            expectedArity: 1,
-            expectedArityOut: 1,
-            grabFromStack: false,
-            position: "postfix",
-            priority: 100,
-            userFunction: false,
-            ins: token => {
-                assertChildNumber(token, 1);
-                const type = getReturnTypeOfAWord(token.childs[0]);
-                if (!(type === "number" || type === "byte" || type === "bool" || type === "long")) {
-                    logError(token.childs[0].loc, `expected Number, Byte, Long or Boolean, but '${token.childs[0].txt}' is ${humanReadableType(type)}`);
-                    exit();
-                }
-                return [type];
-            },
-            out: () => "byte",
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push(wrapByte(stackPop(simEnv)));
-            },
-        },
-        "cast_number": {
-            txt: "!n",
-            expectedArity: 1,
-            expectedArityOut: 1,
-            grabFromStack: false,
-            position: "postfix",
-            priority: 100,
-            userFunction: false,
-            ins: token => {
-                assertChildNumber(token, 1);
-                const type = getReturnTypeOfAWord(token.childs[0]);
-                if (!(type === "number" || type === "byte" || type === "bool" || type === "long")) {
-                    logError(token.childs[0].loc, `expected Number, Byte, Long or Boolean, but '${token.childs[0].txt}' is ${humanReadableType(type)}`);
-                    exit();
-                }
-                return [type];
-            },
-            out: () => "number",
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push(wrapNumber(stackPop(simEnv)));
-            }
-        },
+        "cast_byte": castInstruction("!<", "byte"),
+        "cast_number": castInstruction("!n", "number"),
         "cast_string": {
             txt: "!str",
             expectedArity: 1,
@@ -1640,15 +1665,15 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
 
-                const value = stackPop(simEnv);
-                if (valueType === "addr" || valueType === "number" || valueType === "byte" || valueType === "long") {
-                    const str = String(value);
+                const value = isNumericValueType(valueType) ? simPopTyped(simEnv, valueType) : BigInt(stackPop(simEnv));
+                if (valueType === "addr" || isNumericValueType(valueType)) {
+                    const str = String(isNumericValueType(valueType) ? signedValue(valueType, value) : value);
                     simEnv.dataStack.push(str.length);
                     const addr = storeStringOnHeap(simEnv, str);
                     registerWordMetadata(simEnv, addr, str.length, syntheticWordMetadata(simEnv, token));
                     simEnv.dataStack.push(addr);
                 } else {
-                    simEnv.dataStack.push(value === 1 ? "Y".charCodeAt(0) : "N".charCodeAt(0));
+                    simEnv.dataStack.push(value === 1n ? "Y".charCodeAt(0) : "N".charCodeAt(0));
                 }
             }
         },
@@ -1693,15 +1718,15 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
 
-                const value = stackPop(simEnv);
-                if (valueType === "addr" || valueType === "number" || valueType === "byte" || valueType === "long") {
-                    const str = String(value);
+                const value = isNumericValueType(valueType) ? simPopTyped(simEnv, valueType) : BigInt(stackPop(simEnv));
+                if (valueType === "addr" || isNumericValueType(valueType)) {
+                    const str = String(isNumericValueType(valueType) ? signedValue(valueType, value) : value);
                     simEnv.dataStack.push(str.length);
                     const addr = storeStringOnHeap(simEnv, str);
                     registerWordMetadata(simEnv, addr, str.length, syntheticWordMetadata(simEnv, token));
                     simEnv.dataStack.push(addr);
                 } else {
-                    simEnv.dataStack.push(value === 1 ? "Y".charCodeAt(0) : "N".charCodeAt(0));
+                    simEnv.dataStack.push(value === 1n ? "Y".charCodeAt(0) : "N".charCodeAt(0));
                 }
             }
         },
@@ -1716,48 +1741,24 @@ export function createVocabulary(): Vocabulary {
             ins: token => {
                 assertChildNumber(token, 1);
                 const type = getReturnTypeOfAWord(token.childs[0]);
-                if (!(type === "number" || type === "byte" || type === "bool" || type === "long")) {
-                    logError(token.childs[0].loc, `expected Number, Byte, Long or Boolean, but '${token.childs[0].txt}' is ${humanReadableType(type)}`);
+                if (!(isNumericValueType(type) || type === "bool")) {
+                    logError(token.childs[0].loc, `expected an integer or Boolean, but '${token.childs[0].txt}' is ${humanReadableType(type)}`);
                     exit();
                 }
                 return [type];
             },
             out: () => "bool",
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push(stackPop(simEnv) !== 0 ? 1 : 0);
+            sim: (simEnv, token) => {
+                const t = getReturnTypeOfAWord(token.childs[0]);
+                simEnv.dataStack.push((t === "bool" ? stackPop(simEnv) : Number(simPopTyped(simEnv, t) !== 0n)) !== 0 ? 1 : 0);
             },
         },
-        "cast_long": {
-            txt: "!l",
-            expectedArity: 1,
-            expectedArityOut: 1,
-            grabFromStack: false,
-            position: "postfix",
-            priority: 100,
-            userFunction: false,
-            ins: token => {
-                assertChildNumber(token, 1);
-                const child = token.childs[0];
-                const type = getReturnTypeOfAWord(child);
-                if (!(type === "number" || type === "byte" || type === "bool" || type === "long")) {
-                    logError(child.loc, `expected Number, Byte, Long or Boolean, but '${child.txt}' is ${humanReadableType(type)}`);
-                    exit();
-                }
-                if (child.type === "literal" && /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(child.txt)) {
-                    const magnitude = parseLiteralBigInt(child.txt);
-                    const abs = magnitude < 0n ? -magnitude : magnitude;
-                    if (abs > LONG_MASK) {
-                        logError(child.loc, `the literal ${child.txt} does not fit in a 32-bit unsigned Long (0..4294967295)`);
-                        exit();
-                    }
-                }
-                return [type];
-            },
-            out: () => "long",
-            sim: (simEnv, _token) => {
-                simEnv.dataStack.push(wrapLong(stackPop(simEnv)));
-            },
-        },
+        "cast_long": castInstruction("!l", "long"),
+        "cast_sbyte": castInstruction("!sb", "sbyte"),
+        "cast_snumber": castInstruction("!sn", "snumber"),
+        "cast_slong": castInstruction("!sl", "slong"),
+        "cast_2long": castInstruction("!2l", "2long"),
+        "cast_s2long": castInstruction("!s2l", "s2long"),
         "number": {
             txt: "Number",
             expectedArity: 0,
@@ -1847,6 +1848,11 @@ export function createVocabulary(): Vocabulary {
             out: () => "long",
             sim: () => { }
         },
+        "sbyte": typeInstruction("SByte", "sbyte"),
+        "snumber": typeInstruction("SNumber", "snumber"),
+        "slong": typeInstruction("SLong", "slong"),
+        "2long": typeInstruction("2Long", "2long"),
+        "s2long": typeInstruction("S2Long", "s2long"),
         "addr": {
             txt: "!addr",
             expectedArity: 1,
@@ -2199,7 +2205,7 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
 
-                if (type.internalType === "byte") adaptLiteralToByte(token.childs[2], `the assignment to byte field '${componentName}'`);
+                if (isNumericValueType(type.internalType)) adaptLiteralToType(token.childs[2], type.internalType, `the assignment to field '${componentName}'`);
                 return [["usertype", structName], ["word", "any"], type.internalType];
             },
             out: () => {
@@ -2633,11 +2639,11 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
                 const indexType = getReturnTypeOfAWord(token.childs[1]);
-                if (indexType === "long") {
-                    logError(token.childs[1].loc, `'change' index must be Byte or Number, not Long`);
+                if (indexType !== "byte" && indexType !== "number" && indexType !== "sbyte" && indexType !== "snumber") {
+                    logError(token.childs[1].loc, `'change' index must be Byte, SByte, Number or SNumber, not ${humanReadableType(indexType)}`);
                     exit();
                 }
-                return [arrayType, indexType === "byte" ? "byte" : "number", arrayType[1]]
+                return [arrayType, indexType, arrayType[1]]
             },
             out: () => "void",
             simPreludeChild: (simEnv, token, n) => {
@@ -2695,11 +2701,11 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
                 const indexType = getReturnTypeOfAWord(token.childs[1]);
-                if (indexType === "long") {
-                    logError(token.childs[1].loc, `'at' index must be Byte or Number, not Long`);
+                if (indexType !== "byte" && indexType !== "number" && indexType !== "sbyte" && indexType !== "snumber") {
+                    logError(token.childs[1].loc, `'at' index must be Byte, SByte, Number or SNumber, not ${humanReadableType(indexType)}`);
                     exit();
                 }
-                return [childType, indexType === "byte" ? "byte" : "number"]
+                return [childType, indexType]
             },
             out: token => {
                 assertChildNumber(token, 2);
@@ -3132,13 +3138,15 @@ function getReturnValueByRefBlock(block: Token): ValueType {
     // A literal on one return path adapts to byte when another
     // return path of the same function already returns a byte:
     // the byte type is declared there, not by the literal.
-    if (returns.some(token => getReturnTypeOfAWord(token) === "byte")) {
+    const declaredReturn = returns.map(token => getReturnTypeOfAWord(token))
+        .find(type => isNumericValueType(type) && type !== "number");
+    if (declaredReturn !== undefined) {
         for (const token of returns) {
             const literal = token.type === "return" ? token.childs[0] : token;
-            if (literal && adaptLiteralToByte(literal, "a function returning byte on another path")) {
+            if (literal && adaptLiteralToType(literal, declaredReturn, "a function returning that type on another path")) {
                 if (token.type === "return") {
-                    token.out = "byte";
-                    token.ins = ["byte"];
+                    token.out = declaredReturn;
+                    token.ins = [declaredReturn];
                 }
             }
         }

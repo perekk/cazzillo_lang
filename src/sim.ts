@@ -13,7 +13,7 @@ import {
     getVarNamesInText, getWordDefinition, getWordOffsetAndLevel, humanReadableToken,
     humanReadableType, isABlock, isArrayLikeType, logError, maskForType, numericOperandTypes,
     printIsComposite, sizeOfContextWithMetadata, sizeOfValueType, tokenToString, typeToStrType,
-    verboseLogging, widthForType, wrapForType, wrapLong,
+    verboseLogging, widthForType, wrapForType, wrapLong, isPair64Type, isSignedType, signedValue, 
 } from "./ast.ts";
 import type {
     Context, ForeachInfo, Location, MacroExpansionWord, SimEnvironment, Token, TokenType,
@@ -110,6 +110,9 @@ export function simSetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueTyp
         case "number":
         case "byte":
         case "long":
+        case "sbyte":
+        case "snumber":
+        case "slong":
         case "addr":
         case "bool": {
             const value = wrapForType(varType, stackPop(simEnv));
@@ -117,6 +120,13 @@ export function simSetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueTyp
             storeNumberOnHeap(simEnv, value, address);
         } break;
 
+        case "2long":
+        case "s2long": {
+            const lo = stackPop(simEnv); const hi = stackPop(simEnv);
+            const address = stackPop(simEnv) + offset;
+            storeNumberOnHeap(simEnv, lo, address);
+            storeNumberOnHeap(simEnv, hi, address + 8);
+        } break;
         case "string":
             const value = stackPop(simEnv);
             const lenght = stackPop(simEnv);
@@ -155,9 +165,18 @@ export function simGetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueTyp
         case "bool":
         case "byte":
         case "long":
+        case "sbyte":
+        case "snumber":
+        case "slong":
         case "addr": {
             const address = stackPop(simEnv) + offset;
             simEnv.dataStack.push(wrapForType(varType, readNumberFromHeap(simEnv, address)));
+        } break;
+        case "2long":
+        case "s2long": {
+            const address = stackPop(simEnv) + offset;
+            simEnv.dataStack.push(readNumberFromHeap(simEnv, address + 8));
+            simEnv.dataStack.push(readNumberFromHeap(simEnv, address));
         } break;
         case "string": {
             const address = stackPop(simEnv) + offset;
@@ -189,9 +208,24 @@ export function simSetWordGlobal(simEnv: SimEnvironment, varType: ValueType, var
         case "number":
         case "byte":
         case "long":
+        case "sbyte":
+        case "snumber":
+        case "slong":
         case "bool":
         case "addr": {
             simEnv.vars[varName] = storeNumberOnHeap(simEnv, wrapForType(varType, stackPop(simEnv)), simEnv.vars[varName]);
+            return;
+        }
+        case "2long":
+        case "s2long": {
+            const lo = stackPop(simEnv); const hi = stackPop(simEnv);
+            if (simEnv.vars[varName] === undefined) {
+                simEnv.vars[varName] = storeNumberOnHeap(simEnv, lo, undefined);
+                storeNumberOnHeap(simEnv, hi, undefined);
+            } else {
+                storeNumberOnHeap(simEnv, lo, simEnv.vars[varName]);
+                storeNumberOnHeap(simEnv, hi, simEnv.vars[varName] + 8);
+            }
             return;
         }
         case "string": {
@@ -238,10 +272,20 @@ export function simSetWordLocal(simEnv: SimEnvironment, varType: ValueType, inde
         case "bool":
         case "byte":
         case "long":
+        case "sbyte":
+        case "snumber":
+        case "slong":
         case "addr":
             const valueToStore = wrapForType(varType, stackPop(simEnv));
             simEnv.ctxStack[indexInStack] = valueToStore;
             return;
+        case "2long":
+        case "s2long": {
+            const lo = stackPop(simEnv); const hi = stackPop(simEnv);
+            simEnv.ctxStack[indexInStack] = lo;
+            simEnv.ctxStack[indexInStack - 1] = hi;
+            return;
+        }
         case "string":
             const address = stackPop(simEnv);
             const lenght = stackPop(simEnv);
@@ -279,6 +323,9 @@ export function simGetWordGlobal(simEnv: SimEnvironment, token: Token, varType: 
         case "bool":
         case "byte":
         case "long":
+        case "sbyte":
+        case "snumber":
+        case "slong":
         case "addr": {
             const addr = simEnv.vars[varName];
             if (addr === undefined) {
@@ -288,6 +335,13 @@ export function simGetWordGlobal(simEnv: SimEnvironment, token: Token, varType: 
             simEnv.dataStack.push(readNumberFromHeap(simEnv, addr));
         } break;
 
+        case "2long":
+        case "s2long": {
+            const addr = simEnv.vars[varName];
+            if (addr === undefined) { logError(token.loc, `'${token.txt}' vars is undefined`); exit(); }
+            simEnv.dataStack.push(readNumberFromHeap(simEnv, addr + 8));
+            simEnv.dataStack.push(readNumberFromHeap(simEnv, addr));
+        } break;
         case "string": {
             const addr = simEnv.vars[varName];
             if (addr === undefined) {
@@ -337,6 +391,9 @@ export function simGetWordLocal(simEnv: SimEnvironment, token: Token, varType: V
         case "bool":
         case "byte":
         case "long":
+        case "sbyte":
+        case "snumber":
+        case "slong":
         case "addr":
             const valueToPush = simEnv.ctxStack.at(indexInStack);
             if (valueToPush === undefined) {
@@ -345,6 +402,15 @@ export function simGetWordLocal(simEnv: SimEnvironment, token: Token, varType: V
             }
             simEnv.dataStack.push(valueToPush);
             return;
+        case "2long":
+        case "s2long": {
+            const lo = simEnv.ctxStack.at(indexInStack);
+            const hi = simEnv.ctxStack.at(indexInStack - 1);
+            if (lo === undefined || hi === undefined) { logError(token.loc, `'${token.txt}' value undefined`); exit(); }
+            simEnv.dataStack.push(hi);
+            simEnv.dataStack.push(lo);
+            return;
+        }
         case "string":
             const address = simEnv.ctxStack.at(indexInStack);
             if (address === undefined) {
@@ -459,6 +525,17 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
         }
     }
 
+    if (isPair64Type(varType)) {
+        const lo = varDef.global ? readNumberFromHeap(simEnv, simEnv.vars[varName])
+            : simEnv.ctxStack.at(simGetIndexFromOffsetAndLevel(simEnv, token.context!, getWordOffsetAndLevel(token, varName, "sim").offset, getWordOffsetAndLevel(token, varName, "sim").levelToSkip));
+        const hi = varDef.global ? readNumberFromHeap(simEnv, simEnv.vars[varName] + 8)
+            : simEnv.ctxStack.at(simGetIndexFromOffsetAndLevel(simEnv, token.context!, getWordOffsetAndLevel(token, varName, "sim").offset, getWordOffsetAndLevel(token, varName, "sim").levelToSkip) - 1);
+        const raw = (BigInt((hi ?? 0) >>> 0) << 32n) | BigInt((lo ?? 0) >>> 0);
+        return plain(String(signedValue(varType, raw)) + (varType === "s2long" ? " !s2l" : " !2l"));
+    }
+    if (varType === "slong") return plain(String(signedValue(varType, BigInt(scalar ?? 0))) + " !sl");
+    if (varType === "sbyte") return plain(String(signedValue(varType, BigInt(scalar ?? 0))) + " !sb");
+    if (varType === "snumber") return plain(String(signedValue(varType, BigInt(scalar ?? 0))) + " !sn");
     if (varType === "long") {
         // A Long interpolates as its !l form, so the
         // expansion re-tokenizes to a Long literal even
@@ -709,7 +786,7 @@ export function materializeTemplateToken(simEnv: SimEnvironment, token: Token, c
 // print raw, Bool as Y/N, exactly as the scalar print
 // always did.
 type PrintRep =
-    | { kind: "scalar", value: number }
+    | { kind: "scalar", value: bigint }
     | { kind: "pair", addr: number, len: number }
     | { kind: "record", addr: number };
 
@@ -722,7 +799,7 @@ function simPrintRepFromStack(simEnv: SimEnvironment, type: ValueType): PrintRep
     if (type instanceof Array && type[0] === "usertype") {
         return { kind: "record", addr: stackPop(simEnv) };
     }
-    return { kind: "scalar", value: stackPop(simEnv) };
+    return { kind: "scalar", value: simPopTyped(simEnv, type) };
 }
 
 function simPrintRepFromSlot(simEnv: SimEnvironment, type: ValueType, slot: number): PrintRep {
@@ -736,7 +813,10 @@ function simPrintRepFromSlot(simEnv: SimEnvironment, type: ValueType, slot: numb
     if (type instanceof Array && type[0] === "usertype") {
         return { kind: "record", addr: readNumberFromHeap(simEnv, slot) };
     }
-    return { kind: "scalar", value: readNumberFromHeap(simEnv, slot) };
+    if (isPair64Type(type)) {
+        return { kind: "scalar", value: (BigInt(readNumberFromHeap(simEnv, slot + 8) >>> 0) << 32n) | BigInt(readNumberFromHeap(simEnv, slot) >>> 0) };
+    }
+    return { kind: "scalar", value: BigInt(Math.trunc(readNumberFromHeap(simEnv, slot))) & maskForType(type) };
 }
 
 function simFormatPrintValue(
@@ -746,7 +826,7 @@ function simFormatPrintValue(
     const labels = mode === 0 || mode === 2;
     const vertical = mode >= 2;
     const pad = "  ".repeat(indent);
-    if (type === "bool") return rep.kind === "scalar" && rep.value !== 0 ? "Y" : "N";
+    if (type === "bool") return rep.kind === "scalar" && rep.value !== 0n ? "Y" : "N";
     if (type === "string" || (type instanceof Array && type[0] === "word")) {
         return rep.kind === "pair" ? readStringFromHeap(simEnv, rep.addr, rep.len) : "";
     }
@@ -794,7 +874,7 @@ function simFormatPrintValue(
             return labels ? `${pad}${f.name}:\n${f.text}` : f.text;
         }).join("\n");
     }
-    return rep.kind === "scalar" ? String(rep.value) : "";
+    return rep.kind === "scalar" ? String(signedValue(type, rep.value)) : "";
 }
 
 export function simPrintValue(simEnv: SimEnvironment, token: Token, type: ValueType, mode: number) {
@@ -900,7 +980,8 @@ export function bitwiseSimValue(type: TokenType, a: number, b: number, outType: 
         case "bor": result = x | (y & mask); break;
         case "bxor": result = x ^ (y & mask); break;
         case "shl": result = y >= BigInt(width) ? 0n : x << y; break;
-        case "shr": result = y >= BigInt(width) ? 0n : x >> y; break;
+        case "shr": result = y >= BigInt(width) ? 0n
+            : isSignedType(outType) ? (signedValue(outType, x) >> y) : x >> y; break;
         default: result = 0n;
     }
     return Number(result & mask);
@@ -1053,6 +1134,32 @@ export function stackPop(simEnv: SimEnvironment): number {
     return ret;
 }
 
+// 2Long/S2Long travel as two 32-bit cells [hi below, lo TOS],
+// exact in JS numbers; BigInt only transiently in operations.
+export function simPush64(simEnv: SimEnvironment, value: bigint) {
+    const v = value & ((1n << 64n) - 1n);
+    simEnv.dataStack.push(Number(v >> 32n));
+    simEnv.dataStack.push(Number(v & 0xffffffffn));
+}
+export function simPop64(simEnv: SimEnvironment): bigint {
+    const lo = BigInt(stackPop(simEnv) >>> 0);
+    const hi = BigInt(stackPop(simEnv) >>> 0);
+    return (hi << 32n) | lo;
+}
+export function simPushTyped(simEnv: SimEnvironment, type: ValueType, value: bigint) {
+    if (isPair64Type(type)) { simPush64(simEnv, value); return; }
+    simEnv.dataStack.push(Number(value & maskForType(type)));
+}
+export function simPopTyped(simEnv: SimEnvironment, type: ValueType): bigint {
+    if (isPair64Type(type)) return simPop64(simEnv);
+    return BigInt(Math.trunc(stackPop(simEnv))) & maskForType(type);
+}
+// Convert raw bits from one integer type to another:
+// sign-extend signed sources, zero-extend unsigned, mask.
+export function convertRaw(from: ValueType, to: ValueType, raw: bigint): bigint {
+    const v = signedValue(from, raw & maskForType(from));
+    return v & maskForType(to);
+}
 export function emit(simEnv: SimEnvironment, code: number) {
     if (code === 10) {
         console.log(simEnv.buffer);
@@ -1071,7 +1178,18 @@ function simLiteral(simEnv: SimEnvironment, ast: Token) {
             simEnv.dataStack.push(getNumberFromLiteral(ast.txt) & 255);
             break;
         case "long":
+        case "slong":
             simEnv.dataStack.push(getLongFromLiteral(ast.txt));
+            break;
+        case "sbyte":
+            simEnv.dataStack.push(getNumberFromLiteral(ast.txt) & 255);
+            break;
+        case "snumber":
+            simEnv.dataStack.push(getNumberFromLiteral(ast.txt));
+            break;
+        case "2long":
+        case "s2long":
+            simPush64(simEnv, BigInt(ast.txt));
             break;
         case "bool":
             simEnv.dataStack.push(ast.txt === "true" ? 1 : 0);

@@ -22,8 +22,8 @@ export type CompilerLogLevel = "quiet" | "normal" | "verbose";
 export type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
-    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "number" | "string" | "word_type" |
-    "byte" | "bool" | "long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
+    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "number" | "string" | "word_type" |
+    "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
     "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
@@ -98,7 +98,7 @@ export type AddressType = ["addr", ValueType];
 
 export type WordType = ["word", ValueType | "any"];
 
-export type ValueType = "number" | "byte" | "long" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType;
+export type ValueType = "number" | "byte" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType;
 
 export type Location = { row: number, col: number, filename: string };
 
@@ -476,38 +476,72 @@ export function wrapLong(value: number): number {
     return Number(BigInt(Math.trunc(value)) & LONG_MASK);
 }
 
+export function isSignedType(type: ValueType | undefined): boolean {
+    return type === "sbyte" || type === "snumber" || type === "slong" || type === "s2long";
+}
+export function isPair64Type(type: ValueType | undefined): boolean {
+    return type === "2long" || type === "s2long";
+}
+export function numericRank(type: ValueType | undefined): number {
+    switch (type) {
+        case "byte": case "sbyte": case "bool": return 1;
+        case "number": case "snumber": return 2;
+        case "long": case "slong": return 3;
+        case "2long": case "s2long": return 4;
+        default: return 0;
+    }
+}
 export function maskForType(type: ValueType | undefined): bigint {
-    if (type === "byte" || type === "bool") return 255n;
-    if (type === "long") return LONG_MASK;
+    if (type === "byte" || type === "sbyte" || type === "bool") return 255n;
+    if (type === "long" || type === "slong") return LONG_MASK;
+    if (isPair64Type(type)) return (1n << 64n) - 1n;
     return numberMask();
 }
-
 export function widthForType(type: ValueType | undefined): number {
-    if (type === "byte" || type === "bool") return 8;
-    if (type === "long") return 32;
+    if (type === "byte" || type === "sbyte" || type === "bool") return 8;
+    if (type === "long" || type === "slong") return 32;
+    if (isPair64Type(type)) return 64;
     return S.targetNumberWidth;
 }
-
 export function isNumericValueType(type: ValueType | undefined): boolean {
-    return type === "byte" || type === "number" || type === "long";
+    return numericRank(type) > 0 && type !== "bool";
 }
-
-// The shared promotion rule for plus/minus and the bitwise
-// band/bor/bxor: Long wins over Byte/Number, Byte with Byte
-// stays Byte, anything else numeric is Number. Shifts keep
-// the left type and multiplication/division have their own
-// rules at their definitions.
+// Promotion: wider rank wins; equal rank signed wins
+// (declared: unsigned same-width operand reinterprets).
+// Byte op Byte stays Byte (rank 1 unsigned).
 export function promoteNumeric(type1: ValueType, type2: ValueType): ValueType {
-    if (type1 === "long" || type2 === "long") return "long";
-    if (type1 === "byte" && type2 === "byte") return "byte";
-    return "number";
+    const rank = Math.max(numericRank(type1), numericRank(type2));
+    const signed = isSignedType(type1) || isSignedType(type2);
+    return (["byte", "number", "long", "2long"] as ValueType[])[rank - 1] === undefined ? "number"
+        : signed ? (["sbyte", "snumber", "slong", "s2long"] as ValueType[])[rank - 1]
+        : (["byte", "number", "long", "2long"] as ValueType[])[rank - 1];
 }
-
 export function wrapForType(type: ValueType | undefined, value: number): number {
-    if (type === "byte" || type === "bool") return wrapByte(value);
-    if (type === "long") return wrapLong(value);
-    if (type === "number") return wrapNumber(value);
+    if (type === "byte" || type === "sbyte" || type === "bool") return wrapByte(value);
+    if (type === "long" || type === "slong" || isPair64Type(type)) return wrapLong(value);
+    if (type === "number" || type === "snumber") return wrapNumber(value);
     return value;
+}
+// Signed interpretation of a raw wrapped value (BigInt exact).
+export function signedValue(type: ValueType, raw: bigint): bigint {
+    const w = BigInt(widthForType(type));
+    const v = raw & ((1n << w) - 1n);
+    return isSignedType(type) && v >= (1n << (w - 1n)) ? v - (1n << w) : v;
+}
+export function typeNameOf(type: ValueType): string {
+    switch (type) {
+        case "byte": return "Byte"; case "sbyte": return "SByte";
+        case "number": return "Number"; case "snumber": return "SNumber";
+        case "long": return "Long";
+        case "sbyte": return "SByte";
+        case "snumber": return "SNumber";
+        case "slong": return "SLong";
+        case "2long": return "2Long";
+        case "s2long": return "S2Long"; case "slong": return "SLong";
+        case "2long": return "2Long"; case "s2long": return "S2Long";
+        case "bool": return "Bool"; case "string": return "String";
+        default: return humanReadableType(type);
+    }
 }
 
 // Exact integer value of a numeric literal token text
@@ -1499,15 +1533,17 @@ export function sizeOfValueType(context: Context, t: ValueType, target: Target, 
     // 4 bytes, so every generated long access is even),
     // one JS number slot in the simulator.
     const LONG_SIZE: Record<Target, number> = { "c64": 4, "vcs": 4, "vic20": 4, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
+    const LONG2_SIZE: Record<Target, number> = { "c64": 8, "vcs": 8, "vic20": 8, "linux": 8, "freebsd": 8, "amiga": 8, "sim": 2 };
     const STRING_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
     const ARRAY_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
 
     switch (t) {
         case "addr": return ADDR_SIZE[target];
         case "bool": return BOOL_SIZE[target];
-        case "byte": return BYTE_SIZE[target];
-        case "number": return NUMBER_SIZE[target];
-        case "long": return LONG_SIZE[target];
+        case "byte": case "sbyte": return BYTE_SIZE[target];
+        case "number": case "snumber": return NUMBER_SIZE[target];
+        case "long": case "slong": return LONG_SIZE[target];
+        case "2long": case "s2long": return LONG2_SIZE[target];
         case "string": return STRING_SIZE;
         case "void": return 0;
         case "never": return 0;
@@ -1548,6 +1584,11 @@ export function humanReadableType(t: ValueType | undefined): string {
         case "number": return "number";
         case "byte": return "byte";
         case "long": return "long";
+        case "sbyte": return "SByte";
+        case "snumber": return "SNumber";
+        case "slong": return "SLong";
+        case "2long": return "2Long";
+        case "s2long": return "S2Long";
         case "string": return "string";
         case "bool": return "boolean";
         case "addr": return "addr";
@@ -1657,9 +1698,18 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
         if (currentSignatureOk) return currentSignature;
     }
 
-    // find a compatible signature
-    for (let i = 0; i < signatures.length; i++) {
-        const currentSignature = signatures[i];
+    // find a compatible signature: specific capture
+    // signatures (array Word Decimal) before any-capture
+    // ones (array Word any), so library overloads win
+    // over the core print/comparison macros.
+    const ordered = [...signatures].sort((a, b) => {
+        const specific = (sig: FunctionSignature) => sig.ins.some(t =>
+            t instanceof Array && t[0] === "array" && t[1] instanceof Array
+            && t[1][0] === "word" && t[1][1] !== "any") ? 0 : 1;
+        return specific(a) - specific(b);
+    });
+    for (let i = 0; i < ordered.length; i++) {
+        const currentSignature = ordered[i];
         const currentParameters = currentSignature.ins;
         if (currentParameters.length !== tokenChilds.length) continue;
 
@@ -1674,7 +1724,7 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
             // literal, elaborated as a byte (range checked when
             // the signature is chosen, below). An exact Number
             // signature, if one exists, already won above.
-            if (currentSignatureType === "byte" && isIntegerLiteral(tokenChilds[j])) continue;
+            if (isNumericValueType(currentSignatureType) && isIntegerLiteral(tokenChilds[j])) continue;
 
             //if (currentParameter instanceof Array && currentParameter[0] === "word" && childTokenType === "word") {
             if (currentSignatureType instanceof Array) {
@@ -1700,7 +1750,26 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
                         continue;
                     }
                     if (tokenChilds[j].type === "word_block") {
-                        continue;
+                        // A captured single word has a known
+                        // type: Decimal must not match an
+                        // Integer capture signature.
+                        const inner = tokenChilds[j].childs;
+                        const innerType = inner.length === 1
+                            && !(inner[0].type === "word"
+                                && getWordDefinition(inner[0].context, inner[0].txt) === undefined)
+                            ? getReturnTypeOfAWord(inner[0])
+                            : (() => {
+                                const last = inner.at(-1);
+                                const def = last ? getWordDefinition(last.context, last.txt) : undefined;
+                                return def?.type === "function" && def.position === "postfix"
+                                    ? def.signatures[0]?.out : undefined;
+                            })();
+                        if (innerType !== undefined
+                            && !areTypesEqual(sign2[1], innerType)) {
+                            // fall through to mismatch
+                        } else {
+                            continue;
+                        }
                     }
                 }
 
@@ -1715,8 +1784,8 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
         }
         if (currentSignatureOk) {
             for (let j = 0; j < currentParameters.length; j++) {
-                if (currentParameters[j] === "byte") {
-                    adaptLiteralToByte(tokenChilds[j], `parameter ${j + 1} declared Byte`);
+                if (isNumericValueType(currentParameters[j])) {
+                    adaptLiteralToType(tokenChilds[j], currentParameters[j], `parameter ${j + 1} declared ${typeNameOf(currentParameters[j])}`);
                 }
             }
             return currentSignature;
@@ -1821,18 +1890,23 @@ export function isIntegerLiteral(token: Token): boolean {
         /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(token.txt);
 }
 
-export function adaptLiteralToByte(token: Token, context: string): boolean {
-    if (!isIntegerLiteral(token)) return false;
-    // Exact magnitude: a literal past the Number range must
-    // not wrap into 0..255 and adapt silently.
+export function adaptLiteralToType(token: Token, type: ValueType, context: string): boolean {
+    if (!isIntegerLiteral(token) || !isNumericValueType(type)) return false;
+    if (token.out === type) return true;
     const value = parseLiteralBigInt(token.txt);
-    if (value < 0n || value > 255n) {
-        logError(token.loc, `the literal ${token.txt} does not fit in a byte (0..255) where ${context} expects a byte; use the !< cast if truncation is intended`);
+    const w = BigInt(widthForType(type));
+    const lo = isSignedType(type) ? -(1n << (w - 1n)) : 0n;
+    const hi = isSignedType(type) ? (1n << (w - 1n)) - 1n : (1n << w) - 1n;
+    if (value < lo || value > hi) {
+        logError(token.loc, `the literal ${token.txt} does not fit in ${typeNameOf(type)} (${lo}..${hi}) where ${context} expects ${typeNameOf(type)}; use an explicit cast if truncation is intended`);
         exit();
     }
-    token.out = "byte";
-    token.internalValueType = "byte";
+    token.out = type;
+    token.internalValueType = type;
     return true;
+}
+export function adaptLiteralToByte(token: Token, context: string): boolean {
+    return adaptLiteralToType(token, "byte", context);
 }
 
 // Internal print primitive mode, written only by the core
@@ -1873,6 +1947,11 @@ export function printKindOf(type: ValueType): number {
         case "bool": return 1;
         case "number": return 2;
         case "long": return 3;
+        case "sbyte": return 9;
+        case "snumber": return 10;
+        case "slong": return 11;
+        case "2long": return 12;
+        case "s2long": return 13;
         case "string": return 4;
         case "addr": return 7;
         default:
@@ -2129,8 +2208,9 @@ export function getAsmVarName(token: Token): string {
 export function adaptByteLiteralOperands(token: Token) {
     if (token.childs.length !== 2) return;
     const [left, right] = token.childs;
-    if (getReturnTypeOfAWord(left) === "byte") adaptLiteralToByte(right, `'${token.txt}' with a byte operand`);
-    if (getReturnTypeOfAWord(right) === "byte") adaptLiteralToByte(left, `'${token.txt}' with a byte operand`);
+    const lt = getReturnTypeOfAWord(left), rt = getReturnTypeOfAWord(right);
+    if (isNumericValueType(lt) && lt !== "number") adaptLiteralToType(right, lt, `'${token.txt}' with a ${typeNameOf(lt)} operand`);
+    if (isNumericValueType(rt) && rt !== "number") adaptLiteralToType(left, rt, `'${token.txt}' with a ${typeNameOf(rt)} operand`);
 }
 
 type Spec = Array<["type", ValueType] | ["token", TokenType] | "any">
@@ -2246,7 +2326,7 @@ export function bitwiseOperandTypes(token: Token): [ValueType, ValueType] {
     const type1 = getReturnTypeOfAWord(token.childs[0]);
     const type2 = getReturnTypeOfAWord(token.childs[1]);
     if (!(isNumericValueType(type1) && isNumericValueType(type2))) {
-        logError(token.loc, `'${token.txt}' expects Byte, Number or Long operands, got ${humanReadableType(type1)} and ${humanReadableType(type2)}`);
+        logError(token.loc, `'${token.txt}' expects integer operands, got ${humanReadableType(type1)} and ${humanReadableType(type2)}`);
         exit();
     }
     return [type1, type2];
@@ -2262,7 +2342,7 @@ export function bnotOperandType(token: Token): ValueType {
     console.assert(token.childs.length === 1, "The childs of a bnot operand should be 1, compiler error");
     const type = getReturnTypeOfAWord(token.childs[0]);
     if (!isNumericValueType(type)) {
-        logError(token.loc, `'bnot' expects a Byte, Number or Long operand, got ${humanReadableType(type)}`);
+        logError(token.loc, `'bnot' expects an integer operand, got ${humanReadableType(type)}`);
         exit();
     }
     return type;
@@ -2380,6 +2460,11 @@ export function typeToStrType(type: ValueType): string {
         case "number": return "Number";
         case "byte": return "Byte";
         case "long": return "Long";
+        case "sbyte": return "SByte";
+        case "snumber": return "SNumber";
+        case "slong": return "SLong";
+        case "2long": return "2Long";
+        case "s2long": return "S2Long";
         case "string": return "String";
         case "bool": return "Bool";
         case "addr": return "Addr";

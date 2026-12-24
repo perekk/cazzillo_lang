@@ -615,3 +615,16 @@ care was not enough.
 | Date | Stage | Surprise / difficulty | Cause | Lesson | Design change |
 | --- | --- | --- | --- | --- | --- |
 | | | | | | |
+
+## Retrospective (filled per stage)
+
+| stage | surprise | lesson |
+|---|---|---|
+| 1 integers | signed-wins promotion needed for `a < 0`; comparison enumeration (275 macros) slowed compilation; 6502 runtime loops exceeded branch range | promotion declared; unions collapse enumeration; trampolines for long loops |
+| 2 unions | textual expansion before tokenizing keeps every later phase unchanged; Integer must be predefined because includes tokenize after the entry file | expansion is the simplest monomorphisation; registry seeded with Integer |
+| 3 overloading | operator token conversion must match both operands and never core-only operands; capture signatures need specificity ordering | core signatures stay authoritative; specific capture beats any |
+| 4 Decimal | `mod` is `%` in the vocabulary; print overload loses to core any-capture, as-string protocol in the print grouping is the reliable path; comparison of Decimal expressions (not variables) regroups badly | library over S2Long works on sim/Linux/C64; composite print of Decimal inside a struct still shows RAW descriptor |
+| verification (Quinto) | composite as-string print closed by parse-time expansion of `__prin` into ordinary prin/foreach code (descriptor walker untouched, every target inherits it); expression comparisons fixed by bracketing captures in the Decimal library (`[{a}] -> raw`), the same splice boundary core comparisons already used | a protocol leaf belongs in the grouping, not in five runtime walkers; capture splices must be bracketed when a field access follows |
+| verification (Quinto) | golden corpus moved on 1363 entries although generated code was unchanged: naked-definition comments for the new runtime bodies, source line numbers in comments after lib/core.cazz grew, gensym label numbering, VCS diagnostics naming SByte/SNumber | asm comments are part of the golden surface; new runtime bodies emit no definition comment (VIC-20 precedent) so type-free programs stay byte-identical where line numbers allow |
+| verification (Quinto) | suite caught a real semantic regression the golden could not: Byte dividend div/mod promoted to Number (76, 128, 129, bench-plasma), changing div-by-zero width and breaking Byte assignment | promotion generalization must preserve the historical dividend rule; the suite, not the corpus, is the semantic oracle |
+| verification (Quinto) | golden corpus took 2108s at --jobs=2 and OOM-killed at higher parallelism beside other heavy work; compile-pool workers accumulate cache across 1629 entries | one heavy verification at a time is a memory rule, not a courtesy; worker recycling is future work |

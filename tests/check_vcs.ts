@@ -114,6 +114,23 @@ missile0-show
 missile1-show
 ball-hide
 `, "STA $0A"],
+    // SByte/SNumber are accepted on the VCS: they ride the
+    // same classic cell as Byte/Number, statements fall back
+    // to the classic path; a signed divide by a literal
+    // folds or inlines its sign fixup, so no SDIV16 body
+    // is pulled in (the marker is the bg-color store).
+    // SLong/2Long/S2Long are refused by name below: their
+    // values and runtime do not fit the 128-byte RAM budget
+    // beside a kernel.
+    ["signed-narrow", `include "lib/vcs.cazz"
+'x [peek SWCHA] !sn - 7 !sn / 2
+'y -5 !sb + 20
+if x < 0 [bg-color 14]
+bg-color [y + x] !<
+'c 0 !<
+if -16 !sn shr 2 = -4 !sn [inc c]
+bg-color c + 66
+`, "STA $09"],
     ["custom-band", `include "lib/vcs.cazz"
 'custom-band :['height Number '[ wsync-lines {height} ] ]
 game '[ ] '[
@@ -234,6 +251,25 @@ game '[ ] '[
         rejected = true;
     }
     check(name, rejected);
+}
+
+// Wide signed/64-bit types are refused by name, with the
+// type in the message, never silently miscompiled.
+for (const [name, source, named] of [
+    ["SLong rejected by name", "'x -70000 !sl\n", "SLong"],
+    ["2Long rejected by name", "'x 70000 !2l\n", "2Long"],
+    ["S2Long rejected by name", "'x -70000 !s2l\n", "S2Long"],
+] as const) {
+    let message = "";
+    try {
+        await compileCazzillo({
+            files: { ...files, "/main.cazz": source },
+            entry: "/main.cazz", target: "vcs", logLevel: "quiet",
+        });
+    } catch (e) {
+        message = String(e);
+    }
+    check(name, message.includes(named), message.slice(0, 120));
 }
 
 if (failures > 0) {
