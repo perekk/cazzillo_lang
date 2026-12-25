@@ -3,7 +3,7 @@
 // inject the flat binary into the PC-1500 emulator
 // headless, and compare the 26-character LCD line with
 // the simulator output. Also: example 190 inside the
-// base machine's ~1850 user bytes, byte/cycle measures,
+// base machine's honest 1792-byte budget, byte/cycle measures,
 // over-budget and unsupported-type refusals, and the
 // assembler round-trip over the whole opcode space.
 //
@@ -37,10 +37,11 @@ const check = (name: string, ok: boolean, detail = "") => {
     if (!ok) failures++;
 };
 
-async function compileSharp(source: string, ram = 1850) {
+async function compileSharp(source: string, ram = 1792, compact = false) {
     return await compileCazzillo({
         files: { ...files, "/main.cazz": source },
         entry: "/main.cazz", target: "sharp", sharpRam: ram,
+        sharpRom: "A03", compact,
         logLevel: "quiet",
     });
 }
@@ -110,7 +111,7 @@ if (!canRun) {
         " (compile, refusal and round-trip checks still run)");
 }
 
-function runBinary(binary: Uint8Array, press?: string):
+function runBinary(binary: Uint8Array, press?: string, compact = false):
     { text: string; cycles: number; annunciators: Record<string, boolean> } {
     const m = new Pc1500!();
     m.loadRom(rom!);
@@ -138,10 +139,40 @@ function runBinary(binary: Uint8Array, press?: string):
             `p=$${m.cpu.p.toString(16)} illegal=${m.cpu.illegalOpcode}`);
     }
     return {
-        text: decodeLcd(m.lcdPixels()),
+        text: compact ? decodeLcdRom(m.lcdPixels())
+            : decodeLcd(m.lcdPixels()),
         cycles: m.cpu.cycles - start,
         annunciators: m.annunciators(),
     };
+}
+
+// Compact mode draws with the ROM 5x7 font. Decode
+// against glyph templates read from the owner's ROM
+// itself (font base $FCA0, 5 column bytes per character
+// from $20, verified by the ROM investigation): an
+// oracle independent of the backend's own font.
+function decodeLcdRom(px: Uint8Array): string {
+    let out = "";
+    for (let cell = 0; cell < 26; cell++) {
+        const cols: number[] = [];
+        for (let x = 0; x < 5; x++) {
+            let bits = 0;
+            for (let y = 0; y < 7; y++) {
+                if (px[y * 156 + cell * 6 + x]) bits |= 1 << y;
+            }
+            cols.push(bits);
+        }
+        let match = "?";
+        for (let ch = 0x20; ch < 0x80; ch++) {
+            const base = 0xfca0 - 0xc000 + (ch - 0x20) * 5;
+            if (cols.every((c, i) => rom![base + i] === c)) {
+                match = String.fromCharCode(ch);
+                break;
+            }
+        }
+        out += match;
+    }
+    return out.trimEnd();
 }
 
 // The runtime draws each character as a 3x5 glyph at
@@ -167,11 +198,12 @@ function decodeLcd(px: Uint8Array): string {
 }
 
 async function runCheck(
-    name: string, source: string, ram = 1850, press?: string,
+    name: string, source: string, ram = 1792, press?: string,
+    compact = false,
 ): Promise<{ bytes: number; cycles: number } | null> {
     let built;
     try {
-        built = await compileSharp(source, ram);
+        built = await compileSharp(source, ram, compact);
     } catch (e) {
         check(`${name} builds`, false, String(e).slice(0, 160));
         return null;
@@ -182,7 +214,7 @@ async function runCheck(
         return { bytes, cycles: 0 };
     }
     try {
-        const ran = runBinary(built.binary!, press);
+        const ran = runBinary(built.binary!, press, compact);
         const sim = await simOutput(source);
         check(`${name} display = simulator`, ran.text === sim,
             `(${bytes} bytes, ${ram - bytes} free of ${ram}, ` +
@@ -199,14 +231,18 @@ async function runCheck(
 const example = read("examples/190_sharp_pc1500.cazz");
 const ex = await runCheck("example 190", example);
 if (ex !== null) {
-    check("example 190 fits 1850", ex.bytes <= 1850,
-        `(${ex.bytes} bytes, ${1850 - ex.bytes} free)`);
+    check("example 190 fits 1792", ex.bytes <= 1792,
+        `(${ex.bytes} bytes, ${1792 - ex.bytes} free)`);
 }
+await runCheck("example 190 compact", example, 1792, undefined, true);
 
 // Minimal print program: the runtime floor for print.
 await runCheck("minimal prin \"A\"", `include "lib/std.cazz"
 prin "A"
 `);
+await runCheck("minimal prin \"A\" compact", `include "lib/std.cazz"
+prin "A"
+`, 1792, undefined, true);
 
 // Functions, string print, array + foreach. This one is
 // past the base budget at stage 1, so it is compiled
@@ -219,6 +255,21 @@ prin " HI "
 'nums array [10 20 30]
 foreach nums 'i' 'v' [prin v prin " "]
 `, 10000);
+// The stage-2 measurable goal: the same reference
+// program in compact mode, inside the honest budget.
+const refCompact = await runCheck("array/foreach compact", `include "lib/std.cazz"
+'x 40
+'add2 :['a Number 'b Number a + b]
+prin add2 x 2
+prin " HI "
+'nums array [10 20 30]
+foreach nums 'i' 'v' [prin v prin " "]
+`, 1792, undefined, true);
+if (refCompact !== null) {
+    check("reference program compact fits 1792",
+        refCompact.bytes <= 1792,
+        `(${refCompact.bytes} bytes, ${1792 - refCompact.bytes} free)`);
+}
 
 // Reference loop: sum 1..100, cycles measured.
 await runCheck("loop sum 1..100", `include "lib/std.cazz"
@@ -230,6 +281,30 @@ while i <= 100 [
 ]
 prin sum
 `, 10000);
+await runCheck("loop sum 1..100 compact", `include "lib/std.cazz"
+'sum 0
+'i 1
+while i <= 100 [
+  sum: sum + i
+  inc i
+]
+prin sum
+`, 10000, undefined, true);
+
+// Byte arrays: unpacked words normally, packed bytes
+// in compact; same display either way.
+for (const compact of [false, true]) {
+    await runCheck(`byte array${compact ? " compact" : ""}`,
+        `include "lib/std.cazz"
+'arr byte-array '[10 20 30 255]
+change arr 0 200 !<
+prin arr at 0
+prin " "
+'sum 0
+foreach arr 'i' 'v' [sum: sum + v !n]
+prin sum
+`, 10000, undefined, compact);
+}
 
 // Library: annunciator + keyboard matrix polling with
 // the "2" key held (PA0 column, IN0 sense bit: 254).
@@ -252,7 +327,72 @@ prin key_scan 254 !<
     }
 }
 
+// ROM library words: key_ascii with "2" held reads
+// its code, beep returns. Both modes.
+for (const compact of [false, true]) {
+    const source = `include "lib/sharp.cazz"
+beep
+prin key_ascii
+`;
+    const built = await compileSharp(source, 10000, compact)
+        .catch(() => null);
+    if (built === null) {
+        check(`lib key_ascii/beep${compact ? " compact" : ""} builds`,
+            false);
+    } else if (!canRun) {
+        console.log(`ok lib key_ascii/beep builds (${built.sharpBytes} bytes, run skipped)`);
+    } else {
+        const ran = runBinary(built.binary!, "2", compact);
+        check(`lib key_ascii/beep${compact ? " compact" : ""}`,
+            ran.text === "50",
+            `(display ${JSON.stringify(ran.text)}, ${built.sharpBytes} bytes)`);
+    }
+}
+
+// Library weight: including lib/sharp.cazz unused, and
+// using its constants, costs zero bytes in both modes
+// (DCE); the words are ROM calls or a few naked bytes.
+for (const compact of [false, true]) {
+    const base = await compileSharp(
+        `include "lib/std.cazz"\nprin 1\n`, 10000, compact);
+    const unused = await compileSharp(
+        `include "lib/sharp.cazz"\nprin 1\n`, 10000, compact);
+    const constant = await compileSharp(
+        `include "lib/sharp.cazz"\nprin LCD_COLS + ANN_I\n`,
+        10000, compact);
+    const literal = await compileSharp(
+        `include "lib/std.cazz"\nprin 26 + 64\n`, 10000, compact);
+    check(`lib sharp DCE zero bytes${compact ? " compact" : ""}`,
+        unused.sharpBytes === base.sharpBytes &&
+        constant.sharpBytes === literal.sharpBytes,
+        `(base ${base.sharpBytes}, unused include ${unused.sharpBytes}, ` +
+        `constants ${constant.sharpBytes} vs literals ${literal.sharpBytes})`);
+}
+
 // Refusals are clear and named, never wrong code.
+try {
+    await compileCazzillo({
+        files: { ...files, "/main.cazz": example },
+        entry: "/main.cazz", target: "sharp", logLevel: "quiet",
+    });
+    check("missing ROM revision refused", false, "compiled anyway");
+} catch (e) {
+    check("missing ROM revision refused",
+        String(e).includes("--sharp-rom"),
+        String(e).slice(0, 120));
+}
+try {
+    await compileCazzillo({
+        files: { ...files, "/main.cazz": example },
+        entry: "/main.cazz", target: "sharp", sharpRom: "ZZ9",
+        logLevel: "quiet",
+    });
+    check("unknown ROM revision refused", false, "compiled anyway");
+} catch (e) {
+    check("unknown ROM revision refused",
+        String(e).includes("unknown Sharp PC-1500 ROM revision"),
+        String(e).slice(0, 120));
+}
 try {
     await compileSharp(example, 100);
     check("over-budget refused", false, "compiled anyway");

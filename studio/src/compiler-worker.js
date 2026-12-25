@@ -82,6 +82,8 @@ self.onmessage = async (event) => {
             target,
             zpRegisters: target === "vcs" ? true : zpRegisters,
             vic20Ram: event.data.vic20Ram,
+            sharpRom: target === "sharp" ? event.data.sharpRom : undefined,
+            compact: target === "sharp" && event.data.compact === true,
             amigaDos: target === "amiga" && event.data.amigaDos === true,
             logLevel: "quiet",
             onProgress,

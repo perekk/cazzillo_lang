@@ -119,6 +119,8 @@ async function compileCatalogEntry(entry) {
             zpRegisters: entry.zpRegisters,
             target: entry.target || "c64",
             vic20Ram: entry.vic20Ram,
+            sharpRom: entry.target === "sharp" ? "A03" : undefined,
+            compact: entry.target === "sharp" && entry.compact === true,
             amigaDos: entry.amigaMode === "dos",
             dosCommand: entry.id.replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 30),
             dosArgs: entry.dosArgs || "",
@@ -180,9 +182,9 @@ async function compileCatalogEntry(entry) {
     if (entry.target === "sharp") {
         // The worker assembled the flat LH5801 binary with
         // the compiler's internal assembler; dasm never
-        // sees this target. Budget: base machine 1850.
+        // sees this target. Budget: honest 1792.
         const binary = reply.binary;
-        if (!binary || binary.length === 0 || binary.length > 1850 ||
+        if (!binary || binary.length === 0 || binary.length > 1792 ||
             reply.sharpOrigin !== 0x4100 ||
             reply.sharpBytes !== binary.length) {
             return {
@@ -363,6 +365,7 @@ for (const id of [
     "download", "download-asm", "version", "demo-menu", "example-menu", "current",
     "layout", "divider", "toggle-emulator", "vic20-ram", "vic20-ram-label",
     "amiga-mode", "amiga-mode-label", "download-hunk",
+    "sharp-rom", "sharp-rom-label", "sharp-compact", "sharp-compact-label",
     "emulator-pc1500",
 ]) {
     els[id] = makeElement(id);
@@ -379,6 +382,8 @@ const fakeLocalStorage = {
 // The menus start with their placeholder option in index.html.
 els["vic20-ram"].value = "16k";
 els["amiga-mode"].value = "bare";
+els["sharp-rom"].value = "A03";
+els["sharp-compact"].checked = false;
 els["demo-menu"].children.push({ value: "", textContent: "Choose a demo..." });
 els["example-menu"].children.push({ value: "", textContent: "Choose an example..." });
 
@@ -1724,8 +1729,10 @@ console.log("smoke: fast-load exception fallback ok");
 {
     const html = readFileSync(join(distDir, "index.html"), "utf8");
     if (!html.includes('value="sharp"') ||
-        !html.includes('id="emulator-pc1500"')) {
-        fail("index.html lacks the Sharp target option or iframe");
+        !html.includes('id="emulator-pc1500"') ||
+        !html.includes('id="sharp-rom"') ||
+        !html.includes('id="sharp-compact"')) {
+        fail("index.html lacks the Sharp target, iframe, ROM selector or compact switch");
     }
     const page = readFileSync(join(distDir, "emulator-pc1500.html"), "utf8");
     if (!page.includes("No ROM loaded") || !page.includes("pc1500.js") ||
@@ -1768,7 +1775,7 @@ console.log("smoke: fast-load exception fallback ok");
         sharpRunMessage.origin !== 0x4100 ||
         !sharpRunMessage.binary ||
         sharpRunMessage.binary.length === 0 ||
-        sharpRunMessage.binary.length > 1850 ||
+        sharpRunMessage.binary.length > 1792 ||
         !els.console.textContent.includes(
             "Sharp program injected and running") ||
         els.run.disabled) {

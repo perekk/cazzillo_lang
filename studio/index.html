@@ -84,6 +84,12 @@
       <option value="dos">AmigaDOS command (Shell)</option>
     </select>
   </label>
+  <label id="sharp-rom-label" hidden>Sharp ROM
+    <select id="sharp-rom">
+      <option value="A03" selected>A03</option>
+    </select>
+  </label>
+  <label id="sharp-compact-label" hidden><input type="checkbox" id="sharp-compact"> compact (optimise for space, ROM routines)</label>
   <label><input type="checkbox" id="zp" checked> zp registers (default; uncheck for classic)</label>
   <button id="run">Run</button>
   <a id="download" href="#" download="cazzillo.prg" hidden>download .prg</a>
@@ -146,7 +152,9 @@
   Later Amiga Runs swap the floppy image inside the resident PUAE
   core and reset only the machine (no iframe or core reload).
   The Sharp PC-1500 target compiles with the LH5801 backend
-  (stage 1: 1850-byte budget at $4100) and Run injects the
+  (honest 1792-byte budget at $4100, declared ROM revision
+  mandatory; compact optimises for space using ROM routines)
+  and Run injects the
   flat .bin into the resident emulator frame. No Sharp system
   ROM is hosted here: load the dump of your own machine in the
   emulator frame and it stays in your browser's IndexedDB;

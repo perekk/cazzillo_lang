@@ -50,6 +50,7 @@ import {
     compileSharp, SHARP_DEFAULT_ORIGIN, SHARP_DEFAULT_RAM,
 } from "./src/lh5801.ts";
 import { assemble as assembleLh5801 } from "./src/lh5801asm.ts";
+import { sharpRomRevision } from "./src/sharprom.ts";
 import { setCompileNode as setBackendCompileNode } from "./src/backend6502.ts";
 import { setTypeCheck as setVocabularyTypeCheck } from "./src/vocabulary.ts";
 
@@ -254,6 +255,8 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         return compileSharp(ast, {
             origin: S.sharpOrigin ?? SHARP_DEFAULT_ORIGIN,
             ramBytes: S.sharpRam ?? SHARP_DEFAULT_RAM,
+            romRevision: S.sharpRom ?? "",
+            compact: S.compact,
         });
     }
     const emitter = isX86Target(target) ? emittersX86[ast.type]
@@ -539,7 +542,9 @@ function usage() {
     console.log("        [--vic20-ram=unexpanded|3k|8k|16k|32k] VIC-20 RAM expansion layout (default 16k)");
     console.log("        [--amiga-dos] AmigaDOS Shell command: relocatable HUNK executable instead of the bare-metal ADF (amiga target only; run boots it from a DOS ADF)");
     console.log("        [--sharp-origin=ADDR] Sharp PC-1500 load origin (default $4100, sharp target only)");
-    console.log("        [--sharp-ram=BYTES] Sharp PC-1500 RAM budget in bytes (default 1850, sharp target only)");
+    console.log("        [--sharp-ram=BYTES] Sharp PC-1500 RAM budget in bytes (default 1792, sharp target only)");
+    console.log("        --sharp-rom=REV declared Sharp PC-1500 system ROM revision (mandatory on the sharp target, e.g. A03)");
+    console.log("        [--compact] optimise for space, paying speed (sharp target only for now)");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
@@ -627,6 +632,10 @@ async function main() {
                 console.error(`ERROR: '--sharp-origin=${value}' is not a RAM address $4000-$6FFF`);
                 usage(); exit();
             }
+        } else if (option.startsWith("--sharp-rom=")) {
+            S.sharpRom = option.slice("--sharp-rom=".length);
+        } else if (option === "--compact") {
+            S.compact = true;
         } else if (option.startsWith("--sharp-ram=")) {
             S.sharpRam = Number(option.slice("--sharp-ram=".length));
             if (!Number.isInteger(S.sharpRam) || S.sharpRam <= 0) {
@@ -642,13 +651,28 @@ async function main() {
         } else if (option === "--verbose") {
             S.compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--sharp-rom=REV', '--compact', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
     }
 
     S.compileTarget = Deno.args[0];
+    if (S.compileTarget === "sharp") {
+        try {
+            sharpRomRevision(S.sharpRom);
+        } catch (e) {
+            console.error(`ERROR: ${(e as Error).message}`);
+            usage(); exit();
+        }
+    } else if (S.sharpRom !== undefined) {
+        console.error("ERROR: '--sharp-rom' is a sharp target option");
+        usage(); exit();
+    }
+    if (S.compact && S.compileTarget !== "sharp") {
+        console.error("ERROR: '--compact' optimises for space on the sharp target only for now");
+        usage(); exit();
+    }
     // The zp register backend is the C64 default; --classic is
     // the explicit escape hatch. The VCS has no classic-stack
     // room to spare: there zp is the target, not an option.
@@ -949,9 +973,17 @@ export interface CompileCazzilloOptions {
     amigaDos?: boolean;
     // Sharp PC-1500 load origin (CLI --sharp-origin),
     // default $4100; RAM budget (CLI --sharp-ram),
-    // default 1850 bytes. Sharp target only.
+    // default 1792 bytes. Sharp target only.
     sharpOrigin?: number;
     sharpRam?: number;
+    // Declared Sharp system ROM revision (CLI
+    // --sharp-rom), mandatory on the sharp target,
+    // compact or not. Unknown or missing throws.
+    sharpRom?: string;
+    // Space optimisation switch (CLI --compact):
+    // one on/off switch, whole program, speed paid.
+    // Sharp target only for now; other targets throw.
+    compact?: boolean;
     zpPoolParam?: string[];
     // Allocation analysis (the CLI --alloc-report flag): the
     // report lines come back in the result instead of being
@@ -1015,6 +1047,16 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     S.amigaDos = options.amigaDos ?? false;
     S.sharpOrigin = options.sharpOrigin;
     S.sharpRam = options.sharpRam;
+    S.sharpRom = options.sharpRom;
+    S.compact = options.compact ?? false;
+    if (target === "sharp") sharpRomRevision(S.sharpRom);
+    else if (S.sharpRom !== undefined) {
+        throw new Error("sharpRom is a sharp target option");
+    }
+    if (S.compact && target !== "sharp") {
+        throw new Error(
+            "compact optimises for space on the sharp target only for now");
+    }
     S.zpNoInline = options.noInline ?? false;
     S.allocReportEnabled = options.allocReport ?? false;
     S.zpFallbackReportEnabled = options.zpFallbackReport ?? false;

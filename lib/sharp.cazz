@@ -51,16 +51,60 @@ def 'ANN_RUN' 64
 'lcd_puts :['s String prin s]
 
 ; Switch annunciators by mask, first and second byte.
-'annunciator :['mask Byte 'on Bool
-  either on
+; Naked pokes: a few bytes each, no arithmetic runtime
+; pulled in, DCE'd to zero when unused.
+'annunciator :[ naked 'mask Byte 'on Bool
+  asm [
+    "INC U"
+    "LDA (U)"
+    "STA XL"
+    "INC U"
+    "INC U"
+    "LDA (U)"
+    "INC U"
+    "STA XH"
+    "LDA XL"
+    "BZ ann_a_off"
+    "LDA XH"
+    "ORA $704E"
+    "STA $704E"
+    "RTN"
+    "ann_a_off:"
+    "LDA XH"
+    "EOR #$FF"
+    "AND $704E"
+    "STA $704E"
+    "RTN"
+  ]
+  sim '[ either on
     [poke ANNUNCIATOR_A [peek ANNUNCIATOR_A] bor mask]
-    [poke ANNUNCIATOR_A [peek ANNUNCIATOR_A] band [255 bxor mask]]
-]
-'annunciator2 :['mask Byte 'on Bool
-  either on
+    [poke ANNUNCIATOR_A [peek ANNUNCIATOR_A] band [255 bxor mask]] ] ]
+'annunciator2 :[ naked 'mask Byte 'on Bool
+  asm [
+    "INC U"
+    "LDA (U)"
+    "STA XL"
+    "INC U"
+    "INC U"
+    "LDA (U)"
+    "INC U"
+    "STA XH"
+    "LDA XL"
+    "BZ ann_b_off"
+    "LDA XH"
+    "ORA $704F"
+    "STA $704F"
+    "RTN"
+    "ann_b_off:"
+    "LDA XH"
+    "EOR #$FF"
+    "AND $704F"
+    "STA $704F"
+    "RTN"
+  ]
+  sim '[ either on
     [poke ANNUNCIATOR_B [peek ANNUNCIATOR_B] bor mask]
-    [poke ANNUNCIATOR_B [peek ANNUNCIATOR_B] band [255 bxor mask]]
-]
+    [poke ANNUNCIATOR_B [peek ANNUNCIATOR_B] band [255 bxor mask]] ] ]
 
 ; Keyboard matrix scan: strobe is the LH5810 port-A
 ; output byte, one bit low per column (PA0-PA7); the
@@ -103,3 +147,63 @@ def 'ANN_RUN' 64
 'key_pressed :['strobe Byte 'sense Byte
   [[key_scan strobe] band sense] = 0 !<
 ]
+
+; ROM keyboard and buzzer words (system ROM revision
+; A03, declared with --sharp-rom; contracts verified
+; in the emulator, see src/sharprom.ts). These call
+; the ROM in both compact and normal mode: the ROM
+; revision is always declared on this target. The
+; data stack pointer U is preserved around every ROM
+; call, and interrupts are disabled again after the
+; wait, which returns with them enabled.
+
+; Wait for a key, decoded by the ROM: letters, digits,
+; ENTER is 13, SPACE is 32, SHIFT/SML give lowercase,
+; ON/BREAK gives 14. Debounced by the ROM. In the
+; simulator there is no keyboard: reads 13, ENTER.
+'key_wait :[ naked
+  asm Byte [
+    "LDA #$00"
+    "STA $79D4"
+    "PSH U"
+    "SJP $E243"
+    "RIE"
+    "STA XL"
+    "POP U"
+    "DEC U"
+    "LDA XL"
+    "STA (U)"
+    "DEC U"
+    "LDA #$00"
+    "STA (U)"
+    "RTN"
+  ]
+  sim '[ 13 !< ] ]
+
+; Key code without waiting, same decoding as the ROM
+; scan: 0 when no key is pressed. No debounce.
+'key_ascii :[ naked
+  asm Byte [
+    "PSH U"
+    "SJP $E42C"
+    "STA XL"
+    "POP U"
+    "DEC U"
+    "LDA XL"
+    "STA (U)"
+    "DEC U"
+    "LDA #$00"
+    "STA (U)"
+    "RTN"
+  ]
+  sim '[ 0 !< ] ]
+
+; The ROM standard beep. ON/BREAK interrupts it.
+'beep :[ naked
+  asm [
+    "PSH U"
+    "SJP $E669"
+    "POP U"
+    "RTN"
+  ]
+  sim '[ ] ]

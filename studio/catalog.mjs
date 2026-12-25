@@ -91,7 +91,7 @@ export const CATALOG = [
     // The m68k backend has no zero-page mode.
     // Sharp PC-1500 demo: example 190, verified in the
     // emulator by tests/check_sharp.ts inside the base
-    // machine's 1850-byte budget. No zero-page mode.
+    // machine's honest 1792-byte budget. No zero-page mode.
     {
         id: "sharp-factorial", kind: "demo",
         title: "Sharp PC-1500 - Factorial (190)",

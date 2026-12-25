@@ -1,12 +1,12 @@
 ; Sharp PC-1500, stage 1. The base machine leaves about
-; 1850 user bytes, and this program -- factorial by
+; 1792 contiguous user bytes, and this program -- factorial by
 ; direct recursion, the Sharp library, print on the
 ; 26-character LCD line -- fits in them with room to
 ; spare (tests/check_sharp.ts measures the exact bytes).
 ;
 ; Compile and inject:
 ;   deno run --allow-all cazz.ts sharp compile \
-;       examples/190_sharp_pc1500.cazz
+;       examples/190_sharp_pc1500.cazz --sharp-rom=A03
 ; writes 190_sharp_pc1500.asm (readable LH5801 listing)
 ; and 190_sharp_pc1500.bin beside it; load the .bin at
 ; $4100 in the emulator (or on the machine) and CALL

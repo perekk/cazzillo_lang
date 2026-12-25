@@ -864,6 +864,14 @@ export type CompilerState = {
     amigaDos: boolean;
     sharpOrigin?: number;
     sharpRam?: number;
+    // Declared Sharp system ROM revision (--sharp-rom),
+    // mandatory on the sharp target, compact or not.
+    sharpRom?: string;
+    // Space optimisation switch (--compact), one
+    // on/off switch for the whole program, libraries
+    // and runtime included. Sharp only for now,
+    // designed as a general space optimisation.
+    compact: boolean;
     targetNumberWidth: number;
     zpPoolConfigured: ZpPoolInterval[] | undefined;
     zpAllocationComments: string[];
@@ -1094,6 +1102,7 @@ export const S: CompilerState = {
     // every call site is inlined in a provably zp-reachable
     // position has its standalone body suppressed entirely.
     zpNoInline: false,
+    compact: false,
     zpInlineSites: new Map<Token, ZpInlinePlan>(),
     zpInlineSuppressedSignatures: new Set<FunctionSignature>(),
     // Signatures whose classic entry body is dead in the zp
@@ -1403,6 +1412,8 @@ export function resetCompilerState() {
     S.amigaDos = false;
     S.sharpOrigin = undefined;
     S.sharpRam = undefined;
+    S.sharpRom = undefined;
+    S.compact = false;
     S.vic20Ram = "16k";
     S.zpNoInline = false;
     S.zpPoolConfigured = undefined;

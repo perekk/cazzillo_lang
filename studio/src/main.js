@@ -66,6 +66,10 @@ const els = {
     vic20RamLabel: document.getElementById("vic20-ram-label"),
     amigaMode: document.getElementById("amiga-mode"),
     amigaModeLabel: document.getElementById("amiga-mode-label"),
+    sharpRom: document.getElementById("sharp-rom"),
+    sharpRomLabel: document.getElementById("sharp-rom-label"),
+    sharpCompact: document.getElementById("sharp-compact"),
+    sharpCompactLabel: document.getElementById("sharp-compact-label"),
     console: document.getElementById("console"),
     asm: document.getElementById("asm"),
     emulator: document.getElementById("emulator"),
@@ -240,6 +244,8 @@ function setTarget(next, { announce = true } = {}) {
         : target === "amiga" ? "download .adf" : "download .prg";
     els.vic20RamLabel.hidden = target !== "vic20";
     els.amigaModeLabel.hidden = target !== "amiga";
+    els.sharpRomLabel.hidden = target !== "sharp";
+    els.sharpCompactLabel.hidden = target !== "sharp";
     // The Sharp machine lives in its own resident iframe:
     // showing/hiding frames never reloads either machine, so
     // the PC-1500 keeps its state (and ROM) across switches.
@@ -271,8 +277,10 @@ function setTarget(next, { announce = true } = {}) {
     }
     if (announce) {
         log((target === "sharp"
-            ? "target: Sharp PC-1500 (LH5801 backend stage 1, 1850-byte " +
-              "budget at $4100; Run compiles and injects the flat .bin " +
+            ? "target: Sharp PC-1500 (LH5801 backend, honest 1792-byte " +
+              "budget at $4100, declared ROM revision mandatory, " +
+              "compact optimises for space with ROM routines; " +
+              "Run compiles and injects the flat .bin " +
               "into the resident emulator frame, also offered as a " +
               "download. Load your own system ROM dump in the frame " +
               "for BASIC, it stays in your browser's IndexedDB; " +
@@ -406,6 +414,8 @@ function compileInWorker(files, zpRegisters, compileTarget, onProgress, dos = nu
         worker.postMessage({
             files, entry: "/main.cazz", zpRegisters, target: compileTarget,
             vic20Ram: els.vic20Ram.value,
+            sharpRom: els.sharpRom ? els.sharpRom.value : undefined,
+            compact: !!(els.sharpCompact && els.sharpCompact.checked),
             amigaDos: !!(dos && dos.amigaDos),
             dosCommand: dos ? dos.command : undefined,
             dosArgs: dos ? dos.args : undefined,
@@ -511,6 +521,32 @@ window.addEventListener("message", async (event) => {
             log("Sharp PC-1500 emulator ready (load your system ROM " +
                 "dump in the frame if asked; click the machine for " +
                 "the physical keyboard)");
+        }
+        if (event.data.type === "cazzillo-sharp-rom") {
+            // Compare the loaded ROM's checksums with the
+            // declared revision (known checksums mirror
+            // src/sharprom.ts). Warn, never refuse: other
+            // legitimate dumps of a revision may exist.
+            const known = {
+                A03: { sha1: ["4bf748ba4d7c2b7cd7da7f3fdefcdd2e4cd41c4e"],
+                       crc32: ["d480b50d"] },
+            };
+            const rev = els.sharpRom.value;
+            if (!event.data.sha1) {
+                log("Sharp ROM removed; compiled programs still run, " +
+                    "BASIC and compact ROM routines need the ROM");
+            } else if (known[rev] &&
+                (known[rev].sha1.includes(event.data.sha1) ||
+                 known[rev].crc32.includes(event.data.crc32))) {
+                log(`Sharp ROM matches declared revision ${rev} ` +
+                    `(CRC32 ${event.data.crc32})`);
+            } else {
+                log(`warning: loaded Sharp ROM (SHA1 ` +
+                    `${String(event.data.sha1).slice(0, 12)}..., CRC32 ` +
+                    `${event.data.crc32}) does not match the known ` +
+                    `checksums of declared revision ${rev}; compact ` +
+                    `ROM routine addresses are verified for ${rev}`);
+            }
         }
         if (event.data.type === "cazzillo-sharp-finished") {
             log("Sharp program finished (" + event.data.stop +
@@ -1005,7 +1041,9 @@ async function run() {
             const origin = compiled.sharpOrigin || 0x4100;
             log(`assembled ${compiled.sharpBytes} bytes at ` +
                 `$${origin.toString(16).toUpperCase()} ` +
-                `(${compiled.sharpFree} of 1850 free)`);
+                `(${compiled.sharpFree} of 1792 free, ROM ` +
+                `${els.sharpRom.value}` +
+                `${els.sharpCompact.checked ? ", compact" : ""})`);
             lastProgramUrl = setDownload(
                 els.download, lastProgramUrl,
                 new Blob([compiled.binary],

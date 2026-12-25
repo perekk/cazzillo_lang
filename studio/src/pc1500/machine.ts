@@ -23,6 +23,11 @@ export class Pc1500 implements Bus {
   kbMatrix = 0xff;
   onKey = false;
   pressed = new Set<string>();
+  /** VCC present. The BF flip-flop is the power latch: ON/BREAK sets
+   *  it through BFI, the OFF instruction (FD 4C) resets it and cuts
+   *  VCC. While off, RAM and LCD RAM keep their contents (memory
+   *  backup) and the CPU does not execute. */
+  powered = true;
 
   private ioReg = new Uint8Array(0x10);
   private rtcDataOut = 0;
@@ -31,6 +36,7 @@ export class Pc1500 implements Bus {
 
   constructor() {
     this.cpu = new Lh5801(this);
+    this.cpu.bf = 1; // VCC on
   }
 
   loadRom(rom: Uint8Array): void {
@@ -46,10 +52,14 @@ export class Pc1500 implements Bus {
       this.lcd.fill(0);
     }
     this.kbMatrix = 0xff;
+    this.pressed.clear();
+    this.onKey = false;
+    this.powered = true;
     this.cyclesToTimer = 0;
     this.ioReg.fill(0);
     this.cpu = new Lh5801(this);
     this.cpu.reset();
+    this.cpu.bf = 1; // VCC on: BF latch set
   }
 
   read(addr: number): number {
@@ -164,7 +174,14 @@ export class Pc1500 implements Bus {
 
   press(id: string): void {
     this.pressed.add(id);
-    if (id === "ON") { this.onKey = true; this.cpu.raiseNmi(); }
+    if (id === "ON") {
+      this.onKey = true;
+      // BFI sets the BF latch: VCC returns and execution resumes
+      // where the OFF instruction stopped it, memory intact.
+      this.cpu.bf = 1;
+      this.powered = true;
+      this.cpu.raiseNmi();
+    }
     this.updateIrq();
   }
   release(id: string): void {
@@ -179,11 +196,20 @@ export class Pc1500 implements Bus {
    *  so timer interrupts must keep coming for keys to register
    *  (debounce included), also while single-stepping in the debugger. */
   stepInstruction(): number {
+    if (!this.powered) {
+      // VCC cut: no execution, no timer. Emulated time still
+      // passes so UI key holds measured in cycles can expire.
+      this.cpu.cycles += 4;
+      return 4;
+    }
     if (this.cyclesToTimer <= 0) {
       this.cpu.raiseTimer();
       this.cyclesToTimer = 8192;
     }
+    const bfBefore = this.cpu.bf;
     const used = this.cpu.step();
+    // OFF instruction (FD 4C): BF 1->0 cuts VCC.
+    if (bfBefore === 1 && this.cpu.bf === 0) this.powered = false;
     this.cyclesToTimer -= used;
     // RTC time-pulse roughly toggles at 64 Hz of emulated time.
     this.rtcTp = (this.cpu.cycles / (1300000 / 128)) & 1 ? 1 : 0;

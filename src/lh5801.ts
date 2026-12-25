@@ -61,6 +61,8 @@ import {
     parseLiteralBigInt, printModeOf, romArrayBytes,
 } from "./ast.ts";
 import { assemble as assembleLh } from "./lh5801asm.ts";
+import { sharpRomRevision } from "./sharprom.ts";
+import type { SharpRomRevision } from "./sharprom.ts";
 import type {
     Assembly, Context, FunctionSignature, Token, ValueType,
     VarDefinitionValue,
@@ -69,10 +71,20 @@ import type {
 export interface SharpOptions {
     origin: number;
     ramBytes: number;
+    // Declared system ROM revision (mandatory, see
+    // src/sharprom.ts) and the space-optimisation
+    // switch. Compact pays speed for bytes, whole
+    // program, libraries and runtime included.
+    romRevision: string;
+    compact: boolean;
 }
 
 export const SHARP_DEFAULT_ORIGIN = 0x4100;
-export const SHARP_DEFAULT_RAM = 1850;
+// Honest budget: contiguous RAM from the $4100 origin
+// to the base machine's $47FF end is 1792 bytes. The
+// historical ~1850 BASIC user bytes are not contiguous
+// space from our origin, so they are not the budget.
+export const SHARP_DEFAULT_RAM = 1792;
 
 const SUPPORTED_SCALARS = new Set([
     "byte", "bool", "number", "addr", "string", "void", "never",
@@ -83,6 +95,13 @@ function isPair(type: ValueType | undefined): boolean {
         || (Array.isArray(type)
             && (type[0] === "array" || type[0] === "romarray"
                 || type[0] === "word"));
+}
+
+// Element size in an array: compact packs Byte/Bool
+// elements to one byte (rom-array tables always are).
+function elemSize(type: ValueType | undefined): number {
+    if (compact && (type === "byte" || type === "bool")) return 1;
+    return wordsOf(type) * 2;
 }
 
 function wordsOf(type: ValueType | undefined): number {
@@ -141,6 +160,8 @@ let reachable = new Set<FunctionSignature>();
 let usedRuntime = new Set<string>();
 let functionStack: { signature: FunctionSignature, endLabel: string }[] = [];
 let origin = SHARP_DEFAULT_ORIGIN;
+let compact = false;
+let romRevision: SharpRomRevision | undefined;
 
 function newLabel(prefix: string): string {
     return `${prefix}_${labelIndex++}`;
@@ -187,6 +208,13 @@ const POP_Y: Assembly = ["SJP RT_POPY"];
 
 function pushImm(value: number): Assembly {
     const v = value & 0xffff;
+    if (compact && v < 256) {
+        // Threaded immediate: SJP + inline byte = 4 bytes
+        // against LDA #imm + SJP = 5.
+        usedRuntime.add("PUSHIMM8I");
+        return ["SJP RT_PUSHIMM8I",
+            `DB $${v.toString(16).toUpperCase().padStart(2, "0")}`];
+    }
     if (v < 256) {
         usedRuntime.add("PUSHIMM8");
         return [
@@ -202,11 +230,50 @@ function pushImm(value: number): Assembly {
 }
 
 function pushLabel(label: string): Assembly {
+    if (compact) {
+        // Threaded address: SJP + inline word = 5 bytes
+        // against LD YH/YL + SJP = 7.
+        usedRuntime.add("PUSHADDRI");
+        return ["SJP RT_PUSHADDRI", `DW ${label}`];
+    }
     return [
         `LD YH,#${label}>>8`,
         `LD YL,#${label}&255`,
         ...PUSH_Y,
     ];
+}
+
+// Compact threaded slot access: SJP + inline slot
+// address = 5 bytes against LD YH/YL + SJP = 7, at
+// every load/store site in user code and runtime.
+function loadSlotAt(label: string, offset = 0): Assembly {
+    if (compact) {
+        usedRuntime.add("LOADSLOTI");
+        return ["SJP RT_LOADSLOTI",
+            offset === 0 ? `DW ${label}` : `DW ${label}+${offset}`];
+    }
+    usedRuntime.add("LOADSLOT");
+    const lines: Assembly = [
+        `LD YH,#${label}>>8`, `LD YL,#${label}&255`,
+    ];
+    for (let i = 0; i < offset; i++) lines.push("INC Y");
+    lines.push("SJP RT_LOADSLOT");
+    return lines;
+}
+
+function storeSlotAt(label: string, offset = 0): Assembly {
+    if (compact) {
+        usedRuntime.add("POPTOI");
+        return ["SJP RT_POPTOI",
+            offset === 0 ? `DW ${label}` : `DW ${label}+${offset}`];
+    }
+    usedRuntime.add("STORESLOT");
+    const lines: Assembly = [
+        `LD YH,#${label}>>8`, `LD YL,#${label}&255`,
+    ];
+    for (let i = 0; i < offset; i++) lines.push("INC Y");
+    lines.push("SJP RT_STORESLOT");
+    return lines;
 }
 
 function discardWords(words: number): Assembly {
@@ -230,30 +297,17 @@ function maskByteIf(token: Token): Assembly {
 
 function loadVar(def: VarDefinitionValue): Assembly {
     const label = slotLabel(def);
-    usedRuntime.add("LOADSLOT");
-    const lines: Assembly = [
-        `LD YH,#${label}>>8`, `LD YL,#${label}&255`, "SJP RT_LOADSLOT",
-    ];
-    if (isPair(def.out)) {
-        lines.push(
-            `LD YH,#${label}>>8`, `LD YL,#${label}&255`,
-            "INC Y", "INC Y", "SJP RT_LOADSLOT",
-        );
-    }
+    const lines: Assembly = [...loadSlotAt(label)];
+    if (isPair(def.out)) lines.push(...loadSlotAt(label, 2));
     return lines;
 }
 
 // Store the top value into the slot, consuming it.
 function storeVar(def: VarDefinitionValue): Assembly {
     const label = slotLabel(def);
-    usedRuntime.add("STORESLOT");
     const lines: Assembly = [];
-    if (isPair(def.out)) {
-        lines.push(`LD YH,#${label}>>8`, `LD YL,#${label}&255`, "INC Y", "INC Y",
-            "SJP RT_STORESLOT");
-    }
-    lines.push(`LD YH,#${label}>>8`, `LD YL,#${label}&255`,
-        "SJP RT_STORESLOT");
+    if (isPair(def.out)) lines.push(...storeSlotAt(label, 2));
+    lines.push(...storeSlotAt(label));
     return lines;
 }
 
@@ -733,7 +787,7 @@ function compileNode(token: Token): Assembly {
             }
             const type = (token.out as [string, ValueType])[1];
             checkType(token, type);
-            const size = wordsOf(type) * 2;
+            const size = elemSize(type);
             return [
                 ...compileNode(token.childs[0]),
                 ...pushImm(size),
@@ -752,8 +806,9 @@ function compileNode(token: Token): Assembly {
             }
             lines.push(
                 ...pushImm(token.childs.length),
-                ...pushImm(wordsOf(type) * 2),
-                ...runtimeCall("ARRAY_BLOCK"),
+                ...pushImm(elemSize(type)),
+                ...runtimeCall(elemSize(type) === 1
+                    ? "ARRAY_BLOCK_BYTE" : "ARRAY_BLOCK"),
             );
             return lines;
         }
@@ -778,11 +833,12 @@ function compileNode(token: Token): Assembly {
                     `'at' of ${humanReadableType(childType)}`);
             }
             const type = childType[1];
-            const packed = childType[0] === "romarray";
+            const packed = childType[0] === "romarray"
+                || elemSize(type) === 1;
             return [
                 ...compileNode(token.childs[0]),
                 ...compileNode(token.childs[1]),
-                ...pushImm(packed ? 1 : wordsOf(type) * 2),
+                ...pushImm(elemSize(type)),
                 ...runtimeCall(packed ? "AT_BYTE"
                     : isPair(type) ? "AT_PAIR" : "AT_WORD"),
             ];
@@ -798,8 +854,9 @@ function compileNode(token: Token): Assembly {
                 ...compileNode(token.childs[0]),
                 ...compileNode(token.childs[1]),
                 ...compileNode(token.childs[2]),
-                ...pushImm(wordsOf(type) * 2),
-                ...runtimeCall(isPair(type) ? "CHANGE_PAIR" : "CHANGE_WORD"),
+                ...pushImm(elemSize(type)),
+                ...runtimeCall(elemSize(type) === 1 ? "CHANGE_BYTE"
+                    : isPair(type) ? "CHANGE_PAIR" : "CHANGE_WORD"),
             ];
         }
         case "foreach":
@@ -874,8 +931,9 @@ function compileForeach(token: Token): Assembly {
     checkType(token, info.elementType);
     const isString = info.iterableType === "string";
     const packed = Array.isArray(info.iterableType)
-        && info.iterableType[0] === "romarray";
-    const size = isString || packed ? 1 : wordsOf(info.elementType) * 2;
+        && (info.iterableType[0] === "romarray"
+            || elemSize(info.elementType) === 1);
+    const size = isString || packed ? 1 : elemSize(info.elementType);
     // State block: cursor, end, index (6 bytes).
     // FOREACH_INIT pops len, addr and fills it from the
     // size word; FOREACH_NEXT advances cursor and index.
@@ -950,8 +1008,8 @@ function compilePrintValue(token: Token, type: ValueType,
     }
     if (isArrayLikeType(type)) {
         const elem = type[1];
-        const packed = type[0] === "romarray";
-        const size = packed ? 1 : wordsOf(elem) * 2;
+        const packed = type[0] === "romarray" || elemSize(elem) === 1;
+        const size = elemSize(elem);
         const state = extraSlot(6);
         const start = newLabel("print_arr");
         const done = newLabel("print_arr_end");
@@ -1094,13 +1152,12 @@ const RT_SCRATCH = [
 ];
 
 function popTo(label: string): Assembly {
+    if (compact) return storeSlotAt(label);
     usedRuntime.add("POPTO");
     return [`LD YH,#${label}>>8`, `LD YL,#${label}&255`, "SJP RT_POPTO"];
 }
 function pushFrom(label: string): Assembly {
-    usedRuntime.add("LOADSLOT");
-    return [`LD YH,#${label}>>8`, `LD YL,#${label}&255`,
-        "SJP RT_LOADSLOT"];
+    return loadSlotAt(label);
 }
 
 export const SHARP_FONT_3X5: Record<string, string[]> = {
@@ -1183,6 +1240,21 @@ function fontBytes(): number[] {
     const bytes: number[] = [];
     for (const ch of FONT_CHARS) {
         const rows = SHARP_FONT_3X5[ch] ?? SHARP_FONT_3X5[" "];
+        if (compact) {
+            // 15 glyph bits in 2 bytes: column c at bits
+            // c*5..c*5+4, low byte first. 128 bytes of
+            // font instead of 192.
+            let bits = 0;
+            for (let col = 0; col < 3; col++) {
+                for (let row = 0; row < 5; row++) {
+                    if (rows[row][col] === "#") {
+                        bits |= 1 << (col * 5 + row);
+                    }
+                }
+            }
+            bytes.push(bits & 0xff, (bits >> 8) & 0xff);
+            continue;
+        }
         for (let col = 0; col < 3; col++) {
             let bits = 0;
             for (let row = 0; row < 5; row++) {
@@ -1238,6 +1310,28 @@ function runtimeAsm(): Assembly {
     ] };
     R["STORESLOT"] = { deps: ["POPTO"], lines: [
         "RT_STORESLOT:", "JMP RT_POPTO",
+    ] };
+    // Compact threaded helpers: the operand (slot
+    // address word, or immediate byte) sits inline
+    // after the SJP; the helper reads it through the
+    // return address on the hardware stack and returns
+    // past it. X is the scratch pointer; callers keep
+    // nothing live in X across a runtime call.
+    R["LOADSLOTI"] = { deps: ["LOADSLOT"], lines: [
+        "RT_LOADSLOTI:", "POP X", "LDA (X)+", "STA YH",
+        "LDA (X)+", "STA YL", "PSH X", "JMP RT_LOADSLOT",
+    ] };
+    R["POPTOI"] = { deps: ["POPTO"], lines: [
+        "RT_POPTOI:", "POP X", "LDA (X)+", "STA YH",
+        "LDA (X)+", "STA YL", "PSH X", "JMP RT_POPTO",
+    ] };
+    R["PUSHADDRI"] = { deps: ["PUSHY"], lines: [
+        "RT_PUSHADDRI:", "POP X", "LDA (X)+", "STA YH",
+        "LDA (X)+", "STA YL", "PSH X", "JMP RT_PUSHY",
+    ] };
+    R["PUSHIMM8I"] = { deps: ["PUSHY"], lines: [
+        "RT_PUSHIMM8I:", "POP X", "LDA (X)+", "STA YL",
+        "PSH X", "LD YH,#$00", "JMP RT_PUSHY",
     ] };
     const pushRes = pushFrom("RT_RES");
 
@@ -1470,6 +1564,41 @@ function runtimeAsm(): Assembly {
         "RT_AB_nothi:", "LDU X",
         ...pushFrom("RT_PTR"), ...pushFrom("RT_LEN"),
     ]);
+    def("ARRAY_BLOCK_BYTE", ["ALLOC"], [
+        // Compact packed Byte/Bool block: elements are
+        // words on the stack (hi=0, lo=value), last on
+        // top; copy each low byte in reverse order.
+        // Stack: elems..., count, size=1.
+        ...discardWords(1), ...popTo("RT_LEN"),
+        ...pushFrom("RT_LEN"), "SJP RT_ALLOC", ...popTo("RT_PTR"),
+        "REC", "LDA RT_PTR+1", "ADC RT_LEN+1", "STA RT_RGT+1",
+        "LDA RT_PTR", "ADC RT_LEN", "STA RT_RGT",
+        "LDA RT_LEN", "STA RT_COUNT", "LDA RT_LEN+1", "STA RT_COUNT+1",
+        "RT_ABB_loop:", "LDA RT_COUNT", "ORA RT_COUNT+1", "BZ RT_ABB_done",
+        ...POP_Y, "LDA YL", "STA RT_LFT+1",
+        "SEC", "LDA RT_RGT+1", "SBC #$01", "STA RT_RGT+1",
+        "LDA RT_RGT", "SBC #$00", "STA RT_RGT",
+        "STA YH", "LDA RT_RGT+1", "STA YL",
+        "LDA RT_LFT+1", "STA (Y)",
+        "SEC", "LDA RT_COUNT+1", "SBC #$01", "STA RT_COUNT+1",
+        "LDA RT_COUNT", "SBC #$00", "STA RT_COUNT",
+        "JMP RT_ABB_loop",
+        "RT_ABB_done:",
+        ...pushFrom("RT_PTR"), ...pushFrom("RT_LEN"),
+    ]);
+    def("CHANGE_BYTE", [], [
+        // addr,len,index,value,size=1, bounds trap.
+        ...discardWords(1), ...popTo("RT_RES"),
+        ...popTo("RT_TMP"), ...popTo("RT_LEN"), ...popTo("RT_PTR"),
+        "LDA RT_TMP", "CPA RT_LEN", "BNC RT_CB_ok",
+        "BNZ RT_CB_trap",
+        "LDA RT_TMP+1", "CPA RT_LEN+1", "BNC RT_CB_ok",
+        "RT_CB_trap:", "HLT",
+        "RT_CB_ok:",
+        "REC", "LDA RT_PTR+1", "ADC RT_TMP+1", "STA YL",
+        "LDA RT_PTR", "ADC RT_TMP", "STA YH",
+        "LDA RT_RES+1", "STA (Y)",
+    ]);
     // at/change: stack addr,len,index,size (change: +value
     // below size). Bounds: change traps (HLT) out of range.
     def("DUP", [], [
@@ -1497,8 +1626,9 @@ function runtimeAsm(): Assembly {
         "LDA (Y)", "STA YL", "LDA #$00", "STA YH", ...PUSH_Y,
     ]);
     def("CHANGE_WORD", ["MUL16", "ADD16"], [
-        // addr,len,index,value,size
-        ...popTo("RT_TMP2"), ...popTo("RT_RES"),
+        // addr,len,index,value,size. The value waits in
+        // RT_DIVIDEND: MUL16/ADD16 destroy RT_RES.
+        ...popTo("RT_TMP2"), ...popTo("RT_DIVIDEND"),
         // bounds: index < len else trap
         ...POP_Y, "LDA YH", "STA RT_TMP", "LDA YL", "STA RT_TMP+1",
         ...POP_Y, "LDA YH", "STA RT_LEN", "LDA YL", "STA RT_LEN+1",
@@ -1511,11 +1641,13 @@ function runtimeAsm(): Assembly {
         "SJP RT_MUL16", ...runtimeCall("ADD16"),
         ...popTo("RT_PTR"),
         "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
-        "LDA RT_RES", "STA (Y)+", "LDA RT_RES+1", "STA (Y)",
+        "LDA RT_DIVIDEND", "STA (Y)+", "LDA RT_DIVIDEND+1", "STA (Y)",
     ]);
     def("CHANGE_PAIR", ["MUL16", "ADD16"], [
+        // Pair value waits in RT_DIVIDEND/RT_DIGCOUNT:
+        // MUL16/ADD16 destroy RT_RES and RT_LFT.
         ...popTo("RT_TMP2"),
-        ...popTo("RT_RES"), ...popTo("RT_LFT"),
+        ...popTo("RT_DIGCOUNT"), ...popTo("RT_DIVIDEND"),
         ...POP_Y, "LDA YH", "STA RT_TMP", "LDA YL", "STA RT_TMP+1",
         ...POP_Y, "LDA YH", "STA RT_LEN", "LDA YL", "STA RT_LEN+1",
         "LDA RT_TMP", "CPA RT_LEN", "BNC RT_CP_ok",
@@ -1527,8 +1659,8 @@ function runtimeAsm(): Assembly {
         "SJP RT_MUL16", ...runtimeCall("ADD16"),
         ...popTo("RT_PTR"),
         "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
-        "LDA RT_LFT", "STA (Y)+", "LDA RT_LFT+1", "STA (Y)+",
-        "LDA RT_RES", "STA (Y)+", "LDA RT_RES+1", "STA (Y)",
+        "LDA RT_DIVIDEND", "STA (Y)+", "LDA RT_DIVIDEND+1", "STA (Y)+",
+        "LDA RT_DIGCOUNT", "STA (Y)+", "LDA RT_DIGCOUNT+1", "STA (Y)",
     ]);
     // LOADW: stack addr,offset -> word at addr+offset.
     // LOADW2: stack value,addr?,offset form used by pair
@@ -1686,7 +1818,9 @@ function runtimeAsm(): Assembly {
     for (const name of Object.keys(R)) {
         if (usedRuntime.has(name)) lines.push(...R[name].lines);
     }
-    if (usedRuntime.has("EMIT")) {
+    if (usedRuntime.has("EMIT") && !compact) {
+        // Compact EMIT draws with the ROM font: no font
+        // table, no bit masks in the image at all.
         lines.push(...dbLines("RT_FONT", fontBytes()));
         lines.push("RT_BITMASK:", "DB 2,4,8,1,2,32,64,128,16,32");
         lines.push("RT_ROWMASK:", "DB 1,2,4,8,16");
@@ -1702,7 +1836,13 @@ function lcdRuntime(
     _R: Record<string, { deps: string[], lines: Assembly }>,
     def: (name: string, deps: string[], lines: Assembly) => void,
 ): void {
-    def("LCD_CLEAR", [], [
+    def("LCD_CLEAR", [], compact ? [
+        // ROM LCD_CLR (VEJ $FFF2, one byte): clears both
+        // pages, annunciators preserved, X/Y preserved,
+        // U destroyed so preserve the data stack.
+        "PSH U", "VEJ $FFF2", "POP U",
+        "LDA #$00", "STA RT_CURSOR+1", "STA $7875",
+    ] : [
         "LD YH,#$70", "LD YL,#$00", "LD XH,#$00", "LD XL,#$4E",
         "RT_LCD_CLEAR_a:", "LDA #$00", "STA (Y)+",
         "DEC X", "LDA XH", "BNZ RT_LCD_CLEAR_a", "LDA XL", "BNZ RT_LCD_CLEAR_a",
@@ -1711,7 +1851,32 @@ function lcdRuntime(
         "DEC X", "LDA XH", "BNZ RT_LCD_CLEAR_b", "LDA XL", "BNZ RT_LCD_CLEAR_b",
         "LDA #$00", "STA RT_CURSOR+1",
     ]);
-    def("EMIT", ["LCD_CLEAR"], [
+    if (compact) {
+        // ROM CHAR_OUT ($ED4D) with the ROM 5x7 font:
+        // true lowercase, full 26 cells. Our cursor
+        // count keeps the language semantics (newline
+        // clears, wrap clears); CURSOR_PTR ($7875) is
+        // the ROM's pixel column, kept in step. Codes
+        // >= $80 become space (katakana font depends
+        // on BASIC state). CHAR_OUT destroys U and
+        // returns with interrupts on: preserve U, RIE
+        // immediately after.
+        def("EMIT", ["LCD_CLEAR"], [
+            ...popTo("RT_CH"),
+            "LDA RT_CH+1", "CPA #$0A", "BZ RT_EMIT_clear",
+            "LDA RT_CURSOR+1", "CPA #$1A", "BNC RT_EMIT_go",
+            "RT_EMIT_clear:", "SJP RT_LCD_CLEAR",
+            "LDA RT_CH+1", "CPA #$0A", "BZ RT_EMIT_done",
+            "RT_EMIT_go:",
+            "LDA RT_CH+1", "CPA #$80", "BNC RT_EMIT_out",
+            "LDA #$20",
+            "RT_EMIT_out:", "STA RT_CH+1",
+            "PSH U", "LDA RT_CH+1", "SJP $ED4D", "RIE", "POP U",
+            "LDA RT_CURSOR+1", "INA", "STA RT_CURSOR+1",
+            "RT_EMIT_done:",
+        ]);
+    }
+    def(compact ? "EMIT_OWN" : "EMIT", ["LCD_CLEAR"], [
         ...popTo("RT_CH"),
         "LDA RT_CH+1", "CPA #$0A", "BZ RT_EMIT_clear",
         "LDA RT_CURSOR+1", "CPA #$1A", "BNC RT_EMIT_go",
@@ -1728,12 +1893,22 @@ function lcdRuntime(
         "SEC", "SBC #$20", "STA RT_COUNT+1", "JMP RT_EMIT_found",
         "RT_EMIT_space:", "LDA #$00", "STA RT_COUNT+1",
         "RT_EMIT_found:",
-        // glyph bytes: RT_FONT + index*3 -> RT_GLYPH
-        `LD XH,#RT_FONT>>8`, `LD XL,#RT_FONT&255`,
-        "REC", "LDA RT_COUNT+1", "ADC RT_COUNT+1", "ADC RT_COUNT+1",
-        "ADR X",
-        "LDA (X)+", "STA RT_GLYPH", "LDA (X)+", "STA RT_GLYPH+1",
-        "LDA (X)", "STA RT_GLYPH+2",
+        // Glyph: normal mode 3 column bytes at
+        // RT_FONT+index*3; compact 15 packed bits in
+        // 2 bytes at RT_FONT+index*2, shifted right by
+        // 5 after each column drawn.
+        ...(compact ? [
+            `LD XH,#RT_FONT>>8`, `LD XL,#RT_FONT&255`,
+            "REC", "LDA RT_COUNT+1", "ADC RT_COUNT+1",
+            "ADR X",
+            "LDA (X)+", "STA RT_GLYPH", "LDA (X)", "STA RT_GLYPH+1",
+        ] : [
+            `LD XH,#RT_FONT>>8`, `LD XL,#RT_FONT&255`,
+            "REC", "LDA RT_COUNT+1", "ADC RT_COUNT+1", "ADC RT_COUNT+1",
+            "ADR X",
+            "LDA (X)+", "STA RT_GLYPH", "LDA (X)+", "STA RT_GLYPH+1",
+            "LDA (X)", "STA RT_GLYPH+2",
+        ]),
         // draw columns 0..2 at pixel x = cursor*6+1+col
         "LDA #$00", "STA RT_COL+1",
         "RT_EMIT_col:",
@@ -1742,9 +1917,14 @@ function lcdRuntime(
         "ADC #$01", "ADC RT_COL+1", "STA RT_XPIX+1",
         "LDA #$00", "STA RT_ROW+1",
         "RT_EMIT_row:",
-        // glyph byte for this column, bit for this row
-        `LD XH,#RT_GLYPH>>8`, `LD XL,#RT_GLYPH&255`,
-        "LDA RT_COL+1", "ADR X", "LDA (X)", "STA RT_TMP2+1",
+        // Glyph byte for this column (compact: the low
+        // 5 bits of the packed word), bit for this row.
+        ...(compact ? [
+            "LDA RT_GLYPH", "STA RT_TMP2+1",
+        ] : [
+            `LD XH,#RT_GLYPH>>8`, `LD XL,#RT_GLYPH&255`,
+            "LDA RT_COL+1", "ADR X", "LDA (X)", "STA RT_TMP2+1",
+        ]),
         `LD XH,#RT_ROWMASK>>8`, `LD XL,#RT_ROWMASK&255`,
         "LDA RT_ROW+1", "ADR X", "LDA (X)",
         "AND RT_TMP2+1", "BZ RT_EMIT_next",
@@ -1773,6 +1953,15 @@ function lcdRuntime(
         "RT_EMIT_next:",
         "LDA RT_ROW+1", "INA", "STA RT_ROW+1",
         "CPA #$05", "BNC RT_EMIT_row",
+        ...(compact ? [
+            // packed glyph >>= 5 for the next column
+            "LDA #$05", "STA RT_ROW+1",
+            "RT_EMIT_shift:", "REC",
+            "LDA RT_GLYPH+1", "ROR", "STA RT_GLYPH+1",
+            "LDA RT_GLYPH", "ROR", "STA RT_GLYPH",
+            "LDA RT_ROW+1", "DEA", "STA RT_ROW+1",
+            "BNZ RT_EMIT_shift",
+        ] : []),
         "LDA RT_COL+1", "INA", "STA RT_COL+1",
         "CPA #$03", "BNC RT_EMIT_col",
         "LDA RT_CURSOR+1", "INA", "STA RT_CURSOR+1",
@@ -1792,9 +1981,31 @@ function lcdRuntime(
         "JMP RT_PS_loop",
         "RT_PS_done:",
     ]);
-    def("PRINT_NUM", ["NUM2STR", "PRINT_STR"], [
-        "SJP RT_NUM2STR", "SJP RT_PRINT_STR",
-    ]);
+    if (compact) {
+        // ROM CONV_UREG (VEJ $FF10, format byte $40
+        // inline: unsigned ASCII) into the BASIC out
+        // buffer at $7B60, then PRINT_STR over it.
+        // No allocation, no division code of ours.
+        // CONV destroys U/X/A and AR-X scratch; Y ends
+        // past the text, so length is YL-$60.
+        def("PRINT_NUM", ["PRINT_STR"], [
+            ...popTo("RT_TMP"),
+            "PSH U",
+            "LDA RT_TMP", "STA UH", "LDA RT_TMP+1", "STA UL",
+            "LD YH,#$7B", "LD YL,#$60",
+            "VEJ $FF10", "DB $40",
+            "LDA YL", "SEC", "SBC #$60", "STA RT_TMP+1",
+            "POP U",
+            ...pushImm(0x7b60),
+            "LDA #$00", "STA YH", "LDA RT_TMP+1", "STA YL",
+            ...PUSH_Y,
+            "SJP RT_PRINT_STR",
+        ]);
+    } else {
+        def("PRINT_NUM", ["NUM2STR", "PRINT_STR"], [
+            "SJP RT_NUM2STR", "SJP RT_PRINT_STR",
+        ]);
+    }
     def("PRINT_BOOL", ["PRINT_STR"], [
         ...popTo("RT_TMP"),
         "LDA RT_TMP", "ORA RT_TMP+1", "BZ RT_PB_false",
@@ -1874,6 +2085,8 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     usedRuntime = new Set();
     functionStack = [];
     origin = options.origin;
+    compact = options.compact;
+    romRevision = sharpRomRevision(options.romRevision);
 
     markReachable(prog);
     const body = compileBlock(prog);
@@ -1898,6 +2111,14 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         "LD YH,#SHARP_HEAP>>8", "LD YL,#SHARP_HEAP&255",
         "LDA YH", "STA RT_HEAP", "LDA YL", "STA RT_HEAP+1",
         "LDA #$00", "STA RT_CURSOR+1",
+        ...(compact && usedRuntime.has("EMIT") ? [
+            // ROM display state: cursor blink off, so
+            // BASIC's blinking cursor cannot redraw over
+            // our text after return. KATAFLAGS needs no
+            // init: compact EMIT clamps codes to < $80,
+            // and LCD_CLEAR homes CURSOR_PTR.
+            "LDA #$00", "STA $787C",
+        ] : []),
         ...(usedRuntime.has("EMIT") ? ["SJP RT_LCD_CLEAR"] : []),
         ...body,
         "SIE",

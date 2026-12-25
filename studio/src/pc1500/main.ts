@@ -28,6 +28,7 @@ import {
   takeSnapshot,
 } from "./inject.ts";
 import { PHYSICAL_ROWS } from "./keyboard.ts";
+import { KeyQueue } from "./keyqueue.ts";
 import { Pc1500 } from "./machine.ts";
 import { inspectRom, ROM_SIZE } from "./rom.ts";
 import { deleteStoredRom, loadStoredRom, saveRom } from "./romstore.ts";
@@ -48,7 +49,7 @@ let last = performance.now();
 let frameCount = 0;
 
 function draw(): void {
-  const px = machine.lcdPixels();
+  const px = machine.powered ? machine.lcdPixels() : new Uint8Array(8 * 156);
   ctx.fillStyle = "#9aa38f";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = "#23281f";
@@ -60,8 +61,9 @@ function draw(): void {
     }
   }
   const ann = machine.annunciators();
-  $("annunciators").textContent = Object.entries(ann)
-    .filter(([, v]) => v).map(([k]) => k).join("  ");
+  $("annunciators").textContent = machine.powered
+    ? Object.entries(ann).filter(([, v]) => v).map(([k]) => k).join("  ")
+    : "OFF";
 }
 
 function refreshDebug(): void {
@@ -86,7 +88,7 @@ function frame(now: number): void {
   if (running && (hasRom || programRunning)) {
     const elapsed = Math.min(now - last, 100);
     const result = dbg.run(Math.floor(elapsed * 1300));
-    processKeyReleases();
+    processKeyQueue();
     draw();
     if (result.stop === "breakpoint") {
       running = false;
@@ -172,6 +174,7 @@ async function startWithRom(
 ): Promise<void> {
   machine.loadRom(bytes);
   machine.reset();
+  clearKeyQueue();
   dbg.trace = [];
   hasRom = true;
   running = true;
@@ -197,6 +200,9 @@ async function handleRomFile(file: File): Promise<void> {
     crc32: info.crc32,
     savedAt: new Date().toISOString(),
   });
+  parent.postMessage(
+    { type: "cazzillo-sharp-rom", system: "sharp",
+      sha1: info.sha1, crc32: info.crc32 }, "*");
   await startWithRom(
     bytes,
     file.name,
@@ -209,6 +215,9 @@ async function handleRomFile(file: File): Promise<void> {
 // Nothing is fetched from the server: the published build has no ROM.
 loadStoredRom().then(async (stored) => {
   if (stored) {
+    parent.postMessage(
+      { type: "cazzillo-sharp-rom", system: "sharp",
+        sha1: stored.sha1, crc32: stored.crc32 }, "*");
     await startWithRom(
       new Uint8Array(stored.bytes),
       stored.name,
@@ -232,10 +241,14 @@ $("romfile").addEventListener("change", async (e) => {
 });
 $("romremove").addEventListener("click", async () => {
   await deleteStoredRom();
+  parent.postMessage(
+    { type: "cazzillo-sharp-rom", system: "sharp",
+      sha1: null, crc32: null }, "*");
   hasRom = false;
   running = false;
   machine.rom = null;
   machine.reset();
+  clearKeyQueue();
   $("norom").hidden = false;
   status.textContent = "ROM removed from browser storage.";
   draw();
@@ -243,6 +256,7 @@ $("romremove").addEventListener("click", async () => {
 });
 $("reset").addEventListener("click", () => {
   machine.reset();
+  clearKeyQueue();
   dbg.trace = [];
   running = hasRom;
   draw();
@@ -423,39 +437,21 @@ $("snapfile").addEventListener("change", async (e) => {
 });
 
 
-// Key presses are held for a minimum number of EMULATED cycles,
-// not wall-clock milliseconds: if the browser frame rate drops,
-// emulated time dilates (the frame budget is capped), and a
-// 120 ms wall-clock hold could shrink below the ROM debounce.
-// 260000 cycles is 200 ms at 1.3 MHz, well past the measured
-// ~30 ms the ROM needs to accept MODE.
-const MIN_HOLD_CYCLES = 260000;
-const keyDownCycle = new Map<string, number>();
-const keyReleaseAt = new Map<string, number>();
+// Key presses go through the serialising queue (see keyqueue.ts):
+// minimum hold and release gap in emulated cycles, however fast
+// the user clicks, or the ROM misses MODE after ENTER entirely.
+const keyQueue = new KeyQueue(machine);
 function pressKey(id: string): void {
-  if (!keyDownCycle.has(id)) keyDownCycle.set(id, machine.cpu.cycles);
-  keyReleaseAt.delete(id);
-  machine.press(id);
-  if (machine.cpu.halted) {
+  keyQueue.press(id);
+  if (!machine.powered && id !== "ON") {
+    status.textContent = "Machine off: press ON to switch back on, memory intact.";
+  } else if (machine.cpu.halted && machine.powered) {
     status.textContent = "Machine halted: press Reset to return to BASIC. MODE and the other keys act on BASIC, so they do nothing until then.";
   }
 }
-function releaseKey(id: string): void {
-  const down = keyDownCycle.get(id) ?? machine.cpu.cycles;
-  keyReleaseAt.set(
-    id,
-    Math.max(machine.cpu.cycles, down + MIN_HOLD_CYCLES),
-  );
-}
-function processKeyReleases(): void {
-  for (const [id, at] of keyReleaseAt) {
-    if (machine.cpu.cycles >= at) {
-      machine.release(id);
-      keyReleaseAt.delete(id);
-      keyDownCycle.delete(id);
-    }
-  }
-}
+function releaseKey(id: string): void { keyQueue.release(id); }
+function clearKeyQueue(): void { keyQueue.clear(); }
+function processKeyQueue(): void { keyQueue.process(); }
 
 // Clickable keyboard in the physical faceplate layout.
 const kb = $("keyboard");
@@ -501,6 +497,7 @@ function mapKey(e: KeyboardEvent): string | null {
   return null;
 }
 addEventListener("keydown", (e) => {
+  if (e.repeat) return;
   const id = mapKey(e);
   if (id) { e.preventDefault(); pressKey(id); }
 });

@@ -11,6 +11,12 @@ The same words compile to very different machines:
 - **Atari VCS (2600)**: a 4 KB ROM for a machine with 128 bytes of RAM.
 - **x86-64 Linux and FreeBSD**: GNU `as` + `ld`, a static binary with no
   libc, System V calling convention.
+- **Sharp PC-1500** (LH5801 pocket computer): a flat binary for the
+  base machine's 1792 contiguous user bytes, assembled by the
+  compiler's internal LH5801 assembler. The system ROM revision is
+  always declared (`--sharp-rom=A03`); `--compact` optimises for
+  space, reusing verified ROM routines for display, keyboard and
+  numeric conversion.
 - **Amiga A500**, two ways: a bare-metal bootable ADF that owns the
   machine from the bootblock, no AmigaOS involved, or with `--amiga-dos`
   a relocatable HUNK executable that runs as an ordinary Shell command.
@@ -669,6 +675,28 @@ deno run --allow-all cazz.ts vcs compile examples/178_VCS_hello.cazz
 
 # compile and launch in Stella
 deno run --allow-all cazz.ts vcs run examples/178_VCS_hello.cazz
+```
+
+### Sharp PC-1500
+
+The LH5801 backend (`src/lh5801.ts`) emits readable assembly and a
+flat `.bin` at `$4100`, assembled internally; a program past the
+honest 1792-byte budget (contiguous RAM to `$47FF`) is a clear
+compile-time refusal. A Sharp binary is always built for one
+declared system ROM revision, compact or not, so `--sharp-rom=REV`
+is mandatory (known: `A03`). Without `--compact` the runtime is
+self-contained (own 3x5 font, direct LCD and keyboard-matrix
+access); with `--compact` the whole program, libraries included,
+optimises for space and calls ROM routines whose contracts are
+verified per revision in `src/sharprom.ts` — ROM font and clear,
+numeric conversion, keyboard wait/scan and beeper in
+`lib/sharp.cazz` — paying speed where the trade is real. No system
+ROM is distributed: the Studio emulator asks for the dump of your
+own machine and keeps it in your browser's IndexedDB.
+
+```sh
+deno run --allow-all cazz.ts sharp compile examples/190_sharp_pc1500.cazz --sharp-rom=A03
+deno run --allow-all cazz.ts sharp compile examples/190_sharp_pc1500.cazz --sharp-rom=A03 --compact
 ```
 
 ### Linux and FreeBSD x86-64
