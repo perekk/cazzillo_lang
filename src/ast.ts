@@ -44,7 +44,7 @@ export class MacroCompileError extends Error {
     }
 }
 
-export type Target = "c64" | "vcs" | "vic20" | "linux" | "freebsd" | "amiga" | "sim";
+export type Target = "c64" | "vcs" | "vic20" | "linux" | "freebsd" | "amiga" | "sharp" | "sim";
 
 // VIC-20 memory layouts, one per RAM expansion (see
 // docs/vic20-plan.md): installing RAM moves BASIC and the
@@ -308,6 +308,16 @@ export type FunctionSignature = {
     // code generation can name it instead of failing
     // late inside the body or a word-block argument.
     wordParam?: { name: string, type: ValueType },
+    // Direct self-recursion (stage 1): the body calls this
+    // very signature. Set at registration, when the body is
+    // known; backends use it for reentrancy (6502 slot
+    // save/restore around the self call, VCS refusal).
+    recursive?: boolean,
+    // Internal: a signature pre-registered before its body
+    // is grouped, so the body can call itself. Its out is
+    // "never" until registration completes and derives the
+    // real return type from the concrete exit points.
+    recursivePlaceholder?: boolean,
 }
 
 export type VarDefinitionFunction = VarDefinitionBase & {
@@ -852,6 +862,8 @@ export type CompilerState = {
     // instead of the bare-metal ADF image. Compilation-
     // wide like vic20Ram, set before tokenizing.
     amigaDos: boolean;
+    sharpOrigin?: number;
+    sharpRam?: number;
     targetNumberWidth: number;
     zpPoolConfigured: ZpPoolInterval[] | undefined;
     zpAllocationComments: string[];
@@ -1389,6 +1401,8 @@ export function resetCompilerState() {
     S.zpRegistersEnabled = false;
     S.compileTarget = "c64";
     S.amigaDos = false;
+    S.sharpOrigin = undefined;
+    S.sharpRam = undefined;
     S.vic20Ram = "16k";
     S.zpNoInline = false;
     S.zpPoolConfigured = undefined;
@@ -1522,18 +1536,18 @@ export function isArrayLikeType(t: ValueType | undefined): t is ArrayType | RomA
 
 export function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfstructAsAddress = false, level = 0): number {
 
-    const ADDR_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "vic20": 2, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
-    const BOOL_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "vic20": 1, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
-    const BYTE_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "vic20": 1, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
-    const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "vic20": 2, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
+    const ADDR_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "vic20": 2, "linux": 8, "freebsd": 8, "amiga": 4, "sharp": 2, "sim": 1 };
+    const BOOL_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "vic20": 1, "linux": 8, "freebsd": 8, "amiga": 4, "sharp": 1, "sim": 1 };
+    const BYTE_SIZE: Record<Target, number> = { "c64": 1, "vcs": 1, "vic20": 1, "linux": 8, "freebsd": 8, "amiga": 4, "sharp": 1, "sim": 1 };
+    const NUMBER_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "vic20": 2, "linux": 8, "freebsd": 8, "amiga": 4, "sharp": 2, "sim": 1 };
     // Long: two 16-bit cells on the C64 ([hi below, lo TOS]
     // on the stack, little-endian [lo16][hi16] in memory),
     // one qword with the invariant value < 2^32 on x86,
     // one longword on Amiga (every scalar slot there is
     // 4 bytes, so every generated long access is even),
     // one JS number slot in the simulator.
-    const LONG_SIZE: Record<Target, number> = { "c64": 4, "vcs": 4, "vic20": 4, "linux": 8, "freebsd": 8, "amiga": 4, "sim": 1 };
-    const LONG2_SIZE: Record<Target, number> = { "c64": 8, "vcs": 8, "vic20": 8, "linux": 8, "freebsd": 8, "amiga": 8, "sim": 2 };
+    const LONG_SIZE: Record<Target, number> = { "c64": 4, "vcs": 4, "vic20": 4, "linux": 8, "freebsd": 8, "amiga": 4, "sharp": 4, "sim": 1 };
+    const LONG2_SIZE: Record<Target, number> = { "c64": 8, "vcs": 8, "vic20": 8, "linux": 8, "freebsd": 8, "amiga": 8, "sharp": 8, "sim": 2 };
     const STRING_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
     const ARRAY_SIZE = ADDR_SIZE[target] + NUMBER_SIZE[target];
 
@@ -2315,6 +2329,12 @@ export function numericOperandTypes(token: Token, adaptByteLiteral = false): [Va
     const type1 = getReturnTypeOfAWord(token.childs[0]);
     const type2 = getReturnTypeOfAWord(token.childs[1]);
     if (isNumericValueType(type1) && isNumericValueType(type2)) return [type1, type2];
+    // A "never" operand is the placeholder type of a
+    // recursive self call while its body is grouped: it
+    // takes the other operand's type, which the concrete
+    // exits then confirm or refute.
+    if (type1 === "never" && isNumericValueType(type2)) return [type2, type2];
+    if (type2 === "never" && isNumericValueType(type1)) return [type1, type1];
     return ["number", "number"];
 }
 
@@ -2325,6 +2345,8 @@ export function bitwiseOperandTypes(token: Token): [ValueType, ValueType] {
     }
     const type1 = getReturnTypeOfAWord(token.childs[0]);
     const type2 = getReturnTypeOfAWord(token.childs[1]);
+    if (type1 === "never" && isNumericValueType(type2)) return [type2, type2];
+    if (type2 === "never" && isNumericValueType(type1)) return [type1, type1];
     if (!(isNumericValueType(type1) && isNumericValueType(type2))) {
         logError(token.loc, `'${token.txt}' expects integer operands, got ${humanReadableType(type1)} and ${humanReadableType(type2)}`);
         exit();

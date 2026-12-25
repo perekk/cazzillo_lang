@@ -66,7 +66,7 @@
       <option value="vcs">Atari VCS (2600, experimental)</option>
       <option value="vic20">Commodore VIC-20</option>
       <option value="amiga">Commodore Amiga (A500, AROS)</option>
-      <option value="sharp">Sharp PC-1500 (emulator only, no backend yet)</option>
+      <option value="sharp">Sharp PC-1500</option>
     </select>
   </label>
   <label id="vic20-ram-label" hidden>VIC-20 RAM
@@ -145,11 +145,13 @@
   startup-sequence executes the command and echoes its return code.
   Later Amiga Runs swap the floppy image inside the resident PUAE
   core and reset only the machine (no iframe or core reload).
-  The Sharp PC-1500 target is the emulator only for now: there
-  is no Cazzillo LH5801 backend yet, so Run says so instead of
-  compiling, and there are no Sharp examples. No Sharp system
+  The Sharp PC-1500 target compiles with the LH5801 backend
+  (stage 1: 1850-byte budget at $4100) and Run injects the
+  flat .bin into the resident emulator frame. No Sharp system
   ROM is hosted here: load the dump of your own machine in the
-  emulator frame and it stays in your browser's IndexedDB.
+  emulator frame and it stays in your browser's IndexedDB;
+  compiled programs write the LCD directly and also run
+  without a ROM loaded.
   Click the emulator screen to give it the keyboard: C64, VIC-20
   and Amiga receive direct keyboard input (BASIC/Shell typing;
   arrow keys are the machine cursor keys, a gamepad still steers

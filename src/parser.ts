@@ -3515,6 +3515,183 @@ function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueTy
     simToken.out = "void";
 }
 
+// Direct recursion, stage 1: an ordinary top-level
+// definition is pre-registered before its body is
+// grouped, with a placeholder signature whose out is
+// "never", so the body can call the function itself.
+// "never" is the type that already unifies everywhere it
+// must (either branches, signature matching, the exit
+// check in getReturnValueByRefBlock), so expressions
+// containing the self call typecheck against the other
+// operands and the concrete exits fix the real type at
+// registration. No return type is written in the
+// signature, there are no forward declarations, and
+// mutual recursion stays impossible: only the function's
+// own name is registered early, nothing else. Nested
+// definitions are not pre-registered (a nested function
+// calling itself is still an unknown word), and neither
+// are macros (Word capture parameters, quoted-block
+// body) or naked definitions (their sim body already
+// resolves the name at registration).
+function typeTextToValueType(text: string): ValueType | undefined {
+    const scalar: Record<string, ValueType> = {
+        Byte: "byte", SByte: "sbyte", Number: "number", SNumber: "snumber",
+        Long: "long", SLong: "slong", "2Long": "2long", S2Long: "s2long",
+        Bool: "bool", String: "string", Addr: "addr", any: "any" as ValueType,
+    };
+    const parts = text.split(" ");
+    if (parts.length === 1) {
+        return scalar[parts[0]]
+            ?? (/^[A-Z]/.test(parts[0]) ? ["usertype", parts[0]] as ValueType : undefined);
+    }
+    const inner = typeTextToValueType(parts.slice(1).join(" "));
+    if (inner === undefined) return undefined;
+    if (parts[0] === "array") return ["array", inner] as ValueType;
+    if (parts[0] === "rom-array") return ["romarray", inner] as ValueType;
+    if (parts[0] === "Word") return ["word", inner] as ValueType;
+    return undefined;
+}
+
+function maybePreRegisterRecursiveDefinition(
+    nameToken: Token, refBlock: Token, vocabulary: Vocabulary) {
+    if (nameToken.type !== "lit_word") return;
+    // A macro expansion rescan can delete the registration
+    // (removeWordsDefinition) and regroup the definition:
+    // re-register the same placeholder signature, so self
+    // calls keep resolving to it.
+    const existingPlaceholder = nameToken.functionSignature?.recursivePlaceholder
+        ? nameToken.functionSignature : undefined;
+    if (existingPlaceholder !== undefined && nameToken.context !== undefined) {
+        const present = getWordDefinition(nameToken.context, nameToken.txt);
+        if (present?.type === "function"
+            && present.signatures.includes(existingPlaceholder)) return;
+        if (present?.type === "function") {
+            existingPlaceholder.index = present.signatures.length;
+            present.signatures.push(existingPlaceholder);
+        } else if (present === undefined) {
+            existingPlaceholder.index = 0;
+            nameToken.context.varsDefinition[nameToken.txt] = {
+                type: "function",
+                global: true,
+                arity: existingPlaceholder.ins.length,
+                arityOut: 1,
+                position: "prefix",
+                internalType: "addr",
+                priority: 10,
+                isMacro: false,
+                naked: false,
+                reference: [],
+                signatures: [existingPlaceholder],
+            };
+            refreshDefinitionAliases(nameToken.context, nameToken.txt);
+        }
+        return;
+    }
+    // Top level only: the definition context is the
+    // program context, the body context its child.
+    if (nameToken.context === undefined
+        || nameToken.context.parent !== undefined) return;
+    if (refBlock.context?.parent !== nameToken.context) return;
+    const childs = refBlock.childs;
+    if (childs.some(child => child.type === "naked" || child.type === "asm"
+        || child.type === "sim")) return;
+    // A quoted block as the last body element is a macro
+    // template: macros are not pre-registered.
+    const last = childs.at(-1);
+    if (last?.type === "word_block") return;
+    // Only a body that actually calls itself needs the
+    // placeholder: pre-registering every definition would
+    // make the parameter scan below guess at bodies that
+    // never recurse, where a first local can look exactly
+    // like a parameter ('tab rom-array Byte [3 1 4]).
+    const callsItself = (t: Token): boolean =>
+        (t.type === "word" && t.txt === nameToken.txt)
+        || t.childs.some(callsItself);
+    if (!childs.some(callsItself)) return;
+    const ctors = typeConstructors(vocabulary);
+    const toks = childs.map(child => ({ txt: child.txt }));
+    // lit_word txt has no quote; restore it for the scan.
+    childs.forEach((child, i) => {
+        if (child.type === "lit_word") toks[i].txt = "'" + child.txt;
+        if (child.type === "word_block") toks[i].txt = "'[";
+        if (child.type === "block") toks[i].txt = "[";
+    });
+    let position: InstructionPosition = "prefix";
+    let priority = 10;
+    let j = 0;
+    while (j < toks.length) {
+        const t = toks[j].txt;
+        if (t === "infix" || t === "postfix" || t === "prefix") {
+            position = t; j++;
+        } else if (t === "inline" || t === "noinline") {
+            j++;
+        } else if (t === "priority") {
+            priority = parseInt(toks[j + 1]?.txt ?? "10"); j += 2;
+        } else break;
+    }
+    const ins: ValueType[] = [];
+    while (j + 1 < toks.length && /^'[A-Za-z_][\w-]*$/.test(toks[j].txt)) {
+        const type = parseTypeExpr(toks, j + 1, ctors);
+        // Not a parameter declaration: the body proper
+        // starts here (a local declaration, for instance).
+        if (type === undefined || type.isUnion) break;
+        const valueType = typeTextToValueType(type.members[0]);
+        if (valueType === undefined) break;
+        // A capitalised word is a user type only when it
+        // resolves to a struct definition: a local whose
+        // initializer starts with a capitalised constant
+        // ('base COLOR00 + ...) is body, not a parameter.
+        const innermost = valueType instanceof Array
+            && (valueType[0] === "array" || valueType[0] === "romarray")
+            ? valueType[1] : valueType;
+        if (innermost instanceof Array && innermost[0] === "usertype"
+            && getWordDefinition(nameToken.context, innermost[1])?.type !== "struct") break;
+        // 'tab rom-array Byte [3 1 4] declares a local table:
+        // an array type followed by a value block is body.
+        if (valueType instanceof Array
+            && (valueType[0] === "array" || valueType[0] === "romarray")
+            && toks[type.next]?.txt === "[") break;
+        // Word capture parameters make it a macro.
+        if (valueType instanceof Array
+            && (valueType[0] === "word"
+                || (valueType[0] === "array" && valueType[1] instanceof Array
+                    && valueType[1][0] === "word"))) return;
+        ins.push(valueType);
+        j = type.next;
+    }
+    const functionName = nameToken.txt;
+    const present = getWordDefinition(nameToken.context, functionName);
+    if (present !== undefined && present.type !== "function") return;
+    if (present?.type === "function" && (present.isMacro || present.naked)) return;
+    const signature: FunctionSignature = {
+        index: present?.type === "function" ? present.signatures.length : 0,
+        ins,
+        out: "never",
+        token: nameToken,
+        address: -1,
+        recursivePlaceholder: true,
+    };
+    if (present?.type === "function") {
+        present.signatures.push(signature);
+    } else {
+        nameToken.context.varsDefinition[functionName] = {
+            type: "function",
+            global: true,
+            arity: ins.length,
+            arityOut: 1,
+            position,
+            internalType: "addr",
+            priority,
+            isMacro: false,
+            naked: false,
+            reference: [],
+            signatures: [signature],
+        };
+        refreshDefinitionAliases(nameToken.context, functionName);
+    }
+    nameToken.functionSignature = signature;
+}
+
 function setFunctionDefinition(token: Token) {
 
     const functionName = token.txt;
@@ -3708,7 +3885,42 @@ function setFunctionDefinition(token: Token) {
     const nakedOut: ValueType | undefined = naked
         ? refBlock.childs.find(child => child.type === "asm")!.asmOut ?? "void"
         : undefined;
-    const outType = asmMacroOut ?? nakedOut ?? getReturnValueByBlock(refBlock);
+    // Direct recursion: the placeholder signature
+    // pre-registered before the body was grouped, and the
+    // self calls that resolved to it. The return type
+    // comes from the concrete exits (getReturnValueByBlock
+    // skips the exits tied to the self call, whose type is
+    // the placeholder "never"); no return type is written
+    // in the signature.
+    const placeholder = token.functionSignature?.recursivePlaceholder
+        ? token.functionSignature : undefined;
+    const selfCalls: Token[] = [];
+    if (placeholder !== undefined) {
+        const collectSelfCalls = (t: Token) => {
+            if (t.type === "word" && t.functionSignature === placeholder) {
+                selfCalls.push(t);
+            }
+            // A nested definition body is another function:
+            // a call there to this name is an ordinary call,
+            // not self-recursion of either.
+            for (const child of t.childs) {
+                if (child.type !== "ref_block") collectSelfCalls(child);
+            }
+        };
+        refBlock.childs.forEach(collectSelfCalls);
+    }
+    const recursive = selfCalls.length > 0;
+    const outType = asmMacroOut ?? nakedOut
+        ?? getReturnValueByBlock(refBlock, recursive ? functionName : undefined);
+    if (recursive && outType === "void") {
+        logError(token.loc, `recursive function '${functionName}' must return a value: a void recursive function is not supported yet`);
+        exit();
+    }
+    if (recursive && inlineDirective === "inline") {
+        logError(refBlock.childs.find(child => child.type === inlineDirective)!.loc,
+            `'inline' does not apply to recursive function '${functionName}': a recursive call cannot be inlined into itself`);
+        exit();
+    }
     const isMacro = asmMacroOut !== undefined
         || (!naked && (outType?.[0] === "word" || (outType?.[0] === "array" && outType?.[1][0] === "word")));
     if (inlineDirective !== undefined && isMacro) {
@@ -3723,6 +3935,16 @@ function setFunctionDefinition(token: Token) {
     const priority = getPriorityFromARefBlock(refBlock);
 
     const presentDefinition = getFunctionDefinition(token);
+    // A placeholder that created the definition guessed
+    // arityOut 1 (a recursive function returns a value);
+    // a plain void function corrects it here.
+    if (placeholder !== undefined && presentDefinition !== undefined
+        && placeholder.index === 0 && presentDefinition.signatures.length === 1) {
+        presentDefinition.arityOut = arityOut;
+        presentDefinition.position = position;
+        presentDefinition.priority = priority;
+        presentDefinition.isMacro = isMacro;
+    }
     if (presentDefinition !== undefined && (naked || presentDefinition.naked)) {
         logError(token.loc, `naked function '${functionName}' cannot be overloaded or redefined`);
         exit();
@@ -3761,23 +3983,40 @@ function setFunctionDefinition(token: Token) {
             && (t[0] === "word"
                 || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word")))
         : -1;
-    const signatureToStore: FunctionSignature = {
+    // The pre-registered placeholder becomes the real
+    // signature in place, so the self calls that resolved
+    // to it keep pointing at this signature (its own, even
+    // among overloads of the same name).
+    const signatureToStore: FunctionSignature = placeholder ?? {
         index: 0,
         ins,
         out: outType,
         token,
         address: -1,
-        asmMacro: asmMacroOut !== undefined,
-        inlineDirective,
-        wordParam: wordParamIndex >= 0
-            ? {
-                name: refBlock.childs.filter(isParameter)[wordParamIndex]?.txt ?? "?",
-                type: ins[wordParamIndex],
-            }
-            : undefined,
     };
+    signatureToStore.ins = ins;
+    signatureToStore.out = outType;
+    signatureToStore.asmMacro = asmMacroOut !== undefined;
+    signatureToStore.inlineDirective = inlineDirective;
+    signatureToStore.recursive = recursive || undefined;
+    signatureToStore.recursivePlaceholder = undefined;
+    signatureToStore.wordParam = wordParamIndex >= 0
+        ? {
+            name: refBlock.childs.filter(isParameter)[wordParamIndex]?.txt ?? "?",
+            type: ins[wordParamIndex],
+        }
+        : undefined;
+    // The self calls were grouped and typechecked with
+    // the placeholder out "never": now that the concrete
+    // exits have fixed the type, stamp it on them.
+    for (const call of selfCalls) {
+        call.out = outType;
+        call.expectedArityOut = 1;
+    }
 
-    if (presentDefinition !== undefined) {
+    if (placeholder !== undefined) {
+        // Already in the definition's signature list.
+    } else if (presentDefinition !== undefined) {
         signatureToStore.index = presentDefinition.signatures.length;
         presentDefinition.signatures.push(signatureToStore);
     } else {
@@ -4168,6 +4407,12 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         token = sequence[j];
 
         if (token.type === "ref_block" || token.type === "block" || token.type === "record") {
+            // Direct recursion: a top-level definition
+            // ('name :[ ... ]) is pre-registered before its
+            // body is grouped, so the body can call itself.
+            if (token.type === "ref_block" && j > 0) {
+                maybePreRegisterRecursiveDefinition(sequence[j - 1], token, vocabulary);
+            }
             const childs = token.childs;
             groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
             typeCheckBlock(token);

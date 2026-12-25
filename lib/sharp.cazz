@@ -1,0 +1,105 @@
+; Sharp PC-1500 library: the 26-character LCD line, its
+; annunciators, and direct keyboard-matrix polling.
+;
+; print/prin/emit already write the LCD line directly
+; (runtime EMIT, no ROM call): one line of 26 characters,
+; lowercase folds to uppercase, a newline clears the line
+; and homes the cursor because there is only one line.
+; The words here are the generic machine surface around
+; that: clear, put a character or a string, switch
+; annunciators, scan the keyboard.
+;
+; Interrupts are disabled while a compiled program runs
+; (the ROM timer handler would clobber the data stack),
+; so the keyboard is polled through the LH5810 port chip
+; directly: key_scan drives one strobe column and reads
+; the eight active-low sense bits through the CPU IN port.
+include "lib/std.cazz"
+
+def 'LCD_COLS' 26
+def 'LCD_RAM' 28672
+def 'ANNUNCIATOR_A' 28750
+def 'ANNUNCIATOR_B' 28751
+
+; Annunciator masks, first driver byte ($704E). The
+; constants are Numbers; cast with !< where a Byte is
+; wanted, as in the VIC-20 library.
+def 'ANN_BUSY' 1
+def 'ANN_SHIFT' 2
+def 'ANN_SML' 4
+def 'ANN_SMALL' 8
+def 'ANN_III' 16
+def 'ANN_II' 32
+def 'ANN_I' 64
+def 'ANN_DEF' 128
+
+; Annunciator masks, second driver byte ($704F).
+def 'ANN_DE' 1
+def 'ANN_G' 2
+def 'ANN_RAD' 4
+def 'ANN_RESERVE' 16
+def 'ANN_PRO' 32
+def 'ANN_RUN' 64
+
+; Clear the LCD line and home the print cursor. Emit of
+; a newline is exactly that on this machine.
+'cls :[emit 10 !<]
+'lcd_clear :[emit 10 !<]
+
+; One character / one string at the print cursor.
+'lcd_putc :['c Byte emit c]
+'lcd_puts :['s String prin s]
+
+; Switch annunciators by mask, first and second byte.
+'annunciator :['mask Byte 'on Bool
+  either on
+    [poke ANNUNCIATOR_A [peek ANNUNCIATOR_A] bor mask]
+    [poke ANNUNCIATOR_A [peek ANNUNCIATOR_A] band [255 bxor mask]]
+]
+'annunciator2 :['mask Byte 'on Bool
+  either on
+    [poke ANNUNCIATOR_B [peek ANNUNCIATOR_B] bor mask]
+    [poke ANNUNCIATOR_B [peek ANNUNCIATOR_B] band [255 bxor mask]]
+]
+
+; Keyboard matrix scan: strobe is the LH5810 port-A
+; output byte, one bit low per column (PA0-PA7); the
+; result is the IN sense byte, one bit low per pressed
+; key in that column. Column/sense layout (service
+; manual matrix, sense bits IN0-IN7 in order):
+;   PA0: 2 5 8 H SHIFT Y N UP
+;   PA1: . - OFF S ! W X RSV
+;   PA2: 1 4 7 J % U M 0
+;   PA3: ) L O K & I ( ENTER
+;   PA4: + * / D " E C RCL
+;   PA5: = LEFT P F # R V SPACE
+;   PA6: RIGHT MODE CL A DEF Q Z SML
+;   PA7: 3 6 9 G $ T B DOWN
+; ON/BREAK is not in the matrix. In the simulator there
+; is no keyboard: key_scan reads 255, no key pressed.
+'key_scan :[ naked 'strobe Byte
+  asm Byte [
+    "LDA #$FF"
+    "STA $F00C io"
+    "INC U"
+    "LDA (U)"
+    "INC U"
+    "STA $F00E io"
+    "ITA"
+    "DEC U"
+    "STA (U)"
+    "DEC U"
+    "LDA #$00"
+    "STA (U)"
+    "RTN"
+  ]
+  sim '[ 255 !< ] ]
+
+; Is any key pressed in this strobe column?
+'key_any :['strobe Byte [[key_scan strobe] = 255 !<] !]
+
+; Is the key at (strobe column, sense bit) pressed?
+; sense is the bit mask 1, 2, 4, ... 128.
+'key_pressed :['strobe Byte 'sense Byte
+  [[key_scan strobe] band sense] = 0 !<
+]

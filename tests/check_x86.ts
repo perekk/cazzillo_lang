@@ -146,6 +146,11 @@ async function checkExpected(name: string, source: string, expected: string) {
 const hello = await checkAgainstSimulator(
     "example 05_string", read("examples/05_string.cazz"));
 
+// Direct recursion (example 189): per-activation frames
+// make the self calls reentrant on x86-64.
+await checkAgainstSimulator(
+    "recursion 189", read("examples/189_recursion.cazz"));
+
 // Example 01 emits byte 147 (clear screen) and 13: the
 // native binary writes those raw bytes, while the
 // simulator console UTF-8-encodes 147 and flushes its

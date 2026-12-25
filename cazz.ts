@@ -46,6 +46,10 @@ import {
     zpIsStructType, zpMultCseAnalyseBlock, zpMultCseRegister, zpMultCseUnregister,
 } from "./src/zp6502.ts";
 import { setCompileNode } from "./src/zp6502.ts";
+import {
+    compileSharp, SHARP_DEFAULT_ORIGIN, SHARP_DEFAULT_RAM,
+} from "./src/lh5801.ts";
+import { assemble as assembleLh5801 } from "./src/lh5801asm.ts";
 import { setCompileNode as setBackendCompileNode } from "./src/backend6502.ts";
 import { setTypeCheck as setVocabularyTypeCheck } from "./src/vocabulary.ts";
 
@@ -243,6 +247,15 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // Emitter table by target family: the x86 table for
     // linux and freebsd, the m68k table for amiga, the
     // classic table unchanged for the 6502 targets.
+    if (target === "sharp") {
+        // The Sharp backend walks the AST itself (stack
+        // convention in src/lh5801.ts); the pipelines call
+        // compileSharp on the prog token directly.
+        return compileSharp(ast, {
+            origin: S.sharpOrigin ?? SHARP_DEFAULT_ORIGIN,
+            ramBytes: S.sharpRam ?? SHARP_DEFAULT_RAM,
+        });
+    }
     const emitter = isX86Target(target) ? emittersX86[ast.type]
         : isAmigaTarget(target) ? emittersM68k[ast.type]
         : emitters6502[ast.type];
@@ -525,6 +538,8 @@ function usage() {
     console.log("        [--zp-pool-param=START-END] pool interval preferred for function parameter slots, repeatable");
     console.log("        [--vic20-ram=unexpanded|3k|8k|16k|32k] VIC-20 RAM expansion layout (default 16k)");
     console.log("        [--amiga-dos] AmigaDOS Shell command: relocatable HUNK executable instead of the bare-metal ADF (amiga target only; run boots it from a DOS ADF)");
+    console.log("        [--sharp-origin=ADDR] Sharp PC-1500 load origin (default $4100, sharp target only)");
+    console.log("        [--sharp-ram=BYTES] Sharp PC-1500 RAM budget in bytes (default 1850, sharp target only)");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
@@ -567,8 +582,8 @@ async function main() {
         exit();
     }
 
-    if (Deno.args[0] !== "c64" && Deno.args[0] !== "vcs" && Deno.args[0] !== "vic20" && Deno.args[0] !== "linux" && Deno.args[0] !== "freebsd" && Deno.args[0] !== "amiga" && Deno.args[0] !== "sim" && Deno.args[0] !== "simdebug") {
-        console.error(`ERROR: in the first parameter you need to specify the target 'c64', 'vcs', 'vic20', 'linux', 'freebsd', 'amiga', 'sim', 'simdebug' : ${Deno.args[0]} is not a valid target`);
+    if (Deno.args[0] !== "c64" && Deno.args[0] !== "vcs" && Deno.args[0] !== "vic20" && Deno.args[0] !== "linux" && Deno.args[0] !== "freebsd" && Deno.args[0] !== "amiga" && Deno.args[0] !== "sharp" && Deno.args[0] !== "sim" && Deno.args[0] !== "simdebug") {
+        console.error(`ERROR: in the first parameter you need to specify the target 'c64', 'vcs', 'vic20', 'linux', 'freebsd', 'amiga', 'sharp', 'sim', 'simdebug' : ${Deno.args[0]} is not a valid target`);
         usage();
         exit();
     }
@@ -605,6 +620,19 @@ async function main() {
             S.vic20Ram = ram as Vic20Ram;
         } else if (option === "--amiga-dos") {
             amigaDosChoice = true;
+        } else if (option.startsWith("--sharp-origin=")) {
+            const value = option.slice("--sharp-origin=".length);
+            S.sharpOrigin = parseInt(value.replace(/^\$/, ""), value.startsWith("$") ? 16 : 10);
+            if (!Number.isInteger(S.sharpOrigin) || S.sharpOrigin < 0x4000 || S.sharpOrigin > 0x6fff) {
+                console.error(`ERROR: '--sharp-origin=${value}' is not a RAM address $4000-$6FFF`);
+                usage(); exit();
+            }
+        } else if (option.startsWith("--sharp-ram=")) {
+            S.sharpRam = Number(option.slice("--sharp-ram=".length));
+            if (!Number.isInteger(S.sharpRam) || S.sharpRam <= 0) {
+                console.error(`ERROR: '--sharp-ram' wants a positive byte count`);
+                usage(); exit();
+            }
         } else if (option === "--alloc-report") {
             S.allocReportEnabled = true;
         } else if (option === "--zp-fallback-report") {
@@ -614,7 +642,7 @@ async function main() {
         } else if (option === "--verbose") {
             S.compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
@@ -671,7 +699,7 @@ async function main() {
     // x86 and m68k frame offsets are assigned inside
     // their backends; the fixed-address assignment is
     // 6502 only.
-    if (!isX86Target(target) && !isAmigaTarget(target)) assignAddressToLocalWords(astProgram, target);
+    if (!isX86Target(target) && !isAmigaTarget(target) && target !== "sharp") assignAddressToLocalWords(astProgram, target);
     if (S.allocReportEnabled || (S.zpRegistersEnabled && is6502Target(target))) {
         const analysis = analyzeAllocation(astProgram, target);
         if (S.zpRegistersEnabled && is6502Target(target)) {
@@ -846,6 +874,34 @@ async function main() {
             }
         }
         if (S.compilerLogLevel !== "quiet") console.log("Done");
+    } else if (target === "sharp") {
+        // Assemble with the internal LH5801 assembler to a
+        // flat binary at the origin; refuse clearly past
+        // the RAM budget (code+runtime+data+slots).
+        const origin = S.sharpOrigin ?? SHARP_DEFAULT_ORIGIN;
+        const budget = S.sharpRam ?? SHARP_DEFAULT_RAM;
+        let assembled;
+        try {
+            assembled = assembleLh5801(asm.join("\n"), origin);
+        } catch (e) {
+            console.error(`ERROR: LH5801 assembly failed: ${(e as Error).message}`);
+            exit();
+        }
+        if (assembled.bytes.length > budget) {
+            console.error(
+                `ERROR: program is ${assembled.bytes.length} bytes, past the Sharp PC-1500 RAM budget of ${budget} bytes at $${origin.toString(16).toUpperCase()} (code+runtime+data+slots); reduce the program or raise --sharp-ram for an expanded machine`);
+            exit();
+        }
+        await Deno.writeFile(basename + ".bin", assembled.bytes);
+        if (S.compilerLogLevel !== "quiet") {
+            console.log(
+                `Sharp: ${basename}.bin (${assembled.bytes.length} bytes at $${origin.toString(16).toUpperCase()}, ${budget - assembled.bytes.length} of ${budget} free)`);
+        }
+        if (action === "run") {
+            console.log(
+                `Run it in the PC-1500 emulator (inject ${basename}.bin at $${origin.toString(16).toUpperCase()}) or CALL &${origin.toString(16).toUpperCase()} from BASIC on the real machine`);
+        }
+        if (S.compilerLogLevel !== "quiet") console.log("Done");
     }
 }
 
@@ -891,6 +947,11 @@ export interface CompileCazzilloOptions {
     // relocatable HUNK executable instead of the
     // bare-metal image. Other targets throw.
     amigaDos?: boolean;
+    // Sharp PC-1500 load origin (CLI --sharp-origin),
+    // default $4100; RAM budget (CLI --sharp-ram),
+    // default 1850 bytes. Sharp target only.
+    sharpOrigin?: number;
+    sharpRam?: number;
     zpPoolParam?: string[];
     // Allocation analysis (the CLI --alloc-report flag): the
     // report lines come back in the result instead of being
@@ -921,6 +982,12 @@ export interface CompileCazzilloOptions {
 
 export interface CompileCazzilloResult {
     asm: string;
+    // Sharp target only: the flat binary at the origin,
+    // assembled with the internal LH5801 assembler.
+    binary?: Uint8Array;
+    sharpOrigin?: number;
+    sharpBytes?: number;
+    sharpFree?: number;
     diagnostics: CazzilloDiagnostic[];
     // Present only when the allocReport option was set.
     allocReport?: string;
@@ -946,6 +1013,8 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             "amigaDos is an amiga option: it makes the amiga target emit an AmigaDOS HUNK command instead of the bare-metal ADF");
     }
     S.amigaDos = options.amigaDos ?? false;
+    S.sharpOrigin = options.sharpOrigin;
+    S.sharpRam = options.sharpRam;
     S.zpNoInline = options.noInline ?? false;
     S.allocReportEnabled = options.allocReport ?? false;
     S.zpFallbackReportEnabled = options.zpFallbackReport ?? false;
@@ -981,7 +1050,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         checkForUnusedCode(astProgram);
         buildLinks(astProgram, undefined);
         analyzeDeadInits(astProgram);
-        if (!isX86Target(target) && !isAmigaTarget(target)) assignAddressToLocalWords(astProgram, target);
+        if (!isX86Target(target) && !isAmigaTarget(target) && target !== "sharp") assignAddressToLocalWords(astProgram, target);
         let allocReport: string | undefined;
         if (S.allocReportEnabled || (S.zpRegistersEnabled && is6502Target(target))) {
             const analysis = analyzeAllocation(astProgram, target);
@@ -1004,8 +1073,25 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             optimizeAsm(asm, target);
             addIndent(asm);
         }
+        let binary: Uint8Array | undefined;
+        let sharpOrigin: number | undefined;
+        let sharpBytes: number | undefined;
+        let sharpFree: number | undefined;
+        if (target === "sharp") {
+            sharpOrigin = options.sharpOrigin ?? SHARP_DEFAULT_ORIGIN;
+            const budget = options.sharpRam ?? SHARP_DEFAULT_RAM;
+            const assembled = assembleLh5801(asm.join("\n"), sharpOrigin);
+            if (assembled.bytes.length > budget) {
+                throw new Error(
+                    `program is ${assembled.bytes.length} bytes, past the Sharp PC-1500 RAM budget of ${budget} bytes at $${sharpOrigin.toString(16).toUpperCase()} (code+runtime+data+slots)`);
+            }
+            binary = assembled.bytes;
+            sharpBytes = assembled.bytes.length;
+            sharpFree = budget - assembled.bytes.length;
+        }
         return {
-            asm: asm.join("\n"), diagnostics: S.hostDiagnostics, allocReport,
+            asm: asm.join("\n"), binary, sharpOrigin, sharpBytes, sharpFree,
+            diagnostics: S.hostDiagnostics, allocReport,
             zpFallbackReport: S.zpFallbackReportEnabled
                 ? zpFallbackReportText() : undefined,
         };

@@ -1,0 +1,314 @@
+// Sharp PC-1500 target checks: compile programs with the
+// LH5801 backend, assemble with the internal assembler,
+// inject the flat binary into the PC-1500 emulator
+// headless, and compare the 26-character LCD line with
+// the simulator output. Also: example 190 inside the
+// base machine's ~1850 user bytes, byte/cycle measures,
+// over-budget and unsupported-type refusals, and the
+// assembler round-trip over the whole opcode space.
+//
+// The emulator and the ROM are the owner's, local only:
+// the emulator is read from the sibling checkout
+// (PC1500_EMULATOR_DIR overrides), the ROM from
+// PC1500_ROM or the emulator's private rom/ directory.
+// Neither is copied into this repository. If either is
+// absent the emulator runs are skipped with a declared
+// message and the compile/refusal/round-trip checks
+// still run.
+//
+// Run with the test-environment cache:
+//   . ~/workspace/cazzillo-test-env/setup.sh
+//   deno run --allow-all tests/check_sharp.ts
+import { compileCazzillo } from "../cazz.ts";
+import { SHARP_FONT_3X5 } from "../src/lh5801.ts";
+import { assemble } from "../src/lh5801asm.ts";
+import { disassemble } from "../src/lh5801disasm.ts";
+
+const root = new URL("..", import.meta.url).pathname;
+const read = (path: string) => Deno.readTextFileSync(root + path);
+const files: Record<string, string> = {};
+for (const name of ["core", "std", "runtime", "sharp"]) {
+    files[`/lib/${name}.cazz`] = read(`lib/${name}.cazz`);
+}
+
+let failures = 0;
+const check = (name: string, ok: boolean, detail = "") => {
+    console.log(`${ok ? "ok" : "FAIL"} ${name}${detail ? " " + detail : ""}`);
+    if (!ok) failures++;
+};
+
+async function compileSharp(source: string, ram = 1850) {
+    return await compileCazzillo({
+        files: { ...files, "/main.cazz": source },
+        entry: "/main.cazz", target: "sharp", sharpRam: ram,
+        logLevel: "quiet",
+    });
+}
+
+async function simOutput(source: string): Promise<string> {
+    // The simulator is a CLI target, not a compileCazzillo
+    // target: run it as a subprocess from the repo root so
+    // include "lib/..." resolves as it does for a user.
+    const tmp = Deno.makeTempFileSync({ suffix: ".cazz" });
+    try {
+        Deno.writeTextFileSync(tmp, source);
+        const { code, stdout, stderr } = await new Deno.Command(
+            Deno.execPath(),
+            { args: ["run", "--allow-all", root + "cazz.ts", "sim", tmp,
+                "--quiet"], cwd: root, stdout: "piped", stderr: "piped" },
+        ).output();
+        if (code !== 0) {
+            throw new Error("simulator failed: " +
+                new TextDecoder().decode(stderr).slice(0, 200));
+        }
+        return new TextDecoder().decode(stdout).trim();
+    } finally {
+        Deno.removeSync(tmp);
+    }
+}
+
+// --- emulator, if present ----------------------------------
+
+interface Machine {
+    loadRom(rom: Uint8Array): void;
+    reset(): void;
+    write(addr: number, value: number): void;
+    press(id: string): void;
+    stepInstruction(): number;
+    lcdPixels(): Uint8Array;
+    annunciators(): Record<string, boolean>;
+    cpu: {
+        p: number; s: number; halted: boolean;
+        illegalOpcode: string | null; cycles: number;
+    };
+}
+
+const emulatorDir = Deno.env.get("PC1500_EMULATOR_DIR")
+    ?? root + "../pc1500-emulator";
+let Pc1500: (new () => Machine) | null = null;
+let rom: Uint8Array | null = null;
+try {
+    const mod = await import(emulatorDir + "/src/machine.ts");
+    Pc1500 = mod.Pc1500;
+} catch { /* declared below */ }
+const romCandidates = [
+    Deno.env.get("PC1500_ROM"),
+    emulatorDir + "/rom/PC-1500-A03.BIN",
+    root + "../user/files/PC-1500-A03.BIN",
+].filter((p): p is string => p !== undefined);
+for (const candidate of romCandidates) {
+    try {
+        rom = Deno.readFileSync(candidate);
+        break;
+    } catch { /* try the next */ }
+}
+const canRun = Pc1500 !== null && rom !== null;
+if (!canRun) {
+    console.log("skip emulator runs: " +
+        (Pc1500 === null ? "emulator checkout not found"
+            : "ROM not found") +
+        " (compile, refusal and round-trip checks still run)");
+}
+
+function runBinary(binary: Uint8Array, press?: string):
+    { text: string; cycles: number; annunciators: Record<string, boolean> } {
+    const m = new Pc1500!();
+    m.loadRom(rom!);
+    m.reset();
+    for (let i = 0; i < 200000 && !m.cpu.halted; i++) m.stepInstruction();
+    binary.forEach((b, i) => m.write(0x4100 + i, b));
+    if (press !== undefined) m.press(press);
+    // Return sentinel: HLT at $6FF2 in expansion RAM, the
+    // entry RTNs to it through the caller's stack.
+    m.write(0x6ff2, 0xfd);
+    m.write(0x6ff3, 0xb1);
+    m.cpu.s = 0x6fef;
+    m.write(0x6ff0, 0x6f);
+    m.write(0x6ff1, 0xf2);
+    m.cpu.p = 0x4100;
+    m.cpu.halted = false;
+    const start = m.cpu.cycles;
+    let steps = 0;
+    while (steps < 5000000 && !m.cpu.halted && !m.cpu.illegalOpcode) {
+        m.stepInstruction();
+        steps++;
+    }
+    if (!m.cpu.halted || m.cpu.illegalOpcode) {
+        throw new Error(`did not return cleanly: halted=${m.cpu.halted} ` +
+            `p=$${m.cpu.p.toString(16)} illegal=${m.cpu.illegalOpcode}`);
+    }
+    return {
+        text: decodeLcd(m.lcdPixels()),
+        cycles: m.cpu.cycles - start,
+        annunciators: m.annunciators(),
+    };
+}
+
+// The runtime draws each character as a 3x5 glyph at
+// pixel x = cursor*6+1, LCD rows 1-5. Decode by template
+// against the same font table the backend embeds; this
+// verifies placement and text, not the font design.
+function decodeLcd(px: Uint8Array): string {
+    let out = "";
+    for (let cell = 0; cell < 26; cell++) {
+        const rows: string[] = [];
+        for (let y = 1; y <= 5; y++) {
+            let row = "";
+            for (let x = 0; x < 3; x++) {
+                row += px[y * 156 + cell * 6 + 1 + x] ? "#" : ".";
+            }
+            rows.push(row);
+        }
+        const match = Object.entries(SHARP_FONT_3X5)
+            .find(([, glyph]) => glyph.join("/") === rows.join("/"));
+        out += match ? match[0] : "?";
+    }
+    return out.trimEnd();
+}
+
+async function runCheck(
+    name: string, source: string, ram = 1850, press?: string,
+): Promise<{ bytes: number; cycles: number } | null> {
+    let built;
+    try {
+        built = await compileSharp(source, ram);
+    } catch (e) {
+        check(`${name} builds`, false, String(e).slice(0, 160));
+        return null;
+    }
+    const bytes = built.sharpBytes ?? 0;
+    if (!canRun) {
+        console.log(`ok ${name} builds (${bytes} bytes, run skipped)`);
+        return { bytes, cycles: 0 };
+    }
+    try {
+        const ran = runBinary(built.binary!, press);
+        const sim = await simOutput(source);
+        check(`${name} display = simulator`, ran.text === sim,
+            `(${bytes} bytes, ${ram - bytes} free of ${ram}, ` +
+            `${ran.cycles} cycles, display ${JSON.stringify(ran.text)}, ` +
+            `simulator ${JSON.stringify(sim)})`);
+        return { bytes, cycles: ran.cycles };
+    } catch (e) {
+        check(`${name} runs`, false, String(e).slice(0, 160));
+        return null;
+    }
+}
+
+// Example 190 inside the base machine's budget.
+const example = read("examples/190_sharp_pc1500.cazz");
+const ex = await runCheck("example 190", example);
+if (ex !== null) {
+    check("example 190 fits 1850", ex.bytes <= 1850,
+        `(${ex.bytes} bytes, ${1850 - ex.bytes} free)`);
+}
+
+// Minimal print program: the runtime floor for print.
+await runCheck("minimal prin \"A\"", `include "lib/std.cazz"
+prin "A"
+`);
+
+// Functions, string print, array + foreach. This one is
+// past the base budget at stage 1, so it is compiled
+// for an expanded machine and declared as such.
+await runCheck("array/foreach (expanded RAM)", `include "lib/std.cazz"
+'x 40
+'add2 :['a Number 'b Number a + b]
+prin add2 x 2
+prin " HI "
+'nums array [10 20 30]
+foreach nums 'i' 'v' [prin v prin " "]
+`, 10000);
+
+// Reference loop: sum 1..100, cycles measured.
+await runCheck("loop sum 1..100", `include "lib/std.cazz"
+'sum 0
+'i 1
+while i <= 100 [
+  sum: sum + i
+  inc i
+]
+prin sum
+`, 10000);
+
+// Library: annunciator + keyboard matrix polling with
+// the "2" key held (PA0 column, IN0 sense bit: 254).
+{
+    const source = `include "lib/sharp.cazz"
+lcd_puts "HI "
+annunciator ANN_I !< true
+prin key_scan 254 !<
+`;
+    const built = await compileSharp(source, 10000).catch(() => null);
+    if (built === null) {
+        check("lib sharp builds", false);
+    } else if (!canRun) {
+        console.log(`ok lib sharp builds (${built.sharpBytes} bytes, run skipped)`);
+    } else {
+        const ran = runBinary(built.binary!, "2");
+        check("lib sharp display + key scan", ran.text === "HI 254",
+            `(display ${JSON.stringify(ran.text)})`);
+        check("lib sharp annunciator I", ran.annunciators.I === true);
+    }
+}
+
+// Refusals are clear and named, never wrong code.
+try {
+    await compileSharp(example, 100);
+    check("over-budget refused", false, "compiled anyway");
+} catch (e) {
+    check("over-budget refused",
+        String(e).includes("past the Sharp PC-1500 RAM budget"),
+        String(e).slice(0, 120));
+}
+try {
+    await compileSharp(`include "lib/std.cazz"
+prin 70000 !l
+`);
+    check("Long refused", false, "compiled anyway");
+} catch (e) {
+    check("Long refused", String(e).includes("not supported on the Sharp"),
+        String(e).slice(0, 120));
+}
+
+// Assembler round-trip: disassemble every opcode encoding
+// and assemble the text back to the same bytes. Branch
+// offset zero and the VEJ even-vector short form are the
+// documented exceptions, avoided in the corpus exactly
+// as in the emulator's own test.
+{
+    let checked = 0;
+    let mismatch = "";
+    const roundTrip = (bytes: number[]) => {
+        const mem = new Uint8Array(0x10000);
+        mem.set(bytes, 0x4100);
+        const d = disassemble(0x4100, (a) => mem[a]);
+        const original = bytes.slice(0, d.length);
+        try {
+            const r = assemble(`ORG $4100\n${d.text}\n`);
+            if (JSON.stringify([...r.bytes]) !== JSON.stringify(original)) {
+                mismatch = `${d.text}: ${[...r.bytes]} != ${original}`;
+            }
+        } catch (e) {
+            mismatch = `${d.text}: ${String(e)}`;
+        }
+        checked++;
+    };
+    for (let op = 0; op < 256; op++) roundTrip([op, 0x42, 0x24, 0x99, 0x77]);
+    for (let op = 0; op < 256; op++) roundTrip([0xfd, op, 0x42, 0x24, 0x99]);
+    for (const imm of [0x00, 0x01, 0xfe, 0xff]) {
+        roundTrip([0xb5, imm]);
+        roundTrip([0x8b, imm === 0 ? 1 : imm]);
+        roundTrip([0x9b, imm === 0 ? 1 : imm]);
+        if (!(imm >= 0xc0 && imm % 2 === 0)) roundTrip([0xcd, imm]);
+        roundTrip([0xe9, 0x40, 0x00, imm]);
+    }
+    check("assembler round-trip 512 encodings",
+        mismatch === "" && checked === 512 + 19,
+        mismatch || `(${checked} encodings)`);
+}
+
+console.log(failures === 0
+    ? "check_sharp: all ok"
+    : `check_sharp: ${failures} failure(s)`);
+Deno.exit(failures === 0 ? 0 : 1);

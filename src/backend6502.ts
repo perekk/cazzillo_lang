@@ -1226,6 +1226,60 @@ function getAsmForGetWordGlobal(token: Token, varType: ValueType, asmVarName: st
     exit();
 }
 
+// Direct recursion on the 6502 targets: parameters and
+// locals live in fixed slots, so an inner activation
+// would overwrite the outer one's values. Around a call
+// to itself, the recursive function saves its own slots
+// (parameters, locals, nested-block locals) on the
+// hardware stack and restores them after the call. The
+// arguments are already evaluated onto the data stack
+// when this runs, and the result returns on the data
+// stack, so neither is disturbed. Saving around the
+// self call, rather than at entry/exit, keeps external
+// calls free and pays only where reentrancy happens.
+function recursiveSlotSaveRestore(token: Token, target: Target):
+    { save: Assembly, restore: Assembly } | undefined {
+    const signature = token.functionSignature;
+    if (signature?.recursive !== true) return undefined;
+    // Only a call from inside the function's own body is
+    // a self call; external calls need no save.
+    let enclosing: Token | undefined = token.parent;
+    while (enclosing !== undefined && enclosing.type !== "ref_block") {
+        enclosing = enclosing.parent;
+    }
+    if (enclosing?.parent?.functionSignature !== signature) return undefined;
+    const slots = new Map<number, number>();
+    const seenContexts = new Set<Context>();
+    const collect = (t: Token) => {
+        if (t.simBody) return;
+        const context = t.context;
+        if (context !== undefined && !seenContexts.has(context)
+            && (t.type === "ref_block" || t.type === "block"
+                || t.type === "array_block")) {
+            seenContexts.add(context);
+            for (const [name, varDef] of Object.entries(context.varsDefinition)) {
+                if (isDefinitionAlias(context, name)) continue;
+                if (varDef.type !== "value" || varDef.simOnly) continue;
+                if (varDef.address === -1) continue;
+                const size = sizeOfValueType(context, varDef.out, target, true, 1);
+                slots.set(varDef.address, Math.max(slots.get(varDef.address) ?? 0, size));
+            }
+        }
+        for (const child of t.childs) collect(child);
+    };
+    collect(signature.token.childs[0]);
+    const bytes: number[] = [];
+    for (const [address, size] of [...slots.entries()].sort((a, b) => a[0] - b[0])) {
+        for (let i = 0; i < size; i++) bytes.push(address + i);
+    }
+    if (bytes.length === 0) return undefined;
+    return {
+        save: [`; recursive call: save ${bytes.length} slot bytes of '${token.txt}'`,
+            ...bytes.flatMap(address => [`LDA ${address}`, "PHA"])],
+        restore: [...bytes].reverse().flatMap(address => ["PLA", `STA ${address}`]),
+    };
+}
+
 function getAsmForGetWordFixed(token: Token, address: number, varType: ValueType, asmVarName: string, isFunction: boolean, target: Target): Assembly {
     if (is6502Target(target)) {
         if (isFunction) {
@@ -3464,7 +3518,11 @@ export const emitters6502: Record<TokenType, Emitter> = {
 
             if (WORD_ADDRESSING_SCHEME === "FIXED") {
                 const address = varDef.type === "function" ? token.functionSignature!.address : varDef.address;
-                return getAsmForGetWordFixed(token, address, valueType, asmVarName, varDef.type === "function", target);
+                const call = getAsmForGetWordFixed(token, address, valueType, asmVarName, varDef.type === "function", target);
+                const saveRestore = varDef.type === "function"
+                    ? recursiveSlotSaveRestore(token, target) : undefined;
+                return saveRestore === undefined ? call
+                    : [...saveRestore.save, ...call, ...saveRestore.restore];
             }
 
 
@@ -5548,8 +5606,13 @@ export function checkVcsSubset(ast: Token, entryFilename: string): void {
         const foreachBad = token.type === "foreach"
             && !isRomArrayType(token.foreachInfo?.iterableType)
             ? "foreach over heap data" : undefined;
+        // Direct recursion needs slot save/restore depth
+        // the 128-byte RAM cannot promise: refused by name.
+        const recursiveBad = token.type === "lit_word"
+            && token.functionSignature?.recursive === true
+            ? "recursive functions" : undefined;
         const what = banned[token.type] ?? bannedWords[token.txt] ?? badType
-            ?? foreachBad;
+            ?? foreachBad ?? recursiveBad;
         if (!inQuote && (token.loc.filename === entryFilename
             || token.type === "__prin" || token.type === "emit") && what !== undefined) {
             logError(token.loc, `VCS subset: ${what} is not available on the VCS target (128-byte RAM, no heap, no print); use Byte/SByte/Number/SNumber/Bool, rom-array tables, poke/peek, naked asm and compile-time macros like banner`);

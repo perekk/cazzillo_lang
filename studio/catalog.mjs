@@ -89,6 +89,15 @@ export const CATALOG = [
     // compiler worker assembles, on the PUAE core's built-in
     // AROS Kickstart replacement (no Kickstart ROM hosted).
     // The m68k backend has no zero-page mode.
+    // Sharp PC-1500 demo: example 190, verified in the
+    // emulator by tests/check_sharp.ts inside the base
+    // machine's 1850-byte budget. No zero-page mode.
+    {
+        id: "sharp-factorial", kind: "demo",
+        title: "Sharp PC-1500 - Factorial (190)",
+        target: "sharp", zpRegisters: false,
+        file: "190_sharp_pc1500.cazz",
+    },
     {
         id: "amiga-raster", kind: "demo", title: "Amiga - Copper rasterbars, sprite, Paula",
         target: "amiga", amigaMode: "bare", zpRegisters: false,

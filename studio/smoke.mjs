@@ -177,6 +177,27 @@ async function compileCatalogEntry(entry) {
             progressPhases,
         };
     }
+    if (entry.target === "sharp") {
+        // The worker assembled the flat LH5801 binary with
+        // the compiler's internal assembler; dasm never
+        // sees this target. Budget: base machine 1850.
+        const binary = reply.binary;
+        if (!binary || binary.length === 0 || binary.length > 1850 ||
+            reply.sharpOrigin !== 0x4100 ||
+            reply.sharpBytes !== binary.length) {
+            return {
+                id: entry.id, ok: false, ms: Date.now() - started,
+                error: `sharp binary invalid: ${binary && binary.length} bytes ` +
+                    `at ${reply.sharpOrigin}`,
+                diagnostics: reply.diagnostics,
+            };
+        }
+        return {
+            id: entry.id, ok: true, ms: Date.now() - started,
+            asmBytes: reply.asm.length, programBytes: binary.length,
+            progressPhases,
+        };
+    }
     const assembled = dasm(reply.asm, entry.target === "vcs"
         ? { format: 3, quick: true, machine: "atari2600" }
         : { format: 1, quick: true });
@@ -1098,7 +1119,7 @@ console.log("smoke: fast-load exception fallback ok");
     const dosQueens = catalog.find((e) => e.id === "amiga-dos-33_n_queens");
     if (!dosDemo || dosDemo.kind !== "demo" || dosDemo.dosArgs !== "Perekk" ||
         !dosQueens || dosQueens.kind !== "example" ||
-        dosEntries.length + amigaDosRefusals.length !== 192 ||
+        dosEntries.length + amigaDosRefusals.length !== 194 ||
         !amigaDosRefusals.every((r) => r.file && r.error) ||
         !amigaDosRefusals.some((r) => r.file === "183_AMIGA_raster.cazz")) {
         fail(`amiga-dos catalog malformed: ${dosEntries.length} entries, ` +
@@ -1242,7 +1263,8 @@ console.log("smoke: fast-load exception fallback ok");
         if (!entry.title || !entry.source ||
             (entry.kind !== "demo" && entry.kind !== "example") ||
             (entry.target !== "c64" && entry.target !== "vcs" &&
-             entry.target !== "vic20" && entry.target !== "amiga") ||
+             entry.target !== "vic20" && entry.target !== "amiga" &&
+             entry.target !== "sharp") ||
             (entry.file !== null && typeof entry.file !== "string") ||
             (entry.amigaMode !== undefined &&
              entry.amigaMode !== "bare" && entry.amigaMode !== "dos") ||
@@ -1691,13 +1713,14 @@ console.log("smoke: fast-load exception fallback ok");
 }
 
 
-// ---- Sharp PC-1500 target: emulator only, no backend ----
+// ---- Sharp PC-1500 target: backend + resident emulator ----
 // The selector switches to the resident PC-1500 iframe (loaded
-// once, never reloaded by target switches), the menus empty
-// (no Sharp examples), zp locks, unsaved source survives, and
-// Run says plainly that no LH5801 backend exists yet instead
-// of compiling. The emulator page itself ships without a ROM:
-// the "No ROM loaded" screen is the expected state.
+// once, never reloaded by target switches), the demo menu
+// offers the verified example 190, zp locks, and Run compiles
+// with the LH5801 backend and posts the flat binary to the
+// frame for injection. The emulator page itself ships without
+// a ROM: the "No ROM loaded" screen is the expected state,
+// and compiled programs run without one.
 {
     const html = readFileSync(join(distDir, "index.html"), "utf8");
     if (!html.includes('value="sharp"') ||
@@ -1714,7 +1737,10 @@ console.log("smoke: fast-load exception fallback ok");
         !bundle.includes("NEW0")) {
         fail("pc1500.js bundle does not look like the PC-1500 emulator");
     }
-    const sourceBefore = els.source.value;
+    const sharpDemo = catalog.find((e) => e.id === "sharp-factorial");
+    if (!sharpDemo || sharpDemo.target !== "sharp") {
+        fail("sharp demo missing/malformed in catalog");
+    }
     els.target.value = "sharp";
     els.target.listeners.change();
     if (pageSandbox.__studio.target !== "sharp" ||
@@ -1723,20 +1749,35 @@ console.log("smoke: fast-load exception fallback ok");
         els["emulator-pc1500"].src !== "emulator-pc1500.html" ||
         els["emulator-pc1500"].hidden !== false ||
         els.emulator.hidden !== true ||
-        els["demo-menu"].children.length !== 1 ||
+        els["demo-menu"].children.length !== 2 ||
         els["example-menu"].children.length !== 1 ||
-        els.source.value !== sourceBefore ||
-        !els.console.textContent.includes("target: Sharp PC-1500 (emulator only")) {
+        !els.source.value.includes("FATT 5") ||
+        !els.console.textContent.includes("target: Sharp PC-1500 (LH5801 backend")) {
         fail(`target selector did not switch to Sharp; target=${pageSandbox.__studio.target} ` +
             `system=${pageSandbox.__studio.emulatorSystem} zpDisabled=${els.zp.disabled} ` +
             `src=${JSON.stringify(els["emulator-pc1500"].src)} ` +
             `menus=${els["demo-menu"].children.length}/${els["example-menu"].children.length}`);
     }
+    let sharpRunMessage = null;
+    els["emulator-pc1500"].contentWindow = {
+        postMessage: (message) => { sharpRunMessage = message; },
+    };
     await pageSandbox.__studio.run();
-    if (!els.console.textContent.includes(
-            "no Cazzillo LH5801 backend yet, so nothing was compiled") ||
+    if (!sharpRunMessage ||
+        sharpRunMessage.type !== "cazzillo-sharp-run" ||
+        sharpRunMessage.origin !== 0x4100 ||
+        !sharpRunMessage.binary ||
+        sharpRunMessage.binary.length === 0 ||
+        sharpRunMessage.binary.length > 1850 ||
+        !els.console.textContent.includes(
+            "Sharp program injected and running") ||
         els.run.disabled) {
-        fail("Sharp Run did not declare the missing backend (or left Run disabled)");
+        fail("Sharp Run did not compile and inject the binary " +
+            `(message=${JSON.stringify(sharpRunMessage && {
+                ...sharpRunMessage,
+                binary: sharpRunMessage.binary &&
+                    sharpRunMessage.binary.length,
+            })})`);
     }
     // Switching away and back must not reload the Sharp frame.
     els.target.value = "c64";
@@ -1753,8 +1794,8 @@ console.log("smoke: fast-load exception fallback ok");
     }
     els.target.value = "c64";
     els.target.listeners.change();
-    console.log("smoke: Sharp PC-1500 target ok (resident emulator frame, empty menus, " +
-        "Run declares no LH5801 backend, no-ROM page)");
+    console.log("smoke: Sharp PC-1500 target ok (resident emulator frame, " +
+        "example 190 demo, Run compiles and injects, no-ROM page)");
 }
 
 // ---- Layer 4: CodeMirror editor mounts in jsdom ----

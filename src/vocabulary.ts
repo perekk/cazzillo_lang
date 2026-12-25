@@ -3110,7 +3110,16 @@ function resetRecurFunctionIndex(token: Token) {
     refBlocks.forEach(refBlock => refBlock.functionIndex = undefined);
 }
 
-function getReturnValueByRefBlock(block: Token): ValueType {
+// The return type of a function body, from its exit
+// points: the last body expression plus every return
+// expression, which must all agree. Direct recursion
+// (recursiveName given) needs no declared return type:
+// exits tied to the self call carry the placeholder type
+// "never" while the body is grouped, so they are skipped
+// here and the concrete exits fix the type; a body whose
+// exits are all tied to the self call has no concrete
+// exit and its type cannot be determined.
+function getReturnValueByRefBlock(block: Token, recursiveName?: string): ValueType {
     if (block.type !== "ref_block") {
         logError(block.loc, `the token '${block.txt}' is not a REF_BLOCK`);
         exit();
@@ -3153,11 +3162,20 @@ function getReturnValueByRefBlock(block: Token): ValueType {
     }
 
     const returnTypes = returns.map(token => getReturnTypeOfAWord(token));
-    const firstType = returnTypes.find(type => type !== "never") ?? "never";
-    for (let i = 1; i < returns.length; i++) {
+    const firstIndex = returnTypes.findIndex(type => type !== "never");
+    if (firstIndex === -1) {
+        if (recursiveName !== undefined) {
+            logError(block.loc, `cannot determine the return type of recursive function '${recursiveName}': every exit is tied to the call to itself, so no concrete exit fixes the type; add a base case returning a concrete value`);
+            exit();
+        }
+        return "never";
+    }
+    const firstType = returnTypes[firstIndex];
+    for (let i = 0; i < returns.length; i++) {
+        if (i === firstIndex) continue;
         const currentReturnType = returnTypes[i];
         if (currentReturnType !== "never" && !areTypesEqual(firstType, currentReturnType)) {
-            logError(returns[0].loc, `return types mismatch: '${returns[0].txt}' returns ${humanReadableType(firstType)}...`);
+            logError(returns[firstIndex].loc, `return types mismatch: '${returns[firstIndex].txt}' returns ${humanReadableType(firstType)}...`);
             logError(returns[i].loc, `... while '${returns[i].txt}' returns ${humanReadableType(currentReturnType)}`);
             exit();
         }
@@ -3166,7 +3184,7 @@ function getReturnValueByRefBlock(block: Token): ValueType {
 
 }
 
-export function getReturnValueByBlock(block: Token): ValueType {
+export function getReturnValueByBlock(block: Token, recursiveName?: string): ValueType {
 
     if (block.type !== "block" && block.type !== "ref_block" && block.type !== "prog"
         && block.type !== "record" && block.type !== "word_block") {
@@ -3185,7 +3203,7 @@ export function getReturnValueByBlock(block: Token): ValueType {
             exit();
         }
     }
-    if (block.type === "ref_block") return getReturnValueByRefBlock(block);
+    if (block.type === "ref_block") return getReturnValueByRefBlock(block, recursiveName);
 
     const lastChild = block.childs.at(-1);
     if (lastChild === undefined || lastChild.type === "return") return "void";

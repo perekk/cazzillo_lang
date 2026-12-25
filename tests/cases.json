@@ -1409,5 +1409,17 @@
       "[0 0 0]",
       "DONE"
     ]
+  },
+  {
+    "name": "189-zp-recursion",
+    "source": "examples/189_recursion.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["120", "55", "55", "55", "100", "110"]
+  },
+  {
+    "name": "189-classic-recursion",
+    "source": "examples/189_recursion.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["120", "55", "55", "55", "100", "110"]
   }
 ]

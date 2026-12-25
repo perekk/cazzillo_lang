@@ -4,27 +4,27 @@
   "simTimeoutSeconds": 20,
   "summary": {
     "example:amiga-dos:error": 31,
-    "example:amiga-dos:ok": 161,
+    "example:amiga-dos:ok": 162,
     "example:amiga:error": 31,
-    "example:amiga:ok": 161,
+    "example:amiga:ok": 162,
     "example:c64-classic:error": 12,
-    "example:c64-classic:ok": 180,
+    "example:c64-classic:ok": 181,
     "example:c64-zp:error": 12,
-    "example:c64-zp:ok": 180,
+    "example:c64-zp:ok": 181,
     "example:freebsd:error": 31,
-    "example:freebsd:ok": 161,
+    "example:freebsd:ok": 162,
     "example:linux:error": 31,
-    "example:linux:ok": 161,
-    "example:vcs:error": 183,
+    "example:linux:ok": 162,
+    "example:vcs:error": 184,
     "example:vcs:ok": 9,
     "example:vic20-16k:error": 12,
-    "example:vic20-16k:ok": 180,
+    "example:vic20-16k:ok": 181,
     "probe:c64-zp:error": 3,
     "probe:c64-zp:ok": 1,
     "probe:vcs:error": 1,
     "sim:sim:error": 7,
     "sim:sim:ok": 33,
-    "total": 1629,
+    "total": 1637,
     "variant:c64-zp-alloc-report:ok": 12,
     "variant:c64-zp-fallback-report:ok": 12,
     "variant:c64-zp-no-inline:ok": 12,
@@ -7829,6 +7829,77 @@
       "status": "ok",
       "asmLength": 244106,
       "asmSha256": "abc0aefe9672fdb74b5228d344266709dbe0f5a9a1ab2af98c5e79d4b5f25df2"
+    },
+    {
+      "id": "example:189_recursion.cazz:c64-zp",
+      "kind": "example",
+      "mode": "c64-zp",
+      "status": "ok",
+      "asmLength": 31401,
+      "asmSha256": "dde6f2f5fdf8e65621acccc2f362e65be5a1cb422a20fddc7faa49db4cd9f1dc"
+    },
+    {
+      "id": "example:189_recursion.cazz:c64-classic",
+      "kind": "example",
+      "mode": "c64-classic",
+      "status": "ok",
+      "asmLength": 32799,
+      "asmSha256": "f03ff2375e74d6f4dd2a76ad9c47ab72b3b6e319a79c1bc9769584565491e801"
+    },
+    {
+      "id": "example:189_recursion.cazz:vcs",
+      "kind": "example",
+      "mode": "vcs",
+      "status": "error",
+      "diagnostics": [
+        {
+          "filename": "/main.cazz",
+          "row": 20,
+          "col": 1,
+          "message": "VCS subset: recursive functions is not available on the VCS target (128-byte RAM, no heap, no print); use Byte/SByte/Number/SNumber/Bool, rom-array tables, poke/peek, naked asm and compile-time macros like banner",
+          "warning": false
+        }
+      ]
+    },
+    {
+      "id": "example:189_recursion.cazz:vic20-16k",
+      "kind": "example",
+      "mode": "vic20-16k",
+      "status": "ok",
+      "asmLength": 30789,
+      "asmSha256": "0e7867e56701db0a76267ce365ea3edea10d83d8a301ac4513c86e15f0e8c8b9"
+    },
+    {
+      "id": "example:189_recursion.cazz:linux",
+      "kind": "example",
+      "mode": "linux",
+      "status": "ok",
+      "asmLength": 27232,
+      "asmSha256": "0a6dfd310a12e77750a293e13dd90e5111a7f228fa39199cd0fcdb094b58ad42"
+    },
+    {
+      "id": "example:189_recursion.cazz:freebsd",
+      "kind": "example",
+      "mode": "freebsd",
+      "status": "ok",
+      "asmLength": 27591,
+      "asmSha256": "bb0d3bd663c61951215ebee0ae50de1e6476e42b10c4a85c4a1c45b0ab098406"
+    },
+    {
+      "id": "example:189_recursion.cazz:amiga",
+      "kind": "example",
+      "mode": "amiga",
+      "status": "ok",
+      "asmLength": 36645,
+      "asmSha256": "8cf660eb447fae37f5c398a6af9e65ecbc239fd9b2ec9cdfc17ec77dface1f8c"
+    },
+    {
+      "id": "example:189_recursion.cazz:amiga-dos",
+      "kind": "example",
+      "mode": "amiga-dos",
+      "status": "ok",
+      "asmLength": 36300,
+      "asmSha256": "bcafe4d51a6c42ae6afd5a238e5959f849fb3314ee3895d7d7aeee78d3f95823"
     },
     {
       "id": "example:18_func.cazz:c64-zp",

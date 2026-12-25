@@ -15,8 +15,16 @@
   canvas { width: min(936px, 96vw); aspect-ratio: 156 / 7; image-rendering: pixelated;
            border: 6px solid #171713; border-radius: 6px; background: #9aa38f; }
   #annunciators { min-height: 1.2em; letter-spacing: .2em; font-size: 13px; color: #cfd3c2; }
-  #keyboard { display: flex; flex-direction: column; gap: 6px; align-items: center; }
-  .row { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+  #keyboard { display: flex; flex-direction: column; gap: 5px; width: min(936px, 96vw); }
+  .row { display: flex; gap: 5px; }
+  button.key { min-width: 0; padding: 6px 2px 8px; display: flex;
+    flex-direction: column; align-items: center; justify-content: flex-end;
+    min-height: 44px; font-size: 13px; touch-action: none; }
+  button.key .sub { font-size: 10px; color: #e0a458; min-height: 12px; }
+  button.key.alpha { background: #4a3428; }
+  button.key.reserve { background: #55554e; }
+  button.key.shift { background: #b35c1e; }
+  button.key.cl { background: #a02c22; }
   button { min-width: 52px; padding: 10px 8px; border-radius: 6px; border: 1px solid #555;
            background: #3d3d38; color: #f0eee6; cursor: pointer; font-size: 13px; }
   button:active { background: #5a5a52; }

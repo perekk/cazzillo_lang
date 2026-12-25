@@ -9,7 +9,7 @@
 //
 // Message in:  { files: {"/main.cazz": "...", "/lib/core.cazz": "..."},
 //                entry: "/main.cazz", zpRegisters: boolean,
-//                target: "c64" | "vcs" | "vic20" | "amiga",
+//                target: "c64" | "vcs" | "vic20" | "amiga" | "sharp",
 //                vic20Ram: layout name for vic20,
 //                amigaDos: boolean (amiga target only: emit an
 //                AmigaDOS HUNK command instead of the bare-metal
@@ -43,7 +43,8 @@ import { assembleM68k, assembleM68kHunk } from "./m68k-assembler.js";
 self.onmessage = async (event) => {
     const { files, entry, zpRegisters } = event.data;
     const target = event.data.target === "vcs" || event.data.target === "vic20" ||
-        event.data.target === "amiga" ? event.data.target : "c64";
+        event.data.target === "amiga" || event.data.target === "sharp"
+        ? event.data.target : "c64";
     const started = performance.now();
     // Progress arrives synchronously from inside the compilation;
     // forwarding every callback would flood the main thread with
@@ -146,6 +147,12 @@ self.onmessage = async (event) => {
             asm: result.asm,
             adf,
             hunk,
+            // Sharp: the flat LH5801 binary at its origin,
+            // assembled by the compiler's internal assembler.
+            binary: result.binary || null,
+            sharpOrigin: result.sharpOrigin,
+            sharpBytes: result.sharpBytes,
+            sharpFree: result.sharpFree,
             assembleMs,
             diagnostics: result.diagnostics,
             ms: performance.now() - started,

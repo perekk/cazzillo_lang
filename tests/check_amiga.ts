@@ -561,6 +561,11 @@ if (hello !== undefined) {
         && hello.asm.includes("__cazz_print_value"));
 }
 
+// Direct recursion (example 189): per-activation frames
+// make the self calls reentrant on the 68000 as on x86.
+await checkAgainstSimulator("recursion 189",
+    read("examples/189_recursion.cazz"));
+
 // Arithmetic that reaches the emitters at runtime
 // (a string length divisor does not fold), Byte wrap,
 // Long multiply/divide helpers, comparisons, casts.

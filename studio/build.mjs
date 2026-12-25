@@ -109,7 +109,7 @@ const catalog = CATALOG.map((entry) => {
         throw new Error(`catalog entry ${entry.id} has unknown kind ${entry.kind}`);
     }
     const target = entry.target ?? "c64";
-    if (target !== "c64" && target !== "vcs" && target !== "vic20" && target !== "amiga") {
+    if (target !== "c64" && target !== "vcs" && target !== "vic20" && target !== "amiga" && target !== "sharp") {
         throw new Error(`catalog entry ${entry.id} has unknown target ${entry.target}`);
     }
     // Exactly one of file (under examples/) or inline source
@@ -210,6 +210,7 @@ console.log(
     catalog.filter((e) => e.kind === "example").length, "examples,",
     catalog.filter((e) => e.target === "vcs").length, "vcs",
     catalog.filter((e) => e.target === "amiga").length, "amiga",
+    catalog.filter((e) => e.target === "sharp").length, "sharp",
     `(${catalog.filter((e) => e.amigaMode === "dos").length} amiga-dos)`,
 );
 

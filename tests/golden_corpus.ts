@@ -35,6 +35,13 @@
 //       approved semantic change, never to make a refactoring
 //       pass: a refactoring that changes the corpus is wrong
 //       until proven otherwise.
+//   deno run --allow-all tests/golden_corpus.ts --only=TEXT [--update]
+//       Incremental form: build only the entries whose id
+//       contains TEXT (a new example, say), check them against
+//       the corpus, or with --update merge just those entries
+//       into it. The full run is 1600+ entries and slow; this
+//       is for adding entries, not for proving the rest of the
+//       corpus unchanged.
 //
 // The compiler is deterministic (no randomness, no clock reads),
 // so identical input must produce identical hashes across runs
@@ -316,7 +323,7 @@ async function mapPool<T, R>(items: T[], jobs: number, fn: (item: T) => Promise<
     return results;
 }
 
-async function buildCorpus(jobs: number): Promise<{ entries: Entry[]; slowestCompile: string }> {
+async function buildCorpus(jobs: number, only?: string): Promise<{ entries: Entry[]; slowestCompile: string }> {
     const exampleNames: string[] = [];
     for await (const entry of Deno.readDir(`${repoRoot}/examples`)) {
         if (entry.isFile && entry.name.endsWith(".cazz")) exampleNames.push(entry.name);
@@ -405,12 +412,15 @@ async function buildCorpus(jobs: number): Promise<{ entries: Entry[]; slowestCom
         });
     }
 
+    const selected = only === undefined
+        ? tasks
+        : tasks.filter((task) => task.id.includes(only));
     const pool = new CompilePool(jobs, await readLibFiles(repoRoot));
     let slowestCompile = "";
     let slowestMs = 0;
     let compileEntries: Entry[];
     try {
-        compileEntries = await mapPool(tasks, jobs, async (task) => {
+        compileEntries = await mapPool(selected, jobs, async (task) => {
             const started = performance.now();
             const entry = await runCompileTask(pool, task);
             const elapsed = performance.now() - started;
@@ -436,7 +446,10 @@ async function buildCorpus(jobs: number): Promise<{ entries: Entry[]; slowestCom
             await Deno.writeTextFile(path, probe.source);
             simJobs.push({ id: `sim-probe:${probe.name}`, path });
         }
-        const simEntries = await mapPool(simJobs, jobs, (job) => runSim(job.id, job.path, tempDir));
+        const selectedSim = only === undefined
+            ? simJobs
+            : simJobs.filter((job) => job.id.includes(only));
+        const simEntries = await mapPool(selectedSim, jobs, (job) => runSim(job.id, job.path, tempDir));
         return { entries: [...compileEntries, ...simEntries], slowestCompile };
     } finally {
         await Deno.remove(tempDir, { recursive: true }).catch(() => {});
@@ -503,48 +516,60 @@ function describeDifference(before: Entry, after: Entry): string {
     return parts.length > 0 ? parts.join(", ") : "entry changed";
 }
 
-function parseArgs(): { update: boolean; jobs: number } {
+function parseArgs(): { update: boolean; jobs: number; only?: string } {
     let update = false;
+    let only: string | undefined;
     let jobsText = Deno.env.get("CAZZ_TEST_JOBS") || undefined;
     for (const arg of Deno.args) {
         if (arg === "--update") update = true;
         else if (arg.startsWith("--jobs=")) jobsText = arg.slice("--jobs=".length);
+        else if (arg.startsWith("--only=")) only = arg.slice("--only=".length);
         else {
-            console.error(`unknown argument "${arg}": expected --update or --jobs=N`);
+            console.error(`unknown argument "${arg}": expected --update, --only=TEXT or --jobs=N`);
             Deno.exit(2);
         }
     }
     if (jobsText === undefined) {
-        return { update, jobs: Math.min(8, navigator.hardwareConcurrency || 4) };
+        return { update, only, jobs: Math.min(8, navigator.hardwareConcurrency || 4) };
     }
     const jobs = Number(jobsText);
     if (!Number.isInteger(jobs) || jobs < 1) {
         console.error(`invalid job count "${jobsText}": expected a positive integer`);
         Deno.exit(2);
     }
-    return { update, jobs };
+    return { update, only, jobs };
+}
+
+// Full-build order, for inserting merged entries where a
+// full regeneration would put them: examples by filename
+// then mode, then variants, probes and simulator entries.
+const MODE_ORDER = [
+    "c64-zp", "c64-classic", "vcs", "vic20-16k",
+    "linux", "freebsd", "amiga", "amiga-dos",
+];
+function entryOrder(entry: Entry): [number, string, number] {
+    const kindRank = { example: 0, variant: 1, probe: 2, sim: 3 }[entry.kind];
+    const name = entry.id.split(":")[1] ?? entry.id;
+    const modeRank = MODE_ORDER.indexOf(entry.mode);
+    return [kindRank, name, modeRank < 0 ? MODE_ORDER.length : modeRank];
+}
+function compareEntries(a: Entry, b: Entry): number {
+    const [ka, na, ma] = entryOrder(a);
+    const [kb, nb, mb] = entryOrder(b);
+    if (ka !== kb) return ka - kb;
+    if (na !== nb) return na < nb ? -1 : 1;
+    return ma - mb;
 }
 
 async function main() {
-    const { update, jobs } = parseArgs();
+    const { update, jobs, only } = parseArgs();
     const started = performance.now();
-    const { entries, slowestCompile } = await buildCorpus(jobs);
+    const { entries, slowestCompile } = await buildCorpus(jobs, only);
     const elapsedSeconds = (performance.now() - started) / 1000;
     printSummary(entries, elapsedSeconds, slowestCompile);
-
-    const corpus: Corpus = {
-        version: 1,
-        compileTimeoutSeconds: COMPILE_TIMEOUT_SECONDS,
-        simTimeoutSeconds: SIM_TIMEOUT_SECONDS,
-        summary: summarize(entries),
-        entries,
-    };
-    const serialized = JSON.stringify(corpus, null, 2) + "\n";
-
-    if (update) {
-        await Deno.writeTextFile(goldenPath, serialized);
-        console.log(`wrote ${goldenPath}`);
-        return;
+    if (only !== undefined && entries.length === 0) {
+        console.error(`no golden entry id contains "${only}"`);
+        Deno.exit(2);
     }
 
     let goldenText: string;
@@ -555,6 +580,52 @@ async function main() {
         Deno.exit(2);
     }
     const golden = JSON.parse(goldenText) as Corpus;
+
+    if (update) {
+        // Incremental merge: replace the built entries in
+        // place, insert the new ones in full-build order,
+        // leave every other entry untouched.
+        const merged = only === undefined ? entries : (() => {
+            const result = [...golden.entries];
+            let added = 0;
+            let replaced = 0;
+            for (const entry of entries) {
+                const at = result.findIndex((e) => e.id === entry.id);
+                if (at >= 0) {
+                    result[at] = entry;
+                    replaced++;
+                } else {
+                    const insertAt = result.findIndex(
+                        (e) => compareEntries(e, entry) > 0,
+                    );
+                    result.splice(insertAt < 0 ? result.length : insertAt, 0, entry);
+                    added++;
+                }
+            }
+            console.log(`incremental merge: ${added} new, ${replaced} replaced, ` +
+                `${result.length} total entries`);
+            return result;
+        })();
+        const corpus: Corpus = {
+            version: 1,
+            compileTimeoutSeconds: COMPILE_TIMEOUT_SECONDS,
+            simTimeoutSeconds: SIM_TIMEOUT_SECONDS,
+            summary: summarize(merged),
+            entries: merged,
+        };
+        await Deno.writeTextFile(goldenPath, JSON.stringify(corpus, null, 2) + "\n");
+        console.log(`wrote ${goldenPath}`);
+        return;
+    }
+
+    const corpus: Corpus = {
+        version: 1,
+        compileTimeoutSeconds: COMPILE_TIMEOUT_SECONDS,
+        simTimeoutSeconds: SIM_TIMEOUT_SECONDS,
+        summary: summarize(entries),
+        entries,
+    };
+    const serialized = JSON.stringify(corpus, null, 2) + "\n";
     if (JSON.stringify(golden, null, 2) + "\n" === serialized) {
         console.log("golden corpus: identical");
         return;
@@ -570,8 +641,14 @@ async function main() {
             differences.push(`${id}: ${describeDifference(old, entry)}`);
         }
     }
-    for (const id of before.keys()) {
-        if (!after.has(id)) differences.push(`${id}: entry removed`);
+    if (only === undefined) {
+        for (const id of before.keys()) {
+            if (!after.has(id)) differences.push(`${id}: entry removed`);
+        }
+    }
+    if (differences.length === 0) {
+        console.log("golden corpus: identical");
+        return;
     }
     console.error(`golden corpus: ${differences.length} difference(s)`);
     for (const line of differences.slice(0, 50)) console.error(`  ${line}`);

@@ -1,0 +1,20 @@
+; Sharp PC-1500, stage 1. The base machine leaves about
+; 1850 user bytes, and this program -- factorial by
+; direct recursion, the Sharp library, print on the
+; 26-character LCD line -- fits in them with room to
+; spare (tests/check_sharp.ts measures the exact bytes).
+;
+; Compile and inject:
+;   deno run --allow-all cazz.ts sharp compile \
+;       examples/190_sharp_pc1500.cazz
+; writes 190_sharp_pc1500.asm (readable LH5801 listing)
+; and 190_sharp_pc1500.bin beside it; load the .bin at
+; $4100 in the emulator (or on the machine) and CALL
+; &4100. The display shows FATT 5 = 120, the same text
+; the simulator prints.
+include "lib/sharp.cazz"
+
+'fatt :[ 'n Number either n = 0 [1] [n * [fatt n - 1]] ]
+
+lcd_puts "FATT 5 = "
+prin fatt 5

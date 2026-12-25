@@ -236,6 +236,7 @@ function setTarget(next, { announce = true } = {}) {
     els.zp.disabled = target === "vcs" || target === "amiga" ||
         target === "sharp";
     els.download.textContent = target === "vcs" ? "download .bin ROM"
+        : target === "sharp" ? "download .bin"
         : target === "amiga" ? "download .adf" : "download .prg";
     els.vic20RamLabel.hidden = target !== "vic20";
     els.amigaModeLabel.hidden = target !== "amiga";
@@ -270,11 +271,12 @@ function setTarget(next, { announce = true } = {}) {
     }
     if (announce) {
         log((target === "sharp"
-            ? "target: Sharp PC-1500 (emulator only: there is no Cazzillo " +
-              "LH5801 backend yet, so Run does not compile and there are " +
-              "no Sharp examples; load your own system ROM dump in the " +
-              "emulator frame, it stays in your browser's IndexedDB, " +
-              "then press the machine's keys: CL, NEW0, ENTER at first boot)"
+            ? "target: Sharp PC-1500 (LH5801 backend stage 1, 1850-byte " +
+              "budget at $4100; Run compiles and injects the flat .bin " +
+              "into the resident emulator frame, also offered as a " +
+              "download. Load your own system ROM dump in the frame " +
+              "for BASIC, it stays in your browser's IndexedDB; " +
+              "compiled programs write the LCD directly)"
             : target === "vcs"
             ? "target: Atari VCS (experimental; zp-registers forced on, Stella emulator, VCS demos in the menu). " +
               "Press Run to compile for the VCS; the ROM is also offered as a .bin download."
@@ -509,6 +511,10 @@ window.addEventListener("message", async (event) => {
             log("Sharp PC-1500 emulator ready (load your system ROM " +
                 "dump in the frame if asked; click the machine for " +
                 "the physical keyboard)");
+        }
+        if (event.data.type === "cazzillo-sharp-finished") {
+            log("Sharp program finished (" + event.data.stop +
+                "); press Reset in the emulator frame for BASIC");
         }
         return;
     }
@@ -925,24 +931,14 @@ async function run() {
     // may have its frame loop paused, which would stall the fast
     // load verification. Restore the panel first.
     if (emulatorCollapsed) setEmulatorCollapsed(false);
-    if (target === "sharp") {
-        // No LH5801 backend exists yet: say so plainly instead
-        // of compiling for the wrong machine or faking an
-        // error. The emulator in the frame is live either way.
-        log("Sharp PC-1500: no Cazzillo LH5801 backend yet, so " +
-            "nothing was compiled. The emulator is live in the " +
-            "frame: load your ROM dump there if asked, then " +
-            "press the machine's keys (CL, NEW0, ENTER at first " +
-            "boot; the debug panel can assemble LH5801 by hand).");
-        if (els.emulatorPc1500.focus) els.emulatorPc1500.focus();
-        return;
-    }
     runCount++;
     els.run.disabled = true;
     clearDiagnostics();
     const runTarget = target;
     const runAmigaDos = runTarget === "amiga" && amigaMode === "dos";
-    const zpRegisters = runTarget === "vcs" ? true : els.zp.checked;
+    const zpRegisters = runTarget === "vcs" ? true
+        : runTarget === "sharp" || runTarget === "amiga" ? false
+        : els.zp.checked;
     runStartedAt = performance.now();
     log(`--- run #${runCount} (target ${runTarget}` +
         `${runTarget === "amiga" ? `, mode ${runAmigaDos ? "amiga-dos" : "bare-metal"}` : ""}` +
@@ -994,6 +990,46 @@ async function run() {
             new Blob([compiled.asm], { type: "text/plain" }),
             downloadName("asm"),
         );
+
+        if (runTarget === "sharp") {
+            // The worker assembled the flat binary with the
+            // compiler's internal LH5801 assembler; inject
+            // it into the resident PC-1500 frame, which
+            // runs it at the origin and reports back when
+            // it returns to the HLT sentinel.
+            if (!compiled.binary || compiled.binary.length === 0) {
+                log("assembly produced no Sharp .bin; the .asm " +
+                    "download above has the generated assembly");
+                return;
+            }
+            const origin = compiled.sharpOrigin || 0x4100;
+            log(`assembled ${compiled.sharpBytes} bytes at ` +
+                `$${origin.toString(16).toUpperCase()} ` +
+                `(${compiled.sharpFree} of 1850 free)`);
+            lastProgramUrl = setDownload(
+                els.download, lastProgramUrl,
+                new Blob([compiled.binary],
+                    { type: "application/octet-stream" }),
+                downloadName("bin"),
+            );
+            const frame = els.emulatorPc1500.contentWindow;
+            if (!frame || !frame.postMessage) {
+                log("Sharp emulator frame not ready; the .bin " +
+                    "download above injects at $" +
+                    origin.toString(16).toUpperCase());
+                return;
+            }
+            frame.postMessage({
+                type: "cazzillo-sharp-run", system: "sharp",
+                origin, binary: compiled.binary,
+            }, "*");
+            log("Sharp program injected and running in the " +
+                "emulator frame (the .bin download runs on a " +
+                "real PC-1500 with CALL &" +
+                origin.toString(16).toUpperCase() + ")");
+            if (els.emulatorPc1500.focus) els.emulatorPc1500.focus();
+            return;
+        }
 
         if (runTarget === "amiga") {
             // The worker already assembled the m68k output

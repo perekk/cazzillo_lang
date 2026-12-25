@@ -1,0 +1,55 @@
+; Direct recursion, stage 1. A function may call itself:
+; no return type is written in the signature, the type
+; comes from the concrete exit points (the last body
+; expression and every return expression), skipping the
+; exits tied to the self call. Mutual recursion does not
+; exist (no forward declarations), and neither does a
+; recursive function with no concrete exit:
+;
+;   'f :[ 'n Number f n ]
+;
+; is an error: cannot determine the return type, every
+; exit is tied to the call to itself. On the 6502
+; targets the function's slots are saved and restored
+; around the self call; on the VCS a recursive function
+; is refused at compile time.
+include "lib/std.cazz"
+
+; Factorial: the base case fixes the Number return type,
+; the recursive exit n * [fatt n - 1] inherits it.
+'fatt :[ 'n Number either n = 0 [1] [n * [fatt n - 1]] ]
+print fatt 5
+
+; Fibonacci: two self calls, and n is read again after
+; the first one returns, so the outer activation's slot
+; must survive the inner one.
+'fib :[ 'n Number either n < 2 [n] [[fib n - 1] + [fib n - 2]] ]
+print fib 10
+
+; Early return as the concrete exit, last expression
+; tied to the self call.
+'countdown-sum :[ 'n Number
+    if n = 0 [return 0]
+    n + [countdown-sum n - 1]
+]
+print countdown-sum 10
+
+; A Byte exit fixes a Byte return type.
+'sum-byte :[ 'n Byte either n = 0 !< [0 !<] [n + [sum-byte n - 1 !<]] ]
+print sum-byte 10 !<
+
+; Descent over an array from an index: the array
+; parameter slot must survive the inner activation too.
+'nums array [10 20 30 40]
+'sum-from :[ 'arr array Number 'i Number
+    either i >= [arr #] [0] [[arr at i] + [sum-from arr i + 1]]
+]
+print sum-from nums 0
+
+; A local declared before the self call is saved and
+; restored with the parameters on the 6502 targets.
+'deep :[ 'n Number
+    'acc n * 2
+    either n = 0 [0] [acc + [deep n - 1]]
+]
+print deep 10

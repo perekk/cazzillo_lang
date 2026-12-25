@@ -316,6 +316,26 @@ for (const ram of VIC20_RAM_NAMES) {
         `($${layout.colorRam.toString(16)}=${memory[layout.colorRam] & 15})`);
 }
 
+// Direct recursion (example 189) on the default layout:
+// slot save/restore around the self call keeps the outer
+// activation's parameters alive on the VIC-20 too.
+{
+    const built = await build("recursion", read("examples/189_recursion.cazz"), "16k");
+    if ("error" in built) {
+        check("recursion 189 builds", false, built.error.split("\n").slice(-3).join(" "));
+    } else {
+        const memory = await runInXvic(built, "16k");
+        if (memory === null) {
+            check("recursion 189 runs in xvic", false, "never reached END_PRG");
+        } else {
+            const lines = screenLines(memory, VIC20_LAYOUTS["16k"].screen);
+            check("recursion 189 screen",
+                JSON.stringify(lines) === JSON.stringify(["120", "55", "55", "55", "100", "110"]),
+                JSON.stringify(lines));
+        }
+    }
+}
+
 // Demo 184 on its declared 3k layout: title, hearts,
 // rainbow row, closing line, sound silenced, screenshot.
 const demo = await build("demo", read("examples/184_VIC20_demo.cazz"), "3k");

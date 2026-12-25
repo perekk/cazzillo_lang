@@ -283,6 +283,20 @@ export function zpFallbackCategory(ast: Token): string | undefined {
     if (zpTokenContainsNewInteger(ast)) {
         return "signed-or-2long-classic-fallback";
     }
+    // A statement calling a recursive function falls back
+    // to the classic path, where the self call saves and
+    // restores the function's fixed slots.
+    let hasRecursiveCall = false;
+    const scanRecursive = (token: Token) => {
+        if (token.type === "ref_block" || token.type === "word_block") return;
+        if (token.type === "word"
+            && token.functionSignature?.recursive === true) {
+            hasRecursiveCall = true;
+        }
+        for (const child of token.childs) scanRecursive(child);
+    };
+    scanRecursive(ast);
+    if (hasRecursiveCall) return "recursive-call";
     let hasRecord = false;
     let hasArrayStruct = false;
     let hasPair = false;

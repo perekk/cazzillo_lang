@@ -8,9 +8,11 @@
 // or hosted: the user loads their own dump in the browser,
 // where it stays in IndexedDB (see romstore.ts).
 //
-// There is no Cazzillo LH5801 backend yet: this target exists
-// so the machine can be tried by pressing its keys. Run in the
-// Studio says so instead of compiling.
+// The Studio Run button compiles with the LH5801 backend and
+// posts the flat binary here (cazzillo-sharp-run); this page
+// injects it at the origin and runs it. Compiled programs
+// write the LCD directly with interrupts disabled, so they
+// run with or without a ROM loaded; BASIC needs the ROM.
 
 import { assemble, formatListing } from "./asm.ts";
 import { Debugger } from "./debug.ts";
@@ -25,7 +27,7 @@ import {
   type Snapshot,
   takeSnapshot,
 } from "./inject.ts";
-import { KEY_MATRIX } from "./keyboard.ts";
+import { PHYSICAL_ROWS } from "./keyboard.ts";
 import { Pc1500 } from "./machine.ts";
 import { inspectRom, ROM_SIZE } from "./rom.ts";
 import { deleteStoredRom, loadStoredRom, saveRom } from "./romstore.ts";
@@ -38,6 +40,7 @@ const ctx = canvas.getContext("2d")!;
 const status = $("status");
 let running = false;
 let hasRom = false;
+let programRunning = false;
 let last = performance.now();
 let frameCount = 0;
 
@@ -77,7 +80,7 @@ function refreshDebug(): void {
 }
 
 function frame(now: number): void {
-  if (running && hasRom) {
+  if (running && (hasRom || programRunning)) {
     const elapsed = Math.min(now - last, 100);
     const result = dbg.run(Math.floor(elapsed * 1300));
     draw();
@@ -89,7 +92,21 @@ function frame(now: number): void {
       refreshDebug();
     } else if (result.stop === "illegal") {
       running = false;
+      programRunning = false;
       status.textContent = machine.cpu.illegalOpcode ?? "opcode illegale";
+      parent.postMessage(
+        { type: "cazzillo-sharp-finished", system: "sharp",
+          stop: "illegal opcode" }, "*");
+      refreshDebug();
+    } else if (programRunning && machine.cpu.halted) {
+      // The compiled program RTNed to the HLT sentinel.
+      running = false;
+      programRunning = false;
+      status.textContent =
+        "Cazzillo program finished. Press Reset for BASIC.";
+      parent.postMessage(
+        { type: "cazzillo-sharp-finished", system: "sharp",
+          stop: "returned" }, "*");
       refreshDebug();
     } else if (++frameCount % 15 === 0) {
       refreshDebug();
@@ -97,6 +114,41 @@ function frame(now: number): void {
   }
   last = now;
   requestAnimationFrame(frame);
+
+// Studio Run: inject the compiled binary at its origin and
+// run it. The entry RTNs to a HLT sentinel at $4000 (below
+// the origin, clear of the program's stacks at $40BE/$40FE);
+// the caller stack is set up exactly as CALL &origin from
+// BASIC would leave it.
+window.addEventListener("message", (event) => {
+  const data = event.data as {
+    type?: string; system?: string; origin?: number;
+    binary?: Uint8Array | number[];
+  } | null;
+  if (!data || data.type !== "cazzillo-sharp-run" ||
+      data.system !== "sharp" || !data.binary) return;
+  const origin = (data.origin ?? 0x4100) & 0xffff;
+  const binary = data.binary instanceof Uint8Array
+    ? data.binary : new Uint8Array(data.binary);
+  const injected = injectBinary(machine, origin, binary);
+  machine.write(0x4000, 0xfd);
+  machine.write(0x4001, 0xb1);
+  machine.cpu.s = 0x47fe;
+  machine.write(0x47ff, 0x40);
+  machine.write(0x4800, 0x00);
+  machine.cpu.p = origin;
+  machine.cpu.halted = false;
+  machine.cpu.illegalOpcode = null;
+  dbg.trace = [];
+  programRunning = true;
+  running = true;
+  $("norom").hidden = true;
+  status.textContent =
+    `Cazzillo program running (${injected.written} bytes at $${
+      origin.toString(16).toUpperCase()}).`;
+  draw();
+  refreshDebug();
+});
 // Tell the Studio the Sharp frame is alive (no ROM yet is a
 // normal state: the page asks the user to load their dump).
 parent.postMessage(
@@ -366,34 +418,48 @@ $("snapfile").addEventListener("change", async (e) => {
   }
 });
 
-// Clickable keyboard, laid out by matrix rows.
+// Clickable keyboard in the physical faceplate layout. A click is
+// held at least MIN_HOLD_MS so a quick tap cannot slip past the
+// ROM's keyboard debounce between animation frames (MODE included).
+const MIN_HOLD_MS = 120;
 const kb = $("keyboard");
-for (const row of KEY_MATRIX) {
+for (const row of PHYSICAL_ROWS) {
   const div = document.createElement("div");
   div.className = "row";
   for (const key of row) {
     const b = document.createElement("button");
-    b.textContent = key.label;
-    b.addEventListener("pointerdown", () => machine.press(key.id));
-    b.addEventListener("pointerup", () => machine.release(key.id));
-    b.addEventListener("pointerleave", () => machine.release(key.id));
+    b.className = "key " + (key.kind ?? "");
+    b.style.flex = `${key.w ?? 1} 1 0`;
+    b.title = key.id;
+    if (key.sub) {
+      const s = document.createElement("span");
+      s.className = "sub"; s.textContent = key.sub; b.appendChild(s);
+    }
+    const t = document.createElement("span");
+    t.textContent = key.label; b.appendChild(t);
+    let downAt = 0;
+    b.addEventListener("pointerdown", (e) => {
+      e.preventDefault(); downAt = performance.now(); machine.press(key.id);
+    });
+    const release = () => {
+      const wait = MIN_HOLD_MS - (performance.now() - downAt);
+      if (wait > 0) setTimeout(() => machine.release(key.id), wait);
+      else machine.release(key.id);
+    };
+    b.addEventListener("pointerup", release);
+    b.addEventListener("pointerleave", release);
     div.appendChild(b);
   }
   kb.appendChild(div);
 }
-const onBtn = document.createElement("button");
-onBtn.textContent = "ON/BREAK";
-onBtn.addEventListener("pointerdown", () => machine.press("ON"));
-onBtn.addEventListener("pointerup", () => machine.release("ON"));
-kb.appendChild(onBtn);
 
 // Physical keyboard mapping (ignored while typing in debug inputs).
 const KEYMAP: Record<string, string> = {
   Enter: "ENTER", Backspace: "CL", Delete: "CL", " ": "SPACE",
   ArrowUp: "UP", ArrowDown: "DOWN", ArrowLeft: "LEFT",
   ArrowRight: "RIGHT", Shift: "SHIFT", Home: "MODE",
-  F1: "F1", F2: "F2", F3: "F3", F4: "F4", F5: "F5", F6: "F6",
-  F7: "RCL", F8: "ST", F10: "ON", F11: "OFF",
+  F1: "!", F2: '"', F3: "#", F4: "$", F5: "%", F6: "&",
+  F7: "RCL", F8: "RSV", F10: "ON", F11: "OFF",
 };
 function mapKey(e: KeyboardEvent): string | null {
   const tag = (e.target as HTMLElement).tagName;
