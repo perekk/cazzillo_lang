@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sharp PC-1500 emulator</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #2b2b28; color: #e8e6df;
+         margin: 0; padding: 14px; }
+  h1 { text-align: center; margin: 4px 0 12px; font-size: 1.15em; }
+  #layout { display: flex; gap: 20px; align-items: flex-start;
+            justify-content: center; flex-wrap: wrap; }
+  #machine { display: flex; flex-direction: column; align-items: center; gap: 10px;
+             min-width: 0; }
+  canvas { width: min(936px, 96vw); aspect-ratio: 156 / 7; image-rendering: pixelated;
+           border: 6px solid #171713; border-radius: 6px; background: #9aa38f; }
+  #annunciators { min-height: 1.2em; letter-spacing: .2em; font-size: 13px; color: #cfd3c2; }
+  #keyboard { display: flex; flex-direction: column; gap: 6px; align-items: center; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+  button { min-width: 52px; padding: 10px 8px; border-radius: 6px; border: 1px solid #555;
+           background: #3d3d38; color: #f0eee6; cursor: pointer; font-size: 13px; }
+  button:active { background: #5a5a52; }
+  button.small { min-width: 0; padding: 4px 10px; }
+  #status { font-size: 14px; color: #cfd3c2; max-width: 936px; text-align: center; }
+  #norom { border: 1px dashed #8a8f7a; border-radius: 8px; padding: 14px 18px;
+           max-width: 720px; text-align: center; line-height: 1.5; }
+  #debug { background: #22221f; border: 1px solid #444; border-radius: 8px;
+           padding: 14px; width: min(560px, 96vw); display: flex;
+           flex-direction: column; gap: 12px; font-size: 13px; }
+  #debug h2 { margin: 0; font-size: 15px; }
+  #debug h3 { margin: 6px 0 4px; font-size: 13px; color: #cfd3c2; }
+  #debug pre { background: #171713; border-radius: 6px; padding: 8px;
+               overflow: auto; margin: 0; font-size: 12px; line-height: 1.45;
+               max-height: 260px; }
+  #debug input[type="text"] { width: 76px; background: #171713; color: #f0eee6;
+               border: 1px solid #555; border-radius: 4px; padding: 4px 6px;
+               font-family: monospace; }
+  .ctl { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .bp { font-family: monospace; background: #3d3d38; border-radius: 4px;
+        padding: 2px 6px; cursor: pointer; }
+  #asmsrc { width: 100%; box-sizing: border-box; background: #171713;
+            color: #f0eee6; border: 1px solid #555; border-radius: 6px;
+            font-family: monospace; font-size: 12px; padding: 8px; }
+</style>
+</head>
+<body>
+<h1>Sharp PC-1500</h1>
+<div id="layout">
+  <section id="machine">
+    <canvas id="lcd" width="936" height="42"></canvas>
+    <div id="annunciators"></div>
+    <div id="status">Loading...</div>
+    <div id="norom" hidden>
+      <strong>No ROM loaded.</strong><br>
+      This emulator ships without the Sharp system ROM: load the
+      dump of your own machine with the button below. It is kept
+      only in this browser's storage (IndexedDB), is never sent
+      anywhere, and can be removed at any time.
+    </div>
+    <div class="ctl">
+      <label>System ROM: <input type="file" id="romfile" accept=".bin,.BIN,.rom"></label>
+      <button id="romremove" class="small">Remove ROM</button>
+      <button id="reset" class="small">Reset</button>
+      <button id="pause" class="small">Pause</button>
+    </div>
+    <div id="keyboard"></div>
+    <p>Physical keyboard works too: letters, digits, Enter, arrows,
+       Shift, F10 = ON/BREAK. First boot: CL, then NEW0, ENTER.
+       Then try PRINT 2+3. Click the machine first so the keys
+       reach it.</p>
+  </section>
+
+  <aside id="debug">
+    <h2>Debug and code injection</h2>
+    <div class="ctl">
+      <button id="step" class="small">Single step</button>
+      <button id="runbp" class="small">Run to breakpoint</button>
+      <label><input type="checkbox" id="traceon" checked> trace</label>
+    </div>
+    <pre id="regs">-</pre>
+    <div>
+      <h3>Breakpoints</h3>
+      <div class="ctl">
+        <input type="text" id="bpaddr" placeholder="$E000">
+        <button id="bpadd" class="small">Add</button>
+        <span id="bplist"></span>
+      </div>
+    </div>
+    <div>
+      <h3>Inject binary</h3>
+      <div class="ctl">
+        <input type="file" id="injfile">
+        <label>at <input type="text" id="injaddr" value="$4100"></label>
+        <button id="inject" class="small">Inject</button>
+        <label><input type="checkbox" id="injrun"> and jump there (P = address)</label>
+      </div>
+    </div>
+    <div>
+      <h3>Assemble (LH5801)</h3>
+      <textarea id="asmsrc" rows="9" spellcheck="false">; count from 0 to 10, leave the result at $4200
+        ORG $4100
+        LDA #$00
+loop:   INA
+        CPA #$0A
+        BNZ loop
+        STA $4200
+        HLT</textarea>
+      <div class="ctl">
+        <label>origin <input type="text" id="asmorg" value="$4100"></label>
+        <button id="assemble" class="small">Assemble and inject</button>
+        <label><input type="checkbox" id="asmjump" checked> jump there</label>
+        <label><input type="checkbox" id="asmbp"> breakpoint at origin</label>
+        <button id="asmbin" class="small">Download .bin</button>
+      </div>
+      <pre id="asmlist">-</pre>
+    </div>
+    <div>
+      <h3>Peek / poke</h3>
+      <div class="ctl">
+        <input type="text" id="peekaddr" placeholder="$4000">
+        <button id="peek" class="small">Peek</button>
+        <span id="peekval"></span>
+        <input type="text" id="pokeval" placeholder="$42">
+        <button id="poke" class="small">Poke</button>
+      </div>
+    </div>
+    <div>
+      <h3>Hex dump</h3>
+      <div class="ctl">
+        <input type="text" id="dumpaddr" value="$4000">
+        <button id="dump" class="small">Show 256 bytes</button>
+      </div>
+      <pre id="dumpout">-</pre>
+    </div>
+    <div>
+      <h3>RAM snapshot</h3>
+      <div class="ctl">
+        <button id="snapsave" class="small">Save snapshot</button>
+        <label>Load: <input type="file" id="snapfile" accept=".json"></label>
+      </div>
+    </div>
+    <div>
+      <h3>Trace (latest instructions)</h3>
+      <pre id="trace">-</pre>
+    </div>
+  </aside>
+</div>
+<script type="module" src="pc1500.js"></script>
+</body>
+</html>

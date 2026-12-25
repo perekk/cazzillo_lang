@@ -342,6 +342,7 @@ for (const id of [
     "download", "download-asm", "version", "demo-menu", "example-menu", "current",
     "layout", "divider", "toggle-emulator", "vic20-ram", "vic20-ram-label",
     "amiga-mode", "amiga-mode-label", "download-hunk",
+    "emulator-pc1500",
 ]) {
     els[id] = makeElement(id);
 }
@@ -1687,6 +1688,73 @@ console.log("smoke: fast-load exception fallback ok");
             `opportunistic READY capture, second Run injects)`,
         );
     }
+}
+
+
+// ---- Sharp PC-1500 target: emulator only, no backend ----
+// The selector switches to the resident PC-1500 iframe (loaded
+// once, never reloaded by target switches), the menus empty
+// (no Sharp examples), zp locks, unsaved source survives, and
+// Run says plainly that no LH5801 backend exists yet instead
+// of compiling. The emulator page itself ships without a ROM:
+// the "No ROM loaded" screen is the expected state.
+{
+    const html = readFileSync(join(distDir, "index.html"), "utf8");
+    if (!html.includes('value="sharp"') ||
+        !html.includes('id="emulator-pc1500"')) {
+        fail("index.html lacks the Sharp target option or iframe");
+    }
+    const page = readFileSync(join(distDir, "emulator-pc1500.html"), "utf8");
+    if (!page.includes("No ROM loaded") || !page.includes("pc1500.js") ||
+        !page.includes('id="keyboard"') || !page.includes('id="romfile"')) {
+        fail("emulator-pc1500.html lacks the no-ROM screen, bundle, keyboard or ROM loader");
+    }
+    const bundle = readFileSync(join(distDir, "pc1500.js"), "utf8");
+    if (!bundle.includes("cazzillo-emulator-started") ||
+        !bundle.includes("NEW0")) {
+        fail("pc1500.js bundle does not look like the PC-1500 emulator");
+    }
+    const sourceBefore = els.source.value;
+    els.target.value = "sharp";
+    els.target.listeners.change();
+    if (pageSandbox.__studio.target !== "sharp" ||
+        pageSandbox.__studio.emulatorSystem !== "sharp" ||
+        els.zp.disabled !== true ||
+        els["emulator-pc1500"].src !== "emulator-pc1500.html" ||
+        els["emulator-pc1500"].hidden !== false ||
+        els.emulator.hidden !== true ||
+        els["demo-menu"].children.length !== 1 ||
+        els["example-menu"].children.length !== 1 ||
+        els.source.value !== sourceBefore ||
+        !els.console.textContent.includes("target: Sharp PC-1500 (emulator only")) {
+        fail(`target selector did not switch to Sharp; target=${pageSandbox.__studio.target} ` +
+            `system=${pageSandbox.__studio.emulatorSystem} zpDisabled=${els.zp.disabled} ` +
+            `src=${JSON.stringify(els["emulator-pc1500"].src)} ` +
+            `menus=${els["demo-menu"].children.length}/${els["example-menu"].children.length}`);
+    }
+    await pageSandbox.__studio.run();
+    if (!els.console.textContent.includes(
+            "no Cazzillo LH5801 backend yet, so nothing was compiled") ||
+        els.run.disabled) {
+        fail("Sharp Run did not declare the missing backend (or left Run disabled)");
+    }
+    // Switching away and back must not reload the Sharp frame.
+    els.target.value = "c64";
+    els.target.listeners.change();
+    if (els["emulator-pc1500"].hidden !== true ||
+        els.emulator.hidden !== false) {
+        fail("switching back to C64 did not hide the Sharp frame");
+    }
+    els.target.value = "sharp";
+    els.target.listeners.change();
+    if (els["emulator-pc1500"].src !== "emulator-pc1500.html" ||
+        els["emulator-pc1500"].hidden !== false) {
+        fail("returning to Sharp reloaded or hid the resident frame");
+    }
+    els.target.value = "c64";
+    els.target.listeners.change();
+    console.log("smoke: Sharp PC-1500 target ok (resident emulator frame, empty menus, " +
+        "Run declares no LH5801 backend, no-ROM page)");
 }
 
 // ---- Layer 4: CodeMirror editor mounts in jsdom ----

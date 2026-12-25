@@ -37,6 +37,12 @@
   #asm { max-height: 30vh; overflow: auto; font-size: 11px; background: #0a0a14; padding: 0.5em; }
   .emulator-wrap { position: relative; }
   iframe { width: 100%; aspect-ratio: 4 / 3; border: 1px solid #334; background: #000; display: block; }
+  /* The Sharp pocket computer is a tall page (LCD, keyboard,
+     debug panel), not a 4:3 screen. Its iframe is a second,
+     resident frame: switching target only shows/hides frames,
+     so the machine (and its ROM in IndexedDB) survives. */
+  #emulator-pc1500 { aspect-ratio: auto; height: 85vh; background: #2b2b28; }
+  #emulator-pc1500[hidden], #emulator[hidden] { display: none; }
   #emulator-status { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
                      background: rgba(0, 0, 0, 0.72); color: #d6e4ff; font-size: 1.05em; pointer-events: none; }
   #emulator-status[hidden] { display: none; }
@@ -60,6 +66,7 @@
       <option value="vcs">Atari VCS (2600, experimental)</option>
       <option value="vic20">Commodore VIC-20</option>
       <option value="amiga">Commodore Amiga (A500, AROS)</option>
+      <option value="sharp">Sharp PC-1500 (emulator only, no backend yet)</option>
     </select>
   </label>
   <label id="vic20-ram-label" hidden>VIC-20 RAM
@@ -114,6 +121,8 @@
     <div class="emulator-wrap">
       <iframe id="emulator" title="Commodore 64 emulator (VICE x64sc via EmulatorJS)"
               allow="autoplay; gamepad; pointer-lock; fullscreen"></iframe>
+      <iframe id="emulator-pc1500" title="Sharp PC-1500 emulator (LH5801, bring your own ROM)"
+              hidden></iframe>
       <div id="emulator-status" hidden>Loading program...</div>
     </div>
   </section>
@@ -136,6 +145,11 @@
   startup-sequence executes the command and echoes its return code.
   Later Amiga Runs swap the floppy image inside the resident PUAE
   core and reset only the machine (no iframe or core reload).
+  The Sharp PC-1500 target is the emulator only for now: there
+  is no Cazzillo LH5801 backend yet, so Run says so instead of
+  compiling, and there are no Sharp examples. No Sharp system
+  ROM is hosted here: load the dump of your own machine in the
+  emulator frame and it stays in your browser's IndexedDB.
   Click the emulator screen to give it the keyboard: C64, VIC-20
   and Amiga receive direct keyboard input (BASIC/Shell typing;
   arrow keys are the machine cursor keys, a gamepad still steers

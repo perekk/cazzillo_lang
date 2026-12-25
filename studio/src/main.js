@@ -69,6 +69,7 @@ const els = {
     console: document.getElementById("console"),
     asm: document.getElementById("asm"),
     emulator: document.getElementById("emulator"),
+    emulatorPc1500: document.getElementById("emulator-pc1500"),
     emulatorStatus: document.getElementById("emulator-status"),
     download: document.getElementById("download"),
     downloadAsm: document.getElementById("download-asm"),
@@ -214,7 +215,8 @@ function setAmigaMode(next, { announce = true } = {}) {
 
 function setTarget(next, { announce = true } = {}) {
     const previous = target;
-    target = next === "vcs" || next === "vic20" || next === "amiga" ? next : "c64";
+    target = next === "vcs" || next === "vic20" || next === "amiga" ||
+        next === "sharp" ? next : "c64";
     const changed = target !== previous;
     if (changed) {
         // Downloads from the other target would be mislabelled
@@ -231,11 +233,18 @@ function setTarget(next, { announce = true } = {}) {
     // run() forces zp on for vcs regardless). The Amiga
     // backend has no zero-page mode at all, so the checkbox
     // is locked there too.
-    els.zp.disabled = target === "vcs" || target === "amiga";
+    els.zp.disabled = target === "vcs" || target === "amiga" ||
+        target === "sharp";
     els.download.textContent = target === "vcs" ? "download .bin ROM"
         : target === "amiga" ? "download .adf" : "download .prg";
     els.vic20RamLabel.hidden = target !== "vic20";
     els.amigaModeLabel.hidden = target !== "amiga";
+    // The Sharp machine lives in its own resident iframe:
+    // showing/hiding frames never reloads either machine, so
+    // the PC-1500 keeps its state (and ROM) across switches.
+    els.emulator.hidden = target === "sharp";
+    els.emulatorPc1500.hidden = target !== "sharp";
+    if (target === "sharp") els.emulatorStatus.hidden = true;
     els.emulator.title = target === "vcs"
         ? "Atari VCS emulator (Stella via EmulatorJS, experimental)"
         : target === "vic20"
@@ -260,7 +269,13 @@ function setTarget(next, { announce = true } = {}) {
         }
     }
     if (announce) {
-        log((target === "vcs"
+        log((target === "sharp"
+            ? "target: Sharp PC-1500 (emulator only: there is no Cazzillo " +
+              "LH5801 backend yet, so Run does not compile and there are " +
+              "no Sharp examples; load your own system ROM dump in the " +
+              "emulator frame, it stays in your browser's IndexedDB, " +
+              "then press the machine's keys: CL, NEW0, ENTER at first boot)"
+            : target === "vcs"
             ? "target: Atari VCS (experimental; zp-registers forced on, Stella emulator, VCS demos in the menu). " +
               "Press Run to compile for the VCS; the ROM is also offered as a .bin download."
             : target === "vic20"
@@ -277,7 +292,8 @@ function setTarget(next, { announce = true } = {}) {
             (keptSource
                 ? "; the editor still holds your unsaved " +
                   (entryTarget === "vcs" ? "VCS" : entryTarget === "vic20" ? "VIC-20"
-                      : entryTarget === "amiga" ? "Amiga" : "C64") +
+                      : entryTarget === "amiga" ? "Amiga"
+                      : entryTarget === "sharp" ? "Sharp PC-1500" : "C64") +
                   " source, pick a demo or example to replace it"
                 : ""));
     }
@@ -486,7 +502,17 @@ function clearEmulatorLoadTimer() {
 // autoplay until a click), the overlay and status line say so
 // instead of hanging forever.
 window.addEventListener("message", async (event) => {
-    if (!event.data || event.source !== els.emulator.contentWindow) return;
+    if (!event.data) return;
+    if (event.data.system === "sharp") {
+        if (event.source !== els.emulatorPc1500.contentWindow) return;
+        if (event.data.type === "cazzillo-emulator-started") {
+            log("Sharp PC-1500 emulator ready (load your system ROM " +
+                "dump in the frame if asked; click the machine for " +
+                "the physical keyboard)");
+        }
+        return;
+    }
+    if (event.source !== els.emulator.contentWindow) return;
     if (event.data.system === "amiga") {
         if (event.data.type === "cazzillo-emulator-swapped") {
             // Resident floppy swap: the core stayed loaded,
@@ -783,7 +809,23 @@ function bootAmigaEmulator(adfUrl, { idle = false } = {}) {
 // blank until the first Run, as at page open. A Run after a
 // switch always boots its own program, so no stale program
 // from the other machine can be fast-loaded or injected.
+let pc1500Loaded = false;
 function switchEmulator(next) {
+    if (next === "sharp") {
+        // Resident frame, loaded once on first selection and
+        // never reloaded by target switches: the machine state
+        // and the ROM in IndexedDB survive. The other targets'
+        // iframe keeps its machine too, just hidden.
+        emulatorSystem = "sharp";
+        clearEmulatorLoadTimer();
+        els.emulatorStatus.hidden = true;
+        if (!pc1500Loaded) {
+            pc1500Loaded = true;
+            els.emulatorPc1500.src = "emulator-pc1500.html";
+        }
+        if (els.emulatorPc1500.focus) els.emulatorPc1500.focus();
+        return;
+    }
     if (next === "amiga") {
         if (idleAmigaUrl) URL.revokeObjectURL(idleAmigaUrl);
         idleAmigaUrl = URL.createObjectURL(
@@ -883,6 +925,18 @@ async function run() {
     // may have its frame loop paused, which would stall the fast
     // load verification. Restore the panel first.
     if (emulatorCollapsed) setEmulatorCollapsed(false);
+    if (target === "sharp") {
+        // No LH5801 backend exists yet: say so plainly instead
+        // of compiling for the wrong machine or faking an
+        // error. The emulator in the frame is live either way.
+        log("Sharp PC-1500: no Cazzillo LH5801 backend yet, so " +
+            "nothing was compiled. The emulator is live in the " +
+            "frame: load your ROM dump there if asked, then " +
+            "press the machine's keys (CL, NEW0, ENTER at first " +
+            "boot; the debug panel can assemble LH5801 by hand).");
+        if (els.emulatorPc1500.focus) els.emulatorPc1500.focus();
+        return;
+    }
     runCount++;
     els.run.disabled = true;
     clearDiagnostics();

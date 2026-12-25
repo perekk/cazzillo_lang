@@ -64,12 +64,17 @@ await build({
     outfile: join(distDir, "editor.js"),
 });
 await build({ ...common, entryPoints: [join(studioDir, "src/compiler-worker.js")], outfile: join(distDir, "compiler-worker.js") });
+// Sharp PC-1500 emulator (src/pc1500/, TypeScript): bundled
+// from source like the rest of the Studio, no ROM involved --
+// the user loads their own dump in the browser (IndexedDB).
+await build({ ...common, entryPoints: [join(studioDir, "src/pc1500/main.ts")], outfile: join(distDir, "pc1500.js") });
 
 cpSync(join(studioDir, "index.html"), join(distDir, "index.html"));
 cpSync(join(studioDir, "emulator.html"), join(distDir, "emulator.html"));
 cpSync(join(studioDir, "emulator-vcs.html"), join(distDir, "emulator-vcs.html"));
 cpSync(join(studioDir, "emulator-vic20.html"), join(distDir, "emulator-vic20.html"));
 cpSync(join(studioDir, "emulator-amiga.html"), join(distDir, "emulator-amiga.html"));
+cpSync(join(studioDir, "emulator-pc1500.html"), join(distDir, "emulator-pc1500.html"));
 cpSync(join(studioDir, "AROS-NOTICE.md"), join(distDir, "AROS-NOTICE.md"));
 
 // Virtual filesystem snapshot: the system libraries the compiler's
