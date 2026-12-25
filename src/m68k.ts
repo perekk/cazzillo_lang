@@ -3916,6 +3916,15 @@ function changeEmitter(): M68kEmitter {
 // future element is seen when the scan reaches it, and
 // assigning a binder steers nothing. The string form
 // binds a fresh one-character copy per element.
+function foreachFieldEmitter(): M68kEmitter {
+    return {
+        emit: (token) => {
+            logError(token.loc, `foreach-field is only available in the simulator and at compile time inside macros for now, not on this target yet`);
+            exit();
+        },
+    };
+}
+
 function foreachEmitter(): M68kEmitter {
     return {
         childPrelude: (token, childIndex) => {
@@ -4581,6 +4590,7 @@ export const emittersM68k: Record<TokenType, M68kEmitter> = {
     // Stage 3: arrays, structs, string operations,
     // foreach, poke/peek, error.
     "foreach": foreachEmitter(),
+    "foreach_field": foreachFieldEmitter(),
     "poke": pokeEmitter(),
     "peek": peekEmitter(),
     "cast_string": castStringEmitter(),

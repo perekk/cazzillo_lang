@@ -25,12 +25,12 @@ import type {
 } from "./ast.ts";
 import {
     bitwiseSimValue, bornWordMetadata, comparisonSimOperands, emit, ensureSimMemory,
-    foreachSimElementSize, foreachSimHiddenGet, foreachSimHiddenSet, foreachSimWriteBinders,
+    foreachFieldSimFieldCount, foreachSimElementSize, foreachSimHiddenGet, foreachSimHiddenSet, foreachSimWriteBinders, foreachFieldSimWriteBinders,
     getValueDefinition, lookupWordMetadata, materializeTemplateToken, readNumberFromHeap,
     readStringFromHeap, registerWordMetadata, sim, simGetAddressOfStaticContext,
     simGetIndexFromOffsetAndLevel, simGetValueFromOffsetAndLevel, simGetWordGlobal,
     simGetWordLocal, simGetWordPointedByTOS, simGetWordValue, simPrintValue, simSetWordGlobal,
-    simSetWordLocal, simSetWordPointedByTOS, SIM_MEMORY_INITIAL, SIM_MEMORY_MAX, stackPop, simPopTyped, simPushTyped, convertRaw,
+    simSetWordLocal, simSetWordPointedByTOS, SIM_MEMORY_INITIAL, SIM_MEMORY_MAX, spliceArrayWordElements, stackPop, simPopTyped, simPushTyped, convertRaw,
     storeNumberOnHeap, storeStringOnHeap, stringTableHeapImage, syntheticWordMetadata,
 } from "./sim.ts";
 
@@ -268,6 +268,157 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
     binderDef(valueBinder, valueName, elementType);
 
     token.foreachInfo = info;
+}
+
+
+function preprocessForeachField(ast: AST, vocabulary: Vocabulary) {
+    const token = ast[0];
+    if (token.foreachFieldInfo !== undefined) return; // idempotent
+    if (ast.length < 6) {
+        logError(token.loc, `foreach-field expects a struct value, three binders and a body block: foreach-field persona nome tipo valore [ ... ]`);
+        exit();
+    }
+    const arg = ast[1];
+    const body = ast[5];
+    if (body.type !== "block" || body.context === undefined) {
+        logError(body.loc, `foreach-field expects a body block [ ... ] after the binders, but '${body.sourceTxt}' is not a block`);
+        exit();
+    }
+    const binderName = (binder: Token, role: string) => {
+        // Plain binder name: position decides, like a macro
+        // Word ordinal (preprocess runs before the grouping
+        // slot coercion reaches the binder tokens).
+        if (binder.type === "word") {
+            binder.type = "literal";
+            binder.sourceTxt = `'${binder.txt}'`;
+            binder.internalValueType = ["word", "any"];
+            binder.out = ["word", "any"];
+            binder.ins = [];
+            binder.expectedArity = 0;
+            binder.expectedArityOut = 1;
+            binder.childs = [];
+        }
+        if (binder.type !== "literal" || binder.internalValueType === undefined
+            || typeof binder.internalValueType === "string"
+            || binder.internalValueType[0] !== "word") {
+            logError(binder.loc, `foreach-field expects the ${role} binder as a plain name, but '${binder.sourceTxt}' is not one`);
+            exit();
+        }
+        if (Object.values(vocabulary).some(instr => instr.txt === binder.txt)) {
+            logError(binder.loc, `foreach-field ${role} binder '${binder.txt}' is a vocabulary word and cannot be defined`);
+            exit();
+        }
+        return binder.txt;
+    };
+    const nomeName = binderName(ast[2], "nome");
+    const tipoName = binderName(ast[3], "tipo");
+    const valoreName = binderName(ast[4], "valore");
+    if (new Set([nomeName, tipoName, valoreName]).size !== 3) {
+        logError(token.loc, `foreach-field binders must have distinct names, got '${nomeName}' '${tipoName}' '${valoreName}'`);
+        exit();
+    }
+
+    // First argument: a struct value variable (or a function
+    // returning one), or an array Word carrying a struct
+    // field block (the valore of an outer foreach-field,
+    // resolved in the simulator).
+    let structName: string | undefined;
+    let argType: ValueType;
+    if (arg.type !== "word") {
+        logError(arg.loc, `foreach-field expects a struct value variable first, but '${arg.sourceTxt}' is not one: assign it to a variable first`);
+        exit();
+    }
+    const argDef = getWordDefinition(arg.context, arg.txt);
+    if (argDef === undefined) {
+        logError(arg.loc, `foreach-field argument '${arg.txt}' is not defined`);
+        exit();
+    }
+    if (argDef.type === "value") {
+        argType = argDef.internalType;
+    } else if (argDef.type === "function" && argDef.signatures.length === 1) {
+        argType = argDef.signatures[0].out;
+    } else {
+        logError(arg.loc, `foreach-field argument '${arg.txt}' is not a struct value`);
+        exit();
+    }
+    if (argType instanceof Array && argType[0] === "usertype") {
+        structName = argType[1];
+        const structDef = getWordDefinition(arg.context, structName);
+        if (structDef === undefined || structDef.type !== "struct") {
+            logError(arg.loc, `foreach-field cannot find struct definition '${structName}' for '${arg.txt}'`);
+            exit();
+        }
+    } else if (!(argType instanceof Array && isArrayLikeType(argType)
+        && argType[1] instanceof Array && argType[1][0] === "word")) {
+        logError(arg.loc, `foreach-field argument '${arg.txt}' should be a struct value, it's a ${humanReadableType(argType)}`);
+        exit();
+    }
+
+    const outerContext = token.context;
+    if (outerContext === undefined) {
+        logError(token.loc, `foreach-field has no context, compiler error`);
+        exit();
+    }
+    const bodyContext = body.context;
+    for (const name of [nomeName, tipoName, valoreName]) {
+        if (bodyContext.varsDefinition[name] !== undefined) {
+            logError(token.loc, `foreach-field binder '${name}' is already defined in the body context, compiler error`);
+            exit();
+        }
+    }
+    let site = S.foreachSiteIndex++;
+    while (getWordDefinition(outerContext, `__foreach_field_index_${site}`) !== undefined) {
+        site = S.foreachSiteIndex++;
+    }
+    const info = {
+        structName,
+        argType,
+        nomeName,
+        tipoName,
+        valoreName,
+        indexName: `__foreach_field_index_${site}`,
+        startedName: `__foreach_field_started_${site}`,
+        addressName: `__foreach_field_address_${site}`,
+        lengthName: `__foreach_field_length_${site}`,
+    };
+    const syntheticDef = (type: ValueType, defToken: Token, global: boolean): VarDefinitionValue => ({
+        type: "value",
+        priority: 15,
+        reference: [],
+        simOnly: true,
+        global,
+        token: defToken,
+        internalType: type,
+        out: type,
+        address: -1,
+    });
+    const outerGlobal = outerContext.parent === undefined;
+    for (const [name, type] of [
+        [info.indexName, "number"], [info.startedName, "bool"],
+        [info.addressName, "addr"], [info.lengthName, "number"],
+    ] as [string, ValueType][]) {
+        const defToken: Token = { ...token, txt: name, sourceTxt: name, childs: [] };
+        outerContext.varsDefinition[name] = syntheticDef(type, defToken, outerGlobal);
+    }
+    const binderDef = (binder: Token, name: string, type: ValueType) => {
+        const defToken: Token = {
+            ...binder,
+            type: "lit_word",
+            txt: name,
+            sourceTxt: "'" + name,
+            context: bodyContext,
+            childs: [],
+            ins: undefined,
+            out: type,
+            expectedArity: 1,
+            expectedArityOut: 0,
+        };
+        bodyContext.varsDefinition[name] = syntheticDef(type, defToken, false);
+    };
+    binderDef(ast[2], nomeName, "string");
+    binderDef(ast[3], tipoName, "string");
+    binderDef(ast[4], valoreName, ["array", ["word", "any"]]);
+    token.foreachFieldInfo = info;
 }
 
 function bitwiseInstruction(txt: string, priority: number): Instruction {
@@ -1012,6 +1163,9 @@ export function createVocabulary(): Vocabulary {
                 if (token.parent?.type === "foreach") {
                     foreachSimWriteBinders(simEnv, token.parent);
                 }
+                if (token.parent?.type === "foreach_field") {
+                    foreachFieldSimWriteBinders(simEnv, token.parent);
+                }
             },
             sim: (simEnv, token) => {
                 if (token.context === undefined) {
@@ -1185,39 +1339,44 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
 
-                const arrayLen = token.childs.length;
-                const sizeOfTypeInBytes = sizeOfValueType(token.context, ["word", "any"], "sim") * 16;
-                const totalSize = arrayLen * sizeOfTypeInBytes;
-
-                const startArray = simEnv.heapTop;
-                simEnv.heapTop += totalSize;
-                for (let i = 0; i < token.childs.length; i++) {
-                    const wordToken = token.childs[i];
+                // One element per template token, except an
+                // exact splice {name} of an array Word: its
+                // elements splice in flat, so a macro can
+                // accumulate a block declaratively,
+                // campi: '[ {campi} '{nome} {valore} ].
+                const elements: { text: string, metadata: WordMetadata }[] = [];
+                for (const wordToken of token.childs) {
+                    const spliced = spliceArrayWordElements(simEnv, wordToken, token.context);
+                    if (spliced !== undefined) {
+                        elements.push(...spliced);
+                        continue;
+                    }
                     // Compile-time macro execution materialises
                     // each template token with provenance
-                    // segments (step 2): same text, same one
-                    // element per template token, so template
-                    // length and `at` observability are
-                    // unchanged. The simulator as target keeps
-                    // the legacy textual form.
-                    let tokenSource: string;
-                    let metadata: WordMetadata;
+                    // segments (step 2). The simulator as
+                    // target keeps the legacy textual form.
                     if (simEnv.compileTimeMacro) {
-                        const materialized = materializeTemplateToken(simEnv, wordToken, token.context);
-                        tokenSource = materialized.text;
-                        metadata = materialized.metadata;
+                        elements.push(materializeTemplateToken(simEnv, wordToken, token.context));
                     } else {
                         const needToInterpolate = getVarNamesInText(wordToken.txt).length > 0;
-                        tokenSource = needToInterpolate ? simGetWordValue(simEnv, wordToken, token.context) : tokenToString(wordToken);
-                        metadata = needToInterpolate && !wordToken.metadata
-                            ? syntheticWordMetadata(simEnv, wordToken)
-                            : bornWordMetadata(simEnv, wordToken);
+                        elements.push({
+                            text: needToInterpolate ? simGetWordValue(simEnv, wordToken, token.context) : tokenToString(wordToken),
+                            metadata: needToInterpolate && !wordToken.metadata
+                                ? syntheticWordMetadata(simEnv, wordToken)
+                                : bornWordMetadata(simEnv, wordToken),
+                        });
                     }
-                    const addr = storeStringOnHeap(simEnv, tokenSource);
-                    registerWordMetadata(simEnv, addr, tokenSource.length, metadata);
-                    storeNumberOnHeap(simEnv, addr, startArray + i * 16);
-                    storeNumberOnHeap(simEnv, tokenSource.length, startArray + i * 16 + 8);
                 }
+                const arrayLen = elements.length;
+                const sizeOfTypeInBytes = sizeOfValueType(token.context, ["word", "any"], "sim") * 16;
+                const startArray = simEnv.heapTop;
+                simEnv.heapTop += arrayLen * sizeOfTypeInBytes;
+                elements.forEach((element, i) => {
+                    const addr = storeStringOnHeap(simEnv, element.text);
+                    registerWordMetadata(simEnv, addr, element.text.length, element.metadata);
+                    storeNumberOnHeap(simEnv, addr, startArray + i * 16);
+                    storeNumberOnHeap(simEnv, element.text.length, startArray + i * 16 + 8);
+                });
                 simEnv.dataStack.push(arrayLen);
                 simEnv.dataStack.push(startArray);
             }
@@ -1593,6 +1752,65 @@ export function createVocabulary(): Vocabulary {
                     foreachSimHiddenGet(simEnv, token, info.cursorName) + foreachSimElementSize(token, info));
                 foreachSimHiddenSet(simEnv, token, info.hiddenIndexName,
                     foreachSimHiddenGet(simEnv, token, info.hiddenIndexName) + 1);
+                return [token, false];
+            },
+        },
+        "foreach_field": {
+            txt: "foreach-field",
+            expectedArity: 5,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 10,
+            userFunction: false,
+            ins: token => {
+                assertChildNumber(token, 5);
+                const info = token.foreachFieldInfo;
+                if (info === undefined) {
+                    logError(token.loc, `foreach-field was not preprocessed, compiler error`);
+                    exit();
+                }
+                return [info.argType, ["word", "any"], ["word", "any"],
+                    ["word", "any"], "void"];
+            },
+            out: () => "void",
+            preprocessTokens: (ast, vocabulary) => {
+                preprocessForeachField(ast, vocabulary);
+            },
+            simPreludeChild: (simEnv, token, childIndex) => {
+                const info = token.foreachFieldInfo!;
+                if (childIndex >= 1 && childIndex <= 3) return false; // binders
+                if (childIndex === 0) {
+                    return foreachSimHiddenGet(simEnv, token, info.startedName) === 0;
+                }
+                // Body: snapshot the struct address (or the
+                // field-block pair) on entry, run while fields
+                // remain.
+                if (foreachSimHiddenGet(simEnv, token, info.startedName) === 0) {
+                    if (info.structName !== undefined) {
+                        foreachSimHiddenSet(simEnv, token, info.addressName, stackPop(simEnv));
+                        foreachSimHiddenSet(simEnv, token, info.lengthName, 0);
+                    } else {
+                        const address = stackPop(simEnv);
+                        const length = stackPop(simEnv);
+                        foreachSimHiddenSet(simEnv, token, info.addressName, address);
+                        foreachSimHiddenSet(simEnv, token, info.lengthName, length);
+                    }
+                    foreachSimHiddenSet(simEnv, token, info.indexName, 0);
+                    foreachSimHiddenSet(simEnv, token, info.startedName, 1);
+                }
+                if (foreachSimHiddenGet(simEnv, token, info.indexName)
+                    >= foreachFieldSimFieldCount(simEnv, token)) {
+                    foreachSimHiddenSet(simEnv, token, info.startedName, 0);
+                    return false;
+                }
+                return true;
+            },
+            sim: (simEnv, token) => {
+                const info = token.foreachFieldInfo!;
+                if (foreachSimHiddenGet(simEnv, token, info.startedName) === 0) return;
+                foreachSimHiddenSet(simEnv, token, info.indexName,
+                    foreachSimHiddenGet(simEnv, token, info.indexName) + 1);
                 return [token, false];
             },
         },
@@ -2267,7 +2485,13 @@ export function createVocabulary(): Vocabulary {
                 return [["word", "any"], "record"];
             },
             out: token => {
-                const structName = token.childs[0].txt;
+                // A template reference to the struct name is
+                // renamed to its hygiene alias __d<id>_Name;
+                // the type identity is the original name, so
+                // a macro returning new Persona [...] yields
+                // a Persona, not a distinct __d1_Persona.
+                const structName = S.definitionAliasRegistry.get(token.childs[0].txt)?.originalName
+                    ?? token.childs[0].txt;
                 return ["usertype", structName];
             },
             preprocessTokens: (ast, _vocabulary) => {

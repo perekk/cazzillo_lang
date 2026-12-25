@@ -3580,6 +3580,12 @@ export const emitters6502: Record<TokenType, Emitter> = {
             exit();
         },
     },
+    "foreach_field": {
+        emit: (token, target) => {
+            logError(token.loc, `foreach-field is only available in the simulator and at compile time inside macros for now, not on target '${target}' yet`);
+            exit();
+        },
+    },
     "poke": {
         emit: (_token) => [
             "JSR POP16",

@@ -21,7 +21,7 @@ export type CompilerLogLevel = "quiet" | "normal" | "verbose";
 
 export type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
-    "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" |
+    "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" | "foreach_field" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "number" | "string" | "word_type" |
     "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
@@ -159,6 +159,26 @@ export type MacroExpansionWord = {
 // (cursor/end/index/started, unique per foreach site). Stored on
 // the token so typecheck, sim and codegen all read the same facts
 // and preprocessing stays idempotent.
+// foreach-field (simulator / compile-time only for now):
+// foreach-field persona nome tipo valore [ body ] iterates
+// the fields of a struct value; nome and tipo are Strings,
+// valore is always array Word (scalar wrapped [10], array
+// field [[1 2 3]], struct field its field block). When the
+// first argument is an array Word carrying a struct block
+// (the valore of an outer foreach-field), structName is
+// resolved in the simulator from the side table.
+export type ForeachFieldInfo = {
+    structName: string | undefined,
+    argType: ValueType,
+    nomeName: string,
+    tipoName: string,
+    valoreName: string,
+    indexName: string,
+    startedName: string,
+    addressName: string,
+    lengthName: string,
+};
+
 export type ForeachInfo = {
     iterableType: ValueType,
     elementType: ValueType,
@@ -195,6 +215,7 @@ export type Token = {
     parameterReversed?: boolean,
     functionSignature?: FunctionSignature,
     foreachInfo?: ForeachInfo,
+    foreachFieldInfo?: ForeachFieldInfo,
     // Guard-refined upper bound on this read, stamped by the
     // integer range analysis when an enclosing while/if/either
     // condition proves the variable below a bound at this
@@ -412,6 +433,11 @@ export type SimEnvironment = {
     // environment (never global): heapTop resets between runs
     // and addresses are reused across expansions.
     wordMetadata: Map<string, WordMetadata>,
+    // Struct type of an array Word field block produced by
+    // foreach-field, keyed by "addr,len" like wordMetadata,
+    // so a nested foreach-field over that valore knows the
+    // struct it is opening.
+    fieldStructTypes: Map<string, string>,
     expansionId: number,
     macroCallLoc?: Location,
 }

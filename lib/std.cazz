@@ -88,6 +88,104 @@ struct Stack [
   '[{code}]
 ]
 
+
+; String equality: streq does the work, = is overloaded
+; for String so "a" = "b" and the compile-time choice on
+; a foreach-field tipo string read like any comparison.
+'streq :['a String 'b String
+  'ok a # = b #
+  'i 0 'ca 0 !< 'cb 0 !<
+  while i < a # [
+    ca: peek [a !addr + i]
+    cb: peek [b !addr + i]
+    either ca = cb [] [ok: false]
+    inc i
+  ]
+  ok
+]
+; The template binds the result first: a bare streq call
+; as the whole template loses its type in expansion.
+'= :[ infix priority 70 'a array Word String 'b array Word String '[ [ 'ok streq {a} {b} ok ] ] ]
+; Bool equality: the core has no = for Bool Bool either.
+'= :[ infix priority 70 'a array Word Bool 'b array Word Bool '[ [ 'ok either {a} [{b}] [{b} !] ok ] ] ]
+
+; CASE: choice on a value, arms are value/block pairs,
+; else last and optional:
+;   case tipo [
+;     "String" [ ... ]
+;     "Number" [ ... ]
+;     else     [ ... ]
+;   ]
+; Expands to an if chain with a handled flag, first
+; matching arm wins; one definition, v captured as the
+; union of every scalar type plus String, labels compare
+; with =, String and Bool through the overloads above,
+; Decimal through a twin overload in lib/decimal.cazz
+; (its union cannot live here: decimal includes std).
+; Labels are single tokens, so a Long/2Long/Decimal label
+; is a variable holding the value, not 70000 !l inline.
+; (array Word any does not
+; capture a concrete value: signature mismatch.) It
+; lives here, not in lib/core.cazz, because that overload is streq above.
+; The value expression is spliced once per arm,
+; so keep it a variable or literal. Known limit, found
+; writing aggiusta (example 191): a splice of an outer
+; macro local inside an arm body, campi: '[ {campi} ... ],
+; loses its context through the arms capture; assign a
+; plain value in the arm and splice outside the case.
+'case :['v array Word [Byte Bool Number SByte SNumber Long SLong 2Long S2Long String] 'arms array Word any
+  'result '[ 'case_handled false ]
+  'i 0
+  while i < arms # [
+    'label arms at i
+    'body arms at [i + 1]
+    's label !str
+    if s = "else" [
+      result: '[ {result} if case_handled ! {body} ]
+    ]
+    if [s = "else"] ! [
+      result: '[ {result} if [case_handled !] and [{v} = {label}] [ {body} case_handled: true ] ]
+    ]
+    i: i + 2
+  ]
+  result
+]
+
+; COND: choice on conditions, arms are condition/block
+; pairs, first true condition wins, a final true is else:
+;   cond [
+;     tipo = "String" [ ... ]
+;     tipo = "Number" [ ... ]
+;     true            [ ... ]
+;   ]
+; The general form case is sugar for: any Bool condition,
+; mixed comparisons, ranges, no value union and no label
+; token limit. Expands to the same if chain with a handled
+; flag. The condition is the token run before each body
+; block, so keep it unbracketed: a bracketed subexpression
+; would be read as the body. Same splice limit as case:
+; assign a plain value in the arm, splice outside. Two
+; ifs, not either: a template built inside an either
+; branch loses the handled flag's hygiene (unknown word).
+'cond :['arms array Word any
+  'result '[ 'cond_handled false ]
+  'condizione '[ ]
+  'i 0
+  while i < arms # [
+    'tok arms at i
+    's tok !str
+    if [asc 's'] = 91 [
+      result: '[ {result} if [cond_handled !] and [{condizione}] [ {tok} cond_handled: true ] ]
+      condizione: '[ ]
+    ]
+    if [[asc 's'] = 91] ! [
+      condizione: '[ {condizione} {tok} ]
+    ]
+    inc i
+  ]
+  result
+]
+
 ; String interpolation
 'si :[
   'txt String

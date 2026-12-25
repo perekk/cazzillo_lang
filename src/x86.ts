@@ -2973,6 +2973,15 @@ function changeEmitter(): X86Emitter {
 // future element is seen when the scan reaches it, and
 // assigning a binder steers nothing. The string form
 // binds a fresh one-character copy per element.
+function foreachFieldEmitter(): X86Emitter {
+    return {
+        emit: (token) => {
+            logError(token.loc, `foreach-field is only available in the simulator and at compile time inside macros for now, not on this target yet`);
+            exit();
+        },
+    };
+}
+
 function foreachEmitter(): X86Emitter {
     return {
         childPrelude: (token, childIndex) => {
@@ -3696,6 +3705,7 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
     // foreach, poke/peek, error. profile/time are
     // lib/linux.cazz / lib/freebsd.cazz words on clock_gettime.
     "foreach": foreachEmitter(),
+    "foreach_field": foreachFieldEmitter(),
     "poke": pokeEmitter(),
     "peek": peekEmitter(),
     "cast_string": castStringEmitter(),

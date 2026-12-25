@@ -62,6 +62,27 @@ struct Decimal [
 '> :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw > [{b}] -> raw ] ]
 '>= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw >= [{b}] -> raw ] ]
 
+; case for Decimal: same expansion as the std case, whose
+; union cannot name Decimal (this file includes std, not
+; the other way round). Labels compare with the = above.
+'case :['v array Word Decimal 'arms array Word any
+  'result '[ 'case_handled false ]
+  'i 0
+  while i < arms # [
+    'label arms at i
+    'body arms at [i + 1]
+    's label !str
+    if s = "else" [
+      result: '[ {result} if case_handled ! {body} ]
+    ]
+    if [s = "else"] ! [
+      result: '[ {result} if [case_handled !] and [{v} = {label}] [ {body} case_handled: true ] ]
+    ]
+    i: i + 2
+  ]
+  result
+]
+
 ; inc/dec step 1.000000, on the variable itself.
 'inc :[ 'x array Word Decimal   '[ {x} -> raw: {x} -> raw + 1000000 !s2l ] ]
 'dec :[ 'x array Word Decimal   '[ {x} -> raw: {x} -> raw - 1000000 !s2l ] ]

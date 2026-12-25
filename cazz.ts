@@ -106,6 +106,16 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (ast.type === "foreach" && !isX86Target(target) && !isAmigaTarget(target)) return compileForeach(vocabulary, ast, target);
 
+    // foreach-field is simulator / compile-time only for
+    // now (a phase, not a permanent rule): inside a macro it
+    // already expanded away, so reaching code generation
+    // means a normal function on a real target.
+    if (ast.type === "foreach_field" && target !== "sim") {
+        logError(ast.loc,
+            `foreach-field is only available in the simulator and at compile time inside macros for now, not on target '${target}' yet`);
+        exit();
+    }
+
     // A local declaration whose literal initializer is
     // dead (every read dominated by a later assignment)
     // emits nothing: no literal push, no store.

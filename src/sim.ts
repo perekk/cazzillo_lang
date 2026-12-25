@@ -12,7 +12,7 @@ import {
     S, exit, foreachBinderDef, getLastTokenBlock, getLongFromLiteral, getNumberFromLiteral,
     getVarNamesInText, getWordDefinition, getWordOffsetAndLevel, humanReadableToken,
     humanReadableType, isABlock, isArrayLikeType, logError, maskForType, numericOperandTypes,
-    printIsComposite, sizeOfContextWithMetadata, sizeOfValueType, tokenToString, typeToStrType,
+    isParameter, printIsComposite, sizeOfContextWithMetadata, sizeOfValueType, tokenToString, typeToStrType,
     verboseLogging, widthForType, wrapForType, wrapLong, isPair64Type, isSignedType, signedValue, 
 } from "./ast.ts";
 import type {
@@ -87,6 +87,235 @@ export function foreachSimWriteBinders(simEnv: SimEnvironment, token: Token) {
             simGetWordPointedByTOS(simEnv, info.elementType, 0);
             simSetWordLocal(simEnv, info.elementType, slotIndex(info.valueName));
         }
+    }
+}
+
+
+// --- foreach-field (simulator / compile-time only) ---
+// nome and tipo are Strings with the source spelling of the
+// field type; valore is always array Word: a scalar field
+// wrapped [10], an array field [[1 2 3]], a struct field its
+// flat field block ['x 1 'y 2]. The distinction is structural
+// and the binder types are fixed, so no type-engine change.
+
+export function foreachFieldTypeName(type: ValueType): string {
+    if (type instanceof Array) {
+        if (type[0] === "usertype") return type[1];
+        if (type[0] === "array") return "array " + foreachFieldTypeName(type[1]);
+        if (type[0] === "romarray") return "rom-array " + foreachFieldTypeName(type[1]);
+        if (type[0] === "word") return type[1] === "any" ? "Word" : "Word " + foreachFieldTypeName(type[1]);
+        if (type[0] === "addr") return "addr " + foreachFieldTypeName(type[1]);
+    }
+    const names: Record<string, string> = {
+        number: "Number", byte: "Byte", long: "Long", sbyte: "SByte",
+        snumber: "SNumber", slong: "SLong", "2long": "2Long",
+        s2long: "S2Long", string: "String", bool: "Bool", addr: "Addr",
+    };
+    return names[type as string] ?? String(type);
+}
+
+function foreachFieldEscapeString(text: string): string {
+    return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+        .replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t");
+}
+
+// One value as a single word element text (array element or
+// scalar field): struct values become new Name [ ... ] here;
+// the flat field-block form is foreachFieldValueElements.
+function foreachFieldValueText(simEnv: SimEnvironment, context: Context,
+    type: ValueType, slot: number): string {
+    if (type === "string") {
+        const addr = readNumberFromHeap(simEnv, slot);
+        const len = readNumberFromHeap(simEnv, slot + 8);
+        return '"' + foreachFieldEscapeString(readStringFromHeap(simEnv, addr, len)) + '"';
+    }
+    if (type === "bool") return readNumberFromHeap(simEnv, slot) === 0 ? "false" : "true";
+    if (type instanceof Array && type[0] === "word") {
+        const addr = readNumberFromHeap(simEnv, slot);
+        const len = readNumberFromHeap(simEnv, slot + 8);
+        return "'" + readStringFromHeap(simEnv, addr, len) + "'";
+    }
+    if (isArrayLikeType(type)) {
+        const addr = readNumberFromHeap(simEnv, slot);
+        const len = readNumberFromHeap(simEnv, slot + 8);
+        const elemType = type[1];
+        const stride = sizeOfValueType(context, elemType, "sim", true, 1) * 8;
+        const items: string[] = [];
+        for (let i = 0; i < len; i++) {
+            items.push(foreachFieldValueText(simEnv, context, elemType, addr + i * stride));
+        }
+        return "[" + items.join(" ") + "]";
+    }
+    if (type instanceof Array && type[0] === "usertype") {
+        const addr = readNumberFromHeap(simEnv, slot);
+        const pairs = foreachFieldStructElements(simEnv, context, type[1], addr);
+        return `new ${type[1]} [${pairs.join(" ")}]`;
+    }
+    if (isPair64Type(type)) {
+        const raw = (BigInt(readNumberFromHeap(simEnv, slot + 8) >>> 0) << 32n)
+            | BigInt(readNumberFromHeap(simEnv, slot) >>> 0);
+        return String(signedValue(type, raw)) + (type === "s2long" ? " !s2l" : " !2l");
+    }
+    const raw = BigInt(Math.trunc(readNumberFromHeap(simEnv, slot))) & maskForType(type);
+    const suffix: Record<string, string> = {
+        long: " !l", slong: " !sl", sbyte: " !sb", snumber: " !sn",
+    };
+    return String(signedValue(type, raw)) + (suffix[type as string] ?? "");
+}
+
+function foreachFieldStructElements(simEnv: SimEnvironment, context: Context,
+    structName: string, addr: number): string[] {
+    const structDef = getWordDefinition(context, structName);
+    if (structDef === undefined || structDef.type !== "struct") {
+        logError(context.element?.loc ?? { row: 1, col: 1, filename: "" },
+            `foreach-field cannot find struct definition '${structName}'`);
+        exit();
+    }
+    const elements: string[] = [];
+    let offset = 0;
+    for (const element of structDef.elements) {
+        const fieldType = element.def.out ?? element.type;
+        elements.push("'" + element.name);
+        elements.push(...foreachFieldValueElements(simEnv, context, fieldType, addr + offset * 8));
+        offset += sizeOfValueType(context, element.type, "sim", true, 1);
+    }
+    return elements;
+}
+
+// The valore elements for one field: scalar/array wrapped in
+// one element, struct as its flat field block.
+function foreachFieldValueElements(simEnv: SimEnvironment, context: Context,
+    type: ValueType, slot: number): string[] {
+    if (type instanceof Array && type[0] === "usertype") {
+        const addr = readNumberFromHeap(simEnv, slot);
+        return foreachFieldStructElements(simEnv, context, type[1], addr);
+    }
+    return [foreachFieldValueText(simEnv, context, type, slot)];
+}
+
+// How many flat elements one field value occupies in a field
+// block (struct values recurse over their subfields).
+function foreachFieldElementCount(context: Context, type: ValueType,
+    elements: string[], at: number): number {
+    if (type instanceof Array && type[0] === "usertype") {
+        const structDef = getWordDefinition(context, type[1]);
+        if (structDef === undefined || structDef.type !== "struct") return 1;
+        let count = 0;
+        let pos = at;
+        for (const element of structDef.elements) {
+            count += 1; pos += 1; // 'name
+            const n = foreachFieldElementCount(context, element.def.out ?? element.type, elements, pos);
+            count += n; pos += n;
+        }
+        return count;
+    }
+    return 1;
+}
+
+export function foreachFieldSimStructName(simEnv: SimEnvironment, token: Token): string {
+    const info = token.foreachFieldInfo!;
+    if (info.structName !== undefined) return info.structName;
+    const addr = foreachSimHiddenGet(simEnv, token, info.addressName);
+    const len = foreachSimHiddenGet(simEnv, token, info.lengthName);
+    const name = simEnv.fieldStructTypes.get(`${addr},${len}`);
+    if (name === undefined) {
+        logError(token.loc,
+            `foreach-field: this array Word does not carry a struct field block (it must be the valore of an outer foreach-field struct field)`);
+        exit();
+    }
+    return name;
+}
+
+export function foreachFieldSimFieldCount(simEnv: SimEnvironment, token: Token): number {
+    const structName = foreachFieldSimStructName(simEnv, token);
+    const structDef = getWordDefinition(token.context, structName);
+    if (structDef === undefined || structDef.type !== "struct") {
+        logError(token.loc, `foreach-field cannot find struct definition '${structName}'`);
+        exit();
+    }
+    return structDef.elements.length;
+}
+
+// Called from the body block simPrelude, like foreach binders.
+export function foreachFieldSimWriteBinders(simEnv: SimEnvironment, token: Token) {
+    const info = token.foreachFieldInfo!;
+    const body = token.childs[4];
+    const slotIndex = (name: string) => {
+        const { offset } = getWordOffsetAndLevel(body, name, "sim");
+        return simGetIndexFromOffsetAndLevel(simEnv, body.context!, offset, 0);
+    };
+    const hiddenGet = (name: string) =>
+        foreachSimHiddenGet(simEnv, token, name, body.context!, 1);
+    const index = hiddenGet(info.indexName);
+    const address = hiddenGet(info.addressName);
+    const length = hiddenGet(info.lengthName);
+    const structName = info.structName
+        ?? simEnv.fieldStructTypes.get(`${address},${length}`);
+    if (structName === undefined) {
+        logError(token.loc,
+            `foreach-field: this array Word does not carry a struct field block (it must be the valore of an outer foreach-field struct field)`);
+        exit();
+    }
+    const structDef = getWordDefinition(token.context, structName);
+    if (structDef === undefined || structDef.type !== "struct") {
+        logError(token.loc, `foreach-field cannot find struct definition '${structName}'`);
+        exit();
+    }
+    const element = structDef.elements[index];
+    const fieldType = element.def.out ?? element.type;
+
+    let valoreElements: string[];
+    if (info.structName !== undefined) {
+        let offset = 0;
+        for (let i = 0; i < index; i++) {
+            offset += sizeOfValueType(token.context!, structDef.elements[i].type, "sim", true, 1);
+        }
+        valoreElements = foreachFieldValueElements(simEnv, token.context!, fieldType, address + offset * 8);
+    } else {
+        // Dynamic form: the argument is a flat field block
+        // array Word; walk the pairs up to this field.
+        const flat: string[] = [];
+        for (let i = 0; i < length; i++) {
+            const elemAddr = readNumberFromHeap(simEnv, address + i * 16);
+            const elemLen = readNumberFromHeap(simEnv, address + i * 16 + 8);
+            flat.push(readStringFromHeap(simEnv, elemAddr, elemLen));
+        }
+        let pos = 0;
+        for (let i = 0; i < index; i++) {
+            pos += 1;
+            pos += foreachFieldElementCount(token.context!,
+                structDef.elements[i].def.out ?? structDef.elements[i].type, flat, pos);
+        }
+        pos += 1; // 'name
+        const count = foreachFieldElementCount(token.context!, fieldType, flat, pos);
+        valoreElements = flat.slice(pos, pos + count);
+    }
+
+    const writeString = (name: string, text: string) => {
+        if (body.context!.varsDefinition[name] === undefined) return;
+        const addr = storeStringOnHeap(simEnv, text);
+        simEnv.dataStack.push(text.length);
+        simEnv.dataStack.push(addr);
+        simSetWordLocal(simEnv, "string", slotIndex(name));
+    };
+    writeString(info.nomeName, element.name);
+    writeString(info.tipoName, foreachFieldTypeName(fieldType));
+
+    if (body.context!.varsDefinition[info.valoreName] !== undefined) {
+        const arrayAddr = simEnv.heapTop;
+        simEnv.heapTop += valoreElements.length * 16;
+        valoreElements.forEach((text, i) => {
+            const addr = storeStringOnHeap(simEnv, text);
+            registerWordMetadata(simEnv, addr, text.length, syntheticWordMetadata(simEnv, token));
+            storeNumberOnHeap(simEnv, addr, arrayAddr + i * 16);
+            storeNumberOnHeap(simEnv, text.length, arrayAddr + i * 16 + 8);
+        });
+        if (fieldType instanceof Array && fieldType[0] === "usertype") {
+            simEnv.fieldStructTypes.set(`${arrayAddr},${valoreElements.length}`, fieldType[1]);
+        }
+        simEnv.dataStack.push(valoreElements.length);
+        simEnv.dataStack.push(arrayAddr);
+        simSetWordLocal(simEnv, ["array", ["word", "any"]], slotIndex(info.valoreName));
     }
 }
 
@@ -588,6 +817,62 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
         return { text, metadata: { ...synthetic, segments }, segments };
     }
     return plain(String(scalar));
+}
+
+// Exact splice {name} of an array Word inside a quoted
+// block being built: its elements become separate elements
+// of the new block, flat, each with its own provenance.
+// This is what lets a macro accumulate code declaratively,
+// campi: '[ {campi} '{nome} {valore} ], instead of joining
+// the elements into one textual element (which loses the
+// element boundaries, and with them quotes and lit-words
+// when the result is spliced again). Only an untyped
+// array Word any accumulator splices flat: a parameter
+// capture (array Word Bool, array Word any branch, ...) is
+// one grouped expression and must keep its boundary, or
+// either/clamp expansions lose their grouping. Returns
+// undefined when
+// the token is not exactly such a splice.
+export function spliceArrayWordElements(simEnv: SimEnvironment, token: Token, context: Context): { text: string, metadata: WordMetadata }[] | undefined {
+    if (token.type !== "word") return undefined;
+    const varNames = getVarNamesInText(token.txt);
+    if (varNames.length !== 1 || token.txt !== "{" + varNames[0] + "}") return undefined;
+    const varName = varNames[0];
+    const varDef = getWordDefinition(context, varName);
+    if (varDef === undefined) return undefined;
+    const varType = varDef.internalType;
+    if (!(varDef.type === "value" && !isParameter(varDef.token)
+        && varType instanceof Array && isArrayLikeType(varType)
+        && varType[1] instanceof Array && varType[1][0] === "word"
+        && varType[1][1] === "any")) return undefined;
+
+    let arrAddress: number, arrLen: number;
+    if (varDef.global) {
+        const addr = simEnv.vars[varName];
+        if (addr === undefined) return undefined;
+        arrAddress = readNumberFromHeap(simEnv, addr);
+        arrLen = readNumberFromHeap(simEnv, addr + 8);
+    } else {
+        const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
+        const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
+        const address = simEnv.ctxStack.at(addressInStack);
+        const length = simEnv.ctxStack.at(addressInStack - 1);
+        if (address === undefined || length === undefined) return undefined;
+        arrAddress = address;
+        arrLen = length;
+    }
+
+    const synthetic = syntheticWordMetadata(simEnv, token);
+    const elements: { text: string, metadata: WordMetadata }[] = [];
+    for (let i = 0; i < arrLen; i++) {
+        const elemAddr = readNumberFromHeap(simEnv, arrAddress + i * 16);
+        const elemLen = readNumberFromHeap(simEnv, arrAddress + i * 16 + 8);
+        elements.push({
+            text: readStringFromHeap(simEnv, elemAddr, elemLen),
+            metadata: lookupWordMetadata(simEnv, elemAddr, elemLen) ?? synthetic,
+        });
+    }
+    return elements;
 }
 
 export function simGetWordValue(simEnv: SimEnvironment, token: Token, context: Context): string {
@@ -1266,6 +1551,7 @@ export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, s
         pc: ast,
         compileTimeMacro,
         wordMetadata: new Map(),
+        fieldStructTypes: new Map(),
         expansionId,
         macroCallLoc
     };

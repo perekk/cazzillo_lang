@@ -1,0 +1,64 @@
+; foreach-field: field introspection at compile time / in
+; the simulator. nome and tipo are Strings (tipo with the
+; source spelling), valore is always array Word: a scalar
+; field wrapped [10], an array field [[10]], a struct field
+; its flat field block ['x 1 'y 2]. Inside a macro it
+; expands away, so aggiusta below also compiles for real
+; targets; in a normal function it runs in the simulator
+; for now and is refused clearly on other targets.
+; Sim:   deno run --allow-all cazz.ts sim examples/191_foreach_field.cazz --quiet
+; Linux: the aggiusta macro part compiles and runs; show
+;        is simulator-only, so remove it for linux.
+include "lib/std.cazz"
+
+struct Persona ['nome String 'eta Number 'sesso Bool]
+'p new Persona ['nome "Davide" 'eta 57 'sesso true]
+
+; A macro: persona arrives as a value, foreach-field walks
+; its fields at compile time, the choice on tipo happens
+; there, with cond on tipo choosing the suffix block, and
+; the field block is accumulated declaratively by splice,
+; campi: '[ {campi} '{nome} {valore} {pezzo} ], no string
+; buffer. The splice stays outside the cond arms: inside
+; an arm it would lose its context (see lib/std.cazz).
+; The returned block rewrites the call site as
+; new Persona ['nome "Davidea" 'eta 58 'sesso false].
+'aggiusta :['persona Persona
+  'campi '[ ]
+  foreach-field persona nome tipo valore [
+    'pezzo '[ ]
+    cond [
+      tipo = "String" [ pezzo: '[ . "a" ] ]
+      tipo = "Number" [ pezzo: '[ + 1 ] ]
+      tipo = "Bool"   [ pezzo: '[ ! ] ]
+      true            [ error valore at 0 "tipo non gestito: " . tipo ]
+    ]
+    campi: '[ {campi} '{nome} {valore} {pezzo} ]
+  ]
+  '[ new Persona [{campi}] ]
+]
+'q aggiusta p
+print q
+
+; Nested structs and arrays: valore of a struct field is
+; its field block, and foreach-field opens it again.
+struct Coord ['x Number 'y Number]
+struct Point ['label String 'loc Coord 'nums array Number 'valore Number 'arr array Number]
+'pt new Point ['label "P1" 'loc new Coord ['x 1 'y 2] 'nums array [10 20 30] 'valore 10 'arr array [10]]
+foreach-field pt nome tipo valore [
+  prin nome prin ":" prin tipo prin ":"
+  'i 0
+  while i < valore # [prin valore at i prin " " inc i]
+  print ""
+  if streq tipo "Coord" [
+    foreach-field valore n2 t2 v2 [
+      prin "  " prin n2 prin ":" prin t2 prin ":" print v2 at 0
+    ]
+  ]
+]
+
+; Normal function, simulator for now.
+'show :['persona Persona
+  foreach-field persona nome tipo valore [prin nome prin "=" print valore at 0]
+]
+show q

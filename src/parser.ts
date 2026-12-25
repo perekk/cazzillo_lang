@@ -969,6 +969,7 @@ function cloneTokenTree(token: Token): Token {
         // reported the binder unknown (findcopy carried
         // into a prin expansion).
         foreachInfo: undefined,
+        foreachFieldInfo: undefined,
     };
 }
 
@@ -4617,6 +4618,20 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 const macroDef = token.type === "word"
                     ? getWordDefinition(token.context, token.txt)
                     : undefined;
+                if (token.type === "foreach_field") {
+                    // Binder ordinals 1..3 are plain names,
+                    // like a macro Word ordinal: position
+                    // decides, no quotes needed.
+                    const ordinalTypes: ValueType[][] = [
+                        [], [["word", "any"]], [["word", "any"]],
+                        [["word", "any"]], [],
+                    ];
+                    for (let ordinal = ins - 1; ordinal >= firstOrdinal; ordinal--) {
+                        slots.push(ordinalTypes[ordinal].length > 0
+                            ? { macro: token.txt, ordinal, types: ordinalTypes[ordinal] }
+                            : undefined);
+                    }
+                } else
                 if (macroDef?.type === "function" && macroDef.isMacro) {
                     const sigs = macroDef.signatures.filter(s => s.ins.length === ins);
                     for (let ordinal = ins - 1; ordinal >= firstOrdinal; ordinal--) {
@@ -5527,6 +5542,7 @@ function scanConstScalarUses(
         if ((token.type === "arrow" || token.type === "set_arrow") && i === 1) continue;
         if ((token.type === "struct" || token.type === "new") && i === 0) continue;
         if (token.type === "foreach" && (i === 1 || i === 2)) continue;
+        if (token.type === "foreach_field" && i >= 1 && i <= 3) continue;
         if (token.type === "error" && i === 0) {
             const child = token.childs[i];
             const spec = getWordDefinition(child.context, child.txt);
@@ -5676,6 +5692,7 @@ export function analyzeDeadInits(ast: Token): void {
             if ((token.type === "struct" || token.type === "new")
                 && i === 0) continue;
             if (token.type === "foreach" && (i === 1 || i === 2)) continue;
+        if (token.type === "foreach_field" && i >= 1 && i <= 3) continue;
             if (token.type === "error" && i === 0) {
                 const child = token.childs[i];
                 const spec = getWordDefinition(child.context, child.txt);
