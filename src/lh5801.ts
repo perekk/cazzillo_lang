@@ -56,9 +56,10 @@
 // expression. Number is 16 bit, as on the VIC-20.
 
 import {
-    exit, foreachBinderDef, getReturnTypeOfAWord, getWordDefinition,
-    humanReadableType, isArrayLikeType, logError, nakedDefinitionOf,
-    parseLiteralBigInt, printModeOf, romArrayBytes,
+    bitwiseOperandTypes, exit, foreachBinderDef, getReturnTypeOfAWord,
+    getWordDefinition, humanReadableType, isArrayLikeType,
+    isSignedType, logError, nakedDefinitionOf, numericOperandTypes,
+    parseLiteralBigInt, printModeOf, promoteNumeric, romArrayBytes,
 } from "./ast.ts";
 import { assemble as assembleLh } from "./lh5801asm.ts";
 import { sharpRomRevision } from "./sharprom.ts";
@@ -88,7 +89,22 @@ export const SHARP_DEFAULT_RAM = 1792;
 
 const SUPPORTED_SCALARS = new Set([
     "byte", "bool", "number", "addr", "string", "void", "never",
+    "long", "sbyte", "snumber", "slong", "2long", "s2long", "record",
 ]);
+
+// Stack/slot bytes of a scalar: every value is big-endian
+// bytes contiguous on the data stack (least significant
+// byte on top) and in its slot. Byte/Bool/SByte/SNumber/
+// Number/addr are one word (SByte sign-extended in its
+// word), Long/SLong two, 2Long/S2Long four.
+function scalarBytes(type: ValueType | undefined): number {
+    if (type === "long" || type === "slong") return 4;
+    if (type === "2long" || type === "s2long") return 8;
+    return 2;
+}
+function isWide(type: ValueType | undefined): boolean {
+    return scalarBytes(type) > 2;
+}
 
 function isPair(type: ValueType | undefined): boolean {
     return type === "string"
@@ -106,7 +122,8 @@ function elemSize(type: ValueType | undefined): number {
 
 function wordsOf(type: ValueType | undefined): number {
     if (type === "void" || type === "never" || type === undefined) return 0;
-    return isPair(type) ? 2 : 1;
+    if (isPair(type)) return 2;
+    return scalarBytes(type) / 2;
 }
 
 // Words a compiled node actually leaves on the stack.
@@ -136,7 +153,7 @@ function checkType(token: Token, type: ValueType | undefined): void {
     if (typeof type === "string") {
         if (!SUPPORTED_SCALARS.has(type)) {
             logError(token.loc,
-                `type ${humanReadableType(type)} is not supported on the Sharp PC-1500 yet (stage 1 covers Byte/Bool/Number/String/array/struct; Long, signed types, 2Long/S2Long and Decimal are refused)`);
+                `type ${humanReadableType(type)} is not supported on the Sharp PC-1500 yet`);
             exit();
         }
         return;
@@ -160,8 +177,10 @@ let reachable = new Set<FunctionSignature>();
 let usedRuntime = new Set<string>();
 let functionStack: { signature: FunctionSignature, endLabel: string }[] = [];
 let origin = SHARP_DEFAULT_ORIGIN;
+let heapLimit = SHARP_DEFAULT_ORIGIN + SHARP_DEFAULT_RAM;
 let compact = false;
 let romRevision: SharpRomRevision | undefined;
+let arrayBlockCount = 0;
 
 function newLabel(prefix: string): string {
     return `${prefix}_${labelIndex++}`;
@@ -290,6 +309,7 @@ function runtimeCall(name: string): Assembly {
 function maskByteIf(token: Token): Assembly {
     const type = getReturnTypeOfAWord(token);
     if (type === "byte" || type === "bool") return runtimeCall("MASK8");
+    if (type === "sbyte") return runtimeCall("SEXT8");
     return [];
 }
 
@@ -297,18 +317,65 @@ function maskByteIf(token: Token): Assembly {
 
 function loadVar(def: VarDefinitionValue): Assembly {
     const label = slotLabel(def);
-    const lines: Assembly = [...loadSlotAt(label)];
-    if (isPair(def.out)) lines.push(...loadSlotAt(label, 2));
+    if (wordsOf(def.out) > 2) {
+        // One threaded helper call instead of four word
+        // loads: SJP + inline slot address.
+        return [...runtimeCall(`LOADSLOTWIDE${wordsOf(def.out) * 2}`),
+            `DW ${label}`];
+    }
+    const lines: Assembly = [];
+    for (let i = 0; i < wordsOf(def.out); i++) {
+        lines.push(...loadSlotAt(label, i * 2));
+    }
     return lines;
 }
 
-// Store the top value into the slot, consuming it.
+// Store the top value into the slot, consuming it. The
+// least significant word is on top, so words store from
+// the slot's last word backwards.
 function storeVar(def: VarDefinitionValue): Assembly {
     const label = slotLabel(def);
+    if (wordsOf(def.out) > 2) {
+        return [...runtimeCall(`POPTOWIDE${wordsOf(def.out) * 2}`),
+            `DW ${label}`];
+    }
     const lines: Assembly = [];
-    if (isPair(def.out)) lines.push(...storeSlotAt(label, 2));
-    lines.push(...storeSlotAt(label));
+    for (let i = wordsOf(def.out) - 1; i >= 0; i--) {
+        lines.push(...storeSlotAt(label, i * 2));
+    }
     return lines;
+}
+
+// Convert the stack-top scalar from one numeric type to
+// another: widening sign-extends a signed source and
+// zero-extends an unsigned one, narrowing keeps the low
+// bytes, Byte masks and SByte sign-extends its low byte.
+// Same-width sign changes are free. Generated runtime
+// per (srcBytes,dstBytes,sign), DCE'd when unused, so
+// programs without wide/signed types pay nothing.
+function convertValue(from: ValueType, to: ValueType): Assembly {
+    if (from === to) return [];
+    if (to === "bool") return runtimeCall("BOOL16");
+    if (to === "byte") {
+        const lines: Assembly = [];
+        if (scalarBytes(from) > 2) {
+            lines.push(...runtimeCall(`CAST_${scalarBytes(from)}_2U`));
+        }
+        lines.push(...runtimeCall("MASK8"));
+        return lines;
+    }
+    if (to === "sbyte") {
+        const lines: Assembly = [];
+        if (scalarBytes(from) > 2) {
+            lines.push(...runtimeCall(`CAST_${scalarBytes(from)}_2U`));
+        }
+        lines.push(...runtimeCall("SEXT8"));
+        return lines;
+    }
+    const src = scalarBytes(from), dst = scalarBytes(to);
+    if (src === dst) return [];
+    const sign = isSignedType(from) ? "S" : "U";
+    return runtimeCall(`CAST_${src}_${dst}${sign}`);
 }
 
 function valueDef(token: Token, name: string): VarDefinitionValue {
@@ -331,6 +398,22 @@ function compileLiteral(token: Token): Assembly {
             return pushImm(token.txt === "true" ? 1
                 : token.txt === "false" ? 0
                 : Number(parseLiteralBigInt(token.txt) & 0xffn));
+        case "sbyte":
+            return pushImm(Number(parseLiteralBigInt(token.txt) & 0xffn)
+                | (parseLiteralBigInt(token.txt) < 0n ? 0xff00 : 0));
+        case "snumber":
+            return pushImm(Number(parseLiteralBigInt(token.txt) & 0xffffn));
+        case "long": case "slong": case "2long": case "s2long": {
+            const bytes = scalarBytes(token.out);
+            const value = parseLiteralBigInt(token.txt)
+                & ((1n << BigInt(bytes * 8)) - 1n);
+            const lines: Assembly = [];
+            for (let i = bytes / 2 - 1; i >= 0; i--) {
+                lines.push(...pushImm(
+                    Number((value >> BigInt(i * 16)) & 0xffffn)));
+            }
+            return lines;
+        }
         case "string": {
             const label = `str_${stringIndex++}`;
             strings.push({ label, text: token.txt });
@@ -347,10 +430,36 @@ function compileLiteral(token: Token): Assembly {
     }
 }
 
+// A numeric literal compiled directly at a wider
+// target type: 1000000 !s2l must not truncate to a
+// 16-bit Number first (the Decimal scale depends on it).
+function compileLiteralAs(token: Token, type: ValueType): Assembly | null {
+    if (token.type !== "literal") return null;
+    if (token.out === "string" || token.out === "bool") return null;
+    const bytes = scalarBytes(type);
+    const value = parseLiteralBigInt(token.txt)
+        & ((1n << BigInt(bytes * 8)) - 1n);
+    const lines: Assembly = [];
+    for (let i = bytes / 2 - 1; i >= 0; i--) {
+        lines.push(...pushImm(Number((value >> BigInt(i * 16)) & 0xffffn)));
+    }
+    if (type === "byte") lines.push(...runtimeCall("MASK8"));
+    if (type === "sbyte") lines.push(...runtimeCall("SEXT8"));
+    return lines;
+}
+function compileAs(token: Token, type: ValueType): Assembly {
+    const literal = compileLiteralAs(token, type);
+    if (literal !== null) return literal;
+    const from = getReturnTypeOfAWord(token);
+    return [...compileNode(token),
+        ...(from === undefined ? [] : convertValue(from, type))];
+}
+
 // --- reachability (function DCE) ----------------------------
 
 function markReachable(token: Token): void {
     if (token.simBody) return;
+    if (token.type === "array_block") arrayBlockCount++;
     if (token.type === "word" && token.functionSignature !== undefined) {
         const signature = token.functionSignature;
         if (!reachable.has(signature)) {
@@ -407,11 +516,18 @@ function compileBlock(token: Token): Assembly {
     return lines;
 }
 
+// Test and discard the stack-top word: jump if zero.
+// hi|lo in A, U walked past the word either way.
+function testTopJumpFalse(label: string): Assembly {
+    return [
+        "LDA (U)", "INC U", "ORA (U)", "INC U", `BZ ${label}`,
+    ];
+}
+
 function compileCondJumpFalse(token: Token, label: string): Assembly {
-    // Condition value on the stack: pop and test hi|lo.
     return [
         ...compileNode(token),
-        ...runtimeCall("BOOL16"), ...POP_Y, "LDA YL", `BZ ${label}`,
+        ...testTopJumpFalse(label),
     ];
 }
 
@@ -485,6 +601,10 @@ function structSize(token: Token, structType: ValueType | undefined): number {
 // Load wordsOf(type) words from address+offset (address
 // word on the stack top, consumed), leaving the value.
 function loadIndirect(type: ValueType, offset: number): Assembly {
+    if (wordsOf(type) > 2) {
+        return [...pushImm(offset),
+            ...runtimeCall(`LOADWIDE${wordsOf(type) * 2}`)];
+    }
     usedRuntime.add("LOADW");
     if (isPair(type)) {
         usedRuntime.add("DUP");
@@ -523,7 +643,7 @@ function compileNode(token: Token): Assembly {
             return [];
         case "long": case "sbyte": case "snumber": case "slong":
         case "2long": case "s2long":
-            return refuse(token, `type ${token.txt}`);
+            return [];
         case "struct":
             return [`; struct '${token.childs[0]?.txt}' declared`];
         case "lit_word": {
@@ -541,6 +661,9 @@ function compileNode(token: Token): Assembly {
             if (child !== undefined && child.childs.length === 0
                 && (child.type === "number" || child.type === "byte"
                     || child.type === "bool" || child.type === "string"
+                    || child.type === "long" || child.type === "sbyte"
+                    || child.type === "snumber" || child.type === "slong"
+                    || child.type === "2long" || child.type === "s2long"
                     || child.type === "array_type"
                     || child.type === "word_type"
                     || child.grabFromStack)) {
@@ -553,16 +676,21 @@ function compileNode(token: Token): Assembly {
                 return [
                     ...compileNode(child),
                     ...pushImm(field.offset),
-                    ...runtimeCall(isPair(field.type)
-                        ? "STOREF2" : "STOREF"),
+                    ...runtimeCall(wordsOf(field.type) > 2
+                        ? `STOREF_WIDE${wordsOf(field.type) * 2}`
+                        : isPair(field.type) ? "STOREF2" : "STOREF"),
                 ];
             }
             if (token.deadInit) return [`; dead initializer of '${token.txt}'`];
-            return [...compileNode(child), ...storeVar(def)];
+            return [...(def.out === undefined ? compileNode(child)
+                : compileAs(child, def.out)), ...storeVar(def)];
         }
         case "set_word": {
             const def = valueDef(token, token.txt);
-            return [...compileNode(token.childs[0]), ...storeVar(def)];
+            return [...(def.out === undefined
+                ? compileNode(token.childs[0])
+                : compileAs(token.childs[0], def.out)),
+                ...storeVar(def)];
         }
         case "word": {
             const def = getWordDefinition(token.context, token.txt);
@@ -581,32 +709,30 @@ function compileNode(token: Token): Assembly {
                     === signature;
             const saved = recursive ? functionSlots(signature) : [];
             const lines: Assembly = [];
+            if (recursive) lines.push(...runtimeCall("STACK_GUARD"));
             for (const slot of saved) lines.push(...loadVar(slot));
-            for (const arg of token.childs) lines.push(...compileNode(arg));
+            token.childs.forEach((arg, i) => {
+                const paramType = signature.ins[i];
+                lines.push(...(paramType === undefined
+                    ? compileNode(arg) : compileAs(arg, paramType)));
+            });
             lines.push(`SJP ${sigLabel(signature)} ; '${token.txt}'`);
             if (saved.length > 0) {
                 // Result on top, saved slots below the args
                 // area: park the result, restore in reverse,
                 // push the result back.
-                const park = extraSlot(4);
-                if (wordsOf(signature.out) === 2) {
-                    lines.push(...POP_Y, "LDA YH", `STA ${park}+2`,
-                        "LDA YL", `STA ${park}+3`);
-                }
-                if (wordsOf(signature.out) >= 1) {
-                    lines.push(...POP_Y, "LDA YH", `STA ${park}`,
-                        "LDA YL", `STA ${park}+1`);
+                const words = wordsOf(signature.out);
+                const park = extraSlot(Math.max(2, words * 2));
+                for (let i = words - 1; i >= 0; i--) {
+                    lines.push(...POP_Y, "LDA YH", `STA ${park}+${i * 2}`,
+                        "LDA YL", `STA ${park}+${i * 2 + 1}`);
                 }
                 for (const slot of [...saved].reverse()) {
                     lines.push(...storeVar(slot));
                 }
-                if (wordsOf(signature.out) >= 1) {
-                    lines.push(`LDA ${park}`, "STA YH",
-                        `LDA ${park}+1`, "STA YL", ...PUSH_Y);
-                }
-                if (wordsOf(signature.out) === 2) {
-                    lines.push(`LDA ${park}+2`, "STA YH",
-                        `LDA ${park}+3`, "STA YL", ...PUSH_Y);
+                for (let i = 0; i < words; i++) {
+                    lines.push(`LDA ${park}+${i * 2}`, "STA YH",
+                        `LDA ${park}+${i * 2 + 1}`, "STA YL", ...PUSH_Y);
                 }
             }
             return lines;
@@ -660,7 +786,7 @@ function compileNode(token: Token): Assembly {
             const end = newLabel("and_end");
             return [
                 ...compileNode(token.childs[0]),
-                ...runtimeCall("BOOL16"), ...POP_Y, "LDA YL", `BZ ${end}_false`,
+                ...testTopJumpFalse(`${end}_false`),
                 ...compileNode(token.childs[1]),
                 `JMP ${end}`,
                 `${end}_false:`,
@@ -672,7 +798,8 @@ function compileNode(token: Token): Assembly {
             const end = newLabel("or_end");
             return [
                 ...compileNode(token.childs[0]),
-                ...runtimeCall("BOOL16"), ...POP_Y, "LDA YL", `BNZ ${end}_true`,
+                "LDA (U)", "INC U", "ORA (U)", "INC U",
+                `BNZ ${end}_true`,
                 ...compileNode(token.childs[1]),
                 `JMP ${end}`,
                 `${end}_true:`,
@@ -687,38 +814,137 @@ function compileNode(token: Token): Assembly {
             }
             return [...compileNode(token.childs[0]), ...runtimeCall("NOT16")];
         }
-        case "bnot":
+        case "bnot": {
+            const type = getReturnTypeOfAWord(token.childs[0]);
+            if (type !== undefined && isWide(type)) {
+                return [...compileNode(token.childs[0]),
+                    ...runtimeCall(`WBNOT${scalarBytes(type)}`)];
+            }
             return [
                 ...compileNode(token.childs[0]),
                 ...runtimeCall("BNOT16"), ...maskByteIf(token),
             ];
+        }
         case "plus": case "minus": case "mult": case "div":
         case "mod": case "band": case "bor": case "bxor":
         case "shl": case "shr": case "lt": case "lteq":
-        case "eq": case "gt": case "gteq":
-            return [
-                ...compileNode(token.childs[0]),
-                ...compileNode(token.childs[1]),
-                ...runtimeCall(BINOPS[token.type]),
-                ...maskByteIf(token),
+        case "eq": case "gt": case "gteq": {
+            const bitwise = ["band", "bor", "bxor", "shl", "shr"]
+                .includes(token.type);
+            const [lt, rt] = bitwise
+                ? bitwiseOperandTypes(token)
+                : numericOperandTypes(token, true);
+            const shift = token.type === "shl" || token.type === "shr";
+            const promoted = shift ? lt : promoteNumeric(lt, rt);
+            const bytes = scalarBytes(promoted);
+            const signed = isSignedType(promoted);
+            const lines: Assembly = [
+                ...compileAs(token.childs[0], promoted),
+                ...(shift ? compileNode(token.childs[1])
+                    : compileAs(token.childs[1], promoted)),
             ];
+            if (shift) {
+                // Count saturates: negative or huge counts
+                // become 255, past every width, yielding 0
+                // (the language rule, signed shr included).
+                lines.push(...runtimeCall(
+                    `SATCOUNT_${scalarBytes(rt)}${isSignedType(rt) ? "S" : "U"}`));
+                if (promoted === "byte" || promoted === "sbyte") {
+                    lines.push(...runtimeCall(
+                        token.type === "shl" ? "WSHL1"
+                        : promoted === "sbyte" ? "WSAR1" : "WSHR1"));
+                    lines.push(...maskByteIf(token));
+                } else if (bytes === 2 && !signed) {
+                    lines.push(...runtimeCall(BINOPS[token.type]));
+                } else {
+                    lines.push(...runtimeCall(
+                        `${token.type === "shl" ? "WSHL"
+                            : signed ? "WSAR" : "WSHR"}${bytes}`));
+                }
+                return lines;
+            }
+            const cmp = ["lt", "lteq", "eq", "gt", "gteq"]
+                .includes(token.type);
+            if (bytes === 2 && !signed) {
+                lines.push(...runtimeCall(BINOPS[token.type]));
+            } else if (cmp) {
+                const name = { lt: "WLT", lteq: "WLE", eq: "WEQ",
+                    gt: "WGT", gteq: "WGE" }[token.type as string];
+                lines.push(...runtimeCall(
+                    `${name}${bytes}${signed ? "S" : "U"}`));
+            } else if (token.type === "div" || token.type === "mod") {
+                lines.push(...runtimeCall(
+                    `${token.type === "div" ? "WDIV" : "WMOD"}${bytes}${
+                        signed ? "S" : "U"}`));
+            } else {
+                const name = { plus: "WADD", minus: "WSUB",
+                    mult: "WMUL", band: "WAND", bor: "WOR",
+                    bxor: "WXOR" }[token.type as string];
+                lines.push(...runtimeCall(`${name}${bytes}`));
+            }
+            lines.push(...maskByteIf(token));
+            return lines;
+        }
         case "inc": case "dec": {
             const child = token.childs[0];
             const def = valueDef(child, child.txt);
-            return [
-                ...loadVar(def), ...pushImm(1),
-                ...runtimeCall(token.type === "inc" ? "ADD16" : "SUB16"),
-                ...(def.out === "byte" || def.out === "bool"
-                    ? runtimeCall("MASK8") : []),
-                ...storeVar(def),
-            ];
+            {
+                // In memory with ADM in both modes: Byte/
+                // Bool wraps in the low byte alone, wider
+                // types carry or borrow byte by byte from
+                // the least significant end, SByte then
+                // re-sign-extends its word.
+                const slot = slotLabel(def);
+                const delta = token.type === "inc" ? "#$01" : "#$FF";
+                const bytes = scalarBytes(def.out);
+                if (def.out === "byte" || def.out === "bool") {
+                    return [`ADM ${slot}+1,${delta}`];
+                }
+                if (def.out === "sbyte") {
+                    const neg = newLabel("incdec_neg");
+                    const done = newLabel("incdec_done");
+                    return [
+                        `ADM ${slot}+1,${delta}`,
+                        `LDA ${slot}+1`, "CPA #$80", `BC ${neg}`,
+                        "LDA #$00", `STA ${slot}`, `BRA ${done}`,
+                        `${neg}:`, "LDA #$FF", `STA ${slot}`,
+                        `${done}:`,
+                    ];
+                }
+                const lines: Assembly = [];
+                const done = newLabel("incdec_done");
+                for (let i = bytes - 1; i >= 0; i--) {
+                    lines.push(`ADM ${slot}+${i},${delta}`);
+                    if (i > 0) {
+                        lines.push(token.type === "inc"
+                            ? `BNC ${done}` : `BC ${done}`);
+                    }
+                }
+                lines.push(`${done}:`);
+                return lines;
+            }
         }
-        case "cast_byte":
-            return [...compileNode(token.childs[0]), ...runtimeCall("MASK8")];
-        case "cast_bool":
-            return [...compileNode(token.childs[0]), ...runtimeCall("BOOL16")];
-        case "cast_number":
-            return compileNode(token.childs[0]);
+        case "cast_byte": {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            return [...compileNode(token.childs[0]),
+                ...(from === undefined ? runtimeCall("MASK8")
+                    : convertValue(from, "byte"))];
+        }
+        case "cast_bool": {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            const lines: Assembly = [...compileNode(token.childs[0])];
+            if (from !== undefined && scalarBytes(from) > 2) {
+                lines.push(...runtimeCall(`CAST_${scalarBytes(from)}_2U`));
+            }
+            lines.push(...runtimeCall("BOOL16"));
+            return lines;
+        }
+        case "cast_number": {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            return [...compileNode(token.childs[0]),
+                ...(from === undefined ? []
+                    : convertValue(from, "number"))];
+        }
         case "cast_string": case "cast_word": {
             const type = getReturnTypeOfAWord(token.childs[0]);
             if (type === "string"
@@ -729,12 +955,24 @@ function compileNode(token: Token): Assembly {
                 return [...compileNode(token.childs[0]),
                     ...runtimeCall("BOOL2STR")];
             }
+            if (type !== undefined
+                && (isWide(type) || isSignedType(type))) {
+                return [...compileNode(token.childs[0]),
+                    ...runtimeCall(`NUM2STR_W${scalarBytes(type)}${
+                        isSignedType(type) ? "S" : "U"}`)];
+            }
             return [...compileNode(token.childs[0]),
                 ...runtimeCall("NUM2STR")];
         }
         case "cast_long": case "cast_sbyte": case "cast_snumber":
-        case "cast_slong": case "cast_2long": case "cast_s2long":
-            return refuse(token, `cast ${token.txt}`);
+        case "cast_slong": case "cast_2long": case "cast_s2long": {
+            const from = getReturnTypeOfAWord(token.childs[0]);
+            const to = getReturnTypeOfAWord(token);
+            if (from === undefined || to === undefined) {
+                return refuse(token, `cast ${token.txt}`);
+            }
+            return compileAs(token.childs[0], to);
+        }
         case "lenght":
             // Pair on stack (addr below len): drop the addr.
             return [
@@ -804,11 +1042,54 @@ function compileNode(token: Token): Assembly {
             for (const child of token.childs) {
                 lines.push(...compileNode(child));
             }
+            const count = token.childs.length;
+            const size = elemSize(type);
+            if (compact && arrayBlockCount === 1 && count <= 8
+                && (size === 1 || size === 2)) {
+                // Single small array block: inline bump
+                // allocation and unrolled reverse stores,
+                // no ARRAY_BLOCK/ALLOC runtime at all.
+                const bytes = count * size;
+                const bumpDone = newLabel("array_bump");
+                lines.push(
+                    "LDA RT_HEAP", "STA RT_PTR",
+                    "LDA RT_HEAP+1", "STA RT_PTR+1",
+                    // Heap += bytes in memory; ADM carry is
+                    // exactly the low byte overflowing.
+                    `ADM RT_HEAP+1,#$${bytes.toString(16).toUpperCase().padStart(2, "0")}`,
+                    `BNC ${bumpDone}`,
+                    "ADM RT_HEAP,#$01",
+                    `${bumpDone}:`,
+                    ...runtimeCall("HEAP_GUARD"),
+                    // X = last element; it stays there
+                    // across the unrolled reverse stores
+                    // (POP_Y does not touch X).
+                    "LDA RT_HEAP", "STA XH",
+                    "LDA RT_HEAP+1", "STA XL",
+                    ...Array.from({ length: size }, () => "DEC X"),
+                );
+                for (let i = 0; i < count; i++) {
+                    const last = i + 1 === count;
+                    lines.push(...POP_Y,
+                        ...(size === 2
+                            ? ["LDA YH", "STA (X)+", "LDA YL",
+                                last ? "STA (X)" : "STA (X)-"]
+                            : ["LDA YL", last ? "STA (X)" : "STA (X)-"]));
+                    if (!last && size === 2) {
+                        lines.push("DEC X", "DEC X");
+                    }
+                }
+                lines.push(...loadSlotAt("RT_PTR"), ...pushImm(count));
+                return lines;
+            }
             lines.push(
-                ...pushImm(token.childs.length),
-                ...pushImm(elemSize(type)),
-                ...runtimeCall(elemSize(type) === 1
-                    ? "ARRAY_BLOCK_BYTE" : "ARRAY_BLOCK"),
+                ...pushImm(count),
+                ...pushImm(size),
+                ...runtimeCall(size === 1
+                    ? "ARRAY_BLOCK_BYTE"
+                    : size > 2 ? `ARRAY_BLOCK_WIDE${size}`
+                    : compact && size === 2
+                    ? "ARRAY_BLOCK_WORD" : "ARRAY_BLOCK"),
             );
             return lines;
         }
@@ -840,6 +1121,7 @@ function compileNode(token: Token): Assembly {
                 ...compileNode(token.childs[1]),
                 ...pushImm(elemSize(type)),
                 ...runtimeCall(packed ? "AT_BYTE"
+                    : wordsOf(type) > 2 ? `AT_WIDE${wordsOf(type) * 2}`
                     : isPair(type) ? "AT_PAIR" : "AT_WORD"),
             ];
         }
@@ -856,6 +1138,7 @@ function compileNode(token: Token): Assembly {
                 ...compileNode(token.childs[2]),
                 ...pushImm(elemSize(type)),
                 ...runtimeCall(elemSize(type) === 1 ? "CHANGE_BYTE"
+                    : wordsOf(type) > 2 ? `CHANGE_WIDE${wordsOf(type) * 2}`
                     : isPair(type) ? "CHANGE_PAIR" : "CHANGE_WORD"),
             ];
         }
@@ -890,8 +1173,9 @@ function compileNode(token: Token): Assembly {
                 ...compileNode(token.childs[0]),
                 ...compileNode(token.childs[2]),
                 ...pushImm(field.offset),
-                ...runtimeCall(isPair(field.type)
-                    ? "STOREF2" : "STOREF"),
+                ...runtimeCall(wordsOf(field.type) > 2
+                    ? `STOREF_WIDE${wordsOf(field.type) * 2}`
+                    : isPair(field.type) ? "STOREF2" : "STOREF"),
                 ...discardWords(1),
             ];
         }
@@ -925,6 +1209,89 @@ function compileNode(token: Token): Assembly {
     }
 }
 
+// Compact foreach: element sizes 1 and 2 inline the
+// whole state machine at the call site (the state block
+// address is a compile-time label, so direct addressing
+// beats a generic runtime routine), and the cursor>=end
+// test is inline too: no FOREACH/GE16/CMP/BOOL16/MUL16
+// runtime at all for the common sizes.
+function foreachInitCall(size: number, cursor: string,
+    maintainIndex = true): Assembly {
+    if (!compact || (size !== 1 && size !== 2)) {
+        return [
+            ...pushImm(size),
+            `LD YH,#${cursor}>>8`, `LD YL,#${cursor}&255`, ...PUSH_Y,
+            ...runtimeCall("FOREACH_INIT"),
+        ];
+    }
+    // Compact state: cursor, remaining count, index.
+    // Counting down replaces the end-pointer arithmetic
+    // at init and the 16-bit compare at every test.
+    // Stack: addr below len. Pop len, then addr.
+    return [
+        ...popTo(`${cursor}+2`),
+        ...popTo(cursor),
+        ...(maintainIndex
+            ? ["LDA #$00", `STA ${cursor}+4`, `STA ${cursor}+5`] : []),
+    ];
+}
+function foreachNextCall(size: number, cursor: string,
+    maintainIndex = true): Assembly {
+    if (!compact || (size !== 1 && size !== 2)) {
+        return [
+            `LD YH,#${cursor}>>8`, `LD YL,#${cursor}&255`, ...PUSH_Y,
+            ...pushImm(size), ...runtimeCall("FOREACH_NEXT"),
+        ];
+    }
+    const idx = newLabel("foreach_idx");
+    const counted = newLabel("foreach_counted");
+    const done = newLabel("foreach_next_done");
+    return [
+        // Cursor += size, index += 1, remaining -= 1,
+        // all in memory: ADM carry is exactly the low
+        // byte overflowing (or not borrowing).
+        `ADM ${cursor}+1,#$0${size}`, `BNC ${idx}`,
+        `ADM ${cursor},#$01`,
+        `${idx}:`,
+        ...(maintainIndex ? [
+            `ADM ${cursor}+5,#$01`, `BNC ${counted}`,
+            `ADM ${cursor}+4,#$01`,
+            `${counted}:`,
+        ] : []),
+        `ADM ${cursor}+3,#$FF`, `BC ${done}`,
+        `ADM ${cursor}+2,#$FF`,
+        `${done}:`,
+    ];
+}
+function foreachTest(cursor: string, done: string,
+    size = 2): Assembly {
+    if (!compact || (size !== 1 && size !== 2)) {
+        return [
+            `LDA ${cursor}`, "STA YH", `LDA ${cursor}+1`, "STA YL", ...PUSH_Y,
+            `LDA ${cursor}+2`, "STA YH", `LDA ${cursor}+3`, "STA YL", ...PUSH_Y,
+            ...runtimeCall("GE16"),
+            ...runtimeCall("BOOL16"), ...POP_Y, "LDA YL", `BNZ ${done}`,
+        ];
+    }
+    // Remaining count at cursor+2: zero means done.
+    return [
+        `LDA ${cursor}+2`, `ORA ${cursor}+3`, `BZ ${done}`,
+    ];
+}
+
+// Does the foreach body mention this binder at all?
+// A name match anywhere (nested functions included)
+// counts as used: shadowing can only make this say
+// yes when the answer is no, never the reverse.
+function binderUsed(name: string | undefined, body: Token): boolean {
+    if (name === undefined) return false;
+    if (body.txt === name
+        && (body.type === "word" || body.type === "set_word")) {
+        return true;
+    }
+    return body.childs.some(child => binderUsed(name, child));
+}
+
 function compileForeach(token: Token): Assembly {
     const info = token.foreachInfo;
     if (info === undefined) return refuse(token, "foreach without info");
@@ -934,25 +1301,37 @@ function compileForeach(token: Token): Assembly {
         && (info.iterableType[0] === "romarray"
             || elemSize(info.elementType) === 1);
     const size = isString || packed ? 1 : elemSize(info.elementType);
-    // State block: cursor, end, index (6 bytes).
-    // FOREACH_INIT pops len, addr and fills it from the
-    // size word; FOREACH_NEXT advances cursor and index.
-    const cursor = extraSlot(6);
+    const inline = compact && (size === 1 || size === 2);
+    const indexUsed = !inline || binderUsed(info.indexName,
+        token.childs[3]);
+    const valueUsed = !inline || binderUsed(info.valueName,
+        token.childs[3]);
+    // State block: cursor, remaining/end, index. An
+    // unused index binder in compact pays neither the
+    // index bytes nor its maintenance.
+    const cursor = extraSlot(inline && !indexUsed ? 4 : 6);
     const start = newLabel("foreach_start");
     const done = newLabel("foreach_end");
     const lines: Assembly = [
         ...compileNode(token.childs[0]),
-        ...pushImm(size),
-        `LD YH,#${cursor}>>8`, `LD YL,#${cursor}&255`, ...PUSH_Y,
-        ...runtimeCall("FOREACH_INIT"),
+        ...foreachInitCall(size, cursor, indexUsed),
         `${start}:`,
-        `LDA ${cursor}`, "STA YH", `LDA ${cursor}+1`, "STA YL", ...PUSH_Y,
-        `LDA ${cursor}+2`, "STA YH", `LDA ${cursor}+3`, "STA YL", ...PUSH_Y,
-        ...runtimeCall("GE16"),
-        ...runtimeCall("BOOL16"), ...POP_Y, "LDA YL", `BNZ ${done}`,
+        ...foreachTest(cursor, done, size),
     ];
-    const valueDef = foreachBinderDef(token, info.valueName);
-    if (valueDef !== undefined) {
+    const valueDef = valueUsed
+        ? foreachBinderDef(token, info.valueName) : undefined;
+    if (valueDef !== undefined && compact && !isString
+        && !isPair(info.elementType)) {
+        // Direct element load into the binder slot: no
+        // LOADW/PEEK runtime, no stack round trip.
+        const slot = slotLabel(valueDef);
+        lines.push(
+            `LDA ${cursor}`, "STA YH", `LDA ${cursor}+1`, "STA YL",
+            ...(packed
+                ? ["LDA (Y)", `STA ${slot}+1`, "LDA #$00", `STA ${slot}`]
+                : ["LDA (Y)+", `STA ${slot}`, "LDA (Y)", `STA ${slot}+1`]),
+        );
+    } else if (valueDef !== undefined) {
         if (isString) {
             lines.push(
                 `LDA ${cursor}`, "STA YH", `LDA ${cursor}+1`, "STA YL",
@@ -971,8 +1350,15 @@ function compileForeach(token: Token): Assembly {
         }
         lines.push(...storeVar(valueDef));
     }
-    const indexDef = foreachBinderDef(token, info.indexName);
-    if (indexDef !== undefined) {
+    const indexDef = indexUsed
+        ? foreachBinderDef(token, info.indexName) : undefined;
+    if (indexDef !== undefined && compact) {
+        const slot = slotLabel(indexDef);
+        lines.push(
+            `LDA ${cursor}+4`, `STA ${slot}`,
+            `LDA ${cursor}+5`, `STA ${slot}+1`,
+        );
+    } else if (indexDef !== undefined) {
         lines.push(
             `LDA ${cursor}+4`, "STA YH", `LDA ${cursor}+5`, "STA YL",
             ...PUSH_Y, ...storeVar(indexDef),
@@ -981,10 +1367,8 @@ function compileForeach(token: Token): Assembly {
     lines.push(
         ...compileNode(token.childs[3]),
         ...discardWords(wordsOf(getReturnTypeOfAWord(token.childs[3]))),
-        // cursor += size, index += 1 (runtime helper on
-        // the cursor block address).
-        `LD YH,#${cursor}>>8`, `LD YL,#${cursor}&255`, ...PUSH_Y,
-        ...pushImm(size), ...runtimeCall("FOREACH_NEXT"),
+        // cursor += size, index += 1, remaining -= 1.
+        ...foreachNextCall(size, cursor, indexUsed),
         `JMP ${start}`,
         `${done}:`,
     );
@@ -1006,6 +1390,10 @@ function compilePrintValue(token: Token, type: ValueType,
     if (type === "number" || type === "byte" || type === "addr") {
         return runtimeCall("PRINT_NUM");
     }
+    if (isWide(type) || isSignedType(type)) {
+        return runtimeCall(`PRINT_W${scalarBytes(type)}${
+            isSignedType(type) ? "S" : "U"}`);
+    }
     if (isArrayLikeType(type)) {
         const elem = type[1];
         const packed = type[0] === "romarray" || elemSize(elem) === 1;
@@ -1014,14 +1402,9 @@ function compilePrintValue(token: Token, type: ValueType,
         const start = newLabel("print_arr");
         const done = newLabel("print_arr_end");
         const lines: Assembly = [
-            ...pushImm(size),
-            `LD YH,#${state}>>8`, `LD YL,#${state}&255`, ...PUSH_Y,
-            ...runtimeCall("FOREACH_INIT"),
+            ...foreachInitCall(size, state),
             `${start}:`,
-            `LDA ${state}`, "STA YH", `LDA ${state}+1`, "STA YL", ...PUSH_Y,
-            `LDA ${state}+2`, "STA YH", `LDA ${state}+3`, "STA YL", ...PUSH_Y,
-            ...runtimeCall("GE16"),
-            ...runtimeCall("BOOL16"), ...POP_Y, "LDA YL", `BNZ ${done}`,
+            ...foreachTest(state, done, size),
             // space between elements, not before the first
             `LDA ${state}+5`, `BZ ${start}_nospace`,
             ...pushImm(32), ...runtimeCall("EMIT"),
@@ -1040,8 +1423,7 @@ function compilePrintValue(token: Token, type: ValueType,
         }
         lines.push(
             ...compilePrintValue(token, elem, mode & 1),
-            `LD YH,#${state}>>8`, `LD YL,#${state}&255`, ...PUSH_Y,
-            ...pushImm(size), ...runtimeCall("FOREACH_NEXT"),
+            ...foreachNextCall(size, state),
             `JMP ${start}`,
             `${done}:`,
         );
@@ -1117,12 +1499,15 @@ function compileFunction(signature: FunctionSignature): Assembly {
         lines.push(...bodyLines);
         return lines;
     }
-    // Pop parameters in reverse into their slots.
+    // Pop parameters into their slots: the body's
+    // parameter declarations are in stack order (last
+    // parameter first), which is the order they pop.
     const decls = body.childs.slice(0, signature.ins.length);
-    for (let i = decls.length - 1; i >= 0; i--) {
+    for (let i = 0; i < decls.length; i++) {
         const paramDef = body.context?.varsDefinition[decls[i].txt];
         if (paramDef?.type === "value") lines.push(...storeVar(paramDef));
-        else lines.push(...discardWords(wordsOf(signature.ins[i])));
+        else lines.push(...discardWords(
+            wordsOf(signature.ins[decls.length - 1 - i])));
     }
     functionStack.push({ signature, endLabel });
     const statements = body.childs.slice(signature.ins.length);
@@ -1284,105 +1669,100 @@ function runtimeAsm(): Assembly {
         R[name] = { deps, lines: [`RT_${name}:`, ...lines, "RTN"] };
     };
     const popBoth = [...popTo("RT_RGT"), ...popTo("RT_LFT")];
-    R["PUSHY"] = { deps: [], lines: [
-        "RT_PUSHY:", "DEC U", "LDA YL", "STA (U)",
-        "DEC U", "LDA YH", "STA (U)", "RTN",
-    ] };
-    R["PUSHIMM8"] = { deps: ["PUSHY"], lines: [
-        "RT_PUSHIMM8:", "STA YL", "LD YH,#$00", "JMP RT_PUSHY",
-    ] };
-    R["POPY"] = { deps: [], lines: [
-        "RT_POPY:", "LDA (U)", "STA YH", "INC U",
-        "LDA (U)", "STA YL", "INC U", "RTN",
-    ] };
-    R["LOADSLOT"] = { deps: ["PUSHY"], lines: [
-        "RT_LOADSLOT:", "LDA (Y)+", "STA RT_LOADTMP",
-        "LDA (Y)", "STA RT_LOADTMP+1",
-        "LDA RT_LOADTMP", "STA YH", "LDA RT_LOADTMP+1", "STA YL",
-        "JMP RT_PUSHY",
-    ] };
-    R["POPTO"] = { deps: ["POPY"], lines: [
-        "RT_POPTO:", "LDA YH", "STA RT_POPDEST",
-        "LDA YL", "STA RT_POPDEST+1",
-        "SJP RT_POPY",
-        "LDA RT_POPDEST", "STA XH", "LDA RT_POPDEST+1", "STA XL",
-        "LDA YH", "STA (X)+", "LDA YL", "STA (X)", "RTN",
-    ] };
-    R["STORESLOT"] = { deps: ["POPTO"], lines: [
-        "RT_STORESLOT:", "JMP RT_POPTO",
-    ] };
+    // Helper order in R is emission order, and several
+    // helpers fall through into the next routine
+    // instead of jumping to it. Keep each fallthrough
+    // pair adjacent here: PUSHIMM8/PUSHIMM8I (only one
+    // is ever emitted) into PUSHY, POPTOI into
+    // STORESLOT into POPTO.
+    //
     // Compact threaded helpers: the operand (slot
     // address word, or immediate byte) sits inline
     // after the SJP; the helper reads it through the
     // return address on the hardware stack and returns
     // past it. X is the scratch pointer; callers keep
     // nothing live in X across a runtime call.
+    R["PUSHIMM8"] = { deps: ["PUSHY"], lines: [
+        "RT_PUSHIMM8:", "STA YL", "LD YH,#$00",
+    ] };
+    R["PUSHIMM8I"] = { deps: ["PUSHY"], lines: [
+        "RT_PUSHIMM8I:", "POP X", "LDA (X)+", "STA YL",
+        "PSH X", "LD YH,#$00",
+    ] };
+    R["PUSHY"] = { deps: [], lines: [
+        "RT_PUSHY:", "DEC U", "LDA YL", "STA (U)",
+        "DEC U", "LDA YH", "STA (U)", "RTN",
+    ] };
+    R["POPY"] = { deps: [], lines: [
+        "RT_POPY:", "LDA (U)", "STA YH", "INC U",
+        "LDA (U)", "STA YL", "INC U", "RTN",
+    ] };
     R["LOADSLOTI"] = { deps: ["LOADSLOT"], lines: [
         "RT_LOADSLOTI:", "POP X", "LDA (X)+", "STA YH",
         "LDA (X)+", "STA YL", "PSH X", "JMP RT_LOADSLOT",
     ] };
+    // Slot helpers through X, the scratch pointer no
+    // caller keeps live across a runtime call: copying
+    // Y to X first lets the word move register-direct
+    // instead of through scratch cells.
+    R["LOADSLOT"] = { deps: ["PUSHY"], lines: [
+        "RT_LOADSLOT:", "LDX Y",
+        "LDA (X)+", "STA YH", "LDA (X)", "STA YL",
+        "JMP RT_PUSHY",
+    ] };
     R["POPTOI"] = { deps: ["POPTO"], lines: [
         "RT_POPTOI:", "POP X", "LDA (X)+", "STA YH",
-        "LDA (X)+", "STA YL", "PSH X", "JMP RT_POPTO",
+        "LDA (X)+", "STA YL", "PSH X",
+    ] };
+    R["STORESLOT"] = { deps: ["POPTO"], lines: [
+        "RT_STORESLOT:",
+    ] };
+    R["POPTO"] = { deps: [], lines: [
+        "RT_POPTO:", "LDX Y",
+        "LDA (U)", "STA (X)+", "INC U",
+        "LDA (U)", "STA (X)", "INC U", "RTN",
     ] };
     R["PUSHADDRI"] = { deps: ["PUSHY"], lines: [
         "RT_PUSHADDRI:", "POP X", "LDA (X)+", "STA YH",
         "LDA (X)+", "STA YL", "PSH X", "JMP RT_PUSHY",
     ] };
-    R["PUSHIMM8I"] = { deps: ["PUSHY"], lines: [
-        "RT_PUSHIMM8I:", "POP X", "LDA (X)+", "STA YL",
-        "PSH X", "LD YH,#$00", "JMP RT_PUSHY",
-    ] };
     const pushRes = pushFrom("RT_RES");
 
+    // Unary ops in place on the stack-top word.
     def("MASK8", [], [
-        ...POP_Y, "LDA #$00", "STA YH", ...PUSH_Y,
+        "LDA #$00", "STA (U)",
     ]);
     def("BOOL16", [], [
-        ...POP_Y, "LDA YH", "BNZ RT_BOOL16_one",
-        "LDA YL", "BZ RT_BOOL16_zero",
-        "RT_BOOL16_one:",
-        ...pushImm(1), "RTN",
-        "RT_BOOL16_zero:", ...pushImm(0),
+        "LDA (U)", "INC U", "ORA (U)", "DEC U",
+        "BZ RT_BOOL16_done",
+        "LDA #$00", "STA (U)", "INC U",
+        "LDA #$01", "STA (U)", "DEC U",
+        "RT_BOOL16_done:",
     ]);
-    def("NOT16", ["BOOL16"], [
-        "SJP RT_BOOL16", ...POP_Y, "LDA YL", "EOR #$01", "STA YL",
-        ...PUSH_Y,
+    def("NOT16", [], [
+        "INC U", "LDA (U)", "EOR #$01", "STA (U)", "DEC U",
     ]);
     def("BNOT16", [], [
-        ...POP_Y, "LDA YH", "EOR #$FF", "STA YH",
-        "LDA YL", "EOR #$FF", "STA YL", ...PUSH_Y,
+        "LDA (U)", "EOR #$FF", "STA (U)",
+        "INC U", "LDA (U)", "EOR #$FF", "STA (U)", "DEC U",
     ]);
-    def("ADD16", [], [
-        ...popBoth,
-        "REC", "LDA RT_LFT+1", "ADC RT_RGT+1", "STA RT_RES+1",
-        "LDA RT_LFT", "ADC RT_RGT", "STA RT_RES",
-        ...pushRes,
-    ]);
-    def("SUB16", [], [
-        ...popBoth,
-        "SEC", "LDA RT_LFT+1", "SBC RT_RGT+1", "STA RT_RES+1",
-        "LDA RT_LFT", "SBC RT_RGT", "STA RT_RES",
-        ...pushRes,
-    ]);
-    def("AND16", [], [
-        ...popBoth,
-        "LDA RT_LFT", "AND RT_RGT", "STA RT_RES",
-        "LDA RT_LFT+1", "AND RT_RGT+1", "STA RT_RES+1",
-        ...pushRes,
-    ]);
-    def("OR16", [], [
-        ...popBoth,
-        "LDA RT_LFT", "ORA RT_RGT", "STA RT_RES",
-        "LDA RT_LFT+1", "ORA RT_RGT+1", "STA RT_RES+1",
-        ...pushRes,
-    ]);
-    def("XOR16", [], [
-        ...popBoth,
-        "LDA RT_LFT", "EOR RT_RGT", "STA RT_RES",
-        "LDA RT_LFT+1", "EOR RT_RGT+1", "STA RT_RES+1",
-        ...pushRes,
-    ]);
+    // Binary ops in place on the data stack: pop only
+    // the right operand, then fold it into the left
+    // word where it sits (U at its high byte, low byte
+    // at U+1). No second pop, no result push.
+    const binInPlace = (op: string, carry?: string): Assembly => [
+        ...popTo("RT_RGT"),
+        "INC U",
+        ...(carry ? [carry] : []),
+        "LDA (U)", `${op} RT_RGT+1`, "STA (U)",
+        "DEC U",
+        "LDA (U)", `${op} RT_RGT`, "STA (U)",
+    ];
+    def("ADD16", [], binInPlace("ADC", "REC"));
+    def("SUB16", [], binInPlace("SBC", "SEC"));
+    def("AND16", [], binInPlace("AND"));
+    def("OR16", [], binInPlace("ORA"));
+    def("XOR16", [], binInPlace("EOR"));
     // Shift left/right by RT_RGT (low byte; >=16 gives 0).
     def("SHL16", [], [
         ...popBoth,
@@ -1469,45 +1849,36 @@ function runtimeAsm(): Assembly {
     ] };
     def("DIV16", ["DIVMOD"], ["SJP RT_DIVMOD", ...pushRes]);
     def("MOD16", ["DIVMOD"], ["SJP RT_DIVMOD", ...pushFrom("RT_TMP")]);
-    // Comparisons: CMP core sets RT_TMP+1 = 1 if left<right,
-    // RT_TMP = 1 if equal.
-    const cmpCore: Assembly = [
-        ...popBoth,
-        "LDA #$00", "STA RT_TMP", "STA RT_TMP+1",
-        "LDA RT_LFT", "CPA RT_RGT", "BNC RT_CMP_less",
-        "BNZ RT_CMP_done",
-        "LDA RT_LFT+1", "CPA RT_RGT+1", "BNC RT_CMP_less",
-        "BNZ RT_CMP_done",
-        "LDA #$01", "STA RT_TMP", "JMP RT_CMP_done",
-        "RT_CMP_less:", "LDA #$01", "STA RT_TMP+1",
-        "RT_CMP_done:",
+    // Comparisons in place: pop only the right operand,
+    // compare against the left word where it sits, and
+    // overwrite it with the Bool result.
+    const cmpInPlace = (name: string, less: number,
+        equal: number, greater: number): Assembly => [
+        ...popTo("RT_RGT"),
+        "LDA (U)", "CPA RT_RGT",
+        `BNC RT_${name}_less`, `BNZ RT_${name}_greater`,
+        "INC U", "LDA (U)", "CPA RT_RGT+1", "DEC U",
+        `BNC RT_${name}_less`, `BNZ RT_${name}_greater`,
+        `LDA #$0${equal}`, `BRA RT_${name}_write`,
+        `RT_${name}_less:`, `LDA #$0${less}`,
+        `BRA RT_${name}_write`,
+        `RT_${name}_greater:`, `LDA #$0${greater}`,
+        `RT_${name}_write:`,
+        "INC U", "STA (U)", "DEC U",
+        "LDA #$00", "STA (U)",
     ];
-    R["CMP"] = { deps: [], lines: ["RT_CMP:", ...cmpCore, "RTN"] };
-    const cmpPush = (expr: Assembly): Assembly =>
-        ["SJP RT_CMP", ...expr];
-    const pushTmpByte = (label: string): Assembly => [
-        "LDA #$00", "STA YH", `LDA ${label}`, "STA YL", ...PUSH_Y,
-    ];
-    def("LT16", ["CMP"], cmpPush(pushTmpByte("RT_TMP+1")));
-    def("EQ16", ["CMP"], cmpPush(pushTmpByte("RT_TMP")));
-    def("LE16", ["CMP"], cmpPush([
-        "LDA RT_TMP", "ORA RT_TMP+1", "STA YL",
-        "LDA #$00", "STA YH", ...PUSH_Y,
-    ]));
-    def("GT16", ["CMP"], cmpPush([
-        "LDA RT_TMP", "ORA RT_TMP+1", "EOR #$01", "STA YL",
-        "LDA #$00", "STA YH", ...PUSH_Y,
-    ]));
-    def("GE16", ["CMP"], cmpPush([
-        "LDA RT_TMP+1", "EOR #$01", "STA YL",
-        "LDA #$00", "STA YH", ...PUSH_Y,
-    ]));
+    def("LT16", [], cmpInPlace("LT16", 1, 0, 0));
+    def("EQ16", [], cmpInPlace("EQ16", 0, 1, 0));
+    def("LE16", [], cmpInPlace("LE16", 1, 1, 0));
+    def("GT16", [], cmpInPlace("GT16", 0, 0, 1));
+    def("GE16", [], cmpInPlace("GE16", 0, 1, 1));
     // Allocation: pop byte count, push address, zero-fill.
-    def("ALLOC", [], [
+    def("ALLOC", ["HEAP_GUARD"], [
         ...popTo("RT_COUNT"),
         "LDA RT_HEAP", "STA RT_RES", "LDA RT_HEAP+1", "STA RT_RES+1",
         "REC", "LDA RT_HEAP+1", "ADC RT_COUNT+1", "STA RT_HEAP+1",
         "LDA RT_HEAP", "ADC RT_COUNT", "STA RT_HEAP",
+        "SJP RT_HEAP_GUARD",
         // zero [RT_RES, RT_HEAP)
         "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
         "RT_ALLOC_loop:",
@@ -1564,13 +1935,13 @@ function runtimeAsm(): Assembly {
         "RT_AB_nothi:", "LDU X",
         ...pushFrom("RT_PTR"), ...pushFrom("RT_LEN"),
     ]);
-    def("ARRAY_BLOCK_BYTE", ["ALLOC"], [
+    def("ARRAY_BLOCK_BYTE", ["ALLOC_BUMP"], [
         // Compact packed Byte/Bool block: elements are
         // words on the stack (hi=0, lo=value), last on
         // top; copy each low byte in reverse order.
         // Stack: elems..., count, size=1.
         ...discardWords(1), ...popTo("RT_LEN"),
-        ...pushFrom("RT_LEN"), "SJP RT_ALLOC", ...popTo("RT_PTR"),
+        ...pushFrom("RT_LEN"), "SJP RT_ALLOC_BUMP", ...popTo("RT_PTR"),
         "REC", "LDA RT_PTR+1", "ADC RT_LEN+1", "STA RT_RGT+1",
         "LDA RT_PTR", "ADC RT_LEN", "STA RT_RGT",
         "LDA RT_LEN", "STA RT_COUNT", "LDA RT_LEN+1", "STA RT_COUNT+1",
@@ -1584,6 +1955,45 @@ function runtimeAsm(): Assembly {
         "LDA RT_COUNT", "SBC #$00", "STA RT_COUNT",
         "JMP RT_ABB_loop",
         "RT_ABB_done:",
+        ...pushFrom("RT_PTR"), ...pushFrom("RT_LEN"),
+    ]);
+    def("ALLOC_BUMP", ["HEAP_GUARD"], [
+        // Bump allocation without zero-fill, for array
+        // blocks that overwrite every byte: pop count,
+        // push address. The zeroing ALLOC stays for
+        // array-new/record/string allocation.
+        ...popTo("RT_COUNT"),
+        "LDA RT_HEAP", "STA RT_RES", "LDA RT_HEAP+1", "STA RT_RES+1",
+        "REC", "LDA RT_HEAP+1", "ADC RT_COUNT+1", "STA RT_HEAP+1",
+        "LDA RT_HEAP", "ADC RT_COUNT", "STA RT_HEAP",
+        "SJP RT_HEAP_GUARD",
+        ...pushRes,
+    ]);
+    def("ARRAY_BLOCK_WORD", ["ALLOC_BUMP"], [
+        // Compact word-element block: stack elems...,
+        // count, size=2. No MUL16: byte count is len<<1,
+        // elements pop in reverse order straight into
+        // the fresh array from its end.
+        ...discardWords(1), ...popTo("RT_LEN"),
+        "REC", "LDA RT_LEN+1", "ADC RT_LEN+1", "STA RT_COUNT+1",
+        "LDA RT_LEN", "ADC RT_LEN", "STA RT_COUNT",
+        ...pushFrom("RT_COUNT"), "SJP RT_ALLOC_BUMP", ...popTo("RT_PTR"),
+        // dst = ptr + count - 2, remaining = len
+        "REC", "LDA RT_PTR+1", "ADC RT_COUNT+1", "STA RT_RGT+1",
+        "LDA RT_PTR", "ADC RT_COUNT", "STA RT_RGT",
+        "SEC", "LDA RT_RGT+1", "SBC #$02", "STA RT_RGT+1",
+        "LDA RT_RGT", "SBC #$00", "STA RT_RGT",
+        "LDA RT_LEN", "STA RT_TMP2", "LDA RT_LEN+1", "STA RT_TMP2+1",
+        "RT_ABW_loop:", "LDA RT_TMP2", "ORA RT_TMP2+1", "BZ RT_ABW_done",
+        ...POP_Y,
+        "LDA RT_RGT", "STA XH", "LDA RT_RGT+1", "STA XL",
+        "LDA YH", "STA (X)+", "LDA YL", "STA (X)",
+        "SEC", "LDA RT_RGT+1", "SBC #$02", "STA RT_RGT+1",
+        "LDA RT_RGT", "SBC #$00", "STA RT_RGT",
+        "SEC", "LDA RT_TMP2+1", "SBC #$01", "STA RT_TMP2+1",
+        "LDA RT_TMP2", "SBC #$00", "STA RT_TMP2",
+        "JMP RT_ABW_loop",
+        "RT_ABW_done:",
         ...pushFrom("RT_PTR"), ...pushFrom("RT_LEN"),
     ]);
     def("CHANGE_BYTE", [], [
@@ -1797,6 +2207,54 @@ function runtimeAsm(): Assembly {
     ] };
     if (usedRuntime.has("STRJOIN")) usedRuntime.add("COPY");
 
+    // Guards: heap bump must stay inside the declared
+    // RAM budget (origin+ramBytes), and a recursive call
+    // must leave the data stack clear of the hardware
+    // stack below it and the hardware stack clear of the
+    // RAM floor. Failure is a visible trap, never silent
+    // corruption: ERR HEAP / ERR STACK on the LCD through
+    // the verified ROM CHAR_OUT (the declared ROM
+    // revision is mandatory on this target), then HLT.
+    // The trap message rides inline after the SJP.
+    const trap = (msg: string): Assembly => [
+        "SJP RT_TRAP", `DB ${msg.length},"${msg}"`,
+    ];
+    // Terminal: no register preservation at all. Clear
+    // the LCD (VEJ $FFF2, X preserved), home the ROM
+    // cursor, print the inline message with the ROM
+    // OUTBUF_2_LCD_1 (VEJ $FF92, U->text, A=length),
+    // halt. About twenty bytes, paid only by programs
+    // that allocate or recurse.
+    R["TRAP"] = { deps: [], lines: [
+        "RT_TRAP:", "POP X", "VEJ $FFF2",
+        "LDA #$00", "STA $7875", "STA $787C",
+        "LDA (X)+", "LDU X", "VEJ $FF92", "HLT",
+    ] };
+    def("HEAP_GUARD", ["TRAP"], [
+        `LDA RT_HEAP`, `CPA #$${((heapLimit) >> 8).toString(16).toUpperCase().padStart(2, "0")}`,
+        "BNC RT_HEAP_GUARD_ok", "BNZ RT_HEAP_GUARD_trap",
+        `LDA RT_HEAP+1`, `CPA #$${(heapLimit & 0xff).toString(16).toUpperCase().padStart(2, "0")}`,
+        "BNC RT_HEAP_GUARD_ok", "BZ RT_HEAP_GUARD_ok",
+        "RT_HEAP_GUARD_trap:", ...trap("ERR HEAP"),
+        "RT_HEAP_GUARD_ok:",
+    ]);
+    def("STACK_GUARD", ["TRAP"], [
+        // Data stack (U, grows down from $40FE) must stay
+        // above the hardware stack top $40BE plus margin
+        // for return addresses and PSH pairs.
+        "LDX U", "LDA XH", "CPA #$40", "BNZ RT_STACK_GUARD_hw",
+        "LDA XL", "CPA #$D0", "BNC RT_STACK_GUARD_trap",
+        "RT_STACK_GUARD_hw:",
+        // Hardware stack (S, grows down from $40BE) must
+        // stay clear of the $4000 RAM floor.
+        "LDX S", "LDA XH", "CPA #$40", "BNZ RT_STACK_GUARD_ok",
+        "LDA XL", "CPA #$10", "BC RT_STACK_GUARD_ok",
+        "RT_STACK_GUARD_trap:", ...trap("ERR STACK"),
+        "RT_STACK_GUARD_ok:",
+    ]);
+
+    wideRuntime(R, def);
+
     // LCD clear + emit + print routines are appended by
     // lcdRuntimeAsm below (font/table data included).
     lcdRuntime(R, def);
@@ -1828,12 +2286,682 @@ function runtimeAsm(): Assembly {
     return lines;
 }
 
+
+// Wide/signed runtime, generated per byte width and
+// emitted only when used (dependency closure), so a
+// program without Long/signed/2Long/Decimal pays zero
+// bytes for all of it. Values are big-endian bytes
+// contiguous on the data stack, least significant byte
+// on top; scratch arrays are right-aligned 8-byte
+// big-endian. Semantics match the other targets: wrap
+// modulo 2^width, signed division truncates toward
+// zero with the remainder taking the dividend's sign,
+// division by zero is RISC-V style (quotient all ones,
+// remainder the dividend), shr is arithmetic for signed
+// types, and a shift count negative or past the width
+// yields 0.
+function wideRuntime(
+    R: Record<string, { deps: string[], lines: Assembly }>,
+    def: (name: string, deps: string[], lines: Assembly) => void,
+): void {
+    // Stack layout: words are pushed most significant
+    // first, so the least significant word is on top
+    // and ascending stack bytes are word-reversed
+    // (LS hi, LS lo, next hi, next lo, ...). Scratch
+    // arrays are plain big-endian. popBytes/pushBytes
+    // translate between the two.
+    const popBytes = (label: string, n: number): Assembly => {
+        const lines: Assembly = [];
+        for (let i = 0; i < n; i++) {
+            const pos = 7 - (Math.floor(i / 2) * 2 + (1 - i % 2));
+            lines.push("LDA (U)", "INC U", `STA ${label}+${pos}`);
+        }
+        return lines;
+    };
+    const pushBytes = (label: string, n: number): Assembly => {
+        const lines: Assembly = [];
+        for (let w = 0; w < n / 2; w++) {
+            const hi = 8 - n + w * 2;
+            lines.push("DEC U", `LDA ${label}+${hi + 1}`, "STA (U)",
+                "DEC U", `LDA ${label}+${hi}`, "STA (U)");
+        }
+        return lines;
+    };
+    // Stack byte offsets from U, least significant first.
+    const lsbOffsets = (n: number): number[] => {
+        const offsets: number[] = [];
+        for (let w = 0; w < n / 2; w++) offsets.push(w * 2 + 1, w * 2);
+        return offsets;
+    };
+    const zeroBytes = (label: string): Assembly => [
+        "LDA #$00",
+        ...Array.from({ length: 8 }, (_, i) => `STA ${label}+${i}`),
+    ];
+    // Negate the right-aligned n-byte array at label.
+    const negate = (label: string, n: number, tag: string): Assembly => {
+        const lines: Assembly = [];
+        for (let i = 8 - n; i < 8; i++) {
+            lines.push(`LDA ${label}+${i}`, "EOR #$FF",
+                `STA ${label}+${i}`);
+        }
+        lines.push("SEC");
+        for (let i = 7; i >= 8 - n; i--) {
+            lines.push(`LDA ${label}+${i}`, "ADC #$00",
+                `STA ${label}+${i}`);
+            if (i > 8 - n) lines.push(`BNC ${tag}_done`);
+        }
+        lines.push(`${tag}_done:`);
+        return lines;
+    };
+
+    def("SEXT8", [], [
+        "INC U", "LDA (U)", "DEC U", "CPA #$80", "BC RT_SEXT8_neg",
+        "LDA #$00", "STA (U)", "RTN",
+        "RT_SEXT8_neg:", "LDA #$FF", "STA (U)",
+    ]);
+
+    // Casts between widths.
+    for (const src of [2, 4, 8]) {
+        for (const dst of [2, 4, 8]) {
+            if (src === dst) continue;
+            for (const sign of ["S", "U"]) {
+                const lines: Assembly = [...popBytes("RT_WCAST", src)];
+                if (dst > src) {
+                    lines.push(sign === "S"
+                        ? `LDA RT_WCAST+${8 - src}` : "LDA #$00");
+                    if (sign === "S") {
+                        lines.push("CPA #$80", `BC RT_CAST_${src}_${dst}S_neg`,
+                            "LDA #$00", `BRA RT_CAST_${src}_${dst}S_ext`,
+                            `RT_CAST_${src}_${dst}S_neg:`, "LDA #$FF",
+                            `RT_CAST_${src}_${dst}S_ext:`);
+                    }
+                    lines.push("STA RT_WSIGN+1");
+                    for (let i = 0; i < dst - src; i++) {
+                        lines.push("DEC U", "LDA RT_WSIGN+1", "STA (U)");
+                    }
+                }
+                lines.push(...pushBytes("RT_WCAST", Math.min(src, dst)));
+                def(`CAST_${src}_${dst}${sign}`, [], lines);
+            }
+        }
+    }
+
+    // Shift-count saturation to a word: negative or
+    // above 255 becomes 255, past every width.
+    for (const n of [2, 4, 8]) {
+        for (const sign of ["S", "U"]) {
+            const tag = `RT_SATCOUNT_${n}${sign}`;
+            const lines: Assembly = [...popBytes("RT_WCAST", n)];
+            if (sign === "S") {
+                lines.push(`LDA RT_WCAST+${8 - n}`, "CPA #$80", `BC ${tag}_sat`);
+            }
+            for (let i = 8 - n; i < 7; i++) {
+                lines.push(`LDA RT_WCAST+${i}`, `BNZ ${tag}_sat`);
+            }
+            lines.push("LDA RT_WCAST+7", `BRA ${tag}_push`,
+                `${tag}_sat:`, "LDA #$FF",
+                `${tag}_push:`, "STA RT_WCNT+1",
+                "DEC U", "LDA RT_WCNT+1", "STA (U)",
+                "DEC U", "LDA #$00", "STA (U)");
+            def(`SATCOUNT_${n}${sign}`, [], lines);
+        }
+    }
+
+    // Add/sub/bitwise in place: pop the right operand,
+    // fold it into the left bytes where they sit.
+    const fold = (n: number, op: string, carry?: string): Assembly => {
+        const lines: Assembly = [
+            ...popBytes("RT_WR", n), "LDX U",
+            `LD YH,#RT_WR>>8`, "LD YL,#RT_WR&255", "LDA #$07", "ADR Y",
+            ...(carry ? [carry] : []),
+        ];
+        let at = 0;
+        for (const offset of lsbOffsets(n)) {
+            while (at < offset) { lines.push("INC X"); at++; }
+            while (at > offset) { lines.push("DEC X"); at--; }
+            lines.push("LDA (X)", `${op} (Y)`, "STA (X)", "DEC Y");
+        }
+        return lines;
+    };
+    for (const n of [2, 4, 8]) {
+        def(`WADD${n}`, [], fold(n, "ADC", "REC"));
+        def(`WSUB${n}`, [], fold(n, "SBC", "SEC"));
+        def(`WAND${n}`, [], fold(n, "AND"));
+        def(`WOR${n}`, [], fold(n, "ORA"));
+        def(`WXOR${n}`, [], fold(n, "EOR"));
+        const bnot: Assembly = ["LDX U"];
+        for (let i = 0; i < n; i++) {
+            bnot.push("LDA (X)", "EOR #$FF", "STA (X)");
+            if (i + 1 < n) bnot.push("DEC X");
+        }
+        def(`WBNOT${n}`, [], bnot);
+    }
+
+    // Comparisons: one shared core per width/sign
+    // returns 0/1/2 (less/equal/greater) in RT_WCNT+1
+    // and discards the left operand; each operator is a
+    // small stub mapping the code to its Bool.
+    for (const n of [2, 4, 8]) {
+        for (const sign of ["S", "U"]) {
+            const tag = `RT_WCMP${n}${sign}`;
+            const lines: Assembly = [
+                ...popBytes("RT_WR", n), "LDX U",
+                `LD YH,#RT_WR>>8`, "LD YL,#RT_WR&255",
+                ...(8 - n > 0 ? [`LDA #$0${8 - n}`, "ADR Y"] : []),
+            ];
+            // Left bytes MSB first sit at stack offsets
+            // n-2, n-1, n-4, n-3, ... (word-reversed).
+            const msbOffsets: number[] = [];
+            for (let w = n / 2 - 1; w >= 0; w--) {
+                msbOffsets.push(w * 2, w * 2 + 1);
+            }
+            let at = 0;
+            for (let i = 0; i < n; i++) {
+                while (at < msbOffsets[i]) { lines.push("INC X"); at++; }
+                while (at > msbOffsets[i]) { lines.push("DEC X"); at--; }
+                if (i === 0 && sign === "S") {
+                    lines.push("LDA (Y)", "EOR #$80", "STA RT_WCNT+1",
+                        "LDA (X)", "EOR #$80", "CPA RT_WCNT+1");
+                } else {
+                    lines.push("LDA (X)", "CPA (Y)");
+                }
+                lines.push(`BNC ${tag}_less`, `BNZ ${tag}_greater`);
+                if (i + 1 < n) lines.push("INC Y");
+            }
+            lines.push("LDA #$01", `BRA ${tag}_write`,
+                `${tag}_less:`, "LDA #$00", `BRA ${tag}_write`,
+                `${tag}_greater:`, "LDA #$02",
+                `${tag}_write:`, "STA RT_WCNT+1",
+                ...Array.from({ length: n }, () => "INC U"));
+            def(`WCMP${n}${sign}`, [], lines);
+            for (const [name, less, equal, greater] of [
+                ["WLT", 1, 0, 0], ["WLE", 1, 1, 0], ["WEQ", 0, 1, 0],
+                ["WGT", 0, 0, 1], ["WGE", 0, 1, 1],
+            ] as const) {
+                const stag = `RT_${name}${n}${sign}`;
+                def(`${name}${n}${sign}`, [`WCMP${n}${sign}`], [
+                    `SJP RT_WCMP${n}${sign}`,
+                    "LDA RT_WCNT+1", "BZ " + stag + "_less",
+                    "CPA #$01", "BZ " + stag + "_equal",
+                    `LDA #$0${greater}`, `BRA ${stag}_write`,
+                    `${stag}_less:`, `LDA #$0${less}`,
+                    `BRA ${stag}_write`,
+                    `${stag}_equal:`, `LDA #$0${equal}`,
+                    `${stag}_write:`, "STA RT_WCNT+1",
+                    "DEC U", "LDA RT_WCNT+1", "STA (U)",
+                    "DEC U", "LDA #$00", "STA (U)",
+                ]);
+            }
+        }
+    }
+
+    // Multiply: shift-add over n*8 bits, wrap modulo
+    // 2^(8n) by construction.
+    for (const n of [2, 4, 8]) {
+        const tag = `RT_WMUL${n}`;
+        const addRes: Assembly = ["REC"];
+        for (let i = 7; i >= 8 - n; i--) {
+            addRes.push(`LDA RT_WRES+${i}`, `ADC RT_WL+${i}`,
+                `STA RT_WRES+${i}`);
+        }
+        const shlL: Assembly = ["REC"];
+        for (let i = 7; i >= 8 - n; i--) {
+            shlL.push(`LDA RT_WL+${i}`, `ADC RT_WL+${i}`,
+                `STA RT_WL+${i}`);
+        }
+        const shrR: Assembly = ["REC"];
+        for (let i = 8 - n; i < 8; i++) {
+            shrR.push(`LDA RT_WR+${i}`, "ROR", `STA RT_WR+${i}`);
+        }
+        def(`WMUL${n}`, [], [
+            ...popBytes("RT_WR", n), ...popBytes("RT_WL", n),
+            ...zeroBytes("RT_WRES"),
+            `LDA #$${(n * 8).toString(16).toUpperCase()}`, "STA RT_WCNT+1",
+            `${tag}_loop:`,
+            "LDA RT_WR+7", "AND #$01", `BZ ${tag}_skip`,
+            ...addRes,
+            `${tag}_skip:`, ...shlL, ...shrR,
+            "ADM RT_WCNT+1,#$FF", `BNZ ${tag}_loop`,
+            ...pushBytes("RT_WRES", n),
+        ]);
+    }
+
+    // Divide/modulo: restoring division over n*8 bits.
+    for (const n of [2, 4, 8]) {
+        for (const sign of ["S", "U"]) {
+            for (const which of ["WDIVMOD"]) {
+                const tag = `RT_${which}${n}${sign}`;
+                const lines: Assembly = [
+                    ...popBytes("RT_WR", n), ...popBytes("RT_WL", n),
+                ];
+                // Original dividend saved for div-by-zero
+                // remainder and signed remainder sign.
+                for (let i = 0; i < n; i++) {
+                    lines.push(`LDA RT_WL+${8 - n + i}`,
+                        `STA RT_WCAST+${8 - n + i}`);
+                }
+                if (sign === "S") {
+                    lines.push(
+                        "LDA #$00", "STA RT_WSIGN", "STA RT_WSIGN+1",
+                        `LDA RT_WL+${8 - n}`, "CPA #$80", `BNC ${tag}_lpos`,
+                        "LDA #$01", "STA RT_WSIGN", "STA RT_WSIGN+1",
+                        ...negate("RT_WL", n, `${tag}_negl`),
+                        `${tag}_lpos:`,
+                        `LDA RT_WR+${8 - n}`, "CPA #$80", `BNC ${tag}_rpos`,
+                        "LDA RT_WSIGN", "EOR #$01", "STA RT_WSIGN",
+                        ...negate("RT_WR", n, `${tag}_negr`),
+                        `${tag}_rpos:`);
+                }
+                // Divisor zero?
+                lines.push("LDA #$00");
+                for (let i = 8 - n; i < 8; i++) {
+                    lines.push(`ORA RT_WR+${i}`);
+                }
+                lines.push(`BNZ ${tag}_go`,
+                    "LDA #$FF",
+                    ...Array.from({ length: n },
+                        (_, i) => `STA RT_WRES+${8 - n + i}`));
+                for (let i = 0; i < n; i++) {
+                    lines.push(`LDA RT_WCAST+${8 - n + i}`,
+                        `STA RT_WREM+${8 - n + i}`);
+                }
+                lines.push(`BRA ${tag}_push`, `${tag}_go:`,
+                    ...zeroBytes("RT_WRES"), ...zeroBytes("RT_WREM"),
+                    `LDA #$${(n * 8).toString(16).toUpperCase()}`,
+                    "STA RT_WCNT+1",
+                    `${tag}_loop:`);
+                // Shift dividend left, carry into remainder.
+                lines.push("REC");
+                for (let i = 7; i >= 8 - n; i--) {
+                    lines.push(`LDA RT_WL+${i}`, `ADC RT_WL+${i}`,
+                        `STA RT_WL+${i}`);
+                }
+                for (let i = 7; i >= 8 - n; i--) {
+                    lines.push(`LDA RT_WREM+${i}`, `ADC RT_WREM+${i}`,
+                        `STA RT_WREM+${i}`);
+                }
+                // Quotient <<= 1.
+                lines.push("REC");
+                for (let i = 7; i >= 8 - n; i--) {
+                    lines.push(`LDA RT_WRES+${i}`, `ADC RT_WRES+${i}`,
+                        `STA RT_WRES+${i}`);
+                }
+                // If remainder >= divisor: subtract, set bit.
+                for (let i = 8 - n; i < 8; i++) {
+                    lines.push(`LDA RT_WREM+${i}`, `CPA RT_WR+${i}`,
+                        `BNC ${tag}_skip`, `BNZ ${tag}_sub`);
+                }
+                lines.push(`${tag}_sub:`, "SEC");
+                for (let i = 7; i >= 8 - n; i--) {
+                    lines.push(`LDA RT_WREM+${i}`, `SBC RT_WR+${i}`,
+                        `STA RT_WREM+${i}`);
+                }
+                lines.push("LDA RT_WRES+7", "ORA #$01", "STA RT_WRES+7",
+                    `${tag}_skip:`,
+                    "ADM RT_WCNT+1,#$FF", `BNZ ${tag}_loop`);
+                if (sign === "S") {
+                    lines.push(
+                        "LDA RT_WSIGN", `BZ ${tag}_qpos`,
+                        ...negate("RT_WRES", n, `${tag}_negq`),
+                        `${tag}_qpos:`,
+                        "LDA RT_WSIGN+1", `BZ ${tag}_push`,
+                        ...negate("RT_WREM", n, `${tag}_negr2`));
+                }
+                lines.push(`${tag}_push:`,
+                    "LDA RT_WWHICH+1", `BNZ ${tag}_rem`,
+                    ...pushBytes("RT_WRES", n), "RTN",
+                    `${tag}_rem:`, ...pushBytes("RT_WREM", n));
+                // def() appends RTN; the quotient path
+                // returns through the explicit RTN above.
+                def(`${which}${n}${sign}`, [], lines);
+                def(`WDIV${n}${sign}`, [`WDIVMOD${n}${sign}`], [
+                    "LDA #$00", "STA RT_WWHICH+1",
+                    `JMP RT_WDIVMOD${n}${sign}`,
+                ]);
+                def(`WMOD${n}${sign}`, [`WDIVMOD${n}${sign}`], [
+                    "LDA #$01", "STA RT_WWHICH+1",
+                    `JMP RT_WDIVMOD${n}${sign}`,
+                ]);
+            }
+        }
+    }
+
+    // Shifts. Count word on top (saturated by caller).
+    for (const n of [1, 2, 4, 8]) {
+        for (const kind of ["WSHL", "WSHR", "WSAR"]) {
+            if (n === 1 && kind === "WSHL") { /* byte shl */ }
+            const tag = `RT_${kind}${n}`;
+            const width = n * 8;
+            const lines: Assembly = [];
+            // Pop count into RT_WCNT.
+            lines.push("LDA (U)", "STA RT_WCNT", "INC U",
+                "LDA (U)", "STA RT_WCNT+1", "INC U");
+            if (n === 1) {
+                // Value word on stack, operate on low byte.
+                lines.push("LDA RT_WCNT", `BNZ ${tag}_zero`,
+                    "LDA RT_WCNT+1", "CPA #$08", `BC ${tag}_zero`,
+                    "STA RT_WCNT+1",
+                    `${tag}_loop:`, "LDA RT_WCNT+1", `BZ ${tag}_done`,
+                    "INC U");
+                if (kind === "WSHL") {
+                    lines.push("REC", "LDA (U)", "ADC (U)", "STA (U)");
+                } else if (kind === "WSHR") {
+                    lines.push("REC", "LDA (U)", "ROR", "STA (U)");
+                } else {
+                    lines.push("LDA (U)", "CPA #$80", "BC " + tag + "_neg",
+                        "REC", `BRA ${tag}_shift`,
+                        `${tag}_neg:`, "SEC",
+                        `${tag}_shift:`, "LDA (U)", "ROR", "STA (U)");
+                }
+                lines.push("DEC U", "ADM RT_WCNT+1,#$FF",
+                    `BRA ${tag}_loop`,
+                    `${tag}_zero:`, "INC U", "LDA #$00", "STA (U)",
+                    "DEC U",
+                    `${tag}_done:`);
+                def(`${kind}${n}`, [], lines);
+                continue;
+            }
+            lines.push("LDA RT_WCNT", `BNZ ${tag}_zero`,
+                "LDA RT_WCNT+1", `CPA #$${width.toString(16).toUpperCase()}`,
+                `BC ${tag}_zero`, "STA RT_WCNT+1",
+                `${tag}_loop:`, "LDA RT_WCNT+1", `BZ ${tag}_done`,
+                "LDX U");
+            if (kind === "WSHL") {
+                lines.push("REC");
+                let at = 0;
+                for (const offset of lsbOffsets(n)) {
+                    while (at < offset) { lines.push("INC X"); at++; }
+                    while (at > offset) { lines.push("DEC X"); at--; }
+                    lines.push("LDA (X)", "STA RT_WTMP+1",
+                        "ADC RT_WTMP+1", "STA (X)");
+                }
+            } else {
+                // Most significant byte at stack offset n-2.
+                lines.push(
+                    ...Array.from({ length: n - 2 }, () => "INC X"));
+                if (kind === "WSAR") {
+                    lines.push("LDA (X)", "CPA #$80", `BC ${tag}_neg`, "REC",
+                        `BRA ${tag}_shift`, `${tag}_neg:`, "SEC",
+                        `${tag}_shift:`);
+                } else {
+                    lines.push("REC");
+                }
+                let at = n - 2;
+                const msb: number[] = [];
+                for (let w = n / 2 - 1; w >= 0; w--) {
+                    msb.push(w * 2, w * 2 + 1);
+                }
+                for (const offset of msb) {
+                    while (at < offset) { lines.push("INC X"); at++; }
+                    while (at > offset) { lines.push("DEC X"); at--; }
+                    lines.push("LDA (X)", "ROR", "STA (X)");
+                }
+            }
+            lines.push("ADM RT_WCNT+1,#$FF", `BRA ${tag}_loop`,
+                `${tag}_zero:`);
+            if (kind === "WSAR") {
+                lines.push("LDX U",
+                    ...Array.from({ length: n - 1 }, () => "DEC X"),
+                    "LDA (X)", "CPA #$80", `BC ${tag}_fillff`,
+                    "LDA #$00", `BRA ${tag}_fill`,
+                    `${tag}_fillff:`, "LDA #$FF",
+                    `${tag}_fill:`, "STA RT_WTMP+1", "LDX U");
+                for (let i = 0; i < n; i++) {
+                    lines.push("LDA RT_WTMP+1", "STA (X)");
+                    if (i + 1 < n) lines.push("DEC X");
+                }
+            } else {
+                lines.push("LDX U");
+                for (let i = 0; i < n; i++) {
+                    lines.push("LDA #$00", "STA (X)");
+                    if (i + 1 < n) lines.push("DEC X");
+                }
+            }
+            lines.push(`${tag}_done:`);
+            def(`${kind}${n}`, [], lines);
+        }
+    }
+
+    // Wide load/store/at/change (8-byte elements/fields;
+    // 4-byte values ride the pair routines).
+    for (const n of [4, 8]) {
+        // Wide array block: elements are word-reversed
+        // on the stack, plain big-endian in the array.
+        // Pop each element through scratch into its
+        // slot from the end. Stack: elems..., count, size.
+        def(`ARRAY_BLOCK_WIDE${n}`, ["ALLOC_BUMP"], [
+            "INC U", "INC U",
+            ...popToWide("RT_LEN"),
+            // bytes = len * n (n is 4 or 8: shift left)
+            "LDA RT_LEN", "STA RT_COUNT",
+            "LDA RT_LEN+1", "STA RT_COUNT+1",
+            ...Array.from({ length: n === 4 ? 2 : 3 }, () => [
+                "REC", "LDA RT_COUNT+1", "ADC RT_COUNT+1",
+                "STA RT_COUNT+1",
+                "LDA RT_COUNT", "ADC RT_COUNT", "STA RT_COUNT",
+            ]).flat(),
+            ...pushFromWide("RT_COUNT"), "SJP RT_ALLOC_BUMP",
+            ...popToWide("RT_PTR"),
+            // dst end = ptr + bytes
+            "REC", "LDA RT_PTR+1", "ADC RT_COUNT+1", "STA RT_RGT+1",
+            "LDA RT_PTR", "ADC RT_COUNT", "STA RT_RGT",
+            "LDA RT_LEN", "STA RT_TMP2", "LDA RT_LEN+1", "STA RT_TMP2+1",
+            `RT_ABW${n}_loop:`,
+            "LDA RT_TMP2", "ORA RT_TMP2+1", `BZ RT_ABW${n}_done`,
+            ...popBytes("RT_WCAST", n),
+            "SEC", "LDA RT_RGT+1", `SBC #$0${n}`, "STA RT_RGT+1",
+            "LDA RT_RGT", "SBC #$00", "STA RT_RGT",
+            "STA YH", "LDA RT_RGT+1", "STA YL",
+            ...Array.from({ length: n }, (_, i) => [
+                `LDA RT_WCAST+${8 - n + i}`, "STA (Y)+",
+            ]).flat(),
+            "SEC", "LDA RT_TMP2+1", "SBC #$01", "STA RT_TMP2+1",
+            "LDA RT_TMP2", "SBC #$00", "STA RT_TMP2",
+            `BRA RT_ABW${n}_loop`,
+            `RT_ABW${n}_done:`,
+            ...pushFromWide("RT_PTR"), ...pushFromWide("RT_LEN"),
+        ]);
+    }
+    def("LOADSLOTWIDE8", [], [
+        "POP X", "LDA (X)+", "STA RT_PTR", "LDA (X)+", "STA RT_PTR+1",
+        "PSH X",
+        "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
+        ...Array.from({ length: 4 }, () => [
+            "LDA (Y)+", "STA RT_WTMP+1", "LDA (Y)+",
+            "DEC U", "STA (U)",
+            "DEC U", "LDA RT_WTMP+1", "STA (U)",
+        ]).flat(),
+    ]);
+    def("POPTOWIDE8", [], [
+        "POP X", "LDA (X)+", "STA RT_PTR", "LDA (X)+", "STA RT_PTR+1",
+        "PSH X",
+        ...popBytes("RT_WCAST", 8),
+        "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
+        ...Array.from({ length: 8 }, (_, i) => [
+            `LDA RT_WCAST+${i}`, "STA (Y)+",
+        ]).flat(),
+    ]);
+    def("LOADWIDE8", [], [
+        "LDA (U)", "STA RT_WTMP", "INC U",
+        "LDA (U)", "STA RT_WTMP+1", "INC U",
+        "LDA (U)", "STA RT_PTR", "INC U",
+        "LDA (U)", "STA RT_PTR+1", "INC U",
+        "REC", "LDA RT_PTR+1", "ADC RT_WTMP+1", "STA YL",
+        "LDA RT_PTR", "ADC RT_WTMP", "STA YH",
+        ...Array.from({ length: 4 }, () => [
+            "LDA (Y)+", "STA RT_WTMP+1", "LDA (Y)+",
+            "DEC U", "STA (U)",
+            "DEC U", "LDA RT_WTMP+1", "STA (U)",
+        ]).flat(),
+    ]);
+    def("STOREF_WIDE8", [], [
+        "LDA (U)", "STA RT_WTMP", "INC U",
+        "LDA (U)", "STA RT_WTMP+1", "INC U",
+        ...popBytes("RT_WCAST", 8),
+        "LDA (U)", "STA RT_PTR", "INC U",
+        "LDA (U)", "STA RT_PTR+1", "INC U",
+        "REC", "LDA RT_PTR+1", "ADC RT_WTMP+1", "STA YL",
+        "LDA RT_PTR", "ADC RT_WTMP", "STA YH",
+        ...Array.from({ length: 8 }, (_, i) => [
+            `LDA RT_WCAST+${i}`, "STA (Y)+",
+        ]).flat(),
+        "DEC U", "LDA RT_PTR+1", "STA (U)",
+        "DEC U", "LDA RT_PTR", "STA (U)",
+    ]);
+    def("AT_WIDE8", ["MUL16", "ADD16", "LOADWIDE8"], [
+        "INC U", "INC U",
+        ...popToWide("RT_WTMP"), "INC U", "INC U",
+        ...pushFromWide("RT_WTMP"), ...pushImmWide(8),
+        "SJP RT_MUL16", "SJP RT_ADD16",
+        ...pushImmWide(0), "SJP RT_LOADWIDE8",
+    ]);
+    def("CHANGE_WIDE8", ["MUL16", "ADD16"], [
+        "INC U", "INC U",
+        ...popBytes("RT_WCAST", 8),
+        ...popToWide("RT_WTMP"), ...popToWide("RT_LEN"),
+        "LDA RT_WTMP", "CPA RT_LEN", "BNC RT_CHANGE_WIDE8_ok",
+        "BNZ RT_CHANGE_WIDE8_trap",
+        "LDA RT_WTMP+1", "CPA RT_LEN+1", "BNC RT_CHANGE_WIDE8_ok",
+        "RT_CHANGE_WIDE8_trap:", "HLT",
+        "RT_CHANGE_WIDE8_ok:",
+        ...pushFromWide("RT_WTMP"), ...pushImmWide(8),
+        "SJP RT_MUL16", "SJP RT_ADD16",
+        ...popToWide("RT_PTR"),
+        "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
+        ...Array.from({ length: 8 }, (_, i) => [
+            `LDA RT_WCAST+${i}`, "STA (Y)+",
+        ]).flat(),
+    ]);
+
+    // Print / !str for wide and signed values: repeated
+    // division by 10 on the byte array, digits reversed
+    // in RT_WDIGITS. Signed prints '-' first; the ROM
+    // signed formats truncate and are never used.
+    for (const n of [2, 4, 8]) {
+        for (const sign of ["S", "U"]) {
+            const convert = (tag: string): Assembly => {
+                const lines: Assembly = [
+                    ...popBytes("RT_WL", n),
+                    "LDA #$00", "STA RT_WSIGN", "STA RT_WCNT+1",
+                ];
+                if (sign === "S") {
+                    lines.push(`LDA RT_WL+${8 - n}`, "CPA #$80", `BNC ${tag}_pos`,
+                        "LDA #$01", "STA RT_WSIGN",
+                        ...negate("RT_WL", n, `${tag}_neg`),
+                        `${tag}_pos:`);
+                }
+                lines.push(
+                    `${tag}_digit:`,
+                    // Divide RT_WL by 10, remainder digit.
+                    "LDA #$00", "STA RT_WREM+7",
+                    ...Array.from({ length: n }, (_, i) => {
+                        const idx = 8 - n + i;
+                        return [
+                            "LDA RT_WREM+7", "STA RT_WTMP",
+                            `LDA RT_WL+${idx}`, "STA RT_WTMP+1",
+                            "LDA #$00", "STA RT_WCNT",
+                            `${tag}_sub${i}:`,
+                            "LDA RT_WTMP", `BNZ ${tag}_subgo${i}`,
+                            "LDA RT_WTMP+1", "CPA #$0A",
+                            `BNC ${tag}_subdone${i}`,
+                            `${tag}_subgo${i}:`,
+                            "SEC", "LDA RT_WTMP+1", "SBC #$0A",
+                            "STA RT_WTMP+1",
+                            "LDA RT_WTMP", "SBC #$00", "STA RT_WTMP",
+                            "ADM RT_WCNT,#$01",
+                            `BRA ${tag}_sub${i}`,
+                            `${tag}_subdone${i}:`,
+                            "LDA RT_WCNT", `STA RT_WL+${idx}`,
+                            "LDA RT_WTMP+1", "STA RT_WREM+7",
+                        ];
+                    }).flat(),
+                    "LDA RT_WREM+7", "REC", "ADC #$30",
+                    "STA RT_WTMP+1",
+                    `LD XH,#RT_WDIGITS>>8`, "LD XL,#RT_WDIGITS&255",
+                    "LDA RT_WCNT+1", "ADR X",
+                    "LDA RT_WTMP+1", "STA (X)",
+                    "ADM RT_WCNT+1,#$01",
+                    // Any value left?
+                    "LDA #$00",
+                    ...Array.from({ length: n },
+                        (_, i) => `ORA RT_WL+${8 - n + i}`),
+                    `BNZ ${tag}_digit`);
+                return lines;
+            };
+            def(`WCONVERT${n}${sign}`, [],
+                convert(`RT_WCONVERT${n}${sign}`));
+            const printTag = `RT_PRINT_W${n}${sign}`;
+            def(`PRINT_W${n}${sign}`, ["EMIT", `WCONVERT${n}${sign}`], [
+                `SJP RT_WCONVERT${n}${sign}`,
+                "LDA RT_WSIGN", `BZ ${printTag}_digits`,
+                ...pushImmWide(45), "SJP RT_EMIT",
+                `${printTag}_digits:`,
+                "LDA RT_WCNT+1", "DEA", "STA RT_WCNT+1",
+                `${printTag}_emit:`,
+                `LD XH,#RT_WDIGITS>>8`, "LD XL,#RT_WDIGITS&255",
+                "LDA RT_WCNT+1", "ADR X", "LDA (X)", "STA YL",
+                "LDA #$00", "STA YH",
+                "DEC U", "LDA YL", "STA (U)",
+                "DEC U", "LDA YH", "STA (U)",
+                "SJP RT_EMIT",
+                "LDA RT_WCNT+1", `BZ ${printTag}_done`,
+                "ADM RT_WCNT+1,#$FF", `BRA ${printTag}_emit`,
+                `${printTag}_done:`,
+            ]);
+            const strTag = `RT_NUM2STR_W${n}${sign}`;
+            def(`NUM2STR_W${n}${sign}`, ["ALLOC", `WCONVERT${n}${sign}`], [
+                `SJP RT_WCONVERT${n}${sign}`,
+                // length = digits + sign
+                "REC", "LDA RT_WCNT+1", "ADC RT_WSIGN", "STA YL",
+                "STA RT_WSIGN+1",
+                "LDA #$00", "STA YH",
+                "DEC U", "LDA YL", "STA (U)",
+                "DEC U", "LDA YH", "STA (U)",
+                "SJP RT_ALLOC",
+                "LDA (U)", "STA RT_PTR", "INC U",
+                "LDA (U)", "STA RT_PTR+1", "INC U",
+                "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
+                "LDA RT_WSIGN", `BZ ${strTag}_digits`,
+                "LDA #$2D", "STA (Y)+",
+                `${strTag}_digits:`,
+                "LDA RT_WCNT+1", "DEA", "STA RT_WCNT+1",
+                `${strTag}_copy:`,
+                `LD XH,#RT_WDIGITS>>8`, "LD XL,#RT_WDIGITS&255",
+                "LDA RT_WCNT+1", "ADR X", "LDA (X)", "STA (Y)+",
+                "LDA RT_WCNT+1", `BZ ${strTag}_done`,
+                "ADM RT_WCNT+1,#$FF", `BRA ${strTag}_copy`,
+                `${strTag}_done:`,
+                "DEC U", "LDA RT_PTR+1", "STA (U)",
+                "DEC U", "LDA RT_PTR", "STA (U)",
+                "LDA RT_WSIGN+1", "STA YL", "LDA #$00", "STA YH",
+                "DEC U", "LDA YL", "STA (U)",
+                "DEC U", "LDA YH", "STA (U)",
+            ]);
+        }
+    }
+}
+
+// popTo/pushFrom/pushImm are runtimeAsm-local helpers;
+// wideRuntime needs its own word movers.
+function popToWide(label: string): Assembly {
+    return ["LDA (U)", `STA ${label}`, "INC U",
+        "LDA (U)", `STA ${label}+1`, "INC U"];
+}
+function pushFromWide(label: string): Assembly {
+    return ["DEC U", `LDA ${label}+1`, "STA (U)",
+        "DEC U", `LDA ${label}`, "STA (U)"];
+}
+function pushImmWide(value: number): Assembly {
+    return ["DEC U", `LDA #$${value.toString(16).toUpperCase().padStart(2, "0")}`,
+        "STA (U)", "DEC U", "LDA #$00", "STA (U)"];
+}
+
 // LCD/print runtime. Scratch: RT_CH char, RT_COL glyph
 // column, RT_ROW glyph row, RT_GLYPH 3 glyph bytes,
 // RT_XPIX pixel column. PRINT_STR keeps ptr/len in
 // RT_PTR/RT_LEN, which EMIT does not touch.
 function lcdRuntime(
-    _R: Record<string, { deps: string[], lines: Assembly }>,
+    R: Record<string, { deps: string[], lines: Assembly }>,
     def: (name: string, deps: string[], lines: Assembly) => void,
 ): void {
     def("LCD_CLEAR", [], compact ? [
@@ -1841,6 +2969,9 @@ function lcdRuntime(
         // pages, annunciators preserved, X/Y preserved,
         // U destroyed so preserve the data stack.
         "PSH U", "VEJ $FFF2", "POP U",
+        // Home both cursors: the ROM pixel column and
+        // our character count, so printing after a
+        // wrap/newline clear starts at cell zero.
         "LDA #$00", "STA RT_CURSOR+1", "STA $7875",
     ] : [
         "LD YH,#$70", "LD YL,#$00", "LD XH,#$00", "LD XL,#$4E",
@@ -1849,7 +2980,9 @@ function lcdRuntime(
         "LD YH,#$71", "LD YL,#$00", "LD XH,#$00", "LD XL,#$4E",
         "RT_LCD_CLEAR_b:", "LDA #$00", "STA (Y)+",
         "DEC X", "LDA XH", "BNZ RT_LCD_CLEAR_b", "LDA XL", "BNZ RT_LCD_CLEAR_b",
-        "LDA #$00", "STA RT_CURSOR+1",
+        // Home the character count too, so printing
+        // after a wrap/newline clear starts at cell 0.
+        "STA RT_CURSOR+1",
     ]);
     if (compact) {
         // ROM CHAR_OUT ($ED4D) with the ROM 5x7 font:
@@ -1862,17 +2995,18 @@ function lcdRuntime(
         // returns with interrupts on: preserve U, RIE
         // immediately after.
         def("EMIT", ["LCD_CLEAR"], [
-            ...popTo("RT_CH"),
-            "LDA RT_CH+1", "CPA #$0A", "BZ RT_EMIT_clear",
-            "LDA RT_CURSOR+1", "CPA #$1A", "BNC RT_EMIT_go",
-            "RT_EMIT_clear:", "SJP RT_LCD_CLEAR",
-            "LDA RT_CH+1", "CPA #$0A", "BZ RT_EMIT_done",
-            "RT_EMIT_go:",
-            "LDA RT_CH+1", "CPA #$80", "BNC RT_EMIT_out",
+            ...POP_Y, "LDA YL",
+            "CPA #$0A", "BZ RT_EMIT_newline",
+            "CPA #$80", "BNC RT_EMIT_cursor",
             "LDA #$20",
-            "RT_EMIT_out:", "STA RT_CH+1",
-            "PSH U", "LDA RT_CH+1", "SJP $ED4D", "RIE", "POP U",
-            "LDA RT_CURSOR+1", "INA", "STA RT_CURSOR+1",
+            "RT_EMIT_cursor:", "STA RT_CH+1",
+            "LDA RT_CURSOR+1", "CPA #$1A", "BNC RT_EMIT_out",
+            "SJP RT_LCD_CLEAR",
+            "RT_EMIT_out:", "LDA RT_CH+1",
+            "PSH U", "SJP $ED4D", "RIE", "POP U",
+            "ADM RT_CURSOR+1,#$01",
+            "BRA RT_EMIT_done",
+            "RT_EMIT_newline:", "SJP RT_LCD_CLEAR",
             "RT_EMIT_done:",
         ]);
     }
@@ -1967,40 +3101,87 @@ function lcdRuntime(
         "LDA RT_CURSOR+1", "INA", "STA RT_CURSOR+1",
         "RT_EMIT_done:",
     ]);
-    def("PRINT_STR", ["EMIT"], [
-        ...popTo("RT_LEN"), ...popTo("RT_PTR"),
-        "RT_PS_loop:", "LDA RT_LEN", "ORA RT_LEN+1", "BZ RT_PS_done",
-        "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
-        "LDA (Y)", "STA YL", "LDA #$00", "STA YH", ...PUSH_Y,
-        "SJP RT_EMIT",
-        "LDA RT_PTR+1", "INA", "STA RT_PTR+1", "BNZ RT_PS_a",
-        "LDA RT_PTR", "INA", "STA RT_PTR",
-        "RT_PS_a:",
-        "SEC", "LDA RT_LEN+1", "SBC #$01", "STA RT_LEN+1",
-        "LDA RT_LEN", "SBC #$00", "STA RT_LEN",
-        "JMP RT_PS_loop",
-        "RT_PS_done:",
-    ]);
+    if (compact) {
+        // Self-contained string print through the ROM
+        // CHAR_OUT: no EMIT call per character, so a
+        // program that only prints strings/numbers pays
+        // no EMIT routine at all. The text pointer lives
+        // in Y (CHAR_OUT and LCD_CLR preserve Y), length
+        // in RT_LEN. Newline clears, wrap clears, codes
+        // >= $80 become space, exactly as EMIT.
+        //
+        // PRINT_STR is only the pair-popping prologue and
+        // falls through into PRINT_CORE, defined next so
+        // the two stay adjacent in the emitted runtime.
+        // PRINT_NUM enters the core directly with the
+        // ROM conversion buffer in Y, so a program that
+        // prints only numbers pays no string prologue
+        // and builds no string pair.
+        R["PRINT_STR"] = { deps: ["PRINT_CORE"], lines: [
+            "RT_PRINT_STR:", ...popTo("RT_LEN"), ...POP_Y,
+        ] };
+        def("PRINT_CORE", ["LCD_CLEAR"], [
+            "RT_PS_loop:",
+            "LDA RT_LEN", "ORA RT_LEN+1", "BZ RT_PS_done",
+            "LDA (Y)+",
+            // Length -= 1 in memory: ADM leaves A (the
+            // character) alone and sets carry exactly
+            // when the low byte did not borrow.
+            "ADM RT_LEN+1,#$FF", "BC RT_PS_counted",
+            "ADM RT_LEN,#$FF",
+            "RT_PS_counted:",
+            "CPA #$0A", "BZ RT_PS_newline",
+            "CPA #$80", "BNC RT_PS_cursor",
+            "LDA #$20",
+            "RT_PS_cursor:", "STA RT_CH+1",
+            "LDA RT_CURSOR+1", "CPA #$1A", "BNC RT_PS_out",
+            "SJP RT_LCD_CLEAR",
+            "RT_PS_out:", "LDA RT_CH+1",
+            "PSH U", "SJP $ED4D", "RIE", "POP U",
+            "ADM RT_CURSOR+1,#$01",
+            "JMP RT_PS_loop",
+            "RT_PS_newline:", "SJP RT_LCD_CLEAR",
+            "BRA RT_PS_loop",
+            "RT_PS_done:",
+        ]);
+    } else {
+        def("PRINT_STR", ["EMIT"], [
+            ...popTo("RT_LEN"), ...popTo("RT_PTR"),
+            "RT_PS_loop:", "LDA RT_LEN", "ORA RT_LEN+1", "BZ RT_PS_done",
+            "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
+            "LDA (Y)", "STA YL", "LDA #$00", "STA YH", ...PUSH_Y,
+            "SJP RT_EMIT",
+            "LDA RT_PTR+1", "INA", "STA RT_PTR+1", "BNZ RT_PS_a",
+            "LDA RT_PTR", "INA", "STA RT_PTR",
+            "RT_PS_a:",
+            "SEC", "LDA RT_LEN+1", "SBC #$01", "STA RT_LEN+1",
+            "LDA RT_LEN", "SBC #$00", "STA RT_LEN",
+            "JMP RT_PS_loop",
+            "RT_PS_done:",
+        ]);
+    }
     if (compact) {
         // ROM CONV_UREG (VEJ $FF10, format byte $40
         // inline: unsigned ASCII) into the BASIC out
-        // buffer at $7B60, then PRINT_STR over it.
-        // No allocation, no division code of ours.
-        // CONV destroys U/X/A and AR-X scratch; Y ends
-        // past the text, so length is YL-$60.
-        def("PRINT_NUM", ["PRINT_STR"], [
-            ...popTo("RT_TMP"),
+        // buffer at $7B60, then straight into the print
+        // core with Y at the digits: no string pair is
+        // built and no PRINT_STR prologue is paid. No
+        // allocation, no division code of ours. CONV
+        // destroys U/X/A and AR-X scratch; Y ends past
+        // the text, so length is YL-$60.
+        R["PRINT_NUM"] = { deps: ["PRINT_CORE"], lines: [
+            "RT_PRINT_NUM:",
+            ...POP_Y,
             "PSH U",
-            "LDA RT_TMP", "STA UH", "LDA RT_TMP+1", "STA UL",
+            "LDA YH", "STA UH", "LDA YL", "STA UL",
             "LD YH,#$7B", "LD YL,#$60",
             "VEJ $FF10", "DB $40",
-            "LDA YL", "SEC", "SBC #$60", "STA RT_TMP+1",
+            "LDA YL", "SEC", "SBC #$60", "STA RT_LEN+1",
+            "LDA #$00", "STA RT_LEN",
             "POP U",
-            ...pushImm(0x7b60),
-            "LDA #$00", "STA YH", "LDA RT_TMP+1", "STA YL",
-            ...PUSH_Y,
-            "SJP RT_PRINT_STR",
-        ]);
+            "LD YH,#$7B", "LD YL,#$60",
+            "JMP RT_PRINT_CORE",
+        ] };
     } else {
         def("PRINT_NUM", ["NUM2STR", "PRINT_STR"], [
             "SJP RT_NUM2STR", "SJP RT_PRINT_STR",
@@ -2009,9 +3190,11 @@ function lcdRuntime(
     def("PRINT_BOOL", ["PRINT_STR"], [
         ...popTo("RT_TMP"),
         "LDA RT_TMP", "ORA RT_TMP+1", "BZ RT_PB_false",
-        ...pushLabel("RT_TRUE"), ...pushImm(4), "SJP RT_PRINT_STR", "RTN",
+        ...pushLabel("RT_TRUE"), ...pushImm(4),
+        "SJP RT_PRINT_STR", "RTN",
         "RT_PB_false:",
-        ...pushLabel("RT_FALSE"), ...pushImm(5), "SJP RT_PRINT_STR",
+        ...pushLabel("RT_FALSE"), ...pushImm(5),
+        "SJP RT_PRINT_STR",
     ]);
     def("NUM2STR", ["DIV16", "MOD16", "ALLOC"], [
         ...popTo("RT_DIVIDEND"),
@@ -2085,7 +3268,9 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     usedRuntime = new Set();
     functionStack = [];
     origin = options.origin;
+    heapLimit = options.origin + options.ramBytes;
     compact = options.compact;
+    arrayBlockCount = 0;
     romRevision = sharpRomRevision(options.romRevision);
 
     markReachable(prog);
@@ -2097,6 +3282,8 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     // Runtime after functions: usedRuntime is complete now.
     const runtime = runtimeAsm();
 
+    const prints = usedRuntime.has("EMIT")
+        || usedRuntime.has("PRINT_STR") || usedRuntime.has("PRINT_CORE");
     const lines: Assembly = [
         `; Cazzillo Sharp PC-1500 (LH5801), origin $${
             origin.toString(16).toUpperCase()}, RAM budget ${
@@ -2110,8 +3297,11 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         "LD UH,#$40", "LD UL,#$FE ; data stack top, below the origin",
         "LD YH,#SHARP_HEAP>>8", "LD YL,#SHARP_HEAP&255",
         "LDA YH", "STA RT_HEAP", "LDA YL", "STA RT_HEAP+1",
-        "LDA #$00", "STA RT_CURSOR+1",
-        ...(compact && usedRuntime.has("EMIT") ? [
+        // RT_CURSOR is zeroed by the entry LCD_CLEAR
+        // below whenever print/emit is used; programs
+        // that never print never read it.
+        ...(prints ? [] : ["LDA #$00", "STA RT_CURSOR+1"]),
+        ...(compact && prints ? [
             // ROM display state: cursor blink off, so
             // BASIC's blinking cursor cannot redraw over
             // our text after return. KATAFLAGS needs no
@@ -2119,7 +3309,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
             // and LCD_CLEAR homes CURSOR_PTR.
             "LDA #$00", "STA $787C",
         ] : []),
-        ...(usedRuntime.has("EMIT") ? ["SJP RT_LCD_CLEAR"] : []),
+        ...(prints ? ["SJP RT_LCD_CLEAR"] : []),
         ...body,
         "SIE",
         "RTN",
@@ -2128,7 +3318,10 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     ];
     for (const s of strings) {
         lines.push(`${s.label}:`,
-            "DB " + [...s.text].map(c =>
+            // Empty string: one placeholder byte, length
+            // zero means it is never read.
+            s.text.length === 0 ? "DB 0"
+            : "DB " + [...s.text].map(c =>
                 "$" + (c.charCodeAt(0) & 0xff).toString(16)
                     .toUpperCase().padStart(2, "0")).join(","));
     }
@@ -2145,10 +3338,27 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     for (const slot of extraSlots) {
         lines.push(`${slot.label}: DS ${slot.size}`);
     }
-    for (const name of RT_SCRATCH) lines.push(`${name}: DS 2`);
-    lines.push("RT_POPDEST: DS 2", "RT_LOADTMP: DS 2", "RT_DIVIDEND: DS 2", "RT_DIGCOUNT: DS 2");
-    lines.push("RT_CH: DS 2", "RT_COL: DS 2", "RT_ROW: DS 2",
-        "RT_GLYPH: DS 3", "RT_XPIX: DS 2", "RT_DIGITS: DS 6");
+    // Scratch DCE: emit only cells the emitted code
+    // actually references. Compact programs that never
+    // divide or draw their own glyphs pay no bytes for
+    // RT_DIVIDEND/RT_GLYPH/RT_DIGITS and friends.
+    const scratchCells: [string, number][] = [
+        ...RT_SCRATCH.map((name): [string, number] => [name, 2]),
+        ["RT_POPDEST", 2], ["RT_LOADTMP", 2],
+        ["RT_DIVIDEND", 2], ["RT_DIGCOUNT", 2],
+        ["RT_CH", 2], ["RT_COL", 2], ["RT_ROW", 2],
+        ["RT_GLYPH", 3], ["RT_XPIX", 2], ["RT_DIGITS", 6],
+        ["RT_WL", 8], ["RT_WR", 8], ["RT_WRES", 8],
+        ["RT_WREM", 8], ["RT_WCAST", 8], ["RT_WCNT", 2],
+        ["RT_WSIGN", 2], ["RT_WDIGITS", 20], ["RT_WTMP", 2],
+        ["RT_WWHICH", 2],
+    ];
+    const emitted = lines.join("\n");
+    for (const [name, size] of scratchCells) {
+        if (new RegExp(`\\b${name}\\b`).test(emitted)) {
+            lines.push(`${name}: DS ${size}`);
+        }
+    }
     lines.push("SHARP_HEAP:");
     lines.push("END");
     return expandBranches(lines);
@@ -2166,7 +3376,7 @@ function expandBranches(lines: Assembly): Assembly {
         BH: "BNH", BNH: "BH", BV: "BNV", BNV: "BV",
     };
     let current = lines;
-    for (let round = 0; round < 8; round++) {
+    for (let round = 0; round < 32; round++) {
         let result;
         try {
             result = assembleLh(current.join("\n"), origin,
@@ -2182,7 +3392,7 @@ function expandBranches(lines: Assembly): Assembly {
         let expanded = 0;
         current.forEach((line, i) => {
             const m = line.trim().match(
-                /^(BZ|BNZ|BC|BNC|BH|BNH|BV|BNV)\s+(\S+)$/);
+                /^(BZ|BNZ|BC|BNC|BH|BNH|BV|BNV|BRA)\s+(\S+)$/);
             const addr = addrByLine.get(i + 1);
             const target = m ? result.symbols.get(m[2]) : undefined;
             if (m === null || addr === undefined || target === undefined
@@ -2190,8 +3400,14 @@ function expandBranches(lines: Assembly): Assembly {
                 out.push(line);
                 return;
             }
-            const skip = `br_skip_${round}_${expanded++}`;
-            out.push(`${inverse[m[1]]} ${skip}`, `JMP ${m[2]}`, `${skip}:`);
+            if (m[1] === "BRA") {
+                expanded++;
+                out.push(`JMP ${m[2]}`);
+            } else {
+                const skip = `br_skip_${round}_${expanded++}`;
+                out.push(`${inverse[m[1]]} ${skip}`, `JMP ${m[2]}`,
+                    `${skip}:`);
+            }
         });
         if (expanded === 0) return current;
         current = out;

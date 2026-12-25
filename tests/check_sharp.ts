@@ -27,7 +27,7 @@ import { disassemble } from "../src/lh5801disasm.ts";
 const root = new URL("..", import.meta.url).pathname;
 const read = (path: string) => Deno.readTextFileSync(root + path);
 const files: Record<string, string> = {};
-for (const name of ["core", "std", "runtime", "sharp"]) {
+for (const name of ["core", "std", "runtime", "sharp", "decimal"]) {
     files[`/lib/${name}.cazz`] = read(`lib/${name}.cazz`);
 }
 
@@ -244,6 +244,26 @@ await runCheck("minimal prin \"A\" compact", `include "lib/std.cazz"
 prin "A"
 `, 1792, undefined, true);
 
+// One LCD line: wrap past 26 characters and newline
+// both clear the line and keep printing from home.
+for (const compact of [false, true]) {
+    const source = `include "lib/std.cazz"
+prin "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+`;
+    const built = await compileSharp(source, 10000, compact)
+        .catch(() => null);
+    if (built === null) {
+        check(`print wrap${compact ? " compact" : ""} builds`, false);
+    } else if (!canRun) {
+        console.log(`ok print wrap builds (${built.sharpBytes} bytes, run skipped)`);
+    } else {
+        const ran = runBinary(built.binary!, undefined, compact);
+        check(`print wrap${compact ? " compact" : ""}`,
+            ran.text === "0123456789",
+            `(display ${JSON.stringify(ran.text)}, ${built.sharpBytes} bytes)`);
+    }
+}
+
 // Functions, string print, array + foreach. This one is
 // past the base budget at stage 1, so it is compiled
 // for an expanded machine and declared as such.
@@ -369,6 +389,90 @@ for (const compact of [false, true]) {
         `constants ${constant.sharpBytes} vs literals ${literal.sharpBytes})`);
 }
 
+// Signed and wide types, both modes, display checked
+// against the simulator (kept inside the 26-character
+// line). Programs that use them pay for the wide
+// runtime; programs that do not pay zero (the
+// reference/minimal sizes above are the proof).
+for (const compact of [false, true]) {
+    const tag = compact ? " compact" : "";
+    await runCheck(`signed types${tag}`, `include "lib/std.cazz"
+'sb -128 !sb
+prin sb prin " " prin -32768 !sn prin " "
+prin -7 !sn / 2 prin " " prin -7 !sn % 2
+`, 10000, undefined, compact);
+    await runCheck(`signed shift/inc${tag}`, `include "lib/std.cazz"
+'sb -128 !sb
+prin -16 !sn shr 2 prin " "
+inc sb prin sb prin " " either -5 !sb < 3 [prin "Y"] [prin "N"]
+`, 10000, undefined, compact);
+    await runCheck(`long types${tag}`, `include "lib/std.cazz"
+'l 70000 !l
+prin l prin " " prin l * 3 !l
+`, 10000, undefined, compact);
+    await runCheck(`long div0/shift${tag}`, `include "lib/std.cazz"
+prin -7 !sl / 0 prin " " prin -7 !sl % 0 prin " "
+prin 1 !l shl 31
+`, 10000, undefined, compact);
+    await runCheck(`2long types${tag}`, `include "lib/std.cazz"
+'u 18446744073709551615 !2l
+prin u + 1 !2l prin " " prin u shr 63 prin " "
+prin -5 !s2l * 3 !s2l
+`, 10000, undefined, compact);
+    await runCheck(`s2long min${tag}`, `include "lib/std.cazz"
+prin -9223372036854775808 !s2l
+`, 10000, undefined, compact);
+    await runCheck(`wide array/struct${tag}`, `include "lib/std.cazz"
+struct Rec [ 'v S2Long 'n Number ]
+'r new Rec ['v -5 !s2l 'n 7]
+'arr array [10 !2l 20 !2l]
+change arr 1 70000 !2l
+prin r -> v prin " " prin arr at 1
+`, 10000, undefined, compact);
+    await runCheck(`decimal${tag}`, `include "lib/decimal.cazz"
+'a 3 !d / 2 !d
+prin a
+`, 10000, undefined, compact);
+    await runCheck(`decimal inc/div${tag}`, `include "lib/decimal.cazz"
+'a 3 !d / 2 !d
+inc a
+prin a prin " " prin 10 !d / 3 !d
+`, 10000, undefined, compact);
+}
+
+// Guards: heap exhaustion and deep recursion trap
+// visibly (ERR HEAP / ERR STACK on the LCD, then HLT)
+// instead of corrupting memory silently. Both modes.
+for (const compact of [false, true]) {
+    const heapSrc = `include "lib/std.cazz"
+'s "x"
+while true [s: s . "0123456789"]
+`;
+    const stackSrc = `include "lib/std.cazz"
+'down :['n Number either n = 0 [0] [down n - 1]]
+prin down 500
+`;
+    for (const [name, src, want] of [
+        ["heap guard", heapSrc, "ERR HEAP"],
+        ["stack guard", stackSrc, "ERR STACK"],
+    ] as const) {
+        const built = await compileSharp(src, 1792, compact)
+            .catch(() => null);
+        if (built === null) {
+            check(`${name}${compact ? " compact" : ""} builds`, false);
+        } else if (!canRun) {
+            console.log(`ok ${name} builds (${built.sharpBytes} bytes, run skipped)`);
+        } else {
+            // Trap text is drawn with the ROM font in both
+            // modes, so decode with the ROM templates.
+            const ran = runBinary(built.binary!, undefined, true);
+            check(`${name}${compact ? " compact" : ""} traps visibly`,
+                ran.text === want,
+                `(display ${JSON.stringify(ran.text)}, ${built.sharpBytes} bytes)`);
+        }
+    }
+}
+
 // Refusals are clear and named, never wrong code.
 try {
     await compileCazzillo({
@@ -401,16 +505,6 @@ try {
         String(e).includes("past the Sharp PC-1500 RAM budget"),
         String(e).slice(0, 120));
 }
-try {
-    await compileSharp(`include "lib/std.cazz"
-prin 70000 !l
-`);
-    check("Long refused", false, "compiled anyway");
-} catch (e) {
-    check("Long refused", String(e).includes("not supported on the Sharp"),
-        String(e).slice(0, 120));
-}
-
 // Assembler round-trip: disassemble every opcode encoding
 // and assemble the text back to the same bytes. Branch
 // offset zero and the VEJ even-vector short form are the

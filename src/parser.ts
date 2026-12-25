@@ -1634,7 +1634,7 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             const declareCode = type === "addr"
                 ? `'${token.txt} 0`
                 : typeToDefaultValueCode(token.txt, type!);
-            const tokens = tokenizer(declareCode, token.loc.filename, vocabulary);
+            const tokens = tokenizer(declareCode, token.loc.filename, vocabulary, token.txt.startsWith("__"));
             tokens.forEach(t => t.loc = token.loc);
             const definition = groupSequence(token.loc.filename, tokens, vocabulary,
                 token.context ? createNewContext(token.context) : undefined);
@@ -1675,7 +1675,7 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             let defaultDefinition = S.parameterDefaultCache.get(token);
             if (defaultDefinition === undefined) {
                 const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
-                const tokens = tokenizer(declareCode, token.loc.filename, vocabulary);
+                const tokens = tokenizer(declareCode, token.loc.filename, vocabulary, token.txt.startsWith("__"));
                 tokens.forEach(t => t.loc = token.loc);
                 // Group the default declaration in a child of the
                 // parameter's context: a default that names a user
@@ -2371,6 +2371,10 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
 
     let childs: AST = [];
     let startPos: number = index;
+    // Tokens consumed from ast for the children: normally
+    // one per child, more when a macro parameter is a call
+    // expression grouped into a single child (below).
+    let spliceCount: number | undefined = undefined;
     // NB. function element could already have childs ( from one-word macro substitution )
 
     const arityNeeded = arity - currentNumOfChilds;
@@ -2422,18 +2426,99 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         }
 
     } else {
-        childs = ast.slice(index + 1, index + 1 + arityNeeded);
-        if (arityNeeded > 0) {
-            const lastChild = childs.at(-1);
-            if (lastChild === undefined) {
-                logError(functionElement.loc, `cannot find childs of '${functionElement.txt}'`);
-                exit();
+        const macroDef = functionElement.type === "word"
+            ? getWordDefinition(functionElement.context, functionElement.txt)
+            : undefined;
+        // Macro parameters are grouped expressions, not
+        // single tokens: `loop i fact 5 [body]` must cut
+        // fact 5 as the limit parameter, not slice three
+        // tokens and leave the body behind (Perekk: the
+        // limit can be a factorial). Boundaries are found
+        // by arity balance first; only when some parameter
+        // is more than one token does this path group it,
+        // otherwise the original token slicing below runs
+        // unchanged (capture macros like prin rely on its
+        // last-child recursion expanding the captured call).
+        const macroSlices: AST[] = [];
+        if (macroDef?.type === "function" && macroDef.isMacro
+            && arityNeeded > 0 && currentNumOfChilds === 0) {
+            let consumed = 0;
+            const sigs = macroDef.signatures.filter(s => s.ins.length === arityNeeded);
+            for (let ordinal = 0; ordinal < arityNeeded; ordinal++) {
+                const start = index + 1 + consumed;
+                if (start >= ast.length) break;
+                // A capture ordinal (name, quoted body,
+                // expression capture) is exactly one token
+                // here: an infix after it belongs to the
+                // next parameter, never to the name
+                // (`loop i n + 2 [body]`, plus pre-grouped),
+                // and captures keep their existing grouping.
+                const types = sigs.map(s => s.ins[ordinal]);
+                const singleToken = types.length > 0 && types.every(t =>
+                    t instanceof Array && (t[0] === "word"
+                        || (t[0] === "array" && t[1] instanceof Array
+                            && t[1][0] === "word")));
+                if (singleToken) {
+                    macroSlices.push([ast[start]]);
+                    consumed += 1;
+                    continue;
+                }
+                let need = 1;
+                let pos = start;
+                while (pos < ast.length) {
+                    const t = ast[pos];
+                    const alreadyGrouped = t.childs.length > 0
+                        && !isABlock(t) && t.type !== "group"
+                        && t.type !== "literal";
+                    const io = alreadyGrouped
+                        ? { ins: 0, out: 1 }
+                        : getInsOutArity([t]);
+                    const out = (t.type === "either" || t.type === "error")
+                        ? 1 : io.out;
+                    need += io.ins - out;
+                    pos++;
+                    if (need <= 0) {
+                        const nextPos = pos < ast.length
+                            ? getTokenPosition([ast[pos]]) : "prefix";
+                        if (nextPos !== "infix" && nextPos !== "postfix") break;
+                    }
+                }
+                macroSlices.push(ast.slice(start, pos));
+                consumed += pos - start;
             }
-            const lastParameterArity = getArity(lastChild, vocabulary);
-            if (lastParameterArity > 0 && lastChild.childs.length !== lastParameterArity) {
-                const ret = groupFunctionToken(ast, index + arity, vocabulary, sequence);
-                if (ret.macroExpansion) return ret;
-                childs = ast.slice(index + 1, index + 1 + arityNeeded);
+            if (macroSlices.length === arityNeeded
+                && macroSlices.some(slice => slice.length > 1)) {
+                childs = macroSlices.map(slice => {
+                    if (slice.length === 1) return slice[0];
+                    const grouped = parseBlock(slice, vocabulary, sequence, false);
+                    if (grouped.result.length === 1) return grouped.result[0];
+                    const group: Token = {
+                        type: "group", txt: "", sourceTxt: "",
+                        loc: slice[0].loc, context: slice[0].context,
+                        childs: grouped.result, position: "prefix",
+                    } as Token;
+                    typeCheckGroup(group);
+                    return group;
+                });
+                spliceCount = consumed + 1;
+            }
+        }
+        if (spliceCount !== undefined) {
+            // children already grouped above
+        } else {
+            childs = ast.slice(index + 1, index + 1 + arityNeeded);
+            if (arityNeeded > 0) {
+                const lastChild = childs.at(-1);
+                if (lastChild === undefined) {
+                    logError(functionElement.loc, `cannot find childs of '${functionElement.txt}'`);
+                    exit();
+                }
+                const lastParameterArity = getArity(lastChild, vocabulary);
+                if (lastParameterArity > 0 && lastChild.childs.length !== lastParameterArity) {
+                    const ret = groupFunctionToken(ast, index + arity, vocabulary, sequence);
+                    if (ret.macroExpansion) return ret;
+                    childs = ast.slice(index + 1, index + 1 + arityNeeded);
+                }
             }
         }
 
@@ -2478,7 +2563,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                 stamp(t.childs ?? []);
             });
             stamp(tokens);
-            ast.splice(startPos, childs.length + 1, ...tokens);
+            ast.splice(startPos, spliceCount ?? childs.length + 1, ...tokens);
             return { macroExpansion: true, result: ast };
         }
     }
@@ -2512,7 +2597,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             const tokensExpanded = signature.asmMacro
                 ? [expandAsmMacro(vocabulary, functionElement, signature)]
                 : doMacro(vocabulary, sequence, functionElement);
-            ast.splice(startPos, childs.length + 1, ...tokensExpanded);
+            ast.splice(startPos, spliceCount ?? childs.length + 1, ...tokensExpanded);
             return {
                 macroExpansion: true,
                 result: ast
@@ -2520,7 +2605,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         }
     }
 
-    ast.splice(startPos, childs.length + 1, functionElement);
+    ast.splice(startPos, spliceCount ?? childs.length + 1, functionElement);
     if (functionElement.type !== "word_block") {
         functionElement.childs.forEach(token => {
             if (token.ins === undefined) token.ins = vocabulary[token.type]?.ins(token);
@@ -4079,7 +4164,17 @@ function setWordDefinition(token: Token) {
         // }
         const varDef = getWordDefinition(token.context, token.txt);
         if (varDef !== undefined) {
-            if (varDef.type === "function" || varDef.token.context === token.context) {
+            // A value in a local context shadows an outer
+            // function of the same name (a loop binder named
+            // like a known function: position decides, the
+            // block shadows locally, Perekk 2026-12-25).
+            // Redefining in the same context stays an error.
+            const varDefContext = varDef.type === "value"
+                ? varDef.token.context
+                : varDef.type === "function"
+                    ? varDef.signatures[0]?.token.context
+                    : undefined;
+            if (varDefContext === token.context) {
                 const structName = enclosingStructName(token);
                 if (structName !== undefined && varDef.type === "value" && varDef.token.context === token.context) {
                     logError(token.loc, `duplicate field '${token.txt}' in struct '${structName}'`);
@@ -4358,10 +4453,91 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
     let lastPointer = 0;
     let startingNewSequence = true;
     const currentDefinitions: AST = [];
+
+    // Macro-call coercion context (2026-12-25, Perekk): a
+    // stack of parameter slots still to fill in this
+    // sequence. A macro token pushes one slot per ordinal,
+    // carrying the parameter types of every signature of
+    // that arity; any other prefix token pushes generic
+    // slots. The slot on top is consulted when a parameter
+    // STARTS, after the previous one has grouped normally:
+    // the third parameter is the third grouped parameter,
+    // not the third token (`loop i n + 2 [body]`). At an
+    // ordinal where every signature says Word any, a plain
+    // word is always a name (lit-word), even if already a
+    // function or variable: position decides, and the
+    // quoted form stays valid unchanged. At an ordinal
+    // where every signature says array Word any, a literal
+    // block becomes a quoted block, its body raw words.
+    // Infix/postfix tokens continue the last filled slot:
+    // the right operand of `n + 2` still belongs to the
+    // parameter `n` started.
+    type MacroSlot = { macro: string, ordinal: number, types: ValueType[] } | undefined;
+    let slots: MacroSlot[] = [];
+    let lastFilledSlot: MacroSlot = undefined;
+    const isWordAnyType = (t: ValueType) =>
+        t instanceof Array && t[0] === "word" && t[1] === "any";
+    const isArrayWordAnyType = (t: ValueType) =>
+        t instanceof Array && t[0] === "array" && t[1] instanceof Array
+        && t[1][0] === "word" && t[1][1] === "any";
+    const isCaptureType = (t: ValueType) =>
+        t instanceof Array && (t[0] === "word"
+            || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word"));
+
     for (let j = 0; j < sequence.length; j++) {
         let token = sequence[j];
 
-        if (token.type === "word") {
+        const tokenPosition0 = getTokenPosition([token]);
+        const fillsSlot = tokenPosition0 === "prefix";
+        const slot: MacroSlot = fillsSlot ? slots.at(-1) : lastFilledSlot;
+        let coerced = false;
+        if (fillsSlot && slot !== undefined) {
+            if (slot.types.every(isWordAnyType)) {
+                if (token.type === "word") {
+                    // Plain word at a Word ordinal: a name,
+                    // identical to the quoted form.
+                    token.type = "literal";
+                    token.sourceTxt = `'${token.txt}'`;
+                    token.out = ["word", "any"];
+                    token.ins = [];
+                    token.expectedArity = 0;
+                    token.expectedArityOut = 1;
+                    token.childs = [];
+                    coerced = true;
+                } else if (token.type === "literal"
+                    && token.sourceTxt.startsWith("'")) {
+                    // Quoted form: unchanged (compatibility).
+                } else if (token.type === "literal" || isABlock(token)) {
+                    logError(token.loc,
+                        `macro '${slot.macro}' parameter ${slot.ordinal + 1} expects a word name, but got '${token.sourceTxt}'`);
+                    exit();
+                }
+            } else if (slot.types.some(isWordAnyType)
+                && slot.types.some(t => !isCaptureType(t))
+                && token.type === "word"
+                && getWordDefinition(token.context, token.txt) === undefined) {
+                // Overloads disagree on this ordinal and the
+                // word is unknown: coercing would silently
+                // pick the Word signature. Refuse clearly;
+                // the quoted form chooses explicitly.
+                logError(token.loc,
+                    `macro '${slot.macro}' parameter ${slot.ordinal + 1} is ambiguous for the unknown word '${token.txt}': its signatures disagree (${slot.types.map(t => humanReadableType(t)).join(" / ")}); quote it ('${token.txt}') to choose the word form`);
+                exit();
+            }
+            if (!coerced && slot.types.every(isArrayWordAnyType)
+                && token.type === "block") {
+                // Literal block at an array Word ordinal: a
+                // quoted block, body raw, regrouped only
+                // when the expansion is parsed as code.
+                token.type = "word_block";
+                if (!token.sourceTxt.startsWith("'")) {
+                    token.sourceTxt = "'" + token.sourceTxt;
+                }
+                coerced = true;
+            }
+        }
+
+        if (!coerced && token.type === "word") {
             const wordDef = getWordDefinition(token.context, token.txt);
 
             // preprocess macro with no params
@@ -4426,6 +4602,40 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         // error returns never: it counts as a value only where
         // a value is expected, as a statement it produces none.
         if (token.type === "error") out = (childLeft > 0 ? 1 : 0);
+
+        // Advance the parameter-slot stack (see above): this
+        // token fills the top slot, then pushes its own
+        // parameter slots, macro ordinals when it is a macro.
+        if (fillsSlot) {
+            if (slots.length > 0) slots.pop();
+            lastFilledSlot = slot;
+        }
+        if (ins > 0 && token.position !== "postfix") {
+            const firstOrdinal = token.position === "infix" ? 1 : 0;
+            const remaining = ins - firstOrdinal;
+            if (remaining > 0) {
+                const macroDef = token.type === "word"
+                    ? getWordDefinition(token.context, token.txt)
+                    : undefined;
+                if (macroDef?.type === "function" && macroDef.isMacro) {
+                    const sigs = macroDef.signatures.filter(s => s.ins.length === ins);
+                    for (let ordinal = ins - 1; ordinal >= firstOrdinal; ordinal--) {
+                        slots.push({
+                            macro: token.txt,
+                            ordinal,
+                            types: sigs.map(s => s.ins[ordinal]),
+                        });
+                    }
+                } else {
+                    for (let k = 0; k < remaining; k++) slots.push(undefined);
+                    if (token.position === "infix") {
+                        // Right operand continues the parameter
+                        // the left operand started.
+                        slots[slots.length - 1] = lastFilledSlot;
+                    }
+                }
+            }
+        }
 
         if (childLeft > 0 && out === 0) {
             logError(token.loc, `expected a value but '${token.txt}' returns 'void'`);
@@ -4509,6 +4719,8 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
 
             if (endOfBlock) {
                 childLeft = 0;
+                slots = [];
+                lastFilledSlot = undefined;
                 //console.log("----------");
                 let toParse = sequence.slice(lastPointer, j + 1);
                 const numberToParse = toParse.length;

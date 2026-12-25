@@ -690,7 +690,26 @@ access); with `--compact` the whole program, libraries included,
 optimises for space and calls ROM routines whose contracts are
 verified per revision in `src/sharprom.ts` — ROM font and clear,
 numeric conversion, keyboard wait/scan and beeper in
-`lib/sharp.cazz` — paying speed where the trade is real. No system
+`lib/sharp.cazz` — paying speed where the trade is real. Compact
+also specialises the common shapes (countdown foreach state with
+unused-binder DCE, single small array block stored through X, bump
+allocation, scratch DCE, in-place binary/unary/comparison ops and
+direct numeric printing into the print core): measured by
+`tests/check_sharp.ts`, example 190 is 1718 bytes normally and
+645 compact, a minimal `prin "A"` is 237 compact, and the
+function/string/array/foreach reference program is 571 compact.
+Heap allocation is guarded against the RAM budget and recursive
+calls against stack overflow; either trap stops with a visible
+`ERR HEAP` / `ERR STACK` on the LCD instead of corrupting memory
+(the guard cost is in the measures above; programs that neither
+allocate nor recurse pay nothing). The full scalar family works
+with the same semantics as the other targets — `Long`, `SByte`,
+`SNumber`, `SLong`, `2Long`, `S2Long`, and `Decimal` through
+`lib/decimal.cazz` — paid only when used: a signed-types proof
+program is 720 bytes compact and a `Long` one 752, while a
+`Decimal` proof program is 5617 bytes compact and so needs
+expanded RAM (`--sharp-ram`) today, not the base machine.
+No system
 ROM is distributed: the Studio emulator asks for the dump of your
 own machine and keeps it in your browser's IndexedDB.
 

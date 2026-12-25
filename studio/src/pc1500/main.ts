@@ -47,6 +47,8 @@ let hasRom = false;
 let programRunning = false;
 let last = performance.now();
 let frameCount = 0;
+let lastAnnText = "\0";
+let lastBpSig = "\0";
 
 function draw(): void {
   const px = machine.powered ? machine.lcdPixels() : new Uint8Array(8 * 156);
@@ -61,14 +63,21 @@ function draw(): void {
     }
   }
   const ann = machine.annunciators();
-  $("annunciators").textContent = machine.powered
+  const annText = machine.powered
     ? Object.entries(ann).filter(([, v]) => v).map(([k]) => k).join("  ")
     : "OFF";
+  if (annText !== lastAnnText) {
+    lastAnnText = annText;
+    $("annunciators").textContent = annText;
+  }
 }
 
 function refreshDebug(): void {
   $("regs").textContent = dbg.registers();
   $("trace").textContent = dbg.traceText(30) || "—";
+  const bpSig = [...dbg.breakpoints].sort((a, b) => a - b).join(",");
+  if (bpSig === lastBpSig) return;
+  lastBpSig = bpSig;
   const list = $("bplist");
   list.textContent = "";
   for (const addr of [...dbg.breakpoints].sort((a, b) => a - b)) {
@@ -120,6 +129,7 @@ function frame(now: number): void {
   }
   last = now;
   requestAnimationFrame(frame);
+}
 
 // Studio Run: inject the compiled binary at its origin and
 // run it. The entry RTNs to a HLT sentinel at $4000 (below
@@ -164,7 +174,6 @@ parent.postMessage(
   machine,
   get hasRom() { return hasRom; },
 };
-}
 requestAnimationFrame(frame);
 
 async function startWithRom(

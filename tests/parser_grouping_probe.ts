@@ -1,0 +1,533 @@
+// Parser grouping probe / macro-call coercion regression
+// suite (study 2026-12-25 Kira+Luca, implemented Marco).
+//
+// Purpose: see how grouping actually happens before
+// implementing macro-call coercion (plain word -> lit-word,
+// literal block -> quoted block, only at Word / array Word
+// ordinals of a known macro signature). Nothing is compiled:
+// each case is tokenized and parsed, and the grouped AST is
+// printed next to the AST the coercion should produce and
+// the decision the grouping routine would have to make.
+//
+// Run: deno run --allow-all tests/parser_grouping_probe.ts
+// Exit code is non-zero if a case stops behaving as desired
+// after coercion (`expect`/`desired`), or if an unquoted
+// shape stops grouping to the identical AST as its quoted
+// form. `today` fields record pre-coercion behaviour.
+//
+// Findings (2026-12-25, Kira):
+// - Grouping lives in groupByExpectedArityOutZero (statement
+//   boundaries by arity counting) + parseBlock (priority
+//   passes) + groupFunctionToken (a prefix word slices the
+//   next `arity` tokens as children; only the last child is
+//   recursively grouped). A macro expands inside
+//   groupFunctionToken once its children are sliced.
+// - So coercion cannot be a token pre-pass: `loop i n + 2
+//   [body]` needs n + 2 grouped by the same recursive routine
+//   before the block ordinal is reached. The context (macro
+//   definition + ordinal) must be carried by the grouping
+//   routine and consulted when each parameter STARTS, after
+//   the previous one closed.
+// - Surprise: array Word capture of a single word already
+//   works unquoted (`prin 1 + twice n` parses today); what
+//   fails is the plain-word binder and the literal block.
+// - Decisions settled by Perekk in voice: position decides
+//   (a plain word at a Word ordinal is always a name, even
+//   a known function, shadowing locally); overloads
+//   disagreeing on an ordinal refuse an unknown word with
+//   a clear ambiguity error instead of silently picking
+//   the Word signature.
+
+import "../cazz.ts"; // wires parser/vocabulary callbacks
+import { S, resetCompilerState } from "../src/ast.ts";
+import type { Token } from "../src/ast.ts";
+import { createVocabulary } from "../src/vocabulary.ts";
+import { parse, tokenizeProgram } from "../src/parser.ts";
+
+// Compact s-expression of the grouped AST. Only the last
+// top-level statement is shown: the prelude definitions are
+// the same for every case and would drown the grouping.
+function sexpr(t: Token): string {
+    const kids = (t.childs ?? []).map(sexpr).join(" ");
+    const head = t.type === "literal" ? t.sourceTxt : `${t.type}:${t.txt}`;
+    return kids ? `(${head} ${kids})` : head;
+}
+
+function probe(source: string): { ok: boolean; ast: string } {
+    resetCompilerState();
+    S.hostDiagnostics = [];
+    S.compilerLogLevel = "quiet";
+    S.vocabulary = createVocabulary();
+    const filename = "probe.cazz";
+    try {
+        const program = tokenizeProgram(source, filename, S.vocabulary, "sim");
+        const ast = parse(S.vocabulary, program, filename);
+        const last = ast.childs.at(-1);
+        return { ok: true, ast: last ? sexpr(last) : "(empty)" };
+    } catch (e) {
+        const diags = (S.hostDiagnostics ?? []).map(d => d.message).join("; ");
+        return { ok: false, ast: `ERROR: ${diags || (e as Error).message}` };
+    } finally {
+        S.hostDiagnostics = null;
+    }
+}
+
+// Prelude: loop with the same two signatures as lib/std.cazz
+// (Word Number and Number for the limit), a known function
+// returning array Word, a known zero-arity function, an
+// overloaded macro whose signatures disagree on ordinal 1,
+// and a macro usable inside an expression.
+const PRELUDE = `
+include "lib/std.cazz"
+'body_of '[prin 1]
+'seven :[ 7 ]
+'pick :['w Word any '[prin 1]]
+'pick :['w Number '[prin 2]]
+'twice :['e array Word Number '[ {e} + {e} ]]
+'n 10
+'nums array [10 20 30]
+`;
+
+type Case = {
+    name: string;
+    source: string;
+    expect: "ok" | "error";
+    desired: string;
+    decision: string;
+};
+
+const CASES: Case[] = [
+    {
+        name: "loop, current quoted form",
+        source: `loop 'i' 10 '[prin i]`,
+        expect: "ok",
+        desired: "identical AST (coercion is a no-op on quoted forms)",
+        decision: "none: lit-word and word_block already arrive typed",
+    },
+    {
+        name: "loop, desired unquoted form",
+        source: `loop i 10 [prin i]`,
+        expect: "ok",
+        desired: "identical AST to the quoted form above",
+        decision: "ordinal 0 is Word -> plain word i becomes lit-word; " +
+            "ordinal 2 is array Word and next grouped token is a literal " +
+            "block -> quoted, body NOT grouped as code",
+    },
+    {
+        name: "loop, expression limit n + 2 before the block",
+        source: `loop i n + 2 [prin i]`,
+        expect: "ok",
+        desired: "(while (set i 0) (< i (+ n 2)) (block (prin i) (inc i)))",
+        decision: "the block is the third GROUPED parameter, not the " +
+            "third token: n + 2 must group normally (infix priority) " +
+            "before the routine may decide on the block; needs macro " +
+            "context + ordinal carried through grouping of ordinal 1",
+    },
+    {
+        name: "nested macros",
+        source: `loop i 10 [loop j 3 [prin j]]`,
+        expect: "ok",
+        desired: "outer body quoted raw; inner loop coerced when the " +
+            "outer expansion is regrouped",
+        decision: "coercion inside a quoted body must NOT fire during " +
+            "the outer grouping (body is raw words); it fires later, " +
+            "when the expansion is parsed as code",
+    },
+    {
+        name: "overload, signatures disagree on ordinal 0",
+        source: `pick x`,
+        expect: "error",
+        desired: "refused with a clear ambiguity error; quoted form chooses explicitly",
+        decision: "pick has Word and Number overloads: coercing x to " +
+            "lit-word would silently choose the Word overload; the " +
+            "routine must know ALL signatures, not just one",
+    },
+    {
+        name: "array Word ordinal, function returning array Word",
+        source: `loop 'i' 10 body_of`,
+        expect: "ok",
+        desired: "identical AST (no coercion: not a literal block)",
+        decision: "ordinal 2 is array Word but next token is a word, " +
+            "not '[': leave untouched, body_of is called",
+    },
+    {
+        name: "Word ordinal, known function name",
+        source: `loop seven 10 '[prin 1]`,
+        expect: "ok",
+        desired: "seven is the binder name: position decides, even " +
+            "though seven is a known function (Perekk, 2026-12-25)",
+        decision: "ordinal 0 is Word in every signature: a plain " +
+            "word is always a name, shadowing locally",
+    },
+    {
+        name: "infix priority crossing the parameter boundary",
+        source: `prin 1 + twice n`,
+        expect: "ok",
+        desired: "(prin (+ 1 (+ n n))) with n captured as Word Number",
+        decision: "twice sits inside an infix expression; its Word " +
+            "parameter is the following grouped operand, and the " +
+            "macro context must survive priority grouping of '+'",
+    },
+    {
+        name: "foreach binders (core construct, for comparison)",
+        source: `foreach nums 'i' 'v' [prin v]`,
+        expect: "ok",
+        desired: "unchanged by macro coercion (foreach is core, " +
+            "binders already lit-words by position)",
+        decision: "shows the target feel: binders named explicitly, " +
+            "body a plain block; macro DSLs should read the same",
+    },
+    {
+        name: "macro inside expression, quoted capture today",
+        source: `prin twice '[n]`,
+        expect: "ok",
+        desired: "identical AST to the unquoted form above",
+        decision: "Word Number capture: quoted word is an expression " +
+            "fragment, not a binder; coercion must not change " +
+            "capture semantics",
+    },
+    {
+        name: "block containing a macro call, quoted today",
+        source: `loop 'i' 10 '[prin twice '[n]]`,
+        expect: "ok",
+        desired: "identical AST; inner twice expands at regrouping",
+        decision: "raw body words keep their quotes; coercion of " +
+            "the inner call happens only if written unquoted in " +
+            "the expansion",
+    },
+    {
+        name: "expected error: missing block",
+        source: `loop i 10`,
+        expect: "error",
+        desired: "clear arity error naming loop and ordinal 2",
+        decision: "coercion must not invent a block; error quality " +
+            "is part of the design",
+    },
+    {
+        name: "expected error: unbalanced block",
+        source: `loop i 10 [prin i`,
+        expect: "error",
+        desired: "tokenizer error, unchanged",
+        decision: "balancing is the tokenizer's job; coercion only " +
+            "relabels a block token that already exists",
+    },
+];
+
+let failures = 0;
+for (const c of CASES) {
+    const r = probe(PRELUDE + c.source + "\n");
+    const pass = (r.ok && c.expect === "ok") || (!r.ok && c.expect === "error");
+    if (!pass) failures++;
+    console.log(`\n=== ${c.name} [${pass ? "as recorded" : "CHANGED"}]`);
+    console.log(`source : ${c.source}`);
+    console.log(`today  : ${r.ast}`);
+    console.log(`desired: ${c.desired}`);
+    console.log(`decide : ${c.decision}`);
+}
+console.log(`\n${CASES.length - failures}/${CASES.length} cases behave as recorded`);
+
+// ---------------------------------------------------------------------
+// Combinatorial map (2026-12-25, Luca, commissioned by Perekk in voice).
+//
+// About a hundred macro-call cases generated from tables, extending
+// Kira's thirteen above. Still study only: coercion is NOT implemented;
+// each case records today's behaviour (`today`, asserted by running)
+// and the outcome the coercion should produce (`desired`), under the
+// rules Perekk settled in voice:
+//   - at a Word ordinal a plain word is ALWAYS a name (lit-word),
+//     even if already a function or variable: position decides, the
+//     macro's block shadows locally;
+//   - the quoted form stays valid and unchanged (compatibility);
+//   - '[' at an array Word ordinal becomes a quoted block;
+//   - everything else groups normally through the recursive routine
+//     (the third parameter is the third GROUPED parameter, not the
+//     third token: `loop i n + 2 [body]`).
+// Cases where the positional rule creates true ambiguity or an
+// incomprehensible error carry a `flag`: decisions for Perekk, not
+// silently resolved here.
+//
+// Run with --verbose to also print today's AST/error per case.
+//
+// Findings (2026-12-25, Luca): the bare literal block ALREADY works
+// today in most positions (onlyb [prin 1], wb 'i' [prin 1], condb
+// captures, loop with a KNOWN binder word). The real blocker is the
+// unknown plain word at a Word ordinal (`loop i 10 [prin i]`:
+// unknown word 'i'). A known function/variable name there already
+// parses. So coercion's hard core is narrower than feared: make an
+// unknown plain word at a Word ordinal a name, without breaking the
+// grouping boundaries the cases below pin down.
+
+const PRELUDE2 = PRELUDE + `
+'fact :[ 'n Number either n = 0 [1] [n * [fact n - 1]] ]
+'name_of :[ 'pippo' ]
+'words_of '[prin 9]
+'onlyw :['w Word any '[prin 1]]
+'onlyb :['b array Word any '[{b}]]
+'wb :['w Word any 'b array Word any '[prin 1 {b}]]
+'bw :['b array Word any 'w Word any '[{b} prin 2]]
+'wnb :['w Word any 'n Number 'b array Word any '[prin {n} {b}]]
+'nwb :['n Number 'w Word any 'b array Word any '[prin {n} {b}]]
+'nbw :['n Number 'b array Word any 'w Word any '[prin {n} {b}]]
+'bnw :['b array Word any 'n Number 'w Word any '[prin {n} {b}]]
+'wbn :['w Word any 'b array Word any 'n Number '[prin {n} {b}]]
+'wwb :['a Word any 'c Word any 'b array Word any '[prin 1 {b}]]
+'wbb :['w Word any 'b array Word any 'd array Word any '[{b} {d}]]
+'condb :['c array Word Bool 'b array Word any '[if {c} [{b}]]]
+'agree :['w Word any 'n Number '[prin {n}]]
+'agree :['w Word any 's String '[prin {s}]]
+'gen :['w Word any '[onlyw {w}]]
+`;
+
+type Combo = {
+    cat: string;
+    source: string;
+    today: "ok" | "error";
+    desired: "ok" | "error";
+    note: string;
+    flag?: string;
+};
+
+const COMBO: Combo[] = [];
+function add(cat: string, source: string, today: Combo["today"],
+    desired: Combo["desired"], note: string, flag?: string) {
+    COMBO.push({ cat, source, today, desired, note, flag });
+}
+
+// A. Forced parameters in every position: each signature shape in
+// quoted form (today ok, must stay ok) and unquoted form (today
+// error, desired ok with identical AST).
+const SHAPES: [string, string, string][] = [
+    // [macro, quoted call, unquoted call]
+    ["onlyw (word only)", `onlyw 'i'`, `onlyw i`],
+    ["onlyb (block only)", `onlyb '[prin 1]`, `onlyb [prin 1]`],
+    ["wb (word, block)", `wb 'i' '[prin 1]`, `wb i [prin 1]`],
+    ["bw (block, word last)", `bw '[prin 1] 'i'`, `bw [prin 1] i`],
+    ["wnb (word, expr, block)", `wnb 'i' 10 '[prin 1]`, `wnb i 10 [prin 1]`],
+    ["nwb (expr, word, block)", `nwb 10 'i' '[prin 1]`, `nwb 10 i [prin 1]`],
+    ["nbw (expr, block, word last)", `nbw 10 '[prin 1] 'i'`, `nbw 10 [prin 1] i`],
+    ["bnw (block, expr, word last)", `bnw '[prin 1] 10 'i'`, `bnw [prin 1] 10 i`],
+    ["wbn (word, block, expr)", `wbn 'i' '[prin 1] 10`, `wbn i [prin 1] 10`],
+    ["wwb (two words, block)", `wwb 'i' 'j' '[prin 1]`, `wwb i j [prin 1]`],
+    ["wbb (word, two blocks)", `wbb 'i' '[prin 1] '[prin 2]`, `wbb i [prin 1] [prin 2]`],
+    ["loop (word, expr, block)", `loop 'i' 10 '[prin i]`, `loop i 10 [prin i]`],
+];
+for (const [shape, quoted, unquoted] of SHAPES) {
+    add("A positions", quoted, "ok", "ok",
+        `${shape}: quoted form, coercion is a no-op (compatibility)`);
+    add("A positions", unquoted, shape.startsWith("onlyb") ? "ok" : "error", "ok",
+        `${shape}: unquoted form must give the identical AST`);
+}
+// Mixed: one forced parameter quoted, the other not.
+add("A positions", `wb 'i' [prin 1]`, "ok", "ok", "word quoted, block bare: ALREADY works today");
+add("A positions", `wb i '[prin 1]`, "error", "ok", "word bare, block quoted");
+add("A positions", `loop 'i' 10 [prin i]`, "error", "ok", "loop: binder quoted, body bare");
+add("A positions", `loop i 10 '[prin i]`, "error", "ok", "loop: binder bare, body quoted");
+
+// B. Expressions in the non-forced ordinals: the block ordinal is
+// reached only after the expression has grouped normally.
+const LIMITS = [
+    "10", "n", "n + 2", "n * 2 + 1", "fact 5", "fact n", "seven",
+    "seven + 1", "fact n + 1", "n + fact 3",
+];
+for (const limit of LIMITS) {
+    add("B expressions", `loop i ${limit} [prin i]`, "error", "ok",
+        `limit expression '${limit}' groups before the block ordinal`);
+}
+const CONDS = ["n > 5", "n > 5 and n < 20", "n = 10 or n = 20", "[n = 0] !"];
+for (const cond of CONDS) {
+    add("B expressions", `condb ${cond} [prin 1]`, cond.endsWith("!") ? "error" : "ok", "ok",
+        `Bool capture '${cond}' groups before the block ordinal`,
+        cond.includes("and") || cond.includes("or")
+            ? "infix and/or at priority 60/50: where does the capture " +
+              "end and the block begin if the body starts with a word " +
+              "that could continue the expression?"
+            : undefined);
+}
+add("B expressions", `wbn i [prin 1] n + 2`, "error", "ok",
+    "expression AFTER the block: block closes, then n + 2 groups",
+    "trailing expression: nothing after it marks the macro call's " +
+    "end; a following statement starting with an operator-like " +
+    "word could be swallowed");
+add("B expressions", `nbw n + 2 [prin 1] i`, "error", "ok",
+    "expression, block, trailing bare word");
+add("B expressions", `bnw [prin 1] fact 5 i`, "error", "ok",
+    "block, call expression, trailing bare word");
+
+// C. What the plain word at a Word ordinal already is. Positional
+// rule: always a name, whatever it resolves to today.
+add("C word kinds", `loop i 10 [prin i]`, "error", "ok", "fresh name");
+add("C word kinds", `loop n 10 [prin n]`, "ok", "ok",
+    "n existing variable: ALREADY parses today (known word + bare block); binder shadows inside");
+add("C word kinds", `loop seven 10 [prin seven]`, "error", "ok",
+    "seven is a known zero-arity function: binder shadows it",
+    "reading 'loop seven 10' a developer may expect seven() as " +
+    "something; positional rule makes it the index name");
+add("C word kinds", `loop fact 10 [prin fact]`, "error", "ok",
+    "fact is a known function WITH parameters: still just a name, " +
+    "its arity must not consume the following tokens",
+    "grouping must not slice fact's parameter: the ordinal is " +
+    "Word, so exactly one token is taken");
+add("C word kinds", `loop i 10 [prin i] loop i 3 [prin i]`, "error", "ok",
+    "binder reused by a second loop: first block closed, name free");
+add("C word kinds", `loop i 10 [loop i 3 [prin i]]`, "error", "ok",
+    "nested loops, same binder: inner shadows outer inside its block");
+add("C word kinds", `loop name_of 10 [prin name_of]`, "error", "ok",
+    "name_of returns a Word: positional rule makes it the binder " +
+    "name itself, the function is never called",
+    "dynamic binder name is impossible unquoted; is there an " +
+    "explicit form left, or is that a feature we drop?");
+add("C word kinds", `onlyw fact`, "error", "ok",
+    "word-only macro, known function name as the name");
+add("C word kinds", `onlyw 'fact'`, "ok", "ok",
+    "quoted known-function name: unchanged, already a lit-word");
+add("C word kinds", `'i 99 loop i 10 [prin i] prin i`, "ok", "ok",
+    "binder shadows outer i inside, outer i visible again after");
+
+// D. What sits at an array Word ordinal.
+add("D block kinds", `onlyb [prin 1]`, "ok", "ok", "literal block: ALREADY works today");
+add("D block kinds", `onlyb '[prin 1]`, "ok", "ok", "quoted block, unchanged");
+add("D block kinds", `onlyb []`, "ok", "ok", "empty literal block: already works");
+add("D block kinds", `loop i 10 body_of`, "error", "ok",
+    "function returning array Word: not '[', left untouched, called");
+add("D block kinds", `loop i 10 words_of`, "error", "ok",
+    "variable holding array Word: left untouched");
+add("D block kinds", `onlyb [loop j 3 [prin j]]`, "error", "ok",
+    "literal block containing an unquoted macro call: coerced when " +
+    "the expansion regroups, not during outer grouping");
+add("D block kinds", `onlyb '[loop j 3 [prin j]]`, "error", "ok",
+    "quoted block containing unquoted macro: inner coercion at " +
+    "regrouping only");
+add("D block kinds", `onlyb [prin "hi"]`, "ok", "ok",
+    "string inside literal block stays raw words");
+add("D block kinds", `onlyb [[prin 1]]`, "ok", "ok",
+    "nested literal blocks: balancing counts brackets");
+add("D block kinds", `wb i body_of`, "error", "ok",
+    "bare word + array-Word function at block ordinal");
+
+// E. Nesting and expression contexts.
+add("E nesting", `loop i 10 [loop j 3 [prin j]]`, "error", "ok",
+    "nested loops unquoted");
+add("E nesting", `loop i 10 [wb j [prin j]]`, "error", "error",
+    "wb does not bind its word: j stays unknown inside, correctly");
+add("E nesting", `prin twice n`, "ok", "ok",
+    "macro in expression, single-word capture already works today");
+add("E nesting", `prin 1 + twice n`, "ok", "ok",
+    "macro inside infix expression");
+add("E nesting", `prin twice n + 1`, "ok", "ok",
+    "capture then infix: where does twice's parameter end?",
+    "already parses today; coercion must not move this boundary");
+add("E nesting", `gen i`, "error", "ok",
+    "macro generating a macro call with the captured name");
+add("E nesting", `gen 'i'`, "error", "ok", "macro generating macro call: coercion of the generated call fixes it");
+add("E nesting", `[loop i 10 [prin i]]`, "error", "ok",
+    "macro call inside a plain code block");
+add("E nesting", `loop i fact 3 [prin i]`, "error", "ok",
+    "call expression as limit, then block");
+add("E nesting", `wb i [loop j 2 [prin j]]`, "error", "ok",
+    "macro body is a macro call");
+
+// F. Overloads.
+add("F overloads", `pick x`, "error", "error",
+    "pick: Word vs Number overloads disagree on ordinal 0",
+    "coercing x would silently pick the Word overload; refuse " +
+    "with a clear message, or prefer Word? DECISION");
+add("F overloads", `pick 'x'`, "ok", "ok",
+    "quoted: Word overload chosen explicitly, unchanged");
+add("F overloads", `pick 5`, "ok", "ok",
+    "number: Number overload, coercion never fires");
+add("F overloads", `agree i 10`, "error", "ok",
+    "agree: both overloads Word at ordinal 0, coercion safe");
+add("F overloads", `agree i "x"`, "error", "error",
+    "agree, String overload: splice of a string capture loses its quotes (pre-existing, macro template must requote as def does), declared out of scope");
+add("F overloads", `agree 'i' 10`, "ok", "ok",
+    "agree quoted: unchanged");
+add("F overloads", `loop i n [prin i]`, "error", "ok",
+    "loop overloads: Word Number capture vs Number limit; n is " +
+    "the capture form today");
+add("F overloads", `loop i 10 [prin i]`, "error", "ok",
+    "loop overloads: numeric limit picks Number signature");
+
+// G. Errors: must stay errors, with a message a developer understands.
+add("G errors", `loop i 10`, "error", "error", "missing block: arity error");
+add("G errors", `onlyw`, "error", "error", "missing word");
+add("G errors", `onlyb`, "error", "error", "missing block");
+add("G errors", `loop i 10 [prin i`, "error", "error",
+    "unbalanced block: tokenizer error, unchanged");
+add("G errors", `loop i "dieci" [prin i]`, "error", "error",
+    "string where Number limit belongs: type error downstream");
+add("G errors", `loop i [prin 1] [prin i]`, "error", "error",
+    "block where limit belongs",
+    "two blocks in a row: message must say ordinal 1 wants a " +
+    "Number, not just fail grouping");
+add("G errors", `wb i 10`, "error", "error",
+    "number where block belongs: not '[', not array Word");
+add("G errors", `onlyw 10`, "ok", "error",
+    "number at Word ordinal: accepted TODAY as a word token",
+    "onlyw 10 parses today: keep (Word is any token) or refuse " +
+    "under coercion? DECISION");
+add("G errors", `onlyw [prin 1]`, "error", "error",
+    "block at Word ordinal");
+add("G errors", `loop i 10 [prin i] 99`, "error", "ok",
+    "extra token after macro call is a new statement, not an error",
+    "arity is fixed, so 99 starts a statement; a developer who " +
+    "meant a 4th parameter gets no warning");
+add("G errors", `condb n > 5`, "error", "error", "missing block after capture");
+add("G errors", `nosuchmacro i [prin 1]`, "error", "error",
+    "unknown word: coercion needs a known macro signature");
+
+add("A positions", `wwb i 'j' [prin 1]`, "error", "ok",
+    "two words, one bare one quoted, block bare");
+add("B expressions", `loop i [n + 2] [prin i]`, "error", "error",
+    "bracketed expression as limit, then body block",
+    "two blocks in a row, first is an expression, second the " +
+    "body: grouping must tell them apart by ordinal");
+add("C word kinds", `onlyw seven`, "ok", "ok",
+    "word-only macro, known function name: ALREADY accepted today");
+add("D block kinds", `onlyb body_of`, "ok", "ok",
+    "block-only macro, array-Word function untouched");
+add("E nesting", `loop i 10 '[loop j 3 [prin j]]`, "error", "ok",
+    "outer body quoted, inner macro unquoted inside raw words");
+add("G errors", `wb i [prin 1] extra`, "error", "error",
+    "trailing unknown word after complete macro call");
+
+// Regression identity (Marco, 2026-12-25): every unquoted
+// shape must group to the identical AST as its quoted form,
+// so generated code is unchanged.
+let identityFailures = 0;
+for (const [shape, quoted, unquoted] of SHAPES) {
+    const a = probe(PRELUDE2 + quoted + "\n");
+    const b = probe(PRELUDE2 + unquoted + "\n");
+    const same = a.ok && b.ok && a.ast === b.ast;
+    if (!same) identityFailures++;
+    console.log(`${same ? "  " : "!!"} AST identity ${shape}: ` +
+        (same ? "identical" : `\n     quoted  : ${a.ast}\n     unquoted: ${b.ast}`));
+}
+
+const verbose = Deno.args.includes("--verbose");
+const byCat = new Map<string, { n: number; changed: number }>();
+let comboFailures = 0;
+let flagged = 0;
+for (const c of COMBO) {
+    const r = probe(PRELUDE2 + c.source + "\n");
+    const asRecorded = r.ok === (c.desired === "ok");
+    if (!asRecorded) comboFailures++;
+    const bucket = byCat.get(c.cat) ?? { n: 0, changed: 0 };
+    bucket.n++;
+    if (!asRecorded) bucket.changed++;
+    byCat.set(c.cat, bucket);
+    if (c.flag) flagged++;
+    console.log(
+        `${asRecorded ? "  " : "!!"} ${c.cat} | ${c.source} | ` +
+        `was ${c.today} -> now ${c.desired} | ${c.note}` +
+        (c.flag ? `\n     FLAG: ${c.flag}` : ""));
+    if (verbose) console.log(`     ast: ${r.ast}`);
+}
+console.log("\nCombinatorial map by category:");
+for (const [cat, b] of byCat) {
+    console.log(`  ${cat}: ${b.n} cases` +
+        (b.changed ? `, ${b.changed} CHANGED` : ""));
+}
+console.log(`  total: ${COMBO.length} cases, ${flagged} flagged ` +
+    `for Perekk, ${comboFailures} changed from recorded behaviour`);
+console.log(`  AST identity: ${SHAPES.length - identityFailures}/${SHAPES.length} shapes identical quoted/unquoted`);
+if (failures + comboFailures + identityFailures > 0) Deno.exit(1);

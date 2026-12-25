@@ -518,6 +518,8 @@ window.addEventListener("message", async (event) => {
     if (event.data.system === "sharp") {
         if (event.source !== els.emulatorPc1500.contentWindow) return;
         if (event.data.type === "cazzillo-emulator-started") {
+            if (sharpReadyLogged) return;
+            sharpReadyLogged = true;
             log("Sharp PC-1500 emulator ready (load your system ROM " +
                 "dump in the frame if asked; click the machine for " +
                 "the physical keyboard)");
@@ -852,6 +854,7 @@ function bootAmigaEmulator(adfUrl, { idle = false } = {}) {
 // switch always boots its own program, so no stale program
 // from the other machine can be fast-loaded or injected.
 let pc1500Loaded = false;
+let sharpReadyLogged = false;
 function switchEmulator(next) {
     if (next === "sharp") {
         // Resident frame, loaded once on first selection and
