@@ -34,6 +34,9 @@ import { deleteStoredRom, loadStoredRom, saveRom } from "./romstore.ts";
 
 const machine = new Pc1500();
 const dbg = new Debugger(machine);
+// Trace is opt-in (checkbox): disassembling every instruction
+// makes frames miss realtime and dilates emulated time.
+dbg.traceEnabled = false;
 const $ = (id: string) => document.getElementById(id)!;
 const canvas = $("lcd") as HTMLCanvasElement;
 const ctx = canvas.getContext("2d")!;
@@ -83,6 +86,7 @@ function frame(now: number): void {
   if (running && (hasRom || programRunning)) {
     const elapsed = Math.min(now - last, 100);
     const result = dbg.run(Math.floor(elapsed * 1300));
+    processKeyReleases();
     draw();
     if (result.stop === "breakpoint") {
       running = false;
@@ -418,10 +422,42 @@ $("snapfile").addEventListener("change", async (e) => {
   }
 });
 
-// Clickable keyboard in the physical faceplate layout. A click is
-// held at least MIN_HOLD_MS so a quick tap cannot slip past the
-// ROM's keyboard debounce between animation frames (MODE included).
-const MIN_HOLD_MS = 120;
+
+// Key presses are held for a minimum number of EMULATED cycles,
+// not wall-clock milliseconds: if the browser frame rate drops,
+// emulated time dilates (the frame budget is capped), and a
+// 120 ms wall-clock hold could shrink below the ROM debounce.
+// 260000 cycles is 200 ms at 1.3 MHz, well past the measured
+// ~30 ms the ROM needs to accept MODE.
+const MIN_HOLD_CYCLES = 260000;
+const keyDownCycle = new Map<string, number>();
+const keyReleaseAt = new Map<string, number>();
+function pressKey(id: string): void {
+  if (!keyDownCycle.has(id)) keyDownCycle.set(id, machine.cpu.cycles);
+  keyReleaseAt.delete(id);
+  machine.press(id);
+  if (machine.cpu.halted) {
+    status.textContent = "Machine halted: press Reset to return to BASIC. MODE and the other keys act on BASIC, so they do nothing until then.";
+  }
+}
+function releaseKey(id: string): void {
+  const down = keyDownCycle.get(id) ?? machine.cpu.cycles;
+  keyReleaseAt.set(
+    id,
+    Math.max(machine.cpu.cycles, down + MIN_HOLD_CYCLES),
+  );
+}
+function processKeyReleases(): void {
+  for (const [id, at] of keyReleaseAt) {
+    if (machine.cpu.cycles >= at) {
+      machine.release(id);
+      keyReleaseAt.delete(id);
+      keyDownCycle.delete(id);
+    }
+  }
+}
+
+// Clickable keyboard in the physical faceplate layout.
 const kb = $("keyboard");
 for (const row of PHYSICAL_ROWS) {
   const div = document.createElement("div");
@@ -437,15 +473,10 @@ for (const row of PHYSICAL_ROWS) {
     }
     const t = document.createElement("span");
     t.textContent = key.label; b.appendChild(t);
-    let downAt = 0;
     b.addEventListener("pointerdown", (e) => {
-      e.preventDefault(); downAt = performance.now(); machine.press(key.id);
+      e.preventDefault(); pressKey(key.id);
     });
-    const release = () => {
-      const wait = MIN_HOLD_MS - (performance.now() - downAt);
-      if (wait > 0) setTimeout(() => machine.release(key.id), wait);
-      else machine.release(key.id);
-    };
+    const release = () => releaseKey(key.id);
     b.addEventListener("pointerup", release);
     b.addEventListener("pointerleave", release);
     div.appendChild(b);
@@ -471,9 +502,9 @@ function mapKey(e: KeyboardEvent): string | null {
 }
 addEventListener("keydown", (e) => {
   const id = mapKey(e);
-  if (id) { e.preventDefault(); machine.press(id); }
+  if (id) { e.preventDefault(); pressKey(id); }
 });
 addEventListener("keyup", (e) => {
   const id = mapKey(e);
-  if (id) machine.release(id);
+  if (id) releaseKey(id);
 });
