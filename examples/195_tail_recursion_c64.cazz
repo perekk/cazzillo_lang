@@ -1,0 +1,68 @@
+; Tail recursion guarantee, stage 2 (6502): the same
+; rule as example 194 -- a direct self call in tail
+; position, the last token of the last block on its
+; path -- now reuses the activation on the C64 too,
+; zero-page default and classic alike. The jump goes
+; back to the function entry, the arguments already
+; evaluated on the data stack are popped into the
+; parameter slots, and no slot save/restore runs:
+; stack depth is constant, so these run ten
+; thousand iterations deep on a 256-byte hardware
+; stack. A call inside a child token is not tail:
+; n * fact n - 1 still grows the stack, as it must.
+include "lib/std.cazz"
+
+; Value tail call, ten thousand deep. The
+; accumulator wraps modulo 65536, Number on the C64.
+'countdown :['n Number 'acc Number
+    either n = 0 [acc] [countdown n - 1 acc + n]
+]
+print countdown 10000 0
+
+; The swap case: the second argument reads the old
+; first parameter, so rebinding in place without
+; temporaries would give a different answer. The
+; data stack holds both arguments first.
+'swap :['a Number 'b Number
+    either a = 0 [b] [swap b - 1 a + b]
+]
+print swap 5 1
+
+; Not tail: the multiplication waits for the call,
+; ordinary recursion with slot save/restore.
+'fact :['n Number either n = 0 [1] [n * [fact n - 1]]]
+print fact 5
+
+; Tail through an explicit return, and through cond.
+'via-return :['n Number
+    if n = 0 [return 42]
+    via-return n - 1
+]
+print via-return 10000
+'cond-result 0
+'via-cond :['n Number
+    cond [ n = 0 [cond-result: 7] true [via-cond n - 1] ]
+]
+via-cond 10000
+print cond-result
+
+; Void tail call as a traversal loop.
+'cells array 3 Number
+'fill :['i Number
+    if i < 10000 [
+        change cells i % 3 i
+        fill i + 1
+    ]
+]
+fill 0
+print cells at 0
+print cells at 1
+print cells at 2
+
+; Nested tail-recursive function: the capture of
+; the enclosing parameter survives every iteration.
+'outer :['base Number
+    'inner :['n Number either n = 0 [base] [inner n - 1]]
+    inner 10000
+]
+print outer 99

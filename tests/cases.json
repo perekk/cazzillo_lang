@@ -1433,5 +1433,17 @@
     "source": "examples/192_recursion_void_nested.cazz",
     "zpRegisters": false,
     "expectScreen": ["10 20 30 40", "2", "1", "0", "100", "101", "102", "110", "40 41 42"]
+  },
+  {
+    "name": "195-zp-tail-recursion-c64",
+    "source": "examples/195_tail_recursion_c64.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["1032", "6", "120", "42", "7", "9999", "9997", "9998", "99"]
+  },
+  {
+    "name": "195-classic-tail-recursion-c64",
+    "source": "examples/195_tail_recursion_c64.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["1032", "6", "120", "42", "7", "9999", "9997", "9998", "99"]
   }
 ]

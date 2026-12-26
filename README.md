@@ -843,9 +843,11 @@ the `C64` examples whenever you want to see the machine underneath.
   token of the last block on its path, the last expression of an
   `either`/`cond`/`if` branch in tail position, or the expression of
   a `return` -- is guaranteed to reuse the activation, so it can be
-  used as a loop with constant stack (example `194`). Stage 1 of
-  that guarantee covers the simulator and x86; the other backends
-  still emit an ordinary recursive call for now. A call inside a
+  used as a loop with constant stack (examples `194` and `195`).
+  That guarantee covers the simulator, x86 and the 6502 targets
+  (C64 zero-page default and classic, VIC-20 through the same
+  backend); Amiga and Sharp still emit an ordinary recursive
+  call for now, and the VCS refuses recursive functions. A call inside a
   child token (`n * [fact n - 1]`) is not tail and grows the stack,
   as it must.
 - Functions are not first-class values. Callbacks are expressed the

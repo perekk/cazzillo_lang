@@ -4133,11 +4133,14 @@ function setFunctionDefinition(token: Token) {
     signatureToStore.out = outType;
     signatureToStore.asmMacro = asmMacroOut !== undefined;
     signatureToStore.inlineDirective = inlineDirective;
-    // Tail recursion guarantee, stage 1: a direct self
-    // call in tail position becomes a jump reusing the
-    // activation (simulator and x86; other backends
-    // still emit an ordinary call, declared stage
-    // limit). Tail position is syntactic, Perekk's rule:
+    // Tail recursion guarantee: a direct self call in
+    // tail position becomes a jump reusing the
+    // activation (stage 1 simulator and x86, stage 2
+    // the 6502 classic path, which also serves the zp
+    // default through its recursive-call fallback;
+    // Amiga and Sharp still emit an ordinary call,
+    // declared stage limit). Tail position is
+    // syntactic, Perekk's rule:
     // the call is the last token of the last block on
     // its path. The last body expression is tail, the
     // branches of an either/cond/if in tail position

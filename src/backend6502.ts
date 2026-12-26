@@ -1280,6 +1280,52 @@ function recursiveSlotSaveRestore(token: Token, target: Target):
     };
 }
 
+// Tail recursion guarantee, stage 2 (6502): a direct
+// self call in tail position (token.tailCall, marked
+// by the parser with Perekk's rule) is a jump back to
+// the function's classic entry, reusing the
+// activation. The arguments are already evaluated
+// onto the data stack -- that stack is the temporary
+// storage, so every argument reads the old parameter
+// values before any slot is rebound (the swap case)
+// -- and the entry prologue pops them into the
+// parameter slots in reverse order, exactly as for
+// an external call. No JSR, no slot save/restore:
+// hardware-stack depth and data-stack depth are both
+// constant, however many iterations run. Locals and
+// nested definitions in the body re-execute from the
+// top, as in a fresh activation; captured slots of
+// an enclosing function are untouched, so a nested
+// tail-recursive function keeps its capture. The
+// final RTS returns straight to the original caller,
+// with the result on the data stack (or nothing, for
+// a void function). Under --zp-registers a statement
+// containing a recursive call falls back to this
+// classic path whole, and a recursive signature is
+// zp-unsafe (no duplicated register body, classic
+// entry alive), so the same jump serves the zp
+// default and --classic alike. The VCS refuses
+// recursive functions before code generation.
+function tailCallAsm(token: Token): Assembly | undefined {
+    if (!token.tailCall) return undefined;
+    const signature = token.functionSignature;
+    if (signature?.recursive !== true) return undefined;
+    let enclosing: Token | undefined = token.parent;
+    while (enclosing !== undefined && enclosing.type !== "ref_block") {
+        enclosing = enclosing.parent;
+    }
+    if (enclosing?.parent?.functionSignature !== signature) return undefined;
+    if (enclosing.functionIndex === undefined) {
+        logError(token.loc,
+            `tail call to '${token.txt}' has no function label, compiler error`);
+        exit();
+    }
+    return [
+        `; tail call to '${token.txt}': reuse the activation`,
+        `JMP ${getFunctionName(enclosing.functionIndex)}`,
+    ];
+}
+
 function getAsmForGetWordFixed(token: Token, address: number, varType: ValueType, asmVarName: string, isFunction: boolean, target: Target): Assembly {
     if (is6502Target(target)) {
         if (isFunction) {
@@ -3517,6 +3563,10 @@ export const emitters6502: Record<TokenType, Emitter> = {
             }
 
             if (WORD_ADDRESSING_SCHEME === "FIXED") {
+                if (varDef.type === "function") {
+                    const tail = tailCallAsm(token);
+                    if (tail !== undefined) return tail;
+                }
                 const address = varDef.type === "function" ? token.functionSignature!.address : varDef.address;
                 const call = getAsmForGetWordFixed(token, address, valueType, asmVarName, varDef.type === "function", target);
                 const saveRestore = varDef.type === "function"
