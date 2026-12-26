@@ -151,6 +151,12 @@ const hello = await checkAgainstSimulator(
 await checkAgainstSimulator(
     "recursion 189", read("examples/189_recursion.cazz"));
 
+// Void and nested recursion (example 192): traversal
+// modifying in place, nested self call with capture.
+await checkAgainstSimulator(
+    "recursion void nested 192",
+    read("examples/192_recursion_void_nested.cazz"));
+
 // Example 01 emits byte 147 (clear screen) and 13: the
 // native binary writes those raw bytes, while the
 // simulator console UTF-8-encodes 147 and flushes its

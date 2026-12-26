@@ -2921,23 +2921,26 @@ function changeEmitter(): X86Emitter {
             if (pair !== undefined) {
                 spillDepth -= 1;
                 const { lines, operand } = slotOperand(pair.child, pair.def, 0);
+                // The index goes in r10, not rcx: slotOperand's
+                // static-link walk for a captured pair uses rcx
+                // and would clobber the index before the store.
                 if (elemSize(type) === 8) {
                     return [
                         "\tmov r8, rax\t; value",
-                        "\tpop rcx\t; index",
+                        "\tpop r10\t; index",
                         ...lines,
                         `\tmov rax, ${operand}\t; array base`,
-                        "\tmov QWORD PTR [rax + rcx * 8], r8",
+                        "\tmov QWORD PTR [rax + r10 * 8], r8",
                     ];
                 }
                 return [
                     "\tmov r8, rax\t; value",
                     "\tmov r9, rdx",
-                    "\tpop rcx\t; index",
+                    "\tpop r10\t; index",
                     ...lines,
                     `\tmov rax, ${operand}\t; array base`,
-                    "\tlea rax, [rax + rcx * 8]",
-                    "\tlea rax, [rax + rcx * 8]\t; element slot, 16-byte elements",
+                    "\tlea rax, [rax + r10 * 8]",
+                    "\tlea rax, [rax + r10 * 8]\t; element slot, 16-byte elements",
                     "\tmov QWORD PTR [rax], r8",
                     "\tmov QWORD PTR [rax + 8], r9",
                 ];

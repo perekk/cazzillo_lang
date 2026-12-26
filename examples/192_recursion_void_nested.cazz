@@ -1,0 +1,58 @@
+; Direct recursion, stage 2: void recursive functions
+; for hierarchical traversals that modify in place
+; (flood fill, tree walk, quadtree), and nested
+; recursive functions with lexical capture. Mutual
+; recursion still does not exist: there are no forward
+; declarations, so calling a function defined later is
+; an unknown word. On the VCS a recursive function is
+; refused at compile time, as in stage 1.
+include "lib/std.cazz"
+
+; Void traversal: multiply every element in place.
+; The self call is a statement, the function returns
+; no value.
+'nums array [1 2 3 4]
+'scale-from :[ 'arr array Number 'i Number
+    if i < [arr #] [
+        change arr i [arr at i] * 10
+        scale-from arr i + 1
+    ]
+]
+scale-from nums 0
+foreach nums 'i' 'v' [prin v prin " "]
+print ""
+
+; Void recursion with work after the self call: the
+; outer activation's n must survive the inner one.
+'count :[ 'n Number
+    print n
+    if n > 0 [count n - 1]
+    print n + 100
+]
+count 2
+
+; Nested recursive function capturing the enclosing
+; parameter: inner sums 4+3+2+1 and adds base.
+'outer :[ 'base Number
+    'inner :[ 'n Number either n = 0 [base] [n + [inner n - 1]] ]
+    inner 4
+]
+print outer 100
+
+; Nested void traversal modifying an array, with a
+; captured base added to every element. The array
+; itself is captured from the enclosing parameter:
+; change on a captured pair must keep its index.
+'fill :[ 'arr array Number 'base Number
+    'walk :[ 'i Number
+        if i < [arr #] [
+            change arr i base + i
+            walk i + 1
+        ]
+    ]
+    walk 0
+]
+'cells array [0 0 0]
+fill cells 40
+foreach cells 'i' 'v' [prin v prin " "]
+print ""

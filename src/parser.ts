@@ -3647,12 +3647,15 @@ function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueTy
 // registration. No return type is written in the
 // signature, there are no forward declarations, and
 // mutual recursion stays impossible: only the function's
-// own name is registered early, nothing else. Nested
-// definitions are not pre-registered (a nested function
-// calling itself is still an unknown word), and neither
-// are macros (Word capture parameters, quoted-block
-// body) or naked definitions (their sim body already
-// resolves the name at registration).
+// own name is registered early, nothing else, and a call
+// to a function defined later is still an unknown word.
+// Nested definitions are pre-registered in their own
+// context (stage 2), so a nested function can call
+// itself and still capture the enclosing locals
+// lexically. Macros (Word capture parameters,
+// quoted-block body) and naked definitions are not
+// pre-registered (their sim body already resolves the
+// name at registration).
 function typeTextToValueType(text: string): ValueType | undefined {
     const scalar: Record<string, ValueType> = {
         Byte: "byte", SByte: "sbyte", Number: "number", SNumber: "snumber",
@@ -3682,7 +3685,10 @@ function maybePreRegisterRecursiveDefinition(
     const existingPlaceholder = nameToken.functionSignature?.recursivePlaceholder
         ? nameToken.functionSignature : undefined;
     if (existingPlaceholder !== undefined && nameToken.context !== undefined) {
-        const present = getWordDefinition(nameToken.context, nameToken.txt);
+        // Same context only: a nested definition shadows an
+        // outer function of the same name, it does not
+        // overload it.
+        const present = nameToken.context.varsDefinition[nameToken.txt];
         if (present?.type === "function"
             && present.signatures.includes(existingPlaceholder)) return;
         if (present?.type === "function") {
@@ -3692,7 +3698,7 @@ function maybePreRegisterRecursiveDefinition(
             existingPlaceholder.index = 0;
             nameToken.context.varsDefinition[nameToken.txt] = {
                 type: "function",
-                global: true,
+                global: nameToken.context.parent === undefined,
                 arity: existingPlaceholder.ins.length,
                 arityOut: 1,
                 position: "prefix",
@@ -3707,10 +3713,9 @@ function maybePreRegisterRecursiveDefinition(
         }
         return;
     }
-    // Top level only: the definition context is the
-    // program context, the body context its child.
-    if (nameToken.context === undefined
-        || nameToken.context.parent !== undefined) return;
+    // Any definition context: top level or nested inside
+    // another function body. The body context is its child.
+    if (nameToken.context === undefined) return;
     if (refBlock.context?.parent !== nameToken.context) return;
     const childs = refBlock.childs;
     if (childs.some(child => child.type === "naked" || child.type === "asm"
@@ -3780,7 +3785,8 @@ function maybePreRegisterRecursiveDefinition(
         j = type.next;
     }
     const functionName = nameToken.txt;
-    const present = getWordDefinition(nameToken.context, functionName);
+    // Same context only, as above: nested shadows outer.
+    const present = nameToken.context.varsDefinition[functionName];
     if (present !== undefined && present.type !== "function") return;
     if (present?.type === "function" && (present.isMacro || present.naked)) return;
     const signature: FunctionSignature = {
@@ -3796,7 +3802,7 @@ function maybePreRegisterRecursiveDefinition(
     } else {
         nameToken.context.varsDefinition[functionName] = {
             type: "function",
-            global: true,
+            global: nameToken.context.parent === undefined,
             arity: ins.length,
             arityOut: 1,
             position,
@@ -4032,10 +4038,13 @@ function setFunctionDefinition(token: Token) {
     const recursive = selfCalls.length > 0;
     const outType = asmMacroOut ?? nakedOut
         ?? getReturnValueByBlock(refBlock, recursive ? functionName : undefined);
-    if (recursive && outType === "void") {
-        logError(token.loc, `recursive function '${functionName}' must return a value: a void recursive function is not supported yet`);
-        exit();
-    }
+    // A void recursive function (stage 2) has no concrete
+    // value exit: its last statement is void (an if whose
+    // body ends with the self call as a statement), and
+    // the self calls are statements too. The placeholder
+    // guessed arityOut 1 while grouping; the definition
+    // arityOut is corrected below and the self calls are
+    // stamped void, so callers segment them as statements.
     if (recursive && inlineDirective === "inline") {
         logError(refBlock.childs.find(child => child.type === inlineDirective)!.loc,
             `'inline' does not apply to recursive function '${functionName}': a recursive call cannot be inlined into itself`);
@@ -4054,7 +4063,13 @@ function setFunctionDefinition(token: Token) {
     const position = getFunctionPositionFromARefBlock(refBlock);
     const priority = getPriorityFromARefBlock(refBlock);
 
-    const presentDefinition = getFunctionDefinition(token);
+    // With a placeholder, the definition is the one in
+    // this context: a nested recursive function shadows an
+    // outer function of the same name instead of
+    // overloading it, so do not walk to the parent.
+    const presentDefinition = placeholder !== undefined
+        ? token.context.varsDefinition[functionName] as VarDefinitionFunction | undefined
+        : getFunctionDefinition(token);
     // A placeholder that created the definition guessed
     // arityOut 1 (a recursive function returns a value);
     // a plain void function corrects it here.
@@ -4131,7 +4146,7 @@ function setFunctionDefinition(token: Token) {
     // exits have fixed the type, stamp it on them.
     for (const call of selfCalls) {
         call.out = outType;
-        call.expectedArityOut = 1;
+        call.expectedArityOut = outType === "void" ? 0 : 1;
     }
 
     if (placeholder !== undefined) {

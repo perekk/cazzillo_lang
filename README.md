@@ -836,9 +836,10 @@ the `C64` examples whenever you want to see the machine underneath.
 
 ## Known limitations
 
-- Direct ordinary recursion does not exist yet: a definition's name is
-  registered after its body is parsed, so a function cannot call itself
-  by name. Iteration and macros carry the load for now.
+- Mutual recursion does not exist: there are no forward declarations,
+  so a function cannot call one defined later. Direct recursion,
+  including void and nested recursive functions, works (examples
+  `189` and `192`).
 - Functions are not first-class values. Callbacks are expressed the
   REBOL way, as macros receiving blocks, with explicitly named binders.
 - The string arena is never freed, and there is no `malloc`/`free` on

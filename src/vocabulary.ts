@@ -3389,7 +3389,7 @@ function getReturnValueByRefBlock(block: Token, recursiveName?: string): ValueTy
     const firstIndex = returnTypes.findIndex(type => type !== "never");
     if (firstIndex === -1) {
         if (recursiveName !== undefined) {
-            logError(block.loc, `cannot determine the return type of recursive function '${recursiveName}': every exit is tied to the call to itself, so no concrete exit fixes the type; add a base case returning a concrete value`);
+            logError(block.loc, `cannot determine the return type of recursive function '${recursiveName}': every exit is tied to the call to itself, so no concrete exit fixes the type; add a base case returning a concrete value, or make the last statement void for a void traversal`);
             exit();
         }
         return "never";
