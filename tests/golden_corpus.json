@@ -8162,7 +8162,7 @@
       "asmSha256": "fa5187f4e15dda5db3319f4ffa5ddd5ca7701356c542fb621b7e38784468130c"
     },
     {
-      "id": "example:197_heap_segments.cazz:c64-zp",
+      "id": "example:198_heap_segments.cazz:c64-zp",
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
@@ -8170,7 +8170,7 @@
       "asmSha256": "4cfe66fed4e5d0c32077b325268e4c01f5ab5b1f60344e5b42c688d219b029ce"
     },
     {
-      "id": "example:197_heap_segments.cazz:c64-classic",
+      "id": "example:198_heap_segments.cazz:c64-classic",
       "kind": "example",
       "mode": "c64-classic",
       "status": "ok",
@@ -8178,7 +8178,7 @@
       "asmSha256": "551388fc7b0d1c23571a183e37ee891b8c243431ae65583e0c5a5a07661d6495"
     },
     {
-      "id": "example:197_heap_segments.cazz:vcs",
+      "id": "example:198_heap_segments.cazz:vcs",
       "kind": "example",
       "mode": "vcs",
       "status": "error",
@@ -8193,7 +8193,7 @@
       ]
     },
     {
-      "id": "example:197_heap_segments.cazz:vic20-16k",
+      "id": "example:198_heap_segments.cazz:vic20-16k",
       "kind": "example",
       "mode": "vic20-16k",
       "status": "ok",
@@ -8201,7 +8201,7 @@
       "asmSha256": "7fba78d6ccc0998cc9050b5eb34ac812baf8b6634431a14c985570504e63b029"
     },
     {
-      "id": "example:197_heap_segments.cazz:linux",
+      "id": "example:198_heap_segments.cazz:linux",
       "kind": "example",
       "mode": "linux",
       "status": "ok",
@@ -8209,7 +8209,7 @@
       "asmSha256": "caec8985dbce82ebbb92a2ec43df441ad0ea9d693c54cc3218d6dfe17900b860"
     },
     {
-      "id": "example:197_heap_segments.cazz:freebsd",
+      "id": "example:198_heap_segments.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
       "status": "ok",
@@ -8217,7 +8217,7 @@
       "asmSha256": "4f2522f54e29600fc2e6f43b4d9e7042b5323eeea2c1dafddeb113c2ad70b0d6"
     },
     {
-      "id": "example:197_heap_segments.cazz:amiga",
+      "id": "example:198_heap_segments.cazz:amiga",
       "kind": "example",
       "mode": "amiga",
       "status": "ok",
@@ -8225,7 +8225,7 @@
       "asmSha256": "0c1af3977f74aa32f543fb53fa100d863340d64885cb932f6655418296677ec7"
     },
     {
-      "id": "example:197_heap_segments.cazz:amiga-dos",
+      "id": "example:198_heap_segments.cazz:amiga-dos",
       "kind": "example",
       "mode": "amiga-dos",
       "status": "ok",

@@ -858,7 +858,7 @@ the `C64` examples whenever you want to see the machine underneath.
   block moves to the caller, globals are never freed (example `193`).
   On x86 (Linux and FreeBSD) and in AmigaDOS mode the heap is a list
   of segments requested from the operating system on demand, none at
-  startup (example `197`): the first segment is 1 MiB on x86 and
+  startup (example `198`): the first segment is 1 MiB on x86 and
   16 KiB on AmigaDOS, each growth segment is the current capacity
   clamped to at most 16 MiB / 256 KiB respectively, so capacity
   doubles until the cap; a single request larger than the growth
