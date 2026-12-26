@@ -701,6 +701,13 @@ export function simGetWordLocal(simEnv: SimEnvironment, token: Token, varType: V
 
 }
 
+// Globals live in simEnv.vars under their asm name
+// (V_<name>, alias resolved to the original), the same key
+// simSetWordGlobal/simGetWordGlobal are called with.
+function globalVarKey(varName: string): string {
+    return "V_" + (S.definitionAliasRegistry.get(varName)?.originalName ?? varName);
+}
+
 // Value of one {name} interpolation inside a template token,
 // with provenance. Array Word and Word values keep the
 // metadata of their elements (segments flattened with
@@ -709,7 +716,27 @@ export function simGetWordLocal(simEnv: SimEnvironment, token: Token, varType: V
 // defined in the macro context: the interpolation then stays
 // literal, which is how a macro generating another macro
 // writes the inner macro's {e}.
+//
+// Nested splice: a {name} token captured by the expansion
+// now running was written in the enclosing macro, not in
+// this one, so it also stays literal here and resolves
+// when the enclosing macro materialises it, in the context
+// where it was written, however many captures transport it
+// in between (cond/case arms carrying campi: '[ {campi} ]
+// out of aggiusta). The token's provenance says which
+// expansion captured it (origin source, that expansion id,
+// cap mark outside nested word_blocks); evaluating it here
+// would read the slot of a same-named definition carried
+// into this expansion program, or no slot at all. Each
+// capture defers the splice one level outward, so the
+// search is the linear walk of the expansion chain and
+// stops at the ring the splice was written in. A splice
+// no ring defines stays literal into the expansion output
+// and fails there with the arrow on the splice token.
 function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context: Context, varName: string): { text: string, metadata: WordMetadata, segments: WordSegment[] } | undefined {
+    if (simEnv.compileTimeMacro
+        && token.metadata?.origin === "source"
+        && token.metadata.expansionId === simEnv.expansionId) return undefined;
     const varDef = getWordDefinition(context, varName);
     if (varDef === undefined) return undefined;
     const varType = varDef.internalType;
@@ -724,7 +751,7 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
     let pair: [number, number] | undefined;
     let scalar: number | undefined;
     if (varDef.global) {
-        const addr = simEnv.vars[varName];
+        const addr = simEnv.vars[globalVarKey(varName)];
         if (addr === undefined) {
             logError(token.loc, `'${token.txt}' vars is undefined`);
             exit();
@@ -755,9 +782,9 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
     }
 
     if (isPair64Type(varType)) {
-        const lo = varDef.global ? readNumberFromHeap(simEnv, simEnv.vars[varName])
+        const lo = varDef.global ? readNumberFromHeap(simEnv, simEnv.vars[globalVarKey(varName)])
             : simEnv.ctxStack.at(simGetIndexFromOffsetAndLevel(simEnv, token.context!, getWordOffsetAndLevel(token, varName, "sim").offset, getWordOffsetAndLevel(token, varName, "sim").levelToSkip));
-        const hi = varDef.global ? readNumberFromHeap(simEnv, simEnv.vars[varName] + 8)
+        const hi = varDef.global ? readNumberFromHeap(simEnv, simEnv.vars[globalVarKey(varName)] + 8)
             : simEnv.ctxStack.at(simGetIndexFromOffsetAndLevel(simEnv, token.context!, getWordOffsetAndLevel(token, varName, "sim").offset, getWordOffsetAndLevel(token, varName, "sim").levelToSkip) - 1);
         const raw = (BigInt((hi ?? 0) >>> 0) << 32n) | BigInt((lo ?? 0) >>> 0);
         return plain(String(signedValue(varType, raw)) + (varType === "s2long" ? " !s2l" : " !2l"));
@@ -848,7 +875,7 @@ export function spliceArrayWordElements(simEnv: SimEnvironment, token: Token, co
 
     let arrAddress: number, arrLen: number;
     if (varDef.global) {
-        const addr = simEnv.vars[varName];
+        const addr = simEnv.vars[globalVarKey(varName)];
         if (addr === undefined) return undefined;
         arrAddress = readNumberFromHeap(simEnv, addr);
         arrLen = readNumberFromHeap(simEnv, addr + 8);
@@ -1288,9 +1315,27 @@ export function lookupWordMetadata(simEnv: SimEnvironment, addr: number, len: nu
 // template, and in a target program it is source.
 export function bornWordMetadata(simEnv: SimEnvironment, token: Token): WordMetadata {
     if (token.metadata) {
-        return token.asmIns !== undefined
-            ? { ...token.metadata, asmIns: token.asmIns }
-            : token.metadata;
+        // Template introduction mark: a token authored in
+        // a template materialised during this expansion
+        // carries tpl:<expansionId>, even when an inner
+        // macro capture had re-marked it source relative
+        // to that inner expansion (either branch building
+        // a result template). Spliced captured values do
+        // not pass through here, so they never gain the
+        // template mark and stay uncaptured.
+        // A token captured by this very expansion is caller
+        // code materialised as data, not template-authored:
+        // it must not gain the template mark, or a caller
+        // tmp would bind to the template's tmp (clamp).
+        const capturedHere = token.metadata.marks?.includes(`cap:${simEnv.expansionId}`);
+        const marks = simEnv.compileTimeMacro && !capturedHere
+            ? [...(token.metadata.marks ?? []), `tpl:${simEnv.expansionId}`]
+            : token.metadata.marks;
+        return {
+            ...token.metadata,
+            marks,
+            ...(token.asmIns !== undefined ? { asmIns: token.asmIns } : {}),
+        };
     }
     return {
         loc: token.loc,
@@ -1298,6 +1343,7 @@ export function bornWordMetadata(simEnv: SimEnvironment, token: Token): WordMeta
         expansionId: simEnv.expansionId,
         scope: token.context,
         asmIns: token.asmIns,
+        marks: simEnv.compileTimeMacro ? [`tpl:${simEnv.expansionId}`] : undefined,
     };
 }
 

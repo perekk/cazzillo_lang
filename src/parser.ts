@@ -973,7 +973,7 @@ function cloneTokenTree(token: Token): Token {
     };
 }
 
-function markCapturedTokens(token: Token, expansionId: number) {
+function markCapturedTokens(token: Token, expansionId: number, inWordBlock = false) {
     // Captured tokens are source relative to this expansion
     // even when an outer template produced them (their names
     // were already renamed by the outer expansion's hygiene):
@@ -992,8 +992,25 @@ function markCapturedTokens(token: Token, expansionId: number) {
         // inner splice creates its own group.
         groupId: undefined,
         segments: undefined,
+        // Capture mark: this token was captured by
+        // expansion `expansionId`. It keeps any template
+        // marks it already carries (a template of the
+        // enclosing macro captured by an inner macro), so
+        // context identity survives capture. Tokens inside
+        // a nested quoted word_block are template data
+        // authored by whoever wrote the captured code
+        // (either branch building a result template inside
+        // a macro definition): they do not receive the
+        // capture mark, so materialising that template
+        // gives them the template mark of the expansion
+        // that materialises it and they bind to binders
+        // declared in sibling templates of the same macro.
+        marks: inWordBlock
+            ? token.metadata?.marks
+            : [...(token.metadata?.marks ?? []), `cap:${expansionId}`],
     };
-    token.childs.forEach(child => markCapturedTokens(child, expansionId));
+    token.childs.forEach(child =>
+        markCapturedTokens(child, expansionId, inWordBlock || token.type === "word_block"));
 }
 
 // Fresh context tree for the expansion program: blocks,
@@ -1337,6 +1354,10 @@ type ExpansionSeq = {
 type TemplateBinding = {
     renamed: string | undefined, // undefined: blocking declaration
     seq: number,
+    // Syntactic context marks of the declaration (see
+    // WordMetadata.marks): a reference binds only when
+    // these marks are a subset of its own.
+    marks: string[],
 };
 
 function renameTemplateBinders(tokens: AST, expansionId: number): Token[] {
@@ -1401,12 +1422,13 @@ function renameTemplateBinders(tokens: AST, expansionId: number): Token[] {
             const binding: TemplateBinding = {
                 renamed: `__h${expansionId}_${++renameIndex}_${name}`,
                 seq,
+                marks: token.metadata?.marks ?? [],
             };
             env.set(name, binding);
             renameToken(token, binding.renamed!);
             return binding;
         }
-        const binding: TemplateBinding = { renamed: undefined, seq };
+        const binding: TemplateBinding = { renamed: undefined, seq, marks: token.metadata?.marks ?? [] };
         env.set(name, binding);
         return binding;
     };
@@ -1416,11 +1438,23 @@ function renameTemplateBinders(tokens: AST, expansionId: number): Token[] {
     // macro definition context.
     const freeReferences: Token[] = [];
     const renameReference = (env: Map<string, TemplateBinding>, token: Token, inWordBlock: boolean) => {
-        if (!isTemplate(token)) return;
         const binding = env.get(token.txt);
-        if (binding?.renamed !== undefined) {
+        if (binding?.renamed !== undefined
+            && (isTemplate(token)
+                // Same syntactic context: declaration marks
+                // subset of reference marks. The reference
+                // was written by the macro author in a
+                // template an inner macro captured (either
+                // branch building a result template), so it
+                // carries cap:<inner> plus tpl:<this
+                // expansion>; a caller reference carries
+                // cap:<this expansion>, never tpl:, and is
+                // not renamed.
+                || (binding.marks.includes(`tpl:${expansionId}`)
+                    && binding.marks.every(mark =>
+                        token.metadata?.marks?.includes(mark))))) {
             renameToken(token, binding.renamed);
-        } else if (binding === undefined && !inWordBlock
+        } else if (isTemplate(token) && binding === undefined && !inWordBlock
             && (token.type === "word" || token.type === "set_word")) {
             freeReferences.push(token);
         }

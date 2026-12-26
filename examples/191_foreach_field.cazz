@@ -16,24 +16,23 @@ struct Persona ['nome String 'eta Number 'sesso Bool]
 
 ; A macro: persona arrives as a value, foreach-field walks
 ; its fields at compile time, the choice on tipo happens
-; there, with cond on tipo choosing the suffix block, and
-; the field block is accumulated declaratively by splice,
-; campi: '[ {campi} '{nome} {valore} {pezzo} ], no string
-; buffer. The splice stays outside the cond arms: inside
-; an arm it would lose its context (see lib/std.cazz).
-; The returned block rewrites the call site as
+; there, with cond on tipo, and the field block is
+; accumulated declaratively by splice inside the cond arms,
+; campi: '[ {campi} '{nome} {valore} . "a" ], no string
+; buffer and no intermediate piece: a nested splice
+; resolves in the context where it was written, however
+; many macro captures transport it. The returned block
+; rewrites the call site as
 ; new Persona ['nome "Davidea" 'eta 58 'sesso false].
 'aggiusta :['persona Persona
   'campi '[ ]
   foreach-field persona nome tipo valore [
-    'pezzo '[ ]
     cond [
-      tipo = "String" [ pezzo: '[ . "a" ] ]
-      tipo = "Number" [ pezzo: '[ + 1 ] ]
-      tipo = "Bool"   [ pezzo: '[ ! ] ]
+      tipo = "String" [ campi: '[ {campi} '{nome} {valore} . "a" ] ]
+      tipo = "Number" [ campi: '[ {campi} '{nome} {valore} + 1 ] ]
+      tipo = "Bool"   [ campi: '[ {campi} '{nome} {valore} ! ] ]
       true            [ error valore at 0 "tipo non gestito: " . tipo ]
     ]
-    campi: '[ {campi} '{nome} {valore} {pezzo} ]
   ]
   '[ new Persona [{campi}] ]
 ]

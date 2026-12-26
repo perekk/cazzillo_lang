@@ -128,11 +128,10 @@ struct Stack [
 ; capture a concrete value: signature mismatch.) It
 ; lives here, not in lib/core.cazz, because that overload is streq above.
 ; The value expression is spliced once per arm,
-; so keep it a variable or literal. Known limit, found
-; writing aggiusta (example 191): a splice of an outer
+; so keep it a variable or literal. A splice of an outer
 ; macro local inside an arm body, campi: '[ {campi} ... ],
-; loses its context through the arms capture; assign a
-; plain value in the arm and splice outside the case.
+; resolves in the context where it was written: the arms
+; capture transports it, it does not evaluate it.
 'case :['v array Word [Byte Bool Number SByte SNumber Long SLong 2Long S2Long String] 'arms array Word any
   'result '[ 'case_handled false ]
   'i 0
@@ -163,10 +162,9 @@ struct Stack [
 ; token limit. Expands to the same if chain with a handled
 ; flag. The condition is the token run before each body
 ; block, so keep it unbracketed: a bracketed subexpression
-; would be read as the body. Same splice limit as case:
-; assign a plain value in the arm, splice outside. Two
-; ifs, not either: a template built inside an either
-; branch loses the handled flag's hygiene (unknown word).
+; would be read as the body. A splice inside an arm body
+; resolves in the enclosing macro context, as with case.
+; Two ifs, not either, in the definition below.
 'cond :['arms array Word any
   'result '[ 'cond_handled false ]
   'condizione '[ ]

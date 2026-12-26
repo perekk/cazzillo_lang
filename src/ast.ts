@@ -144,6 +144,22 @@ export type WordMetadata = {
     // the types travel in the provenance side table and
     // doMacro restores them on the re-tokenised asm token.
     asmIns?: ValueType[] | undefined,
+    // Syntactic context marks (hygiene contexts, Scheme
+    // syntax-case style): every name knows where it comes
+    // from. A template materialised during macro expansion
+    // E adds mark "tpl:E" to its authored tokens; a macro
+    // capture during expansion E adds "cap:E" to the
+    // captured tokens. Spliced values keep their marks
+    // unchanged. A template declaration binds a reference
+    // only when the declaration's marks are a subset of
+    // the reference's: a name declared in a template of
+    // macro M and referenced in another template of M
+    // carries tpl:M on both sides even when an inner
+    // macro (either, cond) captured the second template
+    // and added its cap mark in between, while a caller
+    // reference carries cap:M, never tpl:M, and is not
+    // captured by the template binder.
+    marks?: string[] | undefined,
 };
 
 // One word of a macro expansion as returned by the
