@@ -1531,6 +1531,48 @@ export function createVocabulary(): Vocabulary {
                 }
             },
             sim: (simEnv, token) => {
+                // Tail recursion guarantee, stage 1: a
+                // direct self call in tail position reuses
+                // this activation instead of pushing a new
+                // one, so depth is constant. The arguments
+                // are already evaluated, all of them, on
+                // the data stack: lift them off first, so
+                // no parameter is rebound before every
+                // argument has read the old values (the
+                // swap case). Intermediate block contexts
+                // on the tail path are released, the frame
+                // slots are zeroed (locals, foreach scan
+                // state and nested definitions start fresh,
+                // exactly as in a new activation; the
+                // static link, hence every capture, is
+                // preserved), then execution restarts at
+                // the first parameter declaration, which
+                // binds the lifted arguments as usual.
+                if (token.tailCall && token.functionSignature !== undefined) {
+                    const signature = token.functionSignature;
+                    const refBlock = signature.token.childs[0];
+                    const qwords = signature.ins.reduce((sum, type) =>
+                        sum + sizeOfValueType(token.context!, type, "sim", true, 1), 0);
+                    const args = simEnv.dataStack.splice(
+                        simEnv.dataStack.length - qwords, qwords);
+                    let release = 0;
+                    let context = token.context;
+                    while (context !== undefined
+                        && context.element?.type !== "ref_block") {
+                        release += sizeOfContextWithMetadata(context, "sim");
+                        context = context.parent;
+                    }
+                    simEnv.ctxStack.length -= release;
+                    const frameSize = sizeOfContextWithMetadata(
+                        refBlock.context!, "sim");
+                    const frameBase = simEnv.ctxStack.length - frameSize;
+                    for (let i = frameBase + 1; i < simEnv.ctxStack.length; i++) {
+                        simEnv.ctxStack[i] = 0;
+                    }
+                    resetRecurFunctionIndex(refBlock);
+                    simEnv.dataStack.push(...args);
+                    return [refBlock.childs[0], false];
+                }
                 const varName = token.txt;
                 const varDef = getWordDefinition(token.context, varName);
                 if (varDef === undefined) {

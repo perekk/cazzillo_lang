@@ -194,6 +194,37 @@ print [merged = first]
 print best = small-addr
 `, "Y\n160\nY\nY\n");
 
+// Tail recursion guarantee, stage 1 (example 194):
+// value, void, nested, return and cond tail calls
+// reuse the activation; fact is not tail and keeps
+// its call. Simulator and native agree.
+await checkAgainstSimulator(
+    "tail recursion 194", read("examples/194_tail_recursion.cazz"));
+// Native-only depth: five million tail iterations
+// complete with constant stack (an ordinary call
+// chain this deep exhausts the process stack), and
+// the heap scope is recycled every iteration while
+// the argument block survives the release.
+await checkExpected("tail recursion deep native", `
+include "lib/std.cazz"
+'countdown :['n Long 'acc Long
+  either n = 0 !l [acc]
+    [countdown n - 1 !l [acc + n] % 99991 !l]
+]
+print countdown 5000000 !l 0 !l
+'grow :['a array Number 'n Number
+  either n = 0 [a at 0] [
+    'scratch array 128 Number
+    change scratch 0 n
+    'b array 64 Number
+    change b 0 [a at 0 + 1]
+    grow b n - 1
+  ]
+]
+'seed array 64 Number
+print grow seed 200000
+`, "1484\n200000\n");
+
 // Example 01 emits byte 147 (clear screen) and 13: the
 // native binary writes those raw bytes, while the
 // simulator console UTF-8-encodes 147 and flushes its

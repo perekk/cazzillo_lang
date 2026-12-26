@@ -458,6 +458,7 @@ type FrameInfo = {
     name?: string,
     signature?: FunctionSignature,
     label?: string,
+    bodyLabel?: string,
     endLabel?: string,
     afterLabel?: string,
     paramDecls?: Set<Token>,
@@ -627,6 +628,7 @@ function prepareLayouts(prog: Token): void {
                     fnFrame.name = token.txt;
                     fnFrame.signature = signature;
                     fnFrame.label = signatureLabels.get(signature);
+                    fnFrame.bodyLabel = `${fnFrame.label}_body`;
                     fnFrame.endLabel = `${fnFrame.label}_end`;
                     fnFrame.afterLabel = `${fnFrame.label}_after`;
 
@@ -1652,6 +1654,69 @@ function runtimeAsm(): Assembly {
             "\tpop r13",
             "\tjmp .Lscope_exit_loop",
             ".Lscope_exit_done:",
+            "\tpop r13",
+            "\tpop r12",
+            "\tpop rbx",
+            "\tret",
+            "",
+            "\t; Scope recycle (tail recursion): rdi =",
+            "\t; record, rsi = array of argument payloads",
+            "\t; to keep, rdx = count. The scope stays",
+            "\t; current and is reused by the next",
+            "\t; iteration: argument blocks stay in it,",
+            "\t; every other block is freed. Preserves",
+            "\t; callee-saved registers.",
+            "__cazz_heap_scope_recycle:",
+            "\tpush rbx",
+            "\tpush r12",
+            "\tpush r13",
+            "\tpush r14",
+            "\tpush r15",
+            "\tmov rbx, rdi\t; scope record",
+            "\tmov r12, rsi\t; keep array",
+            "\tmov r13, rdx\t; keep count",
+            "\tmov r14, QWORD PTR [rbx + 8]\t; block list",
+            "\txor r15d, r15d\t; previous kept block",
+            ".Lscope_recycle_loop:",
+            "\ttest r14, r14",
+            "\tje .Lscope_recycle_done",
+            "\tmov rax, QWORD PTR [r14 + 8]\t; next, saved first",
+            "\tpush rax",
+            "\tlea rax, [r14 + 32]\t; payload",
+            "\txor ecx, ecx",
+            ".Lscope_recycle_scan:",
+            "\tcmp rcx, r13",
+            "\tjae .Lscope_recycle_free",
+            "\tcmp rax, QWORD PTR [r12 + rcx * 8]",
+            "\tje .Lscope_recycle_keep",
+            "\tinc rcx",
+            "\tjmp .Lscope_recycle_scan",
+            ".Lscope_recycle_keep:",
+            "\ttest r15, r15",
+            "\tjne .Lscope_recycle_link",
+            "\tmov QWORD PTR [rbx + 8], r14\t; first kept is head",
+            "\tjmp .Lscope_recycle_kept",
+            ".Lscope_recycle_link:",
+            "\tmov QWORD PTR [r15 + 8], r14",
+            ".Lscope_recycle_kept:",
+            "\tmov r15, r14",
+            "\tjmp .Lscope_recycle_next",
+            ".Lscope_recycle_free:",
+            "\tmov rdi, r14",
+            "\tcall __cazz_heap_free_block",
+            ".Lscope_recycle_next:",
+            "\tpop r14",
+            "\tjmp .Lscope_recycle_loop",
+            ".Lscope_recycle_done:",
+            "\ttest r15, r15",
+            "\tjne .Lscope_recycle_tail",
+            "\tmov QWORD PTR [rbx + 8], 0",
+            "\tjmp .Lscope_recycle_ret",
+            ".Lscope_recycle_tail:",
+            "\tmov QWORD PTR [r15 + 8], 0",
+            ".Lscope_recycle_ret:",
+            "\tpop r15",
+            "\tpop r14",
             "\tpop r13",
             "\tpop r12",
             "\tpop rbx",
@@ -2683,6 +2748,11 @@ function refBlockEmitter(): X86Emitter {
                 }
             });
 
+            // A tail self call jumps here, reusing the
+            // frame, the static link and the heap scope:
+            // parameters already rebound from the staged
+            // arguments, scope already recycled.
+            lines.push(`${frame.bodyLabel}:\t; body of '${frame.name}'`);
             return lines;
         },
 
@@ -2774,6 +2844,85 @@ function wordEmitter(): X86Emitter {
             const qwords = signature.ins.reduce(
                 (sum, type) => sum + qwordCount(type), 0);
             const depth0 = spillDepth - qwords;
+
+            // Tail recursion guarantee, stage 1: a direct
+            // self call in tail position is a jump to the
+            // body, reusing this activation. Every
+            // argument is already evaluated and staged on
+            // the stack, so no parameter is rebound before
+            // all arguments have read the old values (the
+            // swap case). The heap scope is recycled
+            // first: blocks passed as arguments stay in
+            // the reused scope, every other allocation of
+            // this iteration is freed, exactly as the
+            // returned block moves to the caller at exit.
+            // Then the staged qwords copy into the
+            // parameter slots, rsp resets to the frame
+            // base and control jumps to the body: frame,
+            // static link and captures are untouched, so
+            // depth is constant.
+            const frame = currentFrame();
+            if (token.tailCall && frame.signature === signature
+                && frame.bodyLabel !== undefined) {
+                const lines: Assembly = [
+                    `\t; tail call to '${token.txt}': reuse the activation`,
+                ];
+                if (programAllocates && frame.heapScopeOffset !== undefined) {
+                    usedRuntime.add("alloc");
+                    const keepQwords: number[] = [];
+                    let qi = 0;
+                    for (const type of signature.ins) {
+                        if (isPairType(type)
+                            || (type instanceof Array && type[0] === "usertype")) {
+                            keepQwords.push(qi);
+                        }
+                        qi += qwordCount(type);
+                    }
+                    keepQwords.forEach((qwordIndex, pushed) => {
+                        const offset = (qwords - 1 - qwordIndex + pushed) * 8;
+                        lines.push(
+                            `\tmov rax, QWORD PTR [rsp + ${offset}]\t; argument block to keep`,
+                            "\tpush rax");
+                    });
+                    lines.push(
+                        `\tlea rdi, [rbp - ${frame.heapScopeOffset}]\t; heap scope record`,
+                        "\tmov rsi, rsp\t; argument blocks to keep",
+                        `\tmov edx, ${keepQwords.length}`);
+                    spillDepth = depth0 + qwords + keepQwords.length;
+                    lines.push(...runtimeCallAsm("__cazz_heap_scope_recycle"));
+                    if (keepQwords.length > 0) {
+                        lines.push(`\tadd rsp, ${keepQwords.length * 8}`);
+                    }
+                }
+                const decls = signature.token.childs[0].childs
+                    .slice(0, signature.ins.length);
+                const names = decls.map(decl => decl.txt).reverse();
+                let qword = 0;
+                names.forEach((name, index) => {
+                    const type = signature.ins[index];
+                    const paramDef = frame.context.varsDefinition[name];
+                    const slot = paramDef?.type === "value"
+                        ? frame.slots.get(paramDef) : undefined;
+                    for (let part = 0; part < qwordCount(type); part++) {
+                        if (slot !== undefined) {
+                            lines.push(
+                                `\tmov rax, QWORD PTR [rsp + ${(qwords - 1 - qword) * 8}]\t; parameter '${name}'`);
+                            if (part === 0 && !isPairType(type)) {
+                                lines.push(...maskResultAsm(type));
+                            }
+                            lines.push(
+                                `\tmov QWORD PTR [rbp - ${slot.offset + part * 8}], rax`);
+                        }
+                        qword++;
+                    }
+                });
+                lines.push(
+                    `\tlea rsp, [rbp - ${frame.size}]\t; reset to the frame base`,
+                    `\tjmp ${frame.bodyLabel}\t; tail recursion`);
+                spillDepth = depth0;
+                return lines;
+            }
+
             const placement = placementAsm(qwords, depth0);
 
             // Static link: the frame of the scope the

@@ -291,6 +291,18 @@ export type Token = {
     // when the pattern matches there (see
     // zpMarkDeadMixStores).
     deadStore?: boolean,
+    // Direct self call in tail position (tail recursion
+    // guarantee, stage 1): the call is the last token of
+    // the last block on its path -- last body expression,
+    // last expression of an either/cond/if branch in tail
+    // position, or the expression of a return. A call
+    // inside a child token (n * fact n - 1) is not tail.
+    // Stamped by the parser after macro expansion, when
+    // the signature is registered; simulator and x86
+    // turn it into a jump reusing the activation, other
+    // backends still emit an ordinary recursive call
+    // (declared stage limit).
+    tailCall?: boolean,
 };
 
 export type VarDefinitionBase = {
@@ -350,6 +362,8 @@ export type FunctionSignature = {
     // known; backends use it for reentrancy (6502 slot
     // save/restore around the self call, VCS refusal).
     recursive?: boolean,
+    // At least one self call is in tail position.
+    tailRecursive?: boolean,
     // Internal: a signature pre-registered before its body
     // is grouped, so the body can call itself. Its out is
     // "never" until registration completes and derives the

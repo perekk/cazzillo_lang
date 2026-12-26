@@ -173,7 +173,11 @@ struct Stack [
     'tok arms at i
     's tok !str
     if [asc 's'] = 91 [
-      result: '[ {result} if [cond_handled !] and [{condizione}] [ {tok} cond_handled: true ] ]
+      ; cond_handled is set before the arm body, not
+      ; after: the body stays the last token of the
+      ; branch, so a tail self call in an arm is in
+      ; tail position (tail recursion guarantee).
+      result: '[ {result} if [cond_handled !] and [{condizione}] [ cond_handled: true {tok} ] ]
       condizione: '[ ]
     ]
     if [[asc 's'] = 91] ! [

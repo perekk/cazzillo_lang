@@ -4133,7 +4133,65 @@ function setFunctionDefinition(token: Token) {
     signatureToStore.out = outType;
     signatureToStore.asmMacro = asmMacroOut !== undefined;
     signatureToStore.inlineDirective = inlineDirective;
+    // Tail recursion guarantee, stage 1: a direct self
+    // call in tail position becomes a jump reusing the
+    // activation (simulator and x86; other backends
+    // still emit an ordinary call, declared stage
+    // limit). Tail position is syntactic, Perekk's rule:
+    // the call is the last token of the last block on
+    // its path. The last body expression is tail, the
+    // branches of an either/cond/if in tail position
+    // are tail recursively, and the expression of a
+    // return is tail wherever the return stands. A
+    // call inside a child token -- n * fact n - 1, an
+    // argument, an assignment -- is not tail: work
+    // remains after it. This runs at registration,
+    // after macro expansion, so a macro generating the
+    // call in tail position counts and one burying it
+    // in an expression does not.
+    if (recursive) {
+        const selfCallSet = new Set(selfCalls);
+        const markTail = (t: Token, inTail: boolean): void => {
+            if (inTail && selfCallSet.has(t)) t.tailCall = true;
+            if (t.type === "ref_block" && t !== refBlock) {
+                // A nested definition is another function:
+                // a call there to this name is ordinary.
+                t.childs.forEach(child => markTail(child, false));
+                return;
+            }
+            if (t.type === "return") {
+                t.childs.forEach(child => markTail(child, true));
+                return;
+            }
+            if (t.type === "either") {
+                markTail(t.childs[0], false);
+                markTail(t.childs[1], inTail);
+                markTail(t.childs[2], inTail);
+                return;
+            }
+            if (t.type === "if") {
+                markTail(t.childs[0], false);
+                markTail(t.childs[1], inTail);
+                return;
+            }
+            if (t.type === "block" || t.type === "group"
+                || t.type === "ref_block") {
+                const body = t.childs.filter(child =>
+                    child.type !== "inline" && child.type !== "noinline"
+                    && child.type !== "infix" && child.type !== "postfix"
+                    && child.type !== "prefix" && child.type !== "priority");
+                const last = body.at(-1);
+                t.childs.forEach(child =>
+                    markTail(child, inTail && child === last));
+                return;
+            }
+            t.childs.forEach(child => markTail(child, false));
+        };
+        markTail(refBlock, true);
+    }
     signatureToStore.recursive = recursive || undefined;
+    signatureToStore.tailRecursive =
+        selfCalls.some(call => call.tailCall) || undefined;
     signatureToStore.recursivePlaceholder = undefined;
     signatureToStore.wordParam = wordParamIndex >= 0
         ? {

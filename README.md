@@ -816,7 +816,7 @@ refactors.
 | `src/zp6502.ts` | Zero-page register backend and its analyses: range analysis, LICM, inlining, allocation (18,010 lines). Serves C64, VIC-20 and VCS. |
 | `src/x86.ts` | Shared x86-64 Linux/FreeBSD backend: GNU `as`/`ld`, static, no libc, SysV (3,846 lines). |
 | `src/m68k.ts` | Amiga 68000 backend: bare-metal ADF and AmigaDOS HUNK command (5,204 lines). |
-| `examples/` | 192 example programs, numbered in roughly the order the language grew, from first sums to per-target demos. |
+| `examples/` | 194 example programs, numbered in roughly the order the language grew, from first sums to per-target demos. |
 | `lib/` | Libraries written in Cazzillo: `core`, `std`, `runtime`, `c64`, `vic20`, `vcs`, `linux`, `freebsd`, `amiga`, `amiga-dos`, `decimal`, `ansi` (all `.cazz`). |
 | `studio/` | Cazzillo Studio, the web IDE; bundles the compiler from the `cazz.ts` facade. |
 | `editors/vscode/` | VS Code syntax-highlighting extension; grammar generated from the vocabulary, packaged as a `.vsix` next to the Studio site. |
@@ -839,7 +839,15 @@ the `C64` examples whenever you want to see the machine underneath.
 - Mutual recursion does not exist: there are no forward declarations,
   so a function cannot call one defined later. Direct recursion,
   including void and nested recursive functions, works (examples
-  `189` and `192`).
+  `189` and `192`). A direct self call in tail position -- the last
+  token of the last block on its path, the last expression of an
+  `either`/`cond`/`if` branch in tail position, or the expression of
+  a `return` -- is guaranteed to reuse the activation, so it can be
+  used as a loop with constant stack (example `194`). Stage 1 of
+  that guarantee covers the simulator and x86; the other backends
+  still emit an ordinary recursive call for now. A call inside a
+  child token (`n * [fact n - 1]`) is not tail and grows the stack,
+  as it must.
 - Functions are not first-class values. Callbacks are expressed the
   REBOL way, as macros receiving blocks, with explicitly named binders.
 - On Amiga and x86 the heap is best-fit with coalescing: blocks
