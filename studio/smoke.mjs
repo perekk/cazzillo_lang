@@ -48,7 +48,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
@@ -1122,13 +1122,21 @@ console.log("smoke: fast-load exception fallback ok");
     const dosEntries = catalog.filter((e) => e.amigaMode === "dos");
     const dosDemo = catalog.find((e) => e.id === "amiga-dos-hello");
     const dosQueens = catalog.find((e) => e.id === "amiga-dos-33_n_queens");
+    // The sweep must account for every examples/*.cazz file
+    // present: entries + named refusals = the file count,
+    // counted here from the repository, not hardcoded --
+    // a literal total goes stale the day an example is
+    // added and blocks the deploy for no real failure.
+    const exampleFileCount = readdirSync(join(studioDir, "..", "examples"))
+        .filter((name) => name.endsWith(".cazz")).length;
     if (!dosDemo || dosDemo.kind !== "demo" || dosDemo.dosArgs !== "Perekk" ||
         !dosQueens || dosQueens.kind !== "example" ||
-        dosEntries.length + amigaDosRefusals.length !== 194 ||
+        dosEntries.length + amigaDosRefusals.length !== exampleFileCount ||
         !amigaDosRefusals.every((r) => r.file && r.error) ||
         !amigaDosRefusals.some((r) => r.file === "183_AMIGA_raster.cazz")) {
         fail(`amiga-dos catalog malformed: ${dosEntries.length} entries, ` +
-            `${amigaDosRefusals.length} refusals, demo=${!!dosDemo}, queens=${!!dosQueens}`);
+            `${amigaDosRefusals.length} refusals, ${exampleFileCount} example files, ` +
+            `demo=${!!dosDemo}, queens=${!!dosQueens}`);
     }
     els["amiga-mode"].value = "dos";
     els["amiga-mode"].listeners.change();
