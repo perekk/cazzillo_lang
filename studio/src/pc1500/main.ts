@@ -28,7 +28,7 @@ import {
   takeSnapshot,
 } from "./inject.ts";
 import { PHYSICAL_ROWS } from "./keyboard.ts";
-import { KeyQueue } from "./keyqueue.ts";
+import { catchUpFactor, KeyQueue } from "./keyqueue.ts";
 import { Pc1500 } from "./machine.ts";
 import { inspectRom, ROM_SIZE } from "./rom.ts";
 import { deleteStoredRom, loadStoredRom, saveRom } from "./romstore.ts";
@@ -42,6 +42,12 @@ const $ = (id: string) => document.getElementById(id)!;
 const canvas = $("lcd") as HTMLCanvasElement;
 const ctx = canvas.getContext("2d")!;
 const status = $("status");
+let lastStatus = "";
+function setStatus(text: string): void {
+  if (text === lastStatus) return;
+  lastStatus = text;
+  status.textContent = text;
+}
 let running = false;
 let hasRom = false;
 let programRunning = false;
@@ -49,30 +55,53 @@ let last = performance.now();
 let frameCount = 0;
 let lastAnnText = "\0";
 let lastBpSig = "\0";
-let lastLcdSig = "";
+// Incremental LCD draw: byte-compare against a cached copy (no
+// string signature allocated per frame), reuse the pixel buffer,
+// repaint only columns whose 7 pixels changed. A 936x42 canvas
+// at 60 fps is trivial for a modern browser; the cost to avoid
+// is DOM writes and allocations in the frame loop, not fillRect.
+const lcdCache = new Uint8Array(0x200).fill(0xff);
+let lcdCachePowered: boolean | null = null;
+const pxCache = new Uint8Array(8 * 156);
+const pxPrev = new Uint8Array(8 * 156).fill(0xff);
+const annEl = $("annunciators");
+const SX = canvas.width / 156;
+const SY = canvas.height / 7;
 
 function draw(): void {
-  const lcdSig = machine.powered ? Array.from(machine.lcd).join(",") : "off";
-  if (lcdSig === lastLcdSig) return;
-  lastLcdSig = lcdSig;
-  const px = machine.powered ? machine.lcdPixels() : new Uint8Array(8 * 156);
-  ctx.fillStyle = "#9aa38f";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = "#23281f";
-  const sx = canvas.width / 156;
-  const sy = canvas.height / 7;
-  for (let y = 0; y < 7; y++) {
-    for (let x = 0; x < 156; x++) {
-      if (px[y * 156 + x]) ctx.fillRect(x * sx + 0.5, y * sy + 0.5, sx - 1, sy - 1);
+  const powered = machine.powered;
+  let changed = powered !== lcdCachePowered;
+  if (!changed && powered) {
+    for (let i = 0; i < 0x200; i++) {
+      if (machine.lcd[i] !== lcdCache[i]) { changed = true; break; }
+    }
+  }
+  if (!changed) return;
+  lcdCachePowered = powered;
+  lcdCache.set(machine.lcd);
+  const px = powered ? machine.lcdPixels(pxCache) : pxCache.fill(0);
+  for (let x = 0; x < 156; x++) {
+    let colChanged = false;
+    for (let y = 0; y < 7; y++) {
+      if (px[y * 156 + x] !== pxPrev[y * 156 + x]) { colChanged = true; break; }
+    }
+    if (!colChanged) continue;
+    ctx.fillStyle = "#9aa38f";
+    ctx.fillRect(x * SX, 0, SX, canvas.height);
+    ctx.fillStyle = "#23281f";
+    for (let y = 0; y < 7; y++) {
+      const v = px[y * 156 + x];
+      pxPrev[y * 156 + x] = v;
+      if (v) ctx.fillRect(x * SX + 0.5, y * SY + 0.5, SX - 1, SY - 1);
     }
   }
   const ann = machine.annunciators();
-  const annText = machine.powered
+  const annText = powered
     ? Object.entries(ann).filter(([, v]) => v).map(([k]) => k).join("  ")
     : "OFF";
   if (annText !== lastAnnText) {
     lastAnnText = annText;
-    $("annunciators").textContent = annText;
+    annEl.textContent = annText;
   }
 }
 
@@ -103,20 +132,37 @@ function refreshDebug(): void {
 
 function frame(now: number): void {
   if (running && (hasRom || programRunning)) {
-    const elapsed = Math.min(now - last, 100);
-    const result = dbg.run(Math.floor(elapsed * 1300));
-    processKeyQueue();
+    // Cap dilated frames at 250 ms (was 100): below that the
+    // machine ran permanently slower than realtime whenever the
+    // browser frame rate sagged, and key lag accumulated.
+    const elapsed = Math.min(now - last, 250);
+    // While typed keys queue up, run emulated time up to 4x
+    // faster: ROM-visible hold/gap timing is unchanged, wall
+    // lag stops accumulating. BASIC only, never a compiled run.
+    const factor = programRunning ? 1 : catchUpFactor(keyQueue.backlog);
+    let budget = Math.floor(elapsed * 1300) * factor;
+    let result = dbg.run(0);
+    // Slice the run so key hold/gap transitions land within
+    // ~12 ms of emulated time, not on frame boundaries.
+    while (budget > 0) {
+      const slice = Math.min(budget, 16384);
+      result = dbg.run(slice);
+      budget -= slice;
+      processKeyQueue();
+      if (result.stop === "breakpoint" || result.stop === "illegal") break;
+      if (programRunning && machine.cpu.halted) break;
+    }
     draw();
     if (result.stop === "breakpoint") {
       running = false;
-      status.textContent = `Breakpoint at $${
+      setStatus(`Breakpoint at $${
         result.pc.toString(16).toUpperCase().padStart(4, "0")
-      }: machine paused, use Single step or Run to breakpoint.`;
+      }: machine paused, use Single step or Run to breakpoint.`);
       refreshDebug();
     } else if (result.stop === "illegal") {
       running = false;
       programRunning = false;
-      status.textContent = machine.cpu.illegalOpcode ?? "opcode illegale";
+      setStatus(machine.cpu.illegalOpcode ?? "opcode illegale");
       parent.postMessage(
         { type: "cazzillo-sharp-finished", system: "sharp",
           stop: "illegal opcode" }, "*");
@@ -125,8 +171,7 @@ function frame(now: number): void {
       // The compiled program RTNed to the HLT sentinel.
       running = false;
       programRunning = false;
-      status.textContent =
-        "Cazzillo program finished. Press Reset for BASIC.";
+      setStatus("Cazzillo program finished. Press Reset for BASIC.");
       parent.postMessage(
         { type: "cazzillo-sharp-finished", system: "sharp",
           stop: "returned" }, "*");
@@ -167,9 +212,8 @@ window.addEventListener("message", (event) => {
   programRunning = true;
   running = true;
   $("norom").hidden = true;
-  status.textContent =
-    `Cazzillo program running (${injected.written} bytes at $${
-      origin.toString(16).toUpperCase()}).`;
+  setStatus(`Cazzillo program running (${injected.written} bytes at $${
+      origin.toString(16).toUpperCase()}).`);
   draw();
   refreshDebug();
 });
@@ -196,8 +240,7 @@ async function startWithRom(
   hasRom = true;
   running = true;
   $("norom").hidden = true;
-  status.textContent =
-    `${name}: ${verdict} Press CL, then NEW0, ENTER.`;
+  setStatus(`${name}: ${verdict} Press CL, then NEW0, ENTER.`);
   draw();
   refreshDebug();
 }
@@ -206,8 +249,7 @@ async function handleRomFile(file: File): Promise<void> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const info = await inspectRom(bytes);
   if (bytes.length !== ROM_SIZE) {
-    status.textContent =
-      `${file.name}: ${info.verdict} SHA1 ${info.sha1}, CRC32 ${info.crc32}.`;
+    setStatus(`${file.name}: ${info.verdict} SHA1 ${info.sha1}, CRC32 ${info.crc32}.`);
     return;
   }
   await saveRom({
@@ -243,13 +285,13 @@ loadStoredRom().then(async (stored) => {
     );
   } else {
     $("norom").hidden = false;
-    status.textContent = "Waiting for the system ROM.";
+    setStatus("Waiting for the system ROM.");
     draw();
     refreshDebug();
   }
 }).catch(() => {
   $("norom").hidden = false;
-  status.textContent = "Browser storage unavailable: load the ROM manually.";
+  setStatus("Browser storage unavailable: load the ROM manually.");
 });
 
 $("romfile").addEventListener("change", async (e) => {
@@ -267,7 +309,7 @@ $("romremove").addEventListener("click", async () => {
   machine.reset();
   clearKeyQueue();
   $("norom").hidden = false;
-  status.textContent = "ROM removed from browser storage.";
+  setStatus("ROM removed from browser storage.");
   draw();
   refreshDebug();
 });
@@ -295,12 +337,12 @@ $("step").addEventListener("click", () => {
 $("runbp").addEventListener("click", () => {
   const result = dbg.run(1300000 * 5);
   running = false;
-  status.textContent = result.stop === "breakpoint"
+  setStatus(result.stop === "breakpoint"
     ? `Breakpoint at $${result.pc.toString(16).toUpperCase().padStart(4, "0")} ` +
       `after ${result.cycles} cycles.`
     : `Execution stopped (${result.stop}) at $${
       result.pc.toString(16).toUpperCase().padStart(4, "0")
-    } after ${result.cycles} cycles.`;
+    } after ${result.cycles} cycles.`);
   draw();
   refreshDebug();
 });
@@ -314,13 +356,13 @@ $("bpadd").addEventListener("click", () => {
     );
     refreshDebug();
   } catch (err) {
-    status.textContent = String(err);
+    setStatus(String(err));
   }
 });
 $("inject").addEventListener("click", async () => {
   const file = ($("injfile") as HTMLInputElement).files?.[0];
   if (!file) {
-    status.textContent = "Choose the binary file to inject first.";
+    setStatus("Choose the binary file to inject first.");
     return;
   }
   try {
@@ -338,11 +380,11 @@ $("inject").addEventListener("click", async () => {
       running = false;
       msg += " P set to the address, machine paused: Single step or Run.";
     }
-    status.textContent = msg;
+    setStatus(msg);
     draw();
     refreshDebug();
   } catch (err) {
-    status.textContent = String(err);
+    setStatus(String(err));
   }
 });
 // --- Assembler panel -------------------------------------------------
@@ -374,17 +416,17 @@ $("assemble").addEventListener("click", () => {
       running = false;
       msg += " P set to the origin, machine paused: Single step or Run.";
     }
-    status.textContent = msg;
+    setStatus(msg);
     draw();
     refreshDebug();
   } catch (err) {
     $("asmlist").textContent = String(err);
-    status.textContent = `Assembly failed: ${err}`;
+    setStatus(`Assembly failed: ${err}`);
   }
 });
 $("asmbin").addEventListener("click", () => {
   if (!lastAsm) {
-    status.textContent = "Assemble first, then download the .bin.";
+    setStatus("Assemble first, then download the .bin.");
     return;
   }
   const blob = new Blob([lastAsm.bytes as BlobPart], {
@@ -404,20 +446,20 @@ $("peek").addEventListener("click", () => {
     $("peekval").textContent = "= $" +
       peek(machine, addr).toString(16).toUpperCase().padStart(2, "0");
   } catch (err) {
-    status.textContent = String(err);
+    setStatus(String(err));
   }
 });
 $("poke").addEventListener("click", () => {
   try {
     const addr = parseHexAddress(($("peekaddr") as HTMLInputElement).value);
     poke(machine, addr, parseHexByte(($("pokeval") as HTMLInputElement).value));
-    status.textContent = `Poked $${
+    setStatus(`Poked $${
       addr.toString(16).toUpperCase().padStart(4, "0")
-    }.`;
+    }.`);
     draw();
     refreshDebug();
   } catch (err) {
-    status.textContent = String(err);
+    setStatus(String(err));
   }
 });
 $("dump").addEventListener("click", () => {
@@ -425,7 +467,7 @@ $("dump").addEventListener("click", () => {
     const addr = parseHexAddress(($("dumpaddr") as HTMLInputElement).value);
     $("dumpout").textContent = hexDump(machine, addr, 256);
   } catch (err) {
-    status.textContent = String(err);
+    setStatus(String(err));
   }
 });
 $("snapsave").addEventListener("click", () => {
@@ -445,11 +487,11 @@ $("snapfile").addEventListener("change", async (e) => {
     const snap = JSON.parse(await file.text()) as Snapshot;
     restoreSnapshot(machine, snap);
     running = false;
-    status.textContent = `Snapshot loaded (${snap.savedAt}), machine paused.`;
+    setStatus(`Snapshot loaded (${snap.savedAt}), machine paused.`);
     draw();
     refreshDebug();
   } catch (err) {
-    status.textContent = `Snapshot not loaded: ${err}`;
+    setStatus(`Snapshot not loaded: ${err}`);
   }
 });
 
@@ -461,9 +503,9 @@ const keyQueue = new KeyQueue(machine);
 function pressKey(id: string): void {
   keyQueue.press(id);
   if (!machine.powered && id !== "ON") {
-    status.textContent = "Machine off: press ON to switch back on, memory intact.";
+    setStatus("Machine off: press ON to switch back on, memory intact.");
   } else if (programRunning && machine.cpu.halted && machine.powered) {
-    status.textContent = "Machine halted: press Reset to return to BASIC. MODE and the other keys act on BASIC, so they do nothing until then.";
+    setStatus("Machine halted: press Reset to return to BASIC. MODE and the other keys act on BASIC, so they do nothing until then.");
   }
 }
 function releaseKey(id: string): void { keyQueue.release(id); }

@@ -9,8 +9,21 @@
 // minimum hold, minimum gap, however fast the user clicks.
 import type { Pc1500 } from "./machine.ts";
 
-export const MIN_HOLD_CYCLES = 100000; // measured ROM minimum 50k, margin x2
-export const MIN_GAP_CYCLES = 150000; // measured ROM minimum 100k, margin x1.5
+// Measured on the A03 ROM, cycle-accurate, 8 timer-scan phases,
+// typing + ENTER-then-MODE + MODE-MODE: hold 24k is flaky (6/8),
+// 32k passes; gap 60k is flaky, 70k marginal, 80k passes with
+// hold 40k. Overlap (next key down before previous up) never
+// registers: the ROM wants an all-keys-up gap. 40k+80k = 120k
+// cycles = 92 ms per key, half the previous 100k+150k.
+export const MIN_HOLD_CYCLES = 40000;
+export const MIN_GAP_CYCLES = 80000;
+
+/** Emulated-time multiplier while typed keys are still queued:
+ *  the ROM sees exactly the same hold/gap timing, but wall-clock
+ *  lag stops accumulating when typing faster than 92 ms/key. */
+export function catchUpFactor(backlog: number): number {
+  return 1 + Math.min(3, Math.max(0, backlog));
+}
 
 interface QueuedKey {
   id: string;
@@ -41,6 +54,9 @@ export class KeyQueue {
     }
     this.process();
   }
+
+  /** Keys waiting behind the active one. */
+  get backlog(): number { return this.queue.length; }
 
   clear(): void {
     this.queue.length = 0;

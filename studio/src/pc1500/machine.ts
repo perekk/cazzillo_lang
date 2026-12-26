@@ -226,8 +226,9 @@ export class Pc1500 implements Bus {
 
   /** LCD as 8 rows x 156 columns of 0/1 (row 7 is the annunciator row
    *  area in the driver mapping; the visible dot matrix is 7 rows). */
-  lcdPixels(): Uint8Array {
-    const px = new Uint8Array(8 * 156);
+  lcdPixels(out?: Uint8Array): Uint8Array {
+    const px = out ?? new Uint8Array(8 * 156);
+    px.fill(0);
     for (let p = 0; p <= 1; p++) {
       for (let a = 0; a < 0x4e; a++) {
         const data = this.lcd[a + (p << 8)];
