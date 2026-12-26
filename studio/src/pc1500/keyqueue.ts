@@ -9,8 +9,8 @@
 // minimum hold, minimum gap, however fast the user clicks.
 import type { Pc1500 } from "./machine.ts";
 
-export const MIN_HOLD_CYCLES = 260000; // 200 ms at 1.3 MHz
-export const MIN_GAP_CYCLES = 200000; // release gap the ROM needs
+export const MIN_HOLD_CYCLES = 100000; // measured ROM minimum 50k, margin x2
+export const MIN_GAP_CYCLES = 150000; // measured ROM minimum 100k, margin x1.5
 
 interface QueuedKey {
   id: string;

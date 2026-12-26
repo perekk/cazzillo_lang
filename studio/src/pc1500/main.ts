@@ -49,8 +49,12 @@ let last = performance.now();
 let frameCount = 0;
 let lastAnnText = "\0";
 let lastBpSig = "\0";
+let lastLcdSig = "";
 
 function draw(): void {
+  const lcdSig = machine.powered ? Array.from(machine.lcd).join(",") : "off";
+  if (lcdSig === lastLcdSig) return;
+  lastLcdSig = lcdSig;
   const px = machine.powered ? machine.lcdPixels() : new Uint8Array(8 * 156);
   ctx.fillStyle = "#9aa38f";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -72,9 +76,13 @@ function draw(): void {
   }
 }
 
+let lastRegs = "";
+let lastTrace = "";
 function refreshDebug(): void {
-  $("regs").textContent = dbg.registers();
-  $("trace").textContent = dbg.traceText(30) || "—";
+  const regs = dbg.registers();
+  if (regs !== lastRegs) { lastRegs = regs; $("regs").textContent = regs; }
+  const trace = dbg.traceText(30) || "—";
+  if (trace !== lastTrace) { lastTrace = trace; $("trace").textContent = trace; }
   const bpSig = [...dbg.breakpoints].sort((a, b) => a - b).join(",");
   if (bpSig === lastBpSig) return;
   lastBpSig = bpSig;
@@ -123,7 +131,7 @@ function frame(now: number): void {
         { type: "cazzillo-sharp-finished", system: "sharp",
           stop: "returned" }, "*");
       refreshDebug();
-    } else if (++frameCount % 15 === 0) {
+    } else if (++frameCount % 60 === 0) {
       refreshDebug();
     }
   }
@@ -454,7 +462,7 @@ function pressKey(id: string): void {
   keyQueue.press(id);
   if (!machine.powered && id !== "ON") {
     status.textContent = "Machine off: press ON to switch back on, memory intact.";
-  } else if (machine.cpu.halted && machine.powered) {
+  } else if (programRunning && machine.cpu.halted && machine.powered) {
     status.textContent = "Machine halted: press Reset to return to BASIC. MODE and the other keys act on BASIC, so they do nothing until then.";
   }
 }
