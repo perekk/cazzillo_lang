@@ -842,9 +842,11 @@ the `C64` examples whenever you want to see the machine underneath.
   `189` and `192`).
 - Functions are not first-class values. Callbacks are expressed the
   REBOL way, as macros receiving blocks, with explicitly named binders.
-- The string arena is never freed, and there is no `malloc`/`free` on
-  the C64: allocation is a bump pointer, sized for programs that fit
-  the machine.
+- On Amiga and x86 the heap is best-fit with coalescing: blocks
+  allocated inside a function are freed when it returns, a returned
+  block moves to the caller, globals are never freed (example `193`).
+  On the C64 there is no `malloc`/`free`: allocation is a bump
+  pointer, sized for programs that fit the machine.
 - Generated code never modifies itself; it must be able to run from
   ROM. There are no optimisation flags to gate that behind.
 - On the 6502 zero-page backend, `Long` and the newer signed/64-bit

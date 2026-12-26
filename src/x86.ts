@@ -128,9 +128,12 @@
 // as on the C64; a rom-array table lives in .rodata and
 // change refuses it by type, as everywhere. Strings
 // themselves are packed bytes. Array, record and string
-// storage comes from the mmap arena, bump-allocated and
-// never freed (the language's arena semantics); fresh
-// arena pages are zero, so sized arrays and omitted
+// storage comes from the mmap heap: best-fit free list,
+// coalescing, freed at function exit except the returned
+// block, which moves to the caller scope (globals and
+// values stored into globals/heap escape to the global
+// scope and are never freed). Payloads are zero-filled,
+// so sized arrays and omitted
 // record fields read as zero, and allocation past the
 // 16 MiB arena is a clear runtime trap (message on
 // stderr, exit 1), never silent corruption. str_join
@@ -263,10 +266,18 @@ function mmapFlags(): string {
     return osTarget === "freebsd" ? "0x1002" : "0x22";
 }
 
-// String arena: one anonymous mmap, bump allocation from
-// stage 3 on. 16 MiB of address space; untouched pages
-// are never resident.
+// Heap arena: one anonymous mmap, 16 MiB of address
+// space; untouched pages are never resident. Stage heap:
+// best-fit free list with address-ordered coalescing and
+// scope release at function exit (returned block moves
+// to the caller scope, globals never freed). Parameters
+// are empirical and tunable in one place.
 const ARENA_SIZE = 16 * 1024 * 1024;
+const HEAP_ALIGN = 16;
+const HEAP_HEADER = 32; // size, link, owner scope, pad
+const HEAP_MIN_BLOCK = 32;
+const HEAP_SPLIT_MIN = 32; // smallest remainder worth splitting
+let programAllocates = false;
 
 // System V argument registers, in order.
 const ARG_REGS = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
@@ -450,6 +461,7 @@ type FrameInfo = {
     endLabel?: string,
     afterLabel?: string,
     paramDecls?: Set<Token>,
+    heapScopeOffset?: number,
 };
 
 let progFrame: FrameInfo;
@@ -567,6 +579,15 @@ function prepareLayouts(prog: Token): void {
 
     progFrame = newFrame(prog.context!, undefined);
     registerContextVars(prog.context!, progFrame);
+    programAllocates = false;
+    const allocScan = (token: Token): void => {
+        if (["array", "array_block", "record", "str_join",
+            "cast_string", "cast_word", "at", "foreach"].includes(token.type)) {
+            programAllocates = true;
+        }
+        for (const child of token.childs) allocScan(child);
+    };
+    for (const child of prog.childs) allocScan(child);
 
     const walk = (token: Token, frame: FrameInfo): void => {
         if (token.simBody) return;
@@ -692,6 +713,10 @@ function prepareLayouts(prog: Token): void {
     }
 
     for (const frame of frameByContext.values()) {
+        if (programAllocates && frame !== progFrame) {
+            frame.heapScopeOffset = frame.nextOffset + 8;
+            frame.nextOffset += 16;
+        }
         frame.size = Math.max(16,
             Math.ceil((frame.nextOffset - 8) / 16) * 16);
     }
@@ -761,6 +786,21 @@ function slotOperand(
     return { lines, operand: `QWORD PTR [rcx - ${offset}]` };
 }
 
+// A heap value stored somewhere that outlives the
+// current activation (global, array element, record
+// field) escapes to the global scope: never freed,
+// the safe conservative choice for this stage.
+function heapEscapeAsm(type: ValueType, reg = "rax"): Assembly {
+    if (!programAllocates) return [];
+    if (!isPairType(type)
+        && !(type instanceof Array && type[0] === "usertype")) return [];
+    usedRuntime.add("alloc");
+    return [
+        `\tmov rdi, ${reg}\t; heap escape to global scope`,
+        ...runtimeCallAsm("__cazz_heap_escape"),
+    ];
+}
+
 function loadVarAsm(token: Token, def: VarDefinitionValue): Assembly {
     const promoted = promotedRegs.get(def);
     if (promoted !== undefined) {
@@ -776,12 +816,14 @@ function loadVarAsm(token: Token, def: VarDefinitionValue): Assembly {
 }
 
 function storeVarAsm(token: Token, def: VarDefinitionValue): Assembly {
+    const escape = globalLabels.has(def) && currentFrame() !== progFrame
+        ? heapEscapeAsm(def.out) : [];
     const promoted = promotedRegs.get(def);
     if (promoted !== undefined) {
         return [`\tmov ${promoted}, rax\t; promoted global '${token.txt}'`];
     }
     const first = slotOperand(token, def, 0);
-    const lines = [...first.lines, `\tmov ${first.operand}, rax`];
+    const lines = [...escape, ...first.lines, `\tmov ${first.operand}, rax`];
     if (isPairType(def.out)) {
         const second = slotOperand(token, def, 1);
         lines.push(...second.lines, `\tmov ${second.operand}, rdx`);
@@ -1340,6 +1382,8 @@ function progPreludeAsm(token: Token, target: Target): Assembly {
                "\tjs __cazz_fail\t; Linux: mmap error is -errno"]),
         "\tmov QWORD PTR [rip + __cazz_arena_base], rax",
         "\tmov QWORD PTR [rip + __cazz_arena_top], rax",
+        "\tlea rax, [rip + __cazz_heap_global_scope]",
+        "\tmov QWORD PTR [rip + __cazz_heap_scope], rax",
         "",
         "\t; user program",
     ];
@@ -1413,29 +1457,262 @@ function runtimeAsm(): Assembly {
         || usedRuntime.has("bool2str")) {
         lines.push(
             "",
-            "\t; __cazz_alloc: rdi = byte count, returns the",
-            "\t; arena bump pointer in rax and advances it.",
-            "\t; Sizes round up to 8, minimum 8. Past the",
-            "\t; arena end is the arena trap, never a wrap.",
+            "\t; Heap stage: best-fit free list, address-",
+            "\t; ordered coalescing, scope release. Block:",
+            "\t; +0 total size, +8 link, +16 owner scope,",
+            "\t; +24 pad, payload at +32, 16-aligned.",
+            "\t; __cazz_alloc: rdi = byte count, rax = payload,",
+            "\t; zero-filled, registered in the current scope.",
             "__cazz_alloc:",
+            "\tpush rbx",
+            "\tpush r12",
+            "\tpush r13",
+            "\tpush r14",
+            "\tpush r15",
             "\tmov rax, rdi",
-            "\tadd rax, 7",
+            "\tadd rax, 15",
             "\tjc __cazz_arena_fail",
-            "\tand rax, -8",
-            "\tcmp rax, 8",
+            "\tand rax, -16",
+            "\tcmp rax, 16",
             "\tjae .Lalloc_size_ok",
-            "\tmov eax, 8",
+            "\tmov eax, 16",
             ".Lalloc_size_ok:",
+            "\tadd rax, 32\t; header",
+            "\tjc __cazz_arena_fail",
             `\tcmp rax, ${ARENA_SIZE}`,
             "\tja __cazz_arena_fail",
-            "\tmov rcx, QWORD PTR [rip + __cazz_arena_top]",
-            "\tlea rdx, [rcx + rax]",
+            "\tmov rbx, rax\t; total block size",
+            "\txor r12d, r12d\t; best block",
+            "\txor r13d, r13d\t; best previous",
+            "\tmov r14, QWORD PTR [rip + __cazz_heap_free]",
+            "\txor r15d, r15d\t; previous",
+            "\tmov r8, -1\t; best size",
+            ".Lalloc_scan:",
+            "\ttest r14, r14",
+            "\tje .Lalloc_chosen",
+            "\tmov rax, QWORD PTR [r14]\t; block size",
+            "\tcmp rax, rbx",
+            "\tjb .Lalloc_next",
+            "\tcmp rax, r8",
+            "\tjae .Lalloc_next",
+            "\tmov r8, rax",
+            "\tmov r12, r14",
+            "\tmov r13, r15",
+            "\tcmp rax, rbx",
+            "\tje .Lalloc_chosen\t; exact fit cannot improve",
+            ".Lalloc_next:",
+            "\tmov r15, r14",
+            "\tmov r14, QWORD PTR [r14 + 8]",
+            "\tjmp .Lalloc_scan",
+            ".Lalloc_chosen:",
+            "\ttest r12, r12",
+            "\tje .Lalloc_bump",
+            "\tmov rax, QWORD PTR [r12]\t; chosen size",
+            "\tmov rcx, rax",
+            "\tsub rcx, rbx\t; remainder",
+            "\tcmp rcx, 32",
+            "\tjb .Lalloc_consume",
+            "\tlea rdx, [r12 + rbx]\t; remainder block",
+            "\tmov QWORD PTR [rdx], rcx",
+            "\tmov rax, QWORD PTR [r12 + 8]",
+            "\tmov QWORD PTR [rdx + 8], rax",
+            "\tmov QWORD PTR [rdx + 16], 0",
+            "\ttest r13, r13",
+            "\tje .Lalloc_split_head",
+            "\tmov QWORD PTR [r13 + 8], rdx",
+            "\tjmp .Lalloc_split_done",
+            ".Lalloc_split_head:",
+            "\tmov QWORD PTR [rip + __cazz_heap_free], rdx",
+            ".Lalloc_split_done:",
+            "\tmov QWORD PTR [r12], rbx",
+            "\tjmp .Lalloc_have",
+            ".Lalloc_consume:",
+            "\tmov rax, QWORD PTR [r12 + 8]",
+            "\ttest r13, r13",
+            "\tje .Lalloc_consume_head",
+            "\tmov QWORD PTR [r13 + 8], rax",
+            "\tjmp .Lalloc_have",
+            ".Lalloc_consume_head:",
+            "\tmov QWORD PTR [rip + __cazz_heap_free], rax",
+            "\tjmp .Lalloc_have",
+            ".Lalloc_bump:",
+            "\tmov r12, QWORD PTR [rip + __cazz_arena_top]",
+            "\tlea rdx, [r12 + rbx]",
             "\tmov rsi, QWORD PTR [rip + __cazz_arena_base]",
             `\tadd rsi, ${ARENA_SIZE}`,
             "\tcmp rdx, rsi",
             "\tja __cazz_arena_fail",
             "\tmov QWORD PTR [rip + __cazz_arena_top], rdx",
-            "\tmov rax, rcx",
+            "\tmov QWORD PTR [r12], rbx",
+            ".Lalloc_have:",
+            "\tmov rax, QWORD PTR [rip + __cazz_heap_scope]",
+            "\tmov QWORD PTR [r12 + 16], rax\t; owner scope",
+            "\tmov rcx, QWORD PTR [rax + 8]",
+            "\tmov QWORD PTR [r12 + 8], rcx\t; scope list link",
+            "\tmov QWORD PTR [rax + 8], r12",
+            "\tlea rdi, [r12 + 32]\t; zero the payload",
+            "\tmov rcx, QWORD PTR [r12]",
+            "\tsub rcx, 32",
+            "\txor eax, eax",
+            "\trep stosb",
+            "\tlea rax, [r12 + 32]",
+            "\tpop r15",
+            "\tpop r14",
+            "\tpop r13",
+            "\tpop r12",
+            "\tpop rbx",
+            "\tret",
+            "",
+            "\t; __cazz_heap_free_block: rdi = block. Insert",
+            "\t; address-ordered, coalesce both neighbours.",
+            "\t; Preserves callee-saved registers.",
+            "__cazz_heap_free_block:",
+            "\tmov QWORD PTR [rdi + 16], 0\t; no owner",
+            "\txor ecx, ecx\t; previous",
+            "\tmov rax, QWORD PTR [rip + __cazz_heap_free]",
+            ".Lfree_scan:",
+            "\ttest rax, rax",
+            "\tje .Lfree_insert",
+            "\tcmp rax, rdi",
+            "\tjae .Lfree_insert",
+            "\tmov rcx, rax",
+            "\tmov rax, QWORD PTR [rax + 8]",
+            "\tjmp .Lfree_scan",
+            ".Lfree_insert:",
+            "\tmov QWORD PTR [rdi + 8], rax",
+            "\ttest rax, rax",
+            "\tje .Lfree_prev",
+            "\tmov rdx, rdi",
+            "\tadd rdx, QWORD PTR [rdi]",
+            "\tcmp rdx, rax",
+            "\tjne .Lfree_prev",
+            "\tmov rdx, QWORD PTR [rax]\t; merge next",
+            "\tadd QWORD PTR [rdi], rdx",
+            "\tmov rdx, QWORD PTR [rax + 8]",
+            "\tmov QWORD PTR [rdi + 8], rdx",
+            ".Lfree_prev:",
+            "\ttest rcx, rcx",
+            "\tje .Lfree_head",
+            "\tmov rdx, rcx",
+            "\tadd rdx, QWORD PTR [rcx]",
+            "\tcmp rdx, rdi",
+            "\tjne .Lfree_link_prev",
+            "\tmov rdx, QWORD PTR [rdi]\t; merge into previous",
+            "\tadd QWORD PTR [rcx], rdx",
+            "\tmov rdx, QWORD PTR [rdi + 8]",
+            "\tmov QWORD PTR [rcx + 8], rdx",
+            "\tret",
+            ".Lfree_link_prev:",
+            "\tmov QWORD PTR [rcx + 8], rdi",
+            "\tret",
+            ".Lfree_head:",
+            "\tmov QWORD PTR [rip + __cazz_heap_free], rdi",
+            "\tret",
+            "",
+            "\t; Scope enter: r10 = record in the frame.",
+            "\t; Clobbers rax only, argument registers survive.",
+            "__cazz_heap_scope_enter:",
+            "\tmov rax, QWORD PTR [rip + __cazz_heap_scope]",
+            "\tmov QWORD PTR [r10], rax\t; previous scope",
+            "\tmov QWORD PTR [r10 + 8], 0\t; allocation list",
+            "\tmov QWORD PTR [rip + __cazz_heap_scope], r10",
+            "\tret",
+            "",
+            "\t; Scope exit: rdi = record, rsi = returned",
+            "\t; payload or 0. Returned block moves to the",
+            "\t; caller scope; every other block is freed.",
+            "__cazz_heap_scope_exit:",
+            "\tpush rbx",
+            "\tpush r12",
+            "\tpush r13",
+            "\tmov rbx, rdi",
+            "\tmov r12, rsi",
+            "\tmov rax, QWORD PTR [rbx]",
+            "\tmov QWORD PTR [rip + __cazz_heap_scope], rax",
+            "\tmov r13, QWORD PTR [rbx + 8]",
+            ".Lscope_exit_loop:",
+            "\ttest r13, r13",
+            "\tje .Lscope_exit_done",
+            "\tmov rax, QWORD PTR [r13 + 8]\t; next, saved first",
+            "\tpush rax",
+            "\tlea rax, [r13 + 32]",
+            "\tcmp rax, r12",
+            "\tjne .Lscope_exit_free",
+            "\tmov rax, QWORD PTR [rbx]\t; caller scope",
+            "\tmov QWORD PTR [r13 + 16], rax",
+            "\tmov rcx, QWORD PTR [rax + 8]",
+            "\tmov QWORD PTR [r13 + 8], rcx",
+            "\tmov QWORD PTR [rax + 8], r13",
+            "\txor r12d, r12d\t; transfer once only",
+            "\tjmp .Lscope_exit_next",
+            ".Lscope_exit_free:",
+            "\tmov rdi, r13",
+            "\tcall __cazz_heap_free_block",
+            ".Lscope_exit_next:",
+            "\tpop r13",
+            "\tjmp .Lscope_exit_loop",
+            ".Lscope_exit_done:",
+            "\tpop r13",
+            "\tpop r12",
+            "\tpop rbx",
+            "\tret",
+            "",
+            "\t; Escape: rdi = payload that outlives this",
+            "\t; activation. Moves its block to the global",
+            "\t; scope. Non-heap pointers are ignored.",
+            "\t; Preserves rax, rcx, rdx, rsi, rdi, r8-r10.",
+            "__cazz_heap_escape:",
+            "\tpush rax",
+            "\tpush rcx",
+            "\tpush rdx",
+            "\tpush rsi",
+            "\tpush rdi",
+            "\tpush r8",
+            "\tpush r9",
+            "\tpush r10",
+            "\tlea rax, [rdi - 32]\t; block",
+            "\tcmp rax, QWORD PTR [rip + __cazz_arena_base]",
+            "\tjb .Lescape_done",
+            "\tcmp rdi, QWORD PTR [rip + __cazz_arena_top]",
+            "\tjae .Lescape_done",
+            "\tmov rcx, QWORD PTR [rax + 16]\t; owner",
+            "\ttest rcx, rcx",
+            "\tje .Lescape_done",
+            "\tlea rdx, [rip + __cazz_heap_global_scope]",
+            "\tcmp rcx, rdx",
+            "\tje .Lescape_done",
+            "\txor esi, esi\t; previous in owner list",
+            "\tmov r8, QWORD PTR [rcx + 8]",
+            ".Lescape_scan:",
+            "\ttest r8, r8",
+            "\tje .Lescape_done",
+            "\tcmp r8, rax",
+            "\tje .Lescape_unlink",
+            "\tmov rsi, r8",
+            "\tmov r8, QWORD PTR [r8 + 8]",
+            "\tjmp .Lescape_scan",
+            ".Lescape_unlink:",
+            "\tmov r9, QWORD PTR [rax + 8]",
+            "\ttest rsi, rsi",
+            "\tje .Lescape_head",
+            "\tmov QWORD PTR [rsi + 8], r9",
+            "\tjmp .Lescape_insert",
+            ".Lescape_head:",
+            "\tmov QWORD PTR [rcx + 8], r9",
+            ".Lescape_insert:",
+            "\tmov QWORD PTR [rax + 16], rdx",
+            "\tmov r9, QWORD PTR [rdx + 8]",
+            "\tmov QWORD PTR [rax + 8], r9",
+            "\tmov QWORD PTR [rdx + 8], rax",
+            ".Lescape_done:",
+            "\tpop r10",
+            "\tpop r9",
+            "\tpop r8",
+            "\tpop rdi",
+            "\tpop rsi",
+            "\tpop rdx",
+            "\tpop rcx",
+            "\tpop rax",
             "\tret",
             "",
             "\t; __cazz_memcpy: rdi = destination, rsi =",
@@ -2235,6 +2512,15 @@ function progEmitAsm(token: Token): Assembly {
         "\t.balign 8",
         "__cazz_arena_top:",
         "\t.skip 8",
+        "\t.balign 8",
+        "__cazz_heap_free:",
+        "\t.skip 8",
+        "\t.balign 8",
+        "__cazz_heap_scope:",
+        "\t.skip 8",
+        "\t.balign 8",
+        "__cazz_heap_global_scope:",
+        "\t.skip 16\t; prev, allocation list head",
     ];
 }
 
@@ -2329,6 +2615,7 @@ function litWordEmitter(): X86Emitter {
                     token.parent.parent?.out, token.txt);
                 return [
                     "\tmov rcx, QWORD PTR [rsp]\t; record being built",
+                    ...heapEscapeAsm(field.type),
                     ...storeToSlotAsm(field.type, field.offset),
                 ];
             }
@@ -2362,7 +2649,12 @@ function refBlockEmitter(): X86Emitter {
                 "\tmov rbp, rsp",
                 `\tsub rsp, ${frame.size}\t; frame`,
                 "\tmov QWORD PTR [rbp - 8], r10\t; static link",
+                ...(programAllocates && frame.heapScopeOffset !== undefined ? [
+                    `\tlea r10, [rbp - ${frame.heapScopeOffset}]\t; heap scope record`,
+                    "\tcall __cazz_heap_scope_enter",
+                ] : []),
             ];
+            if (programAllocates) usedRuntime.add("alloc");
 
             // Copy the arguments into their slots: SysV
             // registers first, then the stack qwords at
@@ -2398,8 +2690,23 @@ function refBlockEmitter(): X86Emitter {
             const frame = frameByContext.get(token.context!)!;
             const entry = frameStack.pop()!;
             spillDepth = entry.savedDepth;
+            const heapExit: Assembly = programAllocates
+                && frame.heapScopeOffset !== undefined ? [
+                    "\tpush rax\t; preserve return value",
+                    "\tpush rdx",
+                    `\tlea rdi, [rbp - ${frame.heapScopeOffset}]\t; heap scope record`,
+                    isPairType(frame.signature!.out)
+                        || (frame.signature!.out instanceof Array
+                            && frame.signature!.out[0] === "usertype")
+                        ? "\tmov rsi, rax\t; returned block moves to caller"
+                        : "\txor esi, esi\t; no returned heap block",
+                    "\tcall __cazz_heap_scope_exit",
+                    "\tpop rdx",
+                    "\tpop rax",
+                ] : [];
             return [
                 `${frame.endLabel}:`,
+                ...heapExit,
                 "\tleave",
                 "\tret",
                 `${frame.afterLabel}:`,
@@ -2688,12 +2995,14 @@ function arrayBlockEmitter(): X86Emitter {
                     lines.push(
                         "\tpop rdx",
                         "\tpop rax",
+                        ...heapEscapeAsm(type),
                         `\tmov QWORD PTR [rcx + ${i * size}], rax`,
                         `\tmov QWORD PTR [rcx + ${i * size + 8}], rdx`,
                     );
                 } else {
                     lines.push(
                         "\tpop rax",
+                        ...heapEscapeAsm(type),
                         `\tmov QWORD PTR [rcx + ${i * size}], rax`,
                     );
                 }
@@ -2930,6 +3239,7 @@ function changeEmitter(): X86Emitter {
                         "\tpop r10\t; index",
                         ...lines,
                         `\tmov rax, ${operand}\t; array base`,
+                        ...heapEscapeAsm(type, "r8"),
                         "\tmov QWORD PTR [rax + r10 * 8], r8",
                     ];
                 }
@@ -2941,6 +3251,7 @@ function changeEmitter(): X86Emitter {
                     `\tmov rax, ${operand}\t; array base`,
                     "\tlea rax, [rax + r10 * 8]",
                     "\tlea rax, [rax + r10 * 8]\t; element slot, 16-byte elements",
+                    ...heapEscapeAsm(type, "r8"),
                     "\tmov QWORD PTR [rax], r8",
                     "\tmov QWORD PTR [rax + 8], r9",
                 ];
@@ -2952,6 +3263,7 @@ function changeEmitter(): X86Emitter {
                     "\tpop rcx\t; index",
                     "\tpop rdx\t; length, checked already",
                     "\tpop rax\t; array address",
+                    ...heapEscapeAsm(type, "r8"),
                     "\tmov QWORD PTR [rax + rcx * 8], r8",
                 ];
             }
@@ -3132,6 +3444,7 @@ function setArrowEmitter(): X86Emitter {
             const field = fieldInfo(token, structType, token.childs[1].txt);
             return [
                 "\tpop rcx\t; record address",
+                ...heapEscapeAsm(field.type),
                 ...storeToSlotAsm(field.type, field.offset),
             ];
         },

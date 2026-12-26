@@ -1,0 +1,58 @@
+; Heap scope release on x86 and Amiga: allocations made
+; inside a function are freed when it returns, a returned
+; block stays alive in the caller, globals are never
+; freed. Other targets keep the plain arena. The values
+; printed here are the same everywhere; address reuse,
+; best-fit choice and coalescing are checked natively in
+; tests/check_x86.ts.
+include "lib/std.cazz"
+
+; Local allocation, freed at return, many times over:
+; with a never-freed arena this loop exhausts memory.
+'work :['n Number
+    'a array 512 Number
+    change a 0 [n]
+    a at 0
+]
+'sum 0
+'i 0
+while i < 300 [
+    sum: sum + work i
+    inc i
+]
+print sum
+
+; Returned block stays alive in the caller.
+'make :['n Number
+    'a array 4 Number
+    change a 0 [n]
+    change a 3 [n + 1]
+    a
+]
+'kept make 41
+print kept at 0
+print kept at 3
+
+; A global assigned inside a function stays alive.
+'stash array 2 Number
+'fill-stash :[
+    'a array 2 Number
+    change a 0 7
+    change a 1 8
+    stash: a
+]
+fill-stash
+print stash at 0
+print stash at 1
+
+; Nested values stored into a returned array stay alive.
+'make-nested :[
+    'inner array 2 Number
+    change inner 0 9
+    'outer array 1 array Number
+    change outer 0 inner
+    outer
+]
+'nested make-nested
+'first nested at 0
+print first at 0

@@ -121,8 +121,8 @@
 //   $12800-        runtime Copper list
 //   $20000-        program image (code, rodata, data,
 //                  BSS zeroed by startup), then the
-//                  string/array arena bump-allocated
-//                  upward, never freed, ceiling
+//                  string/array heap, best-fit with
+//                  coalescing and scope release, ceiling
 //                  $70000 with a clear trap past it
 //                  (red background + halt)
 //   $7FFFC         stack top, descending
@@ -165,8 +165,11 @@
 // measured optimisation candidate of the plan, not a
 // correctness shortcut). Strings themselves are packed
 // bytes. Array, record and string storage comes from
-// the arena above the image, bump-allocated and never
-// freed (the language's arena semantics), zero-filled
+// the heap above the image: best-fit free list,
+// coalescing, freed at function exit except the returned
+// block, which moves to the caller scope (globals and
+// values stored into globals/heap escape to the global
+// scope and are never freed), zero-filled
 // on allocation so sized arrays and omitted record
 // fields read as zero, as on x86 and in the simulator;
 // allocation past the $70000 ceiling is a clear
@@ -653,6 +656,7 @@ type FrameInfo = {
     endLabel?: string,
     afterLabel?: string,
     paramDecls?: Set<Token>,
+    heapScopeOffset?: number,
 };
 
 let progFrame: FrameInfo;
@@ -661,6 +665,13 @@ const globalLabels = new Map<VarDefinitionValue, string>();
 const signatureLabels = new Map<FunctionSignature, string>();
 let functionCounter = 0;
 let globalCounter = 0;
+// Heap stage parameters, empirical and tunable: 8-byte
+// alignment, 16-byte header (size, link, owner, pad),
+// smallest block/remainder worth splitting 16 bytes.
+const HEAP_ALIGN = 8;
+const HEAP_HEADER = 16;
+const HEAP_SPLIT_MIN = 16;
+let programAllocates = false;
 
 // The frame stack during emission: the program frame
 // at the bottom, one entry per function body being
@@ -756,6 +767,15 @@ function prepareLayouts(prog: Token): void {
 
     progFrame = newFrame(prog.context!, undefined);
     registerContextVars(prog.context!, progFrame);
+    programAllocates = false;
+    const allocScan = (token: Token): void => {
+        if (["array", "array_block", "record", "str_join",
+            "cast_string", "cast_word", "at", "foreach"].includes(token.type)) {
+            programAllocates = true;
+        }
+        for (const child of token.childs) allocScan(child);
+    };
+    for (const child of prog.childs) allocScan(child);
 
     const walk = (token: Token, frame: FrameInfo): void => {
         if (token.simBody) return;
@@ -849,6 +869,10 @@ function prepareLayouts(prog: Token): void {
     for (const child of prog.childs) walk(child, progFrame);
 
     for (const frame of frameByContext.values()) {
+        if (programAllocates && frame !== progFrame) {
+            frame.heapScopeOffset = frame.nextOffset + 4;
+            frame.nextOffset += 8;
+        }
         frame.size = Math.max(4, frame.nextOffset - 4);
     }
 }
@@ -908,6 +932,18 @@ function slotBaseAsm(
     return { lines, disp, lenDisp: disp + 4 };
 }
 
+function heapEscapeAsm(type: ValueType, reg = "d0"): Assembly {
+    if (!programAllocates) return [];
+    if (!isPairType(type)
+        && !(type instanceof Array && type[0] === "usertype")) return [];
+    usedRuntime.add("alloc");
+    return [
+        `\tmove.l ${reg},-(sp)\t; heap escape to global scope`,
+        "\tjsr __cazz_heap_escape",
+        "\tlea 4(sp),sp",
+    ];
+}
+
 function loadVarAsm(token: Token, def: VarDefinitionValue): Assembly {
     const { lines, disp, lenDisp } = slotBaseAsm(token, def);
     lines.push(`\tmove.l ${disp}(a0),d0`);
@@ -918,7 +954,10 @@ function loadVarAsm(token: Token, def: VarDefinitionValue): Assembly {
 }
 
 function storeVarAsm(token: Token, def: VarDefinitionValue): Assembly {
+    const escape = globalLabels.has(def) && currentFrame() !== progFrame
+        ? heapEscapeAsm(def.out) : [];
     const { lines, disp, lenDisp } = slotBaseAsm(token, def);
+    lines.unshift(...escape);
     lines.push(`\tmove.l d0,${disp}(a0)`);
     if (isPairType(def.out)) {
         lines.push(`\tmove.l d1,${lenDisp}(a0)`);
@@ -1410,7 +1449,10 @@ function progPreludeAsm(token: Token, _target: Target): Assembly {
         "\t; arena: bump allocation from the image end,",
         "\t; ceiling $70000, clear trap past it",
         "\tlea __cazz_image_end,a0",
+        "\tmove.l a0,__cazz_arena_base",
         "\tmove.l a0,__cazz_arena_top",
+        "\tlea __cazz_heap_global_scope,a0",
+        "\tmove.l a0,__cazz_heap_scope",
         "",
         `\tlink a5,#-${progFrame.size}\t; program frame`,
         "\tmove.l a5,-4(a5)\t; static link: itself",
@@ -1497,7 +1539,7 @@ function dosProgPreludeAsm(): Assembly {
         "\ttst.l d0",
         "\tbeq __cazz_dos_no_dos",
         "",
-        "\t; arena: bump allocation, never freed during",
+        "\t; heap: best-fit, scope release, freed whole",
         "\t; the run, freed whole at exit; 256K falling",
         "\t; back to 128K then 64K on a small machine",
         ...arenaAsm,
@@ -1507,6 +1549,8 @@ function dosProgPreludeAsm(): Assembly {
         "\tmove.l d7,__cazz_arena_size",
         "\tadd.l d7,d0",
         "\tmove.l d0,__cazz_arena_end",
+        "\tlea __cazz_heap_global_scope,a0",
+        "\tmove.l a0,__cazz_heap_scope",
         "",
         "\t; private 64K stack: the Shell stack is often",
         "\t; 4-8K, too small for print recursion; if the",
@@ -1816,39 +1860,250 @@ function runtimeAsm(): Assembly {
         || usedRuntime.has("bool2str")) {
         lines.push(
             "",
-            "\t; __cazz_alloc: d0 = byte count, returns the",
-            "\t; arena bump pointer in d0 and advances it,",
-            "\t; zero-filled. Sizes round up to 4, minimum",
-            dosMode()
-                ? "\t; 4. Past the allocated arena end is the"
-                : "\t; 4. Past the $70000 ceiling is the arena",
-            "\t; trap, never a wrap. Preserves d1 and d3.",
+            "\t; Heap stage: best-fit free list, address-",
+            "\t; ordered coalescing, scope release. Block:",
+            "\t; +0 size, +4 link, +8 owner, +12 pad,",
+            "\t; payload at +16, 8-aligned.",
+            "\t; __cazz_alloc: d0 = bytes, d0 = payload,",
+            "\t; zero-filled, in the current scope.",
+            "\t; Preserves d1 and d3.",
             "__cazz_alloc:",
-            "\taddq.l #3,d0",
+            "\tmovem.l d4-d6/a2-a3,-(sp)",
+            "\taddq.l #7,d0",
             "\tbcs __cazz_arena_fail",
-            "\tandi.l #-4,d0",
-            "\tcmpi.l #4,d0",
+            "\tandi.l #-8,d0",
+            "\tcmpi.l #8,d0",
             "\tbhs.s __cazz_alloc_size_ok",
-            "\tmoveq #4,d0",
+            "\tmoveq #8,d0",
             "__cazz_alloc_size_ok:",
-            "\tmovea.l __cazz_arena_top,a0",
-            "\tlea (a0,d0.l),a1",
-            dosMode()
-                ? "\tcmpa.l __cazz_arena_end,a1"
-                : "\tcmpa.l #$70000,a1",
-            "\tbhi __cazz_arena_fail",
-            "\tmove.l a1,__cazz_arena_top",
-            "\tmove.l d0,d2",
-            "\tlsr.l #2,d2\t; longwords to zero",
+            "\taddi.l #16,d0\t; header",
+            "\tbcs __cazz_arena_fail",
+            "\tmove.l d0,d4\t; total size",
+            "\tsuba.l a2,a2\t; best block",
+            "\tsuba.l a3,a3\t; best previous",
+            "\tmoveq #-1,d5\t; best size",
+            "\tmovea.l __cazz_heap_free,a0\t; current",
+            "\tsuba.l a1,a1\t; previous",
+            "__cazz_alloc_scan:",
+            "\tmove.l a0,d0",
+            "\tbeq.s __cazz_alloc_chosen",
+            "\tmove.l (a0),d6\t; block size",
+            "\tcmp.l d4,d6",
+            "\tblo.s __cazz_alloc_next",
+            "\tcmp.l d5,d6",
+            "\tbhs.s __cazz_alloc_next",
+            "\tmove.l d6,d5",
+            "\tmovea.l a0,a2",
+            "\tmovea.l a1,a3",
+            "\tcmp.l d4,d6",
+            "\tbeq.s __cazz_alloc_chosen",
+            "__cazz_alloc_next:",
             "\tmovea.l a0,a1",
+            "\tmovea.l 4(a0),a0",
+            "\tbra.s __cazz_alloc_scan",
+            "__cazz_alloc_chosen:",
+            "\tmove.l a2,d0",
+            "\tbeq.s __cazz_alloc_bump",
+            "\tmove.l (a2),d6",
+            "\tsub.l d4,d6\t; remainder",
+            "\tcmpi.l #16,d6",
+            "\tblo.s __cazz_alloc_consume",
+            "\tlea (a2,d4.l),a0\t; remainder block",
+            "\tmove.l d6,(a0)",
+            "\tmove.l 4(a2),4(a0)",
+            "\tclr.l 8(a0)",
+            "\tmove.l a3,d0",
+            "\tbeq.s __cazz_alloc_split_head",
+            "\tmove.l a0,4(a3)",
+            "\tbra.s __cazz_alloc_split_done",
+            "__cazz_alloc_split_head:",
+            "\tmove.l a0,__cazz_heap_free",
+            "__cazz_alloc_split_done:",
+            "\tmove.l d4,(a2)",
+            "\tbra.s __cazz_alloc_have",
+            "__cazz_alloc_consume:",
+            "\tmove.l a3,d0",
+            "\tbeq.s __cazz_alloc_consume_head",
+            "\tmove.l 4(a2),4(a3)",
+            "\tbra.s __cazz_alloc_have",
+            "__cazz_alloc_consume_head:",
+            "\tmove.l 4(a2),__cazz_heap_free",
+            "\tbra.s __cazz_alloc_have",
+            "__cazz_alloc_bump:",
+            "\tmovea.l __cazz_arena_top,a2",
+            "\tlea (a2,d4.l),a0",
+            dosMode()
+                ? "\tcmpa.l __cazz_arena_end,a0"
+                : "\tcmpa.l #$70000,a0",
+            "\tbhi __cazz_arena_fail",
+            "\tmove.l a0,__cazz_arena_top",
+            "\tmove.l d4,(a2)",
+            "__cazz_alloc_have:",
+            "\tmovea.l __cazz_heap_scope,a0",
+            "\tmove.l a0,8(a2)\t; owner scope",
+            "\tmove.l 4(a0),4(a2)",
+            "\tmove.l a2,4(a0)",
+            "\tmove.l (a2),d6",
+            "\tsubi.l #16,d6",
+            "\tlsr.l #2,d6\t; longwords to zero",
+            "\tlea 16(a2),a0",
             "\tbra.s __cazz_alloc_zero_check",
             "__cazz_alloc_zero:",
-            "\tclr.l (a1)+",
-            "\tsubq.l #1,d2",
+            "\tclr.l (a0)+",
+            "\tsubq.l #1,d6",
             "__cazz_alloc_zero_check:",
-            "\ttst.l d2",
+            "\ttst.l d6",
             "\tbne.s __cazz_alloc_zero",
+            "\tlea 16(a2),a0",
             "\tmove.l a0,d0",
+            "\tmovem.l (sp)+,d4-d6/a2-a3",
+            "\trts",
+            "",
+            "\t; Free block a0: address-ordered insert,",
+            "\t; coalesce both neighbours.",
+            "__cazz_heap_free_block:",
+            "\tclr.l 8(a0)\t; no owner",
+            "\tsuba.l a1,a1\t; previous",
+            "\tmovea.l __cazz_heap_free,a1",
+            "\tmove.l a0,d2\t; block, kept in d2",
+            "\tsuba.l a1,a1",
+            "\tmovea.l __cazz_heap_free,a1\t; current in a1",
+            "\tmoveq #0,d0\t; previous address or 0",
+            "__cazz_free_scan:",
+            "\tmove.l a1,d1",
+            "\tbeq.s __cazz_free_insert",
+            "\tcmpa.l d2,a1",
+            "\tbhs.s __cazz_free_insert",
+            "\tmove.l a1,d0",
+            "\tmovea.l 4(a1),a1",
+            "\tbra.s __cazz_free_scan",
+            "__cazz_free_insert:",
+            "\tmovea.l d2,a0",
+            "\tmove.l a1,4(a0)",
+            "\tmove.l a1,d1",
+            "\tbeq.s __cazz_free_prev",
+            "\tmove.l a0,d1",
+            "\tadd.l (a0),d1",
+            "\tcmp.l a1,d1",
+            "\tbne.s __cazz_free_prev",
+            "\tmove.l (a1),d1\t; merge next",
+            "\tadd.l d1,(a0)",
+            "\tmove.l 4(a1),4(a0)",
+            "__cazz_free_prev:",
+            "\ttst.l d0",
+            "\tbeq.s __cazz_free_head",
+            "\tmovea.l d0,a1\t; previous",
+            "\tmove.l a1,d1",
+            "\tadd.l (a1),d1",
+            "\tcmp.l a0,d1",
+            "\tbne.s __cazz_free_link_prev",
+            "\tmove.l (a0),d1\t; merge into previous",
+            "\tadd.l d1,(a1)",
+            "\tmove.l 4(a0),4(a1)",
+            "\trts",
+            "__cazz_free_link_prev:",
+            "\tmove.l a0,4(a1)",
+            "\trts",
+            "__cazz_free_head:",
+            "\tmove.l a0,__cazz_heap_free",
+            "\trts",
+            "",
+            "\t; Scope enter: a4 = record in frame.",
+            "\t; Clobbers a0 only, arguments survive.",
+            "__cazz_heap_scope_enter:",
+            "\tmovea.l __cazz_heap_scope,a0",
+            "\tmove.l a0,(a4)\t; previous scope",
+            "\tclr.l 4(a4)\t; allocation list",
+            "\tmove.l a4,__cazz_heap_scope",
+            "\trts",
+            "",
+            "\t; Scope exit: 4(sp) record, 8(sp) returned",
+            "\t; payload or 0. Returned moves to caller,",
+            "\t; every other block is freed.",
+            "__cazz_heap_scope_exit:",
+            "\tmovem.l d4-d5/a2,-(sp)",
+            "\tmovea.l 16(sp),a2\t; record (saved 12 + ret 4)",
+            "\tmove.l 20(sp),d5\t; returned payload",
+            "\tmove.l (a2),__cazz_heap_scope",
+            "\tmovea.l 4(a2),a2\t; allocation list",
+            "\tmove.l a2,d4",
+            "__cazz_scope_exit_loop:",
+            "\ttst.l d4",
+            "\tbeq.s __cazz_scope_exit_done",
+            "\tmovea.l d4,a2",
+            "\tmove.l 4(a2),d4\t; next, saved first",
+            "\tlea 16(a2),a0",
+            "\tcmp.l d5,a0",
+            "\tbne.s __cazz_scope_exit_free",
+            "\tmovea.l 16(sp),a0\t; record",
+            "\tmovea.l (a0),a0\t; caller scope",
+            "\tmove.l a0,8(a2)",
+            "\tmove.l 4(a0),4(a2)",
+            "\tmove.l a2,4(a0)",
+            "\tmoveq #0,d5\t; transfer once only",
+            "\tbra.s __cazz_scope_exit_loop",
+            "__cazz_scope_exit_free:",
+            "\tmovea.l a2,a0",
+            "\tjsr __cazz_heap_free_block",
+            "\tbra.s __cazz_scope_exit_loop",
+            "__cazz_scope_exit_done:",
+            "\tmovem.l (sp)+,d4-d5/a2",
+            "\trts",
+            "",
+            "\t; Escape: 4(sp) payload outliving this",
+            "\t; activation moves to global scope.",
+            "\t; Non-heap pointers ignored, regs preserved.",
+            "__cazz_heap_escape:",
+            "\tmovem.l d0-d3/a0-a1,-(sp)",
+            "\tmove.l 28(sp),d0\t; payload (saved 24 + ret 4)",
+            "\tsubi.l #16,d0\t; block",
+            "\tcmp.l __cazz_arena_base,d0",
+            "\tblo.s __cazz_escape_done",
+            "\tmove.l 28(sp),d1",
+            "\tcmp.l __cazz_arena_top,d1",
+            "\tbhs.s __cazz_escape_done",
+            "\tmovea.l d0,a0\t; block",
+            "\tmovea.l 8(a0),a1\t; owner",
+            "\tmove.l a1,d1",
+            "\tbeq.s __cazz_escape_done",
+            "\tlea __cazz_heap_global_scope,a1",
+            "\tcmpa.l a1,a0",
+            "\tbeq.s __cazz_escape_done",
+            "\tmovea.l 8(a0),a1\t; owner again",
+            "\tlea __cazz_heap_global_scope,a0",
+            "\tcmpa.l a0,a1",
+            "\tbeq.s __cazz_escape_done",
+            "\tmove.l d0,d2\t; block address",
+            "\tmoveq #0,d3\t; previous",
+            "\tmovea.l 4(a1),a0\t; current",
+            "__cazz_escape_scan:",
+            "\tmove.l a0,d1",
+            "\tbeq.s __cazz_escape_done",
+            "\tcmp.l d2,a0",
+            "\tbeq.s __cazz_escape_unlink",
+            "\tmove.l a0,d3",
+            "\tmovea.l 4(a0),a0",
+            "\tbra.s __cazz_escape_scan",
+            "__cazz_escape_unlink:",
+            "\ttst.l d3",
+            "\tbeq.s __cazz_escape_head",
+            "\tmovea.l d3,a0",
+            "\tmovea.l d2,a0",
+            "\tmove.l 4(a0),d1",
+            "\tmovea.l d3,a0",
+            "\tmove.l d1,4(a0)",
+            "\tbra.s __cazz_escape_insert",
+            "__cazz_escape_head:",
+            "\tmovea.l d2,a0",
+            "\tmove.l 4(a0),4(a1)",
+            "__cazz_escape_insert:",
+            "\tmovea.l d2,a0",
+            "\tlea __cazz_heap_global_scope,a1",
+            "\tmove.l a1,8(a0)",
+            "\tmove.l 4(a1),4(a0)",
+            "\tmove.l a0,4(a1)",
+            "__cazz_escape_done:",
+            "\tmovem.l (sp)+,d0-d3/a0-a1",
             "\trts",
             "",
             "\t; __cazz_memcpy: a0 = destination, a1 =",
@@ -3174,6 +3429,12 @@ function dosProgEmitAsm(token: Token): Assembly {
         ...globals,
         "__cazz_arena_top:",
         "\tds.l 1",
+        "__cazz_heap_free:",
+        "\tds.l 1",
+        "__cazz_heap_scope:",
+        "\tds.l 1",
+        "__cazz_heap_global_scope:",
+        "\tds.l 2",
         "__cazz_arena_base:",
         "\tds.l 1",
         "__cazz_arena_size:",
@@ -3290,6 +3551,14 @@ function progEmitAsm(token: Token): Assembly {
         ...globals,
         "__cazz_arena_top:",
         "\tds.l 1",
+        "__cazz_arena_base:",
+        "\tds.l 1",
+        "__cazz_heap_free:",
+        "\tds.l 1",
+        "__cazz_heap_scope:",
+        "\tds.l 1",
+        "__cazz_heap_global_scope:",
+        "\tds.l 2",
         ...(prints ? [
             "__cazz_cursor_x:",
             "\tds.l 1",
@@ -3399,6 +3668,7 @@ function litWordEmitter(): M68kEmitter {
                     token.parent.parent?.out, token.txt);
                 return [
                     "\tmovea.l (sp),a0\t; record being built",
+                    ...heapEscapeAsm(field.type),
                     ...storeToSlotAsm(field.type, field.offset),
                 ];
             }
@@ -3430,7 +3700,12 @@ function refBlockEmitter(): M68kEmitter {
                 `${frame.label}:\t; '${frame.name}' (${frame.signature.ins.map(humanReadableType).join(", ")}) -> ${humanReadableType(frame.signature.out)}`,
                 `\tlink a5,#-${frame.size}\t; frame`,
                 "\tmove.l a4,-4(a5)\t; static link",
+                ...(programAllocates && frame.heapScopeOffset !== undefined ? [
+                    `\tlea -${frame.heapScopeOffset}(a5),a4\t; heap scope record`,
+                    "\tjsr __cazz_heap_scope_enter",
+                ] : []),
             ];
+            if (programAllocates) usedRuntime.add("alloc");
 
             // Copy the arguments into their slots:
             // d0-d3 first, then the stack longwords at
@@ -3474,8 +3749,25 @@ function refBlockEmitter(): M68kEmitter {
         emit: (token) => {
             const frame = frameByContext.get(token.context!)!;
             frameStack.pop();
+            const heapExit: Assembly = programAllocates
+                && frame.heapScopeOffset !== undefined ? [
+                    "\tmove.l d0,-(sp)\t; preserve return value",
+                    "\tmove.l d1,-(sp)",
+                    isPairType(frame.signature!.out)
+                        || (frame.signature!.out instanceof Array
+                            && frame.signature!.out[0] === "usertype")
+                        ? "\tmove.l d0,-(sp)\t; returned block moves to caller"
+                        : "\tclr.l -(sp)\t; no returned heap block",
+                    `\tlea -${frame.heapScopeOffset}(a5),a0\t; heap scope record`,
+                    "\tmove.l a0,-(sp)",
+                    "\tjsr __cazz_heap_scope_exit",
+                    "\tlea 8(sp),sp",
+                    "\tmove.l (sp)+,d1",
+                    "\tmove.l (sp)+,d0",
+                ] : [];
             return [
                 `${frame.endLabel}:`,
+                ...heapExit,
                 "\tunlk a5",
                 "\trts",
                 `${frame.afterLabel}:`,
@@ -3751,11 +4043,13 @@ function arrayBlockEmitter(): M68kEmitter {
                     lines.push(
                         "\tmove.l (sp)+,d1",
                         "\tmove.l (sp)+,d0",
+                        ...heapEscapeAsm(type),
                         ...storeToSlotAsm(type, i * size),
                     );
                 } else {
                     lines.push(
                         "\tmove.l (sp)+,d0",
+                        ...heapEscapeAsm(type),
                         ...storeToSlotAsm(type, i * size),
                     );
                 }
@@ -3902,6 +4196,7 @@ function changeEmitter(): M68kEmitter {
                 "\tmovea.l (sp)+,a0\t; array address",
                 `\tlsl.l #${shift},d0`,
                 "\tadda.l d0,a0",
+                ...heapEscapeAsm(type, "d2"),
                 "\tmove.l d2,(a0)",
                 ...(isPairType(type)
                     ? ["\tmove.l d3,4(a0)"] : []),
@@ -4069,6 +4364,7 @@ function setArrowEmitter(): M68kEmitter {
             const field = fieldInfo(token, structType, token.childs[1].txt);
             return [
                 "\tmovea.l (sp)+,a0\t; record address",
+                ...heapEscapeAsm(field.type),
                 ...storeToSlotAsm(field.type, field.offset),
             ];
         },

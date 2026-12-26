@@ -157,6 +157,43 @@ await checkAgainstSimulator(
     "recursion void nested 192",
     read("examples/192_recursion_void_nested.cazz"));
 
+// Heap scope release (example 193): values match the
+// simulator; address reuse, coalescing and best-fit are
+// native-only observables with declared expected output.
+await checkAgainstSimulator(
+    "heap scope 193", read("examples/193_heap_scope.cazz"));
+await checkExpected("heap reuse coalesce best-fit", `
+include "lib/std.cazz"
+'alloc-addr :['n Number
+  'a array n Number
+  a !addr
+]
+'first alloc-addr 16
+'second alloc-addr 16
+print first = second
+'pair :[
+  'a array 128 Number
+  'b array 128 Number
+  change b 0 1
+  a !addr
+]
+'pair-addr pair
+print pair-addr - first
+'merged alloc-addr 200
+print [merged = first]
+'keep array 16 Number
+'holes :[
+  'big array 128 Number
+  'sep array 16 Number
+  keep: sep
+  'small array 32 Number
+  small !addr
+]
+'small-addr holes
+'best alloc-addr 16
+print best = small-addr
+`, "Y\n160\nY\nY\n");
+
 // Example 01 emits byte 147 (clear screen) and 13: the
 // native binary writes those raw bytes, while the
 // simulator console UTF-8-encodes 147 and flushes its
