@@ -1549,7 +1549,7 @@ include "lib/amiga-dos.cazz"
   sim '[ 0 ] ]
 'runner_unloadseg :[ naked 'seg Number
   asm [
-    "movea.l a6,-(sp)"
+    "move.l a6,-(sp)"
     "move.l d0,d1"
     "movea.l __cazz_dosbase,a6"
     "jsr -156(a6)"
@@ -1572,7 +1572,7 @@ include "lib/amiga-dos.cazz"
   sim '[ 0 ] ]
 'runner_delay :[ naked 'ticks Number
   asm [
-    "movea.l a6,-(sp)"
+    "move.l a6,-(sp)"
     "move.l d0,d1"
     "movea.l __cazz_dosbase,a6"
     "jsr -198(a6)"
