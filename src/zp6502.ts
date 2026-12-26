@@ -226,7 +226,8 @@ export function zpTokenContainsNewInteger(ast: Token): boolean {
             || ast.type === "s2long"
             || ast.type === "cast_sbyte" || ast.type === "cast_snumber"
             || ast.type === "cast_slong" || ast.type === "cast_2long"
-            || ast.type === "cast_s2long") {
+            || ast.type === "cast_s2long" || ast.type === "real"
+            || ast.type === "cast_real" || ast.type.startsWith("real-")) {
             found = true;
         } else if (ast.type === "word" || ast.type === "set_word"
             || ast.type === "lit_word" || ast.type === "inc"

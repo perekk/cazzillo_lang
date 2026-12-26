@@ -3912,6 +3912,162 @@ export const emitters6502: Record<TokenType, Emitter> = {
             exit();
         },
     },
+        "cast_real": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-add": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-sub": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-mul": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-div": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-pow": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-neg": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-abs": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-sgn": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-int": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-lt": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-eq": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-str": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-sqr": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-sin": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-cos": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-tan": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-asin": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-acos": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-atan": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-ln": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-log": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-exp": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-deg": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real-dms": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
+    "real": {
+        emit: (token) => {
+            logError(token.loc, "Real is implemented on the Sharp PC-1500 and in the simulator only");
+            exit();
+        },
+    },
     "number": {
         emit: _token => {
             return []
@@ -5632,7 +5788,7 @@ export function checkVcsSubset(ast: Token, entryFilename: string): void {
         "__prin": "print/prin", "emit": "emit", "long": "Long",
         "cast_long": "Long", "slong": "SLong", "cast_slong": "SLong",
         "2long": "2Long", "cast_2long": "2Long",
-        "s2long": "S2Long", "cast_s2long": "S2Long",
+        "s2long": "S2Long", "cast_s2long": "S2Long", "real": "Real", "cast_real": "Real",
         "struct": "struct", "new": "struct construction",
         "record": "struct construction", "array": "arrays", "array_type": "arrays",
         "string": "runtime strings", "str_join": "string join",

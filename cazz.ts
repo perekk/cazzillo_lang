@@ -13,7 +13,7 @@
 
 import {
     S, CazzilloCompileError, dumpAst, exit,
-    humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isX86Target,
+    checkRealSubset, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isX86Target,
     numberWidthForTarget,
     logError, MacroCompileError, nakedDefinitionOf, resetCompilerState,
     sizeOfValueType, tokenToString, verboseLogging, VIC20_LAYOUTS, VIC20_RAM_NAMES, vic20Layout,
@@ -725,6 +725,7 @@ async function main() {
     const source = readFile(filename);
     const program = tokenizeProgram(source, filename, S.vocabulary, Deno.args[0]);
     const astProgram = parse(S.vocabulary, program, filename);
+    checkRealSubset(astProgram, target);
     if (target === "vcs") checkVcsSubset(astProgram, filename);
     optimizeSecondPass(astProgram);
     checkForUnusedCode(astProgram);
@@ -1096,7 +1097,8 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         const program = tokenizeProgram(source, filename, S.vocabulary, target);
         reportProgress({ phase: "parsing", tokens: program.length, macrosExpanded: 0 });
         const astProgram = parse(S.vocabulary, program, filename);
-        if (target === "vcs") checkVcsSubset(astProgram, filename);
+        checkRealSubset(astProgram, target);
+    if (target === "vcs") checkVcsSubset(astProgram, filename);
         reportProgress({ phase: "checking", macrosExpanded: S.macroExpansionIndex });
         optimizeSecondPass(astProgram);
         checkForUnusedCode(astProgram);

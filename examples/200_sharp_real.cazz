@@ -1,0 +1,14 @@
+; Sharp PC-1500 Real: 10-digit decimal floating point
+; through the ROM BCD routines, the calculator the
+; machine was born as. Hypotenuse and trigonometry in
+; degrees; the same text prints in the simulator,
+; where Real is the software definition in src/real.ts.
+; Compact this fits the base machine's 1792 bytes
+; (tests/check_sharp.ts measures it).
+include "lib/real.cazz"
+
+'a "3" !r
+'b "4" !r
+'c sqr [a * a + b * b]
+prin c prin " " prin sin "30" !r prin " "
+prin "2" !r / "3" !r prin " " prin atan [b / a]

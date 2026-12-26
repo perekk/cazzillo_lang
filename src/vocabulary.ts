@@ -33,6 +33,12 @@ import {
     simSetWordLocal, simSetWordPointedByTOS, SIM_MEMORY_INITIAL, SIM_MEMORY_MAX, spliceArrayWordElements, stackPop, simPopTyped, simPushTyped, convertRaw,
     storeNumberOnHeap, storeStringOnHeap, stringTableHeapImage, syntheticWordMetadata,
 } from "./sim.ts";
+import {
+    bytesToPacked, formatReal, packedToBytes, parseReal, RealError,
+    realAdd, realCmp, realDiv, realFromBytes, realFromInt,
+    realFromNumber, realMul, realNeg, realSub, realToBytes,
+    realToInt, realToNumber, type RealValue,
+} from "./real.ts";
 
 // The parser type checker is needed by incDecInstruction,
 // whose ins desugars a field/element target and
@@ -644,6 +650,64 @@ function typeInstruction(txt: string, outType: ValueType): Instruction {
         position: "prefix", priority: 100, userFunction: false,
         ins: () => [], out: () => outType, sim: () => {} };
 }
+
+
+// Real primitives: the surface (overloads, print,
+// scientific names) is lib/real.cazz; these words are
+// the operations. Simulator semantics are src/real.ts,
+// Sharp semantics the ROM BCD routines; errors are
+// ERR REAL <code> on both (37 overflow, 38 division
+// by zero, 39 domain), underflow to zero.
+function realSimValue(simEnv: any): RealValue {
+    return realFromBytes(packedToBytes(simPopTyped(simEnv, "real")));
+}
+function realSimPush(simEnv: any, v: RealValue) {
+    simPushTyped(simEnv, "real", bytesToPacked(realToBytes(v)));
+}
+function realOpInstruction(txt: string, arity: number,
+    out: ValueType, fn: (a: RealValue, b: RealValue) => RealValue | number | string,
+    infix = false): Instruction {
+    return {
+        txt, expectedArity: arity, expectedArityOut: 1,
+        grabFromStack: false,
+        position: infix ? "infix" : "prefix",
+        priority: infix ? 70 : 10,
+        userFunction: false,
+        ins: () => Array.from({ length: arity }, () => "real" as ValueType),
+        out: () => out,
+        sim: (simEnv, token) => {
+            try {
+                const b = arity === 2 ? realSimValue(simEnv)
+                    : { neg: false, digits: 0n, exp: 0 };
+                const a = realSimValue(simEnv);
+                const r = fn(a, b);
+                if (typeof r === "string") {
+                    simEnv.dataStack.push(r.length);
+                    const addr = storeStringOnHeap(simEnv, r);
+                    registerWordMetadata(simEnv, addr, r.length,
+                        syntheticWordMetadata(simEnv, token));
+                    simEnv.dataStack.push(addr);
+                } else if (typeof r === "number") {
+                    simEnv.dataStack.push(r);
+                } else realSimPush(simEnv, r);
+            } catch (e) {
+                if (e instanceof RealError) {
+                    throw new MacroCompileError(e.message, token.loc);
+                }
+                throw e;
+            }
+        },
+    };
+}
+const realUnaryMath = (fn: (x: number) => number, domain?: (x: number) => boolean) =>
+    (a: RealValue): RealValue => {
+        const x = realToNumber(a);
+        if (domain !== undefined && !domain(x)) throw new RealError(39);
+        const y = fn(x);
+        if (Number.isNaN(y)) throw new RealError(39);
+        return realFromNumber(y);
+    };
+const DEG = Math.PI / 180;
 
 export function createVocabulary(): Vocabulary {
     const voc: Vocabulary = {
@@ -1925,6 +1989,14 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
 
+                if (valueType === "real") {
+                    const str = formatReal(realSimValue(simEnv));
+                    simEnv.dataStack.push(str.length);
+                    const addr = storeStringOnHeap(simEnv, str);
+                    registerWordMetadata(simEnv, addr, str.length, syntheticWordMetadata(simEnv, token));
+                    simEnv.dataStack.push(addr);
+                    return;
+                }
                 const value = isNumericValueType(valueType) ? simPopTyped(simEnv, valueType) : BigInt(stackPop(simEnv));
                 if (valueType === "addr" || isNumericValueType(valueType)) {
                     const str = String(isNumericValueType(valueType) ? signedValue(valueType, value) : value);
@@ -1978,6 +2050,14 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
 
+                if (valueType === "real") {
+                    const str = formatReal(realSimValue(simEnv));
+                    simEnv.dataStack.push(str.length);
+                    const addr = storeStringOnHeap(simEnv, str);
+                    registerWordMetadata(simEnv, addr, str.length, syntheticWordMetadata(simEnv, token));
+                    simEnv.dataStack.push(addr);
+                    return;
+                }
                 const value = isNumericValueType(valueType) ? simPopTyped(simEnv, valueType) : BigInt(stackPop(simEnv));
                 if (valueType === "addr" || isNumericValueType(valueType)) {
                     const str = String(isNumericValueType(valueType) ? signedValue(valueType, value) : value);
@@ -2019,6 +2099,126 @@ export function createVocabulary(): Vocabulary {
         "cast_slong": castInstruction("!sl", "slong"),
         "cast_2long": castInstruction("!2l", "2long"),
         "cast_s2long": castInstruction("!s2l", "s2long"),
+        "cast_real": {
+            txt: "!r", expectedArity: 1, expectedArityOut: 1,
+            grabFromStack: false, position: "postfix", priority: 100,
+            userFunction: false,
+            ins: token => {
+                assertChildNumber(token, 1);
+                const child = token.childs[0];
+                const type = getReturnTypeOfAWord(child);
+                if (type === "string") {
+                    if (child.type !== "literal") {
+                        logError(child.loc,
+                            "!r from a String needs a string literal: \"1.5\" !r (parse at compile time)");
+                        exit();
+                    }
+                    try {
+                        const bytes = realToBytes(parseReal(child.txt));
+                        const packed = bytesToPacked(bytes);
+                        token.auxSimValue = [
+                            Number(packed >> 32n),
+                            Number(packed & 0xffffffffn)];
+                    } catch (e) {
+                        if (e instanceof RealError) {
+                            logError(child.loc,
+                                `Real literal "${child.txt}" is out of range (about 1E-99 .. 9.999999999E99)`);
+                            exit();
+                        }
+                        throw e;
+                    }
+                    return ["string"];
+                }
+                if (type === "byte" || type === "number"
+                    || type === "sbyte" || type === "snumber"
+                    || type === "bool") return [type];
+                logError(child.loc,
+                    `!r expects a string literal or a Byte/Number/SByte/SNumber, but '${child.txt}' is ${humanReadableType(type)}`);
+                exit();
+            },
+            out: () => "real",
+            sim: (simEnv, token) => {
+                const child = token.childs[0];
+                const type = getReturnTypeOfAWord(child);
+                if (type === "string") {
+                    stackPop(simEnv); stackPop(simEnv);
+                    simPushTyped(simEnv, "real",
+                        bytesToPacked(realToBytes(parseReal(child.txt))));
+                    return;
+                }
+                const raw = type === "bool"
+                    ? BigInt(stackPop(simEnv) !== 0 ? 1 : 0)
+                    : signedValue(type, simPopTyped(simEnv, type));
+                realSimPush(simEnv, realFromInt(raw));
+            },
+        },
+        "real-add": realOpInstruction("real-add", 2, "real", (a, b) => realAdd(a, b)),
+        "real-sub": realOpInstruction("real-sub", 2, "real", (a, b) => realSub(a, b)),
+        "real-mul": realOpInstruction("real-mul", 2, "real", (a, b) => realMul(a, b)),
+        "real-div": realOpInstruction("real-div", 2, "real", (a, b) => realDiv(a, b)),
+        "real-pow": realOpInstruction("real-pow", 2, "real", (a, b) => {
+            const x = realToNumber(a), y = realToNumber(b);
+            if (x < 0 && !Number.isInteger(y)) throw new RealError(39);
+            if (x === 0 && y < 0) throw new RealError(38);
+            return realFromNumber(Math.pow(x, y));
+        }),
+        "real-neg": realOpInstruction("real-neg", 1, "real", a => realNeg(a)),
+        "real-abs": realOpInstruction("real-abs", 1, "real",
+            a => ({ ...a, neg: false })),
+        "real-sgn": realOpInstruction("real-sgn", 1, "snumber",
+            a => a.digits === 0n ? 0 : a.neg ? -1 : 1),
+        "real-int": realOpInstruction("real-int", 1, "snumber", a => {
+            const v = realToInt(a);
+            if (v < -32768n || v > 32767n) throw new RealError(37);
+            return Number(v) & 0xffff;
+        }),
+        "real-lt": realOpInstruction("real-lt", 2, "bool",
+            (a, b) => realCmp(a, b) < 0 ? 1 : 0, true),
+        "real-eq": realOpInstruction("real-eq", 2, "bool",
+            (a, b) => realCmp(a, b) === 0 ? 1 : 0, true),
+        "real-str": realOpInstruction("real-str", 1, "string",
+            a => formatReal(a)),
+        "real-sqr": realOpInstruction("real-sqr", 1, "real",
+            realUnaryMath(Math.sqrt, x => x >= 0)),
+        "real-sin": realOpInstruction("real-sin", 1, "real",
+            realUnaryMath(x => Math.sin(x * DEG))),
+        "real-cos": realOpInstruction("real-cos", 1, "real",
+            realUnaryMath(x => Math.cos(x * DEG))),
+        "real-tan": realOpInstruction("real-tan", 1, "real",
+            realUnaryMath(x => Math.tan(x * DEG))),
+        "real-asin": realOpInstruction("real-asin", 1, "real",
+            realUnaryMath(x => Math.asin(x) / DEG, x => x >= -1 && x <= 1)),
+        "real-acos": realOpInstruction("real-acos", 1, "real",
+            realUnaryMath(x => Math.acos(x) / DEG, x => x >= -1 && x <= 1)),
+        "real-atan": realOpInstruction("real-atan", 1, "real",
+            realUnaryMath(x => Math.atan(x) / DEG)),
+        "real-ln": realOpInstruction("real-ln", 1, "real",
+            realUnaryMath(Math.log, x => x > 0)),
+        "real-log": realOpInstruction("real-log", 1, "real",
+            realUnaryMath(Math.log10, x => x > 0)),
+        "real-exp": realOpInstruction("real-exp", 1, "real",
+            realUnaryMath(Math.exp)),
+        "real-deg": realOpInstruction("real-deg", 1, "real", a => {
+            // d.mmss -> decimal degrees (ROM DEG)
+            const x = realToNumber(a);
+            const sign = x < 0 ? -1 : 1;
+            const ax = Math.abs(x);
+            const d = Math.trunc(ax);
+            const mmss = (ax - d) * 100;
+            const mm = Math.trunc(mmss);
+            const ss = (mmss - mm) * 100;
+            return realFromNumber(sign * (d + mm / 60 + ss / 3600));
+        }),
+        "real-dms": realOpInstruction("real-dms", 1, "real", a => {
+            const x = realToNumber(a);
+            const sign = x < 0 ? -1 : 1;
+            const ax = Math.abs(x);
+            const d = Math.trunc(ax);
+            const minutes = (ax - d) * 60;
+            const mm = Math.trunc(minutes);
+            const ss = (minutes - mm) * 60;
+            return realFromNumber(sign * (d + mm / 100 + ss / 10000));
+        }),
         "number": {
             txt: "Number",
             expectedArity: 0,
@@ -2113,6 +2313,7 @@ export function createVocabulary(): Vocabulary {
         "slong": typeInstruction("SLong", "slong"),
         "2long": typeInstruction("2Long", "2long"),
         "s2long": typeInstruction("S2Long", "s2long"),
+        "real": typeInstruction("Real", "real"),
         "addr": {
             txt: "!addr",
             expectedArity: 1,

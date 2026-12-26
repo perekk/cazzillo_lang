@@ -65,6 +65,7 @@ import {
 } from "./ast.ts";
 import { assemble as assembleLh } from "./lh5801asm.ts";
 import { sharpRomRevision } from "./sharprom.ts";
+import { parseReal, realToBytes } from "./real.ts";
 import type { SharpRomRevision } from "./sharprom.ts";
 import type {
     Assembly, Context, FunctionSignature, Token, ValueType,
@@ -91,7 +92,7 @@ export const SHARP_DEFAULT_RAM = 1792;
 
 const SUPPORTED_SCALARS = new Set([
     "byte", "bool", "number", "addr", "string", "void", "never",
-    "long", "sbyte", "snumber", "slong", "2long", "s2long", "record",
+    "long", "sbyte", "snumber", "slong", "2long", "s2long", "real", "record",
 ]);
 
 // Stack/slot bytes of a scalar: every value is big-endian
@@ -101,7 +102,7 @@ const SUPPORTED_SCALARS = new Set([
 // word), Long/SLong two, 2Long/S2Long four.
 function scalarBytes(type: ValueType | undefined): number {
     if (type === "long" || type === "slong") return 4;
-    if (type === "2long" || type === "s2long") return 8;
+    if (type === "2long" || type === "s2long" || type === "real") return 8;
     return 2;
 }
 function isWide(type: ValueType | undefined): boolean {
@@ -357,6 +358,19 @@ function storeVar(def: VarDefinitionValue): Assembly {
 // programs without wide/signed types pay nothing.
 function convertValue(from: ValueType, to: ValueType): Assembly {
     if (from === to) return [];
+    if (from === "real" || to === "real") {
+        // Never reinterpret BCD bytes as an integer.
+        if (to === "real" && (from === "snumber" || from === "sbyte")) {
+            return runtimeCall("REAL_FROM_SN");
+        }
+        if (to === "real" && (from === "number" || from === "byte"
+            || from === "bool")) {
+            return runtimeCall("REAL_FROM_N");
+        }
+        logError({ row: 0, col: 0, filename: "" },
+            `cannot convert ${humanReadableType(from)} to ${humanReadableType(to)}: Real converts with !r and real-to-int`);
+        exit();
+    }
     if (to === "bool") return runtimeCall("BOOL16");
     if (to === "byte") {
         const lines: Assembly = [];
@@ -437,7 +451,8 @@ function compileLiteral(token: Token): Assembly {
 // 16-bit Number first (the Decimal scale depends on it).
 function compileLiteralAs(token: Token, type: ValueType): Assembly | null {
     if (token.type !== "literal") return null;
-    if (token.out === "string" || token.out === "bool") return null;
+    if (token.out === "string" || token.out === "bool"
+        || type === "real") return null;
     const bytes = scalarBytes(type);
     const value = parseLiteralBigInt(token.txt)
         & ((1n << BigInt(bytes * 8)) - 1n);
@@ -859,6 +874,7 @@ function compileNode(token: Token): Assembly {
         }
         case "bnot": {
             const type = getReturnTypeOfAWord(token.childs[0]);
+            if (type === "real") return refuse(token, "bnot on Real");
             if (type !== undefined && isWide(type)) {
                 return [...compileNode(token.childs[0]),
                     ...runtimeCall(`WBNOT${scalarBytes(type)}`)];
@@ -931,6 +947,9 @@ function compileNode(token: Token): Assembly {
         case "inc": case "dec": {
             const child = token.childs[0];
             const def = valueDef(child, child.txt);
+            if (def.out === "real") {
+                return refuse(token, "core inc/dec on Real (lib/real.cazz provides them)");
+            }
             {
                 // In memory with ADM in both modes: Byte/
                 // Bool wraps in the low byte alone, wider
@@ -967,6 +986,60 @@ function compileNode(token: Token): Assembly {
                 return lines;
             }
         }
+        case "cast_real": {
+            const child = token.childs[0];
+            const from = getReturnTypeOfAWord(child);
+            if (from === "string") {
+                // Compile-time literal: eight BCD bytes
+                // as four words, most significant first.
+                const bytes = realToBytes(parseReal(child.txt));
+                const lines: Assembly = [];
+                for (let i = 0; i < 4; i++) {
+                    lines.push(...pushImm(
+                        bytes[2 * i] * 256 + bytes[2 * i + 1]));
+                }
+                return lines;
+            }
+            return [...compileNode(child),
+                ...convertValue(from, "real")];
+        }
+        case "real-add": case "real-sub": case "real-mul":
+        case "real-div": case "real-pow": {
+            const op = { "real-add": 0, "real-sub": 1,
+                "real-mul": 2, "real-div": 3,
+                "real-pow": 4 }[token.type as string];
+            return [...compileNode(token.childs[0]),
+                ...compileNode(token.childs[1]),
+                ...runtimeCall("REAL_BIN"), `DB ${op}`];
+        }
+        case "real-neg": case "real-abs": case "real-sgn":
+        case "real-int": case "real-str": case "real-sqr":
+        case "real-sin": case "real-cos": case "real-tan":
+        case "real-asin": case "real-acos": case "real-atan":
+        case "real-ln": case "real-log": case "real-exp":
+        case "real-deg": case "real-dms": {
+            const op = { "real-sqr": 0, "real-sin": 1,
+                "real-cos": 2, "real-tan": 3, "real-asin": 4,
+                "real-acos": 5, "real-atan": 6, "real-ln": 7,
+                "real-log": 8, "real-exp": 9, "real-deg": 10,
+                "real-dms": 11 }[token.type as string];
+            if (op !== undefined) {
+                return [...compileNode(token.childs[0]),
+                    ...runtimeCall("REAL_UN"), `DB ${op}`];
+            }
+            const name = { "real-neg": "REAL_NEG",
+                "real-abs": "REAL_ABS", "real-sgn": "REAL_SGN",
+                "real-int": "REAL_INT",
+                "real-str": "REAL_STR" }[token.type as string]!;
+            return [...compileNode(token.childs[0]),
+                ...runtimeCall(name)];
+        }
+        case "real-lt": case "real-eq": {
+            return [...compileNode(token.childs[0]),
+                ...compileNode(token.childs[1]),
+                ...runtimeCall("REAL_CMP"),
+                `DB ${token.type === "real-lt" ? 1 : 4}`];
+        }
         case "cast_byte": {
             const from = getReturnTypeOfAWord(token.childs[0]);
             return [...compileNode(token.childs[0]),
@@ -997,6 +1070,10 @@ function compileNode(token: Token): Assembly {
             if (type === "bool") {
                 return [...compileNode(token.childs[0]),
                     ...runtimeCall("BOOL2STR")];
+            }
+            if (type === "real") {
+                return [...compileNode(token.childs[0]),
+                    ...runtimeCall("REAL_STR")];
             }
             if (type !== undefined
                 && (isWide(type) || isSignedType(type))) {
@@ -1430,6 +1507,10 @@ function compilePrintValue(token: Token, type: ValueType,
         return runtimeCall("PRINT_STR");
     }
     if (type === "bool") return runtimeCall("PRINT_BOOL");
+    if (type === "real") {
+        return [...runtimeCall("REAL_STR"),
+            ...runtimeCall("PRINT_STR")];
+    }
     if (type === "number" || type === "byte" || type === "addr") {
         return runtimeCall("PRINT_NUM");
     }
@@ -2367,6 +2448,212 @@ function runtimeAsm(): Assembly {
         "RT_STACK_GUARD_trap:", ...trap("ERR STACK"),
         "RT_STACK_GUARD_ok:",
     ]);
+
+    // Real through the ROM BCD routines (contracts in
+    // src/sharprom.ts, verified cold on A03). Operands
+    // live on the data stack as eight BCD bytes and are
+    // copied to AR-X/AR-Y only for the call, so nested
+    // expressions and recursion are safe; U is preserved
+    // around every ROM call. Results round to ten
+    // digits (ARX_RND_10DIG). Errors carry+UH trap
+    // visibly as ERR REAL <code>; underflow is zero.
+    // Stack byte order from U: b6 b7 b4 b5 b2 b3 b0 b1
+    // (words most significant first, least on top).
+    let realCopyIndex = 0;
+    const realHi = (a: string) => a.startsWith("$")
+        ? `#$${a.slice(1, 3)}` : `#${a}>>8`;
+    const realLo = (a: string) => a.startsWith("$")
+        ? `#$${a.slice(3, 5)}` : `#${a}&255`;
+    const popReal = (dest: string): Assembly => {
+        const tag = `RT_RPOP${realCopyIndex++}`;
+        return [
+            `LD XH,${realHi(dest)}`, `LD XL,${realLo(dest)}`,
+            "LDA #$06", "ADR X",
+            "LDA #$04", "STA RT_COUNT+1",
+            `${tag}:`, "LDA (U)+", "STA (X)+",
+            "LDA (U)+", "STA (X)",
+            "DEC X", "DEC X", "DEC X",
+            "ADM RT_COUNT+1,#$FF", `BNZ ${tag}`,
+        ];
+    };
+    const pushReal = (src: string): Assembly => {
+        const tag = `RT_RPUSH${realCopyIndex++}`;
+        return [
+            ...Array.from({ length: 8 }, () => "DEC U"),
+            "LDX U",
+            `LD YH,${realHi(src)}`, `LD YL,${realLo(src)}`,
+            "LDA #$06", "ADR Y",
+            "LDA #$04", "STA RT_COUNT+1",
+            `${tag}:`, "LDA (Y)+", "STA (X)+",
+            "LDA (Y)", "STA (X)", "INC X",
+            "DEC Y", "DEC Y", "DEC Y",
+            "ADM RT_COUNT+1,#$FF", `BNZ ${tag}`,
+        ];
+    };
+    const realDispatch = (tag: string,
+        ops: [number, string, boolean?][]): Assembly => {
+        const lines: Assembly = [];
+        for (const [index, addr, trig] of ops) {
+            lines.push("LDA RT_TMP+1", `CPA #$0${index.toString(16).toUpperCase()}`,
+                `BNZ ${tag}_next${index}`);
+            if (trig) {
+                // Pin the angle mode to degrees:
+                // annunciator bits 2-0 = 3.
+                lines.push("LDA $764F", "AND #$F8", "ORA #$03",
+                    "STA $764F");
+            }
+            lines.push(`SJP ${addr}`, `BRA ${tag}_done`,
+                `${tag}_next${index}:`);
+        }
+        lines.push(`${tag}_done:`);
+        return lines;
+    };
+    const realCallCheck = (tag: string): Assembly => [
+        `BNC ${tag}_ok`,
+        "LDA UH", "STA RT_TMP", "POP U", "JMP RT_REAL_ERR",
+        `${tag}_ok:`,
+    ];
+    def("REAL_BIN", ["REAL_ERR"], [
+        "POP X", "LDA (X)+", "STA RT_TMP+1", "PSH X",
+        ...popReal("$7A10"), ...popReal("$7A00"),
+        "PSH U",
+        ...realDispatch("RT_RBIN", [
+            [0, "$EFBA"], [1, "$EFB6"], [2, "$F01A"],
+            [3, "$F084"], [4, "$F89C"],
+        ]),
+        ...realCallCheck("RT_RBIN"),
+        "SJP $F92B", "POP U", ...pushReal("$7A00"),
+    ]);
+    def("REAL_UN", ["REAL_ERR"], [
+        "POP X", "LDA (X)+", "STA RT_TMP+1", "PSH X",
+        ...popReal("$7A00"),
+        "PSH U",
+        ...realDispatch("RT_RUN", [
+            [0, "$F0E9"], [1, "$F3A2", true], [2, "$F391", true],
+            [3, "$F39E", true], [4, "$F49A", true],
+            [5, "$F492", true], [6, "$F496", true],
+            [7, "$F161"], [8, "$F165"], [9, "$F1CB"],
+            [10, "$F531"], [11, "$F564"],
+        ]),
+        ...realCallCheck("RT_RUN"),
+        "SJP $F92B", "POP U", ...pushReal("$7A00"),
+    ]);
+    def("REAL_CMP", [], [
+        "POP X", "LDA (X)+", "STA RT_TMP+1", "PSH X",
+        ...popReal("$7A10"), ...popReal("$7A00"),
+        "PSH U", "LDA RT_TMP+1", "SJP $D0D2", "POP U",
+        "LDA $7A02", "BZ RT_RCMP_false",
+        ...pushImm(1), "RTN",
+        "RT_RCMP_false:", ...pushImm(0),
+    ]);
+    def("REAL_NEG", [], [
+        ...popReal("$7A00"),
+        "LDA $7A02", "ORA $7A03", "ORA $7A04", "ORA $7A05",
+        "ORA $7A06", "BZ RT_RNEG_push",
+        "LDA $7A01", "EOR #$80", "STA $7A01",
+        "RT_RNEG_push:", ...pushReal("$7A00"),
+    ]);
+    def("REAL_ABS", [], [
+        ...popReal("$7A00"),
+        "LDA #$00", "STA $7A01", ...pushReal("$7A00"),
+    ]);
+    def("REAL_SGN", [], [
+        // Sign byte and mantissa directly: ARX_2_INT
+        // of the ROM SGN result is not a signed word.
+        ...popReal("$7A00"),
+        "LDA $7A02", "ORA $7A03", "ORA $7A04", "ORA $7A05",
+        "ORA $7A06", "BZ RT_RSGN_zero",
+        "LDA $7A01", "BZ RT_RSGN_pos",
+        "LDA #$FF", "STA YH", "STA YL", ...PUSH_Y, "RTN",
+        "RT_RSGN_pos:", ...pushImm(1), "RTN",
+        "RT_RSGN_zero:", ...pushImm(0),
+    ]);
+    def("REAL_INT", ["REAL_ERR"], [
+        // Range: -32769 < a < 32768 by BCD compare
+        // against constants, then truncate toward zero.
+        // The compare replaces AR-X with its result, so
+        // the operand is saved in RT_WL first.
+        ...popReal("$7A00"),
+        "LD XH,#$7A", "LD XL,#$00",
+        "LD YH,#RT_WL>>8", "LD YL,#RT_WL&255",
+        "LDA #$08", "STA RT_COUNT+1",
+        "RT_RINT_save:", "LDA (X)+", "STA (Y)+",
+        "ADM RT_COUNT+1,#$FF", "BNZ RT_RINT_save",
+        "PSH U",
+        // AR-Y = 32768 (exp 4, digits 3276800000)
+        "LDA #$04", "STA $7A10", "LDA #$00", "STA $7A11",
+        "LDA #$32", "STA $7A12", "LDA #$76", "STA $7A13",
+        "LDA #$80", "STA $7A14", "LDA #$00", "STA $7A15",
+        "STA $7A16", "STA $7A17",
+        "LDA #$01", "SJP $D0D2", "LDA $7A02", "BZ RT_RINT_err",
+        // restore operand, AR-Y = -32769
+        "LD XH,#RT_WL>>8", "LD XL,#RT_WL&255",
+        "LD YH,#$7A", "LD YL,#$00",
+        "LDA #$08", "STA RT_COUNT+1",
+        "RT_RINT_rest1:", "LDA (X)+", "STA (Y)+",
+        "ADM RT_COUNT+1,#$FF", "BNZ RT_RINT_rest1",
+        "LDA #$04", "STA $7A10", "LDA #$80", "STA $7A11",
+        "LDA #$32", "STA $7A12", "LDA #$76", "STA $7A13",
+        "LDA #$90", "STA $7A14", "LDA #$00", "STA $7A15",
+        "STA $7A16", "STA $7A17",
+        "LDA #$02", "SJP $D0D2", "LDA $7A02", "BZ RT_RINT_err",
+        "LD XH,#RT_WL>>8", "LD XL,#RT_WL&255",
+        "LD YH,#$7A", "LD YL,#$00",
+        "LDA #$08", "STA RT_COUNT+1",
+        "RT_RINT_rest2:", "LDA (X)+", "STA (Y)+",
+        "ADM RT_COUNT+1,#$FF", "BNZ RT_RINT_rest2",
+        "SJP $D5F9", "DB $00", "DB $00",
+        "LDA UH", "STA YH", "LDA UL", "STA YL",
+        "POP U", ...PUSH_Y, "RTN",
+        "RT_RINT_err:",
+        "LDA #$25", "STA RT_TMP", "POP U", "JMP RT_REAL_ERR",
+    ]);
+    def("REAL_STR", ["ALLOC"], [
+        ...popReal("$7A00"), "PSH U", "SJP $EF1B",
+        // CSI in AR-X: address $7A05/06, length $7A07.
+        "LDA $7A05", "STA RT_PTR", "LDA $7A06", "STA RT_PTR+1",
+        "LDA $7A07", "STA RT_LEN+1", "LDA #$00", "STA RT_LEN",
+        "POP U",
+        // Trim leading spaces the ROM pads with.
+        "RT_RSTR_trim:",
+        "LDA RT_LEN+1", "BZ RT_RSTR_alloc",
+        "LDA RT_PTR", "STA XH", "LDA RT_PTR+1", "STA XL",
+        "LDA (X)", "CPA #$20", "BNZ RT_RSTR_alloc",
+        "INC X", "LDA XH", "STA RT_PTR", "LDA XL", "STA RT_PTR+1",
+        "ADM RT_LEN+1,#$FF", "BRA RT_RSTR_trim",
+        "RT_RSTR_alloc:",
+        ...pushFrom("RT_LEN"), "SJP RT_ALLOC", ...popTo("RT_RES"),
+        "LDA RT_PTR", "STA XH", "LDA RT_PTR+1", "STA XL",
+        "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
+        "LDA RT_LEN+1", "STA RT_COUNT+1",
+        "RT_RSTR_copy:", "LDA RT_COUNT+1", "BZ RT_RSTR_done",
+        "LDA (X)+", "STA (Y)+", "ADM RT_COUNT+1,#$FF",
+        "BRA RT_RSTR_copy",
+        "RT_RSTR_done:",
+        ...pushFrom("RT_RES"), ...pushFrom("RT_LEN"),
+    ]);
+    const realFromInt = (format: string): Assembly => [
+        ...POP_Y, "PSH U",
+        "LDA YH", "STA UH", "LDA YL", "STA UL",
+        "VEJ $FF10", `DB ${format}`,
+        "POP U", ...pushReal("$7A00"),
+    ];
+    def("REAL_FROM_SN", [], realFromInt("$80"));
+    def("REAL_FROM_N", [], realFromInt("$00"));
+    R["REAL_ERR"] = { deps: [], lines: [
+        // ROM-direct trap like RT_TRAP, so the text is
+        // the same in both modes: build "ERR REAL 38"
+        // in the out buffer, clear, print, halt.
+        "RT_REAL_ERR:",
+        ...[..."ERR REAL 3"].flatMap((ch, i) => [
+            `LDA #$${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+            `STA $7B${(0x60 + i).toString(16).toUpperCase()}`]),
+        "LDA RT_TMP", "SEC", "SBC #$1E", "REC", "ADC #$30",
+        "STA $7B6A",
+        "VEJ $FFF2", "LDA #$00", "STA $7875", "STA $787C",
+        "LD UH,#$7B", "LD UL,#$60", "LDA #$0B", "VEJ $FF92",
+        "HLT",
+    ] };
 
     wideRuntime(R, def);
 

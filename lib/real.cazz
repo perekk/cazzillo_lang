@@ -1,0 +1,82 @@
+; Real: 10-digit decimal floating point, range about
+; +-1E-99 .. 9.999999999E99, rounding to ten digits
+; after every operation, underflow to zero. Literals
+; are string casts parsed at compile time: "1.5" !r.
+; Byte/Number/SByte/SNumber also cast with !r.
+; Overflow, division by zero and domain errors stop
+; the program visibly: ERR REAL 37/38/39.
+; Implemented on the Sharp PC-1500 (ROM BCD routines)
+; and in the simulator (software definition); other
+; targets refuse Real by name. Angles are degrees,
+; like the Sharp BASIC default. This is not Decimal:
+; Decimal is exact, Real rounds like a calculator.
+include "lib/std.cazz"
+
+'+ :[ infix priority 80 'a Real 'b Real   real-add a b ]
+'+ :[ infix priority 80 'a Real 'b SNumber   real-add a [b !r] ]
+'+ :[ infix priority 80 'a SNumber 'b Real   real-add [a !r] b ]
+'- :[ infix priority 80 'a Real 'b Real   real-sub a b ]
+'- :[ infix priority 80 'a Real 'b SNumber   real-sub a [b !r] ]
+'- :[ infix priority 80 'a SNumber 'b Real   real-sub [a !r] b ]
+'* :[ infix priority 90 'a Real 'b Real   real-mul a b ]
+'* :[ infix priority 90 'a Real 'b SNumber   real-mul a [b !r] ]
+'* :[ infix priority 90 'a SNumber 'b Real   real-mul [a !r] b ]
+'/ :[ infix priority 90 'a Real 'b Real   real-div a b ]
+'/ :[ infix priority 90 'a Real 'b SNumber   real-div a [b !r] ]
+'/ :[ infix priority 90 'a SNumber 'b Real   real-div [a !r] b ]
+
+'< :[ infix priority 70 'a array Word Real 'b array Word Real   '[ {a} real-lt {b} ] ]
+'<= :[ infix priority 70 'a array Word Real 'b array Word Real   '[ [{a} real-lt {b}] or [{a} real-eq {b}] ] ]
+'= :[ infix priority 70 'a array Word Real 'b array Word Real   '[ {a} real-eq {b} ] ]
+'> :[ infix priority 70 'a array Word Real 'b array Word Real   '[ {b} real-lt {a} ] ]
+'>= :[ infix priority 70 'a array Word Real 'b array Word Real   '[ [{b} real-lt {a}] or [{a} real-eq {b}] ] ]
+
+; case for Real: twin of the std case, labels compare
+; with the = above and read through !str.
+'case :['v array Word Real 'arms array Word any
+  'result '[ 'case_handled false ]
+  'i 0
+  while i < arms # [
+    'label arms at i
+    'body arms at [i + 1]
+    's label !str
+    if s = "else" [
+      result: '[ {result} if case_handled ! {body} ]
+    ]
+    if [s = "else"] ! [
+      result: '[ {result} if [case_handled !] and [{v} = {label}] [ {body} case_handled: true ] ]
+    ]
+    i: i + 2
+  ]
+  result
+]
+
+'inc :[ 'x array Word Real   '[ {x}: {x} + "1" !r ] ]
+'dec :[ 'x array Word Real   '[ {x}: {x} - "1" !r ] ]
+
+'neg :[ 'a Real   real-neg a ]
+'abs :[ 'a Real   real-abs a ]
+'sgn :[ 'a Real   real-sgn a ]
+; Truncate toward zero to SNumber, range checked.
+'real-to-int :[ 'a Real   real-int a ]
+'pi :[ "3.141592654" !r ]
+'sqr :[ 'a Real   real-sqr a ]
+'pow :[ 'a Real 'b Real   real-pow a b ]
+'sin :[ 'a Real   real-sin a ]
+'cos :[ 'a Real   real-cos a ]
+'tan :[ 'a Real   real-tan a ]
+'asin :[ 'a Real   real-asin a ]
+'acos :[ 'a Real   real-acos a ]
+'atan :[ 'a Real   real-atan a ]
+'ln :[ 'a Real   real-ln a ]
+'log :[ 'a Real   real-log a ]
+'exp :[ 'a Real   real-exp a ]
+; d.mmss <-> decimal degrees, the Sharp DEG/DMS.
+'deg :[ 'a Real   real-deg a ]
+'dms :[ 'a Real   real-dms a ]
+
+'as-string :[ 'a Real   real-str a ]
+'print :[ priority 10 'a array Word Real   '[ print as-string {a} ] ]
+'prin :[ priority 10 'a array Word Real   '[ prin as-string {a} ] ]
+'drop :[ 'x Real ]
+'zero-array :['arr array Real 'n arr # 'i 0 while i < n [change arr i "0" !r inc i]]

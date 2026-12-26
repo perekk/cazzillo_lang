@@ -22,8 +22,8 @@ export type CompilerLogLevel = "quiet" | "normal" | "verbose";
 export type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" | "foreach_field" |
-    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "number" | "string" | "word_type" |
-    "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
+    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "cast_real" | "real-add" | "real-sub" | "real-mul" | "real-div" | "real-pow" | "real-neg" | "real-abs" | "real-sgn" | "real-int" | "real-lt" | "real-eq" | "real-str" | "real-sqr" | "real-sin" | "real-cos" | "real-tan" | "real-asin" | "real-acos" | "real-atan" | "real-ln" | "real-log" | "real-exp" | "real-deg" | "real-dms" | "number" | "string" | "word_type" |
+    "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
     "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
@@ -98,7 +98,7 @@ export type AddressType = ["addr", ValueType];
 
 export type WordType = ["word", ValueType | "any"];
 
-export type ValueType = "number" | "byte" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType;
+export type ValueType = "number" | "byte" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType;
 
 export type Location = { row: number, col: number, filename: string };
 
@@ -548,6 +548,13 @@ export function isSignedType(type: ValueType | undefined): boolean {
 export function isPair64Type(type: ValueType | undefined): boolean {
     return type === "2long" || type === "s2long";
 }
+// Real: opaque 8-byte BCD decimal (src/real.ts). It is
+// deliberately not numeric-ranked: promotion, bitwise
+// and literal adaptation must never treat it as an
+// integer. Only declared operations apply.
+export function isRealType(type: ValueType | undefined): boolean {
+    return type === "real";
+}
 export function numericRank(type: ValueType | undefined): number {
     switch (type) {
         case "byte": case "sbyte": case "bool": return 1;
@@ -560,7 +567,7 @@ export function numericRank(type: ValueType | undefined): number {
 export function maskForType(type: ValueType | undefined): bigint {
     if (type === "byte" || type === "sbyte" || type === "bool") return 255n;
     if (type === "long" || type === "slong") return LONG_MASK;
-    if (isPair64Type(type)) return (1n << 64n) - 1n;
+    if (isPair64Type(type) || type === "real") return (1n << 64n) - 1n;
     return numberMask();
 }
 export function widthForType(type: ValueType | undefined): number {
@@ -603,8 +610,10 @@ export function typeNameOf(type: ValueType): string {
         case "snumber": return "SNumber";
         case "slong": return "SLong";
         case "2long": return "2Long";
-        case "s2long": return "S2Long"; case "slong": return "SLong";
+        case "s2long": return "S2Long";
+        case "real": return "Real"; case "real": return "Real"; case "slong": return "SLong";
         case "2long": return "2Long"; case "s2long": return "S2Long";
+        case "real": return "Real";
         case "bool": return "Bool"; case "string": return "String";
         default: return humanReadableType(type);
     }
@@ -1632,7 +1641,7 @@ export function sizeOfValueType(context: Context, t: ValueType, target: Target, 
         case "byte": case "sbyte": return BYTE_SIZE[target];
         case "number": case "snumber": return NUMBER_SIZE[target];
         case "long": case "slong": return LONG_SIZE[target];
-        case "2long": case "s2long": return LONG2_SIZE[target];
+        case "2long": case "s2long": case "real": return LONG2_SIZE[target];
         case "string": return STRING_SIZE;
         case "void": return 0;
         case "never": return 0;
@@ -1678,6 +1687,8 @@ export function humanReadableType(t: ValueType | undefined): string {
         case "slong": return "SLong";
         case "2long": return "2Long";
         case "s2long": return "S2Long";
+        case "real": return "Real";
+        case "real": return "Real";
         case "string": return "string";
         case "bool": return "boolean";
         case "addr": return "addr";
@@ -2041,6 +2052,7 @@ export function printKindOf(type: ValueType): number {
         case "slong": return 11;
         case "2long": return 12;
         case "s2long": return 13;
+        case "real": return 14;
         case "string": return 4;
         case "addr": return 7;
         default:
@@ -2562,6 +2574,7 @@ export function typeToStrType(type: ValueType): string {
         case "slong": return "SLong";
         case "2long": return "2Long";
         case "s2long": return "S2Long";
+        case "real": return "Real";
         case "string": return "String";
         case "bool": return "Bool";
         case "addr": return "Addr";
@@ -2632,4 +2645,22 @@ export function getLastTokenBlock(ast: Token): Token {
         return getLastTokenBlock(lastChild);
     }
     return ast;
+}
+
+// Real exists on the Sharp (ROM BCD) and in the
+// simulator (software definition, src/real.ts). Every
+// other target refuses it by name, early: the generic
+// wide-integer paths must never reinterpret its bytes.
+export function checkRealSubset(ast: Token, target: Target): void {
+    if (target === "sharp" || target === "sim") return;
+    const walk = (token: Token): void => {
+        if (token.type === "cast_real" || token.type.startsWith("real-")
+            || token.type === "real" || token.out === "real") {
+            logError(token.loc,
+                `Real is implemented on the Sharp PC-1500 and in the simulator only; target '${target}' refuses it`);
+            exit();
+        }
+        for (const child of token.childs) walk(child);
+    };
+    walk(ast);
 }

@@ -918,6 +918,7 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
     if (type === "slong") return `'${varName} 0 !sl`;
     if (type === "2long") return `'${varName} 0 !2l`;
     if (type === "s2long") return `'${varName} 0 !s2l`;
+    if (type === "real") return `'${varName} "0" !r`;
     if (type === "number") return `'${varName} 0`;
     if (type === "void" || type === "never" || type === "addr" || type === "record") {
         console.log(`Cannot get a default value for type '${humanReadableType(type)}'`);
@@ -2232,7 +2233,11 @@ function expandAsmMacro(vocabulary: Vocabulary, macroCall: Token, signature: Fun
 // no as-string type inside keep the descriptor path, so
 // existing code and golden output are untouched.
 function hasAsString(context: Context | undefined, type: ValueType): boolean {
-    if (!(type instanceof Array) || type[0] !== "usertype") return false;
+    // Real is core but prints through as-string like a
+    // user type (lib/real.cazz), never through the
+    // integer print descriptors.
+    if (type !== "real"
+        && (!(type instanceof Array) || type[0] !== "usertype")) return false;
     const asDef = getWordDefinition(context, "as-string");
     return asDef?.type === "function" && asDef.signatures.some(sig =>
         sig.ins.length === 1 && areTypesEqual(sig.ins[0], type));
@@ -2341,7 +2346,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                     types[1] = pdef.signatures[0].out;
                 }
             }
-            const matches = types.some(t => t instanceof Array) && def.signatures.some(sig =>
+            const matches = types.some(t => t instanceof Array || t === "real") && def.signatures.some(sig =>
                 sig.ins.length === types.length
                 && sig.ins.every((t, i) => areTypesEqual(t, types[i])
                     || (t instanceof Array && t[0] === "array" && t[1] instanceof Array
@@ -2751,7 +2756,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         && functionElement.childs.length === 1) {
         const childType = getReturnTypeOfAWord(functionElement.childs[0]);
         const asDef = getWordDefinition(functionElement.context, "as-string");
-        if (childType instanceof Array && childType[0] === "usertype"
+        if ((childType === "real"
+            || (childType instanceof Array && childType[0] === "usertype"))
             && asDef?.type === "function"
             && asDef.signatures.some(sig => sig.ins.length === 1
                 && areTypesEqual(sig.ins[0], childType))) {
@@ -3799,7 +3805,7 @@ function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueTy
 function typeTextToValueType(text: string): ValueType | undefined {
     const scalar: Record<string, ValueType> = {
         Byte: "byte", SByte: "sbyte", Number: "number", SNumber: "snumber",
-        Long: "long", SLong: "slong", "2Long": "2long", S2Long: "s2long",
+        Long: "long", SLong: "slong", "2Long": "2long", S2Long: "s2long", Real: "real",
         Bool: "bool", String: "string", Addr: "addr", any: "any" as ValueType,
     };
     const parts = text.split(" ");
@@ -4091,7 +4097,7 @@ function setFunctionDefinition(token: Token) {
     // redefined. A user overload must mention at least
     // one non-core type (a struct such as Decimal).
     if (["+", "-", "*", "/", "%", "inc", "dec"].includes(functionName)
-        && ins.every(t => typeof t === "string")) {
+        && ins.every(t => typeof t === "string" && t !== "real")) {
         logError(token.loc, `'${functionName}' with core types only would redefine the core signature; an overload must mention a user type`);
         exit();
     }
@@ -5312,7 +5318,7 @@ function prepareAsmClauses(astProgram: Token) {
     // token is removed from the sequence and recorded on
     // the asm token; clones and macro splices carry it.
     const asmOutTypes: Record<string, ValueType> = {
-        Byte: "byte", Number: "number", Long: "long", SByte: "sbyte", SNumber: "snumber", SLong: "slong", "2Long": "2long", S2Long: "s2long", Bool: "bool", String: "string", Addr: "addr",
+        Byte: "byte", Number: "number", Long: "long", SByte: "sbyte", SNumber: "snumber", SLong: "slong", "2Long": "2long", S2Long: "s2long", Real: "real", Bool: "bool", String: "string", Addr: "addr",
     };
     const consumeAsmOutTypes = (token: Token) => {
         const isCodeStart = (t: Token | undefined) => t !== undefined
