@@ -160,7 +160,7 @@ await checkAgainstSimulator(
 // Heap scope release (example 193): values match the
 // simulator; address reuse, coalescing and best-fit are
 // native-only observables with declared expected output.
-await checkAgainstSimulator(
+const heap193 = await checkAgainstSimulator(
     "heap scope 193", read("examples/193_heap_scope.cazz"));
 await checkExpected("heap reuse coalesce best-fit", `
 include "lib/std.cazz"
@@ -192,7 +192,61 @@ print [merged = first]
 'small-addr holes
 'best alloc-addr 16
 print best = small-addr
-`, "Y\n160\nY\nY\n");
+`, "Y\n0\nY\nY\n");
+
+// Heap segments (example 198): growth past the first
+// 1 MiB segment, reuse on the second peak. Values match
+// the simulator; the operating-system requests are
+// observed with strace where available: the first
+// 40-level peak maps 1+1+2 MiB, scope exit returns the
+// two 1 MiB segments and keeps the 2 MiB one as cache
+// (quota is half the 4 MiB peak capacity), so the
+// second peak maps only one more 2 MiB segment. A
+// program that never allocates maps nothing.
+await checkAgainstSimulator(
+    "heap segments 198", read("examples/198_heap_segments.cazz"));
+{
+    const peak = await compileAndRun(`
+include "lib/std.cazz"
+'peak :['n Number
+  either n = 0 [0] [
+    'a array 10000 Number
+    change a 0 1
+    change a 9999 [n]
+    a at 0 + a at 9999 + [peak n - 1]
+  ]
+]
+print peak 40
+print peak 40
+`);
+    const traced = await runCommand("strace",
+        ["-e", "trace=mmap,munmap", peak.binPath]);
+    if (traced.success) {
+        const sizes = (call: string) =>
+            [...traced.stderr.matchAll(new RegExp(`${call}\\(0x[0-9a-f]+, (\\d+)`, "g"))]
+                .map(m => Number(m[1]));
+        const mapped = [...traced.stderr.matchAll(/mmap\(NULL, (\d+)/g)]
+            .map(m => Number(m[1]));
+        const unmapped = sizes("munmap");
+        const mib = 1024 * 1024;
+        check("heap segment growth and return",
+            JSON.stringify(mapped) === JSON.stringify([mib, mib, 2 * mib, 2 * mib])
+            && JSON.stringify(unmapped) === JSON.stringify([mib, mib, 2 * mib]),
+            `(mmap ${mapped.join(",")} munmap ${unmapped.join(",")})`);
+    } else {
+        check("heap segment growth and return", true,
+            "(strace unavailable, skipped)");
+    }
+    const lazy = await compileAndRun(
+        `include "lib/core.cazz"\nprint 42\n`);
+    const lazyTraced = await runCommand("strace",
+        ["-e", "trace=mmap,munmap", lazy.binPath]);
+    if (lazyTraced.success) {
+        check("heap lazy, no segment at startup",
+            !lazyTraced.stderr.includes("mmap("),
+            `(${lazyTraced.stderr.trim().split("\n").pop()})`);
+    }
+}
 
 // Tail recursion guarantee, stage 1 (example 194):
 // value, void, nested, return and cond tail calls
@@ -760,11 +814,11 @@ include "lib/core.cazz"
 print peek 160
 `, "below 64 KiB");
 
-await checkTrap("arena exhaustion traps", `
+await checkTrap("out of memory traps", `
 include "lib/core.cazz"
-'big array 3000000 Number
+'big array 1000000000000 Number
 print big #
-`, "arena exhausted");
+`, "out of memory");
 
 await checkTrap("error traps with position", `
 include "lib/core.cazz"
@@ -972,12 +1026,13 @@ print [ms >= 0 !l]
         && asm.includes("NT_FREEBSD_ABI_TAG"));
     check("freebsd syscall numbers in asm",
         asm.includes("mov eax, 477")          // mmap
+        && asm.includes("mov eax, 73")        // munmap
         && asm.includes("mov r10d, 0x1002")   // MAP_PRIVATE|MAP_ANON
         && asm.includes("mov eax, 232")       // clock_gettime
         && asm.includes("mov edi, 4")         // CLOCK_MONOTONIC
         && asm.includes("mov eax, 1"));       // exit
     check("freebsd carry error shim in asm",
-        asm.includes("jc __cazz_fail")
+        asm.includes("jc .Lgrow_fail")
         && asm.includes("jc .Lwrite_done")
         && (asm.match(/neg rax/g) ?? []).length >= 2);
     check("freebsd cross-linked ELF has PT_NOTE, no INTERP",
@@ -1031,13 +1086,18 @@ include "lib/core.cazz"
 print x
 `, "compile-time", "freebsd");
 
-// Linux regression: no brand note, Linux numbers.
-if (hello !== undefined) {
+// Linux regression: no brand note, Linux numbers. The
+// hello program never allocates, so its asm carries no
+// mmap at all (lazy segments); the heap program carries
+// the Linux mmap/munmap numbers and flags.
+if (hello !== undefined && heap193 !== undefined) {
     check("linux asm has no brand note, Linux numbers",
         !hello.asm.includes(".note.tag")
-        && hello.asm.includes("mov eax, 9")
-        && hello.asm.includes("mov r10d, 0x22")
-        && hello.asm.includes("mov eax, 60"));
+        && !hello.asm.includes("mov eax, 9")
+        && heap193.asm.includes("mov eax, 9")
+        && heap193.asm.includes("mov eax, 11")
+        && heap193.asm.includes("mov r10d, 0x22")
+        && heap193.asm.includes("mov eax, 60"));
 }
 
 console.log(failures === 0

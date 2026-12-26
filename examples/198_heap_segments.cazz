@@ -1,0 +1,33 @@
+; Heap segments on x86 and AmigaDOS: the heap is a
+; list of segments requested from the operating system
+; on demand, none at startup. This peak keeps seventeen
+; arrays alive at once through recursion, more than the
+; first segment holds on either target (1 MiB on x86,
+; 16 KiB on AmigaDOS), so the heap grows while it runs.
+; Scope exit frees every level; the second peak reuses
+; the retained empty segments as cache and asks the
+; system only for the rest. Values are the same in the
+; simulator; segment counts are checked natively in
+; tests/check_x86.ts. Amiga bare-metal keeps its fixed
+; arena and is not sized for this peak.
+include "lib/std.cazz"
+
+'peak :['n Number
+    either n = 0 [0] [
+        'a array 8000 Number
+        change a 0 1
+        change a 7999 [n]
+        a at 0 + a at 7999 + [peak n - 1]
+    ]
+]
+print peak 17
+print peak 17
+
+; A small allocation after the peak is served from the
+; retained cache.
+'small :[
+    'a array 16 Number
+    change a 0 7
+    a at 0
+]
+print small

@@ -132,11 +132,14 @@
 // coalescing, freed at function exit except the returned
 // block, which moves to the caller scope (globals and
 // values stored into globals/heap escape to the global
-// scope and are never freed). Payloads are zero-filled,
-// so sized arrays and omitted
-// record fields read as zero, and allocation past the
-// 16 MiB arena is a clear runtime trap (message on
-// stderr, exit 1), never silent corruption. str_join
+// scope and are never freed). The heap is a list of
+// segments mapped from the operating system on demand
+// (no segment at startup; growth and return policy at
+// the HEAP_* constants below). Payloads are zero-filled,
+// so sized arrays and omitted record fields read as
+// zero, and an allocation the operating system cannot
+// satisfy is a clear runtime trap (message on stderr,
+// exit 1), never silent corruption. str_join
 // always copies into a fresh arena string. The one
 // character string of a string at/foreach element is a
 // fresh arena copy, so poking it cannot reach the
@@ -164,7 +167,7 @@
 //     against the FreeBSD sys/syscall.h table generated
 //     from sys/kern/syscalls.master (exit 1, read 3,
 //     write 4, open 5, close 6, ioctl 54,
-//     clock_gettime 232, nanosleep 240, mmap 477,
+//     clock_gettime 232, nanosleep 240, mmap 477, munmap 73,
 //     openat 499). lib/linux.cazz and lib/freebsd.cazz
 //     carry the same numbers as SYS_* constants.
 //   - Error convention: Linux returns -errno in rax;
@@ -252,11 +255,11 @@ let osTarget: "linux" | "freebsd" = "linux";
 // live here; the full tables are the SYS_* constants in
 // lib/linux.cazz and lib/freebsd.cazz.
 const SYS_NUMBERS = {
-    linux: { write: 1, mmap: 9, exit: 60 },
-    freebsd: { write: 4, mmap: 477, exit: 1 },
+    linux: { write: 1, mmap: 9, munmap: 11, exit: 60 },
+    freebsd: { write: 4, mmap: 477, munmap: 73, exit: 1 },
 } as const;
 
-function sysNumber(name: "write" | "mmap" | "exit"): number {
+function sysNumber(name: "write" | "mmap" | "munmap" | "exit"): number {
     return SYS_NUMBERS[osTarget][name];
 }
 
@@ -266,15 +269,33 @@ function mmapFlags(): string {
     return osTarget === "freebsd" ? "0x1002" : "0x22";
 }
 
-// Heap arena: one anonymous mmap, 16 MiB of address
-// space; untouched pages are never resident. Stage heap:
-// best-fit free list with address-ordered coalescing and
-// scope release at function exit (returned block moves
-// to the caller scope, globals never freed). Parameters
-// are empirical and tunable in one place.
-const ARENA_SIZE = 16 * 1024 * 1024;
+// Heap segments: anonymous mmap segments requested from
+// the operating system only when an allocation cannot be
+// served from the free list. No segment exists at
+// startup. The first segment is HEAP_SEGMENT_INITIAL;
+// each growth segment is the current total capacity
+// clamped to [HEAP_SEGMENT_INITIAL, HEAP_SEGMENT_MAX],
+// so capacity doubles until the segment cap, then grows
+// in HEAP_SEGMENT_MAX steps. A request larger than the
+// growth segment gets a dedicated segment of exactly
+// its size (page-rounded), returned whole when it
+// empties. If mmap refuses the desired size the request
+// is retried halving down to the exact need; only then
+// does allocation trap. Empty segments are returned
+// with munmap at scope exit only when the retained
+// empty space exceeds max(HEAP_SEGMENT_INITIAL, half
+// the peak capacity): smallest first, the largest empty
+// segment stays as cache for the next peak. Best-fit
+// free list with address-ordered coalescing (never
+// across a segment boundary) and scope release at
+// function exit (returned block moves to the caller
+// scope, globals never freed). Parameters are empirical
+// and tunable in one place.
+const HEAP_SEGMENT_INITIAL = 1024 * 1024;
+const HEAP_SEGMENT_MAX = 16 * 1024 * 1024;
+const HEAP_SEGMENT_HEADER = 64; // descriptor at segment base
 const HEAP_ALIGN = 16;
-const HEAP_HEADER = 32; // size, link, owner scope, pad
+const HEAP_HEADER = 32; // size, link, owner scope, segment
 const HEAP_MIN_BLOCK = 32;
 const HEAP_SPLIT_MIN = 32; // smallest remainder worth splitting
 let programAllocates = false;
@@ -1322,8 +1343,8 @@ function shiftEmitter(op: "shl" | "shr"): X86Emitter {
 // Program prelude, runtime, epilogue
 // ---------------------------------------------------------------------------
 
-// Program prelude: entry point, program frame, arena
-// mmap. _start receives argc/argv/envp (Linux: on the
+// Program prelude: entry point and program frame.
+// Heap segments are mapped lazily on first allocation. _start receives argc/argv/envp (Linux: on the
 // stack at rsp; FreeBSD amd64: rdi points at the vector,
 // rsi is the cleanup function); they are ignored beyond
 // the declared layout (the plan leaves exposing them
@@ -1366,24 +1387,8 @@ function progPreludeAsm(token: Token, target: Target): Assembly {
         `\tsub rsp, ${progFrame.size}\t; program frame`,
         "\tmov QWORD PTR [rbp - 8], rbp\t; static link: itself",
         "",
-        "\t; string arena: mmap(NULL, size, PROT_READ|PROT_WRITE,",
-        "\t; MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)",
-        "\txor edi, edi",
-        `\tmov esi, ${ARENA_SIZE}`,
-        "\tmov edx, 3",
-        osTarget === "freebsd"
-            ? `\tmov r10d, ${mmapFlags()}\t; MAP_PRIVATE|MAP_ANON`
-            : `\tmov r10d, ${mmapFlags()}`,
-        "\tmov r8, -1",
-        "\txor r9d, r9d",
-        `\tmov eax, ${sysNumber("mmap")}`,
-        "\tsyscall",
-        ...(osTarget === "freebsd"
-            ? ["\tjc __cazz_fail\t; FreeBSD: carry set, errno in rax"]
-            : ["\ttest rax, rax",
-               "\tjs __cazz_fail\t; Linux: mmap error is -errno"]),
-        "\tmov QWORD PTR [rip + __cazz_arena_base], rax",
-        "\tmov QWORD PTR [rip + __cazz_arena_top], rax",
+        "\t; heap segments are mapped lazily by",
+        "\t; __cazz_alloc; only the global scope is set up",
         "\tlea rax, [rip + __cazz_heap_global_scope]",
         "\tmov QWORD PTR [rip + __cazz_heap_scope], rax",
         "",
@@ -1459,12 +1464,17 @@ function runtimeAsm(): Assembly {
         || usedRuntime.has("bool2str")) {
         lines.push(
             "",
-            "\t; Heap stage: best-fit free list, address-",
-            "\t; ordered coalescing, scope release. Block:",
-            "\t; +0 total size, +8 link, +16 owner scope,",
-            "\t; +24 pad, payload at +32, 16-aligned.",
-            "\t; __cazz_alloc: rdi = byte count, rax = payload,",
-            "\t; zero-filled, registered in the current scope.",
+            "\t; Heap segments: best-fit free list, address-",
+            "\t; ordered coalescing within a segment, scope",
+            "\t; release. Segment descriptor at the segment",
+            "\t; base: +0 next segment, +8 size, +16 live",
+            "\t; bytes, +24 flags (1 = dedicated exact-size",
+            "\t; segment), usable space from +64 as one free",
+            "\t; block. Block: +0 total size, +8 link, +16",
+            "\t; owner scope, +24 segment, payload at +32,",
+            "\t; 16-aligned. __cazz_alloc: rdi = byte count,",
+            "\t; rax = payload, zero-filled, registered in",
+            "\t; the current scope.",
             "__cazz_alloc:",
             "\tpush rbx",
             "\tpush r12",
@@ -1481,9 +1491,8 @@ function runtimeAsm(): Assembly {
             ".Lalloc_size_ok:",
             "\tadd rax, 32\t; header",
             "\tjc __cazz_arena_fail",
-            `\tcmp rax, ${ARENA_SIZE}`,
-            "\tja __cazz_arena_fail",
             "\tmov rbx, rax\t; total block size",
+            ".Lalloc_scan_init:",
             "\txor r12d, r12d\t; best block",
             "\txor r13d, r13d\t; best previous",
             "\tmov r14, QWORD PTR [rip + __cazz_heap_free]",
@@ -1508,7 +1517,73 @@ function runtimeAsm(): Assembly {
             "\tjmp .Lalloc_scan",
             ".Lalloc_chosen:",
             "\ttest r12, r12",
-            "\tje .Lalloc_bump",
+            "\tjne .Lalloc_have_block",
+            "\t; No free block fits: map a new segment.",
+            "\t; r14 = exact need page-rounded, r15 = size",
+            "\t; tried, r13 = dedicated flag.",
+            `\tlea r14, [rbx + ${HEAP_SEGMENT_HEADER}]`,
+            "\tadd r14, 4095",
+            "\tjc __cazz_arena_fail",
+            "\tand r14, -4096",
+            "\tmov r15, QWORD PTR [rip + __cazz_heap_capacity]",
+            `\tcmp r15, ${HEAP_SEGMENT_INITIAL}`,
+            "\tjae .Lgrow_cap_ok",
+            `\tmov r15, ${HEAP_SEGMENT_INITIAL}`,
+            ".Lgrow_cap_ok:",
+            `\tcmp r15, ${HEAP_SEGMENT_MAX}`,
+            "\tjbe .Lgrow_size_ok",
+            `\tmov r15, ${HEAP_SEGMENT_MAX}`,
+            ".Lgrow_size_ok:",
+            "\txor r13d, r13d",
+            "\tcmp r15, r14",
+            "\tjae .Lgrow_try",
+            "\tmov r15, r14\t; dedicated exact-size segment",
+            "\tmov r13d, 1",
+            ".Lgrow_try:",
+            "\txor edi, edi\t; mmap(NULL, size, PROT_READ|WRITE,",
+            "\tmov rsi, r15\t; MAP_PRIVATE|ANONYMOUS, -1, 0)",
+            "\tmov edx, 3",
+            osTarget === "freebsd"
+                ? `\tmov r10d, ${mmapFlags()}\t; MAP_PRIVATE|MAP_ANON`
+                : `\tmov r10d, ${mmapFlags()}`,
+            "\tmov r8, -1",
+            "\txor r9d, r9d",
+            `\tmov eax, ${sysNumber("mmap")}`,
+            "\tsyscall",
+            ...(osTarget === "freebsd"
+                ? ["\tjc .Lgrow_fail\t; FreeBSD: carry set"]
+                : ["\ttest rax, rax",
+                   "\tjs .Lgrow_fail\t; Linux: -errno"]),
+            "\t; rax = segment base: descriptor, then the",
+            "\t; usable rest as one free block.",
+            "\tmov rcx, QWORD PTR [rip + __cazz_heap_segments]",
+            "\tmov QWORD PTR [rax], rcx",
+            "\tmov QWORD PTR [rax + 8], r15",
+            "\tmov QWORD PTR [rax + 16], 0\t; live bytes",
+            "\tmov QWORD PTR [rax + 24], r13\t; flags",
+            "\tmov QWORD PTR [rip + __cazz_heap_segments], rax",
+            "\tadd QWORD PTR [rip + __cazz_heap_capacity], r15",
+            "\tmov rcx, QWORD PTR [rip + __cazz_heap_capacity]",
+            "\tcmp rcx, QWORD PTR [rip + __cazz_heap_peak]",
+            "\tjbe .Lgrow_peak_ok",
+            "\tmov QWORD PTR [rip + __cazz_heap_peak], rcx",
+            ".Lgrow_peak_ok:",
+            `\tlea rdi, [rax + ${HEAP_SEGMENT_HEADER}]`,
+            `\tlea rcx, [r15 - ${HEAP_SEGMENT_HEADER}]`,
+            "\tmov QWORD PTR [rdi], rcx\t; free block size",
+            "\tmov QWORD PTR [rdi + 16], 0\t; no owner",
+            "\tmov QWORD PTR [rdi + 24], rax\t; segment",
+            "\tcall __cazz_heap_insert_free",
+            "\tjmp .Lalloc_scan_init",
+            ".Lgrow_fail:",
+            "\tcmp r15, r14",
+            "\tje __cazz_arena_fail\t; exact need refused",
+            "\tshr r15, 1\t; retry halving toward the need",
+            "\tcmp r15, r14",
+            "\tjae .Lgrow_try",
+            "\tmov r15, r14",
+            "\tjmp .Lgrow_try",
+            ".Lalloc_have_block:",
             "\tmov rax, QWORD PTR [r12]\t; chosen size",
             "\tmov rcx, rax",
             "\tsub rcx, rbx\t; remainder",
@@ -1519,6 +1594,8 @@ function runtimeAsm(): Assembly {
             "\tmov rax, QWORD PTR [r12 + 8]",
             "\tmov QWORD PTR [rdx + 8], rax",
             "\tmov QWORD PTR [rdx + 16], 0",
+            "\tmov rax, QWORD PTR [r12 + 24]",
+            "\tmov QWORD PTR [rdx + 24], rax\t; same segment",
             "\ttest r13, r13",
             "\tje .Lalloc_split_head",
             "\tmov QWORD PTR [r13 + 8], rdx",
@@ -1527,25 +1604,21 @@ function runtimeAsm(): Assembly {
             "\tmov QWORD PTR [rip + __cazz_heap_free], rdx",
             ".Lalloc_split_done:",
             "\tmov QWORD PTR [r12], rbx",
+            "\tmov rax, QWORD PTR [r12 + 24]",
+            "\tadd QWORD PTR [rax + 16], rbx\t; segment live",
             "\tjmp .Lalloc_have",
             ".Lalloc_consume:",
             "\tmov rax, QWORD PTR [r12 + 8]",
             "\ttest r13, r13",
             "\tje .Lalloc_consume_head",
             "\tmov QWORD PTR [r13 + 8], rax",
-            "\tjmp .Lalloc_have",
+            "\tjmp .Lalloc_consume_done",
             ".Lalloc_consume_head:",
             "\tmov QWORD PTR [rip + __cazz_heap_free], rax",
-            "\tjmp .Lalloc_have",
-            ".Lalloc_bump:",
-            "\tmov r12, QWORD PTR [rip + __cazz_arena_top]",
-            "\tlea rdx, [r12 + rbx]",
-            "\tmov rsi, QWORD PTR [rip + __cazz_arena_base]",
-            `\tadd rsi, ${ARENA_SIZE}`,
-            "\tcmp rdx, rsi",
-            "\tja __cazz_arena_fail",
-            "\tmov QWORD PTR [rip + __cazz_arena_top], rdx",
-            "\tmov QWORD PTR [r12], rbx",
+            ".Lalloc_consume_done:",
+            "\tmov rax, QWORD PTR [r12]\t; whole block is live",
+            "\tmov rcx, QWORD PTR [r12 + 24]",
+            "\tadd QWORD PTR [rcx + 16], rax",
             ".Lalloc_have:",
             "\tmov rax, QWORD PTR [rip + __cazz_heap_scope]",
             "\tmov QWORD PTR [r12 + 16], rax\t; owner scope",
@@ -1565,11 +1638,21 @@ function runtimeAsm(): Assembly {
             "\tpop rbx",
             "\tret",
             "",
-            "\t; __cazz_heap_free_block: rdi = block. Insert",
-            "\t; address-ordered, coalesce both neighbours.",
+            "\t; __cazz_heap_free_block: rdi = block. Charge",
+            "\t; the segment live counter, then insert.",
             "\t; Preserves callee-saved registers.",
             "__cazz_heap_free_block:",
             "\tmov QWORD PTR [rdi + 16], 0\t; no owner",
+            "\tmov rax, QWORD PTR [rdi + 24]\t; segment",
+            "\ttest rax, rax",
+            "\tje __cazz_heap_insert_free",
+            "\tmov rcx, QWORD PTR [rdi]",
+            "\tsub QWORD PTR [rax + 16], rcx\t; segment live",
+            "\t; __cazz_heap_insert_free: rdi = free block.",
+            "\t; Insert address-ordered, coalesce neighbours",
+            "\t; of the same segment only. Clobbers rax,",
+            "\t; rcx, rdx; preserves callee-saved registers.",
+            "__cazz_heap_insert_free:",
             "\txor ecx, ecx\t; previous",
             "\tmov rax, QWORD PTR [rip + __cazz_heap_free]",
             ".Lfree_scan:",
@@ -1584,6 +1667,9 @@ function runtimeAsm(): Assembly {
             "\tmov QWORD PTR [rdi + 8], rax",
             "\ttest rax, rax",
             "\tje .Lfree_prev",
+            "\tmov rdx, QWORD PTR [rdi + 24]",
+            "\tcmp rdx, QWORD PTR [rax + 24]",
+            "\tjne .Lfree_prev\t; never merge across segments",
             "\tmov rdx, rdi",
             "\tadd rdx, QWORD PTR [rdi]",
             "\tcmp rdx, rax",
@@ -1595,6 +1681,9 @@ function runtimeAsm(): Assembly {
             ".Lfree_prev:",
             "\ttest rcx, rcx",
             "\tje .Lfree_head",
+            "\tmov rdx, QWORD PTR [rcx + 24]",
+            "\tcmp rdx, QWORD PTR [rdi + 24]",
+            "\tjne .Lfree_link_prev",
             "\tmov rdx, rcx",
             "\tadd rdx, QWORD PTR [rcx]",
             "\tcmp rdx, rdi",
@@ -1609,6 +1698,135 @@ function runtimeAsm(): Assembly {
             "\tret",
             ".Lfree_head:",
             "\tmov QWORD PTR [rip + __cazz_heap_free], rdi",
+            "\tret",
+            "",
+            "\t; __cazz_heap_trim: return empty segments to",
+            "\t; the operating system, with hysteresis.",
+            "\t; Dedicated segments return as soon as they",
+            "\t; empty; ordinary empty segments return",
+            "\t; smallest first only while the retained empty",
+            "\t; space exceeds max(initial segment, half the",
+            "\t; peak capacity), keeping the largest empty",
+            "\t; segment as cache. Called at scope exit and",
+            "\t; tail-recycle, when blocks free in mass.",
+            "\t; Preserves callee-saved registers.",
+            "__cazz_heap_trim:",
+            "\tpush rbx",
+            "\tpush r12",
+            "\tpush r13",
+            "\tpush r14",
+            "\tpush r15",
+            ".Ltrim_loop:",
+            "\tmov r12, QWORD PTR [rip + __cazz_heap_segments]",
+            ".Ltrim_ded_scan:",
+            "\ttest r12, r12",
+            "\tje .Ltrim_quota",
+            "\tcmp QWORD PTR [r12 + 16], 0",
+            "\tjne .Ltrim_ded_next",
+            "\ttest QWORD PTR [r12 + 24], 1",
+            "\tjne .Ltrim_ded_found",
+            ".Ltrim_ded_next:",
+            "\tmov r12, QWORD PTR [r12]",
+            "\tjmp .Ltrim_ded_scan",
+            ".Ltrim_ded_found:",
+            "\tcall .Ltrim_return",
+            "\tjmp .Ltrim_loop",
+            ".Ltrim_quota:",
+            "\txor r13d, r13d\t; empty bytes retained",
+            "\txor r14d, r14d\t; empty segment count",
+            "\tmov rax, QWORD PTR [rip + __cazz_heap_segments]",
+            ".Ltrim_count_scan:",
+            "\ttest rax, rax",
+            "\tje .Ltrim_count_done",
+            "\tcmp QWORD PTR [rax + 16], 0",
+            "\tjne .Ltrim_count_next",
+            "\tadd r13, QWORD PTR [rax + 8]",
+            "\tinc r14",
+            ".Ltrim_count_next:",
+            "\tmov rax, QWORD PTR [rax]",
+            "\tjmp .Ltrim_count_scan",
+            ".Ltrim_count_done:",
+            "\tmov rbx, QWORD PTR [rip + __cazz_heap_peak]",
+            "\tshr rbx, 1",
+            `\tcmp rbx, ${HEAP_SEGMENT_INITIAL}`,
+            "\tjae .Ltrim_quota_ok",
+            `\tmov rbx, ${HEAP_SEGMENT_INITIAL}`,
+            ".Ltrim_quota_ok:",
+            "\tcmp r13, rbx",
+            "\tjbe .Ltrim_done",
+            "\tcmp r14, 1",
+            "\tjbe .Ltrim_done\t; keep the largest as cache",
+            "\txor r12d, r12d\t; smallest empty segment",
+            "\tmov r15, -1\t; its size",
+            "\tmov rax, QWORD PTR [rip + __cazz_heap_segments]",
+            ".Ltrim_small_scan:",
+            "\ttest rax, rax",
+            "\tje .Ltrim_small_done",
+            "\tcmp QWORD PTR [rax + 16], 0",
+            "\tjne .Ltrim_small_next",
+            "\tcmp QWORD PTR [rax + 8], r15",
+            "\tjae .Ltrim_small_next",
+            "\tmov r15, QWORD PTR [rax + 8]",
+            "\tmov r12, rax",
+            ".Ltrim_small_next:",
+            "\tmov rax, QWORD PTR [rax]",
+            "\tjmp .Ltrim_small_scan",
+            ".Ltrim_small_done:",
+            "\tcall .Ltrim_return",
+            "\tjmp .Ltrim_loop",
+            ".Ltrim_done:",
+            "\tpop r15",
+            "\tpop r14",
+            "\tpop r13",
+            "\tpop r12",
+            "\tpop rbx",
+            "\tret",
+            "\t; Return segment r12: unlink its free block",
+            "\t; and the segment, munmap it whole. The free",
+            "\t; block of an empty segment is the whole",
+            "\t; usable space, coalesced back together.",
+            ".Ltrim_return:",
+            "\txor ecx, ecx\t; previous free block",
+            "\tmov rax, QWORD PTR [rip + __cazz_heap_free]",
+            ".Ltrim_free_scan:",
+            "\ttest rax, rax",
+            "\tje .Ltrim_seg_unlink",
+            "\tcmp QWORD PTR [rax + 24], r12",
+            "\tje .Ltrim_free_found",
+            "\tmov rcx, rax",
+            "\tmov rax, QWORD PTR [rax + 8]",
+            "\tjmp .Ltrim_free_scan",
+            ".Ltrim_free_found:",
+            "\tmov rdx, QWORD PTR [rax + 8]",
+            "\ttest rcx, rcx",
+            "\tje .Ltrim_free_head",
+            "\tmov QWORD PTR [rcx + 8], rdx",
+            "\tjmp .Ltrim_seg_unlink",
+            ".Ltrim_free_head:",
+            "\tmov QWORD PTR [rip + __cazz_heap_free], rdx",
+            ".Ltrim_seg_unlink:",
+            "\txor ecx, ecx\t; previous segment",
+            "\tmov rax, QWORD PTR [rip + __cazz_heap_segments]",
+            ".Ltrim_seg_scan:",
+            "\tcmp rax, r12",
+            "\tje .Ltrim_seg_found",
+            "\tmov rcx, rax",
+            "\tmov rax, QWORD PTR [rax]",
+            "\tjmp .Ltrim_seg_scan",
+            ".Ltrim_seg_found:",
+            "\tmov rdx, QWORD PTR [r12]",
+            "\ttest rcx, rcx",
+            "\tje .Ltrim_seg_head",
+            "\tmov QWORD PTR [rcx], rdx",
+            "\tjmp .Ltrim_munmap",
+            ".Ltrim_seg_head:",
+            "\tmov QWORD PTR [rip + __cazz_heap_segments], rdx",
+            ".Ltrim_munmap:",
+            "\tmov rsi, QWORD PTR [r12 + 8]",
+            "\tsub QWORD PTR [rip + __cazz_heap_capacity], rsi",
+            "\tmov rdi, r12",
+            `\tmov eax, ${sysNumber("munmap")}`,
+            "\tsyscall",
             "\tret",
             "",
             "\t; Scope enter: r10 = record in the frame.",
@@ -1654,6 +1872,7 @@ function runtimeAsm(): Assembly {
             "\tpop r13",
             "\tjmp .Lscope_exit_loop",
             ".Lscope_exit_done:",
+            "\tcall __cazz_heap_trim",
             "\tpop r13",
             "\tpop r12",
             "\tpop rbx",
@@ -1715,6 +1934,7 @@ function runtimeAsm(): Assembly {
             ".Lscope_recycle_tail:",
             "\tmov QWORD PTR [r15 + 8], 0",
             ".Lscope_recycle_ret:",
+            "\tcall __cazz_heap_trim",
             "\tpop r15",
             "\tpop r14",
             "\tpop r13",
@@ -1735,11 +1955,29 @@ function runtimeAsm(): Assembly {
             "\tpush r8",
             "\tpush r9",
             "\tpush r10",
+            "\tcmp rdi, 32",
+            "\tjb .Lescape_done\t; null or low pointer",
+            "\ttest rdi, 15",
+            "\tjne .Lescape_done\t; payloads are 16-aligned",
             "\tlea rax, [rdi - 32]\t; block",
-            "\tcmp rax, QWORD PTR [rip + __cazz_arena_base]",
-            "\tjb .Lescape_done",
-            "\tcmp rdi, QWORD PTR [rip + __cazz_arena_top]",
-            "\tjae .Lescape_done",
+            "\tmov r8, QWORD PTR [rip + __cazz_heap_segments]",
+            ".Lescape_seg_scan:",
+            "\ttest r8, r8",
+            "\tje .Lescape_done\t; no segment owns it",
+            `\tlea rcx, [r8 + ${HEAP_SEGMENT_HEADER}]`,
+            "\tcmp rax, rcx",
+            "\tjb .Lescape_seg_next",
+            "\tmov rcx, r8",
+            "\tadd rcx, QWORD PTR [r8 + 8]\t; segment end",
+            "\tcmp rdi, rcx",
+            "\tjae .Lescape_seg_next",
+            "\tcmp QWORD PTR [rax + 24], r8",
+            "\tjne .Lescape_done\t; inside, but not a block",
+            "\tjmp .Lescape_found",
+            ".Lescape_seg_next:",
+            "\tmov r8, QWORD PTR [r8]",
+            "\tjmp .Lescape_seg_scan",
+            ".Lescape_found:",
             "\tmov rcx, QWORD PTR [rax + 16]\t; owner",
             "\ttest rcx, rcx",
             "\tje .Lescape_done",
@@ -2552,7 +2790,7 @@ function progEmitAsm(token: Token): Assembly {
             "\t.ascii \"-\"",
         ] : []),
         "__cazz_arena_msg:",
-        "\t.ascii \"cazzillo: arena exhausted\\n\"",
+        "\t.ascii \"cazzillo: out of memory\\n\"",
         "\t.set __cazz_arena_msg_len, . - __cazz_arena_msg",
         "__cazz_bounds_msg:",
         "\t.ascii \"cazzillo: change index out of range\\n\"",
@@ -2572,11 +2810,14 @@ function progEmitAsm(token: Token): Assembly {
         "\t.section .bss",
         ...globals,
         "\t.balign 8",
-        "__cazz_arena_base:",
-        "\t.skip 8",
+        "__cazz_heap_segments:",
+        "\t.skip 8\t; segment list head",
         "\t.balign 8",
-        "__cazz_arena_top:",
-        "\t.skip 8",
+        "__cazz_heap_capacity:",
+        "\t.skip 8\t; total mapped segment bytes",
+        "\t.balign 8",
+        "__cazz_heap_peak:",
+        "\t.skip 8\t; peak capacity, for the trim quota",
         "\t.balign 8",
         "__cazz_heap_free:",
         "\t.skip 8",
@@ -3181,8 +3422,9 @@ function arrayEmitter(): X86Emitter {
             spillDepth++;
             const lines: Assembly = [
                 "\tpush rax\t; array length",
-                `\tcmp rax, ${Math.floor(ARENA_SIZE / size)}`,
-                "\tja __cazz_arena_fail",
+                "\tmov rcx, rax",
+                `\tshr rcx, ${64 - Math.log2(size)}\t; byte count must not wrap`,
+                "\tjne __cazz_arena_fail",
                 `\timul rdi, rax, ${size}`,
                 ...allocCallAsm(),
                 "\tpop rdx\t; array length",
