@@ -2946,6 +2946,54 @@ function wideRuntime(
             };
             def(`WCONVERT${n}${sign}`, [],
                 convert(`RT_WCONVERT${n}${sign}`));
+            if (compact && n === 2 && sign === "S") {
+                // Signed 16-bit print/!str through the ROM:
+                // our sign, TWOSCOMP ($DAA8) magnitude,
+                // CONV_UREG $40 unsigned ASCII into the
+                // $7B60 buffer. Exact for -32768 (magnitude
+                // $8000 converts unsigned to 32768). The
+                // ROM signed formats truncate, never used.
+                const convS = (tag: string): Assembly => [
+                    "LDA (U)", "STA YH", "INC U",
+                    "LDA (U)", "STA YL", "INC U",
+                    "PSH U",
+                    "LDA YH", "CPA #$80", `BNC ${tag}_pos`,
+                    "LDA #$2D", "STA $7B60",
+                    "LDA YH", "STA UH", "LDA YL", "STA UL",
+                    "SJP $DAA8",
+                    "LD YH,#$7B", "LD YL,#$61",
+                    "VEJ $FF10", "DB $40",
+                    `BRA ${tag}_len`,
+                    `${tag}_pos:`,
+                    "LDA YH", "STA UH", "LDA YL", "STA UL",
+                    "LD YH,#$7B", "LD YL,#$60",
+                    "VEJ $FF10", "DB $40",
+                    `${tag}_len:`,
+                    "LDA YL", "SEC", "SBC #$60", "STA RT_LEN+1",
+                    "LDA #$00", "STA RT_LEN",
+                    "POP U",
+                ];
+                def("PRINT_W2S", ["PRINT_CORE"], [
+                    ...convS("RT_PW2S"),
+                    "LD YH,#$7B", "LD YL,#$60",
+                    "JMP RT_PRINT_CORE",
+                ]);
+                def("NUM2STR_W2S", ["ALLOC"], [
+                    ...convS("RT_NW2S"),
+                    "LDA RT_LEN", "STA RT_TMP2",
+                    "LDA RT_LEN+1", "STA RT_TMP2+1",
+                    ...pushFromWide("RT_TMP2"), "SJP RT_ALLOC",
+                    ...popToWide("RT_RES"),
+                    `LD XH,#$7B`, "LD XL,#$60",
+                    "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
+                    "LDA RT_TMP2+1", "STA RT_COUNT+1",
+                    "RT_NW2S_copy:", "LDA (X)+", "STA (Y)+",
+                    "ADM RT_COUNT+1,#$FF", "BNZ RT_NW2S_copy",
+                    ...pushFromWide("RT_RES"),
+                    ...pushFromWide("RT_TMP2"),
+                ]);
+                continue;
+            }
             const printTag = `RT_PRINT_W${n}${sign}`;
             def(`PRINT_W${n}${sign}`, ["EMIT", `WCONVERT${n}${sign}`], [
                 `SJP RT_WCONVERT${n}${sign}`,
@@ -3252,7 +3300,28 @@ function lcdRuntime(
         ...pushLabel("RT_FALSE"), ...pushImm(5),
         "SJP RT_PRINT_STR",
     ]);
-    def("NUM2STR", ["DIV16", "MOD16", "ALLOC"], [
+    if (compact) {
+        // Number !str through ROM CONV_UREG $40 into
+        // the $7B60 buffer, then an exact-size heap
+        // string copied from it: no DIVMOD, no digit
+        // reversal of ours.
+        def("NUM2STR", ["ALLOC"], [
+            ...POP_Y, "PSH U",
+            "LDA YH", "STA UH", "LDA YL", "STA UL",
+            "LD YH,#$7B", "LD YL,#$60",
+            "VEJ $FF10", "DB $40",
+            "LDA YL", "SEC", "SBC #$60", "STA RT_TMP2+1",
+            "LDA #$00", "STA RT_TMP2", "POP U",
+            ...pushFrom("RT_TMP2"), "SJP RT_ALLOC",
+            ...popTo("RT_RES"),
+            "LD XH,#$7B", "LD XL,#$60",
+            "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
+            "LDA RT_TMP2+1", "STA RT_COUNT+1",
+            "RT_NS_copy:", "LDA (X)+", "STA (Y)+",
+            "ADM RT_COUNT+1,#$FF", "BNZ RT_NS_copy",
+            ...pushFrom("RT_RES"), ...pushFrom("RT_TMP2"),
+        ]);
+    } else def("NUM2STR", ["DIV16", "MOD16", "ALLOC"], [
         ...popTo("RT_DIVIDEND"),
         "LDA RT_DIVIDEND", "ORA RT_DIVIDEND+1", "BNZ RT_NS_go",
         ...pushImm(1), "SJP RT_ALLOC", ...popTo("RT_RES"),
