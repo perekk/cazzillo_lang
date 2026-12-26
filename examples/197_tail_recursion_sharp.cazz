@@ -1,0 +1,67 @@
+; Tail recursion guarantee, stage 4 (Sharp PC-1500,
+; LH5801): the same rule as examples 194-196 -- a direct
+; self call in tail position, the last token of the
+; last block on its path -- now reuses the activation
+; on the Sharp too, compact and non-compact alike. The
+; jump goes back to the function entry, the arguments
+; already evaluated on the data stack are popped into
+; the parameter slots, and no slot save/restore or
+; stack guard runs: stack depth is constant, so these
+; run a thousand iterations deep in the base
+; machine's 1792-byte budget (compact). A call inside
+; a child token is not tail: n * fact n - 1 still
+; grows the stack, as it must. The VCS refuses
+; recursive functions; VIC-20 compiles through the
+; 6502 backend, its run is not verified yet.
+include "lib/std.cazz"
+
+; Value tail call, a thousand deep. The
+; accumulator wraps modulo 65536, Number on the Sharp.
+'countdown :['n Number 'acc Number
+    either n = 0 [acc] [countdown n - 1 acc + n]
+]
+prin countdown 1000 0
+prin " "
+
+; The swap case: the second argument reads the old
+; first parameter, so rebinding in place without
+; temporaries would give a different answer. The
+; data stack holds both arguments first.
+'swap :['a Number 'b Number
+    either a = 0 [b] [swap b - 1 a + b]
+]
+prin swap 5 1
+prin " "
+
+; Not tail: the multiplication waits for the call,
+; ordinary recursion with slot save/restore.
+'fact :['n Number either n = 0 [1] [n * [fact n - 1]]]
+prin fact 5
+prin " "
+
+; Tail through an explicit return.
+'via-return :['n Number
+    if n = 0 [return 42]
+    via-return n - 1
+]
+prin via-return 1000
+prin " "
+; Void tail call as a traversal loop.
+'cells array 3 Number
+'fill :['i Number
+    if i < 1000 [
+        change cells i % 3 i
+        fill i + 1
+    ]
+]
+fill 0
+prin cells at 1
+prin " "
+
+; Nested tail-recursive function: the capture of the
+; enclosing parameter survives every iteration.
+'outer :['base Number
+    'inner :['n Number either n = 0 [base] [inner n - 1]]
+    inner 1000
+]
+prin outer 99

@@ -18,7 +18,9 @@
 //     nested-function capture free, exactly as on the
 //     6502 classic backend. Direct recursion saves and
 //     restores the function's slots around the self
-//     call, the 6502 stage-1 mechanism.
+//     call, the 6502 stage-1 mechanism; a self call in
+//     tail position jumps back to the entry instead
+//     (stage 4), reusing the activation.
 //   - Calls: arguments evaluated left to right onto the
 //     data stack, SJP to the body, the body pops its
 //     parameters into their slots and leaves its result
@@ -707,16 +709,38 @@ function compileNode(token: Token): Assembly {
             const recursive = functionStack.length > 0
                 && functionStack[functionStack.length - 1].signature
                     === signature;
-            const saved = recursive ? functionSlots(signature) : [];
+            // Tail recursion guarantee, stage 4 (Sharp):
+            // a direct self call in tail position jumps
+            // back to the function entry instead of SJP.
+            // The arguments are already evaluated on the
+            // data stack, which is the temporaries area:
+            // every argument reads the old parameter slots
+            // before the entry prologue pops them into
+            // those slots, so the swap case is safe. No
+            // slot save/restore and no stack guard: the
+            // hardware and data stack depth is constant,
+            // locals re-initialise as the body re-runs,
+            // captured outer slots are untouched, and the
+            // final RTN returns straight to the original
+            // caller, value on the stack or nothing for
+            // void. Compact and non-compact share this
+            // path; only the prologue store form differs.
+            const tail = recursive && token.tailCall === true;
+            const saved = recursive && !tail
+                ? functionSlots(signature) : [];
             const lines: Assembly = [];
-            if (recursive) lines.push(...runtimeCall("STACK_GUARD"));
+            if (recursive && !tail) {
+                lines.push(...runtimeCall("STACK_GUARD"));
+            }
             for (const slot of saved) lines.push(...loadVar(slot));
             token.childs.forEach((arg, i) => {
                 const paramType = signature.ins[i];
                 lines.push(...(paramType === undefined
                     ? compileNode(arg) : compileAs(arg, paramType)));
             });
-            lines.push(`SJP ${sigLabel(signature)} ; '${token.txt}'`);
+            lines.push(tail
+                ? `JMP ${sigLabel(signature)} ; tail '${token.txt}'`
+                : `SJP ${sigLabel(signature)} ; '${token.txt}'`);
             if (saved.length > 0) {
                 // Result on top, saved slots below the args
                 // area: park the result, restore in reverse,

@@ -236,6 +236,35 @@ if (ex !== null) {
 }
 await runCheck("example 190 compact", example, 1792, undefined, true);
 
+// Tail recursion guarantee, stage 4: example 197 in
+// compact inside the honest 1792-byte budget, and
+// non-compact on an expanded machine (declared: the
+// same program is past the base budget uncompacted).
+// Thousands of tail iterations prove constant stack;
+// fact inside it is not tail and still recurses.
+const tailExample = read("examples/197_tail_recursion_sharp.cazz");
+const tailCompact = await runCheck("example 197 tail compact",
+    tailExample, 1792, undefined, true);
+if (tailCompact !== null) {
+    check("example 197 tail compact fits 1792",
+        tailCompact.bytes <= 1792,
+        `(${tailCompact.bytes} bytes, ${1792 - tailCompact.bytes} free)`);
+}
+await runCheck("example 197 tail (expanded RAM)", tailExample, 10000);
+// Tail through cond on the Sharp too, both modes: the
+// cond macro arm body is the last token of its branch.
+for (const compact of [false, true]) {
+    await runCheck(`tail through cond${compact ? " compact" : ""}`,
+        `include "lib/std.cazz"
+'cond-result 0
+'via-cond :['n Number
+    cond [ n = 0 [cond-result: 7] true [via-cond n - 1] ]
+]
+via-cond 1000
+prin cond-result
+`, 10000, undefined, compact);
+}
+
 // Minimal print program: the runtime floor for print.
 await runCheck("minimal prin \"A\"", `include "lib/std.cazz"
 prin "A"
@@ -448,8 +477,11 @@ for (const compact of [false, true]) {
 's "x"
 while true [s: s . "0123456789"]
 `;
+    // Not tail (the addition waits), so this still
+    // grows the stack and must trap; the tail form
+    // down n - 1 is a loop now and completes.
     const stackSrc = `include "lib/std.cazz"
-'down :['n Number either n = 0 [0] [down n - 1]]
+'down :['n Number either n = 0 [0] [1 + [down n - 1]]]
 prin down 500
 `;
     for (const [name, src, want] of [
