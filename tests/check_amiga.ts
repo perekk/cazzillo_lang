@@ -1378,23 +1378,24 @@ if (wanted("DOS")) {
             hello.hunks.map(hunk => `${hunk.type} ${hunk.size}`).join(", ") +
             `, ${relocTotal} RELOC32)`);
 
-        // Heap segments: a recursive peak past the
-        // first 16 KiB segment, twice (the second peak
-        // reuses the retained cache), a small
-        // allocation, then a dedicated exact-size
-        // segment for one large array.
+        // Heap segments: a recursive peak of ordinary
+        // blocks growing past the first 16 KiB segment
+        // (16, 16, 32, 64, 128 KiB segments), twice
+        // (the second peak reuses the retained cache),
+        // a small allocation, then a dedicated
+        // exact-size segment for one large array.
         const dosHeap = await compileToHunk(`
 include "lib/std.cazz"
 'peak :['n Number
     either n = 0 [0] [
-        'a array 8000 Number
+        'a array 2000 Number
         change a 0 1
-        change a 7999 [n]
-        a at 0 + a at 7999 + [peak n - 1]
+        change a 1999 [n]
+        a at 0 + a at 1999 + [peak n - 1]
     ]
 ]
-print peak 8
-print peak 8
+print peak 16
+print peak 16
 'small :[
     'a array 16 Number
     change a 0 7
@@ -1490,8 +1491,8 @@ print huge
             "Y",
             "10",
             "RC=10",
-            "44",
-            "44",
+            "152",
+            "152",
             "7",
             "9",
             "RC=0",
