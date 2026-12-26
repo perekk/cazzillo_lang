@@ -492,6 +492,26 @@ prin either "${longA}" = "${longA}" [1] [0] prin " "
 prin either "${longA}" = "${longA.slice(0, 299)}b" [1] [0] prin " "
 prin either "ciao" = "ciax" [1] [0]
 `, 10000, undefined, compact);
+    // String ordering: lexicographic unsigned byte,
+    // shorter prefix smaller; > <= >= reduce to <.
+    await runCheck(`strlt${tag}`, `include "lib/std.cazz"
+prin either "abc" < "abd" [1] [0] prin " "
+prin either "abd" < "abc" [1] [0] prin " "
+prin either "abc" <= "abc" [1] [0] prin " "
+prin either "abc" < "abcd" [1] [0] prin " "
+prin either "" < "a" [1] [0] prin " "
+prin either "b" > "abc" [1] [0] prin " "
+prin either "abc" >= "abd" [1] [0]
+`, 10000, undefined, compact);
+    // Ordering past the ROM one-byte length, and a
+    // high byte (200) sorts after "z" unsigned.
+    await runCheck(`strlt long${tag}`, `include "lib/std.cazz"
+'s "a"
+poke s !addr 200
+prin either "${longA}" < "${longA.slice(0, 299)}b" [1] [0] prin " "
+prin either "${longA}b" < "${longA}" [1] [0] prin " "
+prin either "z" < s [1] [0]
+`, 10000, undefined, compact);
 }
 
 // Guards: heap exhaustion and deep recursion trap

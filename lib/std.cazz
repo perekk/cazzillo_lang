@@ -106,6 +106,29 @@ struct Stack [
 ; The template binds the result first: a bare streq call
 ; as the whole template loses its type in expansion.
 '= :[ infix priority 70 'a array Word String 'b array Word String '[ [ 'ok streq {a} {b} ok ] ] ]
+; String ordering: lexicographic by unsigned byte,
+; a shorter prefix is smaller ("abc" < "abcd",
+; "" < "a"), coherent with streq above. strlt does
+; the work; < > <= >= are overloaded for String,
+; all reduced to strlt so one body (or, on Sharp
+; compact, one ROM COMPARE_STR wrapper) serves all.
+'strlt :['a String 'b String
+  'ok false 'done false
+  'i 0 'ca 0 !< 'cb 0 !<
+  'n either a # < b # [a #] [b #]
+  while [i < n] and [done !] [
+    ca: peek [a !addr + i]
+    cb: peek [b !addr + i]
+    if ca < cb [ok: true done: true]
+    if ca > cb [done: true]
+    inc i
+  ]
+  either done [ok] [a # < b #]
+]
+'< :[ infix priority 70 'a array Word String 'b array Word String '[ [ 'ok strlt {a} {b} ok ] ] ]
+'> :[ infix priority 70 'a array Word String 'b array Word String '[ [ 'ok strlt {b} {a} ok ] ] ]
+'<= :[ infix priority 70 'a array Word String 'b array Word String '[ [ 'ok strlt {b} {a} ok ! ] ] ]
+'>= :[ infix priority 70 'a array Word String 'b array Word String '[ [ 'ok strlt {a} {b} ok ! ] ] ]
 ; Bool equality: the core has no = for Bool Bool either.
 '= :[ infix priority 70 'a array Word Bool 'b array Word Bool '[ [ 'ok either {a} [{b}] [{b} !] ok ] ] ]
 

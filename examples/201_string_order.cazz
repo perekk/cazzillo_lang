@@ -1,0 +1,12 @@
+; String ordering: lexicographic by unsigned byte,
+; a shorter prefix is smaller. Same result on every
+; target; on Sharp compact the ROM COMPARE_STR does
+; the work in chunks, with no 255-character limit.
+include "lib/std.cazz"
+
+prin either "abc" < "abd" [1] [0] prin " "
+prin either "abc" <= "abc" [1] [0] prin " "
+prin either "abc" < "abcd" [1] [0] prin " "
+prin either "" < "a" [1] [0] prin " "
+prin either "b" > "abc" [1] [0] prin " "
+prin either "abc" >= "abd" [1] [0]
