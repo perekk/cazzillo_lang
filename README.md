@@ -814,8 +814,8 @@ refactors.
 | `src/sim.ts` | Simulator runtime: environment, heap, string table and the `sim()` driver (1,425 lines). |
 | `src/backend6502.ts` | Classic 6502 backend: dispatch table from instruction to emitter, runtime prelude/epilogue, naked bodies, peephole, VCS subset check (5,563 lines). |
 | `src/zp6502.ts` | Zero-page register backend and its analyses: range analysis, LICM, inlining, allocation (18,010 lines). Serves C64, VIC-20 and VCS. |
-| `src/x86.ts` | Shared x86-64 Linux/FreeBSD backend: GNU `as`/`ld`, static, no libc, SysV (3,846 lines). |
-| `src/m68k.ts` | Amiga 68000 backend: bare-metal ADF and AmigaDOS HUNK command (5,204 lines). |
+| `src/x86.ts` | Shared x86-64 Linux/FreeBSD backend: GNU `as`/`ld`, static, no libc, SysV (4,563 lines). |
+| `src/m68k.ts` | Amiga 68000 backend: bare-metal ADF and AmigaDOS HUNK command (5,920 lines). |
 | `examples/` | 196 example programs, numbered in roughly the order the language grew, from first sums to per-target demos. |
 | `lib/` | Libraries written in Cazzillo: `core`, `std`, `runtime`, `c64`, `vic20`, `vcs`, `linux`, `freebsd`, `amiga`, `amiga-dos`, `decimal`, `ansi` (all `.cazz`). |
 | `studio/` | Cazzillo Studio, the web IDE; bundles the compiler from the `cazz.ts` facade. |
@@ -856,8 +856,22 @@ the `C64` examples whenever you want to see the machine underneath.
 - On Amiga and x86 the heap is best-fit with coalescing: blocks
   allocated inside a function are freed when it returns, a returned
   block moves to the caller, globals are never freed (example `193`).
-  On the C64 there is no `malloc`/`free`: allocation is a bump
-  pointer, sized for programs that fit the machine.
+  On x86 (Linux and FreeBSD) and in AmigaDOS mode the heap is a list
+  of segments requested from the operating system on demand, none at
+  startup (example `197`): the first segment is 1 MiB on x86 and
+  16 KiB on AmigaDOS, each growth segment is the current capacity
+  clamped to at most 16 MiB / 256 KiB respectively, so capacity
+  doubles until the cap; a single request larger than the growth
+  segment gets a dedicated exact-size segment. A refused request
+  retries halving down to the exact need before trapping with an
+  out-of-memory message. Empty segments are returned to the system
+  at scope exit only when the retained empty space exceeds the
+  larger of the initial segment and half the peak capacity,
+  smallest first, keeping the largest as cache for the next peak;
+  dedicated segments return as soon as they empty. Amiga bare-metal
+  keeps its fixed arena above the image, ceiling `$70000`. On the
+  C64 there is no `malloc`/`free`: allocation is a bump pointer,
+  sized for programs that fit the machine.
 - Generated code never modifies itself; it must be able to run from
   ROM. There are no optimisation flags to gate that behind.
 - On the 6502 zero-page backend, `Long` and the newer signed/64-bit

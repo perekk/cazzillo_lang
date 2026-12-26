@@ -174,7 +174,12 @@
 // fields read as zero, as on x86 and in the simulator;
 // allocation past the $70000 ceiling is a clear
 // runtime trap (message on the text screen, red
-// background, halt), never silent corruption, and the
+// background, halt), never silent corruption. In
+// AmigaDOS mode the heap is instead a list of segments
+// requested from Exec on demand (none at startup, the
+// first 16 KiB; growth and return policy at the
+// HEAP_SEGMENT_* constants), so a DOS command is not
+// bounded by a fixed arena. And the
 // trap machinery is why allocating pulls the text
 // screen runtime in (lazily initialised: a demo that
 // sets up its own display and never prints or traps
@@ -218,11 +223,8 @@
 // launch (pr_CLI = 0) is recognised, its startup
 // message waited for and replied to at exit, and the
 // argument line is empty. Startup saves the caller's
-// d2-d7/a2-a6, zeroes the BSS, opens dos.library,
-// allocates the arena (256K, falling back to 128K
-// then 64K, MEMF_PUBLIC, freed at exit; the arena
-// trap is the same clear failure past its end) and
-// a private 64K stack (the Shell stack is often
+// d2-d7/a2-a6, zeroes the BSS, opens dos.library and
+// allocates a private 64K stack (the Shell stack is often
 // 4-8K, too small for print recursion), and sets
 // a6 = ExecBase: that is the DOS-mode naked/inline
 // contract, replacing the bare-metal a6 = $DFF000.
@@ -242,7 +244,7 @@
 // returns the exit code in d0 (RETURN_OK 0 by
 // default, lib words set it; RETURN_WARN 5,
 // RETURN_ERROR 10, RETURN_FAIL 20); error, bounds
-// and arena traps print their message and exit
+// and out-of-memory traps print their message and exit
 // RETURN_FAIL instead of painting the screen red.
 // The two modes refuse each other's forms by name:
 // bare-metal hardware asm ($DFF/$BFE/$BFD absolute
@@ -667,11 +669,31 @@ const signatureLabels = new Map<FunctionSignature, string>();
 let functionCounter = 0;
 let globalCounter = 0;
 // Heap stage parameters, empirical and tunable: 8-byte
-// alignment, 16-byte header (size, link, owner, pad),
-// smallest block/remainder worth splitting 16 bytes.
+// alignment, 16-byte header (size, link, owner,
+// segment in DOS mode, unused pad bare-metal), smallest
+// block/remainder worth splitting 16 bytes. AmigaDOS
+// heap segments: none at startup, the first segment is
+// HEAP_SEGMENT_INITIAL (16 KiB; on a 512 KiB machine
+// even 64 KiB up front would be an eighth of RAM);
+// each growth segment is the current total capacity
+// clamped to [INITIAL, MAX], so segments run 16, 16,
+// 32, 64, 128, 256 KiB and the capacity doubles until
+// the cap. A request larger than the growth segment
+// gets a dedicated exact-size segment, returned whole
+// when it empties. AllocMem refusal retries halving
+// down to the exact need; only then does allocation
+// trap. Empty segments return with FreeMem at scope
+// exit only when the retained empty space exceeds
+// max(INITIAL, half the peak capacity): smallest
+// first, the largest empty segment stays as cache.
+// Bare-metal keeps the fixed arena above the image
+// with its $70000 ceiling, unchanged.
 const HEAP_ALIGN = 8;
 const HEAP_HEADER = 16;
 const HEAP_SPLIT_MIN = 16;
+const HEAP_SEGMENT_INITIAL = 16 * 1024;
+const HEAP_SEGMENT_MAX = 256 * 1024;
+const HEAP_SEGMENT_HEADER = 32; // descriptor at segment base
 let programAllocates = false;
 
 // The frame stack during emission: the program frame
@@ -1467,26 +1489,12 @@ function progPreludeAsm(token: Token, _target: Target): Assembly {
 // AmigaDOS startup (see the header for the contract):
 // save the caller's registers, zero the BSS, take the
 // CLI argument line (or the Workbench message), open
-// dos.library, allocate arena and stack, a6 =
-// ExecBase, program frame. Every failure is a clear
-// exit RETURN_FAIL, with a message when dos.library
-// is there to print it.
+// dos.library, allocate the private stack, a6 =
+// ExecBase, program frame. Heap segments are requested
+// lazily by __cazz_alloc, none here. Every failure is
+// a clear exit RETURN_FAIL, with a message when
+// dos.library is there to print it.
 function dosProgPreludeAsm(): Assembly {
-    const arenaTries = [262144, 131072, 65536];
-    const arenaAsm: Assembly = [];
-    arenaTries.forEach((size, index) => {
-        arenaAsm.push(
-            `\tmove.l #${size},d7\t; arena size tried`,
-            "\tmove.l d7,d0",
-            "\tmoveq #1,d1\t; MEMF_PUBLIC",
-            "\tjsr -198(a6)\t; AllocMem",
-            "\ttst.l d0",
-            index + 1 < arenaTries.length
-                ? "\tbne.s __cazz_dos_arena_got"
-                : "\tbeq __cazz_dos_arena_fail",
-        );
-    });
-
     return [
         "; Cazzillo AmigaDOS command: HUNK executable,",
         "; position-independent (RELOC32), Shell entry",
@@ -1541,16 +1549,8 @@ function dosProgPreludeAsm(): Assembly {
         "\ttst.l d0",
         "\tbeq __cazz_dos_no_dos",
         "",
-        "\t; heap: best-fit, scope release, freed whole",
-        "\t; the run, freed whole at exit; 256K falling",
-        "\t; back to 128K then 64K on a small machine",
-        ...arenaAsm,
-        "__cazz_dos_arena_got:",
-        "\tmove.l d0,__cazz_arena_base",
-        "\tmove.l d0,__cazz_arena_top",
-        "\tmove.l d7,__cazz_arena_size",
-        "\tadd.l d7,d0",
-        "\tmove.l d0,__cazz_arena_end",
+        "\t; heap segments are requested lazily by",
+        "\t; __cazz_alloc; only the global scope is set up",
         "\tlea __cazz_heap_global_scope,a0",
         "\tmove.l a0,__cazz_heap_scope",
         "",
@@ -1862,15 +1862,29 @@ function runtimeAsm(): Assembly {
         || usedRuntime.has("bool2str")) {
         lines.push(
             "",
-            "\t; Heap stage: best-fit free list, address-",
-            "\t; ordered coalescing, scope release. Block:",
-            "\t; +0 size, +4 link, +8 owner, +12 pad,",
-            "\t; payload at +16, 8-aligned.",
+            ...(dosMode() ? [
+                "\t; Heap segments: best-fit free list,",
+                "\t; address-ordered coalescing within a",
+                "\t; segment, scope release. Segment",
+                "\t; descriptor at the segment base: +0",
+                "\t; next, +4 size, +8 live bytes, +12",
+                "\t; flags (1 = dedicated), usable from",
+                "\t; +32 as one free block. Block: +0",
+                "\t; size, +4 link, +8 owner, +12 segment,",
+                "\t; payload at +16, 8-aligned.",
+            ] : [
+                "\t; Heap stage: best-fit free list, address-",
+                "\t; ordered coalescing, scope release. Block:",
+                "\t; +0 size, +4 link, +8 owner, +12 pad,",
+                "\t; payload at +16, 8-aligned.",
+            ]),
             "\t; __cazz_alloc: d0 = bytes, d0 = payload,",
             "\t; zero-filled, in the current scope.",
             "\t; Preserves d1 and d3.",
             "__cazz_alloc:",
-            "\tmovem.l d4-d6/a2-a3,-(sp)",
+            dosMode()
+                ? "\tmovem.l d4-d7/a2-a4,-(sp)"
+                : "\tmovem.l d4-d6/a2-a3,-(sp)",
             "\taddq.l #7,d0",
             "\tbcs __cazz_arena_fail",
             "\tandi.l #-8,d0",
@@ -1881,6 +1895,7 @@ function runtimeAsm(): Assembly {
             "\taddi.l #16,d0\t; header",
             "\tbcs __cazz_arena_fail",
             "\tmove.l d0,d4\t; total size",
+            ...(dosMode() ? ["__cazz_alloc_scan_init:"] : []),
             "\tsuba.l a2,a2\t; best block",
             "\tsuba.l a3,a3\t; best previous",
             "\tmoveq #-1,d5\t; best size",
@@ -1905,7 +1920,9 @@ function runtimeAsm(): Assembly {
             "\tbra.s __cazz_alloc_scan",
             "__cazz_alloc_chosen:",
             "\tmove.l a2,d0",
-            "\tbeq.s __cazz_alloc_bump",
+            dosMode()
+                ? "\tbeq __cazz_alloc_grow"
+                : "\tbeq.s __cazz_alloc_bump",
             "\tmove.l (a2),d6",
             "\tsub.l d4,d6\t; remainder",
             "\tcmpi.l #16,d6",
@@ -1914,6 +1931,9 @@ function runtimeAsm(): Assembly {
             "\tmove.l d6,(a0)",
             "\tmove.l 4(a2),4(a0)",
             "\tclr.l 8(a0)",
+            ...(dosMode()
+                ? ["\tmove.l 12(a2),12(a0)\t; same segment"]
+                : []),
             "\tmove.l a3,d0",
             "\tbeq.s __cazz_alloc_split_head",
             "\tmove.l a0,4(a3)",
@@ -1922,24 +1942,98 @@ function runtimeAsm(): Assembly {
             "\tmove.l a0,__cazz_heap_free",
             "__cazz_alloc_split_done:",
             "\tmove.l d4,(a2)",
-            "\tbra.s __cazz_alloc_have",
+            ...(dosMode() ? [
+                "\tmovea.l 12(a2),a1",
+                "\tadd.l d4,8(a1)\t; segment live bytes",
+                "\tbra __cazz_alloc_have",
+            ] : ["\tbra.s __cazz_alloc_have"]),
             "__cazz_alloc_consume:",
             "\tmove.l a3,d0",
             "\tbeq.s __cazz_alloc_consume_head",
             "\tmove.l 4(a2),4(a3)",
-            "\tbra.s __cazz_alloc_have",
+            dosMode()
+                ? "\tbra.s __cazz_alloc_consume_done"
+                : "\tbra.s __cazz_alloc_have",
             "__cazz_alloc_consume_head:",
             "\tmove.l 4(a2),__cazz_heap_free",
-            "\tbra.s __cazz_alloc_have",
-            "__cazz_alloc_bump:",
-            "\tmovea.l __cazz_arena_top,a2",
-            "\tlea (a2,d4.l),a0",
-            dosMode()
-                ? "\tcmpa.l __cazz_arena_end,a0"
-                : "\tcmpa.l #$70000,a0",
-            "\tbhi __cazz_arena_fail",
-            "\tmove.l a0,__cazz_arena_top",
-            "\tmove.l d4,(a2)",
+            ...(dosMode() ? [
+                "__cazz_alloc_consume_done:",
+                "\tmovea.l 12(a2),a1",
+                "\tmove.l (a2),d6\t; whole block is live",
+                "\tadd.l d6,8(a1)",
+                "\tbra __cazz_alloc_have",
+            ] : ["\tbra.s __cazz_alloc_have"]),
+            ...(dosMode() ? [
+            "__cazz_alloc_grow:",
+            "\t; No free block fits: request a segment from",
+            "\t; Exec. d5 = exact need, d6 = size tried,",
+            "\t; d7 = dedicated flag.",
+            "\tmove.l d4,d5",
+            `\taddi.l #${HEAP_SEGMENT_HEADER},d5\t; block + segment descriptor`,
+            "\tbcs __cazz_arena_fail",
+            "\tmove.l __cazz_heap_capacity,d6",
+            `\tcmpi.l #${HEAP_SEGMENT_INITIAL},d6`,
+            "\tbhs __cazz_alloc_grow_cap_ok",
+            `\tmove.l #${HEAP_SEGMENT_INITIAL},d6`,
+            "__cazz_alloc_grow_cap_ok:",
+            `\tcmpi.l #${HEAP_SEGMENT_MAX},d6`,
+            "\tbls __cazz_alloc_grow_size_ok",
+            `\tmove.l #${HEAP_SEGMENT_MAX},d6`,
+            "__cazz_alloc_grow_size_ok:",
+            "\tmoveq #0,d7",
+            "\tcmp.l d5,d6",
+            "\tbhs __cazz_alloc_grow_try",
+            "\tmove.l d5,d6\t; dedicated exact-size segment",
+            "\tmoveq #1,d7",
+            "__cazz_alloc_grow_try:",
+            "\tmove.l d6,d0",
+            "\tmove.l d1,-(sp)\t; alloc preserves d1",
+            "\tmoveq #1,d1\t; MEMF_PUBLIC",
+            "\tmovea.l a6,-(sp)\t; caller may hold DOSBase",
+            "\tmovea.l $4.w,a6\t; ExecBase",
+            "\tjsr -198(a6)\t; AllocMem",
+            "\tmovea.l (sp)+,a6",
+            "\tmove.l (sp)+,d1",
+            "\ttst.l d0",
+            "\tbne __cazz_alloc_grow_got",
+            "\tcmp.l d5,d6",
+            "\tbeq __cazz_arena_fail\t; exact need refused",
+            "\tlsr.l #1,d6\t; retry halving toward the need",
+            "\tcmp.l d5,d6",
+            "\tbhs __cazz_alloc_grow_try",
+            "\tmove.l d5,d6",
+            "\tbra __cazz_alloc_grow_try",
+            "__cazz_alloc_grow_got:",
+            "\tmovea.l d0,a4\t; segment base",
+            "\tmove.l __cazz_heap_segments,(a4)",
+            "\tmove.l d6,4(a4)\t; segment size",
+            "\tclr.l 8(a4)\t; live bytes",
+            "\tmove.l d7,12(a4)\t; flags",
+            "\tmove.l a4,__cazz_heap_segments",
+            "\tadd.l d6,__cazz_heap_capacity",
+            "\tmove.l __cazz_heap_capacity,d0",
+            "\tcmp.l __cazz_heap_peak,d0",
+            "\tbls __cazz_alloc_grow_peak_ok",
+            "\tmove.l d0,__cazz_heap_peak",
+            "__cazz_alloc_grow_peak_ok:",
+            `\tlea ${HEAP_SEGMENT_HEADER}(a4),a0\t; usable space as one free block`,
+            `\tsubi.l #${HEAP_SEGMENT_HEADER},d6`,
+            "\tmove.l d6,(a0)\t; free block size",
+            "\tclr.l 8(a0)\t; no owner",
+            "\tmove.l a4,12(a0)\t; segment",
+            "\tmove.l d1,-(sp)\t; alloc preserves d1",
+            "\tjsr __cazz_heap_insert_free",
+            "\tmove.l (sp)+,d1",
+            "\tbra __cazz_alloc_scan_init",
+            ] : [
+                "__cazz_alloc_bump:",
+                "\tmovea.l __cazz_arena_top,a2",
+                "\tlea (a2,d4.l),a0",
+                "\tcmpa.l #$70000,a0",
+                "\tbhi __cazz_arena_fail",
+                "\tmove.l a0,__cazz_arena_top",
+                "\tmove.l d4,(a2)",
+            ]),
             "__cazz_alloc_have:",
             "\tmovea.l __cazz_heap_scope,a0",
             "\tmove.l a0,8(a2)\t; owner scope",
@@ -1958,13 +2052,25 @@ function runtimeAsm(): Assembly {
             "\tbne.s __cazz_alloc_zero",
             "\tlea 16(a2),a0",
             "\tmove.l a0,d0",
-            "\tmovem.l (sp)+,d4-d6/a2-a3",
+            dosMode()
+                ? "\tmovem.l (sp)+,d4-d7/a2-a4"
+                : "\tmovem.l (sp)+,d4-d6/a2-a3",
             "\trts",
             "",
             "\t; Free block a0: address-ordered insert,",
             "\t; coalesce both neighbours.",
             "__cazz_heap_free_block:",
             "\tclr.l 8(a0)\t; no owner",
+            ...(dosMode() ? [
+                "\tmovea.l 12(a0),a1\t; segment",
+                "\tmove.l a1,d0",
+                "\tbeq.s __cazz_heap_insert_free",
+                "\tmove.l (a0),d0",
+                "\tsub.l d0,8(a1)\t; segment live bytes",
+                "\t; Insert free block a0 without charging",
+                "\t; the segment (growth path).",
+                "__cazz_heap_insert_free:",
+            ] : []),
             "\tsuba.l a1,a1\t; previous",
             "\tmovea.l __cazz_heap_free,a1",
             "\tmove.l a0,d2\t; block, kept in d2",
@@ -1984,6 +2090,11 @@ function runtimeAsm(): Assembly {
             "\tmove.l a1,4(a0)",
             "\tmove.l a1,d1",
             "\tbeq.s __cazz_free_prev",
+            ...(dosMode() ? [
+                "\tmove.l 12(a0),d1",
+                "\tcmp.l 12(a1),d1",
+                "\tbne.s __cazz_free_prev\t; not same segment",
+            ] : []),
             "\tmove.l a0,d1",
             "\tadd.l (a0),d1",
             "\tcmp.l a1,d1",
@@ -1995,6 +2106,11 @@ function runtimeAsm(): Assembly {
             "\ttst.l d0",
             "\tbeq.s __cazz_free_head",
             "\tmovea.l d0,a1\t; previous",
+            ...(dosMode() ? [
+                "\tmove.l 12(a0),d1",
+                "\tcmp.l 12(a1),d1",
+                "\tbne.s __cazz_free_link_prev",
+            ] : []),
             "\tmove.l a1,d1",
             "\tadd.l (a1),d1",
             "\tcmp.l a0,d1",
@@ -2009,6 +2125,129 @@ function runtimeAsm(): Assembly {
             "__cazz_free_head:",
             "\tmove.l a0,__cazz_heap_free",
             "\trts",
+            ...(dosMode() ? [
+            "",
+            "\t; __cazz_heap_trim (DOS): return empty",
+            "\t; segments to Exec with hysteresis. Dedicated",
+            "\t; segments return as soon as they empty;",
+            "\t; ordinary empty segments return smallest",
+            "\t; first only while the retained empty space",
+            "\t; exceeds max(initial segment, half the peak",
+            "\t; capacity), keeping the largest empty segment",
+            "\t; as cache. Called at scope exit and tail",
+            "\t; recycle. Preserves d4-d7/a2-a4 and a6.",
+            "__cazz_heap_trim:",
+            "\tmovem.l d4-d7/a2-a4,-(sp)",
+            "__cazz_heap_trim_loop:",
+            "\tmovea.l __cazz_heap_segments,a2",
+            "__cazz_heap_trim_ded_scan:",
+            "\tmove.l a2,d0",
+            "\tbeq __cazz_heap_trim_quota",
+            "\ttst.l 8(a2)\t; live bytes",
+            "\tbne __cazz_heap_trim_ded_next",
+            "\tbtst #0,15(a2)\t; dedicated flag",
+            "\tbne __cazz_heap_trim_ded_found",
+            "__cazz_heap_trim_ded_next:",
+            "\tmovea.l (a2),a2",
+            "\tbra __cazz_heap_trim_ded_scan",
+            "__cazz_heap_trim_ded_found:",
+            "\tbsr __cazz_heap_trim_return",
+            "\tbra __cazz_heap_trim_loop",
+            "__cazz_heap_trim_quota:",
+            "\tmoveq #0,d4\t; empty bytes retained",
+            "\tmoveq #0,d5\t; empty segment count",
+            "\tmovea.l __cazz_heap_segments,a0",
+            "__cazz_heap_trim_count_scan:",
+            "\tmove.l a0,d0",
+            "\tbeq __cazz_heap_trim_count_done",
+            "\ttst.l 8(a0)",
+            "\tbne __cazz_heap_trim_count_next",
+            "\tadd.l 4(a0),d4",
+            "\taddq.l #1,d5",
+            "__cazz_heap_trim_count_next:",
+            "\tmovea.l (a0),a0",
+            "\tbra __cazz_heap_trim_count_scan",
+            "__cazz_heap_trim_count_done:",
+            "\tmove.l __cazz_heap_peak,d6",
+            "\tlsr.l #1,d6\t; quota: half the peak capacity",
+            `\tcmpi.l #${HEAP_SEGMENT_INITIAL},d6`,
+            "\tbhs __cazz_heap_trim_quota_ok",
+            `\tmove.l #${HEAP_SEGMENT_INITIAL},d6`,
+            "__cazz_heap_trim_quota_ok:",
+            "\tcmp.l d6,d4",
+            "\tbls __cazz_heap_trim_done",
+            "\tcmpi.l #1,d5",
+            "\tbls __cazz_heap_trim_done\t; keep largest as cache",
+            "\tsuba.l a2,a2\t; smallest empty segment",
+            "\tmoveq #-1,d7\t; its size",
+            "\tmovea.l __cazz_heap_segments,a0",
+            "__cazz_heap_trim_small_scan:",
+            "\tmove.l a0,d0",
+            "\tbeq __cazz_heap_trim_small_done",
+            "\ttst.l 8(a0)",
+            "\tbne __cazz_heap_trim_small_next",
+            "\tcmp.l 4(a0),d7",
+            "\tbls __cazz_heap_trim_small_next",
+            "\tmove.l 4(a0),d7",
+            "\tmovea.l a0,a2",
+            "__cazz_heap_trim_small_next:",
+            "\tmovea.l (a0),a0",
+            "\tbra __cazz_heap_trim_small_scan",
+            "__cazz_heap_trim_small_done:",
+            "\tbsr __cazz_heap_trim_return",
+            "\tbra __cazz_heap_trim_loop",
+            "__cazz_heap_trim_done:",
+            "\tmovem.l (sp)+,d4-d7/a2-a4",
+            "\trts",
+            "\t; Return segment a2: unlink its free block",
+            "\t; and the segment, FreeMem it whole. The free",
+            "\t; block of an empty segment is the whole",
+            "\t; usable space, coalesced back together.",
+            "__cazz_heap_trim_return:",
+            "\tsuba.l a1,a1\t; previous free block",
+            "\tmovea.l __cazz_heap_free,a0",
+            "__cazz_heap_trim_free_scan:",
+            "\tmove.l a0,d0",
+            "\tbeq __cazz_heap_trim_seg_unlink",
+            "\tmove.l a2,d0",
+            "\tcmp.l 12(a0),d0",
+            "\tbeq __cazz_heap_trim_free_found",
+            "\tmovea.l a0,a1",
+            "\tmovea.l 4(a0),a0",
+            "\tbra __cazz_heap_trim_free_scan",
+            "__cazz_heap_trim_free_found:",
+            "\tmove.l a1,d0",
+            "\tbeq __cazz_heap_trim_free_head",
+            "\tmove.l 4(a0),4(a1)",
+            "\tbra __cazz_heap_trim_seg_unlink",
+            "__cazz_heap_trim_free_head:",
+            "\tmove.l 4(a0),__cazz_heap_free",
+            "__cazz_heap_trim_seg_unlink:",
+            "\tsuba.l a1,a1\t; previous segment",
+            "\tmovea.l __cazz_heap_segments,a0",
+            "__cazz_heap_trim_seg_scan:",
+            "\tcmpa.l a2,a0",
+            "\tbeq __cazz_heap_trim_seg_found",
+            "\tmovea.l a0,a1",
+            "\tmovea.l (a0),a0",
+            "\tbra __cazz_heap_trim_seg_scan",
+            "__cazz_heap_trim_seg_found:",
+            "\tmove.l a1,d0",
+            "\tbeq __cazz_heap_trim_seg_head",
+            "\tmove.l (a2),(a1)",
+            "\tbra __cazz_heap_trim_freemem",
+            "__cazz_heap_trim_seg_head:",
+            "\tmove.l (a2),__cazz_heap_segments",
+            "__cazz_heap_trim_freemem:",
+            "\tmove.l 4(a2),d0\t; segment size",
+            "\tsub.l d0,__cazz_heap_capacity",
+            "\tmovea.l a2,a1",
+            "\tmovea.l a6,-(sp)\t; caller may hold DOSBase",
+            "\tmovea.l $4.w,a6\t; ExecBase",
+            "\tjsr -210(a6)\t; FreeMem",
+            "\tmovea.l (sp)+,a6",
+            "\trts",
+            ] : []),
             "",
             "\t; Scope enter: a4 = record in frame.",
             "\t; Clobbers a0 only, arguments survive.",
@@ -2049,6 +2288,7 @@ function runtimeAsm(): Assembly {
             "\tjsr __cazz_heap_free_block",
             "\tbra.s __cazz_scope_exit_loop",
             "__cazz_scope_exit_done:",
+            ...(dosMode() ? ["\tjsr __cazz_heap_trim"] : []),
             "\tmovem.l (sp)+,d4-d5/a2",
             "\trts",
             "",
@@ -2108,6 +2348,7 @@ function runtimeAsm(): Assembly {
             "\tmovea.l d5,a0",
             "\tclr.l 4(a0)",
             "__cazz_scope_recycle_ret:",
+            ...(dosMode() ? ["\tjsr __cazz_heap_trim"] : []),
             "\tmovem.l (sp)+,d4-d7/a2-a4",
             "\trts",
             "",
@@ -2117,12 +2358,42 @@ function runtimeAsm(): Assembly {
             "__cazz_heap_escape:",
             "\tmovem.l d0-d3/a0-a1,-(sp)",
             "\tmove.l 28(sp),d0\t; payload (saved 24 + ret 4)",
-            "\tsubi.l #16,d0\t; block",
-            "\tcmp.l __cazz_arena_base,d0",
-            "\tblo.s __cazz_escape_done",
-            "\tmove.l 28(sp),d1",
-            "\tcmp.l __cazz_arena_top,d1",
-            "\tbhs.s __cazz_escape_done",
+            ...(dosMode() ? [
+                "\tcmpi.l #16,d0",
+                "\tblo __cazz_escape_done\t; null or low",
+                "\tmove.l d0,d1",
+                "\tandi.l #7,d1",
+                "\tbne __cazz_escape_done\t; 8-aligned payloads",
+                "\tsubi.l #16,d0\t; block",
+                "\tmovea.l __cazz_heap_segments,a1",
+                "__cazz_escape_seg_scan:",
+                "\tmove.l a1,d1",
+                "\tbeq __cazz_escape_done\t; no segment owns it",
+                `\tlea ${HEAP_SEGMENT_HEADER}(a1),a0`,
+                "\tcmp.l a0,d0",
+                "\tblo __cazz_escape_seg_next",
+                "\tmove.l a1,d1",
+                "\tadd.l 4(a1),d1\t; segment end",
+                "\tmove.l 28(sp),d2\t; payload",
+                "\tcmp.l d1,d2",
+                "\tbhs __cazz_escape_seg_next",
+                "\tmovea.l d0,a0",
+                "\tmove.l 12(a0),d1\t; block segment",
+                "\tcmp.l a1,d1",
+                "\tbne __cazz_escape_done\t; inside, not a block",
+                "\tbra __cazz_escape_found",
+                "__cazz_escape_seg_next:",
+                "\tmovea.l (a1),a1",
+                "\tbra __cazz_escape_seg_scan",
+                "__cazz_escape_found:",
+            ] : [
+                "\tsubi.l #16,d0\t; block",
+                "\tcmp.l __cazz_arena_base,d0",
+                "\tblo.s __cazz_escape_done",
+                "\tmove.l 28(sp),d1",
+                "\tcmp.l __cazz_arena_top,d1",
+                "\tbhs.s __cazz_escape_done",
+            ]),
             "\tmovea.l d0,a0\t; block",
             "\tmovea.l 8(a0),a1\t; owner",
             "\tmove.l a1,d1",
@@ -2361,7 +2632,9 @@ function runtimeAsm(): Assembly {
             ]),
             "__cazz_arena_fail:",
             `\tlea __cazz_arena_msg,a0`,
-            `\tmove.l #${"CAZZILLO: ARENA EXHAUSTED".length},d0`,
+            `\tmove.l #${(dosMode()
+                ? "CAZZILLO: OUT OF MEMORY"
+                : "CAZZILLO: ARENA EXHAUSTED").length},d0`,
             "\tbra.s __cazz_trap",
             "__cazz_bounds_fail:",
             "\tlea __cazz_bounds_msg,a0",
@@ -2406,7 +2679,8 @@ function dosRuntimeAsm(): Assembly {
         "",
         "\t; __cazz_exit: d0 = return code (RETURN_OK 0,",
         "\t; WARN 5, ERROR 10, FAIL 20). Terminal: restores",
-        "\t; the Shell stack, frees arena and stack, closes",
+        "\t; the Shell stack, frees heap segments and",
+        "\t; stack, closes",
         "\t; dos.library, replies the Workbench message,",
         "\t; restores the caller's registers, returns d0.",
         "__cazz_exit:",
@@ -2414,12 +2688,17 @@ function dosRuntimeAsm(): Assembly {
         "\tjsr __cazz_dos_flush\t; buffered print out first",
         "\tmovea.l __cazz_dos_sp,sp\t; the Shell stack",
         "\tmovea.l $4.w,a6\t; ExecBase",
-        "\tmovea.l __cazz_arena_base,a1",
-        "\tcmpa.l #0,a1",
-        "\tbeq.s __cazz_exit_no_arena",
-        "\tmove.l __cazz_arena_size,d0",
+        "\tmovea.l __cazz_heap_segments,a2",
+        "__cazz_exit_seg_loop:",
+        "\tmove.l a2,d0",
+        "\tbeq.s __cazz_exit_no_segments",
+        "\tmovea.l (a2),a3\t; next segment",
+        "\tmove.l 4(a2),d0\t; segment size",
+        "\tmovea.l a2,a1",
         "\tjsr -210(a6)\t; FreeMem",
-        "__cazz_exit_no_arena:",
+        "\tmovea.l a3,a2",
+        "\tbra.s __cazz_exit_seg_loop",
+        "__cazz_exit_no_segments:",
         "\tmovea.l __cazz_stack_base,a1",
         "\tcmpa.l #0,a1",
         "\tbeq.s __cazz_exit_no_stack",
@@ -2440,22 +2719,14 @@ function dosRuntimeAsm(): Assembly {
         "\tmove.l __cazz_exit_code,d0",
         "\trts",
         "",
-        "\t; Startup failures land here (dos.library or",
-        "\t; arena missing): RETURN_FAIL, message when",
-        "\t; dos.library is open to print it.",
+        "\t; Startup failure lands here (dos.library",
+        "\t; missing): RETURN_FAIL.",
         "__cazz_dos_no_dos:",
-        "\tmoveq #20,d0\t; RETURN_FAIL",
-        "\tjmp __cazz_exit",
-        "__cazz_dos_arena_fail:",
-        "\tlea __cazz_dos_arena_msg,a0",
-        `\tmove.l #${"CAZZILLO: NO MEMORY FOR ARENA".length},d0`,
-        "\tjsr __cazz_write",
-        "\tjsr __cazz_print_lf",
         "\tmoveq #20,d0\t; RETURN_FAIL",
         "\tjmp __cazz_exit",
         "",
         "\t; __cazz_dos_cstr: a0 = address, d0 = length;",
-        "\t; returns an arena copy NUL-terminated in d0,",
+        "\t; returns a heap copy NUL-terminated in d0,",
         "\t; the shape dos.library names want. Preserves",
         "\t; d1, d3-d7, a2-a3, a5, a6.",
         "__cazz_dos_cstr:",
@@ -3450,8 +3721,6 @@ function dosProgEmitAsm(token: Token): Assembly {
         `\tdc.b ${bytes("dos.library")},0`,
         "__cazz_dos_empty:",
         "\tdc.b 0\t; the empty argument line",
-        "__cazz_dos_arena_msg:",
-        `\tdc.b ${bytes("CAZZILLO: NO MEMORY FOR ARENA")}`,
         ...(usedRuntime.has("print") ? [
             "",
             "__cazz_lf:",
@@ -3471,7 +3740,7 @@ function dosProgEmitAsm(token: Token): Assembly {
         ] : []),
         "",
         "__cazz_arena_msg:",
-        `\tdc.b ${bytes("CAZZILLO: ARENA EXHAUSTED")}`,
+        `\tdc.b ${bytes("CAZZILLO: OUT OF MEMORY")}`,
         "__cazz_bounds_msg:",
         `\tdc.b ${bytes("CAZZILLO: CHANGE INDEX OUT OF RANGE")}`,
         ...romTables.flatMap(table => [
@@ -3488,20 +3757,18 @@ function dosProgEmitAsm(token: Token): Assembly {
         "\tcnop 0,4",
         "__cazz_bss_start:",
         ...globals,
-        "__cazz_arena_top:",
-        "\tds.l 1",
+        "__cazz_heap_segments:",
+        "\tds.l 1\t; heap segment list head",
         "__cazz_heap_free:",
         "\tds.l 1",
         "__cazz_heap_scope:",
         "\tds.l 1",
         "__cazz_heap_global_scope:",
         "\tds.l 2",
-        "__cazz_arena_base:",
-        "\tds.l 1",
-        "__cazz_arena_size:",
-        "\tds.l 1",
-        "__cazz_arena_end:",
-        "\tds.l 1",
+        "__cazz_heap_capacity:",
+        "\tds.l 1\t; total segment bytes",
+        "__cazz_heap_peak:",
+        "\tds.l 1\t; peak capacity, for the trim quota",
         "__cazz_stack_base:",
         "\tds.l 1",
         "__cazz_stack_size:",
@@ -4221,7 +4488,7 @@ function arrayEmitter(): M68kEmitter {
             const shift = size === 8 ? 3 : 2;
             usedRuntime.add("alloc");
             return [
-                `\tcmpi.l #${Math.floor((dosMode() ? 262144 : 0x70000) / size)},d0\t; array length`,
+                `\tcmpi.l #${Math.floor((dosMode() ? 0x3fffffff : 0x70000) / size)},d0\t; array length`,
                 "\tbhi __cazz_arena_fail",
                 "\tmove.l d0,d1\t; length, preserved by alloc",
                 `\tlsl.l #${shift},d0\t; bytes`,

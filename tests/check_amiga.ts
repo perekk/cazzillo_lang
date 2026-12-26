@@ -1378,6 +1378,42 @@ if (wanted("DOS")) {
             hello.hunks.map(hunk => `${hunk.type} ${hunk.size}`).join(", ") +
             `, ${relocTotal} RELOC32)`);
 
+        // Heap segments: a recursive peak past the
+        // first 16 KiB segment, twice (the second peak
+        // reuses the retained cache), a small
+        // allocation, then a dedicated exact-size
+        // segment for one large array.
+        const dosHeap = await compileToHunk(`
+include "lib/std.cazz"
+'peak :['n Number
+    either n = 0 [0] [
+        'a array 8000 Number
+        change a 0 1
+        change a 7999 [n]
+        a at 0 + a at 7999 + [peak n - 1]
+    ]
+]
+print peak 8
+print peak 8
+'small :[
+    'a array 16 Number
+    change a 0 7
+    a at 0
+]
+print small
+'huge :[
+    'a array 50000 Number
+    change a 49999 9
+    a at 49999
+]
+print huge
+`);
+        check("DOS heap segment runtime in asm",
+            dosHeap.asm.includes("__cazz_alloc_grow:")
+            && dosHeap.asm.includes("__cazz_heap_trim:")
+            && !dosHeap.asm.includes("__cazz_arena_base"),
+            `(${dosHeap.executable.length} bytes)`);
+
         const dosCheck = await compileToHunk(dosCheckSource);
         const relocPairs = new Set<string>();
         dosCheck.hunks.forEach((hunk, index) => {
@@ -1413,6 +1449,8 @@ if (wanted("DOS")) {
             'echo "RC=$RC" >>DH0:result.txt',
             'cazzcheck uno "due tre" >>DH0:result.txt',
             'echo "RC=$RC" >>DH0:result.txt',
+            "cazzheap >>DH0:result.txt",
+            'echo "RC=$RC" >>DH0:result.txt',
             "echo DONE >>DH0:result.txt",
             "",
         ].join("\n"));
@@ -1420,6 +1458,7 @@ if (wanted("DOS")) {
         Deno.writeFileSync(adfPath, wrapAmigaDosAdf([
             { path: "C/cazzhello", data: hello.executable },
             { path: "C/cazzcheck", data: dosCheck.executable },
+            { path: "C/cazzheap", data: dosHeap.executable },
             { path: "S/startup-sequence", data: startup },
             { path: "big.txt", data: big },
         ]));
@@ -1451,6 +1490,11 @@ if (wanted("DOS")) {
             "Y",
             "10",
             "RC=10",
+            "44",
+            "44",
+            "7",
+            "9",
+            "RC=0",
             "DONE",
             "",
         ].join("\n");
