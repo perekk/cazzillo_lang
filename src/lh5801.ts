@@ -1903,15 +1903,27 @@ function runtimeAsm(): Assembly {
         "REC", "LDA RT_HEAP+1", "ADC RT_COUNT+1", "STA RT_HEAP+1",
         "LDA RT_HEAP", "ADC RT_COUNT", "STA RT_HEAP",
         "SJP RT_HEAP_GUARD",
-        // zero [RT_RES, RT_HEAP)
-        "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
-        "RT_ALLOC_loop:",
-        "LDA YH", "CPA RT_HEAP", "BNC RT_ALLOC_body",
-        "BNZ RT_ALLOC_done",
-        "LDA YL", "CPA RT_HEAP+1", "BC RT_ALLOC_done",
-        "RT_ALLOC_body:", "LDA #$00", "STA (Y)+",
-        "JMP RT_ALLOC_loop",
-        "RT_ALLOC_done:", ...pushRes,
+        ...(compact ? [
+            // ROM DELU_FROMX ($D3C4): zero U bytes at X.
+            // It destroys U, the data-stack pointer, so
+            // preserve it; a zero count skips the call.
+            "LDA RT_COUNT", "ORA RT_COUNT+1", "BZ RT_ALLOC_done",
+            "PSH U",
+            "LDA RT_RES", "STA XH", "LDA RT_RES+1", "STA XL",
+            "LDA RT_COUNT", "STA UH", "LDA RT_COUNT+1", "STA UL",
+            "SJP $D3C4", "POP U",
+            "RT_ALLOC_done:", ...pushRes,
+        ] : [
+            // zero [RT_RES, RT_HEAP)
+            "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
+            "RT_ALLOC_loop:",
+            "LDA YH", "CPA RT_HEAP", "BNC RT_ALLOC_body",
+            "BNZ RT_ALLOC_done",
+            "LDA YL", "CPA RT_HEAP+1", "BC RT_ALLOC_done",
+            "RT_ALLOC_body:", "LDA #$00", "STA (Y)+",
+            "JMP RT_ALLOC_loop",
+            "RT_ALLOC_done:", ...pushRes,
+        ]),
     ]);
     def("ARRAY_NEW", ["MUL16", "ALLOC"], [
         // stack: len, elemsize -> alloc len*size, push addr,len
@@ -2212,7 +2224,27 @@ function runtimeAsm(): Assembly {
         "LDA RT_TMP2", "ADC RT_LEN", "STA YH", ...PUSH_Y,
     ]);
     // COPY: RT_TMP src, RT_RGT dst, RT_COUNT bytes.
-    R["COPY"] = { deps: [], lines: [
+    // Compact: ROM SYSMSG_3 ($D049) copies UL bytes
+    // (X)->(Y) per call, so chunk at 255; it destroys
+    // X, Y and UL (the data-stack low byte), hence
+    // PSH/POP U around each call and src/dst/count
+    // kept in cells. Same semantics, ~60 bytes less.
+    R["COPY"] = { deps: [], lines: compact ? [
+        "RT_COPY:",
+        "LDA RT_TMP", "STA XH", "LDA RT_TMP+1", "STA XL",
+        "LDA RT_RGT", "STA YH", "LDA RT_RGT+1", "STA YL",
+        "PSH U",
+        "RT_COPY_loop:",
+        "LDA RT_COUNT", "BNZ RT_COPY_full",
+        "LDA RT_COUNT+1", "BZ RT_COPY_done",
+        "STA UL", "STA RT_LFT+1", "BRA RT_COPY_go",
+        "RT_COPY_full:", "LDA #$FF", "STA UL", "STA RT_LFT+1",
+        "RT_COPY_go:", "SJP $D049",
+        "SEC", "LDA RT_COUNT+1", "SBC RT_LFT+1", "STA RT_COUNT+1",
+        "LDA RT_COUNT", "SBC #$00", "STA RT_COUNT",
+        "JMP RT_COPY_loop",
+        "RT_COPY_done:", "POP U", "RTN",
+    ] : [
         "RT_COPY:",
         "RT_COPY_loop:", "LDA RT_COUNT", "ORA RT_COUNT+1", "BZ RT_COPY_done",
         "LDA RT_TMP", "STA YH", "LDA RT_TMP+1", "STA YL",

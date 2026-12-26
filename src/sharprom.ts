@@ -134,6 +134,22 @@ export const SHARP_ROM_REVISIONS: Record<string, SharpRomRevision> = {
                 needs: "nothing; no state",
                 source: "Calc-U-SDK A03; emulator probe, column patterns observed",
             },
+            SYSMSG_3: {
+                address: 0xd049,
+                expects: "X=source, Y=destination, UL=byte count (0 copies nothing)",
+                destroys: "X, Y, UL (UL=$FF after); IE unchanged",
+                workArea: "none",
+                needs: "nothing; cold-RAM verified",
+                source: "Calc-U-SDK A03 disassembly; emulator probe, copies of 0/5/200 bytes exact (2026-12-26)",
+            },
+            DELU_FROMX: {
+                address: 0xd3c4,
+                expects: "X=address, U=byte count to zero-fill",
+                destroys: "X, U, A; IE unchanged",
+                workArea: "none",
+                needs: "nothing; cold-RAM verified",
+                source: "Calc-U-SDK A03 disassembly; emulator probe, 300 bytes zeroed (2026-12-26)",
+            },
             MULT_16x16: {
                 address: 0xda71,
                 expects: "U, Y factors; call as VEJ $FF50",
