@@ -459,12 +459,27 @@ function compileAs(token: Token, type: ValueType): Assembly {
 
 // --- reachability (function DCE) ----------------------------
 
+// The std library streq, recognised by provenance so
+// a user function of the same name is never replaced.
+function isStdStreq(token: Token): boolean {
+    const signature = token.functionSignature;
+    return compact && token.txt.endsWith("streq")
+        && signature !== undefined
+        && signature.ins.length === 2
+        && signature.ins[0] === "string"
+        && signature.ins[1] === "string"
+        && signature.token.loc.filename.endsWith("lib/std.cazz");
+}
+
 function markReachable(token: Token): void {
     if (token.simBody) return;
     if (token.type === "array_block") arrayBlockCount++;
     if (token.type === "word" && token.functionSignature !== undefined) {
         const signature = token.functionSignature;
-        if (!reachable.has(signature)) {
+        if (isStdStreq(token)) {
+            // Compact ROM string equality replaces the
+            // library body; do not reach it.
+        } else if (!reachable.has(signature)) {
             reachable.add(signature);
             const body = signature.token.childs[0];
             if (body !== undefined) markReachable(body);
@@ -738,6 +753,10 @@ function compileNode(token: Token): Assembly {
                 lines.push(...(paramType === undefined
                     ? compileNode(arg) : compileAs(arg, paramType)));
             });
+            if (isStdStreq(token)) {
+                lines.push(...runtimeCall("STR_EQ"));
+                return lines;
+            }
             lines.push(tail
                 ? `JMP ${sigLabel(signature)} ; tail '${token.txt}'`
                 : `SJP ${sigLabel(signature)} ; '${token.txt}'`);
@@ -2262,6 +2281,46 @@ function runtimeAsm(): Assembly {
         "RT_COPY_done:", "RTN",
     ] };
     if (usedRuntime.has("STRJOIN")) usedRuntime.add("COPY");
+    // String equality through ROM COMPARE_STR ($D0F9,
+    // relation 4): CSI operands in AR-X/AR-Y, length
+    // one byte, so compare in chunks of at most 255.
+    // No language limit: strings of any length work,
+    // the chunk loop is the price of the byte length.
+    // Stack: aaddr, alen, baddr, blen -> Bool.
+    def("STR_EQ", [], [
+        ...popTo("RT_LEN"), ...popTo("RT_PTR"),
+        ...popTo("RT_TMP2"), ...popTo("RT_LFT"),
+        "LDA RT_TMP2", "CPA RT_LEN", "BNZ RT_SEQ_false",
+        "LDA RT_TMP2+1", "CPA RT_LEN+1", "BNZ RT_SEQ_false",
+        "LDA #$00", "STA RT_COUNT", "STA RT_COUNT+1",
+        "RT_SEQ_loop:",
+        "LDA RT_TMP2", "ORA RT_TMP2+1", "BZ RT_SEQ_true",
+        // chunk = min(remaining, 255) in RT_RGT+1
+        "LDA RT_TMP2", "BNZ RT_SEQ_full",
+        "LDA RT_TMP2+1", "BRA RT_SEQ_chunk",
+        "RT_SEQ_full:", "LDA #$FF",
+        "RT_SEQ_chunk:", "STA RT_RGT+1",
+        // CSI AR-X: aaddr+offset, chunk
+        "REC", "LDA RT_LFT+1", "ADC RT_COUNT+1", "STA $7A06",
+        "LDA RT_LFT", "ADC RT_COUNT", "STA $7A05",
+        "LDA #$D0", "STA $7A04",
+        "LDA RT_RGT+1", "STA $7A07",
+        // CSI AR-Y: baddr+offset, chunk
+        "REC", "LDA RT_PTR+1", "ADC RT_COUNT+1", "STA $7A16",
+        "LDA RT_PTR", "ADC RT_COUNT", "STA $7A15",
+        "LDA #$D0", "STA $7A14",
+        "LDA RT_RGT+1", "STA $7A17",
+        "PSH U", "LDA #$04", "SJP $D0F9", "POP U",
+        "LDA $7A02", "BZ RT_SEQ_false",
+        // offset += chunk, remaining -= chunk
+        "REC", "LDA RT_COUNT+1", "ADC RT_RGT+1", "STA RT_COUNT+1",
+        "LDA RT_COUNT", "ADC #$00", "STA RT_COUNT",
+        "SEC", "LDA RT_TMP2+1", "SBC RT_RGT+1", "STA RT_TMP2+1",
+        "LDA RT_TMP2", "SBC #$00", "STA RT_TMP2",
+        "JMP RT_SEQ_loop",
+        "RT_SEQ_true:", ...pushImm(1), "RTN",
+        "RT_SEQ_false:", ...pushImm(0),
+    ]);
 
     // Guards: heap bump must stay inside the declared
     // RAM budget (origin+ramBytes), and a recursive call

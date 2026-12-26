@@ -467,6 +467,14 @@ prin a
 inc a
 prin a prin " " prin 10 !d / 3 !d
 `, 10000, undefined, compact);
+    // String equality past the ROM one-byte length:
+    // compact compares in chunks, no language limit.
+    const longA = "a".repeat(300);
+    await runCheck(`streq long${tag}`, `include "lib/std.cazz"
+prin either "${longA}" = "${longA}" [1] [0] prin " "
+prin either "${longA}" = "${longA.slice(0, 299)}b" [1] [0] prin " "
+prin either "ciao" = "ciax" [1] [0]
+`, 10000, undefined, compact);
 }
 
 // Guards: heap exhaustion and deep recursion trap
