@@ -207,3 +207,84 @@ def 'ANN_RUN' 64
     "RTN"
   ]
   sim '[ ] ]
+
+; Tone with pitch and duration through ROM BEEP
+; ($E66F): period is 164+22*pitch cycles, duration
+; is periods of that tone. ON/BREAK interrupts.
+'beep_tone :[ naked 'pitch Byte 'periods Number
+  asm [
+    "INC U"
+    "LDA (U)"
+    "STA XH"
+    "INC U"
+    "LDA (U)"
+    "STA XL"
+    "INC U"
+    "INC U"
+    "LDA (U)"
+    "INC U"
+    "STA YL"
+    "PSH U"
+    "LDA YL"
+    "STA UL"
+    "SJP $E66F"
+    "POP U"
+    "RTN"
+  ]
+  sim '[ ] ]
+
+; Wait n ticks of 1/64 second through ROM TIME_DELAY
+; ($E88C, U+1 periods). ON/BREAK interrupts the wait.
+'wait_ticks :[ naked 'n Number
+  asm [
+    "INC U"
+    "LDA (U)"
+    "STA YH"
+    "INC U"
+    "LDA (U)"
+    "STA YL"
+    "INC U"
+    "PSH U"
+    "LDA YH"
+    "STA UH"
+    "LDA YL"
+    "DEA"
+    "STA UL"
+    "SJP $E88C"
+    "RIE"
+    "POP U"
+    "RTN"
+  ]
+  sim '[ ] ]
+
+; Angle mode for the ROM trig routines (Real sin and
+; friends pin degrees themselves; these set the mode
+; the BASIC annunciators show): $764F bits 2-0 are
+; 3 degree, 4 radian, 6 grad.
+'angle_degree :[ naked
+  asm [
+    "LDA $764F"
+    "AND #$F8"
+    "ORA #$03"
+    "STA $764F"
+    "RTN"
+  ]
+  sim '[ ] ]
+'angle_radian :[ naked
+  asm [
+    "LDA $764F"
+    "AND #$F8"
+    "ORA #$04"
+    "STA $764F"
+    "RTN"
+  ]
+  sim '[ ] ]
+'angle_grad :[ naked
+  asm [
+    "LDA $764F"
+    "AND #$F8"
+    "ORA #$06"
+    "STA $764F"
+    "RTN"
+  ]
+  sim '[ ] ]
