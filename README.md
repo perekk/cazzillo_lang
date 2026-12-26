@@ -816,7 +816,7 @@ refactors.
 | `src/zp6502.ts` | Zero-page register backend and its analyses: range analysis, LICM, inlining, allocation (18,010 lines). Serves C64, VIC-20 and VCS. |
 | `src/x86.ts` | Shared x86-64 Linux/FreeBSD backend: GNU `as`/`ld`, static, no libc, SysV (3,846 lines). |
 | `src/m68k.ts` | Amiga 68000 backend: bare-metal ADF and AmigaDOS HUNK command (5,204 lines). |
-| `examples/` | 194 example programs, numbered in roughly the order the language grew, from first sums to per-target demos. |
+| `examples/` | 196 example programs, numbered in roughly the order the language grew, from first sums to per-target demos. |
 | `lib/` | Libraries written in Cazzillo: `core`, `std`, `runtime`, `c64`, `vic20`, `vcs`, `linux`, `freebsd`, `amiga`, `amiga-dos`, `decimal`, `ansi` (all `.cazz`). |
 | `studio/` | Cazzillo Studio, the web IDE; bundles the compiler from the `cazz.ts` facade. |
 | `editors/vscode/` | VS Code syntax-highlighting extension; grammar generated from the vocabulary, packaged as a `.vsix` next to the Studio site. |
@@ -843,11 +843,12 @@ the `C64` examples whenever you want to see the machine underneath.
   token of the last block on its path, the last expression of an
   `either`/`cond`/`if` branch in tail position, or the expression of
   a `return` -- is guaranteed to reuse the activation, so it can be
-  used as a loop with constant stack (examples `194` and `195`).
-  That guarantee covers the simulator, x86 and the 6502 targets
+  used as a loop with constant stack (examples `194`, `195` and `196`).
+  That guarantee covers the simulator, x86, the 6502 targets
   (C64 zero-page default and classic, VIC-20 through the same
-  backend); Amiga and Sharp still emit an ordinary recursive
-  call for now, and the VCS refuses recursive functions. A call inside a
+  backend) and Amiga (bare-metal and DOS); Sharp still emits an
+  ordinary recursive call for now, and the VCS refuses recursive
+  functions. A call inside a
   child token (`n * [fact n - 1]`) is not tail and grows the stack,
   as it must.
 - Functions are not first-class values. Callbacks are expressed the

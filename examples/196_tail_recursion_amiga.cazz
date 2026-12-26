@@ -1,0 +1,85 @@
+; Tail recursion guarantee, stage 3 (Amiga 68000,
+; bare-metal and DOS): a direct self call in tail position -- the
+; last token of the last block on its path, the last
+; expression of an either/cond/if branch in tail
+; position, or the expression of a return -- reuses
+; the activation, so depth is constant and it can be
+; used as a loop. A call inside a child token is not
+; tail: n * fact n - 1 still grows the stack, as it
+; must. Sharp still emits an ordinary recursive call
+; for now (declared stage limit); the VCS refuses
+; recursive functions.
+include "lib/std.cazz"
+
+; Value tail call, ten thousand deep. Arguments are all
+; evaluated before any parameter is rebound.
+'countdown :['n Long 'acc Long
+    either n = 0 !l [acc]
+        [countdown n - 1 !l [acc + n] % 100000 !l]
+]
+print countdown 10000 !l 0 !l
+
+; The swap case: the second argument reads the old
+; first parameter, so rebinding in place without
+; temporaries would give a different answer.
+'swap :['a Number 'b Number
+    either a = 0 [b] [swap b - 1 a + b]
+]
+print swap 5 1
+
+; Not tail: the multiplication waits for the call.
+'fact :['n Number either n = 0 [1] [n * [fact n - 1]]]
+print fact 5
+
+; Tail through an explicit return, and through cond.
+'via-return :['n Number
+    if n = 0 [return 42]
+    via-return n - 1
+]
+print via-return 10000
+'cond-result 0
+'via-cond :['n Number
+    cond [ n = 0 [cond-result: 7] true [via-cond n - 1] ]
+]
+via-cond 10000
+print cond-result
+
+; Void tail call as a traversal loop.
+'cells array 3 Number
+'fill :['i Number
+    if i < 10000 [
+        change cells i % 3 i
+        fill i + 1
+    ]
+]
+fill 0
+print cells at 0
+print cells at 1
+print cells at 2
+
+; Nested tail-recursive function: the capture of the
+; enclosing parameter survives every iteration.
+'outer :['base Number
+    'inner :['n Number either n = 0 [base] [inner n - 1]]
+    inner 10000
+]
+print outer 99
+
+; Heap scope is released every iteration, and a heap
+; block passed as an argument survives the release:
+; each iteration allocates a scratch block (freed)
+; and a fresh array handed to the next iteration
+; (kept). Without the release this exhausts the
+; arena; without the argument transfer it reads a
+; freed block.
+'grow :['a array Number 'n Number
+    either n = 0 [a at 0] [
+        'scratch array 128 Number
+        change scratch 0 n
+        'b array 64 Number
+        change b 0 [a at 0 + 1]
+        grow b n - 1
+    ]
+]
+'seed array 64 Number
+print grow seed 5000

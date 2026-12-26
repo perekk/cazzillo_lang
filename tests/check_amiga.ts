@@ -1052,7 +1052,7 @@ for (const example of [
     "10_heap", "14_string_join", "25_struct",
     "26_struct_accessor", "27_struct_in_struct",
     "28_array", "85_C64_zp_foreach", "86_C64_zp_forval",
-    "98_C64_error_never",
+    "98_C64_error_never", "196_tail_recursion_amiga",
 ]) {
     await checkAgainstSimulator(`example ${example}`,
         read(`examples/${example}.cazz`));

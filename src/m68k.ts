@@ -653,6 +653,7 @@ type FrameInfo = {
     name?: string,
     signature?: FunctionSignature,
     label?: string,
+    bodyLabel?: string,
     endLabel?: string,
     afterLabel?: string,
     paramDecls?: Set<Token>,
@@ -816,6 +817,7 @@ function prepareLayouts(prog: Token): void {
                     fnFrame.name = token.txt;
                     fnFrame.signature = signature;
                     fnFrame.label = signatureLabels.get(signature);
+                    fnFrame.bodyLabel = `${fnFrame.label}_body`;
                     fnFrame.endLabel = `${fnFrame.label}_end`;
                     fnFrame.afterLabel = `${fnFrame.label}_after`;
 
@@ -2048,6 +2050,65 @@ function runtimeAsm(): Assembly {
             "\tbra.s __cazz_scope_exit_loop",
             "__cazz_scope_exit_done:",
             "\tmovem.l (sp)+,d4-d5/a2",
+            "\trts",
+            "",
+            "\t; Scope recycle (tail recursion): a0 =",
+            "\t; record, a1 = array of argument payloads",
+            "\t; to keep, d0 = count. The scope stays",
+            "\t; current and is reused by the next",
+            "\t; iteration: argument blocks stay in it,",
+            "\t; every other block is freed.",
+            "__cazz_heap_scope_recycle:",
+            "\tmovem.l d4-d7/a2-a4,-(sp)",
+            "\tmovea.l a0,a2\t; scope record",
+            "\tmovea.l a1,a3\t; keep array",
+            "\tmove.l d0,d4\t; keep count",
+            "\tmovea.l 4(a2),a4\t; block list",
+            "\tmoveq #0,d5\t; previous kept block",
+            "__cazz_scope_recycle_loop:",
+            "\tmove.l a4,d0",
+            "\tbeq.s __cazz_scope_recycle_done",
+            "\tmove.l 4(a4),-(sp)\t; next, saved first",
+            "\tlea 16(a4),a0",
+            "\tmove.l a0,d6\t; payload",
+            "\tmoveq #0,d7\t; keep index",
+            "__cazz_scope_recycle_scan:",
+            "\tcmp.l d4,d7",
+            "\tbhs.s __cazz_scope_recycle_free",
+            "\tmove.l d7,d0",
+            "\tlsl.l #2,d0",
+            "\tmove.l (a3,d0.l),d0",
+            "\tcmp.l d6,d0",
+            "\tbeq.s __cazz_scope_recycle_keep",
+            "\taddq.l #1,d7",
+            "\tbra.s __cazz_scope_recycle_scan",
+            "__cazz_scope_recycle_keep:",
+            "\ttst.l d5",
+            "\tbne.s __cazz_scope_recycle_link",
+            "\tmove.l a4,4(a2)\t; first kept is head",
+            "\tbra.s __cazz_scope_recycle_kept",
+            "__cazz_scope_recycle_link:",
+            "\tmovea.l d5,a0",
+            "\tmove.l a4,4(a0)",
+            "__cazz_scope_recycle_kept:",
+            "\tmove.l a4,d5",
+            "\tbra.s __cazz_scope_recycle_next",
+            "__cazz_scope_recycle_free:",
+            "\tmovea.l a4,a0",
+            "\tjsr __cazz_heap_free_block",
+            "__cazz_scope_recycle_next:",
+            "\tmovea.l (sp)+,a4",
+            "\tbra.s __cazz_scope_recycle_loop",
+            "__cazz_scope_recycle_done:",
+            "\ttst.l d5",
+            "\tbne.s __cazz_scope_recycle_tail",
+            "\tclr.l 4(a2)",
+            "\tbra.s __cazz_scope_recycle_ret",
+            "__cazz_scope_recycle_tail:",
+            "\tmovea.l d5,a0",
+            "\tclr.l 4(a0)",
+            "__cazz_scope_recycle_ret:",
+            "\tmovem.l (sp)+,d4-d7/a2-a4",
             "\trts",
             "",
             "\t; Escape: 4(sp) payload outliving this",
@@ -3743,6 +3804,7 @@ function refBlockEmitter(): M68kEmitter {
                 }
             });
 
+            lines.push(`${frame.bodyLabel}:\t; body of '${frame.name}'`);
             return lines;
         },
 
@@ -3833,6 +3895,87 @@ function wordEmitter(): M68kEmitter {
 
             const longwords = signature.ins.reduce(
                 (sum, type) => sum + longwordCount(type), 0);
+
+            // Tail recursion guarantee, stage 3: a
+            // direct self call in tail position is a
+            // jump to the body, reusing this
+            // activation. Every argument is already
+            // evaluated and staged on the stack, so no
+            // parameter is rebound before all arguments
+            // have read the old values (the swap case).
+            // The heap scope is recycled first: blocks
+            // passed as arguments stay in the reused
+            // scope, every other allocation of this
+            // iteration is freed, exactly as the
+            // returned block moves to the caller at
+            // exit. Then the staged longwords copy
+            // into the parameter slots, sp resets to
+            // the frame base and control jumps to the
+            // body: frame, static link and captures
+            // are untouched, so depth is constant.
+            const frame = currentFrame();
+            if (token.tailCall && frame.signature === signature
+                && frame.bodyLabel !== undefined) {
+                const lines: Assembly = [
+                    `\t; tail call to '${token.txt}': reuse the activation`,
+                ];
+                if (programAllocates && frame.heapScopeOffset !== undefined) {
+                    usedRuntime.add("alloc");
+                    const keepLongwords: number[] = [];
+                    let li = 0;
+                    for (const type of signature.ins) {
+                        if (isPairType(type)
+                            || (type instanceof Array && type[0] === "usertype")) {
+                            keepLongwords.push(li);
+                        }
+                        li += longwordCount(type);
+                    }
+                    keepLongwords.forEach((longwordIndex, pushed) => {
+                        const offset = (longwords - 1 - longwordIndex + pushed) * 4;
+                        lines.push(
+                            `\tmove.l ${offset}(sp),d0\t; argument block to keep`,
+                            "\tmove.l d0,-(sp)");
+                    });
+                    lines.push(
+                        "\tmovea.l sp,a1\t; argument blocks to keep",
+                        `\tmoveq #${keepLongwords.length},d0`,
+                        `\tlea -${frame.heapScopeOffset}(a5),a0\t; heap scope record`,
+                        "\tjsr __cazz_heap_scope_recycle");
+                    if (keepLongwords.length > 0) {
+                        lines.push(`\tlea ${keepLongwords.length * 4}(sp),sp`);
+                    }
+                }
+                const decls = signature.token.childs[0].childs
+                    .slice(0, signature.ins.length);
+                const names = decls.map(decl => decl.txt).reverse();
+                let longword = 0;
+                names.forEach((name, index) => {
+                    const type = signature.ins[index];
+                    const paramDef = frame.context.varsDefinition[name];
+                    const slot = paramDef?.type === "value"
+                        ? frame.slots.get(paramDef) : undefined;
+                    for (let part = 0; part < longwordCount(type); part++) {
+                        if (slot !== undefined) {
+                            const disp = isPairType(type)
+                                ? (part === 0 ? -(slot.offset + 4) : -slot.offset)
+                                : -slot.offset;
+                            lines.push(
+                                `\tmove.l ${(longwords - 1 - longword) * 4}(sp),d0\t; parameter '${name}'`,
+                                `\tmove.l d0,${disp}(a5)`);
+                        }
+                        longword++;
+                    }
+                    if (slot !== undefined
+                        && (type === "byte" || type === "bool" || type === "sbyte")) {
+                        lines.push(`\tandi.l #$ff,${-slot.offset}(a5)\t; mask parameter '${name}'`);
+                    }
+                });
+                lines.push(
+                    `\tlea -${frame.size}(a5),sp\t; reset to the frame base`,
+                    `\tjmp ${frame.bodyLabel}\t; tail recursion`);
+                return lines;
+            }
+
             const placement = placementAsm(longwords);
 
             // Static link: the frame of the scope the
