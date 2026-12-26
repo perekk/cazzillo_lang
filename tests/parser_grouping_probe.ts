@@ -719,4 +719,140 @@ for (const c of POSTFIX_CASES) {
 console.log(`  postfix: ${POSTFIX_CASES.length} cases, ` +
     `${POSTFIX_CASES.length - postfixFailures}/${POSTFIX_CASES.length} as recorded`);
 
-if (failures + comboFailures + identityFailures + postfixFailures > 0) Deno.exit(1);
+// ---------------------------------------------------------------------
+// Multi-parameter infix operators (2026-12-26, Perekk).
+//
+// The parameters on the right of an infix behave like the
+// parameters of a prefix function and the operands left of
+// a postfix: how much of an argument belongs to the
+// operator is governed by relative priority, the same rule
+// in all three positions. Segmentation was already fine
+// (the infix sits immediately after its left operand, like
+// a one-parameter postfix after its operand); what was
+// missing is that a middle parameter which did not group
+// before the operator -- `1 codice 2 + 100 3` with codice
+// at priority 80, or `1 codice doppio 3 4` -- silently
+// mis-grouped or gave a misleading signature error on the
+// inner call. It is now a clear error pointing at brackets
+// or a lower priority, as the postfix already did.
+//
+// Only the produced AST is asserted here, nothing is
+// compiled.
+
+const INFIX_PRELUDE = `
+include "lib/core.cazz"
+'codice :[infix priority 80 'a Number 'b Number 'c Number a * 10000 + b * 100 + c]
+'codice-bassa :[infix priority 70 'a Number 'b Number 'c Number a * 10000 + b * 100 + c]
+'codice4 :[infix priority 80 'a Number 'b Number 'c Number 'd Number a * 1000 + b * 100 + c * 10 + d]
+'codice-m :[infix priority 80 'a Number 'b array Word Number 'c Number '[{a} * 10000 + {b} * 100 + {c}]]
+'tra :[infix priority 60 'v Number 'lo Number 'hi Number either v < lo [0] [either v > hi [0] [1]]]
+'doppio :['n Number n * 2]
+'id :['n Number n]
+'x 10
+'y 3
+`;
+
+const INFIX_CASES: PostfixCase[] = [
+    {
+        name: "infix-3 simple operands as print argument",
+        source: `print 1 codice 2 3`,
+        expect: "ok",
+        includes: "(word:codice 1 2 3)",
+        note: "simple operands already worked; segmentation keeps " +
+            "the sequence open after the left operand",
+    },
+    {
+        name: "infix-3 as definition initializer",
+        source: `'r 1 codice 2 3`,
+        expect: "ok",
+        includes: "(lit_word:r (word:codice 1 2 3))",
+        note: "assignment context unchanged",
+    },
+    {
+        name: "infix-3 low priority, expression in middle parameter",
+        source: `id 1 codice-bassa x + y 3`,
+        expect: "ok",
+        includes: "(word:codice-bassa 1 (plus:+ word:x word:y) 3)",
+        note: "codice-bassa at priority 70 lets the + at 80 group " +
+            "first, as a prefix function's parameter would",
+    },
+    {
+        name: "infix-3 brackets at high priority",
+        source: `id 1 codice [2 + 100] 3`,
+        expect: "ok",
+        includes: "(word:codice 1 (block:[2 + 100] 102) 3)",
+        note: "brackets make the middle parameter a grouped value " +
+            "at any priority",
+    },
+    {
+        name: "infix-3 macro with capture parameter",
+        source: `id 1 codice-m 2 3`,
+        expect: "ok",
+        includes: "(word:id 10203)",
+        note: "the array Word capture in the middle is not an " +
+            "ordinary grouped value and keeps its coercion; the " +
+            "expansion folds to 10203",
+    },
+    {
+        name: "infix-4 simple operands",
+        source: `print 1 codice4 2 3 4`,
+        expect: "ok",
+        includes: "(word:codice4 1 2 3 4)",
+        note: "arity 4 claims three parameters on the right",
+    },
+    {
+        name: "mini DSL: valore tra min max",
+        source: `id 5 tra 1 + 2 10`,
+        expect: "ok",
+        includes: "(word:tra 5 3 10)",
+        note: "tra at priority 60 reads as a range check with a " +
+            "computed low bound, no brackets needed",
+    },
+    {
+        name: "infix-3 prefix call in final parameter",
+        source: `id 1 codice 2 doppio 3`,
+        expect: "ok",
+        includes: "(word:codice 1 2 (word:doppio 3))",
+        note: "the final parameter groups with what follows, as a " +
+            "prefix function's last parameter does",
+    },
+    {
+        name: "expected error: expression in middle parameter at priority 80",
+        source: `print 1 codice 2 + 100 3`,
+        expect: "error",
+        includes: "cannot take '+' as parameter 3",
+        note: "codice at priority 80 groups before the +; clear " +
+            "error suggesting brackets or a lower priority, where " +
+            "it used to mis-group silently as b=2, c=102",
+    },
+    {
+        name: "expected error: prefix call in middle parameter",
+        source: `print 1 codice doppio 3 4`,
+        expect: "error",
+        includes: "cannot take 'doppio' as parameter 2",
+        note: "doppio at priority 10 does not group before codice " +
+            "at 80; clear error instead of the misleading " +
+            "doppio() signature error",
+    },
+    {
+        name: "expected error: macro capture, expression without brackets",
+        source: `print 1 codice-m 2 + 100 3`,
+        expect: "error",
+        includes: "cannot take '+' as parameter 3",
+        note: "the capture parameter itself is left to coercion, " +
+            "but the + landing in the final parameter is refused",
+    },
+];
+
+let infixFailures = 0;
+for (const c of INFIX_CASES) {
+    const r = probe(INFIX_PRELUDE + c.source + "\n");
+    const pass = r.ok === (c.expect === "ok") && r.ast.includes(c.includes);
+    if (!pass) infixFailures++;
+    console.log(`${pass ? "  " : "!!"} infix | ${c.name} | ${c.source} | ${c.note}`);
+    if (!pass || verbose) console.log(`     ast: ${r.ast}`);
+}
+console.log(`  infix: ${INFIX_CASES.length} cases, ` +
+    `${INFIX_CASES.length - infixFailures}/${INFIX_CASES.length} as recorded`);
+
+if (failures + comboFailures + identityFailures + postfixFailures + infixFailures > 0) Deno.exit(1);

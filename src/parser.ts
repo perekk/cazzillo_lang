@@ -2414,6 +2414,29 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
 
     const arityNeeded = arity - currentNumOfChilds;
 
+    // A grouped operand is a value already formed by
+    // priority grouping: a literal, a block, a variable,
+    // or a call/operator whose children are all in place.
+    // A bare operator or call token is not one: its own
+    // operands did not group before the operator claiming
+    // it, so taking it as a child would mis-group.
+    const isGroupedOperand = (operand: Token): boolean => {
+        if (operand.type === "literal" || isABlock(operand)
+            || operand.type === "array_block"
+            || operand.type === "group") return true;
+        if (operand.type === "word") {
+            const def = getWordDefinition(operand.context, operand.txt);
+            if (def === undefined) return false;
+            if (def.type !== "function") return true;
+            return def.signatures.some(
+                sig => sig.ins.length === operand.childs.length);
+        }
+        const expected = operand.expectedArity
+            ?? vocabulary[operand.type]?.expectedArity;
+        return expected !== undefined
+            && operand.childs.length === expected;
+    };
+
     if (functionPosition === "infix") {
         // p1 <op> p2 p3 ... pn
         if (arityNeeded > 0 && currentNumOfChilds === 0 && index > 0) {
@@ -2454,6 +2477,84 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                 startPos = index - 1;
             }
             childs = childs.concat(ast.slice(index + 1, index + 1 + arityNeeded - childs.length));
+
+            // Multi-parameter infix (2026-12-26, Perekk):
+            // the parameters on the right behave like the
+            // parameters of a prefix function and the
+            // operands left of a postfix: how much of an
+            // argument belongs to the operator is governed
+            // by relative priority, in all three positions.
+            // So at priority 70 `1 codice 2 + 100 3` groups
+            // the + first and codice finds its parameters
+            // ready, while at priority 80 codice groups
+            // first and would slice the bare tokens 2 and +
+            // as parameters, silently mis-grouping (the +
+            // then steals the 2 as its left operand and the
+            // trailing 3 becomes a separate statement).
+            // The same holds for a prefix call in a middle
+            // parameter (`1 codice doppio 3 4`). A raw
+            // parameter that is not a grouped value is
+            // therefore an error here, pointing at brackets
+            // or a lower priority, instead of a silent
+            // mis-grouping or a misleading signature error
+            // on the inner call. The final parameter may
+            // still be a prefix call: the recursion below
+            // groups it with the tokens that follow, as for
+            // a prefix function's last parameter. Capture
+            // parameters (Word / array Word) of an infix
+            // macro are not ordinary grouped values and are
+            // left to the existing coercion.
+            if (arity > 2) {
+                const infixDef = functionElement.type === "word"
+                    ? getWordDefinition(functionElement.context, functionElement.txt)
+                    : undefined;
+                const captureOrdinal = (ordinal: number): boolean =>
+                    infixDef?.type === "function" && infixDef.isMacro
+                    && infixDef.signatures.some(sig =>
+                        sig.ins.length === arity
+                        && sig.ins[ordinal] instanceof Array
+                        && (sig.ins[ordinal][0] === "word"
+                            || (sig.ins[ordinal][0] === "array"
+                                && sig.ins[ordinal][1] instanceof Array
+                                && sig.ins[ordinal][1][0] === "word")));
+                const isKnownUngrouped = (operand: Token): boolean => {
+                    if (isGroupedOperand(operand)) return false;
+                    if (operand.type === "word") {
+                        const def = getWordDefinition(operand.context, operand.txt);
+                        return def?.type === "function";
+                    }
+                    const expected = operand.expectedArity
+                        ?? vocabulary[operand.type]?.expectedArity;
+                    return expected !== undefined
+                        && operand.childs.length < expected;
+                };
+                const isUngroupedOperator = (operand: Token): boolean => {
+                    if (!isKnownUngrouped(operand)) return false;
+                    if (operand.type === "word") {
+                        const def = getWordDefinition(operand.context, operand.txt);
+                        return def?.type === "function"
+                            && def.position !== "prefix";
+                    }
+                    const position = operand.position
+                        ?? vocabulary[operand.type]?.position;
+                    return position === "infix" || position === "postfix";
+                };
+                for (let ordinal = 0; ordinal < childs.length; ordinal++) {
+                    const parameter = childs[ordinal];
+                    const isFinal = ordinal === childs.length - 1
+                        && currentNumOfChilds + childs.length === arity;
+                    const bad = isFinal
+                        ? isUngroupedOperator(parameter)
+                        : isKnownUngrouped(parameter);
+                    if (bad && !captureOrdinal(currentNumOfChilds + ordinal)) {
+                        logError(parameter.loc,
+                            `'${functionElement.txt}' cannot take '${parameter.txt}' as parameter ${currentNumOfChilds + ordinal + 1}: ` +
+                            `put the expression in brackets, or declare '${functionElement.txt}' with a lower priority`);
+                        exit();
+                    }
+                }
+            }
+
             const lastChild = childs.at(-1);
             if (lastChild === undefined) {
                 logError(functionElement.loc, `cannot find childs of '${functionElement.txt}'`);
@@ -2483,22 +2584,6 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             // operator token as a child and crash or
             // mis-group later. Report the true count and
             // point at brackets instead.
-            const isGroupedOperand = (operand: Token): boolean => {
-                if (operand.type === "literal" || isABlock(operand)
-                    || operand.type === "array_block"
-                    || operand.type === "group") return true;
-                if (operand.type === "word") {
-                    const def = getWordDefinition(operand.context, operand.txt);
-                    if (def === undefined) return false;
-                    if (def.type !== "function") return true;
-                    return def.signatures.some(
-                        sig => sig.ins.length === operand.childs.length);
-                }
-                const expected = operand.expectedArity
-                    ?? vocabulary[operand.type]?.expectedArity;
-                return expected !== undefined
-                    && operand.childs.length === expected;
-            };
             let available = 0;
             while (available < arityNeeded
                 && index - 1 - available >= 0
