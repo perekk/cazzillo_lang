@@ -211,8 +211,8 @@ def 'T1024T' 663
 ; diretti come scritti a mano: nessun costo in piu'. Gli
 ; argomenti sono valutati due volte, quindi variabili o
 ; letterali, non espressioni con effetti.
-'overlap :['ax Word any 'ay Word any 'aw Word any 'ah Word any
-           'bx Word any 'by Word any 'bw Word any 'bh Word any
+'overlap :['ax array Word [Byte Number] 'ay array Word [Byte Number] 'aw array Word [Byte Number] 'ah array Word [Byte Number]
+           'bx array Word [Byte Number] 'by array Word [Byte Number] 'bw array Word [Byte Number] 'bh array Word [Byte Number]
   '[ [{ax} + {aw} > {bx}] and [{ax} < {bx} + {bw}]
      and [{ay} + {ah} > {by}] and [{ay} < {by} + {bh}] ]
 ]
@@ -283,35 +283,40 @@ def 'T1024T' 663
 ; deriva la frequenza dal conto alla rovescia (un solo
 ; tick per canale, qualunque effetto stia suonando):
 ;   laser0 snd 20 10
+; Il timer e' un nome (Word any: la macro lo assegna),
+; tono e durata sono operandi numerici catturati con
+; tipo (array Word [Byte Number]: letterali, variabili
+; Byte e espressioni Number), come le coordinate di
+; overlap qui sopra.
 ; Un effetto nuovo sullo stesso canale sostituisce il
 ; precedente (timer riscritto): per due suoni insieme si
 ; usano i due canali. beep1/boom1/laser1/sound1-tick sono
 ; gli stessi sul canale 1.
-'sound0 :['wave Word any 'freq Word any 'vol Word any
-  '[poke AUDC0 {wave} poke AUDF0 {freq} poke AUDV0 {vol}]
+'sound0 :['wave array Word [Byte Number] 'freq array Word [Byte Number] 'vol array Word [Byte Number]
+  '[poke AUDC0 [{wave}] !< poke AUDF0 [{freq}] !< poke AUDV0 [{vol}] !<]
 ]
-'sound1 :['wave Word any 'freq Word any 'vol Word any
-  '[poke AUDC1 {wave} poke AUDF1 {freq} poke AUDV1 {vol}]
+'sound1 :['wave array Word [Byte Number] 'freq array Word [Byte Number] 'vol array Word [Byte Number]
+  '[poke AUDC1 [{wave}] !< poke AUDF1 [{freq}] !< poke AUDV1 [{vol}] !<]
 ]
 'sound0-off :[ '[poke AUDV0 0] ]
 'sound1-off :[ '[poke AUDV1 0] ]
-'beep0 :['timer Word any 'tone Word any 'frames Word any
-  '[sound0 4 {tone} 10 {timer}: {frames}]
+'beep0 :['timer Word any 'tone array Word [Byte Number] 'frames array Word [Byte Number]
+  '[sound0 4 {tone} 10 {timer}: [{frames}] !<]
 ]
-'beep1 :['timer Word any 'tone Word any 'frames Word any
-  '[sound1 4 {tone} 10 {timer}: {frames}]
+'beep1 :['timer Word any 'tone array Word [Byte Number] 'frames array Word [Byte Number]
+  '[sound1 4 {tone} 10 {timer}: [{frames}] !<]
 ]
-'boom0 :['timer Word any 'frames Word any
-  '[sound0 8 24 12 {timer}: {frames}]
+'boom0 :['timer Word any 'frames array Word [Byte Number]
+  '[sound0 8 24 12 {timer}: [{frames}] !<]
 ]
-'boom1 :['timer Word any 'frames Word any
-  '[sound1 8 24 12 {timer}: {frames}]
+'boom1 :['timer Word any 'frames array Word [Byte Number]
+  '[sound1 8 24 12 {timer}: [{frames}] !<]
 ]
-'laser0 :['timer Word any 'tone Word any 'frames Word any
-  '[sound0 1 {tone} 10 {timer}: {frames} + 128]
+'laser0 :['timer Word any 'tone array Word [Byte Number] 'frames array Word [Byte Number]
+  '[sound0 1 {tone} 10 {timer}: [{frames} + 128] !<]
 ]
-'laser1 :['timer Word any 'tone Word any 'frames Word any
-  '[sound1 1 {tone} 10 {timer}: {frames} + 128]
+'laser1 :['timer Word any 'tone array Word [Byte Number] 'frames array Word [Byte Number]
+  '[sound1 1 {tone} 10 {timer}: [{frames} + 128] !<]
 ]
 'sound0-tick :['timer Word any
   '[either {timer} > 128 [
