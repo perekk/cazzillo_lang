@@ -959,6 +959,12 @@ export type CompilerState = {
     gensymIndex: number;
     macroExpansionIndex: number;
     macroGroupIndex: number;
+    // Gate for multi-parameter postfix segmentation
+    // lookahead: set when a postfix definition with more
+    // than one parameter is registered in this
+    // compilation, so programs without the feature keep
+    // the exact old segmentation path and pay nothing.
+    multiPostfixDefined: boolean;
     definitionAliasRegistry: Map<string, { originalName: string, ownerContext: Context }>;
     contextAliasNames: WeakMap<Context, Set<string>>;
     contextIds: WeakMap<Context, number>;
@@ -1237,6 +1243,7 @@ export const S: CompilerState = {
     // metadata so provenance can tell expansions apart.
     macroExpansionIndex: 0,
     macroGroupIndex: 0,
+    multiPostfixDefined: false,
     // Definition-site resolution (hygiene phase 3, step 4): a free
     // template reference is renamed to a reserved alias
     // __d<contextId>_<name> registered in the context that owns
@@ -1499,6 +1506,7 @@ export function resetCompilerState() {
     S.gensymIndex = 0;
     S.macroExpansionIndex = 0;
     S.macroGroupIndex = 0;
+    S.multiPostfixDefined = false;
     // Definition-site aliases (phase 3) name contexts of the
     // previous compilation: leaving them registered makes the
     // next compilation in the same process resolve alias

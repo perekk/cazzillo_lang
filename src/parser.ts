@@ -2416,6 +2416,34 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
 
     if (functionPosition === "infix") {
         // p1 <op> p2 p3 ... pn
+        if (arityNeeded > 0 && currentNumOfChilds === 0 && index > 0) {
+            // A postfix operator immediately left of this
+            // infix is its left operand whole, even when
+            // the postfix priority is lower (`10 3 diff
+            // + 1` with diff at priority 50 is
+            // (10 3 diff) + 1): the postfix operands all
+            // precede it, so group it first instead of
+            // taking the bare operator token as operand.
+            // A high-priority postfix is already grouped
+            // by the time this infix is reached.
+            const left = ast[index - 1];
+            const leftDef = left.type === "word"
+                ? getWordDefinition(left.context, left.txt)
+                : undefined;
+            const leftIsUngroupedPostfix =
+                (leftDef?.type === "function"
+                    && leftDef.position === "postfix"
+                    && left.childs.length < leftDef.arity)
+                || (left.type !== "word"
+                    && (left.position ?? vocabulary[left.type]?.position) === "postfix"
+                    && left.childs.length < (left.expectedArity
+                        ?? vocabulary[left.type]?.expectedArity ?? 0));
+            if (leftIsUngroupedPostfix) {
+                const ret = groupFunctionToken(ast, index - 1, vocabulary, sequence);
+                if (ret.macroExpansion) return ret;
+                index = ast.indexOf(functionElement);
+            }
+        }
         if (arityNeeded > 0) {
             if (currentNumOfChilds === 0) {
                 if (index === 0) {
@@ -2444,20 +2472,47 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         }
     } else if (functionPosition === "postfix") {
         if (arityNeeded > 0) {
-            if (index === 0) {
-                logError(functionElement.loc, `postfix operator '${humanReadableFunction(functionElement)}' does not have a left parameters`);
+            // The operands are the arityNeeded values
+            // immediately left of the operator, already
+            // grouped by priority. Count the valid ones
+            // from the right: an ungrouped operator or
+            // call there means the operand expression did
+            // not group before this operator (its priority
+            // is lower, or it is a prefix call), and
+            // slicing blindly would take the bare
+            // operator token as a child and crash or
+            // mis-group later. Report the true count and
+            // point at brackets instead.
+            const isGroupedOperand = (operand: Token): boolean => {
+                if (operand.type === "literal" || isABlock(operand)
+                    || operand.type === "array_block"
+                    || operand.type === "group") return true;
+                if (operand.type === "word") {
+                    const def = getWordDefinition(operand.context, operand.txt);
+                    if (def === undefined) return false;
+                    if (def.type !== "function") return true;
+                    return def.signatures.some(
+                        sig => sig.ins.length === operand.childs.length);
+                }
+                const expected = operand.expectedArity
+                    ?? vocabulary[operand.type]?.expectedArity;
+                return expected !== undefined
+                    && operand.childs.length === expected;
+            };
+            let available = 0;
+            while (available < arityNeeded
+                && index - 1 - available >= 0
+                && isGroupedOperand(ast[index - 1 - available])) {
+                available++;
+            }
+            if (available < arityNeeded) {
+                logError(functionElement.loc,
+                    `the word ${humanReadableFunction(functionElement)} expects ${arity} parameters, but got only ${currentNumOfChilds + available}! ` +
+                    `Postfix operands must be grouped values: put an expression operand in brackets, as in [2 + 3] 10 - 4 diff-post`);
                 exit();
             }
-            //childs = [ast[index - 1]];
             childs = ast.slice(index - arityNeeded, index)
             startPos = index - arityNeeded;
-
-            if (childs.length !== arityNeeded) {
-                logError(functionElement.loc, `the word ${humanReadableFunction(functionElement)} expects ${arityNeeded} parameters, but got only ${childs.length}!`);
-                dumpAst(functionElement);
-                exit();
-            }
-
         }
 
     } else {
@@ -3815,6 +3870,12 @@ function maybePreRegisterRecursiveDefinition(
         };
         refreshDefinitionAliases(nameToken.context, functionName);
     }
+    if (position === "postfix" && ins.length > 1) {
+        // Recursive multi-parameter postfix: the body is
+        // grouped against this placeholder, so the
+        // segmentation lookahead gate opens already here.
+        S.multiPostfixDefined = true;
+    }
     nameToken.functionSignature = signature;
 }
 
@@ -4062,6 +4123,13 @@ function setFunctionDefinition(token: Token) {
     const arityOut = outType === "void" ? 0 : 1;
     const position = getFunctionPositionFromARefBlock(refBlock);
     const priority = getPriorityFromARefBlock(refBlock);
+    if (position === "postfix" && ins.length > 1) {
+        // Open the segmentation lookahead gate (see
+        // multiPostfixClaimsAcrossCut): from here on a
+        // statement boundary may have to wait for a
+        // postfix operator claiming operands across it.
+        S.multiPostfixDefined = true;
+    }
 
     // With a placeholder, the definition is the one in
     // this context: a nested recursive function shadows an
@@ -4444,8 +4512,17 @@ function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTypeCheck
                 }
             }
 
-            if (j > 0 && ast[j - 1] === group.result) j = j - 1;
-            //if (tokenPosition !== "prefix") j = j - 1; // we already take as child the token before this
+            // Grouping splices the operands into the
+            // result, which can sit more than one slot
+            // left of j (a postfix operator with several
+            // operands): rewind to the result so the scan
+            // revisits what follows it at this priority,
+            // as a chained postfix needs (`2 1 somma 3
+            // somma` groups the first somma, then the
+            // second). The loop increment steps past the
+            // result itself.
+            const resultIndex = ast.indexOf(group.result);
+            if (resultIndex >= 0 && resultIndex < j) j = resultIndex;
         }
     }
 
@@ -4557,6 +4634,100 @@ function getWordUsedButNotDefinedInABlock(token: Token): string[] {
     const wordsUsedButNotDefined = wordsUsed.filter(x => !wordsDefined.includes(x));
     const freeWords = wordsUsedButNotDefined.filter(name => getWordDefinition(token.context, name) === undefined);
     return freeWords;
+}
+
+// Multi-parameter postfix lookahead (2026-12-26, Perekk):
+// a postfix operator with more than one parameter claims
+// values that precede it, and the first of them can sit
+// before what the arity balance alone would call the end
+// of the current statement (`print 2 1 somma-post`: the
+// balance closes after the 2, but somma-post still needs
+// it). Segmentation therefore asks, at a candidate cut,
+// whether a multi-parameter postfix further along the
+// sequence claims operands from before the cut. The
+// answer is a static simulation of the values available
+// from the cut onward, never a trial parse: parseBlock
+// expands macros, registers definitions and exits on
+// errors, so it cannot be tried and rolled back.
+//
+// The gate keeps the old path exact for programs without
+// the feature: until a postfix definition with more than
+// one parameter is registered in this compilation, this
+// returns false immediately. An invocation is recognised
+// only through a definition already visible at the cut
+// point, so a use before its definition stays an unknown
+// word, and the scan stops at barriers (a definition, an
+// assignment, an unknown word, the end of the block)
+// instead of claiming across them.
+function multiPostfixClaimsAcrossCut(
+    sequence: AST, from: number, vocabulary: Vocabulary): boolean {
+    if (!S.multiPostfixDefined) return false;
+
+    let available = 0;
+    for (let k = from; k < sequence.length; k++) {
+        const token = sequence[k];
+
+        // Barriers: what follows belongs to another
+        // statement or is not yet classifiable here.
+        if (token.type === "lit_word" || token.type === "set_word"
+            || token.type === "asm" || token.type === "sim"
+            || token.type === "open_brackets"
+            || token.type === "close_brackets"
+            || token.type === "open_ref_brackets"
+            || token.type === "open_lit_brackets") {
+            return false;
+        }
+
+        let ins: number;
+        let out: number;
+        let position: InstructionPosition;
+
+        if (token.type === "literal" || isABlock(token)
+            || token.type === "array_block") {
+            ins = 0; out = 1; position = "prefix";
+        } else if (token.type === "group") {
+            ins = 0;
+            out = token.out === undefined || token.out === "void" ? 0 : 1;
+            position = "prefix";
+        } else if (token.childs.length > 0) {
+            // Already grouped node carried into this
+            // sequence: one value, no operands to claim.
+            ins = 0;
+            out = token.out === "void" ? 0 : 1;
+            position = "prefix";
+        } else if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def === undefined) return false;
+            if (def.type !== "function") {
+                ins = 0; out = 1; position = "prefix";
+            } else {
+                // Overloads: the widest signature decides
+                // how much the operator can claim.
+                ins = Math.max(...def.signatures.map(sig => sig.ins.length));
+                out = def.arityOut;
+                position = def.position;
+            }
+        } else {
+            const instr = vocabulary[token.type];
+            if (instr === undefined) return false;
+            const expectedArity = token.expectedArity ?? instr.expectedArity;
+            if (expectedArity === undefined) return false;
+            ins = expectedArity;
+            out = token.expectedArityOut ?? instr.expectedArityOut;
+            // either/error count as a value here: in an
+            // expression they produce one, and as a
+            // statement the simulation only errs toward
+            // keeping the sequence open.
+            if (token.type === "either" || token.type === "error") out = 1;
+            position = token.position ?? instr.position;
+        }
+
+        if (position === "postfix" && ins > 1 && available < ins) {
+            return true;
+        }
+        available += out - ins;
+    }
+    return false;
 }
 
 function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean) {
@@ -4802,6 +4973,20 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                     if (wordDef?.type === "function" && wordDef.isMacro && wordDef.position !== "prefix") {
                         endOfBlock = false;
                     }
+                }
+
+                // A multi-parameter postfix further along
+                // may claim operands from before this cut
+                // (`print 2 1 somma-post`): keep the
+                // sequence open and let parseBlock group
+                // by priority, as it already does for a
+                // one-parameter postfix. Gated on a
+                // multi-parameter postfix being defined,
+                // so other programs segment exactly as
+                // before.
+                if (endOfBlock
+                    && multiPostfixClaimsAcrossCut(sequence, j + 1, vocabulary)) {
+                    endOfBlock = false;
                 }
 
             }

@@ -530,4 +530,193 @@ for (const [cat, b] of byCat) {
 console.log(`  total: ${COMBO.length} cases, ${flagged} flagged ` +
     `for Perekk, ${comboFailures} changed from recorded behaviour`);
 console.log(`  AST identity: ${SHAPES.length - identityFailures}/${SHAPES.length} shapes identical quoted/unquoted`);
-if (failures + comboFailures + identityFailures > 0) Deno.exit(1);
+
+// ---------------------------------------------------------------------
+// Multi-parameter postfix operators (2026-12-26, Perekk).
+//
+// A postfix operator with more than one parameter claims
+// values that precede it (`2 1 somma-post`), which the
+// arity-balance segmentation used to cut away before
+// parseBlock could group by priority: `print 2 1
+// somma-post` segmented as [print 2] + [1 somma-post] and
+// failed with a misleading "got only 0". Perekk recognised
+// the form as a language feature worth having (a DSL can
+// read `10 1 5 clamp`), with priority-coherent semantics:
+// print is priority 10, a postfix at priority 100 binds
+// tighter and claims its operands first. Segmentation now
+// looks ahead, gated on a multi-parameter postfix being
+// defined, simulating the values available from a
+// candidate cut; parseBlock does the grouping as before.
+//
+// Only the produced AST is asserted here, nothing is
+// compiled. The prelude includes lib/core.cazz only (print
+// lives there), to keep these cases lean.
+
+const POSTFIX_PRELUDE = `
+include "lib/core.cazz"
+'somma-post :[postfix priority 100 'a Number 'b Number a + b]
+'codice-post :[postfix priority 100 'a Number 'b Number 'c Number a * 100 + b * 10 + c]
+'diff-post :[postfix priority 50 'a Number 'b Number a - b]
+'diff100-post :[postfix priority 100 'a Number 'b Number a - b]
+'clamp :[postfix priority 100 'v Number 'lo Number 'hi Number either v < lo [lo] [either v > hi [hi] [v]]]
+'somma-m :[postfix priority 100 'a array Word Number 'b array Word Number '[{a} + {b}]]
+'doppio :['n Number n * 2]
+'id :['n Number n]
+'x 10
+'y 3
+'z 4
+'w 1
+`;
+
+type PostfixCase = {
+    name: string;
+    source: string;
+    expect: "ok" | "error";
+    // Substring the grouped AST (or the error) must carry.
+    includes: string;
+    note: string;
+    prelude?: string;
+};
+
+const POSTFIX_CASES: PostfixCase[] = [
+    {
+        name: "postfix-2 as print argument",
+        source: `print 2 1 somma-post`,
+        expect: "ok",
+        includes: "(__prin:__prin (group:2 1 somma-post (word:somma-post 2 1)) 2)",
+        note: "the original failing case: somma-post at priority 100 " +
+            "groups before print (priority 10) captures its result",
+    },
+    {
+        name: "postfix-2 as definition initializer",
+        source: `'r 2 1 somma-post`,
+        expect: "ok",
+        includes: "(lit_word:r (word:somma-post 2 1))",
+        note: "the cut after the initializer's first value is held open",
+    },
+    {
+        name: "postfix-2 right of an infix",
+        source: `id 10 + 2 1 somma-post`,
+        expect: "ok",
+        includes: "(word:id (plus:+ 10 (word:somma-post 2 1)))",
+        note: "priority 100 binds tighter than + at 80",
+    },
+    {
+        name: "postfix-2 left of an infix",
+        source: `id 2 1 somma-post + 10`,
+        expect: "ok",
+        includes: "(word:id (plus:+ (word:somma-post 2 1) 10))",
+        note: "the infix after the postfix applies to its result",
+    },
+    {
+        name: "postfix-3 as print argument",
+        source: `print 1 2 3 codice-post`,
+        expect: "ok",
+        includes: "(word:codice-post 1 2 3)",
+        note: "arity 3 claims two values across candidate cuts",
+    },
+    {
+        name: "postfix-3 bracketed",
+        source: `id [1 2 3 codice-post]`,
+        expect: "ok",
+        includes: "(word:codice-post 1 2 3)",
+        note: "arity 3 failed even between brackets before the lookahead",
+    },
+    {
+        name: "chained postfix-2",
+        source: `id 2 1 somma-post 3 somma-post`,
+        expect: "ok",
+        includes: "(word:id (word:somma-post (word:somma-post 2 1) 3))",
+        note: "the second somma-post claims the first result and the 3; " +
+            "parseBlock rewinds to the grouped result to reach it",
+    },
+    {
+        name: "macro postfix-2 in normal context",
+        source: `print x y somma-m`,
+        expect: "ok",
+        includes: "(plus:+ (block:[x] word:x) (block:[y] word:y))",
+        note: "capture operands x and y, in order, expanded by the macro",
+    },
+    {
+        name: "postfix-2 inside a prefix call argument",
+        source: `id doppio 3 2 somma-post`,
+        expect: "ok",
+        includes: "(word:id (word:doppio (word:somma-post 3 2)))",
+        note: "doppio at priority 10 captures the postfix result, " +
+            "as with a one-parameter postfix",
+    },
+    {
+        name: "low-priority postfix, expression operands",
+        source: `id x + y z + w diff-post`,
+        expect: "ok",
+        includes: "(word:diff-post (plus:+ word:x word:y) (plus:+ word:z word:w))",
+        note: "diff-post at priority 50 lets the + expressions group first",
+    },
+    {
+        name: "low-priority postfix, infix after it",
+        source: `id 10 3 diff-post + 1`,
+        expect: "ok",
+        includes: "(word:id (plus:+ (word:diff-post 10 3) 1))",
+        note: "the operands precede the operator, so a following infix " +
+            "applies to the whole postfix result: (10 3 diff-post) + 1",
+    },
+    {
+        name: "mini DSL: clamp",
+        source: `print 10 1 5 clamp`,
+        expect: "ok",
+        includes: "(word:clamp 10 1 5)",
+        note: "value, low, high before the word: the DSL reading Perekk wanted",
+    },
+    {
+        name: "statement after a postfix statement",
+        source: `print 2 1 somma-post print 3`,
+        expect: "ok",
+        includes: "(__prin:__prin 3 2)",
+        note: "the lookahead holds one cut open, it does not merge statements",
+    },
+    {
+        name: "postfix in the second statement",
+        source: `print 2 print 3 4 somma-post`,
+        expect: "ok",
+        includes: "(word:somma-post 3 4)",
+        note: "the first print keeps its 2; the second claims 3 and 4",
+    },
+    {
+        name: "expected error: insufficient operands",
+        source: `print 1 somma-post`,
+        expect: "error",
+        includes: "expects 2 parameters, but got only 1",
+        note: "true count, not the old slice artefact 'got only 0'",
+    },
+    {
+        name: "expected error: expression operands at high priority",
+        source: `id 2 + 3 10 - 4 diff100-post`,
+        expect: "error",
+        includes: "expects 2 parameters, but got only 1",
+        note: "diff100-post at priority 100 cannot take unbracketed " +
+            "expression operands; clear error suggesting brackets, " +
+            "where the parser used to crash with a TypeError",
+    },
+    {
+        name: "expected error: use before definition",
+        source: `print 2 1 somma-post`,
+        expect: "error",
+        includes: "unknown word 'somma-post'",
+        note: "the gate only recognises definitions already registered " +
+            "at the cut point",
+        prelude: `include "lib/core.cazz"\n`,
+    },
+];
+
+let postfixFailures = 0;
+for (const c of POSTFIX_CASES) {
+    const r = probe((c.prelude ?? POSTFIX_PRELUDE) + c.source + "\n");
+    const pass = r.ok === (c.expect === "ok") && r.ast.includes(c.includes);
+    if (!pass) postfixFailures++;
+    console.log(`${pass ? "  " : "!!"} postfix | ${c.name} | ${c.source} | ${c.note}`);
+    if (!pass || verbose) console.log(`     ast: ${r.ast}`);
+}
+console.log(`  postfix: ${POSTFIX_CASES.length} cases, ` +
+    `${POSTFIX_CASES.length - postfixFailures}/${POSTFIX_CASES.length} as recorded`);
+
+if (failures + comboFailures + identityFailures + postfixFailures > 0) Deno.exit(1);
