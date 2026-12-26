@@ -50,92 +50,10 @@ shadow
 def-twice 'twice2'
 print twice2 21
 
-; --- syntactic context marks and nested splice ---
-; A name declared in one template of a macro and used in
-; templates built inside either branches binds to itself:
-; both sides carry the template mark of the same macro,
-; the either capture in between does not break it.
-'prova :['x Number
-  'result '[ 'handled false ]
-  either x = 1 [
-    result: '[ {result} if handled ! [ print "uno" handled: true ] ]
-  ] [
-    result: '[ {result} if handled ! [ print "altro" handled: true ] ]
-  ]
-  result
-]
-prova 1
-prova 2
-
-; Nested splice: {campi} inside a cond arm body resolves
-; in the enclosing macro, where campi lives, not in the
-; cond expansion that captures the arms. Cond inside cond
-; defers one level per capture, any depth.
-'prova-cond :['x Number
-  'campi '[ ]
-  cond [
-    x = 1 [ campi: '[ {campi} print 1 ] ]
-    true  [ campi: '[ {campi} print 2 ] ]
-  ]
-  '[ {campi} ]
-]
-prova-cond 1
-prova-cond 2
-'prova-cond2 :['x Number
-  'campi '[ ]
-  campi: '[ {campi} print 10 ]
-  cond [
-    x = 1 [ cond [
-      x = 1 [ campi: '[ {campi} print 20 ] ]
-      true  [ campi: '[ {campi} print 30 ] ]
-    ] ]
-    true [ campi: '[ {campi} print 40 ] ]
-  ]
-  '[ {campi} ]
-]
-prova-cond2 1
-
-; Two macros with the same local name do not confuse
-; their splices: each resolves in its own context.
-'alfa :[ 'campi '[ ] campi: '[ {campi} print 100 ]
-  cond [ true [ campi: '[ {campi} print 1 ] ] ] '[ {campi} ] ]
-'beta :[ 'campi '[ ] campi: '[ {campi} print 200 ]
-  cond [ true [ campi: '[ {campi} print 2 ] ] ] '[ {campi} ] ]
-alfa
-beta
-
-; Same nested splice through a case arm.
-'prova-case :['x Number
-  'campi '[ ]
-  case x [
-    1 [ campi: '[ {campi} print 11 ] ]
-    else [ campi: '[ {campi} print 22 ] ]
-  ]
-  '[ {campi} ]
-]
-prova-case 1
-prova-case 9
-; Known limit, declared not hidden: two direct case calls
-; in the same file still fail on the second ("the call
-; 'case' did not return a lit block"); cond nested above
-; is the form that holds. A splice no context defines
-; fails with the arrow on the splice token.
-
-; A macro generating a macro, with a nested splice inside
-; a cond arm and the outer value baked into the generated
-; macro's template; the generated parameter placeholder
-; {e} stays for the generated macro.
-'def-somma :['base Number
-  'campi '[ ]
-  cond [ true [ campi: '[ {campi} print {base} ] ] ]
-  '[ 'somma :['e array Word Number '[ [{e}] + {base} ]]
-     {campi} print somma 5 ]
-]
-def-somma 40
-
-; A quoted word_block written by the caller and spliced
-; into a template: its names resolve at the caller, the
-; template binder does not capture them (tmp is 7 in the
-; body, 100 in the template, 7 again after).
-with-tmp '[print tmp]
-print tmp
+; The syntactic-context-marks and nested-splice super test
+; that used to continue here lives in
+; examples/199_C64_macro_hygiene_context.cazz: together the
+; two parts print 37 lines, more than the 25 rows of the
+; C64 screen the test harness reads, so the first lines
+; scrolled away unseen. Split, each part fits the screen
+; and every line stays checked.

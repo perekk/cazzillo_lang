@@ -457,6 +457,18 @@
     "expectScreen": ["7", "100", "7", "100", "100", "9", "100", "2", "42", "10", "21", "0", "1", "10", "20", "429", "2", "1", "7", "42"]
   },
   {
+    "name": "199-zp-macro-hygiene-context",
+    "source": "examples/199_C64_macro_hygiene_context.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["uno", "altro", "1", "2", "10", "20", "100", "1", "200", "2", "11", "22", "40", "45", "7", "100", "7"]
+  },
+  {
+    "name": "199-classic-stack-macro-hygiene-context",
+    "source": "examples/199_C64_macro_hygiene_context.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["uno", "altro", "1", "2", "10", "20", "100", "1", "200", "2", "11", "22", "40", "45", "7", "100", "7"]
+  },
+  {
     "name": "102-zp-macro-splice-phase3",
     "source": "examples/102_C64_macro_splice_phase3.cazz",
     "zpRegisters": true,
