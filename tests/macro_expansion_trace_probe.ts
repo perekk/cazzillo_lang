@@ -1,6 +1,8 @@
 // --show-macro-expansion regression probe: the named
-// macro's rewrites print step by step, visually separated
-// and pretty-printed as indented Cazzillo source. The
+// macro's rewrites print step by step, each step separated
+// by a horizontal rule and pretty-printed as indented
+// Cazzillo source; simple values stay inline after :=
+// or =, complex templates keep their indented block. The
 // compact default shows call, arguments, author-local
 // assignments, returned template, hygiene renaming and
 // final expansion, with unnamed nested expansions
@@ -68,23 +70,36 @@ const check = (name: string, condition: boolean) => {
 // Compact default.
 const traced = run(CASE2, ["case"]);
 check("two case expansions", traced.split("macro case — espansione").length === 3);
-check("call site step", traced.includes("── chiamata ──"));
-check("arguments step", traced.includes("argomenti come li riceve la macro"));
+check("call site step, section rule",
+    /── chiamata ─{10,}/.test(traced));
+check("arguments step, inline values",
+    traced.includes("argomenti come li riceve la macro")
+    && traced.includes("\n  v = x\n")
+    && traced.includes("\n  arms = 1 [print 10] else [print 20]\n"));
 check("no grouped body in default", !traced.includes("corpo (raggruppato"));
 check("body execution accumulates result",
     traced.includes("result :=") && traced.includes("'case_handled false"));
+check("simple assignments inline",
+    traced.includes("\n  i := 0\n")
+    && traced.includes("\n  label := 1\n")
+    && traced.includes("\n  body := [ print 10 ]\n")
+    && traced.includes("\n  s := \"else\"\n"));
+check("complex template stays a block",
+    traced.includes("\n  result :=\n    'case_handled false\n    if [ case_handled ! ]"));
+check("horizontal rule between assignment steps",
+    traced.split("\n  " + "─".repeat(36) + "\n").length >= 11);
 check("no internal temporaries in default assignments",
     !/__\w+ :=/.test(traced));
 check("returned template step", traced.includes("template ritornato dal corpo"));
 check("hygiene renaming step",
     traced.includes("rinomina hygiene") && traced.includes("case_handled  →"));
 check("final expansion step", traced.includes("espansione finale"));
-check("unnamed nested summarized, not traced",
-    traced.includes("\n  ↳ macro print →")
-    && traced.includes("\n  ↳ macro and →")
+check("unnamed nested summarized inline, not traced",
+    traced.includes("\n  ↳ macro print → __prin 10 2\n")
+    && traced.includes("\n  ↳ macro and → [__h")
     && !traced.includes("macro print — espansione")
     && !traced.includes("macro and — espansione"));
-check("default is compact", traced.split("\n").length < 229);
+check("default is compact", traced.split("\n").length < 160);
 
 // NAME:full brings back grouped body and temporaries;
 // unnamed nested expansions stay summarized.

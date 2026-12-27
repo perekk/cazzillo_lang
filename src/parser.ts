@@ -1627,9 +1627,13 @@ function assignmentTargetKey(token: Token): string | undefined {
 }
 
 // --show-macro-expansion: step-by-step rewrite display for
-// the named macros. Every step is visually separated and
-// the code is pretty-printed as indented Cazzillo source,
-// never a flat token dump. The compact default shows the
+// the named macros. Every step is visually separated by a
+// horizontal rule and the code is pretty-printed as
+// indented Cazzillo source, never a flat token dump. A
+// simple value stays inline after := or = when the whole
+// line fits in 72 characters; a complex or multiline value
+// (an accumulating template, say) keeps its indented block.
+// The compact default shows the
 // call site, the arguments as the macro receives them,
 // each assignment to an author's body local as it executes
 // (result accumulating arm by arm in case/cond; internal
@@ -1774,9 +1778,21 @@ function prettyFlat(tokens: AST, indent: string): string {
 
 function traceStep(depth: number, title: string, body: string) {
     const at = traceIndent(depth);
-    console.log(at + "── " + title + " ──");
+    const head = at + "── " + title + " ";
+    console.log(head + "─".repeat(Math.max(2, 60 - head.length)));
     if (body !== "") console.log(body);
     console.log("");
+}
+
+// One line when the value is simple: pretty-printed on a
+// single line and the whole "name := value" line within
+// 72 characters. Otherwise undefined and the caller keeps
+// the indented block form.
+function traceInline(prefix: string, rendered: string): string | undefined {
+    const value = rendered.trim();
+    if (value === "" || value.includes("\n")) return undefined;
+    const line = prefix + value;
+    return line.length <= 72 ? line : undefined;
 }
 
 function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
@@ -2110,7 +2126,8 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
                 const rendered = child.type === "word_block"
                     ? prettyFlat(child.childs, at + "    ")
                     : prettyToken(child, at + "    ");
-                return at + "  " + name + " =\n"
+                return traceInline(at + "  " + name + " = ", rendered)
+                    ?? at + "  " + name + " =\n"
                     + (rendered.startsWith(at) ? rendered : at + "    " + rendered);
             });
             traceStep(traceFrame.depth, "argomenti come li riceve la macro",
@@ -2234,11 +2251,14 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
                 const rendered = valueTokens.length > 1
                     ? prettyFlat(valueTokens, at + "    ")
                     : at + "    " + assignment.value;
-                return at + "  " + assignment.name + " :=\n" + rendered;
+                return traceInline(at + "  " + assignment.name + " := ", rendered)
+                    ?? at + "  " + assignment.name + " :=\n" + rendered;
             });
+            // A light horizontal rule between steps, so the
+            // eye can scan and count them.
             traceStep(traceFrame.depth,
-                "esecuzione del corpo: assegnamenti alle locali, passo passo",
-                steps.join("\n\n"));
+                "esecuzione del corpo, passo passo",
+                steps.join("\n" + at + "  " + "─".repeat(36) + "\n"));
         }
     }
 
@@ -2418,14 +2438,21 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             const at = traceIndent(traceFrame.depth);
             const lines = prettyFlat(flattenTokens(ast.childs), at + "  ")
                 .split("\n");
-            console.log(at + "↳ macro " + traceDisplayName + " →");
-            console.log(lines.slice(0, 6).join("\n"));
+            const inline = lines.length === 1
+                ? traceInline(at + "↳ macro " + traceDisplayName + " → ", lines[0])
+                : undefined;
+            if (inline !== undefined) {
+                console.log(inline);
+            } else {
+                console.log(at + "↳ macro " + traceDisplayName + " →");
+                console.log(lines.slice(0, 6).join("\n"));
+            }
             if (lines.length > 6) {
                 console.log(at + "  … (" + (lines.length - 6)
                     + " righe in più; nominala: --show-macro-expansion="
                     + traceDisplayName + ")");
             }
-            console.log("");
+            if (inline === undefined) console.log("");
         } else if (traceFrame.shown) {
             const at = traceIndent(traceFrame.depth);
             traceStep(traceFrame.depth,
