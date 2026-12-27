@@ -399,6 +399,12 @@ export type Token = {
     // subtree keeps its boundary as a transparent group,
     // exactly like a structural array Word splice.
     syntaxSplice?: boolean,
+    // One token of a flat array Word splice inside a
+    // !syntax template: it regroups with the surrounding
+    // template (no boundary), but it keeps resolving in
+    // the context it was written in, like a Syntax splice
+    // node, instead of taking the template context.
+    flatSplice?: boolean,
     // A macro call grouped but not expanded (inside a
     // Syntax capture body or a !syntax template) whose
     // expansion value type is not known until the splice

@@ -6,7 +6,7 @@
 // facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
+    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord, givenTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
@@ -2064,11 +2064,19 @@ function assertNoSyntaxMarker(token: Token) {
 // the tree and expands when the expansion regroups.
 // Template tokens carry template provenance and hygiene
 // marks as in a quoted template; captured nodes keep
-// theirs. An array Word splice has no tree to insert and
-// is a clear error in this phase, as is a nested splice
-// captured from an enclosing macro.
+// theirs. An array Word splice inserts flat, with no
+// block around it (Perekk, 2026-12-27): it is a token
+// sequence, so the surrounding template regroups with
+// it and its precedence can capture the spliced tokens,
+// unlike a Syntax splice, which enters as one tree.
+// A programmer who wants a boundary writes the brackets
+// in the template, '[ [{pezzi}] * 2 ]; spliced tokens
+// that do not balance against the template are a clear
+// error at the splice. A nested splice captured from an
+// enclosing macro stays a clear error.
 function buildSyntaxTemplate(
     vocabulary: Vocabulary, sequence: AST, expansionId: number,
+    definitionContext?: Context,
 ): (simEnv: SimEnvironment, castToken: Token) => number {
     return (simEnv, castToken) => {
         const wordBlock = castToken.childs[0];
@@ -2153,6 +2161,18 @@ function buildSyntaxTemplate(
         const templateContext = createNewContext(context);
         const flat: AST = [];
         const bracketStack: string[] = [];
+        // Flat array Word splices in this template, by
+        // range in `flat`, so unbalanced spliced tokens
+        // can be reported at the splice that brought them.
+        const flatSplices: { name: string, loc: Location, start: number, end: number }[] = [];
+        // Captured (source) tokens resolve where they were
+        // written: the caller sequence this expansion
+        // regroups into. Their element metadata may carry
+        // no scope, so the sequence context is the fallback
+        // that keeps a captured name from resolving in the
+        // macro definition context instead.
+        const callerContext = [...sequence].reverse()
+            .find(t => t.context !== undefined)?.context;
         for (const token of wordBlock.childs) {
             const inQuoted = bracketStack.includes("word_block");
             if (token.type === "open_brackets") bracketStack.push("block");
@@ -2211,9 +2231,65 @@ function buildSyntaxTemplate(
             }
             if (type instanceof Array && type[0] === "array"
                 && type[1] instanceof Array && type[1][0] === "word") {
-                throw new MacroCompileError(
-                    `{${name}} holds an array Word: its token boundaries are already lost, capture the code as Syntax to splice its tree`,
-                    token.loc);
+                if (token.type !== "word") {
+                    throw new MacroCompileError(
+                        `{${name}} holds an array Word: splice it as a token sequence, {${name}}, not as a name`,
+                        token.loc);
+                }
+                // Flat splice: each element tokenises on its
+                // own and enters the template sequence with
+                // its own provenance, hygiene marks and
+                // scope, but with no group boundary: the
+                // template regroups across the splice, as
+                // written. The groupId an element may carry
+                // from an earlier splice is that expansion's
+                // boundary, not this one's, and is dropped.
+                const start = flat.length;
+                const synthetic = syntheticWordMetadata(simEnv, token);
+                for (let i = 0; i < values[0]; i++) {
+                    const elemAddr = readNumberFromHeap(simEnv, values[1] + i * 16);
+                    const elemLen = readNumberFromHeap(simEnv, values[1] + i * 16 + 8);
+                    const text = readStringFromHeap(simEnv, elemAddr, elemLen);
+                    const metadata = lookupWordMetadata(simEnv, elemAddr, elemLen) ?? synthetic;
+                    const lines = text.split("\n");
+                    for (const piece of tokenizer(text, metadata.loc.filename, vocabulary, true)) {
+                        let offset = piece.loc.col - 1;
+                        for (let row = 1; row < piece.loc.row; row++) {
+                            offset += lines[row - 1].length + 1;
+                        }
+                        const nameAt = text.substring(offset, offset + piece.sourceTxt.length)
+                            .search(/[A-Za-z0-9_]/);
+                        if (nameAt > 0) offset += nameAt;
+                        const segment = metadata.segments?.find(
+                            seg => offset >= seg.start && offset < seg.end);
+                        const pieceMetadata = {
+                            ...(segment?.metadata ?? metadata),
+                            groupId: undefined,
+                        };
+                        piece.loc = pieceMetadata.loc;
+                        piece.metadata = pieceMetadata;
+                        // Source tokens resolve where they
+                        // were written; tokens authored in
+                        // the macro (an accumulator built in
+                        // its body) resolve where the macro
+                        // is defined, like template tokens.
+                        piece.context = pieceMetadata.origin === "source"
+                            ? pieceMetadata.scope ?? callerContext ?? token.context
+                            : definitionContext ?? token.context;
+                        if (piece.type !== "literal" && !isTypeToken(piece)) {
+                            piece.ins = undefined;
+                            piece.out = undefined;
+                        }
+                        piece.deferredMacro = undefined;
+                        piece.flatSplice = true;
+                        if (piece.type === "asm" && pieceMetadata.asmIns !== undefined) {
+                            piece.asmIns = pieceMetadata.asmIns;
+                        }
+                        flat.push(piece);
+                    }
+                }
+                flatSplices.push({ name, loc: token.loc, start, end: flat.length });
+                continue;
             }
             if (isSyntaxType(type)) {
                 const node = cloneSyntaxToken(syntaxValueToken(simEnv, values[0], token));
@@ -2368,13 +2444,78 @@ function buildSyntaxTemplate(
                 };
             }
         }
-        const ast = groupSequence(castToken.loc.filename, flat,
-            vocabulary, templateContext);
-        S.deferMacroExpansion++;
-        try {
-            groupByExpectedArityOutZero(ast.childs, vocabulary, sequence, true);
-        } finally {
-            S.deferMacroExpansion--;
+        // A flat splice may bring brackets that do not
+        // balance against the template: the template alone
+        // is balanced by construction, so any imbalance
+        // here came in through a splice, and the error
+        // names that splice instead of surfacing as a bare
+        // bracket complaint from the grouping scan.
+        if (flatSplices.length > 0) {
+            const spliceAt = (index: number) =>
+                flatSplices.find(s => index >= s.start && index < s.end);
+            const openStack: { type: string, index: number }[] = [];
+            const unbalanced = (index: number): never => {
+                const splice = spliceAt(index) ?? flatSplices[0];
+                throw new MacroCompileError(
+                    `{${splice.name}} splices unbalanced tokens into the !syntax template: an array Word splice is flat, so its brackets must balance against the template as written`,
+                    splice.loc);
+            };
+            flat.forEach((flatToken, index) => {
+                if (flatToken.type === "open_brackets"
+                    || flatToken.type === "open_ref_brackets"
+                    || flatToken.type === "open_lit_brackets") {
+                    openStack.push({ type: flatToken.type, index });
+                } else if (flatToken.type === "close_brackets") {
+                    const open = openStack.pop();
+                    if (open === undefined) unbalanced(index);
+                }
+            });
+            if (openStack.length > 0) unbalanced(openStack[0].index);
+        }
+        // Grouping a template with a flat splice can fail
+        // because of what was spliced (empty in expression
+        // position, a statement sequence where a value is
+        // expected, tokens that do not regroup against
+        // the template): report it at the splice, with
+        // the grouping diagnostic kept, instead of at a
+        // library definition or a bare grouping complaint.
+        const groupTemplate = () => {
+            const grouped = groupSequence(castToken.loc.filename, flat,
+                vocabulary, templateContext);
+            S.deferMacroExpansion++;
+            try {
+                groupByExpectedArityOutZero(grouped.childs, vocabulary, sequence, true);
+            } finally {
+                S.deferMacroExpansion--;
+            }
+            return grouped;
+        };
+        let ast: Token;
+        if (flatSplices.length === 0) {
+            ast = groupTemplate();
+        } else {
+            const previousDiagnostics = S.hostDiagnostics;
+            S.hostDiagnostics = [];
+            try {
+                ast = groupTemplate();
+                const warnings = S.hostDiagnostics.filter(d => d.warning);
+                S.hostDiagnostics = previousDiagnostics;
+                for (const warning of warnings) {
+                    logError({ filename: warning.filename, row: warning.row, col: warning.col },
+                        warning.message, true);
+                }
+            } catch (e) {
+                S.hostDiagnostics = previousDiagnostics;
+                if (e instanceof CazzilloCompileError) {
+                    const splice = flatSplices[0];
+                    const empty = splice.end === splice.start
+                        ? " (the splice is empty)" : "";
+                    throw new MacroCompileError(
+                        `{${splice.name}} spliced flat into the !syntax template does not regroup there${empty}: ${e.diagnostics.find(d => !d.warning)?.message ?? e.message}`,
+                        splice.loc);
+                }
+                throw e;
+            }
         }
         let node: Token;
         if (ast.childs.length === 0) {
@@ -2469,6 +2610,7 @@ function flattenSyntaxTree(token: Token): AST {
         out: token.type === "literal" || isTypeToken(token) ? token.out : undefined,
         deferredMacro: undefined,
         syntaxSplice: undefined,
+        flatSplice: undefined,
         syntaxElements: undefined,
     };
     if (token.position === "infix" && childs.length >= 2) {
@@ -2996,7 +3138,10 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             }
             : undefined;
         returned = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc, unknownGuard, macroTrace,
-            buildSyntaxTemplate(vocabulary, sequence, expansionId));
+            buildSyntaxTemplate(vocabulary, sequence, expansionId,
+                macroCall.functionSignature?.token.context
+                ?? (macroDef?.type === "function"
+                    ? macroDef.signatures[0]?.token.context : undefined)));
     } catch (e) {
         if (e instanceof MacroCompileError) {
             // The macro rejected its input: report at the
@@ -4582,7 +4727,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
 
             const lastChild = childs.at(-1);
             if (lastChild === undefined) {
-                logError(functionElement.loc, `cannot find childs of '${functionElement.txt}'`);
+                logError(functionElement.loc, `'${functionElement.txt}' expects ${arity} parameter${arity === 1 ? "" : "s"}, but the sequence ends`);
                 exit();
             }
 
@@ -4760,7 +4905,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             if (arityNeeded > 0) {
                 const lastChild = childs.at(-1);
                 if (lastChild === undefined) {
-                    logError(functionElement.loc, `cannot find childs of '${functionElement.txt}'`);
+                    logError(functionElement.loc, `'${functionElement.txt}' expects ${arityNeeded} parameter${arityNeeded === 1 ? "" : "s"}, but the sequence ends`);
                     exit();
                 }
                 const lastParameterArity = getArity(lastChild, vocabulary);
@@ -8145,7 +8290,7 @@ function groupSequence(filename: string, program: AST, vocabulary: Vocabulary, s
             } else {
                 addInstrData(tokenToPush, vocabulary);
             }
-            tokenToPush.context = token.syntaxSplice
+            tokenToPush.context = token.syntaxSplice || token.flatSplice
                 ? token.context ?? currentContext : currentContext;
             ast.push(tokenToPush);
             // Register a derive declaration in the context

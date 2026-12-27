@@ -255,9 +255,11 @@ m x`,
         error: "!syntax expects a literal quoted block template",
     },
     {
+        // Flat array Word splice in a !syntax template
+        // (Perekk, 2026-12-27); output cases live in
+        // macro_array_word_syntax_probe.ts.
         name: "array word splice in !syntax",
-        source: `${HEAD}'m :['t array Word any '[print {t}] !syntax]\nprint m '[1]`,
-        error: "array Word",
+        source: `${HEAD}'m :['t array Word any '[print {t}] !syntax]\nm '[1]`,
     },
     {
         name: "undefined splice in !syntax",
