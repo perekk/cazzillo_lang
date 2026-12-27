@@ -114,7 +114,7 @@ Append an entry to `cases.json`:
 ```json
 {
   "name": "my-case",
-  "source": "examples/NN_something.cazz",
+  "source": "examples/c64/NN_something.cazz",
   "zpRegisters": true,
   "expectScreen": ["first line", "second line"],
   "expectMemory": [{ "addressHex": "0084", "bytes": [3, 0] }]
@@ -171,8 +171,13 @@ meaningful without slowing the suite down.
 
 `tests/golden_corpus.ts` is a characterization snapshot of the
 compiler's observable output, separate from the behavioural
-suite above. It compiles every `examples/*.cazz` program three
-ways (C64 zp registers, C64 classic, VCS) through
+suite above. Examples live by class under `examples/`
+(core, c64, vic20, vcs, amiga, sharp, x86) and the folder is
+the declaration: core examples compile on every executable
+target (C64 zp/classic, VIC-20, linux, freebsd, Amiga,
+AmigaDOS), platform examples only on their own target, Sharp
+examples are covered by check_sharp instead. It compiles
+through
 `compileCazzillo()` in the shared compile pool, runs flag
 variants (no-inline, restricted zp pool, alloc report, zp
 fallback report) on a representative subset, pins exact

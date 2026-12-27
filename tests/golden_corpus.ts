@@ -2,11 +2,16 @@
 // observable output, used to prove that a refactoring changed
 // nothing.
 //
-// Every examples/*.cazz program is compiled eight ways through
+// Examples are split by class under examples/ and the folder
+// is the declaration: core examples compile on every
+// executable target (C64 zp and classic, VIC-20 16k, x86-64
+// linux and freebsd, Amiga bare-metal and AmigaDOS),
+// platform examples only on their own target, Sharp examples
+// not here at all (check_sharp covers them with the LCD).
+// No full examples-by-modes matrix: a C64 scroll is not
+// compiled for AmigaDOS. Compilations go through
 // compileCazzillo() in the shared compile pool
-// (tests/compile_pool.ts): C64 with the zp register backend, C64
-// classic, VCS, VIC-20 on the default 16k RAM layout, the x86-64
-// linux and freebsd variants, Amiga bare-metal and AmigaDOS
+// (tests/compile_pool.ts)
 // (freebsd, amiga and amiga-dos are compile-only here; running
 // them is the native/emulator test). The x86 modes joined in
 // stage 4 of docs/x86-plan.md, the approved semantic change that
@@ -88,18 +93,18 @@ type CompileTask = {
 // access, struct, print, foreach, Long, macro, bitwise, numeric
 // semantics, hot-variable allocation and a sieve benchmark shape.
 const VARIANT_EXAMPLES = [
-    "72_C64_zp_loop.cazz",
-    "80_C64_zp_call.cazz",
-    "85_C64_zp_foreach.cazz",
-    "103_C64_macro_clamp.cazz",
-    "128_C64_numeric_semantics.cazz",
-    "158_C64_zp_call_params.cazz",
-    "160_C64_zp_inline.cazz",
-    "163_C64_bitwise.cazz",
-    "164_C64_zp_array_access.cazz",
-    "170_C64_cbench_sieve.cazz",
-    "176_C64_long.cazz",
-    "177_C64_struct_dense.cazz",
+    "c64/72_C64_zp_loop.cazz",
+    "c64/80_C64_zp_call.cazz",
+    "c64/85_C64_zp_foreach.cazz",
+    "core/103_C64_macro_clamp.cazz",
+    "core/128_C64_numeric_semantics.cazz",
+    "c64/158_C64_zp_call_params.cazz",
+    "c64/160_C64_zp_inline.cazz",
+    "c64/163_C64_bitwise.cazz",
+    "c64/164_C64_zp_array_access.cazz",
+    "c64/170_C64_cbench_sieve.cazz",
+    "c64/176_C64_long.cazz",
+    "c64/177_C64_struct_dense.cazz",
 ];
 
 // Simulator runs: the generic (non-C64/VCS/FreeBSD) examples that
@@ -109,44 +114,44 @@ const VARIANT_EXAMPLES = [
 // generous timeout in the simulator; a golden entry that times
 // out intermittently would be worse than no entry.
 const SIM_EXAMPLES = [
-    "01_sum.cazz",
-    "02_vars.cazz",
-    "03_compare.cazz",
-    "04_if.cazz",
-    "05_string.cazz",
-    "06_while.cazz",
-    "07_context.cazz",
-    "10_heap.cazz",
-    "12_muldiv.cazz",
-    "14_string_join.cazz",
-    "17_loop.cazz",
-    "18_func.cazz",
-    "19_func2.cazz",
-    "20_func3.cazz",
-    "21_func4.cazz",
-    "25_struct.cazz",
-    "26_struct_accessor.cazz",
-    "27_struct_in_struct.cazz",
-    "28_array.cazz",
-    "29_array_literal.cazz",
-    "31_stack.cazz",
-    "32_triangle.cazz",
-    "34_unused_code.cazz",
-    "36_macro_with_params.cazz",
-    "37_better_loop_maybe.cazz",
-    "38_logical_operators.cazz",
-    "39_at_for_string.cazz",
-    "40_addr.cazz",
-    "46_hex.cazz",
-    "47_big_array.cazz",
-    "50_macro_mul_as_sum.cazz",
-    "51_static_context.cazz",
-    "54_macro_and_fun_polymorph.cazz",
-    "60_postfix_function.cazz",
-    "98_the_problem.cazz",
-    "99_test_group_by_arity.cazz",
-    "editor.cazz",
-    "native_replacement.cazz",
+    "core/01_sum.cazz",
+    "core/02_vars.cazz",
+    "core/03_compare.cazz",
+    "core/04_if.cazz",
+    "core/05_string.cazz",
+    "core/06_while.cazz",
+    "core/07_context.cazz",
+    "core/10_heap.cazz",
+    "core/12_muldiv.cazz",
+    "core/14_string_join.cazz",
+    "core/17_loop.cazz",
+    "core/18_func.cazz",
+    "core/19_func2.cazz",
+    "core/20_func3.cazz",
+    "core/21_func4.cazz",
+    "core/25_struct.cazz",
+    "core/26_struct_accessor.cazz",
+    "core/27_struct_in_struct.cazz",
+    "core/28_array.cazz",
+    "core/29_array_literal.cazz",
+    "core/31_stack.cazz",
+    "core/32_triangle.cazz",
+    "core/34_unused_code.cazz",
+    "core/36_macro_with_params.cazz",
+    "core/37_better_loop_maybe.cazz",
+    "core/38_logical_operators.cazz",
+    "core/39_at_for_string.cazz",
+    "core/40_addr.cazz",
+    "c64/46_hex.cazz",
+    "core/47_big_array.cazz",
+    "core/50_macro_mul_as_sum.cazz",
+    "core/51_static_context.cazz",
+    "core/54_macro_and_fun_polymorph.cazz",
+    "core/60_postfix_function.cazz",
+    "core/98_the_problem.cazz",
+    "core/99_test_group_by_arity.cazz",
+    "x86/editor.cazz",
+    "core/native_replacement.cazz",
 ];
 
 // Inline probes with exact expected diagnostics. The sources are
@@ -323,10 +328,25 @@ async function mapPool<T, R>(items: T[], jobs: number, fn: (item: T) => Promise<
     return results;
 }
 
+const EXAMPLE_CLASSES = ["core", "c64", "vic20", "vcs", "amiga", "sharp", "x86"];
+const CLASS_MODES: Record<string, string[]> = {
+    core: ["c64-zp", "c64-classic", "vic20-16k", "linux", "freebsd", "amiga", "amiga-dos"],
+    c64: ["c64-zp", "c64-classic"],
+    vic20: ["vic20-16k"],
+    vcs: ["vcs"],
+    amiga: ["amiga", "amiga-dos"],
+    sharp: [],
+    x86: ["linux", "freebsd"],
+};
+
 async function buildCorpus(jobs: number, only?: string): Promise<{ entries: Entry[]; slowestCompile: string }> {
     const exampleNames: string[] = [];
-    for await (const entry of Deno.readDir(`${repoRoot}/examples`)) {
-        if (entry.isFile && entry.name.endsWith(".cazz")) exampleNames.push(entry.name);
+    for (const cls of EXAMPLE_CLASSES) {
+        for await (const entry of Deno.readDir(`${repoRoot}/examples/${cls}`)) {
+            if (entry.isFile && entry.name.endsWith(".cazz")) {
+                exampleNames.push(`${cls}/${entry.name}`);
+            }
+        }
     }
     exampleNames.sort();
 
@@ -347,7 +367,9 @@ async function buildCorpus(jobs: number, only?: string): Promise<{ entries: Entr
         { mode: "amiga-dos", options: { target: "amiga", amigaDos: true } },
     ];
     for (const name of exampleNames) {
-        for (const { mode, options } of modes) {
+        const cls = name.split("/")[0];
+        for (const { mode, options } of modes.filter(
+            (m) => CLASS_MODES[cls].includes(m.mode))) {
             tasks.push({
                 id: `example:${name}:${mode}`,
                 kind: "example",
@@ -376,7 +398,7 @@ async function buildCorpus(jobs: number, only?: string): Promise<{ entries: Entr
     for (const name of VARIANT_EXAMPLES) {
         const source = sources.get(name);
         if (source === undefined) {
-            throw new Error(`variant example ${name} not found in examples/`);
+            throw new Error(`variant example ${name} not found under examples/`);
         }
         for (const variant of variants) {
             tasks.push({
