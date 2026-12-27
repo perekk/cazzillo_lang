@@ -157,11 +157,15 @@ by their type:
 log
 ```
 
-A parameter can also capture code: `'x Word Number` captures one
-expression of type Number, `'arr array Word any` a quoted block of
-expressions of any type (`any` is only this capture wildcard, not a
-runtime type). Word and array Word parameters are only for macros:
-a macro returns a quoted block (`'[ ... ]`), spliced at the call site.
+A parameter can also capture code: `'x Word Number` captures exactly
+one word of type Number — or a literal obtained by compile-time
+folding, so a constant expression that folds to one literal counts as
+that word, as `[10]` is `10` — while an expression with runtime parts
+is captured by `'x array Word Number` or `Syntax Number`, and
+`'arr array Word any` captures a quoted block of expressions of any
+type (`any` is only this capture wildcard, not a runtime type). Word
+and array Word parameters are only for macros: a macro returns a
+quoted block (`'[ ... ]`), spliced at the call site.
 
 A word can even be declared postfix:
 

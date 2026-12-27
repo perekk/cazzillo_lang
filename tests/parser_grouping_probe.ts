@@ -946,7 +946,9 @@ console.log(`  prefix: ${PREFIX_CASES.length} cases, ` +
     `${PREFIX_CASES.length - prefixFailures}/${PREFIX_CASES.length} as recorded`);
 
 // ---------------------------------------------------------------------
-// Signature error message (2026-12-27, Quirino).
+// Signature error message (2026-12-27, Quirino) and
+// Word T / folded literal semantics (2026-12-27,
+// Perekk: accept and declare).
 //
 // Word T is exactly one word by design, so an expression
 // given to it is refused -- correctly. The defect was the
@@ -956,10 +958,23 @@ console.log(`  prefix: ${PREFIX_CASES.length} cases, ` +
 // now names it; a quoted block, never grouped or typed,
 // stays any honestly. Diagnostic only: matching is
 // unchanged, the same calls are accepted and refused.
+//
+// The one apparent exception is declared semantics, not
+// an accident: a constant expression folds to a single
+// literal while its slice groups (optimize() runs as
+// each node is grouped, before the enclosing call's
+// signature matching), so shout "a" . "b" reaches the
+// Word String parameter as the one literal "ab", exactly
+// as [10] is 10. Word T therefore captures one word or a
+// literal obtained by compile-time folding; an expression
+// with runtime parts is array Word T or Syntax T, and the
+// signature error says so naming the produced type.
 
 const SIGNATURE_PRELUDE = PREFIX_PRELUDE + `
 'twice :['e Word Number '[ {e} + {e} ]]
 'check :['e Word Bool '[either {e} [1] [0]]]
+'shout :['s Word String '[print {s} . {s}]]
+'s "x"
 `;
 
 const SIGNATURE_CASES: PostfixCase[] = [
@@ -984,6 +999,45 @@ const SIGNATURE_CASES: PostfixCase[] = [
         includes: "twice(Array of Word of any type)",
         note: "quoted elements were never grouped or typed: " +
             "any is honest here",
+    },
+    {
+        name: "Word String given a folded literal",
+        source: `shout "a" . "b"`,
+        expect: "ok",
+        includes: `"abab"`,
+        note: "declared: \"a\" . \"b\" folds to the one " +
+            "literal \"ab\" before signature matching",
+    },
+    {
+        name: "Word String given a runtime expression",
+        source: `shout s . "b"`,
+        expect: "error",
+        includes: "shout(Array of Word of type string)",
+        note: "a variable part does not fold: array Word " +
+            "String or Syntax String is the capture",
+    },
+    {
+        name: "Word Number given a folded literal",
+        source: `'r twice 1 + 2`,
+        expect: "ok",
+        includes: "(lit_word:r 6)",
+        note: "declared: 1 + 2 folds to 3, one word, " +
+            "as [10] is 10",
+    },
+    {
+        name: "Word Bool given a folded literal",
+        source: `'r check 1 < 2`,
+        expect: "ok",
+        includes: "(group:true true)",
+        note: "declared: the comparison folds to true " +
+            "before matching",
+    },
+    {
+        name: "Word Number given a single word",
+        source: `'r twice x`,
+        expect: "ok",
+        includes: "(plus:+ word:x word:x)",
+        note: "the plain one-word capture is unchanged",
     },
 ];
 
