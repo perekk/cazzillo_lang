@@ -44,6 +44,13 @@ prova 2
 'triplo :['n Number either n <= 1 ['[1]] ['[{n} * 3]]]
 prin fattm 5 prin " " prin fattm 1 prin " " prin fattm 8 prin " " prin doppio 5 prin " " print triplo 5
 
+; Cond returning the quoted templates directly from its
+; arms, no result assignment, and cond in value position
+; in a plain function: both need the final true else.
+'cond-doppio :['n Number cond [ n <= 1 ['[1]] true ['[{n} * 2]] ]]
+'cond-valore :['x Number cond [ x <= 1 [1] true [x * 2] ]]
+prin cond-doppio 5 prin " " prin cond-doppio 1 prin " " prin cond-valore 5 prin " " print cond-valore 1
+
 ; Nested splice: {campi} inside a cond arm body resolves
 ; in the enclosing macro, where campi lives, not in the
 ; cond expansion that captures the arms. Cond inside cond

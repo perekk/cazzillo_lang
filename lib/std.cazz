@@ -182,31 +182,75 @@ struct Stack [
 ;   ]
 ; The general form case is sugar for: any Bool condition,
 ; mixed comparisons, ranges, no value union and no label
-; token limit. Expands to the same if chain with a handled
-; flag. The condition is the token run before each body
-; block, so keep it unbracketed: a bracketed subexpression
-; would be read as the body. A splice inside an arm body
-; resolves in the enclosing macro context, as with case.
-; Two ifs, not either, in the definition below.
+; token limit. It expands to a chain of either built in
+; one expansion, last arm innermost, so it works in value
+; position too: a macro whose body is a cond
+; returning quoted templates from its arms, or a
+; function returning the arm value, needs the final true
+; else (without it the empty else is void and the arm
+; types must agree with it). In statement position a cond
+; with no matching arm and no true else does nothing.
+; Later conditions are not evaluated once an arm wins,
+; and the arm body stays the last token of its either
+; branch, so a tail self call in an arm is in tail
+; position (tail recursion guarantee). The condition is
+; the token run before each body block, so keep it
+; unbracketed: a bracketed subexpression would be read
+; as the body. A splice inside an arm body resolves in
+; the enclosing macro context, as with case.
 'cond :['arms array Word any
-  'result '[ 'cond_handled false ]
+  ; Scan the arms backwards, building the either chain
+  ; from the last arm inwards, in this one expansion:
+  ; every condition and body token is captured once and
+  ; spliced once, so names in them keep resolving in the
+  ; caller context (a recursive cond call on the
+  ; remaining arms would lose it, and storing the pairs
+  ; in an array Word would flatten their blocks). Going
+  ; backwards a block is an arm body, the tokens before
+  ; it up to the previous body are its condition. A final
+  ; true arm is the else: its body alone is the innermost
+  ; expansion, no either around it, so its type is the
+  ; cond type instead of clashing with the empty else.
+  'result '[ [ ] ]
   'condizione '[ ]
-  'i 0
-  while i < arms # [
+  'corpo '[ ]
+  'fatto false
+  'primo true
+  'chiudi :[
+    'ultimo-true false
+    if primo and [condizione # = 1] [
+      'cs condizione at 0
+      if cs !str = "true" [ ultimo-true: true ]
+    ]
+    if ultimo-true [
+      result: '[ {corpo} ]
+    ]
+    if [ultimo-true] ! [
+      result: '[ either [{condizione}] {corpo} [{result}] ]
+    ]
+    primo: false
+    condizione: '[ ]
+  ]
+  'i arms #
+  while i > 0 [
+    i: i - 1
     'tok arms at i
     's tok !str
     if [asc 's'] = 91 [
-      ; cond_handled is set before the arm body, not
-      ; after: the body stays the last token of the
-      ; branch, so a tail self call in an arm is in
-      ; tail position (tail recursion guarantee).
-      result: '[ {result} if [cond_handled !] and [{condizione}] [ cond_handled: true {tok} ] ]
-      condizione: '[ ]
+      if fatto [
+        ; Previous arm body reached: the pair collected
+        ; so far is complete, wrap it around the chain.
+        chiudi
+      ]
+      corpo: '[ {tok} ]
+      fatto: true
     ]
     if [[asc 's'] = 91] ! [
-      condizione: '[ {condizione} {tok} ]
+      condizione: '[ {tok} {condizione} ]
     ]
-    inc i
+  ]
+  if fatto [
+    chiudi
   ]
   result
 ]
