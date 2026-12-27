@@ -5938,7 +5938,7 @@ function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueTy
 function typeTextToValueType(text: string, context?: Context): ValueType | undefined {
     const scalar: Record<string, ValueType> = {
         Byte: "byte", SByte: "sbyte", Number: "number", SNumber: "snumber",
-        Long: "long", SLong: "slong", "2Long": "2long", S2Long: "s2long", Real: "real",
+        Long: "long", SLong: "slong", "2Long": "2long", S2Long: "s2long",
         Bool: "bool", String: "string", Addr: "addr", any: "any" as ValueType,
     };
     const parts = text.split(" ");
@@ -8148,7 +8148,7 @@ function prepareAsmClauses(astProgram: Token) {
     // token is removed from the sequence and recorded on
     // the asm token; clones and macro splices carry it.
     const asmOutTypes: Record<string, ValueType> = {
-        Byte: "byte", Number: "number", Long: "long", SByte: "sbyte", SNumber: "snumber", SLong: "slong", "2Long": "2long", S2Long: "s2long", Real: "real", Bool: "bool", String: "string", Addr: "addr",
+        Byte: "byte", Number: "number", Long: "long", SByte: "sbyte", SNumber: "snumber", SLong: "slong", "2Long": "2long", S2Long: "s2long", Bool: "bool", String: "string", Addr: "addr",
     };
     const consumeAsmOutTypes = (token: Token) => {
         const isCodeStart = (t: Token | undefined) => t !== undefined
@@ -9040,9 +9040,19 @@ export function checkForUnusedCode(ast: Token) {
         if (token.type === "word" || token.type === "set_word"
             || (token.type === "literal" && token.out?.[0] === "word")) {
             const def = getWordDefinition(token.context, token.txt);
-            if (def) {
+            if (def && !simReferencedDefs.has(def)) {
                 simReferencedDefs.add(def);
                 if (def.type !== "function") def.reference.push(token);
+                // A sim body is a pure Cazzillo reference
+                // implementation and may call library
+                // helpers: their callees are sim-referenced
+                // too, transitively, or the simulator loses
+                // the chain when the definitions are removed.
+                if (def.type === "function") {
+                    for (const sig of def.signatures) {
+                        if (sig.token) scanSimReferences(sig.token);
+                    }
+                }
             }
         }
         for (const child of token.childs) scanSimReferences(child);
@@ -9199,7 +9209,7 @@ export function checkForUnusedCode(ast: Token) {
             }
         }
     }
-    const removeUnusedWord = (token: Token) => {
+    const removeUnusedWord = (token: Token, inNaked = false) => {
         if (token.type === "record" || token.type === "word_block"
             || token.type === "syntax_block" || token.simBody
             || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
@@ -9207,7 +9217,8 @@ export function checkForUnusedCode(ast: Token) {
         // depth first
         for (let i = token.childs.length - 1; i >= 0; i--) {
             const child = token.childs[i];
-            ret += removeUnusedWord(child);
+            ret += removeUnusedWord(child,
+                inNaked || nakedDefinitionOf(child) !== undefined);
             if (child.type === "lit_word") {
                 if (child.childs.length === 1 && child.childs[0].grabFromStack) continue;
                 // Naked definitions stay: nakedBodiesAsm
@@ -9227,7 +9238,12 @@ export function checkForUnusedCode(ast: Token) {
                 }
                 if (def.reference.length === 0) {
                     if (isTypeToken(child.childs[0])) {
-                        logError(child.loc, `unused parameter '${child.txt}'`, true);
+                        // Naked parameters are signature
+                        // only: the asm reads the stack, the
+                        // sim body may or may not name them.
+                        if (!inNaked) {
+                            logError(child.loc, `unused parameter '${child.txt}'`, true);
+                        }
                     } else {
                         token.childs.splice(i, 1);
                         ret++;

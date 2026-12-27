@@ -22,8 +22,8 @@ export type CompilerLogLevel = "quiet" | "normal" | "verbose";
 export type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "syntax_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" | "foreach_field" |
-    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_syntax" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "cast_derived" | "cast_real" | "real-add" | "real-sub" | "real-mul" | "real-div" | "real-pow" | "real-neg" | "real-abs" | "real-sgn" | "real-int" | "real-lt" | "real-eq" | "real-str" | "real-sqr" | "real-sin" | "real-cos" | "real-tan" | "real-asin" | "real-acos" | "real-atan" | "real-ln" | "real-log" | "real-exp" | "real-deg" | "real-dms" | "number" | "string" | "word_type" | "syntax_type" |
-    "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "derive" | "arrow" | "set_arrow" | "new" | "record" |
+    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_syntax" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "cast_derived" | "number" | "string" | "word_type" | "syntax_type" |
+    "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "derive" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
     "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
@@ -3076,8 +3076,7 @@ export function getLastTokenBlock(ast: Token): Token {
 export function checkRealSubset(ast: Token, target: Target): void {
     if (target === "sharp" || target === "sim") return;
     const walk = (token: Token): void => {
-        if (token.type === "cast_real" || token.type.startsWith("real-")
-            || token.type === "real" || token.out === "real") {
+        if (token.out === "real") {
             logError(token.loc,
                 `Real is implemented on the Sharp PC-1500 and in the simulator only; target '${target}' refuses it`);
             exit();

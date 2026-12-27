@@ -101,6 +101,10 @@ const SUPPORTED_SCALARS = new Set([
 // Number/addr are one word (SByte sign-extended in its
 // word), Long/SLong two, 2Long/S2Long four.
 function scalarBytes(type: ValueType | undefined): number {
+    // A derived type has its base scalar's representation.
+    if (Array.isArray(type) && type[0] === "derived") {
+        return scalarBytes(type[2]);
+    }
     if (type === "long" || type === "slong") return 4;
     if (type === "2long" || type === "s2long" || type === "real") return 8;
     return 2;
@@ -998,60 +1002,6 @@ function compileNode(token: Token): Assembly {
                 lines.push(`${done}:`);
                 return lines;
             }
-        }
-        case "cast_real": {
-            const child = token.childs[0];
-            const from = getReturnTypeOfAWord(child);
-            if (from === "string") {
-                // Compile-time literal: eight BCD bytes
-                // as four words, most significant first.
-                const bytes = realToBytes(parseReal(child.txt));
-                const lines: Assembly = [];
-                for (let i = 0; i < 4; i++) {
-                    lines.push(...pushImm(
-                        bytes[2 * i] * 256 + bytes[2 * i + 1]));
-                }
-                return lines;
-            }
-            return [...compileNode(child),
-                ...convertValue(from, "real")];
-        }
-        case "real-add": case "real-sub": case "real-mul":
-        case "real-div": case "real-pow": {
-            const op = { "real-add": 0, "real-sub": 1,
-                "real-mul": 2, "real-div": 3,
-                "real-pow": 4 }[token.type as string];
-            return [...compileNode(token.childs[0]),
-                ...compileNode(token.childs[1]),
-                ...runtimeCall("REAL_BIN"), `DB ${op}`];
-        }
-        case "real-neg": case "real-abs": case "real-sgn":
-        case "real-int": case "real-str": case "real-sqr":
-        case "real-sin": case "real-cos": case "real-tan":
-        case "real-asin": case "real-acos": case "real-atan":
-        case "real-ln": case "real-log": case "real-exp":
-        case "real-deg": case "real-dms": {
-            const op = { "real-sqr": 0, "real-sin": 1,
-                "real-cos": 2, "real-tan": 3, "real-asin": 4,
-                "real-acos": 5, "real-atan": 6, "real-ln": 7,
-                "real-log": 8, "real-exp": 9, "real-deg": 10,
-                "real-dms": 11 }[token.type as string];
-            if (op !== undefined) {
-                return [...compileNode(token.childs[0]),
-                    ...runtimeCall("REAL_UN"), `DB ${op}`];
-            }
-            const name = { "real-neg": "REAL_NEG",
-                "real-abs": "REAL_ABS", "real-sgn": "REAL_SGN",
-                "real-int": "REAL_INT",
-                "real-str": "REAL_STR" }[token.type as string]!;
-            return [...compileNode(token.childs[0]),
-                ...runtimeCall(name)];
-        }
-        case "real-lt": case "real-eq": {
-            return [...compileNode(token.childs[0]),
-                ...compileNode(token.childs[1]),
-                ...runtimeCall("REAL_CMP"),
-                `DB ${token.type === "real-lt" ? 1 : 4}`];
         }
         case "cast_byte": {
             const from = getReturnTypeOfAWord(token.childs[0]);
@@ -3812,6 +3762,16 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     const functions: Assembly = [];
     for (const signature of reachable) {
         functions.push(...compileFunction(signature));
+    }
+    // Library naked asm may call generic runtime
+    // routines by their RT_ label (RT_ALLOC, RT_TRAP):
+    // scan the emitted body and functions so those
+    // routines are pulled in. Unknown RT_ names (user
+    // labels, scratch cells) are ignored by the closure.
+    for (const line of [...body, ...functions]) {
+        for (const m of line.matchAll(/\bRT_([A-Z][A-Z0-9_]*)\b/g)) {
+            usedRuntime.add(m[1]);
+        }
     }
     // Runtime after functions: usedRuntime is complete now.
     const runtime = runtimeAsm();

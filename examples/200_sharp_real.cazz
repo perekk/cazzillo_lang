@@ -2,10 +2,11 @@
 ; through the ROM BCD routines, the calculator the
 ; machine was born as. Hypotenuse and trigonometry in
 ; degrees; the same text prints in the simulator,
-; where Real is the software definition in src/real.ts.
+; where Real is the pure Cazzillo definition in
+; lib/sharp-real.cazz (derive Real 2Long).
 ; Compact this fits the base machine's 1792 bytes
 ; (tests/check_sharp.ts measures it).
-include "lib/real.cazz"
+include "lib/sharp-real.cazz"
 
 'a "3" !r
 'b "4" !r

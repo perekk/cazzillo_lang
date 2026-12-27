@@ -27,7 +27,7 @@ import { disassemble } from "../src/lh5801disasm.ts";
 const root = new URL("..", import.meta.url).pathname;
 const read = (path: string) => Deno.readTextFileSync(root + path);
 const files: Record<string, string> = {};
-for (const name of ["core", "std", "runtime", "sharp", "decimal", "real"]) {
+for (const name of ["core", "std", "runtime", "sharp", "decimal", "sharp-real"]) {
     files[`/lib/${name}.cazz`] = read(`lib/${name}.cazz`);
 }
 
@@ -470,21 +470,21 @@ prin a prin " " prin 10 !d / 3 !d
     // String equality past the ROM one-byte length:
     // compact compares in chunks, no language limit.
     const longA = "a".repeat(300);
-    await runCheck(`real${tag}`, `include "lib/real.cazz"
+    await runCheck(`real${tag}`, `include "lib/sharp-real.cazz"
 'a "3" !r
 'b "4" !r
 'c sqr [a * a + b * b]
 prin c prin " " prin sin "30" !r prin " "
 prin "2" !r / "3" !r prin " " prin atan "1" !r
 `, 10000, undefined, compact);
-    await runCheck(`real ops${tag}`, `include "lib/real.cazz"
+    await runCheck(`real ops${tag}`, `include "lib/sharp-real.cazz"
 prin "9.999999999" !r + "1" !r prin " "
 prin neg "1.5" !r prin " " prin abs [neg "2.5" !r]
 `, 10000, undefined, compact);
-    await runCheck(`real ops2${tag}`, `include "lib/real.cazz"
+    await runCheck(`real ops2${tag}`, `include "lib/sharp-real.cazz"
 prin real-to-int "42.9" !r prin " " prin sgn [neg "7" !r] prin " "
 'x "1.5" !r
-prin either x < "2" !r [1] [0] prin " "
+prin either [x < "2" !r] [1] [0] prin " "
 prin deg "12.3456" !r
 `, 10000, undefined, compact);
     await runCheck(`streq long${tag}`, `include "lib/std.cazz"
@@ -532,7 +532,7 @@ prin down 500
     for (const [name, src, want] of [
         ["heap guard", heapSrc, "ERR HEAP"],
         ["stack guard", stackSrc, "ERR STACK"],
-        ["real div0", `include "lib/real.cazz"\nprin "1" !r / "0" !r\n`, "ERR REAL 38"],
+        ["real div0", `include "lib/sharp-real.cazz"\nprin "1" !r / "0" !r\n`, "ERR REAL 38"],
     ] as const) {
         const built = await compileSharp(src, 1792, compact)
             .catch(() => null);

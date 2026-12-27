@@ -1,0 +1,1751 @@
+; Real: the Sharp PC-1500 calculator float, as a
+; library type. derive Real 2Long: eight BCD bytes
+; (exponent, sign, ten mantissa digits, guard), about
+; +-1E-99..9.999999999E99, rounded to ten digits after
+; every operation, underflow to zero, errors ERR REAL
+; 37 overflow / 38 division by zero / 39 domain.
+; On the Sharp the operations are naked asm over the
+; ROM BCD routines; the sim bodies are pure Cazzillo
+; BCD arithmetic, exact to the ten-digit contract.
+; Scientific functions in the sim are computed with
+; seventeen guard digits and rounded once at the end:
+; sqr/pow/ln/log/exp/deg/dms are exact to the last
+; digit; trigonometry may differ in the last digit
+; from the ROM, which is the declared tolerance.
+; Real is not Decimal: Decimal is exact, Real rounds
+; like the calculator it comes from.
+; Mixed operands: SNumber only, as before.
+
+include "lib/std.cazz"
+
+derive Real 2Long
+
+struct RealParts [
+    'neg Bool
+    'digits S2Long
+    'exp SNumber
+]
+
+'real-same-sign :[ 'a RealParts 'b RealParts
+    either a -> neg [
+        either b -> neg [ true ] [ false ]
+    ] [
+        either b -> neg [ false ] [ true ]
+    ]
+]
+
+'real-zero-parts :[
+    'p new RealParts []
+    p
+]
+
+'real-pow10 :[ 'n SNumber
+    'r 1 !s2l
+    loop i [n !n] [ r: r * 10 !s2l ]
+    r
+]
+
+'real-normalize :[ 'neg Bool 'digits S2Long 'exp10 SNumber
+    either digits = 0 !s2l [
+        real-zero-parts
+    ] [
+        while digits >= 10000000000 !s2l [
+            'rest digits % 10 !s2l
+            digits: digits / 10 !s2l
+            if rest >= 5 !s2l [ inc digits ]
+            inc exp10
+        ]
+        while digits < 1000000000 !s2l [
+            digits: digits * 10 !s2l
+            dec exp10
+        ]
+        'e exp10 + 9
+        if e > 99 [ error "ERR REAL 37" ]
+        either e < -99 [
+            real-zero-parts
+        ] [
+            'p new RealParts []
+            p -> neg: neg
+            p -> digits: digits
+            p -> exp: e
+            p
+        ]
+    ]
+]
+
+'real-decode :[ 'a Real
+    'raw a !2Long
+    'p new RealParts []
+    'eb [raw shr 56 band 255 !2l] !sl
+    p -> exp: [either eb >= 128 [ eb - 256 ] [ eb ]] !sn
+    p -> neg: [raw shr 48 band 255 !2l] = 128 !2l
+    'weight 100000000 !s2l
+    'digits 0 !s2l
+    loop i 5 [
+        'shift either i = 0 [ 40 ] [ either i = 1 [ 32 ] [ either i = 2 [ 24 ] [ either i = 3 [ 16 ] [ 8 ] ] ] ]
+        'byte [raw shr shift band 255 !2l] !sl
+        'v [byte shr 4] * 10 + [byte band 15]
+        digits: digits + v !s2l * weight
+        weight: weight / 100 !s2l
+    ]
+    p -> digits: digits
+    if p -> digits = 0 !s2l [
+        p -> neg: false
+        p -> exp: 0
+    ]
+    p
+]
+
+'real-encode :[ 'p RealParts
+    either p -> digits = 0 !s2l [
+        0 !2l !Real
+    ] [
+        'raw [[p -> exp band 255] !2l shl 56]
+        if p -> neg [ raw: raw bor [128 !2l shl 48] ]
+        'digits p -> digits
+        'weight 100000000 !s2l
+        loop i 5 [
+            'v digits / weight % 100 !s2l !sl
+            'bcd [[v / 10] shl 4] bor [v % 10]
+            'shift either i = 0 [ 40 ] [ either i = 1 [ 32 ] [ either i = 2 [ 24 ] [ either i = 3 [ 16 ] [ 8 ] ] ] ]
+            raw: raw bor [bcd !2l shl shift]
+            weight: weight / 100 !s2l
+        ]
+        raw !Real
+    ]
+]
+
+'real-add-parts :[ 'a RealParts 'b RealParts
+    either a -> digits = 0 !s2l [ b ] [
+    either b -> digits = 0 !s2l [ a ] [
+    either a -> exp < b -> exp [
+        real-add-parts b a
+    ] [
+        'diff a -> exp - b -> exp
+        either diff > 11 [ a ] [
+            'sa a -> digits * 10 !s2l
+            'sb either diff = 0 [
+                b -> digits * 10 !s2l
+            ] [
+                b -> digits / real-pow10 [diff - 1]
+            ]
+            'sum either [real-same-sign a b] [
+                sa + sb
+            ] [
+                sa - sb
+            ]
+            either sum = 0 !s2l [
+                real-zero-parts
+            ] [
+                real-normalize
+                    [either sum < 0 !s2l [ [a -> neg] ! ] [ a -> neg ]]
+                    [either sum < 0 !s2l [ 0 !s2l - sum ] [ sum ]]
+                    [a -> exp - 10]
+            ]
+        ]
+    ]]]
+]
+
+'real-neg-parts :[ 'a RealParts
+    'p new RealParts []
+    p -> neg: [[a -> digits = 0 !s2l] !] and [a -> neg] !
+    p -> digits: a -> digits
+    p -> exp: a -> exp
+    p
+]
+
+'real-mul-parts :[ 'a RealParts 'b RealParts
+    either [a -> digits = 0 !s2l] or [b -> digits = 0 !s2l] [
+        real-zero-parts
+    ] [
+        'ah a -> digits / 100000 !s2l
+        'al a -> digits % 100000 !s2l
+        'bh b -> digits / 100000 !s2l
+        'bl b -> digits % 100000 !s2l
+        'mid ah * bl + al * bh
+        'low al * bl
+        'p ah * bh * 10 !s2l + mid / 10000 !s2l
+        'rest [mid % 10000 !s2l] * 100000 !s2l + low
+        if rest >= 500000000 !s2l [ inc p ]
+        real-normalize [[real-same-sign a b] !] p
+            [a -> exp + b -> exp - 9]
+    ]
+]
+
+'real-div-parts :[ 'a RealParts 'b RealParts
+    if b -> digits = 0 !s2l [ error "ERR REAL 38" ]
+    either a -> digits = 0 !s2l [
+        real-zero-parts
+    ] [
+        'rem a -> digits
+        'q 0 !s2l
+        loop i 12 [
+            'digit rem / b -> digits
+            q: q * 10 !s2l + digit
+            rem: [rem % b -> digits] * 10 !s2l
+        ]
+        real-normalize [[real-same-sign a b] !] q
+            [a -> exp - b -> exp - 11]
+    ]
+]
+
+'real-cmp-parts :[ 'a RealParts 'b RealParts
+    either [real-same-sign a b] ! [
+        either a -> neg [ -1 ] [ 1 ]
+    ] [
+    either a -> digits = 0 !s2l [
+        either b -> digits = 0 !s2l [ 0 ] [ either b -> neg [ 1 ] [ -1 ] ]
+    ] [
+    either b -> digits = 0 !s2l [
+        either a -> neg [ -1 ] [ 1 ]
+    ] [
+        'mag either [a -> exp = b -> exp] ! [
+            either a -> exp < b -> exp [ -1 ] [ 1 ]
+        ] [
+            either a -> digits = b -> digits [ 0 ] [
+                either a -> digits < b -> digits [ -1 ] [ 1 ]
+            ]
+        ]
+        either a -> neg [ 0 - mag ] [ mag ]
+    ]]]
+]
+
+'real-substr :[ 's String 'start Number 'len Number
+    'out ""
+    loop i len [ out: out . [s at [start + i]] ]
+    out
+]
+
+'real-trim-zeros :[ 's String
+    while [[s # > 0] and [[s at [s # - 1]] = "0"]] [
+        s: real-substr s 0 [[s # - 1] !n]
+    ]
+    s
+]
+
+'real-format :[ 'p RealParts
+    either p -> digits = 0 !s2l [ "0" ] [
+        'digits real-trim-zeros [p -> digits !str]
+        'sign either p -> neg [ "-" ] [ "" ]
+        'plain either p -> exp >= 0 [
+            'int-len p -> exp + 1
+            either digits # <= int-len [
+                'zeros ""
+                loop i [[int-len - digits #] !n] [
+                    zeros: zeros . "0"
+                ]
+                sign . digits . zeros
+            ] [
+                sign . [real-substr digits 0 [int-len !n]]
+                    . "." . [real-substr digits [int-len !n]
+                        [digits # - int-len !n]]
+            ]
+        ] [
+            'zeros ""
+            loop i [[0 - p -> exp - 1] !n] [
+                zeros: zeros . "0"
+            ]
+            sign . "0." . zeros . digits
+        ]
+        either [p -> exp < 10] and [plain # <= 11] [
+            plain
+        ] [
+            'mant either digits # = 1 [ digits ] [
+                [real-substr digits 0 1] . "."
+                    . [real-substr digits 1 [digits # - 1]]
+            ]
+            'esign either p -> exp < 0 [ "-" ] [ " " ]
+            'eabs either p -> exp < 0 [ 0 - p -> exp ] [ p -> exp ]
+            'estr eabs !str
+            if estr # < 2 [ estr: "0" . estr ]
+            sign . mant . "E" . esign . estr
+        ]
+    ]
+]
+
+'real-char-code :[ 'c String
+    peek [c !addr]
+]
+
+'real-parse-parts :[ 's String
+    'lo 0
+    'hi s #
+    while [[lo < hi] and [[s at lo] = " "]] [ inc lo ]
+    while [[hi > lo] and [[s at [hi - 1]] = " "]] [ dec hi ]
+    'neg false
+    if [lo < hi] and [[[s at lo] = "-"] or [[s at lo] = "+"]] [
+        neg: [s at lo] = "-"
+        inc lo
+    ]
+    'digits 0 !s2l
+    'sig 0
+    'guard -1 !sn
+    'seen false
+    'dot false
+    'frac 0 !sn
+    'i lo
+    while [[i < hi] and [[[s at i] = "e"] ! and [[s at i] = "E"] !]] [
+        'c s at i
+        either c = "." [
+            if dot [ error "Real literal: malformed number" ]
+            dot: true
+        ] [
+            'code real-char-code c
+            if [code < 48] or [code > 57] [
+                error "Real literal: malformed number"
+            ]
+            seen: true
+            if dot [ inc frac ]
+            'd [code - 48] !s2l
+            if [sig > 0] or [[d = 0 !s2l] !] [
+                inc sig
+                either sig <= 10 [
+                    digits: digits * 10 !s2l + d
+                ] [
+                    if sig = 11 [ guard: [code - 48] !sn ]
+                ]
+            ]
+        ]
+        inc i
+    ]
+    if seen ! [ error "Real literal: malformed number" ]
+    'explicit 0 !sn
+    if i < hi [
+        inc i
+        'esign 1 !sn
+        if [i < hi] and [[[s at i] = "-"] or [[s at i] = "+"]] [
+            if [s at i] = "-" [ esign: -1 !sn ]
+            inc i
+        ]
+        'eseen false
+        while i < hi [
+            'code real-char-code [s at i]
+            if [code < 48] or [code > 57] [
+                error "Real literal: malformed number"
+            ]
+            eseen: true
+            if explicit < 10000 [
+                explicit: explicit * 10 + [[code - 48] !sn]
+            ]
+            inc i
+        ]
+        if eseen ! [ error "Real literal: malformed number" ]
+        explicit: explicit * esign
+    ]
+    either digits = 0 !s2l [
+        real-zero-parts
+    ] [
+        if guard >= 5 [ inc digits ]
+        'collected either sig < 10 [ sig !sn ] [ 10 !sn ]
+        'exp10 explicit - frac
+            + [either sig > 10 [ [sig - 10] !sn ] [ 0 !sn ]]
+        'lead-exp exp10 + collected - 1
+        if [lead-exp > 99] or [lead-exp < -99] [
+            error "Real literal: out of range"
+        ]
+        real-normalize neg digits [exp10 !sn]
+    ]
+]
+
+'real-parse-raw :[ 's String
+    [real-encode [real-parse-parts s]] !2Long
+]
+
+'real-sim-add :[ 'a Real 'b Real
+    real-encode [real-add-parts [real-decode a] [real-decode b]]
+]
+
+'real-sim-sub :[ 'a Real 'b Real
+    real-encode [real-add-parts [real-decode a]
+        [real-neg-parts [real-decode b]]]
+]
+
+'real-sim-mul :[ 'a Real 'b Real
+    real-encode [real-mul-parts [real-decode a] [real-decode b]]
+]
+
+'real-sim-div :[ 'a Real 'b Real
+    real-encode [real-div-parts [real-decode a] [real-decode b]]
+]
+
+'real-sim-neg :[ 'a Real
+    real-encode [real-neg-parts [real-decode a]]
+]
+
+'real-sim-abs :[ 'a Real
+    'p real-decode a
+    p -> neg: false
+    real-encode p
+]
+
+'real-sim-sgn :[ 'a Real
+    'p real-decode a
+    either p -> digits = 0 !s2l [ 0 !sn ] [
+        either p -> neg [ -1 !sn ] [ 1 !sn ]
+    ]
+]
+
+'real-sim-int :[ 'a Real
+    'p real-decode a
+    'shift p -> exp - 9
+    'v either shift >= 0 [
+        p -> digits * real-pow10 shift
+    ] [
+        p -> digits / real-pow10 [0 - shift]
+    ]
+    if v > 32767 !s2l [ error "ERR REAL 37" ]
+    [either p -> neg [ 0 !s2l - v ] [ v ]] !sn
+]
+
+'real-from-int-parts :[ 'n SNumber
+    either n = 0 [ real-zero-parts ] [
+        real-normalize [n < 0]
+            [either n < 0 [ 0 - n ] [ n ]] !s2l 0
+    ]
+]
+
+'real-sim-from-snumber :[ 'n SNumber
+    real-encode [real-from-int-parts n]
+]
+
+'real-sim-from-number :[ 'n Number
+    either n = 0 [ real-encode [real-zero-parts] ] [
+        real-encode [real-normalize false n !s2l 0]
+    ]
+]
+
+; Seventeen-digit guard arithmetic for the simulator
+; scientific functions. Same RealParts shape, digits
+; normalised to seventeen significant digits.
+
+'real-hp-normalize :[ 'neg Bool 'digits S2Long 'exp10 SNumber
+        'sticky-down Bool
+    either digits = 0 !s2l [
+        real-zero-parts
+    ] [
+        while digits >= 100000000000000000 !s2l [
+            'rest digits % 10 !s2l
+            digits: digits / 10 !s2l
+            if [rest > 5 !s2l]
+                or [[rest = 5 !s2l] and sticky-down !] [
+                inc digits
+            ]
+            sticky-down: false
+            inc exp10
+        ]
+        while digits < 10000000000000000 !s2l [
+            digits: digits * 10 !s2l
+            dec exp10
+        ]
+        'e exp10 + 16
+        if e > 99 [ error "ERR REAL 37" ]
+        either e < -99 [
+            real-zero-parts
+        ] [
+            'p new RealParts []
+            p -> neg: neg
+            p -> digits: digits
+            p -> exp: e
+            p
+        ]
+    ]
+]
+
+'real-hp-from-real :[ 'a Real
+    'p real-decode a
+    either p -> digits = 0 !s2l [ p ] [
+        'q new RealParts []
+        q -> neg: p -> neg
+        q -> digits: p -> digits * 10000000 !s2l
+        q -> exp: p -> exp
+        q
+    ]
+]
+
+'real-hp-to-real :[ 'p RealParts
+    either p -> digits = 0 !s2l [
+        real-encode p
+    ] [
+        'digits p -> digits / 10000000 !s2l
+        if [p -> digits % 10000000 !s2l] >= 5000000 !s2l [
+            inc digits
+        ]
+        real-encode [real-normalize [p -> neg] digits
+            [p -> exp - 9]]
+    ]
+]
+
+'real-hp-const :[ 'neg Bool 'digits S2Long 'exp SNumber
+    'p new RealParts []
+    p -> neg: neg
+    p -> digits: digits
+    p -> exp: exp
+    p
+]
+
+'real-hp-pi :[
+    real-hp-const false 31415926535897932 !s2l 0
+]
+
+'real-hp-ln10 :[
+    real-hp-const false 23025850929940457 !s2l 0
+]
+
+'real-hp-one :[
+    real-hp-const false 10000000000000000 !s2l 0
+]
+
+'real-hp-from-int :[ 'n SNumber
+    either n = 0 [ real-zero-parts ] [
+        real-hp-normalize [n < 0]
+            [either n < 0 [ 0 - n ] [ n ]] !s2l 0 false
+    ]
+]
+
+'real-hp-neg :[ 'a RealParts
+    'p new RealParts []
+    p -> neg: [[a -> digits = 0 !s2l] !] and [a -> neg] !
+    p -> digits: a -> digits
+    p -> exp: a -> exp
+    p
+]
+
+'real-hp-add :[ 'a RealParts 'b RealParts
+    either a -> digits = 0 !s2l [ b ] [
+    either b -> digits = 0 !s2l [ a ] [
+    either a -> exp < b -> exp [
+        real-hp-add b a
+    ] [
+        'diff a -> exp - b -> exp
+        either diff > 18 [ a ] [
+            'p10 either diff = 0 [ 1 !s2l ] [ real-pow10 diff ]
+            'sb b -> digits / p10
+            'sticky [diff > 0]
+                and [[[b -> digits % p10] = 0 !s2l] !]
+            'sum either [real-same-sign a b] [
+                a -> digits + sb
+            ] [
+                a -> digits - sb
+            ]
+            either sum = 0 !s2l [
+                real-zero-parts
+            ] [
+                real-hp-normalize
+                    [either sum < 0 !s2l [ [a -> neg] ! ] [ a -> neg ]]
+                    [either sum < 0 !s2l [ 0 !s2l - sum ] [ sum ]]
+                    [a -> exp - 16]
+                    [sticky and [[real-same-sign a b] !]]
+            ]
+        ]
+    ]]]
+]
+
+'real-hp-sub :[ 'a RealParts 'b RealParts
+    real-hp-add a [real-hp-neg b]
+]
+
+'real-hp-mul :[ 'a RealParts 'b RealParts
+    either [a -> digits = 0 !s2l] or [b -> digits = 0 !s2l] [
+        real-zero-parts
+    ] [
+        'ah a -> digits / 100000000 !s2l
+        'al a -> digits % 100000000 !s2l
+        'bh b -> digits / 100000000 !s2l
+        'bl b -> digits % 100000000 !s2l
+        'mid ah * bl + al * bh
+        'low al * bl
+        'hi ah * bh
+        'p hi / 10 !s2l + mid / 1000000000 !s2l
+        'rest [hi % 10 !s2l] * 10000000000000000 !s2l
+            + [mid % 1000000000 !s2l] * 100000000 !s2l + low
+        if rest >= 50000000000000000 !s2l [ inc p ]
+        real-hp-normalize [[real-same-sign a b] !] p
+            [a -> exp + b -> exp - 15] false
+    ]
+]
+
+'real-hp-div :[ 'a RealParts 'b RealParts
+    if b -> digits = 0 !s2l [ error "ERR REAL 38" ]
+    either a -> digits = 0 !s2l [
+        real-zero-parts
+    ] [
+        'rem a -> digits
+        'q 0 !s2l
+        loop i 18 [
+            'digit rem / b -> digits
+            q: q * 10 !s2l + digit
+            rem: [rem % b -> digits] * 10 !s2l
+        ]
+        real-hp-normalize [[real-same-sign a b] !] q
+            [a -> exp - b -> exp - 17] false
+    ]
+]
+
+'real-hp-div-int :[ 'a RealParts 'n SNumber
+    either a -> digits = 0 !s2l [ a ] [
+        'q a -> digits / n !s2l
+        if [[a -> digits % n !s2l] * 2 !s2l] >= n !s2l [ inc q ]
+        real-hp-normalize [a -> neg] q [a -> exp - 16] false
+    ]
+]
+
+'real-hp-cmp :[ 'a RealParts 'b RealParts
+    'cmp-result [real-cmp-parts a b]
+    either cmp-result = 65535 [ -1 !sn ] [ cmp-result !sn ]
+]
+
+'real-hp-sqr :[ 'a RealParts
+    if a -> neg [ error "ERR REAL 39" ]
+    either a -> digits = 0 !s2l [ a ] [
+        'y real-hp-const false 10000000000000000 !s2l
+            [either a -> exp >= 0 [
+                a -> exp / 2
+            ] [
+                0 - [[1 - a -> exp] / 2]
+            ]]
+        loop i 8 [
+            y: real-hp-div-int
+                [real-hp-add y [real-hp-div a y]] 2
+        ]
+        y
+    ]
+]
+
+'real-hp-ln :[ 'a RealParts
+    if [a -> neg] or [a -> digits = 0 !s2l] [
+        error "ERR REAL 39"
+    ]
+    'k a -> exp
+    'm real-hp-const false [a -> digits] 0
+    'y m
+    loop i 4 [ y: real-hp-sqr y ]
+    't real-hp-div
+        [real-hp-sub y [real-hp-one]]
+        [real-hp-add y [real-hp-one]]
+    't2 real-hp-mul t t
+    'term t
+    'sum t
+    'n 3
+    while n <= 45 [
+        term: real-hp-mul term t2
+        sum: real-hp-add sum
+            [real-hp-div-int term [n !sn]]
+        n: n + 2
+    ]
+    'ln-m real-hp-mul sum [real-hp-from-int 32]
+    either k = 0 [ ln-m ] [
+        real-hp-add ln-m
+            [real-hp-mul [real-hp-ln10] [real-hp-from-int k]]
+    ]
+]
+
+'real-hp-exp :[ 'a RealParts
+    'q real-hp-div a [real-hp-ln10]
+    'k either q -> digits = 0 !s2l [ 0 !sn ] [
+        'shift q -> exp - 16
+        'v either shift >= 0 [
+            q -> digits * real-pow10 shift
+        ] [
+            'd real-pow10 [0 - shift]
+            [q -> digits + d / 2 !s2l] / d
+        ]
+        [either q -> neg [ 0 !s2l - v ] [ v ]] !sn
+    ]
+    if k > 99 [ error "ERR REAL 37" ]
+    if k < -100 [ error "ERR REAL 37" ]
+    'r real-hp-sub a
+        [real-hp-mul [real-hp-ln10] [real-hp-from-int k]]
+    'sum real-hp-one
+    'term real-hp-one
+    'n 1
+    while n <= 25 [
+        term: real-hp-div-int [real-hp-mul term r] [n !sn]
+        sum: real-hp-add sum term
+        inc n
+    ]
+    either sum -> digits = 0 !s2l [ sum ] [
+        'p new RealParts []
+        p -> neg: sum -> neg
+        p -> digits: sum -> digits
+        p -> exp: sum -> exp + k
+        if p -> exp > 99 [ error "ERR REAL 37" ]
+        either p -> exp < -99 [ real-zero-parts ] [ p ]
+    ]
+]
+
+'real-hp-is-int :[ 'a RealParts
+    either a -> digits = 0 !s2l [ true ] [
+        either a -> exp >= 16 [ true ] [
+            either a -> exp < 0 [ false ] [
+                [a -> digits % real-pow10 [16 - a -> exp]]
+                    = 0 !s2l
+            ]
+        ]
+    ]
+]
+
+'real-hp-to-int :[ 'a RealParts
+    'shift a -> exp - 16
+    'v either shift >= 0 [
+        a -> digits * real-pow10 shift
+    ] [
+        a -> digits / real-pow10 [0 - shift]
+    ]
+    [either a -> neg [ 0 !s2l - v ] [ v ]] !sn
+]
+
+'real-hp-pow :[ 'a RealParts 'b RealParts
+    either b -> digits = 0 !s2l [
+        real-hp-one
+    ] [
+    either a -> digits = 0 !s2l [
+        if b -> neg [ error "ERR REAL 38" ]
+        real-zero-parts
+    ] [
+    either [real-hp-is-int b] [
+        'n real-hp-to-int b
+        'base either n < 0 [
+            real-hp-div [real-hp-one] a
+        ] [ a ]
+        'count either n < 0 [ 0 - n ] [ n ]
+        'result real-hp-one
+        while count > 0 [
+            if [count band 1] = 1 [
+                result: real-hp-mul result base
+            ]
+            count: count shr 1
+            if count > 0 [ base: real-hp-mul base base ]
+        ]
+        result
+    ] [
+        if a -> neg [ error "ERR REAL 39" ]
+        real-hp-exp [real-hp-mul b [real-hp-ln a]]
+    ]]]
+]
+
+'real-hp-deg-to-rad :[ 'a RealParts
+    real-hp-div-int [real-hp-mul a [real-hp-pi]] 180
+]
+
+'real-hp-rad-to-deg :[ 'a RealParts
+    real-hp-div [real-hp-mul a [real-hp-from-int 180]]
+        [real-hp-pi]
+]
+
+'real-hp-sin-rad :[ 'x RealParts
+    'x2 real-hp-mul x x
+    'term x
+    'sum x
+    'n 3
+    while n <= 31 [
+        term: real-hp-neg [real-hp-div-int
+            [real-hp-mul term x2]
+            [[n * [n - 1]] !sn]]
+        sum: real-hp-add sum term
+        n: n + 2
+    ]
+    sum
+]
+
+'real-hp-cos-rad :[ 'x RealParts
+    'x2 real-hp-mul x x
+    'term real-hp-one
+    'sum real-hp-one
+    'n 2
+    while n <= 30 [
+        term: real-hp-neg [real-hp-div-int
+            [real-hp-mul term x2]
+            [[n * [n - 1]] !sn]]
+        sum: real-hp-add sum term
+        n: n + 2
+    ]
+    sum
+]
+
+'real-hp-reduce-deg :[ 'a RealParts
+    'q real-hp-div a [real-hp-from-int 360]
+    'turns real-hp-to-int q
+    real-hp-sub a
+        [real-hp-mul [real-hp-from-int 360]
+            [real-hp-from-int turns]]
+]
+
+'real-hp-sin :[ 'a RealParts
+    real-hp-sin-rad [real-hp-deg-to-rad [real-hp-reduce-deg a]]
+]
+
+'real-hp-cos :[ 'a RealParts
+    real-hp-cos-rad [real-hp-deg-to-rad [real-hp-reduce-deg a]]
+]
+
+'real-hp-tan :[ 'a RealParts
+    'c real-hp-cos a
+    if c -> digits = 0 !s2l [ error "ERR REAL 39" ]
+    real-hp-div [real-hp-sin a] c
+]
+
+'real-hp-atan-core :[ 'a RealParts
+    'x a
+    loop i 3 [
+        x: real-hp-div x
+            [real-hp-add [real-hp-one]
+                [real-hp-sqr
+                    [real-hp-add [real-hp-one]
+                        [real-hp-mul x x]]]]
+    ]
+    'x2 real-hp-mul x x
+    'term x
+    'sum x
+    'n 3
+    while n <= 31 [
+        term: real-hp-neg [real-hp-mul term x2]
+        sum: real-hp-add sum
+            [real-hp-div-int term [n !sn]]
+        n: n + 2
+    ]
+    real-hp-mul sum [real-hp-from-int 8]
+]
+
+'real-hp-atan :[ 'a RealParts
+    either a -> neg [
+        real-hp-neg [real-hp-atan [real-hp-neg a]]
+    ] [
+    either [real-hp-cmp a [real-hp-one]] > 0 [
+        real-hp-sub
+            [real-hp-div [real-hp-pi] [real-hp-from-int 2]]
+            [real-hp-atan-core [real-hp-div [real-hp-one] a]]
+    ] [
+        real-hp-atan-core a
+    ]]
+]
+
+'real-hp-asin :[ 'a RealParts
+    if [[real-hp-cmp a [real-hp-one]] > 0] [ error "ERR REAL 39" ]
+    if [[real-hp-cmp a [real-hp-neg [real-hp-one]]] < 0] [
+        error "ERR REAL 39"
+    ]
+    either [real-hp-cmp a [real-hp-one]] = 0 [
+        real-hp-from-int 90
+    ] [
+    either [real-hp-cmp a [real-hp-neg [real-hp-one]]] = 0 [
+        real-hp-from-int -90
+    ] [
+        real-hp-rad-to-deg [real-hp-atan
+            [real-hp-div a
+                [real-hp-sqr [real-hp-sub [real-hp-one]
+                    [real-hp-mul a a]]]]]
+    ]]
+]
+
+'real-hp-acos :[ 'a RealParts
+    real-hp-sub [real-hp-from-int 90] [real-hp-asin a]
+]
+
+'real-hp-deg :[ 'a RealParts
+    'sign either a -> neg [ -1 ] [ 1 ]
+    'x either a -> neg [ real-hp-neg a ] [ a ]
+    'd real-hp-to-int x
+    'frac real-hp-sub x [real-hp-from-int d]
+    'mm-full real-hp-mul frac [real-hp-from-int 100]
+    'mm real-hp-to-int mm-full
+    'ss real-hp-mul
+        [real-hp-sub mm-full [real-hp-from-int mm]]
+        [real-hp-from-int 100]
+    'result real-hp-add [real-hp-from-int d]
+        [real-hp-add
+            [real-hp-div [real-hp-from-int mm]
+                [real-hp-from-int 60]]
+            [real-hp-div ss [real-hp-from-int 3600]]]
+    either sign < 0 [ real-hp-neg result ] [ result ]
+]
+
+'real-hp-dms :[ 'a RealParts
+    'sign either a -> neg [ -1 ] [ 1 ]
+    'x either a -> neg [ real-hp-neg a ] [ a ]
+    'd real-hp-to-int x
+    'minutes real-hp-mul
+        [real-hp-sub x [real-hp-from-int d]]
+        [real-hp-from-int 60]
+    'mm real-hp-to-int minutes
+    'ss real-hp-mul
+        [real-hp-sub minutes [real-hp-from-int mm]]
+        [real-hp-from-int 60]
+    'result real-hp-add [real-hp-from-int d]
+        [real-hp-add
+            [real-hp-div [real-hp-from-int mm]
+                [real-hp-from-int 100]]
+            [real-hp-div ss [real-hp-from-int 10000]]]
+    either sign < 0 [ real-hp-neg result ] [ result ]
+]
+
+'real-sim-un :[ 'a Real 'op Number
+    'h real-hp-from-real a
+    real-hp-to-real either op = 0 [ real-hp-sqr h ] [
+        either op = 1 [ real-hp-sin h ] [
+        either op = 2 [ real-hp-cos h ] [
+        either op = 3 [ real-hp-tan h ] [
+        either op = 4 [ real-hp-asin h ] [
+        either op = 5 [ real-hp-acos h ] [
+        either op = 6 [
+            real-hp-rad-to-deg [real-hp-atan h]
+        ] [
+        either op = 7 [ real-hp-ln h ] [
+        either op = 8 [
+            real-hp-div [real-hp-ln h] [real-hp-ln10]
+        ] [
+        either op = 9 [ real-hp-exp h ] [
+        either op = 10 [ real-hp-deg h ] [
+            real-hp-dms h
+        ]]]]]]]]]]]
+]
+
+; Naked ROM operations. Operands live on the data
+; stack as eight BCD bytes and are copied to AR-X
+; ($7A00) / AR-Y ($7A10) only for the ROM call, so
+; nested expressions and recursion are safe; U is
+; preserved around every ROM call. Results round to
+; ten digits. Stack byte order from U:
+; b6 b7 b4 b5 b2 b3 b0 b1 (words most significant
+; first, least on top). Errors trap visibly as
+; ERR REAL <code> through the generic RT_TRAP.
+
+'real_bin :[ naked 'a Real 'b Real 'op Number
+  asm Real [
+    "INC U"
+    "LDA (U)"
+    "STA RT_TMP+1"
+    "INC U"
+    "LD XH,#$7A"
+    "LD XL,#$10"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_bin_popy:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_bin_popy"
+    "LD XH,#$7A"
+    "LD XL,#$00"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_bin_popx:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_bin_popx"
+    "PSH U"
+    "LDA RT_TMP+1"
+    "CPA #$00"
+    "BNZ real_bin_next0"
+    "SJP $EFBA"
+    "BRA real_bin_done"
+    "real_bin_next0:"
+    "LDA RT_TMP+1"
+    "CPA #$01"
+    "BNZ real_bin_next1"
+    "SJP $EFB6"
+    "BRA real_bin_done"
+    "real_bin_next1:"
+    "LDA RT_TMP+1"
+    "CPA #$02"
+    "BNZ real_bin_next2"
+    "SJP $F01A"
+    "BRA real_bin_done"
+    "real_bin_next2:"
+    "LDA RT_TMP+1"
+    "CPA #$03"
+    "BNZ real_bin_next3"
+    "SJP $F084"
+    "BRA real_bin_done"
+    "real_bin_next3:"
+    "LDA RT_TMP+1"
+    "CPA #$04"
+    "BNZ real_bin_next4"
+    "SJP $F89C"
+    "BRA real_bin_done"
+    "real_bin_next4:"
+    "real_bin_done:"
+    "BC real_bin_err"
+    "SJP $F92B"
+    "POP U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "LDX U"
+    "LD YH,#$7A"
+    "LD YL,#$00"
+    "LDA #$06"
+    "ADR Y"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_bin_push:"
+    "LDA (Y)+"
+    "STA (X)+"
+    "LDA (Y)"
+    "STA (X)"
+    "INC X"
+    "DEC Y"
+    "DEC Y"
+    "DEC Y"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_bin_push"
+    "RTN"
+    "real_bin_err:"
+    "LDA UH"
+    "STA RT_TMP"
+    "POP U"
+    "LDA RT_TMP"
+    "CPA #$25"
+    "BZ real_bin_trap37"
+    "CPA #$26"
+    "BZ real_bin_trap38"
+    "SJP RT_TRAP"
+    "DB 11,\"ERR REAL 39\""
+    "real_bin_trap37:"
+    "SJP RT_TRAP"
+    "DB 11,\"ERR REAL 37\""
+    "real_bin_trap38:"
+    "SJP RT_TRAP"
+    "DB 11,\"ERR REAL 38\""
+  ]
+  sim '[ either op = 0 [ real-sim-add a b ] [ either op = 1 [ real-sim-sub a b ] [ either op = 2 [ real-sim-mul a b ] [ either op = 3 [ real-sim-div a b ] [ real-hp-to-real [real-hp-pow [real-hp-from-real a] [real-hp-from-real b]] ]]]] ] ]
+'real_un :[ naked 'a Real 'op Number
+  asm Real [
+    "INC U"
+    "LDA (U)"
+    "STA RT_TMP+1"
+    "INC U"
+    "LD XH,#$7A"
+    "LD XL,#$00"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_un_popx:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_un_popx"
+    "PSH U"
+    "LDA RT_TMP+1"
+    "CPA #$00"
+    "BNZ real_un_next0"
+    "SJP $F0E9"
+    "BRA real_un_done"
+    "real_un_next0:"
+    "LDA RT_TMP+1"
+    "CPA #$01"
+    "BNZ real_un_next1"
+    "LDA $764F"
+    "AND #$F8"
+    "ORA #$03"
+    "STA $764F"
+    "SJP $F3A2"
+    "BRA real_un_done"
+    "real_un_next1:"
+    "LDA RT_TMP+1"
+    "CPA #$02"
+    "BNZ real_un_next2"
+    "LDA $764F"
+    "AND #$F8"
+    "ORA #$03"
+    "STA $764F"
+    "SJP $F391"
+    "BRA real_un_done"
+    "real_un_next2:"
+    "LDA RT_TMP+1"
+    "CPA #$03"
+    "BNZ real_un_next3"
+    "LDA $764F"
+    "AND #$F8"
+    "ORA #$03"
+    "STA $764F"
+    "SJP $F39E"
+    "BRA real_un_done"
+    "real_un_next3:"
+    "LDA RT_TMP+1"
+    "CPA #$04"
+    "BNZ real_un_next4"
+    "LDA $764F"
+    "AND #$F8"
+    "ORA #$03"
+    "STA $764F"
+    "SJP $F49A"
+    "BRA real_un_done"
+    "real_un_next4:"
+    "LDA RT_TMP+1"
+    "CPA #$05"
+    "BNZ real_un_next5"
+    "LDA $764F"
+    "AND #$F8"
+    "ORA #$03"
+    "STA $764F"
+    "SJP $F492"
+    "BRA real_un_done"
+    "real_un_next5:"
+    "LDA RT_TMP+1"
+    "CPA #$06"
+    "BNZ real_un_next6"
+    "LDA $764F"
+    "AND #$F8"
+    "ORA #$03"
+    "STA $764F"
+    "SJP $F496"
+    "BRA real_un_done"
+    "real_un_next6:"
+    "LDA RT_TMP+1"
+    "CPA #$07"
+    "BNZ real_un_next7"
+    "SJP $F161"
+    "BRA real_un_done"
+    "real_un_next7:"
+    "LDA RT_TMP+1"
+    "CPA #$08"
+    "BNZ real_un_next8"
+    "SJP $F165"
+    "BRA real_un_done"
+    "real_un_next8:"
+    "LDA RT_TMP+1"
+    "CPA #$09"
+    "BNZ real_un_next9"
+    "SJP $F1CB"
+    "BRA real_un_done"
+    "real_un_next9:"
+    "LDA RT_TMP+1"
+    "CPA #$0A"
+    "BNZ real_un_next10"
+    "SJP $F531"
+    "BRA real_un_done"
+    "real_un_next10:"
+    "LDA RT_TMP+1"
+    "CPA #$0B"
+    "BNZ real_un_next11"
+    "SJP $F564"
+    "BRA real_un_done"
+    "real_un_next11:"
+    "real_un_done:"
+    "BC real_un_err"
+    "SJP $F92B"
+    "POP U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "LDX U"
+    "LD YH,#$7A"
+    "LD YL,#$00"
+    "LDA #$06"
+    "ADR Y"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_un_push:"
+    "LDA (Y)+"
+    "STA (X)+"
+    "LDA (Y)"
+    "STA (X)"
+    "INC X"
+    "DEC Y"
+    "DEC Y"
+    "DEC Y"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_un_push"
+    "RTN"
+    "real_un_err:"
+    "LDA UH"
+    "STA RT_TMP"
+    "POP U"
+    "LDA RT_TMP"
+    "CPA #$25"
+    "BZ real_un_trap37"
+    "CPA #$26"
+    "BZ real_un_trap38"
+    "SJP RT_TRAP"
+    "DB 11,\"ERR REAL 39\""
+    "real_un_trap37:"
+    "SJP RT_TRAP"
+    "DB 11,\"ERR REAL 37\""
+    "real_un_trap38:"
+    "SJP RT_TRAP"
+    "DB 11,\"ERR REAL 38\""
+  ]
+  sim '[ real-sim-un a op ] ]
+'real_cmp :[ naked 'a Real 'b Real 'op Number
+  asm Bool [
+    "INC U"
+    "LDA (U)"
+    "STA RT_TMP+1"
+    "INC U"
+    "LD XH,#$7A"
+    "LD XL,#$10"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_cmp_popy:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_cmp_popy"
+    "LD XH,#$7A"
+    "LD XL,#$00"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_cmp_popx:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_cmp_popx"
+    "PSH U"
+    "LDA RT_TMP+1"
+    "SJP $D0D2"
+    "POP U"
+    "LDA $7A02"
+    "BZ real_cmp_false"
+    "LD YH,#$00"
+    "LD YL,#$01"
+    "SJP RT_PUSHY"
+    "RTN"
+    "real_cmp_false:"
+    "LD YH,#$00"
+    "LD YL,#$00"
+    "SJP RT_PUSHY"
+    "RTN"
+  ]
+  sim '[ either op = 1 [ [real-cmp-parts [real-decode a] [real-decode b]] = 65535 ] [ [real-cmp-parts [real-decode a] [real-decode b]] = 0 ] ] ]
+'real_neg :[ naked 'a Real
+  asm Real [
+    "LD XH,#$7A"
+    "LD XL,#$00"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_neg_pop:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_neg_pop"
+    "LDA $7A02"
+    "ORA $7A03"
+    "ORA $7A04"
+    "ORA $7A05"
+    "ORA $7A06"
+    "BZ real_neg_push"
+    "LDA $7A01"
+    "EOR #$80"
+    "STA $7A01"
+    "real_neg_push:"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "LDX U"
+    "LD YH,#$7A"
+    "LD YL,#$00"
+    "LDA #$06"
+    "ADR Y"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_neg_pushx:"
+    "LDA (Y)+"
+    "STA (X)+"
+    "LDA (Y)"
+    "STA (X)"
+    "INC X"
+    "DEC Y"
+    "DEC Y"
+    "DEC Y"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_neg_pushx"
+    "RTN"
+  ]
+  sim '[ real-sim-neg a ] ]
+'real_abs :[ naked 'a Real
+  asm Real [
+    "LD XH,#$7A"
+    "LD XL,#$00"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_abs_pop:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_abs_pop"
+    "LDA #$00"
+    "STA $7A01"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "LDX U"
+    "LD YH,#$7A"
+    "LD YL,#$00"
+    "LDA #$06"
+    "ADR Y"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_abs_push:"
+    "LDA (Y)+"
+    "STA (X)+"
+    "LDA (Y)"
+    "STA (X)"
+    "INC X"
+    "DEC Y"
+    "DEC Y"
+    "DEC Y"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_abs_push"
+    "RTN"
+  ]
+  sim '[ real-sim-abs a ] ]
+'real_sgn :[ naked 'a Real
+  asm SNumber [
+    "LD XH,#$7A"
+    "LD XL,#$00"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_sgn_pop:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_sgn_pop"
+    "LDA $7A02"
+    "ORA $7A03"
+    "ORA $7A04"
+    "ORA $7A05"
+    "ORA $7A06"
+    "BZ real_sgn_zero"
+    "LDA $7A01"
+    "BZ real_sgn_pos"
+    "LD YH,#$FF"
+    "LD YL,#$FF"
+    "SJP RT_PUSHY"
+    "RTN"
+    "real_sgn_pos:"
+    "LD YH,#$00"
+    "LD YL,#$01"
+    "SJP RT_PUSHY"
+    "RTN"
+    "real_sgn_zero:"
+    "LD YH,#$00"
+    "LD YL,#$00"
+    "SJP RT_PUSHY"
+    "RTN"
+  ]
+  sim '[ real-sim-sgn a ] ]
+'real_int :[ naked 'a Real
+  asm SNumber [
+    "LD XH,#$7A"
+    "LD XL,#$00"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_int_pop:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_int_pop"
+    "LD XH,#$7A"
+    "LD XL,#$00"
+    "LD YH,#RT_WL>>8"
+    "LD YL,#RT_WL&255"
+    "LDA #$08"
+    "STA RT_COUNT+1"
+    "real_int_save:"
+    "LDA (X)+"
+    "STA (Y)+"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_int_save"
+    "PSH U"
+    "LDA #$04"
+    "STA $7A10"
+    "LDA #$00"
+    "STA $7A11"
+    "LDA #$32"
+    "STA $7A12"
+    "LDA #$76"
+    "STA $7A13"
+    "LDA #$80"
+    "STA $7A14"
+    "LDA #$00"
+    "STA $7A15"
+    "STA $7A16"
+    "STA $7A17"
+    "LDA #$01"
+    "SJP $D0D2"
+    "LDA $7A02"
+    "BZ real_int_err"
+    "LD XH,#RT_WL>>8"
+    "LD XL,#RT_WL&255"
+    "LD YH,#$7A"
+    "LD YL,#$00"
+    "LDA #$08"
+    "STA RT_COUNT+1"
+    "real_int_rest1:"
+    "LDA (X)+"
+    "STA (Y)+"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_int_rest1"
+    "LDA #$04"
+    "STA $7A10"
+    "LDA #$80"
+    "STA $7A11"
+    "LDA #$32"
+    "STA $7A12"
+    "LDA #$76"
+    "STA $7A13"
+    "LDA #$90"
+    "STA $7A14"
+    "LDA #$00"
+    "STA $7A15"
+    "STA $7A16"
+    "STA $7A17"
+    "LDA #$02"
+    "SJP $D0D2"
+    "LDA $7A02"
+    "BZ real_int_err"
+    "LD XH,#RT_WL>>8"
+    "LD XL,#RT_WL&255"
+    "LD YH,#$7A"
+    "LD YL,#$00"
+    "LDA #$08"
+    "STA RT_COUNT+1"
+    "real_int_rest2:"
+    "LDA (X)+"
+    "STA (Y)+"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_int_rest2"
+    "SJP $D5F9"
+    "DB $00"
+    "DB $00"
+    "LDA UH"
+    "STA YH"
+    "LDA UL"
+    "STA YL"
+    "POP U"
+    "SJP RT_PUSHY"
+    "RTN"
+    "real_int_err:"
+    "LDA #$25"
+    "STA RT_TMP"
+    "POP U"
+    "SJP RT_TRAP"
+    "DB 11,\"ERR REAL 37\""
+  ]
+  sim '[ real-sim-int a ] ]
+'real_str :[ naked 'a Real
+  asm String [
+    "LD XH,#$7A"
+    "LD XL,#$00"
+    "LDA #$06"
+    "ADR X"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_str_pop:"
+    "LDA (U)+"
+    "STA (X)+"
+    "LDA (U)+"
+    "STA (X)"
+    "DEC X"
+    "DEC X"
+    "DEC X"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_str_pop"
+    "PSH U"
+    "SJP $EF1B"
+    "LDA $7A05"
+    "STA RT_PTR"
+    "LDA $7A06"
+    "STA RT_PTR+1"
+    "LDA $7A07"
+    "STA RT_LEN+1"
+    "LDA #$00"
+    "STA RT_LEN"
+    "POP U"
+    "real_str_trim:"
+    "LDA RT_LEN+1"
+    "BZ real_str_alloc"
+    "LDA RT_PTR"
+    "STA XH"
+    "LDA RT_PTR+1"
+    "STA XL"
+    "LDA (X)"
+    "CPA #$20"
+    "BNZ real_str_alloc"
+    "INC X"
+    "LDA XH"
+    "STA RT_PTR"
+    "LDA XL"
+    "STA RT_PTR+1"
+    "ADM RT_LEN+1,#$FF"
+    "BRA real_str_trim"
+    "real_str_alloc:"
+    "LDA RT_LEN"
+    "STA YH"
+    "LDA RT_LEN+1"
+    "STA YL"
+    "SJP RT_PUSHY"
+    "SJP RT_ALLOC"
+    "SJP RT_POPY"
+    "LDA YH"
+    "STA RT_RES"
+    "LDA YL"
+    "STA RT_RES+1"
+    "LDA RT_PTR"
+    "STA XH"
+    "LDA RT_PTR+1"
+    "STA XL"
+    "LDA RT_RES"
+    "STA YH"
+    "LDA RT_RES+1"
+    "STA YL"
+    "LDA RT_LEN+1"
+    "STA RT_COUNT+1"
+    "real_str_copy:"
+    "LDA RT_COUNT+1"
+    "BZ real_str_done"
+    "LDA (X)+"
+    "STA (Y)+"
+    "ADM RT_COUNT+1,#$FF"
+    "BRA real_str_copy"
+    "real_str_done:"
+    "LDA RT_RES"
+    "STA YH"
+    "LDA RT_RES+1"
+    "STA YL"
+    "SJP RT_PUSHY"
+    "LDA RT_LEN"
+    "STA YH"
+    "LDA RT_LEN+1"
+    "STA YL"
+    "SJP RT_PUSHY"
+    "RTN"
+  ]
+  sim '[ real-format real-decode a ] ]
+'real_from_snumber :[ naked 'n SNumber
+  asm Real [
+    "SJP RT_POPY"
+    "PSH U"
+    "LDA YH"
+    "STA UH"
+    "LDA YL"
+    "STA UL"
+    "VEJ $FF10"
+    "DB $80"
+    "POP U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "LDX U"
+    "LD YH,#$7A"
+    "LD YL,#$00"
+    "LDA #$06"
+    "ADR Y"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_from_sn_push:"
+    "LDA (Y)+"
+    "STA (X)+"
+    "LDA (Y)"
+    "STA (X)"
+    "INC X"
+    "DEC Y"
+    "DEC Y"
+    "DEC Y"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_from_sn_push"
+    "RTN"
+  ]
+  sim '[ real-sim-from-snumber n ] ]
+'real_from_number :[ naked 'n Number
+  asm Real [
+    "SJP RT_POPY"
+    "PSH U"
+    "LDA YH"
+    "STA UH"
+    "LDA YL"
+    "STA UL"
+    "VEJ $FF10"
+    "DB $00"
+    "POP U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "DEC U"
+    "LDX U"
+    "LD YH,#$7A"
+    "LD YL,#$00"
+    "LDA #$06"
+    "ADR Y"
+    "LDA #$04"
+    "STA RT_COUNT+1"
+    "real_from_n_push:"
+    "LDA (Y)+"
+    "STA (X)+"
+    "LDA (Y)"
+    "STA (X)"
+    "INC X"
+    "DEC Y"
+    "DEC Y"
+    "DEC Y"
+    "ADM RT_COUNT+1,#$FF"
+    "BNZ real_from_n_push"
+    "RTN"
+  ]
+  sim '[ real-sim-from-number n ] ]
+
+; Public surface.
+
+'+ :[ infix priority 80 'a array Word Real 'b array Word Real '[ real_bin {a} {b} 0 ] ]
+'- :[ infix priority 80 'a array Word Real 'b array Word Real '[ real_bin {a} {b} 1 ] ]
+'* :[ infix priority 90 'a Real 'b Real real_bin a b 2 ]
+'/ :[ infix priority 90 'a Real 'b Real real_bin a b 3 ]
+'+ :[ infix priority 80 'a array Word Real 'b array Word SNumber '[ real_bin {a} [real_from_snumber {b}] 0 ] ]
+'- :[ infix priority 80 'a array Word Real 'b array Word SNumber '[ real_bin {a} [real_from_snumber {b}] 1 ] ]
+'* :[ infix priority 90 'a Real 'b SNumber real_bin a [real_from_snumber b] 2 ]
+'/ :[ infix priority 90 'a Real 'b SNumber real_bin a [real_from_snumber b] 3 ]
+'+ :[ infix priority 80 'a array Word SNumber 'b array Word Real '[ real_bin [real_from_snumber {a}] {b} 0 ] ]
+'- :[ infix priority 80 'a array Word SNumber 'b array Word Real '[ real_bin [real_from_snumber {a}] {b} 1 ] ]
+'* :[ infix priority 90 'a SNumber 'b Real real_bin [real_from_snumber a] b 2 ]
+'/ :[ infix priority 90 'a SNumber 'b Real real_bin [real_from_snumber a] b 3 ]
+
+'< :[ infix priority 70 'a array Word Real 'b array Word Real
+    '[ real_cmp {a} {b} 1 ] ]
+'= :[ infix priority 70 'a array Word Real 'b array Word Real
+    '[ real_cmp {a} {b} 4 ] ]
+'> :[ infix priority 70 'a array Word Real 'b array Word Real
+    '[ real_cmp {b} {a} 1 ] ]
+'<= :[ infix priority 70 'a array Word Real 'b array Word Real
+    '[ either [real_cmp {a} {b} 1] [ true ] [ real_cmp {a} {b} 4 ] ] ]
+'>= :[ infix priority 70 'a array Word Real 'b array Word Real
+    '[ either [real_cmp {b} {a} 1] [ true ] [ real_cmp {a} {b} 4 ] ] ]
+'<> :[ infix priority 70 'a array Word Real 'b array Word Real
+    '[ [real_cmp {a} {b} 4] ! ] ]
+
+'inc :[ 'v array Word Real '[ {v}: {v} + 1 !sn ] ]
+'dec :[ 'v array Word Real '[ {v}: {v} - 1 !sn ] ]
+
+'neg :[ 'a Real real_neg a ]
+'abs :[ 'a Real real_abs a ]
+'sgn :[ 'a Real real_sgn a ]
+'real-to-int :[ 'a Real real_int a ]
+'pi :[ 54156738319360 !2l !Real ]
+'sqr :[ 'a Real real_un a 0 ]
+'sin :[ 'a Real real_un a 1 ]
+'cos :[ 'a Real real_un a 2 ]
+'tan :[ 'a Real real_un a 3 ]
+'asin :[ 'a Real real_un a 4 ]
+'acos :[ 'a Real real_un a 5 ]
+'atan :[ 'a Real real_un a 6 ]
+'ln :[ 'a Real real_un a 7 ]
+'log :[ 'a Real real_un a 8 ]
+'exp :[ 'a Real real_un a 9 ]
+'deg :[ 'a Real real_un a 10 ]
+'dms :[ 'a Real real_un a 11 ]
+'pow :[ infix priority 95 'a Real 'b Real real_bin a b 4 ]
+
+'as-string :[ 'a Real real_str a ]
+'print :[ priority 10 'a array Word Real '[ print as-string {a} ] ]
+'prin :[ priority 10 'a array Word Real '[ prin as-string {a} ] ]
+'drop :[ 'a array Word Real '[ ] ]
+'zero-array :[ 'arr array Real
+    'i 0
+    while i < arr # [
+        change arr i 0 !2l !Real
+        inc i
+    ]
+]
+
+; The literal: "1.5" !r is parsed by this macro at
+; compile time into the eight BCD bytes; a runtime
+; string is refused by the unknown guard, as before.
+'!r :[ postfix priority 120 's String
+    'raw real-parse-raw s
+    '[ {raw} !2l !Real ]
+]
+'!r :[ postfix priority 120 'n SNumber real_from_snumber n ]
+'!r :[ postfix priority 120 'n Byte real_from_number n !n ]
+'!r :[ postfix priority 120 'n SByte real_from_snumber n !sn ]
+'!r :[ postfix priority 120 'n Number real_from_number n ]
