@@ -557,6 +557,7 @@ function usage() {
     console.log("        [--compact] optimise for space, paying speed (sharp target only for now)");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
+    console.log("        [--show-macro-expansion=NAME] show step by step the rewrites of macro NAME (repeatable, comma list allowed): call site, arguments, body execution, returned template, hygiene renaming, final expansion, nested expansions indented");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
     console.log("        [--verbose] full compiler tracing (the default)");
 }
@@ -656,12 +657,16 @@ async function main() {
             S.allocReportEnabled = true;
         } else if (option === "--zp-fallback-report") {
             S.zpFallbackReportEnabled = true;
+        } else if (option.startsWith("--show-macro-expansion=")) {
+            for (const name of option.slice("--show-macro-expansion=".length).split(",")) {
+                if (name !== "") S.showMacroExpansion.add(name);
+            }
         } else if (option === "--quiet") {
             S.compilerLogLevel = "quiet";
         } else if (option === "--verbose") {
             S.compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--sharp-rom=REV', '--compact', '--alloc-report', '--zp-fallback-report', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--sharp-rom=REV', '--compact', '--alloc-report', '--zp-fallback-report', '--show-macro-expansion=NAME', '--quiet' and '--verbose'`);
             usage();
             exit();
         }

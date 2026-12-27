@@ -16,7 +16,7 @@ import {
 } from "./ast.ts";
 import type {
     AST, CompileProgress, Context, ExpansionClonePlan, ExpansionScopeNode, FunctionSignature,
-    InstructionPosition, Location, MacroExpansionWord, MacroUnknownGuard, Target,
+    InstructionPosition, Location, MacroExpansionWord, MacroTraceFrame, MacroUnknownGuard, Target,
     Token, TokenType,
     ValueType, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
     Vocabulary,
@@ -1626,6 +1626,153 @@ function assignmentTargetKey(token: Token): string | undefined {
     return spec?.type === "value" ? definitionKey(spec.token) : undefined;
 }
 
+// --show-macro-expansion: step-by-step rewrite display for
+// the named macros. Every step is visually separated and
+// the code is pretty-printed as indented Cazzillo source,
+// never a flat token dump: call site, arguments as the
+// macro receives them, the grouped body, each assignment
+// to a body local as it executes (result accumulating arm
+// by arm in case/cond), the returned template, the hygiene
+// renaming, and the final grouped expansion. Nested
+// expansions inside a shown expansion's regrouping print
+// indented under it. Nothing here runs when the flag names
+// no macro.
+function traceIndent(depth: number): string {
+    return "  ".repeat(depth);
+}
+
+function prettyToken(token: Token, indent: string): string {
+    if (token === undefined) return "";
+    const inline = (text: string) => text.length <= 76 && !text.includes("\n");
+    if (token.type === "literal") return token.sourceTxt;
+    if (token.type === "group") {
+        const parts = token.childs.map(child => prettyToken(child, indent));
+        const joined = parts.join(" ");
+        return inline(joined) ? joined
+            : parts.map(part => indent + part).join("\n").trimStart();
+    }
+    if (token.type === "word_block") {
+        if (token.childs.length === 0) return "'[ ]";
+        const rendered = prettyFlat(token.childs, indent + "  ");
+        const joined = "'[ " + rendered.replaceAll("\n", " ").trim() + " ]";
+        return inline(joined) ? joined
+            : "'[\n" + rendered + "\n" + indent + "]";
+    }
+    if (token.type === "block" || token.type === "ref_block"
+        || token.type === "array_block") {
+        const prefix = token.type === "ref_block" ? ":" : "";
+        if (token.childs.length === 0) return prefix + "[ ]";
+        const parts = token.childs.map(child => prettyToken(child, indent + "  "));
+        const joined = prefix + "[ " + parts.join(" ") + " ]";
+        if (inline(joined)) return joined;
+        return prefix + "[\n"
+            + parts.map(part => indent + "  " + part).join("\n")
+            + "\n" + indent + "]";
+    }
+    if (token.type === "lit_word") {
+        const child = token.childs[0];
+        if (child === undefined) return "'" + token.txt;
+        const rendered = prettyToken(child, indent);
+        return rendered.startsWith(":[") || rendered.startsWith("[")
+            ? "'" + token.txt + " " + rendered
+            : "'" + token.txt + " " + rendered;
+    }
+    if (token.type === "set_word") {
+        return token.txt + ": " + prettyToken(token.childs[0], indent);
+    }
+    if (token.childs.length === 0) return token.sourceTxt || token.txt;
+    const args = token.childs.map(child => prettyToken(child, indent));
+    if (token.position === "infix" && args.length >= 2) {
+        return [args[0], token.txt, ...args.slice(1)].join(" ");
+    }
+    if (token.position === "postfix") {
+        return [...args, token.txt].join(" ");
+    }
+    const joined = [token.txt, ...args].join(" ");
+    if (inline(joined)) return joined;
+    return token.txt + "\n"
+        + args.map(arg => indent + "  " + arg).join("\n");
+}
+
+function prettySequence(tokens: AST, indent: string): string {
+    return tokens.map(token => indent + prettyToken(token, indent)).join("\n");
+}
+
+// Pretty-print a flat token stream (a returned template or
+// an array Word value): bracket groups become blocks,
+// statement starters begin a new line, everything else
+// stays on the line it belongs to.
+function prettyFlat(tokens: AST, indent: string): string {
+    type Item = { text: string, block: boolean, starter: boolean };
+    const parseItems = (start: number, stopAtClose: boolean): { items: Item[], next: number } => {
+        const items: Item[] = [];
+        let i = start;
+        while (i < tokens.length) {
+            const token = tokens[i];
+            if (token.type === "close_brackets") {
+                if (stopAtClose) return { items, next: i + 1 };
+                i++;
+                continue;
+            }
+            if (token.type === "open_brackets" || token.type === "open_ref_brackets"
+                || token.type === "open_lit_brackets") {
+                const prefix = token.type === "open_ref_brackets" ? ":"
+                    : token.type === "open_lit_brackets" ? "'" : "";
+                const inner = parseItems(i + 1, true);
+                const rendered = renderItems(inner.items, indent + "  ");
+                const joined = prefix + "[ " + rendered.replaceAll("\n", " ").trim() + " ]";
+                const text = joined.length <= 76 && !rendered.includes("\n\n")
+                    ? joined
+                    : prefix + "[\n" + rendered + "\n" + indent + "]";
+                items.push({ text, block: true, starter: false });
+                i = inner.next;
+                continue;
+            }
+            if (token.type === "group") {
+                items.push({ text: prettyToken(token, indent), block: false, starter: false });
+                i++;
+                continue;
+            }
+            const starter = token.type === "lit_word" || token.type === "set_word"
+                || token.type === "if" || token.type === "while"
+                || token.type === "either" || token.type === "return";
+            items.push({ text: token.sourceTxt || token.txt, block: false, starter });
+            i++;
+        }
+        return { items, next: i };
+    };
+    const renderItems = (items: Item[], at: string): string => {
+        const lines: string[] = [];
+        let line = "";
+        const flush = () => {
+            if (line !== "") lines.push(at + line);
+            line = "";
+        };
+        for (const item of items) {
+            if (item.starter && line !== "") flush();
+            if (item.text.includes("\n")) {
+                if (line !== "") line += " ";
+                line += item.text;
+                flush();
+                continue;
+            }
+            if (line !== "" && line.length + item.text.length > 76) flush();
+            line = line === "" ? item.text : line + " " + item.text;
+            if (item.block && items.length > 3) flush();
+        }
+        flush();
+        return lines.join("\n");
+    };
+    return renderItems(parseItems(0, false).items, indent);
+}
+
+function traceStep(depth: number, title: string, body: string) {
+    const at = traceIndent(depth);
+    console.log(at + "── " + title + " ──");
+    if (body !== "") console.log(body);
+    console.log("");
+}
+
 function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
     // filter definitions and struct
@@ -1916,6 +2063,59 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         }
     }
 
+    // --show-macro-expansion frame (see traceStep above).
+    const traceParent = S.macroTraceStack.at(-1);
+    const tracePendingDepth = macroCall.metadata?.expansionId === undefined
+        ? undefined
+        : S.macroTracePending.get(macroCall.metadata.expansionId);
+    const traceFrame: MacroTraceFrame | undefined = S.showMacroExpansion.size === 0 ? undefined : {
+        name: macroCall.txt,
+        depth: traceParent !== undefined ? traceParent.depth + 1
+            : tracePendingDepth !== undefined ? tracePendingDepth + 1 : 0,
+        shown: S.showMacroExpansion.has(macroCall.txt)
+            || tracePendingDepth !== undefined
+            || (traceParent !== undefined && traceParent.shown
+                && traceParent.phase === "regroup"),
+        phase: "build" as const,
+        assignments: [] as Array<{ name: string, value: string }>,
+    };
+    if (traceFrame !== undefined) {
+        S.macroTraceStack.push(traceFrame);
+        if (traceFrame.shown) {
+            const at = traceIndent(traceFrame.depth);
+            const loc = macroCall.loc;
+            console.log(at + "════════════════════════════════════════════════════════════");
+            const displayName = S.definitionAliasRegistry.get(macroCall.txt)?.originalName
+                ?? macroCall.txt;
+            console.log(at + "macro " + displayName + " — espansione");
+            console.log(at + "════════════════════════════════════════════════════════════");
+            console.log("");
+            traceStep(traceFrame.depth, "chiamata",
+                at + "  " + loc.filename + ":" + loc.row + ":" + loc.col + "\n"
+                + prettySequence([macroCall], at + "  "));
+            const argLines = macroCall.childs.map((child, i) => {
+                const name = paramNames[i] ?? ("arg" + (i + 1));
+                const rendered = child.type === "word_block"
+                    ? prettyFlat(child.childs, at + "    ")
+                    : prettyToken(child, at + "    ");
+                return at + "  " + name + " =\n"
+                    + (rendered.startsWith(at) ? rendered : at + "    " + rendered);
+            });
+            traceStep(traceFrame.depth, "argomenti come li riceve la macro",
+                argLines.join("\n"));
+            const signature = macroDef?.type === "function"
+                ? macroCall.functionSignature
+                    ?? findSuitableSignature(macroCall.childs, macroDef.signatures)
+                : undefined;
+            const body = signature?.token.childs[0];
+            if (body !== undefined) {
+                traceStep(traceFrame.depth,
+                    "corpo (raggruppato: le macro nel corpo sono già espanse, es. = su String diventa streq in case)",
+                    prettySequence(body.childs, at + "  "));
+            }
+        }
+    }
+
     // Incremental expansion scope: the definitions in scope
     // are one persistent structure growing with the parser
     // (see ExpansionScopeNode). The template for this exact
@@ -1976,7 +2176,19 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             macroCallLoc: macroCall.loc, callToken: newCall,
             paramNames, currentParam: undefined, unknown, transported, dependencies,
         };
-        returnedWords = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc, unknownGuard);
+        const traceSignature = traceFrame?.shown && macroDef?.type === "function"
+            ? macroCall.functionSignature
+                ?? findSuitableSignature(macroCall.childs, macroDef.signatures)
+            : undefined;
+        const macroTrace = traceFrame?.shown && traceSignature !== undefined
+            ? {
+                paramNames: paramNames.filter((name): name is string => name !== undefined),
+                onAssign: (name: string, value: string) => {
+                    traceFrame.assignments.push({ name, value });
+                },
+            }
+            : undefined;
+        returnedWords = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc, unknownGuard, macroTrace);
     } catch (e) {
         if (e instanceof MacroCompileError) {
             // The macro rejected its input: report at the
@@ -1988,6 +2200,24 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         throw e;
     } finally {
         restoreExpansionProgram(snapshot);
+    }
+
+    if (traceFrame !== undefined) {
+        traceFrame.phase = "regroup";
+        if (traceFrame.shown && traceFrame.assignments.length > 0) {
+            const at = traceIndent(traceFrame.depth);
+            const steps = traceFrame.assignments.map(assignment => {
+                const valueTokens = tokenizer(
+                    assignment.value, macroCall.loc.filename, vocabulary, true);
+                const rendered = valueTokens.length > 1
+                    ? prettyFlat(valueTokens, at + "    ")
+                    : at + "    " + assignment.value;
+                return at + "  " + assignment.name + " :=\n" + rendered;
+            });
+            traceStep(traceFrame.depth,
+                "esecuzione del corpo: assegnamenti alle locali, passo passo",
+                steps.join("\n\n"));
+        }
     }
 
     // Expansion output as word+metadata (step 2): each
@@ -2064,6 +2294,17 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             metadata: { ...childs[0].metadata!, groupId },
         } as Token);
     }
+    const traceNamesBefore: string[] = [];
+    if (traceFrame?.shown) {
+        const at = traceIndent(traceFrame.depth);
+        traceStep(traceFrame.depth, "template ritornato dal corpo",
+            prettyFlat(tokens, at + "  "));
+        const collectNames = (token: Token) => {
+            traceNamesBefore.push(token.txt);
+            token.childs.forEach(collectNames);
+        };
+        tokens.forEach(collectNames);
+    }
     // Hygiene phase 2: rename template binders (and their
     // template references) uniquely for this expansion.
     const freeReferences = renameTemplateBinders(tokens, expansionId);
@@ -2126,7 +2367,39 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         const expandStr = tokens.map(token => tokenToString(token)).join(" ");
         console.log(`macro ${callStr} expanded as ${expandStr}`);
     }
+    if (traceFrame?.shown) {
+        const at = traceIndent(traceFrame.depth);
+        const namesAfter: string[] = [];
+        const collectNames = (token: Token) => {
+            namesAfter.push(token.txt);
+            token.childs.forEach(collectNames);
+        };
+        tokens.forEach(collectNames);
+        const renames = new Map<string, string>();
+        traceNamesBefore.forEach((before, i) => {
+            const after = namesAfter[i];
+            if (after !== undefined && after !== before) renames.set(before, after);
+        });
+        traceStep(traceFrame.depth, "rinomina hygiene",
+            renames.size === 0
+                ? at + "  (nessuna)"
+                : [...renames.entries()]
+                    .map(([before, after]) => at + "  " + before + "  →  " + after)
+                    .join("\n"));
+    }
     const ast = groupSequence(macroCall.loc.filename, tokens, vocabulary, macroCall.context);
+    if (traceFrame !== undefined) {
+        if (traceFrame.shown) {
+            const at = traceIndent(traceFrame.depth);
+            traceStep(traceFrame.depth,
+                "espansione finale, come viene spliciata nel programma",
+                prettyFlat(flattenTokens(ast.childs), at + "  "));
+        }
+        if (traceFrame.shown) {
+            S.macroTracePending.set(expansionId, traceFrame.depth);
+        }
+        S.macroTraceStack.pop();
+    }
     // The expansion tokens were re-tokenised from text, so
     // the parse-time asm/naked marks are gone: re-derive
     // them on the grouped expansion, exactly as parse()

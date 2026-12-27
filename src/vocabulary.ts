@@ -32,7 +32,7 @@ import {
     simGetWordLocal, simGetWordPointedByTOS, simGetWordValue, simPrintValue, simSetWordGlobal,
     simSetWordLocal, simSetWordPointedByTOS, SIM_MEMORY_INITIAL, SIM_MEMORY_MAX, spliceArrayWordElements, stackPop, simPopTyped, simPushTyped, convertRaw,
     storeNumberOnHeap, storeStringOnHeap, stringTableHeapImage, syntheticWordMetadata,
-    unknownGuardRead, unknownGuardRuntime, unknownGuardWrite,
+    traceMacroAssignment, unknownGuardRead, unknownGuardRuntime, unknownGuardWrite,
 } from "./sim.ts";
 import {
     bytesToPacked, formatReal, packedToBytes, parseReal, RealError,
@@ -1497,6 +1497,7 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
                 unknownGuardWrite(simEnv, token, varName);
+                traceMacroAssignment(simEnv, token, varName);
                 if (varDef.global) return simSetWordGlobal(simEnv, varDef.internalType, getAsmVarName(token));
 
                 //const offset = getWordOffset(token.context, varName, "sim");
@@ -1549,6 +1550,9 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
                 if (varDef.type === "function" && varDef.naked) return;
+                if (varDef.type === "value" && !isParameter(token)) {
+                    traceMacroAssignment(simEnv, token, varName);
+                }
 
                 if (varDef.global) {
                     simSetWordGlobal(simEnv, varDef.internalType, getAsmVarName(token));

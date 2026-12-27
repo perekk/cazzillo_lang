@@ -383,6 +383,51 @@ export function unknownGuardRuntime(simEnv: SimEnvironment, what: string) {
         guard.macroCallLoc);
 }
 
+// --show-macro-expansion hook: an assignment to a local of
+// the traced macro body, decoded from the data stack before
+// the store pops it. Only the macro body's own locals
+// count: the enclosing ref_block must be the macro
+// definition, so a helper function the body calls (streq
+// inside case) does not leak its locals into the trace.
+export function traceMacroAssignment(simEnv: SimEnvironment, token: Token, varName: string = token.txt) {
+    const trace = simEnv.macroTrace;
+    if (trace === undefined) return;
+    let enclosing: Token | undefined = token.parent;
+    while (enclosing !== undefined && enclosing.type !== "ref_block") {
+        enclosing = enclosing.parent;
+    }
+    if (enclosing === undefined) return;
+    const enclosingParams = enclosing.childs.filter(isParameter).map(t => t.txt);
+    if (!trace.paramNames.every(name => enclosingParams.includes(name))) return;
+    const varDef = getWordDefinition(token.context, varName);
+    if (varDef === undefined || varDef.type !== "value" || varDef.global) return;
+    const stack = simEnv.dataStack;
+    const top = stack.at(-1) ?? 0;
+    const second = stack.at(-2) ?? 0;
+    let value: string;
+    const out = varDef.out;
+    if (out instanceof Array && out[0] === "array" && out[1] instanceof Array && out[1][0] === "word") {
+        const words: string[] = [];
+        for (let i = 0; i < second; i++) {
+            const tokenAdd = readNumberFromHeap(simEnv, top + i * 16);
+            const tokenLen = readNumberFromHeap(simEnv, top + i * 16 + 8);
+            words.push(readStringFromHeap(simEnv, tokenAdd, tokenLen));
+        }
+        value = words.join(" ");
+    } else if (out === "string") {
+        value = JSON.stringify(readStringFromHeap(simEnv, top, second));
+    } else if (out instanceof Array && out[0] === "word") {
+        value = readStringFromHeap(simEnv, top, second);
+    } else if (out === "bool") {
+        value = top !== 0 ? "true" : "false";
+    } else if (out instanceof Array) {
+        value = `${second} ${top}`;
+    } else {
+        value = String(top);
+    }
+    trace.onAssign(varName, value);
+}
+
 export function getValueDefinition(token: Token): VarDefinitionValue {
 
     const valueDef = getWordDefinition(token.context, token.txt);
@@ -1669,7 +1714,7 @@ function localizeToken(token: Token) {
 // returnOutput is set (metadata design step 2: the simulator
 // no longer returns a string to re-tokenise); an empty list
 // when running the program as target.
-export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location, unknownGuard?: SimEnvironment["unknownGuard"]): MacroExpansionWord[] {
+export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location, unknownGuard?: SimEnvironment["unknownGuard"], macroTrace?: SimEnvironment["macroTrace"]): MacroExpansionWord[] {
 
     const simEnv: SimEnvironment = simEnvironment ?? {
         addresses: [],
@@ -1687,7 +1732,8 @@ export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, s
         fieldStructTypes: new Map(),
         expansionId,
         macroCallLoc,
-        unknownGuard
+        unknownGuard,
+        macroTrace
     };
 
     simEnv.pc = ast;

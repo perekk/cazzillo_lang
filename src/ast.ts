@@ -503,7 +503,26 @@ export type SimEnvironment = {
     expansionId: number,
     macroCallLoc?: Location,
     unknownGuard?: MacroUnknownGuard,
+    // --show-macro-expansion: assignments to the traced
+    // macro body's own locals, reported as they execute.
+    macroTrace?: {
+        paramNames: string[],
+        onAssign: (name: string, value: string) => void,
+    },
 }
+
+// One frame of --show-macro-expansion tracing. Frames are
+// pushed for every expansion while the flag names at least
+// one macro, so nested expansions know their depth; only
+// named macros and expansions nested inside a shown
+// expansion's regrouping phase print their steps.
+export type MacroTraceFrame = {
+    name: string,
+    depth: number,
+    shown: boolean,
+    phase: "build" | "regroup",
+    assignments: Array<{ name: string, value: string }>,
+};
 
 export interface CazzilloDiagnostic {
     filename: string;
@@ -1020,6 +1039,15 @@ export type CompilerState = {
         key: string, name: string, macroName: string,
         paramName: string | undefined, loc: Location,
     }>;
+    // --show-macro-expansion=NAME: macros whose expansions
+    // print step by step. Empty (the default) is zero cost:
+    // doMacro checks the set once and traces nothing.
+    showMacroExpansion: Set<string>;
+    macroTraceStack: MacroTraceFrame[];
+    // Shown expansions whose output still has to regroup in
+    // the caller: nested macro calls carrying that
+    // expansionId print indented under it.
+    macroTracePending: Map<number, number>;
     printDescriptors: PrintDescriptor[];
     printDescriptorByKey: Map<string, PrintDescriptor>;
     printLabelByName: Map<string, string>;
@@ -1315,6 +1343,9 @@ export const S: CompilerState = {
     // re-grouped on every expansion).
     parameterDefaultCache: new WeakMap<Token, Token>(),
     macroTransportedReads: [],
+    showMacroExpansion: new Set<string>(),
+    macroTraceStack: [],
+    macroTracePending: new Map<number, number>(),
     printDescriptors: [],
     printDescriptorByKey: new Map<string, PrintDescriptor>(),
     printLabelByName: new Map<string, string>(),
@@ -1574,6 +1605,8 @@ export function resetCompilerState() {
     S.expansionScopeRoot = { parent: undefined, definition: undefined, template: undefined, clonePlan: undefined, children: new WeakMap() };
     S.parameterDefaultCache = new WeakMap();
     S.macroTransportedReads = [];
+    S.macroTraceStack = [];
+    S.macroTracePending.clear();
     S.zpLabelIndex = 0;
     S.zpBaseCache = new Map<number, string>();
     S.zpBaseCachePage = new Map<number, string>();
