@@ -1347,6 +1347,18 @@ export function bornWordMetadata(simEnv: SimEnvironment, token: Token): WordMeta
         return {
             ...token.metadata,
             marks,
+            // A groupId is the splice boundary of one
+            // expansion output; carried into a later
+            // expansion as data (a template quoted inside
+            // an either branch, materialised by the outer
+            // macro) it is stale: honouring it would wrap
+            // only part of the new expression in a group
+            // (the interpolated scalar carries no groupId),
+            // leaving an infix operator without its left
+            // operand. A group node materialising its own
+            // boundary re-adds it explicitly.
+            groupId: token.metadata.expansionId === simEnv.expansionId
+                ? token.metadata.groupId : undefined,
             ...(token.asmIns !== undefined ? { asmIns: token.asmIns } : {}),
         };
     }

@@ -30,6 +30,20 @@ include "lib/std.cazz"
 prova 1
 prova 2
 
+; A scalar splice as the operand of an infix inside a
+; quoted template carried by an either branch: the splice
+; boundary groupId of the either expansion must not leak
+; into the outer macro's expansion, or only part of the
+; expression is wrapped in a group and the infix loses
+; its left operand. Either returning the quoted templates
+; directly, recursive factorial included; doppio and
+; triplo share the parameter name n and must not confuse
+; their splices.
+'fattm :['n Number either n <= 1 ['[1]] ['[{n} * [fattm {n} - 1]]]]
+'doppio :['n Number either n <= 1 ['[1]] ['[{n} * 2]]]
+'triplo :['n Number either n <= 1 ['[1]] ['[{n} * 3]]]
+prin fattm 5 prin " " prin fattm 1 prin " " prin fattm 8 prin " " prin doppio 5 prin " " print triplo 5
+
 ; Nested splice: {campi} inside a cond arm body resolves
 ; in the enclosing macro, where campi lives, not in the
 ; cond expansion that captures the arms. Cond inside cond
