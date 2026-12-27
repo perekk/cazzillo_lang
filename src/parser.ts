@@ -951,8 +951,12 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
         return `'${varName} rom-array ${typeToStrType(type[1])} [0]`;
     }
     if (type[0] === "word") {
-        const auxDef = "'$$ " + typeToStrType(type);
-        return `${auxDef} '${varName} '$$'`;
+        // One auxiliary per variable: a macro with several
+        // Word parameters fabricates a default for each in
+        // the same expansion program.
+        const auxName = `$$${varName}`;
+        const auxDef = `'${auxName} ` + typeToStrType(type);
+        return `${auxDef} '${varName} '${auxName}'`;
     }
     if (type[0] === "syntax") {
         // Fabricated default for a transported Syntax
@@ -1040,7 +1044,21 @@ function cloneSyntaxToken(
         if (replaceContext !== undefined && context === replaceContext.from) {
             return replaceContext.to;
         }
-        if (context.element === undefined || !treeTokens.has(context.element)) {
+        // An element extracted from a built sequence (one
+        // record field pair out of result -> figli) carries
+        // the sequence context, whose element is the whole
+        // sequence node outside this tree: the definition
+        // token itself being in the tree is enough to need
+        // a fresh context for the copy.
+        const definesTreeToken = Object.values(context.varsDefinition)
+            .some(def => {
+                const defToken = def.type === "function"
+                    ? def.signatures[0]?.token : def.token;
+                return defToken !== undefined && treeTokens.has(defToken);
+            });
+        if (!definesTreeToken
+            && (context.element === undefined
+                || !treeTokens.has(context.element))) {
             return context;
         }
         let cloned = contextClones.get(context);
@@ -2048,6 +2066,7 @@ function buildSyntaxTemplate(
                 token.loc);
         };
 
+        const templateContext = createNewContext(context);
         const flat: AST = [];
         const bracketStack: string[] = [];
         for (const token of wordBlock.childs) {
@@ -2118,7 +2137,17 @@ function buildSyntaxTemplate(
                     node.syntaxSplice = true;
                     flat.push(node);
                 } else if (token.type === "lit_word" || token.type === "set_word") {
-                    if (node.childs.length > 0 || node.type === "literal"
+                    // A lit-word node (a contextual marker, a
+                    // field name) already holds one name: the
+                    // binder form is how the macro interprets
+                    // it as that name, as in '{campo} {valore}
+                    // building a record field pair.
+                    const holdsName = node.type === "word"
+                        || node.syntaxMarker === true
+                        || (node.type === "literal"
+                            && node.out instanceof Array
+                            && node.out[0] === "word");
+                    if (node.childs.length > 0 || !holdsName
                         || isABlock(node)) {
                         throw new MacroCompileError(
                             `{${name}} does not hold one name, so it cannot be spliced as a binder`,
@@ -2126,6 +2155,11 @@ function buildSyntaxTemplate(
                     }
                     flat.push({
                         ...node,
+                        // The binder lives in the template:
+                        // registering it in the captured
+                        // node's caller context would define
+                        // the field name there.
+                        context: templateContext,
                         type: token.type,
                         txt: node.txt,
                         sourceTxt: token.type === "lit_word"
@@ -2134,6 +2168,7 @@ function buildSyntaxTemplate(
                         ins: undefined,
                         out: undefined,
                         syntaxSplice: undefined,
+                        syntaxMarker: undefined,
                     });
                 } else {
                     // '{name}' word literal form.
@@ -2165,6 +2200,7 @@ function buildSyntaxTemplate(
                 }
                 flat.push({
                     ...value,
+                    context: templateContext,
                     type: token.type,
                     sourceTxt: token.type === "lit_word"
                         ? "'" + value.txt : value.txt + ":",
@@ -2206,7 +2242,6 @@ function buildSyntaxTemplate(
             }
         }
 
-        const templateContext = createNewContext(context);
         const ast = groupSequence(castToken.loc.filename, flat,
             vocabulary, templateContext);
         S.deferMacroExpansion++;
@@ -2237,6 +2272,15 @@ function buildSyntaxTemplate(
                 position: "prefix", priority: 150,
                 metadata: bornWordMetadata(simEnv, castToken),
             } as Token;
+        }
+        // The template context belongs to this tree: when
+        // the node is cloned for a splice, cloneSyntaxToken
+        // gives it a fresh context, so binders the template
+        // registered while grouping (a record field pair
+        // '{campo} {valore}) register again in the copy
+        // instead of colliding with themselves.
+        if (templateContext.element === undefined) {
+            templateContext.element = node;
         }
         return registerSyntaxValue(simEnv, node);
     };
@@ -5437,7 +5481,14 @@ export function typeCheck(token: Token, vocabulary: Vocabulary) {
     if (token.type === "new") {
         assertChildNumber(token, 2);
         const childName = token.childs[0];
-        const structDef = getWordDefinition(token.context, childName.txt);
+        // The type name may arrive by splice from the
+        // caller (zip's Persona parameter): it resolves
+        // where it was written, not only where the
+        // template's new was written.
+        const structDef = getWordDefinition(token.context, childName.txt)
+            ?? (childName.context !== undefined
+                ? getWordDefinition(childName.context, childName.txt)
+                : undefined);
         if (structDef?.type !== "struct") {
             logError(childName.loc, `cannot find the definition for '${childName.txt}'`);
             exit();
@@ -5449,6 +5500,19 @@ export function typeCheck(token: Token, vocabulary: Vocabulary) {
             logError(childRecord.loc, `'${childRecord.txt}' does not have a context`);
             exit();
         }
+
+        // Record entries may arrive as a spliced Syntax
+        // sequence: a group of field pairs built by a macro
+        // (zip accumulating '{campo} {valore}) is the entries
+        // themselves, and an empty sequence is no entry.
+        const flattenRecordEntries = (entries: AST): AST =>
+            entries.flatMap(entry =>
+                entry.type === "group"
+                    ? flattenRecordEntries(entry.childs)
+                    : (entry.type === "block" && entry.childs.length === 0)
+                        ? []
+                        : [entry]);
+        childRecord.childs = flattenRecordEntries(childRecord.childs);
 
         // check if all of the record entries are in the struct definition
         for (let i = 0; i < childRecord.childs.length; i++) {
@@ -6807,7 +6871,11 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
     // the scan has not closed yet) and a marker is
     // followed by a block element or the end of the
     // sequence, as else is
-    // followed by its body. An undefined word inside an
+    // followed by its body, or by another undefined bare
+    // word: a name list ([nome eta] field names for a zip
+    // macro) is markers all the way, and foo bar could not
+    // be a valid call either way, foo being undefined. An
+    // undefined word inside an
     // expression (x + els), as an operand (print els) or
     // with a value after it (foo 1, indistinguishable
     // from a call) stays the usual unknown-word error,
@@ -6836,14 +6904,180 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             || token.type === "record" || token.type === "array_block"
             || token.type === "group");
 
+    // Postfix macro operands precede the macro, so their
+    // parameter slots cannot be pushed when the macro token
+    // is reached: by then the operand blocks have grouped
+    // as ordinary code and an undefined marker word has
+    // already errored. A postfix DSL grammar
+    // ([nome eta] defines Persona as ["davide" 57] zip)
+    // therefore gets its slots from a lookahead: for each
+    // postfix macro in the sequence, walk backwards over
+    // the values it claims, by arity balance, and assign
+    // each operand start its ordinal slot. An operator
+    // tighter than the macro continues the operand
+    // expression to the left (eta >= 18 and patente as one
+    // operand at priority 40); a looser prefix call before
+    // the claim (print ... zip) stays outside it. Only
+    // capture slots coerce anything; ordinary operands
+    // group exactly as before.
+    const postfixSlots = new Map<Token, MacroSlot>();
+    const postfixMacroTokens = new Set<Token>();
+    const postfixClaims: { start: Token, macro: Token }[] = [];
+    const postfixPartialClaims = new Map<Token, number>();
+    const tokenIO = (token: Token):
+        { ins: number, out: number, position: string, priority: number } | undefined => {
+        if (token.type === "literal" || isABlock(token)
+            || token.type === "array_block" || token.type === "group"
+            || token.type === "record") {
+            return { ins: 0, out: 1, position: "prefix", priority: 1000 };
+        }
+        if (token.childs.length > 0) {
+            return {
+                ins: 0, out: token.out === "void" ? 0 : 1,
+                position: "prefix", priority: 1000,
+            };
+        }
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def === undefined) {
+                // A marker or name operand of the postfix
+                // grammar: one value, no operands.
+                return { ins: 0, out: 1, position: "prefix", priority: 1000 };
+            }
+            if (def.type !== "function") {
+                return { ins: 0, out: 1, position: "prefix", priority: 1000 };
+            }
+            return {
+                ins: Math.max(...def.signatures.map(sig => sig.ins.length)),
+                out: def.arityOut, position: def.position,
+                priority: def.priority,
+            };
+        }
+        const instr = vocabulary[token.type];
+        if (instr === undefined) return undefined;
+        const ins = token.expectedArity ?? instr.expectedArity;
+        const out = token.expectedArityOut ?? instr.expectedArityOut;
+        if (ins === undefined || out === undefined) return undefined;
+        return {
+            ins, out: (token.type === "either" || token.type === "error") ? 1 : out,
+            position: token.position ?? instr.position,
+            priority: token.priority ?? instr.priority ?? 10,
+        };
+    };
+    const computedPostfix = new Set<Token>();
+    const computePostfixClaim = (z: number) => {
+        const macroToken = sequence[z];
+        if (macroToken.type !== "word" || computedPostfix.has(macroToken)) return;
+        const def = getWordDefinition(macroToken.context, macroToken.txt);
+        // Not registered yet (its definition is earlier in
+        // this same sequence): retry when the scan gets
+        // closer, after that definition segment has cut.
+        if (def === undefined) return;
+        computedPostfix.add(macroToken);
+        if (def.type !== "function" || !def.isMacro
+            || def.position !== "postfix" || def.arity === 0) return;
+        const sigs = def.signatures.filter(sig => sig.ins.length === def.arity);
+        if (sigs.length === 0
+            || !sigs.some(sig => sig.ins.some(isCaptureType))) return;
+        const starts: number[] = [];
+        let balance = 0;
+        let partial = false;
+        for (let k = z - 1; k >= 0 && starts.length < def.arity; k--) {
+            // A definition binder or a void call before the
+            // claim completes is a statement barrier: the
+            // macro is missing operands (a marker omitted
+            // from its grammar, say). The operands found
+            // still get their slots from the first ordinal,
+            // so they group as the grammar they are and
+            // the arity error at the macro names the real
+            // problem, instead of an unknown field name
+            // inside a block nobody captured.
+            if (sequence[k].type === "lit_word"
+                || sequence[k].type === "set_word") {
+                partial = starts.length > 0;
+                break;
+            }
+            const io = tokenIO(sequence[k]);
+            if (io === undefined) return;
+            if (io.out === 0 && starts.length > 0) {
+                partial = true;
+                break;
+            }
+            balance += io.out - io.ins;
+            if (balance < 0) break;
+            if (balance !== starts.length + 1) continue;
+            const prevToken = k > 0 ? sequence[k - 1] : undefined;
+            const prev = prevToken !== undefined
+                ? tokenIO(prevToken) : undefined;
+            // A definition binder ('p ... zip) is not a call
+            // claiming the first operand: the postfix result
+            // is its initializer, so the claim starts after it.
+            if (prev !== undefined && prev.priority > def.priority
+                && prevToken!.type !== "lit_word"
+                && prevToken!.type !== "set_word"
+                && (prev.position === "infix" || prev.position === "postfix"
+                    || (prev.position === "prefix" && prev.ins > 0))) {
+                continue;
+            }
+            starts.unshift(k);
+        }
+        if (starts.length !== def.arity && !partial) return;
+        if (partial) postfixPartialClaims.set(macroToken, starts.length);
+        postfixMacroTokens.add(macroToken);
+        postfixClaims.push({ start: sequence[starts[0]], macro: macroToken });
+        starts.forEach((start, ordinal) => {
+            if (!postfixSlots.has(sequence[start])) {
+                postfixSlots.set(sequence[start], {
+                    macro: macroToken.txt, ordinal,
+                    types: sigs.map(sig => sig.ins[ordinal]),
+                });
+            }
+        });
+    };
+
     for (let j = 0; j < sequence.length; j++) {
         let token = sequence[j];
+
+        // A postfix macro later in this sequence claims
+        // operands starting here or soon: compute its
+        // slots before the first operand groups. Its
+        // definition may register only after an earlier
+        // segment of this sequence cuts, so this runs
+        // lazily as the scan advances, not once up front.
+        if (token.type === "block" || token.type === "word") {
+            for (let z = j + 1; z < sequence.length; z++) {
+                // A definition or assignment ahead belongs
+                // to a later statement: a postfix macro
+                // after it claims operands from there, and
+                // its claim is computed when the scan
+                // reaches them. The lookahead therefore
+                // stays inside the current statement, the
+                // same bound the multi-parameter postfix
+                // segmentation simulation already uses.
+                if (sequence[z].type === "lit_word"
+                    || sequence[z].type === "set_word") break;
+                computePostfixClaim(z);
+            }
+        }
+        const partialOperands = postfixPartialClaims.get(token);
+        if (partialOperands !== undefined) {
+            const def = getWordDefinition(token.context, token.txt);
+            const arity = def?.type === "function" ? def.arity : partialOperands;
+            logError(token.loc,
+                `the word ${token.txt} expects ${arity} parameters, but got only ${partialOperands}! ` +
+                `Postfix operands must be grouped values before it: a parameter of its grammar is missing`);
+            exit();
+        }
 
         if (syntaxElements && slots.length === 0 && childLeft <= 0) {
             if (token.type === "word" && !token.txt.startsWith("__")
                 && getWordDefinition(token.context, token.txt) === undefined
                 && (j === sequence.length - 1
-                    || isBlockElement(sequence[j + 1]))) {
+                    || isBlockElement(sequence[j + 1])
+                    || (sequence[j + 1].type === "word"
+                        && !sequence[j + 1].txt.startsWith("__")
+                        && getWordDefinition(sequence[j + 1].context,
+                            sequence[j + 1].txt) === undefined))) {
                 convertMarker(token);
             } else if (token.type === "block" && token.childs.length === 1
                 && token.childs[0].type === "word"
@@ -6856,7 +7090,9 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
 
         const tokenPosition0 = getTokenPosition([token]);
         const fillsSlot = tokenPosition0 === "prefix";
-        const slot: MacroSlot = fillsSlot ? slots.at(-1) : lastFilledSlot;
+        const postfixSlot = postfixSlots.get(token);
+        const slot: MacroSlot = postfixSlot
+            ?? (fillsSlot ? slots.at(-1) : lastFilledSlot);
         let coerced = false;
         if (fillsSlot && slot !== undefined) {
             // The same contextual marker, in parameter
@@ -6877,11 +7113,29 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 t instanceof Array && t[0] === "syntax" && t[1] === "any";
             if (slot.types.length > 0
                 && slot.types.every(isSyntaxAnyType)
-                && isBlockElement(sequence[j + 1])) {
+                && (isBlockElement(sequence[j + 1])
+                    // A postfix operand slot is a fixed
+                    // grammar position: the marker there is
+                    // followed by the next operand, a name
+                    // as often as a block (defines Persona).
+                    || postfixSlot !== undefined)) {
                 if (token.type === "word"
                     && !token.txt.startsWith("__")
                     && getWordDefinition(token.context, token.txt) === undefined) {
                     convertMarker(token);
+                    coerced = true;
+                } else if (token.type === "word"
+                    && getWordDefinition(token.context, token.txt)?.type === "struct") {
+                    // A type name in a Syntax grammar
+                    // position (Persona between defines and
+                    // as) is not a value expression: it
+                    // arrives as the lit-word node, parola
+                    // 'Persona', tipo Word, and splicing it
+                    // writes the name itself. Not a marker:
+                    // the macro may splice it, into
+                    // new {tipo} [...] for instance.
+                    convertMarker(token);
+                    token.syntaxMarker = undefined;
                     coerced = true;
                 } else if (token.type === "set_word" && token.txt === "") {
                     token.txt = ":";
@@ -7112,7 +7366,15 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         // Advance the parameter-slot stack (see above): this
         // token fills the top slot, then pushes its own
         // parameter slots, macro ordinals when it is a macro.
-        if (fillsSlot) {
+        if (postfixSlot !== undefined) {
+            // An operand of a postfix macro fills that
+            // macro's grammar slot, not the enclosing
+            // call's parameter slot: print ... zip keeps
+            // print's slot for the zip result.
+            lastFilledSlot = postfixSlot;
+        } else if (postfixMacroTokens.has(token)) {
+            if (slots.length > 0) lastFilledSlot = slots.pop();
+        } else if (fillsSlot) {
             if (slots.length > 0) slots.pop();
             lastFilledSlot = slot;
         }
@@ -7210,6 +7472,21 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 // before.
                 if (endOfBlock
                     && multiPostfixClaimsAcrossCut(sequence, j + 1, vocabulary)) {
+                    endOfBlock = false;
+                }
+
+                // A computed postfix claim is a grammar
+                // span: cutting inside it would separate
+                // operands the macro has already claimed
+                // by arity balance, markers included --
+                // the simulation above cannot see a marker
+                // operand yet, because it converts only
+                // when the scan reaches it.
+                if (endOfBlock && postfixClaims.some(claim => {
+                    const start = sequence.indexOf(claim.start);
+                    const macro = sequence.indexOf(claim.macro);
+                    return start >= 0 && start <= j && j < macro;
+                })) {
                     endOfBlock = false;
                 }
 
