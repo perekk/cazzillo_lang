@@ -15,7 +15,8 @@ import {
     S, CazzilloCompileError, containsSyntaxType, dumpAst, exit,
     checkRealSubset, getWordDefinition, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isX86Target,
     numberWidthForTarget,
-    logError, MacroCompileError, nakedDefinitionOf, resetCompilerState,
+    logError, MacroCompileError, nakedDefinitionOf, parseMacroTraceFilter, resetCompilerState,
+    splitMacroTraceEntries,
     sizeOfValueType, tokenToString, verboseLogging, VIC20_LAYOUTS, VIC20_RAM_NAMES, vic20Layout,
 } from "./src/ast.ts";
 import type {
@@ -590,6 +591,8 @@ function usage() {
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
     console.log("        [--show-macro-expansion=NAME] show step by step the rewrites of macro NAME (repeatable, comma list allowed): call site, arguments, body execution (author locals only), returned template, hygiene renaming, final expansion; unnamed nested expansions summarized indented, named ones traced in full");
     console.log("        [--show-macro-expansion=NAME:full] as above, plus the grouped body and the internal __ temporaries");
+    console.log("        [--show-macro-expansion='NAME[T1,T2]'] only the overload of NAME with those parameter types (short captured type, e.g. '<[Real,Real]', or long form 'array Word Real'); suppressed expansions counted in a closing summary");
+    console.log("        [--show-macro-expansion='@file:row:col'] only the macro call at that site (NAME@file:row:col also accepted, file may be a path suffix); signature, position and :full combine");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
     console.log("        [--verbose] full compiler tracing (the default)");
 }
@@ -690,16 +693,15 @@ async function main() {
         } else if (option === "--zp-fallback-report") {
             S.zpFallbackReportEnabled = true;
         } else if (option.startsWith("--show-macro-expansion=")) {
-            for (const entry of option.slice("--show-macro-expansion=".length).split(",")) {
-                if (entry === "") continue;
-                const full = entry.endsWith(":full");
-                const name = full ? entry.slice(0, -":full".length) : entry;
-                if (name === "" || name.includes(":")) {
-                    console.error(`ERROR: '--show-macro-expansion' wants NAME or NAME:full, got '${entry}'`);
+            const value = option.slice("--show-macro-expansion=".length);
+            for (const entry of splitMacroTraceEntries(value)) {
+                if (entry.trim() === "") continue;
+                const filter = parseMacroTraceFilter(entry);
+                if (filter === undefined) {
+                    console.error(`ERROR: '--show-macro-expansion' wants NAME, NAME[T1,T2], NAME@file:row:col or @file:row:col, each optionally followed by :full, got '${entry}'`);
                     usage(); exit();
                 }
-                S.showMacroExpansion.add(name);
-                if (full) S.showMacroExpansionFull.add(name);
+                S.showMacroExpansion.push(filter);
             }
         } else if (option === "--quiet") {
             S.compilerLogLevel = "quiet";

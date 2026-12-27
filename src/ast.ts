@@ -676,6 +676,142 @@ export type MacroTraceFrame = {
     assignments: Array<{ name: string, value: string }>,
 };
 
+// One --show-macro-expansion entry, parsed. NAME alone
+// traces every expansion of that macro; NAME[T1,T2]
+// only the overload whose declared parameter types are
+// T1,T2 in order (short captured type, Real for a
+// parameter declared array Word Real, or the long form
+// array Word Real when the capture kind matters);
+// NAME@file:row:col, or @file:row:col with no name,
+// only the call at that site (file may be a path
+// suffix). Signature and position combine with AND;
+// :full adds the grouped body and the temporaries.
+export type MacroTraceFilter = {
+    name?: string,
+    signature?: string[],
+    position?: { file: string, row: number, col: number },
+    full: boolean,
+};
+
+// Split a flag value on commas, keeping the commas
+// inside a signature's [ ... ] with their entry:
+// '<[Real,Real],cond:full' is two entries.
+export function splitMacroTraceEntries(value: string): string[] {
+    const entries: string[] = [];
+    let depth = 0;
+    let current = "";
+    for (const char of value) {
+        if (char === "[") depth++;
+        else if (char === "]") depth--;
+        if (char === "," && depth === 0) {
+            entries.push(current);
+            current = "";
+        } else {
+            current += char;
+        }
+    }
+    entries.push(current);
+    return entries;
+}
+
+// Parse one entry; undefined when malformed, so the CLI
+// can refuse it with the accepted forms spelled out.
+export function parseMacroTraceFilter(entry: string): MacroTraceFilter | undefined {
+    let rest = entry.trim();
+    if (rest === "") return undefined;
+    const full = rest.endsWith(":full");
+    if (full) rest = rest.slice(0, -":full".length);
+    if (rest === "") return undefined;
+
+    let position: MacroTraceFilter["position"];
+    const at = rest.indexOf("@");
+    if (at >= 0) {
+        const where = rest.slice(at + 1);
+        rest = rest.slice(0, at);
+        const match = /^(.+):(\d+):(\d+)$/.exec(where);
+        if (match === null) return undefined;
+        position = {
+            file: match[1],
+            row: Number(match[2]),
+            col: Number(match[3]),
+        };
+        if (position.row < 1 || position.col < 1) return undefined;
+    }
+
+    let signature: string[] | undefined;
+    const open = rest.indexOf("[");
+    if (open >= 0) {
+        if (!rest.endsWith("]")) return undefined;
+        const inside = rest.slice(open + 1, -1).trim();
+        rest = rest.slice(0, open);
+        signature = inside === "" ? []
+            : inside.split(",").map(param => param.trim().replace(/\s+/g, " "));
+        if (signature.some(param => param === "" || /[\[\]@:]/.test(param))) {
+            return undefined;
+        }
+    }
+
+    const name = rest === "" ? undefined : rest;
+    if (name !== undefined && /[\s\[\]@:,'"]/.test(name)) return undefined;
+    if (name === undefined && position === undefined) return undefined;
+    return { name, signature, position, full };
+}
+
+// The type a capture parameter captures, spelled short:
+// Real for array Word Real and Word Real, Bool for
+// Syntax Bool, any for array Syntax any. A parameter
+// that is not a capture keeps its declared spelling.
+function capturedTypeText(t: ValueType): string {
+    if (t instanceof Array && t[0] === "array"
+        && t[1] instanceof Array && (t[1][0] === "word" || t[1][0] === "syntax")) {
+        return t[1][1] === "any" ? "any" : syntaxTypeText(t[1][1]);
+    }
+    if (t instanceof Array && (t[0] === "word" || t[0] === "syntax")) {
+        return t[1] === "any" ? "any" : syntaxTypeText(t[1]);
+    }
+    return syntaxTypeText(t);
+}
+
+// Does this filter select the expansion of macro `name`
+// (displayName is the original name behind a hygiene
+// alias) with signature parameter types `ins`, called
+// at `loc`? A signature parameter matches its long
+// declared spelling or its short captured type.
+export function macroTraceFilterMatches(
+    filter: MacroTraceFilter,
+    name: string,
+    displayName: string,
+    ins: ValueType[] | undefined,
+    loc: Location,
+): boolean {
+    if (filter.name !== undefined
+        && filter.name !== name && filter.name !== displayName) {
+        return false;
+    }
+    if (filter.signature !== undefined) {
+        if (ins === undefined || ins.length !== filter.signature.length) {
+            return false;
+        }
+        for (let i = 0; i < ins.length; i++) {
+            const wanted = filter.signature[i];
+            if (wanted !== syntaxTypeText(ins[i])
+                && wanted !== capturedTypeText(ins[i])) {
+                return false;
+            }
+        }
+    }
+    if (filter.position !== undefined) {
+        const filename = loc.filename.replaceAll("\\", "/");
+        const file = filter.position.file.replaceAll("\\", "/");
+        if (filename !== file && !filename.endsWith("/" + file)) return false;
+        if (loc.row !== filter.position.row
+            || loc.col !== filter.position.col) {
+            return false;
+        }
+    }
+    return true;
+}
+
 export interface CazzilloDiagnostic {
     filename: string;
     row: number;
@@ -1205,13 +1341,14 @@ export type CompilerState = {
         key: string, name: string, macroName: string,
         paramName: string | undefined, loc: Location,
     }>;
-    // --show-macro-expansion=NAME: macros whose expansions
-    // print step by step. Empty (the default) is zero cost:
-    // doMacro checks the set once and traces nothing.
-    // NAME:full also puts NAME in showMacroExpansionFull:
-    // grouped body and internal temporaries join the trace.
-    showMacroExpansion: Set<string>;
-    showMacroExpansionFull: Set<string>;
+    // --show-macro-expansion entries: which expansions
+    // print step by step (see MacroTraceFilter). Empty
+    // (the default) is zero cost: doMacro checks the list
+    // once and traces nothing. Expansions of a named macro
+    // that its filters suppress are counted here, by name,
+    // for the summary line at the end of parse().
+    showMacroExpansion: MacroTraceFilter[];
+    macroTraceSuppressed: Map<string, number>;
     macroTraceStack: MacroTraceFrame[];
     // Shown expansions whose output still has to regroup in
     // the caller: nested macro calls carrying that
@@ -1514,8 +1651,8 @@ export const S: CompilerState = {
     // re-grouped on every expansion).
     parameterDefaultCache: new WeakMap<Token, Token>(),
     macroTransportedReads: [],
-    showMacroExpansion: new Set<string>(),
-    showMacroExpansionFull: new Set<string>(),
+    showMacroExpansion: [],
+    macroTraceSuppressed: new Map<string, number>(),
     macroTraceStack: [],
     macroTracePending: new Map<number, number>(),
     printDescriptors: [],
@@ -1781,6 +1918,7 @@ export function resetCompilerState() {
     S.macroTransportedReads = [];
     S.macroTraceStack = [];
     S.macroTracePending.clear();
+    S.macroTraceSuppressed.clear();
     S.zpLabelIndex = 0;
     S.zpBaseCache = new Map<number, string>();
     S.zpBaseCachePage = new Map<number, string>();

@@ -14,7 +14,9 @@
 // Run: deno run --allow-all tests/macro_expansion_trace_probe.ts
 
 import "../cazz.ts"; // wires parser/vocabulary callbacks
-import { S, resetCompilerState } from "../src/ast.ts";
+import {
+    S, parseMacroTraceFilter, resetCompilerState, splitMacroTraceEntries,
+} from "../src/ast.ts";
 import { createVocabulary } from "../src/vocabulary.ts";
 import { parse, tokenizeProgram } from "../src/parser.ts";
 
@@ -22,12 +24,11 @@ function run(source: string, show: string[]): string {
     resetCompilerState();
     S.hostDiagnostics = [];
     S.compilerLogLevel = "quiet";
-    S.showMacroExpansion = new Set(
-        show.map(entry => entry.endsWith(":full")
-            ? entry.slice(0, -":full".length) : entry));
-    S.showMacroExpansionFull = new Set(
-        show.filter(entry => entry.endsWith(":full"))
-            .map(entry => entry.slice(0, -":full".length)));
+    S.showMacroExpansion = show.map(entry => {
+        const filter = parseMacroTraceFilter(entry);
+        if (filter === undefined) throw new Error("bad filter " + entry);
+        return filter;
+    });
     S.vocabulary = createVocabulary();
     const lines: string[] = [];
     const original = console.log;
@@ -38,8 +39,7 @@ function run(source: string, show: string[]): string {
     } finally {
         console.log = original;
         S.hostDiagnostics = null;
-        S.showMacroExpansion = new Set();
-        S.showMacroExpansionFull = new Set();
+        S.showMacroExpansion = [];
     }
     return lines.join("\n");
 }
@@ -129,6 +129,108 @@ check("descent templates", fatt.includes("3 * [ fatt-macro 3 - 1 ]")
 
 const silent = run(CASE2, []);
 check("no flag, no output", silent === "");
+check("no filters, no suppressed summary",
+    !traced.includes("soppresse dai filtri"));
+
+// Signature filter: only the named overload traces, the
+// others are counted in the closing summary.
+const OVERLOADS = `
+include "lib/std.cazz"
+'mostra :['n Number '[ print {n} ]]
+'mostra :['b Bool '[ print 9 ]]
+mostra 1
+mostra true
+mostra 2
+`;
+const byNumber = run(OVERLOADS, ["mostra[Number]"]);
+check("signature filter shows only that overload",
+    byNumber.split("macro mostra — espansione").length === 3);
+check("suppressed counted in summary",
+    byNumber.includes("riepilogo trace")
+    && byNumber.includes("1 espansione di mostra soppresse dai filtri"));
+const byString = run(OVERLOADS, ["mostra[Bool]"]);
+check("other overload, other count",
+    byString.split("macro mostra — espansione").length === 2
+    && byString.includes("2 espansioni di mostra soppresse dai filtri"));
+const byFull = run(OVERLOADS, ["mostra[Number]:full"]);
+check("signature combines with :full",
+    byFull.includes("corpo (raggruppato")
+    && byFull.split("macro mostra — espansione").length === 3);
+const byBoth = run(OVERLOADS, ["mostra[Number]", "mostra[Bool]"]);
+check("two signature filters show both, nothing suppressed",
+    byBoth.split("macro mostra — espansione").length === 4
+    && !byBoth.includes("soppresse dai filtri"));
+
+// Short captured type and long declared form select the
+// same capture overload; the wrong capture kind matches
+// nothing and says so in the summary.
+const CAPTURES = `
+include "lib/std.cazz"
+'tag :['a array Word Number '[ print {a} ]]
+'tag :['a array Word String '[ print {a} ]]
+tag 1
+tag "x"
+`;
+const shortForm = run(CAPTURES, ["tag[Number]"]);
+check("short captured type selects the overload",
+    shortForm.split("macro tag — espansione").length === 2
+    && shortForm.includes("1 espansione di tag soppresse dai filtri"));
+const longForm = run(CAPTURES, ["tag[array Word Number]"]);
+check("long declared form selects the same overload",
+    longForm.split("macro tag — espansione").length === 2);
+const wrongKind = run(CAPTURES, ["tag[Syntax Number]"]);
+check("wrong capture kind matches nothing, counted",
+    !wrongKind.includes("macro tag — espansione")
+    && wrongKind.includes("2 espansioni di tag soppresse dai filtri"));
+
+// cond's declared parameter, spelled long.
+const COND = `
+include "lib/std.cazz"
+cond [ true [print 1] ]
+`;
+const condTraced = run(COND, ["cond[array Syntax any]"]);
+check("cond[array Syntax any] traces cond",
+    condTraced.includes("macro cond — espansione"));
+
+// Position filter: one call site, name optional.
+const PING = "include \"lib/std.cazz\"\n'ping :['n Number '[ print {n} ]]\n"
+    + "ping 1\n"
+    + "ping 2\n";
+const atSite = run(PING, ["@probe.cazz:3:1"]);
+check("position without name traces that call only",
+    atSite.split("macro ping — espansione").length === 2
+    && atSite.includes("probe.cazz:3:1"));
+const namedSite = run(PING, ["ping@probe.cazz:4:1"]);
+check("position with name traces that call, suppresses the other",
+    namedSite.split("macro ping — espansione").length === 2
+    && namedSite.includes("probe.cazz:4:1")
+    && namedSite.includes("1 espansione di ping soppresse dai filtri"));
+const suffixSite = run(PING, ["ping@probe.cazz:3:1", "mostra[Number]"]);
+check("position combines in a list with a signature filter",
+    suffixSite.split("macro ping — espansione").length === 2);
+
+// Entry parsing: comma list keeps signature commas, and
+// malformed entries are refused, never guessed.
+check("comma list respects signature brackets",
+    JSON.stringify(splitMacroTraceEntries("<[Real,Real],cond:full"))
+        === JSON.stringify(["<[Real,Real]", "cond:full"]));
+check("signature entry parses",
+    JSON.stringify(parseMacroTraceFilter("<[Real,Real]:full"))
+        === JSON.stringify({
+            name: "<", signature: ["Real", "Real"], full: true,
+        }));
+check("position entry parses without name",
+    JSON.stringify(parseMacroTraceFilter("@probe.cazz:3:12"))
+        === JSON.stringify({
+            position: { file: "probe.cazz", row: 3, col: 12 },
+            full: false,
+        }));
+for (const bad of ["", ":full", "mostra[Number", "mostra[]x",
+    "mostra[Number,,String]", "@probe.cazz:3", "@probe.cazz:0:1",
+    "@:3:12", "mo stra", "mostra:fullx", "[Number]"]) {
+    check("malformed refused: " + JSON.stringify(bad),
+        parseMacroTraceFilter(bad) === undefined);
+}
 
 console.log(failures === 0
     ? "macro expansion trace probe: all ok"

@@ -11,7 +11,7 @@ import {
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
     isArrayLikeType, isDerivedType, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
-    nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
+    macroTraceFilterMatches, nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
     tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
 import type {
@@ -2825,19 +2825,54 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         : S.macroTracePending.get(macroCall.metadata.expansionId);
     const traceDisplayName = S.definitionAliasRegistry.get(macroCall.txt)?.originalName
         ?? macroCall.txt;
-    const traceNamed = S.showMacroExpansion.has(macroCall.txt)
-        || S.showMacroExpansion.has(traceDisplayName);
-    const traceSummary = !traceNamed
+    // The filters decide: an expansion prints in full
+    // when a filter selects it (name, and signature
+    // and/or call-site position when given). An expansion
+    // of a named macro that no filter selects is
+    // suppressed and counted for the end-of-parse
+    // summary, and does not even print as a nested
+    // summary: the user filtered it out on purpose.
+    // The signature stored on the call at grouping time
+    // can be stale for capture macros: either's condition
+    // capture groups x < "2" !r before the captures know
+    // they hold Real, and stores the first compatible <
+    // (Byte, Byte), while the expansion itself runs the
+    // Real overload. By expansion time each captured
+    // child carries its refined capture type in out
+    // (array Word Real), so the expansion's signature is
+    // the one matching those types exactly; only when no
+    // signature matches exactly does the ordinary choice
+    // stand.
+    const traceSignature = S.showMacroExpansion.length === 0
+        || macroDef?.type !== "function"
+        ? macroSignature
+        : macroDef.signatures.find(signature =>
+            signature.ins.length === macroCall.childs.length
+            && signature.ins.every((type, i) =>
+                macroCall.childs[i].out !== undefined
+                && areTypesEqual(type, macroCall.childs[i].out)))
+            ?? findSuitableSignature(macroCall.childs, macroDef.signatures)
+            ?? macroSignature;
+    const traceMatched = S.showMacroExpansion.filter(filter =>
+        macroTraceFilterMatches(filter, macroCall.txt, traceDisplayName,
+            traceSignature?.ins, macroCall.loc));
+    const traceNamed = traceMatched.length > 0;
+    const traceNameMatched = S.showMacroExpansion.some(filter =>
+        filter.name === macroCall.txt || filter.name === traceDisplayName);
+    if (!traceNamed && traceNameMatched) {
+        S.macroTraceSuppressed.set(traceDisplayName,
+            (S.macroTraceSuppressed.get(traceDisplayName) ?? 0) + 1);
+    }
+    const traceSummary = !traceNamed && !traceNameMatched
         && (tracePendingDepth !== undefined
             || (traceParent !== undefined && traceParent.shown
                 && traceParent.phase === "regroup"));
-    const traceFrame: MacroTraceFrame | undefined = S.showMacroExpansion.size === 0 ? undefined : {
+    const traceFrame: MacroTraceFrame | undefined = S.showMacroExpansion.length === 0 ? undefined : {
         name: macroCall.txt,
         depth: traceParent !== undefined ? traceParent.depth + 1
             : tracePendingDepth !== undefined ? tracePendingDepth + 1 : 0,
         shown: traceNamed || traceSummary,
-        full: traceNamed && (S.showMacroExpansionFull.has(macroCall.txt)
-            || S.showMacroExpansionFull.has(traceDisplayName)),
+        full: traceMatched.some(filter => filter.full),
         summary: traceSummary,
         phase: "build" as const,
         assignments: [] as Array<{ name: string, value: string }>,
@@ -8436,6 +8471,16 @@ export function parse(vocabulary: Vocabulary, program: AST, filename: string): T
                 exit();
             }
         }
+    }
+    // --show-macro-expansion: expansions a signature or
+    // position filter suppressed never vanish silently.
+    if (S.macroTraceSuppressed.size > 0) {
+        traceStep(0, "riepilogo trace", [...S.macroTraceSuppressed.entries()]
+            .map(([name, count]) => "  " + count
+                + (count === 1 ? " espansione di " : " espansioni di ")
+                + name + " soppresse dai filtri")
+            .join("\n"));
+        S.macroTraceSuppressed.clear();
     }
     return astProgram;
 }
