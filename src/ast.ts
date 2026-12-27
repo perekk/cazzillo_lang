@@ -1849,6 +1849,7 @@ export function syntaxTypeText(t: ValueType | undefined): string {
         case "slong": return "SLong";
         case "2long": return "2Long";
         case "s2long": return "S2Long";
+        case "real": return "Real";
         case "string": return "String";
         case "bool": return "Bool";
         case "addr": return "Addr";
