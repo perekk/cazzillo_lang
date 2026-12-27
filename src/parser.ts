@@ -1058,15 +1058,33 @@ function registerDefinitionAliasPlaceholders(astProgram: Token) {
     astProgram.childs.forEach(collectLevels);
     for (const [alias, info] of S.definitionAliasRegistry) {
         const ctx = levelContexts.get(info.ownerContext.level) ?? rootContext;
-        if (ctx.varsDefinition[alias] === undefined) {
+        // When the expansion program already carries the
+        // definition itself, the alias must point at that
+        // local spec, not at the caller program's spec for
+        // the same definition: references counted through
+        // the alias would land on the caller spec, and
+        // checkForUnusedCode would remove the local
+        // definition as unused while a macro body still
+        // calls it through the alias (two top-level case
+        // calls lost streq this way in the second
+        // expansion, whose template was cloned from the
+        // first one's scope with the alias entry already
+        // present). The caller spec is only a placeholder
+        // for a definition not transported yet;
+        // refreshDefinitionAliases repoints it when the
+        // definition registers.
+        const local = ctx.varsDefinition[info.originalName];
+        if (local !== undefined) {
+            ctx.varsDefinition[alias] = local;
+        } else if (ctx.varsDefinition[alias] === undefined) {
             ctx.varsDefinition[alias] = info.ownerContext.varsDefinition[info.originalName];
-            let aliases = S.contextAliasNames.get(ctx);
-            if (aliases === undefined) {
-                aliases = new Set();
-                S.contextAliasNames.set(ctx, aliases);
-            }
-            aliases.add(alias);
         }
+        let aliases = S.contextAliasNames.get(ctx);
+        if (aliases === undefined) {
+            aliases = new Set();
+            S.contextAliasNames.set(ctx, aliases);
+        }
+        aliases.add(alias);
     }
 }
 
@@ -6385,7 +6403,14 @@ export function checkForUnusedCode(ast: Token) {
         }
         for (const child of token.childs) scanSimReferences(child);
     };
-    const setWordRefInContexts = (token: Token) => {
+    // A spec can sit in several contexts at once: a
+    // definition-site alias points at the original spec, and
+    // a cloned expansion program shares specs between its
+    // copied contexts. Resetting its references at every
+    // context that holds it would wipe references already
+    // counted from an earlier part of the walk. Reset once
+    // per pass.
+    const setWordRefInContexts = (token: Token, resetSpecs = new Set<VarDefinitionSpec>()) => {
         if (token.type === "literal" && token.out instanceof Array && token.out[0] === "word") return;
         if (token.simBody) {
             scanSimReferences(token);
@@ -6403,7 +6428,10 @@ export function checkForUnusedCode(ast: Token) {
                 exit();
             }
             for (const [name, def] of Object.entries(context.varsDefinition)) {
-                def.reference = [];
+                if (!resetSpecs.has(def)) {
+                    resetSpecs.add(def);
+                    def.reference = [];
+                }
             }
         }
 
@@ -6477,7 +6505,7 @@ export function checkForUnusedCode(ast: Token) {
             // references: captured tokens must not keep caller
             // definitions alive in a macro expansion program
             // (interpolated {var} names are counted above).
-            if (child.type !== "word_block") setWordRefInContexts(child);
+            if (child.type !== "word_block") setWordRefInContexts(child, resetSpecs);
         }
     }
     const removeUnusedWord = (token: Token) => {
@@ -6509,7 +6537,6 @@ export function checkForUnusedCode(ast: Token) {
                     if (isTypeToken(child.childs[0])) {
                         logError(child.loc, `unused parameter '${child.txt}'`, true);
                     } else {
-                        //logError(child.loc, `removed definition of unused word '${child.txt}'`, true);
                         token.childs.splice(i, 1);
                         ret++;
                     }

@@ -92,11 +92,16 @@ beta
 ]
 prova-case 1
 prova-case 9
-; Known limit, declared not hidden: two direct case calls
-; in the same file still fail on the second ("the call
-; 'case' did not return a lit block"); cond nested above
-; is the form that holds. A splice no context defines
-; fails with the arrow on the splice token.
+
+; Two direct case calls in the same top-level sequence:
+; the second expansion's template is cloned from the
+; first one's scope, and the definition-site alias for
+; streq (the String = in the case body) must point at
+; the expansion program's own streq spec, or unused-code
+; removal deletes it while the body still calls it.
+'x-case 1
+case x-case [ 1 [print 10] else [print 20] ]
+case x-case [ 1 [print 30] else [print 40] ]
 
 ; A macro generating a macro, with a nested splice inside
 ; a cond arm and the outer value baked into the generated
