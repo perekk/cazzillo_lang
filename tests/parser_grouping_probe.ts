@@ -72,8 +72,9 @@ function probe(source: string): { ok: boolean; ast: string } {
     }
 }
 
-// Prelude: loop with the same two signatures as lib/std.cazz
-// (Word Number and Number for the limit), a known function
+// Prelude: loop from lib/std.cazz (Syntax Word binder,
+// Syntax Number limit, array Syntax body since the Syntax
+// migration), a known function
 // returning array Word, a known zero-arity function, an
 // overloaded macro whose signatures disagree on ordinal 1,
 // and a macro usable inside an expression.
@@ -145,10 +146,13 @@ const CASES: Case[] = [
     {
         name: "array Word ordinal, function returning array Word",
         source: `loop 'i' 10 body_of`,
-        expect: "ok",
-        desired: "identical AST (no coercion: not a literal block)",
-        decision: "ordinal 2 is array Word but next token is a word, " +
-            "not '[': leave untouched, body_of is called",
+        expect: "error",
+        desired: "signature error: the Syntax loop body is a code " +
+            "capture, not an array Word value",
+        decision: "recorded when loop took an array Word body; " +
+            "since the Syntax migration the body is captured code " +
+            "as written, so a variable holding a quoted block is " +
+            "not a body -- write the block, quoted or bare",
     },
     {
         name: "Word ordinal, known function name",
@@ -387,10 +391,15 @@ add("C word kinds", `'i 99 loop i 10 [prin i] prin i`, "ok", "ok",
 add("D block kinds", `onlyb [prin 1]`, "ok", "ok", "literal block: ALREADY works today");
 add("D block kinds", `onlyb '[prin 1]`, "ok", "ok", "quoted block, unchanged");
 add("D block kinds", `onlyb []`, "ok", "ok", "empty literal block: already works");
-add("D block kinds", `loop i 10 body_of`, "error", "ok",
-    "function returning array Word: not '[', left untouched, called");
-add("D block kinds", `loop i 10 words_of`, "error", "ok",
-    "variable holding array Word: left untouched");
+// The Syntax loop body is a code capture, not an array
+// Word value: a variable holding a quoted block is not a
+// body (write the block, quoted or bare). Recorded as
+// desired-ok when loop still took array Word; updated
+// with the Syntax migration as the reason.
+add("D block kinds", `loop i 10 body_of`, "error", "error",
+    "array Word value at Syntax body ordinal: signature error");
+add("D block kinds", `loop i 10 words_of`, "error", "error",
+    "variable holding array Word at Syntax body ordinal: signature error");
 add("D block kinds", `onlyb [loop j 3 [prin j]]`, "error", "ok",
     "literal block containing an unquoted macro call: coerced when " +
     "the expansion regroups, not during outer grouping");
@@ -477,10 +486,9 @@ add("G errors", `nosuchmacro i [prin 1]`, "error", "error",
 
 add("A positions", `wwb i 'j' [prin 1]`, "error", "ok",
     "two words, one bare one quoted, block bare");
-add("B expressions", `loop i [n + 2] [prin i]`, "error", "error",
-    "bracketed expression as limit, then body block",
-    "two blocks in a row, first is an expression, second the " +
-    "body: grouping must tell them apart by ordinal");
+add("B expressions", `loop i [n + 2] [prin i]`, "error", "ok",
+    "bracketed expression as limit, then body block: the Syntax " +
+    "Number limit capture tells the two blocks apart by ordinal");
 add("C word kinds", `onlyw seven`, "ok", "ok",
     "word-only macro, known function name: ALREADY accepted today");
 add("D block kinds", `onlyb body_of`, "ok", "ok",

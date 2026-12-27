@@ -2263,10 +2263,9 @@ export function isUnknownExpansionType(token: Token): boolean {
     // element, so it carries no flag and its out may be
     // the template type from its signature: still a
     // deferred expansion, validated after the splice.
-    if (S.deferMacroExpansion > 0 && token.type === "word"
-        && getWordDefinition(token.context, token.txt)?.type === "function"
-        && getWordDefinition(token.context, token.txt)?.isMacro) {
-        return true;
+    if (S.deferMacroExpansion > 0 && token.type === "word") {
+        const def = getWordDefinition(token.context, token.txt);
+        if (def?.type === "function" && def.isMacro) return true;
     }
     if (!isSyntaxType(token.out) || token.out[1] !== "any") return false;
     if ((token.type === "block" || token.type === "group")
