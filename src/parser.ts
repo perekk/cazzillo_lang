@@ -66,6 +66,7 @@ function getArity(token: Token, vocabulary: Vocabulary): number {
             // check happens when the expansion regroups.
             if (S.deferMacroExpansion > 0
                 && token.metadata?.origin === "gensym") return 0;
+            if (token.syntaxBinderReference) return 0;
             logError(token.loc, `Unnkown word '${token.txt}'`);
             exit();
         }
@@ -134,6 +135,7 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
             // defined by the outer template.
             if (S.deferMacroExpansion > 0
                 && token.metadata?.origin === "gensym") return undefined;
+            if (token.syntaxBinderReference) return undefined;
             logError(token.loc, `Unnkown word '${token.txt}'`);
             exit();
         }
@@ -569,6 +571,15 @@ function parseTypeExpr(toks: { txt: string }[], i: number, ctors: Map<string, nu
     }
     if (unionRegistry.has(t)) {
         return { members: [...unionRegistry.get(t)!], next: i + 1, isUnion: true };
+    }
+    // Bare Word: the produced type of a name, when no
+    // type argument follows (Syntax Word 'n ...).
+    if (t === "Word") {
+        const next = toks[i + 1]?.txt;
+        const nextIsType = next !== undefined
+            && (ctors.has(next) || unionRegistry.has(next)
+                || next === "[" || /^[A-Z]/.test(next));
+        if (!nextIsType) return { members: ["Word"], next: i + 1, isUnion: false };
     }
     const arity = ctors.get(t);
     if (arity !== undefined) {
@@ -1961,6 +1972,62 @@ function findSyntaxMarker(token: Token): Token | undefined {
     return undefined;
 }
 
+// References captured as binder references (unknown
+// where written, or matching a Syntax Word binder of
+// the receiving macro) resolve in the template that
+// declares the binder, not in the caller context the
+// captured code was grouped in.
+function rebindBinderReferences(token: Token, context: Context): boolean {
+    let contains = false;
+    if (token.syntaxBinderReference) {
+        token.context = context;
+        token.out = undefined;
+        if (token.metadata !== undefined) {
+            token.metadata = { ...token.metadata, scope: context };
+        }
+        contains = true;
+    }
+    for (const child of token.childs) {
+        if (rebindBinderReferences(child, context)) contains = true;
+    }
+    for (const element of token.syntaxElements ?? []) {
+        if (rebindBinderReferences(element, context)) contains = true;
+    }
+    // A deferred macro call containing a binder reference
+    // (print i in a loop body) expands where it lands.
+    // Its context becomes a child of the caller context
+    // it was written in -- free names keep resolving
+    // there -- with the binder names registered, so the
+    // expansion transports the binder declaration the
+    // template registered, instead of looking the name
+    // up in the caller scope where it does not exist.
+    if (contains && token.deferredMacro && token.context !== undefined) {
+        const childContext: Context = {
+            parent: token.context,
+            element: undefined,
+            varsDefinition: {},
+            level: token.context.level + 1,
+        };
+        const collect = (t: Token) => {
+            if (t.syntaxBinderReference) {
+                const def = context.varsDefinition[t.txt];
+                if (def !== undefined) {
+                    childContext.varsDefinition[t.txt] = def;
+                }
+                t.context = childContext;
+                if (t.metadata !== undefined) {
+                    t.metadata = { ...t.metadata, scope: childContext };
+                }
+            }
+            t.childs.forEach(collect);
+            t.syntaxElements?.forEach(collect);
+        };
+        collect(token);
+        token.context = childContext;
+    }
+    return contains;
+}
+
 function assertNoSyntaxMarker(token: Token) {
     const marker = findSyntaxMarker(token);
     if (marker !== undefined) {
@@ -2119,6 +2186,7 @@ function buildSyntaxTemplate(
                     const handle = readNumberFromHeap(simEnv, values[1] + i * 8);
                     const node = cloneSyntaxToken(syntaxValueToken(simEnv, handle, token));
                     assertNoSyntaxMarker(node);
+                    rebindBinderReferences(node, templateContext);
                     node.syntaxSplice = true;
                     flat.push(node);
                 }
@@ -2132,8 +2200,24 @@ function buildSyntaxTemplate(
             }
             if (isSyntaxType(type)) {
                 const node = cloneSyntaxToken(syntaxValueToken(simEnv, values[0], token));
-                if (token.type === "word") {
+                if (token.type === "word" && node.syntaxBinder) {
+                    // {var} on a Syntax Word binder writes a
+                    // reference to the name '{var} declares
+                    // in this template, in template context.
+                    flat.push({
+                        ...node,
+                        context: templateContext,
+                        type: "word",
+                        sourceTxt: node.txt,
+                        childs: [],
+                        ins: undefined,
+                        out: undefined,
+                        syntaxBinder: undefined,
+                        syntaxSplice: undefined,
+                    });
+                } else if (token.type === "word") {
                     assertNoSyntaxMarker(node);
+                    rebindBinderReferences(node, templateContext);
                     node.syntaxSplice = true;
                     flat.push(node);
                 } else if (token.type === "lit_word" || token.type === "set_word") {
@@ -2242,6 +2326,31 @@ function buildSyntaxTemplate(
             }
         }
 
+        // A Syntax Word binder declared in this template
+        // ('{var} 0 while ...) is in scope for captured
+        // code spliced beside it (a loop body reading its
+        // index): register the name in the template
+        // context before grouping, so binder references
+        // rebound to this context resolve, and a macro
+        // expanding in the captured code transports the
+        // declaration. The real registration when the
+        // declaration segment groups replaces this entry
+        // in its block context.
+        for (const token of flat) {
+            if (token.type === "lit_word" && token.syntaxBinder
+                && templateContext.varsDefinition[token.txt] === undefined) {
+                templateContext.varsDefinition[token.txt] = {
+                    type: "value",
+                    token,
+                    internalType: "number",
+                    out: "number",
+                    address: 0,
+                    priority: 1000,
+                    reference: [],
+                    global: false,
+                };
+            }
+        }
         const ast = groupSequence(castToken.loc.filename, flat,
             vocabulary, templateContext);
         S.deferMacroExpansion++;
@@ -3614,7 +3723,24 @@ function macroExpansionOut(signature: FunctionSignature): ValueType {
 // the inner macro expands after the splice. Macro calls
 // defer at element level exactly as inside a block
 // element, so the snapshot is the call as written.
-function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Token {
+function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean, binderNames: string[] = []): Token {
+    // References to a Syntax Word binder of the receiving
+    // macro, inside captured code, resolve where the code
+    // lands (the template declaring the binder), not in
+    // the caller context: mark them by name, known outer
+    // variable or not, so the splice can rebind them.
+    const markBinderReferences = (token: Token) => {
+        if (binderNames.includes(token.txt)
+            && getWordDefinition(token.context, token.txt) === undefined
+            && (token.type === "word" || token.type === "set_word"
+                || (token.type === "literal"
+                    && token.out instanceof Array
+                    && token.out[0] === "word"))) {
+            token.syntaxBinderReference = true;
+        }
+        token.childs.forEach(markBinderReferences);
+        token.syntaxElements?.forEach(markBinderReferences);
+    };
     const vocabulary = S.vocabulary;
     let block = child;
     if (block.type === "word_block") {
@@ -3640,6 +3766,7 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Tok
         // no out yet (element grouping is what sets it in
         // the array form): fill it from the definition, so
         // tipo reads the produced type, not any.
+        markBinderReferences(child);
         const snapshot = cloneSyntaxToken(child);
         if (snapshot.out === undefined && snapshot.type === "word") {
             const def = getWordDefinition(snapshot.context, snapshot.txt);
@@ -3695,6 +3822,28 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Tok
         && element.type !== "close_brackets"
         && element.type !== "open_lit_brackets");
     if (!grouped) {
+        // Declare the receiving macro's Syntax Word
+        // binders in the capture context, so body
+        // references typecheck as the binder (Number:
+        // the loop index; a binder of another type is
+        // validated where the expansion regroups).
+        // Shadowing an outer variable of the same name
+        // is the point: the body reads the binder.
+        for (const name of binderNames) {
+            const ctx = block.childs[0]?.context ?? block.context;
+            if (ctx !== undefined && ctx.varsDefinition[name] === undefined) {
+                ctx.varsDefinition[name] = {
+                    type: "value",
+                    token: block,
+                    internalType: "number",
+                    out: "number",
+                    address: 0,
+                    priority: 1000,
+                    reference: [],
+                    global: false,
+                };
+            }
+        }
         S.deferMacroExpansion++;
         S.syntaxCaptureDepth++;
         try {
@@ -3706,6 +3855,7 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Tok
         }
     }
     block.syntaxSingle = single || undefined;
+    block.childs.forEach(markBinderReferences);
     block.syntaxElements = block.childs.map(element => {
         const snapshot = cloneSyntaxToken(element);
         // An element-level macro expands during capture
@@ -3754,6 +3904,32 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
     }
 
     const currentParameters = signature.ins;
+    // A Syntax Word argument grouped as an ordinary
+    // reference (a nested loop binder inside a captured
+    // body, where the slot coercion did not run) is
+    // still a name by position: convert it to the
+    // lit-word binder node before capturing.
+    for (let i = 0; i < currentParameters.length; i++) {
+        const t = currentParameters[i];
+        const child = functionCall.childs[i];
+        if (t instanceof Array && t[0] === "syntax"
+            && t[1] instanceof Array && t[1][0] === "word" && t[1][1] === "any"
+            && (child.type === "word"
+                || (child.type === "literal"
+                    && child.sourceTxt?.startsWith("'")))) {
+            child.type = "literal";
+            child.sourceTxt = `'${child.txt}'`;
+            child.out = ["word", "any"];
+            child.ins = [];
+            child.expectedArity = 0;
+            child.expectedArityOut = 1;
+            child.childs = [];
+            child.syntaxBinder = true;
+        }
+    }
+    const binderNames = functionCall.childs
+        .filter(child => child.syntaxBinder)
+        .map(child => child.txt);
 
     // modify any word in literal and any block in word block
     for (let i = 0; i < currentParameters.length; i++) {
@@ -3767,7 +3943,7 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
                 && (child.type === "syntax_block" || child.type === "block"
                     || child.type === "word_block"
                     || !areTypesEqual(currentSignatureType, childOuputType))) {
-                functionCall.childs[i] = prepareSyntaxCapture(child, sequence, false);
+                functionCall.childs[i] = prepareSyntaxCapture(child, sequence, false, binderNames);
             } else if (isSyntaxType(currentSignatureType)
                 && (child.type === "syntax_block"
                     // A deferred macro call carries Syntax
@@ -3777,7 +3953,7 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
                     // helper call returning a Syntax value.
                     || isUnknownExpansionType(child)
                     || !areTypesEqual(currentSignatureType, childOuputType))) {
-                functionCall.childs[i] = prepareSyntaxCapture(child, sequence, true);
+                functionCall.childs[i] = prepareSyntaxCapture(child, sequence, true, binderNames);
             } else if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any"
                 && !areTypesEqual(currentSignatureType, childOuputType)) {
                 // Expression capture (see findSuitableSignature):
@@ -5735,6 +5911,7 @@ function typeTextToValueType(text: string): ValueType | undefined {
     };
     const parts = text.split(" ");
     if (parts.length === 1) {
+        if (parts[0] === "Word") return ["word", "any"] as ValueType;
         return scalar[parts[0]]
             ?? (/^[A-Z]/.test(parts[0]) ? ["usertype", parts[0]] as ValueType : undefined);
     }
@@ -6661,6 +6838,14 @@ function enclosingStructName(token: Token): string | undefined {
 function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
     const token = sequence[0];
     if (token.type === "literal") return { ins: 0, out: 1 };
+    // A grouped assignment or declaration sitting in a
+    // template sequence (a Syntax splice element beside
+    // the loop increment) owes no value: its child is
+    // the assigned expression.
+    if ((token.type === "set_word" || token.type === "lit_word")
+        && token.childs.length > 0) {
+        return { ins: 0, out: 0 };
+    }
     if (token.type === "word") {
         const varDef = getWordDefinition(token.context, token.txt);
         if (varDef === undefined) {
@@ -6669,6 +6854,18 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
             // one value, type any until the regroup.
             if (S.deferMacroExpansion > 0
                 && token.metadata?.origin === "gensym") {
+                return { ins: 0, out: 1 };
+            }
+            // Inside a Syntax capture an unknown name may
+            // be a binder the receiving macro declares
+            // around the captured code (loop body reading
+            // its index): one value, type any, resolved
+            // where the code lands after the splice. A
+            // name nobody binds still errors there, at
+            // this position.
+            if (S.syntaxCaptureDepth > 0) {
+                token.syntaxBinderReference = true;
+                token.out = "any" as ValueType;
                 return { ins: 0, out: 1 };
             }
             const structName = enclosingStructName(token);
@@ -6682,6 +6879,12 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
             exit();
         }
         if (varDef.type === "function") {
+            // A call already grouped (a Syntax splice
+            // element sitting in a template sequence)
+            // owes no arguments: its childs are them.
+            if (token.childs.length >= varDef.arity && varDef.arity > 0) {
+                return { ins: 0, out: varDef.arityOut };
+            }
             return { ins: varDef.arity, out: varDef.arityOut };
         } else {
             return { ins: 0, out: varDef.out === "void" ? 0 : 1 };
@@ -7054,6 +7257,33 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
     for (let j = 0; j < sequence.length; j++) {
         let token = sequence[j];
 
+        // Bare Word in type position is the produced type
+        // of a name: 'var Syntax Word declares a binder
+        // capture, 'var Word a plain name parameter. Word
+        // is a type constructor of arity one (Word Number,
+        // Word any), so without this the bare form would
+        // grab the next parameter or the body as its type
+        // argument. It is bare exactly when no type
+        // argument follows: the next token is another
+        // parameter, the body, or the end of the sequence.
+        if (token.type === "word_type" && token.childs.length === 0
+            && (sequence[j - 1]?.type === "lit_word"
+                || sequence[j - 1]?.type === "syntax_type")) {
+            const next = sequence[j + 1];
+            const nextIsType = next !== undefined
+                && (next.grabFromStack === true
+                    || next.type === "array" || next.type === "rom_array"
+                    || next.type === "any"
+                    || (next.type === "word"
+                        && getWordDefinition(next.context, next.txt)?.type === "struct"));
+            if (!nextIsType) {
+                token.bareWordType = true;
+                token.expectedArity = 0;
+                token.ins = [];
+                token.out = ["word", "any"];
+            }
+        }
+
         // A postfix macro later in this sequence claims
         // operands starting here or soon: compute its
         // slots before the first operand groups. Its
@@ -7127,6 +7357,19 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             // and a defined word stays an expression.
             const isSyntaxAnyType = (t: ValueType) =>
                 t instanceof Array && t[0] === "syntax" && t[1] === "any";
+            // Mixed Syntax / non-Syntax overloads, unknown
+            // word: a marker for one signature, a name
+            // for another, an error for a third. Declared
+            // ambiguity, signatures listed, no silent
+            // choice (the bracketed form chooses Syntax).
+            if (token.type === "word"
+                && getWordDefinition(token.context, token.txt) === undefined
+                && slot.types.some(t => containsSyntaxType(t))
+                && slot.types.some(t => !containsSyntaxType(t))) {
+                logError(token.loc,
+                    `macro '${slot.macro}' parameter ${slot.ordinal + 1} is ambiguous for the unknown word '${token.txt}': its signatures disagree (${slot.types.map(t => humanReadableType(t)).join(" / ")}); rename or remove one overload`);
+                exit();
+            }
             if (slot.types.length > 0
                 && slot.types.every(isSyntaxAnyType)
                 && (isBlockElement(sequence[j + 1])
@@ -7159,10 +7402,20 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                     coerced = true;
                 }
             }
-            if (!coerced && slot.types.every(isWordAnyType)) {
+            const isSyntaxWordType = (t: ValueType) =>
+                t instanceof Array && t[0] === "syntax"
+                && t[1] instanceof Array && t[1][0] === "word" && t[1][1] === "any";
+            const isNameCaptureType = (t: ValueType) =>
+                isWordAnyType(t) || isSyntaxWordType(t);
+            if (!coerced && slot.types.every(isNameCaptureType)) {
                 if (token.type === "word") {
-                    // Plain word at a Word ordinal: a name,
-                    // identical to the quoted form.
+                    // Plain word at a Word or Syntax Word
+                    // ordinal: a name by position, known or
+                    // not, identical to the quoted form. A
+                    // Syntax Word binder arrives as the
+                    // lit-word node, parola 'i', tipo Word,
+                    // spliceable as a binder ('{var}) or as
+                    // the name itself ({var}).
                     token.type = "literal";
                     token.sourceTxt = `'${token.txt}'`;
                     token.out = ["word", "any"];
@@ -7170,23 +7423,33 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                     token.expectedArity = 0;
                     token.expectedArityOut = 1;
                     token.childs = [];
+                    if (slot.types.some(isSyntaxWordType)) {
+                        token.syntaxBinder = true;
+                    }
                     coerced = true;
                 } else if (token.type === "literal"
                     && token.sourceTxt.startsWith("'")) {
-                    // Quoted form: unchanged (compatibility).
+                    // Quoted form: unchanged (compatibility),
+                    // same binder node as the plain form.
+                    if (slot.types.some(isSyntaxWordType)) {
+                        token.syntaxBinder = true;
+                    }
                 } else if (token.type === "literal" || isABlock(token)) {
                     logError(token.loc,
                         `macro '${slot.macro}' parameter ${slot.ordinal + 1} expects a word name, but got '${token.sourceTxt}'`);
                     exit();
                 }
-            } else if (slot.types.some(isWordAnyType)
-                && slot.types.some(t => !isCaptureType(t))
-                && token.type === "word"
-                && getWordDefinition(token.context, token.txt) === undefined) {
+            } else if (token.type === "word"
+                && getWordDefinition(token.context, token.txt) === undefined
+                && ((slot.types.some(isSyntaxWordType)
+                        && slot.types.some(t => !isSyntaxWordType(t)
+                            && !isWordAnyType(t)))
+                    || (slot.types.some(isWordAnyType)
+                        && slot.types.some(t => !isCaptureType(t))))) {
                 // Overloads disagree on this ordinal and the
                 // word is unknown: coercing would silently
-                // pick the Word signature. Refuse clearly;
-                // the quoted form chooses explicitly.
+                // pick the name-capture signature. Refuse
+                // clearly; the quoted form chooses explicitly.
                 logError(token.loc,
                     `macro '${slot.macro}' parameter ${slot.ordinal + 1} is ambiguous for the unknown word '${token.txt}': its signatures disagree (${slot.types.map(t => humanReadableType(t)).join(" / ")}); quote it ('${token.txt}') to choose the word form`);
                 exit();
@@ -7238,6 +7501,21 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 // which one this block is before grouping.
                 token.syntaxSingle = slot.types.every(t => isSyntaxType(t))
                     ? true : undefined;
+                // A macro that also takes a Syntax Word
+                // binder declares that name around the
+                // captured code: defer element grouping
+                // until prepareSyntaxCapture knows the
+                // binder name and can declare it in the
+                // capture context.
+                const macroDef = getWordDefinition(token.context, slot.macro);
+                if (!token.syntaxSingle
+                    && macroDef?.type === "function"
+                    && macroDef.signatures.some(sig => sig.ins.some(t =>
+                        t instanceof Array && t[0] === "syntax"
+                        && t[1] instanceof Array && t[1][0] === "word"
+                        && t[1][1] === "any"))) {
+                    token.syntaxDeferredCapture = true;
+                }
                 coerced = true;
             }
         }
@@ -7311,7 +7589,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         token = sequence[j];
 
         if (token.type === "syntax_block") {
-            if (S.deferMacroExpansion > 0) {
+            if (S.deferMacroExpansion > 0 || token.syntaxDeferredCapture) {
                 // A Syntax capture nested inside a captured
                 // body or a template: its elements group
                 // when that inner macro expands after the

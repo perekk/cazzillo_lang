@@ -335,6 +335,27 @@ export type Token = {
     // explicit form; the flag only stops the marker being
     // spliced into generated code uninterpreted.
     syntaxMarker?: boolean,
+    // Bare Word in type position (Syntax Word, a binder
+    // parameter): the produced type of a name, Word any
+    // with no type argument following. Distinct from
+    // Word any / Word Number, whose type argument is a
+    // child token.
+    bareWordType?: boolean,
+    // A name captured at a Syntax Word ordinal: splicing
+    // it as {var} writes a reference to the binder the
+    // macro declares with '{var}, not a word literal.
+    syntaxBinder?: boolean,
+    // A reference inside a Syntax capture to a name the
+    // receiving macro binds (loop body reading its
+    // binder): unknown where written, resolved where the
+    // captured code lands after the splice.
+    syntaxBinderReference?: boolean,
+    // An array Syntax capture of a macro that also takes
+    // a Syntax Word binder: element grouping defers to
+    // prepareSyntaxCapture, when the binder name is known
+    // and can be declared in the capture context, so
+    // body references to it typecheck as the binder.
+    syntaxDeferredCapture?: boolean,
     // A Syntax subtree spliced into a !syntax template:
     // when the expansion is flattened back to tokens the
     // subtree keeps its boundary as a transparent group,
@@ -2056,71 +2077,22 @@ export function isUnknownExpansionType(token: Token): boolean {
 
 export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Array<FunctionSignature>): FunctionSignature | undefined {
 
-    // find an exact signature
-    for (let i = 0; i < signatures.length; i++) {
-        const currentSignature = signatures[i];
+    const compatible = (currentSignature: FunctionSignature): boolean => {
         const currentParameters = currentSignature.ins;
-        if (currentParameters.length !== tokenChilds.length) continue;
-        let currentSignatureOk = true;        
-        for (let j = 0; j < currentParameters.length; j++) {
-            const currentSignatureType = currentParameters[j];
-            const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
-            if (!areTypesEqual(currentSignatureType, childOuputType)) {
-                currentSignatureOk = false;
-                break;
-            }
-        }
-        if (currentSignatureOk) return currentSignature;
-    }
-
-    // find a compatible signature: specific capture
-    // signatures (array Word Decimal) before any-capture
-    // ones (array Word any), so library overloads win
-    // over the core print/comparison macros.
-    const ordered = [...signatures].sort((a, b) => {
-        const specific = (sig: FunctionSignature) => sig.ins.some(t =>
-            t instanceof Array && t[0] === "array" && t[1] instanceof Array
-            && t[1][0] === "word" && t[1][1] !== "any") ? 0 : 1;
-        return specific(a) - specific(b);
-    });
-    for (let i = 0; i < ordered.length; i++) {
-        const currentSignature = ordered[i];
-        const currentParameters = currentSignature.ins;
-        if (currentParameters.length !== tokenChilds.length) continue;
-
-        let currentSignatureOk = true;
+        if (currentParameters.length !== tokenChilds.length) return false;
         for (let j = 0; j < currentParameters.length; j++) {
             const currentSignatureType = currentParameters[j];
             const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
             if (areTypesEqual(currentSignatureType, childOuputType)) continue;
             if (childOuputType === "never") continue;
-            // Any is an unknown placeholder (a gensym
-            // reference in a !syntax fragment, defined by
-            // the outer template): the concrete type is
-            // validated when the expansion regroups.
             if ((childOuputType as string) === "any") continue;
-            // A deferred macro call expands after the
-            // splice; its value type is validated then.
             if (isUnknownExpansionType(tokenChilds[j])) continue;
-
-            // a parameter declared Byte accepts an integer
-            // literal, elaborated as a byte (range checked when
-            // the signature is chosen, below). An exact Number
-            // signature, if one exists, already won above.
             if (isNumericValueType(currentSignatureType) && isIntegerLiteral(tokenChilds[j])) continue;
-
-            //if (currentParameter instanceof Array && currentParameter[0] === "word" && childTokenType === "word") {
             if (currentSignatureType instanceof Array) {
                 const [sign1, sign2] = currentSignatureType;
-                // in case of word we match with every type of token that returns that value
                 if (sign1 === "word" && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
                     continue;
                 }
-                // Syntax T capture: the call-site expression
-                // is grouped and must return T, then travels
-                // as one Syntax node (Syntax Bool on x = 1).
-                // An actual Syntax value matches exactly in
-                // the first pass above.
                 if (sign1 === "syntax" && (sign2 === "any"
                     || areTypesEqual(sign2, childOuputType)
                     || tokenChilds[j].type === "block"
@@ -2128,26 +2100,11 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
                     || tokenChilds[j].type === "word_block")) {
                     continue;
                 }
-
-                // Expression capture: a macro parameter declared
-                // `array Word T` (T a value type, not any) captures
-                // the call-site expression unevaluated, as an array
-                // of words the macro splices with {param}. The
-                // expression is grouped and typechecked in the
-                // caller context and must return T; a mismatch is
-                // a signature error. A quoted block is accepted
-                // too: its contents are the captured expression,
-                // typechecked when the expansion is regrouped.
-                // (An actual array Word T value matches exactly in
-                // the first pass above and is passed as a value.)
                 if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any") {
                     if (areTypesEqual(sign2[1], childOuputType)) {
                         continue;
                     }
                     if (tokenChilds[j].type === "word_block") {
-                        // A captured single word has a known
-                        // type: Decimal must not match an
-                        // Integer capture signature.
                         const inner = tokenChilds[j].childs;
                         const innerType = inner.length === 1
                             && !(inner[0].type === "word"
@@ -2167,20 +2124,10 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
                         }
                     }
                 }
-
                 const childTokenType = tokenChilds[j].type;
                 if (areTypesEqual(currentSignatureType, ["array", ["word", "any"]]) && childTokenType === "block") {
                     continue;
                 }
-
-                // Syntax capture: `array Syntax any`
-                // receives the argument block grouped into
-                // elements; a quoted block is accepted too,
-                // its contents grouped the same way. A plain
-                // `Syntax T` parameter captures one grouped
-                // expression producing T, like Word T but
-                // keeping the tree. An actual Syntax value
-                // matches exactly in the first pass above.
                 if (areTypesEqual(currentSignatureType, ["array", ["syntax", "any"]])
                     && (childTokenType === "block"
                         || childTokenType === "syntax_block"
@@ -2192,19 +2139,54 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
                     continue;
                 }
             }
-
-            currentSignatureOk = false;
-            break;
+            return false;
         }
-        if (currentSignatureOk) {
-            for (let j = 0; j < currentParameters.length; j++) {
-                if (isNumericValueType(currentParameters[j])) {
-                    adaptLiteralToType(tokenChilds[j], currentParameters[j], `parameter ${j + 1} declared ${typeNameOf(currentParameters[j])}`);
-                }
-            }
-            return currentSignature;
+        return true;
+    };
+
+    // Exact signature first, then compatible ones with
+    // specific capture signatures (array Word Decimal)
+    // before any-capture ones (array Word any), so
+    // library overloads win over the core print and
+    // comparison macros.
+    const exact = signatures.find(sig =>
+        sig.ins.length === tokenChilds.length
+        && sig.ins.every((t, j) =>
+            areTypesEqual(t, getReturnTypeOfAWord(tokenChilds[j]))));
+    const ordered = [...signatures].sort((a, b) => {
+        const specific = (sig: FunctionSignature) => sig.ins.some(t =>
+            t instanceof Array && t[0] === "array" && t[1] instanceof Array
+            && t[1][0] === "word" && t[1][1] !== "any") ? 0 : 1;
+        return specific(a) - specific(b);
+    });
+    const chosen = exact ?? ordered.find(compatible);
+    if (chosen === undefined) return undefined;
+
+    // Mixed Syntax / non-Syntax overloads in unbracketed
+    // form are ambiguous: Syntax Number and Number both
+    // take 42, Syntax Word and Word any both take a
+    // name, and silently picking one would confuse who
+    // programs. A bracketed argument chooses the Syntax
+    // signature, as a block only Syntax capture takes.
+    // Refusing here makes the caller list the signatures.
+    const ambiguous = signatures.some(sig => sig !== chosen
+        && compatible(sig)
+        && sig.ins.some((t, j) => {
+            const chosenType = chosen.ins[j];
+            const child = tokenChilds[j];
+            return containsSyntaxType(t) !== containsSyntaxType(chosenType)
+                && child.type !== "block"
+                && child.type !== "syntax_block"
+                && child.type !== "word_block";
+        }));
+    if (ambiguous) return undefined;
+
+    for (let j = 0; j < chosen.ins.length; j++) {
+        if (isNumericValueType(chosen.ins[j])) {
+            adaptLiteralToType(tokenChilds[j], chosen.ins[j], `parameter ${j + 1} declared ${typeNameOf(chosen.ins[j])}`);
         }
     }
+    return chosen;
 }
 
 export function sizeOfContextMetadata(context: Context, target: Target): number {
@@ -2286,6 +2268,10 @@ export function getReturnTypeOfAWord(token: Token): ValueType {
             // into: any until the expansion regroups.
             if (S.deferMacroExpansion > 0
                 && token.metadata?.origin === "gensym") return "any" as ValueType;
+            if (token.syntaxBinderReference) return "any" as ValueType;
+        }
+        if (token.type === "literal" && token.sourceTxt?.startsWith("'")) {
+            return ["word", "any"];
         }
 
         logError(token.loc, `the type of word '${token.txt}' is undefined`);

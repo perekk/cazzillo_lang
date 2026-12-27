@@ -1626,6 +1626,7 @@ export function createVocabulary(): Vocabulary {
                     // defined by the outer template.
                     if (S.deferMacroExpansion > 0
                         && token.metadata?.origin === "gensym") return [];
+                    if (token.syntaxBinderReference) return [];
                     logError(token.loc, `cannot find definition for function '${token.txt}', compiler error`);
                     exit();
                 }
@@ -1650,6 +1651,7 @@ export function createVocabulary(): Vocabulary {
                 if (varDef === undefined) {
                     if (S.deferMacroExpansion > 0
                         && token.metadata?.origin === "gensym") return "any" as ValueType;
+                    if (token.syntaxBinderReference) return "any" as ValueType;
                     logError(token.loc, `cannot find definition for function '${token.txt}', compiler error`);
                     exit();
                 }
@@ -2361,6 +2363,10 @@ export function createVocabulary(): Vocabulary {
             priority: 100,
             userFunction: false,
             ins: (token) => {
+                // Bare Word is the produced type of a name
+                // (Syntax Word, a binder): Word any as a
+                // value type, no type argument follows.
+                if (token.bareWordType) return [];
                 assertChildNumber(token, 1);
                 const child = token.childs[0];
                 if (!isTypeToken(child)) {
@@ -2370,6 +2376,7 @@ export function createVocabulary(): Vocabulary {
                 return [getReturnTypeOfAWord(token.childs[0])];
             },
             out: (token) => {
+                if (token.bareWordType) return ["word", "any"];
                 assertChildNumber(token, 1);
                 const childType = getReturnTypeOfAWord(token.childs[0]);
                 if (childType?.[0] === "word" && childType?.[1] === "any") {
@@ -2405,7 +2412,11 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
                 const childType = getReturnTypeOfAWord(token.childs[0]);
-                if (childType?.[0] === "word" && childType?.[1] === "any") {
+                // Syntax Word any is the untyped capture;
+                // Syntax Word (bare Word, no type argument)
+                // captures one name, a binder.
+                if (childType?.[0] === "word" && childType?.[1] === "any"
+                    && !token.childs[0].bareWordType) {
                     return ["syntax", "any"];
                 }
                 return ["syntax", childType];
