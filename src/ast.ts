@@ -2298,33 +2298,67 @@ export function getReturnTypeOfAWord(token: Token): ValueType {
 // default, and it only becomes a byte where a byte type is
 // already declared by somebody else: the other operand of a
 // plus/minus, the variable (or struct field) being assigned,
-// a function parameter declared Byte, or another return path
-// of the same function. It never decides on its own: print,
-// comparisons, multiplication/division/modulo, change and at
-// indexes keep the literal a number, and the !< cast stays the
-// explicit way to truncate a computed value. A literal outside
-// 0..255 in a byte context is a compile error, never a silent
-// truncation. This runs in the shared type checker, so it
-// applies to every target and to both code paths.
+// a function parameter declared Byte, another return path
+// of the same function, or poke. It never decides on its own:
+// print, comparisons, multiplication/division/modulo, change
+// and at indexes keep the literal a number, and the !< cast
+// stays the explicit way to truncate a computed value. A
+// literal outside 0..255 in a byte context is a compile error,
+// never a silent truncation. This runs in the shared type
+// checker, so it applies to every target and to both code
+// paths.
+//
+// In an expression [100] is 100, so adaptation sees through
+// a chain of single-child wrappers (hand-written blocks,
+// nested blocks, the transparent group a macro splice puts
+// around a captured expression) down to the literal itself,
+// exactly where the bare literal would adapt and nowhere
+// else. A block with more than one child (statements,
+// definitions, effects) stays opaque, and a quoted
+// word_block is data, never entered. A wrapper already typed
+// as something other than the literal's number is not seen
+// through either: its type was decided by somebody else.
+function integerLiteralChain(token: Token): Token[] | undefined {
+    const chain: Token[] = [];
+    let current = token;
+    while ((current.type === "group" || current.type === "block")
+        && current.childs.length === 1) {
+        if (current.out !== undefined && current.out !== "number") return undefined;
+        chain.push(current);
+        current = current.childs[0];
+    }
+    if (current.type !== "literal" || current.out !== "number"
+        || current.internalValueType !== "number"
+        || !/^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(current.txt)) {
+        return undefined;
+    }
+    chain.push(current);
+    return chain;
+}
+
 export function isIntegerLiteral(token: Token): boolean {
-    return token.type === "literal" && token.out === "number" &&
-        token.internalValueType === "number" &&
-        /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(token.txt);
+    return integerLiteralChain(token) !== undefined;
 }
 
 export function adaptLiteralToType(token: Token, type: ValueType, context: string): boolean {
-    if (!isIntegerLiteral(token) || !isNumericValueType(type)) return false;
-    if (token.out === type) return true;
-    const value = parseLiteralBigInt(token.txt);
-    const w = BigInt(widthForType(type));
-    const lo = isSignedType(type) ? -(1n << (w - 1n)) : 0n;
-    const hi = isSignedType(type) ? (1n << (w - 1n)) - 1n : (1n << w) - 1n;
-    if (value < lo || value > hi) {
-        logError(token.loc, `the literal ${token.txt} does not fit in ${typeNameOf(type)} (${lo}..${hi}) where ${context} expects ${typeNameOf(type)}; use an explicit cast if truncation is intended`);
-        exit();
+    const chain = integerLiteralChain(token);
+    if (chain === undefined || !isNumericValueType(type)) return false;
+    const literal = chain[chain.length - 1];
+    if (type !== "number") {
+        const value = parseLiteralBigInt(literal.txt);
+        const w = BigInt(widthForType(type));
+        const lo = isSignedType(type) ? -(1n << (w - 1n)) : 0n;
+        const hi = isSignedType(type) ? (1n << (w - 1n)) - 1n : (1n << w) - 1n;
+        if (value < lo || value > hi) {
+            logError(literal.loc, `the literal ${literal.txt} does not fit in ${typeNameOf(type)} (${lo}..${hi}) where ${context} expects ${typeNameOf(type)}; use an explicit cast if truncation is intended`);
+            exit();
+        }
     }
-    token.out = type;
-    token.internalValueType = type;
+    // The literal and every wrapper around it take the
+    // adapted type, so type reads on the operand token
+    // (the block or group) and on the literal agree.
+    for (const node of chain) node.out = type;
+    literal.internalValueType = type;
     return true;
 }
 export function adaptLiteralToByte(token: Token, context: string): boolean {

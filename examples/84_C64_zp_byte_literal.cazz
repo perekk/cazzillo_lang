@@ -5,7 +5,10 @@
 ; or field, a function parameter declared Byte, and a return
 ; path of a function that returns byte on another path. A
 ; literal outside 0..255 in those contexts is a compile error,
-; never a silent truncation; the !< cast stays explicit.
+; never a silent truncation; the !< cast stays explicit. In an
+; expression [100] is 100, so a bracketed literal adapts in
+; exactly the same contexts, nested brackets included, and
+; stays a number in exactly the same excluded ones.
 ; Excluded on purpose: comparisons (promotion stays possible),
 ; print and bare expressions, multiplication (its result is
 ; number), change values and at indexes. A declaration like
@@ -82,3 +85,16 @@ print arr at 1       ; 98
 while i > 0 [s: s + i dec i]
 print s              ; 15, countdown loop
 print i              ; 0
+
+; bracketed literals adapt like bare ones, in every context
+; above: plus/minus both ways (y is still 200), assignment,
+; Byte parameter, byte return path, field initializer and
+; assignment, poke. Packed with prin to stay on one screen.
+prin y + [100] prin " " prin [100] + y prin " " prin y - [[100]] prin " " print [100] - y
+'gb :['b Byte if b < 1 [return b] [40]]
+y: [40]
+'q new Pair ['a [1000] 'b [69]]
+prin y prin " " prin f [40] prin " " prin gb 9 prin " " print q -> b
+q -> b: [70]
+poke 1024 [65]
+prin q -> b prin " " print peek 1024
