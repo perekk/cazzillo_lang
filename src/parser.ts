@@ -4847,12 +4847,28 @@ function foldToLiteral(token: Token, txt: string, outType: ValueType, sourceTxt:
 }
 
 // A literal operand, unwrapping the transparent group a
-// macro splice puts around a captured expression: after a
-// comparison macro expands, __lt sees [{65535}] __lt [{1}],
-// and the fold must still see the literals inside.
+// macro splice puts around a captured expression and a
+// single-child block: in an expression [10] is 10, so
+// after a comparison macro expands, __lt sees [{65535}]
+// __lt [{1}], and a hand-written 5 * [4 * [3]] folds
+// like the unbracketed form. The chain may mix group and
+// block. A block with more than one child (statements,
+// definitions, effects) stays opaque, and a quoted
+// word_block is data, never entered. The wrapper must
+// carry the literal's own type: the type reads elsewhere
+// in optimize() take the operand token's out (the block
+// or group), so a wrapper whose out disagrees with the
+// literal inside is not seen through, and the two types
+// can never be confused.
 function literalOperand(token: Token): Token | undefined {
-    if (token.type === "group" && token.childs.length === 1) {
-        return literalOperand(token.childs[0]);
+    if ((token.type === "group" || token.type === "block")
+        && token.childs.length === 1) {
+        const literal = literalOperand(token.childs[0]);
+        if (literal === undefined || literal.out === undefined) return undefined;
+        if (token.out !== undefined && !areTypesEqual(token.out, literal.out)) {
+            return undefined;
+        }
+        return literal;
     }
     return token.type === "literal" ? token : undefined;
 }
@@ -8035,8 +8051,9 @@ export function parse(vocabulary: Vocabulary, program: AST, filename: string): T
 // constant condition and constant branches. The bracketed
 // operands the comparison/and/or macros splice in arrive
 // as single-child blocks or splice groups around the
-// literal, which is why optimize() alone cannot fold
-// `either 1 < 2 [10] [20]`: __lt sees [1] and [2].
+// literal; optimize() folds the comparison itself
+// (literalOperand sees through the wrapper), and this
+// pass is what removes the dead branch of the either.
 export function unwrapSingleChild(token: Token): Token {
     let current = token;
     while ((current.type === "group" || current.type === "block") && current.childs.length === 1) {

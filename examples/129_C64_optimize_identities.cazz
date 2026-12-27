@@ -37,3 +37,12 @@ prin bump * 0 prin " " prin cnt prin " " prin bumpb and false prin " " prin cnt 
 prin cnt prin " " prin [bump + 5] - 5 prin " " print cnt
 prin false and bumpb prin " " prin cnt prin " " print true or bumpb
 print cnt
+
+; bracketed literals fold like bare ones: [10] is 10, so
+; the factorial chain and the macro-generated [{e}] form
+; (splice group inside a block) are compile-time constants.
+; The typed line proves the wrap width survives: byte
+; 200 + 100 is 44, not 300, and the Long sum passes 65535.
+'quad :['e array Word Number '[ [{e}] * [{e}] ]]
+prin 5 * [4 * [3 * [2 * [1 * [1]]]]] prin " " prin quad [3 + 4] prin " " print [2 + 3] * [4 + 5]
+prin [[200 !<] + [100 !<]] !n prin " " prin [-5 !sn] + [3 !sn] prin " " print [70000 !l] + [5 !l]
