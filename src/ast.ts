@@ -22,8 +22,8 @@ export type CompilerLogLevel = "quiet" | "normal" | "verbose";
 export type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
     "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "syntax_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" | "foreach_field" |
-    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_syntax" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "cast_real" | "real-add" | "real-sub" | "real-mul" | "real-div" | "real-pow" | "real-neg" | "real-abs" | "real-sgn" | "real-int" | "real-lt" | "real-eq" | "real-str" | "real-sqr" | "real-sin" | "real-cos" | "real-tan" | "real-asin" | "real-acos" | "real-atan" | "real-ln" | "real-log" | "real-exp" | "real-deg" | "real-dms" | "number" | "string" | "word_type" | "syntax_type" |
-    "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
+    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_syntax" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "cast_derived" | "cast_real" | "real-add" | "real-sub" | "real-mul" | "real-div" | "real-pow" | "real-neg" | "real-abs" | "real-sgn" | "real-int" | "real-lt" | "real-eq" | "real-str" | "real-sqr" | "real-sin" | "real-cos" | "real-tan" | "real-asin" | "real-acos" | "real-atan" | "real-ln" | "real-log" | "real-exp" | "real-deg" | "real-dms" | "number" | "string" | "word_type" | "syntax_type" |
+    "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "derive" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
     "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
@@ -79,6 +79,44 @@ export function vic20Layout(): Vic20Layout {
 
 export type UserType = ["usertype", string];
 
+// derive Nome Base: a new nominal type over a core scalar
+// (Byte, SByte, Number, SNumber, Long, SLong, 2Long,
+// S2Long). Representation and value semantics are the
+// base's; identity and operations are not: a derived value
+// is never interchangeable with its base, and operators
+// resolve only through library overloads. The base travels
+// in the type so sizing and code generation never need to
+// look the declaration up; the declaration itself lives in
+// the definition table (VarDefinitionDerived) and records
+// the file that may wrap/unwrap the representation.
+export type DerivedBase = "byte" | "sbyte" | "number" | "snumber"
+    | "long" | "slong" | "2long" | "s2long";
+export type DerivedType = ["derived", string, DerivedBase];
+
+export const DERIVED_BASES: Record<string, DerivedBase> = {
+    Byte: "byte", SByte: "sbyte", Number: "number", SNumber: "snumber",
+    Long: "long", SLong: "slong", "2Long": "2long", S2Long: "s2long",
+};
+
+export function isDerivedType(t: ValueType | undefined): t is DerivedType {
+    return Array.isArray(t) && t[0] === "derived";
+}
+
+// The representation a value physically travels as: a
+// derived type is its base, everything else is itself.
+// Identity checks never use this; sizing, stack layout and
+// simulator storage do.
+export function representationType(t: ValueType): ValueType {
+    return isDerivedType(t) ? t[2] : t;
+}
+
+export function containsDerivedType(t: ValueType | undefined): boolean {
+    if (!Array.isArray(t)) return false;
+    if (t[0] === "derived") return true;
+    if (t[0] === "usertype") return false;
+    return t[1] !== "any" && containsDerivedType(t[1] as ValueType);
+}
+
 export type ArrayType = ["array", ValueType];
 
 // A rom-array is a read-only byte table living in the program
@@ -107,7 +145,7 @@ export type WordType = ["word", ValueType | "any"];
 // for Word, so array Syntax any is the sequence capture.
 export type SyntaxType = ["syntax", ValueType | "any"];
 
-export type ValueType = "number" | "byte" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType | SyntaxType;
+export type ValueType = DerivedType | "number" | "byte" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType | SyntaxType;
 
 export type Location = { row: number, col: number, filename: string };
 
@@ -491,7 +529,20 @@ export type VarDefinitionStruct = VarDefinitionBase & {
     out: UserType
 }
 
-export type VarDefinitionSpec = VarDefinitionValue | VarDefinitionFunction | VarDefinitionStruct;
+export type VarDefinitionDerived = VarDefinitionBase & {
+    type: "derived",
+    token: Token,
+    internalType: "addr",
+    position: "prefix",
+    out: DerivedType,
+    base: DerivedBase,
+    // The file that declared the derive: only code written
+    // there may wrap the base representation into the new
+    // type or unwrap it back (!Nome / !Base casts).
+    file: string,
+}
+
+export type VarDefinitionSpec = VarDefinitionValue | VarDefinitionFunction | VarDefinitionStruct | VarDefinitionDerived;
 
 export type Context = {
     element: Token | undefined,
@@ -699,6 +750,7 @@ export function isSignedType(type: ValueType | undefined): boolean {
     return type === "sbyte" || type === "snumber" || type === "slong" || type === "s2long";
 }
 export function isPair64Type(type: ValueType | undefined): boolean {
+    if (isDerivedType(type)) type = type[2];
     return type === "2long" || type === "s2long";
 }
 // Real: opaque 8-byte BCD decimal (src/real.ts). It is
@@ -718,12 +770,14 @@ export function numericRank(type: ValueType | undefined): number {
     }
 }
 export function maskForType(type: ValueType | undefined): bigint {
+    if (isDerivedType(type)) type = type[2];
     if (type === "byte" || type === "sbyte" || type === "bool") return 255n;
     if (type === "long" || type === "slong") return LONG_MASK;
     if (isPair64Type(type) || type === "real") return (1n << 64n) - 1n;
     return numberMask();
 }
 export function widthForType(type: ValueType | undefined): number {
+    if (isDerivedType(type)) type = type[2];
     if (type === "byte" || type === "sbyte" || type === "bool") return 8;
     if (type === "long" || type === "slong") return 32;
     if (isPair64Type(type)) return 64;
@@ -743,6 +797,7 @@ export function promoteNumeric(type1: ValueType, type2: ValueType): ValueType {
         : (["byte", "number", "long", "2long"] as ValueType[])[rank - 1];
 }
 export function wrapForType(type: ValueType | undefined, value: number): number {
+    if (isDerivedType(type)) type = type[2];
     if (type === "byte" || type === "sbyte" || type === "bool") return wrapByte(value);
     if (type === "long" || type === "slong" || isPair64Type(type)) return wrapLong(value);
     if (type === "number" || type === "snumber") return wrapNumber(value);
@@ -1827,7 +1882,7 @@ export function isArraySyntaxType(t: ValueType | undefined): boolean {
 export function containsSyntaxType(t: ValueType | undefined): boolean {
     if (!Array.isArray(t)) return false;
     if (t[0] === "syntax") return true;
-    if (t[0] === "usertype") return false;
+    if (t[0] === "usertype" || t[0] === "derived") return false;
     return t[1] !== "any" && containsSyntaxType(t[1]);
 }
 
@@ -1878,7 +1933,7 @@ export function syntaxTypeText(t: ValueType | undefined): string {
         case "never": return "never";
         case "record": return "record";
         default:
-            if (t[0] === "usertype") return t[1];
+            if (t[0] === "usertype" || t[0] === "derived") return t[1];
             if (t[0] === "array") return "array " + syntaxTypeText(t[1]);
             if (t[0] === "romarray") return "rom-array " + syntaxTypeText(t[1]);
             if (t[0] === "addr") return "addr " + syntaxTypeText(t[1]);
@@ -1918,7 +1973,9 @@ export function sizeOfValueType(context: Context, t: ValueType, target: Target, 
         case "never": return 0;
         case "record": return 0;
         default: {
-            if (t[0] === "addr") {
+            if (t[0] === "derived") {
+                return sizeOfValueType(context, t[2], target, sizeOfstructAsAddress, level + 1);
+            } else if (t[0] === "addr") {
                 return ADDR_SIZE[target]; // usertype is alwaya an address
             } else if (t[0] === "array" || t[0] === "romarray") {
                 return ARRAY_SIZE;
@@ -2379,6 +2436,7 @@ export function printTypeKey(context: Context, type: ValueType): string {
         return loc === undefined ? `struct(${type[1]})`
             : `struct(${type[1]}@${loc.filename}:${loc.row}:${loc.col})`;
     }
+    if (type[0] === "derived") return `derived(${type[1]})`;
     if (isArrayLikeType(type)) return `array(${printTypeKey(context, type[1])})`;
     if (type[0] === "word") return `word(${String(type[1])})`;
     if (type[0] === "syntax") return `syntax(${String(type[1])})`;
@@ -2525,9 +2583,17 @@ export function areTypesEqual(signatureType: ValueType, actualParameter: ValueTy
 
     if (signatureType[0] !== actualParameter[0]) return false
     if (signatureType[0] === "usertype") {
-        return signatureType[1] === actualParameter[1];
+        return actualParameter[0] === "usertype"
+            && signatureType[1] === actualParameter[1];
     }
     if (actualParameter[0] === "usertype") return false; // to make tsc happy
+
+    if (signatureType[0] === "derived") {
+        return actualParameter[0] === "derived"
+            && signatureType[1] === actualParameter[1]
+            && signatureType[2] === actualParameter[2];
+    }
+    if (actualParameter[0] === "derived") return false; // to make tsc happy
 
     if (signatureType[0] === "word") {
         // if (signatureType[1] === "any" || actualParameter[1] === "any") {
@@ -2941,7 +3007,7 @@ export function typeToStrType(type: ValueType): string {
                 console.log(`Cannot get the Type of ${type}`);
                 exit();
             }
-            if (type[0] === "usertype") return type[1];
+            if (type[0] === "usertype" || type[0] === "derived") return type[1];
             if (type[0] === "array") return "array " + typeToStrType(type[1]);
             if (type[0] === "romarray") return "rom-array " + typeToStrType(type[1]);
             if (type[0] === "word") {
@@ -2972,7 +3038,7 @@ export function foreachBinderDef(token: Token, name: string | undefined): VarDef
 export function isTypeToken(token: Token): boolean {
     if (token.grabFromStack) return true;
     const varDef = getWordDefinition(token.context, token.txt);
-    return varDef?.type === "struct";
+    return varDef?.type === "struct" || varDef?.type === "derived";
 }
 
 export function isParameter(token: Token): boolean {

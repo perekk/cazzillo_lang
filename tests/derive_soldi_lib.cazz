@@ -1,0 +1,20 @@
+; Toy derived type for the derive probe: Soldi over
+; Long. The representation is private to this file:
+; construction and unwrapping casts live here, user
+; code only sees the operations below.
+include "lib/std.cazz"
+
+derive Soldi Long
+
+'soldi :[ 'raw Long   raw !Soldi ]
+'soldi-raw :[ 's Soldi   s !Long ]
+
+'+ :[ infix priority 80 'a Soldi 'b Soldi
+  soldi [a !Long + b !Long] ]
+
+'= :[ infix priority 70 'a array Word Soldi 'b array Word Soldi
+  '[ [{a}] !Long = [{b}] !Long ] ]
+
+'as-string :[ 's Soldi   s !Long !str . " soldi" ]
+'print :[ priority 10 's array Word Soldi   '[ print as-string {s} ] ]
+'prin :[ priority 10 's array Word Soldi   '[ prin as-string {s} ] ]

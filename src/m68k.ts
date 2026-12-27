@@ -3983,7 +3983,7 @@ function litWordEmitter(): M68kEmitter {
             if (def.type === "function") {
                 return [`; definition of '${token.txt}' (body above, jumped over)`];
             }
-            if (def.type === "struct") {
+            if (def.type === "struct" || def.type === "derived") {
                 return [`; struct declaration '${token.txt}'`];
             }
             if (isParamDecl(token)) return [];
@@ -4135,7 +4135,7 @@ function wordEmitter(): M68kEmitter {
             if (def.type === "value") {
                 return loadVarAsm(token, def);
             }
-            if (def.type === "struct") {
+            if (def.type === "struct" || def.type === "derived") {
                 logError(token.loc,
                     `struct name '${token.txt}' used as a value is not supported on amiga (docs/amiga-plan.md)`);
                 exit();
@@ -5464,6 +5464,8 @@ export const emittersM68k: Record<TokenType, M68kEmitter> = {
     "at": atEmitter(),
     "change": changeEmitter(),
     "struct": structEmitter(),
+    "derive": { emit: () => [] },
+    "cast_derived": { emit: () => [] },
     "new": newEmitter(),
     "record": recordEmitter(),
     "arrow": arrowEmitter(),

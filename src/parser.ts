@@ -6,11 +6,11 @@
 // facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, containsSyntaxType, definitionKey, dumpAst, exit,
+    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
-    isArrayLikeType, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
+    isArrayLikeType, isDerivedType, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
     nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
     tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
@@ -18,7 +18,7 @@ import type {
     AST, CompileProgress, Context, ExpansionClonePlan, ExpansionScopeNode, FunctionSignature,
     InstructionPosition, Location, MacroExpansionResult, MacroTraceFrame, MacroUnknownGuard, SimEnvironment, Target,
     Token, TokenType,
-    ValueType, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
+    ValueType, VarDefinitionDerived, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
     Vocabulary,
 } from "./ast.ts";
 import {
@@ -73,7 +73,7 @@ function getArity(token: Token, vocabulary: Vocabulary): number {
         //return varDef.type === "function" ? varDef.arity : varDef.type === "struct" ? 1 : 0;
         if (varDef.type === "function") return varDef.arity;
         if (varDef.type === "value") return 0;
-        if (varDef.type === "struct") return 0;
+        if (varDef.type === "struct" || varDef.type === "derived") return 0;
     }
     if (token.ins !== undefined) return token.ins.length;
     if (token.expectedArity !== undefined) return token.expectedArity;
@@ -386,6 +386,14 @@ export function reportProgress(progress: CompileProgress) {
 function identifyToken(vocabulary: Vocabulary, txt: string): { type: TokenType, literalType: ValueType | undefined } | undefined {
     for (const [tokenType, instr] of Object.entries(vocabulary)) {
         if (txt === instr.txt) return { type: tokenType as TokenType, literalType: undefined };
+    }
+
+    // !Nome / !Base derived casts: the target name is
+    // resolved at grouping, when the derive declaration
+    // is known. Existing abbreviated casts (!l, !2l, ...)
+    // matched the vocabulary above and keep their types.
+    if (/^!([A-Z][A-Za-z0-9_-]*|2Long|S2Long)$/.test(txt)) {
+        return { type: "cast_derived", literalType: undefined };
     }
 
     if (txt.match(/^-?\d+$/)) return { type: "literal", literalType: "number" };
@@ -975,6 +983,16 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
         // guard rejects reading it when the real value is
         // not compile-time known.
         return `'${varName} '[[]]!syntax`;
+    }
+    if (type[0] === "derived") {
+        // Zero bits of the base, wrapped. The cast is
+        // compiler-fabricated (synthetic provenance at
+        // the use site), not user code forging a value.
+        const zero: Record<string, string> = {
+            byte: "0 !<", sbyte: "0 !sb", number: "0", snumber: "0 !sn",
+            long: "0 !l", slong: "0 !sl", "2long": "0 !2l", s2long: "0 !s2l",
+        };
+        return `'${varName} ${zero[type[2]]} !${type[1]}`;
     }
     if (type[0] === "usertype") {
         return `'${varName} new ${typeToStrType(type)} []`;
@@ -2483,7 +2501,7 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // a parameter assigned in the body still gets its
     // default declaration below.
     const completeCode = sequence.filter(token =>
-        (token.type === "lit_word" || token.type === "struct")
+        (token.type === "lit_word" || token.type === "struct" || token.type === "derive")
         // A gensym local is a runtime temporary of the
         // enclosing expansion, not a scope definition:
         // transporting it makes the expansion program
@@ -2727,7 +2745,12 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
                 ? `'${token.txt} 0`
                 : typeToDefaultValueCode(token.txt, type!);
             const tokens = tokenizer(declareCode, token.loc.filename, vocabulary, token.txt.startsWith("__"));
-            tokens.forEach(t => t.loc = token.loc);
+            tokens.forEach(t => {
+                t.loc = token.loc;
+                if (t.type === "cast_derived") {
+                    t.metadata = { loc: token.loc, origin: "synthetic", expansionId: 0 };
+                }
+            });
             const definition = groupSequence(token.loc.filename, tokens, vocabulary,
                 token.context ? createNewContext(token.context) : undefined);
             groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
@@ -2771,7 +2794,12 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             if (defaultDefinition === undefined) {
                 const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
                 const tokens = tokenizer(declareCode, token.loc.filename, vocabulary, token.txt.startsWith("__"));
-                tokens.forEach(t => t.loc = token.loc);
+                tokens.forEach(t => {
+                    t.loc = token.loc;
+                    if (t.type === "cast_derived") {
+                        t.metadata = { loc: token.loc, origin: "synthetic", expansionId: 0 };
+                    }
+                });
                 // Group the default declaration in a child of the
                 // parameter's context: a default that names a user
                 // type ('arr array 0 Point) must resolve that type
@@ -4176,7 +4204,8 @@ function hasAsString(context: Context | undefined, type: ValueType): boolean {
     // user type (lib/real.cazz), never through the
     // integer print descriptors.
     if (type !== "real"
-        && (!(type instanceof Array) || type[0] !== "usertype")) return false;
+        && (!(type instanceof Array)
+            || (type[0] !== "usertype" && type[0] !== "derived"))) return false;
     const asDef = getWordDefinition(context, "as-string");
     return asDef?.type === "function" && asDef.signatures.some(sig =>
         sig.ins.length === 1 && areTypesEqual(sig.ins[0], type));
@@ -4724,7 +4753,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         const childType = getReturnTypeOfAWord(functionElement.childs[0]);
         const asDef = getWordDefinition(functionElement.context, "as-string");
         if ((childType === "real"
-            || (childType instanceof Array && childType[0] === "usertype"))
+            || (childType instanceof Array
+                && (childType[0] === "usertype" || childType[0] === "derived")))
             && asDef?.type === "function"
             && asDef.signatures.some(sig => sig.ins.length === 1
                 && areTypesEqual(sig.ins[0], childType))) {
@@ -4870,6 +4900,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         setWordDefinition(functionElement);
     } else if (functionElement.type === "struct") {
         setStructDefinition(functionElement);
+    } else if (functionElement.type === "derive") {
+        setDeriveDefinition(functionElement);
     }
 
     return {
@@ -5903,7 +5935,7 @@ function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueTy
 // quoted-block body) and naked definitions are not
 // pre-registered (their sim body already resolves the
 // name at registration).
-function typeTextToValueType(text: string): ValueType | undefined {
+function typeTextToValueType(text: string, context?: Context): ValueType | undefined {
     const scalar: Record<string, ValueType> = {
         Byte: "byte", SByte: "sbyte", Number: "number", SNumber: "snumber",
         Long: "long", SLong: "slong", "2Long": "2long", S2Long: "s2long", Real: "real",
@@ -5912,10 +5944,12 @@ function typeTextToValueType(text: string): ValueType | undefined {
     const parts = text.split(" ");
     if (parts.length === 1) {
         if (parts[0] === "Word") return ["word", "any"] as ValueType;
-        return scalar[parts[0]]
-            ?? (/^[A-Z]/.test(parts[0]) ? ["usertype", parts[0]] as ValueType : undefined);
+        if (scalar[parts[0]] !== undefined) return scalar[parts[0]];
+        const def = getWordDefinition(context, parts[0]);
+        if (def?.type === "derived") return def.out;
+        return /^[A-Z]/.test(parts[0]) ? ["usertype", parts[0]] as ValueType : undefined;
     }
-    const inner = typeTextToValueType(parts.slice(1).join(" "));
+    const inner = typeTextToValueType(parts.slice(1).join(" "), context);
     if (inner === undefined) return undefined;
     if (parts[0] === "array") return ["array", inner] as ValueType;
     if (parts[0] === "rom-array") return ["romarray", inner] as ValueType;
@@ -6010,7 +6044,7 @@ function maybePreRegisterRecursiveDefinition(
         // Not a parameter declaration: the body proper
         // starts here (a local declaration, for instance).
         if (type === undefined || type.isUnion) break;
-        const valueType = typeTextToValueType(type.members[0]);
+        const valueType = typeTextToValueType(type.members[0], nameToken.context);
         if (valueType === undefined) break;
         // A capitalised word is a user type only when it
         // resolves to a struct definition: a local whose
@@ -6631,7 +6665,7 @@ function setStructDefinition(token: Token) {
             logError(varDef.token.loc, `struct '${structName}' cannot have a Syntax field '${name}': Syntax exists only during macro expansion`);
             exit();
         }
-        if (varDef.type !== "function") {
+        if (varDef.type === "value" || varDef.type === "struct") {
             elements.push({
                 name,
                 type: varDef.internalType,
@@ -6659,6 +6693,54 @@ function setStructDefinition(token: Token) {
     token.context.varsDefinition[name] = structDef;
     refreshDefinitionAliases(token.context, name);
     if (verboseLogging()) console.log("created struct word " + name);
+}
+
+function registerDeriveType(token: Token, name: string, baseName: string,
+    context: Context | undefined) {
+    if (context === undefined) {
+        logError(token.loc, `The token '${token.txt}' does not have a context`);
+        exit();
+    }
+    const base = DERIVED_BASES[baseName];
+    if (base === undefined) {
+        const why = baseName === "Bool"
+            ? "Bool has logical semantics a derived type must not inherit"
+            : baseName === "Addr" || baseName === "!addr"
+            ? "Addr is an address, not a value representation"
+            : `'${baseName}' is not a core scalar type`;
+        logError(token.loc,
+            `derive ${name}: ${why}; the base must be Byte, SByte, Number, SNumber, Long, SLong, 2Long or S2Long`);
+        exit();
+    }
+    const existing = getWordDefinition(context, name);
+    if (existing !== undefined) {
+        // The same declaration seen again when its token
+        // groups after the early registration.
+        if (existing.type === "derived" && existing.token === token) return;
+        logError(token.loc, `the word '${name}' was already defined`);
+        exit();
+    }
+    const derivedDef: VarDefinitionDerived = {
+        type: "derived",
+        global: context.parent === undefined,
+        out: ["derived", name, base],
+        token,
+        position: "prefix",
+        priority: 100,
+        internalType: "addr",
+        base,
+        file: token.loc.filename,
+        reference: []
+    };
+    context.varsDefinition[name] = derivedDef;
+    refreshDefinitionAliases(context, name);
+    if (verboseLogging()) console.log("created derived type " + name);
+}
+
+function setDeriveDefinition(token: Token) {
+    assertChildNumber(token, 2);
+    registerDeriveType(token, token.childs[0].txt,
+        token.childs[1].txt, token.context);
 }
 
 type ReturnParseBlock = {
@@ -7585,6 +7667,20 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
 
         // preprocess token
         changeTokenTypeOnContext(vocabulary, token, sequence.slice(startingIndex));
+        // A derive declaration registers as soon as the
+        // scan reaches it: definition bodies later in the
+        // sequence group before the top-level priority
+        // loop would group the derive token itself, and a
+        // cast or parameter naming the new type inside
+        // those bodies must already resolve it. Not inside
+        // a deferred capture: there the declaration lands
+        // where the code splices, and registers then.
+        if (token.type === "derive"
+            && S.deferMacroExpansion === 0 && S.syntaxCaptureDepth === 0
+            && sequence[j + 1] !== undefined && sequence[j + 2] !== undefined) {
+            registerDeriveType(token, sequence[j + 1].txt,
+                sequence[j + 2].txt, token.context);
+        }
         let { ins, out } = getInsOutArity(sequence.slice(j));
         token = sequence[j];
 
@@ -7979,6 +8075,20 @@ function groupSequence(filename: string, program: AST, vocabulary: Vocabulary, s
             tokenToPush.context = token.syntaxSplice
                 ? token.context ?? currentContext : currentContext;
             ast.push(tokenToPush);
+            // Register a derive declaration in the context
+            // it is written in, as soon as the flat scan
+            // reaches it: definition bodies later in the
+            // program group before the declaration token
+            // itself would, and a cast or parameter naming
+            // the new type there must already resolve it.
+            // Inside a quoted block it is template text,
+            // registering when the expansion regroups.
+            if (token.type === "derive" && inLitBlock === "NO"
+                && S.deferMacroExpansion === 0 && S.syntaxCaptureDepth === 0
+                && program[j + 1] !== undefined && program[j + 2] !== undefined) {
+                registerDeriveType(tokenToPush, program[j + 1].txt,
+                    program[j + 2].txt, currentContext);
+            }
         }
     }
 
@@ -8055,9 +8165,11 @@ function prepareAsmClauses(astProgram: Token) {
                     logError(next.loc, `'asm Void' is not a result type: write asm [...] with no type for a void result`);
                     exit();
                 }
-                const out = asmOutTypes[next.txt];
+                const derivedDef = getWordDefinition(next.context, next.txt);
+                const out = asmOutTypes[next.txt]
+                    ?? (derivedDef?.type === "derived" ? derivedDef.out : undefined);
                 if (out === undefined) {
-                    logError(next.loc, `unsupported asm result type '${next.txt}': use Byte, Number, Long, Bool, String or Addr after asm, or no type for void`);
+                    logError(next.loc, `unsupported asm result type '${next.txt}': use Byte, Number, Long, Bool, String, Addr or a derived type after asm, or no type for void`);
                     exit();
                 }
                 child.asmOut = out;

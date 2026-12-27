@@ -13,7 +13,7 @@ import {
     MacroCompileError,
     getVarNamesInText, getWordDefinition, getWordOffsetAndLevel, humanReadableToken,
     humanReadableType, isABlock, isArrayLikeType, isArraySyntaxType, isSyntaxType, logError, maskForType, numericOperandTypes,
-    isParameter, printIsComposite, sizeOfContextWithMetadata, sizeOfValueType, syntaxHeadText, syntaxTypeText, tokenToString, typeToStrType,
+    isParameter, printIsComposite, representationType, sizeOfContextWithMetadata, sizeOfValueType, syntaxHeadText, syntaxTypeText, tokenToString, typeToStrType,
     verboseLogging, widthForType, wrapForType, wrapLong, isPair64Type, isSignedType, signedValue,
 } from "./ast.ts";
 import { formatReal, packedToBytes, realFromBytes } from "./real.ts";
@@ -532,7 +532,7 @@ export function getValueDefinition(token: Token): VarDefinitionValue {
         logError(token.loc, `can't find variable definition for '${token.txt}', compiler error`);
         exit();
     }
-    if (valueDef?.type === "function" || valueDef?.type === "struct") {
+    if (valueDef?.type === "function" || valueDef?.type === "struct" || valueDef?.type === "derived") {
         logError(token.loc, `the word '${token.txt}' should refer to a value not a function or a struct`);
         exit();
     }
@@ -540,6 +540,7 @@ export function getValueDefinition(token: Token): VarDefinitionValue {
 }
 
 export function simSetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offset: number) {
+    varType = representationType(varType);
 
     switch (varType) {
         case "number":
@@ -596,6 +597,7 @@ export function simSetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueTyp
 }
 
 export function simGetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueType, offset: number) {
+    varType = representationType(varType);
     switch (varType) {
         case "number":
         case "bool":
@@ -641,6 +643,7 @@ export function simGetWordPointedByTOS(simEnv: SimEnvironment, varType: ValueTyp
 }
 
 export function simSetWordGlobal(simEnv: SimEnvironment, varType: ValueType, varName: string) {
+    varType = representationType(varType);
     switch (varType) {
         case "number":
         case "byte":
@@ -705,6 +708,7 @@ export function simSetWordGlobal(simEnv: SimEnvironment, varType: ValueType, var
 }
 
 export function simSetWordLocal(simEnv: SimEnvironment, varType: ValueType, indexInStack: number) {
+    varType = representationType(varType);
     switch (varType) {
         case "number":
         case "bool":
@@ -756,6 +760,7 @@ export function simSetWordLocal(simEnv: SimEnvironment, varType: ValueType, inde
 }
 
 export function simGetWordGlobal(simEnv: SimEnvironment, token: Token, varType: ValueType, varName: string) {
+    varType = representationType(varType);
 
     switch (varType) {
         case "number":
@@ -825,6 +830,7 @@ export function simGetWordGlobal(simEnv: SimEnvironment, token: Token, varType: 
 }
 
 export function simGetWordLocal(simEnv: SimEnvironment, token: Token, varType: ValueType, indexInStack: number) {
+    varType = representationType(varType);
 
     switch (varType) {
         case "number":

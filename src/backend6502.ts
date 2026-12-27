@@ -2139,7 +2139,7 @@ function incDecEmitter(delta: 1 | -1): Emitter {
             logError(child.loc, `Cannot ${delta > 0 ? "increment" : "decrement"} a function '${varName}', compiler error`);
             exit();
         }
-        if (varDef.type === "struct") {
+        if (varDef.type === "struct" || varDef.type === "derived") {
             logError(child.loc, `Cannot ${delta > 0 ? "increment" : "decrement"} a struct '${varName}', compiler error`);
             exit();
         }
@@ -3477,7 +3477,7 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 exit();
             }
 
-            if (varDef.type === "struct") {
+            if (varDef.type === "struct" || varDef.type === "derived") {
                 logError(token.loc, `cannot generate asm for set word for a struct '${varName}', compiler error`);
                 exit();
             }
@@ -3515,7 +3515,7 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 exit();
             }
 
-            if (varDef.type === "struct") {
+            if (varDef.type === "struct" || varDef.type === "derived") {
                 logError(token.loc, `cannot generate asm for set word for a struct '${varName}', compiler error`);
                 exit();
             }
@@ -3550,7 +3550,7 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 exit();
             }
 
-            if (varDef.type === "struct") {
+            if (varDef.type === "struct" || varDef.type === "derived") {
                 return [
                     "; no asm for constructor"
                 ];
@@ -4549,6 +4549,15 @@ export const emitters6502: Record<TokenType, Emitter> = {
         emit: () => {
             return [];
         },
+    },
+    "derive": {
+        childPrelude: (_token, _n) => undefined,
+        emit: () => [],
+    },
+    "cast_derived": {
+        // Identity: the representation is already on the
+        // stack in the base layout.
+        emit: () => [],
     },
     "arrow": {
         childPrelude: (_token, n) => {

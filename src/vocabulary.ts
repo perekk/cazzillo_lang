@@ -10,10 +10,10 @@
 
 import {
     S, adaptLiteralToByte, adaptLiteralToType, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType,
-    bnotOperandType, containsSyntaxType, dumpAst, exit, findSuitableSignature, getAsmSignature,
+    bnotOperandType, containsDerivedType, containsSyntaxType, DERIVED_BASES, dumpAst, exit, findSuitableSignature, getAsmSignature,
     getAsmVarName, getFunctionIndex, getReturnTypeOfAWord, getVarNamesInText, getWordDefinition,
     getWordOffsetAndLevel, humanReadableToken, humanReadableType, isArrayLikeType,
-    isArraySyntaxType, isParameter, isRomArrayType, isSyntaxType, isTypeToken, logError, LONG_MASK, MacroCompileError,
+    isArraySyntaxType, isDerivedType, isParameter, isRomArrayType, isSyntaxType, isTypeToken, logError, LONG_MASK, MacroCompileError,
     maskForType, nakedDefinitionOf, numericOperandTypes, numericRank, parseLiteralBigInt,
     printModeOf, promoteNumeric, isNumericValueType, isPair64Type, isSignedType, signedValue, syntaxHeadText, syntaxTypeText, widthForType, romArrayBytes, sizeOfContext, sizeOfContextWithMetadata,
     sizeOfValueType, tokenToString, wrapByte, wrapForType, wrapLong,
@@ -621,6 +621,26 @@ function compareSim(simEnv: any, token: Token, op: string) {
     const r = op === "<" ? a < b : op === "<=" ? a <= b : op === "=" ? a === b : op === ">" ? a > b : a >= b;
     simEnv.dataStack.push(r ? 1 : 0);
 }
+// Wrapping a base value into a derived type, or
+// unwrapping it back, is a privilege of the file that
+// declares the derive: the library that owns the type
+// can build it from its representation, user code cannot
+// forge it. Compiler-fabricated defaults (zero bits for a
+// parameter) carry synthetic provenance and are exempt:
+// they are not user code forging a value.
+export function assertDerivedCastFile(token: Token, name: string) {
+    if (token.metadata?.origin === "synthetic"
+        || token.metadata?.origin === "gensym") return;
+    const def = getWordDefinition(token.context, name);
+    if (def?.type !== "derived") {
+        logError(token.loc, `'${token.txt}': '${name}' is not a derived type`);
+        exit();
+    }
+    if (def.file !== token.loc.filename) {
+        logError(token.loc, `'${token.txt}' may only be written in the file that declares derive ${name}: the representation of ${name} is private to that library`);
+        exit();
+    }
+}
 function castInstruction(txt: string, outType: ValueType): Instruction {
     return {
         txt, expectedArity: 1, expectedArityOut: 1, grabFromStack: false,
@@ -629,6 +649,17 @@ function castInstruction(txt: string, outType: ValueType): Instruction {
             assertChildNumber(token, 1);
             const child = token.childs[0];
             const type = getReturnTypeOfAWord(child);
+            if (isDerivedType(type)) {
+                // Unwrapping a derived type to its base with
+                // the base cast (!l, !2l, ...) is the same
+                // privilege as !Base: declaring file only.
+                if (type[2] !== outType) {
+                    logError(child.loc, `'${txt}' cannot unwrap ${humanReadableType(type)}: its representation is ${humanReadableType(type[2])}, write !${type[2] === "2long" ? "2Long" : type[2] === "s2long" ? "S2Long" : humanReadableType(type[2])} in the file that declares derive ${type[1]}`);
+                    exit();
+                }
+                assertDerivedCastFile(token, type[1]);
+                return [type];
+            }
             if (!(isNumericValueType(type) || type === "bool")) {
                 logError(child.loc, `expected an integer or Boolean, but '${child.txt}' is ${humanReadableType(type)}`);
                 exit();
@@ -651,6 +682,7 @@ function castInstruction(txt: string, outType: ValueType): Instruction {
         out: () => outType,
         sim: (simEnv, token) => {
             const from = getReturnTypeOfAWord(token.childs[0]);
+            if (isDerivedType(from)) return; // identity: representation already on stack
             const child = token.childs[0];
             const raw = child.type === "literal" && /^-?\d+$|^0x[0-9a-fA-F]+$|^0b[01]+$/.test(child.txt)
                 ? (simPopTyped(simEnv, from), parseLiteralBigInt(child.txt) & maskForType(outType))
@@ -756,6 +788,10 @@ export function createVocabulary(): Vocabulary {
                 }
                 if (containsSyntaxType(valueType)) {
                     logError(token.childs[0].loc, `a Syntax value exists only during macro expansion and cannot be printed: read its parola, tipo or figli instead`);
+                    exit();
+                }
+                if (containsDerivedType(valueType)) {
+                    logError(token.childs[0].loc, `a derived type has no inherited print: define as-string or print in its library`);
                     exit();
                 }
                 return [valueType, "number"];
@@ -1722,7 +1758,7 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
                 // no need to sim struct values ?
-                if (varDef.type === "struct") return;
+                if (varDef.type === "struct" || varDef.type === "derived") return;
 
                 // A naked body is target assembler: the
                 // simulator cannot execute it and must not
@@ -2060,7 +2096,7 @@ export function createVocabulary(): Vocabulary {
             ins: (token) => {
                 assertChildNumber(token, 1);
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
-                if (valueType === "record" || valueType === "void" || (valueType instanceof Array && (isArrayLikeType(valueType) || valueType[0] === "addr" || valueType[0] === "usertype"))) {
+                if (valueType === "record" || valueType === "void" || (valueType instanceof Array && (isArrayLikeType(valueType) || valueType[0] === "addr" || valueType[0] === "usertype" || valueType[0] === "derived"))) {
                     logError(token.loc, `'${token.txt}' type is '${humanReadableType(valueType)}', cannot covert to a string`);
                     exit();
                 }
@@ -2674,6 +2710,122 @@ export function createVocabulary(): Vocabulary {
                 return false;
             },
         },
+        "derive": {
+            // derive Nome Base: a new nominal type over a
+            // core scalar, declared by a library. The name
+            // is in name position like struct Persona, no
+            // quotes; the base must be one of the integer
+            // scalars. Bool and Addr are refused: Bool has
+            // logical semantics a derived type must not
+            // silently inherit, Addr would open strange
+            // doors on memory. Registration lives in the
+            // parser (setDeriveDefinition), like struct.
+            txt: "derive",
+            expectedArity: 2,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            // High, unlike struct: the declaration must
+            // register before definition bodies later in
+            // the same sequence group, or a cast/parameter
+            // naming the new type there cannot resolve it.
+            priority: 90,
+            userFunction: false,
+            ins: token => {
+                assertChildNumber(token, 2);
+                const firstChild = token.childs[0];
+                if (firstChild.internalValueType?.[0] !== "word") {
+                    logError(firstChild.loc, `derive expects a type name first: derive Nome Long, not '${firstChild.txt}'`);
+                    exit();
+                }
+                return [["word", "any"], getReturnTypeOfAWord(token.childs[1])];
+            },
+            out: () => "void",
+            preprocessTokens: (ast, _vocabulary) => {
+                const name = ast[1];
+                const base = ast[2];
+                if (name === undefined || base === undefined) {
+                    logError(ast[0].loc, `derive expects a type name and a core scalar type: derive Nome Long`);
+                    exit();
+                }
+                if (!((name.type === "word"
+                        || (name.type === "literal"
+                            && name.internalValueType?.[0] === "word"
+                            && !name.sourceTxt.startsWith("'")))
+                    && /^[A-Z][A-Za-z0-9_-]*$/.test(name.txt))) {
+                    logError(name.loc, `derive expects a capitalised type name in name position, without quotes: derive Nome Long, not '${name.sourceTxt}'`);
+                    exit();
+                }
+                if (DERIVED_BASES[base.txt] === undefined) {
+                    const why = base.txt === "Bool"
+                        ? "Bool has logical semantics a derived type must not inherit"
+                        : base.txt === "Addr" || base.txt === "!addr"
+                        ? "Addr is an address, not a value representation"
+                        : `'${base.txt}' is not a core scalar type`;
+                    logError(base.loc, `derive ${name.txt}: ${why}; the base must be Byte, SByte, Number, SNumber, Long, SLong, 2Long or S2Long`);
+                    exit();
+                }
+                if (name.type === "word") {
+                    createLiteralFromToken(name, ["word", "any"]);
+                }
+            },
+            sim: () => { },
+            simPreludeChild: () => false,
+        },
+        "cast_derived": {
+            // !Nome wraps a base value into the derived
+            // type, !Base unwraps it back. Both are the
+            // privilege of the file that declares the
+            // derive. The token text carries the target
+            // name; the vocabulary txt is a sentinel no
+            // source writes, the tokenizer recognises the
+            // !Capitalised / !2Long shape.
+            txt: "!derived",
+            expectedArity: 1,
+            expectedArityOut: 1,
+            grabFromStack: false,
+            position: "postfix",
+            priority: 100,
+            userFunction: false,
+            ins: token => {
+                assertChildNumber(token, 1);
+                const child = token.childs[0];
+                const type = getReturnTypeOfAWord(child);
+                const target = token.txt.slice(1);
+                const base = DERIVED_BASES[target];
+                if (base !== undefined) {
+                    if (!isDerivedType(type) || type[2] !== base) {
+                        logError(child.loc, `'${token.txt}' unwraps a derived type over ${target}, but '${child.txt}' is ${humanReadableType(type)}`);
+                        exit();
+                    }
+                    assertDerivedCastFile(token, type[1]);
+                    return [type];
+                }
+                const def = getWordDefinition(token.context, target);
+                if (def?.type !== "derived") {
+                    logError(token.loc, `'${token.txt}': '${target}' is not a derived type`);
+                    exit();
+                }
+                if (type !== def.base) {
+                    logError(child.loc, `'${token.txt}' wraps a ${humanReadableType(def.base)} representation, but '${child.txt}' is ${humanReadableType(type)}`);
+                    exit();
+                }
+                assertDerivedCastFile(token, target);
+                return [type];
+            },
+            out: token => {
+                const target = token.txt.slice(1);
+                const base = DERIVED_BASES[target];
+                if (base !== undefined) return base;
+                const def = getWordDefinition(token.context, target);
+                if (def?.type !== "derived") {
+                    logError(token.loc, `'${token.txt}': '${target}' is not a derived type`);
+                    exit();
+                }
+                return def.out;
+            },
+            sim: () => { },
+        },
         "arrow": {
             txt: "->",
             expectedArity: 2,
@@ -2720,6 +2872,10 @@ export function createVocabulary(): Vocabulary {
                             logError(token.childs[1].loc, `'${token.childs[1].txt}' is not part of Syntax: read parola, tipo or figli`);
                             exit();
                     }
+                }
+                if (isDerivedType(structChild.out)) {
+                    logError(structChild.loc, `'${structChild.txt}' is a derived type, not a struct: it has no fields to read with ->`);
+                    exit();
                 }
                 if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
@@ -2825,6 +2981,10 @@ export function createVocabulary(): Vocabulary {
                                 token.childs[1].loc);
                     }
                 }
+                if (isDerivedType(structChild.out)) {
+                    logError(structChild.loc, `'${structChild.txt}' is a derived type, not a struct: it has no fields to read with ->`);
+                    exit();
+                }
                 if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
@@ -2882,6 +3042,10 @@ export function createVocabulary(): Vocabulary {
                 }
                 if (isSyntaxType(structChild.out)) {
                     logError(token.childs[1].loc, `a Syntax value is an immutable snapshot: '${token.childs[1].txt}' cannot be assigned, build a new node with a !syntax template instead`);
+                    exit();
+                }
+                if (isDerivedType(structChild.out)) {
+                    logError(structChild.loc, `'${structChild.txt}' is a derived type, not a struct: it has no fields to read with ->`);
                     exit();
                 }
                 if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {

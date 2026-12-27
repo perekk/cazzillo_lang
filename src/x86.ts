@@ -2908,7 +2908,7 @@ function litWordEmitter(): X86Emitter {
             if (def.type === "function") {
                 return [`\t; definition of '${token.txt}' (body above, jumped over)`];
             }
-            if (def.type === "struct") {
+            if (def.type === "struct" || def.type === "derived") {
                 return [`\t; struct declaration '${token.txt}'`];
             }
             if (isParamDecl(token)) return [];
@@ -3057,7 +3057,7 @@ function wordEmitter(): X86Emitter {
             if (def.type === "value") {
                 return loadVarAsm(token, def);
             }
-            if (def.type === "struct") {
+            if (def.type === "struct" || def.type === "derived") {
                 logError(token.loc,
                     `struct name '${token.txt}' used as a value is not supported on x86 (docs/x86-plan.md)`);
                 exit();
@@ -4580,6 +4580,8 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
     "at": atEmitter(),
     "change": changeEmitter(),
     "struct": structEmitter(),
+    "derive": { emit: () => [] },
+    "cast_derived": { emit: () => [] },
     "new": newEmitter(),
     "record": recordEmitter(),
     "arrow": arrowEmitter(),

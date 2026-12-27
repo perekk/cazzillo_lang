@@ -686,9 +686,13 @@ function compileNode(token: Token): Assembly {
             return [];
         case "struct":
             return [`; struct '${token.childs[0]?.txt}' declared`];
+        case "derive":
+            return [`; derived type '${token.childs[0]?.txt}' declared`];
+        case "cast_derived":
+            return compileNode(token.childs[0]);
         case "lit_word": {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" || def?.type === "struct") {
+            if (def?.type === "function" || def?.type === "struct" || def?.type === "derived") {
                 return [`; definition of '${token.txt}'`];
             }
             if (def?.type !== "value") {
