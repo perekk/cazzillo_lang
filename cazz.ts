@@ -557,7 +557,8 @@ function usage() {
     console.log("        [--compact] optimise for space, paying speed (sharp target only for now)");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
-    console.log("        [--show-macro-expansion=NAME] show step by step the rewrites of macro NAME (repeatable, comma list allowed): call site, arguments, body execution, returned template, hygiene renaming, final expansion, nested expansions indented");
+    console.log("        [--show-macro-expansion=NAME] show step by step the rewrites of macro NAME (repeatable, comma list allowed): call site, arguments, body execution (author locals only), returned template, hygiene renaming, final expansion; unnamed nested expansions summarized indented, named ones traced in full");
+    console.log("        [--show-macro-expansion=NAME:full] as above, plus the grouped body and the internal __ temporaries");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
     console.log("        [--verbose] full compiler tracing (the default)");
 }
@@ -658,8 +659,16 @@ async function main() {
         } else if (option === "--zp-fallback-report") {
             S.zpFallbackReportEnabled = true;
         } else if (option.startsWith("--show-macro-expansion=")) {
-            for (const name of option.slice("--show-macro-expansion=".length).split(",")) {
-                if (name !== "") S.showMacroExpansion.add(name);
+            for (const entry of option.slice("--show-macro-expansion=".length).split(",")) {
+                if (entry === "") continue;
+                const full = entry.endsWith(":full");
+                const name = full ? entry.slice(0, -":full".length) : entry;
+                if (name === "" || name.includes(":")) {
+                    console.error(`ERROR: '--show-macro-expansion' wants NAME or NAME:full, got '${entry}'`);
+                    usage(); exit();
+                }
+                S.showMacroExpansion.add(name);
+                if (full) S.showMacroExpansionFull.add(name);
             }
         } else if (option === "--quiet") {
             S.compilerLogLevel = "quiet";

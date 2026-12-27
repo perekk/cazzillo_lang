@@ -513,13 +513,18 @@ export type SimEnvironment = {
 
 // One frame of --show-macro-expansion tracing. Frames are
 // pushed for every expansion while the flag names at least
-// one macro, so nested expansions know their depth; only
-// named macros and expansions nested inside a shown
-// expansion's regrouping phase print their steps.
+// one macro, so nested expansions know their depth. A macro
+// named in the flag prints its full step-by-step trace
+// (full adds the grouped body and the internal temporaries
+// to the compact default); an unnamed expansion nested in
+// a shown expansion's regrouping phase prints only a
+// compact summary (summary), name and final expansion.
 export type MacroTraceFrame = {
     name: string,
     depth: number,
     shown: boolean,
+    full: boolean,
+    summary: boolean,
     phase: "build" | "regroup",
     assignments: Array<{ name: string, value: string }>,
 };
@@ -1042,7 +1047,10 @@ export type CompilerState = {
     // --show-macro-expansion=NAME: macros whose expansions
     // print step by step. Empty (the default) is zero cost:
     // doMacro checks the set once and traces nothing.
+    // NAME:full also puts NAME in showMacroExpansionFull:
+    // grouped body and internal temporaries join the trace.
     showMacroExpansion: Set<string>;
+    showMacroExpansionFull: Set<string>;
     macroTraceStack: MacroTraceFrame[];
     // Shown expansions whose output still has to regroup in
     // the caller: nested macro calls carrying that
@@ -1344,6 +1352,7 @@ export const S: CompilerState = {
     parameterDefaultCache: new WeakMap<Token, Token>(),
     macroTransportedReads: [],
     showMacroExpansion: new Set<string>(),
+    showMacroExpansionFull: new Set<string>(),
     macroTraceStack: [],
     macroTracePending: new Map<number, number>(),
     printDescriptors: [],

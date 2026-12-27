@@ -1629,14 +1629,20 @@ function assignmentTargetKey(token: Token): string | undefined {
 // --show-macro-expansion: step-by-step rewrite display for
 // the named macros. Every step is visually separated and
 // the code is pretty-printed as indented Cazzillo source,
-// never a flat token dump: call site, arguments as the
-// macro receives them, the grouped body, each assignment
-// to a body local as it executes (result accumulating arm
-// by arm in case/cond), the returned template, the hygiene
-// renaming, and the final grouped expansion. Nested
-// expansions inside a shown expansion's regrouping print
-// indented under it. Nothing here runs when the flag names
-// no macro.
+// never a flat token dump. The compact default shows the
+// call site, the arguments as the macro receives them,
+// each assignment to an author's body local as it executes
+// (result accumulating arm by arm in case/cond; internal
+// __ temporaries filtered out), the returned template, the
+// hygiene renaming, and the final grouped expansion.
+// NAME:full adds the grouped body (long, already expanded:
+// = on String is __d1_streq there) and the internal
+// temporaries. Unnamed expansions nested inside a shown
+// expansion's regrouping print as a compact summary, name
+// and final expansion indented under it; naming one in the
+// flag gives it the complete trace, and a named recursive
+// macro shows its whole descent level by level. Nothing
+// here runs when the flag names no macro.
 function traceIndent(depth: number): string {
     return "  ".repeat(depth);
 }
@@ -2068,26 +2074,32 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     const tracePendingDepth = macroCall.metadata?.expansionId === undefined
         ? undefined
         : S.macroTracePending.get(macroCall.metadata.expansionId);
+    const traceDisplayName = S.definitionAliasRegistry.get(macroCall.txt)?.originalName
+        ?? macroCall.txt;
+    const traceNamed = S.showMacroExpansion.has(macroCall.txt)
+        || S.showMacroExpansion.has(traceDisplayName);
+    const traceSummary = !traceNamed
+        && (tracePendingDepth !== undefined
+            || (traceParent !== undefined && traceParent.shown
+                && traceParent.phase === "regroup"));
     const traceFrame: MacroTraceFrame | undefined = S.showMacroExpansion.size === 0 ? undefined : {
         name: macroCall.txt,
         depth: traceParent !== undefined ? traceParent.depth + 1
             : tracePendingDepth !== undefined ? tracePendingDepth + 1 : 0,
-        shown: S.showMacroExpansion.has(macroCall.txt)
-            || tracePendingDepth !== undefined
-            || (traceParent !== undefined && traceParent.shown
-                && traceParent.phase === "regroup"),
+        shown: traceNamed || traceSummary,
+        full: traceNamed && (S.showMacroExpansionFull.has(macroCall.txt)
+            || S.showMacroExpansionFull.has(traceDisplayName)),
+        summary: traceSummary,
         phase: "build" as const,
         assignments: [] as Array<{ name: string, value: string }>,
     };
     if (traceFrame !== undefined) {
         S.macroTraceStack.push(traceFrame);
-        if (traceFrame.shown) {
+        if (traceFrame.shown && !traceFrame.summary) {
             const at = traceIndent(traceFrame.depth);
             const loc = macroCall.loc;
             console.log(at + "════════════════════════════════════════════════════════════");
-            const displayName = S.definitionAliasRegistry.get(macroCall.txt)?.originalName
-                ?? macroCall.txt;
-            console.log(at + "macro " + displayName + " — espansione");
+            console.log(at + "macro " + traceDisplayName + " — espansione");
             console.log(at + "════════════════════════════════════════════════════════════");
             console.log("");
             traceStep(traceFrame.depth, "chiamata",
@@ -2103,7 +2115,7 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             });
             traceStep(traceFrame.depth, "argomenti come li riceve la macro",
                 argLines.join("\n"));
-            const signature = macroDef?.type === "function"
+            const signature = traceFrame.full && macroDef?.type === "function"
                 ? macroCall.functionSignature
                     ?? findSuitableSignature(macroCall.childs, macroDef.signatures)
                 : undefined;
@@ -2176,11 +2188,13 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             macroCallLoc: macroCall.loc, callToken: newCall,
             paramNames, currentParam: undefined, unknown, transported, dependencies,
         };
-        const traceSignature = traceFrame?.shown && macroDef?.type === "function"
+        const traceSignature = traceFrame?.shown && !traceFrame.summary
+            && macroDef?.type === "function"
             ? macroCall.functionSignature
                 ?? findSuitableSignature(macroCall.childs, macroDef.signatures)
             : undefined;
-        const macroTrace = traceFrame?.shown && traceSignature !== undefined
+        const macroTrace = traceFrame?.shown && !traceFrame.summary
+            && traceSignature !== undefined
             ? {
                 paramNames: paramNames.filter((name): name is string => name !== undefined),
                 onAssign: (name: string, value: string) => {
@@ -2204,9 +2218,17 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
     if (traceFrame !== undefined) {
         traceFrame.phase = "regroup";
-        if (traceFrame.shown && traceFrame.assignments.length > 0) {
+        // Compact default: only the author's own locals.
+        // Internal temporaries live under the reserved __
+        // prefix (hygiene __h..._ok and friends); NAME:full
+        // shows them too. Hygiene renames keep their own
+        // section either way.
+        const shownAssignments = traceFrame.full
+            ? traceFrame.assignments
+            : traceFrame.assignments.filter(a => !a.name.startsWith("__"));
+        if (traceFrame.shown && !traceFrame.summary && shownAssignments.length > 0) {
             const at = traceIndent(traceFrame.depth);
-            const steps = traceFrame.assignments.map(assignment => {
+            const steps = shownAssignments.map(assignment => {
                 const valueTokens = tokenizer(
                     assignment.value, macroCall.loc.filename, vocabulary, true);
                 const rendered = valueTokens.length > 1
@@ -2295,7 +2317,7 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         } as Token);
     }
     const traceNamesBefore: string[] = [];
-    if (traceFrame?.shown) {
+    if (traceFrame?.shown && !traceFrame.summary) {
         const at = traceIndent(traceFrame.depth);
         traceStep(traceFrame.depth, "template ritornato dal corpo",
             prettyFlat(tokens, at + "  "));
@@ -2367,7 +2389,7 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         const expandStr = tokens.map(token => tokenToString(token)).join(" ");
         console.log(`macro ${callStr} expanded as ${expandStr}`);
     }
-    if (traceFrame?.shown) {
+    if (traceFrame?.shown && !traceFrame.summary) {
         const at = traceIndent(traceFrame.depth);
         const namesAfter: string[] = [];
         const collectNames = (token: Token) => {
@@ -2389,7 +2411,22 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     }
     const ast = groupSequence(macroCall.loc.filename, tokens, vocabulary, macroCall.context);
     if (traceFrame !== undefined) {
-        if (traceFrame.shown) {
+        if (traceFrame.shown && traceFrame.summary) {
+            // Unnamed nested expansion: name and final
+            // expansion only, a few lines. Naming the macro
+            // in the flag gives it the complete trace.
+            const at = traceIndent(traceFrame.depth);
+            const lines = prettyFlat(flattenTokens(ast.childs), at + "  ")
+                .split("\n");
+            console.log(at + "↳ macro " + traceDisplayName + " →");
+            console.log(lines.slice(0, 6).join("\n"));
+            if (lines.length > 6) {
+                console.log(at + "  … (" + (lines.length - 6)
+                    + " righe in più; nominala: --show-macro-expansion="
+                    + traceDisplayName + ")");
+            }
+            console.log("");
+        } else if (traceFrame.shown) {
             const at = traceIndent(traceFrame.depth);
             traceStep(traceFrame.depth,
                 "espansione finale, come viene spliciata nel programma",
