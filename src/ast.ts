@@ -440,6 +440,38 @@ export type AST = Token[];
 
 export type Assembly = Array<string>;
 
+// Unknown guard (macro perfection, point 1): in a macro
+// expansion program some values are fabricated by doMacro
+// (parameter defaults, asm-dependent definitions replaced
+// by defaults, mutated variables carrying only their
+// initializer). Those names are marked unknown, keyed by
+// definition identity (location + name, so shadowing is
+// distinct), and reading one while the macro call itself
+// evaluates -- scalar arguments and macro body, not scope
+// preparation -- is a compile error instead of silently
+// expanding with the fabricated value. Transported
+// definitions that look known are recorded when read, so
+// parse() can still reject the expansion if an assignment
+// to that definition turns up later in the program.
+export type MacroUnknownGuard = {
+    active: boolean,
+    macroName: string,
+    macroCallLoc: Location,
+    callToken: Token | undefined,
+    paramNames: Array<string | undefined>,
+    currentParam: string | undefined,
+    unknown: Map<string, { name: string, reason: string }>,
+    transported: Map<string, { name: string }>,
+    // Transported definitions each transported definition's
+    // initializer reads, so the deferred assignment check
+    // follows 'y counter + 1 when a macro reads y.
+    dependencies: Map<string, Set<string>>,
+};
+
+export function definitionKey(token: Token): string {
+    return `${token.loc.filename}:${token.loc.row}:${token.loc.col}:${token.txt}`;
+}
+
 export type SimEnvironment = {
     addresses: Array<Token>,
     buffer: string,
@@ -470,6 +502,7 @@ export type SimEnvironment = {
     fieldStructTypes: Map<string, string>,
     expansionId: number,
     macroCallLoc?: Location,
+    unknownGuard?: MacroUnknownGuard,
 }
 
 export interface CazzilloDiagnostic {
@@ -980,6 +1013,13 @@ export type CompilerState = {
     contextIdIndex: number;
     expansionScopeRoot: ExpansionScopeNode;
     parameterDefaultCache: WeakMap<Token, Token>;
+    // Reads of transported definitions during macro call
+    // evaluation, verified at the end of parse() against
+    // every assignment in the program (see MacroUnknownGuard).
+    macroTransportedReads: Array<{
+        key: string, name: string, macroName: string,
+        paramName: string | undefined, loc: Location,
+    }>;
     printDescriptors: PrintDescriptor[];
     printDescriptorByKey: Map<string, PrintDescriptor>;
     printLabelByName: Map<string, string>;
@@ -1274,6 +1314,7 @@ export const S: CompilerState = {
     // identity for the trie (it used to be re-tokenized and
     // re-grouped on every expansion).
     parameterDefaultCache: new WeakMap<Token, Token>(),
+    macroTransportedReads: [],
     printDescriptors: [],
     printDescriptorByKey: new Map<string, PrintDescriptor>(),
     printLabelByName: new Map<string, string>(),
@@ -1532,6 +1573,7 @@ export function resetCompilerState() {
     // tokens and bake in compilation-wide switches.
     S.expansionScopeRoot = { parent: undefined, definition: undefined, template: undefined, clonePlan: undefined, children: new WeakMap() };
     S.parameterDefaultCache = new WeakMap();
+    S.macroTransportedReads = [];
     S.zpLabelIndex = 0;
     S.zpBaseCache = new Map<number, string>();
     S.zpBaseCachePage = new Map<number, string>();

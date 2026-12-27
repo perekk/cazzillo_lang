@@ -9,7 +9,8 @@
 // docs/refactor-plan.md, stage 6.
 
 import {
-    S, exit, foreachBinderDef, getLastTokenBlock, getLongFromLiteral, getNumberFromLiteral,
+    S, definitionKey, exit, foreachBinderDef, getLastTokenBlock, getLongFromLiteral, getNumberFromLiteral,
+    MacroCompileError,
     getVarNamesInText, getWordDefinition, getWordOffsetAndLevel, humanReadableToken,
     humanReadableType, isABlock, isArrayLikeType, logError, maskForType, numericOperandTypes,
     isParameter, printIsComposite, sizeOfContextWithMetadata, sizeOfValueType, tokenToString, typeToStrType,
@@ -321,6 +322,65 @@ export function foreachFieldSimWriteBinders(simEnv: SimEnvironment, token: Token
         simEnv.dataStack.push(arrayAddr);
         simSetWordLocal(simEnv, ["array", ["word", "any"]], slotIndex(info.valoreName));
     }
+}
+
+// Unknown guard hooks (see MacroUnknownGuard in ast.ts).
+// A read of a fabricated value during macro call
+// evaluation is a compile error at the call site; a read
+// of a transported definition that looks known is recorded
+// for the end-of-parse assignment check. Writing a name in
+// the expansion program makes it known from there on: the
+// value written is compile-time state, not the runtime one.
+export function unknownGuardRead(simEnv: SimEnvironment, token: Token, varName: string = token.txt) {
+    const guard = simEnv.unknownGuard;
+    if (guard === undefined || !guard.active) return;
+    const varDef = getWordDefinition(token.context, varName);
+    if (varDef === undefined || varDef.type !== "value") return;
+    const key = definitionKey(varDef.token);
+    const unknown = guard.unknown.get(key);
+    if (unknown !== undefined) {
+        const param = guard.currentParam !== undefined
+            ? ` parameter '${guard.currentParam}'` : "";
+        throw new MacroCompileError(
+            `'${guard.macroName}'${param} needs a compile-time known value, but '${unknown.name}' ${unknown.reason}`,
+            guard.macroCallLoc);
+    }
+    if (guard.transported.has(key)) {
+        const record = (readKey: string, name: string) => {
+            if (!S.macroTransportedReads.some(read =>
+                read.key === readKey && read.loc === guard.macroCallLoc)) {
+                S.macroTransportedReads.push({
+                    key: readKey, name, macroName: guard.macroName,
+                    paramName: guard.currentParam, loc: guard.macroCallLoc,
+                });
+            }
+        };
+        record(key, varDef.token.txt);
+        for (const dep of guard.dependencies.get(key) ?? []) {
+            const depName = guard.transported.get(dep)?.name;
+            if (depName !== undefined) record(dep, depName);
+        }
+    }
+}
+
+export function unknownGuardWrite(simEnv: SimEnvironment, token: Token, varName: string = token.txt) {
+    const guard = simEnv.unknownGuard;
+    if (guard === undefined || !guard.active) return;
+    const varDef = getWordDefinition(token.context, varName);
+    if (varDef === undefined || varDef.type !== "value") return;
+    const key = definitionKey(varDef.token);
+    guard.unknown.delete(key);
+    guard.transported.delete(key);
+}
+
+export function unknownGuardRuntime(simEnv: SimEnvironment, what: string) {
+    const guard = simEnv.unknownGuard;
+    if (guard === undefined || !guard.active) return;
+    const param = guard.currentParam !== undefined
+        ? ` parameter '${guard.currentParam}'` : "";
+    throw new MacroCompileError(
+        `'${guard.macroName}'${param} needs a compile-time known value, but ${what} has no compile-time value`,
+        guard.macroCallLoc);
 }
 
 export function getValueDefinition(token: Token): VarDefinitionValue {
@@ -749,6 +809,7 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
         && token.metadata.expansionId === simEnv.expansionId) return undefined;
     const varDef = getWordDefinition(context, varName);
     if (varDef === undefined) return undefined;
+    if (varDef.type === "value") unknownGuardRead(simEnv, token, varName);
     const varType = varDef.internalType;
     const synthetic = syntheticWordMetadata(simEnv, token);
     const plain = (text: string) => {
@@ -1608,7 +1669,7 @@ function localizeToken(token: Token) {
 // returnOutput is set (metadata design step 2: the simulator
 // no longer returns a string to re-tokenise); an empty list
 // when running the program as target.
-export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location): MacroExpansionWord[] {
+export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location, unknownGuard?: SimEnvironment["unknownGuard"]): MacroExpansionWord[] {
 
     const simEnv: SimEnvironment = simEnvironment ?? {
         addresses: [],
@@ -1625,7 +1686,8 @@ export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, s
         wordMetadata: new Map(),
         fieldStructTypes: new Map(),
         expansionId,
-        macroCallLoc
+        macroCallLoc,
+        unknownGuard
     };
 
     simEnv.pc = ast;
@@ -1661,6 +1723,28 @@ export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, s
 
     let returnedFromChilds = false;
     while (simEnv.pc !== undefined) {
+        // Unknown guard activation: scope preparation (the
+        // transported definitions before the call) runs
+        // unguarded, so an initializer reading a parameter
+        // does not reject a macro that never depends on it.
+        // Entering the call subtree -- arguments first, then
+        // the macro body through the call jump -- activates
+        // the guard for the rest of the expansion; the call
+        // is the last token of the expansion program.
+        const guard = simEnv.unknownGuard;
+        if (guard !== undefined && guard.callToken !== undefined) {
+            let node: Token | undefined = simEnv.pc;
+            let childIndex = -1;
+            while (node !== undefined && node !== guard.callToken) {
+                if (node.parent === guard.callToken) childIndex = node.index ?? -1;
+                node = node.parent;
+            }
+            if (node === guard.callToken) {
+                guard.active = true;
+                guard.currentParam = childIndex >= 0
+                    ? guard.paramNames[childIndex] : undefined;
+            }
+        }
         // console.log(`Execute ${humanReadableToken(simEnv.pc.type)} ${simEnv.pc.txt}`);
         // localizeToken(simEnv.pc);
         // if (simEnv.pc.txt === "i") {

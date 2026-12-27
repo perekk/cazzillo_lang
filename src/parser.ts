@@ -6,7 +6,7 @@
 // facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, dumpAst, exit,
+    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, definitionKey, dumpAst, exit,
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isDefinitionAlias, isNumericValueType,
@@ -16,7 +16,7 @@ import {
 } from "./ast.ts";
 import type {
     AST, CompileProgress, Context, ExpansionClonePlan, ExpansionScopeNode, FunctionSignature,
-    InstructionPosition, Location, MacroExpansionWord, Target,
+    InstructionPosition, Location, MacroExpansionWord, MacroUnknownGuard, Target,
     Token, TokenType,
     ValueType, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
     Vocabulary,
@@ -1589,6 +1589,25 @@ function renameTemplateBinders(tokens: AST, expansionId: number): Token[] {
     return freeReferences;
 }
 
+// The definition an assignment token writes, as a
+// definitionKey, or undefined when the target does not
+// resolve to a value definition. Shared by the unknown
+// guard's immediate scan (assignments already parsed when
+// a macro expands) and its end-of-parse verification
+// (assignments parsed after the expansion).
+function assignmentTargetKey(token: Token): string | undefined {
+    const target = token.type === "set_word" ? token
+        : token.type === "inc" || token.type === "dec"
+            || token.type === "change" || token.type === "set_arrow"
+            ? token.childs[0]
+            : undefined;
+    if (target === undefined || target.type !== "word" && token.type !== "set_word") {
+        return undefined;
+    }
+    const spec = getWordDefinition(target.context, target.txt);
+    return spec?.type === "value" ? definitionKey(spec.token) : undefined;
+}
+
 function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
     // filter definitions and struct
@@ -1625,6 +1644,145 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // enough, as with the asm-dependent case below.
     const capturedNames = new Set<string>();
     const macroDef = getWordDefinition(macroCall.context, macroCall.txt);
+
+    // Unknown guard (see MacroUnknownGuard in ast.ts): the
+    // fabricated values below are marked unknown, and
+    // reading one while this call evaluates is an error.
+    const unknown = new Map<string, { name: string, reason: string }>();
+    const transported = new Map<string, { name: string }>();
+    for (const token of completeCode) {
+        if (token.type === "lit_word" && !isParameter(token)
+            && token.childs[0]?.type !== "ref_block") {
+            transported.set(definitionKey(token), { name: token.txt });
+        }
+    }
+    // Assignments already parsed: a transported definition
+    // assigned anywhere in scope (a function body defined
+    // above, a statement before the call) carries only its
+    // initializer into the expansion, not its runtime value.
+    const scanAssignments = (token: Token) => {
+        const key = assignmentTargetKey(token);
+        if (key !== undefined && transported.has(key) && !unknown.has(key)) {
+            unknown.set(key, {
+                name: transported.get(key)!.name,
+                reason: "is assigned at runtime, so its compile-time value is only its initializer",
+            });
+        }
+        token.childs.forEach(scanAssignments);
+    };
+    sequence.forEach(scanAssignments);
+
+    // A transported definition whose initializer touches a
+    // runtime value (peek/poke/asm, a naked or asm-macro
+    // call, a free parameter, an already-unknown name, or a
+    // pure function that does any of those) holds a
+    // fabricated value in the expansion program, however
+    // pure it looks. Its initializer's transported reads
+    // are recorded as dependencies for the deferred check.
+    const dependencies = new Map<string, Set<string>>();
+    const analyzeInitializer = (
+        token: Token, boundParams: Set<string>, visited: Set<Token>,
+        deps: Set<string>,
+    ): boolean => {
+        if (token.type === "word_block" || token.type === "ref_block") return false;
+        if (token.type === "asm") return true;
+        if (token.type === "peek" || token.type === "poke") {
+            const compileTimeAddress = (t: Token): boolean =>
+                t.type === "addr" || t.childs.some(compileTimeAddress);
+            if (!compileTimeAddress(token.childs[0])) return true;
+        }
+        let runtime = false;
+        if (token.type === "word") {
+            const spec = getWordDefinition(token.context, token.txt);
+            if (spec?.type === "value") {
+                const key = definitionKey(spec.token);
+                if (transported.has(key)) deps.add(key);
+                if (unknown.has(key)) runtime = true;
+                if (isParameter(spec.token) && !boundParams.has(key)) runtime = true;
+            } else if (spec?.type === "function") {
+                if (spec.naked || spec.signatures.some(sig => sig.asmMacro)) {
+                    runtime = true;
+                } else if (!spec.isMacro) {
+                    const signature = token.functionSignature
+                        ?? findSuitableSignature(token.childs, spec.signatures);
+                    const body = signature?.token.childs[0];
+                    if (body !== undefined && !visited.has(body)) {
+                        visited.add(body);
+                        const bound = new Set(boundParams);
+                        body.childs.filter(isParameter).forEach(param =>
+                            bound.add(definitionKey(param)));
+                        if (analyzeInitializer(body, bound, visited, deps)) {
+                            runtime = true;
+                        }
+                        visited.delete(body);
+                    }
+                }
+            }
+        }
+        for (const child of token.childs) {
+            if (analyzeInitializer(child, boundParams, visited, deps)) runtime = true;
+        }
+        return runtime;
+    };
+    for (const token of completeCode) {
+        if (!transported.has(definitionKey(token)) || token.childs[0] === undefined) continue;
+        const deps = new Set<string>();
+        const runtime = analyzeInitializer(token.childs[0], new Set(), new Set(), deps);
+        deps.delete(definitionKey(token));
+        if (deps.size > 0) dependencies.set(definitionKey(token), deps);
+        if (runtime && !unknown.has(definitionKey(token))) {
+            unknown.set(definitionKey(token), {
+                name: token.txt,
+                reason: "is initialized from a runtime value, which has no compile-time value",
+            });
+        }
+    }
+
+    // Scalar arguments are checked statically for the two
+    // shapes the dynamic guard cannot see: a parameter
+    // shadowing a global (the expansion program reads the
+    // global, the caller meant the parameter) and a
+    // foreach binder (its synthetic definition is not
+    // transported into the expansion program at all).
+    // Capture parameters (Word / array Word) are exempt:
+    // they travel unevaluated.
+    const macroSignature = macroCall.functionSignature
+        ?? (macroDef?.type === "function"
+            ? findSuitableSignature(macroCall.childs, macroDef.signatures)
+            : undefined);
+    const paramNames: Array<string | undefined> = macroCall.childs.map(() => undefined);
+    if (macroSignature !== undefined) {
+        const declared = macroSignature.token.childs[0]?.childs
+            .filter(isParameter).map(token => token.txt) ?? [];
+        if (declared.length === macroCall.childs.length) {
+            declared.forEach((name, i) => paramNames[i] = name);
+        }
+        const isCapture = (type: ValueType) => type instanceof Array
+            && (type[0] === "word"
+                || (type[0] === "array" && type[1] instanceof Array && type[1][0] === "word"));
+        macroCall.childs.forEach((child, i) => {
+            if (isCapture(macroSignature.ins[i])) return;
+            const walk = (token: Token) => {
+                if (token.type === "word_block" || token.type === "ref_block") return;
+                if (token.type === "word") {
+                    const spec = getWordDefinition(token.context, token.txt);
+                    if (spec?.type === "value"
+                        && (isParameter(spec.token) || spec.token.childs.length === 0)) {
+                        const param = paramNames[i] !== undefined
+                            ? ` parameter '${paramNames[i]}'` : "";
+                        const reason = isParameter(spec.token)
+                            ? "is a function parameter"
+                            : "is a foreach binder";
+                        logError(macroCall.loc,
+                            `'${macroCall.txt}'${param} needs a compile-time known value, but '${token.txt}' ${reason}`);
+                        exit();
+                    }
+                }
+                token.childs.forEach(walk);
+            };
+            walk(child);
+        });
+    }
     if (macroDef?.type === "function") {
         macroCall.childs.forEach((child, i) => {
             const isWordParam = macroDef.signatures.some(sig =>
@@ -1662,6 +1820,12 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
             || !(asmDependent(token.childs[0])
                 || (capturedNames.has(token.txt)
                     && callsUserFunction(token.childs[0])))) continue;
+        unknown.set(definitionKey(token), {
+            name: token.txt,
+            reason: asmDependent(token.childs[0])
+                ? "depends on target assembler and has no compile-time value"
+                : "is only captured by name here, its value is not evaluated at compile time",
+        });
         let defaultDefinition = S.parameterDefaultCache.get(token);
         if (defaultDefinition === undefined) {
             const childType = getReturnTypeOfAWord(token.childs[0]);
@@ -1703,6 +1867,9 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     for (let i = completeCode.length - 1; i >= 0; i--) {
         const token = completeCode[i];
         if (isParameter(token)) {
+            unknown.set(definitionKey(token), {
+                name: token.txt, reason: "is a function parameter",
+            });
             if (definedNames.has(token.txt)) {
                 completeCode.splice(i, 1);
                 continue;
@@ -1786,7 +1953,12 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         }
 
         buildLinks(astProgram, undefined);
-        returnedWords = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc);
+        const unknownGuard: MacroUnknownGuard = {
+            active: false, macroName: macroCall.txt,
+            macroCallLoc: macroCall.loc, callToken: newCall,
+            paramNames, currentParam: undefined, unknown, transported, dependencies,
+        };
+        returnedWords = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc, unknownGuard);
     } catch (e) {
         if (e instanceof MacroCompileError) {
             // The macro rejected its input: report at the
@@ -5541,10 +5713,36 @@ function prepareAsmClauses(astProgram: Token) {
 export function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
 
     validateNumericLiterals(program);
+    S.macroTransportedReads = [];
     let astProgram = groupSequence(filename, program, vocabulary);
     prepareAsmClauses(astProgram);
     groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
     typeCheckBlock(astProgram);
+    // Unknown guard, deferred half: a macro expansion that
+    // read a transported definition used its initializer.
+    // If that definition is assigned anywhere in the final
+    // program -- including after the expansion, which the
+    // parser had not seen yet when it expanded -- the value
+    // read was not the runtime value, so reject it at the
+    // macro call site.
+    if (S.macroTransportedReads.length > 0) {
+        const assigned = new Set<string>();
+        const collect = (token: Token) => {
+            const key = assignmentTargetKey(token);
+            if (key !== undefined) assigned.add(key);
+            token.childs.forEach(collect);
+        };
+        collect(astProgram);
+        for (const read of S.macroTransportedReads) {
+            if (assigned.has(read.key)) {
+                const param = read.paramName !== undefined
+                    ? ` parameter '${read.paramName}'` : "";
+                logError(read.loc,
+                    `'${read.macroName}'${param} needs a compile-time known value, but '${read.name}' is assigned at runtime, so its compile-time value is only its initializer`);
+                exit();
+            }
+        }
+    }
     return astProgram;
 }
 

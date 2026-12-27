@@ -32,6 +32,7 @@ import {
     simGetWordLocal, simGetWordPointedByTOS, simGetWordValue, simPrintValue, simSetWordGlobal,
     simSetWordLocal, simSetWordPointedByTOS, SIM_MEMORY_INITIAL, SIM_MEMORY_MAX, spliceArrayWordElements, stackPop, simPopTyped, simPushTyped, convertRaw,
     storeNumberOnHeap, storeStringOnHeap, stringTableHeapImage, syntheticWordMetadata,
+    unknownGuardRead, unknownGuardRuntime, unknownGuardWrite,
 } from "./sim.ts";
 import {
     bytesToPacked, formatReal, packedToBytes, parseReal, RealError,
@@ -460,6 +461,21 @@ function bitwiseInstruction(txt: string, priority: number): Instruction {
     };
 }
 
+// peek/poke on an address taken with !addr from a
+// compile-time object (asc reading a string literal's
+// first byte in the simulator heap) is known; peek/poke
+// on a bare target address is runtime memory and unknown
+// during macro evaluation.
+function isCompileTimeAddress(token: Token): boolean {
+    if (token.type === "addr") return true;
+    if (token.type === "word") {
+        const spec = getWordDefinition(token.context, token.txt);
+        if (spec?.type === "value"
+            && spec.token.childs.some(isCompileTimeAddress)) return true;
+    }
+    return token.childs.some(isCompileTimeAddress);
+}
+
 // inc and dec are one primitive with a sign: a word variable
 // of type Byte, Number or Long moves by one in place, wrapping
 // at its type width. A struct field or array element target
@@ -539,6 +555,7 @@ function incDecInstruction(delta: 1 | -1): Instruction {
         sim: (simEnv, token) => {
             const child = token.childs[0]
             const varName = child.txt;
+            unknownGuardRead(simEnv, token, varName);
             const varDef = getWordDefinition(token.context, varName);
             if (varDef === undefined) {
                 logError(child.loc, `${name} generateAsm cannot find declaration for '${varName}', sim error`);
@@ -1479,6 +1496,7 @@ export function createVocabulary(): Vocabulary {
                     logError(token.loc, `cannot find declaration for '${varName}', compiler error`);
                     exit();
                 }
+                unknownGuardWrite(simEnv, token, varName);
                 if (varDef.global) return simSetWordGlobal(simEnv, varDef.internalType, getAsmVarName(token));
 
                 //const offset = getWordOffset(token.context, varName, "sim");
@@ -1723,6 +1741,7 @@ export function createVocabulary(): Vocabulary {
 
                         return [functionToken, false];
                     } else {
+                        unknownGuardRead(simEnv, token, varName);
                         simGetWordGlobal(simEnv, token, valueType, getAsmVarName(token));
                     }
 
@@ -1739,6 +1758,7 @@ export function createVocabulary(): Vocabulary {
                         simEnv.ctxStack.push(addrOfStaticContext);
                         return [functionToken, false];
                     } else {
+                        unknownGuardRead(simEnv, token, varName);
                         const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
                         simGetWordLocal(simEnv, token, varDef.internalType, addressInStack);
                     }
@@ -1938,7 +1958,10 @@ export function createVocabulary(): Vocabulary {
                 return ["number", "byte"];
             },
             out: () => "void",
-            sim: (simEnv, _token) => {
+            sim: (simEnv, token) => {
+                if (!isCompileTimeAddress(token.childs[0])) {
+                    unknownGuardRuntime(simEnv, "'poke' to target memory");
+                }
                 const value = stackPop(simEnv);
                 const addr = stackPop(simEnv);
                 if (addr >= 0 && addr < SIM_MEMORY_MAX) ensureSimMemory(simEnv, addr + 1);
@@ -1955,7 +1978,10 @@ export function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: () => ["number"],
             out: () => "byte",
-            sim: (simEnv, _token) => {
+            sim: (simEnv, token) => {
+                if (!isCompileTimeAddress(token.childs[0])) {
+                    unknownGuardRuntime(simEnv, "'peek' of target memory");
+                }
                 const addr = stackPop(simEnv);
                 if (addr >= 0 && addr < SIM_MEMORY_MAX) ensureSimMemory(simEnv, addr + 1);
                 simEnv.dataStack.push(simEnv.memory[addr]);
@@ -3327,6 +3353,7 @@ export function createVocabulary(): Vocabulary {
 
             },
             sim: (simEnv, token) => {
+                unknownGuardRuntime(simEnv, "target assembler");
                 stackPop(simEnv);
                 stackPop(simEnv);
             }
