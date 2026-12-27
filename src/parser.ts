@@ -3956,6 +3956,30 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean, bind
         token.childs.forEach(markBinderReferences);
         token.syntaxElements?.forEach(markBinderReferences);
     };
+    // An unknown name grouped inside the capture became a
+    // binder-reference placeholder, on the chance the
+    // receiving macro declares it around the captured
+    // code. Now the binder names are known: a placeholder
+    // that is not one of them, and does not sit inside a
+    // nested capture or a deferred macro call (whose own
+    // binders are not known yet and whose prepare will
+    // validate it when it expands), is simply an unknown
+    // word where written -- foo with an argument, els
+    // inside an expression -- even if the macro would
+    // have discarded the captured code.
+    const validateBinderReferences = (token: Token, root = true) => {
+        if (!root && (token.type === "syntax_block"
+            || token.deferredMacro)) return;
+        if (token.syntaxBinderReference
+            && !binderNames.includes(token.txt)) {
+            logError(token.loc, `unknown word '${token.txt}'`);
+            exit();
+        }
+        token.childs.forEach(child =>
+            validateBinderReferences(child, false));
+        token.syntaxElements?.forEach(element =>
+            validateBinderReferences(element, false));
+    };
     const vocabulary = S.vocabulary;
     let block = child;
     if (block.type === "word_block") {
@@ -3982,6 +4006,7 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean, bind
         // the array form): fill it from the definition, so
         // tipo reads the produced type, not any.
         markBinderReferences(child);
+        validateBinderReferences(child);
         const snapshot = cloneSyntaxToken(child);
         if (snapshot.out === undefined && snapshot.type === "word") {
             const def = getWordDefinition(snapshot.context, snapshot.txt);
@@ -4070,6 +4095,7 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean, bind
         }
     }
     block.syntaxSingle = single || undefined;
+    block.childs.forEach(element => validateBinderReferences(element));
     block.childs.forEach(markBinderReferences);
     block.syntaxElements = block.childs.map(element => {
         const snapshot = cloneSyntaxToken(element);

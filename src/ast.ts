@@ -2066,6 +2066,7 @@ export function syntaxTypeText(t: ValueType | undefined): string {
         case "void": return "void";
         case "never": return "never";
         case "record": return "record";
+        case "any" as ValueType: return "any";
         default:
             if (t[0] === "usertype" || t[0] === "derived") return t[1];
             if (t[0] === "array") return "array " + syntaxTypeText(t[1]);
@@ -2161,6 +2162,7 @@ export function humanReadableType(t: ValueType | undefined): string {
         case "void": return "void";
         case "never": return "never";
         case "record": return "record";
+        case "any" as ValueType: return "any";
         default:
             if (!(t instanceof Array)) {
                 console.log(`Unnkown Type:`, t);
@@ -2744,6 +2746,11 @@ export function exit(): never {
 }
 
 export function areTypesEqual(signatureType: ValueType, actualParameter: ValueType): boolean {
+    // "any" is the deferred-validation placeholder (binder
+    // reference, gensym, unknown macro expansion): it is
+    // compatible here and validated where the code lands.
+    if ((actualParameter as string) === "any"
+        || (signatureType as string) === "any") return true;
     if (typeof signatureType === "string") {
         return signatureType === actualParameter;
     }
