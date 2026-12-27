@@ -3456,6 +3456,18 @@ export const emitters6502: Record<TokenType, Emitter> = {
             exit();
         },
     },
+    "syntax_block": {
+        emit: (token, _target) => {
+            logError(token.loc, "Syntax exists only at compile time, inside macros");
+            exit();
+        },
+    },
+    "cast_syntax": {
+        emit: (token, _target) => {
+            logError(token.loc, "!syntax exists only at compile time, inside macros");
+            exit();
+        },
+    },
     "set_word": {
         emit: (token, target) => {
             const varName = token.txt;
@@ -4078,6 +4090,9 @@ export const emitters6502: Record<TokenType, Emitter> = {
             return []
         },
     },
+    "syntax_type": {
+        emit: () => [],
+    },
     "string": {
         emit: () => [],
     },
@@ -4546,7 +4561,7 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                 exit();
             }
-            if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
+            if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word" || structChild.out[0] === "syntax") {
                 logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                 exit();
             }
@@ -4612,7 +4627,7 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                 exit();
             }
-            if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
+            if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word" || structChild.out[0] === "syntax") {
                 logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                 exit();
             }

@@ -12,8 +12,8 @@
 // the facade or each other. See docs/refactor-plan.md.
 
 import {
-    S, CazzilloCompileError, dumpAst, exit,
-    checkRealSubset, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isX86Target,
+    S, CazzilloCompileError, containsSyntaxType, dumpAst, exit,
+    checkRealSubset, getWordDefinition, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isX86Target,
     numberWidthForTarget,
     logError, MacroCompileError, nakedDefinitionOf, resetCompilerState,
     sizeOfValueType, tokenToString, verboseLogging, VIC20_LAYOUTS, VIC20_RAM_NAMES, vic20Layout,
@@ -82,10 +82,41 @@ function checkWordParamDefinition(ast: Token, target: Target) {
     if (target === "sim") return;
     const signature = ast.functionSignature;
     if (signature?.wordParam === undefined) return;
-    const { name } = signature.wordParam;
-    logError(ast.loc,
-        `'${ast.txt}', parameter '${name}': Word and array Word parameters are only for macros`);
+    const { name, type } = signature.wordParam;
+    logError(ast.loc, containsSyntaxType(type)
+        ? `'${ast.txt}', parameter '${name}': Syntax parameters exist only at compile time, inside macros and the helpers they call while expanding`
+        : `'${ast.txt}', parameter '${name}': Word and array Word parameters are only for macros`);
     exit();
+}
+
+// Syntax values are compile-time handles into the parser
+// AST: a capture or a !syntax template that survives into
+// the final program would reach code generation with no
+// runtime representation. Macro bodies are exempt (they
+// already expanded; the definition statement is data),
+// as are quoted blocks and sim bodies. Everything else
+// is a clear error here, before any backend analysis.
+function checkSyntaxRuntime(ast: Token, target: Target) {
+    if (target === "sim") return;
+    const scan = (token: Token) => {
+        if (token.type === "word_block" || token.simBody) return;
+        if (token.type === "syntax_block" || token.type === "cast_syntax"
+            || (token.type === "word" && containsSyntaxType(token.out))) {
+            logError(token.loc,
+                "Syntax exists only at compile time, inside macros and the helpers they call while expanding: it cannot reach runtime code");
+            exit();
+        }
+        if (token.type === "lit_word" && token.childs[0]?.type === "ref_block") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function"
+                && (def.isMacro
+                    || def.signatures.some(sig => sig.wordParam !== undefined))) {
+                return;
+            }
+        }
+        for (const child of token.childs) scan(child);
+    };
+    scan(ast);
 }
 
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
@@ -743,6 +774,7 @@ async function main() {
     if (target === "vcs") checkVcsSubset(astProgram, filename);
     optimizeSecondPass(astProgram);
     checkForUnusedCode(astProgram);
+    checkSyntaxRuntime(astProgram, target);
     buildLinks(astProgram, undefined);
     analyzeDeadInits(astProgram);
     // x86 and m68k frame offsets are assigned inside
@@ -1116,6 +1148,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         reportProgress({ phase: "checking", macrosExpanded: S.macroExpansionIndex });
         optimizeSecondPass(astProgram);
         checkForUnusedCode(astProgram);
+        checkSyntaxRuntime(astProgram, target);
         buildLinks(astProgram, undefined);
         analyzeDeadInits(astProgram);
         if (!isX86Target(target) && !isAmigaTarget(target) && target !== "sharp") assignAddressToLocalWords(astProgram, target);

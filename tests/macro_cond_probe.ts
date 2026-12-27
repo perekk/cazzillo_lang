@@ -1,9 +1,11 @@
-// Cond arm-shape probe (macro perfection, point 3,
-// option 4): a condition is written unbracketed or
-// bracketed whole, mixed arm by arm; a body without a
-// condition, a condition without a body and a bracketed
-// subexpression are clear errors on the caller's token,
-// never internal errors inside lib/std.cazz.
+// Cond arm-shape probe (Syntax prototype): the arms
+// arrive grouped as Syntax elements, so a condition is
+// written as it reads -- unbracketed, bracketed whole,
+// mixed arm by arm, bracketed subexpressions included.
+// A body without a condition, a condition without a
+// body, a non-block body and a non-Bool condition are
+// clear errors on the caller's node, never internal
+// errors inside lib/std.cazz.
 //
 // Run: deno run --allow-all tests/macro_cond_probe.ts
 // Exit code is non-zero when a case stops behaving.
@@ -38,9 +40,10 @@ function probe(source: string): Result {
 }
 
 const HEAD = `include "lib/std.cazz"\n'x 1\n'a 2\n'b 1\n`;
-const BODY = "cond: arm body without a condition; write cond [ x = 1 [...] true [...] ] or cond [ [x = 1] [...] true [...] ]";
-const COND = "cond: condition without a body; write cond [ x = 1 [...] true [...] ] or cond [ [x = 1] [...] true [...] ]";
-const SUB = "cond: bracket the whole condition or none of it; write cond [ a > 1 and b < 2 [...] ] or cond [ [a > 1 and b < 2] [...] ]";
+const BODY = "cond: arm body without a condition; write cond [ x = 1 [...] true [...] ]";
+const COND = "cond: condition without a body; write cond [ x = 1 [...] true [...] ]";
+const BLOCK = "cond: arm body must be a block; write cond [ x = 1 [...] true [...] ]";
+const BOOL = "cond: condition must be Bool; write cond [ x = 1 [...] true [...] ]";
 
 type Case = { name: string; source: string; error?: string; row?: number; col?: number };
 const cases: Case[] = [
@@ -51,17 +54,19 @@ const cases: Case[] = [
     { name: "bracketed value", source: `${HEAD}print cond [ [x = 1] [10] true [30] ]` },
     { name: "bracketed true else", source: `${HEAD}print cond [ [x = 2] [20] [true] [30] ]` },
     { name: "compound unbracketed", source: `${HEAD}cond [ a > 1 and b < 2 [print 10] true [print 20] ]` },
+    { name: "bracketed subexpression", source: `${HEAD}cond [ [a > 1] and [b < 2] [print 10] true [print 20] ]` },
+    { name: "bracketed subexpression after and", source: `${HEAD}cond [ a > 1 and [b < 2] [print 10] true [print 20] ]` },
     { name: "no match, no else", source: `${HEAD}cond [ x = 2 [print 99] ]` },
     // Malformed arms are clear errors on the caller's token.
     {
         name: "body without condition",
         source: `${HEAD}cond [ [print 10] true [print 20] ]`,
-        error: BODY, row: 5, col: 8,
+        error: BODY, row: 5, col: 24,
     },
     {
         name: "second body without condition",
         source: `${HEAD}cond [ x = 1 [print 10] [print 20] true [print 30] ]`,
-        error: BODY, row: 5, col: 25,
+        error: BODY, row: 5, col: 41,
     },
     {
         name: "condition without body",
@@ -69,14 +74,14 @@ const cases: Case[] = [
         error: COND, row: 5, col: 8,
     },
     {
-        name: "bracketed subexpression first",
-        source: `${HEAD}cond [ [a > 1] and [b < 2] [print 10] true [print 20] ]`,
-        error: SUB, row: 5, col: 8,
+        name: "body not a block",
+        source: `${HEAD}cond [ x = 1 print 10 true [print 20] ]`,
+        error: BLOCK, row: 5, col: 20,
     },
     {
-        name: "bracketed subexpression after and",
-        source: `${HEAD}cond [ a > 1 and [b < 2] [print 10] true [print 20] ]`,
-        error: SUB, row: 5, col: 18,
+        name: "condition not Bool",
+        source: `${HEAD}cond [ x + 1 [print 10] true [print 20] ]`,
+        error: BOOL, row: 5, col: 10,
     },
 ];
 

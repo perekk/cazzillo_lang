@@ -21,8 +21,8 @@ export type CompilerLogLevel = "quiet" | "normal" | "verbose";
 
 export type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
-    "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" | "foreach_field" |
-    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "cast_real" | "real-add" | "real-sub" | "real-mul" | "real-div" | "real-pow" | "real-neg" | "real-abs" | "real-sgn" | "real-int" | "real-lt" | "real-eq" | "real-str" | "real-sqr" | "real-sin" | "real-cos" | "real-tan" | "real-asin" | "real-acos" | "real-atan" | "real-ln" | "real-log" | "real-exp" | "real-deg" | "real-dms" | "number" | "string" | "word_type" |
+    "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "syntax_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" | "foreach_field" |
+    "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_syntax" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "cast_real" | "real-add" | "real-sub" | "real-mul" | "real-div" | "real-pow" | "real-neg" | "real-abs" | "real-sgn" | "real-int" | "real-lt" | "real-eq" | "real-str" | "real-sqr" | "real-sin" | "real-cos" | "real-tan" | "real-asin" | "real-acos" | "real-atan" | "real-ln" | "real-log" | "real-exp" | "real-deg" | "real-dms" | "number" | "string" | "word_type" | "syntax_type" |
     "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
     "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
@@ -98,7 +98,16 @@ export type AddressType = ["addr", ValueType];
 
 export type WordType = ["word", ValueType | "any"];
 
-export type ValueType = "number" | "byte" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType;
+// Syntax (macro structure prototype): a compile-time-only
+// opaque handle to an immutable snapshot of a grouped AST
+// subtree. Like Word it carries a qualifier for the value
+// the subtree produces (Syntax Bool, Syntax any); unlike
+// Word it never flattens to token text while travelling
+// through macro execution. The qualifier is required, as
+// for Word, so array Syntax any is the sequence capture.
+export type SyntaxType = ["syntax", ValueType | "any"];
+
+export type ValueType = "number" | "byte" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType | SyntaxType;
 
 export type Location = { row: number, col: number, filename: string };
 
@@ -168,6 +177,13 @@ export type MacroExpansionWord = {
     text: string,
     metadata: WordMetadata,
 };
+
+// What a macro expansion returns to doMacro: the classic
+// word+metadata list, or one Syntax tree inserted without
+// re-tokenising its text.
+export type MacroExpansionResult =
+    | { kind: "words", words: MacroExpansionWord[] }
+    | { kind: "syntax", token: Token };
 
 // What preprocessForeach() worked out about a foreach token: the
 // iterable and element types, the binder names ('_' index means
@@ -303,6 +319,31 @@ export type Token = {
     // backends still emit an ordinary recursive call
     // (declared stage limit).
     tailCall?: boolean,
+    // Syntax capture argument (a syntax_block token): the
+    // grouped elements as immutable snapshots, cloned at
+    // the call site with caller contexts and provenance
+    // preserved. The simulator registers one opaque handle
+    // per element; syntaxSingle marks the one-element form
+    // captured for a plain Syntax parameter, whose value
+    // is the handle itself instead of an array of handles.
+    syntaxElements?: Token[],
+    syntaxSingle?: boolean,
+    // A Syntax subtree spliced into a !syntax template:
+    // when the expansion is flattened back to tokens the
+    // subtree keeps its boundary as a transparent group,
+    // exactly like a structural array Word splice.
+    syntaxSplice?: boolean,
+    // A macro call grouped but not expanded (inside a
+    // Syntax capture body or a !syntax template) whose
+    // expansion value type is not known until the splice
+    // regroups it: type checking defers to that regroup.
+    deferredMacro?: boolean,
+    // A block born from a macro expansion that regroups
+    // inside a Syntax capture (the [a > 1] operand blocks
+    // of an and expansion): it is not a capture element,
+    // so its contents group and expand normally instead
+    // of deferring like a captured body.
+    syntaxExpansion?: boolean,
 };
 
 export type VarDefinitionBase = {
@@ -500,6 +541,18 @@ export type SimEnvironment = {
     // so a nested foreach-field over that valore knows the
     // struct it is opening.
     fieldStructTypes: Map<string, string>,
+    // Syntax values: one opaque numeric handle per
+    // immutable AST snapshot. The handle travels on the
+    // simulator stacks and in array Syntax elements; the
+    // tree itself lives only in this side table, so macro
+    // code can read parola/tipo/figli but can never reach
+    // in and mutate the parser's nodes.
+    syntaxValues: Map<number, Token>,
+    nextSyntaxHandle: number,
+    // !syntax template construction needs the parser's
+    // grouping, which the vocabulary cannot import:
+    // doMacro installs the builder for the expansion.
+    syntaxTemplate?: (simEnv: SimEnvironment, ast: Token) => number,
     expansionId: number,
     macroCallLoc?: Location,
     unknownGuard?: MacroUnknownGuard,
@@ -1031,6 +1084,16 @@ export type CompilerState = {
     // compilation, so programs without the feature keep
     // the exact old segmentation path and pay nothing.
     multiPostfixDefined: boolean;
+    // Syntax capture / !syntax template grouping: while
+    // this counter is positive, macro calls are grouped as
+    // ordinary calls and NOT expanded, so a nested macro
+    // inside a captured body stays a call to expand after
+    // the splice. syntaxCaptureDepth separately marks the
+    // element sequence of an array Syntax capture, where
+    // element-level macros still expand for grouping and
+    // typing and only the inside of a block element defers.
+    deferMacroExpansion: number;
+    syntaxCaptureDepth: number;
     definitionAliasRegistry: Map<string, { originalName: string, ownerContext: Context }>;
     contextAliasNames: WeakMap<Context, Set<string>>;
     contextIds: WeakMap<Context, number>;
@@ -1329,6 +1392,8 @@ export const S: CompilerState = {
     macroExpansionIndex: 0,
     macroGroupIndex: 0,
     multiPostfixDefined: false,
+    deferMacroExpansion: 0,
+    syntaxCaptureDepth: 0,
     // Definition-site resolution (hygiene phase 3, step 4): a free
     // template reference is renamed to a reserved alias
     // __d<contextId>_<name> registered in the context that owns
@@ -1597,6 +1662,8 @@ export function resetCompilerState() {
     S.macroExpansionIndex = 0;
     S.macroGroupIndex = 0;
     S.multiPostfixDefined = false;
+    S.deferMacroExpansion = 0;
+    S.syntaxCaptureDepth = 0;
     // Definition-site aliases (phase 3) name contexts of the
     // previous compilation: leaving them registered makes the
     // next compilation in the same process resolve alias
@@ -1702,6 +1769,82 @@ export function isArrayLikeType(t: ValueType | undefined): t is ArrayType | RomA
     return Array.isArray(t) && (t[0] === "array" || t[0] === "romarray");
 }
 
+export function isSyntaxType(t: ValueType | undefined): t is SyntaxType {
+    return Array.isArray(t) && t[0] === "syntax";
+}
+
+export function isArraySyntaxType(t: ValueType | undefined): boolean {
+    return Array.isArray(t) && t[0] === "array" && isSyntaxType(t[1]);
+}
+
+// True when a Syntax value hides anywhere inside the type
+// (array Syntax any, Syntax Bool): such a value exists
+// only during macro expansion and must never reach a
+// target program.
+export function containsSyntaxType(t: ValueType | undefined): boolean {
+    if (!Array.isArray(t)) return false;
+    if (t[0] === "syntax") return true;
+    if (t[0] === "usertype") return false;
+    return t[1] !== "any" && containsSyntaxType(t[1]);
+}
+
+// The head text a macro reads as `parola`: the token as
+// written, so a string literal keeps its quotes, a block
+// reads "[", a quoted block "'[", an operator its symbol
+// and a name its name. Grouped expression heads (the
+// operator or call word) carry the same text in txt.
+export function syntaxHeadText(token: Token): string {
+    switch (token.type) {
+        case "block":
+        case "array_block":
+        case "syntax_block":
+            return "[";
+        case "ref_block":
+            return ":[";
+        case "word_block":
+            return "'[";
+        case "group":
+            return token.childs.length === 1
+                ? syntaxHeadText(token.childs[0]) : "";
+        default:
+            return token.sourceTxt !== "" ? token.sourceTxt : token.txt;
+    }
+}
+
+// The produced type a macro reads as `tipo`, spelled as in
+// source (Bool, Number, void, array Number, ...). A
+// deferred macro call whose expansion type is not known
+// yet reads "any"; the typed capture that receives it
+// after the splice validates the real type there.
+export function syntaxTypeText(t: ValueType | undefined): string {
+    if (t === undefined) return "any";
+    switch (t) {
+        case "number": return "Number";
+        case "byte": return "Byte";
+        case "long": return "Long";
+        case "sbyte": return "SByte";
+        case "snumber": return "SNumber";
+        case "slong": return "SLong";
+        case "2long": return "2Long";
+        case "s2long": return "S2Long";
+        case "string": return "String";
+        case "bool": return "Bool";
+        case "addr": return "Addr";
+        case "void": return "void";
+        case "never": return "never";
+        case "record": return "record";
+        default:
+            if (t[0] === "usertype") return t[1];
+            if (t[0] === "array") return "array " + syntaxTypeText(t[1]);
+            if (t[0] === "romarray") return "rom-array " + syntaxTypeText(t[1]);
+            if (t[0] === "addr") return "addr " + syntaxTypeText(t[1]);
+            if (t[0] === "word") {
+                return t[1] === "any" ? "Word any" : "Word " + syntaxTypeText(t[1]);
+            }
+            return t[1] === "any" ? "Syntax any" : "Syntax " + syntaxTypeText(t[1]);
+    }
+}
+
 export function sizeOfValueType(context: Context, t: ValueType, target: Target, sizeOfstructAsAddress = false, level = 0): number {
 
     const ADDR_SIZE: Record<Target, number> = { "c64": 2, "vcs": 2, "vic20": 2, "linux": 8, "freebsd": 8, "amiga": 4, "sharp": 2, "sim": 1 };
@@ -1737,6 +1880,12 @@ export function sizeOfValueType(context: Context, t: ValueType, target: Target, 
                 return ARRAY_SIZE;
             } else if (t[0] === "word") {
                 return STRING_SIZE;
+            } else if (t[0] === "syntax") {
+                // One opaque handle slot in the simulator.
+                // On a target a Syntax value is refused
+                // before code generation; the address size
+                // only keeps context arithmetic total.
+                return target === "sim" ? 1 : ADDR_SIZE[target];
             } else if (t[0] === "usertype") {
                 if (sizeOfstructAsAddress && level > 0) return ADDR_SIZE[target];
                 const typeName = t[1];
@@ -1788,6 +1937,7 @@ export function humanReadableType(t: ValueType | undefined): string {
             if (t[0] === "romarray") return "ROM array of " + humanReadableType(t[1]);
             if (t[0] === "addr") return "Address of " + humanReadableType(t[1]);
             if (t[0] === "word") return t[1] === "any" ? "Word of any type" : "Word of type " + humanReadableType(t[1]);
+            if (t[0] === "syntax") return t[1] === "any" ? "Syntax of any type" : "Syntax of type " + humanReadableType(t[1]);
             return t[1];
     }
 
@@ -1863,6 +2013,24 @@ export function romArrayTableFor(token: Token): RomArrayTable {
     return table;
 }
 
+// A deferred macro call (inside a Syntax capture body or
+// a !syntax template) expands after the splice, so the
+// type of the value it will produce is unknown while it
+// sits in the tree: out is Syntax any as a placeholder,
+// not a Syntax value. A block or group whose last child
+// is such a call carries the same unknown type, which is
+// how a bracketed condition [x = 1] reads before either
+// validates it as Bool after the splice.
+export function isUnknownExpansionType(token: Token): boolean {
+    if (!isSyntaxType(token.out) || token.out[1] !== "any") return false;
+    if (token.deferredMacro) return true;
+    if ((token.type === "block" || token.type === "group")
+        && token.childs.length > 0) {
+        return isUnknownExpansionType(token.childs[token.childs.length - 1]);
+    }
+    return false;
+}
+
 export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Array<FunctionSignature>): FunctionSignature | undefined {
 
     // find an exact signature
@@ -1903,6 +2071,9 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
             const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
             if (areTypesEqual(currentSignatureType, childOuputType)) continue;
             if (childOuputType === "never") continue;
+            // A deferred macro call expands after the
+            // splice; its value type is validated then.
+            if (isUnknownExpansionType(tokenChilds[j])) continue;
 
             // a parameter declared Byte accepts an integer
             // literal, elaborated as a byte (range checked when
@@ -1915,6 +2086,18 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
                 const [sign1, sign2] = currentSignatureType;
                 // in case of word we match with every type of token that returns that value
                 if (sign1 === "word" && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
+                    continue;
+                }
+                // Syntax T capture: the call-site expression
+                // is grouped and must return T, then travels
+                // as one Syntax node (Syntax Bool on x = 1).
+                // An actual Syntax value matches exactly in
+                // the first pass above.
+                if (sign1 === "syntax" && (sign2 === "any"
+                    || areTypesEqual(sign2, childOuputType)
+                    || tokenChilds[j].type === "block"
+                    || tokenChilds[j].type === "syntax_block"
+                    || tokenChilds[j].type === "word_block")) {
                     continue;
                 }
 
@@ -1959,6 +2142,25 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
 
                 const childTokenType = tokenChilds[j].type;
                 if (areTypesEqual(currentSignatureType, ["array", ["word", "any"]]) && childTokenType === "block") {
+                    continue;
+                }
+
+                // Syntax capture: `array Syntax any`
+                // receives the argument block grouped into
+                // elements; a quoted block is accepted too,
+                // its contents grouped the same way. A plain
+                // `Syntax T` parameter captures one grouped
+                // expression producing T, like Word T but
+                // keeping the tree. An actual Syntax value
+                // matches exactly in the first pass above.
+                if (areTypesEqual(currentSignatureType, ["array", ["syntax", "any"]])
+                    && (childTokenType === "block"
+                        || childTokenType === "syntax_block"
+                        || childTokenType === "word_block")) {
+                    continue;
+                }
+                if (sign1 === "syntax"
+                    && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
                     continue;
                 }
             }
@@ -2036,6 +2238,10 @@ export function getReturnTypeOfAWord(token: Token): ValueType {
     if (token.type === "record") return "record";
     if (token.type === "word_block") {
         return ["array", ["word", "any"]];
+    }
+    if (token.type === "syntax_block") {
+        return token.syntaxSingle
+            ? ["syntax", "any"] : ["array", ["syntax", "any"]];
     }
 
 
@@ -2122,6 +2328,7 @@ export function printTypeKey(context: Context, type: ValueType): string {
     }
     if (isArrayLikeType(type)) return `array(${printTypeKey(context, type[1])})`;
     if (type[0] === "word") return `word(${String(type[1])})`;
+    if (type[0] === "syntax") return `syntax(${String(type[1])})`;
     return `addr(${printTypeKey(context, type[1])})`;
 }
 
@@ -2280,6 +2487,14 @@ export function areTypesEqual(signatureType: ValueType, actualParameter: ValueTy
         return areTypesEqual(signatureType[1], actualParameter[1]);
     }
     if (actualParameter[0] === "word") return false; // to make tsc happy
+
+    if (signatureType[0] === "syntax") {
+        if (actualParameter[0] !== "syntax") return false;
+        if (signatureType[1] === "any") return true;
+        if (actualParameter[1] === "any") return false;
+        return areTypesEqual(signatureType[1], actualParameter[1]);
+    }
+    if (actualParameter[0] === "syntax") return false; // to make tsc happy
 
     if (signatureType[0] === "array" || signatureType[0] === "romarray") {
         return areTypesEqual(signatureType[1], actualParameter[1]);
@@ -2609,6 +2824,7 @@ export function isABlock(token: Token): boolean {
         type === "ref_block" ||
         type === "record" ||
         type === "array_block" ||
+        type === "syntax_block" ||
         type === "word_block";
 }
 
@@ -2677,6 +2893,9 @@ export function typeToStrType(type: ValueType): string {
             if (type[0] === "romarray") return "rom-array " + typeToStrType(type[1]);
             if (type[0] === "word") {
                 return type[1] === "any" ? "Word any" : "Word " + typeToStrType(type[1]);
+            }
+            if (type[0] === "syntax") {
+                return type[1] === "any" ? "Syntax any" : "Syntax " + typeToStrType(type[1]);
             }
     }
     console.log(`Cannot get the Type of ${humanReadableType(type)}`);

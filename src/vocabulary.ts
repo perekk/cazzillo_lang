@@ -10,12 +10,12 @@
 
 import {
     S, adaptLiteralToByte, adaptLiteralToType, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType,
-    bnotOperandType, dumpAst, exit, findSuitableSignature, getAsmSignature,
+    bnotOperandType, containsSyntaxType, dumpAst, exit, findSuitableSignature, getAsmSignature,
     getAsmVarName, getFunctionIndex, getReturnTypeOfAWord, getVarNamesInText, getWordDefinition,
     getWordOffsetAndLevel, humanReadableToken, humanReadableType, isArrayLikeType,
-    isParameter, isRomArrayType, isTypeToken, logError, LONG_MASK, MacroCompileError,
+    isArraySyntaxType, isParameter, isRomArrayType, isSyntaxType, isTypeToken, logError, LONG_MASK, MacroCompileError,
     maskForType, nakedDefinitionOf, numericOperandTypes, numericRank, parseLiteralBigInt,
-    printModeOf, promoteNumeric, isNumericValueType, isPair64Type, isSignedType, signedValue, widthForType, romArrayBytes, sizeOfContext, sizeOfContextWithMetadata,
+    printModeOf, promoteNumeric, isNumericValueType, isPair64Type, isSignedType, signedValue, syntaxHeadText, syntaxTypeText, widthForType, romArrayBytes, sizeOfContext, sizeOfContextWithMetadata,
     sizeOfValueType, tokenToString, wrapByte, wrapForType, wrapLong,
     wrapNumber,
 } from "./ast.ts";
@@ -26,8 +26,8 @@ import type {
 import {
     bitwiseSimValue, bornWordMetadata, comparisonSimOperands, emit, ensureSimMemory,
     foreachFieldSimFieldCount, foreachSimElementSize, foreachSimHiddenGet, foreachSimHiddenSet, foreachSimWriteBinders, foreachFieldSimWriteBinders,
-    getValueDefinition, lookupWordMetadata, materializeTemplateToken, readNumberFromHeap,
-    readStringFromHeap, registerWordMetadata, sim, simGetAddressOfStaticContext,
+    getValueDefinition, lookupWordMetadata, materializeTemplateToken, pushSyntaxArray, readNumberFromHeap,
+    readStringFromHeap, registerSyntaxValue, registerWordMetadata, sim, simGetAddressOfStaticContext, syntaxValueToken,
     simGetIndexFromOffsetAndLevel, simGetValueFromOffsetAndLevel, simGetWordGlobal,
     simGetWordLocal, simGetWordPointedByTOS, simGetWordValue, simPrintValue, simSetWordGlobal,
     simSetWordLocal, simSetWordPointedByTOS, SIM_MEMORY_INITIAL, SIM_MEMORY_MAX, spliceArrayWordElements, stackPop, simPopTyped, simPushTyped, convertRaw,
@@ -62,43 +62,44 @@ function typeCheckNode(token: Token, vocabulary: Vocabulary) {
 
 // The error word has two forms with different arity, like asm
 // has variable arity: error Word String (compile-time, inside
-// a macro) and error String (runtime trap). The form is decided
+// a macro), error Syntax String (same, position from the
+// node) and error String (runtime trap). The form is decided
 // from the first argument before grouping: a string literal or
 // a String value is the runtime form; a word literal, a Word
-// value, or an array-of-word element (vals at i, at being
-// infix) is the compile-time form. Anything else is a clear
-// error: assign the value to a typed variable first.
+// or Syntax value, or an array element of those (vals at i,
+// at being infix) is the compile-time form. Anything else is
+// a clear error: assign the value to a typed variable first.
 export function resolveErrorArity(token: Token, next: Token | undefined, following: Token | undefined): number {
     if (next === undefined) {
-        logError(token.loc, `'error' expects a String message, or a Word and a String message inside a macro`);
+        logError(token.loc, `'error' expects a String message, or a Word or Syntax and a String message inside a macro`);
         exit();
     }
     if (next.out === "string") return 1;
-    if (next.out instanceof Array && next.out[0] === "word") return 2;
+    if (next.out instanceof Array && (next.out[0] === "word" || next.out[0] === "syntax")) return 2;
     if (next.type === "literal") {
         if (next.internalValueType === "string") return 1;
         if (next.internalValueType instanceof Array && next.internalValueType[0] === "word") return 2;
     }
     if (next.type === "cast_string" || next.type === "str_join") return 1;
-    if (next.type === "cast_word") return 2;
+    if (next.type === "cast_word" || next.type === "cast_syntax") return 2;
     if (next.type === "word") {
         const varDef = getWordDefinition(next.context, next.txt);
         if (varDef?.type === "value") {
             if (varDef.out === "string") return 1;
-            if (varDef.out instanceof Array && varDef.out[0] === "word") return 2;
+            if (varDef.out instanceof Array && (varDef.out[0] === "word" || varDef.out[0] === "syntax")) return 2;
             if (following?.type === "at" && varDef.out instanceof Array && varDef.out[0] === "array") {
                 const element = varDef.out[1];
-                if (element instanceof Array && element[0] === "word") return 2;
+                if (element instanceof Array && (element[0] === "word" || element[0] === "syntax")) return 2;
                 if (element === "string") return 1;
             }
         }
         if (varDef?.type === "function") {
             const outs = varDef.signatures.map(signature => signature.out);
             if (outs.every(out => out === "string")) return 1;
-            if (outs.every(out => out instanceof Array && out[0] === "word")) return 2;
+            if (outs.every(out => out instanceof Array && (out[0] === "word" || out[0] === "syntax"))) return 2;
         }
     }
-    logError(token.loc, `cannot tell which form of 'error' this is from '${next.sourceTxt}': use error "message" at runtime, or error word "message" inside a macro (assign the first argument to a typed String or Word variable if it is a complex expression)`);
+    logError(token.loc, `cannot tell which form of 'error' this is from '${next.sourceTxt}': use error "message" at runtime, or error word "message" inside a macro (assign the first argument to a typed String, Word or Syntax variable if it is a complex expression)`);
     exit();
 }
 
@@ -753,12 +754,21 @@ export function createVocabulary(): Vocabulary {
                     logError(token.loc, `cannot determine the type of '${token.txt}'`);
                     exit();
                 }
+                if (containsSyntaxType(valueType)) {
+                    logError(token.childs[0].loc, `a Syntax value exists only during macro expansion and cannot be printed: read its parola, tipo or figli instead`);
+                    exit();
+                }
                 return [valueType, "number"];
             },
             out: () => "void",
             simPreludeChild: (_simEnv, _token, childIndex) => childIndex !== 1,
             sim: (simEnv, token) => {
                 const valueType = getReturnTypeOfAWord(token.childs[0]);
+                if (containsSyntaxType(valueType)) {
+                    throw new MacroCompileError(
+                        `a Syntax value exists only during macro expansion and cannot be printed: read its parola, tipo or figli instead`,
+                        token.childs[0].loc);
+                }
                 if (valueType === "void" || valueType === "record") {
                     logError(token.loc, `printing '${humanReadableType(valueType)}' is not implemented`);
                     exit();
@@ -1462,6 +1472,44 @@ export function createVocabulary(): Vocabulary {
                 simEnv.dataStack.push(startArray);
             }
         },
+        "syntax_block": {
+            // The grouped capture argument of an array
+            // Syntax any (or plain Syntax) macro parameter:
+            // the parser grouped the block into elements in
+            // the caller context and cloned them into
+            // syntaxElements snapshots. Executing it only
+            // registers one opaque handle per element; the
+            // captured code itself never runs here.
+            txt: "",
+            expectedArity: 0,
+            expectedArityOut: 1,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 10,
+            userFunction: true,
+            ins: () => [],
+            out: (token) => token.syntaxSingle
+                ? ["syntax", "any"] : ["array", ["syntax", "any"]],
+            simPreludeChild: () => false,
+            sim: (simEnv, token) => {
+                if (!simEnv.compileTimeMacro) {
+                    throw new MacroCompileError(
+                        `a Syntax capture exists only during macro expansion`,
+                        token.loc);
+                }
+                const elements = token.syntaxElements ?? token.childs;
+                if (token.syntaxSingle) {
+                    if (elements.length !== 1) {
+                        throw new MacroCompileError(
+                            `a Syntax parameter captures one grouped expression`,
+                            token.loc);
+                    }
+                    simEnv.dataStack.push(registerSyntaxValue(simEnv, elements[0]));
+                } else {
+                    pushSyntaxArray(simEnv, elements);
+                }
+            }
+        },
         "set_word": {
             txt: "",
             expectedArity: 1,
@@ -2100,6 +2148,43 @@ export function createVocabulary(): Vocabulary {
                 }
             }
         },
+        "cast_syntax": {
+            // !syntax is not a value conversion: it is a
+            // compiler special form on a literal quoted
+            // block template, '[ either {condizione} {corpo}
+            // [{result}] ]!syntax. The parser groups the
+            // template in the macro definition context with
+            // Syntax holes entering as ready subtrees; by
+            // the time an array Word value existed, the
+            // boundaries and contexts would already be lost,
+            // so anything but the literal template is a
+            // clear error.
+            txt: "!syntax",
+            expectedArity: 1,
+            expectedArityOut: 1,
+            grabFromStack: false,
+            position: "postfix",
+            priority: 100,
+            userFunction: false,
+            ins: (token) => {
+                assertChildNumber(token, 1);
+                if (token.childs[0].type !== "word_block") {
+                    logError(token.childs[0].loc, `!syntax expects a literal quoted block template: '[ ... ]!syntax, not a ${humanReadableType(getReturnTypeOfAWord(token.childs[0]))} value`);
+                    exit();
+                }
+                return [["array", ["word", "any"]]];
+            },
+            out: () => ["syntax", "any"],
+            simPreludeChild: () => false,
+            sim: (simEnv, token) => {
+                if (!simEnv.compileTimeMacro || simEnv.syntaxTemplate === undefined) {
+                    throw new MacroCompileError(
+                        `!syntax can only build a Syntax value inside a macro at compile time`,
+                        token.loc);
+                }
+                simEnv.dataStack.push(simEnv.syntaxTemplate(simEnv, token));
+            }
+        },
         "cast_bool": {
             txt: "!bool",
             expectedArity: 1,
@@ -2287,6 +2372,33 @@ export function createVocabulary(): Vocabulary {
                     return ["word", getReturnTypeOfAWord(token.childs[0])];
                 }
 
+            },
+            sim: () => { }
+        },
+        "syntax_type": {
+            txt: "Syntax",
+            expectedArity: 1,
+            expectedArityOut: 1,
+            grabFromStack: true,
+            position: "prefix",
+            priority: 100,
+            userFunction: false,
+            ins: (token) => {
+                assertChildNumber(token, 1);
+                const child = token.childs[0];
+                if (!isTypeToken(child)) {
+                    logError(child.loc, `'${child.txt}' should be a Type but it's a ${humanReadableToken(token.childs[0].type)}`);
+                    exit();
+                }
+                return [getReturnTypeOfAWord(token.childs[0])];
+            },
+            out: (token) => {
+                assertChildNumber(token, 1);
+                const childType = getReturnTypeOfAWord(token.childs[0]);
+                if (childType?.[0] === "word" && childType?.[1] === "any") {
+                    return ["syntax", "any"];
+                }
+                return ["syntax", childType];
             },
             sim: () => { }
         },
@@ -2560,6 +2672,9 @@ export function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
                 }
+                if (isSyntaxType(structChild.out)) {
+                    return [["syntax", "any"], ["word", "any"]];
+                }
                 return [structChild.out, ["word", "any"]];
             },
             out: token => {
@@ -2568,6 +2683,22 @@ export function createVocabulary(): Vocabulary {
                 if (structChild.out === undefined) {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
+                }
+                if (isSyntaxType(structChild.out)) {
+                    // Syntax is read like a struct with three
+                    // fields, but it is an opaque immutable
+                    // snapshot: parola (head text as written),
+                    // tipo (produced type as String) and figli
+                    // (child nodes). There is no valore field
+                    // and no field can be assigned.
+                    switch (token.childs[1].txt) {
+                        case "parola": return ["word", "any"];
+                        case "tipo": return "string";
+                        case "figli": return ["array", ["syntax", "any"]];
+                        default:
+                            logError(token.childs[1].loc, `'${token.childs[1].txt}' is not part of Syntax: read parola, tipo or figli`);
+                            exit();
+                    }
                 }
                 if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
@@ -2614,6 +2745,47 @@ export function createVocabulary(): Vocabulary {
                 if (structChild.out === undefined) {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
+                }
+                if (isSyntaxType(structChild.out)) {
+                    if (!simEnv.compileTimeMacro) {
+                        throw new MacroCompileError(
+                            `a Syntax value exists only during macro expansion`,
+                            token.loc);
+                    }
+                    const node = syntaxValueToken(simEnv, stackPop(simEnv), token);
+                    switch (token.childs[1].txt) {
+                        case "parola": {
+                            const text = syntaxHeadText(node);
+                            simEnv.dataStack.push(text.length);
+                            const addr = storeStringOnHeap(simEnv, text);
+                            registerWordMetadata(simEnv, addr, text.length,
+                                node.metadata ?? {
+                                    loc: node.loc,
+                                    origin: "source",
+                                    expansionId: simEnv.expansionId,
+                                    scope: node.context,
+                                });
+                            simEnv.dataStack.push(addr);
+                            return;
+                        }
+                        case "tipo": {
+                            const text = node.deferredMacro
+                                ? "any" : syntaxTypeText(node.out);
+                            simEnv.dataStack.push(text.length);
+                            const addr = storeStringOnHeap(simEnv, text);
+                            registerWordMetadata(simEnv, addr, text.length,
+                                syntheticWordMetadata(simEnv, token));
+                            simEnv.dataStack.push(addr);
+                            return;
+                        }
+                        case "figli":
+                            pushSyntaxArray(simEnv, node.childs);
+                            return;
+                        default:
+                            throw new MacroCompileError(
+                                `'${token.childs[1].txt}' is not part of Syntax: read parola, tipo or figli`,
+                                token.childs[1].loc);
+                    }
                 }
                 if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
@@ -2670,6 +2842,10 @@ export function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
                 }
+                if (isSyntaxType(structChild.out)) {
+                    logError(token.childs[1].loc, `a Syntax value is an immutable snapshot: '${token.childs[1].txt}' cannot be assigned, build a new node with a !syntax template instead`);
+                    exit();
+                }
                 if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
@@ -2712,7 +2888,7 @@ export function createVocabulary(): Vocabulary {
                     logError(structChild.loc, `'${structChild.txt}' type is undefined`);
                     exit();
                 }
-                if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
+                if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word" || structChild.out[0] === "syntax") {
                     logError(structChild.loc, `'${structChild.txt}' is not a struct`);
                     exit();
                 }
@@ -3127,6 +3303,10 @@ export function createVocabulary(): Vocabulary {
             ins: token => {
                 assertChildNumber(token, 3);
                 const arrayType = getReturnTypeOfAWord(token.childs[0]);
+                if (isArraySyntaxType(arrayType)) {
+                    logError(token.childs[0].loc, `an array Syntax is an immutable snapshot: its elements cannot be changed, build a new node with a !syntax template instead`);
+                    exit();
+                }
                 if (isRomArrayType(arrayType)) {
                     logError(token.childs[0].loc, `'${token.childs[0].txt}' is a ROM array and cannot be changed`);
                     exit();
@@ -3393,20 +3573,27 @@ export function createVocabulary(): Vocabulary {
                     token.expectedArityOut = 1;
                 }
             },
-            ins: (token) => token.childs.length === 2 ? [["word", "any"], "string"] : ["string"],
+            ins: (token) => token.childs.length === 2
+                ? [isSyntaxType(getReturnTypeOfAWord(token.childs[0]))
+                    ? ["syntax", "any"] : ["word", "any"], "string"]
+                : ["string"],
             out: () => "never",
             sim: (simEnv, token) => {
                 const msgAddr = stackPop(simEnv);
                 const msgLen = stackPop(simEnv);
                 const message = readStringFromHeap(simEnv, msgAddr, msgLen);
                 if (token.childs.length === 2) {
-                    const wordAddr = stackPop(simEnv);
-                    const wordLen = stackPop(simEnv);
                     if (!simEnv.compileTimeMacro) {
                         throw new MacroCompileError(
-                            "error with a Word argument can only be used inside a macro at compile time",
+                            "error with a Word or Syntax argument can only be used inside a macro at compile time",
                             token.loc);
                     }
+                    if (isSyntaxType(getReturnTypeOfAWord(token.childs[0]))) {
+                        const node = syntaxValueToken(simEnv, stackPop(simEnv), token);
+                        throw new MacroCompileError(message, node.loc);
+                    }
+                    const wordAddr = stackPop(simEnv);
+                    const wordLen = stackPop(simEnv);
                     const metadata = lookupWordMetadata(simEnv, wordAddr, wordLen);
                     throw new MacroCompileError(message,
                         metadata?.loc ?? simEnv.macroCallLoc ?? token.loc);
@@ -3685,17 +3872,22 @@ function getReturnValueByRefBlock(block: Token, recursiveName?: string): ValueTy
 export function getReturnValueByBlock(block: Token, recursiveName?: string): ValueType {
 
     if (block.type !== "block" && block.type !== "ref_block" && block.type !== "prog"
-        && block.type !== "record" && block.type !== "word_block") {
+        && block.type !== "record" && block.type !== "word_block" && block.type !== "syntax_block") {
         logError(block.loc, `the token '${block.txt}' is not a BLOCK or REF_BLOCK or PROG!`);
         exit();
     }
     if (block.type === "word_block") return ["array", ["word", "any"]];
+    if (block.type === "syntax_block") {
+        return block.syntaxSingle
+            ? ["syntax", "any"] : ["array", ["syntax", "any"]];
+    }
 
     for (let i = 0; i < block.childs.length - 1; i++) {
         if (block.childs[i].type === "return") {
             logError(block.childs[i + 1].loc, `'${block.childs[i + 1].txt}' is unreachable code`);
             exit();
-        } else if (block.childs[i].out !== "void" && block.childs[i].out !== "never") {
+        } else if (!block.childs[i].deferredMacro
+            && block.childs[i].out !== "void" && block.childs[i].out !== "never") {
             dumpAst(block);
             logError(block.childs[i].loc, `the expression '${block.childs[i].txt}' should not return unhandled data, currently it returns ${humanReadableType(block.childs[i].out)}`);
             exit();
@@ -3719,7 +3911,8 @@ export function getReturnValueByGroup(group: Token): ValueType {
         if (group.childs[i].type === "return") {
             logError(group.childs[i + 1].loc, `'${group.childs[i + 1].txt}' is unreachable code`);
             exit();
-        } else if (group.childs[i].out !== "void" && group.childs[i].out !== "never") {
+        } else if (!group.childs[i].deferredMacro
+            && group.childs[i].out !== "void" && group.childs[i].out !== "never") {
             logError(group.childs[i].loc, `the expression '${group.childs[i].txt}' should not return unhandled data, currently it returns ${humanReadableType(group.childs[i].out)}`);
             exit();
         }

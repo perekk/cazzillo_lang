@@ -747,7 +747,7 @@
       "mode": "c64-zp",
       "status": "ok",
       "asmLength": 17920,
-      "asmSha256": "a9c5a8afab7905e29d4f91fb9e3629e67e82ed01f616a4831a019bb7a823e959"
+      "asmSha256": "fbdb02f2fa8397f6669f57ab25e1fbe94fe433378c6ccd5157426cfb8eedf035"
     },
     {
       "id": "example:101_C64_macro_hygiene.cazz:c64-classic",
@@ -755,7 +755,7 @@
       "mode": "c64-classic",
       "status": "ok",
       "asmLength": 23831,
-      "asmSha256": "793eb3250be596efad3fe1fd761a4352dc36bcbbac11190cb4449c0df1326048"
+      "asmSha256": "13838e08d9c69062f6f6027eb182c97f88f09029c415bb979046998ddb20b6e2"
     },
     {
       "id": "example:101_C64_macro_hygiene.cazz:vcs",
@@ -778,7 +778,7 @@
       "mode": "vic20-16k",
       "status": "ok",
       "asmLength": 17792,
-      "asmSha256": "a81e1187edbc26820f6e9976e8b2652a89d614e751279de599686e81369a033a"
+      "asmSha256": "33cc84c213bc3115004eebcd5ba8f02a6560f8ba47be7ad197a89c67b6e49feb"
     },
     {
       "id": "example:101_C64_macro_hygiene.cazz:linux",
@@ -786,7 +786,7 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 36623,
-      "asmSha256": "a86e9a8921fb61e6cf2d1ee8cff0eac18803d51afb96a0c4c46b67a9185bf248"
+      "asmSha256": "61237ed8cd951750ace786c583eb101ac1b9c1fca1b9543256893d97d0cf4361"
     },
     {
       "id": "example:101_C64_macro_hygiene.cazz:freebsd",
@@ -794,7 +794,7 @@
       "mode": "freebsd",
       "status": "ok",
       "asmLength": 36982,
-      "asmSha256": "0608fa94a89edb306b78e5a26c64ebf05bc038606bb1a3f5e18f67018563f8ff"
+      "asmSha256": "687a1d3337c0b12af685d01e88cffaf664b37ee56760a60b0f980c6a3a575b8c"
     },
     {
       "id": "example:101_C64_macro_hygiene.cazz:amiga",
@@ -802,7 +802,7 @@
       "mode": "amiga",
       "status": "ok",
       "asmLength": 38393,
-      "asmSha256": "af015cf7c4f3cf6d6a16f28e75dc5f1ecd65ec91a9939611742bb0a857b7ae4a"
+      "asmSha256": "94ab579fcace75e0a030592529de09afd6779eeed8098bc848127c2ce91fc470"
     },
     {
       "id": "example:101_C64_macro_hygiene.cazz:amiga-dos",
@@ -810,7 +810,7 @@
       "mode": "amiga-dos",
       "status": "ok",
       "asmLength": 43344,
-      "asmSha256": "5259f95d74d557f30122edc007db114128a3c732014efd69636d95e5ac04f4e8"
+      "asmSha256": "80fe267f012bb33b153a06478ca1461517c89971658f5c40f3b8d6f3eff51632"
     },
     {
       "id": "example:102_C64_macro_splice_phase3.cazz:c64-zp",
@@ -8237,16 +8237,16 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 31983,
-      "asmSha256": "4b48f6a028422733d04df17f156fe76d0f2cd96cddf5929a07919b5ca4927764"
+      "asmLength": 31978,
+      "asmSha256": "7630a162c7ac675613edaf699d6d4e7306298ffa1e665ba9e4472dcecb8d5ed0"
     },
     {
       "id": "example:199_C64_macro_hygiene_context.cazz:c64-classic",
       "kind": "example",
       "mode": "c64-classic",
       "status": "ok",
-      "asmLength": 35931,
-      "asmSha256": "5c1c78f89497847047c19070997f17ebaee2b9b9fa9d621287d16cf338f4093f"
+      "asmLength": 35926,
+      "asmSha256": "db943eb870f7cffa53e8eb57090e10828b91f0fa2304f237b9bc2670fe68daeb"
     },
     {
       "id": "example:199_C64_macro_hygiene_context.cazz:vcs",
@@ -8268,40 +8268,40 @@
       "kind": "example",
       "mode": "vic20-16k",
       "status": "ok",
-      "asmLength": 31781,
-      "asmSha256": "b8db153fb1bd2af2ff339c5976c6820f55f8bc155802ecad5c56d8065cbf7cb0"
+      "asmLength": 31776,
+      "asmSha256": "65d2d774bda569aa40f07474667595c65c485b30368dbeb2c70ff2a916ffc6d0"
     },
     {
       "id": "example:199_C64_macro_hygiene_context.cazz:linux",
       "kind": "example",
       "mode": "linux",
       "status": "ok",
-      "asmLength": 34486,
-      "asmSha256": "4b6408a15f964a337dacd5b2ea6f5a8ea95e94c9e7ba065b81acf9a6063879bb"
+      "asmLength": 34472,
+      "asmSha256": "9fba003324709eee6d533c6df2f7b0a7540e42079f04dd9628176baa4c3520e7"
     },
     {
       "id": "example:199_C64_macro_hygiene_context.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
       "status": "ok",
-      "asmLength": 34828,
-      "asmSha256": "9c29c15a8bb30857ca86df84ea1ae7ea485600f43ac9ed279468ef22f9e7ab56"
+      "asmLength": 34814,
+      "asmSha256": "55e4105cb82139e02ece86934468a788442359085093da70d7bbbd3e117e25e2"
     },
     {
       "id": "example:199_C64_macro_hygiene_context.cazz:amiga",
       "kind": "example",
       "mode": "amiga",
       "status": "ok",
-      "asmLength": 42598,
-      "asmSha256": "789056a2b72c770f458cb660f84d5093d12d38f793050bf0cf1c5fa174f61334"
+      "asmLength": 42590,
+      "asmSha256": "c0c79661c0c15ed10b97d66732c28010189a2c6d01503a65521fc5b0428fea7c"
     },
     {
       "id": "example:199_C64_macro_hygiene_context.cazz:amiga-dos",
       "kind": "example",
       "mode": "amiga-dos",
       "status": "ok",
-      "asmLength": 55546,
-      "asmSha256": "743c8d6021e41637026c979904cd6bcf582468514ea5102a2a0d12c4347cb7cc"
+      "asmLength": 55538,
+      "asmSha256": "2fa41c1782c7d5d39c84a56fd6cdf60f7cb3461880c15039557c6f1faba60649"
     },
     {
       "id": "example:19_func2.cazz:c64-zp",

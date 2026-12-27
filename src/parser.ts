@@ -6,17 +6,17 @@
 // facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, definitionKey, dumpAst, exit,
+    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, containsSyntaxType, definitionKey, dumpAst, exit,
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord,
     getVarNamesInText, getWordDefinition,
-    humanReadableToken, humanReadableType, isABlock, isDefinitionAlias, isNumericValueType,
-    isArrayLikeType, isParameter, isTypeToken, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
+    humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
+    isArrayLikeType, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
     nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
     tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
 import type {
     AST, CompileProgress, Context, ExpansionClonePlan, ExpansionScopeNode, FunctionSignature,
-    InstructionPosition, Location, MacroExpansionWord, MacroTraceFrame, MacroUnknownGuard, Target,
+    InstructionPosition, Location, MacroExpansionResult, MacroTraceFrame, MacroUnknownGuard, SimEnvironment, Target,
     Token, TokenType,
     ValueType, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
     Vocabulary,
@@ -26,7 +26,10 @@ import {
     getReturnValueByGroup, getTokensByTypeRecur, getTokensRecur,
     resolveErrorArity,
 } from "./vocabulary.ts";
-import { sim } from "./sim.ts";
+import {
+    bornWordMetadata, lookupWordMetadata, readNumberFromHeap, readStringFromHeap, registerSyntaxValue,
+    sim, simReadVariable, syntaxValueToken, syntheticWordMetadata,
+} from "./sim.ts";
 
 export function prettyPrintFunctionSignature(token: Token): string {
     let ins: ValueType[] | undefined;
@@ -113,6 +116,11 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
     // this checks if the input parameters are of the correct type
     // in case of a function it also store the correct signature in the token
 
+    // A deferred macro call expands after the splice: its
+    // signature was chosen at grouping and the real check
+    // happens when it regroups there.
+    if (token.deferredMacro) return token.functionSignature;
+
     if (token.type === "word") {
         const varDef = getWordDefinition(token.context, token.txt);
         if (varDef === undefined) {
@@ -149,6 +157,7 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
             exit();
         }
         for (let j = 0; j < token.ins.length; j++) {
+            if (isUnknownExpansionType(token.childs[j])) continue;
             if (!areTypesCompatible(token.ins[j], getReturnTypeOfAWord(token.childs[j]))) {
                 const strSignatures = token.ins.map(type => humanReadableType(type)).join(",");
                 logError(token.loc, `the word '${token.txt}' expects the following signatures:\n${strSignatures}\n    the parameters at position ${j + 1} should be '${humanReadableType(token.ins[j])}' instead it's '${humanReadableType(getReturnTypeOfAWord(token.childs[j]))}'`);
@@ -935,6 +944,13 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
         const auxDef = "'$$ " + typeToStrType(type);
         return `${auxDef} '${varName} '$$'`;
     }
+    if (type[0] === "syntax") {
+        // Fabricated default for a transported Syntax
+        // definition: an empty block node. The unknown
+        // guard rejects reading it when the real value is
+        // not compile-time known.
+        return `'${varName} '[[]]!syntax`;
+    }
     if (type[0] === "usertype") {
         return `'${varName} new ${typeToStrType(type)} []`;
     }
@@ -971,7 +987,100 @@ function cloneTokenTree(token: Token): Token {
         // into a prin expansion).
         foreachInfo: undefined,
         foreachFieldInfo: undefined,
+        syntaxElements: token.syntaxElements?.map(element => cloneSyntaxToken(element)),
     };
+}
+
+// Clone one Syntax snapshot subtree. Unlike cloneTokenTree
+// this preserves contexts and metadata: the snapshot is
+// the caller code as grouped, and its names must keep
+// resolving where they were written when the tree is
+// spliced and regrouped. Only structural links into the
+// original program are cut, so using the same node twice
+// yields two independent copies.
+function cloneSyntaxToken(
+    token: Token,
+    replaceContext?: { from: Context, to: Context },
+): Token {
+    // A Syntax snapshot is spliced by flattening and
+    // regrouping, and the same node may be spliced twice
+    // (or captured again by a later expansion of the same
+    // call, as cond inside foreach-field is). Block
+    // contexts inside the tree must therefore be fresh
+    // per copy: sharing the original context would make
+    // the second regroup redefine the binders the first
+    // one registered there (the hygiene-renamed ok of a
+    // String equality condition). Free references keep
+    // resolving through the original parent chain, and
+    // definitions whose token lives outside the tree
+    // (foreach binders, definition-site aliases) are
+    // carried over; definitions inside the tree register
+    // again when the copy regroups.
+    const treeTokens = new Set<Token>();
+    const collect = (node: Token) => {
+        treeTokens.add(node);
+        node.childs.forEach(collect);
+        node.syntaxElements?.forEach(collect);
+    };
+    collect(token);
+
+    const contextClones = new Map<Context, Context>();
+    const cloneContext = (context: Context | undefined): Context | undefined => {
+        if (context === undefined) return undefined;
+        if (replaceContext !== undefined && context === replaceContext.from) {
+            return replaceContext.to;
+        }
+        if (context.element === undefined || !treeTokens.has(context.element)) {
+            return context;
+        }
+        let cloned = contextClones.get(context);
+        if (cloned !== undefined) return cloned;
+        cloned = {
+            parent: cloneContext(context.parent),
+            element: undefined,
+            varsDefinition: {},
+            level: context.level,
+        };
+        contextClones.set(context, cloned);
+        const aliases = S.contextAliasNames.get(context);
+        for (const [name, def] of Object.entries(context.varsDefinition)) {
+            const defToken = def.type === "function"
+                ? def.signatures[0]?.token : def.token;
+            if (defToken !== undefined && treeTokens.has(defToken)) continue;
+            cloned.varsDefinition[name] = def;
+            if (aliases?.has(name)) {
+                let clonedAliases = S.contextAliasNames.get(cloned);
+                if (clonedAliases === undefined) {
+                    clonedAliases = new Set();
+                    S.contextAliasNames.set(cloned, clonedAliases);
+                }
+                clonedAliases.add(name);
+            }
+        }
+        return cloned;
+    };
+
+    const clone = (node: Token): Token => {
+        const cloned: Token = {
+            ...node,
+            context: cloneContext(node.context),
+            childs: node.childs.map(child => clone(child)),
+            parent: undefined,
+            sibling: undefined,
+            index: undefined,
+            functionSignature: undefined,
+            auxSimValue: undefined,
+            foreachInfo: undefined,
+            foreachFieldInfo: undefined,
+            syntaxElements: node.syntaxElements?.map(element => clone(element)),
+        };
+        if (cloned.context !== undefined && cloned.context !== node.context
+            && node.context?.element === node) {
+            cloned.context.element = cloned;
+        }
+        return cloned;
+    };
+    return clone(token);
 }
 
 function markCapturedTokens(token: Token, expansionId: number, inWordBlock = false) {
@@ -1023,7 +1132,7 @@ function assignExpansionContexts(token: Token, parent: Context) {
         const own = createNewContext(parent);
         token.context = own;
         token.childs.forEach(child => assignExpansionContexts(child, own));
-    } else if (token.type === "word_block" || token.type === "group") {
+    } else if (token.type === "word_block" || token.type === "syntax_block" || token.type === "group") {
         token.context = parent;
         token.childs.forEach(child => assignExpansionContexts(child, parent));
     } else {
@@ -1668,8 +1777,11 @@ function prettyToken(token: Token, indent: string): string {
         return inline(joined) ? joined
             : "'[\n" + rendered + "\n" + indent + "]";
     }
+    if (token.type === "cast_syntax") {
+        return prettyToken(token.childs[0], indent) + "!syntax";
+    }
     if (token.type === "block" || token.type === "ref_block"
-        || token.type === "array_block") {
+        || token.type === "array_block" || token.type === "syntax_block") {
         const prefix = token.type === "ref_block" ? ":" : "";
         if (token.childs.length === 0) return prefix + "[ ]";
         const parts = token.childs.map(child => prettyToken(child, indent + "  "));
@@ -1795,6 +1907,369 @@ function traceInline(prefix: string, rendered: string): string | undefined {
     return line.length <= 72 ? line : undefined;
 }
 
+// !syntax template construction, installed in the
+// simulator by doMacro: '[ either {condizione} {corpo}
+// [{result}] ]!syntax. Holes holding Syntax values enter
+// as already-grouped subtrees, scalar and Word holes
+// become leaves, and the rest of the template groups in
+// the macro definition context with macro calls deferred,
+// exactly like a captured body: either stays a call in
+// the tree and expands when the expansion regroups.
+// Template tokens carry template provenance and hygiene
+// marks as in a quoted template; captured nodes keep
+// theirs. An array Word splice has no tree to insert and
+// is a clear error in this phase, as is a nested splice
+// captured from an enclosing macro.
+function buildSyntaxTemplate(
+    vocabulary: Vocabulary, sequence: AST, expansionId: number,
+): (simEnv: SimEnvironment, castToken: Token) => number {
+    return (simEnv, castToken) => {
+        const wordBlock = castToken.childs[0];
+        if (wordBlock === undefined || wordBlock.type !== "word_block") {
+            throw new MacroCompileError(
+                `!syntax expects a literal quoted block template: '[ ... ]!syntax`,
+                castToken.loc);
+        }
+        const context = castToken.context!;
+        const leaf = (token: Token, type: ValueType, values: number[]): Token => {
+            const synthetic = syntheticWordMetadata(simEnv, token);
+            if (type === "bool") {
+                const txt = values[0] === 0 ? "false" : "true";
+                return {
+                    type: "literal", txt, sourceTxt: txt, loc: token.loc,
+                    context, childs: [], ins: [], out: "bool",
+                    internalValueType: "bool", expectedArity: 0,
+                    expectedArityOut: 1, position: "prefix", priority: 1000,
+                    metadata: synthetic,
+                } as Token;
+            }
+            if (type === "string") {
+                const text = readStringFromHeap(simEnv, values[1], values[0]);
+                return {
+                    type: "literal", txt: text,
+                    sourceTxt: '"' + text.replaceAll("\\", "\\\\").replaceAll('"', '\\"') + '"',
+                    loc: token.loc, context, childs: [], ins: [],
+                    out: "string", internalValueType: "string",
+                    expectedArity: 0, expectedArityOut: 1,
+                    position: "prefix", priority: 1000, metadata: synthetic,
+                } as Token;
+            }
+            if (type instanceof Array && type[0] === "word") {
+                const text = readStringFromHeap(simEnv, values[1], values[0]);
+                if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(text)
+                    && !/^[+\-*\/%<>=!&|]+$/.test(text)) {
+                    throw new MacroCompileError(
+                        `{${getVarNamesInText(token.txt)[0]}} holds the Word '${text}', which is not one name: capture the expression as Syntax to splice its tree`,
+                        token.loc);
+                }
+                return {
+                    type: "word", txt: text, sourceTxt: text,
+                    loc: token.loc, context, childs: [],
+                    position: "prefix", priority: 15,
+                    metadata: lookupWordMetadata(simEnv, values[1], values[0]) ?? synthetic,
+                } as Token;
+            }
+            if (isPair64Type(type)) {
+                const raw = (BigInt(values[0] >>> 0) << 32n)
+                    | BigInt(values[1] >>> 0);
+                const txt = String(signedValue(type, raw));
+                const suffix = type === "s2long" ? " !s2l" : " !2l";
+                return {
+                    type: "literal", txt, sourceTxt: txt + suffix,
+                    loc: token.loc, context, childs: [], ins: [],
+                    out: type, internalValueType: type,
+                    expectedArity: 0, expectedArityOut: 1,
+                    position: "prefix", priority: 1000, metadata: synthetic,
+                } as Token;
+            }
+            if (typeof type === "string"
+                && ["number", "byte", "long", "sbyte", "snumber", "slong", "addr"].includes(type)) {
+                const txt = String(signedValue(type, BigInt(values[0])));
+                const suffix = type === "long" ? " !l"
+                    : type === "slong" ? " !sl"
+                    : type === "sbyte" ? " !sb"
+                    : type === "snumber" ? " !sn" : "";
+                return {
+                    type: "literal", txt, sourceTxt: txt + suffix,
+                    loc: token.loc, context, childs: [], ins: [],
+                    out: type === "addr" ? "number" : type,
+                    internalValueType: type === "addr" ? "number" : type,
+                    expectedArity: 0, expectedArityOut: 1,
+                    position: "prefix", priority: 1000, metadata: synthetic,
+                } as Token;
+            }
+            throw new MacroCompileError(
+                `a ${humanReadableType(type)} value cannot be spliced into a !syntax template`,
+                token.loc);
+        };
+
+        const flat: AST = [];
+        const bracketStack: string[] = [];
+        for (const token of wordBlock.childs) {
+            const inQuoted = bracketStack.includes("word_block");
+            if (token.type === "open_brackets") bracketStack.push("block");
+            else if (token.type === "open_ref_brackets") bracketStack.push("ref_block");
+            else if (token.type === "open_lit_brackets") bracketStack.push("word_block");
+            else if (token.type === "close_brackets") bracketStack.pop();
+
+            const varNames = inQuoted ? [] : getVarNamesInText(token.txt);
+            if (varNames.length === 0) {
+                const clone = cloneSyntaxToken(token);
+                if (clone.type !== "literal" && !isTypeToken(clone)) {
+                    clone.ins = undefined;
+                    clone.out = undefined;
+                }
+                clone.deferredMacro = undefined;
+                clone.metadata = bornWordMetadata(simEnv, clone);
+                flat.push(clone);
+                continue;
+            }
+            if (varNames.length !== 1
+                || token.txt !== "{" + varNames[0] + "}"
+                || !["word", "lit_word", "set_word", "literal"].includes(token.type)) {
+                throw new MacroCompileError(
+                    `in a !syntax template a splice is written {name}, '{name}, {name}: or '{name}'`,
+                    token.loc);
+            }
+            const name = varNames[0];
+            if (token.metadata?.origin === "source"
+                && token.metadata.expansionId === expansionId) {
+                throw new MacroCompileError(
+                    `{${name}} was captured from an enclosing macro: a nested splice cannot enter a !syntax template yet, use a quoted word template for it`,
+                    token.loc);
+            }
+            const read = simReadVariable(simEnv, token, token.context ?? context, name);
+            if (read === undefined) {
+                throw new MacroCompileError(
+                    `unknown splice {${name}} in !syntax template: '${name}' is not defined where the macro is defined`,
+                    token.loc);
+            }
+            const { type, values } = read;
+            if (isArraySyntaxType(type)) {
+                if (token.type !== "word") {
+                    throw new MacroCompileError(
+                        `{${name}} holds an array Syntax: splice it as a sequence, {${name}}, not as a name`,
+                        token.loc);
+                }
+                for (let i = 0; i < values[0]; i++) {
+                    const handle = readNumberFromHeap(simEnv, values[1] + i * 8);
+                    const node = cloneSyntaxToken(syntaxValueToken(simEnv, handle, token));
+                    node.syntaxSplice = true;
+                    flat.push(node);
+                }
+                continue;
+            }
+            if (type instanceof Array && type[0] === "array"
+                && type[1] instanceof Array && type[1][0] === "word") {
+                throw new MacroCompileError(
+                    `{${name}} holds an array Word: its token boundaries are already lost, capture the code as Syntax to splice its tree`,
+                    token.loc);
+            }
+            if (isSyntaxType(type)) {
+                const node = cloneSyntaxToken(syntaxValueToken(simEnv, values[0], token));
+                if (token.type === "word") {
+                    node.syntaxSplice = true;
+                    flat.push(node);
+                } else if (token.type === "lit_word" || token.type === "set_word") {
+                    if (node.childs.length > 0 || node.type === "literal"
+                        || isABlock(node)) {
+                        throw new MacroCompileError(
+                            `{${name}} does not hold one name, so it cannot be spliced as a binder`,
+                            token.loc);
+                    }
+                    flat.push({
+                        ...node,
+                        type: token.type,
+                        txt: node.txt,
+                        sourceTxt: token.type === "lit_word"
+                            ? "'" + node.txt : node.txt + ":",
+                        childs: [],
+                        ins: undefined,
+                        out: undefined,
+                        syntaxSplice: undefined,
+                    });
+                } else {
+                    // '{name}' word literal form.
+                    if (node.childs.length > 0 || isABlock(node)) {
+                        throw new MacroCompileError(
+                            `{${name}} does not hold one name, so it cannot be spliced as a word literal`,
+                            token.loc);
+                    }
+                    flat.push({
+                        type: "literal", txt: node.txt,
+                        sourceTxt: "'" + node.txt + "'",
+                        loc: node.loc, context, childs: [], ins: [],
+                        out: ["word", "any"], internalValueType: ["word", "any"],
+                        expectedArity: 0, expectedArityOut: 1,
+                        position: "prefix", priority: 1000,
+                        metadata: node.metadata,
+                    } as Token);
+                }
+                continue;
+            }
+            const value = leaf(token, type, values);
+            if (token.type === "word") {
+                flat.push(value);
+            } else if (token.type === "lit_word" || token.type === "set_word") {
+                if (value.type !== "word") {
+                    throw new MacroCompileError(
+                        `{${name}} does not hold a name, so it cannot be spliced as a binder`,
+                        token.loc);
+                }
+                flat.push({
+                    ...value,
+                    type: token.type,
+                    sourceTxt: token.type === "lit_word"
+                        ? "'" + value.txt : value.txt + ":",
+                });
+            } else if (token.internalValueType === "string") {
+                if (value.type === "literal" && value.out === "string") {
+                    flat.push(value);
+                } else if (value.type === "word") {
+                    flat.push({
+                        type: "literal", txt: value.txt,
+                        sourceTxt: '"' + value.txt + '"',
+                        loc: token.loc, context, childs: [], ins: [],
+                        out: "string", internalValueType: "string",
+                        expectedArity: 0, expectedArityOut: 1,
+                        position: "prefix", priority: 1000,
+                        metadata: value.metadata,
+                    } as Token);
+                } else {
+                    throw new MacroCompileError(
+                        `{${name}} cannot be spliced inside a string literal in a !syntax template`,
+                        token.loc);
+                }
+            } else {
+                // '{name}' word literal form.
+                if (value.type !== "word") {
+                    throw new MacroCompileError(
+                        `{${name}} does not hold a name, so it cannot be spliced as a word literal`,
+                        token.loc);
+                }
+                flat.push({
+                    type: "literal", txt: value.txt,
+                    sourceTxt: "'" + value.txt + "'",
+                    loc: token.loc, context, childs: [], ins: [],
+                    out: ["word", "any"], internalValueType: ["word", "any"],
+                    expectedArity: 0, expectedArityOut: 1,
+                    position: "prefix", priority: 1000,
+                    metadata: value.metadata,
+                } as Token);
+            }
+        }
+
+        const templateContext = createNewContext(context);
+        const ast = groupSequence(castToken.loc.filename, flat,
+            vocabulary, templateContext);
+        S.deferMacroExpansion++;
+        try {
+            groupByExpectedArityOutZero(ast.childs, vocabulary, sequence, true);
+        } finally {
+            S.deferMacroExpansion--;
+        }
+        let node: Token;
+        if (ast.childs.length === 0) {
+            node = {
+                type: "block", txt: "[ ]", sourceTxt: "[ ]",
+                loc: castToken.loc, context: templateContext,
+                childs: [], ins: [], out: "void",
+                expectedArity: 0, expectedArityOut: 1,
+                position: "prefix", priority: 10,
+                metadata: bornWordMetadata(simEnv, castToken),
+            } as Token;
+        } else if (ast.childs.length === 1) {
+            node = ast.childs[0];
+        } else {
+            node = {
+                type: "group", txt: "", sourceTxt: "",
+                loc: castToken.loc, context: templateContext,
+                childs: ast.childs, ins: [],
+                out: ast.childs.at(-1)?.out ?? "void",
+                expectedArity: 0, expectedArityOut: 1,
+                position: "prefix", priority: 150,
+                metadata: bornWordMetadata(simEnv, castToken),
+            } as Token;
+        }
+        return registerSyntaxValue(simEnv, node);
+    };
+}
+
+// Flatten a returned Syntax tree to the flat token stream
+// hygiene and regrouping work on, without passing through
+// text: blocks become bracket tokens again, grouped
+// expressions unfold by position, and a spliced subtree
+// keeps its boundary as a transparent group. Provenance
+// and contexts travel on the tokens themselves.
+function flattenSyntaxTree(token: Token): AST {
+    if (token.syntaxSplice && token.childs.length > 0
+        && !isABlock(token) && token.type !== "group") {
+        const inner = { ...token, syntaxSplice: undefined };
+        return [{
+            type: "group",
+            txt: token.txt,
+            sourceTxt: token.sourceTxt,
+            loc: token.loc,
+            context: token.context,
+            position: "prefix",
+            priority: 150,
+            ins: [],
+            expectedArity: 0,
+            childs: flattenSyntaxTree(inner),
+            metadata: token.metadata,
+        } as Token];
+    }
+    if (isABlock(token) || token.type === "record") {
+        const openType = token.type === "ref_block" ? "open_ref_brackets"
+            : token.type === "word_block" ? "open_lit_brackets"
+            : "open_brackets";
+        const openTxt = token.type === "ref_block" ? ":["
+            : token.type === "word_block" ? "'[" : "[";
+        const bracket = (type: TokenType, txt: string): Token => ({
+            type, txt, sourceTxt: txt, loc: token.loc,
+            context: token.context, childs: [],
+            position: "prefix", priority: 10,
+            metadata: token.metadata,
+        } as Token);
+        return [
+            bracket(openType, openTxt),
+            ...token.childs.flatMap(child => flattenSyntaxTree(child)),
+            bracket("close_brackets", "]"),
+        ];
+    }
+    if (token.type === "group") {
+        return [{
+            ...token,
+            childs: token.childs.flatMap(child => flattenSyntaxTree(child)),
+            syntaxSplice: undefined,
+        }];
+    }
+    const childs = token.childs;
+    const self: Token = {
+        ...token,
+        childs: [],
+        ins: token.type === "literal" || isTypeToken(token) ? token.ins : undefined,
+        out: token.type === "literal" || isTypeToken(token) ? token.out : undefined,
+        deferredMacro: undefined,
+        syntaxSplice: undefined,
+        syntaxElements: undefined,
+    };
+    if (token.position === "infix" && childs.length >= 2) {
+        return [
+            ...flattenSyntaxTree(childs[0]),
+            self,
+            ...childs.slice(1).flatMap(child => flattenSyntaxTree(child)),
+        ];
+    }
+    if (token.position === "postfix" && childs.length >= 1) {
+        return [
+            ...childs.flatMap(child => flattenSyntaxTree(child)),
+            self,
+        ];
+    }
+    return [self, ...childs.flatMap(child => flattenSyntaxTree(child))];
+}
+
 function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
     // filter definitions and struct
@@ -1871,6 +2346,24 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         token: Token, boundParams: Set<string>, visited: Set<Token>,
         deps: Set<string>,
     ): boolean => {
+        if (token.type === "syntax_block") return false;
+        if (token.type === "cast_syntax") {
+            // A !syntax initializer is compile-time known
+            // only when every hole it splices is.
+            let runtime = false;
+            for (const child of token.childs[0]?.childs ?? []) {
+                for (const name of getVarNamesInText(child.txt)) {
+                    const spec = getWordDefinition(child.context, name);
+                    if (spec?.type === "value") {
+                        const key = definitionKey(spec.token);
+                        if (transported.has(key)) deps.add(key);
+                        if (unknown.has(key)) runtime = true;
+                        if (isParameter(spec.token) && !boundParams.has(key)) runtime = true;
+                    }
+                }
+            }
+            return runtime;
+        }
         if (token.type === "word_block" || token.type === "ref_block") return false;
         if (token.type === "asm") return true;
         if (token.type === "peek" || token.type === "poke") {
@@ -1944,13 +2437,15 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
         if (declared.length === macroCall.childs.length) {
             declared.forEach((name, i) => paramNames[i] = name);
         }
-        const isCapture = (type: ValueType) => type instanceof Array
-            && (type[0] === "word"
-                || (type[0] === "array" && type[1] instanceof Array && type[1][0] === "word"));
+        const isCapture = (type: ValueType) => containsSyntaxType(type)
+            || (type instanceof Array
+                && (type[0] === "word"
+                    || (type[0] === "array" && type[1] instanceof Array && type[1][0] === "word")));
         macroCall.childs.forEach((child, i) => {
             if (isCapture(macroSignature.ins[i])) return;
             const walk = (token: Token) => {
-                if (token.type === "word_block" || token.type === "ref_block") return;
+                if (token.type === "word_block" || token.type === "syntax_block"
+                    || token.type === "ref_block") return;
                 if (token.type === "word") {
                     const spec = getWordDefinition(token.context, token.txt);
                     if (spec?.type === "value"
@@ -2125,7 +2620,9 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
                 const name = paramNames[i] ?? ("arg" + (i + 1));
                 const rendered = child.type === "word_block"
                     ? prettyFlat(child.childs, at + "    ")
-                    : prettyToken(child, at + "    ");
+                    : child.type === "syntax_block"
+                        ? prettySequence(child.syntaxElements ?? child.childs, at + "    ")
+                        : prettyToken(child, at + "    ");
                 return traceInline(at + "  " + name + " = ", rendered)
                     ?? at + "  " + name + " =\n"
                     + (rendered.startsWith(at) ? rendered : at + "    " + rendered);
@@ -2166,6 +2663,10 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // error can point at the exact captured token.
     macroCall.childs.forEach(child => {
         if (child.type === "word_block") child.childs.forEach(element => markCapturedTokens(element, expansionId));
+        else if (child.type === "syntax_block") {
+            (child.syntaxElements ?? child.childs).forEach(element =>
+                markCapturedTokens(element, expansionId));
+        }
         else if (child.type === "literal" && child.out instanceof Array && child.out[0] === "word") markCapturedTokens(child, expansionId);
     });
     const newCall = cloneTokenTree(macroCall);
@@ -2181,7 +2682,9 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     const block = getLastTokenBlock(astProgram);
     assignTopContext(newCall, block.context!);
     newCall.childs.forEach(child => {
-        if (child.type === "word_block") assignExpansionContexts(child, block.context!);
+        if (child.type === "word_block" || child.type === "syntax_block") {
+            assignExpansionContexts(child, block.context!);
+        }
     });
     typeCheck(newCall, vocabulary);
     // Run on the shared template, restoring it afterwards:
@@ -2189,7 +2692,7 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // building and simulator caches must not leak into the
     // next expansion with this scope.
     const snapshot = snapshotExpansionProgram(astProgram);
-    let returnedWords: MacroExpansionWord[];
+    let returned: MacroExpansionResult;
     try {
         block.childs.push(newCall);
         checkForUnusedCode(astProgram);
@@ -2219,7 +2722,8 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
                 },
             }
             : undefined;
-        returnedWords = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc, unknownGuard, macroTrace);
+        returned = sim(vocabulary, astProgram, true, undefined, false, false, true, expansionId, macroCall.loc, unknownGuard, macroTrace,
+            buildSyntaxTemplate(vocabulary, sequence, expansionId));
     } catch (e) {
         if (e instanceof MacroCompileError) {
             // The macro rejected its input: report at the
@@ -2272,7 +2776,15 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // multi-token word is tokenised as one piece and its
     // tokens inherit that word's metadata.
     const flatTokens: AST = [];
-    for (const word of returnedWords) {
+    if (returned.kind === "syntax") {
+        // Syntax return: the tree flattens to tokens
+        // directly, provenance and contexts intact, with
+        // no text round-trip. Hygiene, free-reference
+        // resolution and regrouping below are the same as
+        // for a quoted template.
+        flatTokens.push(...flattenSyntaxTree(cloneSyntaxToken(returned.token)));
+    }
+    for (const word of returned.kind === "words" ? returned.words : []) {
         const pieceTokens = tokenizer(word.text, word.metadata.loc.filename, vocabulary, true);
         if (pieceTokens.length === 0 && word.metadata.groupId !== undefined) {
             // Splice of an empty array Word: an empty group,
@@ -2472,6 +2984,13 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // or gotoxy-form definition) that reaches
     // registration in the same shape as a written one.
     prepareAsmClauses(ast);
+    if (S.syntaxCaptureDepth > 0) {
+        const markExpansionBlocks = (token: Token) => {
+            if (token.type === "block") token.syntaxExpansion = true;
+            token.childs.forEach(markExpansionBlocks);
+        };
+        ast.childs.forEach(markExpansionBlocks);
+    }
     return ast.childs;
 }
 
@@ -2491,8 +3010,15 @@ function flattenTokens(tokens: AST): AST {
         // a loop macro expansion lost every field this way).
         // Flattening inside instead restores the source form
         // ('pos 1024 'life 100 ...), which regroups as fields.
-        if (token.type === "block" || token.type === "ref_block" || token.type === "prog" || token.type === "array_block" || token.type === "word_block" || token.type === "record") {
+        if (token.type === "block" || token.type === "ref_block" || token.type === "prog" || token.type === "array_block" || token.type === "word_block" || token.type === "syntax_block" || token.type === "record") {
             token.childs = flattenTokens(token.childs);
+            if (token.type === "syntax_block") {
+                // The elements are flat again: snapshots
+                // taken from the grouped form are stale and
+                // regrouping re-derives them.
+                token.syntaxElements = undefined;
+                token.out = undefined;
+            }
             ret.push(token);
         } else if (token.type === "group") {
             // A group is block-like for flattening (its childs
@@ -2530,7 +3056,129 @@ type ReturnGroupFunctionToken = {
     result: Token[];
 }
 
-function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitionFunction): FunctionSignature {
+// Prepare one Syntax capture argument for doMacro: the
+// argument block grouped into elements in the caller
+// context, cloned into immutable snapshots. Grouping
+// normally already happened at the parameter slot (see
+// groupByExpectedArityOutZero); a capture nested inside a
+// captured body or a template groups here instead, when
+// the inner macro expands after the splice. Element-level
+// macros expand for grouping and typing; macros inside a
+// block element stay calls for after the splice.
+function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Token {
+    const vocabulary = S.vocabulary;
+    let block = child;
+    if (block.type === "word_block") {
+        // Quoted form '[ ... ]: the flat contents first
+        // regain their bracket structure, then group as
+        // elements in the enclosing caller context.
+        const grouped = groupSequence(block.loc.filename, block.childs,
+            vocabulary, block.context);
+        block = {
+            ...block,
+            type: "syntax_block",
+            sourceTxt: "[",
+            childs: grouped.childs,
+            syntaxElements: undefined,
+            out: undefined,
+        };
+    } else if (block.type === "block") {
+        block = { ...block, type: "syntax_block", syntaxElements: undefined };
+    }
+    if (block.type !== "syntax_block") {
+        // Plain Syntax parameter: one grouped expression.
+        return {
+            type: "syntax_block",
+            txt: "",
+            sourceTxt: "[",
+            loc: child.loc,
+            context: child.context,
+            childs: [child],
+            syntaxElements: [cloneSyntaxToken(child)],
+            syntaxSingle: true,
+            ins: [],
+            out: ["syntax", "any"],
+            expectedArity: 0,
+            expectedArityOut: 1,
+            position: "prefix",
+            priority: vocabulary["syntax_block"].priority,
+        } as Token;
+    }
+    let recapture = false;
+    if (block.syntaxElements !== undefined && block.context !== undefined) {
+        // This capture was already prepared once and the
+        // token was cloned into a new expansion (cond
+        // inside foreach-field, regrouped per field): the
+        // grouped elements still resolve their free names
+        // in the previous expansion's context, where the
+        // binder definitions are gone or stale. Flatten
+        // fresh copies, reparented to the current caller
+        // context, and capture them again here.
+        const first = block.childs[0];
+        const originalContext = first === undefined ? undefined
+            : first.type === "block" || first.type === "ref_block"
+                || first.type === "record"
+                ? first.context?.parent : first.context;
+        const replace = originalContext !== undefined
+            && originalContext !== block.context
+            ? { from: originalContext, to: block.context } : undefined;
+        block.childs = flattenTokens(
+            block.childs.map(element => cloneSyntaxToken(element, replace)));
+        block.syntaxElements = undefined;
+        recapture = true;
+    }
+    const grouped = !recapture && block.childs.every(element =>
+        element.out !== undefined
+        && element.type !== "open_brackets"
+        && element.type !== "close_brackets"
+        && element.type !== "open_lit_brackets");
+    if (!grouped) {
+        const savedDefer = S.deferMacroExpansion;
+        S.deferMacroExpansion = 0;
+        S.syntaxCaptureDepth++;
+        try {
+            groupByExpectedArityOutZero(block.childs, vocabulary, sequence, true);
+        } finally {
+            S.syntaxCaptureDepth--;
+            S.deferMacroExpansion = savedDefer;
+        }
+    }
+    block.syntaxSingle = single || undefined;
+    block.syntaxElements = block.childs.map(element => {
+        const snapshot = cloneSyntaxToken(element);
+        // An element-level macro expands during capture
+        // (x = 1 arrives as __eq), and its head token
+        // carries the library position of the template
+        // that produced it. The element as written sits
+        // where its first caller token sits: that is the
+        // position error nodo must report.
+        if (snapshot.loc?.filename !== block.loc?.filename) {
+            let first: Token["loc"] | undefined = undefined;
+            const walk = (token: Token) => {
+                if (token.loc?.filename === block.loc?.filename
+                    && (first === undefined
+                        || token.loc.row < first.row
+                        || (token.loc.row === first.row
+                            && token.loc.col < first.col))) {
+                    first = token.loc;
+                }
+                token.childs.forEach(walk);
+            };
+            walk(snapshot);
+            if (first !== undefined) snapshot.loc = first;
+        }
+        return snapshot;
+    });
+    block.ins = [];
+    block.expectedArity = 0;
+    block.expectedArityOut = 1;
+    block.out = single ? ["syntax", "any"] : ["array", ["syntax", "any"]];
+    block.position = "prefix";
+    block.priority = vocabulary["syntax_block"].priority;
+    return block;
+}
+
+function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitionFunction, sequence: AST = []): FunctionSignature {
 
     const signature = findSuitableSignature(functionCall.childs, funcDef.signatures);
     if (signature === undefined) {
@@ -2553,7 +3201,16 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
 
         if (currentSignatureType instanceof Array) {
             const [sign1, sign2] = currentSignatureType;
-            if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any"
+            if (isArraySyntaxType(currentSignatureType)
+                && (child.type === "syntax_block" || child.type === "block"
+                    || child.type === "word_block"
+                    || !areTypesEqual(currentSignatureType, childOuputType))) {
+                functionCall.childs[i] = prepareSyntaxCapture(child, sequence, false);
+            } else if (isSyntaxType(currentSignatureType)
+                && (child.type === "syntax_block"
+                    || !areTypesEqual(currentSignatureType, childOuputType))) {
+                functionCall.childs[i] = prepareSyntaxCapture(child, sequence, true);
+            } else if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any"
                 && !areTypesEqual(currentSignatureType, childOuputType)) {
                 // Expression capture (see findSuitableSignature):
                 // wrap the unevaluated expression in a word_block
@@ -2587,6 +3244,17 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
                 }
             } else if (isABlock(child)) {
                 if (areTypesEqual(currentSignatureType, ["array", ["word", "any"]])) {
+                    // A block that arrives already grouped (a
+                    // Syntax splice, or a template block around
+                    // one: cond's either branches) must flatten
+                    // to words first, or the word_block would
+                    // materialise only the head word of each
+                    // grouped statement and lose its children.
+                    if (child.syntaxSplice
+                        || child.childs.some(c => c.syntaxSplice || c.deferredMacro)) {
+                        child.childs = flattenTokens(
+                            child.childs.map(cloneTokenTree));
+                    }
                     functionCall.childs[i].type = "word_block";
                 }
             } else {
@@ -3044,11 +3712,12 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                     infixDef?.type === "function" && infixDef.isMacro
                     && infixDef.signatures.some(sig =>
                         sig.ins.length === arity
-                        && sig.ins[ordinal] instanceof Array
-                        && (sig.ins[ordinal][0] === "word"
-                            || (sig.ins[ordinal][0] === "array"
-                                && sig.ins[ordinal][1] instanceof Array
-                                && sig.ins[ordinal][1][0] === "word")));
+                        && (containsSyntaxType(sig.ins[ordinal])
+                            || (sig.ins[ordinal] instanceof Array
+                                && (sig.ins[ordinal][0] === "word"
+                                    || (sig.ins[ordinal][0] === "array"
+                                        && sig.ins[ordinal][1] instanceof Array
+                                        && sig.ins[ordinal][1][0] === "word")))));
                 const isKnownUngrouped = (operand: Token): boolean => {
                     if (isGroupedOperand(operand)) return false;
                     if (operand.type === "word") {
@@ -3164,7 +3833,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                 const singleToken = types.length > 0 && types.every(t =>
                     t instanceof Array && (t[0] === "word"
                         || (t[0] === "array" && t[1] instanceof Array
-                            && t[1][0] === "word")));
+                            && (t[1][0] === "word"
+                                || (t[1][0] === "syntax" && t[1][1] === "any")))));
                 if (singleToken) {
                     macroSlices.push([ast[start]]);
                     consumed += 1;
@@ -3298,9 +3968,76 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
     }
     if (functionElement.type === "word") {
         const wordDef = getWordDefinition(functionElement.context, functionElement.txt);
+        if (wordDef?.type === "function" && wordDef.isMacro
+            && S.deferMacroExpansion > 0) {
+            // Deferred macro call (Syntax capture body or
+            // !syntax template): group it as an ordinary
+            // call and expand it after the splice, when it
+            // regroups in its final context. Its expansion
+            // value type is not known yet, so type checking
+            // of the surrounding expression defers too; an
+            // asm macro keeps its concrete result type.
+            const signature = findSuitableSignature(
+                functionElement.childs, wordDef.signatures)
+                ?? wordDef.signatures.find(sig =>
+                    sig.ins.length === functionElement.childs.length)
+                ?? wordDef.signatures[0];
+            functionElement.functionSignature = signature;
+            functionElement.ins = signature.ins;
+            // A macro whose declared result is a concrete
+            // value type (the comparison macros return
+            // Bool, print returns void) keeps it while
+            // deferred, so a bracketed condition [x = 1]
+            // still reads Bool. A Word/Syntax result is a
+            // template whose expansion type is unknown
+            // until it regroups after the splice.
+            const templateResult = containsSyntaxType(signature.out)
+                || (signature.out instanceof Array
+                    && (signature.out[0] === "word"
+                        || (signature.out[0] === "array"
+                            && signature.out[1] instanceof Array
+                            && signature.out[1][0] === "word")));
+            functionElement.out = signature.asmMacro || !templateResult
+                ? signature.out : ["syntax", "any"];
+            functionElement.expectedArityOut = 1;
+            functionElement.deferredMacro = !signature.asmMacro;
+            ast.splice(startPos, spliceCount ?? childs.length + 1, functionElement);
+            functionElement.childs.forEach(token => {
+                if (token.ins === undefined) token.ins = vocabulary[token.type]?.ins(token);
+                if (token.out === undefined) token.out = vocabulary[token.type]?.out(token);
+            });
+            return {
+                macroExpansion: false,
+                result: functionElement
+            };
+        }
         if (wordDef?.type === "function" && wordDef.isMacro) {
+            // A Syntax value argument is not a capture:
+            // the call is an ordinary compile-time function
+            // call, executed by the simulator while the
+            // enclosing macro expands, when the handle is
+            // known. Expanding it here, while the enclosing
+            // definition is only being grouped, would read
+            // the parameter's fabricated default. A block
+            // argument is the capture form and expands.
+            const valueSignature = findSuitableSignature(
+                functionElement.childs, wordDef.signatures);
+            if (valueSignature !== undefined
+                && valueSignature.ins.some(containsSyntaxType)
+                && functionElement.childs.every((child, i) =>
+                    !containsSyntaxType(valueSignature.ins[i])
+                    || (child.type !== "block"
+                        && child.type !== "word_block"
+                        && child.type !== "syntax_block"))) {
+                functionElement.functionSignature = valueSignature;
+                functionElement.ins = valueSignature.ins;
+                functionElement.out = valueSignature.out;
+                functionElement.expectedArityOut = 1;
+                ast.splice(startPos, spliceCount ?? childs.length + 1, functionElement);
+                return { macroExpansion: false, result: functionElement };
+            }
 
-            const signature = changeMacroTokensBasedBySign(functionElement, wordDef);
+            const signature = changeMacroTokensBasedBySign(functionElement, wordDef, sequence);
 
             const tokensExpanded = signature.asmMacro
                 ? [expandAsmMacro(vocabulary, functionElement, signature)]
@@ -3314,7 +4051,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
     }
 
     ast.splice(startPos, spliceCount ?? childs.length + 1, functionElement);
-    if (functionElement.type !== "word_block") {
+    if (functionElement.type !== "word_block"
+        && functionElement.type !== "syntax_block") {
         functionElement.childs.forEach(token => {
             if (token.ins === undefined) token.ins = vocabulary[token.type]?.ins(token);
             if (token.ins === undefined) {
@@ -3426,14 +4164,16 @@ function typeCheckGroup(group: Token) {
 function typeCheckBlock(block: Token) {
 
     if (block.type !== "block" && block.type !== "ref_block" && block.type !== "prog"
-        && block.type !== "record" && block.type !== "word_block") {
+        && block.type !== "record" && block.type !== "word_block" && block.type !== "syntax_block") {
         logError(block.loc, `the token '${block.txt}' is not a BLOCK or REF_BLOCK or PROG!`);
         exit();
     }
 
     // let's search for something like ['x Number 'y Number] where Number accepts a value but does not have child
-    // this will become a function
-    const ins = getParametersRequestedByBlock(block);
+    // this will become a function. A syntax_block holds
+    // captured elements, not parameters.
+    const ins = block.type === "syntax_block"
+        ? [] : getParametersRequestedByBlock(block);
 
     block.ins = [];
     block.expectedArity = ins.length;
@@ -4063,6 +4803,9 @@ function areTypesCompatible(signatureType: ValueType, actualParameter: ValueType
     if (signatureType instanceof Array && signatureType[0] === "word") {
         if (signatureType[1] === "any" || areTypesEqual(signatureType[1], actualParameter)) return true;
     }
+    if (signatureType instanceof Array && signatureType[0] === "syntax") {
+        if (signatureType[1] === "any" || areTypesEqual(signatureType[1], actualParameter)) return true;
+    }
     return areTypesEqual(signatureType, actualParameter);
 }
 
@@ -4083,9 +4826,18 @@ export function typeCheck(token: Token, vocabulary: Vocabulary) {
     // call unknown (fact carried into a print expansion).
     if (token.simBody) return;
 
+    // A Syntax subtree spliced into a !syntax template was
+    // grouped and typechecked where it was captured; its
+    // block contexts are fresh copies whose binders only
+    // register when the expansion regroups, so recursing
+    // here would report its own binder references unknown.
+    // The regroup after the splice typechecks it there.
+    if (token.syntaxSplice) return;
+
     // if some of the childs has no childs we shuld typecheck them because
     // they could be a function with lower priority not grouped and checked yet
-    if (token.type !== "word_block"
+    if (token.type !== "word_block" && token.type !== "syntax_block"
+        && token.type !== "cast_syntax"
         && !(token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) {
         for (let i = 0; i < token.childs.length; i++) {
             typeCheck(token.childs[i], vocabulary);
@@ -4345,6 +5097,7 @@ function typeTextToValueType(text: string): ValueType | undefined {
     if (parts[0] === "array") return ["array", inner] as ValueType;
     if (parts[0] === "rom-array") return ["romarray", inner] as ValueType;
     if (parts[0] === "Word") return ["word", inner] as ValueType;
+    if (parts[0] === "Syntax") return ["syntax", inner] as ValueType;
     return undefined;
 }
 
@@ -4394,9 +5147,10 @@ function maybePreRegisterRecursiveDefinition(
     if (childs.some(child => child.type === "naked" || child.type === "asm"
         || child.type === "sim")) return;
     // A quoted block as the last body element is a macro
-    // template: macros are not pre-registered.
+    // template: macros are not pre-registered. A !syntax
+    // template returning Syntax is a macro too.
     const last = childs.at(-1);
-    if (last?.type === "word_block") return;
+    if (last?.type === "word_block" || last?.type === "cast_syntax") return;
     // Only a body that actually calls itself needs the
     // placeholder: pre-registering every definition would
     // make the parameter scan below guess at bodies that
@@ -4449,7 +5203,8 @@ function maybePreRegisterRecursiveDefinition(
         if (valueType instanceof Array
             && (valueType[0] === "array" || valueType[0] === "romarray")
             && toks[type.next]?.txt === "[") break;
-        // Word capture parameters make it a macro.
+        // Word/Syntax capture parameters make it a macro.
+        if (containsSyntaxType(valueType)) return;
         if (valueType instanceof Array
             && (valueType[0] === "word"
                 || (valueType[0] === "array" && valueType[1] instanceof Array
@@ -4659,8 +5414,9 @@ function setFunctionDefinition(token: Token) {
             && child.type !== "infix" && child.type !== "postfix"
             && child.type !== "prefix" && child.type !== "priority"
             && child.type !== "inline" && child.type !== "noinline");
-        const isWordCapture = (t: ValueType) => t instanceof Array
-            && (t[0] === "word" || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word"));
+        const isWordCapture = (t: ValueType) => containsSyntaxType(t)
+            || (t instanceof Array
+                && (t[0] === "word" || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word")));
         if (wordBlocks.length === 1 && otherTokens.length === 0
             && !ins.some(isWordCapture)) {
             const body = asmMacroBody(wordBlocks[0]);
@@ -4729,8 +5485,13 @@ function setFunctionDefinition(token: Token) {
             `'inline' does not apply to recursive function '${functionName}': a recursive call cannot be inlined into itself`);
         exit();
     }
+    if (naked && (ins.some(containsSyntaxType) || containsSyntaxType(outType))) {
+        logError(token.loc, `naked function '${functionName}' cannot take or return a Syntax value: Syntax exists only during macro expansion`);
+        exit();
+    }
     const isMacro = asmMacroOut !== undefined
-        || (!naked && (outType?.[0] === "word" || (outType?.[0] === "array" && outType?.[1][0] === "word")));
+        || (!naked && (outType?.[0] === "word" || outType?.[0] === "syntax"
+            || (outType?.[0] === "array" && outType?.[1][0] === "word")));
     if (inlineDirective !== undefined && isMacro) {
         logError(refBlock.childs.find(child => child.type === inlineDirective)!.loc,
             asmMacroOut !== undefined
@@ -4800,9 +5561,10 @@ function setFunctionDefinition(token: Token) {
         }
     }
     const wordParamIndex = !isMacro && !naked
-        ? ins.findIndex(t => t instanceof Array
-            && (t[0] === "word"
-                || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word")))
+        ? ins.findIndex(t => containsSyntaxType(t)
+            || (t instanceof Array
+                && (t[0] === "word"
+                    || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word"))))
         : -1;
     // The pre-registered placeholder becomes the real
     // signature in place, so the self calls that resolved
@@ -5039,8 +5801,13 @@ function setStructDefinition(token: Token) {
     }
 
     const elements = [];
+    const structName = name;
     for (const [name, varDef] of Object.entries(block.context.varsDefinition)) {
         if (isDefinitionAlias(block.context, name)) continue;
+        if (varDef.type !== "function" && containsSyntaxType(varDef.internalType)) {
+            logError(varDef.token.loc, `struct '${structName}' cannot have a Syntax field '${name}': Syntax exists only during macro expansion`);
+            exit();
+        }
         if (varDef.type !== "function") {
             elements.push({
                 name,
@@ -5213,7 +5980,8 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
     }
 
     if (token.type === "ref_block" || token.type === "block" ||
-        token.type === "record" || token.type === "word_block") {
+        token.type === "record" || token.type === "word_block"
+        || token.type === "syntax_block") {
         return { ins: 0, out: 1 };
     }
     if (token.type === "group") {
@@ -5380,9 +6148,13 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
     const isArrayWordAnyType = (t: ValueType) =>
         t instanceof Array && t[0] === "array" && t[1] instanceof Array
         && t[1][0] === "word" && t[1][1] === "any";
+    const isArraySyntaxAnyType = (t: ValueType) =>
+        t instanceof Array && t[0] === "array" && t[1] instanceof Array
+        && t[1][0] === "syntax" && t[1][1] === "any";
     const isCaptureType = (t: ValueType) =>
-        t instanceof Array && (t[0] === "word"
-            || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word"));
+        containsSyntaxType(t)
+        || (t instanceof Array && (t[0] === "word"
+            || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word")));
 
     for (let j = 0; j < sequence.length; j++) {
         let token = sequence[j];
@@ -5424,8 +6196,16 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                     `macro '${slot.macro}' parameter ${slot.ordinal + 1} is ambiguous for the unknown word '${token.txt}': its signatures disagree (${slot.types.map(t => humanReadableType(t)).join(" / ")}); quote it ('${token.txt}') to choose the word form`);
                 exit();
             }
-            if (!coerced && slot.types.every(isArrayWordAnyType)
+            if (!coerced && S.deferMacroExpansion === 0
+                && slot.types.every(isArrayWordAnyType)
                 && token.type === "block") {
+                // Not while deferring: a captured body or a
+                // !syntax template groups a macro call that
+                // expands after the splice, and converting
+                // its block arguments to word_block here
+                // would flatten as quoted brackets and
+                // regroup as a quoted block argument instead
+                // of the branch block (cond either corpo).
                 // Literal block at an array Word ordinal: a
                 // quoted block, body raw, regrouped only
                 // when the expansion is parsed as code.
@@ -5435,13 +6215,25 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 }
                 coerced = true;
             }
+            if (!coerced && slot.types.every(isArraySyntaxAnyType)
+                && (token.type === "block" || token.type === "word_block")) {
+                // Literal block at an array Syntax ordinal:
+                // the block stays code, grouped into
+                // elements in the caller context below,
+                // instead of flattening to raw words.
+                token.type = "syntax_block";
+                coerced = true;
+            }
         }
 
         if (!coerced && token.type === "word") {
             const wordDef = getWordDefinition(token.context, token.txt);
 
-            // preprocess macro with no params
-            if (wordDef?.type === "function" && wordDef.isMacro && wordDef.arity === 0) {
+            // preprocess macro with no params. Inside a
+            // Syntax capture body or a !syntax template the
+            // call stays a call, to expand after the splice.
+            if (S.deferMacroExpansion === 0
+                && wordDef?.type === "function" && wordDef.isMacro && wordDef.arity === 0) {
                 const signature = findSuitableSignature([], wordDef.signatures);
                 const tokensExpanded = signature?.asmMacro
                     ? flattenTokens([expandAsmMacro(vocabulary, token, signature)])
@@ -5482,6 +6274,35 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         let { ins, out } = getInsOutArity(sequence.slice(j));
         token = sequence[j];
 
+        if (token.type === "syntax_block") {
+            if (S.deferMacroExpansion > 0) {
+                // A Syntax capture nested inside a captured
+                // body or a template: its elements group
+                // when that inner macro expands after the
+                // splice, in the context where it then sits.
+                token.ins = [];
+                token.expectedArity = 0;
+                token.out = token.syntaxSingle
+                    ? ["syntax", "any"] : ["array", ["syntax", "any"]];
+                token.expectedArityOut = 1;
+            } else {
+                // Group the element sequence in the caller
+                // context: element-level macros expand for
+                // grouping and typing, as in a typed array
+                // Word capture, while the inside of a block
+                // element defers (below), so nested macros
+                // in a body remain calls for after the
+                // splice.
+                S.syntaxCaptureDepth++;
+                try {
+                    groupByExpectedArityOutZero(token.childs, vocabulary,
+                        definitions.concat(currentDefinitions), doTypeCheck);
+                } finally {
+                    S.syntaxCaptureDepth--;
+                }
+                typeCheckBlock(token);
+            }
+        }
         if (token.type === "ref_block" || token.type === "block" || token.type === "record") {
             // Direct recursion: a top-level definition
             // ('name :[ ... ]) is pre-registered before its
@@ -5490,7 +6311,23 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 maybePreRegisterRecursiveDefinition(sequence[j - 1], token, vocabulary);
             }
             const childs = token.childs;
-            groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            if (token.syntaxSplice) {
+                // Already grouped where it was captured;
+                // regrouping its statements here would
+                // re-register its binders in a fresh context
+                // copy and lose them. It regroups for real
+                // when the expansion flattens and splices.
+            } else if (S.syntaxCaptureDepth > 0 && token.type === "block"
+                && !token.syntaxExpansion) {
+                S.deferMacroExpansion++;
+                try {
+                    groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+                } finally {
+                    S.deferMacroExpansion--;
+                }
+            } else {
+                groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            }
             typeCheckBlock(token);
         }
         if (token.type === "array_block") {
@@ -6212,7 +7049,7 @@ function isEmptyBranch(token: Token): boolean {
 }
 
 function normalizeEitherForms(ast: Token): boolean {
-    if (ast.type === "word_block" || ast.type === "record") return false;
+    if (ast.type === "word_block" || ast.type === "syntax_block" || ast.type === "record") return false;
     let changed = false;
     for (const child of ast.childs) {
         if (normalizeEitherForms(child)) changed = true;
@@ -6275,7 +7112,7 @@ function normalizeEitherForms(ast: Token): boolean {
 function eliminateDeadBranches(ast: Token, inSimBody = false): boolean {
     // Quoted code is data, struct records are declarations:
     // neither is a statement sequence to rewrite.
-    if (ast.type === "word_block" || ast.type === "record") return false;
+    if (ast.type === "word_block" || ast.type === "syntax_block" || ast.type === "record") return false;
     let changed = false;
     for (let i = 0; i < ast.childs.length; i++) {
         const child = ast.childs[i];
@@ -6390,7 +7227,7 @@ type ConstScalarCandidate = {
 function collectConstScalars(ast: Token, candidates: Map<VarDefinitionSpec, ConstScalarCandidate>) {
     // Quoted code is data and record fields are not
     // variable definitions: no candidates inside either.
-    if (ast.type === "word_block" || ast.type === "record") return;
+    if (ast.type === "word_block" || ast.type === "syntax_block" || ast.type === "record") return;
     if (ast.type === "lit_word" && ast.childs.length === 1 && !ast.childs[0].grabFromStack) {
         const spec = getWordDefinition(ast.context, ast.txt);
         const initializer = unwrapGroup(ast.childs[0]);
@@ -6419,7 +7256,7 @@ function scanConstScalarUses(
     index: number,
     inAsm: boolean,
 ) {
-    if (token.type === "word_block") {
+    if (token.type === "word_block" || token.type === "syntax_block") {
         // Quoted tokens are data a macro can observe and
         // asm text can reference a variable by name: a
         // mention of the name anywhere inside blocks the
@@ -6549,7 +7386,7 @@ export function analyzeDeadInits(ast: Token): void {
     };
     const candidates = new Map<VarDefinitionSpec, Candidate>();
     const collect = (token: Token, inFunction: boolean) => {
-        if (token.type === "word_block" || token.type === "record"
+        if (token.type === "word_block" || token.type === "syntax_block" || token.type === "record"
             || token.simBody) return;
         const inside = inFunction || token.type === "ref_block";
         if (inside && token.type === "lit_word" && token.childs.length === 1
@@ -6574,7 +7411,7 @@ export function analyzeDeadInits(ast: Token): void {
     if (candidates.size === 0) return;
     const scan = (token: Token, parent: Token | undefined, inAsm: boolean) => {
         if (token.simBody) return;
-        if (token.type === "word_block") {
+        if (token.type === "word_block" || token.type === "syntax_block") {
             const mention = (node: Token) => {
                 for (const candidate of candidates.values()) {
                     if (node.txt === candidate.name
@@ -6674,7 +7511,8 @@ export function analyzeDeadInits(ast: Token): void {
 // idempotent on untouched nodes; quoted word_block data
 // is never rewritten.
 function refoldConstants(ast: Token): boolean {
-    if (ast.type === "word_block") return false;
+    if (ast.type === "word_block" || ast.type === "syntax_block"
+        || ast.type === "cast_syntax") return false;
     let changed = false;
     for (const child of ast.childs) {
         if (refoldConstants(child)) changed = true;
@@ -6729,7 +7567,7 @@ export function checkForUnusedCode(ast: Token) {
     // definition can go and the simulation stays right.
     const simReferencedDefs = new Set<VarDefinitionSpec>();
     const scanSimReferences = (token: Token) => {
-        if (token.type === "word_block") return;
+        if (token.type === "word_block" || token.type === "syntax_block") return;
         if (token.type === "word" || token.type === "set_word"
             || (token.type === "literal" && token.out?.[0] === "word")) {
             const def = getWordDefinition(token.context, token.txt);
@@ -6842,11 +7680,59 @@ export function checkForUnusedCode(ast: Token) {
             // references: captured tokens must not keep caller
             // definitions alive in a macro expansion program
             // (interpolated {var} names are counted above).
-            if (child.type !== "word_block") setWordRefInContexts(child, resetSpecs);
+            // A Syntax capture is the same kind of data,
+            // grouped: only {var} interpolations inside
+            // quoted blocks in its elements count, so a
+            // captured body reading {campi} keeps that
+            // definition alive for the expansion.
+            if (child.type === "cast_syntax") {
+                // A !syntax template is grouped during the
+                // expansion, so the names it writes are real
+                // references there: either in cond's template
+                // must keep the either definition alive in
+                // the expansion program, or grouping the
+                // template reports it unknown. Interpolated
+                // {var} names count as in a quoted block.
+                const scanTemplate = (node: Token) => {
+                    if (node.type === "word" || node.type === "lit_word"
+                        || node.type === "set_word") {
+                        const def = getWordDefinition(child.context, node.txt);
+                        if (def) def.reference.push(node);
+                    }
+                    for (const name of getVarNamesInText(node.txt)) {
+                        const def = getWordDefinition(child.context, name);
+                        if (def) def.reference.push(node);
+                    }
+                    for (const element of node.childs) scanTemplate(element);
+                };
+                scanTemplate(child);
+            } else if (child.type === "syntax_block") {
+                const scanInterpolations = (node: Token) => {
+                    if (node.type === "word_block") {
+                        for (const wordToken of node.childs) {
+                            const varNames = wordToken.txt.includes("{")
+                                ? getVarNamesInText(wordToken.txt) : [];
+                            for (const varName of varNames) {
+                                const varDef = getWordDefinition(
+                                    node.context, varName);
+                                if (varDef) varDef.reference.push(wordToken);
+                            }
+                        }
+                        return;
+                    }
+                    for (const element of node.childs) {
+                        scanInterpolations(element);
+                    }
+                };
+                scanInterpolations(child);
+            } else if (child.type !== "word_block") {
+                setWordRefInContexts(child, resetSpecs);
+            }
         }
     }
     const removeUnusedWord = (token: Token) => {
-        if (token.type === "record" || token.type === "word_block" || token.simBody
+        if (token.type === "record" || token.type === "word_block"
+            || token.type === "syntax_block" || token.simBody
             || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
         let ret = 0;
         // depth first
@@ -6896,7 +7782,8 @@ export function checkForUnusedCode(ast: Token) {
         return ret;
     }
     const removeUnusedDefinitions = (token: Token) => {
-        if (token.type === "record" || token.type === "word_block" || token.simBody
+        if (token.type === "record" || token.type === "word_block"
+            || token.type === "syntax_block" || token.simBody
             || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
         // Only a block-like token owns the context whose
         // definitions this pass may drop. A word token in a

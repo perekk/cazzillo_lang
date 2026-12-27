@@ -5477,6 +5477,7 @@ export const emittersM68k: Record<TokenType, M68kEmitter> = {
     "number": { emit: () => [] },
     "string": { emit: () => [] },
     "word_type": { emit: () => [] },
+    "syntax_type": { emit: () => [] },
     "byte": { emit: () => [] },
     "bool": { emit: () => [] },
     "long": { emit: () => [] },
@@ -5499,6 +5500,8 @@ export const emittersM68k: Record<TokenType, M68kEmitter> = {
     "open_lit_brackets": notYet(COMPILE_TIME_ONLY),
     "close_brackets": notYet(COMPILE_TIME_ONLY),
     "word_block": notYet(COMPILE_TIME_ONLY),
+    "syntax_block": notYet(COMPILE_TIME_ONLY),
+    "cast_syntax": notYet(COMPILE_TIME_ONLY),
     "gensym": notYet(COMPILE_TIME_ONLY),
     "any": notYet(COMPILE_TIME_ONLY),
 };

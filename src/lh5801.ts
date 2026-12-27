@@ -668,9 +668,10 @@ function compileNode(token: Token): Assembly {
             return compileBlock(token);
         case "open_brackets": case "close_brackets":
         case "open_ref_brackets": case "open_lit_brackets":
-        case "word_block": case "gensym": case "any":
+        case "word_block": case "syntax_block": case "cast_syntax":
+        case "gensym": case "any":
             return refuse(token, "a compile-time-only form");
-        case "number": case "string": case "word_type":
+        case "number": case "string": case "word_type": case "syntax_type":
         case "byte": case "bool": case "array_type":
         case "rom_array_type": case "infix": case "postfix":
         case "prefix": case "inline": case "noinline":

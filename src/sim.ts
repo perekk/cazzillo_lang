@@ -12,13 +12,13 @@ import {
     S, definitionKey, exit, foreachBinderDef, getLastTokenBlock, getLongFromLiteral, getNumberFromLiteral,
     MacroCompileError,
     getVarNamesInText, getWordDefinition, getWordOffsetAndLevel, humanReadableToken,
-    humanReadableType, isABlock, isArrayLikeType, logError, maskForType, numericOperandTypes,
-    isParameter, printIsComposite, sizeOfContextWithMetadata, sizeOfValueType, tokenToString, typeToStrType,
-    verboseLogging, widthForType, wrapForType, wrapLong, isPair64Type, isSignedType, signedValue, 
+    humanReadableType, isABlock, isArrayLikeType, isArraySyntaxType, isSyntaxType, logError, maskForType, numericOperandTypes,
+    isParameter, printIsComposite, sizeOfContextWithMetadata, sizeOfValueType, syntaxHeadText, syntaxTypeText, tokenToString, typeToStrType,
+    verboseLogging, widthForType, wrapForType, wrapLong, isPair64Type, isSignedType, signedValue,
 } from "./ast.ts";
 import { formatReal, packedToBytes, realFromBytes } from "./real.ts";
 import type {
-    Context, ForeachInfo, Location, MacroExpansionWord, SimEnvironment, Token, TokenType,
+    Context, ForeachInfo, Location, MacroExpansionResult, SimEnvironment, Token, TokenType,
     ValueType, VarDefinitionValue, Vocabulary, WordMetadata, WordSegment,
 } from "./ast.ts";
 
@@ -106,6 +106,7 @@ export function foreachFieldTypeName(type: ValueType): string {
         if (type[0] === "array") return "array " + foreachFieldTypeName(type[1]);
         if (type[0] === "romarray") return "rom-array " + foreachFieldTypeName(type[1]);
         if (type[0] === "word") return type[1] === "any" ? "Word" : "Word " + foreachFieldTypeName(type[1]);
+        if (type[0] === "syntax") return type[1] === "any" ? "Syntax any" : "Syntax " + foreachFieldTypeName(type[1]);
         if (type[0] === "addr") return "addr " + foreachFieldTypeName(type[1]);
     }
     const names: Record<string, string> = {
@@ -383,6 +384,91 @@ export function unknownGuardRuntime(simEnv: SimEnvironment, what: string) {
         guard.macroCallLoc);
 }
 
+// Syntax values in the simulator: the macro holds one
+// opaque numeric handle, the immutable AST snapshot lives
+// in simEnv.syntaxValues. Registering the same snapshot
+// twice yields two handles; splicing clones the tree, so
+// the copies expand independently.
+export function registerSyntaxValue(simEnv: SimEnvironment, token: Token): number {
+    const handle = ++simEnv.nextSyntaxHandle;
+    simEnv.syntaxValues.set(handle, token);
+    return handle;
+}
+
+export function syntaxValueToken(simEnv: SimEnvironment, handle: number, at: Token): Token {
+    const token = simEnv.syntaxValues.get(handle);
+    if (token === undefined) {
+        throw new MacroCompileError(
+            `this Syntax value does not come from a capture or a !syntax template`,
+            at.loc);
+    }
+    return token;
+}
+
+// Push an array Syntax pair (length, address) whose
+// elements are handles to the given snapshots, one
+// 8-byte slot each like every simulator scalar element.
+export function pushSyntaxArray(simEnv: SimEnvironment, elements: Token[]) {
+    const address = simEnv.heapTop;
+    simEnv.heapTop += elements.length * 8;
+    elements.forEach((element, i) => {
+        storeNumberOnHeap(simEnv, registerSyntaxValue(simEnv, element), address + i * 8);
+    });
+    simEnv.dataStack.push(elements.length);
+    simEnv.dataStack.push(address);
+}
+
+// Read one variable's raw simulator slots for the parser's
+// !syntax template builder: pair types as [length,
+// address], scalars (Syntax handle included) as [value],
+// 2Long/S2Long as [hi, lo]. Unknown guard applies, as for
+// a template interpolation.
+export function simReadVariable(simEnv: SimEnvironment, token: Token, context: Context, varName: string): { type: ValueType, values: number[] } | undefined {
+    const varDef = getWordDefinition(context, varName);
+    if (varDef === undefined || varDef.type !== "value") return undefined;
+    unknownGuardRead(simEnv, token, varName);
+    const type = varDef.internalType;
+    const pair = type === "string"
+        || (type instanceof Array && (type[0] === "word" || isArrayLikeType(type)));
+    if (varDef.global) {
+        const addr = simEnv.vars[globalVarKey(varName)];
+        if (addr === undefined) {
+            logError(token.loc, `'${token.txt}' vars is undefined`);
+            exit();
+        }
+        if (pair) {
+            return {
+                type,
+                values: [readNumberFromHeap(simEnv, addr + 8), readNumberFromHeap(simEnv, addr)],
+            };
+        }
+        if (isPair64Type(type)) {
+            return {
+                type,
+                values: [readNumberFromHeap(simEnv, addr + 8), readNumberFromHeap(simEnv, addr)],
+            };
+        }
+        return { type, values: [readNumberFromHeap(simEnv, addr)] };
+    }
+    const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
+    const index = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
+    if (pair || isPair64Type(type)) {
+        const top = simEnv.ctxStack.at(index);
+        const second = simEnv.ctxStack.at(index - 1);
+        if (top === undefined || second === undefined) {
+            logError(token.loc, `'${token.txt}' value in the context stack at position ${index} is undefined`);
+            exit();
+        }
+        return { type, values: [second, top] };
+    }
+    const value = simEnv.ctxStack.at(index);
+    if (value === undefined) {
+        logError(token.loc, `'${token.txt}' value in the context stack at position ${index} is undefined`);
+        exit();
+    }
+    return { type, values: [value] };
+}
+
 // --show-macro-expansion hook: an assignment to a local of
 // the traced macro body, decoded from the data stack before
 // the store pops it. Only the macro body's own locals
@@ -406,7 +492,18 @@ export function traceMacroAssignment(simEnv: SimEnvironment, token: Token, varNa
     const second = stack.at(-2) ?? 0;
     let value: string;
     const out = varDef.out;
-    if (out instanceof Array && out[0] === "array" && out[1] instanceof Array && out[1][0] === "word") {
+    if (isSyntaxType(out)) {
+        const node = simEnv.syntaxValues.get(top);
+        value = node === undefined ? "<Syntax>" : tokenToString(node);
+    } else if (isArraySyntaxType(out)) {
+        const elements: string[] = [];
+        for (let i = 0; i < second; i++) {
+            const handle = readNumberFromHeap(simEnv, top + i * 8);
+            const node = simEnv.syntaxValues.get(handle);
+            elements.push(node === undefined ? "<Syntax>" : tokenToString(node));
+        }
+        value = elements.join(" ");
+    } else if (out instanceof Array && out[0] === "array" && out[1] instanceof Array && out[1][0] === "word") {
         const words: string[] = [];
         for (let i = 0; i < second; i++) {
             const tokenAdd = readNumberFromHeap(simEnv, top + i * 16);
@@ -856,6 +953,11 @@ function simGetInterpolationValue(simEnv: SimEnvironment, token: Token, context:
     if (varDef === undefined) return undefined;
     if (varDef.type === "value") unknownGuardRead(simEnv, token, varName);
     const varType = varDef.internalType;
+    if (isSyntaxType(varType) || isArraySyntaxType(varType)) {
+        throw new MacroCompileError(
+            `{${varName}} holds a Syntax value: splice it in a !syntax template, not in a quoted word template`,
+            token.loc);
+    }
     const synthetic = syntheticWordMetadata(simEnv, token);
     const plain = (text: string) => {
         const segments = [{ start: 0, end: text.length, metadata: synthetic }];
@@ -984,6 +1086,18 @@ export function spliceArrayWordElements(simEnv: SimEnvironment, token: Token, co
     const varNames = getVarNamesInText(token.txt);
     if (varNames.length !== 1 || token.txt !== "{" + varNames[0] + "}") return undefined;
     const varName = varNames[0];
+    // Nested splice, as in simGetInterpolationValue: a
+    // {name} captured by the expansion now running was
+    // written in the enclosing macro and stays literal
+    // here, resolving when that macro materialises it.
+    // A grouped Syntax body flattened into an array Word
+    // capture can surface the splice as a direct element
+    // of the capture word_block, where this exact-splice
+    // path would otherwise evaluate it against the
+    // transported initializer (campi in aggiusta).
+    if (simEnv.compileTimeMacro
+        && token.metadata?.origin === "source"
+        && token.metadata.expansionId === simEnv.expansionId) return undefined;
     const varDef = getWordDefinition(context, varName);
     if (varDef === undefined) return undefined;
     const varType = varDef.internalType;
@@ -1100,7 +1214,8 @@ export function materializeTemplateToken(simEnv: SimEnvironment, token: Token, c
             ...inner.segments.map(seg => ({ start: seg.start + prefix.length, end: seg.end + prefix.length, metadata: seg.metadata })),
             { start: prefix.length + inner.text.length, end: prefix.length + inner.text.length + 1, metadata: born },
         ];
-        return { text: prefix + inner.text + "]", metadata: { ...born, segments } };
+        const text = prefix + inner.text + "]";
+        return { text, metadata: { ...born, segments } };
     }
     if (token.childs.length > 0) {
         const childParts = token.childs.map(child => materializeTemplateToken(simEnv, child, context));
@@ -1710,11 +1825,13 @@ function localizeToken(token: Token) {
 
 }
 
-// Returns the macro expansion as word+metadata when
-// returnOutput is set (metadata design step 2: the simulator
-// no longer returns a string to re-tokenise); an empty list
-// when running the program as target.
-export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location, unknownGuard?: SimEnvironment["unknownGuard"], macroTrace?: SimEnvironment["macroTrace"]): MacroExpansionWord[] {
+// Returns the macro expansion when returnOutput is set:
+// word+metadata for a quoted template macro (metadata
+// design step 2: the simulator no longer returns a string
+// to re-tokenise), one Syntax tree for a macro returning
+// Syntax; an empty word list when running the program as
+// target.
+export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, simEnvironment?: SimEnvironment, forceExecute = false, debug = false, compileTimeMacro = false, expansionId = 0, macroCallLoc?: Location, unknownGuard?: SimEnvironment["unknownGuard"], macroTrace?: SimEnvironment["macroTrace"], syntaxTemplate?: SimEnvironment["syntaxTemplate"]): MacroExpansionResult {
 
     const simEnv: SimEnvironment = simEnvironment ?? {
         addresses: [],
@@ -1730,6 +1847,9 @@ export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, s
         compileTimeMacro,
         wordMetadata: new Map(),
         fieldStructTypes: new Map(),
+        syntaxValues: new Map(),
+        nextSyntaxHandle: 0,
+        syntaxTemplate,
         expansionId,
         macroCallLoc,
         unknownGuard,
@@ -1872,13 +1992,23 @@ export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, s
             logError({ col: 1, row: 1, filename: "" }, `the call does not return a lit block, btw cannot locate the call either`);
             exit();
         }
-        if (simEnv.dataStack.length !== 2) {
-            logError(callElement.loc, `the call '${callElement.txt}' did not return a lit block`);
-            exit();
-        }
         const outType = callElement.out;
         if (outType === undefined) {
             logError(callElement.loc, `the return type of '${callElement.txt}' is undefined`);
+            exit();
+        }
+        if (isSyntaxType(outType)) {
+            if (simEnv.dataStack.length !== 1) {
+                logError(callElement.loc, `the call '${callElement.txt}' did not return a Syntax value`);
+                exit();
+            }
+            return {
+                kind: "syntax",
+                token: syntaxValueToken(simEnv, stackPop(simEnv), callElement),
+            };
+        }
+        if (simEnv.dataStack.length !== 2) {
+            logError(callElement.loc, `the call '${callElement.txt}' did not return a lit block`);
             exit();
         }
 
@@ -1891,7 +2021,7 @@ export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, s
             expansionId,
             scope: callElement.context,
         };
-        const ret: MacroExpansionWord[] = [];
+        const ret: { text: string, metadata: WordMetadata }[] = [];
         if (outType?.[0] === "word") {
             ret.push({
                 text: readStringFromHeap(simEnv, blockAdd, blockLen),
@@ -1907,7 +2037,7 @@ export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, s
                 });
             }
         }
-        return ret;
+        return { kind: "words", words: ret };
     }
-    return [];
+    return { kind: "words", words: [] };
 }

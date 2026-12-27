@@ -184,153 +184,61 @@ struct Stack [
 ; mixed comparisons, ranges, no value union and no label
 ; token limit. It expands to a chain of either built in
 ; one expansion, last arm innermost, so it works in value
-; position too: a macro whose body is a cond
-; returning quoted templates from its arms, or a
-; function returning the arm value, needs the final true
-; else (without it the empty else is void and the arm
-; types must agree with it). In statement position a cond
-; with no matching arm and no true else does nothing.
-; Later conditions are not evaluated once an arm wins,
-; and the arm body stays the last token of its either
-; branch, so a tail self call in an arm is in tail
-; position (tail recursion guarantee). Each condition is
-; written either unbracketed, as the token run before
-; the body block, or bracketed whole, [x = 1] [ ... ],
-; mixed arm by arm; bracketed whole stays one block
-; token in the either condition, either [[x = 1]] ...,
-; so it is never opened and its names keep the caller
-; context. Residual limit of the token list this macro
-; receives: a bracketed subexpression, [a > 1] and
-; [b < 2] [ ... ], cannot be told apart from a body,
-; so it is a clear error at the call site, as are a
-; body without a condition and a condition without a
-; body. Passing macros a Syntax structure instead of a
-; token list will remove that limit. A splice inside
-; an arm body resolves in the enclosing macro context,
-; as with case.
-'cond :['arms array Word any
-  ; Scan the arms backwards, building the either chain
-  ; from the last arm inwards, in this one expansion:
-  ; every condition and body token is captured once and
-  ; spliced once, so names in them keep resolving in the
-  ; caller context (a recursive cond call on the
-  ; remaining arms would lose it, and storing the pairs
-  ; in an array Word would flatten their blocks). Going
-  ; backwards a block is an arm body, the tokens before
-  ; it up to the previous body are its condition; a
-  ; block right before a body, with no condition tokens
-  ; collected yet, is that arm's bracketed condition.
-  ; A final true arm, [true] included, is the else: its
-  ; body alone is the innermost expansion, no either
-  ; around it, so its type is the cond type instead of
-  ; clashing with the empty else.
-  ; First a forward pass validates the arm shapes, so
-  ; the backward scan can trust them and malformed arms
-  ; are clear errors on the caller's token instead of
-  ; internal errors in here.
-  'v 0
-  while v < arms # [
-    'tok arms at v
-    's tok !str
-    either [asc 's'] = 91 [
-      ; Block at an arm start: bracketed condition when
-      ; a body block follows, a bracketed subexpression
-      ; when an operator follows, else a body with no
-      ; condition.
-      'seguente-blocco false
-      'seguente-operatore false
-      if v + 1 < arms # [
-        's2 [arms at [v + 1]] !str
-        if [asc 's2'] = 91 [ seguente-blocco: true ]
-        if s2 = "and" or s2 = "or" [ seguente-operatore: true ]
-      ]
-      either seguente-blocco [
-        v: v + 2
-      ] [
-        either seguente-operatore [
-          error tok "cond: bracket the whole condition or none of it; write cond [ a > 1 and b < 2 [...] ] or cond [ [a > 1 and b < 2] [...] ]"
-        ] [
-          error tok "cond: arm body without a condition; write cond [ x = 1 [...] true [...] ] or cond [ [x = 1] [...] true [...] ]"
-        ]
-      ]
+; position too: a macro whose body is a cond returning
+; quoted templates from its arms, or a function returning
+; the arm value, needs the final true else (without it
+; the empty else is void and the arm types must agree
+; with it). In statement position a cond with no matching
+; arm and no true else does nothing. Later conditions are
+; not evaluated once an arm wins, and the arm body stays
+; the last token of its either branch, so a tail self
+; call in an arm is in tail position (tail recursion
+; guarantee).
+; The arms arrive as Syntax: the parser has already
+; grouped each condition and body into one element, in
+; the caller context, so a condition is written as it
+; reads -- x = 1, [x = 1] and [a > 1] and [b < 2] are
+; the same Bool element -- and this macro only pairs the
+; elements and splices them into either templates. Names
+; in conditions and bodies keep resolving where they were
+; written, and a splice inside an arm body resolves in
+; the enclosing macro context, as with case.
+'cond :['arms array Syntax any
+  if arms # % 2 = 1 [
+    'ultimo arms at [arms # - 1]
+    either ultimo -> parola !str = "[" [
+      error ultimo "cond: arm body without a condition; write cond [ x = 1 [...] true [...] ]"
     ] [
-      ; Token run: the unbracketed condition, up to its
-      ; body block. A block right after and/or is a
-      ; bracketed subexpression, not the body.
-      'inizio tok
-      'ultimo tok
-      'fine false
-      while [v < arms # and fine !] [
-        'ct arms at v
-        'cs ct !str
-        either [asc 'cs'] = 91 [
-          fine: true
-        ] [
-          ultimo: ct
-          v: v + 1
-        ]
-      ]
-      either v < arms # [
-        'us ultimo !str
-        either us = "and" or us = "or" [
-          error arms at v "cond: bracket the whole condition or none of it; write cond [ a > 1 and b < 2 [...] ] or cond [ [a > 1 and b < 2] [...] ]"
-        ] [
-          v: v + 1
-        ]
-      ] [
-        error inizio "cond: condition without a body; write cond [ x = 1 [...] true [...] ] or cond [ [x = 1] [...] true [...] ]"
-      ]
+      error ultimo "cond: condition without a body; write cond [ x = 1 [...] true [...] ]"
     ]
   ]
-  'result '[ [ ] ]
-  'condizione '[ ]
-  'corpo '[ ]
-  'fatto false
-  'primo true
-  'chiudi :[
-    'ultimo-true false
-    if primo and [condizione # = 1] [
-      'cs condizione at 0
-      if cs !str = "true" or cs !str = "[true]" [ ultimo-true: true ]
-    ]
-    if ultimo-true [
-      result: '[ {corpo} ]
-    ]
-    if [ultimo-true] ! [
-      result: '[ either [{condizione}] {corpo} [{result}] ]
-    ]
-    primo: false
-    condizione: '[ ]
-  ]
+  'result '[ [ ] ] !syntax
   'i arms #
   while i > 0 [
-    i: i - 1
-    'tok arms at i
-    's tok !str
-    if [asc 's'] = 91 [
-      either fatto [
-        either condizione # = 0 [
-          ; Block right before the body, no condition
-          ; tokens yet: the bracketed condition, kept
-          ; whole as one block token.
-          condizione: '[ {tok} ]
-        ] [
-          ; Previous arm body reached: the pair collected
-          ; so far is complete, wrap it around the chain.
-          chiudi
-          corpo: '[ {tok} ]
+    i: i - 2
+    'condizione arms at i
+    'corpo arms at [i + 1]
+    if [corpo -> parola !str = "["] ! [
+      error corpo "cond: arm body must be a block; write cond [ x = 1 [...] true [...] ]"
+    ]
+    'tipo-condizione condizione -> tipo
+    if [tipo-condizione = "Bool"] ! and [tipo-condizione = "any"] ! and [tipo-condizione = "Syntax any"] ! [
+      error condizione "cond: condition must be Bool; write cond [ x = 1 [...] true [...] ]"
+    ]
+    'ultimo-true false
+    if i = arms # - 2 [
+      if condizione -> parola !str = "true" [ ultimo-true: true ]
+      if condizione -> parola !str = "[" and condizione -> figli # = 1 [
+        if [condizione -> figli at 0] -> parola !str = "true" [
+          ultimo-true: true
         ]
-      ] [
-        corpo: '[ {tok} ]
-        fatto: true
       ]
     ]
-    if [[asc 's'] = 91] ! [
-      condizione: '[ {tok} {condizione} ]
+    either ultimo-true [
+      result: '[ {corpo} ] !syntax
+    ] [
+      result: '[ either [{condizione}] {corpo} [{result}] ] !syntax
     ]
-  ]
-  if fatto [
-    chiudi
   ]
   result
 ]
