@@ -185,10 +185,29 @@ struct Stack [
 ; being written 'else' explicitly. Any other marker in
 ; label position is an error on that node, so a typo
 ; like els is caught here, not spliced or compared.
+; An array value has no equality to compare labels
+; with, and its tipo says so ("array Number"): reject
+; it on the value, before any label is blamed. A named
+; type is not rejected here: a derived library type
+; (Decimal, Real) and a struct both read as their name,
+; and only the library type brings an = overload, so
+; the label check and the expansion sort those out
+; without this file naming any library type.
+'tipo-array? :['t String
+  'ok t # > 6
+  'i 0
+  while [ok] and [i < 6] [
+    'ca peek [t !addr + i]
+    'cb peek ["array " !addr + i]
+    either ca = cb [] [ok: false]
+    inc i
+  ]
+  ok
+]
 'case :['v Syntax any 'arms array Syntax any
   'tipo-v v -> tipo
   'intero-v tipo-v = "Byte" or tipo-v = "SByte" or tipo-v = "Number" or tipo-v = "SNumber" or tipo-v = "Long" or tipo-v = "SLong" or tipo-v = "2Long" or tipo-v = "S2Long"
-  if tipo-v = "void" or tipo-v = "Word" [
+  if tipo-v = "void" or tipo-v = "Word" or [tipo-array? tipo-v] [
     error v "case: value type is not comparable; write case x [ 1 [...] else [...] ]"
   ]
   if arms # % 2 = 1 [

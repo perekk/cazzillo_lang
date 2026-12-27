@@ -144,10 +144,17 @@ const cases: Case[] = [
         source: `${HEAD}'arr array 3 Number\ncase arr [ 1 [print 10] else [print 20] ]`,
         error: VALUE, row: 7, col: 6,
     },
+    // A struct value reads as its name in tipo, exactly
+    // like a derived library type (Decimal, Real) whose
+    // = overload makes it comparable: case cannot reject
+    // it on the value without naming library types, so a
+    // Number label against it is the label mismatch it
+    // is, reported on the label. (A struct label against
+    // it fails later, on the missing = overload.)
     {
         name: "struct value",
         source: `${HEAD}struct Point [ 'px Number 'py Number ]\n'p new Point [ 'px 1 'py 2 ]\ncase p [ 1 [print 10] else [print 20] ]`,
-        error: VALUE, row: 8, col: 6,
+        error: TYPE, row: 8, col: 10,
     },
     {
         name: "void value",
