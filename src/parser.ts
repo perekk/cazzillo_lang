@@ -1925,6 +1925,14 @@ function traceInline(prefix: string, rendered: string): string | undefined {
 function findSyntaxMarker(token: Token): Token | undefined {
     if (token.syntaxMarker) return token;
     for (const child of token.childs) {
+        // A marker that is a parameter of a deferred
+        // macro call inside the captured code belongs
+        // to that macro's grammar (`cond ? [a] : [b]`
+        // nested in a branch): it is interpreted when
+        // the inner call expands after this splice, and
+        // that expansion's own splice guard catches it
+        // if the inner macro fails to interpret it.
+        if (token.deferredMacro && child.syntaxMarker) continue;
         const found = findSyntaxMarker(child);
         if (found !== undefined) return found;
     }
@@ -4295,7 +4303,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                 if (ret.macroExpansion) return ret;
             }
             if (arityNeeded !== childs.length) {
-                logError(functionElement.loc, `the operator ${functionElement.txt} expects ${arity} parameters, but got ${currentNumOfChilds}!`);
+                logError(functionElement.loc, `the operator ${functionElement.txt} expects ${arity} parameters, but got ${currentNumOfChilds + childs.length}!`);
                 exit();
             }
         }
@@ -6429,6 +6437,18 @@ function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTypeCheck
     // groupFunctionToken. Inside a deferred capture the
     // ordinary priority grouping already defers, and a
     // Syntax value argument groups as a plain call.
+    // An infix or postfix Syntax macro is the mirror
+    // image: its left operand is the expression the
+    // tighter operators form (`eta >= 18 ? [...]` at
+    // priority 40 captures the ">=" node, and `a and b`
+    // at 60 binds into it too), so it must not group
+    // before them and claim the nearest token. It
+    // groups in the priority loop at its own priority,
+    // and the tighter operators before it defer their
+    // expansion, so the captured node is the call as
+    // written, parola ">=", not its __gteq expansion.
+    let syntaxInfixTarget: Token | undefined;
+    let syntaxInfixPriority = -1;
     if (S.deferMacroExpansion === 0) {
         for (let j = 0; j < ast.length; j++) {
             const token = ast[j];
@@ -6440,6 +6460,13 @@ function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTypeCheck
                 sig => sig.ins.length === def.arity);
             if (sigs.length === 0 || !sigs.every(sig =>
                 sig.ins.some(containsSyntaxType))) continue;
+            if (def.position !== "prefix") {
+                if (def.priority > syntaxInfixPriority) {
+                    syntaxInfixTarget = token;
+                    syntaxInfixPriority = def.priority;
+                }
+                continue;
+            }
             const ret = groupFunctionToken(ast, j, vocabulary, sequence);
             if (ret.macroExpansion) {
                 // Same contract as a macro expansion in the
@@ -6479,7 +6506,21 @@ function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTypeCheck
                 exit();
             }
 
-            const group = groupFunctionToken(ast, j, vocabulary, sequence);
+            // Tighter operators left of an infix Syntax
+            // macro form its captured operand: group them
+            // deferred, as inside a Syntax capture, so
+            // the snapshot is the source call.
+            const deferLeft = syntaxInfixTarget !== undefined
+                && token !== syntaxInfixTarget
+                && priority > syntaxInfixPriority
+                && j < ast.indexOf(syntaxInfixTarget);
+            if (deferLeft) S.deferMacroExpansion++;
+            let group: ReturnGroupFunctionToken;
+            try {
+                group = groupFunctionToken(ast, j, vocabulary, sequence);
+            } finally {
+                if (deferLeft) S.deferMacroExpansion--;
+            }
             if (group.macroExpansion) {
                 return {
                     macroExpansion: true,
@@ -6818,7 +6859,37 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         const slot: MacroSlot = fillsSlot ? slots.at(-1) : lastFilledSlot;
         let coerced = false;
         if (fillsSlot && slot !== undefined) {
-            if (slot.types.every(isWordAnyType)) {
+            // The same contextual marker, in parameter
+            // position: a Syntax any parameter of a macro
+            // is a place where the receiving macro reads
+            // its own grammar, so an undefined word there,
+            // followed by a block as else is followed by
+            // its body, arrives as the lit-word node, and
+            // so does a bare ':' -- a set-word with no
+            // name, which is how the tokenizer reads the
+            // separator of `cond ? [vero] : [falso]`. The
+            // macro validates the marker and errors on it
+            // when it is not the one its grammar expects.
+            // Only Syntax any admits it: a typed capture
+            // (Syntax Bool) keeps the unknown-word error,
+            // and a defined word stays an expression.
+            const isSyntaxAnyType = (t: ValueType) =>
+                t instanceof Array && t[0] === "syntax" && t[1] === "any";
+            if (slot.types.length > 0
+                && slot.types.every(isSyntaxAnyType)
+                && isBlockElement(sequence[j + 1])) {
+                if (token.type === "word"
+                    && !token.txt.startsWith("__")
+                    && getWordDefinition(token.context, token.txt) === undefined) {
+                    convertMarker(token);
+                    coerced = true;
+                } else if (token.type === "set_word" && token.txt === "") {
+                    token.txt = ":";
+                    convertMarker(token);
+                    coerced = true;
+                }
+            }
+            if (!coerced && slot.types.every(isWordAnyType)) {
                 if (token.type === "word") {
                     // Plain word at a Word ordinal: a name,
                     // identical to the quoted form.
