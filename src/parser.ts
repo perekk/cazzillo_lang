@@ -956,7 +956,6 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
     if (type === "slong") return `'${varName} 0 !sl`;
     if (type === "2long") return `'${varName} 0 !2l`;
     if (type === "s2long") return `'${varName} 0 !s2l`;
-    if (type === "real") return `'${varName} "0" !r`;
     if (type === "number") return `'${varName} 0`;
     if (type === "void" || type === "never" || type === "addr" || type === "record") {
         console.log(`Cannot get a default value for type '${humanReadableType(type)}'`);
@@ -2834,12 +2833,13 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // summary: the user filtered it out on purpose.
     // The signature stored on the call at grouping time
     // can be stale for capture macros: either's condition
-    // capture groups x < "2" !r before the captures know
-    // they hold Real, and stores the first compatible <
-    // (Byte, Byte), while the expansion itself runs the
-    // Real overload. By expansion time each captured
-    // child carries its refined capture type in out
-    // (array Word Real), so the expansion's signature is
+    // capture groups a comparison on a derived type
+    // before the captures know they hold that type, and
+    // stores the first compatible < (Byte, Byte), while
+    // the expansion itself runs the derived overload.
+    // By expansion time each captured child carries its
+    // refined capture type in out, so the expansion's
+    // signature is
     // the one matching those types exactly; only when no
     // signature matches exactly does the ordinary choice
     // stand.
@@ -4235,12 +4235,11 @@ function expandAsmMacro(vocabulary: Vocabulary, macroCall: Token, signature: Fun
 // no as-string type inside keep the descriptor path, so
 // existing code and golden output are untouched.
 function hasAsString(context: Context | undefined, type: ValueType): boolean {
-    // Real is core but prints through as-string like a
-    // user type (lib/real.cazz), never through the
-    // integer print descriptors.
-    if (type !== "real"
-        && (!(type instanceof Array)
-            || (type[0] !== "usertype" && type[0] !== "derived"))) return false;
+    // Only user and derived types print through
+    // as-string, never through the integer print
+    // descriptors.
+    if (!(type instanceof Array)
+        || (type[0] !== "usertype" && type[0] !== "derived")) return false;
     const asDef = getWordDefinition(context, "as-string");
     return asDef?.type === "function" && asDef.signatures.some(sig =>
         sig.ins.length === 1 && areTypesEqual(sig.ins[0], type));
@@ -4360,7 +4359,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                     types[1] = pdef.signatures[0].out;
                 }
             }
-            const matches = types.some(t => t instanceof Array || t === "real") && def.signatures.some(sig =>
+            const matches = types.some(t => t instanceof Array) && def.signatures.some(sig =>
                 sig.ins.length === types.length
                 && sig.ins.every((t, i) => areTypesEqual(t, types[i])
                     || (t instanceof Array && t[0] === "array" && t[1] instanceof Array
@@ -4821,9 +4820,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         && functionElement.childs.length === 1) {
         const childType = getReturnTypeOfAWord(functionElement.childs[0]);
         const asDef = getWordDefinition(functionElement.context, "as-string");
-        if ((childType === "real"
-            || (childType instanceof Array
-                && (childType[0] === "usertype" || childType[0] === "derived")))
+        if ((childType instanceof Array
+                && (childType[0] === "usertype" || childType[0] === "derived"))
             && asDef?.type === "function"
             && asDef.signatures.some(sig => sig.ins.length === 1
                 && areTypesEqual(sig.ins[0], childType))) {
@@ -6305,7 +6303,7 @@ function setFunctionDefinition(token: Token) {
     // redefined. A user overload must mention at least
     // one non-core type (a struct such as Decimal).
     if (["+", "-", "*", "/", "%", "inc", "dec"].includes(functionName)
-        && ins.every(t => typeof t === "string" && t !== "real")) {
+        && ins.every(t => typeof t === "string")) {
         logError(token.loc, `'${functionName}' with core types only would redefine the core signature; an overload must mention a user type`);
         exit();
     }

@@ -13,7 +13,7 @@
 
 import {
     S, CazzilloCompileError, containsSyntaxType, dumpAst, exit,
-    checkRealSubset, getWordDefinition, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isX86Target,
+    getWordDefinition, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isX86Target,
     numberWidthForTarget,
     logError, MacroCompileError, nakedDefinitionOf, parseMacroTraceFilter, resetCompilerState,
     splitMacroTraceEntries,
@@ -591,7 +591,7 @@ function usage() {
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
     console.log("        [--show-macro-expansion=NAME] show step by step the rewrites of macro NAME (repeatable, comma list allowed): call site, arguments, body execution (author locals only), returned template, hygiene renaming, final expansion; unnamed nested expansions summarized indented, named ones traced in full");
     console.log("        [--show-macro-expansion=NAME:full] as above, plus the grouped body and the internal __ temporaries");
-    console.log("        [--show-macro-expansion='NAME[T1,T2]'] only the overload of NAME with those parameter types (short captured type, e.g. '<[Real,Real]', or long form 'array Word Real'); suppressed expansions counted in a closing summary");
+    console.log("        [--show-macro-expansion='NAME[T1,T2]'] only the overload of NAME with those parameter types (short captured type, e.g. '<[Long,Long]', or long form 'array Word Long'); suppressed expansions counted in a closing summary");
     console.log("        [--show-macro-expansion='@file:row:col'] only the macro call at that site (NAME@file:row:col also accepted, file may be a path suffix); signature, position and :full combine");
     console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
     console.log("        [--verbose] full compiler tracing (the default)");
@@ -772,7 +772,6 @@ async function main() {
     const source = readFile(filename);
     const program = tokenizeProgram(source, filename, S.vocabulary, Deno.args[0]);
     const astProgram = parse(S.vocabulary, program, filename);
-    checkRealSubset(astProgram, target);
     if (target === "vcs") checkVcsSubset(astProgram, filename);
     optimizeSecondPass(astProgram);
     checkForUnusedCode(astProgram);
@@ -1145,8 +1144,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         const program = tokenizeProgram(source, filename, S.vocabulary, target);
         reportProgress({ phase: "parsing", tokens: program.length, macrosExpanded: 0 });
         const astProgram = parse(S.vocabulary, program, filename);
-        checkRealSubset(astProgram, target);
-    if (target === "vcs") checkVcsSubset(astProgram, filename);
+        if (target === "vcs") checkVcsSubset(astProgram, filename);
         reportProgress({ phase: "checking", macrosExpanded: S.macroExpansionIndex });
         optimizeSecondPass(astProgram);
         checkForUnusedCode(astProgram);

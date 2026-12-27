@@ -5656,7 +5656,7 @@ export function checkVcsSubset(ast: Token, entryFilename: string): void {
         "__prin": "print/prin", "emit": "emit", "long": "Long",
         "cast_long": "Long", "slong": "SLong", "cast_slong": "SLong",
         "2long": "2Long", "cast_2long": "2Long",
-        "s2long": "S2Long", "cast_s2long": "S2Long", "real": "Real", "cast_real": "Real",
+        "s2long": "S2Long", "cast_s2long": "S2Long",
         "struct": "struct", "new": "struct construction",
         "record": "struct construction", "array": "arrays", "array_type": "arrays",
         "string": "runtime strings", "str_join": "string join",

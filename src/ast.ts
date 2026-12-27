@@ -145,7 +145,7 @@ export type WordType = ["word", ValueType | "any"];
 // for Word, so array Syntax any is the sequence capture.
 export type SyntaxType = ["syntax", ValueType | "any"];
 
-export type ValueType = DerivedType | "number" | "byte" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "real" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType | SyntaxType;
+export type ValueType = DerivedType | "number" | "byte" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "string" | "bool" | "void" | "never" | "addr" | "record" | UserType | ArrayType | RomArrayType | AddressType | WordType | SyntaxType;
 
 export type Location = { row: number, col: number, filename: string };
 
@@ -679,9 +679,9 @@ export type MacroTraceFrame = {
 // One --show-macro-expansion entry, parsed. NAME alone
 // traces every expansion of that macro; NAME[T1,T2]
 // only the overload whose declared parameter types are
-// T1,T2 in order (short captured type, Real for a
-// parameter declared array Word Real, or the long form
-// array Word Real when the capture kind matters);
+// T1,T2 in order (short captured type, Long for a
+// parameter declared array Word Long, or the long form
+// array Word Long when the capture kind matters);
 // NAME@file:row:col, or @file:row:col with no name,
 // only the call at that site (file may be a path
 // suffix). Signature and position combine with AND;
@@ -695,7 +695,7 @@ export type MacroTraceFilter = {
 
 // Split a flag value on commas, keeping the commas
 // inside a signature's [ ... ] with their entry:
-// '<[Real,Real],cond:full' is two entries.
+// '<[Long,Long],cond:full' is two entries.
 export function splitMacroTraceEntries(value: string): string[] {
     const entries: string[] = [];
     let depth = 0;
@@ -758,7 +758,7 @@ export function parseMacroTraceFilter(entry: string): MacroTraceFilter | undefin
 }
 
 // The type a capture parameter captures, spelled short:
-// Real for array Word Real and Word Real, Bool for
+// Long for array Word Long and Word Long, Bool for
 // Syntax Bool, any for array Syntax any. A parameter
 // that is not a capture keeps its declared spelling.
 function capturedTypeText(t: ValueType): string {
@@ -889,13 +889,6 @@ export function isPair64Type(type: ValueType | undefined): boolean {
     if (isDerivedType(type)) type = type[2];
     return type === "2long" || type === "s2long";
 }
-// Real: opaque 8-byte BCD decimal (src/real.ts). It is
-// deliberately not numeric-ranked: promotion, bitwise
-// and literal adaptation must never treat it as an
-// integer. Only declared operations apply.
-export function isRealType(type: ValueType | undefined): boolean {
-    return type === "real";
-}
 export function numericRank(type: ValueType | undefined): number {
     switch (type) {
         case "byte": case "sbyte": case "bool": return 1;
@@ -909,7 +902,7 @@ export function maskForType(type: ValueType | undefined): bigint {
     if (isDerivedType(type)) type = type[2];
     if (type === "byte" || type === "sbyte" || type === "bool") return 255n;
     if (type === "long" || type === "slong") return LONG_MASK;
-    if (isPair64Type(type) || type === "real") return (1n << 64n) - 1n;
+    if (isPair64Type(type)) return (1n << 64n) - 1n;
     return numberMask();
 }
 export function widthForType(type: ValueType | undefined): number {
@@ -955,9 +948,7 @@ export function typeNameOf(type: ValueType): string {
         case "slong": return "SLong";
         case "2long": return "2Long";
         case "s2long": return "S2Long";
-        case "real": return "Real"; case "real": return "Real"; case "slong": return "SLong";
         case "2long": return "2Long"; case "s2long": return "S2Long";
-        case "real": return "Real";
         case "bool": return "Bool"; case "string": return "String";
         default: return humanReadableType(type);
     }
@@ -2063,7 +2054,6 @@ export function syntaxTypeText(t: ValueType | undefined): string {
         case "slong": return "SLong";
         case "2long": return "2Long";
         case "s2long": return "S2Long";
-        case "real": return "Real";
         case "string": return "String";
         case "bool": return "Bool";
         case "addr": return "Addr";
@@ -2105,7 +2095,7 @@ export function sizeOfValueType(context: Context, t: ValueType, target: Target, 
         case "byte": case "sbyte": return BYTE_SIZE[target];
         case "number": case "snumber": return NUMBER_SIZE[target];
         case "long": case "slong": return LONG_SIZE[target];
-        case "2long": case "s2long": case "real": return LONG2_SIZE[target];
+        case "2long": case "s2long": return LONG2_SIZE[target];
         case "string": return STRING_SIZE;
         case "void": return 0;
         case "never": return 0;
@@ -2159,8 +2149,6 @@ export function humanReadableType(t: ValueType | undefined): string {
         case "slong": return "SLong";
         case "2long": return "2Long";
         case "s2long": return "S2Long";
-        case "real": return "Real";
-        case "real": return "Real";
         case "string": return "string";
         case "bool": return "boolean";
         case "addr": return "addr";
@@ -2592,7 +2580,6 @@ export function printKindOf(type: ValueType): number {
         case "slong": return 11;
         case "2long": return 12;
         case "s2long": return 13;
-        case "real": return 14;
         case "string": return 4;
         case "addr": return 7;
         default:
@@ -3131,7 +3118,6 @@ export function typeToStrType(type: ValueType): string {
         case "slong": return "SLong";
         case "2long": return "2Long";
         case "s2long": return "S2Long";
-        case "real": return "Real";
         case "string": return "String";
         case "bool": return "Bool";
         case "addr": return "Addr";
@@ -3205,21 +3191,4 @@ export function getLastTokenBlock(ast: Token): Token {
         return getLastTokenBlock(lastChild);
     }
     return ast;
-}
-
-// Real exists on the Sharp (ROM BCD) and in the
-// simulator (software definition, src/real.ts). Every
-// other target refuses it by name, early: the generic
-// wide-integer paths must never reinterpret its bytes.
-export function checkRealSubset(ast: Token, target: Target): void {
-    if (target === "sharp" || target === "sim") return;
-    const walk = (token: Token): void => {
-        if (token.out === "real") {
-            logError(token.loc,
-                `Real is implemented on the Sharp PC-1500 and in the simulator only; target '${target}' refuses it`);
-            exit();
-        }
-        for (const child of token.childs) walk(child);
-    };
-    walk(ast);
 }

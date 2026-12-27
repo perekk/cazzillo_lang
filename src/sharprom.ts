@@ -88,7 +88,7 @@ export const SHARP_ROM_REVISIONS: Record<string, SharpRomRevision> = {
             },
             CONV_UREG: {
                 address: 0xdd2d,
-                expects: "U=unsigned 16-bit value, Y->buffer, format byte inline after VEJ $FF10; $40 = unsigned ASCII, $00 = BCD Real in AR-X, $80 = signed BCD in AR-X",
+                expects: "U=unsigned 16-bit value, Y->buffer, format byte inline after VEJ $FF10; $40 = unsigned ASCII, $00 = BCD float in AR-X, $80 = signed BCD in AR-X",
                 destroys: "X, U, A; Y advanced past the text; IE unchanged",
                 workArea: "AR-X $7A00-$7A0F scratch always destroyed",
                 needs: "nothing; cold-RAM verified. Signed formats $E0/$60 are 2-digit fields, never for printing a signed number",
@@ -160,7 +160,7 @@ export const SHARP_ROM_REVISIONS: Record<string, SharpRomRevision> = {
             },
             BCD_ARITH: {
                 address: 0xf084,
-                expects: "AR-X ($7A00) and AR-Y ($7A10) BCD Real operands; ADDIT $EFBA, SUBTR $EFB6, MULTIPLY $F01A, DIVISION $F084",
+                expects: "AR-X ($7A00) and AR-Y ($7A10) BCD float operands; ADDIT $EFBA, SUBTR $EFB6, MULTIPLY $F01A, DIVISION $F084",
                 destroys: "A, X, Y, U and arithmetic scratch $7A08-$7A37; error = C=1 + UH code (37 overflow, 38 div-by-zero, 39 domain), underflow to 0",
                 workArea: "AR-X result with guard digits (round with ARX_RND_10DIG $F92B), AR-Y preserved by multiply/divide",
                 needs: "nothing; callable cold without BASIC initialised",
@@ -168,7 +168,7 @@ export const SHARP_ROM_REVISIONS: Record<string, SharpRomRevision> = {
             },
             ARX_2_INT: {
                 address: 0xd5f9,
-                expects: "AR-X BCD Real; inline range byte and error-branch byte after the call (range 0 = unchecked)",
+                expects: "AR-X BCD float; inline range byte and error-branch byte after the call (range 0 = unchecked)",
                 destroys: "AR-X, A, X, Y; U = truncated integer value",
                 workArea: "arithmetic scratch",
                 needs: "a true range for checked conversion: unchecked wraps silently above 65535",
@@ -184,7 +184,7 @@ export const SHARP_ROM_REVISIONS: Record<string, SharpRomRevision> = {
             },
             BCD_UNARY: {
                 address: 0xf0e9,
-                expects: "AR-X BCD Real; SQR $F0E9, SIN $F3A2, COS $F391, TAN $F39E, ASN $F49A, ACS $F492, ATN $F496, LN $F161, LOG $F165, EXP $F1CB, DEG $F531, DMS $F564, ABS $F597, SGN $F59D, INT $F5BE, power $F89C (AR-X^AR-Y)",
+                expects: "AR-X BCD float; SQR $F0E9, SIN $F3A2, COS $F391, TAN $F39E, ASN $F49A, ACS $F492, ATN $F496, LN $F161, LOG $F165, EXP $F1CB, DEG $F531, DMS $F564, ABS $F597, SGN $F59D, INT $F5BE, power $F89C (AR-X^AR-Y)",
                 destroys: "A, X, Y, U and arithmetic scratch; error = C=1 + UH code (37 overflow, 38 div-by-zero, 39 domain)",
                 workArea: "AR-X result with guard digits, round with ARX_RND_10DIG $F92B",
                 needs: "angle mode pinned to degrees (annunciator $764F bits 2-0 = 3) before trig; callable cold",
@@ -192,7 +192,7 @@ export const SHARP_ROM_REVISIONS: Record<string, SharpRomRevision> = {
             },
             COMPARE_BCD: {
                 address: 0xd0d2,
-                expects: "AR-X/AR-Y BCD Real, A=relation code (0 <>, 1 <, 2 >, 4 =, 5 <=, 6 >=)",
+                expects: "AR-X/AR-Y BCD float, A=relation code (0 <>, 1 <, 2 >, 4 =, 5 <=, 6 >=)",
                 destroys: "X, Y, U, A; result BCD 1/0 in AR-X",
                 workArea: "arithmetic scratch",
                 needs: "nothing; cold-RAM verified",
@@ -200,7 +200,7 @@ export const SHARP_ROM_REVISIONS: Record<string, SharpRomRevision> = {
             },
             ARX_2_STRNG: {
                 address: 0xef1b,
-                expects: "AR-X BCD Real",
+                expects: "AR-X BCD float",
                 destroys: "A, X, Y, U; CSI string in AR-X (address/length), text left-padded with spaces",
                 workArea: "BASIC string buffer",
                 needs: "trim leading spaces for the language string form",
