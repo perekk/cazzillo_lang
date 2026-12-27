@@ -39,7 +39,7 @@ function probe(source: string): Result {
     }
 }
 
-const HEAD = `include "lib/std.cazz"\n'x 1\n'a 2\n'b 1\n`;
+const HEAD = `include "lib/std.cazz"\n'x 1\n'a 2\n'b 1\n'vero :['e array Word Number '[ [{e}] = 1]]\n'numero :['e array Word Number '[ [{e}] + 1]]\n`;
 const BODY = "cond: arm body without a condition; write cond [ x = 1 [...] true [...] ]";
 const COND = "cond: condition without a body; write cond [ x = 1 [...] true [...] ]";
 const BLOCK = "cond: arm body must be a block; write cond [ x = 1 [...] true [...] ]";
@@ -57,31 +57,49 @@ const cases: Case[] = [
     { name: "bracketed subexpression", source: `${HEAD}cond [ [a > 1] and [b < 2] [print 10] true [print 20] ]` },
     { name: "bracketed subexpression after and", source: `${HEAD}cond [ a > 1 and [b < 2] [print 10] true [print 20] ]` },
     { name: "no match, no else", source: `${HEAD}cond [ x = 2 [print 99] ]` },
+    // Bracketed macro conditions carry their produced
+    // type: Bool macro accepted, Number macro rejected
+    // by cond itself on the bracketed node.
+    { name: "bracketed bool macro", source: `${HEAD}cond [ [vero x] [print 10] true [print 20] ]` },
+    // Produced type not provable in capture reads any,
+    // never Syntax any: cond accepts and either
+    // validates the expansion where it regroups.
+    { name: "bracketed unknown macro", source: `${HEAD}'eco :['e array Word any '[{e}]]\ncond [ [eco '[x = 1]] [print 10] true [print 20] ]` },
+    {
+        name: "bracketed number macro",
+        source: `${HEAD}cond [ [numero x] [print 10] true [print 20] ]`,
+        error: BOOL, row: 7, col: 8,
+    },
+    {
+        name: "bracketed number expression",
+        source: `${HEAD}cond [ [x + 1] [print 10] true [print 20] ]`,
+        error: BOOL, row: 7, col: 8,
+    },
     // Malformed arms are clear errors on the caller's token.
     {
         name: "body without condition",
         source: `${HEAD}cond [ [print 10] true [print 20] ]`,
-        error: BODY, row: 5, col: 24,
+        error: BODY, row: 7, col: 24,
     },
     {
         name: "second body without condition",
         source: `${HEAD}cond [ x = 1 [print 10] [print 20] true [print 30] ]`,
-        error: BODY, row: 5, col: 41,
+        error: BODY, row: 7, col: 41,
     },
     {
         name: "condition without body",
         source: `${HEAD}cond [ x = 1 ]`,
-        error: COND, row: 5, col: 8,
+        error: COND, row: 7, col: 10,
     },
     {
         name: "body not a block",
         source: `${HEAD}cond [ x = 1 print 10 true [print 20] ]`,
-        error: BLOCK, row: 5, col: 20,
+        error: BLOCK, row: 7, col: 14,
     },
     {
         name: "condition not Bool",
         source: `${HEAD}cond [ x + 1 [print 10] true [print 20] ]`,
-        error: BOOL, row: 5, col: 10,
+        error: BOOL, row: 7, col: 10,
     },
 ];
 

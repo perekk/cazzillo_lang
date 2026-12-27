@@ -222,7 +222,7 @@ struct Stack [
       error corpo "cond: arm body must be a block; write cond [ x = 1 [...] true [...] ]"
     ]
     'tipo-condizione condizione -> tipo
-    if [tipo-condizione = "Bool"] ! and [tipo-condizione = "any"] ! and [tipo-condizione = "Syntax any"] ! [
+    if [tipo-condizione = "Bool"] ! and [tipo-condizione = "any"] ! [
       error condizione "cond: condition must be Bool; write cond [ x = 1 [...] true [...] ]"
     ]
     'ultimo-true false

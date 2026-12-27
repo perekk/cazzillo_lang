@@ -2387,13 +2387,17 @@ export function createVocabulary(): Vocabulary {
                 assertChildNumber(token, 1);
                 const child = token.childs[0];
                 if (!isTypeToken(child)) {
-                    logError(child.loc, `'${child.txt}' should be a Type but it's a ${humanReadableToken(token.childs[0].type)}`);
+                    logError(token.loc, `Syntax needs a produced type: write Syntax any, Syntax Bool or another type`);
                     exit();
                 }
                 return [getReturnTypeOfAWord(token.childs[0])];
             },
             out: (token) => {
                 assertChildNumber(token, 1);
+                if (!isTypeToken(token.childs[0])) {
+                    logError(token.loc, `Syntax needs a produced type: write Syntax any, Syntax Bool or another type`);
+                    exit();
+                }
                 const childType = getReturnTypeOfAWord(token.childs[0]);
                 if (childType?.[0] === "word" && childType?.[1] === "any") {
                     return ["syntax", "any"];
@@ -2769,7 +2773,24 @@ export function createVocabulary(): Vocabulary {
                             return;
                         }
                         case "tipo": {
-                            const text = node.deferredMacro
+                            // Tipo is the type the represented
+                            // code produces: Bool for [x = 1],
+                            // Number for [x + 1], void for
+                            // [print 10]. Syntax any is only
+                            // the parser placeholder for a
+                            // deferred expansion whose produced
+                            // type is not provable yet; it must
+                            // not leak as the type of a block
+                            // or deferred call, where it reads
+                            // "any" and validation happens where
+                            // the expansion regroups.
+                            const placeholder = Array.isArray(node.out)
+                                && node.out[0] === "syntax"
+                                && node.out[1] === "any"
+                                && (node.deferredMacro
+                                    || node.type === "block"
+                                    || node.type === "group");
+                            const text = placeholder
                                 ? "any" : syntaxTypeText(node.out);
                             simEnv.dataStack.push(text.length);
                             const addr = storeStringOnHeap(simEnv, text);

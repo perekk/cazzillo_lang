@@ -410,6 +410,14 @@ export type FunctionSignature = {
     // "never" until registration completes and derives the
     // real return type from the concrete exit points.
     recursivePlaceholder?: boolean,
+    // Macro only: the type the expansion produces when it
+    // can be proved statically from the returned template
+    // (Bool for "=", void for print), or "any" when it
+    // depends on the captured code. Computed lazily by
+    // the parser when a deferred macro call sits in a
+    // Syntax capture and its node must read a tipo
+    // without expanding the call early.
+    expansionOut?: ValueType,
 }
 
 export type VarDefinitionFunction = VarDefinitionBase & {

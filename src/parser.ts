@@ -3056,15 +3056,457 @@ type ReturnGroupFunctionToken = {
     result: Token[];
 }
 
+// The type a macro expansion produces, when it can be
+// proved without expanding the call: Bool for "=" and
+// "and", void for print, Number for a user macro whose
+// template root is "+". A deferred macro call in a
+// Syntax capture reads this as its node tipo, so cond
+// can reject [numero x] itself instead of leaving the
+// error to either after the splice. Anything that
+// depends on the captured code (either branches of
+// different types, a spliced body, string-built code)
+// stays "any": the type is then validated where the
+// expansion regroups, exactly as before. The analysis
+// is lazy and cached on the signature; it never runs
+// the macro, so a captured node that is discarded does
+// not execute anything.
+const ANY_EXPANSION_TYPE = "any" as ValueType;
+
+function producedTypeOfCapture(type: ValueType | undefined): ValueType {
+    if (type === undefined) return ANY_EXPANSION_TYPE;
+    if (Array.isArray(type)
+        && (type[0] === "syntax" || type[0] === "word")) {
+        return type[1] === "any" ? ANY_EXPANSION_TYPE : type[1];
+    }
+    if (Array.isArray(type) && type[0] === "array"
+        && Array.isArray(type[1])
+        && (type[1][0] === "word" || type[1][0] === "syntax")) {
+        return type[1][1] === "any" ? ANY_EXPANSION_TYPE : type[1][1];
+    }
+    return type;
+}
+
+function combineExpansionTypes(types: ValueType[]): ValueType {
+    const concrete = types.filter(type => type !== "never");
+    if (concrete.length === 0) return "never";
+    const first = concrete[0];
+    if (first === ANY_EXPANSION_TYPE) return ANY_EXPANSION_TYPE;
+    return concrete.every(type => areTypesEqual(type, first))
+        ? first : ANY_EXPANSION_TYPE;
+}
+
+function macroExpansionOut(signature: FunctionSignature): ValueType {
+    if (signature.expansionOut !== undefined) {
+        return signature.expansionOut;
+    }
+    // Break recursion first: a macro whose template root
+    // is a call to itself reads "any" for that call, and
+    // a concrete base exit can still fix the result.
+    signature.expansionOut = ANY_EXPANSION_TYPE;
+
+    const declared = producedTypeOfCapture(signature.out);
+    if (declared !== ANY_EXPANSION_TYPE) {
+        signature.expansionOut = declared;
+        return declared;
+    }
+    const refBlock = signature.token.childs
+        .find(child => child.type === "ref_block");
+    if (refBlock === undefined) return ANY_EXPANSION_TYPE;
+
+    // Produced types of the parameters: a capture
+    // parameter splices code producing its declared
+    // type, a scalar parameter splices its own type.
+    const env = new Map<string, ValueType>();
+    for (const child of refBlock.childs) {
+        if (isParameter(child)) {
+            env.set(child.txt,
+                producedTypeOfCapture(child.childs[0].out));
+        }
+    }
+
+    // Local assignments in the macro body, so a result
+    // accumulated in a variable (cond, fattm) reads the
+    // type of the templates assigned to it.
+    const assignments = new Map<string, Token[]>();
+    const collectAssignments = (token: Token) => {
+        if (token.type === "word_block"
+            || (token.type === "ref_block" && token !== refBlock)) {
+            return;
+        }
+        if (token.type === "lit_word" && !isParameter(token)
+            && token.childs.length === 1
+            && !isTypeToken(token.childs[0])) {
+            const list = assignments.get(token.txt) ?? [];
+            list.push(token.childs[0]);
+            assignments.set(token.txt, list);
+        }
+        if (token.type === "set_word" && token.childs.length === 1) {
+            const list = assignments.get(token.txt) ?? [];
+            list.push(token.childs[0]);
+            assignments.set(token.txt, list);
+        }
+        token.childs.forEach(collectAssignments);
+    };
+    refBlock.childs.forEach(collectAssignments);
+
+    type TemplateItem = {
+        tokens: Token[],
+        kind: "single" | "block" | "word_block" | "ref_block",
+        inner: Token[],
+    };
+
+    const isNumeric = (type: ValueType) =>
+        ["byte", "sbyte", "number", "snumber", "long", "slong",
+            "2long", "s2long"].includes(type as string);
+
+    const wordType = (token: Token, depth: number,
+        visiting: Set<string>): ValueType => {
+        const known = env.get(token.txt);
+        if (known !== undefined) return known;
+        const assigned = assignments.get(token.txt);
+        if (assigned !== undefined && !visiting.has(token.txt)) {
+            visiting.add(token.txt);
+            const result = combineExpansionTypes(assigned.map(
+                expr => expressionType(expr, depth + 1, visiting)));
+            visiting.delete(token.txt);
+            return result;
+        }
+        const def = getWordDefinition(token.context, token.txt);
+        if (def?.type === "value") return def.out;
+        if (def?.type === "function") {
+            return combineExpansionTypes(def.signatures.map(sig =>
+                def.isMacro && !sig.asmMacro
+                    ? macroExpansionOut(sig)
+                    : producedTypeOfCapture(sig.out)));
+        }
+        return ANY_EXPANSION_TYPE;
+    };
+
+    const rootType = (token: Token, left: ValueType,
+        right: ValueType, depth: number,
+        visiting: Set<string>): ValueType => {
+        if (["+", "-", "*", "/", "%"].includes(token.txt)) {
+            return isNumeric(left) && isNumeric(right)
+                ? promoteNumeric(left, right) : ANY_EXPANSION_TYPE;
+        }
+        if (["band", "bor", "bxor", "shl", "shr"].includes(token.txt)) {
+            return isNumeric(left) && areTypesEqual(left, right)
+                ? left : ANY_EXPANSION_TYPE;
+        }
+        if (["<", "<=", "=", ">", ">=", "and", "or",
+            "__lt", "__lteq", "__eq", "__gt", "__gteq",
+            "__and", "__or"].includes(token.txt)) {
+            return "bool";
+        }
+        if (token.txt === "__prin") return "void";
+        if (token.type.startsWith("cast_") && token.out !== undefined) {
+            return token.out;
+        }
+        if (token.type === "word") {
+            return wordType(token, depth, visiting);
+        }
+        if (token.out !== undefined
+            && producedTypeOfCapture(token.out) !== ANY_EXPANSION_TYPE) {
+            return producedTypeOfCapture(token.out);
+        }
+        return ANY_EXPANSION_TYPE;
+    };
+
+    const expressionType = (token: Token, depth: number,
+        visiting: Set<string>): ValueType => {
+        if (depth > 16) return ANY_EXPANSION_TYPE;
+        switch (token.type) {
+            case "word_block":
+                return templateSequenceType(token.childs, new Map(env),
+                    depth + 1, visiting);
+            case "cast_syntax": {
+                const produced = producedTypeOfCapture(token.out);
+                return produced !== ANY_EXPANSION_TYPE ? produced
+                    : token.childs[0] === undefined
+                        ? ANY_EXPANSION_TYPE
+                        : expressionType(token.childs[0], depth + 1, visiting);
+            }
+            case "block":
+            case "group": {
+                const last = token.childs.at(-1);
+                return last === undefined ? "void"
+                    : expressionType(last, depth + 1, visiting);
+            }
+            case "either":
+                return combineExpansionTypes([
+                    expressionType(token.childs[1], depth + 1, visiting),
+                    expressionType(token.childs[2], depth + 1, visiting),
+                ]);
+            case "if":
+            case "while":
+                return "void";
+            case "return":
+                return token.childs[0] === undefined ? "void"
+                    : expressionType(token.childs[0], depth + 1, visiting);
+            case "lit_word":
+            case "set_word":
+                return "void";
+            case "word":
+                if (token.txt === "either" || token.txt === "__either") {
+                    if (token.childs.length === 3) {
+                        return combineExpansionTypes([
+                            expressionType(token.childs[1], depth + 1, visiting),
+                            expressionType(token.childs[2], depth + 1, visiting),
+                        ]);
+                    }
+                    return ANY_EXPANSION_TYPE;
+                }
+                return wordType(token, depth, visiting);
+            case "literal":
+                return token.out ?? ANY_EXPANSION_TYPE;
+            default: {
+                const left = token.childs[0] === undefined
+                    ? ANY_EXPANSION_TYPE
+                    : expressionType(token.childs[0], depth + 1, visiting);
+                const right = token.childs[1] === undefined
+                    ? ANY_EXPANSION_TYPE
+                    : expressionType(token.childs[1], depth + 1, visiting);
+                return rootType(token, left, right, depth, visiting);
+            }
+        }
+    };
+
+    const topLevelItems = (tokens: Token[]): TemplateItem[] => {
+        const items: TemplateItem[] = [];
+        for (let i = 0; i < tokens.length; i++) {
+            const token = tokens[i];
+            if (token.type === "open_brackets"
+                || token.type === "open_lit_brackets"
+                || token.type === "open_ref_brackets") {
+                let depth = 1;
+                let j = i + 1;
+                while (j < tokens.length && depth > 0) {
+                    if (tokens[j].type.startsWith("open_")) depth++;
+                    else if (tokens[j].type === "close_brackets") depth--;
+                    j++;
+                }
+                items.push({
+                    tokens: tokens.slice(i, j),
+                    kind: token.type === "open_lit_brackets" ? "word_block"
+                        : token.type === "open_ref_brackets" ? "ref_block"
+                        : "block",
+                    inner: tokens.slice(i + 1, j - 1),
+                });
+                i = j - 1;
+            } else if (token.type === "block" || token.type === "word_block"
+                || token.type === "ref_block") {
+                items.push({
+                    tokens: [token],
+                    kind: token.type,
+                    inner: token.childs,
+                });
+            } else {
+                items.push({ tokens: [token], kind: "single", inner: [] });
+            }
+        }
+        return items;
+    };
+
+    const itemType = (item: TemplateItem, localEnv: Map<string, ValueType>,
+        depth: number, visiting: Set<string>): ValueType => {
+        if (item.kind === "block") {
+            return templateSequenceType(item.inner, new Map(localEnv),
+                depth + 1, visiting);
+        }
+        if (item.kind !== "single") return ANY_EXPANSION_TYPE;
+        const token = item.tokens[0];
+        const splice = token.txt.match(/^'?\{([A-Za-z_][A-Za-z0-9_-]*)\}:?$/)
+            ?? token.txt.match(/^'\{([A-Za-z_][A-Za-z0-9_-]*)\}'$/);
+        if (splice !== null) {
+            const known = localEnv.get(splice[1]) ?? env.get(splice[1]);
+            if (known !== undefined) return known;
+            const assigned = assignments.get(splice[1]);
+            if (assigned !== undefined && !visiting.has(splice[1])) {
+                visiting.add(splice[1]);
+                const result = combineExpansionTypes(assigned.map(
+                    expr => expressionType(expr, depth + 1, visiting)));
+                visiting.delete(splice[1]);
+                return result;
+            }
+            return ANY_EXPANSION_TYPE;
+        }
+        if (token.type === "word") return wordType(token, depth, visiting);
+        if (token.type === "literal") {
+            return token.out ?? ANY_EXPANSION_TYPE;
+        }
+        return rootType(token, ANY_EXPANSION_TYPE, ANY_EXPANSION_TYPE,
+            depth, visiting);
+    };
+
+    const itemArity = (item: TemplateItem): { ins: number, out: number } => {
+        if (item.kind !== "single") return { ins: 0, out: 1 };
+        const token = item.tokens[0];
+        if (token.type === "lit_word" || token.type === "set_word") {
+            return { ins: 1, out: 0 };
+        }
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function") {
+                const produced = combineExpansionTypes(def.signatures.map(sig =>
+                    def.isMacro && !sig.asmMacro
+                        ? macroExpansionOut(sig)
+                        : producedTypeOfCapture(sig.out)));
+                return {
+                    ins: def.arity,
+                    out: produced === "void" ? 0 : 1,
+                };
+            }
+            return { ins: 0, out: 1 };
+        }
+        return {
+            ins: token.expectedArity ?? 0,
+            out: token.expectedArityOut ?? 1,
+        };
+    };
+
+    const templateSequenceType = (tokens: Token[],
+        localEnv: Map<string, ValueType>, depth: number,
+        visiting: Set<string>): ValueType => {
+        if (depth > 16 || tokens.length === 0) {
+            return tokens.length === 0 ? "void" : ANY_EXPANSION_TYPE;
+        }
+        const items = topLevelItems(tokens);
+
+        // Statement segmentation by arity balance, the
+        // same balance grouping uses: a template with
+        // several statements produces the type of its
+        // last one, and a declaration binds its name for
+        // the statements after it ('ok either ... ok).
+        let childLeft = 0;
+        let starting = true;
+        for (let i = 0; i < items.length - 1; i++) {
+            const { ins, out } = itemArity(items[i]);
+            childLeft += ins - (starting && ins > 0 ? 0 : out);
+            const token = items[i].tokens[0];
+            const def = token.type === "word"
+                ? getWordDefinition(token.context, token.txt) : undefined;
+            const position = def?.type === "function" ? def.position
+                : token.position ?? "prefix";
+            if (position === "prefix" && ins > 0) {
+                childLeft = Math.max(childLeft, ins);
+            } else if (position === "infix" && ins > 1) {
+                childLeft = Math.max(childLeft, ins - 1);
+            }
+            const next = items[i + 1].tokens[0];
+            const nextDef = next.type === "word"
+                ? getWordDefinition(next.context, next.txt) : undefined;
+            const nextPosition = nextDef?.type === "function"
+                ? nextDef.position : next.position ?? "prefix";
+            if (childLeft <= 0 && !starting
+                && nextPosition !== "infix" && nextPosition !== "postfix") {
+                const head = items[0].tokens[0];
+                if (items[0].kind === "single"
+                    && (head.type === "lit_word" || head.type === "set_word")) {
+                    localEnv.set(head.txt, templateSequenceType(
+                        items.slice(1, i + 1).flatMap(item => item.tokens),
+                        localEnv, depth + 1, visiting));
+                }
+                return templateSequenceType(
+                    items.slice(i + 1).flatMap(item => item.tokens),
+                    localEnv, depth + 1, visiting);
+            }
+            starting = false;
+        }
+
+        if (items.length === 1) {
+            return itemType(items[0], localEnv, depth, visiting);
+        }
+
+        // Infix/postfix root: the lowest priority operator
+        // spanning the sequence (and below =, + below =).
+        let rootIndex = -1;
+        let rootPriority = Infinity;
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item.kind !== "single") continue;
+            const token = item.tokens[0];
+            const def = token.type === "word"
+                ? getWordDefinition(token.context, token.txt) : undefined;
+            const position = def?.type === "function" ? def.position
+                : token.position;
+            if (position !== "infix" && position !== "postfix") continue;
+            const priority = def?.type === "function" ? def.priority
+                : token.priority ?? 10;
+            if (priority <= rootPriority) {
+                rootPriority = priority;
+                rootIndex = i;
+            }
+        }
+        if (rootIndex >= 0) {
+            const left = rootIndex === 0 ? ANY_EXPANSION_TYPE
+                : templateSequenceType(
+                    items.slice(0, rootIndex).flatMap(item => item.tokens),
+                    localEnv, depth + 1, visiting);
+            const right = rootIndex === items.length - 1
+                ? ANY_EXPANSION_TYPE
+                : templateSequenceType(
+                    items.slice(rootIndex + 1).flatMap(item => item.tokens),
+                    localEnv, depth + 1, visiting);
+            return rootType(items[rootIndex].tokens[0], left, right,
+                depth, visiting);
+        }
+
+        // Prefix call spanning the sequence.
+        const head = items[0].tokens[0];
+        if (items[0].kind === "single"
+            && (head.txt === "either" || head.txt === "__either")
+            && items.length >= 4) {
+            return combineExpansionTypes([
+                itemType(items[2], localEnv, depth, visiting),
+                itemType(items[3], localEnv, depth, visiting),
+            ]);
+        }
+        if (items[0].kind === "single"
+            && (head.type === "lit_word" || head.type === "set_word")) {
+            return "void";
+        }
+        if (items[0].kind === "single" && head.txt === "__prin") {
+            return "void";
+        }
+        if (items[0].kind === "single" && head.type === "word") {
+            return wordType(head, depth, visiting);
+        }
+        return itemType(items.at(-1)!, localEnv, depth, visiting);
+    };
+
+    const exits: Token[] = [];
+    const collectReturns = (token: Token) => {
+        if (token.type === "word_block"
+            || (token.type === "ref_block" && token !== refBlock)) {
+            return;
+        }
+        if (token.type === "return") exits.push(token);
+        token.childs.forEach(collectReturns);
+    };
+    refBlock.childs.forEach(collectReturns);
+    const last = refBlock.childs.filter(child =>
+        child.type !== "inline" && child.type !== "noinline"
+        && child.type !== "infix" && child.type !== "postfix"
+        && child.type !== "prefix" && child.type !== "priority"
+        && !isParameter(child)).at(-1);
+    if (last !== undefined && last.type !== "return") exits.push(last);
+    if (exits.length === 0) return ANY_EXPANSION_TYPE;
+
+    const result = combineExpansionTypes(exits.map(
+        exit => expressionType(exit, 0, new Set())));
+    signature.expansionOut = result;
+    return result;
+}
+
 // Prepare one Syntax capture argument for doMacro: the
 // argument block grouped into elements in the caller
 // context, cloned into immutable snapshots. Grouping
 // normally already happened at the parameter slot (see
 // groupByExpectedArityOutZero); a capture nested inside a
 // captured body or a template groups here instead, when
-// the inner macro expands after the splice. Element-level
-// macros expand for grouping and typing; macros inside a
-// block element stay calls for after the splice.
+// the inner macro expands after the splice. Macro calls
+// defer at element level exactly as inside a block
+// element, so the snapshot is the call as written.
 function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Token {
     const vocabulary = S.vocabulary;
     let block = child;
@@ -3133,14 +3575,13 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Tok
         && element.type !== "close_brackets"
         && element.type !== "open_lit_brackets");
     if (!grouped) {
-        const savedDefer = S.deferMacroExpansion;
-        S.deferMacroExpansion = 0;
+        S.deferMacroExpansion++;
         S.syntaxCaptureDepth++;
         try {
             groupByExpectedArityOutZero(block.childs, vocabulary, sequence, true);
         } finally {
             S.syntaxCaptureDepth--;
-            S.deferMacroExpansion = savedDefer;
+            S.deferMacroExpansion--;
         }
     }
     block.syntaxSingle = single || undefined;
@@ -3816,6 +4257,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         // unchanged (capture macros like prin rely on its
         // last-child recursion expanding the captured call).
         const macroSlices: AST[] = [];
+        const macroSliceTypes: ValueType[][] = [];
         if (macroDef?.type === "function" && macroDef.isMacro
             && arityNeeded > 0 && currentNumOfChilds === 0) {
             let consumed = 0;
@@ -3837,6 +4279,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                                 || (t[1][0] === "syntax" && t[1][1] === "any")))));
                 if (singleToken) {
                     macroSlices.push([ast[start]]);
+                    macroSliceTypes.push(types);
                     consumed += 1;
                     continue;
                 }
@@ -3861,13 +4304,26 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                     }
                 }
                 macroSlices.push(ast.slice(start, pos));
+                macroSliceTypes.push(types);
                 consumed += pos - start;
             }
             if (macroSlices.length === arityNeeded
                 && macroSlices.some(slice => slice.length > 1)) {
-                childs = macroSlices.map(slice => {
+                childs = macroSlices.map((slice, ordinal) => {
                     if (slice.length === 1) return slice[0];
-                    const grouped = parseBlock(slice, vocabulary, sequence, false);
+                    // A Syntax parameter captures the
+                    // expression as written: macro calls
+                    // inside it defer, so neg x = 1 captures
+                    // the "=" node, not its __eq expansion.
+                    const syntaxSlice = macroSliceTypes[ordinal]
+                        .some(containsSyntaxType);
+                    if (syntaxSlice) S.deferMacroExpansion++;
+                    let grouped: ReturnParseBlock;
+                    try {
+                        grouped = parseBlock(slice, vocabulary, sequence, false);
+                    } finally {
+                        if (syntaxSlice) S.deferMacroExpansion--;
+                    }
                     if (grouped.result.length === 1) return grouped.result[0];
                     const group: Token = {
                         type: "group", txt: "", sourceTxt: "",
@@ -3984,22 +4440,31 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                 ?? wordDef.signatures[0];
             functionElement.functionSignature = signature;
             functionElement.ins = signature.ins;
-            // A macro whose declared result is a concrete
-            // value type (the comparison macros return
-            // Bool, print returns void) keeps it while
-            // deferred, so a bracketed condition [x = 1]
-            // still reads Bool. A Word/Syntax result is a
-            // template whose expansion type is unknown
-            // until it regroups after the splice.
-            const templateResult = containsSyntaxType(signature.out)
-                || (signature.out instanceof Array
-                    && (signature.out[0] === "word"
-                        || (signature.out[0] === "array"
-                            && signature.out[1] instanceof Array
-                            && signature.out[1][0] === "word")));
-            functionElement.out = signature.asmMacro || !templateResult
-                ? signature.out : ["syntax", "any"];
-            functionElement.expectedArityOut = 1;
+            // The node tipo is the type the expansion
+            // produces, proved statically from the
+            // returned template when possible (Bool for
+            // "=", void for print, Number for a user macro
+            // rooted at "+"), without expanding the call
+            // early. When it depends on the captured code
+            // it stays unknown (Syntax any placeholder)
+            // and validates where the expansion regroups
+            // after the splice. Either is the one call-site
+            // refinement: equal branch types fix its type.
+            let expansionType = signature.asmMacro
+                ? signature.out : macroExpansionOut(signature);
+            if (expansionType === ANY_EXPANSION_TYPE
+                && (functionElement.txt === "either"
+                    || functionElement.txt === "__either")
+                && functionElement.childs.length === 3) {
+                expansionType = combineExpansionTypes([
+                    functionElement.childs[1].out ?? ANY_EXPANSION_TYPE,
+                    functionElement.childs[2].out ?? ANY_EXPANSION_TYPE,
+                ]);
+            }
+            functionElement.out = expansionType === ANY_EXPANSION_TYPE
+                ? ["syntax", "any"] : expansionType;
+            functionElement.expectedArityOut =
+                expansionType === "void" ? 0 : 1;
             functionElement.deferredMacro = !signature.asmMacro;
             ast.splice(startPos, spliceCount ?? childs.length + 1, functionElement);
             functionElement.childs.forEach(token => {
@@ -4018,8 +4483,13 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             // enclosing macro expands, when the handle is
             // known. Expanding it here, while the enclosing
             // definition is only being grouped, would read
-            // the parameter's fabricated default. A block
-            // argument is the capture form and expands.
+            // the parameter's fabricated default. The
+            // distinction is the child's own type: an
+            // actual Syntax value (a parameter, a helper
+            // call returning Syntax) is a value, while a
+            // grouped expression producing Bool/Number is
+            // the capture form and expands, bracketed or
+            // not (neg x = 1 captures the comparison).
             const valueSignature = findSuitableSignature(
                 functionElement.childs, wordDef.signatures);
             if (valueSignature !== undefined
@@ -4028,7 +4498,9 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                     !containsSyntaxType(valueSignature.ins[i])
                     || (child.type !== "block"
                         && child.type !== "word_block"
-                        && child.type !== "syntax_block"))) {
+                        && child.type !== "syntax_block"
+                        && containsSyntaxType(
+                            getReturnTypeOfAWord(child))))) {
                 functionElement.functionSignature = valueSignature;
                 functionElement.ins = valueSignature.ins;
                 functionElement.out = valueSignature.out;
@@ -5861,6 +6333,38 @@ function getTokenPriority(token: Token): number {
 
 function parseBlock(ast: AST, vocabulary: Vocabulary, sequence: AST, doTypeCheck: boolean): ReturnParseBlock {
 
+    // A macro with a Syntax parameter captures its
+    // argument as written, so the call groups before the
+    // operators inside that argument: neg x = 1 captures
+    // the "=" node, although "=" outranks neg and would
+    // otherwise expand first. Only when every signature
+    // captures Syntax is the extent unambiguous; the
+    // parameter slice itself defers its macro calls in
+    // groupFunctionToken. Inside a deferred capture the
+    // ordinary priority grouping already defers, and a
+    // Syntax value argument groups as a plain call.
+    if (S.deferMacroExpansion === 0) {
+        for (let j = 0; j < ast.length; j++) {
+            const token = ast[j];
+            if (token.type !== "word") continue;
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type !== "function" || !def.isMacro) continue;
+            if (token.childs.length >= def.arity) continue;
+            const sigs = def.signatures.filter(
+                sig => sig.ins.length === def.arity);
+            if (sigs.length === 0 || !sigs.every(sig =>
+                sig.ins.some(containsSyntaxType))) continue;
+            const ret = groupFunctionToken(ast, j, vocabulary, sequence);
+            if (ret.macroExpansion) {
+                // Same contract as a macro expansion in the
+                // priority loop: the caller flattens and
+                // regroups the whole sequence, blocks and
+                // contexts included.
+                return { macroExpansion: true, result: ast };
+            }
+        }
+    }
+
     const priorityList = [...new Set(
         ast.filter(element => element.priority !== undefined)
             .map(element => getTokenPriority(element))
@@ -6215,12 +6719,26 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 }
                 coerced = true;
             }
-            if (!coerced && slot.types.every(isArraySyntaxAnyType)
+            const isSyntaxBlockType = (t: ValueType) =>
+                isArraySyntaxAnyType(t)
+                || (t instanceof Array && t[0] === "syntax");
+            if (!coerced && slot.types.some(isSyntaxBlockType)
                 && (token.type === "block" || token.type === "word_block")) {
-                // Literal block at an array Syntax ordinal:
-                // the block stays code, grouped into
-                // elements in the caller context below,
-                // instead of flattening to raw words.
+                // Literal block at a Syntax ordinal: the
+                // block stays code, grouped into elements
+                // in the caller context below, instead of
+                // flattening to raw words. Overloads may
+                // disagree as long as only the Syntax
+                // signature can take a block (array Syntax
+                // against Number); when another capture
+                // signature can take it too (array Word),
+                // the block does not choose between them.
+                const others = slot.types.filter(t => !isSyntaxBlockType(t));
+                if (others.some(isCaptureType)) {
+                    logError(token.loc,
+                        `macro '${slot.macro}' parameter ${slot.ordinal + 1} is ambiguous for a block: its signatures disagree (${slot.types.map(t => humanReadableType(t)).join(" / ")}); rename or remove one overload`);
+                    exit();
+                }
                 token.type = "syntax_block";
                 coerced = true;
             }
@@ -6287,17 +6805,19 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 token.expectedArityOut = 1;
             } else {
                 // Group the element sequence in the caller
-                // context: element-level macros expand for
-                // grouping and typing, as in a typed array
-                // Word capture, while the inside of a block
-                // element defers (below), so nested macros
-                // in a body remain calls for after the
-                // splice.
+                // context. Macro calls defer at element
+                // level exactly as inside a block element:
+                // the snapshot is the call as written
+                // (parola "=", not the __eq it expands to),
+                // and expansion happens after the splice,
+                // in the context where the node lands.
                 S.syntaxCaptureDepth++;
+                S.deferMacroExpansion++;
                 try {
                     groupByExpectedArityOutZero(token.childs, vocabulary,
                         definitions.concat(currentDefinitions), doTypeCheck);
                 } finally {
+                    S.deferMacroExpansion--;
                     S.syntaxCaptureDepth--;
                 }
                 typeCheckBlock(token);
@@ -6608,20 +7128,35 @@ function groupSequence(filename: string, program: AST, vocabulary: Vocabulary, s
             // Transparent group: childs are grouped with the
             // enclosing context (brackets inside still open
             // their own contexts), no new context for the
-            // group itself.
-            const inner = groupSequence(filename, token.childs, vocabulary, currentContext);
+            // group itself. A Syntax splice group is the
+            // exception: its tokens were captured in the
+            // caller context and must keep resolving there,
+            // not in the template context they land in (a
+            // deferred "=" element is unknown in the cond
+            // template context, where core definitions were
+            // not transported).
+            const groupContext = token.syntaxSplice
+                ? token.context ?? currentContext : currentContext;
+            const inner = groupSequence(filename, token.childs, vocabulary, groupContext);
             const tokenToPush = { ...token, childs: inner.childs };
             addInstrData(tokenToPush, vocabulary);
-            tokenToPush.context = currentContext;
+            tokenToPush.context = groupContext;
             ast.push(tokenToPush);
         } else {
             const tokenToPush = { ...token };
-            if (token.type === "literal") {
+            if (token.syntaxSplice && token.childs.length > 0) {
+                // Already grouped where it was captured:
+                // keep its context, signature and type.
+                // Reassigning the enclosing template context
+                // would lose the caller definitions its
+                // head resolves through.
+            } else if (token.type === "literal") {
                 createLiteralFromToken(tokenToPush, token.internalValueType);
             } else {
                 addInstrData(tokenToPush, vocabulary);
             }
-            tokenToPush.context = currentContext;
+            tokenToPush.context = token.syntaxSplice
+                ? token.context ?? currentContext : currentContext;
             ast.push(tokenToPush);
         }
     }

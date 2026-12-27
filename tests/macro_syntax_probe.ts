@@ -88,6 +88,80 @@ tutti [ 10 ]`,
         source: `${HEAD}'conta :['dati array Word any '[print {dati}]]
 conta '[ 42 ]`,
     },
+
+    // Source view: element macros defer like macros
+    // inside a block, so parola is the call as written
+    // and tipo is its statically proved produced type.
+    {
+        name: "source parola and produced tipo",
+        source: `${HEAD}'doppio :['e array Word Number '[ [{e}] + [{e}]]]
+'vero :['e array Word Number '[ [{e}] = 1]]
+'numero :['e array Word Number '[ [{e}] + 1]]
+'sint :['e array Word Number '[ [{e}] = 1] !syntax]
+'eco :['e array Word any '[{e}]]
+'check :['arms array Syntax any
+  'expect :['nodo Syntax any 'parola String 'tipo String
+    if [nodo -> parola !str = parola]! [error nodo "parola mismatch"]
+    if [nodo -> tipo = tipo]! [error nodo "tipo mismatch"]]
+  expect arms at 0 "=" "Bool"
+  expect arms at 1 "[" "Bool"
+  expect arms at 2 "[" "Number"
+  expect arms at 3 "doppio" "Number"
+  expect arms at 4 "vero" "Bool"
+  expect arms at 5 "numero" "Number"
+  expect arms at 6 "[" "Bool"
+  expect arms at 7 "[" "Number"
+  expect arms at 8 "[" "void"
+  expect arms at 9 "true" "Bool"
+  expect arms at 10 "[" "Bool"
+  expect arms at 11 "and" "Bool"
+  expect arms at 12 "either" "Number"
+  expect arms at 13 "sint" "Bool"
+  expect arms at 14 "[" "Number"
+  expect arms at 15 "[" "any"
+  'c arms at 0
+  if [c -> figli # = 2]! [error c "figli mismatch"]
+  expect c -> figli at 0 "x" "Number"
+  expect c -> figli at 1 "1" "Number"
+  'b arms at 1
+  if [b -> figli # = 1]! [error b "figli mismatch"]
+  expect b -> figli at 0 "=" "Bool"
+  '[print 1]]
+check [ x = 1 [x = 1] [x + 1] doppio x vero x numero x [vero x] [numero x] [print 10] true [true] a > 1 and b < 2 either x = 1 [10] [20] sint x [print 1 x + 1] [eco '[x = 1]] ]`,
+    },
+    // Single Syntax capture, bracketed or not, captures
+    // the comparison as written.
+    {
+        name: "syntax bool unbracketed source head",
+        source: `${HEAD}'neg :['e Syntax Bool
+  if [e -> parola !str = "="]! [error e "parola mismatch"]
+  if [e -> tipo = "Bool"]! [error e "tipo mismatch"]
+  '[either {e} [0] [1]] !syntax]
+print neg x = 1
+print neg [x = 1]`,
+    },
+    // Discordant overloads: a block chooses Syntax when
+    // the other signature cannot take a block, and is a
+    // clear ambiguity when another capture can.
+    {
+        name: "syntax overload against number",
+        source: `${HEAD}'m :['arms array Syntax any '[print 1]]
+'m :['n Number '[print 2]]
+m [ x = 1 [print 10] ]`,
+    },
+    {
+        name: "syntax overload ambiguous block",
+        source: `${HEAD}'m :['arms array Syntax any '[print 1]]
+'m :['arms array Word any '[print 2]]
+m [ x = 1 [print 10] ]`,
+        error: "ambiguous for a block",
+    },
+    {
+        name: "bare syntax",
+        source: `${HEAD}'m :['e Syntax '[print 1]]
+m x`,
+        error: "Syntax needs a produced type",
+    },
     // Clear errors.
     {
         name: "array word variable to !syntax",
