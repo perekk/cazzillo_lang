@@ -12,7 +12,7 @@ import {
     S, adaptLiteralToByte, adaptLiteralToType, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType,
     bnotOperandType, containsDerivedType, containsSyntaxType, DERIVED_BASES, dumpAst, exit, findSuitableSignature, getAsmSignature,
     getAsmVarName, getFunctionIndex, getReturnTypeOfAWord, getVarNamesInText, getWordDefinition,
-    getWordOffsetAndLevel, humanReadableToken, humanReadableType, isArrayLikeType,
+    getWordOffsetAndLevel, givenTypeOfAWord, humanReadableToken, humanReadableType, isArrayLikeType,
     isArraySyntaxType, isDerivedType, isParameter, isRomArrayType, isSyntaxType, isTypeToken, logError, LONG_MASK, MacroCompileError,
     maskForType, nakedDefinitionOf, numericOperandTypes, numericRank, parseLiteralBigInt,
     printModeOf, promoteNumeric, isNumericValueType, isPair64Type, isSignedType, signedValue, syntaxHeadText, syntaxTypeText, widthForType, romArrayBytes, sizeOfContext, sizeOfContextWithMetadata,
@@ -1610,7 +1610,7 @@ export function createVocabulary(): Vocabulary {
                         const strSignatures = varDef.signatures.map(
                             signature => "    " + token.txt + "(" + signature.ins.map(type => humanReadableType(type)).join(", ") + ")"
                         ).join("\n");
-                        const actualSignature = token.txt + "(" + token.childs.map(child => humanReadableType(child.out)).join(", ") + ")";
+                        const actualSignature = token.txt + "(" + token.childs.map(child => humanReadableType(givenTypeOfAWord(child))).join(", ") + ")";
                         logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
                         exit();
                     }

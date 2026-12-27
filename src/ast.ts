@@ -2464,6 +2464,43 @@ export function getReturnTypeOfAWord(token: Token): ValueType {
     return token.out;
 }
 
+// The type a signature error should name for an argument
+// as given. Diagnostic only: matching keeps reading
+// getReturnTypeOfAWord, where a word_block is array Word
+// any whatever it holds, so no signature is accepted or
+// refused differently because of this. But when the
+// produced type of the captured expression is known --
+// the capture conversion stamps it on the word_block it
+// builds, an expression capture stamps its declared
+// type, a single grouped element carries its own out --
+// the message names it instead of leaking the any
+// placeholder: twice(Array of Word of type number), not
+// of any type. A quoted block whose elements were never
+// grouped or typed stays any, honestly.
+export function givenTypeOfAWord(token: Token): ValueType {
+    if (token.type === "word_block") {
+        const producedOf = (t: ValueType | undefined): ValueType | undefined => {
+            if (t === undefined || (t as string) === "any") return undefined;
+            if (t instanceof Array && (t[0] === "word" || t[0] === "syntax")) {
+                return t[1] === "any" ? undefined : t[1];
+            }
+            if (t instanceof Array && t[0] === "array"
+                && t[1] instanceof Array
+                && (t[1][0] === "word" || t[1][0] === "syntax")) {
+                return t[1][1] === "any" ? undefined : t[1][1];
+            }
+            return t;
+        };
+        const produced = producedOf(token.out)
+            ?? (token.childs.length === 1
+                ? producedOf(token.childs[0].out)
+                : undefined);
+        return ["array", ["word", produced ?? "any"]];
+    }
+    if (token.out !== undefined) return token.out;
+    return getReturnTypeOfAWord(token);
+}
+
 // Byte literal adaptation. An integer literal is a number by
 // default, and it only becomes a byte where a byte type is
 // already declared by somebody else: the other operand of a
@@ -2888,7 +2925,7 @@ export function assertChildNumber(token: Token, spec: number | Spec) {
                 }
             } else {
                 if (!areTypesEqual(paramSpec[1], getReturnTypeOfAWord(token.childs[i]))) {
-                    const strParamType = humanReadableType(getReturnTypeOfAWord(token.childs[i]));
+                    const strParamType = humanReadableType(givenTypeOfAWord(token.childs[i]));
                     const strExpectedParamType = humanReadableType(paramSpec[1]);
                     logError(token.childs[i].loc, `'${token.txt}' expects ${strParams} as parameters, but ${token.childs[i].txt} is a ${strParamType} (should be ${strExpectedParamType})`);
                     dumpAst(token);

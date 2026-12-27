@@ -7,7 +7,7 @@
 
 import {
     S, adaptLiteralToByte, areTypesEqual, assertChildNumber, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
-    findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord,
+    findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord, givenTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
     isArrayLikeType, isDerivedType, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
@@ -157,7 +157,7 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
             const strSignatures = varDef.signatures.map(
                 signature => "    " + token.txt + "(" + signature.ins.map(type => humanReadableType(type)).join(", ") + ")"
             ).join("\n");
-            const actualSignature = token.txt + "(" + token.childs.map(child => humanReadableType(child.out)).join(", ") + ")";
+            const actualSignature = token.txt + "(" + token.childs.map(child => humanReadableType(givenTypeOfAWord(child))).join(", ") + ")";
             logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
             exit();
 
@@ -172,7 +172,7 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
             if (isUnknownExpansionType(token.childs[j])) continue;
             if (!areTypesCompatible(token.ins[j], getReturnTypeOfAWord(token.childs[j]))) {
                 const strSignatures = token.ins.map(type => humanReadableType(type)).join(",");
-                logError(token.loc, `the word '${token.txt}' expects the following signatures:\n${strSignatures}\n    the parameters at position ${j + 1} should be '${humanReadableType(token.ins[j])}' instead it's '${humanReadableType(getReturnTypeOfAWord(token.childs[j]))}'`);
+                logError(token.loc, `the word '${token.txt}' expects the following signatures:\n${strSignatures}\n    the parameters at position ${j + 1} should be '${humanReadableType(token.ins[j])}' instead it's '${humanReadableType(givenTypeOfAWord(token.childs[j]))}'`);
                 logError(token.childs[j].loc, `here is the parameter '${token.childs[j].txt}'`);
                 exit();
             }
@@ -3961,7 +3961,7 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
             signature => "    " + functionCall.txt + "(" + signature.ins.map(type => humanReadableType(type)).join(", ") + ")"
         ).join("\n");
 
-        const actualSignature = functionCall.txt + "(" + functionCall.childs.map(child => humanReadableType(getReturnTypeOfAWord(child))).join(", ") + ")";
+        const actualSignature = functionCall.txt + "(" + functionCall.childs.map(child => humanReadableType(givenTypeOfAWord(child))).join(", ") + ")";
         logError(functionCall.loc, `the word '${functionCall.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
         exit();
     }
@@ -4074,7 +4074,13 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
                         // as a single literal word its structure
                         // is lost and regrouping the expansion
                         // rebinds its operators (print twice
-                        // g 3 + 4 doubled the wrong sum).
+                        // g 3 + 4 doubled the wrong sum). The
+                        // produced type is stamped on the
+                        // word_block so a signature error can
+                        // name it (givenTypeOfAWord); matching
+                        // still reads a word_block as array
+                        // Word any, so nothing is accepted or
+                        // refused differently.
                         functionCall.childs[i] = {
                             type: "word_block",
                             txt: "",
@@ -4122,7 +4128,7 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
                                 };
                                 return walk(child);
                             })(),
-                            out: ["array", ["word", "any"]],
+                            out: ["array", ["word", childOuputType]],
                             position: "prefix",
                         } as Token;
                     } else {

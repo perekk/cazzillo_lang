@@ -945,4 +945,57 @@ for (const c of PREFIX_CASES) {
 console.log(`  prefix: ${PREFIX_CASES.length} cases, ` +
     `${PREFIX_CASES.length - prefixFailures}/${PREFIX_CASES.length} as recorded`);
 
-if (failures + comboFailures + identityFailures + postfixFailures + infixFailures + prefixFailures > 0) Deno.exit(1);
+// ---------------------------------------------------------------------
+// Signature error message (2026-12-27, Quirino).
+//
+// Word T is exactly one word by design, so an expression
+// given to it is refused -- correctly. The defect was the
+// message: it named the given signature Array of Word of
+// any type, leaking the placeholder, where the produced
+// type of the captured expression is known. The message
+// now names it; a quoted block, never grouped or typed,
+// stays any honestly. Diagnostic only: matching is
+// unchanged, the same calls are accepted and refused.
+
+const SIGNATURE_PRELUDE = PREFIX_PRELUDE + `
+'twice :['e Word Number '[ {e} + {e} ]]
+'check :['e Word Bool '[either {e} [1] [0]]]
+`;
+
+const SIGNATURE_CASES: PostfixCase[] = [
+    {
+        name: "Word Number given a Number expression",
+        source: `print twice doppio x`,
+        expect: "error",
+        includes: "twice(Array of Word of type number)",
+        note: "the produced type is known, the message names it",
+    },
+    {
+        name: "Word Bool given a Bool expression",
+        source: `print check x > 1`,
+        expect: "error",
+        includes: "check(Array of Word of type boolean)",
+        note: "generic: not a Number special case",
+    },
+    {
+        name: "Word Number given a quoted block",
+        source: `print twice '[doppio x]`,
+        expect: "error",
+        includes: "twice(Array of Word of any type)",
+        note: "quoted elements were never grouped or typed: " +
+            "any is honest here",
+    },
+];
+
+let signatureFailures = 0;
+for (const c of SIGNATURE_CASES) {
+    const r = probe(SIGNATURE_PRELUDE + c.source + "\n");
+    const pass = r.ok === (c.expect === "ok") && r.ast.includes(c.includes);
+    if (!pass) signatureFailures++;
+    console.log(`${pass ? "  " : "!!"} signature | ${c.name} | ${c.source} | ${c.note}`);
+    if (!pass || verbose) console.log(`     ast: ${r.ast}`);
+}
+console.log(`  signature: ${SIGNATURE_CASES.length} cases, ` +
+    `${SIGNATURE_CASES.length - signatureFailures}/${SIGNATURE_CASES.length} as recorded`);
+
+if (failures + comboFailures + identityFailures + postfixFailures + infixFailures + prefixFailures + signatureFailures > 0) Deno.exit(1);
