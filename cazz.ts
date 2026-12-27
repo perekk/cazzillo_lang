@@ -593,7 +593,7 @@ function usage() {
     console.log("        [--show-macro-expansion=NAME:full] as above, plus the grouped body and the internal __ temporaries");
     console.log("        [--show-macro-expansion='NAME[T1,T2]'] only the overload of NAME with those parameter types (short captured type, e.g. '<[Long,Long]', or long form 'array Word Long'); suppressed expansions counted in a closing summary");
     console.log("        [--show-macro-expansion='@file:row:col'] only the macro call at that site (NAME@file:row:col also accepted, file may be a path suffix); signature, position and :full combine");
-    console.log("        [--quiet] suppress compiler tracing (AST dumps, macro expansion, simulator steps)");
+    console.log("        [--quiet] suppress verbose compiler/simulator logging (AST dumps, [PROG] and step tracing); --show-macro-expansion output is not suppressed");
     console.log("        [--verbose] full compiler tracing (the default)");
 }
 
