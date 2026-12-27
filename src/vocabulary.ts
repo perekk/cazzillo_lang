@@ -3532,16 +3532,21 @@ export function createVocabulary(): Vocabulary {
             },
             out: (token) => getAsmSignature(token.childs[0], token).out,
             preprocessTokens: (sequence, vocabulary) => {
+                // An asm already grouped (a Syntax capture
+                // element spliced into a template) carries
+                // its code array as a child: nothing to
+                // convert, and no following token is owed.
+                if (sequence[0].type === "asm" && sequence[0].childs.length > 0) return;
                 if (sequence[0].type === "asm") {
                     // prefix
-                    if (sequence[1].type === "block") {
+                    if (sequence[1]?.type === "block") {
                         sequence[1].type = "array_block";
                         addInstrData(sequence[1], vocabulary);
                         return;
                     }
-                } else if (sequence[1].type === "asm") {
+                } else if (sequence[1]?.type === "asm") {
                     // infix or postfix
-                    if (sequence[2].type === "block") {
+                    if (sequence[2]?.type === "block") {
                         sequence[2].type = "array_block";
                         addInstrData(sequence[2], vocabulary);
                         return;

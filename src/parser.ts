@@ -4565,15 +4565,21 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
     }
     let functionPosition = getInstructionPosition(functionElement);
 
-    // asm arity is defined in the word block that follows
+    // asm arity is defined in the word block that follows;
+    // an asm already grouped (a Syntax capture element
+    // spliced into a template sequence) carries that block
+    // as its first child, and the token after it belongs
+    // to the following statement, not to the asm.
     if (functionElement.type === "asm") {
-        if (functionElement.asmIns === undefined && ast[index + 1].type === "literal" && ast[index + 1].out === "string") {
+        const codeToken = functionElement.childs.length > 0
+            ? functionElement.childs[0] : ast[index + 1];
+        if (functionElement.asmIns === undefined && codeToken.type === "literal" && codeToken.out === "string") {
             functionElement.ins = ["string"];
             functionElement.expectedArity = 1;
             functionElement.out = functionElement.asmOut ?? "void";
             functionElement.expectedArityOut = functionElement.out === "void" ? 0 : 1;
         } else {
-            const { ins, out } = getAsmSignature(ast[index + 1], functionElement);
+            const { ins, out } = getAsmSignature(codeToken, functionElement);
             functionElement.position = functionPosition;
             if (functionElement.nakedBody) {
                 // Naked definition body: the declared
@@ -7227,10 +7233,16 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
     // asm arity is defined in the word block that follows;
     // in a naked definition body the asm takes only its
     // code array, the parameters being classic declarations.
+    // An asm already grouped -- a Syntax capture element
+    // spliced into a template sequence, as in a loop body --
+    // carries its code array as first child and owes only
+    // the operands it does not already hold, never the
+    // token that happens to follow it.
     if (token.type === "asm") {
-        const { ins, out } = getAsmSignature(sequence[1], token);
-        if (token.nakedBody) return { ins: 1, out: out === "void" ? 0 : 1 };
-        return { ins: ins.length, out: out === "void" ? 0 : 1 };
+        const grouped = token.childs.length > 0;
+        const { ins, out } = getAsmSignature(grouped ? token.childs[0] : sequence[1], token);
+        const owed = token.nakedBody ? 1 : ins.length;
+        return { ins: grouped ? Math.max(0, owed - token.childs.length) : owed, out: out === "void" ? 0 : 1 };
     }
 
     if (token.type === "ref_block" || token.type === "block" ||
