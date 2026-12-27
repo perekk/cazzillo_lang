@@ -75,30 +75,31 @@ check("call site step, section rule",
 check("arguments step, inline values",
     traced.includes("argomenti come li riceve la macro")
     && traced.includes("\n  v = x\n")
-    && traced.includes("\n  arms = 1 [print 10] else [print 20]\n"));
+    && traced.includes("\n  arms =\n    1\n    [ print 10 ]\n    else\n    [ print 20 ]\n"));
 check("no grouped body in default", !traced.includes("corpo (raggruppato"));
 check("body execution accumulates result",
-    traced.includes("result :=") && traced.includes("'case_handled false"));
+    traced.includes("result := [ print 20 ]")
+    && /either \[ __g\d+ = 1 \]/.test(traced)
+    && !traced.includes("case_handled"));
 check("simple assignments inline",
-    traced.includes("\n  i := 0\n")
-    && traced.includes("\n  label := 1\n")
-    && traced.includes("\n  body := [ print 10 ]\n")
-    && traced.includes("\n  s := \"else\"\n"));
+    traced.includes("\n  i := 4\n")
+    && traced.includes("\n  label := else\n")
+    && traced.includes("\n  corpo := [ print 20 ]\n")
+    && traced.includes("\n  is-else := true\n")
+    && traced.includes("\n  label := 1\n"));
 check("complex template stays a block",
-    traced.includes("\n  result :=\n    'case_handled false\n    if [ case_handled ! ]"));
+    /\n  result :=\n    either \[ __g\d+ = 1 \]\n    \[ print 10 \]/.test(traced));
 check("horizontal rule between assignment steps",
-    traced.split("\n  " + "─".repeat(36) + "\n").length >= 11);
+    traced.split("\n  " + "─".repeat(36) + "\n").length >= 20);
 check("no internal temporaries in default assignments",
     !/__\w+ :=/.test(traced));
 check("returned template step", traced.includes("template ritornato dal corpo"));
 check("hygiene renaming step",
-    traced.includes("rinomina hygiene") && traced.includes("case_handled  →"));
+    traced.includes("rinomina hygiene") && traced.includes("(nessuna)"));
 check("final expansion step", traced.includes("espansione finale"));
 check("unnamed nested summarized inline, not traced",
-    traced.includes("\n  ↳ macro print → __prin 10 2\n")
-    && traced.includes("\n  ↳ macro and → [__h")
-    && !traced.includes("macro print — espansione")
-    && !traced.includes("macro and — espansione"));
+    !traced.includes("macro print — espansione")
+    && !traced.includes("macro either — espansione"));
 check("default is compact", traced.split("\n").length < 160);
 
 // NAME:full brings back grouped body and temporaries;
@@ -108,15 +109,15 @@ check("full shows grouped body with streq",
     full.includes("corpo (raggruppato") && full.includes("__d1_streq"));
 check("full shows internal temporaries", /__h\d+_\d+_ok :=/.test(full));
 check("full keeps unnamed nested summarized",
-    full.includes("\n  ↳ macro print →")
-    && !full.includes("macro print — espansione"));
+    !full.includes("macro print — espansione"));
 
 // Naming a nested macro gives it the complete trace.
 const named = run(CASE2, ["case", "print"]);
 check("named nested traced in full",
-    named.includes("\n  macro print — espansione")
+    named.includes("macro print — espansione")
     && !named.includes("↳ macro print"));
-check("other nested still summarized", named.includes("\n  ↳ macro and →"));
+check("other nested still summarized",
+    !named.includes("macro either — espansione"));
 
 // Recursive descent of the named macro stays complete.
 const fatt = run(FATT, ["fatt-macro"]);

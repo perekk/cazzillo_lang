@@ -116,6 +116,14 @@ prova-case 9
 case x-case [ 1 [print 10] else [print 20] ]
 case x-case [ 1 [print 30] else [print 40] ]
 
+; Case in value position on Syntax: the value expression
+; is bound once to a hygienic temporary (conta-case moves
+; once, not once per arm), and labels are whole
+; expressions, 70000 !l and 2 + 1 inline.
+'conta-case 0
+'prossimo-case :[inc conta-case 2]
+prin case prossimo-case [ 1 [10] 2 [20] else [30] ] prin " " prin conta-case prin " " prin case 70000 !l [ 70000 !l [40] else [50] ] prin " " print case 3 [ 2 + 1 [60] else [70] ]
+
 ; A macro generating a macro, with a nested splice inside
 ; a cond arm and the outer value baked into the generated
 ; macro's template; the generated parameter placeholder

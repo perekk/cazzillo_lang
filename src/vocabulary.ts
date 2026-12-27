@@ -1622,6 +1622,10 @@ export function createVocabulary(): Vocabulary {
             ins: (token) => {
                 const varDef = getWordDefinition(token.context, token.txt);
                 if (varDef === undefined) {
+                    // Gensym reference in a !syntax fragment,
+                    // defined by the outer template.
+                    if (S.deferMacroExpansion > 0
+                        && token.metadata?.origin === "gensym") return [];
                     logError(token.loc, `cannot find definition for function '${token.txt}', compiler error`);
                     exit();
                 }
@@ -1644,6 +1648,8 @@ export function createVocabulary(): Vocabulary {
                 const varName = token.txt;
                 const varDef = getWordDefinition(token.context, varName);
                 if (varDef === undefined) {
+                    if (S.deferMacroExpansion > 0
+                        && token.metadata?.origin === "gensym") return "any" as ValueType;
                     logError(token.loc, `cannot find definition for function '${token.txt}', compiler error`);
                     exit();
                 }

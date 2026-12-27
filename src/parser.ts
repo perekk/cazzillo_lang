@@ -60,6 +60,12 @@ function getArity(token: Token, vocabulary: Vocabulary): number {
     if (token.type === "word") {
         const varDef = getWordDefinition(token.context, token.txt);
         if (varDef === undefined) {
+            // A gensym reference inside a !syntax fragment:
+            // its definition sits in the outer template the
+            // fragment will be spliced into, so the real
+            // check happens when the expansion regroups.
+            if (S.deferMacroExpansion > 0
+                && token.metadata?.origin === "gensym") return 0;
             logError(token.loc, `Unnkown word '${token.txt}'`);
             exit();
         }
@@ -124,6 +130,10 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
     if (token.type === "word") {
         const varDef = getWordDefinition(token.context, token.txt);
         if (varDef === undefined) {
+            // Gensym reference in a !syntax fragment,
+            // defined by the outer template.
+            if (S.deferMacroExpansion > 0
+                && token.metadata?.origin === "gensym") return undefined;
             logError(token.loc, `Unnkown word '${token.txt}'`);
             exit();
         }
@@ -2282,7 +2292,17 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // types in scope, not the runtime stores between them;
     // a parameter assigned in the body still gets its
     // default declaration below.
-    const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "struct");
+    const completeCode = sequence.filter(token =>
+        (token.type === "lit_word" || token.type === "struct")
+        // A gensym local is a runtime temporary of the
+        // enclosing expansion, not a scope definition:
+        // transporting it makes the expansion program
+        // regroup the enclosing function with the either
+        // group that compares it, where the reference
+        // loses the declaration context (case in a
+        // function body). The captured reference keeps
+        // resolving in the caller context it was written in.
+        && !token.txt.startsWith("__g"));
 
     // A variable definition carried into the expansion
     // program is executed by the simulator there. That is
@@ -3529,6 +3549,19 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Tok
     }
     if (block.type !== "syntax_block") {
         // Plain Syntax parameter: one grouped expression.
+        // A bare variable or call sliced as one token has
+        // no out yet (element grouping is what sets it in
+        // the array form): fill it from the definition, so
+        // tipo reads the produced type, not any.
+        const snapshot = cloneSyntaxToken(child);
+        if (snapshot.out === undefined && snapshot.type === "word") {
+            const def = getWordDefinition(snapshot.context, snapshot.txt);
+            if (def?.type === "value") snapshot.out = def.out;
+            else if (def?.type === "function") {
+                snapshot.out = findSuitableSignature(
+                    snapshot.childs, def.signatures)?.out;
+            }
+        }
         return {
             type: "syntax_block",
             txt: "",
@@ -3536,7 +3569,7 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Tok
             loc: child.loc,
             context: child.context,
             childs: [child],
-            syntaxElements: [cloneSyntaxToken(child)],
+            syntaxElements: [snapshot],
             syntaxSingle: true,
             ins: [],
             out: ["syntax", "any"],
@@ -3649,6 +3682,12 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
                 functionCall.childs[i] = prepareSyntaxCapture(child, sequence, false);
             } else if (isSyntaxType(currentSignatureType)
                 && (child.type === "syntax_block"
+                    // A deferred macro call carries Syntax
+                    // any as the unknown-expansion
+                    // placeholder, not as a Syntax value:
+                    // it is still code to capture, unlike a
+                    // helper call returning a Syntax value.
+                    || isUnknownExpansionType(child)
                     || !areTypesEqual(currentSignatureType, childOuputType))) {
                 functionCall.childs[i] = prepareSyntaxCapture(child, sequence, true);
             } else if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any"
@@ -3950,15 +3989,26 @@ function expandCompositeAsStringPrint(
 
 function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, sequence: AST): ReturnGroupFunctionToken {
     const functionElement = ast[index];
+    if (functionElement.type === "group" && functionElement.groupDeferred) {
+        functionElement.groupDeferred = undefined;
+        groupByExpectedArityOutZero(functionElement.childs, vocabulary, sequence, true);
+        typeCheckGroup(functionElement);
+    }
     // Stage 3 operator overloading: a user definition of a
     // core operator word (+ - * / mod inc dec) whose
     // signature matches the operand types turns the
     // operator token into an ordinary function call. Core
     // signatures are the vocabulary ones; a user signature
     // over core types only is refused at registration, so
-    // existing code grouping is unchanged.
+    // existing code grouping is unchanged. A group, or a
+    // token already carrying its operands, is not an
+    // operator to convert: its txt is the head of the
+    // spliced subtree it wraps (a Syntax label x + 1 or
+    // 3 !d / 2 !d), already grouped inside.
     if (["+", "-", "*", "/", "%", "inc", "dec"].includes(functionElement.txt)
-        && functionElement.type !== "word") {
+        && functionElement.type !== "word"
+        && functionElement.type !== "group"
+        && functionElement.childs.length === 0) {
         const def = getWordDefinition(functionElement.context, functionElement.txt);
         if (def?.type === "function") {
             const left = ast[index - 1];
@@ -6457,6 +6507,13 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
     if (token.type === "word") {
         const varDef = getWordDefinition(token.context, token.txt);
         if (varDef === undefined) {
+            // Gensym temporary referenced from a !syntax
+            // fragment, defined by the outer template:
+            // one value, type any until the regroup.
+            if (S.deferMacroExpansion > 0
+                && token.metadata?.origin === "gensym") {
+                return { ins: 0, out: 1 };
+            }
             const structName = enclosingStructName(token);
             if (structName !== undefined && structName === token.txt) {
                 logError(token.loc, `struct '${structName}' cannot contain a field of its own type: recursive struct types are not supported`);
@@ -6779,9 +6836,29 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             // a macro expansion program, where that name is
             // not registered yet, reported it unknown
             // (fact carried into a print expansion).
-            groupByExpectedArityOutZero(token.childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
-            typeCheckGroup(token);
-            currentDefinitions.push(...token.childs);
+            // When a declaration earlier in this segment
+            // has not parsed yet, grouping the group now
+            // would expand a macro inside it before that
+            // declaration registers, and a reference to it
+            // inside the group would read unknown (case:
+            // the gensym value declaration, then the either
+            // group comparing it). Defer the group childs
+            // to parseBlock, after the declaration segment
+            // has cut and registered.
+            const declaredHere = sequence.slice(lastPointer, j)
+                .filter(t => t.type === "lit_word" && t.txt.startsWith("__g"))
+                .map(t => t.txt);
+            const referencesDeclared = (t: Token): boolean =>
+                declaredHere.includes(t.txt)
+                || t.childs.some(referencesDeclared);
+            if (declaredHere.length > 0
+                && token.childs.some(referencesDeclared)) {
+                token.groupDeferred = true;
+            } else {
+                groupByExpectedArityOutZero(token.childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+                typeCheckGroup(token);
+                currentDefinitions.push(...token.childs);
+            }
         }
 
         token.position = getTokenPosition(sequence.slice(j));
@@ -6970,7 +7047,8 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             if (j === sequence.length - 2) {
                 const nextToken = sequence[j + 1];
                 if (nextToken.type === "ref_block" || nextToken.type === "block" ||
-                    nextToken.type === "record" || nextToken.type === "word_block" || nextToken.type === "word") {
+                    nextToken.type === "record" || nextToken.type === "word_block" || nextToken.type === "word"
+                    || nextToken.type === "group") {
 
                     const freeWords = nextToken.type === "word" ? [nextToken.txt] : getWordUsedButNotDefinedInABlock(nextToken);
                     const currentlyDefinedWords = sequence.slice(lastPointer, j + 1)

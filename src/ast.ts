@@ -344,6 +344,13 @@ export type Token = {
     // so its contents group and expand normally instead
     // of deferring like a captured body.
     syntaxExpansion?: boolean,
+    // A splice group whose childs group late, when the
+    // enclosing sequence segment parses: grouping them
+    // during the scan would expand a macro inside the
+    // group before a declaration earlier in the sequence
+    // has registered (case binds its gensym value, then
+    // the either group compares it).
+    groupDeferred?: boolean,
 };
 
 export type VarDefinitionBase = {
@@ -2079,6 +2086,11 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
             const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
             if (areTypesEqual(currentSignatureType, childOuputType)) continue;
             if (childOuputType === "never") continue;
+            // Any is an unknown placeholder (a gensym
+            // reference in a !syntax fragment, defined by
+            // the outer template): the concrete type is
+            // validated when the expansion regroups.
+            if ((childOuputType as string) === "any") continue;
             // A deferred macro call expands after the
             // splice; its value type is validated then.
             if (isUnknownExpansionType(tokenChilds[j])) continue;
@@ -2261,6 +2273,11 @@ export function getReturnTypeOfAWord(token: Token): ValueType {
                 const signature = findSuitableSignature(token.childs, varDef.signatures);
                 if (signature) return signature.out;
             }
+            // Gensym reference in a !syntax fragment,
+            // defined by the outer template it splices
+            // into: any until the expansion regroups.
+            if (S.deferMacroExpansion > 0
+                && token.metadata?.origin === "gensym") return "any" as ValueType;
         }
 
         logError(token.loc, `the type of word '${token.txt}' is undefined`);
