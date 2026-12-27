@@ -31,25 +31,9 @@ include "lib/std.cazz"
 '> :[ infix priority 70 'a array Word Real 'b array Word Real   '[ {b} real-lt {a} ] ]
 '>= :[ infix priority 70 'a array Word Real 'b array Word Real   '[ [{b} real-lt {a}] or [{a} real-eq {b}] ] ]
 
-; case for Real: twin of the std case, labels compare
-; with the = above and read through !str.
-'case :['v array Word Real 'arms array Word any
-  'result '[ 'case_handled false ]
-  'i 0
-  while i < arms # [
-    'label arms at i
-    'body arms at [i + 1]
-    's label !str
-    if s = "else" [
-      result: '[ {result} if case_handled ! {body} ]
-    ]
-    if [s = "else"] ! [
-      result: '[ {result} if [case_handled !] and [{v} = {label}] [ {body} case_handled: true ] ]
-    ]
-    i: i + 2
-  ]
-  result
-]
+; case needs no Real twin: the Syntax case in std
+; captures the value and labels as grouped elements
+; and compares them with the = above.
 
 'inc :[ 'x array Word Real   '[ {x}: {x} + "1" !r ] ]
 'dec :[ 'x array Word Real   '[ {x}: {x} - "1" !r ] ]

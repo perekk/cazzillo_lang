@@ -158,7 +158,8 @@ struct Stack [
 ; branch, so a tail self call in an arm is in tail
 ; position (tail recursion guarantee). Labels compare
 ; with =, String and Bool through the overloads above,
-; Decimal through its overload in lib/decimal.cazz:
+; Decimal and Real through their overloads in
+; lib/decimal.cazz and lib/real.cazz:
 ; one definition covers every comparable type, since
 ; the value arrives as Syntax, not as a typed capture
 ; whose union would have to name Decimal here. Integer
@@ -179,7 +180,7 @@ struct Stack [
 'case :['v Syntax any 'arms array Syntax any
   'tipo-v v -> tipo
   'intero-v tipo-v = "Byte" or tipo-v = "SByte" or tipo-v = "Number" or tipo-v = "SNumber" or tipo-v = "Long" or tipo-v = "SLong" or tipo-v = "2Long" or tipo-v = "S2Long"
-  if [intero-v] ! and [tipo-v = "Bool"] ! and [tipo-v = "String"] ! and [tipo-v = "Decimal"] ! and [tipo-v = "any"] ! [
+  if [intero-v] ! and [tipo-v = "Bool"] ! and [tipo-v = "String"] ! and [tipo-v = "Decimal"] ! and [tipo-v = "Real"] ! and [tipo-v = "any"] ! [
     error v "case: value type is not comparable; write case x [ 1 [...] else [...] ]"
   ]
   if arms # % 2 = 1 [
