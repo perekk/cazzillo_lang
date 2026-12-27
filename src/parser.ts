@@ -1978,7 +1978,14 @@ function findSyntaxMarker(token: Token): Token | undefined {
         // the inner call expands after this splice, and
         // that expansion's own splice guard catches it
         // if the inner macro fails to interpret it.
-        if (token.deferredMacro && child.syntaxMarker) continue;
+        // The same holds for markers inside a Syntax
+        // capture argument of that call: the field
+        // names of a zip grammar written in a template
+        // ([nome eta] defines Persona as [...] zip) are
+        // elements the inner macro receives, not code
+        // spliced past it.
+        if (token.deferredMacro
+            && (child.syntaxMarker || child.type === "syntax_block")) continue;
         const found = findSyntaxMarker(child);
         if (found !== undefined) return found;
     }
@@ -7903,11 +7910,20 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         token = sequence[j];
 
         if (token.type === "syntax_block") {
-            if (S.deferMacroExpansion > 0 || token.syntaxDeferredCapture) {
-                // A Syntax capture nested inside a captured
-                // body or a template: its elements group
-                // when that inner macro expands after the
-                // splice, in the context where it then sits.
+            if (token.syntaxDeferredCapture) {
+                // A Syntax capture whose macro also takes a
+                // Syntax Word binder: its elements group
+                // when prepareSyntaxCapture knows the binder
+                // name and can declare it in the capture
+                // context. A capture nested inside a captured
+                // body or a !syntax template groups its
+                // elements here instead, under the defer
+                // below: macro calls inside stay unexpanded
+                // until the splice, but contextual markers
+                // (the field names of a zip grammar written
+                // in a template) convert now, or the hygiene
+                // phase after flattening would read them as
+                // free template references.
                 token.ins = [];
                 token.expectedArity = 0;
                 token.out = token.syntaxSingle

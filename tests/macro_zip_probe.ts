@@ -145,6 +145,29 @@ print p -> eta`,
   '[{a} + {b} + {c} + {d}] !syntax]
 print [1 2] with [10 20] pair-sum`,
     },
+    // A grammar macro inside another macro's !syntax
+    // template: the field names are elements of zip's
+    // Syntax capture, not free template references, and
+    // the markers belong to zip's grammar. The template
+    // grouping converts them and the splice guard leaves
+    // them to the deferred zip call.
+    {
+        name: "zip inside a !syntax template",
+        source: `${HEAD}'crea :[ '[ [nome eta] defines Persona as ["davide" 57] zip ] !syntax]
+'p crea
+print p -> nome
+print p -> eta`,
+    },
+    {
+        name: "second grammar macro inside a !syntax template",
+        source: `${HEAD}'somma :[postfix priority 40 'nomi array Syntax any 'con Syntax any 'valori array Syntax any
+  if [con -> parola !str = "'con'"] ! [error con "somma: expected con"]
+  'a valori at 0
+  'b valori at 1
+  '[{a} + {b}] !syntax]
+'crea :[ '[ [nome eta] con [1 2] somma ] !syntax]
+print crea`,
+    },
     // Clear errors on the caller's node.
     {
         name: "wrong defines marker",
