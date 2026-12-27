@@ -12,7 +12,8 @@ include "lib/core.cazz"
   buffer !word
 ]
 
+; a must be known at compile time: the macro unrolls
+; the sum, print mul 2 a expands to print 2 + 2 + 2.
 'a 3
-a: a + 1
 print mul 2 a
 
