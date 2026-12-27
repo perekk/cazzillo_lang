@@ -1127,13 +1127,15 @@ console.log("smoke: fast-load exception fallback ok");
     // counted here from the repository, not hardcoded --
     // a literal total goes stale the day an example is
     // added and blocks the deploy for no real failure.
-    const exampleFileCount = readdirSync(join(studioDir, "..", "examples"))
-        .filter((name) => name.endsWith(".cazz")).length;
+    // The sweep covers core + Amiga classes only.
+    const exampleFileCount = ["core", "amiga"].reduce((total, cls) =>
+        total + readdirSync(join(studioDir, "..", "examples", cls))
+            .filter((name) => name.endsWith(".cazz")).length, 0);
     if (!dosDemo || dosDemo.kind !== "demo" || dosDemo.dosArgs !== "Perekk" ||
         !dosQueens || dosQueens.kind !== "example" ||
         dosEntries.length + amigaDosRefusals.length !== exampleFileCount ||
         !amigaDosRefusals.every((r) => r.file && r.error) ||
-        !amigaDosRefusals.some((r) => r.file === "183_AMIGA_raster.cazz")) {
+        !amigaDosRefusals.some((r) => r.file === "amiga/183_AMIGA_raster.cazz")) {
         fail(`amiga-dos catalog malformed: ${dosEntries.length} entries, ` +
             `${amigaDosRefusals.length} refusals, ${exampleFileCount} example files, ` +
             `demo=${!!dosDemo}, queens=${!!dosQueens}`);

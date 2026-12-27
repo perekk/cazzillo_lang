@@ -13,7 +13,7 @@ const files: Record<string, string> = {};
 for (const name of ["core", "runtime", "vcs"]) {
     files[`/lib/${name}.cazz`] = read(`lib/${name}.cazz`);
 }
-files["/main.cazz"] = read("examples/178_VCS_hello.cazz");
+files["/main.cazz"] = read("examples/vcs/178_VCS_hello.cazz");
 
 let failures = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -56,9 +56,9 @@ check("reset vector is $F000", vector === 0xf000,
 // Snake/plasma demos, asymmetric playfield band and rom-array
 // compile to 4 KB ROMs.
 for (const [name, source, marker] of [
-    ["snake", read("examples/180_VCS_snake.cazz"), "vcs_snake_inner"],
-    ["plasma", read("examples/181_VCS_plasma.cazz"), "vcs_plasma_loop"],
-    ["breakout", read("examples/182_VCS_breakout.cazz"), "vcs_breakout_brick"],
+    ["snake", read("examples/vcs/180_VCS_snake.cazz"), "vcs_snake_inner"],
+    ["plasma", read("examples/vcs/181_VCS_plasma.cazz"), "vcs_plasma_loop"],
+    ["breakout", read("examples/vcs/182_VCS_breakout.cazz"), "vcs_breakout_brick"],
     ["sound", `include "lib/vcs.cazz"
 'snd 0 !<
 'snd1 0 !<
@@ -169,21 +169,21 @@ for (const [name, source] of [
     ["Long rejected", "'x 70000 !l\n"],
     ["array rejected", "'a array 4 Byte\n"],
     ["banner too long",
-        read("examples/178_VCS_hello.cazz")
+        read("examples/vcs/178_VCS_hello.cazz")
             .replaceAll('banner "CAZZILLO"', 'banner "CAZZILLOCAZZILLO"')],
     ["playfield-asym too wide",
         'include "lib/vcs.cazz"\nplayfield-asym \'maze\' \'[\n  "' +
         "#".repeat(41) + '"\n]\n'],
     ["snake-band height rejected",
-        read("examples/180_VCS_snake.cazz")
+        read("examples/vcs/180_VCS_snake.cazz")
             .replace("snake-band 121", "snake-band 120")
             .replace("blank-band 39", "blank-band 40")],
     ["pong-field-band height rejected",
-        read("examples/179_VCS_pong.cazz")
+        read("examples/vcs/179_VCS_pong.cazz")
             .replace("pong-field-band 136", "pong-field-band 17")
             .replace("blank-band 24", "blank-band 143")],
     ["breakout-band height rejected",
-        read("examples/182_VCS_breakout.cazz")
+        read("examples/vcs/182_VCS_breakout.cazz")
             .replace("breakout-band 132", "breakout-band 63")
             .replace("blank-band 24", "blank-band 97")],
     ["score-band height rejected", `include "lib/vcs.cazz"

@@ -223,7 +223,7 @@ in the simulator. A macro may generate a whole naked definition, sim
 clause included — the generated name is a binder the caller passes
 explicitly, as with any macro-generated definition — but a `naked` or
 `sim` fragment among the first-level children of a macro body is an
-error (see `examples/151_C64_macro_naked.cazz`).
+error (see `examples/c64/151_C64_macro_naked.cazz`).
 
 ```cazzillo
 'avg2 :[ naked infix priority 70 'a Byte 'b Byte
@@ -274,7 +274,7 @@ error. `--no-inline` switches inlining off entirely, automatic and
 forced, for debugging and honest benchmarks. The classic backend and
 the simulator accept the directives and ignore them, so the same source
 compiles everywhere with the same output (see
-`examples/160_C64_zp_inline.cazz`). A function that is not inlined
+`examples/c64/160_C64_zp_inline.cazz`). A function that is not inlined
 keeps a register entry point next to the classic one; when every call
 site provably compiles through the register path and the function
 address is never taken, the classic copy is dead and only the register
@@ -417,7 +417,7 @@ prints `-5`, `70000`, `-9`, `7`, `700`. A lowercase union name is a
 warning, not an error. When the body would not typecheck uniformly for
 every member, or the return type cannot be determined, the compiler
 diagnoses the exact point where the type becomes undetermined rather
-than guessing. See `examples/187_type_unions.cazz`.
+than guessing. See `examples/core/187_type_unions.cazz`.
 
 Operators are words, so user code can overload them: defining
 `'+ :[ infix priority 80 'a Decimal 'b Decimal ...]` adds that signature
@@ -440,7 +440,7 @@ print 10 !d / 3 !d
 
 prints `1.500000`, `3.000000`, `3.333333`. A `Decimal` can be a struct
 field or an array element and prints like any other value; see
-`examples/188_decimal.cazz`.
+`examples/core/188_decimal.cazz`.
 
 Structs are defined and instantiated with named components, in any order:
 
@@ -542,7 +542,7 @@ print 2 ++
 ```
 
 Macros are hygienic. The showcase is `clamp`, from
-`examples/103_C64_macro_clamp.cazz`: the three operands arrive
+`examples/core/103_C64_macro_clamp.cazz`: the three operands arrive
 unevaluated (`array Word Number` capture) and are typechecked in the
 caller's context, so a non-`Number` operand is a signature error at the
 call site. The template binds each operand once to a plain temporary —
@@ -583,7 +583,7 @@ explicitly, like the `'i'` and `'v'` of `foreach`, stay the caller's, as
 they should; for names a macro needs to generate explicitly there is
 `gensym`, whose generated names start with `__`. The splices `{v}`,
 `{lo}`, `{hi}` are structural: a captured expression keeps its subtree
-boundary, no defensive brackets needed. `examples/101_C64_macro_hygiene.cazz`
+boundary, no defensive brackets needed. `examples/core/101_C64_macro_hygiene.cazz`
 is the full tour: template functions, loop binders, shadowing, a macro
 generating a macro.
 
@@ -618,7 +618,7 @@ is generated from the compiler vocabulary; sources and details are in
 ### Simulate (no hardware or emulator needed)
 
 ```sh
-deno run --allow-all cazz.ts sim examples/18_func.cazz
+deno run --allow-all cazz.ts sim examples/core/18_func.cazz
 ```
 
 Use `simdebug` instead of `sim` to trace execution word by word. The
@@ -632,11 +632,11 @@ generated code, and [VICE](https://vice-emu.sourceforge.io/) (`x64`) to run
 the result:
 
 ```sh
-# compile only: produces examples/30_C64_life.asm / .prg / .sym
-deno run --allow-all cazz.ts c64 compile examples/30_C64_life.cazz
+# compile only: produces examples/c64/30_C64_life.asm / .prg / .sym
+deno run --allow-all cazz.ts c64 compile examples/c64/30_C64_life.cazz
 
 # compile and launch in VICE
-deno run --allow-all cazz.ts c64 run examples/30_C64_life.cazz
+deno run --allow-all cazz.ts c64 run examples/c64/30_C64_life.cazz
 ```
 
 The zero-page register backend is the default; `--classic` selects the
@@ -652,8 +652,8 @@ program too big for the chosen layout is a clear compile-time error, not
 a corrupt `.prg`. The demo wants the 3k layout:
 
 ```sh
-deno run --allow-all cazz.ts vic20 compile examples/184_VIC20_demo.cazz --vic20-ram=3k
-deno run --allow-all cazz.ts vic20 run examples/184_VIC20_demo.cazz --vic20-ram=3k
+deno run --allow-all cazz.ts vic20 compile examples/vic20/184_VIC20_demo.cazz --vic20-ram=3k
+deno run --allow-all cazz.ts vic20 run examples/vic20/184_VIC20_demo.cazz --vic20-ram=3k
 ```
 
 `lib/vic20.cazz` names the VIC-I registers and the charset/screen
@@ -674,11 +674,11 @@ sprite/playfield macros and a band kernel; the demos are a banner,
 Pong, Snake, Plasma and Breakout (examples 178-182):
 
 ```sh
-# compile only: produces examples/178_VCS_hello.asm / .bin / .sym
-deno run --allow-all cazz.ts vcs compile examples/178_VCS_hello.cazz
+# compile only: produces examples/vcs/178_VCS_hello.asm / .bin / .sym
+deno run --allow-all cazz.ts vcs compile examples/vcs/178_VCS_hello.cazz
 
 # compile and launch in Stella
-deno run --allow-all cazz.ts vcs run examples/178_VCS_hello.cazz
+deno run --allow-all cazz.ts vcs run examples/vcs/178_VCS_hello.cazz
 ```
 
 ### Sharp PC-1500
@@ -718,8 +718,8 @@ ROM is distributed: the Studio emulator asks for the dump of your
 own machine and keeps it in your browser's IndexedDB.
 
 ```sh
-deno run --allow-all cazz.ts sharp compile examples/190_sharp_pc1500.cazz --sharp-rom=A03
-deno run --allow-all cazz.ts sharp compile examples/190_sharp_pc1500.cazz --sharp-rom=A03 --compact
+deno run --allow-all cazz.ts sharp compile examples/sharp/190_sharp_pc1500.cazz --sharp-rom=A03
+deno run --allow-all cazz.ts sharp compile examples/sharp/190_sharp_pc1500.cazz --sharp-rom=A03 --compact
 ```
 
 ### Linux and FreeBSD x86-64
@@ -732,9 +732,9 @@ carry-flag error convention, and is cross-assembled and cross-linked
 the same way.
 
 ```sh
-deno run --allow-all cazz.ts linux compile examples/18_func.cazz
-deno run --allow-all cazz.ts linux run examples/18_func.cazz
-deno run --allow-all cazz.ts freebsd compile examples/24_freebsd_gol.cazz
+deno run --allow-all cazz.ts linux compile examples/core/18_func.cazz
+deno run --allow-all cazz.ts linux run examples/core/18_func.cazz
+deno run --allow-all cazz.ts freebsd compile examples/x86/24_freebsd_gol.cazz
 ```
 
 Forms outside the covered set — 6502 naked/inline asm, hardware
@@ -750,7 +750,7 @@ copperlist macro and sprite/Blitter/Paula/joystick words; the raster
 demo is example 183:
 
 ```sh
-deno run --allow-all cazz.ts amiga compile examples/183_AMIGA_raster.cazz
+deno run --allow-all cazz.ts amiga compile examples/amiga/183_AMIGA_raster.cazz
 ```
 
 With `--amiga-dos` the same compiler emits a relocatable HUNK executable
@@ -760,8 +760,8 @@ in FS-UAE with the AROS ROM, wrapped in a DOS ADF whose startup-sequence
 runs it:
 
 ```sh
-deno run --allow-all cazz.ts amiga compile examples/185_AMIGA_dos_hello.cazz --amiga-dos
-deno run --allow-all cazz.ts amiga run examples/185_AMIGA_dos_hello.cazz --amiga-dos
+deno run --allow-all cazz.ts amiga compile examples/core/185_AMIGA_dos_hello.cazz --amiga-dos
+deno run --allow-all cazz.ts amiga run examples/core/185_AMIGA_dos_hello.cazz --amiga-dos
 ```
 
 Assembling needs `vasmm68k_mot`; running needs FS-UAE. No Kickstart ROM
@@ -908,7 +908,7 @@ the `C64` examples whenever you want to see the machine underneath.
   the reference.
 - Parsing depends on the definitions in scope, so forward references and
   some macro/overload combinations are still tricky (see
-  `examples/98_the_problem.cazz`).
+  `examples/core/98_the_problem.cazz`).
 - Diagnostics are uneven: the common errors name the word, the expected
   type and the place, but not every failure is that polite yet.
 

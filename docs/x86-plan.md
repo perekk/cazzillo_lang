@@ -75,8 +75,8 @@ comparisons), the width selection
 in the facade (two sites), `lib/freebsd.cazz` (syscall
 asm macros written for the old data-stack machine, plus
 `SYS_ioctl`/`SYS_nanosleep` constants and a `Termios`
-struct), `examples/24_freebsd_gol.cazz` and
-`examples/editor.cazz`. There are zero FreeBSD cases in
+struct), `examples/x86/24_freebsd_gol.cazz` and
+`examples/x86/editor.cazz`. There are zero FreeBSD cases in
 the test suite and no x86 mode in the golden corpus.
 Deleting the dead branches is stage 4 of this plan, in
 the same approved change that extends the golden corpus.

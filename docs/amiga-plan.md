@@ -998,7 +998,7 @@ prints draws into the old runtime bitplane under the
 demo's Copper list, invisible. That is the contract,
 not magic.
 
-Demo `examples/183_AMIGA_raster.cazz`: one arena
+Demo `examples/amiga/183_AMIGA_raster.cazz`: one arena
 bitplane with diagonal white stripes, sixteen
 Copper rasterbars whose colours rotate every frame,
 a bouncing 16x16 sprite steered by the joystick, a

@@ -115,7 +115,7 @@ include "lib/core.cazz"
 ; 	speed_t		c_ispeed;	/* input speed */ 4
 ; 	speed_t		c_ospeed;	/* output speed */ 4
 ; };
-; Kept from the pre-stage-4 file: examples/editor.cazz
+; Kept from the pre-stage-4 file: examples/x86/editor.cazz
 ; declares a Termios and passes its address to ioctl.
 ; The field layout is the old approximation (qword
 ; slots on x86), declared, not silently corrected here.

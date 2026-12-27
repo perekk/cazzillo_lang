@@ -320,7 +320,7 @@ for (const ram of VIC20_RAM_NAMES) {
 // slot save/restore around the self call keeps the outer
 // activation's parameters alive on the VIC-20 too.
 {
-    const built = await build("recursion", read("examples/189_recursion.cazz"), "16k");
+    const built = await build("recursion", read("examples/core/189_recursion.cazz"), "16k");
     if ("error" in built) {
         check("recursion 189 builds", false, built.error.split("\n").slice(-3).join(" "));
     } else {
@@ -338,7 +338,7 @@ for (const ram of VIC20_RAM_NAMES) {
 
 // Demo 184 on its declared 3k layout: title, hearts,
 // rainbow row, closing line, sound silenced, screenshot.
-const demo = await build("demo", read("examples/184_VIC20_demo.cazz"), "3k");
+const demo = await build("demo", read("examples/vic20/184_VIC20_demo.cazz"), "3k");
 if ("error" in demo) {
     check("demo 184 builds (3k)", false, demo.error.split("\n").slice(-3).join(" "));
 } else {
@@ -418,7 +418,7 @@ try {
         String(e).slice(0, 90));
 }
 
-const tooBig = await build("demo-unexpanded", read("examples/184_VIC20_demo.cazz"), "unexpanded");
+const tooBig = await build("demo-unexpanded", read("examples/vic20/184_VIC20_demo.cazz"), "unexpanded");
 check("demo on unexpanded refused by layout guard",
     "error" in tooBig && tooBig.error.includes("static layout exceeds the layout area"),
     "error" in tooBig ? tooBig.error.split("\n").find(l => l.includes("Cazzillo")) ?? "" : "built anyway");

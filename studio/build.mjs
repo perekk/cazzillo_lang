@@ -90,7 +90,7 @@ const git = (args) => execFileSync("git", args, { cwd: repoDir, encoding: "utf8"
 // environment for the branch/commit stamp shown on the page.
 const vfs = {
     files,
-    example: readFileSync(join(repoDir, "examples/66_C64_demo.cazz"), "utf8"),
+    example: readFileSync(join(repoDir, "examples/c64/66_C64_demo.cazz"), "utf8"),
     startupId: "plasma",
     commit: process.env.GITHUB_SHA ? process.env.GITHUB_SHA.slice(0, 7) : git(["rev-parse", "--short", "HEAD"]),
     branch: process.env.GITHUB_REF_NAME || git(["rev-parse", "--abbrev-ref", "HEAD"]),
@@ -137,8 +137,13 @@ if (!catalog.some((entry) => entry.id === vfs.startupId)) {
 // Demo 185 is promoted to the DOS demo with its greeting
 // argument; the rest are examples titled from their file
 // names. Bare-metal entries above are untouched.
-const exampleFiles = readdirSync(join(repoDir, "examples"))
-    .filter((n) => n.endsWith(".cazz")).sort();
+// Class selection: the AmigaDOS sweep covers the core
+// examples plus the Amiga-specific ones, never another
+// platform's examples.
+const exampleFiles = ["core", "amiga"].flatMap((cls) =>
+    readdirSync(join(repoDir, "examples", cls))
+        .filter((n) => n.endsWith(".cazz"))
+        .map((n) => `${cls}/${n}`)).sort();
 const sweepStarted = Date.now();
 // Two chunks, not four: each sweep process accumulates
 // compiler cache across its examples (RSS past 1.4 GB
@@ -172,8 +177,8 @@ for (const file of exampleFiles) {
         });
         continue;
     }
-    const base = file.replace(/\.cazz$/, "");
-    const isDemo = file === "185_AMIGA_dos_hello.cazz";
+    const base = file.split("/").pop().replace(/\.cazz$/, "");
+    const isDemo = file === "amiga/185_AMIGA_dos_hello.cazz";
     const entry = {
         id: isDemo ? "amiga-dos-hello" : `amiga-dos-${base}`,
         kind: isDemo ? "demo" : "example",

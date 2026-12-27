@@ -564,7 +564,7 @@ if (hello !== undefined) {
 // Direct recursion (example 189): per-activation frames
 // make the self calls reentrant on the 68000 as on x86.
 await checkAgainstSimulator("recursion 189",
-    read("examples/189_recursion.cazz"));
+    read("examples/core/189_recursion.cazz"));
 
 // Arithmetic that reaches the emitters at runtime
 // (a string length divisor does not fold), Byte wrap,
@@ -830,8 +830,8 @@ print chipbase
 // Curated examples the backend now covers, each
 // compared with the simulator.
 for (const example of [
-    "02_vars", "04_if", "06_while", "07_context",
-    "18_func", "38_logical_operators",
+    "core/02_vars", "core/04_if", "core/06_while", "core/07_context",
+    "core/18_func", "core/38_logical_operators",
 ]) {
     await checkAgainstSimulator(`example ${example}`,
         read(`examples/${example}.cazz`));
@@ -1049,10 +1049,10 @@ print time >= t1
 // Curated stage-3 examples, each compared with the
 // simulator.
 for (const example of [
-    "10_heap", "14_string_join", "25_struct",
-    "26_struct_accessor", "27_struct_in_struct",
-    "28_array", "85_C64_zp_foreach", "86_C64_zp_forval",
-    "98_C64_error_never", "196_tail_recursion_amiga",
+    "core/10_heap", "core/14_string_join", "core/25_struct",
+    "core/26_struct_accessor", "core/27_struct_in_struct",
+    "core/28_array", "c64/85_C64_zp_foreach", "c64/86_C64_zp_forval",
+    "core/98_C64_error_never", "amiga/196_tail_recursion_amiga",
 ]) {
     await checkAgainstSimulator(`example ${example}`,
         read(`examples/${example}.cazz`));
@@ -1142,7 +1142,7 @@ print "AFTER"
 if (wanted("demo 183")) {
     try {
         const built = await compileToAdf(
-            read("examples/183_AMIGA_raster.cazz"));
+            read("examples/amiga/183_AMIGA_raster.cazz"));
         const got = await bootAndCheckDemo(built.adfPath);
         check("demo 183 raster colours",
             got.magenta > 20 && got.saturated > 5000
@@ -1363,7 +1363,7 @@ print dos-exit-code
 if (wanted("DOS")) {
     try {
         const hello = await compileToHunk(
-            read("examples/185_AMIGA_dos_hello.cazz"));
+            read("examples/core/185_AMIGA_dos_hello.cazz"));
         const relocTotal = hello.hunks.reduce(
             (sum, hunk) => sum + hunk.relocations.reduce(
                 (inner, group) => inner + group.offsets.length, 0), 0);
@@ -1620,7 +1620,7 @@ if (wanted("DOS hot-swap")) {
     try {
         const runner = await compileToHunk(dosRunnerSource);
         const first = await compileToHunk(
-            read("examples/185_AMIGA_dos_hello.cazz"));
+            read("examples/core/185_AMIGA_dos_hello.cazz"));
         const second = await compileToHunk(`
 include "lib/amiga-dos.cazz"
 print "Hola, " . dos-arg . "!"
@@ -1750,13 +1750,13 @@ if (wanted("DOS sweep")) {
     let swept = 0;
     const refused: string[] = [];
     for (const example of [
-        "02_vars", "04_if", "06_while", "07_context",
-        "10_heap", "14_string_join", "18_func",
-        "25_struct", "26_struct_accessor",
-        "27_struct_in_struct", "28_array",
-        "38_logical_operators", "85_C64_zp_foreach",
-        "86_C64_zp_forval", "98_C64_error_never",
-        "185_AMIGA_dos_hello",
+        "core/02_vars", "core/04_if", "core/06_while", "core/07_context",
+        "core/10_heap", "core/14_string_join", "core/18_func",
+        "core/25_struct", "core/26_struct_accessor",
+        "core/27_struct_in_struct", "core/28_array",
+        "core/38_logical_operators", "c64/85_C64_zp_foreach",
+        "c64/86_C64_zp_forval", "core/98_C64_error_never",
+        "core/185_AMIGA_dos_hello",
     ]) {
         try {
             await compileToHunk(read(`examples/${example}.cazz`));
@@ -1775,7 +1775,7 @@ if (wanted("DOS sweep")) {
 if (wanted("DOS CLI")) {
     const path = `${dir}/cli-dos.cazz`;
     Deno.writeTextFileSync(path,
-        read("examples/185_AMIGA_dos_hello.cazz"));
+        read("examples/core/185_AMIGA_dos_hello.cazz"));
     const ran = await runCommand(Deno.execPath(), [
         "run", "--allow-all", root + "cazz.ts",
         "amiga", "compile", path, "--amiga-dos", "--quiet",

@@ -144,24 +144,24 @@ async function checkExpected(name: string, source: string, expected: string) {
 // stage-2 set (variables, comparisons, if/either,
 // while, contexts, functions).
 const hello = await checkAgainstSimulator(
-    "example 05_string", read("examples/05_string.cazz"));
+    "example 05_string", read("examples/core/05_string.cazz"));
 
 // Direct recursion (example 189): per-activation frames
 // make the self calls reentrant on x86-64.
 await checkAgainstSimulator(
-    "recursion 189", read("examples/189_recursion.cazz"));
+    "recursion 189", read("examples/core/189_recursion.cazz"));
 
 // Void and nested recursion (example 192): traversal
 // modifying in place, nested self call with capture.
 await checkAgainstSimulator(
     "recursion void nested 192",
-    read("examples/192_recursion_void_nested.cazz"));
+    read("examples/core/192_recursion_void_nested.cazz"));
 
 // Heap scope release (example 193): values match the
 // simulator; address reuse, coalescing and best-fit are
 // native-only observables with declared expected output.
 const heap193 = await checkAgainstSimulator(
-    "heap scope 193", read("examples/193_heap_scope.cazz"));
+    "heap scope 193", read("examples/core/193_heap_scope.cazz"));
 await checkExpected("heap reuse coalesce best-fit", `
 include "lib/std.cazz"
 'alloc-addr :['n Number
@@ -204,7 +204,7 @@ print best = small-addr
 // second peak maps only one more 2 MiB segment. A
 // program that never allocates maps nothing.
 await checkAgainstSimulator(
-    "heap segments 198", read("examples/198_heap_segments.cazz"));
+    "heap segments 198", read("examples/core/198_heap_segments.cazz"));
 {
     const peak = await compileAndRun(`
 include "lib/std.cazz"
@@ -253,7 +253,7 @@ print peak 40
 // reuse the activation; fact is not tail and keeps
 // its call. Simulator and native agree.
 await checkAgainstSimulator(
-    "tail recursion 194", read("examples/194_tail_recursion.cazz"));
+    "tail recursion 194", read("examples/core/194_tail_recursion.cazz"));
 // Native-only depth: five million tail iterations
 // complete with constant stack (an ordinary call
 // chain this deep exhausts the process stack), and
@@ -285,7 +285,7 @@ print grow seed 200000
 // buffer with an extra newline, so this one declares
 // its expected native output.
 await checkExpected("example 01_sum (raw emit bytes)",
-    read("examples/01_sum.cazz"),
+    read("examples/core/01_sum.cazz"),
     "\x93CLEARED THE SCREEN. THIS IS NOT A BUG!\nCAZZ\rCAZZ\r");
 
 // The hello binary is a pure static executable.
@@ -377,8 +377,8 @@ print [70000 !l] !n
 // Stage-2 curated examples, each compared with the
 // simulator byte for byte.
 for (const example of [
-    "02_vars", "03_compare", "04_if", "06_while",
-    "07_context", "18_func", "19_func2", "20_func3",
+    "core/02_vars", "core/03_compare", "core/04_if", "core/06_while",
+    "core/07_context", "core/18_func", "core/19_func2", "core/20_func3",
 ]) {
     await checkAgainstSimulator(`example ${example}`,
         read(`examples/${example}.cazz`));
@@ -610,11 +610,11 @@ async function checkRefusal(name: string, source: string, needle: string,
 // structs, the std stack, string join, foreach/forval
 // and the dense struct program.
 for (const example of [
-    "14_string_join", "21_func4", "25_struct",
-    "26_struct_accessor", "27_struct_in_struct",
-    "28_array", "31_stack",
-    "85_C64_zp_foreach", "86_C64_zp_forval",
-    "98_C64_error_never", "177_C64_struct_dense",
+    "core/14_string_join", "core/21_func4", "core/25_struct",
+    "core/26_struct_accessor", "core/27_struct_in_struct",
+    "core/28_array", "core/31_stack",
+    "c64/85_C64_zp_foreach", "c64/86_C64_zp_forval",
+    "core/98_C64_error_never", "c64/177_C64_struct_dense",
 ]) {
     await checkAgainstSimulator(`example ${example}`,
         read(`examples/${example}.cazz`));

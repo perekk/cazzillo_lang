@@ -228,7 +228,7 @@ async function runCheck(
 }
 
 // Example 190 inside the base machine's budget.
-const example = read("examples/190_sharp_pc1500.cazz");
+const example = read("examples/sharp/190_sharp_pc1500.cazz");
 const ex = await runCheck("example 190", example);
 if (ex !== null) {
     check("example 190 fits 1792", ex.bytes <= 1792,
@@ -242,7 +242,7 @@ await runCheck("example 190 compact", example, 1792, undefined, true);
 // same program is past the base budget uncompacted).
 // Thousands of tail iterations prove constant stack;
 // fact inside it is not tail and still recurses.
-const tailExample = read("examples/197_tail_recursion_sharp.cazz");
+const tailExample = read("examples/sharp/197_tail_recursion_sharp.cazz");
 const tailCompact = await runCheck("example 197 tail compact",
     tailExample, 1792, undefined, true);
 if (tailCompact !== null) {

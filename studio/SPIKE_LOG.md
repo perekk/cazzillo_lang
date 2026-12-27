@@ -24,7 +24,7 @@ npm run build     # bundles ../cazz.ts, snapshots lib/*.cazz into dist/
 npm run serve     # http://127.0.0.1:8137/
 ```
 
-The page opens with the plasma demo (`examples/66_C64_demo.cazz`).
+The page opens with the plasma demo (`examples/c64/66_C64_demo.cazz`).
 Press Run: compile (fresh worker) -> dasm -> `.prg` Blob URL ->
 emulator iframe. Edit the source and Run again: the iframe restarts
 with the new program, the page does not refresh. The header shows the
@@ -83,7 +83,7 @@ as absolute in pass 1 and zero-page later, and every following label
 shifts. Native dasm 2.20.14 iterates back to convergence; 2.20.11
 does not. This is almost certainly also what produced the
 `NO_CARRY_*` label mismatches seen with
-`examples/entities_in_progress.cazz` on another machine.
+`examples/c64/entities_in_progress.cazz` on another machine.
 
 Fix in the compiler: the EQU block (`ZP_EQU_DEFINITIONS`) is now
 emitted in the prelude, right after `processor 6502`, before first

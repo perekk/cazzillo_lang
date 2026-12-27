@@ -35,16 +35,16 @@ function check(label: string, condition: boolean) {
 }
 
 // The original crash: Life classic, then Caves classic, one process.
-const lifeClassic = await compileExample("examples/30_C64_life.cazz", false);
-const cavesClassic = await compileExample("examples/52_C64_caves.cazz", false);
+const lifeClassic = await compileExample("examples/c64/30_C64_life.cazz", false);
+const cavesClassic = await compileExample("examples/c64/52_C64_caves.cazz", false);
 check("life then caves classic in one process", lifeClassic.length > 0 && cavesClassic.length > 0);
 
 // Recompiling the same program must produce identical asm every
 // time (alias/group counters reset, no state leaks).
-const cavesZp1 = await compileExample("examples/52_C64_caves.cazz", true);
-const plasmaZp = await compileExample("examples/68_C64_plasma_bench.cazz", true);
-const cavesZp2 = await compileExample("examples/52_C64_caves.cazz", true);
-const plasmaZp2 = await compileExample("examples/68_C64_plasma_bench.cazz", true);
+const cavesZp1 = await compileExample("examples/c64/52_C64_caves.cazz", true);
+const plasmaZp = await compileExample("examples/c64/68_C64_plasma_bench.cazz", true);
+const cavesZp2 = await compileExample("examples/c64/52_C64_caves.cazz", true);
+const plasmaZp2 = await compileExample("examples/c64/68_C64_plasma_bench.cazz", true);
 check("caves zp asm identical across recompiles", cavesZp1 === cavesZp2);
 check("plasma zp asm identical across recompiles", plasmaZp === plasmaZp2);
 
