@@ -7262,6 +7262,16 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
 
     if (token.type === "either") return { ins: token.expectedArity, out: 0 };
     if (token.type === "error") return { ins: token.expectedArity ?? 1, out: 0 };
+    // An instruction already grouped with its arguments
+    // (a Syntax capture element spliced into a template
+    // sequence) owes no further operands, exactly as a
+    // grouped word call above: emit with its byte child
+    // is a void statement, not a call still waiting for
+    // a value from the next token.
+    if (token.childs.length >= token.expectedArity
+        && token.expectedArity > 0) {
+        return { ins: 0, out: token.expectedArityOut };
+    }
     return { ins: token.expectedArity, out: token.expectedArityOut };
 }
 
@@ -7806,6 +7816,33 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 }
                 coerced = true;
             }
+            // A quoted name at a typed Syntax ordinal is
+            // the old spelling of the reference itself
+            // (loop 'i' 'w2' '[...]'): the parameter
+            // captures the expression w2, exactly as the
+            // unquoted form does. Syntax any keeps the
+            // lit-word (a marker), Syntax Word is the
+            // binder branch above, and a name-capture
+            // overload in the mix keeps the quoted form
+            // as the explicit choice of that signature.
+            const isTypedSyntaxType = (t: ValueType) =>
+                t instanceof Array && t[0] === "syntax"
+                && t[1] !== "any" && !isSyntaxWordType(t);
+            if (!coerced && token.type === "literal"
+                && token.sourceTxt.startsWith("'")
+                && slot.types.some(isTypedSyntaxType)
+                && !slot.types.some(isNameCaptureType)) {
+                const def = getWordDefinition(token.context, token.txt);
+                if (def?.type === "value") {
+                    token.type = "word";
+                    token.sourceTxt = token.txt;
+                    token.out = def.out;
+                    token.ins = [];
+                    token.expectedArity = 0;
+                    token.expectedArityOut = 1;
+                    coerced = true;
+                }
+            }
             const isSyntaxBlockType = (t: ValueType) =>
                 isArraySyntaxAnyType(t)
                 || (t instanceof Array && t[0] === "syntax");
@@ -7825,6 +7862,19 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                     logError(token.loc,
                         `macro '${slot.macro}' parameter ${slot.ordinal + 1} is ambiguous for a block: its signatures disagree (${slot.types.map(t => humanReadableType(t)).join(" / ")}); rename or remove one overload`);
                     exit();
+                }
+                if (token.type === "word_block") {
+                    // Quoted form '[ ... ]: the contents are
+                    // flat tokens, nested brackets included
+                    // as open/close tokens. Regain the
+                    // bracket structure before element
+                    // grouping, exactly as prepareSyntaxCapture
+                    // does for a word_block it receives
+                    // directly, or a nested block inside the
+                    // quoted body reaches grouping as a bare
+                    // '[' with no arity.
+                    token.childs = groupSequence(token.loc.filename,
+                        token.childs, vocabulary, token.context).childs;
                 }
                 token.type = "syntax_block";
                 // A plain Syntax parameter captures one

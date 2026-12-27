@@ -2257,8 +2257,18 @@ export function romArrayTableFor(token: Token): RomArrayTable {
 // how a bracketed condition [x = 1] reads before either
 // validates it as Bool after the splice.
 export function isUnknownExpansionType(token: Token): boolean {
-    if (!isSyntaxType(token.out) || token.out[1] !== "any") return false;
     if (token.deferredMacro) return true;
+    // A macro word nested as an argument inside a capture
+    // (emit hor_char) was not grouped as a deferred call
+    // element, so it carries no flag and its out may be
+    // the template type from its signature: still a
+    // deferred expansion, validated after the splice.
+    if (S.deferMacroExpansion > 0 && token.type === "word"
+        && getWordDefinition(token.context, token.txt)?.type === "function"
+        && getWordDefinition(token.context, token.txt)?.isMacro) {
+        return true;
+    }
+    if (!isSyntaxType(token.out) || token.out[1] !== "any") return false;
     if ((token.type === "block" || token.type === "group")
         && token.childs.length > 0) {
         return isUnknownExpansionType(token.childs[token.childs.length - 1]);
@@ -2451,6 +2461,16 @@ export function getReturnTypeOfAWord(token: Token): ValueType {
             const varDef = getWordDefinition(token.context, token.txt);
             if (varDef?.type === "value") return varDef.out;
             if (varDef?.type === "function") {
+                // A macro call deferred inside a capture or
+                // template expands after the splice: its
+                // signature out is the template it returns,
+                // not the type the expansion produces, so
+                // validation defers to the regroup there
+                // (emit hor_char, hor_char a define macro
+                // returning '[99 !<]).
+                if (S.deferMacroExpansion > 0 && varDef.isMacro) {
+                    return "any" as ValueType;
+                }
                 const signature = findSuitableSignature(token.childs, varDef.signatures);
                 if (signature) return signature.out;
             }
