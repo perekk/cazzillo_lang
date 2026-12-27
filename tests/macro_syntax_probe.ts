@@ -2,7 +2,11 @@
 // typed elements as opaque immutable Syntax nodes
 // (parola/tipo/figli), builds new trees with !syntax
 // templates and returns Syntax; raw array Word capture
-// is unchanged. Syntax exists only during expansion:
+// is unchanged. An undefined word occupying a whole
+// element of an array Syntax capture is a contextual
+// marker: the lit-word node the user could have written
+// quoted, so a DSL keyword reserves no global name.
+// Syntax exists only during expansion:
 // reaching runtime code, mutating a node, or feeding
 // !syntax anything but a literal quoted template are
 // clear errors, never internal ones.
@@ -139,6 +143,88 @@ check [ x = 1 [x = 1] [x + 1] doppio x vero x numero x [vero x] [numero x] [prin
   '[either {e} [0] [1]] !syntax]
 print neg x = 1
 print neg [x = 1]`,
+    },
+    // Contextual markers: an undefined word occupying a
+    // whole element arrives as the lit-word node, parola
+    // 'else', tipo Word, no figli -- the same node as the
+    // explicit quoted form, bracketed or not.
+    {
+        name: "marker node is the lit-word node",
+        source: `${HEAD}'check :['arms array Syntax any
+  'expect :['nodo Syntax any 'parola String 'tipo String 'figli Number
+    if [nodo -> parola !str = parola]! [error nodo "parola mismatch"]
+    if [nodo -> tipo = tipo]! [error nodo "tipo mismatch"]
+    if [nodo -> figli # = figli]! [error nodo "figli mismatch"]]
+  expect arms at 0 "'else'" "Word" 0
+  expect arms at 2 "'else'" "Word" 0
+  expect arms at 4 "[" "Word" 1
+  expect arms at 6 "[" "Word" 1
+  'b arms at 4
+  expect b -> figli at 0 "'else'" "Word" 0
+  'q arms at 6
+  expect q -> figli at 0 "'else'" "Word" 0
+  '[print 1]]
+check [ else [1] 'else' [2] [else] [3] ['else'] [4] ]`,
+    },
+    // A user DSL gets its own keywords from the capture,
+    // with no global definitions: from/to are markers
+    // only inside range's arms.
+    {
+        name: "user dsl markers",
+        source: `${HEAD}'range :['arms array Syntax any
+  'a arms at 0
+  'b arms at 2
+  if [a -> parola !str = "'from'"]! [error a "range: expected from"]
+  if [b -> parola !str = "'to'"]! [error b "range: expected to"]
+  'lo arms at 1
+  'hi arms at 3
+  '[print [{lo}] print [{hi}]] !syntax]
+range [ from [1] to [10] ]`,
+    },
+    // A defined else is an ordinary name again: usable
+    // outside case, a Number label inside it, and the
+    // marker is then written quoted.
+    {
+        name: "user else is a normal name",
+        source: `${HEAD}'else 2
+print else
+print case x [ else [20] 'else' [30] ]`,
+    },
+    // The marker guard is whole-element only: inside an
+    // expression, with a value after it, or in a single
+    // Syntax capture, an undefined word stays unknown.
+    {
+        name: "marker inside expression",
+        source: `${HEAD}case x [ x + els [print 10] else [print 20] ]`,
+        error: "unknown word 'els'",
+    },
+    {
+        name: "marker with argument",
+        source: `${HEAD}'m :['arms array Syntax any '[print 1]]
+m [ foo 1 [print 2] ]`,
+        error: "unknown word 'foo'",
+    },
+    {
+        name: "marker in single syntax capture",
+        source: `${HEAD}'neg :['e Syntax Bool '[either {e} [0] [1]] !syntax]
+print neg [else]`,
+        error: "unknown word 'else'",
+    },
+    // Splicing a marker uninterpreted is a clear error,
+    // one node or the whole arms sequence.
+    {
+        name: "spliced marker",
+        source: `${HEAD}'bad :['arms array Syntax any
+  'e arms at 0
+  '[ {e} print 99 ] !syntax]
+bad [ else [print 1] ]`,
+        error: "marker 'else' was spliced",
+    },
+    {
+        name: "spliced marker in arms",
+        source: `${HEAD}'bad :['arms array Syntax any '[ {arms} ] !syntax]
+bad [ else [print 1] ]`,
+        error: "marker 'else' was spliced",
     },
     // Discordant overloads: a block chooses Syntax when
     // the other signature cannot take a block, and is a

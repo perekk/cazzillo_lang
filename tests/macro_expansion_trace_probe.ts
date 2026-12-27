@@ -75,7 +75,7 @@ check("call site step, section rule",
 check("arguments step, inline values",
     traced.includes("argomenti come li riceve la macro")
     && traced.includes("\n  v = x\n")
-    && traced.includes("\n  arms =\n    1\n    [ print 10 ]\n    else\n    [ print 20 ]\n"));
+    && traced.includes("\n  arms =\n    1\n    [ print 10 ]\n    'else'\n    [ print 20 ]\n"));
 check("no grouped body in default", !traced.includes("corpo (raggruppato"));
 check("body execution accumulates result",
     traced.includes("result := [ print 20 ]")
@@ -83,7 +83,7 @@ check("body execution accumulates result",
     && !traced.includes("case_handled"));
 check("simple assignments inline",
     traced.includes("\n  i := 4\n")
-    && traced.includes("\n  label := else\n")
+    && traced.includes("\n  label := 'else'\n")
     && traced.includes("\n  corpo := [ print 20 ]\n")
     && traced.includes("\n  is-else := true\n")
     && traced.includes("\n  label := 1\n"));

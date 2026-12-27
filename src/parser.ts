@@ -1917,6 +1917,33 @@ function traceInline(prefix: string, rendered: string): string | undefined {
     return line.length <= 72 ? line : undefined;
 }
 
+// A contextual marker spliced into generated code is a
+// DSL keyword the macro failed to interpret: a clear
+// error at the marker, never silent code. Reading it as
+// a name ('{e}, '{e}, {e}:) is interpreting it and stays
+// legal; only the plain {e} splice is refused.
+function findSyntaxMarker(token: Token): Token | undefined {
+    if (token.syntaxMarker) return token;
+    for (const child of token.childs) {
+        const found = findSyntaxMarker(child);
+        if (found !== undefined) return found;
+    }
+    for (const element of token.syntaxElements ?? []) {
+        const found = findSyntaxMarker(element);
+        if (found !== undefined) return found;
+    }
+    return undefined;
+}
+
+function assertNoSyntaxMarker(token: Token) {
+    const marker = findSyntaxMarker(token);
+    if (marker !== undefined) {
+        throw new MacroCompileError(
+            `marker '${marker.txt}' was spliced into the generated code: a contextual marker is not code, the macro must interpret it instead of splicing it`,
+            marker.loc);
+    }
+}
+
 // !syntax template construction, installed in the
 // simulator by doMacro: '[ either {condizione} {corpo}
 // [{result}] ]!syntax. Holes holding Syntax values enter
@@ -2064,6 +2091,7 @@ function buildSyntaxTemplate(
                 for (let i = 0; i < values[0]; i++) {
                     const handle = readNumberFromHeap(simEnv, values[1] + i * 8);
                     const node = cloneSyntaxToken(syntaxValueToken(simEnv, handle, token));
+                    assertNoSyntaxMarker(node);
                     node.syntaxSplice = true;
                     flat.push(node);
                 }
@@ -2078,6 +2106,7 @@ function buildSyntaxTemplate(
             if (isSyntaxType(type)) {
                 const node = cloneSyntaxToken(syntaxValueToken(simEnv, values[0], token));
                 if (token.type === "word") {
+                    assertNoSyntaxMarker(node);
                     node.syntaxSplice = true;
                     flat.push(node);
                 } else if (token.type === "lit_word" || token.type === "set_word") {
@@ -2797,6 +2826,12 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     // tokens inherit that word's metadata.
     const flatTokens: AST = [];
     if (returned.kind === "syntax") {
+        const marker = findSyntaxMarker(returned.token);
+        if (marker !== undefined) {
+            logError(marker.loc,
+                `marker '${marker.txt}' was spliced into the generated code: a contextual marker is not code, the macro must interpret it instead of splicing it`);
+            exit();
+        }
         // Syntax return: the tree flattens to tokens
         // directly, provenance and contexts intact, with
         // no text round-trip. Hygiene, free-reference
@@ -3611,7 +3646,8 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean): Tok
         S.deferMacroExpansion++;
         S.syntaxCaptureDepth++;
         try {
-            groupByExpectedArityOutZero(block.childs, vocabulary, sequence, true);
+            groupByExpectedArityOutZero(block.childs, vocabulary, sequence, true,
+                !single);
         } finally {
             S.syntaxCaptureDepth--;
             S.deferMacroExpansion--;
@@ -6677,7 +6713,7 @@ function multiPostfixClaimsAcrossCut(
     return false;
 }
 
-function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean) {
+function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean, syntaxElements = false) {
     let childLeft = 0;
     let lastPointer = 0;
     let startingNewSequence = true;
@@ -6717,8 +6753,65 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         || (t instanceof Array && (t[0] === "word"
             || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word")));
 
+    // Contextual markers: in the element sequence of an
+    // array Syntax capture, an undefined word occupying a
+    // whole element is a DSL keyword of the receiving
+    // macro, not a name to resolve: it becomes the
+    // lit-word the user could have written ('else'), a
+    // Syntax node with no figli and tipo Word, and the
+    // macro interprets it. Whole element is the guard:
+    // nothing is waiting for an operand or argument (no
+    // open slots, no child still owed -- the previous
+    // element may be an expression label whose segment
+    // the scan has not closed yet) and a marker is
+    // followed by a block element or the end of the
+    // sequence, as else is
+    // followed by its body. An undefined word inside an
+    // expression (x + els), as an operand (print els) or
+    // with a value after it (foo 1, indistinguishable
+    // from a call) stays the usual unknown-word error,
+    // and a defined word stays an ordinary expression:
+    // a user 'else 5 makes else a Number label in case,
+    // and the marker is then written 'else' explicitly.
+    // The bracketed form [else] is the same marker as
+    // the single child of a block element.
+    const convertMarker = (token: Token) => {
+        token.type = "literal";
+        token.sourceTxt = `'${token.txt}'`;
+        token.internalValueType = ["word", "any"];
+        token.out = ["word", "any"];
+        token.ins = [];
+        token.expectedArity = 0;
+        token.expectedArityOut = 1;
+        token.position = "prefix";
+        token.priority = 1000;
+        token.childs = [];
+        token.syntaxMarker = true;
+    };
+    const isBlockElement = (token: Token | undefined) =>
+        token !== undefined
+        && (token.type === "block" || token.type === "syntax_block"
+            || token.type === "word_block" || token.type === "ref_block"
+            || token.type === "record" || token.type === "array_block"
+            || token.type === "group");
+
     for (let j = 0; j < sequence.length; j++) {
         let token = sequence[j];
+
+        if (syntaxElements && slots.length === 0 && childLeft <= 0) {
+            if (token.type === "word" && !token.txt.startsWith("__")
+                && getWordDefinition(token.context, token.txt) === undefined
+                && (j === sequence.length - 1
+                    || isBlockElement(sequence[j + 1]))) {
+                convertMarker(token);
+            } else if (token.type === "block" && token.childs.length === 1
+                && token.childs[0].type === "word"
+                && !token.childs[0].txt.startsWith("__")
+                && getWordDefinition(token.childs[0].context,
+                    token.childs[0].txt) === undefined) {
+                convertMarker(token.childs[0]);
+            }
+        }
 
         const tokenPosition0 = getTokenPosition([token]);
         const fillsSlot = tokenPosition0 === "prefix";
@@ -6797,6 +6890,13 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                     exit();
                 }
                 token.type = "syntax_block";
+                // A plain Syntax parameter captures one
+                // expression, an array Syntax parameter the
+                // element sequence: only the sequence form
+                // admits contextual markers, so remember
+                // which one this block is before grouping.
+                token.syntaxSingle = slot.types.every(t => isSyntaxType(t))
+                    ? true : undefined;
                 coerced = true;
             }
         }
@@ -6892,7 +6992,8 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 S.deferMacroExpansion++;
                 try {
                     groupByExpectedArityOutZero(token.childs, vocabulary,
-                        definitions.concat(currentDefinitions), doTypeCheck);
+                        definitions.concat(currentDefinitions), doTypeCheck,
+                        !token.syntaxSingle);
                 } finally {
                     S.deferMacroExpansion--;
                     S.syntaxCaptureDepth--;

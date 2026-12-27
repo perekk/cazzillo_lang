@@ -328,6 +328,13 @@ export type Token = {
     // is the handle itself instead of an array of handles.
     syntaxElements?: Token[],
     syntaxSingle?: boolean,
+    // A contextual marker in an array Syntax capture: an
+    // undefined word occupying a whole element, converted
+    // to the lit-word the user could have written ('else').
+    // The macro reads parola/tipo/figli exactly as for the
+    // explicit form; the flag only stops the marker being
+    // spliced into generated code uninterpreted.
+    syntaxMarker?: boolean,
     // A Syntax subtree spliced into a !syntax template:
     // when the expansion is flattened back to tokens the
     // subtree keeps its boundary as a transparent group,
@@ -1854,7 +1861,7 @@ export function syntaxTypeText(t: ValueType | undefined): string {
             if (t[0] === "romarray") return "rom-array " + syntaxTypeText(t[1]);
             if (t[0] === "addr") return "addr " + syntaxTypeText(t[1]);
             if (t[0] === "word") {
-                return t[1] === "any" ? "Word any" : "Word " + syntaxTypeText(t[1]);
+                return t[1] === "any" ? "Word" : "Word " + syntaxTypeText(t[1]);
             }
             return t[1] === "any" ? "Syntax any" : "Syntax " + syntaxTypeText(t[1]);
     }

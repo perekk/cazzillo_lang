@@ -132,14 +132,6 @@ struct Stack [
 ; Bool equality: the core has no = for Bool Bool either.
 '= :[ infix priority 70 'a array Word Bool 'b array Word Bool '[ [ 'ok either {a} [{b}] [{b} !] ok ] ] ]
 
-; The else marker of case: a Syntax value, so it exists
-; only while a macro expands. In a Syntax capture it is
-; one element whose parola is else; case recognises it
-; and never splices it. Used as a runtime value it is
-; the usual clear Syntax error, and the name is reserved
-; by this library, as it already was inside case arms.
-'else '[true] !syntax
-
 ; CASE: choice on a value, arms are label/block pairs,
 ; else last and optional:
 ;   case tipo [
@@ -175,6 +167,15 @@ struct Stack [
 ; in the value, labels and bodies keep resolving where
 ; they were written, and a splice inside an arm body
 ; resolves in the enclosing macro context, as with cond.
+; Else is a contextual marker, not a definition: an
+; undefined word occupying a whole arm element arrives
+; as the lit-word 'else' with tipo Word, exactly as if
+; written quoted, and no name is reserved outside the
+; arms -- a user else stays a normal variable, and in
+; the arms it is then a label expression, the marker
+; being written 'else' explicitly. Any other marker in
+; label position is an error on that node, so a typo
+; like els is caught here, not spliced or compared.
 'case :['v Syntax any 'arms array Syntax any
   'tipo-v v -> tipo
   'intero-v tipo-v = "Byte" or tipo-v = "SByte" or tipo-v = "Number" or tipo-v = "SNumber" or tipo-v = "Long" or tipo-v = "SLong" or tipo-v = "2Long" or tipo-v = "S2Long"
@@ -199,10 +200,29 @@ struct Stack [
     if [corpo -> parola !str = "["] ! [
       error corpo "case: arm body must be a block; write case x [ 1 [...] else [...] ]"
     ]
-    'is-else label -> parola !str = "else"
-    if label -> parola !str = "[" and label -> figli # = 1 [
-      if [label -> figli at 0] -> parola !str = "else" [
+    'parola-label label -> parola !str
+    'is-else parola-label = "'else'"
+    if parola-label = "[" and label -> figli # = 1 [
+      'figlio label -> figli at 0
+      'parola-figlio figlio -> parola !str
+      if parola-figlio = "'else'" [
         is-else: true
+      ]
+      if parola-figlio # > 0 [
+        'codice-figlio peek [parola-figlio !addr]
+        if codice-figlio = 39 !< [
+          if [is-else] ! [
+            error figlio "case: unknown marker in label position; write else [...]"
+          ]
+        ]
+      ]
+    ]
+    if parola-label # > 0 [
+      'codice-label peek [parola-label !addr]
+      if codice-label = 39 !< [
+        if [is-else] ! [
+          error label "case: unknown marker in label position; write else [...]"
+        ]
       ]
     ]
     if label -> parola !str = "[" and label -> tipo = "void" and [is-else] ! [

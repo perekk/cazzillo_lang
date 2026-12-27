@@ -3,6 +3,9 @@
 // is a whole expression -- 70000 !l, a Decimal
 // expression, x + 1, bracketed whole -- and case works
 // in value position with a final else, as cond does.
+// Else is a contextual marker (the lit-word 'else'
+// with tipo Word), not a reserved definition, and any
+// other marker in label position is an error there.
 // A label without a body, a body without a label, a
 // non-block body, an else that is not last, a label of
 // an incompatible kind and a value of a non-comparable
@@ -49,6 +52,7 @@ const BLOCK = "case: arm body must be a block; write case x [ 1 [...] else [...]
 const ELSE = "case: else must be the last arm; write case x [ 1 [...] else [...] ]";
 const TYPE = "case: label type does not match the value; write case x [ 1 [...] else [...] ]";
 const VALUE = "case: value type is not comparable; write case x [ 1 [...] else [...] ]";
+const MARKER = "case: unknown marker in label position; write else [...]";
 
 type Case = { name: string; source: string; error?: string; row?: number; col?: number };
 const cases: Case[] = [
@@ -59,6 +63,9 @@ const cases: Case[] = [
     { name: "expression label", source: `${HEAD}print case 3 [ x + 1 [60] else [70] ]` },
     { name: "bracketed value and label", source: `${HEAD}print case [x + 1] [ [3] [60] else [70] ]` },
     { name: "bracketed else", source: `${HEAD}print case x [ 1 [10] [else] [20] ]` },
+    { name: "explicit else marker", source: `${HEAD}print case x [ 1 [10] 'else' [20] ]` },
+    { name: "bracketed explicit else marker", source: `${HEAD}print case x [ 1 [10] ['else'] [20] ]` },
+    { name: "user else label", source: `${HEAD}'else 2\nprint else\nprint case x [ else [20] 'else' [30] ]` },
     { name: "string value", source: `${HEAD}print case s [ "ciao" [10] else [20] ]` },
     { name: "bool value", source: `${HEAD}print case b [ true [10] else [20] ]` },
     { name: "byte value number label", source: `${HEAD}print case y [ 200 [10] else [20] ]` },
@@ -96,6 +103,21 @@ const cases: Case[] = [
         name: "body not a block",
         source: `${HEAD}case x [ 1 print 10 else [print 20] ]`,
         error: BLOCK, row: 6, col: 12,
+    },
+    {
+        name: "unknown marker label",
+        source: `${HEAD}case x [ 1 [print 10] els [print 20] ]`,
+        error: MARKER, row: 6, col: 23,
+    },
+    {
+        name: "unknown bracketed marker label",
+        source: `${HEAD}case x [ [els] [print 20] ]`,
+        error: MARKER, row: 6, col: 11,
+    },
+    {
+        name: "unknown explicit marker label",
+        source: `${HEAD}case x [ 'els' [print 20] ]`,
+        error: MARKER, row: 6, col: 10,
     },
     {
         name: "else not last",
