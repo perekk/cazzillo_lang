@@ -855,4 +855,94 @@ for (const c of INFIX_CASES) {
 console.log(`  infix: ${INFIX_CASES.length} cases, ` +
     `${INFIX_CASES.length - infixFailures}/${INFIX_CASES.length} as recorded`);
 
-if (failures + comboFailures + identityFailures + postfixFailures + infixFailures > 0) Deno.exit(1);
+// ---------------------------------------------------------------------
+// Prefix call as a non-final parameter (2026-12-27, Nicola).
+//
+// A parameter is a grouped expression, cut by arity
+// balance, in every position: `either x < "2" !r [1] [0]`
+// failed when Real became a library type, because the
+// comparison macro expands to a plain call at the same
+// priority as either and either claimed its head token
+// alone as the condition (`__d1_real_cmp` undefined, its
+// arguments still ungrouped beside it). The same shape
+// failed for a plain function call, a prefix macro call
+// and an ordinary function's first parameter. Name and
+// block captures stay exactly one token, as before.
+//
+// Only the produced AST is asserted here, nothing is
+// compiled.
+
+const PREFIX_PRELUDE = `
+include "lib/core.cazz"
+'helper :['n Number 'm Number n < m]
+'lt10 :['a array Word Number '[helper {a} 10]]
+'lt :[infix priority 70 'a array Word Number 'b array Word Number '[helper {a} {b}]]
+'f :['b Bool 'n Number either b [n] [0]]
+'m :['a array Word Bool 'b Number '[either {a} [{b}] [0]]]
+'doppio :['n Number n * 2]
+'m3 :['e array Word Number 'b Number '[{e} + {b}]]
+'x 5
+`;
+
+const PREFIX_CASES: PostfixCase[] = [
+    {
+        name: "either, infix macro condition unbracketed",
+        source: `print either x lt 10 [1] [0]`,
+        expect: "ok",
+        includes: "word:__d1_helper word:x 10",
+        note: "the comparison expansion groups whole as the " +
+            "condition, the Real regression in miniature",
+    },
+    {
+        name: "either, plain call condition unbracketed",
+        source: `print either helper x 10 [1] [0]`,
+        expect: "ok",
+        includes: "word:helper word:x 10",
+        note: "a function call at the same priority as either " +
+            "is the condition, not its head token alone",
+    },
+    {
+        name: "either, prefix macro condition unbracketed",
+        source: `print either lt10 x [1] [0]`,
+        expect: "ok",
+        includes: "word:__d1_helper word:x 10",
+        note: "the macro slice expands and regroups before " +
+            "either captures it",
+    },
+    {
+        name: "ordinary function, call in first parameter",
+        source: `print f helper x 10 7`,
+        expect: "ok",
+        includes: "(word:helper word:x 10)",
+        note: "arity balance cuts helper x 10 as the first " +
+            "parameter and 7 as the second",
+    },
+    {
+        name: "typed capture macro, call in capture parameter",
+        source: `print m helper x 10 7`,
+        expect: "ok",
+        includes: "word:helper word:x 10",
+        note: "array Word Bool captures the whole expression",
+    },
+    {
+        name: "array Word Number capture, call in capture parameter",
+        source: `print m3 doppio x 7`,
+        expect: "ok",
+        includes: "word:doppio word:x",
+        note: "a typed capture is an expression, not a name: " +
+            "only Word any is a name by position",
+    },
+];
+
+let prefixFailures = 0;
+for (const c of PREFIX_CASES) {
+    const r = probe(PREFIX_PRELUDE + c.source + "\n");
+    const pass = r.ok === (c.expect === "ok") && r.ast.includes(c.includes);
+    if (!pass) prefixFailures++;
+    console.log(`${pass ? "  " : "!!"} prefix | ${c.name} | ${c.source} | ${c.note}`);
+    if (!pass || verbose) console.log(`     ast: ${r.ast}`);
+}
+console.log(`  prefix: ${PREFIX_CASES.length} cases, ` +
+    `${PREFIX_CASES.length - prefixFailures}/${PREFIX_CASES.length} as recorded`);
+
+if (failures + comboFailures + identityFailures + postfixFailures + infixFailures + prefixFailures > 0) Deno.exit(1);

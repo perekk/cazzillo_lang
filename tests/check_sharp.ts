@@ -484,7 +484,7 @@ prin neg "1.5" !r prin " " prin abs [neg "2.5" !r]
     await runCheck(`real ops2${tag}`, `include "lib/sharp-real.cazz"
 prin real-to-int "42.9" !r prin " " prin sgn [neg "7" !r] prin " "
 'x "1.5" !r
-prin either [x < "2" !r] [1] [0] prin " "
+prin either x < "2" !r [1] [0] prin " "
 prin deg "12.3456" !r
 `, 10000, undefined, compact);
     await runCheck(`streq long${tag}`, `include "lib/std.cazz"

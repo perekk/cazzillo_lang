@@ -4589,36 +4589,48 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         const macroDef = functionElement.type === "word"
             ? getWordDefinition(functionElement.context, functionElement.txt)
             : undefined;
-        // Macro parameters are grouped expressions, not
-        // single tokens: `loop i fact 5 [body]` must cut
-        // fact 5 as the limit parameter, not slice three
-        // tokens and leave the body behind (Perekk: the
-        // limit can be a factorial). Boundaries are found
-        // by arity balance first; only when some parameter
+        // Parameters are grouped expressions, not single
+        // tokens: `loop i fact 5 [body]` must cut fact 5
+        // as the limit parameter, not slice three tokens
+        // and leave the body behind (Perekk: the limit
+        // can be a factorial). The same holds for an
+        // ordinary function (`f helper x 10 7`) and for a
+        // typed expression capture (`either x < "2" !r
+        // [1] [0]`, where the comparison macro expands
+        // to a plain call at the same priority as either
+        // and either must not claim its head token alone
+        // as the condition). Boundaries are found by
+        // arity balance first; only when some parameter
         // is more than one token does this path group it,
         // otherwise the original token slicing below runs
         // unchanged (capture macros like prin rely on its
         // last-child recursion expanding the captured call).
         const macroSlices: AST[] = [];
         const macroSliceTypes: ValueType[][] = [];
-        if (macroDef?.type === "function" && macroDef.isMacro
+        if (macroDef?.type === "function"
             && arityNeeded > 0 && currentNumOfChilds === 0) {
             let consumed = 0;
             const sigs = macroDef.signatures.filter(s => s.ins.length === arityNeeded);
             for (let ordinal = 0; ordinal < arityNeeded; ordinal++) {
                 const start = index + 1 + consumed;
                 if (start >= ast.length) break;
-                // A capture ordinal (name, quoted body,
-                // expression capture) is exactly one token
-                // here: an infix after it belongs to the
-                // next parameter, never to the name
-                // (`loop i n + 2 [body]`, plus pre-grouped),
-                // and captures keep their existing grouping.
+                // A name or block capture ordinal is
+                // exactly one token here: an infix after
+                // it belongs to the next parameter, never
+                // to the name (`loop i n + 2 [body]`, plus
+                // pre-grouped), and a quoted body is one
+                // block token. A typed capture (array Word
+                // Bool, Word Number, Syntax Bool) captures
+                // an expression instead, so its extent is
+                // the arity balance below, like an ordinary
+                // parameter: the captured call groups whole
+                // before the enclosing call claims it.
                 const types = sigs.map(s => s.ins[ordinal]);
                 const singleToken = types.length > 0 && types.every(t =>
-                    t instanceof Array && (t[0] === "word"
+                    t instanceof Array
+                    && ((t[0] === "word" && t[1] === "any")
                         || (t[0] === "array" && t[1] instanceof Array
-                            && (t[1][0] === "word"
+                            && ((t[1][0] === "word" && t[1][1] === "any")
                                 || (t[1][0] === "syntax" && t[1][1] === "any")))));
                 if (singleToken) {
                     macroSlices.push([ast[start]]);
@@ -4667,11 +4679,33 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                     } finally {
                         if (syntaxSlice) S.deferMacroExpansion--;
                     }
-                    if (grouped.result.length === 1) return grouped.result[0];
+                    // A macro call inside the slice expands
+                    // to flat tokens (`lt10 x` becomes the
+                    // call `__d1_helper x 10`): regroup the
+                    // expansion as the statement it is, the
+                    // same rescan a macro expansion in a
+                    // segment gets, or the parameter would
+                    // carry the bare head token with its
+                    // arguments still ungrouped beside it.
+                    let result = grouped.result;
+                    if (grouped.macroExpansion) {
+                        result = flattenTokens(result);
+                        const flattenedSet = new Set<Token>();
+                        const collectFlattened = (t: Token) => {
+                            flattenedSet.add(t);
+                            t.childs.forEach(collectFlattened);
+                        };
+                        result.forEach(collectFlattened);
+                        result.forEach(t =>
+                            removeWordsDefinition(t, flattenedSet));
+                        groupByExpectedArityOutZero(result,
+                            vocabulary, sequence, false);
+                    }
+                    if (result.length === 1) return result[0];
                     const group: Token = {
                         type: "group", txt: "", sourceTxt: "",
                         loc: slice[0].loc, context: slice[0].context,
-                        childs: grouped.result, position: "prefix",
+                        childs: result, position: "prefix",
                     } as Token;
                     typeCheckGroup(group);
                     return group;
