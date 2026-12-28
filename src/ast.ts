@@ -8,7 +8,7 @@
 
 // The one version string of the compiler: the CLI banner
 // prints it, hosts may read it from here. Bump it here only.
-export const CAZZILLO_VERSION = "1.2.3";
+export const CAZZILLO_VERSION = "0.0.1";
 
 // Compiler log level. "normal" is the default everywhere: the
 // CLI prints a four-line summary (version, macro expansions
