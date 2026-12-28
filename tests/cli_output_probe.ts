@@ -1,5 +1,5 @@
 // CLI output probe: the default output is the sober
-// four-line summary Perekk asked for (version, macro
+// five-line summary Perekk asked for (version, macro
 // expansions and their time, parsing, compiling), --quiet
 // prints nothing but errors, --verbose keeps the full
 // debug tracing, and the simulator's stdout stays the
@@ -44,13 +44,14 @@ const summaryPatterns = [
     /^\d+ macro expanded in \d+(\.\d+)? sec$/,
     /^parsing \d+(\.\d+)? sec$/,
     /^compiling \d+(\.\d+)? sec$/,
+    /^output .*prog\.prg [\d.]+ bytes$/,
 ];
 
 const def = await runCli(["c64", "compile", sourcePath]);
 const defLines = def.stdout.trimEnd().split("\n");
 check("default compile succeeds", def.success, def.stderr);
-check("default compile is exactly the four summary lines",
-    defLines.length === 4
+check("default compile is exactly the five summary lines",
+    defLines.length === 5
         && summaryPatterns.every((pattern, i) => pattern.test(defLines[i])),
     JSON.stringify(defLines));
 check("default compile stderr is empty", def.stderr === "", def.stderr);

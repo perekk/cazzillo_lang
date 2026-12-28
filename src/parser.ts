@@ -2028,11 +2028,16 @@ function startCaxxProgramCapture(build: CaxxProgramBuild) {
     if (previousDiagnostics !== null) {
         const recording: CazzilloDiagnostic[] = [];
         const push = recording.push.bind(recording);
-        recording.push = (...items: CazzilloDiagnostic[]) => {
-            build.diagnostics.push(...items);
-            previousDiagnostics.push(...items);
-            return push(...items);
-        };
+        // Non-enumerable: the array travels back through
+        // worker postMessage in the compile pool, and a
+        // function property would break structured clone.
+        Object.defineProperty(recording, "push", {
+            value: (...items: CazzilloDiagnostic[]) => {
+                build.diagnostics.push(...items);
+                previousDiagnostics.push(...items);
+                return push(...items);
+            },
+        });
         S.hostDiagnostics = recording;
     }
     build.restore = () => {
