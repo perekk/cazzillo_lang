@@ -1,0 +1,20 @@
+; Page-boundary probe for the entities shape: a 6-byte
+; struct array plus 300 records is 3600 heap bytes, so
+; the array slots and the records cross page boundaries
+; wherever the heap starts. Classic and zp must agree.
+include "lib/c64.cazz"
+struct Entity ['pos Number 'life Number 'label Byte 'active Bool]
+'N 300
+'mobs array N Entity
+loop 'i' N '[
+  change mobs i new Entity [
+    'pos 1000 + i 'life 100 + i 'label i !< 'active true]]
+'sum 0
+loop 'i' N '[
+  sum: sum + [mobs at i] -> pos + [mobs at i] -> life
+    + [mobs at i] -> label !n]
+[mobs at 299] -> life: 777
+print sum
+prin [mobs at 0] -> pos prin " " print [mobs at 299] -> pos
+print [mobs at 299] -> life
+print "DONE"

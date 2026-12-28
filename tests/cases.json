@@ -1457,5 +1457,17 @@
     "source": "examples/c64/195_tail_recursion_c64.cazz",
     "zpRegisters": false,
     "expectScreen": ["1032", "6", "120", "42", "7", "9999", "9997", "9998", "99"]
+  },
+  {
+    "name": "202-zp-struct-array-page",
+    "source": "examples/202_C64_struct_array_page.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["60070", "1000 1299", "777", "DONE"]
+  },
+  {
+    "name": "202-classic-struct-array-page",
+    "source": "examples/202_C64_struct_array_page.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["60070", "1000 1299", "777", "DONE"]
   }
 ]
