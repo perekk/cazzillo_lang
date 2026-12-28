@@ -645,6 +645,20 @@ async function executeShellCommand(cmd: string, args: string[] = [], inheritStdo
 // code generation. External assemblers/linkers and the
 // emulator run are not counted. Seconds print with up to
 // two decimals, trailing zeros dropped (2.1, not 2.10).
+// Final produced file size, thousands separated with
+// the Italian dot (4.096 bytes). Printed with the sober
+// summary, so --quiet suppresses it and --verbose keeps
+// it; the simulator produces no file and prints none.
+async function printOutputSize(path: string) {
+    if (S.compilerLogLevel === "quiet") return;
+    try {
+        const size = (await Deno.stat(path)).size;
+        const grouped = String(size).replace(
+            /\B(?=(\d{3})+(?!\d))/g, ".");
+        console.log(`output ${path} ${grouped} bytes`);
+    } catch { /* assembler already reported its failure */ }
+}
+
 function printCompileSummary(parsingMs: number, compilingMs: number) {
     const seconds = (ms: number) => String(Number((ms / 1000).toFixed(2)));
     console.log(`cazzillo v. ${CAZZILLO_VERSION}`);
@@ -871,6 +885,8 @@ async function main() {
             ? [basename + ".asm", "-f3", "-o" + basename + ".bin", "-s" + basename + ".sym"]
             : [basename + ".asm", "-o" + basename + ".prg", "-s" + basename + ".sym"];
         await executeShellCommand("dasm", args);
+        await printOutputSize(
+            basename + (target === "vcs" ? ".bin" : ".prg"));
 
         if (action === "run") {
             if (target === "vic20") {
@@ -893,6 +909,7 @@ async function main() {
         // on a FreeBSD host the base as/ld link it natively.
         await executeShellCommand("as", ["-o", basename + ".o", basename + ".asm"]);
         await executeShellCommand("ld", ["-o", basename, basename + ".o"]);
+        await printOutputSize(basename);
 
         if (action === "run") {
             if (target !== Deno.build.os) {
@@ -930,6 +947,7 @@ async function main() {
             await executeShellCommand(vasm,
                 ["-Fhunkexe", "-kick1hunks", "-nosym", "-m68000",
                     "-o", basename, basename + ".asm"]);
+            await printOutputSize(basename);
             const executable = await Deno.readFile(basename);
             const hunks = parseAmigaHunk(executable);
             const relocations = hunks.reduce(
@@ -966,6 +984,7 @@ async function main() {
                 ["-Fbin", "-m68000", "-o", basename + ".bin", basename + ".asm"]);
             const image = await Deno.readFile(basename + ".bin");
             await Deno.writeFile(basename + ".adf", wrapAmigaAdf(image));
+            await printOutputSize(basename + ".adf");
             if (verboseLogging()) {
                 console.log(`ADF: ${basename}.adf (${image.length} byte image)`);
             }
@@ -1020,6 +1039,7 @@ async function main() {
             exit();
         }
         await Deno.writeFile(basename + ".bin", assembled.bytes);
+        await printOutputSize(basename + ".bin");
         if (verboseLogging()) {
             console.log(
                 `Sharp: ${basename}.bin (${assembled.bytes.length} bytes at $${origin.toString(16).toUpperCase()}, ${budget - assembled.bytes.length} of ${budget} free)`);
