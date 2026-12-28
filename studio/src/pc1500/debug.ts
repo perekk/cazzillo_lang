@@ -73,8 +73,20 @@ export class Debugger {
    * Run until a breakpoint, an illegal opcode, or the cycle budget.
    * Resuming from a breakpoint steps over it first, so "run" does
    * not immediately stop again on the same address.
+   *
+   * haltPc, when given, is the PC just past a sentinel HLT that
+   * means "program finished": stop there instead of stepping on.
+   * Without this the periodic timer interrupt wakes the CPU from
+   * the sentinel HLT inside the same run slice (the compiled
+   * program returns with interrupts enabled), the ROM handler
+   * RTIs to the bytes past the sentinel, and execution wanders
+   * into garbage -- the beep-only compact program died with an
+   * illegal opcode at $0000 this way, while a variant that
+   * printed afterwards happened to reach the HLT at a timer
+   * phase where the slice ended first. BASIC idle HLTs at other
+   * PCs are not affected: they still wait for the timer.
    */
-  run(maxCycles: number): RunResult {
+  run(maxCycles: number, haltPc?: number): RunResult {
     const cpu = this.machine.cpu;
     let done = 0;
     if (this.breakpoints.has(cpu.p) && !cpu.illegalOpcode) {
@@ -83,6 +95,9 @@ export class Debugger {
     while (done < maxCycles) {
       if (cpu.illegalOpcode) {
         return { stop: "illegal", cycles: done, pc: cpu.p };
+      }
+      if (haltPc !== undefined && cpu.halted && cpu.p === haltPc) {
+        return { stop: "halted", cycles: done, pc: cpu.p };
       }
       if (this.breakpoints.has(cpu.p)) {
         return { stop: "breakpoint", cycles: done, pc: cpu.p };

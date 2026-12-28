@@ -51,6 +51,10 @@ function setStatus(text: string): void {
 let running = false;
 let hasRom = false;
 let programRunning = false;
+// PC just past the HLT sentinel a compiled program RTNs to
+// (set on Studio Run below); the run loop stops there before
+// the timer interrupt can wake the CPU past the sentinel.
+let programHaltPc: number | undefined;
 let last = performance.now();
 let frameCount = 0;
 let lastAnnText = "\0";
@@ -146,7 +150,7 @@ function frame(now: number): void {
     // ~12 ms of emulated time, not on frame boundaries.
     while (budget > 0) {
       const slice = Math.min(budget, 16384);
-      result = dbg.run(slice);
+      result = dbg.run(slice, programRunning ? programHaltPc : undefined);
       budget -= slice;
       processKeyQueue();
       if (result.stop === "breakpoint" || result.stop === "illegal") break;
@@ -202,6 +206,7 @@ window.addEventListener("message", (event) => {
   const injected = injectBinary(machine, origin, binary);
   machine.write(0x4000, 0xfd);
   machine.write(0x4001, 0xb1);
+  programHaltPc = 0x4002;
   machine.cpu.s = 0x47fe;
   machine.write(0x47ff, 0x40);
   machine.write(0x4800, 0x00);

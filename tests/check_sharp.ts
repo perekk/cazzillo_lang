@@ -20,6 +20,8 @@
 //   . ~/workspace/cazzillo-test-env/setup.sh
 //   deno run --allow-all tests/check_sharp.ts
 import { compileCazzillo } from "../cazz.ts";
+import { Pc1500 as StudioPc1500 } from "../studio/src/pc1500/machine.ts";
+import { Debugger as StudioDebugger } from "../studio/src/pc1500/debug.ts";
 import { SHARP_FONT_3X5 } from "../src/lh5801.ts";
 import { assemble } from "../src/lh5801asm.ts";
 import { disassemble } from "../src/lh5801disasm.ts";
@@ -395,6 +397,72 @@ prin key_ascii
         check(`lib key_ascii/beep${compact ? " compact" : ""}`,
             ran.text === "50",
             `(display ${JSON.stringify(ran.text)}, ${built.sharpBytes} bytes)`);
+    }
+}
+
+// Studio sentinel regression: the beep-only compact
+// program (139 bytes) died in Studio with an illegal
+// opcode at end of program, while beep + prin finished.
+// The compiled program itself returns cleanly (the
+// key_ascii/beep check above, whose harness stops the
+// moment the CPU halts); Studio instead runs in frame
+// slices and only looked at halted between slices, so
+// the timer interrupt woke the CPU from the HLT
+// sentinel at $4000 inside the slice, the ROM handler
+// RTIed past the sentinel and execution hit garbage.
+// The print variant reached the HLT at a timer phase
+// where the slice ended first. Reproduce Studio's exact
+// conditions here -- BASIC already running, sentinel at
+// $4000, caller stack at $47FE, 16384-cycle slices --
+// for both programs; both must finish at the sentinel.
+for (const [name, source] of [
+    ["beep only compact (Studio sentinel)",
+        `include "lib/sharp.cazz"\n'a 90\nbeep\n`],
+    ["beep + prin compact (Studio sentinel)",
+        `include "lib/sharp.cazz"\n'a 90\nbeep\nprin a\n`],
+] as const) {
+    const built = await compileSharp(source, 1792, true)
+        .catch(() => null);
+    if (built === null) {
+        check(`${name} builds`, false);
+    } else if (!canRun) {
+        console.log(`ok ${name} builds (${built.sharpBytes} bytes, run skipped)`);
+    } else {
+        const m = new StudioPc1500();
+        m.loadRom(rom!);
+        m.reset();
+        m.runCycles(100000); // BASIC running before Run
+        const dbg = new StudioDebugger(m);
+        built.binary!.forEach((b, i) => m.write(0x4100 + i, b));
+        m.write(0x4000, 0xfd);
+        m.write(0x4001, 0xb1);
+        m.cpu.s = 0x47fe;
+        m.write(0x47ff, 0x40);
+        m.write(0x4800, 0x00);
+        m.cpu.p = 0x4100;
+        m.cpu.halted = false;
+        m.cpu.illegalOpcode = null;
+        let outcome = "budget exhausted";
+        for (let frame = 0; frame < 600; frame++) {
+            let budget = Math.floor(16 * 1300);
+            let result = dbg.run(0);
+            while (budget > 0) {
+                const slice = Math.min(budget, 16384);
+                result = dbg.run(slice, 0x4002);
+                budget -= slice;
+                if (result.stop === "illegal" || m.cpu.halted) break;
+            }
+            if (result.stop === "illegal") {
+                outcome = `illegal: ${m.cpu.illegalOpcode}`;
+                break;
+            }
+            if (m.cpu.halted) {
+                outcome = `finished at $${m.cpu.p.toString(16)}`;
+                break;
+            }
+        }
+        check(name, outcome === "finished at $4002",
+            `(${built.sharpBytes} bytes, ${outcome})`);
     }
 }
 
