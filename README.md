@@ -773,8 +773,8 @@ in FS-UAE with the AROS ROM, wrapped in a DOS ADF whose startup-sequence
 runs it:
 
 ```sh
-deno run --allow-all cazz.ts amiga compile examples/core/185_AMIGA_dos_hello.cazz --amiga-dos
-deno run --allow-all cazz.ts amiga run examples/core/185_AMIGA_dos_hello.cazz --amiga-dos
+deno run --allow-all cazz.ts amiga compile examples/amiga/185_AMIGA_dos_hello.cazz --amiga-dos
+deno run --allow-all cazz.ts amiga run examples/amiga/185_AMIGA_dos_hello.cazz --amiga-dos
 ```
 
 Assembling needs `vasmm68k_mot`; running needs FS-UAE. No Kickstart ROM

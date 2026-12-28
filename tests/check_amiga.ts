@@ -1363,7 +1363,7 @@ print dos-exit-code
 if (wanted("DOS")) {
     try {
         const hello = await compileToHunk(
-            read("examples/core/185_AMIGA_dos_hello.cazz"));
+            read("examples/amiga/185_AMIGA_dos_hello.cazz"));
         const relocTotal = hello.hunks.reduce(
             (sum, hunk) => sum + hunk.relocations.reduce(
                 (inner, group) => inner + group.offsets.length, 0), 0);
@@ -1620,7 +1620,7 @@ if (wanted("DOS hot-swap")) {
     try {
         const runner = await compileToHunk(dosRunnerSource);
         const first = await compileToHunk(
-            read("examples/core/185_AMIGA_dos_hello.cazz"));
+            read("examples/amiga/185_AMIGA_dos_hello.cazz"));
         const second = await compileToHunk(`
 include "lib/amiga-dos.cazz"
 print "Hola, " . dos-arg . "!"
@@ -1756,7 +1756,7 @@ if (wanted("DOS sweep")) {
         "core/27_struct_in_struct", "core/28_array",
         "core/38_logical_operators", "c64/85_C64_zp_foreach",
         "c64/86_C64_zp_forval", "core/98_C64_error_never",
-        "core/185_AMIGA_dos_hello",
+        "amiga/185_AMIGA_dos_hello",
     ]) {
         try {
             await compileToHunk(read(`examples/${example}.cazz`));
@@ -1775,7 +1775,7 @@ if (wanted("DOS sweep")) {
 if (wanted("DOS CLI")) {
     const path = `${dir}/cli-dos.cazz`;
     Deno.writeTextFileSync(path,
-        read("examples/core/185_AMIGA_dos_hello.cazz"));
+        read("examples/amiga/185_AMIGA_dos_hello.cazz"));
     const ran = await runCommand(Deno.execPath(), [
         "run", "--allow-all", root + "cazz.ts",
         "amiga", "compile", path, "--amiga-dos", "--quiet",
