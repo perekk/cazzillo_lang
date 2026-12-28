@@ -15,63 +15,63 @@
 include "lib/std.cazz"
 
 ; VIC-I registers ($9000-$900F)
-def 'VIC_HORIGIN' 36864
-def 'VIC_VORIGIN' 36865
-def 'VIC_COLS' 36866
-def 'VIC_ROWS' 36867
-def 'VIC_RASTER' 36868
-def 'VIC_SCREEN_CHARSET' 36869
-def 'VIC_LIGHTPEN_X' 36870
-def 'VIC_LIGHTPEN_Y' 36871
-def 'VIC_PADDLE_X' 36872
-def 'VIC_PADDLE_Y' 36873
-def 'VIC_VOICE_BASS' 36874
-def 'VIC_VOICE_ALTO' 36875
-def 'VIC_VOICE_SOPRANO' 36876
-def 'VIC_VOICE_NOISE' 36877
-def 'VIC_VOLUME_AUX' 36878
-def 'VIC_BG_BORDER' 36879
+def VIC_HORIGIN 36864
+def VIC_VORIGIN 36865
+def VIC_COLS 36866
+def VIC_ROWS 36867
+def VIC_RASTER 36868
+def VIC_SCREEN_CHARSET 36869
+def VIC_LIGHTPEN_X 36870
+def VIC_LIGHTPEN_Y 36871
+def VIC_PADDLE_X 36872
+def VIC_PADDLE_Y 36873
+def VIC_VOICE_BASS 36874
+def VIC_VOICE_ALTO 36875
+def VIC_VOICE_SOPRANO 36876
+def VIC_VOICE_NOISE 36877
+def VIC_VOLUME_AUX 36878
+def VIC_BG_BORDER 36879
 
 ; VIA registers: VIA1 $9110 (joystick up/down/left/fire,
 ; RESTORE NMI), VIA2 $9120 (keyboard, joystick right, IRQ)
-def 'VIA1_PORTB' 37136
-def 'VIA1_PORTA' 37137
-def 'VIA1_DDRB' 37138
-def 'VIA1_DDRA' 37139
-def 'VIA2_PORTB' 37152
-def 'VIA2_PORTA' 37153
-def 'VIA2_DDRB' 37154
-def 'VIA2_DDRA' 37155
+def VIA1_PORTB 37136
+def VIA1_PORTA 37137
+def VIA1_DDRB 37138
+def VIA1_DDRA 37139
+def VIA2_PORTB 37152
+def VIA2_PORTA 37153
+def VIA2_DDRB 37154
+def VIA2_DDRA 37155
 
 ; Colours 0-15 (character colour uses 0-7, plus the
 ; multicolour bit 8; background/border/aux use all 16)
-def 'BLACK' 0
-def 'WHITE' 1
-def 'RED' 2
-def 'CYAN' 3
-def 'PURPLE' 4
-def 'GREEN' 5
-def 'BLUE' 6
-def 'YELLOW' 7
-def 'ORANGE' 8
-def 'LIGHT_ORANGE' 9
-def 'PINK' 10
-def 'LIGHT_CYAN' 11
-def 'LIGHT_PURPLE' 12
-def 'LIGHT_GREEN' 13
-def 'LIGHT_BLUE' 14
-def 'LIGHT_YELLOW' 15
+def BLACK 0
+def WHITE 1
+def RED 2
+def CYAN 3
+def PURPLE 4
+def GREEN 5
+def BLUE 6
+def YELLOW 7
+def ORANGE 8
+def LIGHT_ORANGE 9
+def PINK 10
+def LIGHT_CYAN 11
+def LIGHT_PURPLE 12
+def LIGHT_GREEN 13
+def LIGHT_BLUE 14
+def LIGHT_YELLOW 15
 
-def 'SCREEN_COLS' 22
-def 'SCREEN_ROWS' 23
-def 'SCREEN_SIZE' 506
+def SCREEN_COLS 22
+def SCREEN_ROWS 23
+def SCREEN_SIZE 506
 
 ; Screen base of the running layout ($1E00 unexpanded/3k,
 ; $1000 on 8k and up), from KERNAL cell 648.
 'screen_start :[ [peek 648] * 256]
 'color_ram :[ either screen_start = 7680 [38400] [37888]]
 
-define 'cls' '[emit 147 !<]
+def cls [emit 147 !<]
 
 ; Move the print cursor (CURX/CURY/CURSOR zero page).
 'gotoxy :['x Byte 'y Byte

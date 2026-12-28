@@ -1481,5 +1481,17 @@
     "source": "examples/202_foreach_expression.cazz",
     "zpRegisters": false,
     "expectScreen": ["10 20 30", "1", "abcd", "0:3 1:4 2:5"]
+  },
+  {
+    "name": "203-zp-def-syntax",
+    "source": "examples/203_def_syntax.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["0", "Cazzillo 15", "42"]
+  },
+  {
+    "name": "203-classic-def-syntax",
+    "source": "examples/203_def_syntax.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["0", "Cazzillo 15", "42"]
   }
 ]

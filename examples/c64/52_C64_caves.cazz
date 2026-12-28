@@ -2,14 +2,14 @@
 
 include "lib/c64.cazz"
 
-def 'SCREEN_WIDTH' '40'
-def 'SCREEN_HEIGHT' '25'
+def SCREEN_WIDTH 40
+def SCREEN_HEIGHT 25
 
-define 'TILE_VOID' '[32 !<]
-define 'TILE_FLOOR' '[46 !<]
-define 'TILE_WALL' '[102 !<]
-define 'TILE_CORNER' '[160 !<]
-define 'TILE_DOOR' '[43 !<]
+def TILE_VOID [32 !<]
+def TILE_FLOOR [46 !<]
+def TILE_WALL [102 !<]
+def TILE_CORNER [160 !<]
+def TILE_DOOR [43 !<]
 
 'field array 1000 Byte
 

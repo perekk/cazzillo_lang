@@ -1,9 +1,9 @@
 include "lib/std.cazz"
 
-def 'SCREEN_START' '1024'
-def 'SCREEN_SIZE' '1000'
+def SCREEN_START 1024
+def SCREEN_SIZE 1000
 
-define 'cls' '[emit 147 !<]
+def cls [emit 147 !<]
 
 ; KERNAL jiffy clock $A0-$A2 (160 high, 161 mid, 162
 ; low), read as a Long tick count: no 16-bit wrap at
@@ -28,7 +28,7 @@ define 'cls' '[emit 147 !<]
 
 
 // RANDOM
-define 'start_random' '[
+def start_random [
   poke 0xd40e 0xff
   poke 0xd40f 0xff
   poke 0xd412 0x80
@@ -53,8 +53,8 @@ define 'start_random' '[
 ]]]
 
 
-define 'rand_byte' '[[peek 0xD41B]]
-define 'rand_word' '[[rand_byte * 256 + rand_byte]]
+def rand_byte [[peek 0xD41B]]
+def rand_word [[rand_byte * 256 + rand_byte]]
 'rnd :['limit Number rand_word % limit]
 
 ; 'rnd :['limit Number
@@ -203,12 +203,12 @@ define 'rand_word' '[[rand_byte * 256 + rand_byte]]
 ]
 
 'box :['x Number 'y Number 'w Number 'h Number
-  define 'hor_char' '[99 !<]
-  define 'ver_char' '[194 !<]
-  define 'nw_char'  '[213 !<]
-  define 'ne_char'  '[201 !<]
-  define 'sw_char'  '[202 !<]
-  define 'se_char'  '[203 !<]
+  def hor_char [99 !<]
+  def ver_char [194 !<]
+  def nw_char [213 !<]
+  def ne_char [201 !<]
+  def sw_char [202 !<]
+  def se_char [203 !<]
 
   'x2 [x + w - 1] !<
   'y2 [y + h - 1] !<
@@ -223,7 +223,7 @@ define 'rand_word' '[[rand_byte * 256 + rand_byte]]
   gotoxy [x + w - 1] !< [y + h - 1] !< emit se_char
 ]
 
-define 'scroll_up' '[asm "JSR SCROLL_UP"]
+def scroll_up [asm "JSR SCROLL_UP"]
 
 ; 2024-02-27 decrement byte
 ; 'dec :[

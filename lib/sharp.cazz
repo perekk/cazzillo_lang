@@ -15,30 +15,30 @@
 ; the eight active-low sense bits through the CPU IN port.
 include "lib/std.cazz"
 
-def 'LCD_COLS' 26
-def 'LCD_RAM' 28672
-def 'ANNUNCIATOR_A' 28750
-def 'ANNUNCIATOR_B' 28751
+def LCD_COLS 26
+def LCD_RAM 28672
+def ANNUNCIATOR_A 28750
+def ANNUNCIATOR_B 28751
 
 ; Annunciator masks, first driver byte ($704E). The
 ; constants are Numbers; cast with !< where a Byte is
 ; wanted, as in the VIC-20 library.
-def 'ANN_BUSY' 1
-def 'ANN_SHIFT' 2
-def 'ANN_SML' 4
-def 'ANN_SMALL' 8
-def 'ANN_III' 16
-def 'ANN_II' 32
-def 'ANN_I' 64
-def 'ANN_DEF' 128
+def ANN_BUSY 1
+def ANN_SHIFT 2
+def ANN_SML 4
+def ANN_SMALL 8
+def ANN_III 16
+def ANN_II 32
+def ANN_I 64
+def ANN_DEF 128
 
 ; Annunciator masks, second driver byte ($704F).
-def 'ANN_DE' 1
-def 'ANN_G' 2
-def 'ANN_RAD' 4
-def 'ANN_RESERVE' 16
-def 'ANN_PRO' 32
-def 'ANN_RUN' 64
+def ANN_DE 1
+def ANN_G 2
+def ANN_RAD 4
+def ANN_RESERVE 16
+def ANN_PRO 32
+def ANN_RUN 64
 
 ; Clear the LCD line and home the print cursor. Emit of
 ; a newline is exactly that on this machine.

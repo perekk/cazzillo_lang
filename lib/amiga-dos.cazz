@@ -27,25 +27,14 @@ include "lib/core.cazz"
 ; amiga_display pattern); the hyphenated public
 ; word is a thin wrapper right after each body.
 
-; def: a compile-time constant (macro returning the
-; literal), so the RETURN_* names cost no RAM slot.
-; Number and Long overloads, as in lib/std.cazz and
-; lib/amiga.cazz.
-'def :['w Word any 'n Number
-  '['{w} :[ '[ {n} ] ] ]
-]
-'def :['w Word any 'n Long
-  '['{w} :[ '[ {n} ] ] ]
-]
-
 ; The AmigaDOS return codes: the value a command
 ; leaves in d0, what the Shell shows as $RC and
 ; tests with IF WARN/ERROR/FAIL. RETURN_OK is the
 ; default when a program sets nothing.
-def 'RETURN_OK' 0
-def 'RETURN_WARN' 5
-def 'RETURN_ERROR' 10
-def 'RETURN_FAIL' 20
+def RETURN_OK 0
+def RETURN_WARN 5
+def RETURN_ERROR 10
+def RETURN_FAIL 20
 
 ; ----------------------------------------------------------------
 ; Arguments. dos-argline is the raw CLI argument

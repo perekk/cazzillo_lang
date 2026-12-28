@@ -1,16 +1,8 @@
 include "lib/core.cazz"
-'def :['w Word any 'n Word any
-  '['{w} :[ '{n}' ]]
-]
-
-'define :['w Word any 'n array Word any
-  '['{w} :[ '[{n}] ]]
-]
-
-def 'a' '10'
-define 'b' '[a + 1]
-define 'c' '[a + b + 2]
-define 'time_expr' '[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
+def a 10
+def b [a + 1]
+def c [a + b + 2]
+def time_expr [[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
 
 'time time_expr
 

@@ -99,6 +99,27 @@
 'and :[ infix priority 60 'logic_a array Word Bool 'logic_b array Word Bool '[ [{logic_a}] __and [{logic_b}] ] ]
 'or :[ infix priority 50 'logic_a array Word Bool 'logic_b array Word Bool '[ [{logic_a}] __or [{logic_b}] ] ]
 
+; DEF: one compile-time definition form, on Syntax.
+; The name is a binder, plain or quoted; the value is
+; one expression or a block sequence, and the defined
+; name is a macro expanding to it where used:
+;   def VSYNC 0
+;   def TITOLO "Cazzillo"
+;   def LIMITE 10 + 5
+;   def cls [emit 147 !<]
+;   def rand_byte [[peek 0xD41B]]
+; A block is a sequence: [10 + 5] is one expression,
+; [[peek 0xD41B]] one bracketed expression, [a b] two
+; statements. The body may refer to a name defined
+; after the def but before the use, as the old quoted
+; define form allowed. There is no separate define.
+'def :['w Syntax Word 'n Syntax any
+  '[ '{w} :[ '[{n}] ] ] !syntax
+]
+'def :['w Syntax Word 'n array Syntax any
+  '[ '{w} :[ '[{n}] ] ] !syntax
+]
+
 ; ZERO-ARRAY: opt-in array clearing. Array elements are not
 ; initialized at creation (whatever the arena held, no
 ; guaranteed value); a program that wants defined elements

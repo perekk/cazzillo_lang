@@ -64,8 +64,7 @@ function getArity(token: Token, vocabulary: Vocabulary): number {
             // its definition sits in the outer template the
             // fragment will be spliced into, so the real
             // check happens when the expansion regroups.
-            if (S.deferMacroExpansion > 0
-                && token.metadata?.origin === "gensym") return 0;
+            if (token.metadata?.origin === "gensym") return 0;
             if (token.syntaxBinderReference) return 0;
             logError(token.loc, `Unnkown word '${token.txt}'`);
             exit();
@@ -133,8 +132,7 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
         if (varDef === undefined) {
             // Gensym reference in a !syntax fragment,
             // defined by the outer template.
-            if (S.deferMacroExpansion > 0
-                && token.metadata?.origin === "gensym") return undefined;
+            if (token.metadata?.origin === "gensym") return undefined;
             if (token.syntaxBinderReference) return undefined;
             logError(token.loc, `Unnkown word '${token.txt}'`);
             exit();
@@ -2274,7 +2272,20 @@ function buildSyntaxTemplate(
             else if (token.type === "open_lit_brackets") bracketStack.push("word_block");
             else if (token.type === "close_brackets") bracketStack.pop();
 
-            const varNames = inQuoted ? [] : getVarNamesInText(token.txt);
+            // A splice inside a nested quoted block is
+            // how a macro generates a macro: '[ '[{n}] ]
+            // builds a definition whose body returns the
+            // quoted n tree (def on Syntax). It splices
+            // only when the name is defined in this macro;
+            // a {name} the generated macro will splice
+            // itself, unknown here, stays literal quoted
+            // text, as does any token that is not exactly
+            // a splice form.
+            const quotedSpliceCandidate = inQuoted
+                && ["word", "lit_word", "set_word", "literal"].includes(token.type)
+                && /^\{[A-Za-z_][A-Za-z0-9_-]*\}$/.test(token.txt);
+            const varNames = inQuoted && !quotedSpliceCandidate
+                ? [] : getVarNamesInText(token.txt);
             if (varNames.length === 0) {
                 const clone = cloneSyntaxToken(token);
                 if (clone.type !== "literal" && !isTypeToken(clone)) {
@@ -2302,6 +2313,15 @@ function buildSyntaxTemplate(
             }
             const read = simReadVariable(simEnv, token, token.context ?? context, name);
             if (read === undefined) {
+                if (inQuoted) {
+                    // The generated macro's own splice:
+                    // literal quoted text here.
+                    const clone = cloneSyntaxToken(token);
+                    clone.deferredMacro = undefined;
+                    clone.metadata = bornWordMetadata(simEnv, clone);
+                    flat.push(clone);
+                    continue;
+                }
                 throw new MacroCompileError(
                     `unknown splice {${name}} in !syntax template: '${name}' is not defined where the macro is defined`,
                     token.loc);
@@ -2462,6 +2482,12 @@ function buildSyntaxTemplate(
             }
             const value = leaf(token, type, values);
             if (token.type === "word") {
+                // A gensym reference resolves where the
+                // template defines it ('{nm} :[ ... ]
+                // print {nm}), like its binder form.
+                if (value.metadata?.origin === "gensym") {
+                    value.context = templateContext;
+                }
                 flat.push(value);
             } else if (token.type === "lit_word" || token.type === "set_word") {
                 if (value.type !== "word") {
@@ -2523,8 +2549,15 @@ function buildSyntaxTemplate(
         // declaration. The real registration when the
         // declaration segment groups replaces this entry
         // in its block context.
-        for (const token of flat) {
+        for (let i = 0; i < flat.length; i++) {
+            const token = flat[i];
+            // A definition name ('{w} :[ ... ], def on
+            // Syntax) is not a binder declaration: the
+            // definition segment registers the function,
+            // and a Number value entry here would make
+            // that registration refuse the name.
             if (token.type === "lit_word" && token.syntaxBinder
+                && flat[i + 1]?.type !== "open_ref_brackets"
                 && templateContext.varsDefinition[token.txt] === undefined) {
                 templateContext.varsDefinition[token.txt] = {
                     type: "value",
@@ -2760,7 +2793,11 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
         // loses the declaration context (case in a
         // function body). The captured reference keeps
         // resolving in the caller context it was written in.
-        && !token.txt.startsWith("__g"));
+        // A gensym function definition is a scope
+        // definition like any other: a later macro in the
+        // sequence (print {nm}) expands against it.
+        && (!token.txt.startsWith("__g")
+            || token.childs[0]?.type === "ref_block"));
 
     // A variable definition carried into the expansion
     // program is executed by the simulator there. That is
@@ -4100,7 +4137,14 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean, bind
     const validateBinderReferences = (token: Token, root = true) => {
         if (!root && (token.type === "syntax_block"
             || token.deferredMacro)) return;
-        if (token.syntaxBinderReference
+        // A macro taking a Syntax Word binder may define
+        // names around the captured code (def defines the
+        // binder itself, and its body may refer to a name
+        // defined after the def but before the use): an
+        // unknown name there is deferred to where the
+        // code lands, and errors there if still unknown.
+        if (binderNames.length === 0
+            && token.syntaxBinderReference
             && !binderNames.includes(token.txt)) {
             logError(token.loc, `unknown word '${token.txt}'`);
             exit();
@@ -6805,8 +6849,14 @@ function setFunctionDefinition(token: Token) {
     // With a placeholder, the definition is the one in
     // this context: a nested recursive function shadows an
     // outer function of the same name instead of
-    // overloading it, so do not walk to the parent.
+    // overloading it, so do not walk to the parent. The
+    // same holds for any nested definition (a local def
+    // inside a function): it shadows, it does not add an
+    // overload to the outer definition. Only a top-level
+    // definition overloads what an include already defined
+    // in the global context.
     const presentDefinition = placeholder !== undefined
+        || token.context.parent !== undefined
         ? token.context.varsDefinition[functionName] as VarDefinitionFunction | undefined
         : getFunctionDefinition(token);
     // A placeholder that created the definition guessed
@@ -7376,8 +7426,7 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
             // Gensym temporary referenced from a !syntax
             // fragment, defined by the outer template:
             // one value, type any until the regroup.
-            if (S.deferMacroExpansion > 0
-                && token.metadata?.origin === "gensym") {
+            if (token.metadata?.origin === "gensym") {
                 return { ins: 0, out: 1 };
             }
             // Inside a Syntax capture an unknown name may
@@ -7387,7 +7436,7 @@ function getInsOutArity(sequence: Token[]): { ins: number, out: number } {
             // where the code lands after the splice. A
             // name nobody binds still errors there, at
             // this position.
-            if (S.syntaxCaptureDepth > 0) {
+            if (S.syntaxCaptureDepth > 0 || token.syntaxBinderReference) {
                 token.syntaxBinderReference = true;
                 token.out = "any" as ValueType;
                 return { ins: 0, out: 1 };
@@ -8280,8 +8329,25 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         // prepareForeachIterable above).
         if (token.type === "foreach") prepareForeachIterable(j);
 
+        // An unknown name starting a Syntax capture
+        // expression (def A B + 1, B defined later) is a
+        // placeholder like inside a captured block: the
+        // receiving macro may define names around the
+        // code, and validation defers to where it lands.
+        if (token.type === "word" && !token.preGrouped
+            && slot !== undefined
+            && slot.types.some(t => t instanceof Array && t[0] === "syntax"
+                && !(t[1] instanceof Array && t[1][0] === "word"))
+            && getWordDefinition(token.context, token.txt) === undefined) {
+            token.syntaxBinderReference = true;
+            token.out = "any" as ValueType;
+            token.expectedArity = 0;
+            token.expectedArityOut = 1;
+            token.position = "prefix";
+        }
+
         // preprocess token
-        if (!token.preGrouped) {
+        if (!token.preGrouped && !token.syntaxBinderReference) {
             changeTokenTypeOnContext(vocabulary, token, sequence.slice(startingIndex));
         }
         // A derive declaration registers as soon as the
@@ -8519,14 +8585,24 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
 
                     const freeWords = nextToken.type === "word" ? [nextToken.txt] : getWordUsedButNotDefinedInABlock(nextToken);
                     const currentlyDefinedWords = sequence.slice(lastPointer, j + 1)
-                        .filter(token => token.type === "lit_word" || (token.type === "literal" && token.internalValueType?.[0] === "word"))
+                        .filter(token => token.type === "lit_word" || token.syntaxBinder
+                            || (token.type === "literal" && token.internalValueType?.[0] === "word"))
                         .map(token => token.txt);
                     const wordsInBlockDefinedCurrently = freeWords.filter(x => currentlyDefinedWords.includes(x));
 
                     // If there are words in the block that are defined in the current sequence
                     // we must parse it before the block.
-                    // If there are not such words we can grab the last item in the sequence as child
-                    if (wordsInBlockDefinedCurrently.length === 0) {
+                    // If there are not such words we can grab the last item in the sequence as child.
+                    // A Syntax Word binder in the segment
+                    // (def B 10) defines a name the last
+                    // item may reach through a macro body
+                    // defined earlier (saluta printing B):
+                    // parse the segment first so the
+                    // definition registers before the last
+                    // item is scanned.
+                    if (wordsInBlockDefinedCurrently.length === 0
+                        && !sequence.slice(lastPointer, j + 1)
+                            .some(token => token.syntaxBinder)) {
                         endOfBlock = false;
                     }
                 } else {
@@ -8648,8 +8724,14 @@ function groupSequence(filename: string, program: AST, vocabulary: Vocabulary, s
             const matchingIndex = state.pos;
             const matchingLoc = state.loc;
             const sequence = ast.splice(matchingIndex, j - matchingIndex + 1);
-            // in word block every word context is the context of the block
-            if (matchingType === "open_lit_brackets") sequence.forEach(token => token.context = currentContext);
+            // in word block every word context is the context of the block;
+            // a Syntax splice node inside quoted code (a
+            // generated macro's body) keeps the context it
+            // was captured in, so its names resolve where
+            // they were written
+            if (matchingType === "open_lit_brackets") sequence.forEach(token => {
+                if (!token.syntaxSplice) token.context = currentContext;
+            });
             const blockToken: Token = {
                 type: matchingType === "open_ref_brackets" ? "ref_block" :
                     (matchingType === "open_lit_brackets" ? "word_block" : "block"),

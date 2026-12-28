@@ -17,16 +17,6 @@
 ; amiga-display below.
 include "lib/core.cazz"
 
-; def: a compile-time constant (macro returning the
-; literal), so register names cost no RAM slot. Same
-; shape as lib/vcs.cazz and lib/std.cazz, except the
-; value is a Long: chipset addresses are past the
-; simulator's 16-bit Number, and a Long literal keeps
-; this file includable there (time/profile sim).
-'def :['w Word any 'n Long
-  '['{w} :[ '[ {n} ] ] ]
-]
-
 ; TIME and PROFILE (stage 3): the CIA-A time-of-day
 ; clock at $BFE801/$BFE901/$BFEA01, a 24-bit binary
 ; counter ticking at the 50 Hz PAL vertical blank.
@@ -80,216 +70,216 @@ include "lib/core.cazz"
 ; ----------------------------------------------------------------
 
 ; Read-only chipset registers
-def 'BLTDDAT' 0xdff000 !l
-def 'DMACONR' 0xdff002 !l
-def 'VPOSR' 0xdff004 !l
-def 'VHPOSR' 0xdff006 !l
-def 'DSKDATR' 0xdff008 !l
-def 'JOY0DAT' 0xdff00a !l
-def 'JOY1DAT' 0xdff00c !l
-def 'CLXDAT' 0xdff00e !l
-def 'ADKCONR' 0xdff010 !l
-def 'POT0DAT' 0xdff012 !l
-def 'POT1DAT' 0xdff014 !l
-def 'POTGOR' 0xdff016 !l
-def 'SERDATR' 0xdff018 !l
-def 'DSKBYTR' 0xdff01a !l
-def 'INTENAR' 0xdff01c !l
-def 'INTREQR' 0xdff01e !l
+def BLTDDAT 0xdff000 !l
+def DMACONR 0xdff002 !l
+def VPOSR 0xdff004 !l
+def VHPOSR 0xdff006 !l
+def DSKDATR 0xdff008 !l
+def JOY0DAT 0xdff00a !l
+def JOY1DAT 0xdff00c !l
+def CLXDAT 0xdff00e !l
+def ADKCONR 0xdff010 !l
+def POT0DAT 0xdff012 !l
+def POT1DAT 0xdff014 !l
+def POTGOR 0xdff016 !l
+def SERDATR 0xdff018 !l
+def DSKBYTR 0xdff01a !l
+def INTENAR 0xdff01c !l
+def INTREQR 0xdff01e !l
 
 ; Disk, refresh, serial, pot and strobes
-def 'DSKPTH' 0xdff020 !l
-def 'DSKPTL' 0xdff022 !l
-def 'DSKLEN' 0xdff024 !l
-def 'DSKDAT' 0xdff026 !l
-def 'REFPTR' 0xdff028 !l
-def 'VPOSW' 0xdff02a !l
-def 'VHPOSW' 0xdff02c !l
-def 'COPCON' 0xdff02e !l
-def 'SERDAT' 0xdff030 !l
-def 'SERPER' 0xdff032 !l
-def 'POTGO' 0xdff034 !l
-def 'JOYTEST' 0xdff036 !l
-def 'STREQU' 0xdff038 !l
-def 'STRVBL' 0xdff03a !l
-def 'STRHOR' 0xdff03c !l
-def 'STRLONG' 0xdff03e !l
+def DSKPTH 0xdff020 !l
+def DSKPTL 0xdff022 !l
+def DSKLEN 0xdff024 !l
+def DSKDAT 0xdff026 !l
+def REFPTR 0xdff028 !l
+def VPOSW 0xdff02a !l
+def VHPOSW 0xdff02c !l
+def COPCON 0xdff02e !l
+def SERDAT 0xdff030 !l
+def SERPER 0xdff032 !l
+def POTGO 0xdff034 !l
+def JOYTEST 0xdff036 !l
+def STREQU 0xdff038 !l
+def STRVBL 0xdff03a !l
+def STRHOR 0xdff03c !l
+def STRLONG 0xdff03e !l
 
 ; Blitter
-def 'BLTCON0' 0xdff040 !l
-def 'BLTCON1' 0xdff042 !l
-def 'BLTAFWM' 0xdff044 !l
-def 'BLTALWM' 0xdff046 !l
-def 'BLTCPTH' 0xdff048 !l
-def 'BLTCPTL' 0xdff04a !l
-def 'BLTBPTH' 0xdff04c !l
-def 'BLTBPTL' 0xdff04e !l
-def 'BLTAPTH' 0xdff050 !l
-def 'BLTAPTL' 0xdff052 !l
-def 'BLTDPTH' 0xdff054 !l
-def 'BLTDPTL' 0xdff056 !l
-def 'BLTSIZE' 0xdff058 !l
-def 'BLTCMOD' 0xdff060 !l
-def 'BLTBMOD' 0xdff062 !l
-def 'BLTAMOD' 0xdff064 !l
-def 'BLTDMOD' 0xdff066 !l
-def 'BLTCDAT' 0xdff070 !l
-def 'BLTBDAT' 0xdff072 !l
-def 'BLTADAT' 0xdff074 !l
-def 'DSKSYNC' 0xdff07e !l
+def BLTCON0 0xdff040 !l
+def BLTCON1 0xdff042 !l
+def BLTAFWM 0xdff044 !l
+def BLTALWM 0xdff046 !l
+def BLTCPTH 0xdff048 !l
+def BLTCPTL 0xdff04a !l
+def BLTBPTH 0xdff04c !l
+def BLTBPTL 0xdff04e !l
+def BLTAPTH 0xdff050 !l
+def BLTAPTL 0xdff052 !l
+def BLTDPTH 0xdff054 !l
+def BLTDPTL 0xdff056 !l
+def BLTSIZE 0xdff058 !l
+def BLTCMOD 0xdff060 !l
+def BLTBMOD 0xdff062 !l
+def BLTAMOD 0xdff064 !l
+def BLTDMOD 0xdff066 !l
+def BLTCDAT 0xdff070 !l
+def BLTBDAT 0xdff072 !l
+def BLTADAT 0xdff074 !l
+def DSKSYNC 0xdff07e !l
 
 ; Copper, display window and DMA/interrupt control
-def 'COP1LCH' 0xdff080 !l
-def 'COP1LCL' 0xdff082 !l
-def 'COP2LCH' 0xdff084 !l
-def 'COP2LCL' 0xdff086 !l
-def 'COPJMP1' 0xdff088 !l
-def 'COPJMP2' 0xdff08a !l
-def 'COPINS' 0xdff08c !l
-def 'DIWSTRT' 0xdff08e !l
-def 'DIWSTOP' 0xdff090 !l
-def 'DDFSTRT' 0xdff092 !l
-def 'DDFSTOP' 0xdff094 !l
-def 'DMACON' 0xdff096 !l
-def 'CLXCON' 0xdff098 !l
-def 'INTENA' 0xdff09a !l
-def 'INTREQ' 0xdff09c !l
-def 'ADKCON' 0xdff09e !l
+def COP1LCH 0xdff080 !l
+def COP1LCL 0xdff082 !l
+def COP2LCH 0xdff084 !l
+def COP2LCL 0xdff086 !l
+def COPJMP1 0xdff088 !l
+def COPJMP2 0xdff08a !l
+def COPINS 0xdff08c !l
+def DIWSTRT 0xdff08e !l
+def DIWSTOP 0xdff090 !l
+def DDFSTRT 0xdff092 !l
+def DDFSTOP 0xdff094 !l
+def DMACON 0xdff096 !l
+def CLXCON 0xdff098 !l
+def INTENA 0xdff09a !l
+def INTREQ 0xdff09c !l
+def ADKCON 0xdff09e !l
 
 ; Paula audio channels: AUD0 at $DFF0A0, each next
 ; channel 16 bytes on (AUD1 $B0, AUD2 $C0, AUD3 $D0);
 ; the audio words below take the channel number.
-def 'AUD0LCH' 0xdff0a0 !l
-def 'AUD0LCL' 0xdff0a2 !l
-def 'AUD0LEN' 0xdff0a4 !l
-def 'AUD0PER' 0xdff0a6 !l
-def 'AUD0VOL' 0xdff0a8 !l
-def 'AUD0DAT' 0xdff0aa !l
-def 'AUD1LCH' 0xdff0b0 !l
-def 'AUD2LCH' 0xdff0c0 !l
-def 'AUD3LCH' 0xdff0d0 !l
+def AUD0LCH 0xdff0a0 !l
+def AUD0LCL 0xdff0a2 !l
+def AUD0LEN 0xdff0a4 !l
+def AUD0PER 0xdff0a6 !l
+def AUD0VOL 0xdff0a8 !l
+def AUD0DAT 0xdff0aa !l
+def AUD1LCH 0xdff0b0 !l
+def AUD2LCH 0xdff0c0 !l
+def AUD3LCH 0xdff0d0 !l
 
 ; Bitplane pointers and control
-def 'BPL1PTH' 0xdff0e0 !l
-def 'BPL1PTL' 0xdff0e2 !l
-def 'BPL2PTH' 0xdff0e4 !l
-def 'BPL2PTL' 0xdff0e6 !l
-def 'BPL3PTH' 0xdff0e8 !l
-def 'BPL3PTL' 0xdff0ea !l
-def 'BPL4PTH' 0xdff0ec !l
-def 'BPL4PTL' 0xdff0ee !l
-def 'BPL5PTH' 0xdff0f0 !l
-def 'BPL5PTL' 0xdff0f2 !l
-def 'BPL6PTH' 0xdff0f4 !l
-def 'BPL6PTL' 0xdff0f6 !l
-def 'BPLCON0' 0xdff100 !l
-def 'BPLCON1' 0xdff102 !l
-def 'BPLCON2' 0xdff104 !l
-def 'BPL1MOD' 0xdff108 !l
-def 'BPL2MOD' 0xdff10a !l
-def 'BPL1DAT' 0xdff110 !l
-def 'BPL2DAT' 0xdff112 !l
-def 'BPL3DAT' 0xdff114 !l
-def 'BPL4DAT' 0xdff116 !l
-def 'BPL5DAT' 0xdff118 !l
-def 'BPL6DAT' 0xdff11a !l
+def BPL1PTH 0xdff0e0 !l
+def BPL1PTL 0xdff0e2 !l
+def BPL2PTH 0xdff0e4 !l
+def BPL2PTL 0xdff0e6 !l
+def BPL3PTH 0xdff0e8 !l
+def BPL3PTL 0xdff0ea !l
+def BPL4PTH 0xdff0ec !l
+def BPL4PTL 0xdff0ee !l
+def BPL5PTH 0xdff0f0 !l
+def BPL5PTL 0xdff0f2 !l
+def BPL6PTH 0xdff0f4 !l
+def BPL6PTL 0xdff0f6 !l
+def BPLCON0 0xdff100 !l
+def BPLCON1 0xdff102 !l
+def BPLCON2 0xdff104 !l
+def BPL1MOD 0xdff108 !l
+def BPL2MOD 0xdff10a !l
+def BPL1DAT 0xdff110 !l
+def BPL2DAT 0xdff112 !l
+def BPL3DAT 0xdff114 !l
+def BPL4DAT 0xdff116 !l
+def BPL5DAT 0xdff118 !l
+def BPL6DAT 0xdff11a !l
 
 ; Sprite pointers (SPR0 at $DFF120, each next sprite
 ; 4 bytes on) and sprite control (SPR0POS $DFF140,
 ; each next sprite 8 bytes on: POS, CTL, DATA, DATB)
-def 'SPR0PTH' 0xdff120 !l
-def 'SPR0PTL' 0xdff122 !l
-def 'SPR1PTH' 0xdff124 !l
-def 'SPR2PTH' 0xdff128 !l
-def 'SPR3PTH' 0xdff12c !l
-def 'SPR4PTH' 0xdff130 !l
-def 'SPR5PTH' 0xdff134 !l
-def 'SPR6PTH' 0xdff138 !l
-def 'SPR7PTH' 0xdff13c !l
-def 'SPR0POS' 0xdff140 !l
-def 'SPR0CTL' 0xdff142 !l
-def 'SPR0DATA' 0xdff144 !l
-def 'SPR0DATB' 0xdff146 !l
+def SPR0PTH 0xdff120 !l
+def SPR0PTL 0xdff122 !l
+def SPR1PTH 0xdff124 !l
+def SPR2PTH 0xdff128 !l
+def SPR3PTH 0xdff12c !l
+def SPR4PTH 0xdff130 !l
+def SPR5PTH 0xdff134 !l
+def SPR6PTH 0xdff138 !l
+def SPR7PTH 0xdff13c !l
+def SPR0POS 0xdff140 !l
+def SPR0CTL 0xdff142 !l
+def SPR0DATA 0xdff144 !l
+def SPR0DATB 0xdff146 !l
 
 ; Palette: COLOR00 background, COLOR01..31 after it
-def 'COLOR00' 0xdff180 !l
-def 'COLOR01' 0xdff182 !l
-def 'COLOR02' 0xdff184 !l
-def 'COLOR03' 0xdff186 !l
-def 'COLOR04' 0xdff188 !l
-def 'COLOR05' 0xdff18a !l
-def 'COLOR06' 0xdff18c !l
-def 'COLOR07' 0xdff18e !l
-def 'COLOR08' 0xdff190 !l
-def 'COLOR09' 0xdff192 !l
-def 'COLOR10' 0xdff194 !l
-def 'COLOR11' 0xdff196 !l
-def 'COLOR12' 0xdff198 !l
-def 'COLOR13' 0xdff19a !l
-def 'COLOR14' 0xdff19c !l
-def 'COLOR15' 0xdff19e !l
-def 'COLOR16' 0xdff1a0 !l
-def 'COLOR17' 0xdff1a2 !l
-def 'COLOR18' 0xdff1a4 !l
-def 'COLOR19' 0xdff1a6 !l
-def 'COLOR20' 0xdff1a8 !l
-def 'COLOR21' 0xdff1aa !l
-def 'COLOR22' 0xdff1ac !l
-def 'COLOR23' 0xdff1ae !l
-def 'COLOR24' 0xdff1b0 !l
-def 'COLOR25' 0xdff1b2 !l
-def 'COLOR26' 0xdff1b4 !l
-def 'COLOR27' 0xdff1b6 !l
-def 'COLOR28' 0xdff1b8 !l
-def 'COLOR29' 0xdff1ba !l
-def 'COLOR30' 0xdff1bc !l
-def 'COLOR31' 0xdff1be !l
+def COLOR00 0xdff180 !l
+def COLOR01 0xdff182 !l
+def COLOR02 0xdff184 !l
+def COLOR03 0xdff186 !l
+def COLOR04 0xdff188 !l
+def COLOR05 0xdff18a !l
+def COLOR06 0xdff18c !l
+def COLOR07 0xdff18e !l
+def COLOR08 0xdff190 !l
+def COLOR09 0xdff192 !l
+def COLOR10 0xdff194 !l
+def COLOR11 0xdff196 !l
+def COLOR12 0xdff198 !l
+def COLOR13 0xdff19a !l
+def COLOR14 0xdff19c !l
+def COLOR15 0xdff19e !l
+def COLOR16 0xdff1a0 !l
+def COLOR17 0xdff1a2 !l
+def COLOR18 0xdff1a4 !l
+def COLOR19 0xdff1a6 !l
+def COLOR20 0xdff1a8 !l
+def COLOR21 0xdff1aa !l
+def COLOR22 0xdff1ac !l
+def COLOR23 0xdff1ae !l
+def COLOR24 0xdff1b0 !l
+def COLOR25 0xdff1b2 !l
+def COLOR26 0xdff1b4 !l
+def COLOR27 0xdff1b6 !l
+def COLOR28 0xdff1b8 !l
+def COLOR29 0xdff1ba !l
+def COLOR30 0xdff1bc !l
+def COLOR31 0xdff1be !l
 
 ; CIA-A ($BFE001, registers every 256 bytes: fire
 ; buttons and TOD live here) and CIA-B ($BFD000)
-def 'CIAA_PRA' 0xbfe001 !l
-def 'CIAA_PRB' 0xbfe101 !l
-def 'CIAA_DDRA' 0xbfe201 !l
-def 'CIAA_DDRB' 0xbfe301 !l
-def 'CIAA_TALO' 0xbfe401 !l
-def 'CIAA_TAHI' 0xbfe501 !l
-def 'CIAA_TBLO' 0xbfe601 !l
-def 'CIAA_TBHI' 0xbfe701 !l
-def 'CIAA_TODLO' 0xbfe801 !l
-def 'CIAA_TODMID' 0xbfe901 !l
-def 'CIAA_TODHI' 0xbfea01 !l
-def 'CIAA_SDR' 0xbfec01 !l
-def 'CIAA_ICR' 0xbfed01 !l
-def 'CIAA_CRA' 0xbfee01 !l
-def 'CIAA_CRB' 0xbfef01 !l
-def 'CIAB_PRA' 0xbfd000 !l
-def 'CIAB_PRB' 0xbfd100 !l
-def 'CIAB_DDRA' 0xbfd200 !l
-def 'CIAB_DDRB' 0xbfd300 !l
-def 'CIAB_TALO' 0xbfd400 !l
-def 'CIAB_TAHI' 0xbfd500 !l
-def 'CIAB_TBLO' 0xbfd600 !l
-def 'CIAB_TBHI' 0xbfd700 !l
-def 'CIAB_TODLO' 0xbfd800 !l
-def 'CIAB_TODMID' 0xbfd900 !l
-def 'CIAB_TODHI' 0xbfda00 !l
-def 'CIAB_SDR' 0xbfdc00 !l
-def 'CIAB_ICR' 0xbfdd00 !l
-def 'CIAB_CRA' 0xbfde00 !l
-def 'CIAB_CRB' 0xbfdf00 !l
+def CIAA_PRA 0xbfe001 !l
+def CIAA_PRB 0xbfe101 !l
+def CIAA_DDRA 0xbfe201 !l
+def CIAA_DDRB 0xbfe301 !l
+def CIAA_TALO 0xbfe401 !l
+def CIAA_TAHI 0xbfe501 !l
+def CIAA_TBLO 0xbfe601 !l
+def CIAA_TBHI 0xbfe701 !l
+def CIAA_TODLO 0xbfe801 !l
+def CIAA_TODMID 0xbfe901 !l
+def CIAA_TODHI 0xbfea01 !l
+def CIAA_SDR 0xbfec01 !l
+def CIAA_ICR 0xbfed01 !l
+def CIAA_CRA 0xbfee01 !l
+def CIAA_CRB 0xbfef01 !l
+def CIAB_PRA 0xbfd000 !l
+def CIAB_PRB 0xbfd100 !l
+def CIAB_DDRA 0xbfd200 !l
+def CIAB_DDRB 0xbfd300 !l
+def CIAB_TALO 0xbfd400 !l
+def CIAB_TAHI 0xbfd500 !l
+def CIAB_TBLO 0xbfd600 !l
+def CIAB_TBHI 0xbfd700 !l
+def CIAB_TODLO 0xbfd800 !l
+def CIAB_TODMID 0xbfd900 !l
+def CIAB_TODHI 0xbfda00 !l
+def CIAB_SDR 0xbfdc00 !l
+def CIAB_ICR 0xbfdd00 !l
+def CIAB_CRA 0xbfde00 !l
+def CIAB_CRB 0xbfdf00 !l
 
 ; DMACON bits, for amiga-dma / amiga-dma-off
-def 'DMAF_AUD0' 0x0001 !l
-def 'DMAF_AUD1' 0x0002 !l
-def 'DMAF_AUD2' 0x0004 !l
-def 'DMAF_AUD3' 0x0008 !l
-def 'DMAF_DISK' 0x0010 !l
-def 'DMAF_SPRITE' 0x0020 !l
-def 'DMAF_BLITTER' 0x0040 !l
-def 'DMAF_COPPER' 0x0080 !l
-def 'DMAF_BITPLANE' 0x0100 !l
-def 'DMAF_MASTER' 0x0200 !l
-def 'DMAF_BLITHOG' 0x0400 !l
+def DMAF_AUD0 0x0001 !l
+def DMAF_AUD1 0x0002 !l
+def DMAF_AUD2 0x0004 !l
+def DMAF_AUD3 0x0008 !l
+def DMAF_DISK 0x0010 !l
+def DMAF_SPRITE 0x0020 !l
+def DMAF_BLITTER 0x0040 !l
+def DMAF_COPPER 0x0080 !l
+def DMAF_BITPLANE 0x0100 !l
+def DMAF_MASTER 0x0200 !l
+def DMAF_BLITHOG 0x0400 !l
 
 ; ----------------------------------------------------------------
 ; Word and long access. poke/peek are bytes; the

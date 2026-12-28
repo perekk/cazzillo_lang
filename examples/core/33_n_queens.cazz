@@ -1,6 +1,6 @@
 include "lib/std.cazz"
-def 'N' '8'
-def 'DEBUG' 'false'
+def N 8
+def DEBUG false
 
 'board array N Number
 

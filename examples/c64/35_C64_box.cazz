@@ -8,18 +8,10 @@ include "lib/core.cazz"
 ; 53 xx and yy as bytes
 ; 24 WORDADD = FIXED 
 
-'def :['w Word any 'n Word any
-  '['{w} :[ '{n}' ]]
-]
-
-'define :['w Word any 'n array Word any
-  '['{w} :[ '[{n}] ]]
-]
-
 'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
 
-def 'SCREEN_START' '1024'
-define 'cls' '[emit 147 !<]
+def SCREEN_START 1024
+def cls [emit 147 !<]
 
 'box :['x Number 'y Number 'w Number 'h Number 'ch Byte 'col Byte 
     'screen_pos SCREEN_START + x + y * 40

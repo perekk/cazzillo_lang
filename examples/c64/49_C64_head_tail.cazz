@@ -13,9 +13,9 @@ include "lib/c64.cazz"
 ;   '[ '{w} :[ '[{n}] ] ]
 ; ]
 
-; define rand_byte [[peek 0xD41B]]
+; def rand_byte [[peek 0xD41B]]
 
-; define start_random [
+; def start_random [
 ;   poke 0xd40e 0xff
 ;   poke 0xd40f 0xff
 ;   poke 0xd412 0x80
@@ -24,7 +24,7 @@ include "lib/c64.cazz"
 
 
 'start_time time
-def 'N' 3000
+def N 3000
 
 start_random
 'h 0

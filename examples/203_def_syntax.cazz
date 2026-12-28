@@ -1,0 +1,17 @@
+; def on Syntax: one definition form for a constant,
+; an expression and a block sequence. The defined
+; name is a macro expanding where used, and its body
+; may refer to a name defined after it.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/203_def_syntax.cazz --zp-registers
+
+include "lib/std.cazz"
+
+def VSYNC 0
+def TITOLO "Cazzillo"
+def LIMITE 10 + 5
+def saluta [prin TITOLO prin " " print LIMITE]
+def dopo [print FUTURO]
+def FUTURO 42
+print VSYNC
+saluta
+dopo

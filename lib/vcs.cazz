@@ -13,85 +13,82 @@
 ; corrupting the 128-byte RAM.
 include "lib/core.cazz"
 
-; def: a compile-time constant (macro returning the literal),
-; so register names cost no RAM slot. Same shape as lib/std.
-'def :['w Word any 'n Number
-  '['{w} :[ '[ {n} ] ] ]
-]
+; Register names are def constants from lib/core.cazz:
+; compile-time macros, no RAM slot.
 
 ; TIA write registers
-def 'VSYNC' 0
-def 'VBLANK' 1
-def 'WSYNC' 2
-def 'RSYNC' 3
-def 'NUSIZ0' 4
-def 'NUSIZ1' 5
-def 'COLUP0' 6
-def 'COLUP1' 7
-def 'COLUPF' 8
-def 'COLUBK' 9
-def 'CTRLPF' 10
-def 'REFP0' 11
-def 'REFP1' 12
-def 'PF0' 13
-def 'PF1' 14
-def 'PF2' 15
-def 'RESP0' 16
-def 'RESP1' 17
-def 'RESM0' 18
-def 'RESM1' 19
-def 'RESBL' 20
-def 'AUDC0' 21
-def 'AUDC1' 22
-def 'AUDF0' 23
-def 'AUDF1' 24
-def 'AUDV0' 25
-def 'AUDV1' 26
-def 'GRP0' 27
-def 'GRP1' 28
-def 'ENAM0' 29
-def 'ENAM1' 30
-def 'ENABL' 31
-def 'HMP0' 32
-def 'HMP1' 33
-def 'HMM0' 34
-def 'HMM1' 35
-def 'HMBL' 36
-def 'VDELP0' 37
-def 'VDELP1' 38
-def 'VDELBL' 39
-def 'RESMP0' 40
-def 'RESMP1' 41
-def 'HMOVE' 42
-def 'HMCLR' 43
-def 'CXCLR' 44
+def VSYNC 0
+def VBLANK 1
+def WSYNC 2
+def RSYNC 3
+def NUSIZ0 4
+def NUSIZ1 5
+def COLUP0 6
+def COLUP1 7
+def COLUPF 8
+def COLUBK 9
+def CTRLPF 10
+def REFP0 11
+def REFP1 12
+def PF0 13
+def PF1 14
+def PF2 15
+def RESP0 16
+def RESP1 17
+def RESM0 18
+def RESM1 19
+def RESBL 20
+def AUDC0 21
+def AUDC1 22
+def AUDF0 23
+def AUDF1 24
+def AUDV0 25
+def AUDV1 26
+def GRP0 27
+def GRP1 28
+def ENAM0 29
+def ENAM1 30
+def ENABL 31
+def HMP0 32
+def HMP1 33
+def HMM0 34
+def HMM1 35
+def HMBL 36
+def VDELP0 37
+def VDELP1 38
+def VDELBL 39
+def RESMP0 40
+def RESMP1 41
+def HMOVE 42
+def HMCLR 43
+def CXCLR 44
 
 ; TIA read registers (collision/input latches)
-def 'CXM0P' 0
-def 'CXM1P' 1
-def 'CXP0FB' 2
-def 'CXP1FB' 3
-def 'CXM0FB' 4
-def 'CXM1FB' 5
-def 'CXBLPF' 6
-def 'CXPPMM' 7
-def 'INPT0' 8
-def 'INPT1' 9
-def 'INPT2' 10
-def 'INPT3' 11
-def 'INPT4' 12
-def 'INPT5' 13
+def CXM0P 0
+def CXM1P 1
+def CXP0FB 2
+def CXP1FB 3
+def CXM0FB 4
+def CXM1FB 5
+def CXBLPF 6
+def CXPPMM 7
+def INPT0 8
+def INPT1 9
+def INPT2 10
+def INPT3 11
+def INPT4 12
+def INPT5 13
 
 ; RIOT registers
-def 'SWCHA' 640
-def 'SWACNT' 641
-def 'SWCHB' 642
-def 'SWBCNT' 643
-def 'INTIM' 644
-def 'TIM1T' 660
-def 'TIM8T' 661
-def 'TIM64T' 662
-def 'T1024T' 663
+def SWCHA 640
+def SWACNT 641
+def SWCHB 642
+def SWBCNT 643
+def INTIM 644
+def TIM1T 660
+def TIM8T 661
+def TIM64T 662
+def T1024T 663
 
 ; Compile-time character helper for asset macros (macro bodies run
 ; in the simulator, so string/array work here costs no ROM

@@ -4,15 +4,15 @@ include "lib/c64.cazz"
   '[peek 197]
 ]
 
-define 'SPACE_CHAR' '[32 !<]
-define 'HEAD_CHAR' '[81 !<]
+def SPACE_CHAR [32 !<]
+def HEAD_CHAR [81 !<]
 
-def 'KEY_W' '9'
-def 'KEY_A' '10'
-def 'KEY_S' '13'
-def 'KEY_D' '18'
-def 'KEY_ESC' '63'
-def 'KEY_SPACE' '60'
+def KEY_W 9
+def KEY_A 10
+def KEY_S 13
+def KEY_D 18
+def KEY_ESC 63
+def KEY_SPACE 60
 
 cls
 'head 1024 + 12 * 40 + 20

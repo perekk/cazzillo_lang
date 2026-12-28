@@ -2479,7 +2479,19 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
         const specific = (sig: FunctionSignature) => sig.ins.some(t =>
             t instanceof Array && t[0] === "array" && t[1] instanceof Array
             && t[1][0] === "word" && t[1][1] !== "any") ? 0 : 1;
-        return specific(a) - specific(b);
+        // A block capture knows its shape before the
+        // signature is chosen: array Syntax any for an
+        // element sequence, Syntax any for one expression.
+        // The overload matching that shape exactly wins
+        // over the other capture form (def: single value
+        // against block sequence), even when another
+        // parameter (a Syntax Word binder) keeps the
+        // whole signature from being exact.
+        const exactMatches = (sig: FunctionSignature) => sig.ins
+            .filter((t, j) => areTypesEqual(t, getReturnTypeOfAWord(tokenChilds[j])))
+            .length;
+        return exactMatches(b) - exactMatches(a)
+            || specific(a) - specific(b);
     });
     const chosen = exact ?? ordered.find(compatible);
     if (chosen === undefined) return undefined;
