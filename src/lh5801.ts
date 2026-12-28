@@ -1722,8 +1722,18 @@ function dbLines(label: string, bytes: number[]): Assembly {
 }
 
 function runtimeAsm(): Assembly {
-    usedRuntime.add("PUSHY");
-    usedRuntime.add("POPY");
+    // Building every definition below must not mark
+    // routines used: the helpers that assemble a
+    // routine body (pushImm, popTo, runtimeCall, ...)
+    // record their target in usedRuntime as a side
+    // effect, so constructing the whole table used to
+    // pull a fixed block (PUSHY/POPY/LOADSLOT/POPTO/
+    // PUSHADDRI/ADD16 and friends) into every program,
+    // empty ones included. Snapshot the seeds from
+    // user code and restore them before the closure:
+    // a routine is emitted only if reached from those
+    // seeds through the call graph.
+    const seeds = new Set(usedRuntime);
     const R: Record<string, { deps: string[], lines: Assembly }> = {};
     const def = (name: string, deps: string[], lines: Assembly) => {
         R[name] = { deps, lines: [`RT_${name}:`, ...lines, "RTN"] };
@@ -2297,7 +2307,6 @@ function runtimeAsm(): Assembly {
         "JMP RT_COPY_loop",
         "RT_COPY_done:", "RTN",
     ] };
-    if (usedRuntime.has("STRJOIN")) usedRuntime.add("COPY");
     // String compare through ROM COMPARE_STR ($D0F9):
     // CSI operands in AR-X/AR-Y, length one byte, so
     // compare in chunks of at most 255. No language
@@ -2441,12 +2450,34 @@ function runtimeAsm(): Assembly {
     // lcdRuntimeAsm below (font/table data included).
     lcdRuntime(R, def);
 
-    // Dependency closure.
+    // Dependency closure over the declared deps (the
+    // fallthrough pairs, which no call names) plus
+    // every RT_ routine a body actually references:
+    // SJP/JMP targets and the helper expansions
+    // (PUSH_Y, popTo, pushImm, ...) all appear as
+    // text in the lines, so the graph needs no
+    // hand-maintained mirror of them. Scratch cells
+    // and internal labels are not in R and drop out.
+    usedRuntime = seeds;
+    const refs = new Map<string, string[]>();
+    for (const [name, routine] of Object.entries(R)) {
+        const found = new Set<string>();
+        for (const line of routine.lines) {
+            for (const m of line.matchAll(/\bRT_([A-Z][A-Z0-9_]*)\b/g)) {
+                if (m[1] !== name && R[m[1]] !== undefined) {
+                    found.add(m[1]);
+                }
+            }
+        }
+        refs.set(name, [...found]);
+    }
     let changed = true;
     while (changed) {
         changed = false;
         for (const name of [...usedRuntime]) {
-            for (const dep of R[name]?.deps ?? []) {
+            const deps = [...(R[name]?.deps ?? []),
+                ...(refs.get(name) ?? [])];
+            for (const dep of deps) {
                 if (!usedRuntime.has(dep)) {
                     usedRuntime.add(dep);
                     changed = true;
@@ -3531,10 +3562,12 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         functions.push(...compileFunction(signature));
     }
     // Library naked asm may call generic runtime
-    // routines by their RT_ label (RT_ALLOC, RT_TRAP):
-    // scan the emitted body and functions so those
-    // routines are pulled in. Unknown RT_ names (user
-    // labels, scratch cells) are ignored by the closure.
+    // routines by their RT_ label (RT_ALLOC, RT_TRAP),
+    // and the PUSH_Y/POP_Y expansions do not mark
+    // themselves: scan the emitted body and functions
+    // so those routines are pulled in. Unknown RT_
+    // names (user labels, scratch cells) are ignored
+    // by the closure.
     for (const line of [...body, ...functions]) {
         for (const m of line.matchAll(/\bRT_([A-Z][A-Z0-9_]*)\b/g)) {
             usedRuntime.add(m[1]);
