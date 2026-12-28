@@ -109,8 +109,8 @@ const VARIANT_EXAMPLES = [
 
 // Simulator runs: the generic (non-C64/VCS/FreeBSD) examples that
 // terminate deterministically, including the ones that fail with
-// a diagnostic. Excluded on purpose: 33_n_queens.cazz and
-// entities_in_progress.cazz, which do not finish within a
+// a diagnostic. Excluded on purpose: 33_n_queens.cazz,
+// which does not finish within a
 // generous timeout in the simulator; a golden entry that times
 // out intermittently would be worse than no entry.
 const SIM_EXAMPLES = [

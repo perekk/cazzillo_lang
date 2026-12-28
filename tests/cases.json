@@ -1493,5 +1493,17 @@
     "source": "examples/core/205_def_syntax.cazz",
     "zpRegisters": false,
     "expectScreen": ["0", "Cazzillo 15", "42"]
+  },
+  {
+    "name": "206-zp-entities",
+    "source": "examples/c64/206_C64_entities.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["        C A          R V", "    G E          V Z", "K I          Z D                    O M", "         D H                    S Q", "     H L                    W U", " L P                    A Y          P T", "                    E C          T X", "                I G            B", "            M K            F", "        Q O            J", "    U S  B         N", "Y W  F         R                    C A", " J         V                    G E  N", "                            K I  R", "                        O M  V", "                    S Q  Z D", "                W U  D H", "            A Y  H L", "        E C  L P", "    I G  P T", "M K  T X                            Q O", " X B                            U S  B F", "                                 F J", "                             J N", "                         N R"]
+  },
+  {
+    "name": "206-classic-entities",
+    "source": "examples/c64/206_C64_entities.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["        C A          R V", "    G E          V Z", "K I          Z D                    O M", "         D H                    S Q", "     H L                    W U", " L P                    A Y          P T", "                    E C          T X", "                I G            B", "            M K            F", "        Q O            J", "    U S  B         N", "Y W  F         R                    C A", " J         V                    G E  N", "                            K I  R", "                        O M  V", "                    S Q  Z D", "                W U  D H", "            A Y  H L", "        E C  L P", "    I G  P T", "M K  T X                            Q O", " X B                            U S  B F", "                                 F J", "                             J N", "                         N R"]
   }
 ]
