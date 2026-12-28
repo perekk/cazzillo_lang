@@ -583,6 +583,15 @@ function incDecInstruction(delta: 1 | -1): Instruction {
             }
             const wordDef = getWordDefinition(token.context, child.txt);
             if (wordDef === undefined) {
+                // Inside a Syntax capture the target may be
+                // a global declared after the def but before
+                // the use (def bump [inc n] before 'n): defer
+                // to where the code lands, where ins runs
+                // again and errors if still unknown.
+                if (S.syntaxCaptureDepth > 0) {
+                    child.syntaxBinderReference = true;
+                    return ["any" as ValueType];
+                }
                 logError(child.loc, `unknown word '${child.txt}'`);
                 exit();
             }
@@ -1550,6 +1559,19 @@ export function createVocabulary(): Vocabulary {
                 }
                 if (valueType === "void") {
                     logError(token.loc, `can't store 'void' values in variables`);
+                    exit();
+                }
+                // Inside a Syntax capture the target may be
+                // a global declared after the def but before
+                // the use (def bump [n: 42] before 'n): defer
+                // to where the code lands, where ins runs
+                // again and errors if still unknown.
+                if (getWordDefinition(token.context, token.txt) === undefined) {
+                    if (S.syntaxCaptureDepth > 0) {
+                        token.syntaxBinderReference = true;
+                        return [valueType];
+                    }
+                    logError(token.loc, `unknown word '${token.txt}'`);
                     exit();
                 }
                 // never assigned to a variable declared in
