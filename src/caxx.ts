@@ -31,7 +31,7 @@
 // rename) so parallel probe/pool workers sharing one
 // cache directory only ever read a complete file.
 
-export const CAXX_FORMAT = 1;
+export const CAXX_FORMAT = 2;
 
 export type CaxxHeader = {
     magic: "caxx";
@@ -42,6 +42,13 @@ export type CaxxHeader = {
     amigaDos: boolean;
     numberWidth: number;
     runtime: boolean;
+    // "prefix": parsed library prefix. "program": whole
+    // parsed program (entry body included), keyed by the
+    // entry file and validated against the transitive
+    // include closure in deps.
+    kind: "prefix" | "program";
+    entry: string;
+    options: string;
     leadingIncludes: string[];
     deps: Array<[string, string]>; // [absolute path, source sha256]
 };
@@ -54,6 +61,8 @@ export const caxxStats = {
     bypasses: 0,   // cache not applicable / disabled
     loadMs: 0,
     buildMs: 0,
+    programHits: 0,
+    programBuilds: 0,
 };
 
 function caxxDebug(message: string) {
@@ -191,11 +200,13 @@ export type CaxxPrune = (
     value: unknown,
 ) => unknown;
 
-const CAXX_MAX_NODES = 400000;
+const CAXX_MAX_NODES = 5000000;
+export const CAXX_PREFIX_MAX_NODES = 400000;
 
 export function caxxSerialize(
     root: unknown,
     prune: CaxxPrune,
+    maxNodes: number = CAXX_MAX_NODES,
 ): string {
     const ids = new Map<object, number>();
     const nodes: unknown[] = [];
@@ -221,8 +232,8 @@ export function caxxSerialize(
         }
         let id = ids.get(value);
         if (id === undefined) {
-            if (nodes.length >= CAXX_MAX_NODES) {
-                throw new Error("caxx: snapshot graph too large");
+            if (nodes.length >= maxNodes) {
+                throw new Error(`caxx: snapshot graph too large (${nodes.length} nodes)`);
             }
             id = nodes.length;
             ids.set(value, id);
@@ -353,6 +364,7 @@ export function caxxStoreKey(header: Omit<CaxxHeader, "deps">): string {
         header.compilerVersion, header.compilerHash, header.target,
         header.amigaDos ? "amiga-dos" : "", header.numberWidth,
         header.runtime ? "runtime" : "",
+        header.kind, header.entry, header.options,
         ...header.leadingIncludes,
     ].join("\0");
 }
@@ -402,10 +414,12 @@ export function caxxDiskPath(
 ): string | undefined {
     const dir = caxxCacheDir();
     if (dir === undefined) return undefined;
-    const base = header.leadingIncludes.length > 0
+    const base = (header.kind === "program"
+        ? header.entry.split("/").at(-1)!.replace(/\.cazz$/, "")
+        : header.leadingIncludes.length > 0
         ? header.leadingIncludes[0].split("/").at(-1)!
             .replace(/\.cazz$/, "")
-        : "runtime";
+        : "runtime") + (header.kind === "program" ? "-program" : "");
     const tag = sha256Hex(caxxStoreKey(header)).slice(0, 16);
     const target = header.target.replace(/[^A-Za-z0-9_.-]/g, "-");
     return `${dir}/${base}-${target}-${tag}.caxx`;
@@ -444,6 +458,7 @@ export function caxxParseHeader(text: string): {
         const header = JSON.parse(text.slice(0, newline)) as CaxxHeader;
         if (header.magic !== "caxx" || header.format !== CAXX_FORMAT
             || !Array.isArray(header.deps)
+            || (header.kind !== "prefix" && header.kind !== "program")
             || !Array.isArray(header.leadingIncludes)) {
             return undefined;
         }

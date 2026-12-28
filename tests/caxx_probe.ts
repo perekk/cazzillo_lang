@@ -111,7 +111,9 @@ const caseB = parseCase(`include "probe-lib.cazz"
 'result bump 1
 'seen getbase
 `);
-check("case B parses (hit)", caseB.ok && caseB.outcome === "hit",
+// B is a different program over the same library: the
+// prefix hits, the whole-program snapshot builds.
+check("case B parses (program build)", caseB.ok && caseB.outcome === "build",
     `${caseB.error} outcome=${caseB.outcome}`);
 check("case B sees no alias from A",
     aliasesAfterA.every(alias => !S.definitionAliasRegistry.has(alias))
@@ -247,6 +249,45 @@ await equivalence("sharp real", `include "lib/sharp-real.cazz"
 'c sqr [a * a + b * b]
 prin c
 `, { target: "sharp", sharpRom: "A03", compact: true });
+
+await equivalence("vcs pong",
+    await Deno.readTextFile(
+        new URL("../examples/vcs/179_VCS_pong.cazz", import.meta.url)),
+    { target: "vcs" });
+
+// --- Multi-file user project ----------------------------
+// Two entries, one including a user module, one not.
+// Changing the module invalidates only its dependent;
+// the independent entry still hits its program snapshot.
+{
+    const base = {
+        ...libFiles,
+        "mod.cazz": "'answer 41\n",
+        "uses-mod.cazz": 'include "lib/std.cazz"\ninclude "mod.cazz"\nprint answer + 1\n',
+        "independent.cazz": 'include "lib/std.cazz"\nprint 7\n',
+    };
+    const compile = (files: Record<string, string>, entry: string) =>
+        compileCazzillo({ files, entry, logLevel: "quiet" });
+    const uses1 = await compile(base, "uses-mod.cazz");
+    const indep1 = await compile(base, "independent.cazz");
+    const uses2 = await compile(base, "uses-mod.cazz");
+    check("multifile dependent hits unchanged",
+        uses2.caxx === "hit" && uses2.asm === uses1.asm,
+        `outcome=${uses2.caxx}`);
+    const changed = { ...base, "mod.cazz": "'answer 42\n" };
+    const uses3 = await compile(changed, "uses-mod.cazz");
+    check("changed module invalidates dependent",
+        uses3.caxx === "build" && uses3.asm !== uses1.asm,
+        `outcome=${uses3.caxx}`);
+    const indep2 = await compile(changed, "independent.cazz");
+    check("independent entry still hits",
+        indep2.caxx === "hit" && indep2.asm === indep1.asm,
+        `outcome=${indep2.caxx}`);
+    const uses4 = await compile(changed, "uses-mod.cazz");
+    check("rebuilt dependent hits again",
+        uses4.caxx === "hit" && uses4.asm === uses3.asm,
+        `outcome=${uses4.caxx}`);
+}
 
 // --- Corrupt disk cache rebuilds ------------------------
 

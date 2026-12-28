@@ -32,7 +32,7 @@ import {
     sim, simReadVariable, syntaxValueToken, syntheticWordMetadata,
 } from "./sim.ts";
 import {
-    CAXX_FORMAT, caxxCompilerHash, caxxDebug, caxxDeserialize, caxxDiskEnabled,
+    CAXX_FORMAT, CAXX_PREFIX_MAX_NODES, caxxCompilerHash, caxxDebug, caxxDeserialize, caxxDiskEnabled,
     caxxDiskPath, caxxDiskRead, caxxDiskWrite, caxxEnvDisabled, caxxInProcessGet,
     caxxInProcessSet, caxxParseHeader, caxxSerialize, caxxStats, caxxStoreKey,
     sha256Hex,
@@ -1268,7 +1268,7 @@ function restoreCaxxOptions(snapshot: CaxxOptionsSnapshot) {
     S.vocabulary = snapshot.vocabulary;
     S.caxxEnabled = snapshot.caxxEnabled;
     S.caxxDisk = snapshot.caxxDisk;
-    S.macroExpansionMs = snapshot.macroExpansionMs;
+    S.macroExpansionMs = 0; // hit: no expansion ran
     S.sourceCode = { ...snapshot.sourceCode };
     unionRegistry.clear();
     for (const [name, members] of snapshot.unions) {
@@ -1378,6 +1378,22 @@ function buildCaxxSnapshotGraph(
     const aliasNamesBefore = new Set(S.definitionAliasRegistry.keys());
     const unionsBefore = new Map(unions.map(([name, members]) =>
         [name, members.join("\0")]));
+
+    // A prefix this large (the VCS library) cannot fit
+    // the prefix graph cap once the template duplicates
+    // it; abandon before the expensive prebuild. The
+    // whole-program snapshot covers those compilations.
+    let prefixTokens = 0;
+    const countTokens = (token: Token) => {
+        prefixTokens++;
+        token.childs.forEach(countTokens);
+        token.syntaxElements?.forEach(countTokens);
+    };
+    countTokens(prog);
+    if (prefixTokens > 20000) {
+        throw new Error(
+            `caxx: library prefix too large (${prefixTokens} tokens)`);
+    }
 
     // Prebuild the full-prefix expansion template and its
     // plans, as the first user macro expansion would.
@@ -1799,6 +1815,452 @@ function readCaxxDepSource(path: string): string | undefined {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// .caxx whole-program cache: the same snapshot idea one
+// level up. The prefix cache skips re-parsing the library,
+// but the program body -- a VCS demo's declarative sprite/
+// playfield DSL, a user project spread over several files
+// -- still re-expands every macro on every compilation,
+// and for VCS the prefix snapshot does not even fit the
+// graph node cap (the expansion template duplicates the
+// library), so those compilations fell back whole.
+//
+// A program snapshot is taken at the end of parse(): the
+// grouped, typechecked prog with its contexts and specs,
+// counters, alias registry, unions, transported reads,
+// diagnostics and output. No expansion template or plans:
+// downstream passes work on the grouped program, and a
+// later macro expansion builds its template from the
+// restored definitions. The key is the entry file plus
+// every option that can change parsing; validity is the
+// sha256 of the entry source and the transitive include
+// closure (scanned textually, runtime included), so
+// editing any file of a multi-file project invalidates
+// exactly the programs that include it, and unchanged
+// sources never re-expand. Corrupt/stale is a miss.
+
+type CaxxProgramGraph = {
+    prog: Token;
+    counters: CaxxCounters;
+    macroExpansionMs: number;
+    aliasRegistry: Array<[string, { originalName: string; ownerContext: Context }]>;
+    contextAliases: Array<[Context, string[]]>;
+    contextIds: Array<[Context, number]>;
+    parameterDefaults: Array<[Token, Token]>;
+    multiPostfixDefined: boolean;
+    transportedReads: typeof S.macroTransportedReads;
+    unions: Array<[string, string[]]>;
+    diagnostics: CazzilloDiagnostic[];
+    output: string[];
+    sourceCode: Array<[string, string]>;
+};
+
+type CaxxProgramBuild = {
+    headerBase: Omit<CaxxHeader, "deps">;
+    storeKey: string;
+    diskPath: string | undefined;
+    deps: Array<[string, string]>;
+    diagnostics: CazzilloDiagnostic[];
+    output: string[];
+    restore: () => void;
+    stale: boolean;
+};
+
+let caxxProgramPending: {
+    prog: Token;
+    diagnostics: CazzilloDiagnostic[];
+    output: string[];
+    sources: Map<string, string>;
+} | undefined;
+let caxxProgramBuild: CaxxProgramBuild | undefined;
+
+function caxxProgramOptionsKey(): string {
+    return JSON.stringify([
+        S.compileTarget, S.zpRegistersEnabled, S.zpNoInline,
+        S.vic20Ram, S.amigaDos, S.sharpOrigin ?? null,
+        S.sharpRam ?? null, S.sharpRom ?? null, S.compact,
+        S.targetNumberWidth, S.zpPoolConfigured ?? null,
+        S.compilerLogLevel,
+    ]);
+}
+
+// Include directives anywhere in a source, skipping
+// comments and strings. A false positive (an include
+// spelled inside a quoted block that never splices) only
+// widens the dependency closure; a miss would be a stale
+// hit, so the scan errs wide.
+function scanAllIncludes(source: string): string[] {
+    const includes: string[] = [];
+    let i = 0;
+    while (i < source.length) {
+        const ch = source[i];
+        if (ch === ";" || (ch === "/" && source[i + 1] === "/")) {
+            while (i < source.length && source[i] !== "\n") i++;
+            continue;
+        }
+        if (ch === '"') {
+            i++;
+            while (i < source.length && source[i] !== '"') {
+                if (source[i] === "\\") i++;
+                i++;
+            }
+            i++;
+            continue;
+        }
+        if (source.startsWith("include", i)
+            && (i === 0 || /[\s[\]():]/.test(source[i - 1]))
+            && /\s/.test(source[i + 7] ?? "")) {
+            let j = i + 7;
+            while (j < source.length && /\s/.test(source[j])) j++;
+            if (source[j] === '"') {
+                let path = "";
+                j++;
+                while (j < source.length && source[j] !== '"'
+                    && source[j] !== "\n") {
+                    if (source[j] === "\\" && j + 1 < source.length) j++;
+                    path += source[j];
+                    j++;
+                }
+                if (path.length > 0) includes.push(path);
+                i = j + 1; // past the closing quote
+                continue;
+            }
+        }
+        i++;
+    }
+    return includes;
+}
+
+// Entry source plus transitive include closure with
+// hashes; undefined when a dependency cannot be read
+// (the ordinary parse will report it properly).
+function caxxProgramDeps(
+    source: string,
+    filename: string,
+    target: string,
+): { deps: Array<[string, string]>; sources: Map<string, string> } | undefined {
+    const sources = new Map<string, string>();
+    const entryAbs = absoluteFileName(filename);
+    const queue: Array<[string, string]> = [[entryAbs, source]];
+    if (target === "c64" || target === "vcs" || target === "vic20") {
+        const runtimeAbs = absoluteFileName("lib/runtime.cazz");
+        const runtimeSource = readCaxxDepSource(runtimeAbs);
+        if (runtimeSource === undefined) return undefined;
+        queue.push([runtimeAbs, runtimeSource]);
+    }
+    while (queue.length > 0) {
+        const [path, text] = queue.shift()!;
+        if (sources.has(path)) continue;
+        sources.set(path, text);
+        for (const include of scanAllIncludes(text)) {
+            const depAbs = absoluteFileName(include);
+            if (sources.has(depAbs)) continue;
+            const depSource = readCaxxDepSource(depAbs);
+            if (depSource === undefined) return undefined;
+            queue.push([depAbs, depSource]);
+        }
+    }
+    return {
+        deps: [...sources].map(([path, text]) =>
+            [path, sha256Hex(text)] as [string, string]),
+        sources,
+    };
+}
+
+function restoreCaxxProgram(graph: unknown): CaxxProgramGraph {
+    const snapshot = graph as CaxxProgramGraph;
+    if (snapshot === null || typeof snapshot !== "object"
+        || snapshot.prog?.type !== "prog"
+        || !Array.isArray(snapshot.prog.childs)
+        || typeof snapshot.counters !== "object"
+        || !Array.isArray(snapshot.aliasRegistry)
+        || !Array.isArray(snapshot.diagnostics)
+        || !Array.isArray(snapshot.output)) {
+        throw new Error("caxx: malformed program snapshot");
+    }
+    S.definitionAliasRegistry.clear();
+    for (const [alias, info] of snapshot.aliasRegistry) {
+        S.definitionAliasRegistry.set(alias, info);
+    }
+    for (const [context, aliases] of snapshot.contextAliases) {
+        S.contextAliasNames.set(context, new Set(aliases));
+    }
+    for (const [context, id] of snapshot.contextIds) {
+        S.contextIds.set(context, id);
+    }
+    S.parameterDefaultCache = new WeakMap(snapshot.parameterDefaults);
+    caxxWriteCounters(snapshot.counters);
+    S.macroExpansionMs = 0; // hit: no expansion ran
+    S.multiPostfixDefined = snapshot.multiPostfixDefined;
+    S.macroTransportedReads = [...snapshot.transportedReads];
+    unionRegistry.clear();
+    for (const [name, members] of snapshot.unions) {
+        unionRegistry.set(name, [...members]);
+    }
+    for (const [path, source] of snapshot.sourceCode) {
+        S.sourceCode[path] = source;
+    }
+    reportProgress({
+        phase: "parsing", macrosExpanded: S.macroExpansionIndex,
+    });
+    return snapshot;
+}
+
+// Tee capture for a program build: output and diagnostics
+// are recorded for replay on a hit and forwarded live, so
+// a build compilation prints exactly what an uncached one
+// prints (including a fatal error, which exits the CLI).
+function startCaxxProgramCapture(build: CaxxProgramBuild) {
+    const original = {
+        log: console.log, warn: console.warn, error: console.error,
+    };
+    const tee = (forward: (...args: unknown[]) => void) =>
+        (...args: unknown[]) => {
+            build.output.push(args.map(arg =>
+                typeof arg === "string" ? arg : String(arg)).join(" "));
+            forward(...args);
+        };
+    console.log = tee(original.log);
+    console.warn = tee(original.warn);
+    console.error = tee(original.error);
+    const previousDiagnostics = S.hostDiagnostics;
+    if (previousDiagnostics !== null) {
+        const recording: CazzilloDiagnostic[] = [];
+        const push = recording.push.bind(recording);
+        recording.push = (...items: CazzilloDiagnostic[]) => {
+            build.diagnostics.push(...items);
+            previousDiagnostics.push(...items);
+            return push(...items);
+        };
+        S.hostDiagnostics = recording;
+    }
+    build.restore = () => {
+        console.log = original.log;
+        console.warn = original.warn;
+        console.error = original.error;
+        S.hostDiagnostics = previousDiagnostics;
+    };
+}
+
+// Try the whole-program snapshot before tokenizing.
+// Returns true when caxxProgramPending holds the parsed
+// program; on a miss arms caxxProgramBuild so parse()
+// stores the snapshot at its end. Any doubt: no cache.
+function tryCaxxProgram(
+    source: string,
+    filename: string,
+    target: string,
+): boolean {
+    caxxProgramPending = undefined;
+    caxxProgramBuild = undefined;
+    if (!caxxEligible()) return false;
+    const closure = caxxProgramDeps(source, filename, target);
+    if (closure === undefined) return false;
+    const runtime = target === "c64" || target === "vcs"
+        || target === "vic20";
+    const compilerHash = caxxCompilerHash();
+    const headerBase: Omit<CaxxHeader, "deps"> = {
+        magic: "caxx",
+        format: CAXX_FORMAT,
+        compilerVersion: CAZZILLO_VERSION,
+        compilerHash: compilerHash ?? "in-process",
+        target: `${target}/${S.compileTarget}`,
+        amigaDos: S.amigaDos,
+        numberWidth: S.targetNumberWidth,
+        runtime,
+        kind: "program",
+        entry: absoluteFileName(filename),
+        options: caxxProgramOptionsKey(),
+        leadingIncludes: [],
+    };
+    const diskEnabled = compilerHash !== undefined
+        && caxxDiskEnabled(S.caxxDisk
+            ?? (S.hostVirtualFiles === null ? true : false));
+    const storeKey = caxxStoreKey(headerBase);
+    const diskPath = diskEnabled ? caxxDiskPath(headerBase) : undefined;
+    const cachedText = caxxInProcessGet(storeKey)
+        ?? (diskPath !== undefined ? caxxDiskRead(diskPath) : undefined);
+    if (cachedText !== undefined) {
+        const parsed = caxxParseHeader(cachedText);
+        const header = parsed?.header;
+        const headerMatches = header !== undefined
+            && header.kind === "program"
+            && header.compilerVersion === headerBase.compilerVersion
+            && header.compilerHash === headerBase.compilerHash
+            && header.target === headerBase.target
+            && header.amigaDos === headerBase.amigaDos
+            && header.numberWidth === headerBase.numberWidth
+            && header.runtime === headerBase.runtime
+            && header.entry === headerBase.entry
+            && header.options === headerBase.options
+            && header.deps.length === closure.deps.length
+            && closure.deps.every(([path, hash]) =>
+                header.deps.some(([dep, depHash]) =>
+                    dep === path && depHash === hash));
+        if (headerMatches && parsed !== undefined) {
+            try {
+                const loadStart = performance.now();
+                const snapshot = restoreCaxxProgram(
+                    caxxDeserialize(parsed.graph));
+                caxxStats.loadMs += performance.now() - loadStart;
+                caxxInProcessSet(storeKey, cachedText);
+                caxxProgramPending = {
+                    prog: snapshot.prog,
+                    diagnostics: snapshot.diagnostics,
+                    output: snapshot.output,
+                    sources: closure.sources,
+                };
+                caxxDebug(
+                    `program hit ${headerBase.entry}`
+                    + ` (${cachedText.length} bytes)`);
+                S.caxxOutcome = "hit";
+                caxxStats.hits++;
+                caxxStats.programHits++;
+                return true;
+            } catch (e) {
+                caxxDebug(
+                    `program snapshot unusable: ${(e as Error).message}`);
+                // State may be half-restored; the caller
+                // resets before the ordinary parse.
+                throw e;
+            }
+        }
+        caxxDebug("program snapshot stale or corrupt, rebuilding");
+    }
+    const build: CaxxProgramBuild = {
+        headerBase,
+        storeKey,
+        diskPath,
+        deps: closure.deps,
+        diagnostics: [],
+        output: [],
+        restore: () => {},
+        stale: cachedText !== undefined,
+    };
+    caxxProgramBuild = build;
+    startCaxxProgramCapture(build);
+    return false;
+}
+
+// End of parse(): store the whole-program snapshot for
+// the build armed by tryCaxxProgram. Failure to serialize
+// is silent (the compilation already succeeded); the
+// capture is always restored.
+function finishCaxxProgramBuild(prog: Token) {
+    const build = caxxProgramBuild;
+    caxxProgramBuild = undefined;
+    if (build === undefined) return;
+    build.restore();
+    try {
+        const keptContexts = new Set<Context>();
+        const keptTokens = new Set<Token>();
+        const keepContext = (context: Context | undefined) => {
+            while (context !== undefined && !keptContexts.has(context)) {
+                keptContexts.add(context);
+                context = context.parent;
+            }
+        };
+        const walkToken = (token: Token) => {
+            if (keptTokens.has(token)) return;
+            keptTokens.add(token);
+            keepContext(token.context);
+            token.childs.forEach(walkToken);
+            token.syntaxElements?.forEach(walkToken);
+        };
+        walkToken(prog);
+        const aliasRegistry = [...S.definitionAliasRegistry]
+            .map(([alias, info]) => [alias, { ...info }] as
+                [string, { originalName: string; ownerContext: Context }]);
+        for (const [, info] of aliasRegistry) keepContext(info.ownerContext);
+        const parameterDefaults: Array<[Token, Token]> = [];
+        for (const token of keptTokens) {
+            const defaultDefinition = S.parameterDefaultCache.get(token);
+            if (defaultDefinition !== undefined) {
+                parameterDefaults.push([token, defaultDefinition]);
+                walkToken(defaultDefinition);
+            }
+        }
+        const contextAliases: Array<[Context, string[]]> = [];
+        const contextIds: Array<[Context, number]> = [];
+        for (const context of keptContexts) {
+            const aliases = S.contextAliasNames.get(context);
+            if (aliases !== undefined && aliases.size > 0) {
+                contextAliases.push([context, [...aliases]]);
+            }
+            const id = S.contextIds.get(context);
+            if (id !== undefined) contextIds.push([context, id]);
+        }
+        const graph: CaxxProgramGraph = {
+            prog,
+            counters: caxxReadCounters(),
+            macroExpansionMs: S.macroExpansionMs,
+            aliasRegistry,
+            contextAliases,
+            contextIds,
+            parameterDefaults,
+            multiPostfixDefined: S.multiPostfixDefined,
+            transportedReads: [...S.macroTransportedReads],
+            unions: [...unionRegistry].map(([name, members]) =>
+                [name, [...members]] as [string, string[]]),
+            diagnostics: build.diagnostics,
+            output: build.output,
+            // Reloaded from the dependency closure on a
+            // hit; storing it would duplicate every source.
+            sourceCode: [],
+        };
+        const prune: CaxxPrune = (object, key, value) => {
+            // metadata.scope points at definition-site
+            // contexts whose spec forest duplicates the
+            // program; the grouped program no longer
+            // resolves names through it.
+            if (key === "scope") return undefined;
+            const isToken = typeof object.type === "string"
+                && typeof object.txt === "string"
+                && Array.isArray(object.childs);
+            if (isToken) {
+                if (key === "parent" || key === "sibling"
+                    || key === "index" || key === "auxSimValue") {
+                    return undefined;
+                }
+                // txt kept whole: asm comments quote it.
+            }
+            if (key === "reference"
+                && (object.type === "value" || object.type === "function"
+                    || object.type === "struct" || object.type === "derived")
+                && "global" in object) {
+                return [];
+            }
+            return value;
+        };
+        const header: CaxxHeader = { ...build.headerBase, deps: build.deps };
+        const text = JSON.stringify(header) + "\n"
+            + caxxSerialize(graph, prune);
+        caxxInProcessSet(build.storeKey, text);
+        if (build.diskPath !== undefined) {
+            caxxDiskWrite(build.diskPath, text);
+        }
+        caxxStats.programBuilds++;
+        if (build.stale || S.caxxOutcome === undefined
+            || S.caxxOutcome === "fallback"
+            || S.caxxOutcome === "off") {
+            S.caxxOutcome = "build";
+            caxxStats.builds++;
+        }
+        caxxDebug(
+            `program built ${build.headerBase.entry}`
+            + ` (${text.length} bytes)`);
+    } catch (e) {
+        caxxDebug(`program snapshot not stored: ${(e as Error).message}`);
+    }
+}
+
+function abandonCaxxProgramBuild() {
+    const build = caxxProgramBuild;
+    caxxProgramBuild = undefined;
+    build?.restore();
+}
+
 // Attempt the cache for one tokenizeProgram call.
 // Returns the user tokens with S.caxxPending set for
 // parse(), or undefined to tokenize the whole program the
@@ -1830,6 +2292,9 @@ function tryCaxxTokenize(
         amigaDos: S.amigaDos,
         numberWidth: S.targetNumberWidth,
         runtime,
+        kind: "prefix",
+        entry: "",
+        options: "",
         leadingIncludes: leading.map(path => absoluteFileName(path)),
     };
     const diskEnabled = compilerHash !== undefined
@@ -1942,7 +2407,7 @@ function tryCaxxTokenize(
                     [path, sha256Hex(depSources.get(path)!)] as [string, string]),
             };
             const text = JSON.stringify(header) + "\n"
-                + caxxSerialize(graph, prune);
+                + caxxSerialize(graph, prune, CAXX_PREFIX_MAX_NODES);
             pending = restoreCaxxSnapshot(
                 caxxDeserialize(text.slice(text.indexOf("\n") + 1)),
                 filename, "build");
@@ -1981,6 +2446,20 @@ export function tokenizeProgram(source: string, filename: string, vocabulary: Vo
     // groups them into the restored prefix prog. Any
     // doubt falls back to the whole-program tokenize
     // below, unchanged.
+    try {
+        if (tryCaxxProgram(source, filename, target)) return [];
+    } catch {
+        // Half-restored program snapshot: reset to the
+        // canonical state the caller established, keeping
+        // its options, then parse the ordinary way.
+        const options = snapshotCaxxOptions(vocabulary);
+        restoreCaxxOptions(options);
+        resetUnionRegistry();
+        caxxProgramPending = undefined;
+        S.caxxOutcome = "fallback";
+        caxxStats.fallbacks++;
+        S.macroExpansionMs = 0;
+    }
     const cached = tryCaxxTokenize(source, filename, vocabulary, target);
     if (cached !== undefined) return cached;
     // One included-files set for the whole program,
@@ -10139,6 +10618,30 @@ function prepareAsmClauses(astProgram: Token) {
 }
 
 export function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
+    // .caxx whole-program hit: tokenizeProgram restored
+    // the grouped program; replay its diagnostics and
+    // output and hand it back untouched by grouping.
+    if (caxxProgramPending !== undefined) {
+        const pending = caxxProgramPending;
+        caxxProgramPending = undefined;
+        for (const [path, source] of pending.sources) {
+            S.sourceCode[path] = source;
+        }
+        replayCaxxDiagnostics(pending.diagnostics);
+        for (const line of pending.output) console.log(line);
+        return pending.prog;
+    }
+    try {
+        const astProgram = parseInner(vocabulary, program, filename);
+        finishCaxxProgramBuild(astProgram);
+        return astProgram;
+    } catch (e) {
+        abandonCaxxProgramBuild();
+        throw e;
+    }
+}
+
+function parseInner(vocabulary: Vocabulary, program: AST, filename: string): Token {
 
     validateNumericLiterals(program);
     // .caxx: tokenizeProgram restored a parsed library
