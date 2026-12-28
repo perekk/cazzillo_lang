@@ -142,12 +142,14 @@ async function unifiedPass(jobs: number, only?: string): Promise<{ ok: boolean; 
 
 async function main() {
     let level = "frequent";
-    let jobs = 3;
+    let jobs = 2; // RAM: jobs=3 OOM-killed the unified pass
     let only: string | undefined;
+    let skipProbes = false;
     for (const arg of Deno.args) {
         if (arg === "frequent" || arg === "exotic" || arg === "all") level = arg;
         else if (arg.startsWith("--jobs=")) jobs = Math.max(1, Number(arg.slice(7)) || 1);
         else if (arg.startsWith("--only=")) only = arg.slice(7);
+        else if (arg === "--no-probes") skipProbes = true;
         else {
             console.error(`unknown argument "${arg}": expected frequent|exotic|all, --jobs=N, --only=TEXT`);
             Deno.exit(2);
@@ -157,7 +159,7 @@ async function main() {
     const started = performance.now();
 
     if (level === "frequent" || level === "all") {
-        if (only === undefined) {
+        if (only === undefined && !skipProbes) {
             sections.push(await runSection("probes", () =>
                 subprocess([`${repoRoot}/tests/run_probes.ts`, `--jobs=${jobs}`])));
         }
