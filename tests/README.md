@@ -207,3 +207,48 @@ deno run --allow-all tests/golden_corpus.ts --update
 Never regenerate to make a refactoring pass. A refactoring that
 changes the corpus is wrong until proven otherwise; see
 `docs/refactor-plan.md`.
+
+## Probes
+
+The `tests/*_probe.ts` files pin macro/parser behaviour case
+by case. Every case resets the compiler and re-parses the
+library it includes, so one probe file is minutes of CPU
+(macro_cond: 18 cases, ~46s user on a contended host) and
+the sequential gate pays for all of them in series. Run
+them in a small pool instead:
+
+```sh
+deno run --allow-all tests/run_probes.ts [--jobs=N] [substring...]
+```
+
+Default `--jobs=3`: each probe peaks at a few hundred MB
+RSS, so raise it only with RAM to spare.
+
+### Parked: .caxx library cache
+
+Reusing a parsed library between probe cases is the bigger
+win, but it is not a parse cache: tokenizing+grouping the
+library is only part of the cost, macro expansion against
+the library scope is the rest. A useful `.caxx` must cache
+the expanded scope, i.e. per library (keyed by source hash,
+target Number width and compiler version):
+
+1. the grouped definition tokens of the library prefix, in
+   order, with their context tree and definition specs;
+2. the expansion-scope trie nodes along that prefix with
+   their templates already built (dyadic checkpoints
+   included) and their DCE plans;
+3. the alias registry and gensym/expansion counters as the
+   prefix leaves them, so hygiene names continue identically.
+
+A case then clones that state (tokens/contexts/specs are
+mutated by grouping, DCE and the simulator, so the cached
+copy must never be the working copy), appends its own
+source, and groups only that. The clone is the same
+problem `cloneExpansionProgram` already solves for one
+template; the open work is cloning the trie + plans with
+spec identity remapped consistently, and proving isolation
+with a probe that mutates library state in one case
+(overload added, alias created, transported definition
+assigned) and checks the next case sees none of it. Until
+that exists, per-case reset stays: correctness first.
