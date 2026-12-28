@@ -236,25 +236,21 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
-; Clear bitmap and cells in 32-byte blocks: the
-; literal offsets compile to LDY #k / STA (addr),Y,
-; no per-byte pointer recomputation or increment.
-'clear-graphics :[
-  'addr GFX_BITMAP
-  'end GFX_BITMAP + 8000
-  while addr < end [
-    poke addr 0 !< poke addr + 1 0 !< poke addr + 2 0 !< poke addr + 3 0 !<
-    poke addr + 4 0 !< poke addr + 5 0 !< poke addr + 6 0 !< poke addr + 7 0 !<
-    addr: addr + 8
-  ]
-  'cell gfx-cell-value
-  addr: GFX_SCREEN
-  end: GFX_SCREEN + 1000
-  while addr < end [
-    poke addr cell poke addr + 1 cell poke addr + 2 cell poke addr + 3 cell
-    addr: addr + 4
-  ]
+; Fill [addr, end) with a byte: the poke-induction loop
+; compiles to the page fill form, no hand unrolling.
+; One shared body for bitmap and cells, so the page
+; skeleton is paid once (clear runs once per round:
+; bytes count more than its cycles).
+'gfx-fill :['addr Number 'end Number 'value Byte
+  while addr < end [poke addr value inc addr]
 ]
+
+; Clear bitmap and cells.
+'clear-graphics :[
+  gfx-fill GFX_BITMAP GFX_BITMAP + 8000 0 !<
+  gfx-fill GFX_SCREEN GFX_SCREEN + 1000 gfx-cell-value
+]
+
 
 'gfx-hires-on :[
   if [gfx-active] ! [
@@ -595,25 +591,27 @@ def map-ram [poke 1 0x30 !<]
 ; walk stays signed so a line crossing the screen
 ; edge keeps its pattern; plot clips each point.
 'gfx-diag :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  'dx gfx-abs [x2 - x1]
-  'sx gfx-sign [x2 - x1]
-  'dy 0 - gfx-abs [y2 - y1]
-  'sy gfx-sign [y2 - y1]
-  'err dx + dy
-  'x x1
-  'y y1
+  'dx [gfx-abs [x2 - x1]] !n
+  'sx either x2 >= x1 [1] [65535]
+  'ady [gfx-abs [y2 - y1]] !n
+  'sy either y2 >= y1 [1] [65535]
+  'err dx - ady + 32768
+  'x [x1 !n] + 512
+  'y [y1 !n] + 512
+  'tx [x2 !n] + 512
+  'ty [y2 !n] + 512
   'done false
   while [done] ! [
-    gfx-plot-xy x !n y !n
-    either x = x2 and y = y2 [
+    if x >= 512 and x < 832 and y >= 512 and y < 712
+      [gfx-plot-xy x - 512 y - 512]
+    either x = tx and y = ty [
       done: true
     ] [
-      'err2 err * 2
-      if err2 >= dy [
-        err: err + dy
+      if err >= 32768 - [ady shr 1] [
+        err: err - ady
         x: x + sx
       ]
-      if err2 <= dx [
+      if err <= 32768 + [dx shr 1] [
         err: err + dx
         y: y + sy
       ]
@@ -863,8 +861,17 @@ def map-ram [poke 1 0x30 !<]
 'unplot :['x SNumber 'y SNumber gfx-unplot-xy x !n y !n]
 'point :['x Number 'y Number gfx-point-xy x y]
 'point :['x SNumber 'y SNumber gfx-point-xy x !n y !n]
+'gfx-line-xy :['x1 Number 'y1 Number 'x2 Number 'y2 Number
+  cond [
+    y1 = y2 [gfx-hline x1 !sn x2 !sn y1 !sn]
+    x1 = x2 [gfx-vline x1 !sn y1 !sn y2 !sn]
+    true [either x1 < 320 and x2 < 320 and y1 < 200 and y2 < 200
+      [gfx-diag-fast x1 !sn y1 !sn x2 !sn y2 !sn]
+      [gfx-diag x1 !sn y1 !sn x2 !sn y2 !sn]]
+  ]
+]
 'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number
-  gfx-line x1 !sn y1 !sn x2 !sn y2 !sn]
+  gfx-line-xy x1 y1 x2 y2]
 'line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
   gfx-line x1 y1 x2 y2]
 'rect :['x Number 'y Number 'w Number 'h Number

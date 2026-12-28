@@ -15,7 +15,7 @@ include "lib/c64.cazz"
 'flags array 8191 Byte
 'n 1000 + [[peek 0xdd04] !n band 63]
 'm 300 + [[peek 0xdd04] !n band 63]
-'acc 0 'i 0 'k 0 'prime 0 'rep 0
+'acc 0 'i 0 'k 0 'prime 0 'rep 0 'addr 0 'end 0 'cell 0x5a !<
 acc: 0 cia-start loop 'j' 10000 []
 store-long 51200 cia-elapsed poke 51328 [acc band 255] !< poke 51329 [acc shr 8] !<
 acc: 0 cia-start loop 'j' 10000 [acc: acc + [[n band 0xfff8] + [m band 7]] + [[n band 0xfff8] + [m band 7]]]
@@ -32,3 +32,9 @@ acc: 0 prime: 101 cia-start rep: 0 while rep < 100 [k: 50 while k < 8191 [change
 store-long 51224 cia-elapsed poke 51340 [acc band 255] !< poke 51341 [acc shr 8] !<
 acc: 0 cia-start rep: 0 while rep < 100 [i: 0 while i < 8191 [acc: acc + [[flags at i] !n] inc i] inc rep]
 store-long 51228 cia-elapsed poke 51342 [acc band 255] !< poke 51343 [acc shr 8] !<
+acc: 0 cia-start rep: 0 while rep < 100 [addr: 32768 end: 32768 + 8191 while addr < end [poke addr 1 !< inc addr] inc rep]
+store-long 51232 cia-elapsed poke 51344 [acc band 255] !< poke 51345 [acc shr 8] !<
+acc: 0 cia-start rep: 0 while rep < 100 [addr: 32768 end: 32768 + 8190 while addr <= end [poke addr cell inc addr] inc rep]
+store-long 51236 cia-elapsed poke 51346 [acc band 255] !< poke 51347 [acc shr 8] !<
+acc: 0 cia-start rep: 0 while rep < 100 [addr: 32768 end: 32768 + 8191 while addr < end [poke addr 1 !< addr: addr + 2] inc rep]
+store-long 51240 cia-elapsed poke 51348 [acc band 255] !< poke 51349 [acc shr 8] !<

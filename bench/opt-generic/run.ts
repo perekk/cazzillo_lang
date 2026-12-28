@@ -6,8 +6,8 @@
 //      deno run --allow-all bench/opt-generic/run.ts
 const root = new URL("../..", import.meta.url).pathname;
 const tmp = await Deno.makeTempDir({ prefix: "cazz-opt-" });
-const names = ["loop vuoto","CSE sottoalbero","CSE chiamata pura","LICM espressione","LICM chiamata pura","fill flags[i]=1","mark stride prime","scan flags[i]"];
-const divisors = [10000,10000,10000,10000,10000,819100,8100,819100];
+const names = ["loop vuoto","CSE sottoalbero","CSE chiamata pura","LICM espressione","LICM chiamata pura","fill flags[i]=1","mark stride prime","scan flags[i]","poke addr<end 1","poke addr<=end cell","poke step2"];
+const divisors = [10000,10000,10000,10000,10000,819100,8100,819100,819100,819100,409600];
 async function run(cmd: string[]): Promise<string> {
   const p = new Deno.Command(cmd[0], {
     args: cmd.slice(1), cwd: root, stdout: "piped", stderr: "piped",

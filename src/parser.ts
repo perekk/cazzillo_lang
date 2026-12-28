@@ -11982,6 +11982,17 @@ export function checkForUnusedCode(ast: Token) {
             },
         });
     };
+    // Rom-array labels named from asm keep the table
+    // alive; an unreferenced table with no asm label use
+    // is dead like any other definition.
+    const asmText: string[] = [];
+    const collectAsm = (t: Token) => {
+        if (t.type === "asm") asmText.push(t.childs.map(c => c.txt).join(" "));
+        for (const c of t.childs) collectAsm(c);
+    };
+    collectAsm(ast);
+    const romArrayAsmUsed = (name: string) =>
+        asmText.some(text => text.includes(`${name}_table`));
     const removeUnusedWord = (token: Token, inNaked = false) => {
         if (token.type === "record" || token.type === "word_block"
             || token.type === "syntax_block" || token.simBody
@@ -12003,13 +12014,25 @@ export function checkForUnusedCode(ast: Token) {
                 // no Cazzillo word referencing the variable
                 // (the plasma band does exactly that), so
                 // the declaration is a root.
-                if (child.childs[0]?.type === "rom_array") continue;
+                if (child.childs[0]?.type === "rom_array" && romArrayAsmUsed(child.txt)) continue;
                 const def = getWordDefinition(child.context, child.txt);
                 if (def === undefined) {
                     logError(child.loc, `cannot find the definition of word '${child.txt}'`);
                     exit();
                 }
-                if (def.reference.length === 0) {
+                // Signature-level DCE for overloads: a used
+                // name keeps only the signatures actually
+                // referenced. A reference without a resolved
+                // signature (quoted word, asm label, address
+                // taken) keeps every signature, as before.
+                const deadOverload = def.type === "function"
+                    && def.signatures.length > 1
+                    && child.functionSignature !== undefined
+                    && def.reference.length > 0
+                    && def.reference.every(ref =>
+                        ref.functionSignature !== undefined
+                        && ref.functionSignature !== child.functionSignature);
+                if (def.reference.length === 0 || deadOverload) {
                     if (isTypeToken(child.childs[0])) {
                         // Naked parameters are signature
                         // only: the asm reads the stack, the
@@ -12084,7 +12107,7 @@ export function checkForUnusedCode(ast: Token) {
                         if (def.token.type === "foreach") return true;
                         // Rom-array declarations are roots
                         // (see removeUnusedWord).
-                        if (def.token.childs[0]?.type === "rom_array") return true;
+                        if (def.token.childs[0]?.type === "rom_array" && romArrayAsmUsed(def.token.txt)) return true;
                         return (def.token.childs.length === 1 && def.token.childs[0].grabFromStack) || def.reference.length > 0
                     }
                 })

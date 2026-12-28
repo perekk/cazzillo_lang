@@ -14840,6 +14840,249 @@ export function zpAsmWritesY(asm: Assembly, pointers: string[]): boolean {
     return false;
 }
 
+// Poke-induction fill: while addr < end [poke addr value
+// inc addr] (and <=, and addr: addr + step for a constant
+// step). The plain form recomputes the 16-bit compare and
+// increment every byte and, written naturally, is both
+// larger and slower than a hand-unrolled library loop --
+// the symptom this removes. Step 1 becomes the page form
+// (STA (ptr),Y / INY / BNE, high byte advanced per page,
+// final partial page compared against the chunk), the
+// same shape as the sequential array fill. A constant
+// step > 1 keeps a stepping zp pointer and an end-pointer
+// compare per element. The value is a literal (resident
+// in A across the page loop), a scalar (loaded once,
+// resident like the literal), or a pure scalar expression
+// with no
+// peek/at/call and no reference to addr (whose slot lags
+// until exit), recompiled per element and required to
+// preserve Y. End is a number variable or a literal. The
+// addr slot is exact at exit (end, end+1 wrapping, or the
+// stepped pointer) and untouched when the loop never
+// enters. Inherited assumption, shared with the LICM/ZPC
+// caches: the filled range does not cover the addr/end/
+// value slots or the ZPC pointer slot; a fill over zero page
+// itself keeps the plain semantics only by that contract.
+export function compilePokeInductionWhileZpRegister(ast: Token): Assembly | undefined {
+    if (S.zpSeqCopyOffset !== undefined || S.zpSeqPageY || S.zpSeqAbsoluteY
+        || S.zpXIndex !== undefined || S.zpForeachValue !== undefined
+        || S.zpStridedAccesses !== undefined || S.zpScanAccesses !== undefined) {
+        return undefined;
+    }
+    if (ast.type !== "while" || ast.childs.length !== 2) return undefined;
+    const condition = ast.childs[0];
+    if ((condition.type !== "lt" && condition.type !== "lteq")
+        || condition.childs.length !== 2) return undefined;
+    const inclusive = condition.type === "lteq";
+    const addrToken = zpUnwrapExpr(condition.childs[0]);
+    if (addrToken.type !== "word" || addrToken.childs.length !== 0
+        || addrToken.out !== "number") return undefined;
+    const addr = zpScalarVariable(addrToken);
+    if (addr === undefined || addr.size !== 2) return undefined;
+    const endLiteral = zpConstantLiteral(condition.childs[1]);
+    const endToken = zpUnwrapExpr(condition.childs[1]);
+    const endVar = endLiteral === undefined && endToken.type === "word"
+        && endToken.childs.length === 0 && endToken.out === "number"
+        ? zpScalarVariable(endToken) : undefined;
+    if (endLiteral === undefined && (endVar === undefined || endVar.size !== 2)) {
+        return undefined;
+    }
+    if (endVar !== undefined && endVar.address === addr.address) return undefined;
+    const endLo = endLiteral !== undefined ? `#${endLiteral & 255}` : `${endVar!.address}`;
+    const endHi = endLiteral !== undefined
+        ? `#${(endLiteral >> 8) & 255}` : `${endVar!.address + 1}`;
+    const body = ast.childs[1];
+    if (body.type !== "block" || body.childs.length !== 2) return undefined;
+    const poke = body.childs[0];
+    if (poke.type !== "poke" || poke.childs.length !== 2) return undefined;
+    const pokeAddr = zpUnwrapExpr(poke.childs[0]);
+    if (pokeAddr.type !== "word" || pokeAddr.txt !== addrToken.txt
+        || zpScalarVariable(pokeAddr)?.address !== addr.address) return undefined;
+    const advance = body.childs[1];
+    let step: number | undefined;
+    if (advance.type === "inc" && advance.childs.length === 1
+        && zpUnwrapExpr(advance.childs[0]).txt === addrToken.txt) {
+        step = 1;
+    } else if (advance.type === "set_word" && advance.txt === addrToken.txt
+        && advance.childs.length === 1) {
+        const expr = zpUnwrapExpr(advance.childs[0]);
+        if (expr.type === "plus" && expr.childs.length === 2) {
+            for (const side of [0, 1]) {
+                const base = zpUnwrapExpr(expr.childs[side]);
+                const amount = zpConstantLiteral(expr.childs[1 - side]);
+                if (base.type === "word" && base.txt === addrToken.txt
+                    && amount !== undefined && amount >= 1 && amount <= 255) {
+                    step = amount;
+                }
+            }
+        }
+    }
+    if (step === undefined) return undefined;
+    // Value form.
+    let value = zpUnwrapExpr(poke.childs[1]);
+    while ((value.type === "cast_byte" || value.type === "cast_number")
+        && value.childs.length === 1) {
+        value = zpUnwrapExpr(value.childs[0]);
+    }
+    const valueLiteral = zpConstantLiteral(value);
+    let valueAsm: Assembly | undefined;
+    let resident = false;
+    if (valueLiteral !== undefined) {
+        valueAsm = [`LDA #${valueLiteral & 255}`];
+        resident = step === 1;
+    } else {
+        let forbidden = false;
+        const scan = (token: Token) => {
+            if (token.type === "peek" || token.type === "at"
+                || token.type === "asm" || token.type === "word_block"
+                || token.type === "ref_block" || token.type === "foreach"
+                || token.type === "while") forbidden = true;
+            if (token.type === "word" && token.txt === addrToken.txt
+                && token.childs.length === 0) forbidden = true;
+            if (token.type === "word" && zpIsFunctionCall(token)) forbidden = true;
+            for (const child of token.childs) scan(child);
+        };
+        scan(value);
+        if (forbidden) return undefined;
+        valueAsm = compileByteExprToAccumulator(poke.childs[1]);
+        if (valueAsm === undefined || zpAsmWritesY(valueAsm, [])) return undefined;
+        // A plain scalar value is invariant in the body:
+        // load it once and keep it resident in A, like a
+        // literal (alias contract in the header comment).
+        resident = step === 1 && zpScalarVariable(value) !== undefined;
+    }
+    if (S.zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) return undefined;
+    const pointer = `ZPC${S.zpBaseCacheSlotsUsed}`;
+    const id = S.zpLabelIndex++;
+    const done = `zp_pokefill_done_${id}`;
+    const entered = `zp_pokefill_entered_${id}`;
+    // Entry test, high byte first: lt enters when addr < end,
+    // lteq when addr <= end.
+    const entry: Assembly = [
+        `; zp poke-induction fill: while ${addrToken.txt} ${inclusive ? "<=" : "<"} ${endLiteral ?? endToken.txt} step ${step}, pointer ${pointer}`,
+        `LDA ${addr.address + 1}`,
+        `CMP ${endHi}`,
+        `BCC ${entered}`,
+        `BNE ${done}`,
+        `LDA ${addr.address}`,
+        `CMP ${endLo}`,
+        inclusive ? `BCC ${entered}` : `BCS ${done}`,
+        ...(inclusive ? [`BEQ ${entered}`, `JMP ${done}`] : []),
+        `${entered}:`,
+        `LDA ${addr.address}`,
+        `STA ${pointer}`,
+        `LDA ${addr.address + 1}`,
+        `STA ${pointer}+1`,
+    ];
+    if (step > 1) {
+        const loop = `zp_pokefill_loop_${id}`;
+        const exit = `zp_pokefill_exit_${id}`;
+        return [
+            ...entry,
+            `${loop}:`,
+            ...valueAsm,
+            "LDY #0",
+            `STA (${pointer}),Y`,
+            ...zpAdvancePointerAsm(pointer, step),
+            `LDA ${pointer}+1`,
+            `CMP ${endHi}`,
+            `BCC ${loop}`,
+            `BNE ${exit}`,
+            `LDA ${pointer}`,
+            `CMP ${endLo}`,
+            inclusive ? `BCC ${loop}` : `BCC ${loop}`,
+            ...(inclusive ? [`BEQ ${loop}`] : []),
+            `${exit}:`,
+            `LDA ${pointer}`,
+            `STA ${addr.address}`,
+            `LDA ${pointer}+1`,
+            `STA ${addr.address + 1}`,
+            `${done}:`,
+        ];
+    }
+    const full = `zp_pokefill_full_${id}`;
+    const partial = `zp_pokefill_partial_${id}`;
+    const writeBack = `zp_pokefill_writeback_${id}`;
+    const store: Assembly = resident
+        ? [`STA (${pointer}),Y`]
+        : [...valueAsm, `STA (${pointer}),Y`];
+    return [
+        ...entry,
+        // TOS = remaining-1: end-addr-1 (lt) or end-addr
+        // (lteq), exact for every entered range including
+        // end=$FFFF, where remaining itself would wrap.
+        "SEC",
+        `LDA ${endLo}`,
+        `SBC ${addr.address}`,
+        "STA TOS",
+        `LDA ${endHi}`,
+        `SBC ${addr.address + 1}`,
+        "STA TOS+1",
+        ...(inclusive ? [] : [
+            "LDA TOS",
+            `BNE zp_pokefill_dec_${id}`,
+            "DEC TOS+1",
+            `zp_pokefill_dec_${id}:`,
+            "DEC TOS",
+        ]),
+        // NOS = final chunk 1..256 (0 means a full page).
+        "LDA TOS",
+        "CLC",
+        "ADC #1",
+        "STA NOS",
+        // The page/chunk tests load TOS+1/NOS into A; a
+        // resident literal value is reloaded after each
+        // test (BIT would test A AND memory, false for a
+        // zero value).
+        "LDA TOS+1",
+        `BEQ ${partial}`,
+        ...(resident ? valueAsm : []),
+        `${full}:`,
+        "LDY #0",
+        `zp_pokefill_page_${id}:`,
+        ...store,
+        "INY",
+        `BNE zp_pokefill_page_${id}`,
+        `INC ${pointer}+1`,
+        "DEC TOS+1",
+        `BNE ${full}`,
+        `${partial}:`,
+        "LDA NOS",
+        `BEQ zp_pokefill_lastpage_${id}`,
+        ...(resident ? valueAsm : []),
+        "LDY #0",
+        `zp_pokefill_tail_${id}:`,
+        ...store,
+        "INY",
+        "CPY NOS",
+        `BCC zp_pokefill_tail_${id}`,
+        `JMP ${writeBack}`,
+        `zp_pokefill_lastpage_${id}:`,
+        ...(resident ? valueAsm : []),
+        "LDY #0",
+        `zp_pokefill_last_${id}:`,
+        ...store,
+        "INY",
+        `BNE zp_pokefill_last_${id}`,
+        `${writeBack}:`,
+        ...(inclusive ? [
+            "CLC",
+            `LDA ${endLo}`,
+            "ADC #1",
+            `STA ${addr.address}`,
+            `LDA ${endHi}`,
+            "ADC #0",
+            `STA ${addr.address + 1}`,
+        ] : [
+            `LDA ${endLo}`,
+            `STA ${addr.address}`,
+            `LDA ${endHi}`,
+            `STA ${addr.address + 1}`,
+        ]),
+        `${done}:`,
+    ];
+}
+
 // Scan cursor plan: while i < bound, body ends with inc i,
 // accesses a byte/number array at i. The body may nest loops
 // (their own LICM/strided plans allocate ZPC slots after the
@@ -16306,6 +16549,8 @@ function compileIfWhileZpRegisterBase(vocabulary: Vocabulary, ast: Token, target
     if (ast.type !== "while" || ast.childs.length !== 2) {
         return compileIfWhileZpRegisterInner(vocabulary, ast, target);
     }
+    const pokeFill = compilePokeInductionWhileZpRegister(ast);
+    if (pokeFill !== undefined) return pokeFill;
     const strided = compileStridedWhileZpRegister(vocabulary, ast, target);
     if (strided !== undefined) return strided;
     const body = ast.childs[1];

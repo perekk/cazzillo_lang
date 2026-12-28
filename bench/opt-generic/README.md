@@ -45,3 +45,16 @@ guardia wrap $FFFF e fallback plain; scan sequenziale
 unrolled con puntatore che steppa; bounds test byte alto
 prima nelle forme page/strided/compare. Nessuna leva
 nuova applicata: gap residuo non misurato su queste forme.
+
+## Poke-induction fill
+
+`while addr < end [poke addr v inc addr]`, `<=` con valore
+variabile, e passo costante 2. Prima: 21.0 / 39.7 / 45.1
+cicli per elemento. Dopo strength reduction generica
+(forma pagina STA (ptr),Y / INY / BNE per passo 1,
+puntatore che steppa + confronto end-pointer per passo
+costante): **12.0 / 12.0 / 34.7**. Frequenza: fill
+frequenti pagano in cicli; clear-graphics una volta a
+round paga in byte, quindi un solo corpo gfx-fill
+condiviso: hires 1137 -> 1140 byte, clear 126304 ->
+108360 cicli (suite Oscar, ratio 1.24 -> 1.06).
