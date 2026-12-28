@@ -237,6 +237,10 @@ await equivalence("naked sim body", `include "lib/std.cazz"
 shout 7
 `);
 
+await equivalence("dense struct example",
+    await Deno.readTextFile(
+        new URL("../examples/c64/177_C64_struct_dense.cazz", import.meta.url)));
+
 await equivalence("sharp real", `include "lib/sharp-real.cazz"
 'a "3" !r
 'b "4" !r

@@ -1555,11 +1555,10 @@ function buildCaxxSnapshotGraph(
         delta,
     };
 
-    const blockTxt: Record<string, string> = {
-        block: "[]", ref_block: ":[]", word_block: "'[]",
-        syntax_block: "[]", array: "[]", record: "[]",
-        group: "[]", prog: "[PROG]",
-    };
+    const blockTypes = new Set([
+        "block", "ref_block", "word_block", "syntax_block",
+        "array", "record", "group", "prog",
+    ]);
     const prune: CaxxPrune = (object, key, value) => {
         if (key === "scope"
             && !keptContexts.has(value as Context)) {
@@ -1576,12 +1575,19 @@ function buildCaxxSnapshotGraph(
                 return undefined;
             }
             // A block's txt repeats its whole subtree text,
-            // which is quadratic over nested blocks and is
-            // reconstructed from the childs wherever it is
-            // displayed (tokenToString, syntaxHeadText).
+            // which is quadratic over nested blocks. The
+            // text itself is reconstructed from the childs
+            // wherever it is materialised (tokenToString);
+            // the one display that reads it directly is the
+            // asm statement comment, which shows the first
+            // 20 characters plus "..." when longer. Keeping
+            // exactly that prefix reproduces the comment
+            // byte for byte; an error message quoting a
+            // library block shows the truncated form.
             if ((key === "txt" || key === "sourceTxt")
-                && blockTxt[object.type as string] !== undefined) {
-                return blockTxt[object.type as string];
+                && blockTypes.has(object.type as string)
+                && typeof value === "string" && value.length > 23) {
+                return value.slice(0, 20) + "...";
             }
         }
         // spec.reference is a derived reference list,
