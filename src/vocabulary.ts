@@ -184,7 +184,7 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
                     iterable.childs, varDef.signatures)?.out;
             }
         }
-        if (produced === undefined || produced === "any"
+        if (produced === undefined || (produced as string) === "any"
             || (produced instanceof Array && produced[0] === "syntax")) {
             logError(iterable.loc, `foreach cannot tell the type of the iterable expression '${iterable.sourceTxt}', so it cannot type the element binder: assign it to a typed variable first, or cast it`);
             exit();
