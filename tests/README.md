@@ -271,3 +271,23 @@ invalidation on a changed library and a corrupt disk
 snapshot. Per-case reset stays: it is what makes the
 snapshot restore the whole library state, and it costs
 nothing next to the parse it replaces.
+
+## Gate levels
+
+`tests/gate.ts` is the unified gate. The frequent level
+(target <= 10 minutes) runs the probes, then one unified
+pass over the golden matrix: each example/mode compiles
+once, the asm is compared with the corpus and, when a
+suite case covers that example/mode, executed in VICE
+from the same asm; then check_x86. Compilation of every
+example class stays in the frequent level via the golden
+matrix; classic remains the differential oracle vs zp.
+The exotic level (Amiga FS-UAE, Sharp, VCS execution)
+runs on request or before an important push:
+
+```sh
+deno run --allow-all tests/gate.ts frequent [--jobs=N] [--only=TEXT]
+deno run --allow-all tests/gate.ts exotic
+```
+
+Section times print on every run.

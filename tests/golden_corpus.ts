@@ -64,7 +64,7 @@ const SIM_TIMEOUT_SECONDS = 20;
 
 type Status = "ok" | "error" | "timeout";
 
-type Entry = {
+export type Entry = {
     id: string;
     kind: "example" | "variant" | "probe" | "sim";
     mode: string;
@@ -81,7 +81,7 @@ type Entry = {
     error?: string;
 };
 
-type CompileTask = {
+export type CompileTask = {
     id: string;
     kind: Entry["kind"];
     mode: string;
@@ -240,8 +240,13 @@ function normalizeDiagnostics(diagnostics: Diagnostic[] | undefined): Diagnostic
     }));
 }
 
-async function runCompileTask(pool: CompilePool, task: CompileTask): Promise<Entry> {
+async function runCompileTask(
+    pool: CompilePool,
+    task: CompileTask,
+    onCompile?: CompileHook,
+): Promise<Entry> {
     const outcome = await pool.compile(task.request);
+    if (onCompile) await onCompile(task, outcome);
     const entry: Entry = {
         id: task.id,
         kind: task.kind,
@@ -339,7 +344,13 @@ const CLASS_MODES: Record<string, string[]> = {
     x86: ["linux", "freebsd"],
 };
 
-async function buildCorpus(jobs: number, only?: string): Promise<{ entries: Entry[]; slowestCompile: string }> {
+export type CompileHook = (task: CompileTask, outcome: import("./compile_pool.ts").CompileOutcome) => Promise<void>;
+
+export async function buildCorpus(
+    jobs: number,
+    only?: string,
+    onCompile?: CompileHook,
+): Promise<{ entries: Entry[]; slowestCompile: string; slowestByMode: Record<string, number> }> {
     const exampleNames: string[] = [];
     for (const cls of EXAMPLE_CLASSES) {
         for await (const entry of Deno.readDir(`${repoRoot}/examples/${cls}`)) {
@@ -440,16 +451,18 @@ async function buildCorpus(jobs: number, only?: string): Promise<{ entries: Entr
     const pool = new CompilePool(jobs, await readLibFiles(repoRoot));
     let slowestCompile = "";
     let slowestMs = 0;
+    const slowestByMode: Record<string, number> = {};
     let compileEntries: Entry[];
     try {
         compileEntries = await mapPool(selected, jobs, async (task) => {
             const started = performance.now();
-            const entry = await runCompileTask(pool, task);
+            const entry = await runCompileTask(pool, task, onCompile);
             const elapsed = performance.now() - started;
             if (elapsed > slowestMs) {
                 slowestMs = elapsed;
                 slowestCompile = `${task.id} ${(elapsed / 1000).toFixed(2)}s`;
             }
+            slowestByMode[task.mode] = Math.max(slowestByMode[task.mode] ?? 0, elapsed / 1000);
             return entry;
         });
     } finally {
@@ -472,7 +485,7 @@ async function buildCorpus(jobs: number, only?: string): Promise<{ entries: Entr
             ? simJobs
             : simJobs.filter((job) => job.id.includes(only));
         const simEntries = await mapPool(selectedSim, jobs, (job) => runSim(job.id, job.path, tempDir));
-        return { entries: [...compileEntries, ...simEntries], slowestCompile };
+        return { entries: [...compileEntries, ...simEntries], slowestCompile, slowestByMode };
     } finally {
         await Deno.remove(tempDir, { recursive: true }).catch(() => {});
     }
@@ -583,6 +596,26 @@ function compareEntries(a: Entry, b: Entry): number {
     return ma - mb;
 }
 
+export async function checkCorpus(entries: Entry[], only?: string): Promise<string[]> {
+    const golden = JSON.parse(await Deno.readTextFile(goldenPath)) as Corpus;
+    const before = new Map(golden.entries.map((e) => [e.id, e]));
+    const after = new Map(entries.map((e) => [e.id, e]));
+    const differences: string[] = [];
+    for (const [id, entry] of after) {
+        const old = before.get(id);
+        if (old === undefined) differences.push(`${id}: new entry (${entry.status})`);
+        else if (JSON.stringify(old) !== JSON.stringify(entry)) {
+            differences.push(`${id}: ${describeDifference(old, entry)}`);
+        }
+    }
+    if (only === undefined) {
+        for (const id of before.keys()) {
+            if (!after.has(id)) differences.push(`${id}: entry removed`);
+        }
+    }
+    return differences;
+}
+
 async function main() {
     const { update, jobs, only } = parseArgs();
     const started = performance.now();
@@ -682,4 +715,4 @@ async function main() {
     Deno.exit(1);
 }
 
-await main();
+if (import.meta.main) await main();

@@ -55,7 +55,7 @@ type MemoryExpectation = {
     bytes: number[];
 };
 
-type TestCase = {
+export type TestCase = {
     name: string;
     source: string; // path relative to the repository root
     zpRegisters?: boolean;
@@ -214,11 +214,12 @@ function hex(bytes: ArrayLike<number>): string {
     return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join(" ");
 }
 
-type CaseResult = { name: string; ok: boolean; detail: string; screen?: string[] };
+export type CaseResult = { name: string; ok: boolean; detail: string; screen?: string[] };
 
 async function runCase(
     testCase: TestCase,
     tools: { x64sc: string; xvfbRun: string | null; dasm: string; pool: CompilePool | null },
+    precompiledAsm?: string,
 ): Promise<CaseResult> {
     const fail = (detail: string): CaseResult => ({ name: testCase.name, ok: false, detail });
     const timeoutSeconds = testCase.timeoutSeconds ?? defaultTimeoutSeconds;
@@ -235,7 +236,9 @@ async function runCase(
         await Deno.copyFile(`${repoRoot}/${testCase.source}`, `${workDir}/${sourceName}`);
 
         const compileStarted = performance.now();
-        const compile = await compileSource(tools.pool, testCase, {
+        const compile: CompileOutcome = precompiledAsm !== undefined
+            ? { ok: true, timedOut: false, output: "", asm: precompiledAsm }
+            : await compileSource(tools.pool, testCase, {
             allocReport: false,
             timeoutSeconds,
             workDir,
@@ -245,7 +248,7 @@ async function runCase(
         if (!compile.ok) {
             return fail(`compilation failed:\n${compile.output.split("\n").slice(-15).join("\n")}`);
         }
-        if (tools.pool !== null) {
+        if (tools.pool !== null || precompiledAsm !== undefined) {
             // The CLI assembles as part of compiling; in-process
             // the runner runs dasm itself, on the remaining
             // share of the case timeout budget.
@@ -354,6 +357,17 @@ async function runCase(
     }
 }
 
+// Execute a case from asm already produced by another
+// compilation (the unified gate runner compiles each
+// example once for golden and VICE together).
+export function runCaseAsm(
+    testCase: TestCase,
+    asm: string,
+    tools: ViceTools,
+): Promise<CaseResult> {
+    return runCase(testCase, tools, asm);
+}
+
 // Comparative benchmark: same source, classic stack path versus
 // --zp-registers. The program prints its result, then the elapsed
 // time from profile (KERNAL jiffy clock, 1/60 s granularity, in
@@ -394,7 +408,7 @@ async function runBenchmark(
 // Allocation report case: compile with --alloc-report and check the
 // analysis output contains the expected key lines. Substrings, not
 // the whole formatting, so the case survives cosmetic report edits.
-async function runAllocReport(testCase: TestCase, pool: CompilePool | null): Promise<CaseResult> {
+export async function runAllocReport(testCase: TestCase, pool: CompilePool | null): Promise<CaseResult> {
     const timeoutSeconds = testCase.timeoutSeconds ?? defaultTimeoutSeconds;
     const workDir = await Deno.makeTempDir({ prefix: "cazz-test-" });
     try {
@@ -457,6 +471,15 @@ function parseArgs(): { filter: string | undefined; jobs: number } {
         Deno.exit(2);
     }
     return { filter, jobs };
+}
+
+export type ViceTools = { x64sc: string; xvfbRun: string | null; dasm: string; pool: CompilePool | null };
+
+export async function findViceTools(pool: CompilePool | null): Promise<ViceTools | null> {
+    const dasm = env("DASM") ?? await which("dasm");
+    const x64sc = env("X64SC") ?? await which("x64sc");
+    if (!dasm || !x64sc) return null;
+    return { x64sc, xvfbRun: await which("xvfb-run"), dasm, pool };
 }
 
 async function main() {
@@ -554,4 +577,4 @@ async function main() {
     Deno.exit(failures === 0 ? 0 : 1);
 }
 
-await main();
+if (import.meta.main) await main();
