@@ -6306,8 +6306,8 @@
       "kind": "example",
       "mode": "vic20-16k",
       "status": "ok",
-      "asmLength": 54874,
-      "asmSha256": "b0058ed220ae2815478df409a2dcc3d111ed7e57da7f2587bbf5510a5dd0f82a"
+      "asmLength": 61219,
+      "asmSha256": "14056b98e9994f7fedfec8ba0e651f9aa9ce7fe07fd8b68090c88acd2b7a73dc"
     },
     {
       "id": "example:x86/24_freebsd_gol.cazz:linux",

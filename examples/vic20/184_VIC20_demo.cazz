@@ -24,6 +24,9 @@ poke 7168 + 340 255
 poke 7168 + 341 126
 poke 7168 + 342 60
 poke 7168 + 343 24
+; Only 64 glyphs fit the copied area, so redefine code
+; 63 as the solid block used by the rainbow row below.
+charset_glyph 7168 63 255 255 255 255 255 255 255 255
 charset_use 15 !<
 
 print ""
@@ -34,11 +37,12 @@ print ""
 print "   22X23, 16 COLORI"
 print ""
 
-; A rainbow row: screen code 81 (solid block in the ROM
-; charset, copied above) in every character colour.
+; A rainbow row: redefined solid block code 63 in every
+; character colour. (ROM code 81 is outside the 64 glyphs
+; copied above; its glyph bytes would alias screen RAM.)
 'x 0
 while x < 22 [
-  poke screen_start + 198 + x 81
+  poke screen_start + 198 + x 63
   poke color_ram + 198 + x [x % 8] !<
   inc x
 ]

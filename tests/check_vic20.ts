@@ -171,7 +171,7 @@ function chargenStub(): Uint8Array {
         const code = ch >= "A" && ch <= "Z" ? ch.charCodeAt(0) - 64 : ch.charCodeAt(0);
         glyph(code, rows);
     }
-    // Screen code 81: solid block (rainbow row of demo 184).
+    // Screen code 81: ROM solid block (not copied by demo 184).
     glyph(81, ["11111", "11111", "11111", "11111", "11111", "11111", "11111"]);
     return rom;
 }
@@ -354,6 +354,29 @@ if ("error" in demo) {
         const rainbow = Array.from({ length: 22 }, (_, x) => memory[0x9600 + 198 + x] & 15);
         check("demo 184 rainbow colours",
             rainbow.every((c, x) => c === x % 8), JSON.stringify(rainbow));
+        // Full-screen codes: catches glyphs outside the
+        // copied charset (ROM code 81 would alias screen RAM
+        // and render as coloured garbage), which text-only
+        // line checks map to spaces and miss.
+        const textRow = (text: string) => Array.from({ length: 22 }, (_, x) => {
+            const ch = text[x] ?? " ";
+            return ch >= "A" && ch <= "Z" ? ch.charCodeAt(0) - 64 : ch.charCodeAt(0);
+        });
+        const expectedScreen = [
+            textRow(""), textRow("     CAZZILLO VIC-20"), textRow(""),
+            textRow("       * * * * *"), textRow(""),
+            textRow("   22X23, 16 COLORI"), textRow(""), textRow(""),
+            textRow(""), Array(22).fill(63), textRow(""),
+            textRow("   SUONO E CUORI OK"),
+            ...Array.from({ length: 11 }, () => textRow("")),
+        ].flat();
+        const actualScreen = Array.from(memory.slice(0x1e00, 0x1e00 + 506));
+        check("demo 184 full screen codes",
+            JSON.stringify(actualScreen) === JSON.stringify(expectedScreen),
+            JSON.stringify(actualScreen));
+        check("demo 184 solid block glyph",
+            Array.from(memory.slice(7168 + 63 * 8, 7168 + 64 * 8))
+                .every(b => b === 255));
         check("demo 184 charset redefined + selected",
             memory[0x9005] === 0xff && memory[7168 + 338] === 255,
             `($9005=$${memory[0x9005].toString(16)})`);
