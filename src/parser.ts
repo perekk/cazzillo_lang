@@ -10,7 +10,7 @@ import {
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord, givenTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
-    isArrayLikeType, isDerivedType, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
+    isArrayLikeType, isDerivedType, isMacroSignature, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
     macroTraceFilterMatches, nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
     tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
@@ -2817,21 +2817,36 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
                 if (unknown.has(key)) runtime = true;
                 if (isParameter(spec.token) && !boundParams.has(key)) runtime = true;
             } else if (spec?.type === "function") {
-                if (spec.naked || spec.signatures.some(sig => sig.asmMacro)) {
+                // Per signature: a mixed name's macro
+                // signature expands (nothing runtime to
+                // analyze), its function signature is a
+                // call whose body may touch runtime
+                // values, an asm macro signature is
+                // target code. With no signature selected
+                // yet, every function signature is a
+                // candidate body.
+                const signature = token.functionSignature
+                    ?? findSuitableSignature(token.childs, spec.signatures);
+                if (spec.naked || signature?.asmMacro) {
                     runtime = true;
-                } else if (!spec.isMacro) {
-                    const signature = token.functionSignature
-                        ?? findSuitableSignature(token.childs, spec.signatures);
-                    const body = signature?.token.childs[0];
-                    if (body !== undefined && !visited.has(body)) {
-                        visited.add(body);
-                        const bound = new Set(boundParams);
-                        body.childs.filter(isParameter).forEach(param =>
-                            bound.add(definitionKey(param)));
-                        if (analyzeInitializer(body, bound, visited, deps)) {
-                            runtime = true;
+                } else {
+                    const candidates = signature !== undefined
+                        ? [signature]
+                        : spec.signatures;
+                    for (const candidate of candidates) {
+                        if (candidate.asmMacro) runtime = true;
+                        if (isMacroSignature(candidate)) continue;
+                        const body = candidate.token.childs[0];
+                        if (body !== undefined && !visited.has(body)) {
+                            visited.add(body);
+                            const bound = new Set(boundParams);
+                            body.childs.filter(isParameter).forEach(param =>
+                                bound.add(definitionKey(param)));
+                            if (analyzeInitializer(body, bound, visited, deps)) {
+                                runtime = true;
+                            }
+                            visited.delete(body);
                         }
-                        visited.delete(body);
                     }
                 }
             }
@@ -2918,7 +2933,11 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     const callsUserFunction = (token: Token): boolean => {
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) return true;
+            // A mixed name may call its function
+            // signature here; only an all-macro name
+            // certainly does not.
+            if (def?.type === "function"
+                && def.signatures.some(sig => !isMacroSignature(sig))) return true;
         }
         return token.childs.some(callsUserFunction);
     };
@@ -3667,7 +3686,7 @@ function macroExpansionOut(signature: FunctionSignature): ValueType {
         if (def?.type === "value") return def.out;
         if (def?.type === "function") {
             return combineExpansionTypes(def.signatures.map(sig =>
-                def.isMacro && !sig.asmMacro
+                isMacroSignature(sig) && !sig.asmMacro
                     ? macroExpansionOut(sig)
                     : producedTypeOfCapture(sig.out)));
         }
@@ -3840,7 +3859,7 @@ function macroExpansionOut(signature: FunctionSignature): ValueType {
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function") {
                 const produced = combineExpansionTypes(def.signatures.map(sig =>
-                    def.isMacro && !sig.asmMacro
+                    isMacroSignature(sig) && !sig.asmMacro
                         ? macroExpansionOut(sig)
                         : producedTypeOfCapture(sig.out)));
                 return {
@@ -4778,9 +4797,10 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                     ? getWordDefinition(functionElement.context, functionElement.txt)
                     : undefined;
                 const captureOrdinal = (ordinal: number): boolean =>
-                    infixDef?.type === "function" && infixDef.isMacro
+                    infixDef?.type === "function"
                     && infixDef.signatures.some(sig =>
-                        sig.ins.length === arity
+                        isMacroSignature(sig)
+                        && sig.ins.length === arity
                         && (containsSyntaxType(sig.ins[ordinal])
                             || (sig.ins[ordinal] instanceof Array
                                 && (sig.ins[ordinal][0] === "word"
@@ -5086,7 +5106,26 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
     }
     if (functionElement.type === "word") {
         const wordDef = getWordDefinition(functionElement.context, functionElement.txt);
-        if (wordDef?.type === "function" && wordDef.isMacro
+        // Macro-ness is per signature: a name may carry
+        // a macro signature for one parameter type
+        // beside function signatures for others (!r:
+        // String expands, Number calls). The signature
+        // the arguments select decides. A function
+        // signature falls through to the ordinary call
+        // below, stamped with its own ins/out; only a
+        // macro signature (or no signature at all,
+        // which the macro path reports by listing them)
+        // enters the expansion paths.
+        const selectedSignature = wordDef?.type === "function" && wordDef.isMacro
+            ? findSuitableSignature(functionElement.childs, wordDef.signatures)
+            : undefined;
+        if (selectedSignature !== undefined && !isMacroSignature(selectedSignature)) {
+            functionElement.functionSignature = selectedSignature;
+            functionElement.ins = selectedSignature.ins;
+            functionElement.out = selectedSignature.out;
+            functionElement.expectedArityOut =
+                selectedSignature.out === "void" ? 0 : 1;
+        } else if (wordDef?.type === "function" && wordDef.isMacro
             && S.deferMacroExpansion > 0) {
             // Deferred macro call (Syntax capture body or
             // !syntax template): group it as an ordinary
@@ -5095,8 +5134,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             // value type is not known yet, so type checking
             // of the surrounding expression defers too; an
             // asm macro keeps its concrete result type.
-            const signature = findSuitableSignature(
-                functionElement.childs, wordDef.signatures)
+            const signature = selectedSignature
                 ?? wordDef.signatures.find(sig =>
                     sig.ins.length === functionElement.childs.length)
                 ?? wordDef.signatures[0];
@@ -5112,7 +5150,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             // and validates where the expansion regroups
             // after the splice. Either is the one call-site
             // refinement: equal branch types fix its type.
-            let expansionType = signature.asmMacro
+            let expansionType = signature.asmMacro || !isMacroSignature(signature)
                 ? signature.out : macroExpansionOut(signature);
             if (expansionType === ANY_EXPANSION_TYPE
                 && (functionElement.txt === "either"
@@ -5127,7 +5165,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                 ? ["syntax", "any"] : expansionType;
             functionElement.expectedArityOut =
                 expansionType === "void" ? 0 : 1;
-            functionElement.deferredMacro = !signature.asmMacro;
+            functionElement.deferredMacro =
+                isMacroSignature(signature) && !signature.asmMacro;
             ast.splice(startPos, spliceCount ?? childs.length + 1, functionElement);
             functionElement.childs.forEach(token => {
                 if (token.ins === undefined) token.ins = vocabulary[token.type]?.ins(token);
@@ -5137,8 +5176,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                 macroExpansion: false,
                 result: functionElement
             };
-        }
-        if (wordDef?.type === "function" && wordDef.isMacro) {
+        } else if (wordDef?.type === "function" && wordDef.isMacro) {
             // A Syntax value argument is not a capture:
             // the call is an ordinary compile-time function
             // call, executed by the simulator while the
@@ -5152,8 +5190,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             // grouped expression producing Bool/Number is
             // the capture form and expands, bracketed or
             // not (neg x = 1 captures the comparison).
-            const valueSignature = findSuitableSignature(
-                functionElement.childs, wordDef.signatures);
+            const valueSignature = selectedSignature;
             if (valueSignature !== undefined
                 && valueSignature.ins.some(containsSyntaxType)
                 && functionElement.childs.every((child, i) =>
@@ -5172,6 +5209,16 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             }
 
             const signature = changeMacroTokensBasedBySign(functionElement, wordDef, sequence);
+            if (!isMacroSignature(signature)) {
+                // Unreachable through the dispatch above,
+                // which routes a function signature to the
+                // ordinary call; named clearly rather than
+                // letting the expansion machinery read a
+                // runtime value as a quoted block.
+                logError(functionElement.loc,
+                    `the word '${functionElement.txt}' signature (${signature.ins.map(type => humanReadableType(type)).join(", ")}) is a function, not a macro, and cannot be expanded`);
+                exit();
+            }
 
             const tokensExpanded = signature.asmMacro
                 ? [expandAsmMacro(vocabulary, functionElement, signature)]
@@ -6391,13 +6438,19 @@ function maybePreRegisterRecursiveDefinition(
     // Same context only, as above: nested shadows outer.
     const present = nameToken.context.varsDefinition[functionName];
     if (present !== undefined && present.type !== "function") return;
-    if (present?.type === "function" && (present.isMacro || present.naked)) return;
+    // A mixed name still pre-registers its recursive
+    // function signature, although a macro signature
+    // came first: the placeholder is a function
+    // signature, and registration stamps the real
+    // macro-ness on it either way.
+    if (present?.type === "function" && present.naked) return;
     const signature: FunctionSignature = {
         index: present?.type === "function" ? present.signatures.length : 0,
         ins,
         out: "never",
         token: nameToken,
         address: -1,
+        isMacro: false,
         recursivePlaceholder: true,
     };
     if (present?.type === "function") {
@@ -6700,13 +6753,13 @@ function setFunctionDefinition(token: Token) {
         presentDefinition.arityOut = arityOut;
         presentDefinition.position = position;
         presentDefinition.priority = priority;
-        presentDefinition.isMacro = isMacro;
     }
     if (presentDefinition !== undefined && (naked || presentDefinition.naked)) {
         logError(token.loc, `naked function '${functionName}' cannot be overloaded or redefined`);
         exit();
     }
-    if (presentDefinition !== undefined && asmMacroOut !== undefined && !presentDefinition.isMacro) {
+    if (presentDefinition !== undefined && asmMacroOut !== undefined
+        && presentDefinition.signatures.some(sig => !isMacroSignature(sig))) {
         logError(token.loc, `asm macro '${functionName}' cannot overload a normal function`);
         exit();
     }
@@ -6754,6 +6807,7 @@ function setFunctionDefinition(token: Token) {
     };
     signatureToStore.ins = ins;
     signatureToStore.out = outType;
+    signatureToStore.isMacro = isMacro;
     signatureToStore.asmMacro = asmMacroOut !== undefined;
     signatureToStore.inlineDirective = inlineDirective;
     // Tail recursion guarantee: a direct self call in
@@ -6833,6 +6887,12 @@ function setFunctionDefinition(token: Token) {
         call.expectedArityOut = outType === "void" ? 0 : 1;
     }
 
+    if (presentDefinition !== undefined) {
+        // The name-level flag only records that some
+        // signature expands; this signature's own
+        // isMacro, set above, decides its calls.
+        presentDefinition.isMacro = presentDefinition.isMacro || isMacro;
+    }
     if (placeholder !== undefined) {
         // Already in the definition's signature list.
     } else if (presentDefinition !== undefined) {
@@ -7613,7 +7673,8 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             || def.position !== "postfix" || def.arity === 0) return;
         const sigs = def.signatures.filter(sig => sig.ins.length === def.arity);
         if (sigs.length === 0
-            || !sigs.some(sig => sig.ins.some(isCaptureType))) return;
+            || !sigs.some(sig => isMacroSignature(sig)
+                && sig.ins.some(isCaptureType))) return;
         const starts: number[] = [];
         let balance = 0;
         let partial = false;
@@ -7982,9 +8043,13 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             // preprocess macro with no params. Inside a
             // Syntax capture body or a !syntax template the
             // call stays a call, to expand after the splice.
+            const arityZeroSignature = wordDef?.type === "function"
+                && wordDef.arity === 0
+                ? findSuitableSignature([], wordDef.signatures)
+                : undefined;
             if (S.deferMacroExpansion === 0
-                && wordDef?.type === "function" && wordDef.isMacro && wordDef.arity === 0) {
-                const signature = findSuitableSignature([], wordDef.signatures);
+                && isMacroSignature(arityZeroSignature)) {
+                const signature = arityZeroSignature;
                 const tokensExpanded = signature?.asmMacro
                     ? flattenTokens([expandAsmMacro(vocabulary, token, signature)])
                     : doMacro(vocabulary, definitions.concat(currentDefinitions), token);

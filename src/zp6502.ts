@@ -11,7 +11,7 @@
 import {
     S, areTypesEqual, exit, findSuitableSignature, foreachBinderDef, getLongFromLiteral,
     getNumberFromLiteral, getReturnTypeOfAWord, getWordDefinition, humanReadableType,
-    is6502Target, isArrayLikeType, isDefinitionAlias, isParameter, isRomArrayType, logError,
+    is6502Target, isArrayLikeType, isDefinitionAlias, isMacroSignature, isParameter, isRomArrayType, logError,
     printDescriptorFor, printModeOf, romArrayBytes, romArrayTableFor, sizeOfContextWithMetadata,
     sizeOfValueType,
 } from "./ast.ts";
@@ -41,6 +41,29 @@ export function setCompileNode(fn: CompileNode) {
 function compileNode(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (compileNodeImpl === undefined) throw new Error("compileNode not registered");
     return compileNodeImpl(vocabulary, ast, target);
+}
+
+// A runtime call for the zp analyses: the signature
+// this call selected is a function signature. A mixed
+// name's macro signatures expanded away at parse time
+// and never reach here as calls, but its function
+// signatures are ordinary calls with ordinary
+// clobbers, so the name-level isMacro flag (some
+// signature expands) must not hide them. With no
+// signature selected, a name with any function
+// signature counts as a call: conservative for every
+// analysis that forbids or falls back on calls.
+function zpIsFunctionCall(token: Token): boolean {
+    if (token.type !== "word") return false;
+    const def = getWordDefinition(token.context, token.txt);
+    if (def?.type !== "function") return false;
+    const signature = token.functionSignature !== undefined
+        && def.signatures.includes(token.functionSignature)
+        ? token.functionSignature
+        : findSuitableSignature(token.childs, def.signatures);
+    return signature === undefined
+        ? def.signatures.some(sig => !isMacroSignature(sig))
+        : !isMacroSignature(signature);
 }
 
 
@@ -1085,8 +1108,7 @@ export function zpLoopBaseCachePlan(condition: Token, body: Token):
     const scan = (token: Token, inForeach: boolean, expanding: Set<Token>) => {
         if (token.type === "asm" || token.type === "ref_block") forbidden = true;
         if (token.type === "word") {
-            const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) {
+            if (zpIsFunctionCall(token)) {
                 const plan = S.zpInlineSites.get(token);
                 if (plan === undefined || expanding.has(plan.body)) {
                     forbidden = true;
@@ -1500,7 +1522,10 @@ export function analyzeZpByteRanges(ast: Token) {
         if (token.type === "word_block" || token.simBody) return;
         if (token.type === "lit_word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && def.isMacro) return;
+            if (def?.type === "function"
+                && (token.functionSignature !== undefined
+                    ? isMacroSignature(token.functionSignature)
+                    : def.signatures.every(sig => isMacroSignature(sig)))) return;
         }
         if (token.type === "word" && token.childs.length === 0) {
             const def = zpValueDef(token);
@@ -2175,7 +2200,7 @@ export function zpLoopDerivedPlan(body: Token): {
         if (token.type === "asm" || token.type === "ref_block") forbidden = true;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) forbidden = true;
+            if (zpIsFunctionCall(token)) forbidden = true;
         }
         if (token.type === "set_word" || token.type === "lit_word") {
             const array = zpArrayVariable(token);
@@ -3455,12 +3480,12 @@ export function prepareZpFunctionCalls(ast: Token): void {
 
     const signatureOf = (token: Token): FunctionSignature | undefined => {
         const def = getWordDefinition(token.context, token.txt);
-        if (def?.type !== "function" || def.isMacro) return undefined;
-        if (token.functionSignature !== undefined
-            && def.signatures.includes(token.functionSignature)) {
-            return token.functionSignature;
-        }
-        return findSuitableSignature(token.childs, def.signatures);
+        if (def?.type !== "function") return undefined;
+        const signature = token.functionSignature !== undefined
+            && def.signatures.includes(token.functionSignature)
+            ? token.functionSignature
+            : findSuitableSignature(token.childs, def.signatures);
+        return isMacroSignature(signature) ? undefined : signature;
     };
     const markUnsafeByName = (context: Context | undefined, name: string) => {
         const def = getWordDefinition(context, name);
@@ -3721,7 +3746,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
     for (const signature of allSignatures) {
         if (S.zpUnsafeSignatures.has(signature)) continue;
         const def = getWordDefinition(signature.token.context, signature.token.txt);
-        if (def?.type !== "function" || def.isMacro || def.naked) continue;
+        if (def?.type !== "function" || isMacroSignature(signature) || def.naked) continue;
         if (!(eligible(signature.out, signature.token.context)
             || signature.out === "void")) continue;
         if (!signature.ins.every(t => eligible(t, signature.token.context))) continue;
@@ -4328,7 +4353,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
             if (S.zpInlineSuppressedSignatures.has(signature)) continue;
             const def = getWordDefinition(signature.token.context,
                 signature.token.txt);
-            if (def?.type !== "function" || def.isMacro || def.naked) continue;
+            if (def?.type !== "function" || isMacroSignature(signature) || def.naked) continue;
             const body = signature.token.childs[0];
             if (!S.zpRegisterResultBodies.has(body)
                 && !S.zpRegisterVoidBodies.has(body)) continue;
@@ -4354,7 +4379,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
         if (S.zpClassicDeadSignatures.has(signature)) continue;
         const def = getWordDefinition(signature.token.context,
             signature.token.txt);
-        if (def?.type !== "function" || def.isMacro || def.naked) continue;
+        if (def?.type !== "function" || isMacroSignature(signature) || def.naked) continue;
         const body = signature.token.childs[0];
         if (S.zpRegisterResultBodies.has(body)
             || S.zpRegisterVoidBodies.has(body)) continue;
@@ -4394,12 +4419,13 @@ export type ZpFunctionCall = {
 export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
     if (ast.type !== "word") return undefined;
     const def = getWordDefinition(ast.context, ast.txt);
-    if (def?.type !== "function" || def.isMacro) return undefined;
+    if (def?.type !== "function") return undefined;
     const signature = ast.functionSignature !== undefined
         && def.signatures.includes(ast.functionSignature)
         ? ast.functionSignature
         : findSuitableSignature(ast.childs, def.signatures);
-    if (signature === undefined || S.zpUnsafeSignatures.has(signature)) return undefined;
+    if (signature === undefined || isMacroSignature(signature)
+        || S.zpUnsafeSignatures.has(signature)) return undefined;
     const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
     const eligible = (t: ValueType) => (scalar(t) || t === "long"
         || zpIsPairType(t) || zpIsStructType(t))
@@ -12332,7 +12358,7 @@ export function zpXIndexPlan(ast: Token, unroll: { varToken: Token, limit?: numb
         if (token.type === "__prin") ok = false;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) ok = false;
+            if (zpIsFunctionCall(token)) ok = false;
             const scalar = zpScalarVariable(token);
             if (scalar !== undefined && scalar.address === variable.address
                 && token.txt !== unroll.varToken.txt) ok = false;
@@ -12934,7 +12960,7 @@ export function zpCountedSlotBodyOk(body: Token, indexName: string, indexAddress
         }
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro
+            if (zpIsFunctionCall(token)
                 && zpInlineBodyOf(token) === undefined) ok = false;
             if (token.txt !== indexName && token.txt !== limitName) {
                 const scalar = zpWideScalarVariable(token);
@@ -13756,7 +13782,7 @@ export function zpStridedPlan(ast: Token): ZpStridedPlan | undefined {
         }
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) forbidden = true;
+            if (zpIsFunctionCall(token)) forbidden = true;
             if (token.childs.length === 0
                 && zpValueDef(token)?.token === indexDef.token
                 && !allowedIndexTokens.has(token)) forbidden = true;
@@ -14206,7 +14232,7 @@ export function zpScanPlan(ast: Token): {
         }
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) forbidden = true;
+            if (zpIsFunctionCall(token)) forbidden = true;
             // Array mentioned outside an access head.
             if (chosen.baseLiteral === undefined
                 && zpValueDef(token)?.token === chosen.defToken
@@ -16014,7 +16040,7 @@ export function zpForeachDualPlan(ast: Token, knownLength: number | undefined):
             || token.type === "__prin") forbidden = true;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) forbidden = true;
+            if (zpIsFunctionCall(token)) forbidden = true;
             if (isBinder(token, valueDef)) valueUsed = true;
         }
         if ((token.type === "set_word" || token.type === "lit_word")) {
@@ -16521,7 +16547,7 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
             || token.type === "__prin") forbidden = true;
         if (token.type === "word") {
             const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function" && !def.isMacro) forbidden = true;
+            if (zpIsFunctionCall(token)) forbidden = true;
         }
         for (const child of token.childs) scan(child);
     };
@@ -17428,7 +17454,7 @@ export function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
                 const body = signature.token.childs[0];
                 if (body?.context !== undefined) {
                     functionContexts.set(body.context, { name, def });
-                    if (def.isMacro) macroContexts.add(body.context);
+                    if (isMacroSignature(signature)) macroContexts.add(body.context);
                     if (def.naked) nakedContexts.add(body.context);
                 }
             }
@@ -17549,9 +17575,10 @@ export function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
                     const weight = Math.pow(10, Math.min(depth, 3));
                     hotScore.set(def, (hotScore.get(def) ?? 0) + weight);
                 }
-                if (token.type === "word" && def?.type === "function" && !def.isMacro) {
+                if (token.type === "word" && def?.type === "function") {
                     const caller = enclosingRoot(token);
                     for (const signature of def.signatures) {
+                        if (isMacroSignature(signature)) continue;
                         if (signature.ins.length !== token.childs.length
                             && def.signatures.length > 1) continue;
                         const body = signature.token.childs[0];

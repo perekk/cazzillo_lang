@@ -13,7 +13,7 @@
 
 import {
     S, CazzilloCompileError, containsSyntaxType, dumpAst, exit,
-    getWordDefinition, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isX86Target,
+    getWordDefinition, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isMacroSignature, isX86Target,
     numberWidthForTarget,
     logError, MacroCompileError, nakedDefinitionOf, parseMacroTraceFilter, resetCompilerState,
     splitMacroTraceEntries,
@@ -110,8 +110,11 @@ function checkSyntaxRuntime(ast: Token, target: Target) {
         if (token.type === "lit_word" && token.childs[0]?.type === "ref_block") {
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function"
-                && (def.isMacro
-                    || def.signatures.some(sig => sig.wordParam !== undefined))) {
+                && (token.functionSignature !== undefined
+                    ? isMacroSignature(token.functionSignature)
+                        || token.functionSignature.wordParam !== undefined
+                    : def.signatures.every(sig => isMacroSignature(sig)
+                        || sig.wordParam !== undefined))) {
                 return;
             }
         }
@@ -457,8 +460,9 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
             if (token.context !== undefined && !seen.has(token.context)) {
                 seen.add(token.context);
                 for (const def of Object.values(token.context.varsDefinition)) {
-                    if (def.type !== "function" || !def.isMacro) continue;
+                    if (def.type !== "function") continue;
                     for (const sig of def.signatures) {
+                        if (!isMacroSignature(sig)) continue;
                         const body = sig.token.childs[0];
                         if (body?.context !== undefined) macroContexts.add(body.context);
                     }
@@ -540,9 +544,13 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
                     // skipping them also keeps every other
                     // address exactly where it was.
                     if (varDef.naked) continue;
-                    if (target === "vcs" && (varDef.isMacro || compileTimeOnlyDefs.has(varDef))) continue;
+                    if (target === "vcs" && compileTimeOnlyDefs.has(varDef)) continue;
                     const size = sizeOfValueType(context, "addr", target, true, 1);
                     for (let i = 0; i < varDef.signatures.length; i++) {
+                        // A macro signature claims no slot;
+                        // a mixed name's function signatures
+                        // claim theirs like any function.
+                        if (target === "vcs" && isMacroSignature(varDef.signatures[i])) continue;
                         if (varDef.signatures[i].address === -1) {
                             varDef.signatures[i].address = claimSlot(size, token.loc, key);
                             if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${varDef.signatures[i].address}`);

@@ -463,6 +463,19 @@ export type FunctionSignature = {
     // the macro machinery. Undefined for ordinary macros
     // and functions.
     asmMacro?: boolean,
+    // This signature is a macro: its body returns a
+    // quoted block / Word / Syntax value, so a call
+    // selecting it expands at compile time instead of
+    // calling at runtime. Macro-ness belongs to the
+    // signature, not to the name: one name may carry a
+    // macro signature for one parameter type beside
+    // ordinary function signatures for others (the
+    // String macro and the Number function of !r in
+    // lib/sharp-real.cazz; the scalar drop functions of
+    // lib/core.cazz beside the capture macro for a
+    // derived type). False or undefined on ordinary
+    // function signatures and recursive placeholders.
+    isMacro?: boolean,
     // inline/noinline definition directive of this signature:
     // inline forces zp inlining at every eligible call site,
     // noinline prevents it; undefined leaves the decision to
@@ -502,6 +515,15 @@ export type FunctionSignature = {
 export type VarDefinitionFunction = VarDefinitionBase & {
     type: "function",
     internalType: "addr",
+    // At least one signature of this name is a macro
+    // (see FunctionSignature.isMacro). A call, a
+    // definition body and code generation must ask the
+    // signature they selected, never this flag alone:
+    // a mixed name's function signatures call, emit
+    // and claim slots exactly like any function. The
+    // flag remains for the places where "some overload
+    // may expand" is the conservative answer (capture
+    // slots, segmentation, deferred validation).
     isMacro: boolean,
     // Naked asm function ('name :[ naked asm [...] ]): an
     // ordinary definition in this same table, emitted only
@@ -549,6 +571,14 @@ export type VarDefinitionDerived = VarDefinitionBase & {
 }
 
 export type VarDefinitionSpec = VarDefinitionValue | VarDefinitionFunction | VarDefinitionStruct | VarDefinitionDerived;
+
+// A call or a definition body is a macro exactly when
+// the signature it selected is one. Asm macros carry
+// isMacro too; the asmMacro flag only says how they
+// expand.
+export function isMacroSignature(signature: FunctionSignature | undefined): boolean {
+    return signature?.isMacro === true || signature?.asmMacro === true;
+}
 
 export type Context = {
     element: Token | undefined,
@@ -2265,7 +2295,16 @@ export function isUnknownExpansionType(token: Token): boolean {
     // deferred expansion, validated after the splice.
     if (S.deferMacroExpansion > 0 && token.type === "word") {
         const def = getWordDefinition(token.context, token.txt);
-        if (def?.type === "function" && def.isMacro) return true;
+        if (def?.type === "function" && def.isMacro) {
+            // A mixed name: the function signature's
+            // result type is known even while deferred,
+            // only a macro signature's is not. When no
+            // signature is selected yet, stay
+            // conservative and defer.
+            const signature = token.functionSignature
+                ?? findSuitableSignature(token.childs, def.signatures);
+            if (signature === undefined || isMacroSignature(signature)) return true;
+        }
     }
     if (!isSyntaxType(token.out) || token.out[1] !== "any") return false;
     if ((token.type === "block" || token.type === "group")
@@ -2467,10 +2506,14 @@ export function getReturnTypeOfAWord(token: Token): ValueType {
                 // validation defers to the regroup there
                 // (emit hor_char, hor_char a define macro
                 // returning '[99 !<]).
-                if (S.deferMacroExpansion > 0 && varDef.isMacro) {
+                const signature = token.functionSignature
+                    ?? findSuitableSignature(token.childs, varDef.signatures);
+                if (S.deferMacroExpansion > 0
+                    && (signature === undefined
+                        ? varDef.isMacro
+                        : isMacroSignature(signature))) {
                     return "any" as ValueType;
                 }
-                const signature = findSuitableSignature(token.childs, varDef.signatures);
                 if (signature) return signature.out;
             }
             // Gensym reference in a !syntax fragment,
@@ -3102,7 +3145,7 @@ export function dumpAst(ast: AST | Token, prefix = "") {
         let address = "";
         if (element.type === "word") {
             const varDef = getWordDefinition(element.context, element.txt);
-            defType = varDef?.type === "function" ? (varDef.isMacro ? "macro" : "function") : (varDef?.type === "struct" ? "struct" : "value");
+            defType = varDef?.type === "function" ? (isMacroSignature(element.functionSignature) ? "macro" : "function") : (varDef?.type === "struct" ? "struct" : "value");
             ins = varDef?.type === "function" ? element.functionSignature?.ins : [];
             out = element.out;
             address = "Addr: " + String(varDef?.type === "function" ? element.functionSignature?.address : (varDef?.type === "value" ? varDef.address : ""));

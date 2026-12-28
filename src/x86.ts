@@ -218,7 +218,7 @@
 
 import {
     S, exit, foreachBinderDef, getLongFromLiteral, getReturnTypeOfAWord,
-    getWordDefinition, humanReadableType, isArrayLikeType, logError,
+    getWordDefinition, humanReadableType, isArrayLikeType, isMacroSignature, logError,
     isSignedType, nakedDefinitionOf, numberMask, parseLiteralBigInt,
     printDescriptorFor, printModeOf, promoteNumeric, romArrayBytes,
 } from "./ast.ts";
@@ -625,7 +625,9 @@ function prepareLayouts(prog: Token): void {
                 // Macros and asm macros expand at the call
                 // site; a naked body is emitted verbatim
                 // with the runtime. None has a frame here.
-                if (def.isMacro || token.functionSignature?.asmMacro) return;
+                if (isMacroSignature(token.functionSignature)
+                    || (token.functionSignature === undefined
+                        && def.signatures.every(sig => isMacroSignature(sig)))) return;
                 if (def.naked) {
                     if (token.functionSignature !== undefined) {
                         signatureLabels.set(token.functionSignature, token.txt);
@@ -2886,8 +2888,10 @@ function litWordEmitter(): X86Emitter {
     const isSkippedBody = (token: Token): boolean => {
         const def = getWordDefinition(token.context, token.txt);
         return def?.type === "function"
-            && (def.isMacro || def.naked
-                || token.functionSignature?.asmMacro === true);
+            && (isMacroSignature(token.functionSignature)
+                || (token.functionSignature === undefined
+                    && def.signatures.every(sig => isMacroSignature(sig)))
+                || def.naked);
     };
     const isParamDecl = (token: Token): boolean => {
         const frame = frameByContext.get(token.context!);
