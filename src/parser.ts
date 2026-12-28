@@ -615,10 +615,21 @@ function parseTypeExpr(toks: { txt: string }[], i: number, ctors: Map<string, nu
     return undefined;
 }
 
-function expandUnionSource(source: string, filename: string, vocabulary: Vocabulary): string {
-    if (!source.includes("[") ) return source;
+// The expansion is textual, so it must carry a row map
+// with it: rowMap[expanded row - 1] is the row that line
+// had in the file as written, and the tokenizer stamps
+// locations through it. Without the map every clone
+// inserted its own lines into the count and each
+// diagnostic below a union definition pointed rows too
+// low -- +6 in lib/c64-graphics.cazz below pen/paper/
+// border, +315 in lib/core.cazz below the Integer
+// comparisons, growing with every cloned definition.
+function expandUnionSource(source: string, filename: string, vocabulary: Vocabulary): { text: string, rowMap: number[] } {
+    const identity = source.split("\n").map((_, i) => i + 1);
+    if (!source.includes("[") ) return { text: source, rowMap: identity };
     const ctors = typeConstructors(vocabulary);
     let text = source;
+    let rowMap = identity;
     // Fake assignments, possibly several; register and erase.
     for (let guard = 0; guard < 64; guard++) {
         const toks = unionTokens(text);
@@ -673,7 +684,12 @@ function expandUnionSource(source: string, filename: string, vocabulary: Vocabul
                 console.warn(`(${filename}) WARNING: union name '${name}' should start uppercase like other types`);
             }
             unionRegistry.set(name, members);
-            text = text.slice(0, toks[i].start) + " " + text.slice(toks[j].end);
+            // Erase by blanking, not deleting: the span
+            // keeps its length and its newlines, so rows
+            // and columns below it stay as written.
+            const erased = text.slice(toks[i].start, toks[j].end)
+                .replace(/[^\n]/g, " ");
+            text = text.slice(0, toks[i].start) + erased + text.slice(toks[j].end);
             found = true;
             break;
         }
@@ -739,21 +755,35 @@ function expandUnionSource(source: string, filename: string, vocabulary: Vocabul
             const clones = combos.map(combo => {
                 let clone = defText;
                 // Replace parameter declarations from last
-                // to first so offsets stay valid.
+                // to first so offsets stay valid. Pad a
+                // shorter member type with spaces to the
+                // written width, so columns after it on
+                // the line stay as written too.
                 for (let pi = params.length - 1; pi >= 0; pi--) {
                     const p = params[pi];
                     const relStart = p.start - toks[i].start;
                     const relEnd = p.end - toks[i].start;
-                    clone = clone.slice(0, relStart) + `${p.name} ${combo[pi]}` + clone.slice(relEnd);
+                    const decl = `${p.name} ${combo[pi]}`.padEnd(relEnd - relStart);
+                    clone = clone.slice(0, relStart) + decl + clone.slice(relEnd);
                 }
                 return clone;
             });
+            // Splice the clones in and extend the row map:
+            // clone line k is the definition's written
+            // line k, for every clone, and the lines
+            // below keep their written rows.
+            const startLine = text.slice(0, toks[i].start).split("\n").length - 1;
+            const defLines = defText.split("\n").length;
+            const cloneRows = clones.flatMap(() =>
+                Array.from({ length: defLines }, (_, k) => rowMap[startLine + k]));
+            rowMap = rowMap.slice(0, startLine)
+                .concat(cloneRows, rowMap.slice(startLine + defLines));
             text = text.slice(0, toks[i].start) + clones.join("\n") + text.slice(defEnd);
             expanded = true;
         }
         if (!expanded) break;
     }
-    return text;
+    return { text, rowMap };
 }
 
 // Library target guard: a file may declare, in its
@@ -862,7 +892,12 @@ function checkTargetsHeader(source: string, includedName: string, loc: Location)
 }
 
 function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false, includedFiles: Set<string> = new Set()): AST {
-    source = expandUnionSource(source, filename, vocabulary);
+    const expanded = expandUnionSource(source, filename, vocabulary);
+    source = expanded.text;
+    // Locations are stamped with the written row, through
+    // the union expansion's row map (identity when the
+    // file declares no union).
+    const writtenRow = (row: number) => expanded.rowMap[row - 1] ?? row;
 
     let index = 0;
     let tokenStart = -1;
@@ -874,7 +909,7 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
 
     const isSpace = (x: string) => " \t\n\r".includes(x);
     const pushToken = (tokenText: string) => {
-        const loc = { row, col: colStart, filename };
+        const loc = { row: writtenRow(row), col: colStart, filename };
         const token = identifyToken(vocabulary, tokenText);
         if (token === undefined) {
             logError(loc, `unknown token '${tokenText}'`);
@@ -955,17 +990,17 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
                 col = 0;
                 row++;
             } else if (char === ":" && index + 1 < source.length && source[index + 1] === "[") {
-                const loc = { row, col, filename };
+                const loc = { row: writtenRow(row), col, filename };
                 ret.push({ type: "open_ref_brackets", txt: ":[", sourceTxt: ":[", loc, childs: [] });
                 index++;
                 col++;
             } else if (char === "'" && index + 1 < source.length && source[index + 1] === "[") {
-                const loc = { row, col, filename };
+                const loc = { row: writtenRow(row), col, filename };
                 ret.push({ type: "open_lit_brackets", txt: "'[", sourceTxt: "'[", loc, childs: [] });
                 index++;
                 col++;
             } else if (char === "[") {
-                const loc = { row, col, filename };
+                const loc = { row: writtenRow(row), col, filename };
                 ret.push({ type: "open_brackets", txt: "[", sourceTxt: "[", loc, childs: [] });
             } else if (char === "]") {
                 if (tokenStart > -1) {
@@ -975,7 +1010,7 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
                     tokenStart = -1;
                     colStart = -1;
                 }
-                const loc = { row, col, filename };
+                const loc = { row: writtenRow(row), col, filename };
                 ret.push({ type: "close_brackets", txt: "]", sourceTxt: "]", loc, childs: [] });
             } else if (char === '"' && tokenStart === -1) {
                 // starting a string
