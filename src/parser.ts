@@ -13,10 +13,10 @@ import {
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
     isArrayLikeType, isDerivedType, isMacroSignature, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
     macroTraceFilterMatches, nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
-    tokenToString, typeToStrType, verboseLogging, widthForType,
+    resetCompilerState, tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
 import type {
-    AST, CaxxDelta, CaxxPending, CazzilloDiagnostic, CompileProgress, Context, ExpansionClonePlan, ExpansionDceNode, ExpansionDcePlan, ExpansionScopeNode, FunctionSignature,
+    AST, CaxxDelta, CaxxPending, CazzilloDiagnostic, CompileProgress, Context, ExpansionClonePlan, ExpansionDceNode, ExpansionDcePlan, ExpansionScopeNode, ExpansionSnapshotPlan, FunctionSignature,
     InstructionPosition, Location, MacroExpansionResult, MacroTraceFrame, MacroUnknownGuard, SimEnvironment, Target,
     Token, TokenType,
     ValueType, VarDefinitionDerived, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
@@ -37,7 +37,7 @@ import {
     caxxInProcessSet, caxxParseHeader, caxxSerialize, caxxStats, caxxStoreKey,
     sha256Hex,
 } from "./caxx.ts";
-import type { CaxxHeader } from "./caxx.ts";
+import type { CaxxHeader, CaxxPrune } from "./caxx.ts";
 
 export function prettyPrintFunctionSignature(token: Token): string {
     let ins: ValueType[] | undefined;
@@ -1004,7 +1004,979 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
 // FreeBSD its own runtime, so neither gets the 6502 bodies.
 // Tokenizing the include separately keeps the entry file
 // locations untouched.
+// ---------------------------------------------------------------------------
+// .caxx library cache
+//
+// A program that starts with library includes (the usual
+// shape: the implicit runtime for the 6502 targets, then
+// leading include statements) re-parses the same library
+// prefix for every compilation and every probe case:
+// tokenizing, grouping and macro-expanding against the
+// library scope is nearly all of a small program's compile
+// time. The cache stores that prefix after parse, already
+// grouped -- the prog AST with its contexts and definition
+// specs, the expansion-scope template for the full prefix
+// with its DCE and clone plans, the alias registry, the
+// derive/type registry state and the hygiene/gensym
+// counters -- serialized to a .caxx file on disk (and in
+// process between compilations of one host). Loading it
+// leaves only the user source to tokenize, group and
+// compile: the fixed library cost is the file read, the
+// dependency hash check and the graph deserialize.
+//
+// The snapshot is taken at the one point where the prefix
+// is complete and untouched by whole-program passes: after
+// grouping the prefix definitions, before grouping any user
+// token. Every load deserializes a fresh graph, so a case
+// mutating library state (an overload added, an alias
+// created, a transported definition assigned) mutates only
+// its own copy; the stored text is immutable. The build
+// path also continues from a deserialized copy, so build
+// and hit compilations are the same code path.
+//
+// Anything the snapshot cannot reproduce exactly falls
+// back to tokenizing and parsing the whole program as
+// before: no leading includes, user code before the
+// includes, a prefix statement that is not a definition, a
+// first user token that continues the last library
+// statement, verbose logging, macro-expansion tracing, a
+// corrupt or stale cache file, a library that fails to
+// parse. The cache is an optimization only; --no-caxx,
+// compileCazzillo({ caxx: false }) or CAZZ_CAXX=0 turn it
+// off, CAZZ_CAXX_DIR moves the disk directory (default
+// .caxx/ under the working directory), CAZZ_CAXX_DEBUG=1
+// reports hit/build/fallback on stderr.
+//
+// Invalidation is by content: the header carries the
+// format version, the compiler version, a hash of the
+// compiler sources, the target and Number width, and the
+// sha256 of every dependency source in the include
+// closure. A changed library, a changed include graph (it
+// requires changing a file already in the closure), or a
+// changed compiler is a miss and a rebuild.
+
+const CAXX_COUNTERS = [
+    "macroExpansionIndex", "gensymIndex", "macroGroupIndex",
+    "contextIdIndex", "foreachSiteIndex", "functionIndex",
+] as const;
+
+type CaxxCounters = Record<string, number>;
+
+function caxxReadCounters(): CaxxCounters {
+    const counters: CaxxCounters = {};
+    for (const name of CAXX_COUNTERS) counters[name] = S[name];
+    return counters;
+}
+
+function caxxWriteCounters(counters: CaxxCounters) {
+    for (const name of CAXX_COUNTERS) {
+        if (typeof counters[name] === "number") S[name] = counters[name];
+    }
+}
+
+const builtinUnions: Array<[string, string[]]> =
+    [...unionRegistry].map(([name, members]) => [name, [...members]]);
+
+function resetUnionRegistry() {
+    unionRegistry.clear();
+    for (const [name, members] of builtinUnions) {
+        unionRegistry.set(name, [...members]);
+    }
+}
+
+// Leading include statements of the entry source: include
+// tokens at the very start, separated only by whitespace
+// and comments. The scan mirrors the tokenizer's comment
+// and string rules; anything it does not recognize simply
+// ends the prefix (or makes it empty), never an error.
+function scanLeadingIncludes(source: string): string[] {
+    const includes: string[] = [];
+    let i = 0;
+    const skipSpaceAndComments = () => {
+        for (;;) {
+            while (i < source.length && /\s/.test(source[i])) i++;
+            if (source[i] === ";"
+                || (source[i] === "/" && source[i + 1] === "/")) {
+                while (i < source.length && source[i] !== "\n") i++;
+                continue;
+            }
+            return;
+        }
+    };
+    for (;;) {
+        skipSpaceAndComments();
+        if (!source.startsWith("include", i)) break;
+        const after = source[i + "include".length];
+        if (after === undefined || !/\s/.test(after)) break;
+        i += "include".length;
+        skipSpaceAndComments();
+        if (source[i] !== '"') return [];
+        i++;
+        let path = "";
+        let closed = false;
+        while (i < source.length) {
+            const ch = source[i];
+            if (ch === "\\" && i + 1 < source.length) {
+                path += source[i + 1];
+                i += 2;
+                continue;
+            }
+            if (ch === '"') {
+                closed = true;
+                i++;
+                break;
+            }
+            if (ch === "\n") break;
+            path += ch;
+            i++;
+        }
+        if (!closed || path.length === 0) return [];
+        includes.push(path);
+    }
+    return includes;
+}
+
+// Console output and host diagnostics produced while
+// parsing the prefix (or prebuilding its template) are
+// captured, stored in the snapshot and replayed at the
+// point a compilation without the cache would produce
+// them, so warnings and progress output do not depend on
+// whether the library came from disk.
+function captureCaxxOutput<T>(output: string[], fn: () => T): T {
+    const original = { log: console.log, warn: console.warn, error: console.error };
+    const record = (...args: unknown[]) => {
+        output.push(args.map(arg =>
+            typeof arg === "string" ? arg : String(arg)).join(" "));
+    };
+    console.log = record;
+    console.warn = record;
+    console.error = record;
+    try {
+        return fn();
+    } finally {
+        console.log = original.log;
+        console.warn = original.warn;
+        console.error = original.error;
+    }
+}
+
+function captureCaxxDiagnostics<T>(
+    diagnostics: CazzilloDiagnostic[],
+    fn: () => T,
+): T {
+    const previous = S.hostDiagnostics;
+    S.hostDiagnostics = diagnostics;
+    try {
+        return fn();
+    } finally {
+        S.hostDiagnostics = previous;
+    }
+}
+
+function replayCaxxDiagnostics(diagnostics: CazzilloDiagnostic[]) {
+    for (const diagnostic of diagnostics) {
+        logError(
+            { filename: diagnostic.filename, row: diagnostic.row, col: diagnostic.col },
+            diagnostic.message, diagnostic.warning);
+    }
+}
+
+// The compiler options a cache attempt must preserve
+// across its fallback reset: everything the caller set on
+// S before tokenizeProgram, plus the source-code registry
+// and the union registry as they were.
+type CaxxOptionsSnapshot = {
+    zpRegistersEnabled: boolean;
+    compileTarget: typeof S.compileTarget;
+    vic20Ram: typeof S.vic20Ram;
+    amigaDos: boolean;
+    sharpOrigin: number | undefined;
+    sharpRam: number | undefined;
+    sharpRom: string | undefined;
+    compact: boolean;
+    targetNumberWidth: number;
+    zpPoolConfigured: typeof S.zpPoolConfigured;
+    zpNoInline: boolean;
+    allocReportEnabled: boolean;
+    zpFallbackReportEnabled: boolean;
+    compilerLogLevel: typeof S.compilerLogLevel;
+    showMacroExpansion: typeof S.showMacroExpansion;
+    hostOnProgress: typeof S.hostOnProgress;
+    hostVirtualFiles: typeof S.hostVirtualFiles;
+    hostDiagnostics: typeof S.hostDiagnostics;
+    hostCwd: typeof S.hostCwd;
+    vocabulary: Vocabulary;
+    caxxEnabled: boolean;
+    caxxDisk: boolean | undefined;
+    macroExpansionMs: number;
+    sourceCode: Record<string, string>;
+    unions: Array<[string, string[]]>;
+};
+
+function snapshotCaxxOptions(vocabulary: Vocabulary): CaxxOptionsSnapshot {
+    return {
+        zpRegistersEnabled: S.zpRegistersEnabled,
+        compileTarget: S.compileTarget,
+        vic20Ram: S.vic20Ram,
+        amigaDos: S.amigaDos,
+        sharpOrigin: S.sharpOrigin,
+        sharpRam: S.sharpRam,
+        sharpRom: S.sharpRom,
+        compact: S.compact,
+        targetNumberWidth: S.targetNumberWidth,
+        zpPoolConfigured: S.zpPoolConfigured,
+        zpNoInline: S.zpNoInline,
+        allocReportEnabled: S.allocReportEnabled,
+        zpFallbackReportEnabled: S.zpFallbackReportEnabled,
+        compilerLogLevel: S.compilerLogLevel,
+        showMacroExpansion: S.showMacroExpansion,
+        hostOnProgress: S.hostOnProgress,
+        hostVirtualFiles: S.hostVirtualFiles,
+        hostDiagnostics: S.hostDiagnostics,
+        hostCwd: S.hostCwd,
+        vocabulary,
+        caxxEnabled: S.caxxEnabled,
+        caxxDisk: S.caxxDisk,
+        macroExpansionMs: S.macroExpansionMs,
+        sourceCode: { ...S.sourceCode },
+        unions: [...unionRegistry].map(([name, members]) =>
+            [name, [...members]] as [string, string[]]),
+    };
+}
+
+function restoreCaxxOptions(snapshot: CaxxOptionsSnapshot) {
+    resetCompilerState();
+    S.zpRegistersEnabled = snapshot.zpRegistersEnabled;
+    S.compileTarget = snapshot.compileTarget;
+    S.vic20Ram = snapshot.vic20Ram;
+    S.amigaDos = snapshot.amigaDos;
+    S.sharpOrigin = snapshot.sharpOrigin;
+    S.sharpRam = snapshot.sharpRam;
+    S.sharpRom = snapshot.sharpRom;
+    S.compact = snapshot.compact;
+    S.targetNumberWidth = snapshot.targetNumberWidth;
+    S.zpPoolConfigured = snapshot.zpPoolConfigured;
+    S.zpNoInline = snapshot.zpNoInline;
+    S.allocReportEnabled = snapshot.allocReportEnabled;
+    S.zpFallbackReportEnabled = snapshot.zpFallbackReportEnabled;
+    S.compilerLogLevel = snapshot.compilerLogLevel;
+    S.showMacroExpansion = snapshot.showMacroExpansion;
+    S.hostOnProgress = snapshot.hostOnProgress;
+    S.hostVirtualFiles = snapshot.hostVirtualFiles;
+    S.hostDiagnostics = snapshot.hostDiagnostics;
+    S.hostCwd = snapshot.hostCwd;
+    S.vocabulary = snapshot.vocabulary;
+    S.caxxEnabled = snapshot.caxxEnabled;
+    S.caxxDisk = snapshot.caxxDisk;
+    S.macroExpansionMs = snapshot.macroExpansionMs;
+    S.sourceCode = { ...snapshot.sourceCode };
+    unionRegistry.clear();
+    for (const [name, members] of snapshot.unions) {
+        unionRegistry.set(name, [...members]);
+    }
+}
+
+// The cache only applies to a compilation starting from
+// the canonical fresh state the CLI and the probe harness
+// establish with resetCompilerState: counters at zero, no
+// aliases, no transported reads, no codegen state. A host
+// that compiles without resetting keeps the old behavior
+// (and the old numbering) untouched.
+function caxxEligible(): boolean {
+    return S.caxxEnabled
+        && !caxxEnvDisabled()
+        && S.compilerLogLevel !== "verbose"
+        && S.showMacroExpansion.length === 0
+        && S.caxxPending === undefined
+        && S.caxxDelta === undefined
+        && S.macroExpansionIndex === 0
+        && S.gensymIndex === 0
+        && S.macroGroupIndex === 0
+        && S.contextIdIndex === 0
+        && S.foreachSiteIndex === 0
+        && S.functionIndex === 0
+        && S.definitionAliasRegistry.size === 0
+        && S.macroTransportedReads.length === 0
+        && !S.multiPostfixDefined
+        && S.deferMacroExpansion === 0
+        && S.syntaxCaptureDepth === 0
+        && S.stringTable.length === 0
+        && S.romArrayTables.size === 0
+        && S.printDescriptors.length === 0;
+}
+
+type CaxxSnapshotGraph = {
+    prog: Token;
+    completeCode: Token[];
+    chain: Array<{
+        parent: unknown;
+        definition: Token | undefined;
+        template: Token | undefined;
+        clonePlan: ExpansionClonePlan | undefined;
+    }>;
+    dcePlans: Array<[Token, ExpansionDcePlan | null]>;
+    snapshotPlans: Array<[Token, ExpansionSnapshotPlan]>;
+    parameterDefaults: Array<[Token, Token]>;
+    contextAliases: Array<[Context, string[]]>;
+    contextIds: Array<[Context, number]>;
+    aliasRegistry: Array<[string, { originalName: string; ownerContext: Context }]>;
+    counters: CaxxCounters;
+    multiPostfixDefined: boolean;
+    transportedReads: typeof S.macroTransportedReads;
+    unions: Array<[string, string[]]>;
+    diagnostics: CazzilloDiagnostic[];
+    output: string[];
+    sourceCode: Array<[string, string]>;
+    delta: CaxxDelta;
+};
+
+// Build the snapshot graph for a parsed library prefix.
+// The prefix prog is grouped and typechecked; diagnostics
+// and output already captured from tokenizing and grouping
+// it are extended with the completeCode derivation, which
+// belongs to the prefix phase. The template prebuild is
+// captured separately as the delta (see CaxxDelta in
+// ast.ts): its counter consumption, alias creations,
+// transported reads, diagnostics, output and union
+// registrations are replayed when the first user macro
+// expansion would have built the template lazily.
+function buildCaxxSnapshotGraph(
+    prog: Token,
+    vocabulary: Vocabulary,
+    depLoc: Location,
+    diagnostics: CazzilloDiagnostic[],
+    output: string[],
+    depSources: Map<string, string>,
+): { graph: CaxxSnapshotGraph; prune: CaxxPrune } {
+    const prefixStatements = prog.childs;
+    for (const statement of prefixStatements) {
+        if (statement.type !== "lit_word" && statement.type !== "struct"
+            && statement.type !== "derive") {
+            throw new Error(
+                `caxx: library prefix statement is ${statement.type}, not a definition`);
+        }
+    }
+    let completeCode: Token[] = [];
+    captureCaxxDiagnostics(diagnostics, () =>
+        captureCaxxOutput(output, () => {
+            completeCode = expansionCompleteCode(prefixStatements);
+            substituteExpansionDefaults(
+                completeCode, new Set(), new Map(), vocabulary);
+        }));
+
+    // Library-end state: what a compilation without the
+    // cache holds after grouping the prefix, before any
+    // user token. The snapshot restores exactly this.
+    const counters = caxxReadCounters();
+    const aliasRegistry = [...S.definitionAliasRegistry]
+        .map(([alias, info]) => [alias, { ...info }] as
+            [string, { originalName: string; ownerContext: Context }]);
+    const transportedReads = [...S.macroTransportedReads];
+    const unions = [...unionRegistry].map(([name, members]) =>
+        [name, [...members]] as [string, string[]]);
+    const multiPostfixDefined = S.multiPostfixDefined;
+    const aliasNamesBefore = new Set(S.definitionAliasRegistry.keys());
+    const unionsBefore = new Map(unions.map(([name, members]) =>
+        [name, members.join("\0")]));
+
+    // Prebuild the full-prefix expansion template and its
+    // plans, as the first user macro expansion would.
+    const deltaDiagnostics: CazzilloDiagnostic[] = [];
+    const deltaOutput: string[] = [];
+    let fullNode: ExpansionScopeNode | undefined;
+    let template: Token | undefined;
+    captureCaxxDiagnostics(deltaDiagnostics, () =>
+        captureCaxxOutput(deltaOutput, () => {
+            fullNode = expansionScopeNodeFor(completeCode);
+            template = buildExpansionScopeTemplate(
+                fullNode, completeCode, vocabulary, depLoc);
+            registerDefinitionAliasPlaceholders(template);
+            if (!S.expansionDcePlans.has(template)) {
+                S.expansionDcePlans.set(
+                    template, buildExpansionDcePlan(template));
+            }
+            if (S.expansionDcePlans.get(template) === null
+                && !S.expansionSnapshotPlans.has(template)) {
+                snapshotExpansionProgram(template);
+            }
+            if (fullNode.clonePlan === undefined) {
+                fullNode.clonePlan = buildExpansionClonePlan(template);
+            }
+        }));
+    const afterCounters = caxxReadCounters();
+    const deltaCounters: CaxxCounters = {};
+    for (const name of CAXX_COUNTERS) {
+        deltaCounters[name] = afterCounters[name] - counters[name];
+    }
+    const delta: CaxxDelta = {
+        counters: deltaCounters,
+        aliasAdditions: [...S.definitionAliasRegistry]
+            .filter(([alias]) => !aliasNamesBefore.has(alias))
+            .map(([alias, info]) => ({
+                alias,
+                originalName: info.originalName,
+                ownerContext: info.ownerContext,
+                contextId: S.contextIds.get(info.ownerContext),
+            })),
+        transportedAdditions:
+            S.macroTransportedReads.slice(transportedReads.length),
+        diagnosticsAdditions: deltaDiagnostics,
+        outputAdditions: deltaOutput,
+        unionAdditions: [...unionRegistry]
+            .filter(([name, members]) =>
+                unionsBefore.get(name) !== members.join("\0"))
+            .map(([name, members]) => [name, [...members]] as [string, string[]]),
+        multiPostfixDefined: S.multiPostfixDefined && !multiPostfixDefined,
+    };
+
+    // The trie chain root..full, as shadow nodes: only the
+    // full node carries its template and clone plan.
+    // Intermediate checkpoint templates are not stored: a
+    // user scope is a superset of the full prefix, and a
+    // divergent scope discards the cached template and
+    // builds for real (see caxxTemplateRequest).
+    const chainNodes: ExpansionScopeNode[] = [];
+    for (let node: ExpansionScopeNode | undefined = fullNode;
+        node !== undefined; node = node.parent) {
+        chainNodes.unshift(node);
+    }
+    const chain: CaxxSnapshotGraph["chain"] = [];
+    chainNodes.forEach((node, i) => {
+        chain.push({
+            parent: i === 0 ? undefined : chain[i - 1],
+            definition: node.definition,
+            template: node === fullNode ? template : undefined,
+            clonePlan: node === fullNode ? node.clonePlan : undefined,
+        });
+    });
+
+    const dcePlan = S.expansionDcePlans.get(template!);
+    const dcePlans: CaxxSnapshotGraph["dcePlans"] =
+        dcePlan === undefined ? [] : [[template!, dcePlan]];
+    const snapshotPlan = S.expansionSnapshotPlans.get(template!);
+    const snapshotPlans: CaxxSnapshotGraph["snapshotPlans"] =
+        snapshotPlan === undefined ? [] : [[template!, snapshotPlan]];
+
+    // Contexts that belong to the snapshot: reached from
+    // the prog, the template, the plans and the alias
+    // owners through token.context chains. A metadata.scope
+    // pointing outside this set is pruned at serialization:
+    // keeping it would pull the intermediate template
+    // forest the scope was captured in into the graph,
+    // while dropping it only loses definition-site
+    // resolution for a token whose scope is not part of
+    // the prefix (the splice falls back to the caller
+    // context, as it does for tokens without a scope).
+    const keptContexts = new Set<Context>();
+    const keptTokens = new Set<Token>();
+    const keepContext = (context: Context | undefined) => {
+        while (context !== undefined && !keptContexts.has(context)) {
+            keptContexts.add(context);
+            context = context.parent;
+        }
+    };
+    const walkToken = (token: Token) => {
+        if (keptTokens.has(token)) return;
+        keptTokens.add(token);
+        keepContext(token.context);
+        token.childs.forEach(walkToken);
+        token.syntaxElements?.forEach(walkToken);
+    };
+    walkToken(prog);
+    walkToken(template!);
+    completeCode.forEach(walkToken);
+    for (const [, info] of aliasRegistry) keepContext(info.ownerContext);
+    for (const addition of delta.aliasAdditions) {
+        keepContext(addition.ownerContext);
+    }
+    if (dcePlan) {
+        for (const node of dcePlan.nodes) {
+            walkToken(node.token);
+            walkToken(node.parent);
+        }
+        for (const spec of dcePlan.specs) {
+            if (spec.type !== "function") walkToken(spec.token);
+            if (spec.type === "function") {
+                for (const signature of spec.signatures) {
+                    walkToken(signature.token);
+                }
+            }
+        }
+    }
+    if (snapshotPlan) {
+        snapshotPlan.tokens.forEach(walkToken);
+        snapshotPlan.contexts.forEach(keepContext);
+    }
+    if (fullNode!.clonePlan) {
+        fullNode!.clonePlan.tokens.forEach(walkToken);
+        fullNode!.clonePlan.contexts.forEach(keepContext);
+    }
+    const parameterDefaults: Array<[Token, Token]> = [];
+    for (const token of keptTokens) {
+        const defaultDefinition = S.parameterDefaultCache.get(token);
+        if (defaultDefinition !== undefined) {
+            parameterDefaults.push([token, defaultDefinition]);
+            walkToken(defaultDefinition);
+        }
+    }
+    const contextAliases: Array<[Context, string[]]> = [];
+    const contextIds: Array<[Context, number]> = [];
+    for (const context of keptContexts) {
+        const aliases = S.contextAliasNames.get(context);
+        if (aliases !== undefined && aliases.size > 0) {
+            contextAliases.push([context, [...aliases]]);
+        }
+        const id = S.contextIds.get(context);
+        if (id !== undefined) contextIds.push([context, id]);
+    }
+
+    // The prog loc names the entry file in a live parse;
+    // the snapshot stores a dependency location instead, so
+    // the file does not depend on which entry built it.
+    prog.loc = depLoc;
+
+    const graph: CaxxSnapshotGraph = {
+        prog,
+        completeCode,
+        chain,
+        dcePlans,
+        snapshotPlans,
+        parameterDefaults,
+        contextAliases,
+        contextIds,
+        aliasRegistry,
+        counters,
+        multiPostfixDefined,
+        transportedReads,
+        unions,
+        diagnostics,
+        output,
+        sourceCode: [...depSources],
+        delta,
+    };
+
+    const blockTxt: Record<string, string> = {
+        block: "[]", ref_block: ":[]", word_block: "'[]",
+        syntax_block: "[]", array: "[]", record: "[]",
+        group: "[]", prog: "[PROG]",
+    };
+    const prune: CaxxPrune = (object, key, value) => {
+        if (key === "scope"
+            && !keptContexts.has(value as Context)) {
+            return undefined;
+        }
+        const isToken = typeof object.type === "string"
+            && typeof object.txt === "string"
+            && Array.isArray(object.childs);
+        if (isToken) {
+            // Link fields are rebuilt by buildLinks/relink;
+            // auxSimValue is a simulator cache.
+            if (key === "parent" || key === "sibling"
+                || key === "index" || key === "auxSimValue") {
+                return undefined;
+            }
+            // A block's txt repeats its whole subtree text,
+            // which is quadratic over nested blocks and is
+            // reconstructed from the childs wherever it is
+            // displayed (tokenToString, syntaxHeadText).
+            if ((key === "txt" || key === "sourceTxt")
+                && blockTxt[object.type as string] !== undefined) {
+                return blockTxt[object.type as string];
+            }
+        }
+        // spec.reference is a derived reference list,
+        // reset and recounted by checkForUnusedCode.
+        if (key === "reference"
+            && (object.type === "value" || object.type === "function"
+                || object.type === "struct" || object.type === "derived")
+            && "global" in object) {
+            return [];
+        }
+        return value;
+    };
+    return { graph, prune };
+}
+
+// Restore a deserialized snapshot as the compilation's
+// library prefix state and return the pending prefix for
+// parse(). Throws on any shape mismatch; the caller falls
+// back to a whole parse.
+function restoreCaxxSnapshot(
+    graph: unknown,
+    entryFilename: string,
+    outcome: "hit" | "build",
+): CaxxPending {
+    const snapshot = graph as CaxxSnapshotGraph;
+    if (snapshot === null || typeof snapshot !== "object"
+        || snapshot.prog?.type !== "prog"
+        || !Array.isArray(snapshot.prog.childs)
+        || !Array.isArray(snapshot.completeCode)
+        || !Array.isArray(snapshot.chain) || snapshot.chain.length === 0
+        || typeof snapshot.counters !== "object"
+        || !Array.isArray(snapshot.aliasRegistry)
+        || !Array.isArray(snapshot.diagnostics)
+        || !Array.isArray(snapshot.output)
+        || snapshot.delta === undefined) {
+        throw new Error("caxx: malformed snapshot");
+    }
+    for (const statement of snapshot.prog.childs) {
+        if (statement.type !== "lit_word" && statement.type !== "struct"
+            && statement.type !== "derive") {
+            throw new Error("caxx: snapshot prefix is not definitions");
+        }
+    }
+    const nodes: ExpansionScopeNode[] = snapshot.chain.map(shadow => ({
+        parent: undefined,
+        definition: shadow.definition,
+        template: shadow.template,
+        clonePlan: shadow.clonePlan,
+        children: new WeakMap(),
+    }));
+    nodes.forEach((node, i) => {
+        if (i === 0) return;
+        if (snapshot.chain[i].parent !== snapshot.chain[i - 1]
+            || node.definition === undefined) {
+            throw new Error("caxx: malformed scope chain");
+        }
+        node.parent = nodes[i - 1];
+        nodes[i - 1].children.set(node.definition, node);
+    });
+    const fullNode = nodes.at(-1)!;
+    if (fullNode.template === undefined) {
+        throw new Error("caxx: snapshot has no template");
+    }
+
+    S.expansionScopeRoot = nodes[0];
+    S.parameterDefaultCache = new WeakMap(snapshot.parameterDefaults);
+    S.expansionDcePlans = new WeakMap(snapshot.dcePlans);
+    S.expansionSnapshotPlans = new WeakMap(snapshot.snapshotPlans);
+    S.definitionAliasRegistry.clear();
+    for (const [alias, info] of snapshot.aliasRegistry) {
+        S.definitionAliasRegistry.set(alias, info);
+    }
+    for (const [context, aliases] of snapshot.contextAliases) {
+        S.contextAliasNames.set(context, new Set(aliases));
+    }
+    for (const [context, id] of snapshot.contextIds) {
+        S.contextIds.set(context, id);
+    }
+    caxxWriteCounters(snapshot.counters);
+    S.multiPostfixDefined = snapshot.multiPostfixDefined;
+    S.macroTransportedReads = [...snapshot.transportedReads];
+    unionRegistry.clear();
+    for (const [name, members] of snapshot.unions) {
+        unionRegistry.set(name, [...members]);
+    }
+    for (const [path, source] of snapshot.sourceCode) {
+        S.sourceCode[path] = source;
+    }
+    S.caxxDelta = { fullNode, delta: snapshot.delta };
+    snapshot.prog.loc = { row: 1, col: 1, filename: entryFilename };
+    reportProgress({
+        phase: "parsing", macrosExpanded: S.macroExpansionIndex,
+    });
+    return {
+        prog: snapshot.prog,
+        prefixStatements: [...snapshot.prog.childs],
+        diagnostics: snapshot.diagnostics,
+        output: snapshot.output,
+        outcome,
+    };
+}
+
+// First template request after a snapshot restore. A
+// request for the full prefix or a descendant scope is
+// where the lazy build would have happened: apply the
+// prebuild delta once, before any user definition is
+// appended, so numbering continues exactly. A divergent
+// or subset scope (a captured-name default substitution
+// inside the prefix, a sim body scope in registration
+// order) discards the cached template and delta and
+// builds for real: slower, but its numbering is the lazy
+// one by construction.
+function caxxTemplateRequest(node: ExpansionScopeNode) {
+    const pending = S.caxxDelta;
+    if (pending === undefined) return;
+    S.caxxDelta = undefined;
+    let descendant = false;
+    for (let current: ExpansionScopeNode | undefined = node;
+        current !== undefined; current = current.parent) {
+        if (current === pending.fullNode) {
+            descendant = true;
+            break;
+        }
+    }
+    if (!descendant) {
+        const template = pending.fullNode.template;
+        pending.fullNode.template = undefined;
+        pending.fullNode.clonePlan = undefined;
+        if (template !== undefined) {
+            S.expansionDcePlans.delete(template);
+            S.expansionSnapshotPlans.delete(template);
+        }
+        caxxDebug("divergent scope: cached template discarded");
+        return;
+    }
+    const delta = pending.delta;
+    for (const name of CAXX_COUNTERS) {
+        S[name] += delta.counters[name] ?? 0;
+    }
+    for (const addition of delta.aliasAdditions) {
+        S.definitionAliasRegistry.set(addition.alias, {
+            originalName: addition.originalName,
+            ownerContext: addition.ownerContext,
+        });
+        const spec = addition.ownerContext
+            .varsDefinition[addition.originalName];
+        if (spec !== undefined) {
+            addition.ownerContext.varsDefinition[addition.alias] = spec;
+        }
+        let aliases = S.contextAliasNames.get(addition.ownerContext);
+        if (aliases === undefined) {
+            aliases = new Set();
+            S.contextAliasNames.set(addition.ownerContext, aliases);
+        }
+        aliases.add(addition.alias);
+        if (addition.contextId !== undefined) {
+            S.contextIds.set(addition.ownerContext, addition.contextId);
+        }
+    }
+    S.macroTransportedReads.push(...delta.transportedAdditions);
+    replayCaxxDiagnostics(delta.diagnosticsAdditions);
+    for (const line of delta.outputAdditions) console.log(line);
+    for (const [name, members] of delta.unionAdditions) {
+        unionRegistry.set(name, [...members]);
+    }
+    if (delta.multiPostfixDefined) S.multiPostfixDefined = true;
+    caxxDebug("prebuild delta applied");
+}
+
+// Include is a textual splice: user code could continue
+// the last library statement (an infix operator, a cast,
+// a postfix word). The snapshot assumes the prefix is
+// complete definitions, so a first user token that could
+// continue it abandons the cache for this compilation.
+function caxxUserContinuesPrefix(
+    first: Token | undefined,
+    prog: Token,
+    vocabulary: Vocabulary,
+): boolean {
+    if (first === undefined) return false;
+    const continuationTypes = new Set([
+        "infix", "postfix", "cast", "cast_derived", "cast_syntax",
+        "close_brackets", "else", "elseif", "of", "do", "then",
+        "comma", "colon", "dot", "question", "arrow",
+    ]);
+    if (continuationTypes.has(first.type)) return true;
+    const position = first.position ?? vocabulary[first.type]?.position;
+    if (position === "infix" || position === "postfix") {
+        return true;
+    }
+    if (first.type === "word") {
+        const definition = getWordDefinition(prog.context, first.txt);
+        if (definition?.type === "function"
+            && definition.position !== "prefix") {
+            return true;
+        }
+    }
+    return false;
+}
+
+function readCaxxDepSource(path: string): string | undefined {
+    if (S.hostVirtualFiles !== null) {
+        return S.hostVirtualFiles.get(path);
+    }
+    try {
+        return Deno.readTextFileSync(path);
+    } catch {
+        return undefined;
+    }
+}
+
+// Attempt the cache for one tokenizeProgram call.
+// Returns the user tokens with S.caxxPending set for
+// parse(), or undefined to tokenize the whole program the
+// ordinary way (bypass or fallback; the state is restored
+// either way).
+function tryCaxxTokenize(
+    source: string,
+    filename: string,
+    vocabulary: Vocabulary,
+    target: string,
+): AST | undefined {
+    const leading = scanLeadingIncludes(source);
+    const runtime = target === "c64" || target === "vcs"
+        || target === "vic20";
+    if ((leading.length === 0 && !runtime) || !caxxEligible()) {
+        S.caxxOutcome = "off";
+        caxxStats.bypasses++;
+        return undefined;
+    }
+    const entryAbs = absoluteFileName(filename);
+    const runtimeAbs = absoluteFileName("lib/runtime.cazz");
+    const compilerHash = caxxCompilerHash();
+    const headerBase: Omit<CaxxHeader, "deps"> = {
+        magic: "caxx",
+        format: CAXX_FORMAT,
+        compilerVersion: CAZZILLO_VERSION,
+        compilerHash: compilerHash ?? "in-process",
+        target: `${target}/${S.compileTarget}`,
+        amigaDos: S.amigaDos,
+        numberWidth: S.targetNumberWidth,
+        runtime,
+        leadingIncludes: leading.map(path => absoluteFileName(path)),
+    };
+    const diskEnabled = compilerHash !== undefined
+        && caxxDiskEnabled(S.caxxDisk
+            ?? (S.hostVirtualFiles === null ? true : false));
+    const storeKey = caxxStoreKey(headerBase);
+    const diskPath = diskEnabled ? caxxDiskPath(headerBase) : undefined;
+    const options = snapshotCaxxOptions(vocabulary);
+    try {
+        resetUnionRegistry();
+        let pending: CaxxPending | undefined;
+        let depPaths: string[] = [];
+
+        // Hit: a stored snapshot whose header matches this
+        // compiler, target and dependency contents exactly.
+        const cachedText = caxxInProcessGet(storeKey)
+            ?? (diskPath !== undefined ? caxxDiskRead(diskPath) : undefined);
+        if (cachedText !== undefined) {
+            const parsed = caxxParseHeader(cachedText);
+            const header = parsed?.header;
+            const headerMatches = header !== undefined
+                && header.compilerVersion === headerBase.compilerVersion
+                && header.compilerHash === headerBase.compilerHash
+                && header.target === headerBase.target
+                && header.amigaDos === headerBase.amigaDos
+                && header.numberWidth === headerBase.numberWidth
+                && header.runtime === headerBase.runtime
+                && header.leadingIncludes.length
+                    === headerBase.leadingIncludes.length
+                && header.leadingIncludes.every((path, i) =>
+                    path === headerBase.leadingIncludes[i])
+                && headerBase.leadingIncludes.every(path =>
+                    path === entryAbs
+                    || header.deps.some(([dep]) => dep === path))
+                && (!runtime
+                    || header.deps.some(([dep]) => dep === runtimeAbs))
+                && header.deps.every(([path, hash]) => {
+                    const depSource = readCaxxDepSource(path);
+                    return depSource !== undefined
+                        && sha256Hex(depSource) === hash;
+                });
+            if (headerMatches && parsed !== undefined) {
+                try {
+                    const loadStart = performance.now();
+                    pending = restoreCaxxSnapshot(
+                        caxxDeserialize(parsed.graph), filename, "hit");
+                    caxxStats.loadMs += performance.now() - loadStart;
+                    depPaths = header!.deps.map(([path]) => path);
+                    caxxInProcessSet(storeKey, cachedText);
+                    caxxDebug(
+                        `hit ${headerBase.leadingIncludes.join(" ") || "runtime"}`
+                        + ` (${cachedText.length} bytes)`);
+                } catch (e) {
+                    caxxDebug(`stored snapshot unusable: ${(e as Error).message}`);
+                    pending = undefined;
+                    restoreCaxxOptions(options);
+                    resetUnionRegistry();
+                }
+            } else {
+                caxxDebug("stored snapshot stale or corrupt, rebuilding");
+            }
+        }
+
+        // Build: tokenize and group only the prefix, snapshot
+        // it, then continue from a deserialized copy so the
+        // build compilation follows the hit path exactly.
+        if (pending === undefined) {
+            const buildStart = performance.now();
+            const prefixSource = [
+                ...(runtime ? ['include "lib/runtime.cazz"'] : []),
+                ...leading.map(path => `include ${JSON.stringify(path)}`),
+            ].join("\n") + "\n";
+            const diagnostics: CazzilloDiagnostic[] = [];
+            const output: string[] = [];
+            let prog: Token | undefined;
+            let depSources = new Map<string, string>();
+            captureCaxxDiagnostics(diagnostics, () =>
+                captureCaxxOutput(output, () => {
+                    const includedFiles = new Set([entryAbs]);
+                    const prefixTokens = tokenizer(
+                        prefixSource, filename, vocabulary, false,
+                        includedFiles);
+                    depPaths = [...includedFiles]
+                        .filter(path => path !== entryAbs);
+                    for (const path of depPaths) {
+                        const depSource = S.sourceCode[path]
+                            ?? readCaxxDepSource(path);
+                        if (depSource === undefined) {
+                            throw new Error(
+                                `caxx: dependency source unavailable: ${path}`);
+                        }
+                        depSources.set(path, depSource);
+                    }
+                    validateNumericLiterals(prefixTokens);
+                    prog = groupSequence(filename, prefixTokens, vocabulary);
+                    prepareAsmClauses(prog);
+                    S.macroTransportedReads = [];
+                    groupByExpectedArityOutZero(
+                        prog.childs, vocabulary, [], true);
+                    typeCheckBlock(prog);
+                }));
+            const depLoc: Location = {
+                row: 1, col: 1, filename: depPaths[0] ?? filename,
+            };
+            const { graph, prune } = buildCaxxSnapshotGraph(
+                prog!, vocabulary, depLoc, diagnostics, output, depSources);
+            const header: CaxxHeader = {
+                ...headerBase,
+                deps: depPaths.map(path =>
+                    [path, sha256Hex(depSources.get(path)!)] as [string, string]),
+            };
+            const text = JSON.stringify(header) + "\n"
+                + caxxSerialize(graph, prune);
+            pending = restoreCaxxSnapshot(
+                caxxDeserialize(text.slice(text.indexOf("\n") + 1)),
+                filename, "build");
+            caxxInProcessSet(storeKey, text);
+            if (diskPath !== undefined) caxxDiskWrite(diskPath, text);
+            caxxStats.buildMs += performance.now() - buildStart;
+            caxxDebug(
+                `built ${headerBase.leadingIncludes.join(" ") || "runtime"}`
+                + ` (${text.length} bytes)`);
+        }
+
+        const userTokens = tokenizer(
+            source, filename, vocabulary, false,
+            new Set([entryAbs, ...depPaths]));
+        if (caxxUserContinuesPrefix(userTokens[0], pending.prog, vocabulary)) {
+            throw new Error("caxx: user code continues the library prefix");
+        }
+        S.caxxPending = pending;
+        S.caxxOutcome = pending.outcome;
+        if (pending.outcome === "hit") caxxStats.hits++;
+        else caxxStats.builds++;
+        return userTokens;
+    } catch (e) {
+        caxxDebug(`fallback: ${(e as Error).message}`);
+        restoreCaxxOptions(options);
+        S.caxxOutcome = "fallback";
+        caxxStats.fallbacks++;
+        return undefined;
+    }
+}
+
 export function tokenizeProgram(source: string, filename: string, vocabulary: Vocabulary, target: string): AST {
+    // .caxx library cache: when the program starts with
+    // library includes, load or build the parsed prefix
+    // snapshot and return only the user tokens; parse()
+    // groups them into the restored prefix prog. Any
+    // doubt falls back to the whole-program tokenize
+    // below, unchanged.
+    const cached = tryCaxxTokenize(source, filename, vocabulary, target);
+    if (cached !== undefined) return cached;
     // One included-files set for the whole program,
     // entry file included (a program including itself
     // is a no-op), shared with the implicit runtime
@@ -1481,6 +2453,11 @@ function buildExpansionScopeTemplate(
     vocabulary: Vocabulary,
     loc: Location,
 ): Token {
+    // .caxx: the first template request after a snapshot
+    // restore applies the prebuild delta (descendant scope)
+    // or discards the cached template (divergent scope),
+    // before the template is used or extended.
+    caxxTemplateRequest(node);
     if (node.template !== undefined) return node.template;
     if (node.parent === undefined) {
         const rootContext = createNewContext(undefined);
@@ -9158,10 +10135,35 @@ function prepareAsmClauses(astProgram: Token) {
 export function parse(vocabulary: Vocabulary, program: AST, filename: string): Token {
 
     validateNumericLiterals(program);
-    S.macroTransportedReads = [];
-    let astProgram = groupSequence(filename, program, vocabulary);
-    prepareAsmClauses(astProgram);
-    groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
+    // .caxx: tokenizeProgram restored a parsed library
+    // prefix and returned only the user tokens. Replay the
+    // prefix diagnostics and output, group the user tokens
+    // with the prefix definitions in scope, and append the
+    // grouped user statements to the prefix prog. The
+    // transported reads the prefix expansions recorded are
+    // already in S.macroTransportedReads and take part in
+    // the deferred check below, exactly as if the prefix
+    // had been grouped here.
+    const caxxPending = S.caxxPending;
+    S.caxxPending = undefined;
+    let astProgram: Token;
+    if (caxxPending !== undefined) {
+        replayCaxxDiagnostics(caxxPending.diagnostics);
+        for (const line of caxxPending.output) console.log(line);
+        const userProgram = groupSequence(
+            filename, program, vocabulary, caxxPending.prog.context);
+        prepareAsmClauses(userProgram);
+        groupByExpectedArityOutZero(
+            userProgram.childs, vocabulary,
+            caxxPending.prefixStatements, true);
+        astProgram = caxxPending.prog;
+        astProgram.childs.push(...userProgram.childs);
+    } else {
+        S.macroTransportedReads = [];
+        astProgram = groupSequence(filename, program, vocabulary);
+        prepareAsmClauses(astProgram);
+        groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
+    }
     typeCheckBlock(astProgram);
     // Unknown guard, deferred half: a macro expansion that
     // read a transported definition used its initializer.

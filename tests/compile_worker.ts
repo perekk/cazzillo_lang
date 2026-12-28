@@ -11,6 +11,14 @@
 // (macro expansion loop) is stopped by the pool terminating and
 // respawning this worker.
 //
+// The .caxx library cache is shared on disk between
+// workers (caxxDisk): the first worker to compile a
+// library prefix stores its parsed snapshot under .caxx/
+// and the others load it, validated against the virtual
+// library sources by hash. Writes are atomic and a
+// read-only working directory only costs the sharing,
+// never a failure.
+//
 // Protocol: the pool sends { type: "init", files } once with
 // the lib/*.cazz sources for the virtual filesystem, then one
 // { type: "compile", id, entry, source, target?, zpRegisters?,
@@ -46,6 +54,7 @@ self.onmessage = async (event: MessageEvent) => {
             zpPoolParam: msg.zpPoolParam,
             allocReport: msg.allocReport,
             zpFallbackReport: msg.zpFallbackReport,
+            caxxDisk: true,
             logLevel: "quiet",
         });
         self.postMessage({

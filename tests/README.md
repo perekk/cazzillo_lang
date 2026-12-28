@@ -211,11 +211,10 @@ changes the corpus is wrong until proven otherwise; see
 ## Probes
 
 The `tests/*_probe.ts` files pin macro/parser behaviour case
-by case. Every case resets the compiler and re-parses the
-library it includes, so one probe file is minutes of CPU
-(macro_cond: 18 cases, ~46s user on a contended host) and
-the sequential gate pays for all of them in series. Run
-them in a small pool instead:
+by case. Every case resets the compiler, but the library it
+includes comes from the `.caxx` snapshot (below) after the
+first case, so a probe file no longer pays the full library
+parse per case. Run them in a small pool:
 
 ```sh
 deno run --allow-all tests/run_probes.ts [--jobs=N] [substring...]
@@ -224,31 +223,51 @@ deno run --allow-all tests/run_probes.ts [--jobs=N] [substring...]
 Default `--jobs=3`: each probe peaks at a few hundred MB
 RSS, so raise it only with RAM to spare.
 
-### Parked: .caxx library cache
+### .caxx library cache
 
-Reusing a parsed library between probe cases is the bigger
-win, but it is not a parse cache: tokenizing+grouping the
-library is only part of the cost, macro expansion against
-the library scope is the rest. A useful `.caxx` must cache
-the expanded scope, i.e. per library (keyed by source hash,
-target Number width and compiler version):
+Macro expansion against the library scope is most of a
+small program's compile time, so the cache stores the
+expanded scope, not a parse: for a program starting with
+library includes (the implicit 6502 runtime plus leading
+`include` statements), the snapshot holds the grouped
+definition tokens of the prefix with their context tree
+and definition specs, the expansion-scope template for
+the full prefix with its DCE and clone plans, the alias
+registry, the derive/union registry state and the
+gensym/expansion counters as the prefix leaves them, so
+hygiene names continue identically. It is serialized to
+`.caxx/` under the working directory (`CAZZ_CAXX_DIR`
+moves it) and kept in process between compilations of
+one host; the compile pool workers share the disk store.
 
-1. the grouped definition tokens of the library prefix, in
-   order, with their context tree and definition specs;
-2. the expansion-scope trie nodes along that prefix with
-   their templates already built (dyadic checkpoints
-   included) and their DCE plans;
-3. the alias registry and gensym/expansion counters as the
-   prefix leaves them, so hygiene names continue identically.
+Every load deserializes a fresh graph -- tokens, contexts
+and specs are mutated by grouping, DCE and the simulator,
+so the cached copy is never the working copy -- and the
+build compilation also continues from a deserialized
+copy, so build and hit are the same code path. The
+template is prebuilt at snapshot time; its counter
+consumption is recorded as a delta and applied at the
+first user macro expansion, where the lazy build would
+have happened, and a divergent scope (captured-name
+default substitution, naked sim body) discards the
+cached template and builds for real. Invalidation is by
+content: format version, compiler version, a hash of the
+compiler sources, target and Number width, and the
+sha256 of every dependency source in the include
+closure. Anything the snapshot cannot reproduce exactly
+-- user code before the includes, a non-definition
+prefix statement, a first user token continuing the
+library, verbose logging, macro-expansion tracing, a
+corrupt file -- falls back to parsing the whole program.
+`--no-caxx` / `CAZZ_CAXX=0` disables it;
+`CAZZ_CAXX_DEBUG=1` reports hit/build/fallback.
 
-A case then clones that state (tokens/contexts/specs are
-mutated by grouping, DCE and the simulator, so the cached
-copy must never be the working copy), appends its own
-source, and groups only that. The clone is the same
-problem `cloneExpansionProgram` already solves for one
-template; the open work is cloning the trie + plans with
-spec identity remapped consistently, and proving isolation
-with a probe that mutates library state in one case
-(overload added, alias created, transported definition
-assigned) and checks the next case sees none of it. Until
-that exists, per-case reset stays: correctness first.
+`tests/caxx_probe.ts` proves isolation (a case adding an
+overload, assigning a transported definition, creating
+an alias and declaring a union leaves nothing for the
+next case), asm equivalence with the no-cache compiler
+including the divergent scopes and Sharp Real, and
+invalidation on a changed library and a corrupt disk
+snapshot. Per-case reset stays: it is what makes the
+snapshot restore the whole library state, and it costs
+nothing next to the parse it replaces.

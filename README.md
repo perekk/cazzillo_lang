@@ -625,6 +625,19 @@ Use `simdebug` instead of `sim` to trace execution word by word. The
 simulator is the reference definition of the semantics: what it prints
 is what every target is checked against.
 
+Compiling a program that starts with library includes reuses a
+`.caxx` snapshot of the parsed library prefix -- grouped
+definitions, expansion-scope template, alias registry and
+hygiene counters -- stored under `.caxx/` in the working
+directory, so only the program itself is parsed and compiled.
+The snapshot is invalidated by the hash of every library
+source in the include closure, the target and Number width,
+and the compiler sources themselves; a stale or corrupt
+snapshot is rebuilt, never trusted. `--no-caxx` (or
+`CAZZ_CAXX=0`) disables the cache, `CAZZ_CAXX_DIR` moves the
+directory, and `CAZZ_CAXX_DEBUG=1` reports hit/build/fallback
+on stderr. Output is identical with and without the cache.
+
 ### Commodore 64
 
 You will need [dasm](https://dasm-assembler.github.io/) to assemble the

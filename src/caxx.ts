@@ -407,7 +407,8 @@ export function caxxDiskPath(
             .replace(/\.cazz$/, "")
         : "runtime";
     const tag = sha256Hex(caxxStoreKey(header)).slice(0, 16);
-    return `${dir}/${base}-${header.target}-${tag}.caxx`;
+    const target = header.target.replace(/[^A-Za-z0-9_.-]/g, "-");
+    return `${dir}/${base}-${target}-${tag}.caxx`;
 }
 
 export function caxxDiskRead(path: string): string | undefined {

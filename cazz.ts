@@ -601,6 +601,7 @@ function usage() {
     console.log("        [--show-macro-expansion=NAME:full] as above, plus the grouped body and the internal __ temporaries");
     console.log("        [--show-macro-expansion='NAME[T1,T2]'] only the overload of NAME with those parameter types (short captured type, e.g. '<[Long,Long]', or long form 'array Word Long'); suppressed expansions counted in a closing summary");
     console.log("        [--show-macro-expansion='@file:row:col'] only the macro call at that site (NAME@file:row:col also accepted, file may be a path suffix); signature, position and :full combine");
+    console.log("        [--no-caxx] disable the .caxx library cache (parsed library prefix snapshots in .caxx/, CAZZ_CAXX_DIR moves them, CAZZ_CAXX=0 also disables)");
     console.log("        [--quiet] no compiler output except errors and explicitly requested reports (--alloc-report, --show-macro-expansion); simulator program output stays");
     console.log("        [--verbose] full compiler tracing for debugging (AST dumps, [PROG], macro expansion and simulator step tracing); the default prints only a four-line summary");
 }
@@ -729,12 +730,14 @@ async function main() {
                 }
                 S.showMacroExpansion.push(filter);
             }
+        } else if (option === "--no-caxx") {
+            S.caxxEnabled = false;
         } else if (option === "--quiet") {
             S.compilerLogLevel = "quiet";
         } else if (option === "--verbose") {
             S.compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--sharp-rom=REV', '--compact', '--alloc-report', '--zp-fallback-report', '--show-macro-expansion=NAME', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--sharp-rom=REV', '--compact', '--alloc-report', '--zp-fallback-report', '--show-macro-expansion=NAME', '--no-caxx', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
@@ -1096,6 +1099,15 @@ export interface CompileCazzilloOptions {
     // classic stack path, by category/file/line. Read-only;
     // the report lines come back in the result.
     zpFallbackReport?: boolean;
+    // .caxx library cache (default on): a program starting
+    // with library includes loads the parsed prefix
+    // snapshot instead of re-parsing the library. caxxDisk
+    // also stores snapshots on disk under .caxx/ (default
+    // only for real-file compilations, so an embedding host
+    // with virtual files gets the in-process cache unless
+    // it opts in; CAZZ_CAXX_DISK forces either way).
+    caxx?: boolean;
+    caxxDisk?: boolean;
     // Compiler tracing level (default "normal"): at "verbose" the
     // engine's AST dumps, macro-expansion tracing and simulator
     // step tracing are emitted; below that they are not even
@@ -1125,6 +1137,11 @@ export interface CompileCazzilloResult {
     allocReport?: string;
     // Present only when the zpFallbackReport option was set.
     zpFallbackReport?: string;
+    // How the .caxx library cache served this compilation:
+    // "hit" loaded a snapshot, "build" parsed the library
+    // prefix and stored one, "fallback" abandoned the cache
+    // and parsed whole, "off" did not apply.
+    caxx?: "hit" | "build" | "fallback" | "off";
 }
 
 export async function compileCazzillo(options: CompileCazzilloOptions): Promise<CompileCazzilloResult> {
@@ -1158,6 +1175,8 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             "compact optimises for space on the sharp target only for now");
     }
     S.zpNoInline = options.noInline ?? false;
+    S.caxxEnabled = options.caxx ?? true;
+    S.caxxDisk = options.caxxDisk;
     S.allocReportEnabled = options.allocReport ?? false;
     S.zpFallbackReportEnabled = options.zpFallbackReport ?? false;
     configureZpPool(options.zpPool ?? [], options.zpPoolParam ?? []);
@@ -1237,6 +1256,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             diagnostics: S.hostDiagnostics, allocReport,
             zpFallbackReport: S.zpFallbackReportEnabled
                 ? zpFallbackReportText() : undefined,
+            caxx: S.caxxOutcome,
         };
     } catch (e) {
         if (e instanceof MacroCompileError) {
