@@ -1410,10 +1410,11 @@ function restoreExpansionProgram(snapshot: ExpansionProgramSnapshot) {
 // Batching the appends matters: grouping one definition is
 // cheap, cloning a library-sized template is not, so a scope
 // first reached 55 definitions deep costs one clone, not 55.
-// Intermediate scope nodes get no template until an
-// expansion actually asks for that exact scope (leaving a
-// block returns to a checkpoint node, which then builds from
-// its own nearest templated ancestor). Context levels become
+// But a batch with no intermediate templates makes every
+// sibling branch re-group the shared prefix, so long batches
+// materialise dyadic checkpoint scopes on the way down (see
+// below). Clone plans are built lazily, only for a template
+// that actually becomes an ancestor. Context levels become
 // nested blocks, as the old serialized form did with
 // brackets: a container's trailing expansionLevelBlock holds
 // the next level, and definitions are inserted before it.
@@ -1433,7 +1434,6 @@ function buildExpansionScopeTemplate(
         } as Token;
         typeCheckBlock(astProgram);
         node.template = astProgram;
-        node.clonePlan = buildExpansionClonePlan(astProgram);
         return astProgram;
     }
     // Nearest ancestor with a template (the root always
@@ -1446,6 +1446,31 @@ function buildExpansionScopeTemplate(
     }
     buildExpansionScopeTemplate(
         ancestor, completeCode.slice(0, ancestorDepth), vocabulary, loc);
+    // Checkpoint halving: a long batch means intermediate
+    // scope nodes have no template, so every sibling branch
+    // sharing this prefix would re-group the whole batch
+    // from the same distant ancestor (11250 definition
+    // groupings for 45 templates on a three-line program).
+    // Materialise the midpoint scope first -- recursively,
+    // so checkpoints land at dyadic depths and sibling
+    // branches reuse the deepest shared one -- then append
+    // only the second half here. The extra clones are
+    // cheaper than re-grouping definitions per branch.
+    if (completeCode.length - ancestorDepth > 48) {
+        const midDepth = ancestorDepth
+            + ((completeCode.length - ancestorDepth) >> 1);
+        let midNode = node;
+        for (let d = completeCode.length; d > midDepth; d--) {
+            midNode = midNode.parent!;
+        }
+        buildExpansionScopeTemplate(
+            midNode, completeCode.slice(0, midDepth), vocabulary, loc);
+        ancestor = midNode;
+        ancestorDepth = midDepth;
+    }
+    if (ancestor.clonePlan === undefined) {
+        ancestor.clonePlan = buildExpansionClonePlan(ancestor.template!);
+    }
     const astProgram = cloneExpansionProgram(ancestor, loc);
 
     // Appending an overload pushes a signature into the
@@ -1560,7 +1585,6 @@ function buildExpansionScopeTemplate(
         typeCheckBlock(container);
     }
     node.template = astProgram;
-    node.clonePlan = buildExpansionClonePlan(astProgram);
     return astProgram;
 }
 
