@@ -19,6 +19,7 @@ import { sim } from "../src/sim.ts";
 type Result = { ok: boolean; error: string; output: string };
 function probe(source: string, run = false): Result {
     resetCompilerState();
+    S.compileTarget = "sim";
     S.hostDiagnostics = [];
     S.compilerLogLevel = "quiet";
     S.vocabulary = createVocabulary();
