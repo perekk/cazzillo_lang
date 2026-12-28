@@ -1723,11 +1723,11 @@ dos-set-exit-code RETURN_WARN
 await checkRefusal("DOS refuses bare-metal library word", `
 include "lib/amiga.cazz"
 print time
-`, "bare-metal library", true);
+`, "lib/amiga.cazz is for target amiga, but the current target is amiga-dos", true);
 await checkRefusal("bare-metal refuses DOS library word", `
 include "lib/amiga-dos.cazz"
 print dos-arg
-`, "compile with --amiga-dos");
+`, "lib/amiga-dos.cazz is for target amiga-dos, but the current target is amiga");
 await checkRefusal("DOS refuses chipset asm", `
 include "lib/core.cazz"
 'chip :[asm Number [
