@@ -6657,6 +6657,240 @@ function expandCompositeAsStringPrint(
     return out;
 }
 
+// Silent argument capture warning (Perekk, 2026-12-28).
+// A default-priority (10) prefix call that returns a value
+// cuts its last parameter by arity balance, so an
+// arithmetic infix after the first argument token is
+// swallowed into the argument: `1024 + 40 * rnd 25 +
+// rnd 40` reads as `1024 + 40 * rnd [25 + rnd 40]`, not
+// as the screen position the writer meant. The semantics
+// stay; the compiler warns once per written call site,
+// showing both readings. Brackets silence it in either
+// direction: [rnd 25] + [rnd 40] if the infix belongs
+// outside, rnd [25 + rnd 40] if the capture was meant.
+// Excluded by construction: atomic or grouped arguments
+// (no top-level arithmetic infix in the slice), Bool
+// capture (the slice root is a comparison/and/or, not
+// arithmetic), zero-arity calls (no slice), declared
+// priorities and infix/postfix words (not default
+// prefix), macros (DSL capture is their design: loop,
+// either) and void statement words (print, poke), while
+// a value call nested in their arguments still counts.
+// Only the operand form warns (class 1 in
+// captureWarningClass): a call opening the right-hand
+// side (`'x h 10 + 3`, `fact n - 1`, `peek addr + i`) is
+// a conscious idiom all over the corpus -- all 71 capture
+// sites measured in lib+examples on 2026-12-28 were this
+// form and none the operand form, some documented as
+// capture in their own comments --
+// while the operand form is the one that silently broke
+// entities when parameter cutting by arity balance
+// landed (2e017fb; before it, `40 * h 25 + h 40` grouped
+// as written).
+const CAPTURE_ARITHMETIC: ReadonlySet<string> = new Set([
+    "plus", "minus", "mult", "div", "mod", "str_join",
+]);
+
+type CaptureWarning = { loc: Location, message: string };
+
+function captureWarningClass(
+    ast: AST, index: number, vocabulary: Vocabulary,
+): 1 | 2 {
+    // Class 1: the call is the right operand of an infix
+    // still waiting for it (`40 * rnd ...`), so the
+    // writer had already started an arithmetic
+    // expression. Class 2: the call opens the right-hand
+    // side (`'x h 10 + 3` is h [10 + 3]).
+    const prev = ast[index - 1];
+    if (prev === undefined) return 2;
+    const prevDef = prev.type === "word"
+        ? getWordDefinition(prev.context, prev.txt)
+        : undefined;
+    const position = prevDef?.type === "function"
+        ? prevDef.position
+        : prev.position ?? vocabulary[prev.type]?.position;
+    if (position !== "infix") return 2;
+    const prevArity = prevDef?.type === "function"
+        ? prevDef.arity
+        : prev.expectedArity ?? vocabulary[prev.type]?.expectedArity;
+    // An already grouped infix is a value, not an operator
+    // waiting for this call.
+    if (prevArity !== undefined && prev.childs.length >= prevArity) return 2;
+    const prevPriority = prevDef?.type === "function"
+        ? prevDef.priority
+        : prev.priority ?? vocabulary[prev.type]?.priority ?? 10;
+    return prevPriority > 10 ? 1 : 2;
+}
+
+function renderCaptureSlice(slice: AST): string {
+    return slice.map(token => token.sourceTxt || token.txt).join(" ");
+}
+
+function renderCaptureNode(token: Token): string {
+    if (token.captureFold !== undefined) return token.captureFold.captured;
+    if (CAPTURE_ARITHMETIC.has(token.type) && token.childs.length === 2) {
+        return `${renderCaptureNode(token.childs[0])} ${token.txt} ${renderCaptureNode(token.childs[1])}`;
+    }
+    if (token.childs.length > 0 && token.type === "word") {
+        return `${token.txt} ${token.childs.map(renderCaptureNode).join(" ")}`;
+    }
+    return token.sourceTxt || token.txt;
+}
+
+function captureAtomText(token: Token): string | undefined {
+    if (token.type === "literal" && token.captureFold === undefined) {
+        return token.sourceTxt || token.txt;
+    }
+    if (token.type === "block" || token.type === "group"
+        || (token.type === "word" && token.childs.length === 0)) {
+        return renderCaptureNode(token);
+    }
+    return undefined;
+}
+
+function captureWarningMessage(
+    call: Token, captured: string, operator: string,
+    minimalCall: string | undefined,
+): string {
+    const fix = minimalCall !== undefined
+        ? `write [${minimalCall}] if '${operator}' should apply to its result`
+        : `group the call in brackets if '${operator}' should apply to its result`;
+    return `'${call.txt}' captures '${captured}' as its argument, ` +
+        `so this reads as ${call.txt} [${captured}]; ${fix}`;
+}
+
+function userCaptureEligible(call: Token): boolean {
+    if (S.deferMacroExpansion > 0 || S.syntaxCaptureDepth > 0) return false;
+    const def = getWordDefinition(call.context, call.txt);
+    if (def?.type !== "function" || def.position !== "prefix"
+        || def.priority !== 10 || def.arity < 1) return false;
+    const sigs = def.signatures.filter(sig => sig.ins.length === def.arity);
+    // A macro signature at this arity makes the capture a
+    // designed DSL form; a void signature makes it a
+    // statement. "never" is the recursive placeholder,
+    // whose real return type is not known yet: it counts
+    // as value-returning, or `2 * fact n - 1` would slip.
+    if (sigs.length === 0 || sigs.some(sig => isMacroSignature(sig))) return false;
+    return sigs.some(sig => sig.out !== "void");
+}
+
+// The candidate for a user word, from the raw token slice
+// cut for its last parameter, before grouping folds a
+// literal infix (`h 10 + 3` would otherwise arrive as
+// h 13 and the capture would be invisible).
+function userCaptureWarning(
+    ast: AST, index: number, vocabulary: Vocabulary,
+    call: Token, slice: AST,
+): CaptureWarning | undefined {
+    if (!userCaptureEligible(call)) return undefined;
+    const def = getWordDefinition(call.context, call.txt);
+    if (def?.type !== "function") return undefined;
+    // The root of the captured expression is its lowest
+    // priority top-level infix. Only an arithmetic root
+    // warns: a comparison/and/or root is the designed
+    // Bool capture, whatever arithmetic sits inside it.
+    let root: Token | undefined;
+    let rootPriority = Infinity;
+    for (let i = 1; i < slice.length; i++) {
+        const token = slice[i];
+        const tokenDef = token.type === "word"
+            ? getWordDefinition(token.context, token.txt)
+            : undefined;
+        const position = tokenDef?.type === "function"
+            ? tokenDef.position
+            : token.position ?? vocabulary[token.type]?.position;
+        if (position !== "infix") continue;
+        const priority = tokenDef?.type === "function"
+            ? tokenDef.priority
+            : token.priority ?? vocabulary[token.type]?.priority ?? 10;
+        if (priority <= rootPriority) {
+            rootPriority = priority;
+            root = token;
+        }
+    }
+    if (root === undefined || !CAPTURE_ARITHMETIC.has(root.type)) return undefined;
+    if (captureWarningClass(ast, index, vocabulary) === 2) return undefined;
+    const first = slice[0];
+    const minimalCall = def.arity === 1 && slice[1] === root
+        && (first.type === "literal" || first.type === "block"
+            || first.type === "group"
+            || (first.type === "word"
+                && getWordDefinition(first.context, first.txt)?.type !== "function"))
+        ? `${call.txt} ${first.sourceTxt || first.txt}`
+        : undefined;
+    return {
+        loc: call.loc,
+        message: captureWarningMessage(
+            call, renderCaptureSlice(slice), root.txt, minimalCall),
+    };
+}
+
+// The candidate when the last argument already grouped
+// into an arithmetic infix node before the call claimed
+// it: a vocabulary prefix word that returns a value
+// (peek addr + 1 groups the + first, by priority), or a
+// user call regrouping after a macro expansion flattened
+// its argument. A literal infix already folded to a
+// literal and is not warned about on this path; the raw
+// slice path above catches the user-word form.
+function groupedChildCaptureWarning(
+    ast: AST, index: number, vocabulary: Vocabulary,
+    call: Token, childs: AST,
+): CaptureWarning | undefined {
+    if (S.deferMacroExpansion > 0 || S.syntaxCaptureDepth > 0) return undefined;
+    const last = childs.at(-1);
+    if (last === undefined) return undefined;
+    if (captureWarningClass(ast, index, vocabulary) === 2) return undefined;
+    // A literal folded from an arithmetic infix keeps its
+    // provenance in captureFold (`h 10 + 3` arrives as
+    // h 13); a literal as written has none.
+    if (last.type === "literal" && last.captureFold !== undefined) {
+        const fold = last.captureFold;
+        const minimalCall = childs.length === 1 && fold.left !== undefined
+            ? `${call.txt} ${fold.left}`
+            : undefined;
+        return {
+            loc: call.loc,
+            message: captureWarningMessage(
+                call, fold.captured, fold.operator, minimalCall),
+        };
+    }
+    if (!CAPTURE_ARITHMETIC.has(last.type)
+        || last.childs.length !== 2) return undefined;
+    const leftText = captureAtomText(last.childs[0]);
+    const minimalCall = childs.length === 1 && leftText !== undefined
+        ? `${call.txt} ${leftText}`
+        : undefined;
+    return {
+        loc: call.loc,
+        message: captureWarningMessage(
+            call, renderCaptureNode(last), last.txt, minimalCall),
+    };
+}
+
+function vocabularyCaptureWarning(
+    ast: AST, index: number, vocabulary: Vocabulary,
+    call: Token, childs: AST,
+): CaptureWarning | undefined {
+    const instruction = vocabulary[call.type];
+    // error never returns: its argument capture is the
+    // designed form, like a statement word's.
+    if (call.type === "error") return undefined;
+    if (instruction === undefined || instruction.position !== "prefix"
+        || instruction.priority !== 10
+        || instruction.expectedArity < 1
+        || instruction.expectedArityOut < 1) return undefined;
+    return groupedChildCaptureWarning(ast, index, vocabulary, call, childs);
+}
+
+function emitCaptureWarning(warning: CaptureWarning | undefined): void {
+    if (warning === undefined) return;
+    const key = `${warning.loc.filename}:${warning.loc.row}:${warning.loc.col}`;
+    if (S.captureWarningsSeen.has(key)) return;
+    S.captureWarningsSeen.add(key);
+    logError(warning.loc, warning.message, true);
+}
+
 function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, sequence: AST): ReturnGroupFunctionToken {
     const functionElement = ast[index];
     if (functionElement.type === "group" && functionElement.groupDeferred) {
@@ -6777,6 +7011,10 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
     // one per child, more when a macro parameter is a call
     // expression grouped into a single child (below).
     let spliceCount: number | undefined = undefined;
+    // Silent-capture warning candidate for this call,
+    // decided while its last parameter is cut and emitted
+    // once the call grouped successfully.
+    let pendingCaptureWarning: CaptureWarning | undefined;
     // NB. function element could already have childs ( from one-word macro substitution )
 
     const arityNeeded = arity - currentNumOfChilds;
@@ -7048,6 +7286,9 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             }
             if (macroSlices.length === arityNeeded
                 && macroSlices.some(slice => slice.length > 1)) {
+                pendingCaptureWarning = userCaptureWarning(
+                    ast, index, vocabulary, functionElement,
+                    macroSlices.at(-1)!);
                 childs = macroSlices.map((slice, ordinal) => {
                     if (slice.length === 1) return slice[0];
                     // A Syntax parameter captures the
@@ -7120,6 +7361,17 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             logError(functionElement.loc, `the word ${humanReadableFunction(functionElement)} expects ${arity} parameters, but got only ${childs.length}!`);
             dumpAst(functionElement);
             exit();
+        }
+
+        if (pendingCaptureWarning === undefined && arityNeeded > 0
+            && currentNumOfChilds === 0) {
+            pendingCaptureWarning = functionElement.type === "word"
+                ? (userCaptureEligible(functionElement)
+                    ? groupedChildCaptureWarning(
+                        ast, index, vocabulary, functionElement, childs)
+                    : undefined)
+                : vocabularyCaptureWarning(
+                    ast, index, vocabulary, functionElement, childs);
         }
 
         startPos = index;
@@ -7338,6 +7590,8 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         exit();
     }
 
+    emitCaptureWarning(pendingCaptureWarning);
+
     optimize(functionElement);
 
     if (functionElement.type === "lit_word") {
@@ -7480,6 +7734,16 @@ function typeCheckArrayBlock(block: Token) {
 // addresses like 1024 + 24 from becoming known literals.
 const CAST_SUFFIX: Record<string,string> = { byte:"!<", long:"!l", sbyte:"!sb", snumber:"!sn", slong:"!sl", "2long":"!2l", s2long:"!s2l" };
 function foldToLiteral(token: Token, txt: string, outType: ValueType, sourceTxt: string = txt) {
+    // Stamp the arithmetic provenance before the node
+    // becomes a plain literal, for the silent-capture
+    // warning (see Token.captureFold).
+    if (CAPTURE_ARITHMETIC.has(token.type) && token.childs.length === 2) {
+        token.captureFold = {
+            operator: token.txt,
+            captured: renderCaptureNode(token),
+            left: captureAtomText(token.childs[0]),
+        };
+    }
     token.type = "literal";
     token.txt = txt;
     // A folded Long literal materialises as its !l form,

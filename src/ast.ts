@@ -440,6 +440,12 @@ export type Token = {
     // has registered (case binds its gensym value, then
     // the either group compares it).
     groupDeferred?: boolean,
+    // Provenance of a literal folded from an arithmetic
+    // infix (`10 + 3` becoming 13): the silent-capture
+    // warning reads it to tell `h 10 + 3` (h captured
+    // [10 + 3]) from `h 13` as written. Diagnostic only;
+    // code generation never looks at it.
+    captureFold?: { operator: string, captured: string, left?: string },
 };
 
 export type VarDefinitionBase = {
@@ -1501,6 +1507,13 @@ export type CompilerState = {
     // typing and only the inside of a block element defers.
     deferMacroExpansion: number;
     syntaxCaptureDepth: number;
+    // Source positions already warned about for silent
+    // argument capture (a default-priority prefix call
+    // whose last argument swallowed an arithmetic infix
+    // expression): macro regrouping clones tokens with
+    // their original location, so the warning is emitted
+    // once per written call site, not once per regroup.
+    captureWarningsSeen: Set<string>;
     definitionAliasRegistry: Map<string, { originalName: string, ownerContext: Context }>;
     contextAliasNames: WeakMap<Context, Set<string>>;
     contextIds: WeakMap<Context, number>;
@@ -1825,6 +1838,7 @@ export const S: CompilerState = {
     multiPostfixDefined: false,
     deferMacroExpansion: 0,
     syntaxCaptureDepth: 0,
+    captureWarningsSeen: new Set<string>(),
     // Definition-site resolution (hygiene phase 3, step 4): a free
     // template reference is renamed to a reserved alias
     // __d<contextId>_<name> registered in the context that owns
@@ -2108,6 +2122,7 @@ export function resetCompilerState() {
     S.multiPostfixDefined = false;
     S.deferMacroExpansion = 0;
     S.syntaxCaptureDepth = 0;
+    S.captureWarningsSeen = new Set<string>();
     // Definition-site aliases (phase 3) name contexts of the
     // previous compilation: leaving them registered makes the
     // next compilation in the same process resolve alias
@@ -2987,9 +3002,14 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
 
 export function logError(loc: Location, msg: string, warning: boolean = false) {
     if (S.hostDiagnostics !== null) {
+        // A host receives diagnostics as data and decides
+        // how to show them: the studio compiles at "quiet"
+        // and still needs warnings for its gutter.
         S.hostDiagnostics.push({ filename: loc.filename, row: loc.row, col: loc.col, message: msg, warning });
         return;
     }
+    // --quiet: errors only, warnings stay silent.
+    if (warning && S.compilerLogLevel === "quiet") return;
     const line = loc.filename in S.sourceCode ? S.sourceCode[loc.filename].split("\n")[loc.row - 1] : `<cannot retrieve the source line in file ${loc.filename}>`;
     console.log(line);
     console.log(" ".repeat(loc.col - 1) + `^ (row: ${loc.row} col: ${loc.col})`);

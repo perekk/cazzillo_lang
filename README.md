@@ -133,7 +133,13 @@ Brackets are still needed in two places. A function call used as an
 operand must be grouped, because a call captures its arguments first:
 write `if [g 2] < 4 [...]`, not `if g 2 < 4 [...]`. And brackets force
 the grouping priority would not choose: `[a or b] and c` evaluates the
-`or` first, `[2 + 3] * 4` is 20 where `2 + 3 * 4` is 14.
+`or` first, `[2 + 3] * 4` is 20 where `2 + 3 * 4` is 14. When an
+ungrouped call used as an operand swallows an arithmetic expression
+into its last argument — `1024 + 40 * rnd 25 + rnd 40` reads as
+`1024 + 40 * rnd [25 + rnd 40]` — the compiler warns once at the call
+site, showing both readings; brackets silence it in either direction
+(`[rnd 25] + [rnd 40]`, or `rnd [25 + rnd 40]` when the capture was
+meant).
 
 Assignment and declaration capture the whole expression on the right,
 so `'bad bh < 1 or bh > 192` declares a Bool, and a Bool function
