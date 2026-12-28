@@ -1,3 +1,4 @@
+; targets: [vcs]
 ; Atari VCS (2600) library: deliberately minimal, no print,
 ; no std, no heap. Including this file brings the core words
 ; (either, comparisons, and/or) and the TIA/RIOT register

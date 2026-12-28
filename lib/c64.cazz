@@ -1,3 +1,4 @@
+; targets: [c64]
 include "lib/std.cazz"
 
 def SCREEN_START 1024

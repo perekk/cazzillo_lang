@@ -1,3 +1,4 @@
+; targets: [freebsd]
 ; FreeBSD x86-64 library (docs/x86-plan.md, stage 4).
 ; Including this file brings in lib/core.cazz (print,
 ; prin, nl, either, comparisons) plus the FreeBSD

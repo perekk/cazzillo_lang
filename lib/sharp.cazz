@@ -1,3 +1,4 @@
+; targets: [sharp]
 ; Sharp PC-1500 library: the 26-character LCD line, its
 ; annunciators, and direct keyboard-matrix polling.
 ;

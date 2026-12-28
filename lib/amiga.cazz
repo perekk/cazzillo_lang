@@ -1,3 +1,4 @@
+; targets: [amiga]
 ; Amiga (A500, bare metal) library: the chipset
 ; register names and declarative demo words of
 ; docs/amiga-plan.md stage 4, plus time/profile from

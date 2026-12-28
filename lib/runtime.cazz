@@ -1,3 +1,4 @@
+; targets: [c64 vcs vic20]
 ; C64 runtime routines as naked asm definitions.
 ;
 ; The compiler prepends this file to every C64 program (see

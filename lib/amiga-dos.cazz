@@ -1,3 +1,4 @@
+; targets: [amiga-dos]
 ; AmigaDOS library: the Shell-command surface of
 ; the --amiga-dos mode (src/m68k.ts header has the
 ; contract). Including this file brings the core

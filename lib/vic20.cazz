@@ -1,3 +1,4 @@
+; targets: [vic20]
 ; VIC-20 library: VIC-I (6560/6561) and VIA registers as
 ; named constants, colours, sound voices, joystick,
 ; redefinable charset helpers, jiffy time/profile.

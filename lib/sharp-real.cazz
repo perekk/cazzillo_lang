@@ -1,3 +1,4 @@
+; targets: [sharp]
 ; Real: the Sharp PC-1500 calculator float, as a
 ; library type. derive Real 2Long: eight BCD bytes
 ; (exponent, sign, ten mantissa digits, guard), about

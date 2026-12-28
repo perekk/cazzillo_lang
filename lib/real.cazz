@@ -1,3 +1,4 @@
+; targets: [sharp]
 ; Real moved to lib/sharp-real.cazz: it is a Sharp
 ; library type (derive Real 2Long), not a core type.
 ; This include stays as a shim for old programs.

@@ -1,3 +1,4 @@
+; targets: [linux]
 ; Linux x86-64 library (docs/x86-plan.md, stages 1-3).
 ; Including this file brings in lib/core.cazz (print,
 ; prin, nl, either, comparisons) plus the Linux syscall
