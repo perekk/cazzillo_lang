@@ -2152,92 +2152,105 @@ function tryCaxxProgram(
 // the build armed by tryCaxxProgram. Failure to serialize
 // is silent (the compilation already succeeded); the
 // capture is always restored.
+// Snapshot graph for a grouped prog (whole program or
+// one chain link): contexts/specs reachable from the
+// prog, alias registry, counters, unions, transported
+// reads, diagnostics and output. metadata.scope is
+// pruned: it points at definition-site contexts whose
+// spec forest duplicates the program, and the grouped
+// program no longer resolves names through it.
+function caxxGraphFromProg(
+    prog: Token,
+    diagnostics: CazzilloDiagnostic[],
+    output: string[],
+): { graph: CaxxProgramGraph; prune: CaxxPrune } {
+    const keptContexts = new Set<Context>();
+    const keptTokens = new Set<Token>();
+    const keepContext = (context: Context | undefined) => {
+        while (context !== undefined && !keptContexts.has(context)) {
+            keptContexts.add(context);
+            context = context.parent;
+        }
+    };
+    const walkToken = (token: Token) => {
+        if (keptTokens.has(token)) return;
+        keptTokens.add(token);
+        keepContext(token.context);
+        token.childs.forEach(walkToken);
+        token.syntaxElements?.forEach(walkToken);
+    };
+    walkToken(prog);
+    const aliasRegistry = [...S.definitionAliasRegistry]
+        .map(([alias, info]) => [alias, { ...info }] as
+            [string, { originalName: string; ownerContext: Context }]);
+    for (const [, info] of aliasRegistry) keepContext(info.ownerContext);
+    const parameterDefaults: Array<[Token, Token]> = [];
+    for (const token of keptTokens) {
+        const defaultDefinition = S.parameterDefaultCache.get(token);
+        if (defaultDefinition !== undefined) {
+            parameterDefaults.push([token, defaultDefinition]);
+            walkToken(defaultDefinition);
+        }
+    }
+    const contextAliases: Array<[Context, string[]]> = [];
+    const contextIds: Array<[Context, number]> = [];
+    for (const context of keptContexts) {
+        const aliases = S.contextAliasNames.get(context);
+        if (aliases !== undefined && aliases.size > 0) {
+            contextAliases.push([context, [...aliases]]);
+        }
+        const id = S.contextIds.get(context);
+        if (id !== undefined) contextIds.push([context, id]);
+    }
+    const graph: CaxxProgramGraph = {
+        prog,
+        counters: caxxReadCounters(),
+        macroExpansionMs: S.macroExpansionMs,
+        aliasRegistry,
+        contextAliases,
+        contextIds,
+        parameterDefaults,
+        multiPostfixDefined: S.multiPostfixDefined,
+        transportedReads: [...S.macroTransportedReads],
+        unions: [...unionRegistry].map(([name, members]) =>
+            [name, [...members]] as [string, string[]]),
+        diagnostics,
+        output,
+        // Reloaded from the dependency closure on a hit;
+        // storing it would duplicate every source.
+        sourceCode: [],
+    };
+    const prune: CaxxPrune = (object, key, value) => {
+        if (key === "scope") return undefined;
+        const isToken = typeof object.type === "string"
+            && typeof object.txt === "string"
+            && Array.isArray(object.childs);
+        if (isToken) {
+            if (key === "parent" || key === "sibling"
+                || key === "index" || key === "auxSimValue") {
+                return undefined;
+            }
+            // txt kept whole: asm comments quote it.
+        }
+        if (key === "reference"
+            && (object.type === "value" || object.type === "function"
+                || object.type === "struct" || object.type === "derived")
+            && "global" in object) {
+            return [];
+        }
+        return value;
+    };
+    return { graph, prune };
+}
+
 function finishCaxxProgramBuild(prog: Token) {
     const build = caxxProgramBuild;
     caxxProgramBuild = undefined;
     if (build === undefined) return;
     build.restore();
     try {
-        const keptContexts = new Set<Context>();
-        const keptTokens = new Set<Token>();
-        const keepContext = (context: Context | undefined) => {
-            while (context !== undefined && !keptContexts.has(context)) {
-                keptContexts.add(context);
-                context = context.parent;
-            }
-        };
-        const walkToken = (token: Token) => {
-            if (keptTokens.has(token)) return;
-            keptTokens.add(token);
-            keepContext(token.context);
-            token.childs.forEach(walkToken);
-            token.syntaxElements?.forEach(walkToken);
-        };
-        walkToken(prog);
-        const aliasRegistry = [...S.definitionAliasRegistry]
-            .map(([alias, info]) => [alias, { ...info }] as
-                [string, { originalName: string; ownerContext: Context }]);
-        for (const [, info] of aliasRegistry) keepContext(info.ownerContext);
-        const parameterDefaults: Array<[Token, Token]> = [];
-        for (const token of keptTokens) {
-            const defaultDefinition = S.parameterDefaultCache.get(token);
-            if (defaultDefinition !== undefined) {
-                parameterDefaults.push([token, defaultDefinition]);
-                walkToken(defaultDefinition);
-            }
-        }
-        const contextAliases: Array<[Context, string[]]> = [];
-        const contextIds: Array<[Context, number]> = [];
-        for (const context of keptContexts) {
-            const aliases = S.contextAliasNames.get(context);
-            if (aliases !== undefined && aliases.size > 0) {
-                contextAliases.push([context, [...aliases]]);
-            }
-            const id = S.contextIds.get(context);
-            if (id !== undefined) contextIds.push([context, id]);
-        }
-        const graph: CaxxProgramGraph = {
-            prog,
-            counters: caxxReadCounters(),
-            macroExpansionMs: S.macroExpansionMs,
-            aliasRegistry,
-            contextAliases,
-            contextIds,
-            parameterDefaults,
-            multiPostfixDefined: S.multiPostfixDefined,
-            transportedReads: [...S.macroTransportedReads],
-            unions: [...unionRegistry].map(([name, members]) =>
-                [name, [...members]] as [string, string[]]),
-            diagnostics: build.diagnostics,
-            output: build.output,
-            // Reloaded from the dependency closure on a
-            // hit; storing it would duplicate every source.
-            sourceCode: [],
-        };
-        const prune: CaxxPrune = (object, key, value) => {
-            // metadata.scope points at definition-site
-            // contexts whose spec forest duplicates the
-            // program; the grouped program no longer
-            // resolves names through it.
-            if (key === "scope") return undefined;
-            const isToken = typeof object.type === "string"
-                && typeof object.txt === "string"
-                && Array.isArray(object.childs);
-            if (isToken) {
-                if (key === "parent" || key === "sibling"
-                    || key === "index" || key === "auxSimValue") {
-                    return undefined;
-                }
-                // txt kept whole: asm comments quote it.
-            }
-            if (key === "reference"
-                && (object.type === "value" || object.type === "function"
-                    || object.type === "struct" || object.type === "derived")
-                && "global" in object) {
-                return [];
-            }
-            return value;
-        };
+        const { graph, prune } = caxxGraphFromProg(
+            prog, build.diagnostics, build.output);
         const header: CaxxHeader = { ...build.headerBase, deps: build.deps };
         const text = JSON.stringify(header) + "\n"
             + caxxSerialize(graph, prune);
@@ -2246,12 +2259,8 @@ function finishCaxxProgramBuild(prog: Token) {
             caxxDiskWrite(build.diskPath, text);
         }
         caxxStats.programBuilds++;
-        if (build.stale || S.caxxOutcome === undefined
-            || S.caxxOutcome === "fallback"
-            || S.caxxOutcome === "off") {
-            S.caxxOutcome = "build";
-            caxxStats.builds++;
-        }
+        if (S.caxxOutcome !== "build") caxxStats.builds++;
+        S.caxxOutcome = "build";
         caxxDebug(
             `program built ${build.headerBase.entry}`
             + ` (${text.length} bytes)`);
@@ -2264,6 +2273,344 @@ function abandonCaxxProgramBuild() {
     const build = caxxProgramBuild;
     caxxProgramBuild = undefined;
     build?.restore();
+}
+
+// ---------------------------------------------------------------------------
+// .caxx per-file chain cache: one snapshot for every file
+// of the leading-include chain (the implicit runtime
+// first on the 6502 targets, then each leading include
+// expanded depth-first, deduplicated as the tokenizer's
+// idempotent include does). The snapshot for a file is
+// the grouped state up to and including that file --
+// definitions, contexts/specs, alias registry, counters,
+// unions, transported reads, diagnostics and output --
+// keyed by the file plus the ordered chain of its
+// predecessors and validated against the sha256 of every
+// link up to it. Each link is therefore reusable
+// independently: it is a valid prefix for any program
+// whose chain ends at that file, and a program whose
+// chain continues past it starts from the longest hit
+// and groups only the remaining links, then its own
+// body. Editing one link invalidates that link and its
+// dependents; links upstream stay hits and are the base
+// the dependents rebuild from.
+//
+// No expansion template is stored (that was the prefix
+// snapshot's bulk, and the VCS library's template did
+// not fit the graph cap): the counters and registries
+// restored are the library-end state before any forced
+// prebuild, so the first macro expansion in the next
+// link or the body builds its template lazily and
+// naturally, consuming counters exactly as an uncached
+// compilation does. The entry file itself keeps the
+// whole-program snapshot above, so an unchanged program
+// still loads in one graph; a changed body or a sibling
+// program over the same chain loads the chain links and
+// expands only its own code.
+//
+// A file whose includes are not all leading, a cycle, a
+// non-definition statement in a link, a corrupt or stale
+// snapshot: the chain attempt is abandoned (corrupt or
+// stale links simply rebuild from the longest hit) and
+// the older prefix / whole-program paths decide. The
+// cache is an optimization only; --no-caxx turns it off.
+
+type CaxxChainLink = {
+    path: string;
+    source: string;
+    hash: string;
+    headerBase: Omit<CaxxHeader, "deps">;
+    storeKey: string;
+    diskPath: string | undefined;
+};
+
+function restoreCaxxFile(
+    graph: unknown,
+    entryFilename: string,
+    sources: Map<string, string>,
+    outcome: "hit" | "build",
+): CaxxPending {
+    const snapshot = graph as CaxxProgramGraph;
+    if (snapshot === null || typeof snapshot !== "object"
+        || snapshot.prog?.type !== "prog"
+        || !Array.isArray(snapshot.prog.childs)
+        || typeof snapshot.counters !== "object"
+        || !Array.isArray(snapshot.aliasRegistry)
+        || !Array.isArray(snapshot.diagnostics)
+        || !Array.isArray(snapshot.output)) {
+        throw new Error("caxx: malformed file snapshot");
+    }
+    for (const statement of snapshot.prog.childs) {
+        if (statement.type !== "lit_word" && statement.type !== "struct"
+            && statement.type !== "derive") {
+            throw new Error("caxx: file snapshot is not definitions");
+        }
+    }
+    S.definitionAliasRegistry.clear();
+    for (const [alias, info] of snapshot.aliasRegistry) {
+        S.definitionAliasRegistry.set(alias, info);
+    }
+    for (const [context, aliases] of snapshot.contextAliases) {
+        S.contextAliasNames.set(context, new Set(aliases));
+    }
+    for (const [context, id] of snapshot.contextIds) {
+        S.contextIds.set(context, id);
+    }
+    S.parameterDefaultCache = new WeakMap(snapshot.parameterDefaults);
+    caxxWriteCounters(snapshot.counters);
+    S.multiPostfixDefined = snapshot.multiPostfixDefined;
+    S.macroTransportedReads = [...snapshot.transportedReads];
+    unionRegistry.clear();
+    for (const [name, members] of snapshot.unions) {
+        unionRegistry.set(name, [...members]);
+    }
+    for (const [path, source] of sources) {
+        S.sourceCode[path] = source;
+    }
+    snapshot.prog.loc = { row: 1, col: 1, filename: entryFilename };
+    reportProgress({
+        phase: "parsing", macrosExpanded: S.macroExpansionIndex,
+    });
+    return {
+        prog: snapshot.prog,
+        prefixStatements: [...snapshot.prog.childs],
+        diagnostics: snapshot.diagnostics,
+        output: snapshot.output,
+        outcome,
+    };
+}
+
+function tryCaxxChain(
+    source: string,
+    filename: string,
+    vocabulary: Vocabulary,
+    target: string,
+): AST | undefined {
+    const leading = scanLeadingIncludes(source);
+    const runtime = target === "c64" || target === "vcs"
+        || target === "vic20";
+    if ((leading.length === 0 && !runtime) || !caxxEligible()) {
+        return undefined;
+    }
+    const entryAbs = absoluteFileName(filename);
+    const options = snapshotCaxxOptions(vocabulary);
+    try {
+        // The chain: runtime first, then leading includes
+        // depth-first, first occurrence wins (the
+        // tokenizer's idempotent include order).
+        const chainPaths: string[] = [];
+        const sources = new Map<string, string>();
+        const visiting = new Set<string>();
+        const visit = (path: string) => {
+            if (path === entryAbs || sources.has(path)) return;
+            if (visiting.has(path)) {
+                throw new Error(`caxx: include cycle at ${path}`);
+            }
+            const text = readCaxxDepSource(path);
+            if (text === undefined) {
+                throw new Error(`caxx: chain source unavailable: ${path}`);
+            }
+            const deps = scanLeadingIncludes(text)
+                .map(include => absoluteFileName(include));
+            const all = scanAllIncludes(text)
+                .map(include => absoluteFileName(include));
+            if (all.length !== deps.length
+                || all.some((dep, i) => dep !== deps[i])) {
+                throw new Error(
+                    `caxx: ${path} has a non-leading include`);
+            }
+            visiting.add(path);
+            for (const dep of deps) visit(dep);
+            visiting.delete(path);
+            sources.set(path, text);
+            chainPaths.push(path);
+        };
+        if (runtime) visit(absoluteFileName("lib/runtime.cazz"));
+        for (const include of leading) {
+            visit(absoluteFileName(include));
+        }
+        if (chainPaths.length === 0) return undefined;
+
+        const compilerHash = caxxCompilerHash();
+        const diskEnabled = compilerHash !== undefined
+            && caxxDiskEnabled(S.caxxDisk
+                ?? (S.hostVirtualFiles === null ? true : false));
+        const links: CaxxChainLink[] = chainPaths.map((path, i) => {
+            const headerBase: Omit<CaxxHeader, "deps"> = {
+                magic: "caxx",
+                format: CAXX_FORMAT,
+                compilerVersion: CAZZILLO_VERSION,
+                compilerHash: compilerHash ?? "in-process",
+                target: `${target}/${S.compileTarget}`,
+                amigaDos: S.amigaDos,
+                numberWidth: S.targetNumberWidth,
+                runtime,
+                kind: "file",
+                entry: path,
+                options: caxxProgramOptionsKey(),
+                leadingIncludes: chainPaths.slice(0, i + 1),
+            };
+            return {
+                path,
+                source: sources.get(path)!,
+                hash: sha256Hex(sources.get(path)!),
+                headerBase,
+                storeKey: caxxStoreKey(headerBase),
+                diskPath: diskEnabled
+                    ? caxxDiskPath(headerBase) : undefined,
+            };
+        });
+
+        resetUnionRegistry();
+        // Longest hit wins; a stale or corrupt link falls
+        // back to the longest usable upstream link and
+        // rebuilds from there.
+        let pending: CaxxPending | undefined;
+        let start = 0;
+        for (let i = links.length - 1; i >= 0 && pending === undefined; i--) {
+            const link = links[i];
+            const cachedText = caxxInProcessGet(link.storeKey)
+                ?? (link.diskPath !== undefined
+                    ? caxxDiskRead(link.diskPath) : undefined);
+            if (cachedText === undefined) continue;
+            const parsed = caxxParseHeader(cachedText);
+            const header = parsed?.header;
+            const headerMatches = header !== undefined
+                && header.kind === "file"
+                && header.compilerVersion === link.headerBase.compilerVersion
+                && header.compilerHash === link.headerBase.compilerHash
+                && header.target === link.headerBase.target
+                && header.amigaDos === link.headerBase.amigaDos
+                && header.numberWidth === link.headerBase.numberWidth
+                && header.runtime === link.headerBase.runtime
+                && header.entry === link.headerBase.entry
+                && header.options === link.headerBase.options
+                && header.leadingIncludes.length === i + 1
+                && header.leadingIncludes.every(
+                    (path, j) => path === chainPaths[j])
+                && header.deps.length === i + 1
+                && header.deps.every(([path, hash], j) =>
+                    path === chainPaths[j] && hash === links[j].hash);
+            if (!headerMatches || parsed === undefined) {
+                caxxDebug(
+                    `file snapshot stale or corrupt: ${link.path}`);
+                continue;
+            }
+            try {
+                const loadStart = performance.now();
+                pending = restoreCaxxFile(
+                    caxxDeserialize(parsed.graph), filename,
+                    new Map(chainPaths.slice(0, i + 1)
+                        .map(path => [path, sources.get(path)!])),
+                    "hit");
+                caxxStats.loadMs += performance.now() - loadStart;
+                caxxInProcessSet(link.storeKey, cachedText);
+                caxxStats.fileHits++;
+                start = i + 1;
+                caxxDebug(
+                    `file hit ${link.path} (${cachedText.length} bytes)`);
+            } catch (e) {
+                caxxDebug(
+                    `file snapshot unusable: ${(e as Error).message}`);
+                pending = undefined;
+                restoreCaxxOptions(options);
+                resetUnionRegistry();
+            }
+        }
+        if (pending === undefined) {
+            pending = {
+                prog: groupSequence(filename, [], vocabulary),
+                prefixStatements: [],
+                diagnostics: [],
+                output: [],
+                outcome: "build",
+            };
+            start = 0;
+        }
+
+        // Build the remaining links one file at a time,
+        // storing each link's snapshot and continuing
+        // from its deserialized copy, so build and hit
+        // compilations follow the same path.
+        for (let j = start; j < links.length; j++) {
+            const link = links[j];
+            const buildStart = performance.now();
+            const stageDiagnostics: CazzilloDiagnostic[] = [];
+            const stageOutput: string[] = [];
+            captureCaxxDiagnostics(stageDiagnostics, () =>
+                captureCaxxOutput(stageOutput, () => {
+                    checkTargetsHeader(link.source, link.path,
+                        { row: 1, col: 1, filename });
+                    const tokens = tokenizer(
+                        link.source, link.path, vocabulary, false,
+                        new Set([entryAbs, ...chainPaths.slice(0, j)]));
+                    validateNumericLiterals(tokens);
+                    const stage = groupSequence(
+                        link.path, tokens, vocabulary,
+                        pending!.prog.context);
+                    prepareAsmClauses(stage);
+                    groupByExpectedArityOutZero(
+                        stage.childs, vocabulary,
+                        pending!.prefixStatements, true);
+                    for (const statement of stage.childs) {
+                        if (statement.type !== "lit_word"
+                            && statement.type !== "struct"
+                            && statement.type !== "derive") {
+                            throw new Error(
+                                `caxx: chain link ${link.path} statement`
+                                + ` is ${statement.type}, not a definition`);
+                        }
+                    }
+                    pending!.prog.childs.push(...stage.childs);
+                    typeCheckBlock(pending!.prog);
+                }));
+            const diagnostics = [
+                ...pending.diagnostics, ...stageDiagnostics];
+            const output = [...pending.output, ...stageOutput];
+            const { graph, prune } = caxxGraphFromProg(
+                pending.prog, diagnostics, output);
+            const header: CaxxHeader = {
+                ...link.headerBase,
+                deps: links.slice(0, j + 1).map(dep =>
+                    [dep.path, dep.hash] as [string, string]),
+            };
+            const text = JSON.stringify(header) + "\n"
+                + caxxSerialize(graph, prune);
+            caxxInProcessSet(link.storeKey, text);
+            if (link.diskPath !== undefined) {
+                caxxDiskWrite(link.diskPath, text);
+            }
+            caxxStats.fileBuilds++;
+            caxxStats.buildMs += performance.now() - buildStart;
+            caxxDebug(
+                `file built ${link.path} (${text.length} bytes)`);
+            pending = restoreCaxxFile(
+                caxxDeserialize(text.slice(text.indexOf("\n") + 1)),
+                filename,
+                new Map(chainPaths.slice(0, j + 1)
+                    .map(path => [path, sources.get(path)!])),
+                "build");
+        }
+
+        const userTokens = tokenizer(
+            source, filename, vocabulary, false,
+            new Set([entryAbs, ...chainPaths]));
+        if (caxxUserContinuesPrefix(
+            userTokens[0], pending.prog, vocabulary)) {
+            throw new Error("caxx: user code continues the library prefix");
+        }
+        S.caxxPending = pending;
+        S.caxxOutcome = pending.outcome;
+        if (pending.outcome === "hit") caxxStats.hits++;
+        else caxxStats.builds++;
+        return userTokens;
+    } catch (e) {
+        caxxDebug(`chain fallback: ${(e as Error).message}`);
+        restoreCaxxOptions(options);
+        S.caxxOutcome = "fallback";
+        caxxStats.fallbacks++;
+        return undefined;
+    }
 }
 
 // Attempt the cache for one tokenizeProgram call.
@@ -2465,7 +2812,8 @@ export function tokenizeProgram(source: string, filename: string, vocabulary: Vo
         caxxStats.fallbacks++;
         S.macroExpansionMs = 0;
     }
-    const cached = tryCaxxTokenize(source, filename, vocabulary, target);
+    const cached = tryCaxxChain(source, filename, vocabulary, target)
+        ?? tryCaxxTokenize(source, filename, vocabulary, target);
     if (cached !== undefined) return cached;
     // One included-files set for the whole program,
     // entry file included (a program including itself

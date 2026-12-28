@@ -31,7 +31,7 @@
 // rename) so parallel probe/pool workers sharing one
 // cache directory only ever read a complete file.
 
-export const CAXX_FORMAT = 2;
+export const CAXX_FORMAT = 3;
 
 export type CaxxHeader = {
     magic: "caxx";
@@ -45,8 +45,13 @@ export type CaxxHeader = {
     // "prefix": parsed library prefix. "program": whole
     // parsed program (entry body included), keyed by the
     // entry file and validated against the transitive
-    // include closure in deps.
-    kind: "prefix" | "program";
+    // include closure in deps. "file": one link of the
+    // leading-include chain -- the grouped state up to
+    // and including entry, with leadingIncludes naming
+    // the whole chain up to that file, so the snapshot
+    // is reusable independently as the prefix of any
+    // program whose chain ends at that file.
+    kind: "prefix" | "program" | "file";
     entry: string;
     options: string;
     leadingIncludes: string[];
@@ -63,6 +68,8 @@ export const caxxStats = {
     buildMs: 0,
     programHits: 0,
     programBuilds: 0,
+    fileHits: 0,   // chain links loaded
+    fileBuilds: 0, // chain links built and stored
 };
 
 function caxxDebug(message: string) {
@@ -414,7 +421,7 @@ export function caxxDiskPath(
 ): string | undefined {
     const dir = caxxCacheDir();
     if (dir === undefined) return undefined;
-    const base = (header.kind === "program"
+    const base = (header.kind === "program" || header.kind === "file"
         ? header.entry.split("/").at(-1)!.replace(/\.cazz$/, "")
         : header.leadingIncludes.length > 0
         ? header.leadingIncludes[0].split("/").at(-1)!
@@ -458,7 +465,8 @@ export function caxxParseHeader(text: string): {
         const header = JSON.parse(text.slice(0, newline)) as CaxxHeader;
         if (header.magic !== "caxx" || header.format !== CAXX_FORMAT
             || !Array.isArray(header.deps)
-            || (header.kind !== "prefix" && header.kind !== "program")
+            || (header.kind !== "prefix" && header.kind !== "program"
+                && header.kind !== "file")
             || !Array.isArray(header.leadingIncludes)) {
             return undefined;
         }

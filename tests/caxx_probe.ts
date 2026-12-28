@@ -28,7 +28,7 @@
 
 import { compileCazzillo } from "../cazz.ts";
 import { S, resetCompilerState } from "../src/ast.ts";
-import { sha256Hex } from "../src/caxx.ts";
+import { caxxStats, sha256Hex } from "../src/caxx.ts";
 import { createVocabulary } from "../src/vocabulary.ts";
 import { absoluteFileName, parse, tokenizeProgram } from "../src/parser.ts";
 
@@ -289,6 +289,81 @@ await equivalence("vcs pong",
         `outcome=${uses4.caxx}`);
 }
 
+
+// --- Per-file chain snapshots ---------------------------
+// runtime -> core -> std -> c64 -> programma, then
+// programma2 over the same chain: each link gets its
+// own snapshot, programma2 loads the c64 link and
+// expands only its body, and editing the middle link
+// (std) rebuilds std and its dependent c64 from the
+// core hit, nothing else.
+{
+    const chainFiles: Record<string, string> = {
+        ...libFiles,
+        "programma.cazz":
+            'include "lib/c64.cazz"\nprint 42\n',
+        "programma2.cazz":
+            'include "lib/c64.cazz"\nprint 43\n',
+        "std-only.cazz":
+            'include "lib/std.cazz"\nprint 44\n',
+    };
+    const compileChain = (files: Record<string, string>, entry: string,
+        extra: Record<string, unknown> = {}) =>
+        compileCazzillo({ files, entry, logLevel: "quiet", ...extra });
+
+    const builds0 = caxxStats.fileBuilds;
+    const hits0 = caxxStats.fileHits;
+    const prog1 = await compileChain(chainFiles, "programma.cazz");
+    // Earlier equivalence cases may already have built
+    // some links in-process; programma completes the
+    // chain to c64 either way.
+    check("chain programma completes runtime/core/std/c64 links",
+        prog1.asm.length > 0
+            && caxxStats.fileBuilds - builds0 <= 4,
+        `fileBuilds delta=${caxxStats.fileBuilds - builds0}`);
+    const buildsAfterProg1 = caxxStats.fileBuilds;
+    const hitsAfterProg1 = caxxStats.fileHits;
+    const prog2NoCache = await compileChain(
+        chainFiles, "programma2.cazz", { caxx: false });
+    const prog2 = await compileChain(chainFiles, "programma2.cazz");
+    check("chain programma2 reuses c64 link, asm == no-cache",
+        prog2.asm === prog2NoCache.asm
+            && caxxStats.fileHits - hitsAfterProg1 === 1
+            && caxxStats.fileBuilds === buildsAfterProg1,
+        `hits delta=${caxxStats.fileHits - hitsAfterProg1} `
+        + `builds delta=${caxxStats.fileBuilds - buildsAfterProg1}`);
+    // A program whose chain ends at std reuses that link
+    // independently of the c64 link built on top of it.
+    const stdOnly = await compileChain(chainFiles, "std-only.cazz");
+    check("chain std link reusable independently",
+        stdOnly.asm.length > 0
+            && caxxStats.fileBuilds === buildsAfterProg1,
+        `builds delta=${caxxStats.fileBuilds - buildsAfterProg1}`);
+
+    // Edit the middle link: std and c64 rebuild, the
+    // runtime+core cumulative link hits.
+    const edited = {
+        ...chainFiles,
+        "lib/std.cazz": libFiles["lib/std.cazz"]
+            + "\n'chain-probe-marker 123\n",
+        "programma3.cazz":
+            'include "lib/c64.cazz"\nprint chain-probe-marker\n',
+    };
+    const builds1 = caxxStats.fileBuilds;
+    const hits1 = caxxStats.fileHits;
+    const prog3 = await compileChain(edited, "programma3.cazz");
+    const prog3NoCache = await compileChain(
+        edited, "programma3.cazz", { caxx: false });
+    check("chain middle edit rebuilds std+c64 from core hit",
+        prog3.asm === prog3NoCache.asm
+            && caxxStats.fileBuilds - builds1 === 2
+            && caxxStats.fileHits - hits1 === 1,
+        `builds delta=${caxxStats.fileBuilds - builds1} `
+        + `hits delta=${caxxStats.fileHits - hits1}`);
+    check("chain middle edit changes the program",
+        prog3.asm !== prog1.asm);
+}
+
 // --- Corrupt disk cache rebuilds ------------------------
 
 const tempDir = await Deno.makeTempDir({ prefix: "caxx-probe-" });
@@ -315,10 +390,21 @@ try {
     check("disk build runs", first.ok && first.stdout.includes("42"),
         first.stderr.slice(0, 200));
     let cacheFile = "";
+    const cacheNames: string[] = [];
     for await (const file of Deno.readDir(`${tempDir}/cache`)) {
-        if (file.name.endsWith(".caxx")) cacheFile = `${tempDir}/cache/${file.name}`;
+        if (file.name.endsWith(".caxx")) {
+            cacheNames.push(file.name);
+            if (file.name.includes("-program-")) {
+                cacheFile = `${tempDir}/cache/${file.name}`;
+            }
+        }
     }
     check("disk snapshot written", cacheFile.length > 0);
+    check("disk chain links written per file",
+        cacheNames.some(name => name.startsWith("core-"))
+            && cacheNames.some(name => name.startsWith("std-"))
+            && cacheNames.some(name => name.startsWith("entry-program-")),
+        cacheNames.join(" "));
     if (cacheFile.length > 0) {
         const text = await Deno.readTextFile(cacheFile);
         await Deno.writeTextFile(cacheFile,
