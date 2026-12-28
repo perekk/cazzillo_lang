@@ -519,6 +519,12 @@ export type FunctionSignature = {
     // "never" until registration completes and derives the
     // real return type from the concrete exit points.
     recursivePlaceholder?: boolean,
+    // Whole-function purity inferred by the zp backend:
+    // no observable writes or IO, no naked/asm, no peek/at,
+    // no global reads/writes (parameters and locals only),
+    // and every runtime callee pure. Undefined until the
+    // analysis runs; false is the conservative answer.
+    pure?: boolean,
     // Macro only: the type the expansion produces when it
     // can be proved statically from the returned template
     // (Bool for "=", void for print), or "any" when it
@@ -1448,6 +1454,10 @@ export type CompilerState = {
     zpDivModCseStores: Map<Token, string>;
     zpDivModCseReuses: Map<Token, { slot: string, store: Token }>;
     zpDivModCseEmitted: Set<Token>;
+    zpGenericCseStores: Map<Token, string>;
+    zpGenericCseReuses: Map<Token, { slot: string, store: Token }>;
+    zpGenericCseEmitted: Set<Token>;
+    zpGenericCseCompiling: Set<Token>;
     zpRegisterResultBodies: Map<Token, Token | undefined>;
     zpRegisterVoidBodies: Set<Token>;
     zpNoInline: boolean;
@@ -1701,6 +1711,10 @@ export const S: CompilerState = {
     zpDivModCseStores: new Map<Token, string>(),
     zpDivModCseReuses: new Map<Token, { slot: string, store: Token }>(),
     zpDivModCseEmitted: new Set<Token>(),
+    zpGenericCseStores: new Map<Token, string>(),
+    zpGenericCseReuses: new Map<Token, { slot: string, store: Token }>(),
+    zpGenericCseEmitted: new Set<Token>(),
+    zpGenericCseCompiling: new Set<Token>(),
     // Function bodies whose final expression the register path can
     // compile with the result left in R0, mapped to that final
     // expression token. Computed by prepareZpFunctionCalls().
@@ -2075,6 +2089,10 @@ export function resetCompilerState() {
     S.zpDivModCseStores = new Map<Token, string>();
     S.zpDivModCseReuses = new Map<Token, { slot: string, store: Token }>();
     S.zpDivModCseEmitted = new Set<Token>();
+    S.zpGenericCseStores = new Map<Token, string>();
+    S.zpGenericCseReuses = new Map<Token, { slot: string, store: Token }>();
+    S.zpGenericCseEmitted = new Set<Token>();
+    S.zpGenericCseCompiling = new Set<Token>();
     S.zpRegisterResultBodies = new Map<Token, Token>();
     S.zpRegisterVoidBodies = new Set<Token>();
     S.allocReportEnabled = false;

@@ -42,7 +42,7 @@ import {
     compileIncZpRegister, compilePairExprToZpRegisters, compilePokeZpRegister,
     compilePrintZpRegister, compileRefBlockZpRegister, compileSetArrowZpRegister,
     compileSetWordZpRegister, compileStructExprToZpRegister, configureZpPool, labelNumbering,
-    prepareZpFunctionCalls, printAllocReport, recordZpFallback, zpDivModCseAnalyseBlock,
+    prepareZpFunctionCalls, printAllocReport, recordZpFallback, zpDivModCseAnalyseBlock, zpGenericCseAnalyseBlock, zpGenericCseRegister, zpGenericCseUnregister,
     zpDivModCseRegister, zpDivModCseUnregister, zpFallbackReportText, zpIsPairType,
     zpIsStructType, zpMultCseAnalyseBlock, zpMultCseRegister, zpMultCseUnregister,
 } from "./src/zp6502.ts";
@@ -336,6 +336,10 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         && (ast.type === "block" || ast.type === "prog") && ast.childs.length >= 2
         ? zpDivModCseAnalyseBlock(ast.childs) : [];
     if (divModPlans.length > 0) zpDivModCseRegister(divModPlans);
+    const genericPlans = S.zpRegistersEnabled && is6502Target(target)
+        && (ast.type === "block" || ast.type === "prog") && ast.childs.length >= 1
+        ? zpGenericCseAnalyseBlock(ast.childs) : [];
+    if (genericPlans.length > 0) zpGenericCseRegister(genericPlans);
 
     for (let i = 0; i < ast.childs.length; i++) {
         let generateAssemblyChild: boolean = true;
@@ -360,6 +364,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
 
     if (csePlan !== undefined) zpMultCseUnregister(csePlan);
     if (divModPlans.length > 0) zpDivModCseUnregister(divModPlans);
+    if (genericPlans.length > 0) zpGenericCseUnregister(genericPlans);
 
     // lets' compile for real
     if (ast.type === "literal") {
