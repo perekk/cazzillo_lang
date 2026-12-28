@@ -48,8 +48,6 @@ def start_random [
     "LDA $D41B" 
     "AND #1" 
     "STA STACKACCESS"
-    "LDA #$0" 
-    "STA STACKACCESS+1"
     "JSR PUSH16"
 ]]]
 
