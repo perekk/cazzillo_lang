@@ -69,7 +69,11 @@ self.onmessage = async (event) => {
             currentPhase = progress.phase;
             phaseStartedAt = now;
         }
-        if (progress.phase !== lastPhase || now - lastSentAt >= 100) {
+        // Counter-bearing updates (tokens, nodesTotal) always go
+        // out: throttling them away when a cache hit makes
+        // tokenizing fast would lose the real counts entirely.
+        if (progress.phase !== lastPhase || progress.tokens !== undefined
+            || progress.nodesTotal !== undefined || now - lastSentAt >= 100) {
             lastPhase = progress.phase;
             lastSentAt = now;
             self.postMessage({ type: "progress", progress });
