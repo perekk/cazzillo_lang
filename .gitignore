@@ -1,3 +1,10 @@
 # .caxx library cache snapshots (parsed library prefixes,
 # invalidated by source/compiler hash; safe to delete).
 .caxx/
+/nasm
+/amiga
+/cc65
+/wasm
+/*.prg
+/*.sym
+/*.o
