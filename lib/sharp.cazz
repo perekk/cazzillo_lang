@@ -6,8 +6,7 @@
 ; lowercase folds to uppercase, a newline clears the line
 ; and homes the cursor because there is only one line.
 ; The words here are the generic machine surface around
-; that: clear, put a character or a string, switch
-; annunciators, scan the keyboard.
+; that: clear, switch annunciators, scan the keyboard.
 ;
 ; Interrupts are disabled while a compiled program runs
 ; (the ROM timer handler would clobber the data stack),
@@ -45,10 +44,6 @@ def 'ANN_RUN' 64
 ; a newline is exactly that on this machine.
 'cls :[emit 10 !<]
 'lcd_clear :[emit 10 !<]
-
-; One character / one string at the print cursor.
-'lcd_putc :['c Byte emit c]
-'lcd_puts :['s String prin s]
 
 ; Switch annunciators by mask, first and second byte.
 ; Naked pokes: a few bytes each, no arithmetic runtime

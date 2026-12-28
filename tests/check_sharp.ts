@@ -361,7 +361,7 @@ prin sum
 // the "2" key held (PA0 column, IN0 sense bit: 254).
 {
     const source = `include "lib/sharp.cazz"
-lcd_puts "HI "
+prin "HI "
 annunciator ANN_I !< true
 prin key_scan 254 !<
 `;

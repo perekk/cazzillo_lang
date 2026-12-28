@@ -16,5 +16,5 @@ include "lib/sharp.cazz"
 
 'fatt :[ 'n Number either n = 0 [1] [n * [fatt n - 1]] ]
 
-lcd_puts "FATT 5 = "
+prin "FATT 5 = "
 prin fatt 5
