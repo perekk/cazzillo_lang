@@ -219,7 +219,10 @@ export function configureZpPool(generalSpecs: string[], parameterSpecs: string[]
 }
 
 // Stage-1 integers (SByte/SNumber/SLong/2Long/S2Long)
-// never take the zp register path: no native 64-bit zp
+// mostly never take the zp register path: SNumber void
+// calls stage arguments in registers into the shared body
+// (no duplicated register body, signed statements inside
+// stay classic), everything else signed stays classic. no native 64-bit zp
 // form, and no signed compare/divide/shift/print lowering
 // in registers. Every statement mentioning one falls back
 // to the classic stack path whole, under the declared
@@ -502,17 +505,17 @@ export function zpScalarVariable(ast: Token): { address: number, size: number } 
     if (ast.type === "word" && ast.childs.length !== 0) return undefined;
     const varDef = getWordDefinition(ast.context, ast.txt);
     if (varDef === undefined || varDef.type !== "value") return undefined;
-    if (varDef.internalType !== "number" && varDef.internalType !== "byte" && varDef.internalType !== "bool") return undefined;
+    if (varDef.internalType !== "number" && varDef.internalType !== "snumber" && varDef.internalType !== "byte" && varDef.internalType !== "bool") return undefined;
     // For a read, the token type must match the stored type, so the
     // load below mirrors getAsmForGetWordFixed exactly.
     if (ast.type === "word" && ast.out !== varDef.internalType) return undefined;
     const redirect = zpInlineRedirectFor(ast);
     if (redirect !== undefined) {
         return redirect.kind === "var"
-            ? { address: redirect.def.address, size: varDef.internalType === "number" ? 2 : 1 }
+            ? { address: redirect.def.address, size: varDef.internalType === "number" || varDef.internalType === "snumber" ? 2 : 1 }
             : undefined;
     }
-    return { address: varDef.address, size: varDef.internalType === "number" ? 2 : 1 };
+    return { address: varDef.address, size: varDef.internalType === "number" || varDef.internalType === "snumber" ? 2 : 1 };
 }
 
 // A scalar variable already living in zero page (a hot-pool
@@ -3954,13 +3957,14 @@ export function prepareZpFunctionCalls(ast: Token): void {
     // in the duplicated zp body (see compileRefBlockZpRegister);
     // anything else keeps the result on the data stack exactly as
     // before.
-    const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool"
+    const scalar = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "bool"
         || t === "long";
     const eligible = (t: ValueType, context: Context | undefined) =>
         (scalar(t) || zpIsPairType(t) || zpIsStructType(t))
-        && !typeContainsNewInteger(context, t);
+        && (t === "snumber" || !typeContainsNewInteger(context, t));
     for (const signature of allSignatures) {
         if (S.zpUnsafeSignatures.has(signature)) continue;
+        if (signature.out === "snumber" || signature.ins.includes("snumber")) continue;
         if (!(eligible(signature.out, signature.token.context)
             || signature.out === "void")) continue;
         if (!signature.ins.every(t => eligible(t, signature.token.context))) continue;
@@ -4074,6 +4078,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
         if (S.zpUnsafeSignatures.has(signature)) continue;
         const def = getWordDefinition(signature.token.context, signature.token.txt);
         if (def?.type !== "function" || isMacroSignature(signature) || def.naked) continue;
+        if (signature.out === "snumber" || signature.ins.includes("snumber")) continue;
         if (!(eligible(signature.out, signature.token.context)
             || signature.out === "void")) continue;
         if (!signature.ins.every(t => eligible(t, signature.token.context))) continue;
@@ -4753,10 +4758,10 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         : findSuitableSignature(ast.childs, def.signatures);
     if (signature === undefined || isMacroSignature(signature)
         || S.zpUnsafeSignatures.has(signature)) return undefined;
-    const scalar = (t: ValueType) => t === "number" || t === "byte" || t === "bool";
+    const scalar = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "bool";
     const eligible = (t: ValueType) => (scalar(t) || t === "long"
         || zpIsPairType(t) || zpIsStructType(t))
-        && !typeContainsNewInteger(ast.context, t);
+        && (t === "snumber" || !typeContainsNewInteger(ast.context, t));
     if (!(eligible(signature.out) || signature.out === "void")) return undefined;
     if (!signature.ins.every(eligible)) return undefined;
     if (ast.childs.length !== signature.ins.length) return undefined;
@@ -4783,7 +4788,7 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
             params.push({
                 name: paramTokens[i].txt,
                 address: paramDef.address,
-                size: paramDef.internalType === "number" ? 2 : 1,
+                size: paramDef.internalType === "number" || paramDef.internalType === "snumber" ? 2 : 1,
                 kind: "scalar",
             });
         } else return undefined;
@@ -5123,6 +5128,11 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         // A bracketed sub-expression, [tab at j]: transparent.
         return zpExprRegistersNeeded(ast.childs[0]);
+    }
+    if (ast.out === "snumber") {
+        if (zpScalarVariable(ast) !== undefined) return 1;
+        if (ast.type === "cast_snumber" && ast.childs.length === 1 && (ast.childs[0].type === "literal" || zpScalarVariable(ast.childs[0]) !== undefined)) return 1;
+        return undefined;
     }
     if (isNewIntegerType(ast.out) || zpTokenContainsNewInteger(ast)) {
         return undefined;
@@ -7540,10 +7550,13 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             ...(needHigh ? [`LDA R${reg + 1}+1`, `STA R${reg}+1`] : []),
         ];
     }
+    if (ast.type === "cast_snumber" && ast.childs.length === 1) {
+        return compileExprToZpRegister(ast.childs[0], reg, needHigh, macTarget);
+    }
     if (ast.type === "literal") {
         const number = ast.out === "bool" ? (ast.txt === "true" ? 1 : 0) : getNumberFromLiteral(ast.txt);
         const lsb = number & 255;
-        const msb = ast.out === "number" ? (number >> 8) & 255 : 0;
+        const msb = ast.out === "number" || ast.out === "snumber" ? (number >> 8) & 255 : 0;
         return [
             `; zp: load literal ${ast.txt} into R${reg}`,
             `LDA #${lsb}`,
