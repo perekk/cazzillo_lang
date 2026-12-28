@@ -33,6 +33,7 @@ include "lib/c64.cazz"
 'rowval 0 !<
 'ptr 0
 'idx 0 !<
+'N-ITER 200 !<     
 
 cls
 poke 53280 0 !<   ; border black
@@ -46,7 +47,7 @@ while i < 1000 [
 
 'plasma_time profile '[
   frame: 0
-  while frame < [10 !<] [
+  while frame < [N-ITER !<] [
 
     ; build the column wave: sine[i1] + sine[i2] for x = 0..39
     i1: [t % 64] !<
@@ -86,5 +87,5 @@ while i < 1000 [
 cls
 poke 53280 0 !<
 poke 53281 0 !<
-prin "PLASMA 10 FRAME " prin plasma_time print " MS"
-prin "PER FRAME       " prin plasma_time / 10 print " MS"
+prin "PLASMA " prin N-ITER prin " FRAME " prin plasma_time print " MS"
+prin "PER FRAME       " prin plasma_time / N-ITER print " MS"

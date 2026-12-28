@@ -10,8 +10,11 @@
 *.sym
 *.asm
 *.o
+*.bin
 foo
 .vscode/launch.json
 .vscode/log_error.code-snippets
 .vscode/settings.json
 .vscode/target_unknown.code-snippets
+examples/x86/24_freebsd_gol
+examples/my_examples/entities_in _progress.cazz
