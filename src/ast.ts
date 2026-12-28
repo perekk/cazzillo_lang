@@ -1220,6 +1220,57 @@ export type ExpansionDcePlan = {
     simFunctionRefs: Array<{ owner: ExpansionDceNode | undefined, spec: VarDefinitionSpec }>,
 };
 
+// .caxx library cache (src/caxx.ts, snapshot assembly in
+// parser.ts): a parsed library prefix -- grouped
+// definitions in the prog AST, the expansion-scope
+// template for the full prefix with its DCE/clone plans,
+// the alias registry and the hygiene/gensym counters --
+// serialized to disk and reloaded instead of re-parsing
+// the library for every program and probe case.
+//
+// The template is prebuilt at snapshot time, but in a
+// compilation without the cache it is built lazily at
+// the first macro expansion whose scope covers the
+// prefix, and building it consumes expansion/gensym/
+// alias counters (nested expansions while the trailing
+// definitions regroup). To keep numbering -- hygiene
+// names, gensym temporaries, alias names, all visible
+// in the asm -- identical with and without the cache,
+// the prebuild's counter consumption is recorded as a
+// delta and applied at exactly the moment the lazy
+// build would have happened: the first template request
+// for the full prefix or a descendant scope. A first
+// request for a divergent or subset scope discards the
+// cached template instead and builds for real, so its
+// numbering is the lazy one by construction.
+export type CaxxDelta = {
+    counters: Record<string, number>,
+    aliasAdditions: Array<{
+        alias: string, originalName: string,
+        ownerContext: Context, contextId: number | undefined,
+    }>,
+    transportedAdditions: Array<{
+        key: string, name: string, macroName: string,
+        paramName: string | undefined, loc: Location,
+    }>,
+    diagnosticsAdditions: CazzilloDiagnostic[],
+    outputAdditions: string[],
+    unionAdditions: Array<[string, string[]]>,
+    multiPostfixDefined: boolean,
+};
+
+// A restored (or freshly built) library prefix waiting
+// for parse() to group the user tokens into it.
+// tokenizeProgram produces it and returns only the user
+// tokens; parse() consumes it immediately after.
+export type CaxxPending = {
+    prog: Token,
+    prefixStatements: Token[],
+    diagnostics: CazzilloDiagnostic[],
+    output: string[],
+    outcome: "hit" | "build",
+};
+
 // Static print descriptors, generated only for composite
 // types a program actually prints (plus the scalar/array/
 // struct descriptors reachable from them). A program that
@@ -1433,6 +1484,17 @@ export type CompilerState = {
     contextIdIndex: number;
     expansionScopeRoot: ExpansionScopeNode;
     parameterDefaultCache: WeakMap<Token, Token>;
+    // .caxx library cache switches and pending state
+    // (see CaxxDelta/CaxxPending above). caxxEnabled is
+    // the master switch (--no-caxx, compileCazzillo
+    // caxx:false, CAZZ_CAXX=0); caxxDisk undefined means
+    // auto (disk when the sources are real files, or
+    // CAZZ_CAXX_DISK forces it either way).
+    caxxEnabled: boolean;
+    caxxDisk: boolean | undefined;
+    caxxPending: CaxxPending | undefined;
+    caxxDelta: { fullNode: ExpansionScopeNode, delta: CaxxDelta } | undefined;
+    caxxOutcome: "hit" | "build" | "fallback" | "off" | undefined;
     // Reads of transported definitions during macro call
     // evaluation, verified at the end of parse() against
     // every assignment in the program (see MacroUnknownGuard).
@@ -1756,6 +1818,11 @@ export const S: CompilerState = {
     // identity for the trie (it used to be re-tokenized and
     // re-grouped on every expansion).
     parameterDefaultCache: new WeakMap<Token, Token>(),
+    caxxEnabled: true,
+    caxxDisk: undefined,
+    caxxPending: undefined,
+    caxxDelta: undefined,
+    caxxOutcome: undefined,
     macroTransportedReads: [],
     showMacroExpansion: [],
     macroTraceSuppressed: new Map<string, number>(),
@@ -2025,6 +2092,11 @@ export function resetCompilerState() {
     S.expansionScopeRoot = { parent: undefined, definition: undefined, template: undefined, clonePlan: undefined, children: new WeakMap() };
     S.parameterDefaultCache = new WeakMap();
     S.expansionDcePlans = new WeakMap();
+    S.caxxEnabled = true;
+    S.caxxDisk = undefined;
+    S.caxxPending = undefined;
+    S.caxxDelta = undefined;
+    S.caxxOutcome = undefined;
     S.macroTransportedReads = [];
     S.macroTraceStack = [];
     S.macroTracePending.clear();

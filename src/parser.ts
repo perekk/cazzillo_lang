@@ -1,12 +1,13 @@
 // Tokenizer, grouping, macro expansion, type checking,
 // optimize() and dead-code elimination: source text in,
-// typed AST out. Imports ./ast.ts, ./vocabulary.ts and
+// typed AST out. Imports ./ast.ts, ./vocabulary.ts,
 // ./sim.ts (macro expansion executes compile-time code
-// through the simulator driver); never imports the
+// through the simulator driver) and ./caxx.ts (the
+// library cache snapshot store); never imports the
 // facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
+    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord, givenTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
@@ -15,7 +16,7 @@ import {
     tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
 import type {
-    AST, CompileProgress, Context, ExpansionClonePlan, ExpansionDceNode, ExpansionDcePlan, ExpansionScopeNode, FunctionSignature,
+    AST, CaxxDelta, CaxxPending, CazzilloDiagnostic, CompileProgress, Context, ExpansionClonePlan, ExpansionDceNode, ExpansionDcePlan, ExpansionScopeNode, FunctionSignature,
     InstructionPosition, Location, MacroExpansionResult, MacroTraceFrame, MacroUnknownGuard, SimEnvironment, Target,
     Token, TokenType,
     ValueType, VarDefinitionDerived, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
@@ -30,6 +31,13 @@ import {
     bornWordMetadata, lookupWordMetadata, readNumberFromHeap, readStringFromHeap, registerSyntaxValue,
     sim, simReadVariable, syntaxValueToken, syntheticWordMetadata,
 } from "./sim.ts";
+import {
+    CAXX_FORMAT, caxxCompilerHash, caxxDebug, caxxDeserialize, caxxDiskEnabled,
+    caxxDiskPath, caxxDiskRead, caxxDiskWrite, caxxEnvDisabled, caxxInProcessGet,
+    caxxInProcessSet, caxxParseHeader, caxxSerialize, caxxStats, caxxStoreKey,
+    sha256Hex,
+} from "./caxx.ts";
+import type { CaxxHeader } from "./caxx.ts";
 
 export function prettyPrintFunctionSignature(token: Token): string {
     let ins: ValueType[] | undefined;
@@ -2808,6 +2816,178 @@ function flattenSyntaxTree(token: Token): AST {
 // Expansion-phase timing for the CLI summary: only the
 // outermost expansion accumulates, nested ones are already
 // inside its elapsed time.
+// The definitions a macro expansion runs against: the
+// definition statements of the sequence in scope, in
+// order. Assignments are runtime statements, not
+// definitions: carrying a set_word into the expansion
+// program made the simulator execute it there, where an
+// alias target (__d1_counter from an earlier macro
+// expansion) has no variable slot. A macro expansion
+// needs the names and types in scope, not the runtime
+// stores between them; a parameter assigned in the body
+// still gets its default declaration below.
+//
+// A gensym local is a runtime temporary of the enclosing
+// expansion, not a scope definition: transporting it
+// makes the expansion program regroup the enclosing
+// function with the either group that compares it, where
+// the reference loses the declaration context (case in a
+// function body). The captured reference keeps resolving
+// in the caller context it was written in. A gensym
+// function definition is a scope definition like any
+// other: a later macro in the sequence (print {nm})
+// expands against it.
+//
+// The .caxx snapshot derives the library prefix's
+// completeCode with this same function, so the cached
+// expansion-scope trie path is the one a user macro
+// expansion would walk.
+function expansionCompleteCode(sequence: AST): Token[] {
+    return sequence.filter(token =>
+        (token.type === "lit_word" || token.type === "struct" || token.type === "derive")
+        && (!token.txt.startsWith("__g")
+            || token.childs[0]?.type === "ref_block"));
+}
+
+// Replace, in place, the completeCode definitions the
+// expansion program cannot execute as written with
+// default declarations carrying only name and type:
+// parameters, definitions whose initializer depends on
+// target assembler, and definitions only captured by
+// name whose initializer calls a user function. Each
+// replacement is marked unknown for the guard, and the
+// default declaration is cached per definition token so
+// completeCode token identity is stable for the
+// expansion-scope trie.
+function substituteExpansionDefaults(
+    completeCode: Token[],
+    capturedNames: Set<string>,
+    unknown: Map<string, { name: string, reason: string }>,
+    vocabulary: Vocabulary,
+) {
+    // A variable definition carried into the expansion
+    // program is executed by the simulator there. That is
+    // fine for a pure initializer, but an initializer that
+    // calls an asm macro or a naked routine has no simulator
+    // body to run: 'i heap_start inside dump_heap made every
+    // later macro expansion in that body (prin, now a core
+    // macro) die with a stack underflow in the expansion
+    // program. Such a definition only needs its name and
+    // type in scope for the expansion, exactly like a
+    // parameter.
+    // A bare word captured by a Word parameter is quoted
+    // data: the macro splices the name, it does not read
+    // the value. But the definition is carried into the
+    // expansion program and, being referenced by the
+    // capture, kept and executed there: prin pts ran the
+    // user function that built pts at expansion time, in
+    // a scope where its locals have no slots, and died.
+    // For exactly those definitions, when the initializer
+    // calls a user function, name and type in scope are
+    // enough, as with the asm-dependent case.
+    const callsUserFunction = (token: Token): boolean => {
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            // A mixed name may call its function
+            // signature here; only an all-macro name
+            // certainly does not.
+            if (def?.type === "function"
+                && def.signatures.some(sig => !isMacroSignature(sig))) return true;
+        }
+        return token.childs.some(callsUserFunction);
+    };
+    const asmDependent = (token: Token): boolean => {
+        if (token.type === "asm") return true;
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function"
+                && (def.naked || def.signatures.some(sig => sig.asmMacro))) return true;
+        }
+        return token.childs.some(asmDependent);
+    };
+    const defaultFor = (token: Token, declareCode: () => string): Token => {
+        let defaultDefinition = S.parameterDefaultCache.get(token);
+        if (defaultDefinition === undefined) {
+            const tokens = tokenizer(declareCode(), token.loc.filename, vocabulary, token.txt.startsWith("__"));
+            tokens.forEach(t => {
+                t.loc = token.loc;
+                if (t.type === "cast_derived") {
+                    t.metadata = { loc: token.loc, origin: "synthetic", expansionId: 0 };
+                }
+            });
+            // Group the default declaration in a child of the
+            // definition's context: a default that names a user
+            // type ('arr array 0 Point) must resolve that type
+            // where the definition was declared, or any macro
+            // in the function body fails with unknown word
+            // 'Point'. The child context keeps the synthetic
+            // definition out of the definition's own context.
+            const definition = groupSequence(token.loc.filename, tokens, vocabulary,
+                token.context ? createNewContext(token.context) : undefined);
+            groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
+            definition.childs[0].context = token.context;
+            defaultDefinition = definition.childs[0];
+            S.parameterDefaultCache.set(token, defaultDefinition);
+        }
+        return defaultDefinition;
+    };
+    for (let i = 0; i < completeCode.length; i++) {
+        const token = completeCode[i];
+        if (token.type !== "lit_word" || isParameter(token)
+            || token.childs[0]?.type === "ref_block"
+            || token.childs[0] === undefined
+            || !(asmDependent(token.childs[0])
+                || (capturedNames.has(token.txt)
+                    && callsUserFunction(token.childs[0])))) continue;
+        unknown.set(definitionKey(token), {
+            name: token.txt,
+            reason: asmDependent(token.childs[0])
+                ? "depends on target assembler and has no compile-time value"
+                : "is only captured by name here, its value is not evaluated at compile time",
+        });
+        const childType = getReturnTypeOfAWord(token.childs[0]);
+        const type = childType !== undefined && childType !== "void"
+            ? childType : token.out;
+        completeCode[i] = defaultFor(token, () => type === "addr"
+            ? `'${token.txt} 0`
+            : typeToDefaultValueCode(token.txt, type!));
+    }
+
+    // Parameters: a parameter whose name is already defined
+    // by an earlier definition in the expansion program
+    // (e.g. a function parameter shadowing a global) gets no
+    // default declaration: emitting one would be a
+    // redefinition error, and the default value is irrelevant
+    // because captured/quoted arguments are not executed in
+    // the expansion program. A set_word is not a definition,
+    // though: it assigns to a variable declared elsewhere, so
+    // it must not suppress the parameter's default
+    // declaration. Counting it did exactly that, and the
+    // assignment carried into the expansion program then
+    // referenced a name that was never declared there (Life:
+    // parameter assigned, then a comparison macro).
+    const definedNames = new Set(
+        completeCode
+            .filter(token => !isParameter(token) && token.type !== "set_word")
+            .map(token => token.txt)
+    );
+    for (let i = completeCode.length - 1; i >= 0; i--) {
+        const token = completeCode[i];
+        if (isParameter(token)) {
+            unknown.set(definitionKey(token), {
+                name: token.txt, reason: "is a function parameter",
+            });
+            if (definedNames.has(token.txt)) {
+                completeCode.splice(i, 1);
+                continue;
+            }
+            definedNames.add(token.txt);
+            completeCode[i] = defaultFor(token, () =>
+                typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0])));
+        }
+    }
+}
+
 function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     if (S.macroExpansionDepth > 0) return doMacroInner(vocabulary, sequence, macroCall);
     const start = performance.now();
@@ -2822,52 +3002,12 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
 function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
-    // filter definitions and struct
-    //const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "struct");
-    // Assignments are runtime statements, not definitions:
-    // carrying a set_word into the expansion program made
-    // the simulator execute it there, where an alias target
-    // (__d1_counter from an earlier macro expansion) has no
-    // variable slot. A macro expansion needs the names and
-    // types in scope, not the runtime stores between them;
-    // a parameter assigned in the body still gets its
-    // default declaration below.
-    const completeCode = sequence.filter(token =>
-        (token.type === "lit_word" || token.type === "struct" || token.type === "derive")
-        // A gensym local is a runtime temporary of the
-        // enclosing expansion, not a scope definition:
-        // transporting it makes the expansion program
-        // regroup the enclosing function with the either
-        // group that compares it, where the reference
-        // loses the declaration context (case in a
-        // function body). The captured reference keeps
-        // resolving in the caller context it was written in.
-        // A gensym function definition is a scope
-        // definition like any other: a later macro in the
-        // sequence (print {nm}) expands against it.
-        && (!token.txt.startsWith("__g")
-            || token.childs[0]?.type === "ref_block"));
+    const completeCode = expansionCompleteCode(sequence);
 
-    // A variable definition carried into the expansion
-    // program is executed by the simulator there. That is
-    // fine for a pure initializer, but an initializer that
-    // calls an asm macro or a naked routine has no simulator
-    // body to run: 'i heap_start inside dump_heap made every
-    // later macro expansion in that body (prin, now a core
-    // macro) die with a stack underflow in the expansion
-    // program. Such a definition only needs its name and
-    // type in scope for the expansion, exactly like a
-    // parameter, so it becomes a default declaration.
-    // A bare word captured by a Word parameter is quoted
-    // data: the macro splices the name, it does not read
-    // the value. But the definition is carried into the
-    // expansion program and, being referenced by the
-    // capture, kept and executed there: prin pts ran the
-    // user function that built pts at expansion time, in
-    // a scope where its locals have no slots, and died.
-    // For exactly those definitions, when the initializer
-    // calls a user function, name and type in scope are
-    // enough, as with the asm-dependent case below.
+    // Names captured by a Word parameter: their
+    // definitions become default declarations in
+    // substituteExpansionDefaults below when the
+    // initializer calls a user function.
     const capturedNames = new Set<string>();
     const macroDef = getWordDefinition(macroCall.context, macroCall.txt);
 
@@ -3057,121 +3197,7 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
             }
         });
     }
-    const callsUserFunction = (token: Token): boolean => {
-        if (token.type === "word") {
-            const def = getWordDefinition(token.context, token.txt);
-            // A mixed name may call its function
-            // signature here; only an all-macro name
-            // certainly does not.
-            if (def?.type === "function"
-                && def.signatures.some(sig => !isMacroSignature(sig))) return true;
-        }
-        return token.childs.some(callsUserFunction);
-    };
-    const asmDependent = (token: Token): boolean => {
-        if (token.type === "asm") return true;
-        if (token.type === "word") {
-            const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function"
-                && (def.naked || def.signatures.some(sig => sig.asmMacro))) return true;
-        }
-        return token.childs.some(asmDependent);
-    };
-    for (let i = 0; i < completeCode.length; i++) {
-        const token = completeCode[i];
-        if (token.type !== "lit_word" || isParameter(token)
-            || token.childs[0]?.type === "ref_block"
-            || token.childs[0] === undefined
-            || !(asmDependent(token.childs[0])
-                || (capturedNames.has(token.txt)
-                    && callsUserFunction(token.childs[0])))) continue;
-        unknown.set(definitionKey(token), {
-            name: token.txt,
-            reason: asmDependent(token.childs[0])
-                ? "depends on target assembler and has no compile-time value"
-                : "is only captured by name here, its value is not evaluated at compile time",
-        });
-        let defaultDefinition = S.parameterDefaultCache.get(token);
-        if (defaultDefinition === undefined) {
-            const childType = getReturnTypeOfAWord(token.childs[0]);
-            const type = childType !== undefined && childType !== "void"
-                ? childType : token.out;
-            const declareCode = type === "addr"
-                ? `'${token.txt} 0`
-                : typeToDefaultValueCode(token.txt, type!);
-            const tokens = tokenizer(declareCode, token.loc.filename, vocabulary, token.txt.startsWith("__"));
-            tokens.forEach(t => {
-                t.loc = token.loc;
-                if (t.type === "cast_derived") {
-                    t.metadata = { loc: token.loc, origin: "synthetic", expansionId: 0 };
-                }
-            });
-            const definition = groupSequence(token.loc.filename, tokens, vocabulary,
-                token.context ? createNewContext(token.context) : undefined);
-            groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
-            definition.childs[0].context = token.context;
-            defaultDefinition = definition.childs[0];
-            S.parameterDefaultCache.set(token, defaultDefinition);
-        }
-        completeCode[i] = defaultDefinition;
-    }
-
-    // parameters substitutions
-    // A parameter whose name is already defined by an earlier
-    // definition in the expansion program (e.g. a function
-    // parameter shadowing a global) gets no default declaration:
-    // emitting one would be a redefinition error, and the
-    // default value is irrelevant because captured/quoted
-    // arguments are not executed in the expansion program.
-    // A set_word is not a definition, though: it assigns to a
-    // variable declared elsewhere, so it must not suppress the
-    // parameter's default declaration. Counting it did exactly
-    // that, and the assignment carried into the expansion
-    // program then referenced a name that was never declared
-    // there (Life: parameter assigned, then a comparison macro).
-    const definedNames = new Set(
-        completeCode
-            .filter(token => !isParameter(token) && token.type !== "set_word")
-            .map(token => token.txt)
-    );
-    for (let i = completeCode.length - 1; i >= 0; i--) {
-        const token = completeCode[i];
-        if (isParameter(token)) {
-            unknown.set(definitionKey(token), {
-                name: token.txt, reason: "is a function parameter",
-            });
-            if (definedNames.has(token.txt)) {
-                completeCode.splice(i, 1);
-                continue;
-            }
-            definedNames.add(token.txt);
-            let defaultDefinition = S.parameterDefaultCache.get(token);
-            if (defaultDefinition === undefined) {
-                const declareCode = typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0]));
-                const tokens = tokenizer(declareCode, token.loc.filename, vocabulary, token.txt.startsWith("__"));
-                tokens.forEach(t => {
-                    t.loc = token.loc;
-                    if (t.type === "cast_derived") {
-                        t.metadata = { loc: token.loc, origin: "synthetic", expansionId: 0 };
-                    }
-                });
-                // Group the default declaration in a child of the
-                // parameter's context: a default that names a user
-                // type ('arr array 0 Point) must resolve that type
-                // where the parameter was declared, or any macro
-                // in the function body fails with unknown word
-                // 'Point'. The child context keeps the synthetic
-                // definition out of the parameter's own context.
-                let definition = groupSequence(token.loc.filename, tokens, vocabulary,
-                    token.context ? createNewContext(token.context) : undefined);
-                groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
-                definition.childs[0].context = token.context;
-                defaultDefinition = definition.childs[0];
-                S.parameterDefaultCache.set(token, defaultDefinition);
-            }
-            completeCode[i] = defaultDefinition;
-        }
-    }
+    substituteExpansionDefaults(completeCode, capturedNames, unknown, vocabulary);
 
     // --show-macro-expansion frame (see traceStep above).
     const traceParent = S.macroTraceStack.at(-1);
