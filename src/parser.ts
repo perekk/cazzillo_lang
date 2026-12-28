@@ -3373,6 +3373,36 @@ function buildExpansionScopeTemplate(
     }
 
     const touchedContainers = new Set<Token>([astProgram]);
+    // Seed derived types from the definitions'
+    // own contexts: a narrow expansion scope (the
+    // overload set of one macro name) transports
+    // definitions naming a library type without
+    // transporting the derive/struct declaration itself,
+    // and a template built from scratch -- the .caxx
+    // chain restore leaves the scope trie empty -- would
+    // regroup them with the type unknown. Types whose
+    // declaration is in completeCode register by
+    // appending it, as before.
+    {
+        const inScope = new Set(completeCode);
+        const declaredHere = new Set(completeCode
+            .filter(token => token.type === "derive")
+            .map(token => token.childs[0]?.txt));
+        const rootVars = astProgram.context!.varsDefinition;
+        for (const definition of completeCode) {
+            for (let ctx = definition.context; ctx !== undefined;
+                ctx = ctx.parent) {
+                for (const [name, spec] of Object.entries(ctx.varsDefinition)) {
+                    if (spec.type === "derived"
+                        && !declaredHere.has(name)
+                        && !inScope.has(spec.token)
+                        && rootVars[name] === undefined) {
+                        rootVars[name] = spec;
+                    }
+                }
+            }
+        }
+    }
     let aliasRegistrySize = -1;
     for (let i = ancestorDepth; i < completeCode.length; i++) {
         const definition = completeCode[i];
@@ -3400,21 +3430,20 @@ function buildExpansionScopeTemplate(
         // definition enters as cloned, flattened tokens, not
         // serialized text, keeping its true source location.
         const flattened = flattenTokens([cloneTokenTree(definition)]);
-        if (definition.type === "derive" && definition.childs.length === 0) {
-            // A derive declaration registers early, in the
-            // flat scan, before its token groups: a macro
-            // expansion whose scope is built from the
-            // registry (a naked sim body grouping before
-            // the scan reaches the declaration, as when
-            // lib/sharp.cazz precedes lib/sharp-real.cazz
-            // and its derive Real) transports the bare
-            // derive token, whose name and base operands
-            // are not definitions and do not travel with
-            // it. Rebuild the operands from the registry
-            // entry this very token registered, so the
-            // declaration regroups whole in the expansion
-            // program instead of failing as a derive with
-            // no name and no base.
+        if (definition.type === "derive") {
+            // A derive declaration is a type registration,
+            // not executable code: seed the registry entry
+            // this token registered into the template root
+            // and append no statement. Regrouping the
+            // declaration here is fragile in both its
+            // forms -- bare, when a macro expansion scope
+            // transports it before its operands group
+            // (lib/sharp.cazz before lib/sharp-real.cazz),
+            // and grouped, when the library arrives
+            // already grouped from a .caxx chain snapshot
+            // and flattening empties its operand childs.
+            // The seeded spec is what later definitions
+            // naming the type resolve through.
             const entry = Object.entries(
                 definition.context?.varsDefinition ?? {})
                 .find((entry): entry is [string, VarDefinitionDerived] =>
@@ -3422,15 +3451,8 @@ function buildExpansionScopeTemplate(
                     && entry[1].token === definition);
             if (entry !== undefined) {
                 const [name, def] = entry;
-                const baseName = Object.keys(DERIVED_BASES)
-                    .find(key => DERIVED_BASES[key] === def.base);
-                const operands = tokenizer(`${name} ${baseName}`,
-                    definition.loc.filename, vocabulary, true);
-                operands.forEach(operand => {
-                    operand.loc = definition.loc;
-                    addInstrData(operand, vocabulary);
-                });
-                flattened.push(...operands);
+                astProgram.context!.varsDefinition[name] = def;
+                flattened.length = 0;
             }
         }
         flattened.forEach(child => assignExpansionContexts(child, container.context!));
