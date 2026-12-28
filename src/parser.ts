@@ -750,7 +750,7 @@ function expandUnionSource(source: string, filename: string, vocabulary: Vocabul
     return text;
 }
 
-function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false): AST {
+function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false, includedFiles: Set<string> = new Set()): AST {
     source = expandUnionSource(source, filename, vocabulary);
 
     let index = 0;
@@ -887,13 +887,32 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
                 //currentToken = pushToken(source.substring(stringStart, index + 1));
                 currentToken = pushToken(collectString);
                 if (previousToken?.type === "include" && currentToken.type === "literal" && currentToken.internalValueType === "string") {
-                    //do include
+                    // Include is idempotent within one
+                    // program: including the same file
+                    // again -- directly, through another
+                    // file, or down both sides of a
+                    // diamond -- is a no-op, so libraries
+                    // can include what they need without
+                    // the program having to know who
+                    // already brought it in (sharp and
+                    // sharp-real both include std). The
+                    // file is marked before it is read and
+                    // tokenized, so a cycle back to a file
+                    // still being included is a no-op too
+                    // instead of recursing forever. Paths
+                    // compare after absoluteFileName
+                    // normalization, so "lib/std.cazz",
+                    // "./lib/std.cazz" and
+                    // "lib/../lib/std.cazz" are one file.
                     const filename = absoluteFileName(currentToken.txt);
-                    const source = readFile(filename);
-                    const included = tokenizer(source, filename, vocabulary);
                     ret.pop(); // pop the string
                     ret.pop(); // ... and "include"
-                    ret = ret.concat(included);
+                    if (!includedFiles.has(filename)) {
+                        includedFiles.add(filename);
+                        const source = readFile(filename);
+                        const included = tokenizer(source, filename, vocabulary, false, includedFiles);
+                        ret = ret.concat(included);
+                    }
                 }
             } else {
                 if (tokenStart === -1) {
@@ -931,9 +950,18 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
 // Tokenizing the include separately keeps the entry file
 // locations untouched.
 export function tokenizeProgram(source: string, filename: string, vocabulary: Vocabulary, target: string): AST {
-    const program = tokenizer(source, filename, vocabulary);
+    // One included-files set for the whole program,
+    // entry file included (a program including itself
+    // is a no-op), shared with the implicit runtime
+    // include below: a program that already included
+    // lib/runtime.cazz explicitly does not get it a
+    // second time from here. The set is local to this
+    // call, so the next compilation in the same
+    // process includes everything afresh.
+    const includedFiles = new Set([absoluteFileName(filename)]);
+    const program = tokenizer(source, filename, vocabulary, false, includedFiles);
     if (target !== "c64" && target !== "vcs" && target !== "vic20") return program;
-    const runtime = tokenizer('include "lib/runtime.cazz"', filename, vocabulary);
+    const runtime = tokenizer('include "lib/runtime.cazz"', filename, vocabulary, false, includedFiles);
     return runtime.concat(program);
 }
 
