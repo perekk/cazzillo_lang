@@ -1297,8 +1297,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 186439,
-      "asmSha256": "c59d0cfed7f6c50eb87368406c322de9ad3391f616f65fdb5a2d934f34983f58"
+      "asmLength": 186348,
+      "asmSha256": "a3dda0ad405d3b5495adcf29e6ea018893ed3f2dc4590a314a06ea96f902beb2"
     },
     {
       "id": "example:c64/186_C64_signed_2long.cazz:c64-classic",
@@ -1361,8 +1361,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 285922,
-      "asmSha256": "cd26f579fb1e5d6679f46b7ac77ad90f8e8f3f0e647462cfa8ed53328a164622"
+      "asmLength": 278873,
+      "asmSha256": "6ebab21b941154b816cbe9adfec9df1d76f28aaecba3a5b2985db2bae8d5b09c"
     },
     {
       "id": "example:c64/207_C64_graphics.cazz:c64-classic",
