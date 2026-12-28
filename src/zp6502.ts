@@ -741,10 +741,11 @@ export function zpArrayVariable(ast: Token): { address: number, elementSize: num
     const internalType = varDef.internalType;
     if (!isArrayLikeType(internalType)) return undefined;
     const elementType = internalType[1];
-    if (elementType !== "number" && elementType !== "byte" && elementType !== "long") return undefined;
+    if (elementType !== "number" && elementType !== "byte" && elementType !== "long"
+        && elementType !== "snumber") return undefined;
     const redirect = zpInlineRedirectFor(ast);
     const address = redirect?.kind === "var" ? redirect.def.address : varDef.address;
-    return { address, elementSize: elementType === "long" ? 4 : elementType === "number" ? 2 : 1, defToken: varDef.token };
+    return { address, elementSize: elementType === "long" ? 4 : elementType === "byte" ? 1 : 2, defToken: varDef.token };
 }
 
 // An array variable whose elements are struct record
@@ -2024,7 +2025,8 @@ export function analyzeZpStaticArrays(ast: Token) {
     };
     const isArrayDef = (def: VarDefinitionValue | undefined): def is VarDefinitionValue =>
         def !== undefined && isArrayLikeType(def.internalType)
-        && (def.internalType[1] === "byte" || def.internalType[1] === "number");
+        && (def.internalType[1] === "byte" || def.internalType[1] === "number"
+            || def.internalType[1] === "snumber");
     const scan = (token: Token) => {
         if (token.type === "word_block" || token.simBody) return;
         if ((token.type === "set_word" || token.type === "lit_word")
@@ -2033,7 +2035,7 @@ export function analyzeZpStaticArrays(ast: Token) {
             if (isArrayDef(def)) {
                 const candidate = candidateFor(def, token.txt);
                 candidate.assignments.push(token);
-                const elementSize = def.internalType[1] === "number" ? 2 : 1;
+                const elementSize = def.internalType[1] === "byte" ? 1 : 2;
                 const child = zpUnwrapExpr(token.childs[0]);
                 let length: number | undefined;
                 let initBytes: number[] | undefined;
@@ -2107,7 +2109,7 @@ export function analyzeZpStaticArrays(ast: Token) {
     for (const candidate of candidates.values()) {
         if (!candidate.ok || candidate.length === undefined
             || candidate.assignments.length === 0) continue;
-        const elementSize = candidate.def.internalType[1] === "number" ? 2 : 1;
+        const elementSize = candidate.def.internalType[1] === "byte" ? 1 : 2;
         const bytes = candidate.length * elementSize;
         const rom = candidate.romLabel !== undefined;
         if (!rom && total + bytes > ZP_STATIC_MAX_TOTAL) continue;
@@ -4153,7 +4155,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
         || t === "long";
     const eligible = (t: ValueType, context: Context | undefined) =>
         (scalar(t) || zpIsPairType(t) || zpIsStructType(t))
-        && (t === "snumber" || !typeContainsNewInteger(context, t));
+        && !zpTypeContainsUnsupportedNewInteger(context, t);
     for (const signature of allSignatures) {
         if (S.zpUnsafeSignatures.has(signature)) continue;
         if (!(eligible(signature.out, signature.token.context)
@@ -4954,7 +4956,7 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
     const scalar = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "bool";
     const eligible = (t: ValueType) => (scalar(t) || t === "long"
         || zpIsPairType(t) || zpIsStructType(t))
-        && (t === "snumber" || !typeContainsNewInteger(ast.context, t));
+        && !zpTypeContainsUnsupportedNewInteger(ast.context, t);
     if (!(eligible(signature.out) || signature.out === "void")) return undefined;
     if (!signature.ins.every(eligible)) return undefined;
     if (ast.childs.length !== signature.ins.length) return undefined;
@@ -5037,7 +5039,7 @@ export function zpPairExprRegistersNeeded(ast: Token): number | undefined {
         return zpPairExprRegistersNeeded(ast.childs[0]);
     }
     if (!zpIsPairType(ast.out)) return undefined;
-    if (typeContainsNewInteger(ast.context, ast.out)) return undefined;
+    if (zpTypeContainsUnsupportedNewInteger(ast.context, ast.out)) return undefined;
     if (zpPairVariable(ast) !== undefined) return 2;
     if (ast.type === "literal" && ast.out === "string") return 2;
     if (ast.type === "arrow") {
@@ -5112,7 +5114,8 @@ export function zpRecordFieldRegistersNeeded(type: ValueType, expr: Token): numb
     if (zpIsPairType(type)) return zpPairExprRegistersNeeded(expr);
     if (zpIsStructType(type)) return zpStructExprRegistersNeeded(expr);
     if (type === "long") return zpLongRegistersNeeded(expr);
-    if (type === "number" || type === "byte" || type === "bool") {
+    if (type === "number" || type === "byte" || type === "bool"
+        || type === "snumber") {
         return zpExprRegistersNeeded(expr);
     }
     return undefined;
@@ -5145,7 +5148,7 @@ export function zpStructExprRegistersNeeded(ast: Token): number | undefined {
         return zpStructExprRegistersNeeded(ast.childs[0]);
     }
     if (!zpIsStructType(ast.out)) return undefined;
-    if (typeContainsNewInteger(ast.context, ast.out)) return undefined;
+    if (zpTypeContainsUnsupportedNewInteger(ast.context, ast.out)) return undefined;
     if (zpStructVariable(ast) !== undefined) return 1;
     if (ast.type === "arrow") {
         const field = zpStructField(ast);
@@ -10023,22 +10026,28 @@ export function compilePrintZpRegister(ast: Token): Assembly | undefined {
             return undefined;
         }
         const descriptor = printDescriptorFor(ast.context!, valueType!, "c64");
+        // A composite mentioning SNumber (the only stage-1
+        // type this path admits) goes through the
+        // PRINT_VALUE2 twin, whose descriptor kinds know
+        // the signed form, exactly as the classic site.
+        const pv = typeContainsNewInteger(ast.context, valueType)
+            ? "PV2" : "PV";
         return [
             `; zp-registers: ${ast.txt} mode ${mode} of ${humanReadableType(valueType!)} via descriptor ${descriptor}, register entry`,
             ...(isStruct
                 ? compileStructExprToZpRegister(ast.childs[0], 0)
                 : compilePairExprToZpRegisters(ast.childs[0], 0)),
-            "LDA R0", "STA PV_VAL",
-            "LDA R0+1", "STA PV_VAL+1",
+            "LDA R0", `STA ${pv}_VAL`,
+            "LDA R0+1", `STA ${pv}_VAL+1`,
             ...(isStruct ? [] : [
-                "LDA R1", "STA PV_LEN",
-                "LDA R1+1", "STA PV_LEN+1",
+                "LDA R1", `STA ${pv}_LEN`,
+                "LDA R1+1", `STA ${pv}_LEN+1`,
             ]),
-            "LDA #0", "STA PV_INDENT",
-            `LDA #${mode}`, "STA PV_MODE",
-            `LDA #<${descriptor}`, "STA PV_DESC",
-            `LDA #>${descriptor}`, "STA PV_DESC+1",
-            isStruct ? "JSR PV_STRUCT_REG" : "JSR PV_ARRAY_REG",
+            "LDA #0", `STA ${pv}_INDENT`,
+            `LDA #${mode}`, `STA ${pv}_MODE`,
+            `LDA #<${descriptor}`, `STA ${pv}_DESC`,
+            `LDA #>${descriptor}`, `STA ${pv}_DESC+1`,
+            isStruct ? `JSR ${pv}_STRUCT_REG` : `JSR ${pv}_ARRAY_REG`,
             ...newLineAsm,
         ];
     }
@@ -13140,7 +13149,7 @@ export function zpSetArrowZpNeeded(ast: Token): {
         valueNeeded = zpLongRegistersNeeded(value);
         valueWidth = 2;
     } else if (field.type === "number" || field.type === "byte"
-        || field.type === "bool") {
+        || field.type === "bool" || field.type === "snumber") {
         valueNeeded = zpExprRegistersNeeded(value);
     } else return undefined;
     if (valueNeeded === undefined) return undefined;
@@ -13168,7 +13177,7 @@ export function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
             : field.type === "long"
                 ? compileLongExpr(ast.childs[2], 0)
                 : compileExprToZpRegister(ast.childs[2], 0,
-                    field.type === "number");
+                    field.type === "number" || field.type === "snumber");
     const size = field.type === "byte" || field.type === "bool" ? 1
         : valueWidth === 2 ? 4 : 2;
     const baseAsm = baseVariable !== undefined
@@ -18054,6 +18063,7 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
     const body = ast.childs[3];
     if (iterable.type !== "word" || info.iterableType === "string") return undefined;
     if (info.elementType !== "byte" && info.elementType !== "number"
+        && info.elementType !== "snumber"
         && !zpIsStructType(info.elementType)) return undefined;
     if (S.zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) return undefined;
     let forbidden = false;
