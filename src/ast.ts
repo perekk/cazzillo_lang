@@ -6,17 +6,25 @@
 // nothing from the rest of the compiler; everything else
 // imports it. See docs/refactor-plan.md, stages 2, 4, 5 and 6.
 
-// Compiler log level. "verbose" is the historical behaviour: AST
-// dumps, macro-expansion tracing, address-assignment chatter and
-// simulator step tracing all go to console.log. "normal" keeps
-// user-facing lines (target banner, Done, simulator program
-// output) and drops the tracing. "quiet" drops everything except
-// diagnostics and explicitly requested reports (--alloc-report).
-// The tracing sites check the level BEFORE formatting anything
-// (tokenToString, stack dumps), so quiet/normal compilations do
-// not pay for output nobody reads. The CLI defaults to verbose
-// (unchanged); --quiet/--verbose select explicitly. Hosts using
-// compileCazzillo() default to normal; the studio asks for quiet.
+// The one version string of the compiler: the CLI banner
+// prints it, hosts may read it from here. Bump it here only.
+export const CAZZILLO_VERSION = "1.2.3";
+
+// Compiler log level. "normal" is the default everywhere: the
+// CLI prints a four-line summary (version, macro expansions
+// and their time, parsing time, compiling time) plus the
+// program's own output, and nothing else. "verbose" is the
+// historical debug behaviour: AST dumps, macro-expansion
+// tracing, address-assignment chatter and simulator step
+// tracing all go to console.log (--verbose). "quiet" drops
+// every compiler line except diagnostics and explicitly
+// requested reports (--alloc-report, --show-macro-expansion);
+// simulator program output is the program's, not the
+// compiler's, and stays. The tracing sites check the level
+// BEFORE formatting anything (tokenToString, stack dumps), so
+// normal/quiet compilations do not pay for output nobody
+// reads -- the verbose default used to cost ~30% and tens of
+// megabytes of dump on a three-line program.
 export type CompilerLogLevel = "quiet" | "normal" | "verbose";
 
 export type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin" | "emit" | "not" |
@@ -1339,6 +1347,13 @@ export type CompilerState = {
     gensymIndex: number;
     macroExpansionIndex: number;
     macroGroupIndex: number;
+    // Wall time spent inside macro expansion (doMacro and
+    // asm-macro expansion), accumulated at the outermost
+    // expansion only so nested expansions are not counted
+    // twice. The CLI summary reports it as the expansion
+    // phase; parsing is tokenize+group minus this.
+    macroExpansionMs: number;
+    macroExpansionDepth: number;
     // Gate for multi-parameter postfix segmentation
     // lookahead: set when a postfix definition with more
     // than one parameter is registered in this
@@ -1614,7 +1629,7 @@ export const S: CompilerState = {
     // body counts once per emitted copy.
     zpFallbackReportEnabled: false,
     zpFallbackEntries: new Map<string, ZpFallbackEntry>(),
-    compilerLogLevel: "verbose",
+    compilerLogLevel: "normal",
     romArrayTables: new Map<Token, RomArrayTable>(),
     romArrayLabelIndex: 0,
     // --- foreach ---
@@ -1653,6 +1668,8 @@ export const S: CompilerState = {
     // metadata so provenance can tell expansions apart.
     macroExpansionIndex: 0,
     macroGroupIndex: 0,
+    macroExpansionMs: 0,
+    macroExpansionDepth: 0,
     multiPostfixDefined: false,
     deferMacroExpansion: 0,
     syntaxCaptureDepth: 0,
@@ -1918,11 +1935,13 @@ export function resetCompilerState() {
     S.allocReportEnabled = false;
     S.zpFallbackReportEnabled = false;
     S.zpFallbackEntries = new Map();
-    S.compilerLogLevel = "verbose";
+    S.compilerLogLevel = "normal";
     S.foreachSiteIndex = 0;
     S.gensymIndex = 0;
     S.macroExpansionIndex = 0;
     S.macroGroupIndex = 0;
+    S.macroExpansionMs = 0;
+    S.macroExpansionDepth = 0;
     S.multiPostfixDefined = false;
     S.deferMacroExpansion = 0;
     S.syntaxCaptureDepth = 0;

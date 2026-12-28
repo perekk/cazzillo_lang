@@ -12,7 +12,7 @@
 // the facade or each other. See docs/refactor-plan.md.
 
 import {
-    S, CazzilloCompileError, containsSyntaxType, dumpAst, exit,
+    S, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, dumpAst, exit,
     getWordDefinition, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isMacroSignature, isX86Target,
     numberWidthForTarget,
     logError, MacroCompileError, nakedDefinitionOf, parseMacroTraceFilter, resetCompilerState,
@@ -55,7 +55,7 @@ import { sharpRomRevision } from "./src/sharprom.ts";
 import { setCompileNode as setBackendCompileNode } from "./src/backend6502.ts";
 import { setTypeCheck as setVocabularyTypeCheck } from "./src/vocabulary.ts";
 
-export { CazzilloCompileError };
+export { CAZZILLO_VERSION, CazzilloCompileError };
 export type { CazzilloDiagnostic, CompilerLogLevel, CompileProgress } from "./src/ast.ts";
 
 // Register the classic dispatch for zp fallback/inlined
@@ -601,8 +601,8 @@ function usage() {
     console.log("        [--show-macro-expansion=NAME:full] as above, plus the grouped body and the internal __ temporaries");
     console.log("        [--show-macro-expansion='NAME[T1,T2]'] only the overload of NAME with those parameter types (short captured type, e.g. '<[Long,Long]', or long form 'array Word Long'); suppressed expansions counted in a closing summary");
     console.log("        [--show-macro-expansion='@file:row:col'] only the macro call at that site (NAME@file:row:col also accepted, file may be a path suffix); signature, position and :full combine");
-    console.log("        [--quiet] suppress verbose compiler/simulator logging (AST dumps, [PROG] and step tracing); --show-macro-expansion output is not suppressed");
-    console.log("        [--verbose] full compiler tracing (the default)");
+    console.log("        [--quiet] no compiler output except errors and explicitly requested reports (--alloc-report, --show-macro-expansion); simulator program output stays");
+    console.log("        [--verbose] full compiler tracing for debugging (AST dumps, [PROG], macro expansion and simulator step tracing); the default prints only a four-line summary");
 }
 
 async function executeShellCommand(cmd: string, args: string[] = [], inheritStdout: boolean = false) {
@@ -611,7 +611,7 @@ async function executeShellCommand(cmd: string, args: string[] = [], inheritStdo
         stdout: inheritStdout ? "inherit" : "piped",
         stderr: "piped"
     });
-    if (S.compilerLogLevel !== "quiet") console.log(cmd + " " + args.join(" "));
+    if (verboseLogging()) console.log(cmd + " " + args.join(" "));
     const ret = await command.output();
     if (!ret.success) {
         // dasm writes its errors to stdout, not stderr: report
@@ -634,6 +634,24 @@ async function executeShellCommand(cmd: string, args: string[] = [], inheritStdo
 // the entry file are judged: lib/core.cazz defines print and
 // zero-array overloads that stay harmless while unused (DCE),
 // and banner's string argument is consumed at compile time.
+
+// The default (normal) CLI output: four lines, nothing
+// else. Parsing is tokenization+grouping with macro
+// expansion taken out (expansion runs inside grouping, so
+// its time is accumulated separately in doMacro); compiling
+// is everything after parse up to the written .asm --
+// typecheck leftovers, optimisation, DCE, allocation,
+// code generation. External assemblers/linkers and the
+// emulator run are not counted. Seconds print with up to
+// two decimals, trailing zeros dropped (2.1, not 2.10).
+function printCompileSummary(parsingMs: number, compilingMs: number) {
+    const seconds = (ms: number) => String(Number((ms / 1000).toFixed(2)));
+    console.log(`cazzillo v. ${CAZZILLO_VERSION}`);
+    console.log(`${S.macroExpansionIndex} macro expanded in ${seconds(S.macroExpansionMs)} sec`);
+    console.log(`parsing ${seconds(Math.max(0, parsingMs - S.macroExpansionMs))} sec`);
+    console.log(`compiling ${seconds(compilingMs)} sec`);
+}
+
 async function main() {
 
     if (Deno.args.length < 2) {
@@ -774,12 +792,17 @@ async function main() {
     const basename = argFilename.substring(0, argFilename.lastIndexOf('.')) || argFilename;
     const filename = absoluteFileName(basename + ".cazz");
 
-    if (S.compilerLogLevel !== "quiet") console.log("Cazzillo Lang: ", target);
+    if (verboseLogging()) console.log("Cazzillo Lang: ", target);
 
+    S.macroExpansionMs = 0;
+    S.macroExpansionDepth = 0;
+    const parseStart = performance.now();
     S.vocabulary = createVocabulary();
     const source = readFile(filename);
     const program = tokenizeProgram(source, filename, S.vocabulary, Deno.args[0]);
     const astProgram = parse(S.vocabulary, program, filename);
+    const parsingMs = performance.now() - parseStart;
+    const compileStart = performance.now();
     if (target === "vcs") checkVcsSubset(astProgram, filename);
     optimizeSecondPass(astProgram);
     checkForUnusedCode(astProgram);
@@ -804,6 +827,12 @@ async function main() {
     if (verboseLogging()) console.log(tokenToString(astProgram));
 
     if (action === "sim" || action === "simdebug") {
+        // The simulator's stdout is the program's output:
+        // the summary would pollute it, so it prints only
+        // in verbose (debug) mode, before the run.
+        if (verboseLogging()) {
+            printCompileSummary(parsingMs, performance.now() - compileStart);
+        }
         try {
             sim(S.vocabulary, astProgram, false, undefined, false, action === "simdebug");
         } catch (e) {
@@ -830,6 +859,9 @@ async function main() {
     }
 
     await Deno.writeTextFile(basename + ".asm", asm.join("\n"));
+    if (S.compilerLogLevel !== "quiet") {
+        printCompileSummary(parsingMs, performance.now() - compileStart);
+    }
 
     if (is6502Target(target)) {
         const args = target === "vcs"
@@ -847,7 +879,7 @@ async function main() {
                     target === "vcs" ? [basename + ".bin"] : ["-silent", basename + ".prg"]);
             }
         }
-        if (S.compilerLogLevel !== "quiet") console.log("Done");
+        if (verboseLogging()) console.log("Done");
     } else if (isX86Target(target)) {
         // GNU as (Intel syntax, in the generated source)
         // plus GNU ld: a pure static executable, no libc.
@@ -869,7 +901,7 @@ async function main() {
             const runPath = basename.startsWith("/") ? basename : "./" + basename;
             await executeShellCommand(runPath, [], true);
         }
-        if (S.compilerLogLevel !== "quiet") console.log("Done");
+        if (verboseLogging()) console.log("Done");
     } else if (isAmigaTarget(target)) {
         // vasm Motorola syntax to a raw image at $20000,
         // wrapped with the trackdisk bootblock loader
@@ -901,7 +933,7 @@ async function main() {
                 (sum, hunk) => sum + hunk.relocations.reduce(
                     (inner, group) => inner + group.offsets.length, 0),
                 0);
-            if (S.compilerLogLevel !== "quiet") {
+            if (verboseLogging()) {
                 console.log(
                     `HUNK: ${basename} (${executable.length} bytes, ` +
                     hunks.map(hunk => `${hunk.type} ${hunk.size}`).join(", ") +
@@ -922,7 +954,7 @@ async function main() {
                         { path: "S/startup-sequence", data: startup },
                     ]));
                 adfSuffix = "-dos.adf";
-                if (S.compilerLogLevel !== "quiet") {
+                if (verboseLogging()) {
                     console.log(`DOS ADF: ${basename}-dos.adf (C/${commandName} + startup-sequence)`);
                 }
             }
@@ -931,7 +963,7 @@ async function main() {
                 ["-Fbin", "-m68000", "-o", basename + ".bin", basename + ".asm"]);
             const image = await Deno.readFile(basename + ".bin");
             await Deno.writeFile(basename + ".adf", wrapAmigaAdf(image));
-            if (S.compilerLogLevel !== "quiet") {
+            if (verboseLogging()) {
                 console.log(`ADF: ${basename}.adf (${image.length} byte image)`);
             }
         }
@@ -942,9 +974,11 @@ async function main() {
                 ? basename + adfSuffix
                 : Deno.cwd() + "/" + basename + adfSuffix;
             if (fsUae === undefined || fsUae === "") {
+                if (S.compilerLogLevel !== "quiet") {
                 console.log(`FS_UAE is not set; boot ${adfPath} with:`);
                 console.log("  . ~/workspace/cazzillo-amiga-env/setup.sh");
                 console.log(`  fs-uae --amiga_model=A500 --chip_memory=512 --slow_memory=0 --floppy_drive_0=${adfPath}`);
+                }
             } else {
                 const configPath = basename + ".fs-uae";
                 await Deno.writeTextFile(configPath, [
@@ -963,7 +997,7 @@ async function main() {
                 await executeShellCommand(fsUae, [configPath], true);
             }
         }
-        if (S.compilerLogLevel !== "quiet") console.log("Done");
+        if (verboseLogging()) console.log("Done");
     } else if (target === "sharp") {
         // Assemble with the internal LH5801 assembler to a
         // flat binary at the origin; refuse clearly past
@@ -983,15 +1017,15 @@ async function main() {
             exit();
         }
         await Deno.writeFile(basename + ".bin", assembled.bytes);
-        if (S.compilerLogLevel !== "quiet") {
+        if (verboseLogging()) {
             console.log(
                 `Sharp: ${basename}.bin (${assembled.bytes.length} bytes at $${origin.toString(16).toUpperCase()}, ${budget - assembled.bytes.length} of ${budget} free)`);
         }
-        if (action === "run") {
+        if (action === "run" && S.compilerLogLevel !== "quiet") {
             console.log(
                 `Run it in the PC-1500 emulator (inject ${basename}.bin at $${origin.toString(16).toUpperCase()}) or CALL &${origin.toString(16).toUpperCase()} from BASIC on the real machine`);
         }
-        if (S.compilerLogLevel !== "quiet") console.log("Done");
+        if (verboseLogging()) console.log("Done");
     }
 }
 

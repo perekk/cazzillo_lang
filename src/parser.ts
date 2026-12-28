@@ -2697,7 +2697,22 @@ function flattenSyntaxTree(token: Token): AST {
     return [self, ...childs.flatMap(child => flattenSyntaxTree(child))];
 }
 
+// Expansion-phase timing for the CLI summary: only the
+// outermost expansion accumulates, nested ones are already
+// inside its elapsed time.
 function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
+    if (S.macroExpansionDepth > 0) return doMacroInner(vocabulary, sequence, macroCall);
+    const start = performance.now();
+    S.macroExpansionDepth++;
+    try {
+        return doMacroInner(vocabulary, sequence, macroCall);
+    } finally {
+        S.macroExpansionDepth--;
+        S.macroExpansionMs += performance.now() - start;
+    }
+}
+
+function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
     // filter definitions and struct
     //const completeCode = sequence.filter(token => token.type === "lit_word" || token.type === "struct");
@@ -4453,6 +4468,20 @@ function asmMacroBody(wordBlock: Token): { asmToken: Token, codeLines: string[],
 // for an ordinary macro expansion, so hygiene names in
 // later expansions keep their numbering.
 function expandAsmMacro(vocabulary: Vocabulary, macroCall: Token, signature: FunctionSignature): Token {
+    if (S.macroExpansionDepth === 0) {
+        const start = performance.now();
+        S.macroExpansionDepth++;
+        try {
+            return expandAsmMacroInner(vocabulary, macroCall, signature);
+        } finally {
+            S.macroExpansionDepth--;
+            S.macroExpansionMs += performance.now() - start;
+        }
+    }
+    return expandAsmMacroInner(vocabulary, macroCall, signature);
+}
+
+function expandAsmMacroInner(vocabulary: Vocabulary, macroCall: Token, signature: FunctionSignature): Token {
     const refBlock = signature.token.childs[0];
     const wordBlock = refBlock.childs.find(child => child.type === "word_block")!;
     const body = asmMacroBody(wordBlock)!;
