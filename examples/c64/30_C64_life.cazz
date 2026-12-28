@@ -70,10 +70,9 @@ def DEAD_CHAR [32 !<]
 ]
 
 ;def addOneIfAlive [n: n + [LIFE_CHAR = peek index] !<]
-def addOneIfAlive [if LIFE_CHAR = peek index [inc n]]
-
 'n 0 !<
 'index 0
+def addOneIfAlive [if LIFE_CHAR = peek index [inc n]]
 'get_num_alive :['index_to_check Number
     n: 0 !<
     index: index_to_check - 41
