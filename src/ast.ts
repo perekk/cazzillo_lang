@@ -1163,6 +1163,54 @@ export type ExpansionSnapshotPlan = {
     contexts: Context[],
 };
 
+// Incremental dead-code elimination for macro expansions.
+// checkForUnusedCode on the whole expansion program per
+// expansion was 22-33% of compile time, its reference walk
+// the hottest part. A template's definition graph is fixed,
+// though: each definition statement (node) references a
+// fixed set of specs (edges), attributed to the nearest
+// enclosing definition, plus fixed root references from the
+// template's non-definition parts. The plan is built once
+// per template with the very same counting walk
+// checkForUnusedCode uses; per expansion only the call's
+// own references are counted, then the same greatest
+// fixpoint the iterative removal computes (a self- or
+// mutually-recursive unused definition stays, exactly as
+// before) runs over counts, not tokens. A null plan means
+// the template has a shape the graph does not model and
+// the expansion falls back to checkForUnusedCode.
+export type ExpansionDceNode = {
+    index: number,
+    token: Token,
+    parent: Token,
+    spec: VarDefinitionSpec,
+    specId: number,
+    // Never spliced on its own: naked, rom-array or
+    // grab-from-stack parameter. Still deactivated when an
+    // ancestor definition is removed.
+    exempt: boolean,
+    // A type-token declaration ('x Number): warned about
+    // when unused, never spliced.
+    parameter: boolean,
+    inNaked: boolean,
+    ancestors: ExpansionDceNode[],
+    children: ExpansionDceNode[],
+    // Spec ids this definition references (deduplicated).
+    edges: number[],
+};
+export type ExpansionDcePlan = {
+    nodes: ExpansionDceNode[],
+    specs: VarDefinitionSpec[],
+    specIds: Map<VarDefinitionSpec, number>,
+    nodesBySpec: ExpansionDceNode[][],
+    // Reference counts per spec id from every template
+    // owner plus the template root references.
+    baseCounts: Int32Array,
+    // Function specs a sim body calls, with the definition
+    // owning that sim body (undefined: template root).
+    simFunctionRefs: Array<{ owner: ExpansionDceNode | undefined, spec: VarDefinitionSpec }>,
+};
+
 // Static print descriptors, generated only for composite
 // types a program actually prints (plus the scalar/array/
 // struct descriptors reachable from them). A program that
@@ -1407,6 +1455,7 @@ export type CompilerState = {
     hostDiagnostics: CazzilloDiagnostic[] | null;
     hostCwd: string | null;
     expansionSnapshotPlans: WeakMap<Token, ExpansionSnapshotPlan>;
+    expansionDcePlans: WeakMap<Token, ExpansionDcePlan | null>;
     zpLabelIndex: number;
     zpBaseCache: Map<number, string>;
     zpBaseCachePage: Map<number, string>;
@@ -1710,6 +1759,7 @@ export const S: CompilerState = {
     hostDiagnostics: null,
     hostCwd: null,
     expansionSnapshotPlans: new WeakMap<Token, ExpansionSnapshotPlan>(),
+    expansionDcePlans: new WeakMap<Token, ExpansionDcePlan | null>(),
     zpLabelIndex: 0,
     // Array-base pointer cache (LICM for the register path). Inside
     // a while body, the data pointer of an array is loop-invariant
@@ -1961,6 +2011,7 @@ export function resetCompilerState() {
     // tokens and bake in compilation-wide switches.
     S.expansionScopeRoot = { parent: undefined, definition: undefined, template: undefined, clonePlan: undefined, children: new WeakMap() };
     S.parameterDefaultCache = new WeakMap();
+    S.expansionDcePlans = new WeakMap();
     S.macroTransportedReads = [];
     S.macroTraceStack = [];
     S.macroTracePending.clear();

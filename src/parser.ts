@@ -15,7 +15,7 @@ import {
     tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
 import type {
-    AST, CompileProgress, Context, ExpansionClonePlan, ExpansionScopeNode, FunctionSignature,
+    AST, CompileProgress, Context, ExpansionClonePlan, ExpansionDceNode, ExpansionDcePlan, ExpansionScopeNode, FunctionSignature,
     InstructionPosition, Location, MacroExpansionResult, MacroTraceFrame, MacroUnknownGuard, SimEnvironment, Target,
     Token, TokenType,
     ValueType, VarDefinitionDerived, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
@@ -3207,19 +3207,26 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     // Run on the shared template, restoring it afterwards:
     // the call append, unused-definition removal, link
     // building and simulator caches must not leak into the
-    // next expansion with this scope.
-    const snapshot = snapshotExpansionProgram(astProgram);
+    // next expansion with this scope. The incremental DCE
+    // plan does all three over the live tree only; shapes
+    // it does not model fall back to the historical
+    // snapshot + checkForUnusedCode + buildLinks walk.
+    const undoExpansion = prepareExpansionProgram(astProgram, block, newCall);
+    const snapshot = undoExpansion === undefined
+        ? snapshotExpansionProgram(astProgram) : undefined;
     let returned: MacroExpansionResult;
     try {
-        block.childs.push(newCall);
-        checkForUnusedCode(astProgram);
+        if (undoExpansion === undefined) {
+            block.childs.push(newCall);
+            checkForUnusedCode(astProgram);
+        }
 
         if (verboseLogging()) {
             console.log("------------------------");
             console.log(tokenToString(astProgram));
         }
 
-        buildLinks(astProgram, undefined);
+        if (undoExpansion === undefined) buildLinks(astProgram, undefined);
         const unknownGuard: MacroUnknownGuard = {
             active: false, macroName: macroCall.txt,
             macroCallLoc: macroCall.loc, callToken: newCall,
@@ -3254,7 +3261,8 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
         }
         throw e;
     } finally {
-        restoreExpansionProgram(snapshot);
+        if (undoExpansion !== undefined) undoExpansion();
+        else restoreExpansionProgram(snapshot!);
     }
 
     if (traceFrame !== undefined) {
@@ -9497,6 +9505,191 @@ export function optimizeSecondPass(ast: Token) {
         if (!changed) break;
     }
 }
+// ---------------------------------------------------------------------------
+// Dead-code elimination: reference counting, the iterative
+// removal used on the final program, and the incremental
+// per-template graph used inside macro expansions.
+//
+// The counting walk is shared verbatim between the two: what
+// counts as a reference (word captures do not, {var}
+// interpolations in quoted blocks do, !syntax templates do,
+// sim bodies keep value/struct definitions alive and register
+// function callees transitively) is one definition, in
+// countReferences, and both passes consume it through hooks.
+// ---------------------------------------------------------------------------
+
+type ReferenceHooks = {
+    // A counted reference to a definition spec.
+    reference: (def: VarDefinitionSpec, token: Token) => void,
+    // A definition a sim body references, first visit only.
+    // Value/struct specs also arrive through reference();
+    // function specs only here (they keep no statement alive).
+    simReference?: (def: VarDefinitionSpec, token: Token) => void,
+    // Visited set for sim-body scanning. checkForUnusedCode
+    // passes one set for the whole pass (its historical
+    // behaviour); the expansion plan leaves it undefined, so
+    // each sim body scans fresh and its references attribute
+    // to the definition owning that body.
+    simVisited?: Set<VarDefinitionSpec>,
+    // A block-like token's context, for reference resetting.
+    context?: (context: Context) => void,
+    enter?: (token: Token) => void,
+    exit?: (token: Token) => void,
+};
+
+function scanSimReferences(token: Token, hooks: ReferenceHooks, visited: Set<VarDefinitionSpec>) {
+    if (token.type === "word_block" || token.type === "syntax_block") return;
+    if (token.type === "word" || token.type === "set_word"
+        || (token.type === "literal" && token.out?.[0] === "word")) {
+        const def = getWordDefinition(token.context, token.txt);
+        if (def && !visited.has(def)) {
+            visited.add(def);
+            hooks.simReference?.(def, token);
+            if (def.type !== "function") hooks.reference(def, token);
+            // A sim body is a pure Cazzillo reference
+            // implementation and may call library
+            // helpers: their callees are sim-referenced
+            // too, transitively, or the simulator loses
+            // the chain when the definitions are removed.
+            if (def.type === "function") {
+                for (const sig of def.signatures) {
+                    if (sig.token) scanSimReferences(sig.token, hooks, visited);
+                }
+            }
+        }
+    }
+    for (const child of token.childs) scanSimReferences(child, hooks, visited);
+}
+
+function countReferences(token: Token, hooks: ReferenceHooks) {
+    hooks.enter?.(token);
+    try {
+        if (token.type === "literal" && token.out instanceof Array && token.out[0] === "word") return;
+        if (token.simBody) {
+            scanSimReferences(token, hooks, hooks.simVisited ?? new Set());
+            return;
+        }
+        if (token.type === "block"
+            || token.type === "ref_block"
+            || token.type === "prog"
+            || token.type === "array_block"
+            // || token.type === "word_block"
+        ) {
+            const context = token.context;
+            if (!context) {
+                logError(token.loc, `'${token.txt}' does not have a context`);
+                exit();
+            }
+            hooks.context?.(context);
+        }
+
+        for (let i = 0; i < token.childs.length; i++) {
+            const child = token.childs[i];
+            // A bare word captured by a macro Word parameter
+            // is quoted data, exactly like the contents of a
+            // word_block capture: it must not keep the
+            // caller's definition alive in the expansion
+            // program, or the simulator executes its
+            // initializer there (prin pts ran the function
+            // that built pts at expansion time, in a scope
+            // where its locals have no slots). The name and
+            // type stay in scope through the definition
+            // registry; only the initializer execution goes.
+            const captureSignature = token.type === "word"
+                ? token.functionSignature : undefined;
+            const isWordCapture = captureSignature !== undefined
+                && captureSignature.ins[i] instanceof Array
+                && captureSignature.ins[i][0] === "word";
+            if (!isWordCapture && (child.type === "word"
+                || child.type === "set_word"
+                || (child.type === "literal" && child.out?.[0] === "word" && token.type !== "struct")
+            )) {
+                const def = getWordDefinition(child.context, child.txt);
+                if (def) hooks.reference(def, child);
+            }
+
+            if (child.type === "word_block" || child.type === "array_block") {
+                for (let i = 0; i < child.childs.length; i++) {
+                    const wordToken = child.childs[i];
+                    const varNames = wordToken.txt.includes("{") ? getVarNamesInText(wordToken.txt) : [];
+                    if (varNames.length > 0) {
+                        for (let j = 0; j < varNames.length; j++) {
+                            const varName = varNames[j];
+                            const varDef = getWordDefinition(child.context, varName);
+                            if (varDef) hooks.reference(varDef, wordToken);
+                        }
+                    }
+
+                    // in case of asm block check if there is a word reference with ! prefix
+                    if (token.type === "asm" && (wordToken.txt.includes("!") || wordToken.txt.includes("&"))) {
+                        const regex = /[\!\&](\w+)\b/m;
+                        const result = regex.exec(wordToken.txt);
+                        if (result) {
+                            const varName = result[1];
+                            const varDef = getWordDefinition(child.context, varName);
+                            if (varDef) hooks.reference(varDef, child);
+                        }
+                    }
+                }
+            }
+
+            // Quoted word_block contents are data, not
+            // references: captured tokens must not keep caller
+            // definitions alive in a macro expansion program
+            // (interpolated {var} names are counted above).
+            // A Syntax capture is the same kind of data,
+            // grouped: only {var} interpolations inside
+            // quoted blocks in its elements count, so a
+            // captured body reading {campi} keeps that
+            // definition alive for the expansion.
+            if (child.type === "cast_syntax") {
+                // A !syntax template is grouped during the
+                // expansion, so the names it writes are real
+                // references there: either in cond's template
+                // must keep the either definition alive in
+                // the expansion program, or grouping the
+                // template reports it unknown. Interpolated
+                // {var} names count as in a quoted block.
+                const scanTemplate = (node: Token) => {
+                    if (node.type === "word" || node.type === "lit_word"
+                        || node.type === "set_word") {
+                        const def = getWordDefinition(child.context, node.txt);
+                        if (def) hooks.reference(def, node);
+                    }
+                    for (const name of getVarNamesInText(node.txt)) {
+                        const def = getWordDefinition(child.context, name);
+                        if (def) hooks.reference(def, node);
+                    }
+                    for (const element of node.childs) scanTemplate(element);
+                };
+                scanTemplate(child);
+            } else if (child.type === "syntax_block") {
+                const scanInterpolations = (node: Token) => {
+                    if (node.type === "word_block") {
+                        for (const wordToken of node.childs) {
+                            const varNames = wordToken.txt.includes("{")
+                                ? getVarNamesInText(wordToken.txt) : [];
+                            for (const varName of varNames) {
+                                const varDef = getWordDefinition(
+                                    node.context, varName);
+                                if (varDef) hooks.reference(varDef, wordToken);
+                            }
+                        }
+                        return;
+                    }
+                    for (const element of node.childs) {
+                        scanInterpolations(element);
+                    }
+                };
+                scanInterpolations(child);
+            } else if (child.type !== "word_block") {
+                countReferences(child, hooks);
+            }
+        }
+    } finally {
+        hooks.exit?.(token);
+    }
+}
 
 export function checkForUnusedCode(ast: Token) {
     // Naked definitions are exempt from removal here: their
@@ -9522,28 +9715,6 @@ export function checkForUnusedCode(ast: Token) {
     // into it by optimize() before this pass, so its
     // definition can go and the simulation stays right.
     const simReferencedDefs = new Set<VarDefinitionSpec>();
-    const scanSimReferences = (token: Token) => {
-        if (token.type === "word_block" || token.type === "syntax_block") return;
-        if (token.type === "word" || token.type === "set_word"
-            || (token.type === "literal" && token.out?.[0] === "word")) {
-            const def = getWordDefinition(token.context, token.txt);
-            if (def && !simReferencedDefs.has(def)) {
-                simReferencedDefs.add(def);
-                if (def.type !== "function") def.reference.push(token);
-                // A sim body is a pure Cazzillo reference
-                // implementation and may call library
-                // helpers: their callees are sim-referenced
-                // too, transitively, or the simulator loses
-                // the chain when the definitions are removed.
-                if (def.type === "function") {
-                    for (const sig of def.signatures) {
-                        if (sig.token) scanSimReferences(sig.token);
-                    }
-                }
-            }
-        }
-        for (const child of token.childs) scanSimReferences(child);
-    };
     // A spec can sit in several contexts at once: a
     // definition-site alias points at the original spec, and
     // a cloned expansion program shares specs between its
@@ -9551,151 +9722,21 @@ export function checkForUnusedCode(ast: Token) {
     // context that holds it would wipe references already
     // counted from an earlier part of the walk. Reset once
     // per pass.
-    const setWordRefInContexts = (token: Token, resetSpecs = new Set<VarDefinitionSpec>()) => {
-        if (token.type === "literal" && token.out instanceof Array && token.out[0] === "word") return;
-        if (token.simBody) {
-            scanSimReferences(token);
-            return;
-        }
-        if (token.type === "block"
-            || token.type === "ref_block"
-            || token.type === "prog"
-            || token.type === "array_block"
-            // || token.type === "word_block"
-        ) {
-            const context = token.context;
-            if (!context) {
-                logError(token.loc, `'${token.txt}' does not have a context`);
-                exit();
-            }
-            for (const [name, def] of Object.entries(context.varsDefinition)) {
-                if (!resetSpecs.has(def)) {
-                    resetSpecs.add(def);
-                    def.reference = [];
-                }
-            }
-        }
-
-        for (let i = 0; i < token.childs.length; i++) {
-            const child = token.childs[i];
-            // A bare word captured by a macro Word parameter
-            // is quoted data, exactly like the contents of a
-            // word_block capture: it must not keep the
-            // caller's definition alive in the expansion
-            // program, or the simulator executes its
-            // initializer there (prin pts ran the function
-            // that built pts at expansion time, in a scope
-            // where its locals have no slots). The name and
-            // type stay in scope through the definition
-            // registry; only the initializer execution goes.
-            const captureSignature = token.type === "word"
-                ? token.functionSignature : undefined;
-            const isWordCapture = captureSignature !== undefined
-                && captureSignature.ins[i] instanceof Array
-                && captureSignature.ins[i][0] === "word";
-            if (!isWordCapture && (child.type === "word"
-                || child.type === "set_word"
-                || (child.type === "literal" && child.out?.[0] === "word" && token.type !== "struct")
-            )) {
-                const def = getWordDefinition(child.context, child.txt);
-                // todo: find component definition in case of a struct
-                // print a -> name , name as word is not found
-                // if (def === undefined) {
-                //     logError(child.loc, `cannot find the definition of word '${child.txt}'`);
-                //     exit();
-                // }
-                if (def) def.reference.push(child);
-            }
-
-            if (child.type === "word_block" || child.type === "array_block") {
-                for (let i = 0; i < child.childs.length; i++) {
-                    const wordToken = child.childs[i];
-                    const varNames = wordToken.txt.includes("{") ? getVarNamesInText(wordToken.txt) : [];
-                    if (varNames.length > 0) {
-                        for (let j = 0; j < varNames.length; j++) {
-                            const varName = varNames[j];
-                            const varDef = getWordDefinition(child.context, varName);
-                            // if (varDef === undefined) {
-                            //     logError(wordToken.loc, `${varName} is undefined in the context of '${wordToken.txt}'`);
-                            //     exit();
-                            // }
-                            if (varDef) varDef.reference.push(wordToken);
-
-                        }
-                    }
-
-                    // in case of asm block check if there is a word reference with ! prefix
-                    if (token.type === "asm" && (wordToken.txt.includes("!") || wordToken.txt.includes("&"))) {
-                        const regex = /[\!\&](\w+)\b/m;
-                        const result = regex.exec(wordToken.txt);
-                        if (result) {
-                            const varName = result[1];
-                            const varDef = getWordDefinition(child.context, varName);
-                            // if (varDef === undefined) {
-                            //     logError(wordToken.loc, `${varName} is undefined in the context of '${wordToken.txt}'`);
-                            //     exit();
-                            // }
-                            if (varDef) varDef.reference.push(child);
-                        }
+    const setWordRefInContexts = (token: Token) => {
+        const resetSpecs = new Set<VarDefinitionSpec>();
+        countReferences(token, {
+            reference: (def, refToken) => { def.reference.push(refToken); },
+            simVisited: simReferencedDefs,
+            context: (context) => {
+                for (const def of Object.values(context.varsDefinition)) {
+                    if (!resetSpecs.has(def)) {
+                        resetSpecs.add(def);
+                        def.reference = [];
                     }
                 }
-            }
-
-
-            // Quoted word_block contents are data, not
-            // references: captured tokens must not keep caller
-            // definitions alive in a macro expansion program
-            // (interpolated {var} names are counted above).
-            // A Syntax capture is the same kind of data,
-            // grouped: only {var} interpolations inside
-            // quoted blocks in its elements count, so a
-            // captured body reading {campi} keeps that
-            // definition alive for the expansion.
-            if (child.type === "cast_syntax") {
-                // A !syntax template is grouped during the
-                // expansion, so the names it writes are real
-                // references there: either in cond's template
-                // must keep the either definition alive in
-                // the expansion program, or grouping the
-                // template reports it unknown. Interpolated
-                // {var} names count as in a quoted block.
-                const scanTemplate = (node: Token) => {
-                    if (node.type === "word" || node.type === "lit_word"
-                        || node.type === "set_word") {
-                        const def = getWordDefinition(child.context, node.txt);
-                        if (def) def.reference.push(node);
-                    }
-                    for (const name of getVarNamesInText(node.txt)) {
-                        const def = getWordDefinition(child.context, name);
-                        if (def) def.reference.push(node);
-                    }
-                    for (const element of node.childs) scanTemplate(element);
-                };
-                scanTemplate(child);
-            } else if (child.type === "syntax_block") {
-                const scanInterpolations = (node: Token) => {
-                    if (node.type === "word_block") {
-                        for (const wordToken of node.childs) {
-                            const varNames = wordToken.txt.includes("{")
-                                ? getVarNamesInText(wordToken.txt) : [];
-                            for (const varName of varNames) {
-                                const varDef = getWordDefinition(
-                                    node.context, varName);
-                                if (varDef) varDef.reference.push(wordToken);
-                            }
-                        }
-                        return;
-                    }
-                    for (const element of node.childs) {
-                        scanInterpolations(element);
-                    }
-                };
-                scanInterpolations(child);
-            } else if (child.type !== "word_block") {
-                setWordRefInContexts(child, resetSpecs);
-            }
-        }
-    }
+            },
+        });
+    };
     const removeUnusedWord = (token: Token, inNaked = false) => {
         if (token.type === "record" || token.type === "word_block"
             || token.type === "syntax_block" || token.simBody
@@ -9824,4 +9865,293 @@ export function checkForUnusedCode(ast: Token) {
     }
     removeUnusedDefinitions(ast);
 
+}
+
+// ---------------------------------------------------------------------------
+// Incremental expansion DCE (see ExpansionDcePlan in ast.ts).
+//
+// prepareExpansionProgram replaces, for one macro expansion,
+// the old sequence snapshot + checkForUnusedCode + buildLinks
+// over the whole template: it splices the dead definition
+// statements out of their parents, appends the call, relinks
+// and cache-resets only the live tree, and returns an undo
+// that restores the template. It returns undefined when the
+// template or the call has a shape the graph does not model;
+// the caller then runs the historical path unchanged.
+//
+// Two deliberate differences from checkForUnusedCode, both
+// invisible to the simulator run that follows: context
+// definition tables are not filtered (a dead spec stays
+// registered; any live lookup of its name would have counted
+// as a reference and kept the statement, and a word capture
+// wants the name/type in scope anyway), and spec.reference
+// arrays are not maintained (nothing reads them between
+// expansions; the final program pass recounts from scratch).
+// The kept statement set is the same greatest fixpoint: a
+// definition referenced only by itself or by a dead cycle
+// stays, as the iterative removal leaves it.
+// ---------------------------------------------------------------------------
+
+function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
+    const nodes: ExpansionDceNode[] = [];
+    const nodeByToken = new Map<Token, ExpansionDceNode>();
+    const specs: VarDefinitionSpec[] = [];
+    const specIds = new Map<VarDefinitionSpec, number>();
+    const specId = (spec: VarDefinitionSpec): number => {
+        let id = specIds.get(spec);
+        if (id === undefined) {
+            id = specs.length;
+            specIds.set(spec, id);
+            specs.push(spec);
+        }
+        return id;
+    };
+    let invalid = false;
+
+    // Discover definition statements exactly where
+    // removeUnusedWord would consider splicing them.
+    const discover = (
+        token: Token,
+        ancestors: ExpansionDceNode[],
+        inNaked: boolean,
+        inCastSyntax: boolean,
+    ) => {
+        if (invalid) return;
+        if (token.type === "record" || token.type === "word_block"
+            || token.type === "syntax_block" || token.simBody
+            || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return;
+        for (const child of token.childs) {
+            if (child.type === "lit_word" || child.type === "struct") {
+                // A definition inside a !syntax template is
+                // counted as a template reference, not as a
+                // statement the graph can splice: fall back.
+                if (inCastSyntax) { invalid = true; return; }
+                const spec = child.type === "lit_word"
+                    ? getWordDefinition(child.context, child.txt)
+                    : getWordDefinition(child.context, child.childs[0]?.txt ?? "");
+                if (spec === undefined) { invalid = true; return; }
+                const grab = child.type === "lit_word"
+                    && child.childs.length === 1 && child.childs[0].grabFromStack;
+                const naked = nakedDefinitionOf(child) !== undefined;
+                const rom = child.type === "lit_word"
+                    && child.childs[0]?.type === "rom_array";
+                const exempt = !!(grab || naked || rom);
+                const parameter = !exempt && child.type === "lit_word"
+                    && child.childs.length >= 1 && isTypeToken(child.childs[0]);
+                const node: ExpansionDceNode = {
+                    index: nodes.length,
+                    token: child,
+                    parent: token,
+                    spec,
+                    specId: specId(spec),
+                    exempt,
+                    parameter,
+                    inNaked,
+                    ancestors,
+                    children: [],
+                    edges: [],
+                };
+                nodes.push(node);
+                nodeByToken.set(child, node);
+                ancestors.at(-1)?.children.push(node);
+                discover(child, [...ancestors, node],
+                    inNaked || naked, inCastSyntax);
+            } else {
+                discover(child, ancestors, inNaked,
+                    inCastSyntax || child.type === "cast_syntax");
+            }
+            if (invalid) return;
+        }
+    };
+    discover(astProgram, [], false, false);
+    if (invalid) return null;
+
+    // Attribute every counted reference to the nearest
+    // enclosing definition, or to the template root.
+    const edgeSets = nodes.map(() => new Set<number>());
+    const rootEdges = new Set<number>();
+    const simFunctionRefs: ExpansionDcePlan["simFunctionRefs"] = [];
+    const ownerStack: Array<ExpansionDceNode | undefined> = [undefined];
+    countReferences(astProgram, {
+        reference: (def) => {
+            const owner = ownerStack.at(-1);
+            if (owner === undefined) rootEdges.add(specId(def));
+            else edgeSets[owner.index].add(specId(def));
+        },
+        simReference: (def) => {
+            specId(def);
+            if (def.type === "function") {
+                simFunctionRefs.push({ owner: ownerStack.at(-1), spec: def });
+            }
+        },
+        enter: (token) => {
+            const node = nodeByToken.get(token);
+            if (node !== undefined) ownerStack.push(node);
+        },
+        exit: (token) => {
+            if (nodeByToken.has(token)) ownerStack.pop();
+        },
+    });
+
+    const baseCounts = new Int32Array(specs.length);
+    for (const id of rootEdges) baseCounts[id]++;
+    nodes.forEach((node, i) => {
+        node.edges = [...edgeSets[i]];
+        for (const id of node.edges) baseCounts[id]++;
+    });
+    const nodesBySpec: ExpansionDceNode[][] = specs.map(() => []);
+    for (const node of nodes) nodesBySpec[node.specId].push(node);
+    return { nodes, specs, specIds, nodesBySpec, baseCounts, simFunctionRefs };
+}
+
+function prepareExpansionProgram(
+    astProgram: Token,
+    block: Token,
+    newCall: Token,
+): (() => void) | undefined {
+    // A call carrying a sim body or a definition statement
+    // outside quoted material is not modelled: the graph
+    // only splices template statements, and a sim body in
+    // the call would register sim references of its own.
+    let unmodelled = false;
+    const scanCall = (token: Token) => {
+        if (unmodelled) return;
+        if (token.simBody) { unmodelled = true; return; }
+        if (token.type === "record" || token.type === "word_block"
+            || token.type === "syntax_block"
+            || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return;
+        for (const child of token.childs) {
+            if (child.type === "lit_word" || child.type === "struct") {
+                unmodelled = true;
+                return;
+            }
+            scanCall(child);
+        }
+    };
+    scanCall(newCall);
+    if (unmodelled) return undefined;
+
+    let plan = S.expansionDcePlans.get(astProgram);
+    if (plan === undefined) {
+        plan = buildExpansionDcePlan(astProgram);
+        S.expansionDcePlans.set(astProgram, plan);
+    }
+    if (plan === null) return undefined;
+
+    // References from the call itself are root references.
+    const callSpecs = new Set<VarDefinitionSpec>();
+    const callWrapper = {
+        type: "block", txt: "[ ]", sourceTxt: "[ ]", loc: newCall.loc,
+        position: "prefix", priority: 10, ins: [], childs: [newCall],
+        context: block.context,
+    } as Token;
+    countReferences(callWrapper, {
+        reference: (def) => { callSpecs.add(def); },
+    });
+
+    const counts = plan.baseCounts.slice();
+    for (const spec of callSpecs) {
+        const id = plan.specIds.get(spec);
+        if (id !== undefined) counts[id]++;
+    }
+
+    // Greatest fixpoint, as the iterative removal computes:
+    // deactivate a removable definition whose spec nobody
+    // live references, which drops its own references and
+    // deactivates everything nested inside it.
+    const active = new Uint8Array(plan.nodes.length).fill(1);
+    const queue: ExpansionDceNode[] = [];
+    const enqueueIfDead = (node: ExpansionDceNode) => {
+        if (active[node.index] && !node.exempt && !node.parameter
+            && counts[node.specId] === 0) queue.push(node);
+    };
+    for (const node of plan.nodes) enqueueIfDead(node);
+    const deactivate = (node: ExpansionDceNode) => {
+        if (!active[node.index]) return;
+        active[node.index] = 0;
+        for (const id of node.edges) {
+            counts[id]--;
+            if (counts[id] === 0) {
+                for (const candidate of plan.nodesBySpec[id]) enqueueIfDead(candidate);
+            }
+        }
+        for (const child of node.children) deactivate(child);
+    };
+    while (queue.length > 0) deactivate(queue.pop()!);
+
+    // Unused type-token declarations warn once per expansion
+    // (the iterative pass could warn repeatedly across its
+    // rounds; the warning itself is the same).
+    for (const node of plan.nodes) {
+        if (node.parameter && active[node.index] && !node.inNaked
+            && counts[node.specId] === 0) {
+            logError(node.token.loc, `unused parameter '${node.token.txt}'`, true);
+        }
+    }
+    // A function only a live sim body references gets no
+    // codegen address, as in checkForUnusedCode.
+    for (const { owner, spec } of plan.simFunctionRefs) {
+        if (owner !== undefined && !active[owner.index]) continue;
+        if (callSpecs.has(spec)) continue;
+        const id = plan.specIds.get(spec);
+        if (id !== undefined && counts[id] === 0) spec.simOnly = true;
+    }
+
+    // Splice dead statements out of live parents and append
+    // the call, recording every child list touched.
+    const undoChilds: Array<[Token, Token[]]> = [];
+    const deadByParent = new Map<Token, Set<Token>>();
+    for (const node of plan.nodes) {
+        if (active[node.index]) continue;
+        if (node.ancestors.some(ancestor => !active[ancestor.index])) continue;
+        let dead = deadByParent.get(node.parent);
+        if (dead === undefined) {
+            dead = new Set();
+            deadByParent.set(node.parent, dead);
+        }
+        dead.add(node.token);
+    }
+    for (const [parent, dead] of deadByParent) {
+        undoChilds.push([parent, parent.childs]);
+        parent.childs = parent.childs.filter(child => !dead.has(child));
+    }
+    if (!deadByParent.has(block)) undoChilds.push([block, block.childs]);
+    block.childs = [...block.childs, newCall];
+
+    // Relink and cache-reset the live tree only, reversing
+    // ref_block parameters as buildLinks does. Dead subtrees
+    // are already spliced out, so the walk never enters
+    // them; links inside them are rewritten if a later
+    // expansion keeps them.
+    const undoReversed: Array<[Token, Token[], boolean | undefined]> = [];
+    const relink = (token: Token) => {
+        if (token.type === "ref_block" && !token.parameterReversed) {
+            undoReversed.push([token, token.childs, token.parameterReversed]);
+            const params = token.childs.filter(isParameter).reverse();
+            const nonParams = token.childs.filter(t => !isParameter(t));
+            token.childs = params.concat(nonParams);
+            token.parameterReversed = true;
+        }
+        for (let i = 0; i < token.childs.length; i++) {
+            const child = token.childs[i];
+            child.parent = token;
+            child.sibling = i < token.childs.length - 1 ? token.childs[i + 1] : undefined;
+            child.index = i;
+            child.functionIndex = undefined;
+            child.auxSimValue = undefined;
+            relink(child);
+        }
+    };
+    astProgram.parent = undefined;
+    relink(astProgram);
+
+    return () => {
+        for (const [token, childs, parameterReversed] of undoReversed) {
+            token.childs = childs;
+            token.parameterReversed = parameterReversed;
+        }
+        for (const [parent, childs] of undoChilds) {
+            parent.childs = childs;
+        }
+    };
 }
