@@ -4524,8 +4524,8 @@
       "kind": "example",
       "mode": "c64-classic",
       "status": "ok",
-      "asmLength": 24154,
-      "asmSha256": "8cf8a7458b32bde7b41597713ea59d609f66118bd068b05112e325a5e79a3717"
+      "asmLength": 24162,
+      "asmSha256": "7be1119eb340855c67478840c919882312d26735a66b724f92bbfa0dc5ec90fa"
     },
     {
       "id": "example:core/31_stack.cazz:vic20-16k",
