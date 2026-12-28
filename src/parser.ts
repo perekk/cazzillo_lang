@@ -1057,6 +1057,7 @@ function cloneTokenTree(token: Token): Token {
         // into a prin expansion).
         foreachInfo: undefined,
         foreachFieldInfo: undefined,
+        preGrouped: undefined,
         syntaxElements: token.syntaxElements?.map(element => cloneSyntaxToken(element)),
     };
 }
@@ -1156,6 +1157,7 @@ function cloneSyntaxToken(
             auxSimValue: undefined,
             foreachInfo: undefined,
             foreachFieldInfo: undefined,
+            preGrouped: undefined,
             syntaxElements: node.syntaxElements?.map(element => clone(element)),
         };
         if (cloned.context !== undefined && cloned.context !== node.context
@@ -3558,6 +3560,7 @@ function flattenTokens(tokens: AST): AST {
         const token = tokens[i];
         if (token === undefined) continue;
         const childs = token.childs;
+        token.preGrouped = undefined;
         token.ins = token.type === "literal" ? token.ins : undefined;
         // token.ins = undefined;
         // A record is block-like: its childs are the field
@@ -7792,6 +7795,106 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         });
     };
 
+    // Foreach iterable (2026-12-27, Perekk): an ordinary
+    // value position, so any expression producing an
+    // array or a string is the iterable -- a call, a
+    // string join, an either, an element or field read --
+    // not only a variable or a string literal. The
+    // extent is cut by arity balance, infix/postfix
+    // continuations included, exactly as a macro
+    // parameter slice is cut in groupFunctionToken, and
+    // the expression is grouped here, before the scan
+    // reaches the body: preprocessForeach needs its type
+    // to declare the element binder in the body context.
+    // A single variable or string literal token is left
+    // untouched, so the fast paths keyed on it (counted,
+    // dual cursor, static, ROM) see the same token as
+    // before. The grouped expression is spliced back as
+    // one preGrouped token: the scan counts it as one
+    // value and parseBlock claims it as the first child.
+    const prepareForeachIterable = (foreachIndex: number) => {
+        const foreachToken = sequence[foreachIndex];
+        if (foreachToken.childs.length > 0) return;
+        let need = 1;
+        let pos = foreachIndex + 1;
+        while (pos < sequence.length) {
+            const t = sequence[pos];
+            if (t.type === "lit_word" || t.type === "set_word") {
+                logError(t.loc, `foreach iterable cannot contain a definition or an assignment: put the expression in brackets, as in foreach [ ... ] 'i' 'v' [ ... ]`);
+                exit();
+            }
+            const groupedNode = t.childs.length > 0
+                && !isABlock(t) && t.type !== "group"
+                && t.type !== "array_block" && t.type !== "record"
+                && t.type !== "literal";
+            // array and error decide their arity from the
+            // next token in preprocessTokens, which the
+            // scan has not reached yet: array [ ... ] and
+            // array Type take one parameter, array N Type
+            // two; error takes one or two by form.
+            const io = groupedNode
+                ? { ins: 0, out: t.out === "void" ? 0 : 1 }
+                : t.type === "array"
+                    && (sequence[pos + 1]?.type === "block"
+                        || sequence[pos + 1]?.type === "array_block"
+                        || (sequence[pos + 1] !== undefined
+                            && isTypeToken(sequence[pos + 1])))
+                    ? { ins: 1, out: 1 }
+                    : t.type === "error"
+                        ? {
+                            ins: resolveErrorArity(t,
+                                sequence[pos + 1], sequence[pos + 2]),
+                            out: 1,
+                        }
+                        : getInsOutArity(sequence.slice(pos));
+            const out = (t.type === "either" || t.type === "error")
+                ? 1 : io.out;
+            if (pos === foreachIndex + 1 && out === 0) {
+                logError(t.loc, `foreach iterable must be an expression producing an array or a string, but '${t.sourceTxt}' produces no value: put a statement sequence in brackets, as in foreach [ ... ] 'i' 'v' [ ... ]`);
+                exit();
+            }
+            need += io.ins - out;
+            pos++;
+            if (need <= 0) {
+                const nextPosition = pos < sequence.length
+                    ? getTokenPosition(sequence.slice(pos)) : "prefix";
+                if (nextPosition !== "infix" && nextPosition !== "postfix") break;
+            }
+        }
+        if (need > 0 || pos === foreachIndex + 1) {
+            logError(foreachToken.loc, `foreach expects an iterable expression, an index binder, an element binder and a body block: foreach arr 'i' 'v' [ ... ]`);
+            exit();
+        }
+        const indexBinder = sequence[pos];
+        const valueBinder = sequence[pos + 1];
+        const body = sequence[pos + 2];
+        const isBinder = (t: Token | undefined) =>
+            t !== undefined && t.type === "literal"
+            && t.internalValueType instanceof Array
+            && t.internalValueType[0] === "word";
+        if (!isBinder(indexBinder) || !isBinder(valueBinder)
+            || body === undefined || body.type !== "block") {
+            logError(foreachToken.loc, `foreach expects an iterable expression, then the index and element binders and a body block: foreach arr 'i' 'v' [ ... ] (the iterable expression ends where its arity balance closes)`);
+            exit();
+        }
+        const span = sequence.slice(foreachIndex + 1, pos);
+        if (span.length === 1
+            && ((span[0].type === "word" && span[0].childs.length === 0
+                    && getWordDefinition(span[0].context, span[0].txt)?.type === "value")
+                || (span[0].type === "literal"
+                    && span[0].internalValueType === "string"))) {
+            return;
+        }
+        groupByExpectedArityOutZero(span, vocabulary,
+            definitions.concat(currentDefinitions), doTypeCheck);
+        if (span.length !== 1) {
+            logError(foreachToken.loc, `foreach iterable must be one expression producing an array or a string: put a statement sequence in brackets, as in foreach [ ... ] 'i' 'v' [ ... ]`);
+            exit();
+        }
+        span[0].preGrouped = true;
+        sequence.splice(foreachIndex + 1, pos - foreachIndex - 1, span[0]);
+    };
+
     for (let j = 0; j < sequence.length; j++) {
         let token = sequence[j];
 
@@ -7853,7 +7956,8 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             exit();
         }
 
-        if (syntaxElements && slots.length === 0 && childLeft <= 0) {
+        if (syntaxElements && slots.length === 0 && childLeft <= 0
+            && !token.preGrouped) {
             if (token.type === "word" && !token.txt.startsWith("__")
                 && getWordDefinition(token.context, token.txt) === undefined
                 && (j === sequence.length - 1
@@ -7872,13 +7976,17 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             }
         }
 
-        const tokenPosition0 = getTokenPosition([token]);
+        // A preGrouped foreach iterable is one value
+        // already formed, whatever its head position was:
+        // it fills the foreach slot whole.
+        const tokenPosition0 = token.preGrouped
+            ? "prefix" : getTokenPosition([token]);
         const fillsSlot = tokenPosition0 === "prefix";
         const postfixSlot = postfixSlots.get(token);
         const slot: MacroSlot = postfixSlot
             ?? (fillsSlot ? slots.at(-1) : lastFilledSlot);
         let coerced = false;
-        if (fillsSlot && slot !== undefined) {
+        if (fillsSlot && slot !== undefined && !token.preGrouped) {
             // The same contextual marker, in parameter
             // position: a Syntax any parameter of a macro
             // is a place where the receiving macro reads
@@ -8098,7 +8206,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             }
         }
 
-        if (!coerced && token.type === "word") {
+        if (!coerced && token.type === "word" && !token.preGrouped) {
             const wordDef = getWordDefinition(token.context, token.txt);
 
             // preprocess macro with no params. Inside a
@@ -8124,7 +8232,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         }
 
 
-        if (token.type === "group" && !token.simBody) {
+        if (token.type === "group" && !token.simBody && !token.preGrouped) {
             // Group childs are grouped in the enclosing
             // context (no scope): definitions inside the
             // splice register where the splice sits and stay
@@ -8162,11 +8270,20 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             }
         }
 
-        token.position = getTokenPosition(sequence.slice(j));
-        const startingIndex = token.position === "prefix" ? j : token.position === "infix" ? j - 1 : j - (token.expectedArity ?? 0);
+        if (!token.preGrouped) {
+            token.position = getTokenPosition(sequence.slice(j));
+        }
+        const startingIndex = token.preGrouped || token.position === "prefix" ? j : token.position === "infix" ? j - 1 : j - (token.expectedArity ?? 0);
+
+        // Foreach: cut and group the iterable expression
+        // before preprocess declares the binders (see
+        // prepareForeachIterable above).
+        if (token.type === "foreach") prepareForeachIterable(j);
 
         // preprocess token
-        changeTokenTypeOnContext(vocabulary, token, sequence.slice(startingIndex));
+        if (!token.preGrouped) {
+            changeTokenTypeOnContext(vocabulary, token, sequence.slice(startingIndex));
+        }
         // A derive declaration registers as soon as the
         // scan reaches it: definition bodies later in the
         // sequence group before the top-level priority
@@ -8181,10 +8298,12 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             registerDeriveType(token, sequence[j + 1].txt,
                 sequence[j + 2].txt, token.context);
         }
-        let { ins, out } = getInsOutArity(sequence.slice(j));
+        let { ins, out } = token.preGrouped
+            ? { ins: 0, out: 1 }
+            : getInsOutArity(sequence.slice(j));
         token = sequence[j];
 
-        if (token.type === "syntax_block") {
+        if (token.type === "syntax_block" && !token.preGrouped) {
             if (token.syntaxDeferredCapture) {
                 // A Syntax capture whose macro also takes a
                 // Syntax Word binder: its elements group
@@ -8225,7 +8344,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 typeCheckBlock(token);
             }
         }
-        if (token.type === "ref_block" || token.type === "block" || token.type === "record") {
+        if ((token.type === "ref_block" || token.type === "block" || token.type === "record") && !token.preGrouped) {
             // Direct recursion: a top-level definition
             // ('name :[ ... ]) is pre-registered before its
             // body is grouped, so the body can call itself.
@@ -8252,7 +8371,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             }
             typeCheckBlock(token);
         }
-        if (token.type === "array_block") {
+        if (token.type === "array_block" && !token.preGrouped) {
             const childs = token.childs;
             groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
             typeCheckArrayBlock(token);

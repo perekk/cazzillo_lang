@@ -17186,8 +17186,15 @@ export function compileForeach(vocabulary: Vocabulary, ast: Token, target: Targe
         `; foreach ${iterable.sourceTxt} ${info.indexName ?? "_"} ${info.valueName}: sequential cursor scan`,
     ];
 
-    // Snapshot the iterable pair into cursor/end.
-    if (iterable.type === "word") {
+    // Snapshot the iterable pair into cursor/end. A
+    // variable reads its slot and a string literal its
+    // table entry, as before; any other expression is
+    // evaluated once here and its address+length pair
+    // popped into cursor/end, so the scan is the same
+    // sequential cursor whatever produced the pair.
+    const iterableDef = iterable.type === "word" && iterable.childs.length === 0
+        ? getWordDefinition(iterable.context, iterable.txt) : undefined;
+    if (iterableDef !== undefined && iterableDef.type === "value") {
         const varDef = getWordDefinition(iterable.context, iterable.txt);
         if (varDef === undefined || varDef.type !== "value" || varDef.address < 0) {
             logError(iterable.loc, `foreach iterable '${iterable.txt}' has no fixed slot, compiler error`);
@@ -17216,7 +17223,8 @@ export function compileForeach(vocabulary: Vocabulary, ast: Token, target: Targe
             `ADC ${end + 1}`,
             `STA ${end + 1}`,
         );
-    } else {
+    } else if (iterable.type === "literal"
+        && iterable.internalValueType === "string") {
         // String literal: cursor at the string table entry, end
         // one past the last character.
         const labelIndex = S.stringTable.length;
@@ -17232,6 +17240,35 @@ export function compileForeach(vocabulary: Vocabulary, ast: Token, target: Targe
             `STA ${end}`,
             `LDA ${cursor + 1}`,
             `ADC #${(iterable.txt.length >> 8) & 255}`,
+            `STA ${end + 1}`,
+        );
+    } else {
+        // Generic expression: evaluate it once, then pop
+        // the pair (address on top, length below it, the
+        // classic pair shape) into cursor/end.
+        ret.push(...compileNode(vocabulary, iterable, target));
+        ret.push(
+            "JSR POP16",
+            "LDA STACKACCESS",
+            `STA ${cursor}`,
+            "LDA STACKACCESS+1",
+            `STA ${cursor + 1}`,
+            "JSR POP16",
+            "LDA STACKACCESS",
+            `STA ${end}`,
+            "LDA STACKACCESS+1",
+            `STA ${end + 1}`,
+        );
+        for (let i = 0; i < Math.log2(elementSize); i++) {
+            ret.push(`ASL ${end}`, `ROL ${end + 1}`);
+        }
+        ret.push(
+            "CLC",
+            `LDA ${cursor}`,
+            `ADC ${end}`,
+            `STA ${end}`,
+            `LDA ${cursor + 1}`,
+            `ADC ${end + 1}`,
             `STA ${end + 1}`,
         );
     }

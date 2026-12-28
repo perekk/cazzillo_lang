@@ -1469,5 +1469,17 @@
     "source": "examples/202_C64_struct_array_page.cazz",
     "zpRegisters": false,
     "expectScreen": ["60070", "1000 1299", "777", "DONE"]
+  },
+  {
+    "name": "202-zp-foreach-expression",
+    "source": "examples/202_foreach_expression.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["10 20 30", "1", "abcd", "0:3 1:4 2:5"]
+  },
+  {
+    "name": "202-classic-foreach-expression",
+    "source": "examples/202_foreach_expression.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["10 20 30", "1", "abcd", "0:3 1:4 2:5"]
   }
 ]

@@ -1,0 +1,22 @@
+; Foreach over an expression: the iterable is any
+; expression producing an array or a string, cut by
+; arity balance and evaluated once, its address and
+; length snapshot before the scan. Same output in the
+; simulator, classic and --zp-registers.
+; Compile: deno run --allow-all cazz.ts c64 compile examples/202_foreach_expression.cazz --zp-registers
+
+include "lib/std.cazz"
+
+'nums array [10 20 30]
+'calls 0
+'get :[calls: calls + 1 nums]
+foreach get '_' 'v' [prin v prin " "]
+print ""
+print calls
+foreach "ab" . "cd" '_' 'v' [prin v]
+print ""
+'a array [1 2]
+'b array [3 4 5]
+'flag false
+foreach either flag [a] [b] 'i' 'v' [prin i prin ":" prin v prin " "]
+print ""

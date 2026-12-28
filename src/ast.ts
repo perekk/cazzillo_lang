@@ -341,6 +341,15 @@ export type Token = {
     // analyses skip the subtree (the optimize() passes do
     // traverse it, so constant propagation reaches it).
     simBody?: boolean,
+    // Marks the grouped iterable expression of a foreach:
+    // the parser cut it by arity balance and grouped it
+    // before the body, so the element type could declare
+    // the binders. The scan then counts it as the one
+    // value it is, without regrouping it (an either or a
+    // string join would otherwise claim its operands a
+    // second time). Cleared by flattening and cloning,
+    // where the expression regroups from flat tokens.
+    preGrouped?: boolean,
     // Marks a local scalar declaration whose literal
     // initializer is dead: every read is dominated by a
     // later assignment, so code generation and the
@@ -1685,10 +1694,14 @@ export const S: CompilerState = {
     // Syntax, single form: foreach arr 'i' 'v' [ body ]
     // The binders are literal words, like the variable of the loop
     // macro. '_' as the index binder defines no index. The iterable
-    // is a single token in this first version: an array or string
-    // variable, or a string literal; anything else must be assigned
-    // to a variable first, which keeps the binder and body positions
-    // fixed for the parser.
+    // is any expression producing an array or a string (2026-12-27,
+    // Perekk: an ordinary value position, like every parameter):
+    // the parser cuts it by arity balance, infix/postfix
+    // continuations included, and groups it before the body so
+    // preprocessForeach can declare the binders with the element
+    // type. A variable or string literal keeps the old single-token
+    // path and its fast code generation; an expression is evaluated
+    // once and its address+length pair snapshot into the cursor.
     //
     // The central mechanism is preprocessForeach(), reached through
     // preprocessTokens when groupByExpectedArityOutZero scans the

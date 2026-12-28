@@ -115,6 +115,14 @@ function foreachBinderName(token: Token, role: string, vocabulary: Vocabulary): 
 function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
     const token = ast[0];
     if (token.foreachInfo !== undefined) return; // idempotent
+    // A foreach already grouped where it was captured
+    // (a loop body element spliced into the expansion)
+    // carries its four children; the sequence slice
+    // after it is the following statement, not its
+    // binders and body. The clone cleared foreachInfo,
+    // so preprocess runs again on the children, reusing
+    // the binder definitions the capture carried over.
+    if (token.childs.length === 4) ast = [token, ...token.childs];
     if (ast.length < 5) {
         logError(token.loc, `foreach expects an iterable, an index binder, an element binder and a body block: foreach arr 'i' 'v' [ ... ]`);
         exit();
@@ -141,22 +149,47 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
     }
 
     let iterableType: ValueType;
-    if (iterable.type === "word") {
+    if (iterable.type === "word" && iterable.childs.length === 0
+        && !iterable.preGrouped && iterable.out === undefined) {
         const varDef = getWordDefinition(iterable.context, iterable.txt);
         if (varDef === undefined) {
-            logError(iterable.loc, `foreach iterable '${iterable.txt}' is not defined: assign the array or string to a variable first`);
+            logError(iterable.loc, `foreach iterable '${iterable.txt}' is not defined`);
             exit();
         }
         if (varDef.type !== "value") {
-            logError(iterable.loc, `foreach iterable '${iterable.txt}' is not a variable: assign the array or string to a variable first`);
+            logError(iterable.loc, `foreach iterable '${iterable.txt}' is a function, not an array or a string: call it, or assign its result to a variable first`);
             exit();
         }
         iterableType = varDef.internalType;
     } else if (iterable.type === "literal" && iterable.internalValueType === "string") {
         iterableType = "string";
     } else {
-        logError(iterable.loc, `foreach iterable must be an array or string variable or a string literal, but '${iterable.sourceTxt}' is not one: assign it to a variable first`);
-        exit();
+        // A grouped expression: the parser cut it by arity
+        // balance and grouped it before the body, so its
+        // type is the type it produces. A type that is
+        // still any (an overloaded call no signature fits,
+        // a deferred macro whose expansion type is not
+        // known here) cannot declare the element binder:
+        // refuse clearly instead of guessing an element
+        // type, and name the way out.
+        if (iterable.type === "block" && (iterable.ins?.length ?? 0) > 0) {
+            logError(iterable.loc, `foreach iterable block '${iterable.sourceTxt}' declares parameters, so it is not an array or a string value`);
+            exit();
+        }
+        let produced: ValueType | undefined = iterable.out;
+        if (produced === undefined && iterable.type === "word") {
+            const varDef = getWordDefinition(iterable.context, iterable.txt);
+            if (varDef?.type === "function") {
+                produced = findSuitableSignature(
+                    iterable.childs, varDef.signatures)?.out;
+            }
+        }
+        if (produced === undefined || produced === "any"
+            || (produced instanceof Array && produced[0] === "syntax")) {
+            logError(iterable.loc, `foreach cannot tell the type of the iterable expression '${iterable.sourceTxt}', so it cannot type the element binder: assign it to a typed variable first, or cast it`);
+            exit();
+        }
+        iterableType = produced;
     }
     let elementType: ValueType;
     if (iterableType === "string") {
@@ -164,7 +197,7 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
     } else if (isArrayLikeType(iterableType)) {
         elementType = iterableType[1];
     } else {
-        logError(iterable.loc, `foreach iterable '${iterable.txt}' should be an array or a string, it's a ${humanReadableType(iterableType)}`);
+        logError(iterable.loc, `foreach iterable '${iterable.sourceTxt}' should be an array or a string, it's a ${humanReadableType(iterableType)}`);
         exit();
     }
 
@@ -174,12 +207,20 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
         exit();
     }
     const bodyContext = body.context;
-    for (const name of [indexName, valueName]) {
-        if (name !== undefined && bodyContext.varsDefinition[name] !== undefined) {
-            logError(token.loc, `foreach binder '${name}' is already defined in the body context, compiler error`);
-            exit();
-        }
-    }
+    // A regrouped capture clone carries the binder
+    // definitions from the first preprocess: reuse them
+    // when the type agrees, instead of redefining.
+    const binderAlreadyDefined = (name: string | undefined, type: ValueType) => {
+        if (name === undefined) return true;
+        const existing = bodyContext.varsDefinition[name];
+        if (existing === undefined) return false;
+        if (existing.type === "value"
+            && areTypesEqual(existing.internalType, type)) return true;
+        logError(token.loc, `foreach binder '${name}' is already defined in the body context, compiler error`);
+        exit();
+    };
+    const indexDefined = binderAlreadyDefined(indexName, "number");
+    const valueDefined = binderAlreadyDefined(valueName, elementType);
 
     let site = S.foreachSiteIndex++;
     while (getWordDefinition(outerContext, `__foreach_cursor_${site}`) !== undefined
@@ -232,7 +273,13 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
         t.type === "return"
         || (t.type !== "ref_block" && t.type !== "word_block"
             && t.childs.some(bodyHasReturn));
-    const leanRom = isRomArrayType(iterableType) && !bodyHasReturn(body);
+    // Only a rom-array variable takes the lean scan: it
+    // reads the variable's slot (or its static table). A
+    // rom-array expression snapshots its pair into the
+    // classic cursor instead, so its hidden slots are
+    // real RAM, not simulator state.
+    const leanRom = isRomArrayType(iterableType) && !bodyHasReturn(body)
+        && iterable.type === "word" && iterable.childs.length === 0;
     const hiddenDef = (name: string, type: ValueType, simOnly = false) => {
         const defToken: Token = { ...token, txt: name, sourceTxt: name, childs: [] };
         outerContext.varsDefinition[name] = syntheticDef(type, defToken, outerGlobal, simOnly);
@@ -266,8 +313,10 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
         };
         bodyContext.varsDefinition[name] = syntheticDef(type, defToken, false);
     };
-    if (indexName !== undefined) binderDef(indexBinder, indexName, "number");
-    binderDef(valueBinder, valueName, elementType);
+    if (indexName !== undefined && !indexDefined) {
+        binderDef(indexBinder, indexName, "number");
+    }
+    if (!valueDefined) binderDef(valueBinder, valueName, elementType);
 
     token.foreachInfo = info;
 }

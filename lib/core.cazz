@@ -136,7 +136,8 @@
 ; parameter binds the name itself, so the expansion refers to
 ; the variable, not to its compile-time value. A string literal
 ; cannot be distinguished from a string variable by signature,
-; so forval takes variables only; use foreach for literals.
+; so forval takes variables only; use foreach for literals
+; and for any other expression producing an array or a string.
 'forval :['arr Word any 'v Word any 'body array Word any
   '[ [foreach {arr} '_' '{v}' [{body}] ]]
 ]
