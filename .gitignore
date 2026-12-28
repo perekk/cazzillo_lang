@@ -5,6 +5,13 @@
 /amiga
 /cc65
 /wasm
-/*.prg
-/*.sym
-/*.o
+/scrap_c
+*.prg
+*.sym
+*.asm
+*.o
+foo
+.vscode/launch.json
+.vscode/log_error.code-snippets
+.vscode/settings.json
+.vscode/target_unknown.code-snippets
