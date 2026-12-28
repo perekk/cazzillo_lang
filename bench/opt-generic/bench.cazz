@@ -1,0 +1,34 @@
+; Micro-bench purezza/CSE/LICM/strength. CIA2 32 bit,
+; totali $C800+4*i, accumulatori $C880+2*i.
+include "lib/c64.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !< poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !< poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[poke 0xdd0e 0 !< poke 0xdd0f 0 !< poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !< poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'puref :[noinline 'x Number [x * 37] + [x shr 2] + 11]
+'flags array 8191 Byte
+'n 1000 + [[peek 0xdd04] !n band 63]
+'m 300 + [[peek 0xdd04] !n band 63]
+'acc 0 'i 0 'k 0 'prime 0 'rep 0
+acc: 0 cia-start loop 'j' 10000 []
+store-long 51200 cia-elapsed poke 51328 [acc band 255] !< poke 51329 [acc shr 8] !<
+acc: 0 cia-start loop 'j' 10000 [acc: acc + [[n band 0xfff8] + [m band 7]] + [[n band 0xfff8] + [m band 7]]]
+store-long 51204 cia-elapsed poke 51330 [acc band 255] !< poke 51331 [acc shr 8] !<
+acc: 0 cia-start loop 'j' 10000 [acc: acc + [puref n] + [puref n]]
+store-long 51208 cia-elapsed poke 51332 [acc band 255] !< poke 51333 [acc shr 8] !<
+acc: 0 i: 0 cia-start while i < 10000 [acc: acc + i + [[n band 0xfff8] + [m band 7]] inc i]
+store-long 51212 cia-elapsed poke 51334 [acc band 255] !< poke 51335 [acc shr 8] !<
+acc: 0 i: 0 cia-start while i < 10000 [acc: acc + i + [puref n] inc i]
+store-long 51216 cia-elapsed poke 51336 [acc band 255] !< poke 51337 [acc shr 8] !<
+acc: 0 cia-start rep: 0 while rep < 100 [i: 0 while i < 8191 [change flags i 1 !< inc i] inc rep]
+store-long 51220 cia-elapsed poke 51338 [acc band 255] !< poke 51339 [acc shr 8] !<
+acc: 0 prime: 101 cia-start rep: 0 while rep < 100 [k: 50 while k < 8191 [change flags k 0 !< k: k + prime] inc rep]
+store-long 51224 cia-elapsed poke 51340 [acc band 255] !< poke 51341 [acc shr 8] !<
+acc: 0 cia-start rep: 0 while rep < 100 [i: 0 while i < 8191 [acc: acc + [[flags at i] !n] inc i] inc rep]
+store-long 51228 cia-elapsed poke 51342 [acc band 255] !< poke 51343 [acc shr 8] !<

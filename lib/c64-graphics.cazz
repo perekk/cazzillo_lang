@@ -245,21 +245,14 @@ def map-ram [poke 1 0x30 !<]
   while addr < end [
     poke addr 0 !< poke addr + 1 0 !< poke addr + 2 0 !< poke addr + 3 0 !<
     poke addr + 4 0 !< poke addr + 5 0 !< poke addr + 6 0 !< poke addr + 7 0 !<
-    poke addr + 8 0 !< poke addr + 9 0 !< poke addr + 10 0 !< poke addr + 11 0 !<
-    poke addr + 12 0 !< poke addr + 13 0 !< poke addr + 14 0 !< poke addr + 15 0 !<
-    poke addr + 16 0 !< poke addr + 17 0 !< poke addr + 18 0 !< poke addr + 19 0 !<
-    poke addr + 20 0 !< poke addr + 21 0 !< poke addr + 22 0 !< poke addr + 23 0 !<
-    poke addr + 24 0 !< poke addr + 25 0 !< poke addr + 26 0 !< poke addr + 27 0 !<
-    poke addr + 28 0 !< poke addr + 29 0 !< poke addr + 30 0 !< poke addr + 31 0 !<
-    addr: addr + 32
+    addr: addr + 8
   ]
   'cell gfx-cell-value
   addr: GFX_SCREEN
   end: GFX_SCREEN + 1000
   while addr < end [
     poke addr cell poke addr + 1 cell poke addr + 2 cell poke addr + 3 cell
-    poke addr + 4 cell poke addr + 5 cell poke addr + 6 cell poke addr + 7 cell
-    addr: addr + 8
+    addr: addr + 4
   ]
 ]
 
@@ -340,19 +333,6 @@ def map-ram [poke 1 0x30 !<]
 ; above 255 back into the left half of the screen.
 'gfx-mask-table rom-array Byte [128 64 32 16 8 4 2 1]
 
-; Row offset table: cell row cy (0..24) to bitmap
-; address of its first byte, split hi/lo because a
-; rom-array holds Bytes. The hi table stores the
-; absolute high byte ($E0 + cy*320/256), so the pixel
-; cores build the address with one shift and adds
-; instead of the row shl5 + row shl3 chain.
-'gfx-row-hi rom-array Byte [
-  224 225 226 227 229 230 231 232 234 235 236 237 239
-  240 241 242 244 245 246 247 249 250 251 252 254]
-'gfx-row-lo rom-array Byte [
-  0 64 128 192 0 64 128 192 0 64 128 192 0
-  64 128 192 0 64 128 192 0 64 128 192 0]
-
 ; Raw core: pixel only, no clip, no cell colour,
 ; coordinates assumed valid. Returns the bitmap
 ; address so plot can derive the cell address from
@@ -360,7 +340,7 @@ def map-ram [poke 1 0x30 !<]
 ; because the byte offset is cy*320 + cx*8 + yb.
 'gfx-rawplot-xy :['ux Number 'uy Number
   'cy [uy shr 3] !<
-  'addr [[gfx-row-hi at cy] !n shl 8] + [gfx-row-lo at cy] + [ux band 0xfff8] + [uy band 7]
+  'addr GFX_BITMAP + [[[cy !n] shl 8] + [[cy !n] shl 6]] + [ux band 0xfff8] + [uy band 7]
   'xb [ux band 7] !<
   poke addr [peek addr] bor [gfx-mask-table at xb]
   addr
@@ -381,7 +361,7 @@ def map-ram [poke 1 0x30 !<]
 'gfx-unplot-xy :['ux Number 'uy Number
   if ux < 320 and uy < 200 [
     'cy [uy shr 3] !<
-    'addr [[gfx-row-hi at cy] !n shl 8] + [gfx-row-lo at cy] + [ux band 0xfff8] + [uy band 7]
+    'addr GFX_BITMAP + [[[cy !n] shl 8] + [[cy !n] shl 6]] + [ux band 0xfff8] + [uy band 7]
     'xb [ux band 7] !<
     poke addr [peek addr] band [[gfx-mask-table at xb] bxor 255] !<
   ]
@@ -391,7 +371,7 @@ def map-ram [poke 1 0x30 !<]
   'on false
   if ux < 320 and uy < 200 [
     'cy [uy shr 3] !<
-    'addr [[gfx-row-hi at cy] !n shl 8] + [gfx-row-lo at cy] + [ux band 0xfff8] + [uy band 7]
+    'addr GFX_BITMAP + [[[cy !n] shl 8] + [[cy !n] shl 6]] + [ux band 0xfff8] + [uy band 7]
     'xb [ux band 7] !<
     on: [[peek addr] band [gfx-mask-table at xb]] > 0 !<
   ]
