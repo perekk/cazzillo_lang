@@ -2,7 +2,7 @@
 ; an expression and a block sequence. The defined
 ; name is a macro expanding where used, and its body
 ; may refer to a name defined after it.
-; Compile: deno run --allow-all cazz.ts c64 compile examples/203_def_syntax.cazz --zp-registers
+; Compile: deno run --allow-all cazz.ts c64 compile examples/205_def_syntax.cazz --zp-registers
 
 include "lib/std.cazz"
 
