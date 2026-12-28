@@ -3208,7 +3208,8 @@ export type ZpMultCsePlan = {
 };
 
 export function zpMultCseKey(ast: Token): { key: string, ranges: ZpMultCseRange[] } | undefined {
-    if (ast.type !== "mult" || ast.childs.length !== 2 || ast.out !== "number") return undefined;
+    if (ast.type !== "mult" || ast.childs.length !== 2
+        || (ast.out !== "number" && ast.out !== "snumber")) return undefined;
     if (zpMultConstant(ast) !== undefined) return undefined;
     const ranges: ZpMultCseRange[] = [];
     for (const child of ast.childs) {
@@ -3400,7 +3401,8 @@ export type ZpGenericCsePlan = { store: Token, reuses: Token[], slot: string };
 export function zpGenericCseKey(ast: Token):
     { key: string, ranges: ZpMultCseRange[], cost: number } | undefined {
     const node = zpUnwrapExpr(ast);
-    if (!(node.out === "number" || node.out === "byte" || node.out === "bool")) return undefined;
+    if (!(node.out === "number" || node.out === "byte" || node.out === "bool"
+        || node.out === "snumber")) return undefined;
     const ranges: ZpMultCseRange[] = [];
     const keyOf = (token: Token): { key: string, cost: number } | undefined => {
         const expr = zpUnwrapExpr(token);
@@ -3622,10 +3624,13 @@ export type ZpDivModCsePlan = {
 export function zpDivModCseKey(ast: Token): { key: string, ranges: ZpMultCseRange[] } | undefined {
     if ((ast.type !== "div" && ast.type !== "mod")
         || ast.childs.length !== 2
-        || (ast.out !== "number" && ast.out !== "long")) return undefined;
+        || (ast.out !== "number" && ast.out !== "long"
+            && ast.out !== "snumber")) return undefined;
     if (ast.out === "long"
         ? zpLongPow2DivisorShift(ast.childs[1]) !== undefined
-        : zpPow2DivisorShift(ast.childs[1]) !== undefined) return undefined;
+        : ast.out === "snumber"
+            ? zpSignedPow2Divisor(ast.childs[1]) !== undefined
+            : zpPow2DivisorShift(ast.childs[1]) !== undefined) return undefined;
     const dividend = zpUnwrapExpr(ast.childs[0]);
     if (dividend.type !== "word" || zpIsXIndex(dividend)) return undefined;
     const dividendVar = zpWideScalarVariable(dividend);
@@ -3636,7 +3641,7 @@ export function zpDivModCseKey(ast: Token): { key: string, ranges: ZpMultCseRang
         : zpConstantLiteral(ast.childs[1]);
     if (literal !== undefined) {
         return {
-            key: `${dividendVar.address}:${dividendVar.size}/#${literal}`,
+            key: `${ast.out}:${dividendVar.address}:${dividendVar.size}/#${literal}`,
             ranges,
         };
     }
@@ -3646,14 +3651,14 @@ export function zpDivModCseKey(ast: Token): { key: string, ranges: ZpMultCseRang
         if (divisorVar === undefined) return undefined;
         ranges.push(divisorVar);
         return {
-            key: `${dividendVar.address}:${dividendVar.size}/${divisorVar.address}:${divisorVar.size}`,
+            key: `${ast.out}:${dividendVar.address}:${dividendVar.size}/${divisorVar.address}:${divisorVar.size}`,
             ranges,
         };
     }
     const pure = zpDivModCsePureKey(divisor, ranges);
     if (pure === undefined) return undefined;
     return {
-        key: `${dividendVar.address}:${dividendVar.size}/(${pure})`,
+        key: `${ast.out}:${dividendVar.address}:${dividendVar.size}/(${pure})`,
         ranges,
     };
 }
