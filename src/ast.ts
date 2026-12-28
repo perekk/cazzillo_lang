@@ -1404,8 +1404,21 @@ export type ZpStaticArray = {
     rom?: boolean,
 };
 
+// A memory interval a library declares reserved in its
+// header (; reserved: [$C400-$CFFF], end inclusive): the
+// absolute slot allocator must never place a variable or
+// signature slot inside it. Collected per compilation
+// from every included file; overlapping declarations
+// from different libraries union.
+export type ReservedRange = {
+    start: number,
+    end: number,
+    source: string,
+};
+
 export type CompilerState = {
     zpRegistersEnabled: boolean;
+    reservedRanges: ReservedRange[];
     compileTarget: string;
     vic20Ram: Vic20Ram;
     // AmigaDOS command mode (the --amiga-dos CLI flag /
@@ -1625,6 +1638,7 @@ export const S: CompilerState = {
     // is the memory map: 128 bytes of RAM at $80-$FF, TIA registers
     // at $00-$2C, a 4 KB ROM at $F000-$FFFF, no heap, no print.
     compileTarget: "c64",
+    reservedRanges: [],
     amigaDos: false,
     // VIC-20 RAM expansion layout (docs/vic20-plan.md);
     // default 16k, set by --vic20-ram / compileCazzillo.
@@ -2036,6 +2050,7 @@ export const S: CompilerState = {
 export function resetCompilerState() {
     S.zpRegistersEnabled = false;
     S.compileTarget = "c64";
+    S.reservedRanges = [];
     S.amigaDos = false;
     S.sharpOrigin = undefined;
     S.sharpRam = undefined;

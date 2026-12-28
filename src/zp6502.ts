@@ -534,6 +534,31 @@ export function zpDirectScalar(ast: Token): { address: number, size: number } | 
     return variable;
 }
 
+// A hot Number pointer plus a literal byte offset,
+// `poke ptr + 8 value` / `peek ptr + 8`: the offset is
+// exactly the 6502 indirect-indexed Y, so the address
+// needs no 16-bit add and no TOS pointer copy, just
+// LDY #k / STA (ptr),Y. The literal side has no
+// evaluation to preserve; the pointer variable is read
+// by the indirect instruction itself, after the value
+// expression, matching the general poke order.
+export function zpPointerOffset(
+    ast: Token,
+): { address: number, offset: number } | undefined {
+    const token = zpUnwrapExpr(ast);
+    if (token.type !== "plus" || token.childs.length !== 2) return undefined;
+    if (token.out !== "number") return undefined;
+    for (const side of [0, 1]) {
+        const direct = zpDirectScalar(token.childs[side]);
+        const offset = zpConstantLiteral(token.childs[1 - side]);
+        if (direct !== undefined && direct.size === 2
+            && offset !== undefined && offset <= 255) {
+            return { address: direct.address, offset };
+        }
+    }
+    return undefined;
+}
+
 // A Long variable the register path can load and store
 // directly: a value of type Long at a fixed address, four
 // contiguous little-endian bytes. In expression registers a
@@ -2767,6 +2792,17 @@ export function zpShiftRightAsm(reg: number, shift: number): Assembly {
         asm.push(`STA R${reg}`, "LDA #0", `STA R${reg}+1`);
         return asm;
     }
+    if (shift >= 3) {
+        // High byte rides in the accumulator: LSR A is two
+        // cycles against five for LSR zp, ROR zp stays.
+        const asm: Assembly = [`LDA R${reg}+1`];
+        for (let i = 0; i < shift; i++) {
+            asm.push("LSR");
+            asm.push(`ROR R${reg}`);
+        }
+        asm.push(`STA R${reg}+1`);
+        return asm;
+    }
     const asm: Assembly = [];
     for (let i = 0; i < shift; i++) {
         asm.push(`LSR R${reg}+1`);
@@ -3364,6 +3400,19 @@ export function zpShiftLeftAsm(reg: number, shift: number): Assembly {
         const asm: Assembly = [`LDA R${reg}`];
         for (let i = 8; i < shift; i++) asm.push("ASL");
         asm.push(`STA R${reg}+1`, "LDA #0", `STA R${reg}`);
+        return asm;
+    }
+    if (shift >= 3) {
+        // Low byte rides in the accumulator: ASL A is two
+        // cycles against five for ASL zp, ROL zp stays.
+        // Callers are expression contexts where A is
+        // scratch (shl, constant-multiply chains).
+        const asm: Assembly = [`LDA R${reg}`];
+        for (let i = 0; i < shift; i++) {
+            asm.push("ASL");
+            asm.push(`ROL R${reg}+1`);
+        }
+        asm.push(`STA R${reg}`);
         return asm;
     }
     const asm: Assembly = [];
@@ -6448,6 +6497,17 @@ export function zpImmediateAddAsm(reg: number, literal: number, needHigh: boolea
             `${done}:`,
         ];
     }
+    if (lo === 0) {
+        // Page-aligned immediate: low byte unchanged, no
+        // carry out of it, high byte adds alone.
+        return [
+            `; zp add immediate ${literal} to R${reg} into R${reg}, low byte unchanged`,
+            "CLC",
+            `LDA R${reg}+1`,
+            `ADC #${hi}`,
+            `STA R${reg}+1`,
+        ];
+    }
     return [
         `; zp add immediate ${literal} to R${reg} into R${reg}`,
         "CLC",
@@ -6492,6 +6552,15 @@ export function zpImmediateSubAsm(reg: number, literal: number, needHigh: boolea
             `BCS ${done}`,
             `DEC R${reg}+1`,
             `${done}:`,
+        ];
+    }
+    if (lo === 0) {
+        return [
+            `; zp subtract immediate ${literal} from R${reg} into R${reg}, low byte unchanged`,
+            "SEC",
+            `LDA R${reg}+1`,
+            `SBC #${hi}`,
+            `STA R${reg}+1`,
         ];
     }
     return [
@@ -7419,7 +7488,20 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         // operand loads both bytes even when the caller wants
         // only the low byte of the result. A shl low byte
         // depends on the operand low byte alone.
-        const headNeedHigh = !byteOut && (needHigh
+        // Byte-range operand shifted by a literal 3..7:
+        // the high byte of a shl is the operand shifted
+        // right 8-count, the low byte it shifted left
+        // count, both through the accumulator; a shr
+        // result is byte-range with a zero high byte.
+        // At 8..15 the operand byte lands whole in the
+        // high byte (shl, shifted the rest) or vanishes
+        // (shr), so the head never zero-extends it into
+        // a high byte the shift would only overwrite:
+        // [table at i !n shl 8] is the row-table shape.
+        const byteRangeShift = !byteOut && needHigh
+            && literal !== undefined && literal >= 3 && literal < 16
+            && zpExprProvablyByteRange(ast.childs[0]);
+        const headNeedHigh = !byteRangeShift && !byteOut && (needHigh
             || (ast.type === "shr" && (literal === undefined
                 || (literal > 0 && literal < width))));
         const head = compileExprToZpRegister(ast.childs[0], reg, headNeedHigh);
@@ -7446,8 +7528,32 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 for (let i = 0; i < literal; i++) {
                     shiftAsm.push(ast.type === "shl" ? `ASL R${reg}` : `LSR R${reg}`);
                 }
+            } else if (byteRangeShift && ast.type === "shl" && literal >= 8) {
+                shiftAsm.push(`LDA R${reg}`);
+                for (let i = 8; i < literal; i++) shiftAsm.push("ASL");
+                shiftAsm.push(`STA R${reg}+1`, "LDA #0", `STA R${reg}`);
+            } else if (byteRangeShift && ast.type === "shr" && literal >= 8) {
+                shiftAsm.push("LDA #0", `STA R${reg}`, `STA R${reg}+1`);
+            } else if (byteRangeShift && ast.type === "shl") {
+                shiftAsm.push(`LDA R${reg}`);
+                for (let i = literal; i < 8; i++) shiftAsm.push("LSR");
+                shiftAsm.push(`STA R${reg}+1`, `LDA R${reg}`);
+                for (let i = 0; i < literal; i++) shiftAsm.push("ASL");
+                shiftAsm.push(`STA R${reg}`);
+            } else if (byteRangeShift) {
+                shiftAsm.push(`LDA R${reg}`);
+                for (let i = 0; i < literal; i++) shiftAsm.push("LSR");
+                shiftAsm.push(`STA R${reg}`, "LDA #0", `STA R${reg}+1`);
             } else if (ast.type === "shl") {
                 shiftAsm.push(...zpShiftLeftAsm(reg, literal));
+            } else if (!needHigh && literal >= 1 && literal < 8) {
+                // Only the low byte is wanted (a Byte cast
+                // downstream): the high byte rides in A and
+                // is never stored back dead.
+                shiftAsm.push(`LDA R${reg}+1`);
+                for (let i = 0; i < literal; i++) {
+                    shiftAsm.push("LSR", `ROR R${reg}`);
+                }
             } else {
                 shiftAsm.push(...zpShiftRightAsm(reg, literal));
             }
@@ -7632,6 +7738,16 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             return [
                 `; zp: peek constant address ${address} directly`,
                 `LDA ${address}`,
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
+        const pointerOffset = zpPointerOffset(ast.childs[0]);
+        if (pointerOffset !== undefined) {
+            return [
+                `; zp: peek through zp pointer ${pointerOffset.address}+${pointerOffset.offset} as Y offset, no address add`,
+                `LDY #${pointerOffset.offset}`,
+                `LDA (${pointerOffset.address}),Y`,
                 `STA R${reg}`,
                 ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
             ];
@@ -8006,10 +8122,20 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             "LSR",
             ...bytePhase("h", false, done),
         ];
+        // Byte-range left operand: evaluate it straight
+        // into the multiplier register R<reg+1> and the
+        // right operand into R<reg>, skipping the register
+        // swap, when the right operand fits one register
+        // (its evaluation cannot clobber R<reg+1> then).
+        // Evaluation order is untouched: left first.
+        const evalSwapped = leftByte
+            && zpExprRegistersNeeded(ast.childs[1]) === 1;
         const formSelect = rightByte
             ? [`; zp: multiplier provably byte-range, short form`, ...shortAsm]
             : leftByte
-            ? [...swap, `; zp: multiplicand provably byte-range, swapped, short form`, ...shortAsm]
+            ? evalSwapped
+                ? [`; zp: byte-range left operand evaluated into multiplier register, short form`, ...shortAsm]
+                : [...swap, `; zp: multiplicand provably byte-range, swapped, short form`, ...shortAsm]
             : [
                 `; zp: short form when either operand's high byte is zero, full form otherwise`,
                 `LDA ${nh}`,
@@ -8023,8 +8149,19 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 ...fullAsm,
             ];
         return [
-            ...compileExprToZpRegister(ast.childs[0], reg),
-            ...compileExprToZpRegister(ast.childs[1], reg + 1),
+            // A byte-range operand needs no high byte
+            // materialised: the short form reads only its
+            // low byte, and the full form is unreachable
+            // when either side is provably byte-range.
+            ...(evalSwapped
+                ? [
+                    ...compileExprToZpRegister(ast.childs[0], reg + 1, false),
+                    ...compileExprToZpRegister(ast.childs[1], reg),
+                ]
+                : [
+                    ...compileExprToZpRegister(ast.childs[0], reg, !leftByte),
+                    ...compileExprToZpRegister(ast.childs[1], reg + 1, !rightByte),
+                ]),
             `; zp: R${reg} * R${reg + 1} by shift/add, low 16 bits, no MUL16`,
             ...formSelect,
             `${done}:`,
@@ -8080,6 +8217,20 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             ];
         }
         if (direct !== undefined) {
+            if (direct.size === 1 && needHigh) {
+                const done = `zp_sub_byte_${S.zpLabelIndex++}`;
+                return [
+                    ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+                    `; zp subtract byte zp ${direct.address} from R${reg} into R${reg}, borrow branch to high byte`,
+                    "SEC",
+                    `LDA R${reg}`,
+                    `SBC ${direct.address}`,
+                    `STA R${reg}`,
+                    `BCS ${done}`,
+                    `DEC R${reg}+1`,
+                    `${done}:`,
+                ];
+            }
             return [
                 ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
                 `; zp subtract zp ${direct.address} from R${reg} into R${reg}`,
@@ -8102,6 +8253,21 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 `SBC R${reg + 1}`,
                 `STA R${reg}`,
                 ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
+        if (needHigh && zpExprProvablyByteRange(ast.childs[1])) {
+            const done = `zp_sub_byte_${S.zpLabelIndex++}`;
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+                ...compileExprToZpRegister(ast.childs[1], reg + 1, false),
+                `; zp subtract byte-range R${reg + 1} from R${reg} into R${reg}, borrow branch to high byte`,
+                "SEC",
+                `LDA R${reg}`,
+                `SBC R${reg + 1}`,
+                `STA R${reg}`,
+                `BCS ${done}`,
+                `DEC R${reg}+1`,
+                `${done}:`,
             ];
         }
         return [
@@ -8172,6 +8338,78 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             ...zpImmediateAddAsm(reg, literalPlusLeft, needHigh, ast.out === "byte"),
         ];
     }
+    // [b !n shl 8] + byte-range: the sum is the two bytes
+    // side by side, no addition at all -- hi byte straight
+    // into R0+1, low byte into R0. Both sides pure with an
+    // accumulator form (the row-table hi/lo pair is the
+    // shape); accumulator forms may scratch R0, which is
+    // the low target and still unwritten at that point.
+    if (reg === 0 && needHigh && ast.out === "number") {
+        const shifted = zpShiftedNarrowOperand(ast.childs[0], "cast_number");
+        if (shifted !== undefined && shifted.width === 1
+            && shifted.byteOffset === 1
+            && zpExprProvablyByteRange(ast.childs[1])
+            && zpIsPureExpr(shifted.inner) && zpIsPureExpr(ast.childs[1])) {
+            const hiAsm = compileByteExprToAccumulator(shifted.inner);
+            const loAsm = compileByteExprToAccumulator(ast.childs[1]);
+            if (hiAsm !== undefined && loAsm !== undefined) {
+                return [
+                    `; zp add shifted byte plus byte-range into R0, bytes side by side, no addition`,
+                    ...hiAsm,
+                    "STA R0+1",
+                    ...loAsm,
+                    "STA R0",
+                ];
+            }
+        }
+    }
+    // Right operand [x band literal] on a direct scalar:
+    // mask in the accumulator and add straight into
+    // R<reg>, no R<reg+1> materialisation of the masked
+    // value. [ux band 0xfff8] and [uy band 7] in an
+    // address chain are the shape; a byte-range mask
+    // takes the carry branch for the high byte.
+    if (ast.out === "number" && needHigh) {
+        const rightBand = zpUnwrapExpr(ast.childs[1]);
+        if (rightBand.type === "band" && rightBand.childs.length === 2) {
+            const mask = zpConstantLiteral(rightBand.childs[1]);
+            const source = zpDirectScalar(rightBand.childs[0]);
+            if (mask !== undefined && source !== undefined) {
+                const head = compileExprToZpRegister(ast.childs[0], reg, needHigh);
+                if (mask < 256) {
+                    const done = `zp_add_byte_${S.zpLabelIndex++}`;
+                    return [
+                        ...head,
+                        `; zp add R${reg} plus [zp ${source.address} band ${mask}] into R${reg}, carry branch to high byte`,
+                        `LDA ${source.address}`,
+                        `AND #${mask}`,
+                        "CLC",
+                        `ADC R${reg}`,
+                        `STA R${reg}`,
+                        `BCC ${done}`,
+                        `INC R${reg}+1`,
+                        `${done}:`,
+                    ];
+                }
+                return [
+                    ...head,
+                    `; zp add R${reg} plus [zp ${source.address} band ${mask}] into R${reg}`,
+                    `LDA ${source.address}`,
+                    ...((mask & 255) === 255 ? [] : [`AND #${mask & 255}`]),
+                    "CLC",
+                    `ADC R${reg}`,
+                    `STA R${reg}`,
+                    source.size === 2
+                        ? `LDA ${source.address + 1}`
+                        : "LDA #0",
+                    ...(((mask >> 8) & 255) === 255
+                        ? [] : [`AND #${(mask >> 8) & 255}`]),
+                    `ADC R${reg}+1`,
+                    `STA R${reg}+1`,
+                ];
+            }
+        }
+    }
     const directPlus = zpDirectScalar(ast.childs[1]);
     if (directPlus !== undefined && ast.out === "byte") {
         return [
@@ -8185,6 +8423,20 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         ];
     }
     if (directPlus !== undefined) {
+        if (directPlus.size === 1 && needHigh) {
+            const done = `zp_add_byte_${S.zpLabelIndex++}`;
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+                `; zp add R${reg} plus byte zp ${directPlus.address} into R${reg}, carry branch to high byte`,
+                "CLC",
+                `LDA R${reg}`,
+                `ADC ${directPlus.address}`,
+                `STA R${reg}`,
+                `BCC ${done}`,
+                `INC R${reg}+1`,
+                `${done}:`,
+            ];
+        }
         return [
             ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
             `; zp add R${reg} plus zp ${directPlus.address} into R${reg}`,
@@ -8205,6 +8457,21 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             `ADC R${reg + 1}`,
             `STA R${reg}`,
             ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        ];
+    }
+    if (needHigh && zpExprProvablyByteRange(ast.childs[1])) {
+        const done = `zp_add_byte_${S.zpLabelIndex++}`;
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg, needHigh),
+            ...compileExprToZpRegister(ast.childs[1], reg + 1, false),
+            `; zp add R${reg} plus byte-range R${reg + 1} into R${reg}, carry branch to high byte`,
+            "CLC",
+            `LDA R${reg}`,
+            `ADC R${reg + 1}`,
+            `STA R${reg}`,
+            `BCC ${done}`,
+            `INC R${reg}+1`,
+            `${done}:`,
         ];
     }
     return [
@@ -8476,6 +8743,13 @@ export function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         const seq = zpSeqPeek(token);
         if (seq !== undefined) {
             return [`LDY #${S.zpSeqCopyOffset}`, `LDA (${seq.address}),Y`];
+        }
+        const pointerOffset = zpPointerOffset(token.childs[0]);
+        if (pointerOffset !== undefined) {
+            return [
+                `LDY #${pointerOffset.offset}`,
+                `LDA (${pointerOffset.address}),Y`,
+            ];
         }
         const direct = zpDirectScalar(token.childs[0]);
         if (direct === undefined || direct.size !== 2) return undefined;
@@ -11805,8 +12079,78 @@ export function compilePokeZpRegister(ast: Token): Assembly | undefined {
             ];
         }
     }
+    const pointerOffset = zpPointerOffset(ast.childs[0]);
+    if (pointerOffset !== undefined) {
+        const accumulator = compileByteExprToAccumulator(ast.childs[1]);
+        if (accumulator !== undefined) {
+            return [
+                `; zp-registers: poke byte through zp pointer ${pointerOffset.address}+${pointerOffset.offset} as Y offset, no address add`,
+                ...accumulator,
+                `LDY #${pointerOffset.offset}`,
+                `STA (${pointerOffset.address}),Y`,
+            ];
+        }
+        return [
+            `; zp-registers: poke through zp pointer ${pointerOffset.address}+${pointerOffset.offset} as Y offset, no address add`,
+            ...compileExprToZpRegister(ast.childs[1], 0, false),
+            `LDY #${pointerOffset.offset}`,
+            "LDA R0",
+            `STA (${pointerOffset.address}),Y`,
+        ];
+    }
     const direct = zpDirectScalar(ast.childs[0]);
     if (direct !== undefined && direct.size === 2) {
+        // Read-modify-write through the zp pointer itself:
+        // poke addr [peek addr] bor mask with addr already
+        // a zp pointer. The mask (pure, no peek that could
+        // alias the target byte) parks in R0, then one
+        // indirect read, op and store -- no R0/R1 round
+        // trip for the peeked byte. The plot/unplot shape.
+        {
+            let value = zpUnwrapExpr(ast.childs[1]);
+            while (value.type === "cast_byte" && value.childs.length === 1) {
+                value = zpUnwrapExpr(value.childs[0]);
+            }
+            const address = zpUnwrapExpr(ast.childs[0]);
+            if ((value.type === "bor" || value.type === "band" ||
+                    value.type === "bxor") && value.childs.length === 2 &&
+                address.type === "word") {
+                for (const side of [0, 1]) {
+                    const peek = zpUnwrapExpr(value.childs[side]);
+                    const peekAddress = peek.type === "peek" &&
+                            peek.childs.length === 1
+                        ? zpUnwrapExpr(peek.childs[0])
+                        : undefined;
+                    if (peekAddress === undefined ||
+                        peekAddress.type !== "word" ||
+                        peekAddress.txt !== address.txt) continue;
+                    const maskToken = value.childs[1 - side];
+                    let hasPeek = false;
+                    const scanPeek = (t: Token) => {
+                        if (t.type === "peek") hasPeek = true;
+                        for (const c of t.childs) scanPeek(c);
+                    };
+                    scanPeek(maskToken);
+                    if (hasPeek || !zpIsPureExpr(maskToken)) continue;
+                    const mask = compileByteExprToAccumulator(maskToken);
+                    if (mask === undefined) continue;
+                    const op = value.type === "band"
+                        ? "AND"
+                        : value.type === "bor"
+                        ? "ORA"
+                        : "EOR";
+                    return [
+                        `; zp-registers: poke ${address.txt} [peek ${address.txt}] ${value.type} mask as read-modify-write through zp pointer ${direct.address}`,
+                        ...mask,
+                        "STA R0",
+                        "LDY #0",
+                        `LDA (${direct.address}),Y`,
+                        `${op} R0`,
+                        `STA (${direct.address}),Y`,
+                    ];
+                }
+            }
+        }
         const accumulator = compileByteExprToAccumulator(ast.childs[1]);
         const seq = zpSeqPoke(ast);
         if (accumulator !== undefined) {
@@ -11844,6 +12188,57 @@ export function compilePokeZpRegister(ast: Token): Assembly | undefined {
             "LDA R0",
             `STA (${direct.address}),Y`,
         ];
+    }
+    // Read-modify-write through one pointer:
+    // poke addr [peek addr] bor mask (band/bxor alike),
+    // addr a plain variable and mask a pure byte read.
+    // The general path loads addr and copies it through
+    // TOS twice, once for the peek and once for the
+    // poke; here the mask is parked in R0, addr goes
+    // through TOS once, and the byte is updated in
+    // place. This is the plot/unplot inner instruction.
+    {
+        let value = zpUnwrapExpr(ast.childs[1]);
+        while (value.type === "cast_byte" && value.childs.length === 1) {
+            value = zpUnwrapExpr(value.childs[0]);
+        }
+        const address = zpUnwrapExpr(ast.childs[0]);
+        if ((value.type === "bor" || value.type === "band" ||
+                value.type === "bxor") && value.childs.length === 2 &&
+            address.type === "word") {
+            for (const side of [0, 1]) {
+                const peek = zpUnwrapExpr(value.childs[side]);
+                const peekAddress = peek.type === "peek" &&
+                        peek.childs.length === 1
+                    ? zpUnwrapExpr(peek.childs[0])
+                    : undefined;
+                if (peekAddress === undefined ||
+                    peekAddress.type !== "word" ||
+                    peekAddress.txt !== address.txt) continue;
+                const mask = compileByteExprToAccumulator(
+                    value.childs[1 - side]);
+                if (mask === undefined) continue;
+                const op = value.type === "band"
+                    ? "AND"
+                    : value.type === "bor"
+                    ? "ORA"
+                    : "EOR";
+                return [
+                    `; zp-registers: poke ${address.txt} [peek ${address.txt}] ${value.type} mask as read-modify-write through one TOS pointer`,
+                    ...mask,
+                    "STA R0",
+                    ...compileExprToZpRegister(ast.childs[0], 1),
+                    "LDA R1",
+                    "STA TOS",
+                    "LDA R1+1",
+                    "STA TOS+1",
+                    "LDY #0",
+                    "LDA (TOS),Y",
+                    `${op} R0`,
+                    "STA (TOS),Y",
+                ];
+            }
+        }
     }
     return [
         "; zp-registers: poke from register expressions, no 16-bit stack",
@@ -17384,11 +17779,15 @@ export function compileForeach(vocabulary: Vocabulary, ast: Token, target: Targe
 // ------------------------------------------------------------------
 // Allocation analysis report (--alloc-report)
 //
-// Read-only whole-program analysis: which variables could share one
-// address because their lifetimes never overlap? Local variables
-// have fixed, progressively allocated addresses today, and recursion
-// is out of scope, so a local's lifetime is the activation of its
-// context. Two variables interfere when their contexts can be active
+// Whole-program analysis: which variables can share one
+// address because their lifetimes never overlap? The
+// absolute slot repack in cazz.ts acts on it for every
+// 6502 program (shared slots are the actual addresses,
+// not a proposal), and allocateHotVariables() below
+// additionally moves hot shared slots into the zero-page
+// pool. Recursion is out of scope for sharing (cyclic
+// roots are excluded), so a local's lifetime is the
+// activation of its context. Two variables interfere when their contexts can be active
 // at the same time:
 //
 //   - globals (main context) are always live, they interfere with
@@ -17419,9 +17818,9 @@ export function compileForeach(vocabulary: Vocabulary, ast: Token, target: Targe
 //   - unreachable functions and call-graph cycles (recursion) are
 //     reported and their variables are not proposed for sharing.
 //
-// The packing is greedy by decreasing size with byte/number
-// alignment. With --zp-registers, allocateHotVariables() below acts
-// on this analysis: shared slots containing hot variables first,
+// The packing is greedy by decreasing size. With
+// --zp-registers, allocateHotVariables() below acts on
+// this analysis too: shared slots containing hot variables first,
 // then hot global scalars by score, into the 19-byte pool
 // ($94..$9F plus $AB..$B1). Parameter slots of functions called
 // from a loop are hot by call-score propagation and compete as
@@ -17459,9 +17858,16 @@ export type AllocAnalysis = {
     slots: AllocSlot[],
     slotOffsets: number[],
     lines: string[],
+    // Rebuild the report lines from current def.address
+    // values (the absolute repack moves variables after
+    // the analysis ran on provisional addresses).
+    rebuildLines: () => string[],
+    currentVarBytes: number,
+    sharedVarBytes: number,
+    functionSlotBytes: number,
 };
 
-export function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
+export function analyzeAllocation(ast: Token, target: Target, buildReport = true): AllocAnalysis {
     // ---- collect contexts and name them --------------------------
     const contexts: Context[] = [];
     const contextSeen = new Set<Context>();
@@ -17839,11 +18245,13 @@ export function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     const sharedVarBytes = nonShareableBytes + slotBytes;
 
     // ---- report ---------------------------------------------------
+    const buildLines = (): string[] => {
+    for (const v of vars) v.address = v.def.address;
     const lines: string[] = [];
     lines.push("");
     lines.push(S.zpRegistersEnabled && is6502Target(target)
-        ? "=== allocation report (with actual zero-page hot allocation) ==="
-        : "=== allocation report (analysis only, allocation unchanged) ===");
+        ? "=== allocation report (shared absolute slots, with actual zero-page hot allocation) ==="
+        : "=== allocation report (shared absolute slots) ===");
     lines.push("");
     lines.push("-- variables --");
     lines.push("name                 context              type                 size  addr   hot    sharing");
@@ -17879,7 +18287,7 @@ export function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     }
 
     lines.push("");
-    lines.push("-- proposed sharing slots --");
+    lines.push("-- sharing slots (actual absolute addresses) --");
     if (slots.length === 0) lines.push("(no shareable variables)");
     slots.forEach((slot, i) => {
         const members = slot.vars
@@ -17923,13 +18331,20 @@ export function analyzeAllocation(ast: Token, target: Target): AllocAnalysis {
     lines.push("");
     lines.push("-- totals --");
     lines.push(`variables: ${vars.length} (${shareable.length} shareable, ${vars.length - shareable.length} not)`);
-    lines.push(`variable bytes today: ${currentVarBytes} (shareable ${shareableBytes}, not shareable ${nonShareableBytes})`);
+    lines.push(`variable bytes unshared: ${currentVarBytes} (shareable ${shareableBytes}, not shareable ${nonShareableBytes})`);
     lines.push(`variable bytes with sharing: ${sharedVarBytes} (saving ${currentVarBytes - sharedVarBytes})`);
-    lines.push(`function signature slots (unchanged): ${functionSlotBytes} bytes`);
-    lines.push(`static bytes today: ${currentVarBytes + functionSlotBytes}, with sharing: ${sharedVarBytes + functionSlotBytes}`);
+    lines.push(`function signature slots (unshared): ${functionSlotBytes} bytes`);
+    lines.push(`static bytes unshared: ${currentVarBytes + functionSlotBytes}, with sharing: ${sharedVarBytes + functionSlotBytes}`);
     lines.push("=== end allocation report ===");
     lines.push("");
-    return { vars, slots, slotOffsets, lines };
+    return lines;
+    };
+    return {
+        vars, slots, slotOffsets,
+        lines: buildReport ? buildLines() : [],
+        rebuildLines: buildLines,
+        currentVarBytes, sharedVarBytes, functionSlotBytes,
+    };
 }
 
 export function printAllocReport(analysis: AllocAnalysis): void {
@@ -18058,12 +18473,29 @@ export function allocateHotVariables(analysis: AllocAnalysis): void {
     const describe = (candidate: Candidate) => candidate.vars
         .map(v => `${v.name} (${v.rootLabel}, ${v.typeLabel}, score ${v.hotScore})`)
         .join(", ");
+    // Wrap the allocation comments: dasm reads lines
+    // through a fixed buffer, and a shared slot with
+    // many variables produced a comment over 1024
+    // characters whose tail was parsed as code.
+    const wrapComment = (text: string): string[] => {
+        const lines: string[] = [];
+        let rest = text;
+        while (rest.length > 180) {
+            const cut = rest.lastIndexOf(", ", 180);
+            if (cut <= 0) break;
+            lines.push(rest.slice(0, cut + 1));
+            rest = ";     " + rest.slice(cut + 2);
+        }
+        lines.push(rest);
+        return lines;
+    };
     S.zpAllocationComments = [
         `; zp hot-variable allocation (pool ${zpPoolDescribe()};`,
         "; expression temporaries limited to R0-R6):",
         ...(placed.length > 0
-            ? placed.map(({ address, candidate }) =>
-                `;   ${hex(address)} ${candidate.label}: ${describe(candidate)}`)
+            ? placed.flatMap(({ address, candidate }) =>
+                wrapComment(
+                    `;   ${hex(address)} ${candidate.label}: ${describe(candidate)}`))
             : [";   (no hot variable allocated)"]),
     ];
 
@@ -18084,5 +18516,5 @@ export function allocateHotVariables(analysis: AllocAnalysis): void {
             : [`hot candidates left in absolute slots: none`]),
     ];
     const endIndex = analysis.lines.indexOf("=== end allocation report ===");
-    analysis.lines.splice(endIndex, 0, ...section);
+    if (endIndex >= 0) analysis.lines.splice(endIndex, 0, ...section);
 }

@@ -5277,15 +5277,25 @@ export const emitters6502: Record<TokenType, Emitter> = {
     },
 };
 
-// Labels called from a block of generated asm: JSR/JMP name
-// (call name on x86), comment part after ';' excluded, so
-// a mention in a comment roots nothing. A bare name is not a
-// call and counts for nothing.
+// Labels referenced from a block of generated asm: JSR/JMP
+// name (call name on x86), plus address references
+// LDA #<name / LDA #>name and WORD name, so a naked body
+// whose address is taken -- an interrupt trampoline
+// installed into a vector, a jump table entry -- is live
+// exactly like a called one. Comment part after ';'
+// excluded, so a mention in a comment roots nothing. A
+// bare name is not a reference and counts for nothing.
 export function scanCalledLabels(asm: Assembly): Set<string> {
     const called = new Set<string>();
     for (const line of asm) {
         const code = line.split(";")[0];
         for (const match of code.matchAll(/\b(?:JSR|JMP|call|CALL)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+            called.add(match[1]);
+        }
+        for (const match of code.matchAll(/#[<>]([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+            called.add(match[1]);
+        }
+        for (const match of code.matchAll(/\b(?:WORD|word)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
             called.add(match[1]);
         }
     }
@@ -5384,8 +5394,10 @@ function nakedBodiesAsm(prog: Token, target: Target): Assembly {
         let coreEnd = codeLines.length;
         while (coreEnd > 0 && isDataLine(codeLines[coreEnd - 1])) coreEnd--;
         const coreLines = codeLines.slice(0, coreEnd);
+        // RTI is a return too: an interrupt handler is a
+        // legitimate naked body, reached by vector.
         const isReturn = (line: string) => is6502Target(target)
-            ? /^(RTS|JMP)\b/.test(line.trim().toUpperCase())
+            ? /^(RTS|RTI|JMP)\b/.test(line.trim().toUpperCase())
             : /^(RET|JMP)\b/.test(line.trim().toUpperCase());
         const last = coreLines[coreLines.length - 1] ?? "";
         if (!isReturn(last)) {

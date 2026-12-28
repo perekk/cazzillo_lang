@@ -1,0 +1,22 @@
+; Hi-res bitmap graphics from lib/c64-graphics.cazz:
+; the picture stays on screen when the program ends.
+; Bitmap at $E000, cell colours at $C400, KERNAL banked
+; out behind an interrupt trampoline; see the library
+; header for the memory map and the colour-clash rule.
+include "lib/c64-graphics.cazz"
+
+pen WHITE
+paper BLACK
+border BLUE
+graphics hires
+
+gtext 1 1 "CAZZILLO GRAPHICS"
+line 0 16 319 16
+rect 8 24 304 168
+ellipse 160 108 130 70
+circle 70 70 34
+fill-circle 250 140 26
+line 20 180 300 36
+fill-rect 140 96 40 24
+pen YELLOW
+gtext 13 23 "207"

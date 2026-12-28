@@ -1,0 +1,7 @@
+*.prg
+*.asm
+*.sym
+*.int
+*.lbl
+*.map
+*.bcs

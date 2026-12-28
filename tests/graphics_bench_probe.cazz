@@ -1,0 +1,164 @@
+; Dense graphics bench probe: timer results poked
+; at $C800. Split from the oracle probe when one
+; program outgrew the variable area below $C400.
+; tests/check_graphics.ts reads the timer variables,
+; the bitmap at $E000 and the cells at $C400 from the
+; RAM dump and compares against its own oracle.
+include "lib/c64-graphics.cazz"
+include "lib/trig.cazz"
+
+; Full-turn sine table, values offset by 127, only
+; to measure quarter-table reconstruction against it.
+'sin-full-table rom-array Byte [
+  127 130 133 136 139 143 146 149 152 155 158 161 164 167 170 173
+  176 178 181 184 187 190 192 195 198 200 203 205 208 210 212 215
+  217 219 221 223 225 227 229 231 233 234 236 238 239 240 242 243
+  244 245 247 248 249 249 250 251 252 252 253 253 253 254 254 254
+  254 254 254 254 253 253 253 252 252 251 250 249 249 248 247 245
+  244 243 242 240 239 238 236 234 233 231 229 227 225 223 221 219
+  217 215 212 210 208 205 203 200 198 195 192 190 187 184 181 178
+  176 173 170 167 164 161 158 155 152 149 146 143 139 136 133 130
+  127 124 121 118 115 111 108 105 102 99 96 93 90 87 84 81
+  78 76 73 70 67 64 62 59 56 54 51 49 46 44 42 39
+  37 35 33 31 29 27 25 23 21 20 18 16 15 14 12 11
+  10 9 7 6 5 5 4 3 2 2 1 1 1 0 0 0
+  0 0 0 0 1 1 1 2 2 3 4 5 5 6 7 9
+  10 11 12 14 15 16 18 20 21 23 25 27 29 31 33 35
+  37 39 42 44 46 49 51 54 56 59 62 64 67 70 73 76
+  78 81 84 87 90 93 96 99 102 105 108 111 115 118 121 124
+]
+
+'sin-full :['angle Byte
+  [sin-full-table at angle !n - 127] !sb
+]
+
+; Circle variant on the sine table: eighth of the
+; turn, angle steps of 1/256, mirrored to 8 sectors,
+; radius scaling rounded instead of truncated.
+'circle-sine :['cx SNumber 'cy SNumber 'r SNumber
+  'angle 0 !<
+  while angle <= 32 !< [
+    'x [r * [cos angle] !sn + 63] / 127
+    'y [r * [sin angle] !sn + 63] / 127
+    plot cx + x cy + y
+    plot cx - x cy + y
+    plot cx + x cy - y
+    plot cx - x cy - y
+    plot cx + y cy + x
+    plot cx - y cy + x
+    plot cx + y cy - x
+    plot cx - y cy - x
+    inc angle
+  ]
+]
+
+; Ellipse variant on the sine table, half-turn steps.
+'ellipse-sine :['cx SNumber 'cy SNumber 'rx SNumber 'ry SNumber
+  'angle 0 !<
+  'n 0
+  while n < 128 [
+    'x rx * [cos angle] !sn / 127
+    'y ry * [sin angle] !sn / 127
+    plot cx + x cy + y
+    plot cx - x cy - y
+    angle: angle + 2 !<
+    inc n
+  ]
+]
+
+; Oscar64-style filled circle rule: half width from
+; sqrt(r*r + r - dy*dy), slightly wider coverage.
+'fill-circle-oscar :['cx SNumber 'cy SNumber 'r SNumber
+  'dy 0 - r
+  while dy <= r [
+    'half sqrt [r !n * r !n + r !n - dy !n * dy !n]
+    line cx - half cy + dy cx + half cy + dy
+    inc dy
+  ]
+]
+
+; Timer and check results are poked to known RAM
+; ($C800 bench Longs, $C900 check bytes) immediately,
+; where tests/check_graphics.ts reads them from the
+; dump. Global slots are not at their V_ address.
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<
+]
+
+'bench-clear 0 !l
+'bench-plot 0 !l
+'bench-hline 0 !l
+'bench-vline 0 !l
+'bench-diag 0 !l
+'bench-rect 0 !l
+'bench-fill-rect 0 !l
+'bench-circle-90 0 !l
+'bench-circle-5 0 !l
+'bench-circle-20 0 !l
+'bench-circle-80 0 !l
+'bench-circle-sine-5 0 !l
+'bench-circle-sine-20 0 !l
+'bench-circle-sine-80 0 !l
+'bench-fill-circle 0 !l
+'bench-fill-oscar 0 !l
+'bench-ellipse 0 !l
+'bench-ellipse-sine 0 !l
+'bench-gtext 0 !l
+'bench-sqrt 0 !l
+'bench-sqrt-long 0 !l
+'bench-sin 0 !l
+'bench-sin-full 0 !l
+'check-sqrt-a 0
+'check-sqrt-b 0
+'check-sqrt-c 0
+'check-sqrt-long 0 !l
+'check-sin-0 0 !sb
+'check-sin-32 0 !sb
+'check-sin-64 0 !sb
+'check-sin-128 0 !sb
+'check-sin-192 0 !sb
+'check-cos-0 0 !sb
+'check-cos-64 0 !sb
+'point-a false
+'point-b false
+'point-c false
+'point-d false
+'sink 0
+'sink-long 0 !l
+
+pen WHITE
+paper BLACK
+border BLUE
+graphics hires
+
+store-long 51200 profile [loop 'i' 10 [clear-graphics]]
+store-long 51204 profile [loop 'i' 2000 [plot 10 10]]
+store-long 51208 profile [loop 'i' 100 [line 0 0 319 0]]
+store-long 51212 profile [loop 'i' 50 [line 0 0 0 199]]
+store-long 51216 profile [loop 'i' 5 [line 0 0 319 199]]
+store-long 51220 profile [loop 'i' 20 [rect 10 10 300 180]]
+store-long 51224 profile [loop 'i' 10 [fill-rect 0 0 320 20]]
+store-long 51228 profile [loop 'i' 5 [circle 160 100 90]]
+store-long 51232 profile [loop 'i' 50 [circle 160 100 5]]
+store-long 51236 profile [loop 'i' 10 [circle 160 100 20]]
+store-long 51240 profile [loop 'i' 5 [circle 160 100 80]]
+store-long 51244 profile [loop 'i' 10 [circle-sine 160 100 5]]
+store-long 51248 profile [loop 'i' 10 [circle-sine 160 100 20]]
+store-long 51252 profile [loop 'i' 5 [circle-sine 160 100 80]]
+store-long 51256 profile [loop 'i' 5 [fill-circle 160 100 25]]
+store-long 51260 profile [loop 'i' 5 [fill-circle-oscar 160 100 25]]
+store-long 51264 profile [loop 'i' 5 [ellipse 160 100 150 90]]
+store-long 51268 profile [loop 'i' 5 [ellipse-sine 160 100 150 90]]
+store-long 51272 profile [loop 'i' 25 [gtext 0 0 "CAZZILLO GRAPHICS 207"]]
+store-long 51276 profile [loop 'i' 1000 [sink: sqrt 60000]]
+store-long 51280 profile [loop 'i' 500 [sink-long: sqrt 51840000 !l]]
+'angle 0 !<
+store-long 51284 profile [loop 'i' 1000 [sink: [sin angle] !n inc angle]]
+angle: 0 !<
+store-long 51288 profile [loop 'i' 1000 [sink: [sin-full angle] !n inc angle]]
+
+graphics text
+print "DONE"

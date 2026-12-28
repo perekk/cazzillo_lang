@@ -1,0 +1,47 @@
+; Integer trigonometry for machines without floats.
+;
+; Angle is a Byte: 0..255 is the full turn, wrapping
+; for free in Byte arithmetic. The result is an SByte
+; scaled by 127, so sin and cos return -127..127 and
+; a coordinate is centre + radius * sin[angle] / 127.
+;
+; One quarter wave is stored, 65 values for 0..90
+; degrees in steps of 90/64, each value
+; round(sin(step) * 127); the other three quadrants
+; are reconstructed by mirroring and sign. The table
+; is 65 bytes of ROM against 256 for a full-turn
+; table; what the reconstruction costs per call is
+; measured in tests/graphics_bench.cazz against a
+; full table defined there.
+;
+; This file is includible on its own and is not part
+; of the compiler core. On the Sharp, lib/sharp-real
+; defines sin/cos over Real: these Byte overloads are
+; distinct signatures and coexist with them.
+include "lib/std.cazz"
+
+'trig-quarter rom-array Byte [
+  0 3 6 9 12 16 19 22 25 28 31 34 37 40 43 46
+  49 51 54 57 60 63 65 68 71 73 76 78 81 83 85 88
+  90 92 94 96 98 100 102 104 106 107 109 111 112 113 115 116
+  117 118 120 121 122 122 123 124 125 125 126 126 126 127 127 127 127
+]
+
+'sin :['angle Byte
+  'quadrant angle shr 6
+  'offset angle band 63
+  'value either quadrant band 1 = 0 [
+    trig-quarter at offset
+  ] [
+    trig-quarter at [64 - offset]
+  ]
+  either quadrant >= 2 !< [
+    [0 - value !n] !sb
+  ] [
+    value !sb
+  ]
+]
+
+'cos :['angle Byte
+  sin [angle + 64] !<
+]

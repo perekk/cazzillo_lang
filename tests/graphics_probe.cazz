@@ -1,0 +1,230 @@
+; Dense graphics oracle probe: checks and picture.
+; Bench lives in graphics_bench_probe.cazz: one
+; program with both outgrew the variable area below
+; the $C400 screen as the library grew.
+; tests/check_graphics.ts reads the timer variables,
+; the bitmap at $E000 and the cells at $C400 from the
+; RAM dump and compares against its own oracle.
+include "lib/c64-graphics.cazz"
+include "lib/trig.cazz"
+
+; Full-turn sine table, values offset by 127, only
+; to measure quarter-table reconstruction against it.
+'sin-full-table rom-array Byte [
+  127 130 133 136 139 143 146 149 152 155 158 161 164 167 170 173
+  176 178 181 184 187 190 192 195 198 200 203 205 208 210 212 215
+  217 219 221 223 225 227 229 231 233 234 236 238 239 240 242 243
+  244 245 247 248 249 249 250 251 252 252 253 253 253 254 254 254
+  254 254 254 254 253 253 253 252 252 251 250 249 249 248 247 245
+  244 243 242 240 239 238 236 234 233 231 229 227 225 223 221 219
+  217 215 212 210 208 205 203 200 198 195 192 190 187 184 181 178
+  176 173 170 167 164 161 158 155 152 149 146 143 139 136 133 130
+  127 124 121 118 115 111 108 105 102 99 96 93 90 87 84 81
+  78 76 73 70 67 64 62 59 56 54 51 49 46 44 42 39
+  37 35 33 31 29 27 25 23 21 20 18 16 15 14 12 11
+  10 9 7 6 5 5 4 3 2 2 1 1 1 0 0 0
+  0 0 0 0 1 1 1 2 2 3 4 5 5 6 7 9
+  10 11 12 14 15 16 18 20 21 23 25 27 29 31 33 35
+  37 39 42 44 46 49 51 54 56 59 62 64 67 70 73 76
+  78 81 84 87 90 93 96 99 102 105 108 111 115 118 121 124
+]
+
+'sin-full :['angle Byte
+  [sin-full-table at angle !n - 127] !sb
+]
+
+; Circle variant on the sine table: eighth of the
+; turn, angle steps of 1/256, mirrored to 8 sectors,
+; radius scaling rounded instead of truncated.
+'circle-sine :['cx SNumber 'cy SNumber 'r SNumber
+  'angle 0 !<
+  while angle <= 32 !< [
+    'x [r * [cos angle] !sn + 63] / 127
+    'y [r * [sin angle] !sn + 63] / 127
+    plot cx + x cy + y
+    plot cx - x cy + y
+    plot cx + x cy - y
+    plot cx - x cy - y
+    plot cx + y cy + x
+    plot cx - y cy + x
+    plot cx + y cy - x
+    plot cx - y cy - x
+    inc angle
+  ]
+]
+
+; Ellipse variant on the sine table, half-turn steps.
+'ellipse-sine :['cx SNumber 'cy SNumber 'rx SNumber 'ry SNumber
+  'angle 0 !<
+  'n 0
+  while n < 128 [
+    'x rx * [cos angle] !sn / 127
+    'y ry * [sin angle] !sn / 127
+    plot cx + x cy + y
+    plot cx - x cy - y
+    angle: angle + 2 !<
+    inc n
+  ]
+]
+
+; Oscar64-style filled circle rule: half width from
+; sqrt(r*r + r - dy*dy), slightly wider coverage.
+'fill-circle-oscar :['cx SNumber 'cy SNumber 'r SNumber
+  'dy 0 - r
+  while dy <= r [
+    'half sqrt [r !n * r !n + r !n - dy !n * dy !n]
+    line cx - half cy + dy cx + half cy + dy
+    inc dy
+  ]
+]
+
+; Timer and check results are poked to known RAM
+; ($C800 bench Longs, $C900 check bytes) immediately,
+; where tests/check_graphics.ts reads them from the
+; dump. Global slots are not at their V_ address.
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<
+]
+
+'check-sqrt-a 0
+'check-sqrt-b 0
+'check-sqrt-c 0
+'check-sqrt-long 0 !l
+'check-sin-0 0 !sb
+'check-sin-32 0 !sb
+'check-sin-64 0 !sb
+'check-sin-128 0 !sb
+'check-sin-192 0 !sb
+'check-cos-0 0 !sb
+'check-cos-64 0 !sb
+'point-a false
+'point-b false
+'point-c false
+'point-d false
+'sink 0
+'sink-long 0 !l
+
+pen WHITE
+paper BLACK
+border BLUE
+graphics hires
+
+pen WHITE
+paper BLACK
+border BLUE
+graphics hires
+
+poke 51456 [sqrt 2] !<
+poke 51457 [sqrt 100] !<
+store-long 51460 sqrt 60000 !l
+store-long 51464 sqrt 51840000 !l
+poke 51468 [sin 0 !<] !<
+poke 51469 [sin 32 !<] !<
+poke 51470 [sin 64 !<] !<
+poke 51471 [sin 128 !<] !<
+poke 51472 [sin 192 !<] !<
+poke 51473 [cos 0 !<] !<
+poke 51474 [cos 64 !<] !<
+
+pen WHITE
+paper BLACK
+clear-graphics
+
+plot 0 0
+plot 319 0
+plot 0 199
+plot 319 199
+pen RED
+paper BLUE
+plot 10 10
+unplot 10 10
+plot 11 10
+rawplot 20 10
+pen WHITE
+paper BLACK
+line 0 20 319 20
+pen CYAN
+line 300 24 20 24
+line -50 28 400 28
+line 3 32 13 32
+line 100 36 100 36
+line 0 -5 319 -5
+line 0 200 319 200
+pen WHITE
+line 40 0 40 199
+line 48 180 48 20
+line 56 -20 56 250
+line 61 3 61 13
+line 64 100 64 100
+line -1 0 -1 199
+line 320 0 320 199
+pen YELLOW
+line 0 40 319 80
+line 80 0 120 199
+line 319 120 0 90
+line 0 150 200 50
+line -50 -50 100 100
+line 200 30 200 30
+pen GREEN
+rect 10 50 100 90
+rect 200 90 150 50
+rect -20 170 60 220
+pen PURPLE
+fill-rect 120 50 64 16
+fill-rect 201 51 37 13
+fill-rect -10 180 50 40
+fill-rect 250 50 0 10
+pen WHITE
+circle 250 30 0
+circle 260 30 1
+circle 280 40 5
+circle 40 140 20
+circle 0 100 80
+circle 319 199 30
+pen ORANGE
+circle-sine 100 60 20
+pen LIGHT_BLUE
+fill-circle 250 60 0
+fill-circle 265 60 3
+fill-circle 160 140 25
+fill-circle 0 0 20
+pen LIGHT_GREEN
+fill-circle-oscar 220 170 10
+pen WHITE
+ellipse 250 100 30 10
+ellipse 290 150 10 30
+ellipse 160 100 150 90
+ellipse 100 100 0 10
+ellipse 100 100 10 0
+pen BROWN
+ellipse-sine 60 60 40 20
+pen YELLOW
+paper BLACK
+gtext 0 0 "CAZZILLO"
+gtext 35 24 "207!"
+gtext 0 12 "a-z 09"
+gtext 40 0 "OFF"
+gtext 0 25 "OFF"
+cell-color 5 5 RED BLUE
+cell-color 40 0 RED BLUE
+cell-color -1 0 RED BLUE
+pen GREEN
+paper PURPLE
+plot 300 10
+pen WHITE
+paper BLACK
+plot 310 190
+point-a: point 310 190
+point-b: point 311 190
+point-c: point -1 0
+point-d: point 320 0
+poke 51475 [either point-a [1] [0]] !<
+poke 51476 [either point-b [1] [0]] !<
+poke 51477 [either point-c [1] [0]] !<
+poke 51478 [either point-d [1] [0]] !<
+
+graphics text
+print "DONE"

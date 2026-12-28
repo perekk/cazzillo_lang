@@ -1,0 +1,157 @@
+; Micro-benchmark aritmetica mista Number/Byte (step
+; 2026-12-28). Timer CIA2 A+B 32 bit, stessa sequenza
+; poke della suite Oscar; totali Long a $C800+4*indice,
+; accumulatori a $C840+2*indice (prova che il lavoro
+; non e' stato eliminato). 10000 iterazioni per riga,
+; overhead loop incluso in ogni riga (riga 0).
+; Operandi inizializzati da peek: nessun folding di
+; costanti esatte, intervalli noti solo dai tipi/band.
+include "lib/c64.cazz"
+
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<
+]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<
+]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]
+]
+
+'n 1000 + [[peek 0xdd04] !n band 63]
+'m 300 + [[peek 0xdd04] !n band 63]
+'small 40 + [[peek 0xdd04] !n band 7]
+'b [[peek 0xdd04] band 63]
+'row [[peek 0xdd04] band 248]
+'ux 310 + [[peek 0xdd04] !n band 7]
+'uy 190 + [[peek 0xdd04] !n band 7]
+'acc 0
+
+; 0: loop vuoto
+acc: 0
+cia-start
+loop 'i' 10000 []
+store-long 51200 cia-elapsed
+poke 51328 [acc band 255] !< poke 51329 [acc shr 8] !<
+
+; 1: Number * Byte
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + n * b]
+store-long 51204 cia-elapsed
+poke 51330 [acc band 255] !< poke 51331 [acc shr 8] !<
+
+; 2: Byte * Number
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + b * n]
+store-long 51208 cia-elapsed
+poke 51332 [acc band 255] !< poke 51333 [acc shr 8] !<
+
+; 3: Number * Number, operandi piccoli non provati Byte
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + small * small]
+store-long 51212 cia-elapsed
+poke 51334 [acc band 255] !< poke 51335 [acc shr 8] !<
+
+; 4: Number * Number grandi
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + n * m]
+store-long 51216 cia-elapsed
+poke 51336 [acc band 255] !< poke 51337 [acc shr 8] !<
+
+; 5: Number + Byte
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + n + b]
+store-long 51220 cia-elapsed
+poke 51338 [acc band 255] !< poke 51339 [acc shr 8] !<
+
+; 6: Number + Number
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + n + m]
+store-long 51224 cia-elapsed
+poke 51340 [acc band 255] !< poke 51341 [acc shr 8] !<
+
+; 7: Number - Byte
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + n - b]
+store-long 51228 cia-elapsed
+poke 51342 [acc band 255] !< poke 51343 [acc shr 8] !<
+
+; 8: Byte promosso shl 5 + shl 3 (forma rawplot)
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + [row !n shl 5] + [row !n shl 3]]
+store-long 51232 cia-elapsed
+poke 51344 [acc band 255] !< poke 51345 [acc shr 8] !<
+
+; 9: Byte * 40 costante
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + row * 40]
+store-long 51236 cia-elapsed
+poke 51346 [acc band 255] !< poke 51347 [acc shr 8] !<
+
+; 10: catena indirizzo rawplot completa
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + 57344 + [row !n shl 5] + [row !n shl 3] + [ux band 0xfff8] + [uy band 7]]
+store-long 51240 cia-elapsed
+poke 51348 [acc band 255] !< poke 51349 [acc shr 8] !<
+
+; 11: Number shl 5
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + [n shl 5]]
+store-long 51244 cia-elapsed
+poke 51350 [acc band 255] !< poke 51351 [acc shr 8] !<
+
+; 12: Number band 0xfff8
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + [ux band 0xfff8]]
+store-long 51248 cia-elapsed
+poke 51352 [acc band 255] !< poke 51353 [acc shr 8] !<
+
+; 13: indice loop limitato usato in mult: i * 40
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + i * 40]
+store-long 51252 cia-elapsed
+poke 51354 [acc band 255] !< poke 51355 [acc shr 8] !<
+
+; 14: Number * costante 40
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + n * 40]
+store-long 51256 cia-elapsed
+poke 51356 [acc band 255] !< poke 51357 [acc shr 8] !<
+
+; 15: Byte + Number
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + b + n]
+store-long 51260 cia-elapsed
+poke 51358 [acc band 255] !< poke 51359 [acc shr 8] !<
+
+; 16: Byte - Number
+acc: 0
+cia-start
+loop 'i' 10000 [acc: acc + b - n]
+store-long 51264 cia-elapsed
+poke 51360 [acc band 255] !< poke 51361 [acc shr 8] !<

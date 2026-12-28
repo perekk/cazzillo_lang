@@ -1,0 +1,913 @@
+; targets: [c64]
+; reserved: [$C400-$CFFF]
+; C64 hi-res bitmap graphics (320x200, two colours per
+; 8x8 cell), built for a lunar lander and for measuring
+; what the compiler generates on the drawing primitives
+; every C64 program ends up needing.
+;
+; Memory layout, the Oscar64 lesson applied our way: the
+; graphics block sits at the very end of memory, fully
+; separated from code and heap, which stay below $C000
+; as they always have. The data-stack page $C000-$C0FF
+; is untouched.
+;
+;   $C400  screen RAM (cell colours), sprite pointers
+;          at $C7F8 as the VIC expects
+;   $C800  sprite data (reserved; sprites are a later
+;          step, nothing here writes it yet)
+;   $CC00  copy of the system charset, first 128 glyphs
+;   $D000  I/O, as always
+;   $E000  bitmap, 8000 bytes, under the KERNAL ROM
+;
+; Placement is parametric in the interface and fixed in
+; this version: `graphics hires` and the explicit
+; `graphics hires-end` select the end placement above;
+; any other placement marker is refused at compile time
+; with a clear error instead of silently drawing into
+; code. Other placements arrive when a program needs
+; one, with the matching backend ceiling guard.
+;
+; In graphics mode the KERNAL is banked out (processor
+; port $35: I/O in, BASIC and KERNAL out) so the bitmap
+; at $E000 is RAM the CPU can read and write. IRQ and
+; NMI go through a small trampoline that banks the ROMs
+; back in for the original KERNAL handler and restores
+; the map on return, so the jiffy clock and the keyboard
+; keep living. KERNAL routines are not callable while
+; banked out: call map-rom, use the routine, then call
+; map-no-rom before drawing again. `graphics text`
+; restores registers, bank, map and vectors.
+;
+; Coordinates: origin top-left, x 0..319, y 0..199,
+; signed parameters, silent clipping everywhere: a
+; pixel outside the screen is ignored, lines and shapes
+; clip point by point or span by span. Colour is the
+; hardware truth: pen and paper are the foreground and
+; background of an 8x8 cell, so drawing a pixel also
+; sets its cell to the current pen/paper pair and older
+; pixels in that cell change colour with it (the colour
+; clash, declared, not hidden). Changing pen or paper
+; alone repaints nothing; it applies to what is drawn
+; next and to clear-graphics. unplot clears the pixel
+; and leaves the cell colour alone. rawplot is the one
+; exception: no clipping, no cell colour, pixel only.
+; It assumes 0<=x<320 and 0<=y<200; outside that range
+; behaviour is undefined and may write outside the
+; bitmap, exactly like Oscar64 bm_set. plot is the
+; checked form: clipping plus cell colour over the
+; shared raw core.
+include "lib/c64.cazz"
+
+; Colours 0-15, the VIC-II palette.
+def BLACK 0
+def WHITE 1
+def RED 2
+def CYAN 3
+def PURPLE 4
+def GREEN 5
+def BLUE 6
+def YELLOW 7
+def ORANGE 8
+def BROWN 9
+def LIGHT_RED 10
+def DARK_GREY 11
+def GREY 12
+def LIGHT_GREEN 13
+def LIGHT_BLUE 14
+def LIGHT_GREY 15
+
+; The end placement, named so library code and probes
+; agree on the map above.
+def GFX_SCREEN 0xc400
+def GFX_SPRITES 0xc800
+def GFX_CHARSET 0xcc00
+def GFX_BITMAP 0xe000
+def GFX_WIDTH 320
+def GFX_HEIGHT 200
+
+; Colour parameter type: a colour constant is a
+; Number literal, a colour variable may be a Byte.
+; Coordinates take two overloads per primitive,
+; Number/Number for loop variables and literals and
+; SNumber/SNumber for signed physics positions, both
+; over one internal SNumber body: a union parameter
+; would clone a four-coordinate word sixteen times.
+'GfxColor [Byte Number]
+
+; Drawing state. Byte globals, written by pen/paper/
+; border, read by every primitive.
+'gfx-pen-color 1 !<
+'gfx-paper-color 0 !<
+'gfx-border-color 0 !<
+'gfx-cell-value 0x10 !<
+'gfx-active false
+'gfx-charset-ready false
+
+; Registers and vectors saved by graphics hires and
+; restored by graphics text.
+'gfx-saved-map 0x37 !<
+'gfx-saved-bank 0 !<
+'gfx-saved-ctrl1 0 !<
+'gfx-saved-ctrl2 0 !<
+'gfx-saved-memctrl 0 !<
+'gfx-saved-border 0 !<
+'gfx-saved-background 0 !<
+'gfx-saved-nmi-lo 0 !<
+'gfx-saved-nmi-hi 0 !<
+'gfx-saved-irq-lo 0 !<
+'gfx-saved-irq-hi 0 !<
+
+; --- memory map words -----------------------------------
+; Processor port $01. map-rom is the power-on map
+; (BASIC, I/O, KERNAL), map-no-rom is the graphics map
+; (I/O only), map-char-rom exposes the charset ROM at
+; $D000 for copying, map-ram is all RAM (no I/O: the
+; VIC, SID and CIA registers are unreachable there).
+def map-rom [poke 1 0x37 !<]
+def map-no-basic [poke 1 0x36 !<]
+def map-no-rom [poke 1 0x35 !<]
+def map-char-rom [poke 1 0x31 !<]
+def map-ram [poke 1 0x30 !<]
+
+; --- IRQ/NMI trampoline ---------------------------------
+; While the KERNAL is banked out, an interrupt would
+; vector into RAM at $FFFA/$FFFE. The trampoline saves
+; A and X, pushes a return to gfx_trampoline_done and
+; a copy of the status byte, banks the ROMs in keeping
+; the old map in X, and jumps through the original
+; vector. The KERNAL handler preserves X, so the done
+; routine finds the old map there, restores it, then
+; restores X and A and returns from the interrupt with
+; the original status and address. Naked library asm:
+; this is machine plumbing, not user code.
+'gfx_irq_trampoline :[ naked asm [
+    "PHA"
+    "TXA"
+    "PHA"
+    "LDA #>gfx_trampoline_done"
+    "PHA"
+    "LDA #<gfx_trampoline_done"
+    "PHA"
+    "TSX"
+    "LDA $0105,X"
+    "PHA"
+    "LDX $01"
+    "LDA #$36"
+    "STA $01"
+    "JMP ($FFFE)"
+    "gfx_nmi_trampoline:"
+    "PHA"
+    "TXA"
+    "PHA"
+    "LDA #>gfx_trampoline_done"
+    "PHA"
+    "LDA #<gfx_trampoline_done"
+    "PHA"
+    "TSX"
+    "LDA $0105,X"
+    "PHA"
+    "LDX $01"
+    "LDA #$36"
+    "STA $01"
+    "JMP ($FFFA)"
+    "gfx_trampoline_done:"
+    "STX $01"
+    "PLA"
+    "TAX"
+    "PLA"
+    "RTI"
+]]
+
+'gfx_install_trampoline :[ naked asm [
+    "LDA #<gfx_nmi_trampoline"
+    "STA $FFFA"
+    "LDA #>gfx_nmi_trampoline"
+    "STA $FFFB"
+    "LDA #<gfx_irq_trampoline"
+    "STA $FFFE"
+    "LDA #>gfx_irq_trampoline"
+    "STA $FFFF"
+    "RTS"
+]]
+
+
+; --- colour state ---------------------------------------
+'pen :['c GfxColor gfx-pen-color: c !< gfx-cell-value: [gfx-pen-color !n * 16 + gfx-paper-color !n] !<]
+'paper :['c GfxColor gfx-paper-color: c !< gfx-cell-value: [gfx-pen-color !n * 16 + gfx-paper-color !n] !<]
+'border :['c GfxColor
+  gfx-border-color: c !<
+  poke 0xd020 gfx-border-color
+]
+
+; The cell colour byte for the current pen/paper pair.
+'gfx-cell-byte :[ gfx-cell-value ]
+
+; Set one cell directly, cell coordinates 0..39, 0..24,
+; clipped. This is the escape hatch under the clash:
+; the caller names both colours of the cell.
+'gfx-cell-color :['col SNumber 'row SNumber 'fg Byte 'bg Byte
+  if col >= 0 and col < 40 and row >= 0 and row < 25 [
+    poke GFX_SCREEN + row !n * 40 + col !n [fg !n * 16 + bg !n] !<
+  ]
+]
+
+; --- mode on/off ----------------------------------------
+; Copy the first 128 system glyphs (uppercase and
+; graphics charset) from the char ROM at $D000 to
+; GFX_CHARSET, once. A glyph is 8x8, exactly one bitmap
+; cell, so gtext later is a straight 8-byte copy.
+'gfx-copy-charset :[
+  if [gfx-charset-ready] ! [
+    map-char-rom
+    'i 0
+    while i < 1024 [
+      poke GFX_CHARSET + i peek 0xd000 + i
+      poke GFX_CHARSET + i + 1 peek 0xd001 + i
+      poke GFX_CHARSET + i + 2 peek 0xd002 + i
+      poke GFX_CHARSET + i + 3 peek 0xd003 + i
+      poke GFX_CHARSET + i + 4 peek 0xd004 + i
+      poke GFX_CHARSET + i + 5 peek 0xd005 + i
+      poke GFX_CHARSET + i + 6 peek 0xd006 + i
+      poke GFX_CHARSET + i + 7 peek 0xd007 + i
+      i: i + 8
+    ]
+    map-no-rom
+    gfx-charset-ready: true
+  ]
+]
+
+; Clear bitmap and cells in 32-byte blocks: the
+; literal offsets compile to LDY #k / STA (addr),Y,
+; no per-byte pointer recomputation or increment.
+'clear-graphics :[
+  'addr GFX_BITMAP
+  'end GFX_BITMAP + 8000
+  while addr < end [
+    poke addr 0 !< poke addr + 1 0 !< poke addr + 2 0 !< poke addr + 3 0 !<
+    poke addr + 4 0 !< poke addr + 5 0 !< poke addr + 6 0 !< poke addr + 7 0 !<
+    poke addr + 8 0 !< poke addr + 9 0 !< poke addr + 10 0 !< poke addr + 11 0 !<
+    poke addr + 12 0 !< poke addr + 13 0 !< poke addr + 14 0 !< poke addr + 15 0 !<
+    poke addr + 16 0 !< poke addr + 17 0 !< poke addr + 18 0 !< poke addr + 19 0 !<
+    poke addr + 20 0 !< poke addr + 21 0 !< poke addr + 22 0 !< poke addr + 23 0 !<
+    poke addr + 24 0 !< poke addr + 25 0 !< poke addr + 26 0 !< poke addr + 27 0 !<
+    poke addr + 28 0 !< poke addr + 29 0 !< poke addr + 30 0 !< poke addr + 31 0 !<
+    addr: addr + 32
+  ]
+  'cell gfx-cell-value
+  addr: GFX_SCREEN
+  end: GFX_SCREEN + 1000
+  while addr < end [
+    poke addr cell poke addr + 1 cell poke addr + 2 cell poke addr + 3 cell
+    poke addr + 4 cell poke addr + 5 cell poke addr + 6 cell poke addr + 7 cell
+    addr: addr + 8
+  ]
+]
+
+'gfx-hires-on :[
+  if [gfx-active] ! [
+    gfx-saved-map: peek 1
+    gfx-saved-bank: peek 0xdd00
+    gfx-saved-ctrl1: peek 0xd011
+    gfx-saved-ctrl2: peek 0xd016
+    gfx-saved-memctrl: peek 0xd018
+    gfx-saved-border: peek 0xd020
+    gfx-saved-background: peek 0xd021
+    gfx-saved-nmi-lo: peek 0xfffa
+    gfx-saved-nmi-hi: peek 0xfffb
+    gfx-saved-irq-lo: peek 0xfffe
+    gfx-saved-irq-hi: peek 0xffff
+    gfx_install_trampoline
+    map-no-rom
+    gfx-copy-charset
+    ; VIC bank 3 ($C000-$FFFF), screen at $C400, bitmap
+    ; at $E000: $D018 = screen nibble 1, bitmap bit set.
+    poke 0xdd00 [gfx-saved-bank band 252 !<]
+    poke 0xd018 0x18 !<
+    poke 0xd011 0x3b !<
+    poke 0xd016 0xc8 !<
+    poke 0xd020 gfx-border-color
+    poke 0xd021 gfx-paper-color
+    gfx-active: true
+    clear-graphics
+  ]
+]
+
+'gfx-text-on :[
+  if gfx-active [
+    poke 0xd011 gfx-saved-ctrl1
+    poke 0xd016 gfx-saved-ctrl2
+    poke 0xd018 gfx-saved-memctrl
+    poke 0xd020 gfx-saved-border
+    poke 0xd021 gfx-saved-background
+    poke 0xdd00 gfx-saved-bank
+    ; Vectors live in RAM under the KERNAL: restore the
+    ; saved values while the graphics map still shows
+    ; that RAM, then bank the ROMs back in.
+    poke 0xfffa gfx-saved-nmi-lo
+    poke 0xfffb gfx-saved-nmi-hi
+    poke 0xfffe gfx-saved-irq-lo
+    poke 0xffff gfx-saved-irq-hi
+    poke 1 gfx-saved-map
+    gfx-active: false
+  ]
+]
+
+; graphics hires / graphics hires-end / graphics text.
+; The marker is compile-time: an unknown placement is
+; an error here, never a runtime surprise.
+'graphics :['mode Syntax Word
+  'name mode -> parola !str
+  either name = "'hires'" or name = "hires" or name = "'hires-end'" or name = "hires-end" [
+    '[gfx-hires-on]
+  ] [
+    either name = "'text'" or name = "text" [
+      '[gfx-text-on]
+    ] [
+      error mode "graphics: write graphics hires, graphics hires-end or graphics text; other placements are not implemented yet"
+    ]
+  ]
+]
+
+; --- pixels ---------------------------------------------
+; Clip by unsigned conversion: a negative SNumber
+; cast to Number is a large value, so one unsigned
+; comparison per axis rejects both sides. Everything
+; after the clip is Number arithmetic on the zp path,
+; addresses inline, no helper calls: the SNumber form
+; of this body measured about 2100 cycles a pixel.
+; The x mask is written 0xfff8, not 248: a Byte literal
+; would make band a Byte operation and truncate x
+; above 255 back into the left half of the screen.
+'gfx-mask-table rom-array Byte [128 64 32 16 8 4 2 1]
+
+; Row offset table: cell row cy (0..24) to bitmap
+; address of its first byte, split hi/lo because a
+; rom-array holds Bytes. The hi table stores the
+; absolute high byte ($E0 + cy*320/256), so the pixel
+; cores build the address with one shift and adds
+; instead of the row shl5 + row shl3 chain.
+'gfx-row-hi rom-array Byte [
+  224 225 226 227 229 230 231 232 234 235 236 237 239
+  240 241 242 244 245 246 247 249 250 251 252 254]
+'gfx-row-lo rom-array Byte [
+  0 64 128 192 0 64 128 192 0 64 128 192 0
+  64 128 192 0 64 128 192 0 64 128 192 0]
+
+; Raw core: pixel only, no clip, no cell colour,
+; coordinates assumed valid. Returns the bitmap
+; address so plot can derive the cell address from
+; it: (addr - bitmap) shr 3 is the cell index,
+; because the byte offset is cy*320 + cx*8 + yb.
+'gfx-rawplot-xy :['ux Number 'uy Number
+  'cy [uy shr 3] !<
+  'addr [[gfx-row-hi at cy] !n shl 8] + [gfx-row-lo at cy] + [ux band 0xfff8] + [uy band 7]
+  'xb [ux band 7] !<
+  poke addr [peek addr] bor [gfx-mask-table at xb]
+  addr
+]
+
+'gfx-plot-xy :['ux Number 'uy Number
+  if ux < 320 and uy < 200 [
+    'addr gfx-rawplot-xy ux uy
+    poke GFX_SCREEN + [[addr - GFX_BITMAP] shr 3]
+      gfx-cell-value
+  ]
+]
+
+'gfx-plot :['x SNumber 'y SNumber
+  gfx-plot-xy x !n y !n
+]
+
+'gfx-unplot-xy :['ux Number 'uy Number
+  if ux < 320 and uy < 200 [
+    'cy [uy shr 3] !<
+    'addr [[gfx-row-hi at cy] !n shl 8] + [gfx-row-lo at cy] + [ux band 0xfff8] + [uy band 7]
+    'xb [ux band 7] !<
+    poke addr [peek addr] band [[gfx-mask-table at xb] bxor 255] !<
+  ]
+]
+
+'gfx-point-xy :['ux Number 'uy Number
+  'on false
+  if ux < 320 and uy < 200 [
+    'cy [uy shr 3] !<
+    'addr [[gfx-row-hi at cy] !n shl 8] + [gfx-row-lo at cy] + [ux band 0xfff8] + [uy band 7]
+    'xb [ux band 7] !<
+    on: [[peek addr] band [gfx-mask-table at xb]] > 0 !<
+  ]
+  on
+]
+
+; --- lines ----------------------------------------------
+'gfx-abs :['v SNumber either v < 0 [0 - v] [v]]
+'gfx-sign :['v SNumber either v < 0 [-1] [1]]
+
+
+; One horizontal byte span: masked first byte, whole
+; 0xFF bytes eight addresses apart unrolled by four,
+; masked last byte. bytes is last-first byte index.
+'gfx-span-bytes :['addr Number 'left Byte 'right Byte 'bytes Number
+  either bytes = 0 [
+    poke addr [peek addr] bor [left band right] !<
+  ] [
+    poke addr [peek addr] bor left
+    addr: addr + 8
+    'n [bytes - 1] !<
+    while n >= 8 !< [
+      poke addr 255 !< poke addr + 8 255 !<
+      poke addr + 16 255 !< poke addr + 24 255 !<
+      poke addr + 32 255 !< poke addr + 40 255 !<
+      poke addr + 48 255 !< poke addr + 56 255 !<
+      addr: addr + 64
+      n: n - 8 !<
+    ]
+    while n >= 4 !< [
+      poke addr 255 !< poke addr + 8 255 !<
+      poke addr + 16 255 !< poke addr + 24 255 !<
+      addr: addr + 32
+      n: n - 4 !<
+    ]
+    while n > 0 !< [
+      poke addr 255 !<
+      addr: addr + 8
+      dec n
+    ]
+    poke addr [peek addr] bor right
+  ]
+]
+
+; Cell colours for one span, unrolled by four.
+'gfx-cell-span :['cell Number 'count Number
+  'n count !<
+  while n >= 4 !< [
+    poke cell gfx-cell-value poke cell + 1 gfx-cell-value
+    poke cell + 2 gfx-cell-value poke cell + 3 gfx-cell-value
+    cell: cell + 4
+    n: n - 4 !<
+  ]
+  while n > 0 !< [
+    poke cell gfx-cell-value
+    inc cell
+    dec n
+  ]
+]
+
+; Horizontal span, endpoints inclusive, order free,
+; clipped. Byte span: a masked first byte, whole
+; 0xFF bytes eight addresses apart, a masked last
+; byte; cell colours written once per touched cell.
+'gfx-hline :['x1 SNumber 'x2 SNumber 'y SNumber
+  'uy y !n
+  if uy < 200 [
+    'lo either x1 < x2 [x1] [x2]
+    'hi either x1 < x2 [x2] [x1]
+    if lo < 0 [lo: 0]
+    if hi > 319 [hi: 319]
+    if lo <= hi [
+      'ulo lo !n
+      'uhi hi !n
+      'row uy band 248
+      'addr GFX_BITMAP + [row shl 5] + [row shl 3] + [ulo band 0xfff8] + [uy band 7]
+      'left [255 shr [ulo band 7]] !<
+      'right [[255 shl [7 - [uhi band 7]]] band 255] !<
+      'bytes [uhi shr 3] - [ulo shr 3]
+      gfx-span-bytes addr left right bytes
+      gfx-cell-span GFX_SCREEN + [row shl 2] + row + [ulo shr 3] bytes + 1
+    ]
+  ]
+]
+
+; Vertical span, endpoints inclusive, order free,
+; clipped. The bitmap address steps by 1 inside a
+; cell and by 313 into the next cell row; the cell
+; colour is written once per touched cell.
+'gfx-vline :['x SNumber 'y1 SNumber 'y2 SNumber
+  'ux x !n
+  if ux < 320 [
+    'lo either y1 < y2 [y1] [y2]
+    'hi either y1 < y2 [y2] [y1]
+    if lo < 0 [lo: 0]
+    if hi > 199 [hi: 199]
+    if lo <= hi [
+      'ulo lo !n
+      'count hi !n - ulo + 1
+      'cellrow ulo band 248
+      'addr GFX_BITMAP + [cellrow shl 5] + [cellrow shl 3] + [ux band 0xfff8] + [ulo band 7]
+      'mask [128 shr [ux band 7]] !<
+      'cell GFX_SCREEN + [cellrow shl 2] + cellrow + [ux shr 3]
+      'cb gfx-cell-value
+      poke cell cb
+      'row ulo band 7
+      while count > 0 [
+        either row = 0 and count >= 8 [
+          poke addr [peek addr] bor mask
+          poke addr + 1 [peek addr + 1] bor mask
+          poke addr + 2 [peek addr + 2] bor mask
+          poke addr + 3 [peek addr + 3] bor mask
+          poke addr + 4 [peek addr + 4] bor mask
+          poke addr + 5 [peek addr + 5] bor mask
+          poke addr + 6 [peek addr + 6] bor mask
+          poke addr + 7 [peek addr + 7] bor mask
+          count: count - 8
+          if count > 0 [
+            addr: addr + 320
+            cell: cell + 40
+            poke cell gfx-cell-value
+          ]
+        ] [
+          poke addr [peek addr] bor mask
+          dec count
+          if count > 0 [
+            inc row
+            either row = 8 [
+              row: 0
+              addr: addr + 313
+              cell: cell + 40
+              poke cell gfx-cell-value
+            ] [
+              inc addr
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+]
+
+
+; Oblique line with both endpoints on screen: the
+; same Bresenham walk and tie-breaking as gfx-diag,
+; but the bitmap address, pixel mask and cell address
+; advance incrementally instead of recomputing plot
+; per point. err is biased by 512 so every comparison
+; stays unsigned Number. Cell colour is written only
+; when the walk enters a new cell.
+'gfx-diag-fast :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  'dx [either x2 >= x1 [x2 - x1] [x1 - x2]] !n
+  'dy [either y2 >= y1 [y2 - y1] [y1 - y2]] !n
+  'xdir either x2 >= x1 [1 !<] [0 !<]
+  'ydir either y2 >= y1 [1 !<] [0 !<]
+  'err dx - dy + 512
+  'ux x1 !n
+  'uy y1 !n
+  'row uy band 248
+  'addr GFX_BITMAP + [row shl 5] + [row shl 3] + [ux band 0xfff8] + [uy band 7]
+  'mask [128 shr [ux band 7]] !<
+  'cell GFX_SCREEN + [row shl 2] + row + [ux shr 3]
+  'lastcell 0
+  'yb [uy band 7] !<
+  'count either dx > dy [dx + 1] [dy + 1]
+  'err2 0
+  while count > 0 [
+    poke addr [peek addr] bor mask
+    if [cell = lastcell] ! [
+      poke cell gfx-cell-value
+      lastcell: cell
+    ]
+    dec count
+    if count > 0 [
+      err2: err * 2
+      if err2 + dy >= 1024 [
+        err: err - dy
+        either xdir = 1 !< [
+          mask: mask shr 1
+          if mask = 0 !< [
+            mask: 128 !<
+            addr: addr + 8
+            inc cell
+          ]
+        ] [
+          mask: mask shl 1
+          if mask = 0 !< [
+            mask: 1 !<
+            addr: addr - 8
+            dec cell
+          ]
+        ]
+      ]
+      if err2 <= dx + 1024 [
+        err: err + dx
+        either ydir = 1 !< [
+          either yb < 7 !< [
+            inc yb
+            inc addr
+          ] [
+            yb: 0 !<
+            addr: addr + 313
+            cell: cell + 40
+          ]
+        ] [
+          either yb > 0 !< [
+            dec yb
+            dec addr
+          ] [
+            yb: 7 !<
+            addr: addr - 313
+            cell: cell - 40
+          ]
+        ]
+      ]
+    ]
+  ]
+]
+
+; Oblique line, Bresenham, endpoints inclusive. The
+; walk stays signed so a line crossing the screen
+; edge keeps its pattern; plot clips each point.
+'gfx-diag :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  'dx gfx-abs [x2 - x1]
+  'sx gfx-sign [x2 - x1]
+  'dy 0 - gfx-abs [y2 - y1]
+  'sy gfx-sign [y2 - y1]
+  'err dx + dy
+  'x x1
+  'y y1
+  'done false
+  while [done] ! [
+    gfx-plot-xy x !n y !n
+    either x = x2 and y = y2 [
+      done: true
+    ] [
+      'err2 err * 2
+      if err2 >= dy [
+        err: err + dy
+        x: x + sx
+      ]
+      if err2 <= dx [
+        err: err + dx
+        y: y + sy
+      ]
+    ]
+  ]
+]
+
+'gfx-line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  cond [
+    y1 = y2 [gfx-hline x1 x2 y1]
+    x1 = x2 [gfx-vline x1 y1 y2]
+    true    [either x1 >= 0 and x1 < 320 and x2 >= 0 and x2 < 320
+               and y1 >= 0 and y1 < 200 and y2 >= 0 and y2 < 200
+               [gfx-diag-fast x1 y1 x2 y2]
+               [gfx-diag x1 y1 x2 y2]]
+  ]
+]
+
+; --- rectangles -----------------------------------------
+'gfx-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    gfx-hline x [x + w - 1] y
+    gfx-hline x [x + w - 1] [y + h - 1]
+    gfx-vline x y [y + h - 1]
+    gfx-vline [x + w - 1] y [y + h - 1]
+  ]
+]
+
+; Filled rectangle: one byte-span per row, so an
+; aligned box is whole bytes and an unaligned one
+; pays only the two edge masks per row.
+'gfx-fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    either x >= 0 and y >= 0 and x + w <= 320 and y + h <= 200 [
+      ; Fully on screen: masks, byte count and cell
+      ; row computed once, the row address advances
+      ; incrementally, cell colours written once per
+      ; touched cell row instead of once per row.
+      'ux x !n
+      'uy y !n
+      'uhi [x + w - 1] !n
+      'crow uy band 248
+      'addr GFX_BITMAP + [crow shl 5] + [crow shl 3]
+        + [ux band 0xfff8] + [uy band 7]
+      'left [255 shr [ux band 7]] !<
+      'right [[255 shl [7 - [uhi band 7]]] band 255] !<
+      'bytes [uhi shr 3] - [ux shr 3]
+      'cell GFX_SCREEN + [crow shl 2] + crow + [ux shr 3]
+      'yb [uy band 7] !<
+      'row 0
+      while row < h [
+        gfx-span-bytes addr left right bytes
+        if row = 0 or yb = 0 !< [gfx-cell-span cell bytes + 1]
+        inc row
+        if row < h [
+          either yb < 7 !< [
+            inc yb
+            inc addr
+          ] [
+            yb: 0 !<
+            addr: addr + 313
+            cell: cell + 40
+          ]
+        ]
+      ]
+    ] [
+      'row 0
+      while row < h [
+        gfx-hline x [x + w - 1] [y + row]
+        inc row
+      ]
+    ]
+  ]
+]
+
+; --- circles and ellipses -------------------------------
+; Midpoint circle, eight symmetries.
+'gfx-circle :['cx SNumber 'cy SNumber 'r SNumber
+  if r >= 0 [
+    'x r
+    'y 0
+    'err 1 - r
+    while x >= y [
+      gfx-plot-xy [cx + x] !n [cy + y] !n
+      gfx-plot-xy [cx - x] !n [cy + y] !n
+      gfx-plot-xy [cx + x] !n [cy - y] !n
+      gfx-plot-xy [cx - x] !n [cy - y] !n
+      gfx-plot-xy [cx + y] !n [cy + x] !n
+      gfx-plot-xy [cx - y] !n [cy + x] !n
+      gfx-plot-xy [cx + y] !n [cy - x] !n
+      gfx-plot-xy [cx - y] !n [cy - x] !n
+      inc y
+      either err < 0 [
+        err: err + y * 2 + 1
+      ] [
+        dec x
+        err: err + [y - x] * 2 + 1
+      ]
+    ]
+  ]
+]
+
+; Filled circle, scanline form: one horizontal
+; byte-span per row, half width = sqrt(r*r + r -
+; dy*dy) with the integer sqrt from lib/std.cazz.
+; The +r term is the r+1/2 effective radius: a pixel
+; is filled when its centre is inside the circle of
+; radius r+1/2, which rounds the silhouette fuller
+; and removes the one-pixel spikes at the cardinal
+; points, especially visible at small radii. The
+; incremental half-width walk measured slower than
+; sqrt per row (1232 against 672 ms at r=25), so
+; sqrt stays.
+'gfx-fill-circle :['cx SNumber 'cy SNumber 'r SNumber
+  if r >= 0 [
+    'dy 0
+    while dy <= r [
+      'half either r < 256 [
+        sqrt [r !n * r !n + r !n - dy !n * dy !n]
+      ] [
+        [sqrt [[r !l] * [r !l] + [r !l] - [dy !l] * [dy !l]]] !n
+      ]
+      gfx-hline [cx - half] [cx + half] [cy + dy]
+      if dy > 0 [gfx-hline [cx - half] [cx + half] [cy - dy]]
+      inc dy
+    ]
+  ]
+]
+
+; Ellipse outline, midpoint algorithm in two regions
+; with Long decision variables scaled by four, so
+; every step is additions and comparisons: no square
+; root, no division, no trigonometry table. The
+; decision variables go negative and Long comparisons
+; are unsigned, so they are stored biased by 2^28
+; and compared against the bias; SLong arithmetic
+; measured about five times slower here. The
+; equation form with sqrt per point measured about
+; forty seconds for a 150x90 ellipse, then six with
+; binary sqrt; this form is measured in the bench.
+'gfx-ellipse :['cx SNumber 'cy SNumber 'rx SNumber 'ry SNumber
+  if rx > 0 and ry > 0 [
+    'rx2 [rx !l] * [rx !l]
+    'ry2 [ry !l] * [ry !l]
+    'bias 268435456 !l
+    'x 0
+    'y ry
+    'dx 0 !l
+    'dy 8 !l * rx2 * [ry !l]
+    'd1 bias + 4 !l * ry2 - 4 !l * rx2 * [ry !l] + rx2
+    while dx < dy [
+      gfx-plot-xy [cx + x] !n [cy + y] !n
+      gfx-plot-xy [cx - x] !n [cy + y] !n
+      gfx-plot-xy [cx + x] !n [cy - y] !n
+      gfx-plot-xy [cx - x] !n [cy - y] !n
+      either d1 < bias [
+        inc x
+        dx: dx + 8 !l * ry2
+        d1: d1 + dx + 4 !l * ry2
+      ] [
+        inc x
+        dec y
+        dx: dx + 8 !l * ry2
+        dy: dy - 8 !l * rx2
+        d1: d1 + dx - dy + 4 !l * ry2
+      ]
+    ]
+    'd2 bias + ry2 * [2 !l * [x !l] + 1 !l] * [2 !l * [x !l] + 1 !l]
+      + 4 !l * rx2 * [y !l - 1 !l] * [y !l - 1 !l] - 4 !l * rx2 * ry2
+    while y >= 0 [
+      gfx-plot-xy [cx + x] !n [cy + y] !n
+      gfx-plot-xy [cx - x] !n [cy + y] !n
+      gfx-plot-xy [cx + x] !n [cy - y] !n
+      gfx-plot-xy [cx - x] !n [cy - y] !n
+      either d2 > bias [
+        dec y
+        dy: dy - 8 !l * rx2
+        d2: d2 + 4 !l * rx2 - dy
+      ] [
+        dec y
+        inc x
+        dx: dx + 8 !l * ry2
+        dy: dy - 8 !l * rx2
+        d2: d2 + dx - dy + 4 !l * rx2
+      ]
+    ]
+  ]
+]
+
+; --- text on the bitmap ---------------------------------
+; String byte to system glyph index: A-Z and a-z both
+; land on the uppercase glyphs 1-26, the printable
+; range below @ keeps its code (space, digits,
+; punctuation), anything else becomes a space.
+'gfx-glyph :['code Byte
+  if code >= 65 !< and code <= 90 !< [return code !n - 64]
+  if code >= 97 !< and code <= 122 !< [return code !n - 96]
+  if code < 64 !< [return code !n]
+  32
+]
+
+; Write a string in cell coordinates, 40x25, clipped
+; at the right edge, no wrap. Each glyph overwrites
+; its cell bitmap and cell colour; the destination
+; steps one cell (8 bytes) per character.
+'gfx-gtext :['col SNumber 'row SNumber 's String
+  'urow row !n
+  if urow < 25 [
+    'dst GFX_BITMAP + urow * 320 + col !n * 8
+    'cell GFX_SCREEN + urow * 40 + col !n
+    'src s !addr
+    'i 0 !<
+    while i < s # !< [
+      'c col + i !sn
+      if c >= 0 and c < 40 [
+        'glyph GFX_CHARSET + [gfx-glyph peek src] * 8
+        poke dst peek glyph
+        poke dst + 1 peek glyph + 1
+        poke dst + 2 peek glyph + 2
+        poke dst + 3 peek glyph + 3
+        poke dst + 4 peek glyph + 4
+        poke dst + 5 peek glyph + 5
+        poke dst + 6 peek glyph + 6
+        poke dst + 7 peek glyph + 7
+        poke cell gfx-cell-value
+      ]
+      dst: dst + 8
+      inc cell
+      inc src
+      inc i
+    ]
+  ]
+]
+
+; --- public coordinate overloads ------------------------
+; Number/Number and SNumber/SNumber over the internal
+; SNumber bodies above. Literals adapt to either.
+'cell-color :['col Number 'row Number 'fg GfxColor 'bg GfxColor
+  gfx-cell-color col !sn row !sn fg !< bg !<]
+'cell-color :['col SNumber 'row SNumber 'fg GfxColor 'bg GfxColor
+  gfx-cell-color col row fg !< bg !<]
+'plot :['x Number 'y Number gfx-plot-xy x y]
+'plot :['x SNumber 'y SNumber gfx-plot x y]
+'rawplot :['x Number 'y Number drop gfx-rawplot-xy x y]
+'rawplot :['x SNumber 'y SNumber drop gfx-rawplot-xy x !n y !n]
+'unplot :['x Number 'y Number gfx-unplot-xy x y]
+'unplot :['x SNumber 'y SNumber gfx-unplot-xy x !n y !n]
+'point :['x Number 'y Number gfx-point-xy x y]
+'point :['x SNumber 'y SNumber gfx-point-xy x !n y !n]
+'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number
+  gfx-line x1 !sn y1 !sn x2 !sn y2 !sn]
+'line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  gfx-line x1 y1 x2 y2]
+'rect :['x Number 'y Number 'w Number 'h Number
+  gfx-rect x !sn y !sn w !sn h !sn]
+'rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  gfx-rect x y w h]
+'fill-rect :['x Number 'y Number 'w Number 'h Number
+  gfx-fill-rect x !sn y !sn w !sn h !sn]
+'fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  gfx-fill-rect x y w h]
+'circle :['cx Number 'cy Number 'r Number
+  gfx-circle cx !sn cy !sn r !sn]
+'circle :['cx SNumber 'cy SNumber 'r SNumber
+  gfx-circle cx cy r]
+'fill-circle :['cx Number 'cy Number 'r Number
+  gfx-fill-circle cx !sn cy !sn r !sn]
+'fill-circle :['cx SNumber 'cy SNumber 'r SNumber
+  gfx-fill-circle cx cy r]
+'ellipse :['cx Number 'cy Number 'rx Number 'ry Number
+  gfx-ellipse cx !sn cy !sn rx !sn ry !sn]
+'ellipse :['cx SNumber 'cy SNumber 'rx SNumber 'ry SNumber
+  gfx-ellipse cx cy rx ry]
+'gtext :['col Number 'row Number 's String
+  gfx-gtext col !sn row !sn s]
+'gtext :['col SNumber 'row SNumber 's String
+  gfx-gtext col row s]

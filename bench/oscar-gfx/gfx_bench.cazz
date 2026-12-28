@@ -1,0 +1,154 @@
+; Cazzillo side of the Oscar64 graphics comparison.
+; Same primitives, parameters, repetitions and bitmap
+; layout ($E000, cells $C400) as gfx_bench.c. Timing is
+; CIA2 timer A+B chained as a 32-bit cycle counter,
+; identical poke sequence on both sides. Results are
+; Long cycle totals poked at $C800 + 4*index, where
+; run_compare.ts reads them from the RAM dump. After
+; the benches a fixed scene is drawn once for the
+; bitmap byte comparison.
+include "lib/c64-graphics.cazz"
+
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<
+]
+
+; CIA2: timer A free-runs from $FFFF, timer B counts
+; A underflows. Elapsed = (65535-B)*65536 + (65535-A).
+'cia-start :[
+  poke 0xdd0e 0 !<
+  poke 0xdd0f 0 !<
+  poke 0xdd04 255 !<
+  poke 0xdd05 255 !<
+  poke 0xdd06 255 !<
+  poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !<
+  poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !<
+  poke 0xdd0e 0x01 !<
+]
+'cia-elapsed :[
+  poke 0xdd0e 0 !<
+  poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]
+]
+
+pen WHITE
+paper BLACK
+border BLUE
+graphics hires
+
+; 0: empty loop overhead, 10000 iterations
+cia-start
+loop 'i' 10000 []
+store-long 51200 cia-elapsed
+
+; 1: clear x20 (bitmap + cells)
+cia-start
+loop 'i' 20 [clear-graphics]
+store-long 51204 cia-elapsed
+
+; 2: plot x2000, same point
+clear-graphics
+cia-start
+loop 'i' 2000 [plot 10 10]
+store-long 51208 cia-elapsed
+
+; 11: rawplot x2000, same point, pixel only like
+; Oscar bm_set (index 11, after the shared rows)
+clear-graphics
+cia-start
+loop 'i' 2000 [rawplot 10 10]
+store-long 51244 cia-elapsed
+
+; 3: horizontal line 0..319 x200
+clear-graphics
+cia-start
+loop 'i' 200 [line 0 0 319 0]
+store-long 51212 cia-elapsed
+
+; 4: vertical line 0..199 x100
+clear-graphics
+cia-start
+loop 'i' 100 [line 0 0 0 199]
+store-long 51216 cia-elapsed
+
+; 5: diagonal 320x200 x20
+clear-graphics
+cia-start
+loop 'i' 20 [line 0 0 319 199]
+store-long 51220 cia-elapsed
+
+; 6: rect outline 300x180 x50
+clear-graphics
+cia-start
+loop 'i' 50 [rect 10 10 300 180]
+store-long 51224 cia-elapsed
+
+; 7: fill-rect 320x20 x20
+clear-graphics
+cia-start
+loop 'i' 20 [fill-rect 0 0 320 20]
+store-long 51228 cia-elapsed
+
+; 8: fill-circle r=25 x20
+clear-graphics
+cia-start
+loop 'i' 20 [fill-circle 160 100 25]
+store-long 51232 cia-elapsed
+
+; 9: fill-circle r=80 x3
+clear-graphics
+cia-start
+loop 'i' 3 [fill-circle 160 100 80]
+store-long 51236 cia-elapsed
+
+; 10: text 21 chars x50
+clear-graphics
+cia-start
+loop 'i' 50 [gtext 0 0 "CAZZILLO GRAPHICS 207"]
+store-long 51240 cia-elapsed
+
+; 12: unplot x2000 (clips; Oscar bm_clr does not)
+clear-graphics
+plot 10 10
+cia-start
+loop 'i' 2000 [unplot 10 10]
+store-long 51248 cia-elapsed
+
+; 13: point x2000 (clips; Oscar bm_get does not)
+clear-graphics
+plot 10 10
+cia-start
+loop 'i' 2000 [drop point 10 10]
+store-long 51252 cia-elapsed
+
+; 14: rawplot x2000, variable coordinates (no
+; constant folding either side; values from CIA
+; timer so neither compiler knows them)
+'px 160 + [[peek 0xdd04] !n band 63]
+'py 100 + [[peek 0xdd04] !n band 31]
+clear-graphics
+cia-start
+loop 'i' 2000 [rawplot px py]
+store-long 51256 cia-elapsed
+
+; Scene for the bitmap byte comparison. Identical
+; calls in gfx_bench.c; text row excluded there
+; because the fonts differ by design.
+clear-graphics
+line 0 10 319 10
+line 10 20 10 180
+line 20 30 150 90
+rect 170 20 100 60
+fill-rect 20 120 120 30
+fill-circle 250 140 25
+gtext 0 23 "CAZZILLO GRAPHICS 207"
+
+graphics text
+print "DONE"

@@ -25,7 +25,7 @@ import type {
 } from "./src/ast.ts";
 import { buildLinks, createVocabulary } from "./src/vocabulary.ts";
 import {
-    absoluteFileName, analyzeDeadInits, checkForUnusedCode,
+    absoluteFileName, analyzeDeadInits, checkForUnusedCode, collectReservedHeader,
     optimizeSecondPass, parse, prettyPrintFunctionSignature, readFile, reportProgress,
     tokenizeProgram, typeCheck, unwrapSingleChild,
 } from "./src/parser.ts";
@@ -414,7 +414,18 @@ function addIndent(code: Assembly) {
     }
 }
 
-function assignAddressToLocalWords(ast: Token, target: Target): void {
+type SlotOwner = {
+    size: number,
+    loc: Location,
+    key: string,
+    // Provisional sequential address: ordering key for
+    // the repack, and the analysis inventory order.
+    provisional: number,
+    apply: (address: number) => void,
+    def?: object,
+};
+
+function assignAddressToLocalWords(ast: Token, target: Target): SlotOwner[] {
 
     // Absolute variable slots live at $C100-$CFFF on the C64,
     // above the classic data-stack page at $C000-$C0FF (see
@@ -432,22 +443,23 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
     // $C100-$CFFF is RAM the KERNAL never touches, and
     // exhaustion is a compile error instead of a silent
     // overwrite of the I/O area at $D000.
+    //
+    // This pass only inventories the slot owners and gives
+    // each a provisional sequential address (the ordering
+    // the sharing analysis and the repack preserve).
+    // allocateAbsoluteSlots() below then assigns the real
+    // addresses: shareable variables packed into shared
+    // slots, reserved library intervals skipped, area
+    // exhaustion a clear error. Provisional addresses may
+    // cross a reserved range or the area end -- sharing
+    // is exactly what can bring the total back inside.
+    const owners: SlotOwner[] = [];
     let address = target === "c64" ? 0xC100 : target === "vcs" ? 0xC2 : target === "vic20" ? vic20Layout().slotBase : 256 * 2 + 1;
-    const claimSlot = (size: number, loc: Location, key: string): number => {
-        if (target === "c64" && address + size > 0xD000) {
-            logError(loc, `too many variables: the absolute slot area $C100-$CFFF is exhausted at '${key}' (the I/O area starts at $D000); reduce variables/functions or split the program`);
-            exit();
-        }
-        if (target === "vic20" && address + size > vic20Layout().stackBase) {
-            logError(loc, `too many variables for the VIC-20 ${vic20Layout().ram} layout: the absolute slot area $${vic20Layout().slotBase.toString(16).toUpperCase()}-$${(vic20Layout().stackBase - 1).toString(16).toUpperCase()} is exhausted at '${key}'; reduce variables/functions or choose a larger --vic20-ram layout`);
-            exit();
-        }
-        if (target === "vcs" && address + size > 0xD2) {
-            logError(loc, `too many variables for the VCS 128-byte RAM: the absolute slot area $C2-$D1 is exhausted at '${key}'; hot variables use the $94-$9F/$B2-$C1 pool, reduce variables/functions`);
-            exit();
-        }
+    const claimSlot = (size: number, loc: Location, key: string,
+        apply: (address: number) => void, def?: object): number => {
         const claimed = address;
         address += size;
+        owners.push({ size, loc, key, provisional: claimed, apply, def });
         return claimed;
     };
     // VCS: macro contexts run at compile time and claim no
@@ -552,14 +564,17 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
                         // claim theirs like any function.
                         if (target === "vcs" && isMacroSignature(varDef.signatures[i])) continue;
                         if (varDef.signatures[i].address === -1) {
-                            varDef.signatures[i].address = claimSlot(size, token.loc, key);
+                            const signature = varDef.signatures[i];
+                            signature.address = claimSlot(size, token.loc, key,
+                                addr => { signature.address = addr; });
                             if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${varDef.signatures[i].address}`);
                         }
                     }
                 } else if (varDef.type === "value") {
                     if (varDef.address === -1) {
                         const size = sizeOfValueType(context, varDef.out, target, true, 1);
-                        varDef.address = claimSlot(size, token.loc, key);
+                        varDef.address = claimSlot(size, token.loc, key,
+                            addr => { varDef.address = addr; }, varDef);
                         if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${varDef.address}`);
                     }
                 }
@@ -574,7 +589,113 @@ function assignAddressToLocalWords(ast: Token, target: Target): void {
     };
 
     traverseContext(ast);
+    return owners;
+}
 
+// Real absolute slot allocation: run the sharing
+// analysis (interference between contexts, see
+// analyzeAllocation) and repack every owner -- value
+// variables, function signature slots, macro and naked
+// parameter slots the analysis does not inventory -- in
+// provisional order, shareable variables sharing one
+// slot per packed group. Reserved intervals declared
+// by library headers are skipped (a slot never
+// straddles one); exhaustion of the target's slot area
+// is a clear error naming the owner that did not fit
+// and the reserved ranges. Non-6502 callers (the
+// simulator) keep the provisional sequential addresses.
+function allocateAbsoluteSlots(ast: Token, target: Target) {
+    const owners = assignAddressToLocalWords(ast, target);
+    const analysis = analyzeAllocation(ast, target, S.allocReportEnabled);
+    if (!is6502Target(target)) return analysis;
+
+    // Reserved intervals: headers are collected at
+    // include time; deriving again from the recorded
+    // sources covers .caxx cache hits, where an included
+    // file's header is never re-read (dedupe in the
+    // collector makes the second pass a no-op otherwise).
+    for (const [path, text] of Object.entries(S.sourceCode)) {
+        collectReservedHeader(text, path, { row: 1, col: 1, filename: path });
+    }
+    const reserved = [...S.reservedRanges].sort((a, b) => a.start - b.start);
+    const reservedNote = reserved.length === 0 ? ""
+        : `; reserved ranges ${reserved.map(r =>
+            `$${r.start.toString(16).toUpperCase()}-$${r.end.toString(16).toUpperCase()} (${r.source})`).join(", ")} are not available for slots`;
+
+    const slotByDef = new Map<object, number>();
+    for (const variable of analysis.vars) {
+        if (variable.shareable) slotByDef.set(variable.def, variable.slot);
+    }
+    type Group = {
+        size: number, loc: Location, key: string,
+        order: number, members: SlotOwner[],
+    };
+    const groups: Group[] = [];
+    const groupBySlot = new Map<number, Group>();
+    for (const owner of owners) {
+        const slot = owner.def !== undefined ? slotByDef.get(owner.def) : undefined;
+        if (slot === undefined) {
+            groups.push({
+                size: owner.size, loc: owner.loc, key: owner.key,
+                order: owner.provisional, members: [owner],
+            });
+            continue;
+        }
+        let group = groupBySlot.get(slot);
+        if (group === undefined) {
+            group = {
+                size: analysis.slots[slot].size, loc: owner.loc,
+                key: owner.key, order: owner.provisional, members: [],
+            };
+            groupBySlot.set(slot, group);
+            groups.push(group);
+        }
+        group.order = Math.min(group.order, owner.provisional);
+        group.members.push(owner);
+    }
+    groups.sort((a, b) => a.order - b.order);
+
+    let address = target === "c64" ? 0xC100
+        : target === "vcs" ? 0xC2 : vic20Layout().slotBase;
+    for (const group of groups) {
+        for (let moved = true; moved;) {
+            moved = false;
+            for (const range of reserved) {
+                if (address <= range.end
+                    && address + group.size - 1 >= range.start) {
+                    address = range.end + 1;
+                    moved = true;
+                }
+            }
+        }
+        if (target === "c64" && address + group.size > 0xD000) {
+            logError(group.loc, `too many variables: the absolute slot area $C100-$CFFF is exhausted at '${group.key}' (the I/O area starts at $D000); reduce variables/functions or split the program${reservedNote}`);
+            exit();
+        }
+        if (target === "vic20" && address + group.size > vic20Layout().stackBase) {
+            logError(group.loc, `too many variables for the VIC-20 ${vic20Layout().ram} layout: the absolute slot area $${vic20Layout().slotBase.toString(16).toUpperCase()}-$${(vic20Layout().stackBase - 1).toString(16).toUpperCase()} is exhausted at '${group.key}'; reduce variables/functions or choose a larger --vic20-ram layout${reservedNote}`);
+            exit();
+        }
+        if (target === "vcs" && address + group.size > 0xD2) {
+            logError(group.loc, `too many variables for the VCS 128-byte RAM: the absolute slot area $C2-$D1 is exhausted at '${group.key}'; hot variables use the $94-$9F/$B2-$C1 pool, reduce variables/functions${reservedNote}`);
+            exit();
+        }
+        for (const member of group.members) member.apply(address);
+        address += group.size;
+    }
+    if (S.allocReportEnabled) {
+        analysis.lines = analysis.rebuildLines();
+        const base = target === "c64" ? 0xC100
+            : target === "vcs" ? 0xC2 : vic20Layout().slotBase;
+        const hex = (n: number) => "$" + n.toString(16).toUpperCase();
+        const section = [
+            "",
+            `-- absolute slots: ${hex(base)}-${hex(address - 1)} (${address - base} bytes after sharing${reserved.length > 0 ? `, reserved ${reserved.map(r => `${hex(r.start)}-${hex(r.end)}`).join(", ")} skipped` : ""}) --`,
+        ];
+        const endIndex = analysis.lines.indexOf("=== end allocation report ===");
+        if (endIndex >= 0) analysis.lines.splice(endIndex, 0, ...section);
+    }
+    return analysis;
 }
 
 // brief help, show switches from command line
@@ -829,9 +950,8 @@ async function main() {
     // x86 and m68k frame offsets are assigned inside
     // their backends; the fixed-address assignment is
     // 6502 only.
-    if (!isX86Target(target) && !isAmigaTarget(target) && target !== "sharp") assignAddressToLocalWords(astProgram, target);
-    if (S.allocReportEnabled || (S.zpRegistersEnabled && is6502Target(target))) {
-        const analysis = analyzeAllocation(astProgram, target);
+    if (!isX86Target(target) && !isAmigaTarget(target) && target !== "sharp") {
+        const analysis = allocateAbsoluteSlots(astProgram, target);
         if (S.zpRegistersEnabled && is6502Target(target)) {
             allocateHotVariables(analysis);
             analyzeZpByteRanges(astProgram);
@@ -1232,10 +1352,9 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         checkSyntaxRuntime(astProgram, target);
         buildLinks(astProgram, undefined);
         analyzeDeadInits(astProgram);
-        if (!isX86Target(target) && !isAmigaTarget(target) && target !== "sharp") assignAddressToLocalWords(astProgram, target);
         let allocReport: string | undefined;
-        if (S.allocReportEnabled || (S.zpRegistersEnabled && is6502Target(target))) {
-            const analysis = analyzeAllocation(astProgram, target);
+        if (!isX86Target(target) && !isAmigaTarget(target) && target !== "sharp") {
+            const analysis = allocateAbsoluteSlots(astProgram, target);
             if (S.zpRegistersEnabled && is6502Target(target)) {
                 allocateHotVariables(analysis);
                 analyzeZpByteRanges(astProgram);

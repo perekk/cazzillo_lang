@@ -775,7 +775,64 @@ const KNOWN_TARGETS = [
     "c64", "vcs", "vic20", "linux", "freebsd",
     "amiga", "amiga-dos", "sharp",
 ];
+// Reserved memory declaration, same leading comment
+// block as the targets guard:
+//   ; reserved: [$C400-$CFFF]
+//   ; reserved: [$C400-$C7FF $CC00-$CFFF]
+// End inclusive, $hex / 0xhex / decimal. A library that
+// owns a fixed memory block (screen RAM, sprite data, a
+// charset copy) declares it here and the absolute slot
+// allocator never places a variable or signature slot
+// inside: before this, the graphics library reserved
+// $C400-$CFFF by convention only and a large enough
+// program's slots walked into the colour cells in
+// silence. The mechanism is general -- the compiler
+// knows intervals, never what they are for. Overlapping
+// declarations from different libraries union (the
+// allocator skips the merged set); including the same
+// file twice collects its ranges once.
+export function collectReservedHeader(source: string, includedName: string, loc: Location) {
+    for (const line of source.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed === "") continue;
+        if (!trimmed.startsWith(";")) break;
+        const match = trimmed.match(/^;\s*reserved:\s*(.*)$/);
+        if (match === null) continue;
+        const list = match[1].match(/^\[([^\]]*)\]\s*$/);
+        const malformed = () => {
+            logError(loc, `${includedName}: malformed reserved header '${trimmed}', write ; reserved: [$C400-$CFFF] with inclusive address ranges`);
+            exit();
+        };
+        if (list === null) malformed();
+        const parts = list![1].trim().split(/\s+/).filter(part => part !== "");
+        if (parts.length === 0) malformed();
+        const parseAddress = (text: string): number => {
+            const value = text.startsWith("$")
+                ? parseInt(text.slice(1), 16)
+                : text.toLowerCase().startsWith("0x")
+                    ? parseInt(text.slice(2), 16)
+                    : /^\d+$/.test(text) ? parseInt(text, 10) : NaN;
+            if (!Number.isInteger(value) || value < 0) malformed();
+            return value;
+        };
+        for (const part of parts) {
+            const range = part.match(/^(.+)-(.+)$/);
+            if (range === null) malformed();
+            const start = parseAddress(range![1]);
+            const end = parseAddress(range![2]);
+            if (end < start) malformed();
+            const known = S.reservedRanges.some(r =>
+                r.start === start && r.end === end
+                && r.source === includedName);
+            if (!known) {
+                S.reservedRanges.push({ start, end, source: includedName });
+            }
+        }
+    }
+}
+
 function checkTargetsHeader(source: string, includedName: string, loc: Location) {
+    collectReservedHeader(source, includedName, loc);
     for (const line of source.split("\n")) {
         const trimmed = line.trim();
         if (trimmed === "") continue;
@@ -2792,6 +2849,8 @@ function tryCaxxTokenize(
 }
 
 export function tokenizeProgram(source: string, filename: string, vocabulary: Vocabulary, target: string): AST {
+    // The entry file may declare reserved ranges too.
+    collectReservedHeader(source, filename, { row: 1, col: 1, filename });
     // .caxx library cache: when the program starts with
     // library includes, load or build the parsed prefix
     // snapshot and return only the user tokens; parse()

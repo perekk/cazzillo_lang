@@ -440,3 +440,44 @@ struct Stack [
   buffer: buffer . "]"
   buffer !word
 ]
+
+; SQRT: integer square root, floor, binary method
+; (shifts and adds, no division). Number and Long
+; overloads; the result has the argument's type.
+; Useful wherever a distance or a circle half-width
+; is needed on a machine without floats.
+'sqrt :['n Number
+  'r 0
+  'bit 16384
+  while bit > n [
+    bit: bit shr 2
+  ]
+  while bit > 0 [
+    either n >= r + bit [
+      n: n - [r + bit]
+      r: [r shr 1] + bit
+    ] [
+      r: r shr 1
+    ]
+    bit: bit shr 2
+  ]
+  r
+]
+
+'sqrt :['n Long
+  'r 0 !l
+  'bit 1073741824 !l
+  while bit > n [
+    bit: bit shr 2
+  ]
+  while bit > 0 !l [
+    either n >= r + bit [
+      n: n - [r + bit]
+      r: [r shr 1] + bit
+    ] [
+      r: r shr 1
+    ]
+    bit: bit shr 2
+  ]
+  r
+]
