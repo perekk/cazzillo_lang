@@ -17,7 +17,7 @@
 ; Compile: deno run --allow-all cazz.ts c64 compile examples/85_C64_zp_foreach.cazz --zp-registers
 ; Run:     deno run --allow-all cazz.ts c64 run examples/85_C64_zp_foreach.cazz --zp-registers
 
-include "lib/c64.cazz"
+include "lib/std.cazz"
 
 ; outer i and v, shadowed by every foreach below
 'i 77

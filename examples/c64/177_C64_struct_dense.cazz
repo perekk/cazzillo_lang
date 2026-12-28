@@ -11,7 +11,7 @@
 ; Compile: deno run --allow-all cazz.ts c64 compile examples/177_C64_struct_dense.cazz --zp-registers
 ; Run:     deno run --allow-all cazz.ts c64 run examples/177_C64_struct_dense.cazz --zp-registers
 ; Sim:     deno run --allow-all cazz.ts sim examples/177_C64_struct_dense.cazz --quiet
-include "lib/c64.cazz"
+include "lib/std.cazz"
 
 struct Coord [ 'x Number 'y Number ]
 struct Point [ 'label String 'x Number 'y Number ]

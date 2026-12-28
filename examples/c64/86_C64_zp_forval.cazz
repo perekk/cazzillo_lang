@@ -11,7 +11,7 @@
 ; Compile: deno run --allow-all cazz.ts c64 compile examples/86_C64_zp_forval.cazz --zp-registers
 ; Run:     deno run --allow-all cazz.ts c64 run examples/86_C64_zp_forval.cazz --zp-registers
 
-include "lib/c64.cazz"
+include "lib/std.cazz"
 
 'v 88
 
