@@ -1503,6 +1503,39 @@ function buildExpansionScopeTemplate(
         // definition enters as cloned, flattened tokens, not
         // serialized text, keeping its true source location.
         const flattened = flattenTokens([cloneTokenTree(definition)]);
+        if (definition.type === "derive" && definition.childs.length === 0) {
+            // A derive declaration registers early, in the
+            // flat scan, before its token groups: a macro
+            // expansion whose scope is built from the
+            // registry (a naked sim body grouping before
+            // the scan reaches the declaration, as when
+            // lib/sharp.cazz precedes lib/sharp-real.cazz
+            // and its derive Real) transports the bare
+            // derive token, whose name and base operands
+            // are not definitions and do not travel with
+            // it. Rebuild the operands from the registry
+            // entry this very token registered, so the
+            // declaration regroups whole in the expansion
+            // program instead of failing as a derive with
+            // no name and no base.
+            const entry = Object.entries(
+                definition.context?.varsDefinition ?? {})
+                .find((entry): entry is [string, VarDefinitionDerived] =>
+                    entry[1].type === "derived"
+                    && entry[1].token === definition);
+            if (entry !== undefined) {
+                const [name, def] = entry;
+                const baseName = Object.keys(DERIVED_BASES)
+                    .find(key => DERIVED_BASES[key] === def.base);
+                const operands = tokenizer(`${name} ${baseName}`,
+                    definition.loc.filename, vocabulary, true);
+                operands.forEach(operand => {
+                    operand.loc = definition.loc;
+                    addInstrData(operand, vocabulary);
+                });
+                flattened.push(...operands);
+            }
+        }
         flattened.forEach(child => assignExpansionContexts(child, container.context!));
         if (S.definitionAliasRegistry.size !== aliasRegistrySize) {
             registerDefinitionAliasPlaceholders(astProgram);

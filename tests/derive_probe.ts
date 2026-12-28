@@ -114,6 +114,18 @@ const cases: Case[] = [
     { name: "recursive derived parameter", source: `${HEAD}'conta :[ 's Soldi 'n Number either n = 0 [s] [conta [s + [soldi 1 !l]] n - 1] ]\nprint conta [soldi 40 !l] 2`, output: "42 soldi" },
     { name: "macro scalar derived unknown", source: `${HEAD}'m :[ 's Soldi '[print {s}] ]\n'f :[ 'x Soldi m x ]\nprint f soldi 1 !l`, error: "compile-time known" },
     { name: "array print with as-string", source: `${HEAD}'arr array 2 Soldi\nchange arr 0 soldi 3 !l\nchange arr 1 soldi 4 !l\nprint arr`, output: "[3 soldi 4 soldi]" },
+    // A derive declared after a naked definition whose
+    // sim body expands a macro: the declaration
+    // registers early, so the expansion scope built
+    // from the registry transports it before its token
+    // has grouped with its name and base operands.
+    // This is lib/sharp.cazz before lib/sharp-real.cazz
+    // and its derive Real.
+    {
+        name: "derive after naked sim macro",
+        source: `${HEAD}'foo :[ naked asm [ "nop" ] sim '[ print 1 ] ]\nderive Peso Long\n'as-string :[ 'x Peso   x !Long !str ]\nprint 5 !l !Peso`,
+        output: "5",
+    },
 ];
 
 let failures = 0;
