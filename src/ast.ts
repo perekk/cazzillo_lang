@@ -8,7 +8,7 @@
 
 // The one version string of the compiler: the CLI banner
 // prints it, hosts may read it from here. Bump it here only.
-export const CAZZILLO_VERSION = "0.0.1";
+export const CAZZILLO_VERSION = "0.0.2";
 
 // Compiler log level. "normal" is the default everywhere: the
 // CLI prints a four-line summary (version, macro expansions
@@ -539,6 +539,69 @@ export type FunctionSignature = {
     // Syntax capture and its node must read a tipo
     // without expanding the call early.
     expansionOut?: ValueType,
+    // Type-union signature: ONE definition whose
+    // parameters each accept a set of types (a named
+    // union such as GfxColor, an inline [Byte Number],
+    // or a distributed form such as array Word Integer).
+    // ins holds the first member of each set: that
+    // combination is the body grouped at definition
+    // time. A call matching another combination lazily
+    // instantiates the same written body with those
+    // concrete parameter types (see the parser's union
+    // instantiation) and caches the resulting signature;
+    // combinations never called are never grouped, never
+    // emitted and never serialised. insNames is the
+    // signature as written, for diagnostics
+    // (pen(GfxColor), not the member types).
+    insSets?: Array<Array<ValueType>>,
+    insNames?: Array<string>,
+    // The definition as written, ungrouped (the name
+    // token and its ref_block with flat childs), kept on
+    // the template signature so an instantiation clones
+    // and regroups it with concrete parameter types.
+    // Serialised with the signature in a .caxx snapshot:
+    // one body, not one clone per combination.
+    unionBody?: Array<Token>,
+    // The definition tokens in scope where the union
+    // definition was written: an instantiation regroups
+    // the body in that lexical scope, so a macro call in
+    // the body expands with the definitions the author
+    // could see, exactly as the first combination did.
+    unionScopeDefinitions?: Array<Token>,
+    // On an instantiated signature: the union template
+    // it was specialised from. Exempts it from the
+    // signature-collision check against its own template
+    // and keys the instantiation cache.
+    instantiatedFrom?: FunctionSignature,
+    // Internal: placeholder for a union combination
+    // whose body is being grouped right now, so a
+    // recursive call inside it resolves to this very
+    // signature instead of instantiating again.
+    unionPlaceholder?: boolean,
+}
+
+// The parameter types of a signature as written: a
+// union parameter reads as its union (GfxColor,
+// [Byte Number], array Word Integer), never as the
+// member combination that happened to be grouped first.
+export function signatureDisplayIns(signature: FunctionSignature): Array<string> {
+    return signature.insNames
+        ?? signature.ins.map(type => humanReadableType(type));
+}
+
+// Lazy union instantiation lives in the parser (it
+// regroups the written body); matching lives here.
+// The parser registers its instantiator, and a match
+// against a union template hands the call arguments
+// to it, receiving the concrete signature for that
+// combination (the template itself for the first
+// combination, or when the argument types are not
+// concrete enough yet and validation defers).
+export type UnionInstantiator =
+    (template: FunctionSignature, tokenChilds: Array<Token>) => FunctionSignature;
+let unionInstantiator: UnionInstantiator | undefined;
+export function setUnionInstantiator(instantiator: UnionInstantiator): void {
+    unionInstantiator = instantiator;
 }
 
 export type VarDefinitionFunction = VarDefinitionBase & {
@@ -2519,69 +2582,80 @@ export function isUnknownExpansionType(token: Token): boolean {
 
 export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Array<FunctionSignature>): FunctionSignature | undefined {
 
-    const compatible = (currentSignature: FunctionSignature): boolean => {
-        const currentParameters = currentSignature.ins;
-        if (currentParameters.length !== tokenChilds.length) return false;
-        for (let j = 0; j < currentParameters.length; j++) {
-            const currentSignatureType = currentParameters[j];
-            const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
-            if (areTypesEqual(currentSignatureType, childOuputType)) continue;
-            if (childOuputType === "never") continue;
-            if ((childOuputType as string) === "any") continue;
-            if (isUnknownExpansionType(tokenChilds[j])) continue;
-            if (isNumericValueType(currentSignatureType) && isIntegerLiteral(tokenChilds[j])) continue;
-            if (currentSignatureType instanceof Array) {
-                const [sign1, sign2] = currentSignatureType;
-                if (sign1 === "word" && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
-                    continue;
+    // One parameter against one accepted type. A union
+    // parameter accepts a set of types: it is compatible
+    // when any member is, exactly as the same call would
+    // have matched that member's clone before unions
+    // became signatures.
+    const parameterCompatible = (currentSignatureType: ValueType, j: number): boolean => {
+        const childOuputType = getReturnTypeOfAWord(tokenChilds[j]);
+        if (areTypesEqual(currentSignatureType, childOuputType)) return true;
+        if (childOuputType === "never") return true;
+        if ((childOuputType as string) === "any") return true;
+        if (isUnknownExpansionType(tokenChilds[j])) return true;
+        if (isNumericValueType(currentSignatureType) && isIntegerLiteral(tokenChilds[j])) return true;
+        if (currentSignatureType instanceof Array) {
+            const [sign1, sign2] = currentSignatureType;
+            if (sign1 === "word" && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
+                return true;
+            }
+            if (sign1 === "syntax" && (sign2 === "any"
+                || areTypesEqual(sign2, childOuputType)
+                || tokenChilds[j].type === "block"
+                || tokenChilds[j].type === "syntax_block"
+                || tokenChilds[j].type === "word_block")) {
+                return true;
+            }
+            if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any") {
+                if (areTypesEqual(sign2[1], childOuputType)) {
+                    return true;
                 }
-                if (sign1 === "syntax" && (sign2 === "any"
-                    || areTypesEqual(sign2, childOuputType)
-                    || tokenChilds[j].type === "block"
-                    || tokenChilds[j].type === "syntax_block"
-                    || tokenChilds[j].type === "word_block")) {
-                    continue;
-                }
-                if (sign1 === "array" && sign2 instanceof Array && sign2[0] === "word" && sign2[1] !== "any") {
-                    if (areTypesEqual(sign2[1], childOuputType)) {
-                        continue;
+                if (tokenChilds[j].type === "word_block") {
+                    const inner = tokenChilds[j].childs;
+                    const innerType = inner.length === 1
+                        && !(inner[0].type === "word"
+                            && getWordDefinition(inner[0].context, inner[0].txt) === undefined)
+                        ? getReturnTypeOfAWord(inner[0])
+                        : (() => {
+                            const last = inner.at(-1);
+                            const def = last ? getWordDefinition(last.context, last.txt) : undefined;
+                            return def?.type === "function" && def.position === "postfix"
+                                ? def.signatures[0]?.out : undefined;
+                        })();
+                    if (innerType !== undefined
+                        && !areTypesEqual(sign2[1], innerType)) {
+                        // fall through to mismatch
+                    } else {
+                        return true;
                     }
-                    if (tokenChilds[j].type === "word_block") {
-                        const inner = tokenChilds[j].childs;
-                        const innerType = inner.length === 1
-                            && !(inner[0].type === "word"
-                                && getWordDefinition(inner[0].context, inner[0].txt) === undefined)
-                            ? getReturnTypeOfAWord(inner[0])
-                            : (() => {
-                                const last = inner.at(-1);
-                                const def = last ? getWordDefinition(last.context, last.txt) : undefined;
-                                return def?.type === "function" && def.position === "postfix"
-                                    ? def.signatures[0]?.out : undefined;
-                            })();
-                        if (innerType !== undefined
-                            && !areTypesEqual(sign2[1], innerType)) {
-                            // fall through to mismatch
-                        } else {
-                            continue;
-                        }
-                    }
-                }
-                const childTokenType = tokenChilds[j].type;
-                if (areTypesEqual(currentSignatureType, ["array", ["word", "any"]]) && childTokenType === "block") {
-                    continue;
-                }
-                if (areTypesEqual(currentSignatureType, ["array", ["syntax", "any"]])
-                    && (childTokenType === "block"
-                        || childTokenType === "syntax_block"
-                        || childTokenType === "word_block")) {
-                    continue;
-                }
-                if (sign1 === "syntax"
-                    && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
-                    continue;
                 }
             }
+            const childTokenType = tokenChilds[j].type;
+            if (areTypesEqual(currentSignatureType, ["array", ["word", "any"]]) && childTokenType === "block") {
+                return true;
+            }
+            if (areTypesEqual(currentSignatureType, ["array", ["syntax", "any"]])
+                && (childTokenType === "block"
+                    || childTokenType === "syntax_block"
+                    || childTokenType === "word_block")) {
+                return true;
+            }
+            if (sign1 === "syntax"
+                && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
+                return true;
+            }
+        }
             return false;
+    };
+
+    const parameterTypes = (sig: FunctionSignature, j: number): Array<ValueType> =>
+        sig.insSets?.[j] ?? [sig.ins[j]];
+
+    const compatible = (currentSignature: FunctionSignature): boolean => {
+        if (currentSignature.ins.length !== tokenChilds.length) return false;
+        for (let j = 0; j < currentSignature.ins.length; j++) {
+            if (!parameterTypes(currentSignature, j)
+                .some(type => parameterCompatible(type, j))) return false;
         }
         return true;
     };
@@ -2594,11 +2668,13 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
     const exact = signatures.find(sig =>
         sig.ins.length === tokenChilds.length
         && sig.ins.every((t, j) =>
-            areTypesEqual(t, getReturnTypeOfAWord(tokenChilds[j]))));
+            parameterTypes(sig, j).some(member =>
+                areTypesEqual(member, getReturnTypeOfAWord(tokenChilds[j])))));
     const ordered = [...signatures].sort((a, b) => {
-        const specific = (sig: FunctionSignature) => sig.ins.some(t =>
-            t instanceof Array && t[0] === "array" && t[1] instanceof Array
-            && t[1][0] === "word" && t[1][1] !== "any") ? 0 : 1;
+        const specific = (sig: FunctionSignature) => sig.ins.some((t, j) =>
+            parameterTypes(sig, j).some(member =>
+                member instanceof Array && member[0] === "array" && member[1] instanceof Array
+                && member[1][0] === "word" && member[1][1] !== "any")) ? 0 : 1;
         // A block capture knows its shape before the
         // signature is chosen: array Syntax any for an
         // element sequence, Syntax any for one expression.
@@ -2608,7 +2684,8 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
         // parameter (a Syntax Word binder) keeps the
         // whole signature from being exact.
         const exactMatches = (sig: FunctionSignature) => sig.ins
-            .filter((t, j) => areTypesEqual(t, getReturnTypeOfAWord(tokenChilds[j])))
+            .filter((t, j) => parameterTypes(sig, j).some(member =>
+                areTypesEqual(member, getReturnTypeOfAWord(tokenChilds[j]))))
             .length;
         return exactMatches(b) - exactMatches(a)
             || specific(a) - specific(b);
@@ -2626,21 +2703,29 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
     const ambiguous = signatures.some(sig => sig !== chosen
         && compatible(sig)
         && sig.ins.some((t, j) => {
-            const chosenType = chosen.ins[j];
             const child = tokenChilds[j];
-            return containsSyntaxType(t) !== containsSyntaxType(chosenType)
+            return parameterTypes(sig, j).some(containsSyntaxType)
+                !== parameterTypes(chosen, j).some(containsSyntaxType)
                 && child.type !== "block"
                 && child.type !== "syntax_block"
                 && child.type !== "word_block";
         }));
     if (ambiguous) return undefined;
 
-    for (let j = 0; j < chosen.ins.length; j++) {
-        if (isNumericValueType(chosen.ins[j])) {
-            adaptLiteralToType(tokenChilds[j], chosen.ins[j], `parameter ${j + 1} declared ${typeNameOf(chosen.ins[j])}`);
+    // A union template matched: specialise it to the
+    // concrete combination this call uses (cached in
+    // the parser), so the caller always receives a
+    // signature whose ins, out and body are concrete.
+    const concrete = chosen.insSets !== undefined && unionInstantiator !== undefined
+        ? unionInstantiator(chosen, tokenChilds)
+        : chosen;
+
+    for (let j = 0; j < concrete.ins.length; j++) {
+        if (isNumericValueType(concrete.ins[j])) {
+            adaptLiteralToType(tokenChilds[j], concrete.ins[j], `parameter ${j + 1} declared ${typeNameOf(concrete.ins[j])}`);
         }
     }
-    return chosen;
+    return concrete;
 }
 
 export function sizeOfContextMetadata(context: Context, target: Target): number {

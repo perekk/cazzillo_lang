@@ -16,7 +16,7 @@ import {
     isArraySyntaxType, isDerivedType, isParameter, isRomArrayType, isSyntaxType, isTypeToken, logError, LONG_MASK, MacroCompileError,
     maskForType, nakedDefinitionOf, numericOperandTypes, numericRank, parseLiteralBigInt,
     printModeOf, promoteNumeric, isNumericValueType, isPair64Type, isSignedType, signedValue, syntaxHeadText, syntaxTypeText, widthForType, romArrayBytes, sizeOfContext, sizeOfContextWithMetadata,
-    sizeOfValueType, tokenToString, wrapByte, wrapForType, wrapLong,
+    signatureDisplayIns, sizeOfValueType, tokenToString, wrapByte, wrapForType, wrapLong,
     wrapNumber,
 } from "./ast.ts";
 import type {
@@ -1678,7 +1678,7 @@ export function createVocabulary(): Vocabulary {
                     const signature = findSuitableSignature(token.childs, varDef.signatures);
                     if (signature === undefined) {
                         const strSignatures = varDef.signatures.map(
-                            signature => "    " + token.txt + "(" + signature.ins.map(type => humanReadableType(type)).join(", ") + ")"
+                            signature => "    " + token.txt + "(" + signatureDisplayIns(signature).join(", ") + ")"
                         ).join("\n");
                         const actualSignature = token.txt + "(" + token.childs.map(child => humanReadableType(givenTypeOfAWord(child))).join(", ") + ")";
                         logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
@@ -1702,7 +1702,7 @@ export function createVocabulary(): Vocabulary {
                     const signature = findSuitableSignature(token.childs, varDef.signatures);
                     if (signature === undefined) {
                         const strSignatures = varDef.signatures.map(
-                            signature => signature.ins.map(type => humanReadableType(type)).join(",")
+                            signature => signatureDisplayIns(signature).join(",")
                         ).join("\n");
                         logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}, no one found!`);
                         exit();

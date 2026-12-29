@@ -1,15 +1,15 @@
-// Diagnostic row probe: union expansion is textual --
-// a definition with a union parameter is cloned once per
-// member type before tokenizing -- and the clones used to
-// insert their own lines into the row count, so every
-// diagnostic below a union definition pointed rows too
-// low (+6 in lib/c64-graphics.cazz below pen/paper/
-// border, +315 in lib/core.cazz below the Integer
-// comparisons). The expansion now carries a row map back
-// to the written lines. This probe pins exact rows (and
-// the column after a padded member type) for the minimal
-// shapes, the real libraries, and a warning and an error
-// landing below a cloned definition.
+// Diagnostic row probe: a union parameter used to expand
+// its definition textually into one clone per member
+// type before tokenizing, and the clones inserted their
+// own lines into the row count, so every diagnostic
+// below a union definition pointed rows too low (+6 in
+// lib/c64-graphics.cazz below pen/paper/border, +315 in
+// lib/core.cazz below the Integer comparisons). A union
+// is a signature now -- one definition, parameter type
+// sets -- so rows and columns are the written ones by
+// construction. This probe pins exact rows and columns
+// for the minimal shapes, the real libraries, and a
+// warning and an error landing below a union definition.
 //
 // Run: deno run --allow-all tests/diagnostic_rows_probe.ts
 
@@ -64,33 +64,28 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
         .map(t => t.loc.row);
 }
 
-// One-line definition cloned twice: the marker below was
-// reported one row low, the second clone on the marker's
-// written row.
+// One-line union definition: one definition token, the
+// marker below on its written row.
 {
     const tokens = tokenize([
         `'Color [Byte Number]`, // 1
         `'pen :['c Color c]`,   // 2
         `'after 42`,            // 3
     ].join("\n"));
-    check("one-line clone: both clones on the written row",
-        rowsOf(tokens, "pen"), [2, 2]);
-    check("one-line clone: marker below exact",
+    check("one-line union: one definition on the written row",
+        rowsOf(tokens, "pen"), [2]);
+    check("one-line union: marker below exact",
         rowsOf(tokens, "after"), [3]);
-    // Body c sits at column 17 as written; the Byte clone
-    // pads the shorter member type to keep it there. The
-    // Number clone is one character wider than the union
-    // name, so its body column shifts by that one -- the
-    // textual expansion cannot do better, and the row,
-    // which the caret line is read by, stays exact.
-    check("one-line clone: body columns",
+    // Body c sits at column 17 as written, exactly: no
+    // member type is ever substituted into the text.
+    check("one-line union: body column",
         tokens.filter(t => t.txt === "c" && t.loc.col > 10)
             .map(t => t.loc.col),
-        [17, 18]);
+        [17]);
 }
 
-// Multi-line definition: body tokens of every clone map
-// to the written body lines, marker below exact.
+// Multi-line definition: body tokens on the written
+// body lines, marker below exact.
 {
     const tokens = tokenize([
         `'Color [Byte Number]`, // 1
@@ -99,27 +94,26 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
         `]`,                    // 4
         `'after 42`,            // 5
     ].join("\n"));
-    check("multi-line clone: clones on the written row",
-        rowsOf(tokens, "border"), [2, 2]);
-    // Parameter c on row 2, body c on row 3, per clone.
-    check("multi-line clone: body rows as written",
-        rowsOf(tokens, "c"), [2, 3, 2, 3]);
-    check("multi-line clone: marker below exact",
+    check("multi-line union: one definition on the written row",
+        rowsOf(tokens, "border"), [2]);
+    // Parameter c on row 2, body c on row 3.
+    check("multi-line union: body rows as written",
+        rowsOf(tokens, "c"), [2, 3]);
+    check("multi-line union: marker below exact",
         rowsOf(tokens, "after"), [5]);
 }
 
-// Two union parameters, four clones (the cell-color
-// shape): the shift used to grow by six rows per such
-// definition.
+// Two union parameters (the cell-color shape): still
+// one definition, no cartesian clones.
 {
     const tokens = tokenize([
         `'Color [Byte Number]`,                    // 1
         `'cell :['fg Color 'bg Color fg]`,         // 2
         `'after 42`,                               // 3
     ].join("\n"));
-    check("cartesian clones: all four on the written row",
-        rowsOf(tokens, "cell"), [2, 2, 2, 2]);
-    check("cartesian clones: marker below exact",
+    check("two union parameters: one definition on the written row",
+        rowsOf(tokens, "cell"), [2]);
+    check("two union parameters: marker below exact",
         rowsOf(tokens, "after"), [3]);
 }
 
@@ -133,8 +127,8 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
         rowsOf(tokens, "after"), [2]);
 }
 
-// A union declaration spanning lines is erased by
-// blanking: rows below it stay as written.
+// A union declaration spanning lines: rows below it
+// stay as written.
 {
     const tokens = tokenize([
         `'Color [Byte`,   // 1
@@ -146,18 +140,18 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
         rowsOf(tokens, "after"), [4]);
 }
 
-// The real libraries. Graphics: pen/paper/border clones
-// used to shift everything below by +6, cell-color by
-// +12 more, so plot (written 856) reported 874. Core:
+// The real libraries. Graphics: pen/paper/border used
+// to shift everything below by +6, cell-color by +12
+// more, so plot (written 856) reported 874. Core:
 // the Integer comparisons shifted 'and (written 99) to
 // 414. A union-free library is untouched either way.
 {
     const tokens = tokenize(`include "lib/c64-graphics.cazz"\n'x 1`);
-    check("graphics: border clones on written row 197",
-        rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [197, 197]);
-    check("graphics: cell-color clones on written rows",
+    check("graphics: border definition on written row 197",
+        rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [197]);
+    check("graphics: cell-color definitions on written rows",
         rowsOf(tokens, "cell-color", "lib/c64-graphics.cazz"),
-        [852, 852, 852, 852, 854, 854, 854, 854]);
+        [852, 854]);
     check("graphics: plot on written rows 856/857",
         rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [856, 857]);
 }
@@ -172,7 +166,7 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
         rowsOf(tokens, "gotoxy", "lib/c64.cazz")[0], 119);
 }
 
-// End to end: a capture warning below a cloned
+// End to end: a capture warning below a union definitiond
 // definition reports the written row, so the caret
 // lands on the line the programmer sees.
 {
@@ -193,15 +187,15 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
         parse(S.vocabulary, program, "probe.cazz");
         const warnings = (S.hostDiagnostics ?? [])
             .filter(d => d.warning && d.message.includes("captures '"));
-        check("warning below a clone: one warning", warnings.length, 1);
-        check("warning below a clone: written row",
+        check("warning below a union definition: one warning", warnings.length, 1);
+        check("warning below a union definition: written row",
             warnings[0]?.row, 4);
     } finally {
         S.hostDiagnostics = null;
     }
 }
 
-// And an error below a cloned definition: the reserved
+// And an error below a union definitiond definition: the reserved
 // __ prefix is refused at tokenize time.
 {
     resetCompilerState();
@@ -216,10 +210,10 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
     ].join("\n");
     try {
         tokenizeProgram(source, "probe.cazz", S.vocabulary, "c64");
-        check("error below a clone: refused", "no error", "error");
+        check("error below a union definition: refused", "no error", "error");
     } catch {
         const errors = (S.hostDiagnostics ?? []).filter(d => !d.warning);
-        check("error below a clone: written row", errors[0]?.row, 3);
+        check("error below a union definition: written row", errors[0]?.row, 3);
     } finally {
         S.hostDiagnostics = null;
     }

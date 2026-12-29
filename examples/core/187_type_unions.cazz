@@ -1,6 +1,6 @@
-; Stage 2 type unions: fake assignment registers the
-; union (no code), a parameter typed by a union expands
-; the definition into one overload per member type.
+; Type unions: the declaration registers a set of types
+; (no code), a parameter typed by a union accepts any
+; member in one definition, specialised per call.
 include "lib/std.cazz"
 
 'ListaInteri [array Byte array Number array Long]

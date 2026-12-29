@@ -400,8 +400,12 @@ including the minima and the wrap at both ends.
 
 A type union names a set of types a parameter accepts. There are no
 pipes: a union is declared with a fake assignment, or written inline in
-a signature, and the definition expands into one overload per member
-type. Unions can be parameterised — `array Integer` is an array of any
+a signature, and the parameter's type in that one definition's
+signature is the set itself: a call matches by membership, a macro
+instantiates with the concrete types it is given, and a function
+specialises only for the combinations actually called. Two signatures
+that could match the same call collide and are refused at definition
+time. Unions can be parameterised — `array Integer` is an array of any
 integer type — and they work in macro capture signatures too, where the
 captured type is known at the call site. The core library declares
 `Integer`, every integer type:

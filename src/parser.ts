@@ -12,7 +12,7 @@ import {
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
     isArrayLikeType, isDerivedType, isMacroSignature, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
-    macroTraceFilterMatches, nakedDefinitionOf, numberMask, parseLiteralBigInt, sizeOfContextMetadata, sizeOfValueType,
+    macroTraceFilterMatches, nakedDefinitionOf, numberMask, parseLiteralBigInt, setUnionInstantiator, signatureDisplayIns, sizeOfContextMetadata, sizeOfValueType,
     resetCompilerState, tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
 import type {
@@ -161,7 +161,7 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
         } else {
             // no signature found !
             const strSignatures = varDef.signatures.map(
-                signature => "    " + token.txt + "(" + signature.ins.map(type => humanReadableType(type)).join(", ") + ")"
+                signature => "    " + token.txt + "(" + signatureDisplayIns(signature).join(", ") + ")"
             ).join("\n");
             const actualSignature = token.txt + "(" + token.childs.map(child => humanReadableType(givenTypeOfAWord(child))).join(", ") + ")";
             logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
@@ -495,18 +495,22 @@ function validateNumericLiterals(sequence: AST) {
     }
 }
 
-// Stage 2 type unions: a block of types only, declared
-// parser special case. Fake assignment registers the union
-// (semantic only, no code); a definition parameter typed
-// by a union (named or inline block) expands the
-// definition into one clone per member type (cartesian
-// over union parameters), each clone grouped, typechecked
-// and code-generated as an ordinary overload. Macros know
-// the concrete type at application through the matching
-// clone; functions get one body per member, verified per
-// clone. Expansion is textual, before tokenizing, so
-// every later phase sees only ordinary definitions and
-// the golden corpus of union-free code is untouched.
+// Type unions are signatures, not text. A union
+// declaration ('GfxColor [Byte Number]) registers a
+// name for a set of types, semantic only, no code. A
+// definition parameter typed by a union (named, inline
+// block, or distributed over a constructor as in
+// array Word Integer) makes ONE definition whose
+// signature parameter is that set of types: matching is
+// by membership, a macro instantiates at application
+// with the concrete types the call carries, and a
+// function specialises lazily, only for the
+// combinations actually called, cached per combination
+// and dead-code-eliminated per combination. The body
+// is written, grouped, serialised in .caxx snapshots
+// and diagnosed exactly once, as written: no cartesian
+// clones, so diagnostic rows and columns are the
+// written ones by construction.
 const unionRegistry = new Map<string, string[]>([
     ["Integer", ["Byte", "SByte", "Number", "SNumber", "Long", "SLong", "2Long", "S2Long"]],
 ]);
@@ -530,33 +534,6 @@ function typeConstructors(vocabulary: Vocabulary): Map<string, number> {
     ctors.set("array", 1);
     ctors.set("rom-array", 1);
     return ctors;
-}
-
-function unionTokens(text: string): { txt: string, start: number, end: number }[] {
-    const out: { txt: string, start: number, end: number }[] = [];
-    let i = 0;
-    while (i < text.length) {
-        const c = text[i];
-        if (c === ";") { while (i < text.length && text[i] !== "\n") i++; continue; }
-        if (/\s/.test(c)) { i++; continue; }
-        if (c === '"') {
-            const start = i++;
-            while (i < text.length && text[i] !== '"') { if (text[i] === "\\") i++; i++; }
-            i++;
-            out.push({ txt: text.slice(start, i), start, end: i });
-            continue;
-        }
-        if ("[]".includes(c) || text.startsWith(":[", i) || text.startsWith("'[", i)) {
-            const len = text.startsWith(":[", i) || text.startsWith("'[", i) ? 2 : 1;
-            out.push({ txt: text.slice(i, i + len), start: i, end: i + len });
-            i += len;
-            continue;
-        }
-        const start = i;
-        while (i < text.length && !/[\s\[\];]/.test(text[i])) i++;
-        out.push({ txt: text.slice(start, i), start, end: i });
-    }
-    return out;
 }
 
 // Parse a type expression at token i: a type constructor
@@ -615,175 +592,516 @@ function parseTypeExpr(toks: { txt: string }[], i: number, ctors: Map<string, nu
     return undefined;
 }
 
-// The expansion is textual, so it must carry a row map
-// with it: rowMap[expanded row - 1] is the row that line
-// had in the file as written, and the tokenizer stamps
-// locations through it. Without the map every clone
-// inserted its own lines into the count and each
-// diagnostic below a union definition pointed rows too
-// low -- +6 in lib/c64-graphics.cazz below pen/paper/
-// border, +315 in lib/core.cazz below the Integer
-// comparisons, growing with every cloned definition.
-function expandUnionSource(source: string, filename: string, vocabulary: Vocabulary): { text: string, rowMap: number[] } {
-    const identity = source.split("\n").map((_, i) => i + 1);
-    if (!source.includes("[") ) return { text: source, rowMap: identity };
+// One parameter declaration of a definition, as scanned
+// from the flat (ungrouped) body tokens: where it sits,
+// the member type texts it accepts (one for a plain
+// type, several for a union), their ValueTypes, and the
+// type as written for diagnostics.
+type UnionParameter = {
+    name: string,
+    tokenIndex: number,
+    tokenSpan: number,
+    members: string[],
+    memberTypes: ValueType[],
+    isUnion: boolean,
+    written: string,
+};
+
+type UnionDefinitionInfo = {
+    parameters: UnionParameter[],
+    body: Token[],
+    scopeDefinitions: Token[],
+};
+
+// A union definition being grouped: its written body and
+// parameter sets, handed from the scan (which substitutes
+// the first member combination so the body groups as an
+// ordinary definition) to registration (which stamps the
+// sets on the signature). Keyed by the ref_block token.
+const pendingUnionDefinitions = new WeakMap<Token, UnionDefinitionInfo>();
+
+// Definition tokens of union combinations instantiated
+// while grouping: they join the program being parsed at
+// the next parseInner flush, so DCE, code generation and
+// .caxx snapshots reach exactly the combinations used.
+const unionPendingDefinitions: { token: Token, after: Token }[] = [];
+
+function strictTypesEqual(a: ValueType, b: ValueType): boolean {
+    if (typeof a === "string" || typeof b === "string") return a === b;
+    return a[0] === b[0]
+        && strictTypesEqual(a[1] as ValueType, b[1] as ValueType)
+        && (a.length === b.length
+            && (a[2] === undefined
+                || strictTypesEqual(a[2] as ValueType, b[2] as ValueType)));
+}
+
+// Scan the parameter declarations at the start of a flat
+// definition body. The flat tokens are read as texts for
+// parseTypeExpr; a block token (an inline union) expands
+// to its bracketed element texts, all pointing back at
+// the block token itself.
+function scanUnionParameters(
+    flatChilds: Token[], vocabulary: Vocabulary, context: Context | undefined,
+): UnionParameter[] {
     const ctors = typeConstructors(vocabulary);
-    let text = source;
-    let rowMap = identity;
-    // Fake assignments, possibly several; register and erase.
-    for (let guard = 0; guard < 64; guard++) {
-        const toks = unionTokens(text);
-        let found = false;
-        for (let i = 0; i + 2 < toks.length; i++) {
-            if (!/^'[A-Za-z_][A-Za-z0-9_-]*$/.test(toks[i].txt)) continue;
-            if (toks[i + 1].txt !== "[") continue;
-            // A type-only block: every element a type expr,
-            // and the block is not a definition body (:[)
-            // nor a quoted block ('[).
-            const members: string[] = [];
-            let j = i + 2;
-            let ok = true;
-            while (j < toks.length && toks[j].txt !== "]") {
-                const inner = parseTypeExpr(toks, j, ctors);
-                if (inner === undefined || inner.isUnion) { ok = false; break; }
-                members.push(inner.members[0]);
-                j = inner.next;
-            }
-            if (!ok || j >= toks.length || members.length < 2) continue;
-            // Heuristic guard: a value assignment of an
-            // array literal starts with a value, and type
-            // names alone are not values; but a block of
-            // type names after 'name is exactly the fake
-            // assignment form. A definition parameter
-            // 'n [Byte Number] is inside :[ ... ], handled
-            // by definition expansion, not here: skip when
-            // the enclosing construct is a definition.
-            const before = text.slice(0, toks[i].start);
-            const lastDef = Math.max(before.lastIndexOf(":["), before.lastIndexOf("'["));
-            const lastClose = before.lastIndexOf("]");
-            if (lastDef > lastClose && /:\[\s*$/.test(before.slice(lastDef, toks[i].start).replace(/'[A-Za-z_][\w-]*\s+(array\s+|rom-array\s+|Word\s+)*[A-Za-z0-9_]+\s+/g, "")) === false
-                && before.slice(lastDef).includes(":[") && !before.slice(lastDef).includes("\n'")) {
-                // Inside a definition body on the same
-                // construct: could be a parameter. Only
-                // treat as fake assignment at statement
-                // level: previous non-space char is start,
-                // newline, ] or ; comment end.
-            }
-            const prevChar = before.trimEnd().slice(-1);
-            const atStatement = prevChar === "" || prevChar === "]" || prevChar === "\n";
-            // Parameter form: 'n [Byte Number] follows :[
-            // or another parameter on the definition line.
-            const lineBefore = before.slice(before.lastIndexOf("\n") + 1);
-            if (lineBefore.includes(":[") || /'[A-Za-z_][\w-]*\s+(\[|array|Word|[A-Z])/.test(lineBefore)) continue;
-            if (!atStatement && prevChar !== "") {
-                // Still accept at line start.
-                if (!/^\s*$/.test(lineBefore)) continue;
-            }
-            const name = toks[i].txt.slice(1);
-            if (/^[a-z]/.test(name)) {
-                console.warn(`(${filename}) WARNING: union name '${name}' should start uppercase like other types`);
-            }
-            unionRegistry.set(name, members);
-            // Erase by blanking, not deleting: the span
-            // keeps its length and its newlines, so rows
-            // and columns below it stay as written.
-            const erased = text.slice(toks[i].start, toks[j].end)
-                .replace(/[^\n]/g, " ");
-            text = text.slice(0, toks[i].start) + erased + text.slice(toks[j].end);
-            found = true;
-            break;
+    const entries: { txt: string, tokenIndex: number }[] = [];
+    flatChilds.forEach((token, tokenIndex) => {
+        if (token.type === "block") {
+            entries.push({ txt: "[", tokenIndex });
+            token.childs.forEach(child =>
+                entries.push({ txt: child.txt, tokenIndex }));
+            entries.push({ txt: "]", tokenIndex });
+        } else if (token.type === "lit_word") {
+            entries.push({ txt: "'" + token.txt, tokenIndex });
+        } else if (token.type === "word_block") {
+            entries.push({ txt: "'[", tokenIndex });
+        } else if (token.type === "ref_block") {
+            entries.push({ txt: ":[", tokenIndex });
+        } else {
+            entries.push({ txt: token.txt, tokenIndex });
         }
-        if (!found) break;
+    });
+
+    let j = 0;
+    while (j < entries.length
+        && ["infix", "postfix", "prefix", "inline", "noinline", "naked"]
+            .includes(entries[j].txt)) j++;
+    if (entries[j]?.txt === "priority") j += 2;
+
+    const parameters: UnionParameter[] = [];
+    while (j + 1 < entries.length
+        && /^'[A-Za-z_][\w-]*$/.test(entries[j].txt)) {
+        const type = parseTypeExpr(entries, j + 1, ctors);
+        if (type === undefined) break;
+        const memberTypes = type.members.map(member =>
+            typeTextToValueType(member, context));
+        if (memberTypes.some(member => member === undefined)) break;
+        const tokenIndex = entries[j].tokenIndex;
+        const lastTokenIndex = entries[type.next - 1].tokenIndex;
+        parameters.push({
+            name: entries[j].txt.slice(1),
+            tokenIndex,
+            tokenSpan: lastTokenIndex - tokenIndex + 1,
+            members: type.members,
+            memberTypes: memberTypes as ValueType[],
+            isUnion: type.isUnion,
+            written: entries.slice(j + 1, type.next)
+                .map(entry => entry.txt).join(" ")
+                .replace("[ ", "[").replace(" ]", "]"),
+        });
+        j = type.next;
     }
-    // Definition expansion.
-    for (let guard = 0; guard < 256; guard++) {
-        const toks = unionTokens(text);
-        let expanded = false;
-        for (let i = 0; i + 2 < toks.length && !expanded; i++) {
-            if (!/^'/.test(toks[i].txt) || toks[i + 1].txt !== ":[") continue;
-            // Parameters at the start of the body.
-            type Param = { name: string, members: string[], isUnion: boolean, start: number, end: number };
-            const params: Param[] = [];
-            let j = i + 2;
-            // Directives first.
-            while (j < toks.length && ["infix", "postfix", "prefix", "inline", "noinline", "naked"].includes(toks[j].txt)) j++;
-            if (toks[j]?.txt === "priority") j += 2;
-            while (j + 1 < toks.length && /^'[A-Za-z_][\w-]*$/.test(toks[j].txt)) {
-                const type = parseTypeExpr(toks, j + 1, ctors);
-                if (type === undefined) break;
-                params.push({
-                    name: toks[j].txt, members: type.members, isUnion: type.isUnion,
-                    start: toks[j].start, end: toks[type.next - 1].end,
-                });
-                j = type.next;
+    return parameters;
+}
+
+// Replace one parameter declaration in a flat body with
+// the same declaration at a concrete member type: the
+// member text becomes ordinary type tokens, grouped by
+// the usual machinery exactly as if written there.
+function substituteUnionParameter(
+    flatChilds: Token[], parameter: UnionParameter,
+    member: string, vocabulary: Vocabulary,
+): void {
+    const declaration = flatChilds[parameter.tokenIndex];
+    const typeTokens = member.split(" ").map(word => {
+        const identified = identifyToken(vocabulary, word);
+        const token = {
+            type: identified?.type ?? "word",
+            txt: word,
+            sourceTxt: word,
+            loc: declaration.loc,
+            context: declaration.context,
+            childs: [],
+        } as Token;
+        addInstrData(token, vocabulary);
+        return token;
+    });
+    flatChilds.splice(parameter.tokenIndex, parameter.tokenSpan,
+        declaration, ...typeTokens);
+}
+
+// A definition with a union parameter, met by the scan
+// before its body groups: keep the body as written for
+// later instantiation, then substitute the first member
+// combination into the body about to group, so the
+// definition registers with a concrete body, return type
+// and macro-ness. That first combination is the template
+// signature's own body; every other combination
+// instantiates from the written body on first use.
+function prepareUnionDefinition(
+    nameToken: Token, refBlock: Token, vocabulary: Vocabulary,
+    scopeDefinitions: Token[] = [],
+): boolean {
+    if (nameToken.type !== "lit_word") return false;
+    if (pendingUnionDefinitions.has(refBlock)) return true;
+    // Already grouped (a regrouped definition): its
+    // parameter declarations carry their type child.
+    if (refBlock.childs.some(child =>
+        child.type === "lit_word" && child.childs.length > 0)) return false;
+
+    const parameters = scanUnionParameters(
+        refBlock.childs, vocabulary, nameToken.context);
+    if (!parameters.some(parameter => parameter.isUnion)) return false;
+
+    // first-style refusal: a function (not macro) reading
+    // an element of a union-typed array parameter returns
+    // a type that depends on the concrete member.
+    const isMacro = refBlock.childs.some(child =>
+        child.type === "word_block" || child.type === "cast_syntax");
+    if (!isMacro) {
+        for (const parameter of parameters) {
+            if (!parameter.isUnion) continue;
+            const readsElement = refBlock.childs.some((child, index) =>
+                child.txt === parameter.name
+                && refBlock.childs[index + 1]?.txt === "at");
+            if (readsElement
+                && parameter.members.some(member =>
+                    member.startsWith("array"))) {
+                logError(nameToken.loc,
+                    `'${nameToken.txt}': the type of '${parameter.name} at ...' depends on the concrete member of the union; use a macro or a narrower signature`);
+                exit();
             }
-            if (!params.some(p => p.isUnion)) continue;
-            // Find matching close bracket.
-            let depth = 1;
-            let k = i + 2;
-            while (k < toks.length && depth > 0) {
-                if (toks[k].txt === "[" || toks[k].txt === ":[" || toks[k].txt === "'[") depth++;
-                else if (toks[k].txt === "]") depth--;
-                k++;
-            }
-            if (depth !== 0) continue;
-            const defEnd = toks[k - 1].end;
-            const defText = text.slice(toks[i].start, defEnd);
-            const bodyText = text.slice(toks[j]?.start ?? defEnd, defEnd);
-            // first-style refusal: a function (not macro)
-            // whose final expression reads an element of a
-            // union-typed array parameter returns a type
-            // that depends on the concrete member.
-            const isMacro = /'\[/.test(bodyText);
-            if (!isMacro) {
-                for (const p of params) {
-                    if (!p.isUnion) continue;
-                    const bare = p.name.slice(1);
-                    if (new RegExp(`\\b${bare}\\s+at\\b`).test(bodyText)
-                        && p.members.some(m => m.startsWith("array"))) {
-                        logError({ filename, row: 1, col: 1 },
-                            `'${toks[i].txt.slice(1)}': the type of '${bare} at ...' depends on the concrete member of the union; use a macro or a narrower signature`);
-                        exit();
-                    }
-                }
-            }
-            // Cartesian clones.
-            let combos: string[][] = [[]];
-            for (const p of params) {
-                combos = combos.flatMap(c => p.members.map(m => [...c, m]));
-            }
-            const clones = combos.map(combo => {
-                let clone = defText;
-                // Replace parameter declarations from last
-                // to first so offsets stay valid. Pad a
-                // shorter member type with spaces to the
-                // written width, so columns after it on
-                // the line stay as written too.
-                for (let pi = params.length - 1; pi >= 0; pi--) {
-                    const p = params[pi];
-                    const relStart = p.start - toks[i].start;
-                    const relEnd = p.end - toks[i].start;
-                    const decl = `${p.name} ${combo[pi]}`.padEnd(relEnd - relStart);
-                    clone = clone.slice(0, relStart) + decl + clone.slice(relEnd);
-                }
-                return clone;
-            });
-            // Splice the clones in and extend the row map:
-            // clone line k is the definition's written
-            // line k, for every clone, and the lines
-            // below keep their written rows.
-            const startLine = text.slice(0, toks[i].start).split("\n").length - 1;
-            const defLines = defText.split("\n").length;
-            const cloneRows = clones.flatMap(() =>
-                Array.from({ length: defLines }, (_, k) => rowMap[startLine + k]));
-            rowMap = rowMap.slice(0, startLine)
-                .concat(cloneRows, rowMap.slice(startLine + defLines));
-            text = text.slice(0, toks[i].start) + clones.join("\n") + text.slice(defEnd);
-            expanded = true;
         }
-        if (!expanded) break;
     }
-    return { text, rowMap };
+
+    const body = [cloneTokenTree(nameToken), cloneTokenTree(refBlock)];
+    pendingUnionDefinitions.set(refBlock, { parameters, body, scopeDefinitions });
+
+    for (const parameter of [...parameters].reverse()) {
+        if (parameter.isUnion) {
+            substituteUnionParameter(
+                refBlock.childs, parameter, parameter.members[0], vocabulary);
+        }
+    }
+    return true;
+}
+
+// A union declaration statement: 'Name [Type Type ...]
+// at statement position. Registers the name for the
+// member set and leaves no code behind. A block whose
+// elements are not all type expressions, or a single
+// type, is an ordinary value assignment and stays.
+function registerUnionDeclaration(
+    nameToken: Token, block: Token, vocabulary: Vocabulary,
+): boolean {
+    if (nameToken.type !== "lit_word" || block.type !== "block") return false;
+    const ctors = typeConstructors(vocabulary);
+    const entries = block.childs.map(child => ({ txt: child.txt }));
+    const members: string[] = [];
+    let j = 0;
+    while (j < entries.length) {
+        const inner = parseTypeExpr(entries, j, ctors);
+        if (inner === undefined || inner.isUnion) return false;
+        members.push(inner.members[0]);
+        j = inner.next;
+    }
+    if (members.length < 2) return false;
+
+    if (/^[a-z]/.test(nameToken.txt)) {
+        logError(nameToken.loc,
+            `union name '${nameToken.txt}' should start uppercase like other types`,
+            true);
+    }
+    unionRegistry.set(nameToken.txt, members);
+    return true;
+}
+
+// The member of a union parameter set a call argument
+// selects, or undefined when the argument type is not
+// concrete enough yet (a deferred expansion, a binder
+// placeholder): the template then stands and validation
+// happens where the code lands.
+function unionMemberForArgument(
+    members: ValueType[], argument: Token,
+): ValueType | undefined {
+    // The given type, not the return type: a capture
+    // argument already converted to a word_block carries
+    // the produced type stamped on it (array Word Number),
+    // where getReturnTypeOfAWord reads every word_block
+    // as array Word any.
+    const argumentType = givenTypeOfAWord(argument);
+    const exact = members.find(member =>
+        strictTypesEqual(member, argumentType));
+    if (exact !== undefined) return exact;
+
+    // Capture form: an array Word T parameter takes an
+    // expression producing T, quoted or not.
+    const capture = members.find(member =>
+        member instanceof Array && member[0] === "array"
+        && member[1] instanceof Array && member[1][0] === "word"
+        && member[1][1] !== "any"
+        && strictTypesEqual(member[1][1] as ValueType, argumentType));
+    if (capture !== undefined) return capture;
+    if (argument.type === "word_block" && argument.childs.length === 1) {
+        const inner = argument.childs[0];
+        const innerDefinition = getWordDefinition(inner.context, inner.txt);
+        const innerType = inner.out
+            ?? (innerDefinition?.type === "value"
+                ? innerDefinition.out : undefined);
+        const quoted = members.find(member =>
+            member instanceof Array && member[0] === "array"
+            && member[1] instanceof Array && member[1][0] === "word"
+            && innerType !== undefined
+            && strictTypesEqual(member[1][1] as ValueType, innerType));
+        if (quoted !== undefined) return quoted;
+    }
+
+    // A name argument for a Word any member, a block for
+    // a Syntax member: the member form decides.
+    if (argumentType instanceof Array && argumentType[0] === "word") {
+        const wordMember = members.find(member =>
+            member instanceof Array && member[0] === "word");
+        if (wordMember !== undefined) return wordMember;
+    }
+    if (argument.type === "block" || argument.type === "syntax_block"
+        || argument.type === "word_block") {
+        const syntaxMember = members.find(member =>
+            member instanceof Array && member[0] === "syntax");
+        if (syntaxMember !== undefined) return syntaxMember;
+    }
+
+    if (argumentType === "never"
+        || (argumentType as string) === "any"
+        || isUnknownExpansionType(argument)) return undefined;
+
+    // An integer literal adapts to a numeric member: the
+    // first one, as the first matching clone took it
+    // (an exact Number member was already chosen above).
+    if (argument.type === "literal"
+        && argument.internalValueType === "number") {
+        return members.find(member => isNumericValueType(member));
+    }
+    return undefined;
+}
+
+// Specialise a union template to the combination a call
+// uses. The first combination is the template itself;
+// another combination clones the written body, substitutes
+// the concrete parameter types and groups it as an
+// ordinary definition, once, cached on the definition.
+// The instantiated definition token joins the program
+// being parsed, so DCE keeps exactly the combinations
+// some call references.
+function instantiateUnionSignature(
+    vocabulary: Vocabulary,
+    template: FunctionSignature,
+    tokenChilds: Token[],
+): FunctionSignature {
+    const sets = template.insSets!;
+    const combination: ValueType[] = [];
+    for (let j = 0; j < sets.length; j++) {
+        const member = unionMemberForArgument(sets[j], tokenChilds[j]);
+        if (member === undefined) return template;
+        combination.push(member);
+    }
+    if (combination.every((member, j) =>
+        strictTypesEqual(member, template.ins[j]))) return template;
+
+    // The spec holding this template: the call argument's
+    // context chain first, because an expansion-scope
+    // template signature may be shared with an ancestor
+    // scope whose spec is a different object than the
+    // descendant scope's, and the combination must
+    // register in the spec the call resolved through.
+    let definition: VarDefinitionFunction | undefined;
+    let definitionContext: Context | undefined;
+    for (const start of [tokenChilds[0]?.context, template.token.context]) {
+        for (let context = start; context !== undefined;
+            context = context.parent) {
+            const candidate = context.varsDefinition[template.token.txt];
+            if (candidate?.type === "function"
+                && candidate.signatures.includes(template)) {
+                definition = candidate;
+                definitionContext = context;
+                break;
+            }
+        }
+        if (definition !== undefined) break;
+    }
+    if (definition === undefined || template.unionBody === undefined) {
+        return template;
+    }
+    const cached = definition.signatures.find(signature =>
+        signature.instantiatedFrom === template
+        && signature.ins.length === combination.length
+        && signature.ins.every((type, j) =>
+            strictTypesEqual(type, combination[j])));
+    if (cached !== undefined) {
+        if (!unionPendingDefinitions.some(entry => entry.token === cached.token)) {
+            unionPendingDefinitions.push({ token: cached.token, after: template.token });
+        }
+        return cached;
+    }
+
+    const [nameToken, refBlock] = template.unionBody.map(cloneTokenTree);
+    const parameters = scanUnionParameters(
+        refBlock.childs, vocabulary, template.token.context);
+    for (let j = parameters.length - 1; j >= 0; j--) {
+        const parameter = parameters[j];
+        if (!parameter.isUnion) continue;
+        const memberIndex = parameter.memberTypes.findIndex(member =>
+            strictTypesEqual(member, combination[j]));
+        substituteUnionParameter(refBlock.childs, parameter,
+            parameter.members[memberIndex < 0 ? 0 : memberIndex], vocabulary);
+    }
+
+    // Contexts as groupSequence would have made them:
+    // a block token owns a child context its statements
+    // live in; every other token lives in the enclosing
+    // one. The definition itself registers in the
+    // template's context, where its name already is.
+    const assignContexts = (token: Token, enclosing: Context) => {
+        if (token.type === "block" || token.type === "ref_block") {
+            const context = createNewContext(enclosing);
+            context.element = token;
+            token.context = context;
+            token.childs.forEach(child => assignContexts(child, context));
+        } else {
+            token.context = enclosing;
+            token.childs.forEach(child => assignContexts(child, enclosing));
+        }
+    };
+    definitionContext ??= template.token.context!;
+    nameToken.context = definitionContext;
+    assignContexts(refBlock, definitionContext);
+    nameToken.childs = [refBlock];
+
+    // Placeholder first, so a recursive call inside the
+    // body resolves to this very combination instead of
+    // instantiating it again; registration fills it in.
+    const placeholder: FunctionSignature = {
+        index: definition.signatures.length,
+        ins: combination,
+        out: template.out,
+        token: nameToken,
+        address: -1,
+        isMacro: template.isMacro,
+        instantiatedFrom: template,
+        unionPlaceholder: true,
+    };
+    definition.signatures.push(placeholder);
+    nameToken.functionSignature = placeholder;
+
+    groupByExpectedArityOutZero(
+        [nameToken, refBlock], vocabulary,
+        template.unionScopeDefinitions ?? [], true);
+    typeCheckBlock(refBlock);
+    unionPendingDefinitions.push({ token: nameToken, after: template.token });
+    return placeholder;
+}
+
+// Instantiated union definitions join the program being
+// parsed. Called by parseInner after grouping and again
+// after type checking, when matching may have
+// instantiated further combinations.
+function flushUnionPendingDefinitions(
+    astProgram: Token,
+): { parent: Token, token: Token }[] {
+    const inserted: { parent: Token, token: Token }[] = [];
+    const remaining: { token: Token, after: Token }[] = [];
+    for (const entry of unionPendingDefinitions) {
+        // An instantiation belongs to the program holding
+        // its template definition: the main program, or
+        // one macro expansion scope. Entries for another
+        // program stay queued for that program's flush --
+        // inserting them here would execute a definition
+        // in a context it does not belong to.
+        const belongsHere = (token: Token): boolean =>
+            token.childs.includes(entry.after)
+            || token.childs.some(belongsHere);
+        if (!belongsHere(astProgram)) {
+            remaining.push(entry);
+            continue;
+        }
+        // A combination inserted into an earlier expansion
+        // executed there and kept its function index; as a
+        // definition statement again it must start
+        // unassigned, or the simulator runs its body as a
+        // call and the parameters pop an empty stack.
+        const resetFunctionIndex = (token: Token) => {
+            if (token.type === "ref_block") token.functionIndex = undefined;
+            token.childs.forEach(resetFunctionIndex);
+        };
+        resetFunctionIndex(entry.token);
+        // Insert right after the template definition, in
+        // whatever statement list holds it: the simulator
+        // executes definitions in program order to fill
+        // their signature slots, so an instantiated
+        // combination must execute before any call below
+        // the template, not at the end of the program.
+        const insertAfter = (token: Token): boolean => {
+            const index = token.childs.indexOf(entry.after);
+            if (index >= 0) {
+                if (!token.childs.includes(entry.token)) {
+                    token.childs.splice(index + 1, 0, entry.token);
+                    inserted.push({ parent: token, token: entry.token });
+                }
+                return true;
+            }
+            return token.childs.some(insertAfter);
+        };
+        insertAfter(astProgram);
+    }
+    unionPendingDefinitions.length = 0;
+    unionPendingDefinitions.push(...remaining);
+    return inserted;
+}
+
+// Signature collision: two signatures of one name whose
+// parameter type sets intersect in every position can
+// match the same call. That is an error at definition
+// time, naming both signatures and the overlapping
+// types -- never a silent most-specific-wins. Capture
+// generality is not a collision: array Word any beside
+// array Word Decimal intersect in no exact type, and
+// the specific capture keeps winning as before. An
+// instantiated combination never collides with its own
+// template.
+function checkSignatureCollision(
+    nameToken: Token,
+    definition: VarDefinitionFunction,
+    candidate: FunctionSignature,
+): void {
+    const setsOf = (signature: FunctionSignature): ValueType[][] =>
+        signature.ins.map((type, j) => signature.insSets?.[j] ?? [type]);
+    const candidateSets = setsOf(candidate);
+    for (const existing of definition.signatures) {
+        if (existing === candidate) continue;
+        if (candidate.instantiatedFrom === existing) continue;
+        if (existing.instantiatedFrom === candidate) continue;
+        // The same written union definition regrouped (an
+        // expansion scope, a rescan) beside a combination
+        // instantiated from it: one definition, not two
+        // overloads. Same site and a combination of the
+        // template's sets is the tell; a written overload
+        // at another site still collides.
+        const sameSite = existing.token.loc.filename === candidate.token.loc.filename
+            && existing.token.loc.row === candidate.token.loc.row
+            && existing.token.loc.col === candidate.token.loc.col;
+        const combinationOf = (signature: FunctionSignature, template: FunctionSignature) =>
+            template.insSets !== undefined
+            && signature.ins.length === template.ins.length
+            && signature.ins.every((type, j) =>
+                template.insSets![j].some(member => strictTypesEqual(type, member)));
+        if (sameSite && (combinationOf(candidate, existing)
+            || combinationOf(existing, candidate))) continue;
+        if (existing.ins.length !== candidate.ins.length) continue;
+        const existingSets = setsOf(existing);
+        const overlap: ValueType[] = [];
+        let collides = true;
+        for (let j = 0; j < candidateSets.length; j++) {
+            const common = candidateSets[j].find(type =>
+                existingSets[j].some(other => strictTypesEqual(type, other)));
+            if (common === undefined) { collides = false; break; }
+            overlap.push(common);
+        }
+        if (!collides) continue;
+        const show = (signature: FunctionSignature) =>
+            `${nameToken.txt}(${signatureDisplayIns(signature).join(", ")})`;
+        logError(nameToken.loc,
+            `signature collision: '${nameToken.txt}' is already defined as ${show(existing)} and this definition ${show(candidate)} can match the same call (both accept ${overlap.map(type => humanReadableType(type)).join(", ")}); rename or remove one overload`);
+        exit();
+    }
 }
 
 // Library target guard: a file may declare, in its
@@ -892,12 +1210,11 @@ function checkTargetsHeader(source: string, includedName: string, loc: Location)
 }
 
 function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exemptReservedWords = false, includedFiles: Set<string> = new Set()): AST {
-    const expanded = expandUnionSource(source, filename, vocabulary);
-    source = expanded.text;
-    // Locations are stamped with the written row, through
-    // the union expansion's row map (identity when the
-    // file declares no union).
-    const writtenRow = (row: number) => expanded.rowMap[row - 1] ?? row;
+    // Union instantiation regroups written bodies through
+    // this vocabulary; matching (in ast.ts) reaches it
+    // through the registered instantiator.
+    setUnionInstantiator((template, tokenChilds) =>
+        instantiateUnionSignature(vocabulary, template, tokenChilds));
 
     let index = 0;
     let tokenStart = -1;
@@ -909,7 +1226,7 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
 
     const isSpace = (x: string) => " \t\n\r".includes(x);
     const pushToken = (tokenText: string) => {
-        const loc = { row: writtenRow(row), col: colStart, filename };
+        const loc = { row: row, col: colStart, filename };
         const token = identifyToken(vocabulary, tokenText);
         if (token === undefined) {
             logError(loc, `unknown token '${tokenText}'`);
@@ -990,17 +1307,17 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
                 col = 0;
                 row++;
             } else if (char === ":" && index + 1 < source.length && source[index + 1] === "[") {
-                const loc = { row: writtenRow(row), col, filename };
+                const loc = { row: row, col, filename };
                 ret.push({ type: "open_ref_brackets", txt: ":[", sourceTxt: ":[", loc, childs: [] });
                 index++;
                 col++;
             } else if (char === "'" && index + 1 < source.length && source[index + 1] === "[") {
-                const loc = { row: writtenRow(row), col, filename };
+                const loc = { row: row, col, filename };
                 ret.push({ type: "open_lit_brackets", txt: "'[", sourceTxt: "'[", loc, childs: [] });
                 index++;
                 col++;
             } else if (char === "[") {
-                const loc = { row: writtenRow(row), col, filename };
+                const loc = { row: row, col, filename };
                 ret.push({ type: "open_brackets", txt: "[", sourceTxt: "[", loc, childs: [] });
             } else if (char === "]") {
                 if (tokenStart > -1) {
@@ -1010,7 +1327,7 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
                     tokenStart = -1;
                     colStart = -1;
                 }
-                const loc = { row: writtenRow(row), col, filename };
+                const loc = { row: row, col, filename };
                 ret.push({ type: "close_brackets", txt: "]", sourceTxt: "]", loc, childs: [] });
             } else if (char === '"' && tokenStart === -1) {
                 // starting a string
@@ -3523,7 +3840,23 @@ function buildExpansionScopeTemplate(
         // Token input (metadata design step 1): the
         // definition enters as cloned, flattened tokens, not
         // serialized text, keeping its true source location.
-        const flattened = flattenTokens([cloneTokenTree(definition)]);
+        // A union definition enters as written, not as its
+        // first member combination: the template scope must
+        // register the signature with its type sets, so a
+        // call there instantiates the combination it uses
+        // exactly as in the main program. An instantiated
+        // combination whose template is also in scope adds
+        // nothing -- the template alone covers it.
+        const definitionSignature = definition.functionSignature;
+        if (definitionSignature?.instantiatedFrom !== undefined
+            && completeCode.some(other =>
+                other.functionSignature === definitionSignature.instantiatedFrom)) {
+            continue;
+        }
+        const flattened = definitionSignature?.insSets !== undefined
+            && definitionSignature.unionBody !== undefined
+            ? flattenTokens(definitionSignature.unionBody.map(cloneTokenTree))
+            : flattenTokens([cloneTokenTree(definition)]);
         if (definition.type === "derive") {
             // A derive declaration is a type registration,
             // not executable code: seed the registry entry
@@ -5272,7 +5605,33 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
             assignExpansionContexts(child, block.context!);
         }
     });
+    // The call was grouped in the caller program, where
+    // its signature index is that program's overload
+    // order; in the expansion scope the same overloads
+    // may sit in another order (a union combination
+    // instantiated here before a later overload was
+    // appended), and the simulator reads the signature
+    // slot by index. Resolve the call against the scope
+    // spec, instantiating its union combination here.
+    {
+        const scopeDef = getWordDefinition(newCall.context, newCall.txt);
+        if (scopeDef?.type === "function"
+            && newCall.childs.length === scopeDef.arity) {
+            const scopeSignature = findSuitableSignature(
+                newCall.childs, scopeDef.signatures);
+            if (scopeSignature !== undefined) {
+                newCall.functionSignature = scopeSignature;
+                newCall.ins = scopeSignature.ins;
+            }
+        }
+    }
     typeCheck(newCall, vocabulary);
+    // Instantiated combinations the call needs execute
+    // with this expansion, then leave the shared template
+    // exactly as they found it: the template is cloned
+    // for descendant scopes, and a definition token that
+    // is not part of the scope trie must not ride along.
+    const insertedUnionDefinitions = flushUnionPendingDefinitions(astProgram);
     // Run on the shared template, restoring it afterwards:
     // the call append, unused-definition removal, link
     // building and simulator caches must not leak into the
@@ -5332,6 +5691,10 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     } finally {
         if (undoExpansion !== undefined) undoExpansion();
         else restoreExpansionProgram(snapshot!);
+        for (const inserted of insertedUnionDefinitions) {
+            const index = inserted.parent.childs.indexOf(inserted.token);
+            if (index >= 0) inserted.parent.childs.splice(index, 1);
+        }
     }
 
     if (traceFrame !== undefined) {
@@ -6316,7 +6679,7 @@ function changeMacroTokensBasedBySign(functionCall: Token, funcDef: VarDefinitio
     const signature = findSuitableSignature(functionCall.childs, funcDef.signatures);
     if (signature === undefined) {
         const strSignatures = funcDef.signatures.map(
-            signature => "    " + functionCall.txt + "(" + signature.ins.map(type => humanReadableType(type)).join(", ") + ")"
+            signature => "    " + functionCall.txt + "(" + signatureDisplayIns(signature).join(", ") + ")"
         ).join("\n");
 
         const actualSignature = functionCall.txt + "(" + functionCall.childs.map(child => humanReadableType(givenTypeOfAWord(child))).join(", ") + ")";
@@ -6973,9 +7336,10 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
             }
             const matches = types.some(t => t instanceof Array) && def.signatures.some(sig =>
                 sig.ins.length === types.length
-                && sig.ins.every((t, i) => areTypesEqual(t, types[i])
-                    || (t instanceof Array && t[0] === "array" && t[1] instanceof Array
-                        && t[1][0] === "word" && areTypesEqual(t[1][1] as ValueType, types[i]))));
+                && sig.ins.every((t, i) => (sig.insSets?.[i] ?? [t]).some(member =>
+                    areTypesEqual(member, types[i])
+                    || (member instanceof Array && member[0] === "array" && member[1] instanceof Array
+                        && member[1][0] === "word" && areTypesEqual(member[1][1] as ValueType, types[i])))));
             if (matches) {
                 functionElement.type = "word";
                 functionElement.isUserFunction = true;
@@ -7582,7 +7946,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
                 // letting the expansion machinery read a
                 // runtime value as a quoted block.
                 logError(functionElement.loc,
-                    `the word '${functionElement.txt}' signature (${signature.ins.map(type => humanReadableType(type)).join(", ")}) is a function, not a macro, and cannot be expanded`);
+                    `the word '${functionElement.txt}' signature (${signatureDisplayIns(signature).join(", ")}) is a function, not a macro, and cannot be expanded`);
                 exit();
             }
 
@@ -9060,6 +9424,7 @@ function setFunctionDefinition(token: Token) {
     // the placeholder "never"); no return type is written
     // in the signature.
     const placeholder = token.functionSignature?.recursivePlaceholder
+        || token.functionSignature?.unionPlaceholder
         ? token.functionSignature : undefined;
     const selfCalls: Token[] = [];
     if (placeholder !== undefined) {
@@ -9257,6 +9622,7 @@ function setFunctionDefinition(token: Token) {
     signatureToStore.tailRecursive =
         selfCalls.some(call => call.tailCall) || undefined;
     signatureToStore.recursivePlaceholder = undefined;
+    signatureToStore.unionPlaceholder = undefined;
     signatureToStore.wordParam = wordParamIndex >= 0
         ? {
             name: refBlock.childs.filter(isParameter)[wordParamIndex]?.txt ?? "?",
@@ -9271,7 +9637,21 @@ function setFunctionDefinition(token: Token) {
         call.expectedArityOut = outType === "void" ? 0 : 1;
     }
 
+    // A union definition registers once, with its
+    // parameter type sets and written body on the
+    // signature; other combinations instantiate from it.
+    const unionInfo = pendingUnionDefinitions.get(refBlock);
+    if (unionInfo !== undefined) {
+        signatureToStore.insSets = unionInfo.parameters
+            .map(parameter => parameter.memberTypes);
+        signatureToStore.insNames = unionInfo.parameters
+            .map(parameter => parameter.written);
+        signatureToStore.unionBody = unionInfo.body;
+        signatureToStore.unionScopeDefinitions = unionInfo.scopeDefinitions;
+        pendingUnionDefinitions.delete(refBlock);
+    }
     if (presentDefinition !== undefined) {
+        checkSignatureCollision(token, presentDefinition, signatureToStore);
         // The name-level flag only records that some
         // signature expands; this signature's own
         // isMacro, set above, decides its calls.
@@ -10108,7 +10488,8 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             if (!postfixSlots.has(sequence[start])) {
                 postfixSlots.set(sequence[start], {
                     macro: macroToken.txt, ordinal,
-                    types: sigs.map(sig => sig.ins[ordinal]),
+                    types: sigs.flatMap(sig =>
+                        sig.insSets?.[ordinal] ?? [sig.ins[ordinal]]),
                 });
             }
         });
@@ -10216,6 +10597,19 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
 
     for (let j = 0; j < sequence.length; j++) {
         let token = sequence[j];
+
+        // A union declaration ('GfxColor [Byte Number])
+        // registers the type set and leaves no code: cut
+        // both tokens from the sequence. Statement
+        // position only, so a parameter or a value
+        // assignment is never read as a declaration.
+        if (token.type === "lit_word" && j === lastPointer
+            && sequence[j + 1]?.type === "block"
+            && registerUnionDeclaration(token, sequence[j + 1], vocabulary)) {
+            sequence.splice(j, 2);
+            j--;
+            continue;
+        }
 
         // Bare Word in type position is the produced type
         // of a name: 'var Syntax Word declares a binder
@@ -10685,6 +11079,8 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             // ('name :[ ... ]) is pre-registered before its
             // body is grouped, so the body can call itself.
             if (token.type === "ref_block" && j > 0) {
+                prepareUnionDefinition(sequence[j - 1], token, vocabulary,
+                    definitions.concat(currentDefinitions));
                 maybePreRegisterRecursiveDefinition(sequence[j - 1], token, vocabulary);
             }
             const childs = token.childs;
@@ -10759,7 +11155,8 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                         slots.push({
                             macro: token.txt,
                             ordinal,
-                            types: sigs.map(s => s.ins[ordinal]),
+                            types: sigs.flatMap(s =>
+                                s.insSets?.[ordinal] ?? [s.ins[ordinal]]),
                         });
                     }
                 } else {
@@ -11406,7 +11803,9 @@ function parseInner(vocabulary: Vocabulary, program: AST, filename: string): Tok
         prepareAsmClauses(astProgram);
         groupByExpectedArityOutZero(astProgram.childs, vocabulary, [], true);
     }
+    flushUnionPendingDefinitions(astProgram);
     typeCheckBlock(astProgram);
+    flushUnionPendingDefinitions(astProgram);
     // Unknown guard, deferred half: a macro expansion that
     // read a transported definition used its initializer.
     // If that definition is assigned anywhere in the final
