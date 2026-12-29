@@ -1,0 +1,31 @@
+; Quad call boundary, mixed shapes: swap aliasing, three
+; quad params (static staging), scalar result, either
+; branches, while-loop accumulator, noinline. Sim, classic
+; and --zp-registers (VICE) must agree.
+include "lib/c64.cazz"
+'sub64 :['a S2Long 'b S2Long a - b]
+'swaptest :['a S2Long 'b S2Long sub64 b a]
+'three :['a S2Long 'b S2Long 'c S2Long a + b + c]
+'low :['v S2Long v !n]
+'guard :['v S2Long either v < 0 !s2l [prin "N"] [prin "P"]]
+'mut :['v S2Long 't v + 1 !s2l t: t * 2 !s2l t]
+'noinl :[noinline 'v S2Long v + 100 !s2l]
+'pick :['f Bool either f [sub64 10 !s2l 1 !s2l] [sub64 10 !s2l 2 !s2l]]
+print swaptest 3 !s2l 10 !s2l
+print three 10000000000 !s2l 20000000000 !s2l -5 !s2l
+print low -1 !s2l
+guard -1 !s2l guard 1 !s2l prin " "
+print mut 20 !s2l
+print noinl 1 !s2l
+print pick true
+print pick false
+'i 0
+'acc 0 !s2l
+while i < 5 [
+  acc: sub64 acc -3 !s2l
+  inc i
+]
+print acc
+if [low 70000 !s2l] > 0 [prin "HI"] prin " "
+print [sub64 50 !s2l 8 !s2l] + 1 !s2l
+prin "DONE"

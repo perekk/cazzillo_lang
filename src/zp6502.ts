@@ -226,13 +226,16 @@ export function configureZpPool(generalSpecs: string[], parameterSpecs: string[]
 // rides the same register sign-extended from its one-byte
 // slot, wrapping at eight bits; SLong rides the Long
 // register pair with signed compare/shift/div/print. The
-// 64-bit types (2Long/S2Long) have no zp form: every
-// statement mentioning one falls back to
-// the classic stack path whole, under the declared
-// signed-or-2long-classic-fallback category, at the
-// classic cost (8 stack bytes per 2Long value, runtime
-// routines for 64-bit and signed division and printing,
-// DCE'd when unreached). A form the SNumber lowering does
+// 64-bit types (2Long/S2Long) ride four registers
+// R<reg>..R<reg+3> for variables, constants, casts,
+// binary helpers, assignment, print and the whole call
+// boundary (8-byte parameter staging slots, ZPCALL body,
+// result in R0..R3 or four stack cells from a shared
+// body, void/drop, final/early return, recursive frame
+// and tail jump). Forms with no quad lowering yet
+// (comparisons, shifts, struct/array elements) fall
+// back to the classic stack path whole, under the
+// declared signed-or-2long-classic-fallback category. A form the SNumber lowering does
 // not cover (a wider signed promotion, a composite the
 // register path cannot take) likewise falls back whole
 // through its own register-need proof, never partially.
