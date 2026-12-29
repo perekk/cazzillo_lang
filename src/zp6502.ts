@@ -1776,6 +1776,38 @@ export function pruneZpProvablyDeadBranches(ast: Token): number {
         && !["poke", "peek", "change", "asm", "print", "prin", "__prin", "emit"]
             .includes(token.type)
         && token.childs.every(pureCond);
+    // Locals a nested definition references are captured:
+    // a call may mutate them, so their proofs die at any
+    // call. An uncaptured local (the graphics `onscreen`)
+    // survives the call in the live branch, which is
+    // what lets the second test prune too.
+    const capturedDefs = new Set<Token>();
+    {
+        const scan = (t: Token, refBlocks: Token[]) => {
+            if (t.simBody || t.type === "word_block") return;
+            const inner = t.type === "ref_block" ? [...refBlocks, t] : refBlocks;
+            if ((t.type === "word" || t.type === "set_word")
+                && refBlocks.length > 0) {
+                const def = zpValueDef(t);
+                if (def !== undefined && refBlocks.some(rb => {
+                    // Captured when the referencing
+                    // definition's context is nested inside
+                    // the defining context, not the same one.
+                    if (rb.context === undefined
+                        || def.token.context === undefined
+                        || rb.context === def.token.context) return false;
+                    for (let c = rb.context.parent; c !== undefined;
+                        c = c.parent) {
+                        if (c === def.token.context) return true;
+                    }
+                    return false;
+                })) capturedDefs.add(def.token);
+            }
+            t.childs.forEach(c => scan(c, inner));
+        };
+        scan(ast, []);
+    }
+    const globalDefs = new Set<Token>();
     const walkSeq = (parent: Token, env: Map<Token, boolean>) => {
         const unwrapStmt = (t: Token): Token => {
             let inner = t;
@@ -1809,7 +1841,8 @@ export function pruneZpProvablyDeadBranches(ast: Token): number {
             // `ok`) invalidates the tracked proof: the
             // sequence env only knows straight-line
             // assignments it saw itself. A call may mutate
-            // captured locals, so it clears every proof.
+            // captured or global locals, so those proofs
+            // die; uncaptured locals survive it.
             {
                 let hasCall = false;
                 const assigned = new Set<Token>();
@@ -1830,8 +1863,13 @@ export function pruneZpProvablyDeadBranches(ast: Token): number {
                     t.childs.forEach(scan);
                 };
                 scan(parent.childs[i]);
-                if (hasCall) env.clear();
-                else for (const defToken of assigned) env.delete(defToken);
+                for (const defToken of assigned) env.delete(defToken);
+                if (hasCall) {
+                    for (const defToken of [...env.keys()]) {
+                        if (capturedDefs.has(defToken)
+                            || globalDefs.has(defToken)) env.delete(defToken);
+                    }
+                }
             }
             // Track a Bool local's proven value for later
             // statements in this sequence.
@@ -1842,7 +1880,10 @@ export function pruneZpProvablyDeadBranches(ast: Token): number {
                     const value = pureCond(child.childs[0])
                         ? zpProvablyBool(child.childs[0], env) : undefined;
                     if (value === undefined) env.delete(def.token);
-                    else env.set(def.token, value);
+                    else {
+                        env.set(def.token, value);
+                        if (def.global) globalDefs.add(def.token);
+                    }
                 }
             }
             if ((child.type === "inc" || child.type === "dec")
