@@ -10,8 +10,9 @@
 ; no buffer and stays ROM-safe; including this file
 ; without --allow-selfmod is a compile error.
 ;
-; Prototype scope, declared: x-major lines only
-; (dx >= dy), both endpoints on screen. Anything else
+; Scope, declared: either major axis, both endpoints
+; on screen, major length at least the threshold.
+; Anything else
 ; takes the pure gfx-line path, pixel-identical
 ; (primitives are bitmap only; colour is color-box). The generated loop uses zp $02-$0d
 ; (declared reserved above; BASIC zero page, untouched
@@ -19,7 +20,7 @@
 ; and a 160-byte RAM buffer in the program image.
 ; Not reentrant: an IRQ handler must not draw with
 ; this word (the buffer and zp slots are shared).
-; A one-entry cache keyed on (dx, dy, xdir, ydir, yb)
+; A one-entry cache keyed on (dx, dy, xdir, ydir, yb, major)
 ; skips the rebuild on identical repeats.
 include "lib/c64-graphics.cazz"
 
@@ -28,47 +29,10 @@ include "lib/c64-graphics.cazz"
 'gfx-smc-key-dy 0
 'gfx-smc-key-dir 0
 'gfx-smc-threshold 32
+'gfx-smc-built-major 255 !<
+'gfx-smc-built-xdir 255 !<
+'gfx-smc-built-ydir 255 !<
 
-; The generated loop as a template: the x-major walk
-; for xdir+, ydir+, with immediates at fixed offsets
-; patched per line (dx at 1, yb at 3, cell-colour
-; slot at 23, threshold u=dx+1024 at 41/45, err step
-; dx2-dy2 at 54/60, dy2 at 106/112, JMP xstep at
-; 100, JMP loop at 147). The ydir- block (offset 63,
-; 36 bytes) and xdir- block (offset 115, 31 bytes)
-; overwrite their template counterparts; both blocks
-; are fixed-size with NOP padding so every branch
-; offset in the template stays valid. zp slots:
-; PTR $02, MASK $04, CELL $05, ERR $07, DIRTY $09,
-; CNTHI $0a, TMPY $0b. The loop plots through
-; (PTR),Y with Y=yb, tests the doubled error once,
-; steps x unconditionally, colours a cell only when
-; the dirty flag says the walk entered it.
-'gfx-smc-template rom-array Byte [162 0 160 0 165 4 17 2 145 2 165 9 240 15 169 0 133 9 132 11 160 0 173 0 0 145 5 164 11 138 208 6 165 10 240 113 198 10 202 56 169 0 229 7 169 4 229 8 144 52 24 165 7 105 0 133 7 165 8 105 0 133 8 200 192 8 208 47 160 0 24 165 2 105 64 133 2 165 3 105 1 133 3 24 165 5 105 40 133 5 144 2 230 6 169 1 133 9 234 76 115 0 56 165 7 233 0 133 7 165 8 233 0 133 8 70 4 208 27 169 128 133 4 24 165 2 105 8 133 2 144 2 230 3 230 5 208 2 230 6 169 1 133 9 234 234 76 4 0 96]
-'gfx-smc-yminus rom-array Byte [136 16 49 160 7 56 165 2 233 64 133 2 165 3 233 1 133 3 56 165 5 233 40 133 5 176 2 198 6 169 1 133 9 234 234 234]
-'gfx-smc-xminus rom-array Byte [6 4 208 27 169 1 133 4 56 165 2 233 8 133 2 176 2 198 3 165 5 208 2 198 6 198 5 169 1 133 9]
-
-; Copy $06 bytes from ($02) to ($04), Y-indexed.
-'gfx_smc_copy :[ naked asm [
-    "LDY #0"
-    "LDX $06"
-    "gfx_smc_copy_loop:"
-    "LDA ($02),Y"
-    "STA ($04),Y"
-    "INY"
-    "DEX"
-    "BNE gfx_smc_copy_loop"
-    "RTS"
-]]
-
-'gfx-smc-copy :['src Number 'dst Number 'n Byte
-  poke 2 src !<
-  poke 3 [src shr 8] !<
-  poke 4 dst !<
-  poke 5 [dst shr 8] !<
-  poke 6 n
-  gfx_smc_copy
-]
 
 ; Call the generated loop: push return-1, jump indirect
 ; through the buffer pointer at zp $0c. The parentheses
@@ -85,31 +49,118 @@ include "lib/c64-graphics.cazz"
     "RTS"
 ]]
 
-'gfx-smc-build :['dx Number 'dy Number 'xdir Byte 'ydir Byte 'yb Byte
+; Generated diagonal: a Bresenham loop template
+; copied into the RAM buffer and patched per line,
+; specialised on major axis, directions, dx/dy and
+; the starting row inside its cell. No cell colour
+; (colour is color-box) and no dirty flag: the old
+; template still carried both after the colour
+; refactor, paying bytes and a test per pixel.
+; Template copy, not byte emission: emitting ~104
+; bytes through Cazzillo calls cost more per rebuild
+; than the walk saved (measured, lines bench).
+; zp: PTR $02, MASK $04, ERR $07, CNTHI $0a.
+; Error algebra, same tie-breaking as gfx-rawdiag:
+; x-major steps y iff err <= dx+1024 before the
+; dy2 subtraction, so the y path adds dx2-dy2 and
+; the plain path subtracts dy2. y-major steps x iff
+; err >= 1024-dy before the dx2 addition, so the x
+; path adds dx2-dy2 and the plain path adds dx2.
+; Layout (104 bytes, both majors): count at 1, yb
+; at 3, compare immediates at 22/26 (x) or 24/28
+; (y), err delta at 35/41, minor step block at 44
+; (20 bytes), JMP major at 64, plain err delta at
+; 71/77, major step block at 80 (20 bytes), JMP
+; loop at 100.
+; Direction blocks are fixed-size, NOP padded.
+'gfx-smc-template-x rom-array Byte [162 0 160 0 165 4 17 2 145 2 138 208 6 165 10 240 86 198 10 202 56 169 0 229 7 169 0 229 8 144 36 24 165 7 105 0 133 7 165 8 105 0 133 8 200 192 8 208 15 160 0 24 165 2 105 64 133 2 165 3 105 1 133 3 76 0 67 24 165 7 105 0 133 7 165 8 105 0 133 8 70 4 208 15 169 128 133 4 24 165 2 105 8 133 2 144 2 230 3 234 76 4 0 96]
+'gfx-smc-template-y rom-array Byte [162 0 160 0 165 4 17 2 145 2 138 208 6 165 10 240 86 198 10 202 56 165 7 233 0 165 8 233 0 144 36 24 165 7 105 0 133 7 165 8 105 0 133 8 70 4 208 15 169 128 133 4 24 165 2 105 8 133 2 144 2 230 3 234 76 0 67 24 165 7 105 0 133 7 165 8 105 0 133 8 200 192 8 208 15 160 0 24 165 2 105 64 133 2 165 3 105 1 133 3 76 4 0 96]
+'gfx-smc-yminus rom-array Byte [136 16 15 160 7 56 165 2 233 64 133 2 165 3 233 1 133 3 234 234]
+'gfx-smc-xminus rom-array Byte [6 4 208 15 169 1 133 4 56 165 2 233 8 133 2 176 2 198 3 234]
+
+; Copy $06 bytes from ($02) to ($04), Y-indexed.
+'gfx_smc_copy :[ naked asm [
+    "LDY #0"
+    "LDX $06"
+    "gfx_smc_copy_loop:"
+    "LDA ($02),Y"
+    "STA ($04),Y"
+    "INY"
+    "DEX"
+    "BNE gfx_smc_copy_loop"
+    "RTS"
+]]
+'gfx-smc-copy :['src Number 'dst Number 'n Byte
+  poke 2 src !<
+  poke 3 [src shr 8] !<
+  poke 4 dst !<
+  poke 5 [dst shr 8] !<
+  poke 6 n
+  gfx_smc_copy
+]
+
+'gfx-smc-build :['dx Number 'dy Number 'xdir Byte 'ydir Byte
+    'yb Byte 'major Byte
   'buf gfx-smc-buffer !addr
-  gfx-smc-copy gfx-smc-template !addr buf 150 !<
-  if ydir = 0 !< [gfx-smc-copy gfx-smc-yminus !addr buf + 63 36 !<]
-  if xdir = 0 !< [gfx-smc-copy gfx-smc-xminus !addr buf + 115 31 !<]
-  poke buf + 1 dx !<
+  either major = 0 !< [
+    if [major = gfx-smc-built-major] ! [
+      gfx-smc-copy gfx-smc-template-x !addr buf 104 !<
+      gfx-smc-built-xdir: 1 !<
+      gfx-smc-built-ydir: 1 !<
+    ]
+    if [ydir = gfx-smc-built-ydir] ! [
+      either ydir = 0 !< [
+        gfx-smc-copy gfx-smc-yminus !addr buf + 44 20 !<] [
+        gfx-smc-copy gfx-smc-template-x !addr + 44 buf + 44 20 !<]
+    ]
+    if [xdir = gfx-smc-built-xdir] ! [
+      either xdir = 0 !< [
+        gfx-smc-copy gfx-smc-xminus !addr buf + 80 20 !<] [
+        gfx-smc-copy gfx-smc-template-x !addr + 80 buf + 80 20 !<]
+    ]
+    poke buf + 1 dx !<
+    poke buf + 22 [dx + 1024] !<
+    poke buf + 26 [[dx + 1024] shr 8] !<
+    poke buf + 71 [0 - dy * 2] !<
+    poke buf + 77 [[0 - dy * 2] shr 8] !<
+  ] [
+    if [major = gfx-smc-built-major] ! [
+      gfx-smc-copy gfx-smc-template-y !addr buf 104 !<
+      gfx-smc-built-xdir: 1 !<
+      gfx-smc-built-ydir: 1 !<
+    ]
+    if [xdir = gfx-smc-built-xdir] ! [
+      either xdir = 0 !< [
+        gfx-smc-copy gfx-smc-xminus !addr buf + 44 20 !<] [
+        gfx-smc-copy gfx-smc-template-y !addr + 44 buf + 44 20 !<]
+    ]
+    if [ydir = gfx-smc-built-ydir] ! [
+      either ydir = 0 !< [
+        gfx-smc-copy gfx-smc-yminus !addr buf + 80 20 !<] [
+        gfx-smc-copy gfx-smc-template-y !addr + 80 buf + 80 20 !<]
+    ]
+    poke buf + 1 dy !<
+    poke buf + 24 [1024 - dy] !<
+    poke buf + 28 [[1024 - dy] shr 8] !<
+    poke buf + 71 [dx * 2] !<
+    poke buf + 77 [[dx * 2] shr 8] !<
+  ]
   poke buf + 3 yb
-  poke buf + 23 GFX_SCREEN !<
-  poke buf + 24 [GFX_SCREEN shr 8] !<
-  poke buf + 41 [dx + 1024] !<
-  poke buf + 45 [[dx + 1024] shr 8] !<
-  poke buf + 54 [dx * 2 - dy * 2] !<
-  poke buf + 60 [[dx * 2 - dy * 2] shr 8] !<
-  poke buf + 106 [dy * 2] !<
-  poke buf + 112 [[dy * 2] shr 8] !<
-  poke buf + 100 [buf + 115] !<
-  poke buf + 101 [[buf + 115] shr 8] !<
-  poke buf + 147 [buf + 4] !<
-  poke buf + 148 [[buf + 4] shr 8] !<
+  poke buf + 35 [dx * 2 - dy * 2] !<
+  poke buf + 41 [[dx * 2 - dy * 2] shr 8] !<
+  poke buf + 65 [buf + 80] !<
+  poke buf + 66 [[buf + 80] shr 8] !<
+  gfx-smc-built-major: major
+  gfx-smc-built-xdir: xdir
+  gfx-smc-built-ydir: ydir
+  poke buf + 101 [buf + 4] !<
+  poke buf + 102 [[buf + 4] shr 8] !<
 ]
 
 ; Diagonal with the generated loop when it pays:
-; x-major, on screen, dx at least gfx-smc-threshold
-; (measured crossover, see bench/oscar-gfx). Every
-; other shape takes the pure path unchanged.
+; either major axis, on screen, major length at
+; least gfx-smc-threshold (measured crossover).
+; Every other shape takes the pure path unchanged.
 'gfx-diag-smc2 :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber 'raw Byte
   'sdx x2 - x1
   'xdir 1 !<
@@ -121,8 +172,10 @@ include "lib/c64-graphics.cazz"
   'dy sdy !n
   'onscreen x1 >= 0 and x1 < 320 and x2 >= 0 and x2 < 320
     and y1 >= 0 and y1 < 200 and y2 >= 0 and y2 < 200
+  'major either dx >= dy [0 !<] [1 !<]
+  'mlen either dx >= dy [dx] [dy]
   'handled false
-  if onscreen and dx >= dy and dx >= gfx-smc-threshold [
+  if onscreen and mlen >= gfx-smc-threshold [
     handled: true
     'ux x1 !n
     'uy y1 !n
@@ -130,19 +183,10 @@ include "lib/c64-graphics.cazz"
     'addr GFX_BITMAP + [row shl 5] + [row shl 3]
       + [ux band 0xfff8] + [uy band 7]
     'yb [uy band 7] !<
-    'dirkey xdir !n + ydir !n * 2 + yb !n * 4 + raw !n * 32
+    'dirkey xdir !n + ydir !n * 2 + yb !n * 4 + major !n * 32
     if [dx = gfx-smc-key-dx] ! or [dy = gfx-smc-key-dy] !
         or [dirkey = gfx-smc-key-dir] ! [
-      gfx-smc-build dx dy xdir ydir yb
-      if raw = 1 !< [
-        ; Raw: dirty flag never armed, so the
-        ; generated loop never pokes a cell. Patch
-        ; the LDA #1 that arms it on cell entry
-        ; (offsets depend on the direction blocks).
-        'buf gfx-smc-buffer !addr
-        either ydir = 1 !< [poke buf + 95 0 !<] [poke buf + 93 0 !<]
-        either xdir = 1 !< [poke buf + 141 0 !<] [poke buf + 143 0 !<]
-      ]
+      gfx-smc-build dx dy xdir ydir yb major
       gfx-smc-key-dx: dx
       gfx-smc-key-dy: dy
       gfx-smc-key-dir: dirkey
@@ -150,14 +194,10 @@ include "lib/c64-graphics.cazz"
     poke 2 [addr - yb !n] !<
     poke 3 [[addr - yb !n] shr 8] !<
     poke 4 [128 shr [ux band 7]] !<
-    'cell GFX_SCREEN + [row shl 2] + row + [ux shr 3]
-    poke 5 cell !<
-    poke 6 [cell shr 8] !<
     'err [dx - dy] * 2 + 1024
     poke 7 err !<
     poke 8 [err shr 8] !<
-    either raw = 1 !< [poke 9 0 !<] [poke 9 1 !<]
-    poke 10 [dx shr 8] !<
+    poke 10 [mlen shr 8] !<
     poke 12 gfx-smc-buffer !addr !<
     poke 13 [gfx-smc-buffer !addr shr 8] !<
     gfx_smc_call
@@ -175,10 +215,10 @@ include "lib/c64-graphics.cazz"
     if [x1 = x2] ! [if [gfx-diag-smc2 x1 y1 x2 y2 1 !<] ! [gfx-line x1 y1 x2 y2]]
   ]
 ]
-; Raw generated line: pixels only, no cell colour,
-; endpoints assumed on screen like rawline. Same
-; generated loop with the dirty flag never armed;
-; shapes outside the SMC domain take gfx-rawdiag.
+; Raw generated line: pixels only, endpoints assumed
+; on screen like rawline. Same generated loop as
+; line-smc (bitmap only either way); shapes outside
+; the SMC domain take gfx-rawdiag.
 'rawline-smc :['x1 Number 'y1 Number 'x2 Number 'y2 Number
   if y1 = y2 [gfx-rawhline x1 !sn x2 !sn y1 !sn]
   if [y1 = y2] ! [

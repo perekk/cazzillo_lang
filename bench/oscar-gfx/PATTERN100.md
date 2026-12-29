@@ -14,10 +14,10 @@ the bitmap (results[3]); final lines scene by dump.
 
 | program | .prg bytes | total hires+clear+fill100 | clear+fill100 | clear+lines100 | fill FNV |
 |---|---:|---:|---:|---:|---:|
-| Cazzillo fill-pattern + line-pattern | 13344 | 2229373 | 2221537 | 595873 | 1776168721 |
-| Oscar bm_rect_pattern + bm_line pattern | 4071 | 1037400 | 1037272 | 1632711 | 1776168721 |
+| Cazzillo fill-pattern + line-pattern | 12466 | 2092770 | 2084336 | 507082 | 1776168721 |
+| Oscar bm_rect_pattern + bm_line pattern | 4071 | 1037452 | 1037283 | 1632872 | 1776168721 |
 
 Fill FNV equal: true.
 Lines scene Oscar vs Cazzillo: bitmap diff 0 bytes/0 pixels, cells diff 0/1000 bytes.
 
-Compile wall: Cazzillo 6216 ms, Oscar 2167 ms (host shared, indicative only).
+Compile wall: Cazzillo 19699 ms, Oscar 1121 ms (host shared, indicative only).

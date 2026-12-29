@@ -4,12 +4,12 @@ Centre (160,100) to top x=0..319,y=0; right x=319,y=0..199; bottom x=319..0,y=19
 
 | program | .prg bytes | total hires+clear+1040 | clear+1040 loop | cycles/line (loop/1040) |
 |---|---:|---:|---:|---:|
-| Cazzillo line pure (bitmap only) | 4816 | 28142829 | 28142826 | 27060 |
-| Cazzillo line-smc --allow-selfmod | 14537 | 22095568 | 22089912 | 21240 |
-| Oscar bm_line + cell colouring | 5513 | 42267470 | 42229561 | 40605 |
-| Oscar bm_line bitmap only | 3170 | 10901861 | 10903050 | 10484 |
-| Cazzillo rawline pure (pixels only) | 4666 | 28102532 | 28102493 | 27022 |
-| Cazzillo rawline-smc --allow-selfmod (pixels only) | 14525 | 22675451 | 22669075 | 21797 |
+| Cazzillo line pure (bitmap only) | 4816 | 28143395 | 28142998 | 27061 |
+| Cazzillo line-smc --allow-selfmod | 14641 | 14108769 | 14105116 | 13563 |
+| Oscar bm_line + cell colouring | 5513 | 42267326 | 42229574 | 40605 |
+| Oscar bm_line bitmap only | 3170 | 10902338 | 10902493 | 10483 |
+| Cazzillo rawline pure (pixels only) | 4666 | 28102682 | 28102519 | 27022 |
+| Cazzillo rawline-smc --allow-selfmod (pixels only) | 14513 | 14039931 | 14035493 | 13496 |
 
 *loop column includes one clear; per-line is loop/1040, clear amortised.
 
@@ -19,12 +19,12 @@ Oscar bm_line bitmap only vs Cazzillo: bitmap diff 0 bytes/0 pixels, cells diff 
 Cazzillo rawline pure (pixels only) vs Cazzillo: bitmap diff 0 bytes/0 pixels, cells diff 0/1000 bytes.
 Cazzillo rawline-smc --allow-selfmod (pixels only) vs Cazzillo: bitmap diff 0 bytes/0 pixels, cells diff 0/1000 bytes.
 
-Compile wall: Cazzillo 1593 ms, Oscar colour 3100 ms, Oscar bitmap 1353 ms (host shared, indicative only).
+Compile wall: Cazzillo 885 ms, Oscar colour 1482 ms, Oscar bitmap 626 ms (host shared, indicative only).
 
 ## Reading
 
 Bitmap-only parity (colour is color-box, separate): Oscar generated-code bm_line walk is the meat, ~10.5k cycles/line against our pure line/rawline ~27-29k. Guard-stamp range proof now reaches the line parameters (while x < 320), so the generic signed/clipped diagonal leaves the binary; hline/vline stay for the axis lines. Bitmap diff zero: same Bresenham tie-breaking.
 
-SMC variant (--allow-selfmod, declared separate): still about 2.1x Oscar bitmap-only cycles at several times the bytes: pure fallback plus build/template/buffer, y-major/short lines stay pure, dx/dy change every line so the cache rebuilds every time.
+SMC variant (--allow-selfmod, declared separate): generated loop for either major axis, no cell/dirty logic, template copy skipped when major/directions are unchanged (only immediates patched). About 1.3x Oscar bitmap-only cycles at several times the bytes: pure fallback plus templates/buffer carried.
 
-Levers left: SMC y-major, cheaper rebuild, smaller carried fallback; pure diag octant/direction specialisation.
+Levers left: smaller carried fallback, cheaper patching, pure diag octant/direction specialisation.

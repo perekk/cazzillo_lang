@@ -586,6 +586,20 @@ def map-ram [poke 1 0x30 !<]
     poke addr [[peek addr] band [left bxor 255] bor [pat band left]] !<
     addr: addr + 8
     'n [bytes - 1] !<
+    while n >= 8 !< [
+      poke addr pat poke addr + 8 pat
+      poke addr + 16 pat poke addr + 24 pat
+      poke addr + 32 pat poke addr + 40 pat
+      poke addr + 48 pat poke addr + 56 pat
+      addr: addr + 64
+      n: n - 8 !<
+    ]
+    while n >= 4 !< [
+      poke addr pat poke addr + 8 pat
+      poke addr + 16 pat poke addr + 24 pat
+      addr: addr + 32
+      n: n - 4 !<
+    ]
     while n > 0 !< [
       poke addr pat
       addr: addr + 8
@@ -1038,89 +1052,30 @@ def map-ram [poke 1 0x30 !<]
 ; Filled rectangle: one byte-span per row, so an
 ; aligned box is whole bytes and an unaligned one
 ; pays only the two edge masks per row.
-; One byte column under the fill pattern: mask is
-; the column coverage (255 whole), pattern row from
-; the absolute y band, bit 1 sets bit 0 clears.
-'gfx-fill-col-pat :[noinline 'addr Number 'mask Byte
-    'count Byte 'yb Byte
-  'nmask [mask bxor 255] !<
-  while count > 0 !< [
-    either yb = 0 !< and count >= 8 !< [
-      poke addr [[peek addr] band nmask bor [[peek GFX_PATTERN] band mask]] !<
-      poke addr + 1 [[peek addr + 1] band nmask bor [[peek GFX_PATTERN + 1] band mask]] !<
-      poke addr + 2 [[peek addr + 2] band nmask bor [[peek GFX_PATTERN + 2] band mask]] !<
-      poke addr + 3 [[peek addr + 3] band nmask bor [[peek GFX_PATTERN + 3] band mask]] !<
-      poke addr + 4 [[peek addr + 4] band nmask bor [[peek GFX_PATTERN + 4] band mask]] !<
-      poke addr + 5 [[peek addr + 5] band nmask bor [[peek GFX_PATTERN + 5] band mask]] !<
-      poke addr + 6 [[peek addr + 6] band nmask bor [[peek GFX_PATTERN + 6] band mask]] !<
-      poke addr + 7 [[peek addr + 7] band nmask bor [[peek GFX_PATTERN + 7] band mask]] !<
-      count: count - 8 !<
-      if count > 0 !< [addr: addr + 320]
-    ] [
-      'pat peek GFX_PATTERN + yb !n
-      poke addr [[peek addr] band nmask bor [pat band mask]] !<
-      dec count
-      if count > 0 !< [
-        inc yb
-        either yb = 8 !< [yb: 0 !< addr: addr + 313] [inc addr]
-      ]
-    ]
-  ]
-]
-'gfx-fill-col-pat-255 :[noinline 'addr Number
-    'count Byte 'yb Byte
-  while count > 0 !< [
-    either yb = 0 !< and count >= 8 !< [
-      poke addr peek GFX_PATTERN
-      poke addr + 1 peek GFX_PATTERN + 1
-      poke addr + 2 peek GFX_PATTERN + 2
-      poke addr + 3 peek GFX_PATTERN + 3
-      poke addr + 4 peek GFX_PATTERN + 4
-      poke addr + 5 peek GFX_PATTERN + 5
-      poke addr + 6 peek GFX_PATTERN + 6
-      poke addr + 7 peek GFX_PATTERN + 7
-      count: count - 8 !<
-      if count > 0 !< [addr: addr + 320]
-    ] [
-      poke addr peek GFX_PATTERN + yb !n
-      dec count
-      if count > 0 !< [
-        inc yb
-        either yb = 8 !< [yb: 0 !< addr: addr + 313] [inc addr]
-      ]
-    ]
-  ]
-]
-
 'gfx-fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
   either w > 0 and h > 0 and gfx-fill-pat-on > 0 !< [
     either x >= 0 and y >= 0 and x + w <= 320 and y + h <= 200 [
-      ; On screen patterned: column-major like the
-      ; solid fill, pattern row per absolute y.
+      ; On screen patterned: row-major span, the
+      ; pattern byte is constant across a row (the
+      ; Oscar shape); column-major paid a pattern
+      ; fetch and merge per byte.
       'paddr GFX_BITMAP + [[y !n band 248] shl 5]
         + [[y !n band 248] shl 3]
         + [x !n band 0xfff8] + [y !n band 7]
       'pleft [255 shr [x !n band 7]] !<
       'pright [[255 shl [7 - [[x + w - 1] !n band 7]]] band 255] !<
-      'pbytes [[[x + w - 1] !n shr 3] - [x !n shr 3]] !<
+      'pbytes [[x + w - 1] !n shr 3] - [x !n shr 3]
       'pyb [y !n band 7] !<
-      'pcol 0 !<
-      while pcol <= pbytes [
-        either pbytes = 0 [
-          gfx-fill-col-pat paddr [pleft band pright] !< h !< pyb
-        ] [
-          either pcol = 0 [
-            gfx-fill-col-pat paddr pleft h !< pyb
-          ] [
-            either pcol = pbytes [
-              gfx-fill-col-pat paddr pright h !< pyb
-            ] [
-              gfx-fill-col-pat-255 paddr h !< pyb
-            ]
-          ]
+      'prows h !<
+      while prows > 0 !< [
+        gfx-span-bytes-pat paddr pleft pright pbytes
+          [peek GFX_PATTERN + pyb !n] !<
+        dec prows
+        if prows > 0 !< [
+          inc pyb
+          either pyb = 8 !< [pyb: 0 !< paddr: paddr + 313]
+            [inc paddr]
         ]
-        inc pcol
-        paddr: paddr + 8
       ]
     ] [
       'prow 0
