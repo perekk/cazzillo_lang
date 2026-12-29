@@ -10962,6 +10962,23 @@ export function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         const number = token.out === "bool" ? (token.txt === "true" ? 1 : 0) : getNumberFromLiteral(token.txt);
         return [`LDA #${number & 255}`];
     }
+    // A byte cast of a wider scalar variable is its low
+    // byte in memory, and [x shr 8]!< its second byte:
+    // one LDA, no register round trip. This is the
+    // staging shape of every naked-body wrapper that
+    // writes a 16-bit address into zero page.
+    const wideVariable = zpScalarVariable(token);
+    if (wideVariable !== undefined && wideVariable.size >= 2
+        && ast.type === "cast_byte") {
+        return [`LDA ${wideVariable.address}`];
+    }
+    if (token.type === "shr" && token.childs.length === 2
+        && zpConstantLiteral(token.childs[1]) === 8) {
+        const shifted = zpScalarVariable(token.childs[0]);
+        if (shifted !== undefined && shifted.size >= 2) {
+            return [`LDA ${shifted.address}+1`];
+        }
+    }
     const variable = zpScalarVariable(token);
     if (variable !== undefined && variable.size === 1) {
         if (zpIsForeachValue(token)) {

@@ -66,6 +66,36 @@
     "HEAPSAVE DS 4"
 ]]
 
+; Fill LEN bytes at (AUX) with the byte in SAVE_X.
+; Clobbers A, X, Y and the high byte of AUX. The user
+; word is memset in lib/c64.cazz / lib/vic20.cazz,
+; which stages AUX, LEN and SAVE_X; a program that
+; never fills memory carries none of these bytes.
+'MEMSET :[ naked asm [
+    "LDY #0"
+    "LDX LEN+1"
+    "BEQ MEMSET_REM"
+    "LDA SAVE_X"
+    "MEMSET_PAGES:"
+    "STA (AUX),Y"
+    "INY"
+    "BNE MEMSET_PAGES"
+    "INC AUX+1"
+    "DEX"
+    "BNE MEMSET_PAGES"
+    "MEMSET_REM:"
+    "LDX LEN"
+    "BEQ MEMSET_DONE"
+    "LDA SAVE_X"
+    "MEMSET_BYTES:"
+    "STA (AUX),Y"
+    "INY"
+    "DEX"
+    "BNE MEMSET_BYTES"
+    "MEMSET_DONE:"
+    "RTS"
+]]
+
 ; Reset the data stack pointer: SP16 = $FF, stack empty.
 ; Called by the program init. Stack routines from
 ; stack.a65 (github.com/dourish/mitemon).

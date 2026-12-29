@@ -15,7 +15,8 @@
 ;          at $C7F8 as the VIC expects
 ;   $C800  sprite data (reserved; sprites are a later
 ;          step, nothing here writes it yet)
-;   $CC00  copy of the system charset, first 128 glyphs
+;   $CC00  font sede for gtext: copy-charset fills it
+;          explicitly, nothing copies a font by default
 ;   $D000  I/O, as always
 ;   $E000  bitmap, 8000 bytes, under the KERNAL ROM
 ;
@@ -36,7 +37,11 @@
 ; keep living. KERNAL routines are not callable while
 ; banked out: call map-rom, use the routine, then call
 ; map-no-rom before drawing again. `graphics text`
-; restores registers, bank, map and vectors.
+; puts back the known fixed text page, bank, map and
+; vectors: nothing is saved at entry that the fixed
+; layout can reconstruct, and border/background
+; colours are the programmer's, never saved or
+; restored here.
 ;
 ; Coordinates: origin top-left, x 0..319, y 0..199,
 ; signed parameters, silent clipping everywhere: a
@@ -81,6 +86,9 @@ def LIGHT_GREY 15
 def GFX_SCREEN 0xc400
 def GFX_SPRITES 0xc800
 def GFX_CHARSET 0xcc00
+; Source of the system charset (char ROM, first 128
+; glyphs) for copy-charset default-charset.
+def default-charset 0xd000
 def GFX_BITMAP 0xe000
 def GFX_WIDTH 320
 def GFX_HEIGHT 200
@@ -101,17 +109,11 @@ def GFX_HEIGHT 200
 'gfx-border-color 0 !<
 'gfx-cell-value 0x10 !<
 'gfx-active false
-'gfx-charset-ready false
 
-; Registers and vectors saved by graphics hires and
-; restored by graphics text.
-'gfx-saved-map 0x37 !<
-'gfx-saved-bank 0 !<
-'gfx-saved-ctrl1 0 !<
-'gfx-saved-ctrl2 0 !<
-'gfx-saved-memctrl 0 !<
-'gfx-saved-border 0 !<
-'gfx-saved-background 0 !<
+; Interrupt vectors saved by graphics hires and
+; restored by graphics text: the one piece of entry
+; state the fixed layout cannot reconstruct, since a
+; program may have installed its own handler.
 'gfx-saved-nmi-lo 0 !<
 'gfx-saved-nmi-hi 0 !<
 'gfx-saved-irq-lo 0 !<
@@ -212,65 +214,52 @@ def map-ram [poke 1 0x30 !<]
 ]
 
 ; --- mode on/off ----------------------------------------
-; Copy the first 128 system glyphs (uppercase and
-; graphics charset) from the char ROM at $D000 to
-; GFX_CHARSET, once. A glyph is 8x8, exactly one bitmap
-; cell, so gtext later is a straight 8-byte copy.
-'gfx-copy-charset :[
-  if [gfx-charset-ready] ! [
-    map-char-rom
-    'i 0
-    while i < 1024 [
-      poke GFX_CHARSET + i peek 0xd000 + i
-      poke GFX_CHARSET + i + 1 peek 0xd001 + i
-      poke GFX_CHARSET + i + 2 peek 0xd002 + i
-      poke GFX_CHARSET + i + 3 peek 0xd003 + i
-      poke GFX_CHARSET + i + 4 peek 0xd004 + i
-      poke GFX_CHARSET + i + 5 peek 0xd005 + i
-      poke GFX_CHARSET + i + 6 peek 0xd006 + i
-      poke GFX_CHARSET + i + 7 peek 0xd007 + i
-      i: i + 8
-    ]
-    map-no-rom
-    gfx-charset-ready: true
-  ]
+; Copy 1024 font bytes (128 glyphs of 8x8, exactly
+; one bitmap cell each) from src to the fixed font
+; sede GFX_CHARSET, where gtext reads them. Explicit
+; by design (Perekk 2026-12-29): entering graphics
+; copies no font, a program that never prints pays
+; no copy code, and a custom font is just another
+; source address. Call after graphics hires.
+;   copy-charset default-charset
+; The system charset lives in the char ROM at
+; $D000, so that source is copied with the char ROM
+; banked in; any other source is read in the
+; current graphics map. COPYMEM2 is the shared
+; runtime copy: AUX source, STACKACCESS dest, LEN.
+'copy-charset :['src Number
+  poke [125] src !<
+  poke [126] [src shr 8] !<
+  poke [128] GFX_CHARSET !<
+  poke [129] [GFX_CHARSET shr 8] !<
+  poke [114] 0 !<
+  poke [115] 4 !<
+  if src = default-charset [map-char-rom]
+  COPYMEM2
+  if src = default-charset [map-no-rom]
 ]
 
-; Fill [addr, end) with a byte: the poke-induction loop
-; compiles to the page fill form, no hand unrolling.
-; One shared body for bitmap and cells, so the page
-; skeleton is paid once (clear runs once per round:
+; Clear bitmap and cells: two memset calls over the
+; shared naked body (clear runs once per round, so
 ; bytes count more than its cycles).
-'gfx-fill :['addr Number 'end Number 'value Byte
-  while addr < end [poke addr value inc addr]
-]
-
-; Clear bitmap and cells.
 'clear-graphics :[
-  gfx-fill GFX_BITMAP GFX_BITMAP + 8000 0 !<
-  gfx-fill GFX_SCREEN GFX_SCREEN + 1000 gfx-cell-value
+  memset GFX_BITMAP 0 !< 8000
+  memset GFX_SCREEN gfx-cell-value 1000
 ]
 
 
 'gfx-hires-on :[
   if [gfx-active] ! [
-    gfx-saved-map: peek 1
-    gfx-saved-bank: peek 0xdd00
-    gfx-saved-ctrl1: peek 0xd011
-    gfx-saved-ctrl2: peek 0xd016
-    gfx-saved-memctrl: peek 0xd018
-    gfx-saved-border: peek 0xd020
-    gfx-saved-background: peek 0xd021
     gfx-saved-nmi-lo: peek 0xfffa
     gfx-saved-nmi-hi: peek 0xfffb
     gfx-saved-irq-lo: peek 0xfffe
     gfx-saved-irq-hi: peek 0xffff
     gfx_install_trampoline
     map-no-rom
-    gfx-copy-charset
     ; VIC bank 3 ($C000-$FFFF), screen at $C400, bitmap
     ; at $E000: $D018 = screen nibble 1, bitmap bit set.
-    poke 0xdd00 [gfx-saved-bank band 252 !<]
+    ; Bank bits only: the rest of CIA2 port A is not ours.
+    poke 0xdd00 [[peek 0xdd00] band 252]
     poke 0xd018 0x18 !<
     poke 0xd011 0x3b !<
     poke 0xd016 0xc8 !<
@@ -283,12 +272,14 @@ def map-ram [poke 1 0x30 !<]
 
 'gfx-text-on :[
   if gfx-active [
-    poke 0xd011 gfx-saved-ctrl1
-    poke 0xd016 gfx-saved-ctrl2
-    poke 0xd018 gfx-saved-memctrl
-    poke 0xd020 gfx-saved-border
-    poke 0xd021 gfx-saved-background
-    poke 0xdd00 gfx-saved-bank
+    ; Fixed text page, known values, nothing saved:
+    ; screen $0400, charset $1000, VIC bank 0.
+    ; Border/background colours stay as they are:
+    ; they belong to the programmer.
+    poke 0xd011 0x1b !<
+    poke 0xd016 0xc8 !<
+    poke 0xd018 0x15 !<
+    poke 0xdd00 [[peek 0xdd00] bor 3]
     ; Vectors live in RAM under the KERNAL: restore the
     ; saved values while the graphics map still shows
     ; that RAM, then bank the ROMs back in.
@@ -296,7 +287,7 @@ def map-ram [poke 1 0x30 !<]
     poke 0xfffb gfx-saved-nmi-hi
     poke 0xfffe gfx-saved-irq-lo
     poke 0xffff gfx-saved-irq-hi
-    poke 1 gfx-saved-map
+    map-rom
     gfx-active: false
   ]
 ]
@@ -980,6 +971,8 @@ def map-ram [poke 1 0x30 !<]
 ]
 
 ; Write a string in cell coordinates, 40x25, clipped
+; Assumes a font installed at GFX_CHARSET by
+; copy-charset (or written there directly).
 ; at the right edge, no wrap. Each glyph overwrites
 ; its cell bitmap and cell colour; the destination
 ; steps one cell (8 bytes) per character.

@@ -111,6 +111,7 @@ pen WHITE
 paper BLACK
 border BLUE
 graphics hires
+copy-charset default-charset
 
 pen WHITE
 paper BLACK

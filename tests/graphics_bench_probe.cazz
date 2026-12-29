@@ -133,6 +133,7 @@ pen WHITE
 paper BLACK
 border BLUE
 graphics hires
+copy-charset default-charset
 
 store-long 51200 profile [loop 'i' 10 [clear-graphics]]
 store-long 51204 profile [loop 'i' 2000 [plot 10 10]]

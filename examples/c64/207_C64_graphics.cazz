@@ -9,6 +9,7 @@ pen WHITE
 paper BLACK
 border BLUE
 graphics hires
+copy-charset default-charset
 
 gtext 1 1 "CAZZILLO GRAPHICS"
 line 0 16 319 16

@@ -42,6 +42,7 @@ pen WHITE
 paper BLACK
 border BLUE
 graphics hires
+copy-charset default-charset
 
 ; 0: empty loop overhead, 10000 iterations
 cia-start
