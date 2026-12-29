@@ -1,5 +1,7 @@
 ; Lunar lander: Battlezone hills, pads, sprite ship.
 ; Joy2 left/right thrust, fire vertical thrust.
+; Physics in 64ths of a pixel: gravity +1, thrust -4, lateral +-1,
+; initial vx 12 (0.19 px/frame).
 include "lib/c64-graphics.cazz"
 spr 'ship' '[
   ".......##......."
@@ -65,19 +67,19 @@ spr 'flame' '[
   line pad2x pad2y [pad2x + pad2w] pad2y
   hud old-fuel-w: 0 old-speed-w: 0]
 'reset-ship :[
-  px: 2560 !sn py: 640 !sn vx: 24 !sn vy: 0 !sn
-  fuel: 600 spr-use 0 ship spr-color 0 YELLOW spr-on 0]
+  px: 10240 !sn py: 2560 !sn vx: 12 !sn vy: 0 !sn
+  fuel: 1200 spr-use 0 ship spr-color 0 YELLOW spr-on 0]
 'boom :[
   spr-off 0 sid-noise 1 4000
   loop 'i' 24 [wait-frame
-    circle [px / 16] !n [py / 16] !n i]
+    circle [px / 64] !n [py / 64] !n i]
   sid-off 1 !<]
 'play :[
   terrain reset-ship 'state 0
   while state = 0 [
     wait-frame 'joy joy2
-    if [joy-left? joy] and [fuel > 0] [vx: vx - 2 fuel: fuel - 1]
-    if [joy-right? joy] and [fuel > 0] [vx: vx + 2 fuel: fuel - 1]
+    if [joy-left? joy] and [fuel > 0] [vx: vx - 1 fuel: fuel - 1]
+    if [joy-right? joy] and [fuel > 0] [vx: vx + 1 fuel: fuel - 1]
     thrusting: [joy-fire? joy] and [fuel > 0]
     either thrusting [
       vy: vy - 4 fuel: fuel - 2 sid-noise 0 12000
@@ -85,20 +87,20 @@ spr 'flame' '[
       sid-off 0 !< spr-use 0 ship]
     vy: vy + 1 px: px + vx py: py + vy
     if px < 0 !sn [px: 0 !sn vx: 0 !sn]
-    if px > 4864 !sn [px: 4864 !sn vx: 0 !sn]
-    if py < 384 !sn [py: 384 !sn vy: 0 !sn]
-    'sx [px / 16] !n 'sy [py / 16] !n
+    if px > 19456 !sn [px: 19456 !sn vx: 0 !sn]
+    if py < 1536 !sn [py: 1536 !sn vy: 0 !sn]
+    'sx [px / 64] !n 'sy [py / 64] !n
     spr-move 0 [sx - 8] !sn [sy - 8] !sn
-    'fw fuel * 78 / 600 bar 2 old-fuel-w fw old-fuel-w: fw
-    'sp [[vx !n] + [vy !n]] band 127
-    'sw sp * 78 / 64 if sw > 78 [sw: 78]
+    'fw fuel * 78 / 1200 bar 2 old-fuel-w fw old-fuel-w: fw
+    'sp [[vx !n] + [vy !n]] band 255
+    'sw sp * 78 / 128 if sw > 78 [sw: 78]
     bar 10 old-speed-w sw old-speed-w: sw
     'ground [heights at sx] !n
     if [sy + 8] >= ground [
       'on-pad [[sx >= pad1x] and [sx < [pad1x + pad1w]]] or
         [[sx >= pad2x] and [sx < [pad2x + pad2w]]]
-      either [on-pad] and [vy < 24 !sn] and [vy > -8 !sn]
-        and [vx < 16 !sn] and [vx > -16 !sn] [
+      either [on-pad] and [vy < 32 !sn] and [vy > -16 !sn]
+        and [vx < 24 !sn] and [vx > -24 !sn] [
         'mult 2 if pad2w < 36 [mult: 3] if pad2w < 28 [mult: 5]
         score: score + [100 * mult] + fuel / 10
         sid-tone 1 8000 SID_TRIANGLE
