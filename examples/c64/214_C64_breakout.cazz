@@ -1,0 +1,72 @@
+; Breakout lores 80x50, A/D move paddle. No joystick.
+include "lib/c64-lores.cazz"
+'bricks array [1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<
+ 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<
+ 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<
+ 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<
+ 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<]
+'score 0 'lives 3 'left 50 'pad 34
+'bx 0 !sn 'by 0 !sn 'vx 0 !sn 'vy 0 !sn 'state 0
+'key-a :[poke 0xdc00 0xfd !< [[peek 0xdc01] band 4] = 0]
+'key-d :[poke 0xdc00 0xfb !< [[peek 0xdc01] band 4] = 0]
+'digit :['col Number 'd Number
+  poke [1024 + col] [48 + d] !< poke [55296 + col] 1 !<]
+'hud :[digit 0 [score / 100] % 10 digit 1 [score / 10] % 10
+  digit 2 score % 10 digit 38 lives]
+'erase :['x Number 'y Number 'w Number 'h Number
+  loop 'j' h [loop 'i' w [unplot [x + i] [y + j]]]]
+'draw-bricks :[
+  loop 'r' 5 [loop 'c' 10 [
+    if [bricks at [r * 10 + c]] = 1 !< [
+      color-box [r + 2] BLACK [c * 8] [6 + r * 3] 8 2
+      fill-rect [c * 8] [6 + r * 3] 7 2]]]]
+'setup :[
+  graphics lores border BLACK poke 0xd021 0 !<
+  loop 'i' 50 [change bricks i 1 !<]
+  left: 50 pad: 34 bx: 640 !sn by: 704 !sn
+  vx: 6 !sn vy: -8 !sn state: 0
+  draw-bricks hud fill-rect pad 46 12 2]
+'play :[setup
+  while state = 0 [wait-frame
+    erase pad 46 12 2
+    if key-a and pad > 0 [pad: pad - 1]
+    if key-d and pad < 68 [pad: pad + 1]
+    color-box WHITE BLACK pad 46 12 2 fill-rect pad 46 12 2
+    'ox [bx / 16] !n 'oy [by / 16] !n unplot ox oy
+    bx: bx + vx by: by + vy
+    if bx < 0 !sn [bx: 0 !sn vx: 0 !sn - vx sid-tone 0 6000 SID_PULSE]
+    if bx > 1264 !sn [bx: 1264 !sn vx: 0 !sn - vx sid-tone 0 6000 SID_PULSE]
+    if by < 32 !sn [by: 32 !sn vy: 0 !sn - vy sid-tone 0 6000 SID_PULSE]
+    'x [bx / 16] !n 'y [by / 16] !n
+    if y >= 45 and vy > 0 !sn and x >= pad and x < [pad + 12] [
+      by: 720 !sn vy: -8 !sn vx: [[x - pad - 6] * 2] !sn
+      if vx = 0 !sn [vx: 3 !sn] sid-tone 0 9000 SID_PULSE]
+    if y >= 6 and y < 21 [
+      'r [y - 6] / 3 'c x / 8 'idx r * 10 + c
+      if [bricks at idx] = 1 !< [
+        change bricks idx 0 !< left: left - 1 score: score + 10
+        erase [c * 8] [6 + r * 3] 7 2
+        either oy < [6 + r * 3] or oy > [7 + r * 3] [
+          vy: 0 !sn - vy
+          vx: vx + [[x - [c * 8] - 3] * 2] !sn] [
+          vx: 0 !sn - vx vy: vy + [[y - [6 + r * 3]] * 2 - 1] !sn]
+        if vx > 12 !sn [vx: 12 !sn] if vx < -12 !sn [vx: -12 !sn]
+        if vx = 0 !sn [vx: 3 !sn]
+        if vy > 12 !sn [vy: 12 !sn] if vy < -12 !sn [vy: -12 !sn]
+        if vy = 0 !sn [vy: -6 !sn] hud
+        sid-tone 1 12000 SID_TRIANGLE
+        if left = 0 [state: 1]]]
+    if y >= 49 [state: 2]
+    color-box YELLOW BLACK x y 1 1 plot x y]
+  sid-off 0 !< sid-off 1 !<]
+sid-volume 12 !<
+while lives > 0 [play
+  either state = 1 [score: score + 100] [
+    lives: lives - 1 sid-noise 1 3000
+    loop 'i' 40 [wait-frame] sid-off 1 !<]]
+graphics lores color-box RED BLACK 0 0 80 50
+fill-rect 20 20 40 8 hud
+while key-a = false [wait-frame]
+score: 0 lives: 3
+while lives > 0 [play lives: lives - 1]
+graphics text
