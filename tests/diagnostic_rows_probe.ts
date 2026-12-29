@@ -142,7 +142,7 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
 
 // The real libraries. Graphics: pen/paper/border used
 // to shift everything below by +6, cell-color by +12
-// more, so plot (written 856) reported 874. Core:
+// more, so plot (written 1022) reported 1040. Core:
 // the Integer comparisons shifted 'and (written 99) to
 // 414. A union-free library is untouched either way.
 {
@@ -151,9 +151,9 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
         rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [197]);
     check("graphics: cell-color definitions on written rows",
         rowsOf(tokens, "cell-color", "lib/c64-graphics.cazz"),
-        [852, 854]);
-    check("graphics: plot on written rows 856/857",
-        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [856, 857]);
+        [1018, 1020]);
+    check("graphics: plot on written rows 1022/1023",
+        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [1022, 1023]);
 }
 {
     const tokens = tokenize(`include "lib/core.cazz"\n'x 1`);
