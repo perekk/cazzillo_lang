@@ -384,7 +384,7 @@ def map-ram [poke 1 0x30 !<]
 ; One horizontal byte span: masked first byte, whole
 ; 0xFF bytes eight addresses apart unrolled by four,
 ; masked last byte. bytes is last-first byte index.
-'gfx-span-bytes :['addr Number 'left Byte 'right Byte 'bytes Number
+'gfx-span-bytes :[noinline 'addr Number 'left Byte 'right Byte 'bytes Number
   if bytes = 0 [
     poke addr [peek addr] bor [left band right] !<
   ]
@@ -416,7 +416,7 @@ def map-ram [poke 1 0x30 !<]
 ]
 
 ; Cell colours for one span, unrolled by four.
-'gfx-cell-span :['cell Number 'count Number
+'gfx-cell-span :[noinline 'cell Number 'count Number
   'n count !<
   while n >= 4 !< [
     poke cell gfx-cell-value poke cell + 1 gfx-cell-value
@@ -772,22 +772,116 @@ def map-ram [poke 1 0x30 !<]
 ; radius r+1/2, which rounds the silhouette fuller
 ; and removes the one-pixel spikes at the cardinal
 ; points, especially visible at small radii. The
-; incremental half-width walk measured slower than
-; sqrt per row (1232 against 672 ms at r=25), so
-; sqrt stays.
+; half width walks down incrementally (see below);
+; the old walk measured slower than sqrt per row
+; because it multiplied per check, this one keeps
+; half*half maintained and does not.
+; Fully-on-screen filled circle: dedicated span per
+; row pair instead of two generic hlines. Row and
+; cell addresses advance incrementally top and bottom;
+; cell colours are written only on entering a new
+; cell band, because half only shrinks as dy grows,
+; so the first row of a band is its widest and covers
+; every cell the later rows of the band touch.
+'gfx-lmask rom-array Byte [255 127 63 31 15 7 3 1]
+'gfx-rmask rom-array Byte [128 192 224 240 248 252 254 255]
+; Fully-on-screen filled circle: dedicated span per
+; row pair instead of two generic hlines. Row and
+; cell addresses advance incrementally top and bottom;
+; cell colours are written only on entering a cell
+; band (dirty flags; the centre row starts dirty),
+; because half
+; only shrinks as dy grows, so that row is the widest
+; of its band and covers every cell the later rows
+; of the band touch. On screen means r < 100, so dy
+; and half are Bytes.
+'gfx-fill-circle-onscreen :['ucx Number 'ucy Number 'r Number
+  'row ucy band 248
+  'addr-top GFX_BITMAP + [row shl 5] + [row shl 3] + [ucy band 7]
+  'addr-bot addr-top
+  'cell-top GFX_SCREEN + [row shl 2] + row
+  'cell-bot cell-top
+  'yb-top [ucy band 7] !<
+  'yb-bot yb-top
+  'dirty-top 1 !<
+  'dirty-bot 0 !<
+  'rem r * r + r
+  'half r !<
+  'half2 r * r
+  'dy 0 !<
+  'rb r !<
+  while dy <= rb !< [
+    while half2 > rem [
+      half2: half2 - half !n * 2 + 1
+      dec half
+    ]
+    'x1 ucx - half !n
+    'x2 ucx + half !n
+    'left gfx-lmask at [x1 band 7] !<
+    'right gfx-rmask at [x2 band 7] !<
+    'bytes [x2 shr 3] - [x1 shr 3]
+    'xoff x1 band 0xfff8
+    gfx-span-bytes addr-top + xoff left right bytes
+    if dirty-top > 0 !< [
+      gfx-cell-span cell-top + [x1 shr 3] bytes + 1
+      dirty-top: 0 !<
+    ]
+    if dy > 0 !< [
+      gfx-span-bytes addr-bot + xoff left right bytes
+      if dirty-bot > 0 !< [
+        gfx-cell-span cell-bot + [x1 shr 3] bytes + 1
+        dirty-bot: 0 !<
+      ]
+    ]
+    rem: rem - dy !n * 2 - 1
+    inc dy
+    if dy <= rb !< [
+      either yb-top < 7 !< [inc yb-top inc addr-top] [
+        yb-top: 0 !<
+        addr-top: addr-top + 313
+        cell-top: cell-top + 40
+        dirty-top: 1 !<
+      ]
+      either yb-bot > 0 !< [dec yb-bot dec addr-bot] [
+        yb-bot: 7 !<
+        addr-bot: addr-bot - 313
+        cell-bot: cell-bot - 40
+        dirty-bot: 1 !<
+      ]
+    ]
+  ]
+]
+
 'gfx-fill-circle :['cx SNumber 'cy SNumber 'r SNumber
   if r >= 0 [
     'dy 0
     'half 0
     if r !n < 256 [
-      'rr r !n * r !n + r !n
-      'dy2 0
+      'onscreen cx - r >= 0 and cx + r < 320
+        and cy - r >= 0 and cy + r < 200
+      if onscreen [gfx-fill-circle-onscreen cx !n cy !n r !n]
+      if [onscreen] ! [
+      ; Half-width walk: half starts at r (the dy=0
+      ; width, since r*r <= r*r+r < (r+1)*(r+1)) and
+      ; only decreases as dy grows, so maintaining
+      ; half2 = half*half and rem = r*r+r-dy*dy gives
+      ; half = floor(sqrt(rem)) with O(r) decrements
+      ; total and one compare per row: no sqrt, no
+      ; multiplication in the loop. Host oracle: exact
+      ; for every r in 0..255, every dy.
+      'rem r !n * r !n + r !n
+      half: r !n
+      'half2 r !n * r !n
       while dy <= r [
-        half: sqrt rr - dy2
+        while half2 > rem [
+          half2: half2 - half * 2 + 1
+          dec half
+        ]
         gfx-hline [cx - half !sn] [cx + half !sn] [cy + dy]
         if dy > 0 [gfx-hline [cx - half !sn] [cx + half !sn] [cy - dy]]
-        dy2: dy2 + dy !n * 2 + 1
+        rem: rem - dy !n * 2 - 1
         inc dy
+      ]
       ]
     ]
     if r !n >= 256 [

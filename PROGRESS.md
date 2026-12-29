@@ -24,3 +24,12 @@ Base a561f74, branch gabriele-nadia-gfx. Piano: cazzillo-gabriele-elena-gfx/GFX-
   fallback207 8->0. check_graphics OK, golden 663182129 (probe diag
   da cella 0,0 pen RED: oracolo celle passa, bug chiuso con probe).
   prg bench 17718, 207 17566 (+989 vs base: corpi major).
+- 60% fill: F4 half-walk (half2/rem mantenuti, oracolo r0..255 esatto)
+  r25 126882->95330, r80 ->358955; F3 sqrt specializzata respinta
+  (walk vince, niente sqrt nel percorso Number).
+  F2 span dedicato on-screen (addr/celle incrementali, cell-span solo
+  a cambio banda, maschere tabella): r25 38831, r80 149863, sotto
+  Oscar (54781/194108) pur con celle. MA prg bench 19995 (+2431 vs
+  base; corpo onscreen ~2.2KB): fill raro nel lander, tradeoff byte
+  da decidere con Perekk. check_graphics OK golden invariato,
+  fallback207 0, 207 prg 19756.
