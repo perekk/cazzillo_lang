@@ -1,0 +1,39 @@
+; Hardware sprite oracle probe: definitions (ASCII,
+; Byte, Long), use/move/colour/expand/priority/on,
+; wrap coordinates, collision latch. Register values
+; are snapshotted into cell RAM $C400 for the checker,
+; because the RAM dump cannot see VIC registers.
+include "lib/c64-graphics.cazz"
+spr 'ship' '[
+  "....##...."
+  "...####..."
+  "..######.."
+  ".########."
+]
+'raw array [255 !< 0 !< 255 !<]
+spr-bytes 'box' raw
+'rows array [0x800001 !l 0x400002 !l]
+spr-longs 'diag' rows
+graphics hires
+color-box WHITE BLACK 0 0 320 200
+fill-rect 140 84 48 32
+spr-use 0 ship spr-move 0 148 90 spr-color 0 YELLOW spr-on 0
+spr-use 1 box spr-move 1 150 92 spr-color 1 RED
+spr-expand-x 1 true spr-expand-y 1 true spr-priority 1 true spr-on 1
+spr-use 2 diag spr-move 2 310 195 spr-color 2 CYAN spr-on 2
+spr-use 3 ship spr-move 3 -20 !sn -10 !sn spr-on 3 spr-off 3
+'f 0
+while f < 3 [
+  'raster peek 0xd012
+  while [raster = 250 !<] ! [raster: peek 0xd012]
+  while raster = 250 !< [raster: peek 0xd012]
+  inc f
+]
+read-collisions
+'i 0
+while i < 48 [poke 0xc400 + i peek 0xd000 + i inc i]
+poke 0xc430 spr-collisions !<
+poke 0xc431 spr-bg-collisions !<
+poke 0xc432 ship !< poke 0xc433 box !< poke 0xc434 diag !<
+poke 0xc435 [either spr-collision? 0 [1] [0]] !<
+poke 0xc436 [either spr-bg-collision? 0 [1] [0]] !<

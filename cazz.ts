@@ -138,8 +138,21 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         }
     }
 
-    if (ast.type === "lit_word" || ast.type === "word") {
+    // Only a runtime call is an error: the definition
+    // statement of a macro helper (called while a macro
+    // expands, like the VCS sprite text builder) is data
+    // here, and its body is dead code for code generation.
+    if (ast.type === "word") {
         checkWordParamDefinition(ast, target);
+    }
+    if (ast.type === "lit_word"
+        && ast.functionSignature?.wordParam !== undefined
+        && target !== "sim") {
+        return [`; macro helper '${ast.txt}' (compile-time only, no runtime body)`];
+    }
+    if (ast.type === "lit_word"
+        && isMacroSignature(ast.functionSignature)) {
+        return [`; macro definition '${ast.txt}' (expanded at compile time, no runtime body)`];
     }
 
     if (ast.type === "foreach" && !isX86Target(target) && !isAmigaTarget(target)) return compileForeach(vocabulary, ast, target);

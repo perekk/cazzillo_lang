@@ -94,6 +94,7 @@ const mem = await compileRun("graphics_probe");
 const benchMem = await compileRun("graphics_bench_probe");
 const patternMem = await compileRun("graphics_pattern_probe");
 const blitSmcMem = await compileRun("graphics_blit_smc_probe", ["--allow-selfmod"]);
+const spriteMem = await compileRun("graphics_sprite_probe");
 
 // ---- oracle -------------------------------------------------
 let bitmap = new Uint8Array(8000);
@@ -723,6 +724,76 @@ for (const r of [5, 20, 80]) {
   }
   console.log(`fill-circle r=25 pixels: sqrt(r*r-dy*dy) ${plain}, ` +
     `oscar sqrt(r*r+r-dy*dy) ${oscar}`);
+}
+
+
+// ---- hardware sprites ---------------------------------------
+// Frame data at $C800, pointers at $C7F8, register snapshot
+// at $C400 (probe copies $D000-$D02F there), collision masks
+// and slots at $C430. Expected values computed here from the
+// probe geometry, independently of the library.
+{
+  const shipRows = ["....##....", "...####...", "..######..", ".########."];
+  const ship = new Uint8Array(64);
+  shipRows.forEach((row, r) => {
+    [...row].forEach((ch, x) => {
+      if (ch === "#") ship[r * 3 + (x >> 3)] |= 128 >> (x & 7);
+    });
+  });
+  const box = new Uint8Array(64); box[0] = 255; box[2] = 255;
+  const diag = new Uint8Array(64);
+  diag.set([0x80, 0x00, 0x01, 0x40, 0x00, 0x02]);
+  const frames: [string, number, Uint8Array][] = [
+    ["ship", 0, ship], ["box", 1, box], ["diag", 2, diag],
+  ];
+  for (const [label, slot, want] of frames) {
+    const got = spriteMem.slice(0xc800 + slot * 64, 0xc800 + slot * 64 + 64);
+    const bad = got.findIndex((v, i) => v !== want[i]);
+    if (bad >= 0) {
+      failures++;
+      console.log(`sprite frame ${label} byte ${bad}: got ${got[bad]}, want ${want[bad]}`);
+    }
+  }
+  const ptrs = [...spriteMem.slice(0xc7f8, 0xc7fc)];
+  if (JSON.stringify(ptrs) !== JSON.stringify([32, 33, 34, 32])) {
+    failures++;
+    console.log(`sprite pointers: got ${ptrs}, want 32,33,34,32`);
+  }
+  // Colour registers read back with a garbage high nibble.
+  const reg = (a: number) => spriteMem[0xc400 + (a - 0xd000)] & (a >= 0xd027 ? 15 : 255);
+  const regs: [string, number, number][] = [
+    ["spr0 x", 0xd000, (148 + 24) & 255], ["spr0 y", 0xd001, 90 + 50],
+    ["spr1 x", 0xd002, (150 + 24) & 255], ["spr1 y", 0xd003, 92 + 50],
+    ["spr2 x", 0xd004, (310 + 24) & 255], ["spr2 y", 0xd005, (195 + 50) & 255],
+    ["spr3 x wrap", 0xd006, (-20 + 24) & 255], ["spr3 y wrap", 0xd007, (-10 + 50) & 255],
+    ["x msb", 0xd010, 0b100], ["enable", 0xd015, 0b0111],
+    ["expand y", 0xd017, 0b0010], ["priority", 0xd01b, 0b0010],
+    ["expand x", 0xd01d, 0b0010],
+    ["spr0 colour", 0xd027, 7], ["spr1 colour", 0xd028, 2],
+    ["spr2 colour", 0xd029, 3],
+  ];
+  for (const [label, addr, want] of regs) {
+    if (reg(addr) !== want) {
+      failures++;
+      console.log(`sprite ${label} $${addr.toString(16)}: got ${reg(addr)}, want ${want}`);
+    }
+  }
+  const coll = spriteMem[0xc430], bgColl = spriteMem[0xc431];
+  if ((coll & 0b011) !== 0b011) {
+    failures++;
+    console.log(`sprite-sprite collision mask: got ${coll}, want bits 0+1`);
+  }
+  if ((bgColl & 0b001) === 0) {
+    failures++;
+    console.log(`sprite-background collision mask: got ${bgColl}, want bit 0`);
+  }
+  const slots = [...spriteMem.slice(0xc432, 0xc437)];
+  if (JSON.stringify(slots) !== JSON.stringify([0, 1, 2, 1, 1])) {
+    failures++;
+    console.log(`sprite slots/queries: got ${slots}, want 0,1,2,1,1`);
+  }
+  console.log(`sprite probe: frames/pointers/registers checked, ` +
+    `collision masks spr=${coll} bg=${bgColl}`);
 }
 
 console.log("bench, emulated ms total / per call:");

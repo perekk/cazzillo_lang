@@ -13,8 +13,8 @@
 ;
 ;   $C400  screen RAM (cell colours), sprite pointers
 ;          at $C7F8 as the VIC expects
-;   $C800  sprite data (reserved; sprites are a later
-;          step, nothing here writes it yet)
+;   $C800  sprite data, 16 frames of 64 bytes,
+;          allocated by spr/spr-bytes/spr-longs
 ;   $CC00  font sede for gtext: copy-charset fills it
 ;          explicitly, nothing copies a font by default
 ;   $D000  I/O, as always
@@ -396,6 +396,7 @@ def map-ram [poke 1 0x30 !<]
     ; screen $0400, charset $1000, VIC bank 0.
     ; Border/background colours stay as they are:
     ; they belong to the programmer.
+    poke 0xd015 0 !<
     poke 0xd011 0x1b !<
     poke 0xd016 0xc8 !<
     poke 0xd018 0x15 !<
@@ -1729,3 +1730,182 @@ def map-ram [poke 1 0x30 !<]
   gfx-grab arr x !sn y !sn w !sn h !sn]
 'grab :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
   gfx-grab arr x y w h]
+
+; --- hardware sprites -----------------------------------
+; Monochrome VIC-II sprites over the hi-res bitmap.
+; Frame data lives in the reserved block $C800-$CBFF:
+; 16 frames of 64 bytes, allocated sequentially in
+; definition order. A definition is a top-level form
+; executed once at program start; the defined name is
+; the frame slot (0..15), independent of the hardware
+; sprite number (0..7) it is later shown on, and one
+; frame may be shown on several hardware sprites.
+;
+;   spr 'ship' '[
+;     "....##...."
+;     "...####..."
+;   ]
+; ASCII rows, # set, . or space clear, at most
+; 24 wide and 21 high; short rows and missing rows
+; are zero-filled. Numeric definitions for algorithmic
+; creation: spr-bytes 'ship' bytes (array Byte, 63
+; bytes, 3 per row) and spr-longs 'ship' rows (array
+; Long, 21 rows, bit 23 is the leftmost pixel).
+;
+;   spr-use 0 ship        frame on hardware sprite 0
+;   spr-move 0 x y        bitmap coordinates 0..319,
+;                         0..199; the VIC offsets
+;                         (24,50) are added here
+;   spr-color 0 WHITE
+;   spr-on 0  spr-off 0
+;   spr-expand-x 0 true   spr-expand-y 0 true
+;   spr-priority 0 true   true: behind background
+; Coordinates wrap, never clamp: x+24 modulo 512 and
+; y+50 modulo 256, so a sprite slides off one edge
+; and re-enters from the other. Signed overloads take
+; physics positions directly. Multicolour sprites are
+; a later step; the multicolour register is untouched.
+; graphics text turns every sprite off.
+;
+; Collisions: read-collisions once per frame latches
+; $D01E (sprite-sprite) and $D01F (sprite-background),
+; because reading them clears them; then query freely:
+;   spr-collision? 0      sprite-sprite mask bit
+;   spr-bg-collision? 0   sprite-background mask bit
+;   spr-collisions        whole latched masks
+;   spr-bg-collisions
+'gfx-spr-next 0 !<
+'gfx-spr-coll 0 !<
+'gfx-spr-bg-coll 0 !<
+
+; Allocate the next frame slot and copy 63 bytes in,
+; zero-filling the rest of the 64-byte block. More
+; than 16 frames is a program error: say so and stop
+; instead of overwriting frame 0 silently.
+'gfx-spr-alloc-slot :[
+  if gfx-spr-next >= 16 !< [
+    print "SPRITE FRAMES FULL"
+    while true []
+  ]
+  'slot gfx-spr-next !n
+  gfx-spr-next: gfx-spr-next + 1 !<
+  memset GFX_SPRITES + slot * 64 0 !< 64
+  slot
+]
+'gfx-spr-alloc :['bytes array Byte
+  'slot gfx-spr-alloc-slot
+  'dst GFX_SPRITES + slot * 64
+  'n bytes #
+  if n > 63 [n: 63]
+  'i 0
+  while i < n [poke dst + i bytes at i inc i]
+  slot
+]
+'gfx-spr-alloc-longs :['rows array Long
+  'slot gfx-spr-alloc-slot
+  'dst GFX_SPRITES + slot * 64
+  'n rows #
+  if n > 21 [n: 21]
+  'r 0
+  while r < n [
+    'v rows at r
+    poke dst + r * 3 [v shr 16] !<
+    poke dst + r * 3 + 1 [v shr 8] !<
+    poke dst + r * 3 + 2 v !<
+    inc r
+  ]
+  slot
+]
+
+; ASCII definition, validated at compile time like
+; the VCS sprite: rows of #/. become a Byte array
+; literal, allocated when the definition executes.
+'gfx-spr-char :['s String [peek s !addr] !n]
+'gfx-spr-text :['name String 'rows array Word any
+  'h rows #
+  if h = 0 [error 'spr' "spr: at least one row"]
+  if h > 21 [error 'spr' "spr: height over 21 rows"]
+  'bytes array 63 Number
+  'i 0
+  while i < 63 [change bytes i 0 inc i]
+  'r 0
+  while r < h [
+    'row [rows at r] !str
+    'off either [gfx-spr-char [row at 0]] = 34 [1] [0]
+    'width row # - off - off
+    if width > 24 [error 'spr' "spr: row wider than 24 pixels"]
+    'x 0
+    while x < width [
+      'c gfx-spr-char [row at [x + off]]
+      either c = 35 [
+        'idx r * 3 + [x shr 3]
+        change bytes idx [bytes at idx] bor [128 shr [x band 7]]
+      ] [
+        either c = 46 or c = 32 [] [
+          error 'spr' "spr: rows use # . and space only"
+        ]
+      ]
+      inc x
+    ]
+    inc r
+  ]
+  'text "'" . name . "-spr-data array ["
+  'j 0
+  while j < 63 [
+    text: text . [bytes at j !str] . " !< "
+    inc j
+  ]
+  text . "] '" . name . " gfx-spr-alloc " . name . "-spr-data "
+]
+'spr :['name Word any 'rows array Word any
+  [gfx-spr-text [name !str] rows] !word]
+'spr-bytes :['w Word any 'data Word any
+  '[ '{w} gfx-spr-alloc {data} ] !syntax]
+'spr-longs :['w Word any 'data Word any
+  '[ '{w} gfx-spr-alloc-longs {data} ] !syntax]
+
+; Register words. Hardware number and slot are masked
+; to their fields: an out-of-range value wraps inside
+; the sprite registers instead of poking elsewhere.
+'gfx-spr-bit :['hw Number 1 shl [hw band 7]]
+'gfx-spr-reg-bit :['reg Number 'hw Number 'on Bool
+  either on [
+    poke reg [[peek reg] bor [gfx-spr-bit hw] !<]
+  ] [
+    poke reg [[peek reg] band [[gfx-spr-bit hw] bxor 255] !<]
+  ]
+]
+'spr-use :['hw Number 'slot Number
+  poke GFX_SCREEN + 0x3f8 + [hw band 7] [32 + [slot band 15]] !<
+]
+'spr-move :['hw Number 'x Number 'y Number
+  'vx [x + 24] band 511
+  poke 0xd000 + [hw band 7] * 2 vx !<
+  poke 0xd001 + [hw band 7] * 2 [y + 50] !<
+  gfx-spr-reg-bit 0xd010 hw vx >= 256
+]
+'spr-move :['hw Number 'x SNumber 'y SNumber
+  spr-move hw x !n y !n
+]
+'spr-color :['hw Number 'c GfxColor
+  poke 0xd027 + [hw band 7] c !<
+]
+'spr-on :['hw Number gfx-spr-reg-bit 0xd015 hw true]
+'spr-off :['hw Number gfx-spr-reg-bit 0xd015 hw false]
+'spr-expand-x :['hw Number 'on Bool
+  gfx-spr-reg-bit 0xd01d hw on]
+'spr-expand-y :['hw Number 'on Bool
+  gfx-spr-reg-bit 0xd017 hw on]
+'spr-priority :['hw Number 'behind Bool
+  gfx-spr-reg-bit 0xd01b hw behind]
+
+'read-collisions :[
+  gfx-spr-coll: peek 0xd01e
+  gfx-spr-bg-coll: peek 0xd01f
+]
+'spr-collisions :[gfx-spr-coll !n]
+'spr-bg-collisions :[gfx-spr-bg-coll !n]
+'spr-collision? :['hw Number
+  [gfx-spr-coll band [gfx-spr-bit hw] !<] > 0 !<]
+'spr-bg-collision? :['hw Number
+  [gfx-spr-bg-coll band [gfx-spr-bit hw] !<] > 0 !<]
