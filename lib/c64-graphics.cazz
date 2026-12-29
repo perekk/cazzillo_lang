@@ -515,75 +515,109 @@ def map-ram [poke 1 0x30 !<]
 ; same Bresenham walk and tie-breaking as gfx-diag,
 ; but the bitmap address, pixel mask and cell address
 ; advance incrementally instead of recomputing plot
-; per point. err is biased by 512 so every comparison
-; stays unsigned Number. Cell colour is written only
-; when the walk enters a new cell.
+; per point. err holds twice the classic Bresenham
+; error biased by 1024, so the step test is a plain
+; unsigned Number compare against a threshold computed
+; once. The walk dispatches once on the major axis:
+; the major step is unconditional (host oracle: pixel
+; and cell-poke sequences identical to the two-test
+; form for every dx,dy and octant), so the loop pays
+; one compare and no saved old error. Cell colour is
+; written only when the walk enters a new cell (dirty
+; flag, set by the step that crosses the cell edge;
+; the first pixel always colours its cell, including
+; cell (0,0)).
+'gfx-diag-xmajor :['addr Number 'mask Byte 'cell Number 'yb Byte
+    'count Number 'err Number 't Number 'dy2 Number 'dx2 Number
+    'xdir Byte 'ydir Byte
+  'dirty 1 !<
+  while count > 0 [
+    poke addr [peek addr] bor mask
+    if dirty > 0 !< [poke cell gfx-cell-value dirty: 0 !<]
+    dec count
+    if count > 0 [
+      err: err - dy2
+      if err <= t [
+        err: err + dx2
+        either ydir = 1 !< [
+          either yb < 7 !< [inc yb inc addr] [
+            yb: 0 !< addr: addr + 313 cell: cell + 40 dirty: 1 !<
+          ]
+        ] [
+          either yb > 0 !< [dec yb dec addr] [
+            yb: 7 !< addr: addr - 313 cell: cell - 40 dirty: 1 !<
+          ]
+        ]
+      ]
+      either xdir = 1 !< [
+        mask: mask shr 1
+        if mask = 0 !< [
+          mask: 128 !< addr: addr + 8 inc cell dirty: 1 !<
+        ]
+      ] [
+        mask: mask shl 1
+        if mask = 0 !< [
+          mask: 1 !< addr: addr - 8 dec cell dirty: 1 !<
+        ]
+      ]
+    ]
+  ]
+]
+'gfx-diag-ymajor :['addr Number 'mask Byte 'cell Number 'yb Byte
+    'count Number 'err Number 't Number 'dx2 Number 'dy2 Number
+    'xdir Byte 'ydir Byte
+  'dirty 1 !<
+  while count > 0 [
+    poke addr [peek addr] bor mask
+    if dirty > 0 !< [poke cell gfx-cell-value dirty: 0 !<]
+    dec count
+    if count > 0 [
+      err: err + dx2
+      if err >= t [
+        err: err - dy2
+        either xdir = 1 !< [
+          mask: mask shr 1
+          if mask = 0 !< [
+            mask: 128 !< addr: addr + 8 inc cell dirty: 1 !<
+          ]
+        ] [
+          mask: mask shl 1
+          if mask = 0 !< [
+            mask: 1 !< addr: addr - 8 dec cell dirty: 1 !<
+          ]
+        ]
+      ]
+      either ydir = 1 !< [
+        either yb < 7 !< [inc yb inc addr] [
+          yb: 0 !< addr: addr + 313 cell: cell + 40 dirty: 1 !<
+        ]
+      ] [
+        either yb > 0 !< [dec yb dec addr] [
+          yb: 7 !< addr: addr - 313 cell: cell - 40 dirty: 1 !<
+        ]
+      ]
+    ]
+  ]
+]
 'gfx-diag-fast :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
   'dx [either x2 >= x1 [x2 - x1] [x1 - x2]] !n
   'dy [either y2 >= y1 [y2 - y1] [y1 - y2]] !n
   'xdir either x2 >= x1 [1 !<] [0 !<]
   'ydir either y2 >= y1 [1 !<] [0 !<]
-  'err dx - dy + 512
   'ux x1 !n
   'uy y1 !n
   'row uy band 248
   'addr GFX_BITMAP + [row shl 5] + [row shl 3] + [ux band 0xfff8] + [uy band 7]
   'mask [128 shr [ux band 7]] !<
   'cell GFX_SCREEN + [row shl 2] + row + [ux shr 3]
-  'lastcell 0
   'yb [uy band 7] !<
-  'count either dx > dy [dx + 1] [dy + 1]
-  'err2 0
-  while count > 0 [
-    poke addr [peek addr] bor mask
-    if [cell = lastcell] ! [
-      poke cell gfx-cell-value
-      lastcell: cell
-    ]
-    dec count
-    if count > 0 [
-      err2: err * 2
-      if err2 + dy >= 1024 [
-        err: err - dy
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [
-            mask: 128 !<
-            addr: addr + 8
-            inc cell
-          ]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [
-            mask: 1 !<
-            addr: addr - 8
-            dec cell
-          ]
-        ]
-      ]
-      if err2 <= dx + 1024 [
-        err: err + dx
-        either ydir = 1 !< [
-          either yb < 7 !< [
-            inc yb
-            inc addr
-          ] [
-            yb: 0 !<
-            addr: addr + 313
-            cell: cell + 40
-          ]
-        ] [
-          either yb > 0 !< [
-            dec yb
-            dec addr
-          ] [
-            yb: 7 !<
-            addr: addr - 313
-            cell: cell - 40
-          ]
-        ]
-      ]
-    ]
+  'err [dx - dy] * 2 + 1024
+  either dx >= dy [
+    gfx-diag-xmajor addr mask cell yb dx + 1 err
+      dx + 1024 - dy * 2 dy * 2 dx * 2 xdir ydir
+  ] [
+    gfx-diag-ymajor addr mask cell yb dy + 1 err
+      1024 - dy + dx * 2 dx * 2 dy * 2 xdir ydir
   ]
 ]
 

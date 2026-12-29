@@ -8,3 +8,13 @@ Base a561f74, branch gabriele-nadia-gfx. Piano: cazzillo-gabriele-elena-gfx/GFX-
   BUG oracolo host: diag-fast lastcell=0 => linea che parte in cella (0,0)
   non colora mai quella cella (64018/276000 casi, tutti start cella 0; pixel identici).
   D3 dirty-flag lo corregge; checksum probe da verificare.
+- 30% diagonale: D3 dirty 127210->121454 (+55B, fix cella 0,0);
+  D2 err raddoppiato+soglie ->94823, prg 17406 (-158 vs base);
+  D1 major-axis 2 corpi (oracolo host 286k casi 0 mismatch pixel+celle)
+  ->80881 (253/px), prg 18406 (+1000B vs D2: tradeoff dichiarato,
+  segmenti lander corti => byte pesano; 8 ottanti stimati +~1500B
+  per ~-40/px, da respingere se SMC copre il lungo).
+  Residuo asm: confronti vs 0 high-first, three-way Byte, err<=t
+  via R0/R1, t/dy2/dx2/yb assoluti (11 param oltre pool zp).
+  Leve generiche candidate in zpCompareBranchAsm (Byte carry,
+  Number vs 0 ORA) da misurare a parte.
