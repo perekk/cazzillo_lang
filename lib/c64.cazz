@@ -1,21 +1,7 @@
 ; targets: [c64]
 include "lib/std.cazz"
 
-; Fill count bytes at addr with value: the shared
-; naked MEMSET body, staged through the runtime
-; zero-page cells AUX ($7D), LEN ($72) and SAVE_X
-; ($74). Clear screens, zero arrays, wipe buffers:
-; one compact body instead of a generated loop at
-; every site, and dead-code elimination drops it
-; entirely when nothing calls it.
-'memset :['addr Number 'value Byte 'count Number
-  poke [125] addr !<
-  poke [126] [addr shr 8] !<
-  poke [114] count !<
-  poke [115] [count shr 8] !<
-  poke [116] value
-  MEMSET
-]
+include "lib/memset.cazz"
 
 def SCREEN_START 1024
 def SCREEN_SIZE 1000

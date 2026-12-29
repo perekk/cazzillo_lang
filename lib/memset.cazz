@@ -1,0 +1,42 @@
+; Fill count bytes at addr with value: one compact naked
+; body staged through AUX ($7D), LEN ($72), SAVE_X ($74),
+; dropped entirely when nothing calls it. Defined after
+; std so the sim body can use the core vocabulary; the
+; runtime copy could not (it is prepended before std).
+'MEMSET :[ naked
+    sim '[ 'i 0
+        while i < [[peek 114] + 256 * [peek 115]] [
+            poke [[peek 125] + 256 * [peek 126] + i] [peek 116]
+            inc i ] ]
+    asm [
+    "LDY #0"
+    "LDX LEN+1"
+    "BEQ MEMSET_REM"
+    "LDA SAVE_X"
+    "MEMSET_PAGES:"
+    "STA (AUX),Y"
+    "INY"
+    "BNE MEMSET_PAGES"
+    "INC AUX+1"
+    "DEX"
+    "BNE MEMSET_PAGES"
+    "MEMSET_REM:"
+    "LDX LEN"
+    "BEQ MEMSET_DONE"
+    "LDA SAVE_X"
+    "MEMSET_BYTES:"
+    "STA (AUX),Y"
+    "INY"
+    "DEX"
+    "BNE MEMSET_BYTES"
+    "MEMSET_DONE:"
+    "RTS"
+]]
+'memset :['addr Number 'value Byte 'count Number
+  poke [125] addr !<
+  poke [126] [addr shr 8] !<
+  poke [114] count !<
+  poke [115] [count shr 8] !<
+  poke [116] value
+  MEMSET
+]

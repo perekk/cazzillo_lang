@@ -5416,7 +5416,10 @@ export function pruneProgInit6502(asm: Assembly, prog: Token, target: Target): A
         heap: references(/\bHEAPTOP\b/),
         sp16: references(/(?<![A-Za-z0-9_])SP16\b|\bINITSTACK\b/),
         ctx: references(/\bCTX_SP16\b|\bCTX_INITSTACK\b/),
-        cls: references(/\b(?:CLS|EMIT|CURSOR|CURX|CURY)\b/),
+        // Direct screen pokes (entities) also assume the
+        // cleared text page the prelude always provided.
+        cls: references(/\b(?:CLS|EMIT|CURSOR|CURX|CURY)\b/)
+            || references(/#(?:1024|2023|2024)\b|\$(?:0400|07E7|07E8)\b|\b(?:1024|2023|2024)\b/),
     };
     const drop = new Set<number>();
     for (const [key, indices] of initAt) {
