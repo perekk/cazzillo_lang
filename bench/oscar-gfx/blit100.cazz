@@ -45,7 +45,6 @@ include "lib/c64-graphics.cazz"
     x: x + 37 if x >= 240 [x: x - 240]
     y: y + 53 if y >= 140 [y: y - 140]]]
 fill-sprite
-paper BLACK
 border BLUE
 cia-start
 graphics hires

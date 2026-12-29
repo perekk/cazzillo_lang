@@ -2,7 +2,6 @@
 ; centre 160,100, r=40, white on black. Oscar64 has
 ; no outline circle primitive: panel is Cazzillo only.
 include "lib/c64-graphics.cazz"
-paper BLACK
 border BLACK
 graphics hires
 circle 160 100 40

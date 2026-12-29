@@ -51,19 +51,17 @@ include "lib/c64-graphics-smc.cazz"
   h
 ]
 'scene-smc :[
-  paper BLACK clear-graphics
+  clear-graphics
   line-smc 0 0 319 199
   line-smc 319 0 0 199
   line-smc 0 199 319 0
   line-smc 319 199 0 0
-  paper BLUE
   line-smc 10 10 40 25
   line-smc 40 25 10 10
   line-smc 100 100 131 120
   line-smc 100 100 132 120
   line-smc 100 100 133 120
   line-smc 0 0 30 10
-  paper BLACK
   line-smc 200 50 60 90
   line-smc 100 10 120 190
   line-smc 10 190 190 10
@@ -72,19 +70,17 @@ include "lib/c64-graphics-smc.cazz"
   line-smc 50 150 49 151
 ]
 'scene-pure :[
-  paper BLACK clear-graphics
+  clear-graphics
   line 0 0 319 199
   line 319 0 0 199
   line 0 199 319 0
   line 319 199 0 0
-  paper BLUE
   line 10 10 40 25
   line 40 25 10 10
   line 100 100 131 120
   line 100 100 132 120
   line 100 100 133 120
   line 0 0 30 10
-  paper BLACK
   line 200 50 60 90
   line 100 10 120 190
   line 10 190 190 10
@@ -93,7 +89,6 @@ include "lib/c64-graphics-smc.cazz"
   line 50 150 49 151
 ]
 
-paper BLACK
 border BLUE
 graphics hires
 gfx-smc-threshold: 0
@@ -106,7 +101,6 @@ store-long 51208 fnv
 
 ; Timing: pure, SMC miss (dy changes every rep so the
 ; cache never hits), SMC hit. 20 reps each length.
-paper BLACK
 clear-graphics
 'idx 3
 'dx 16

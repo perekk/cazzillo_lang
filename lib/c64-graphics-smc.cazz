@@ -166,8 +166,11 @@ include "lib/c64-graphics.cazz"
 ]
 
 'line-smc :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  if y1 = y2 [gfx-hline x1 x2 y1]
-  if [y1 = y2] ! [
+  ; A line pattern takes the pure patterned walk:
+  ; the generated loop always sets its pixels.
+  if gfx-line-pat-on > 0 !< [gfx-line x1 y1 x2 y2]
+  if gfx-line-pat-on = 0 !< and y1 = y2 [gfx-hline x1 x2 y1]
+  if gfx-line-pat-on = 0 !< and [y1 = y2] ! [
     if x1 = x2 [gfx-vline x1 y1 y2]
     if [x1 = x2] ! [if [gfx-diag-smc2 x1 y1 x2 y2 1 !<] ! [gfx-line x1 y1 x2 y2]]
   ]

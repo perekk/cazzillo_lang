@@ -5,7 +5,6 @@
 ; header for the memory map and the colour-clash rule.
 include "lib/c64-graphics.cazz"
 
-paper BLACK
 border BLUE
 graphics hires
 color-box WHITE BLACK 0 0 320 200
@@ -16,8 +15,9 @@ line 0 16 319 16
 rect 8 24 304 168
 ellipse 160 108 130 70
 circle 70 70 34
-fill-circle 250 140 26
-line 20 180 300 36
-fill-rect 140 96 40 24
+'checker array ["#.#.#.#." ".#.#.#.#"] 'full array [255 !<]
+fill-pattern checker fill-circle 250 140 26
+line-pattern "#.#." line 20 180 300 36
+fill-rect 140 96 40 24 fill-pattern full
 color-box YELLOW BLACK 104 184 24 8
 gtext 13 23 "207"

@@ -1,0 +1,47 @@
+; Pattern oracle probe, split from graphics_probe:
+; one program with both crossed $A000, where the
+; BASIC ROM hides image data at program start.
+; tests/check_graphics.ts compares bitmap $E000 and
+; cells $C400 against its pattern oracle.
+include "lib/c64-graphics.cazz"
+
+'blit-src array [
+  255 !< 129 !< 240 !<
+  129 !< 66 !< 144 !<
+  129 !< 36 !< 144 !<
+  255 !< 24 !< 240 !<
+]
+'pat-checker array ["#.#.#.#." ".#.#.#.#"]
+'pat-stripes array [240 !< 15 !<]
+'pat-full array [255 !<]
+border BLUE
+graphics hires
+copy-charset default-charset
+color-box WHITE BLACK 0 0 320 200
+fill-rect 0 150 120 50
+fill-circle 280 40 24
+fill-pattern pat-checker
+fill-rect 8 160 64 24
+fill-circle 280 40 18
+plot 100 160
+plot 101 160
+plot 102 161
+gtext 20 20 "PAT"
+blit blit-src 120 160 20 4
+fill-pattern pat-stripes
+fill-rect -10 185 60 30
+line-pattern "#.#."
+line 0 100 319 60
+rect 230 120 80 60
+circle 60 60 25
+ellipse 160 60 50 20
+line-pattern 136 !<
+line 0 190 319 190
+line 315 0 315 199
+line 160 100 0 0
+fill-pattern pat-full
+line-pattern 255 !<
+fill-rect 260 185 40 10
+line 0 195 100 195
+graphics text
+print "DONE"

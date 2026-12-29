@@ -114,12 +114,10 @@ include "lib/trig.cazz"
   255 !< 24 !< 240 !<
 ]
 'blit-bg array 12 Byte
-paper BLACK
 border BLUE
 graphics hires
 copy-charset default-charset
 
-paper BLACK
 border BLUE
 graphics hires
 
@@ -135,19 +133,16 @@ poke 51472 [sin 192 !<] !<
 poke 51473 [cos 0 !<] !<
 poke 51474 [cos 64 !<] !<
 
-paper BLACK
 clear-graphics
 
 plot 0 0
 plot 319 0
 plot 0 199
 plot 319 199
-paper BLUE
 plot 10 10
 unplot 10 10
 plot 11 10
 rawplot 20 10
-paper BLACK
 line 0 20 319 20
 line 300 24 20 24
 line -50 28 400 28
@@ -193,7 +188,6 @@ ellipse 160 100 150 90
 ellipse 100 100 0 10
 ellipse 100 100 10 0
 ellipse-sine 60 60 40 20
-paper BLACK
 gtext 0 0 "CAZZILLO"
 gtext 35 24 "207!"
 gtext 0 12 "a-z 09"
@@ -206,6 +200,7 @@ color-box CYAN BLACK 10 10 20 20
 color-box GREEN PURPLE -8 190 16 20
 color-box YELLOW BLACK 315 195 20 20
 line 0 0 30 10
+line -10 110 150 10
 plot 300 10
 plot 310 190
 point-a: point 310 190

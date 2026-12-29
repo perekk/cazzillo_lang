@@ -4,12 +4,12 @@ Centre (160,100) to top x=0..319,y=0; right x=319,y=0..199; bottom x=319..0,y=19
 
 | program | .prg bytes | total hires+clear+1040 | clear+1040 loop | cycles/line (loop/1040) |
 |---|---:|---:|---:|---:|
-| Cazzillo line pure (bitmap only) | 5074 | 29693478 | 29693469 | 28551 |
-| Cazzillo line-smc --allow-selfmod | 14830 | 22482178 | 22475873 | 21611 |
-| Oscar bm_line + cell colouring | 5513 | 42267578 | 42229379 | 40605 |
-| Oscar bm_line bitmap only | 3170 | 10902111 | 10902990 | 10484 |
-| Cazzillo rawline pure (pixels only) | 4697 | 28195182 | 28194672 | 27110 |
-| Cazzillo rawline-smc --allow-selfmod (pixels only) | 14598 | 22707062 | 22700606 | 21828 |
+| Cazzillo line pure (bitmap only) | 4816 | 28142829 | 28142826 | 27060 |
+| Cazzillo line-smc --allow-selfmod | 14537 | 22095568 | 22089912 | 21240 |
+| Oscar bm_line + cell colouring | 5513 | 42267470 | 42229561 | 40605 |
+| Oscar bm_line bitmap only | 3170 | 10901861 | 10903050 | 10484 |
+| Cazzillo rawline pure (pixels only) | 4666 | 28102532 | 28102493 | 27022 |
+| Cazzillo rawline-smc --allow-selfmod (pixels only) | 14525 | 22675451 | 22669075 | 21797 |
 
 *loop column includes one clear; per-line is loop/1040, clear amortised.
 
@@ -19,7 +19,7 @@ Oscar bm_line bitmap only vs Cazzillo: bitmap diff 0 bytes/0 pixels, cells diff 
 Cazzillo rawline pure (pixels only) vs Cazzillo: bitmap diff 0 bytes/0 pixels, cells diff 0/1000 bytes.
 Cazzillo rawline-smc --allow-selfmod (pixels only) vs Cazzillo: bitmap diff 0 bytes/0 pixels, cells diff 0/1000 bytes.
 
-Compile wall: Cazzillo 1089 ms, Oscar colour 1581 ms, Oscar bitmap 627 ms (host shared, indicative only).
+Compile wall: Cazzillo 1593 ms, Oscar colour 3100 ms, Oscar bitmap 1353 ms (host shared, indicative only).
 
 ## Reading
 

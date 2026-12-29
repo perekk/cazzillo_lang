@@ -30,7 +30,6 @@ include "lib/c64-graphics.cazz"
   while x < 320 [rawline 160 100 x 199 dec x c: c + 1 !< if c > 15 [c: 1 !<]]
   y: 199
   while y < 200 [rawline 160 100 0 y dec y c: c + 1 !< if c > 15 [c: 1 !<]]]
-paper BLACK
 border BLUE
 cia-start
 graphics hires

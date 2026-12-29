@@ -27,7 +27,6 @@ include "lib/c64-graphics.cazz"
     y: y + 53 if y >= 160 [y: y - 120]
     r: r + 7 if r >= 38 [r: r - 30]
     c: c + 1 !< if c > 15 [c: 1 !<]]]
-paper BLACK
 border BLUE
 cia-start
 graphics hires

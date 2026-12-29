@@ -53,6 +53,40 @@
 ; explicit and zonal: color-box fg bg x y w h sets
 ; both colours of every 8x8 cell the pixel rectangle
 ; touches, rounded outward, clipped to the screen.
+; There is no ink/paper (Perekk 2026-12-29): border
+; stays a register word, the background register is
+; the programmer's own poke, clear-graphics writes
+; white-on-black cells.
+;
+; Patterns (Perekk 2026-12-29), one global state zone
+; of 8+1 bytes at $C7E8, between the cell colours
+; and the sprite pointers, plus flag/phase bytes:
+;   fill-pattern rows   array of ASCII strings, or
+;   fill-pattern bytes  array of Byte
+;   line-pattern "#.#." string, or line-pattern byte
+; Fill pattern is an 8x8 tile aligned to the screen:
+; row y band 7, bit x band 7, a 1 bit sets the pixel
+; and a 0 bit clears it inside the shape, the Oscar
+; bm_rect_pattern/bm_circle_fill semantics. Fewer
+; than 8 rows/bytes or 8 characters tile by repeat,
+; so a two-row checker is two rows. Line pattern is
+; one byte rotated along the walk, most significant
+; bit first, phase restarting at each primitive; a
+; 1 bit sets, a 0 bit clears, clipped steps still
+; consume their bit. Default is full (all 255):
+; every primitive then draws exactly as before.
+; Honoured by plot (fill bit at the point), line,
+; rect, circle, ellipse (line pattern), fill-rect,
+; fill-circle, gtext and blit (fill pattern; blit
+; source is ANDed with the tile row before its
+; mode). grab captures raw pixels, clear-graphics
+; and color-box ignore patterns, and rawplot/
+; rawline/rawline-smc are state-free by contract:
+; no clip, no pattern, always set. Setting a full
+; pattern (all 255) turns the pattern off again.
+; Pattern state persists across hires/text; the
+; flags start at 0 (full) at program start and the
+; zone bytes are only read while a pattern is on.
 ; rawplot/rawline differ only by contract: no clipping,
 ; endpoints assumed on screen, undefined outside.
 include "lib/c64.cazz"
@@ -84,6 +118,13 @@ def GFX_CHARSET 0xcc00
 ; glyphs) for copy-charset default-charset.
 def default-charset 0xd000
 def GFX_BITMAP 0xe000
+; Pattern state zone: 8 fill rows, line byte, phase.
+; The on/off flags are Byte globals below, so range
+; analysis proves them 0 when no setter is reachable
+; and the patterned variants leave the binary.
+def GFX_PATTERN 0xc7e8
+def GFX_LINE_PATTERN 0xc7f0
+def GFX_LINE_PHASE 0xc7f3
 def GFX_WIDTH 320
 def GFX_HEIGHT 200
 
@@ -96,10 +137,11 @@ def GFX_HEIGHT 200
 ; would clone a four-coordinate word sixteen times.
 'GfxColor [Byte Number]
 
-; Drawing state. Byte globals, written by pen/paper/
-; border, read by every primitive.
-'gfx-paper-color 0 !<
+; Drawing state: border colour and pattern flags;
+; pattern bytes live in the fixed zone above.
 'gfx-border-color 0 !<
+'gfx-fill-pat-on 0 !<
+'gfx-line-pat-on 0 !<
 
 ; Interrupt vectors are not saved: there is no
 ; handler-installing word yet, so entry assumes no
@@ -182,14 +224,76 @@ def map-ram [poke 1 0x30 !<]
 
 
 ; --- colour ---------------------------------------------
-; paper is the background colour register and the bg
-; nibble clear-graphics writes (fg white); border the
-; border register. There is no pen: foreground colour
-; lives in cells, set explicitly with color-box.
-'paper :['c GfxColor gfx-paper-color: c !< poke 0xd021 gfx-paper-color]
+; border is the border register. There is no pen and
+; no paper: cell colours live in color-box zones and
+; the background register $D021 is the programmer's.
 'border :['c GfxColor
   gfx-border-color: c !<
   poke 0xd020 gfx-border-color
+]
+
+; --- patterns -------------------------------------------
+; Setters write the state zone and its on-flag (on =
+; not full). They are ordinary words: a program that
+; never sets a pattern pays no setter code (DCE),
+; only the dispatch test in each primitive.
+'gfx-fill-pat-refresh :[
+  'on 0 !<
+  'i 0 !<
+  while i < 8 !< [
+    if [peek GFX_PATTERN + i !n] < 255 !< [on: 1 !<]
+    inc i
+  ]
+  gfx-fill-pat-on: on
+]
+'fill-pattern :['rows array String
+  if rows # > 0 [
+    'r 0 !<
+    while r < 8 !< [
+      'row rows at [r !n % rows #]
+      'src row !addr
+      'v 0 !<
+      if row # > 0 [
+        'c 0 !<
+        while c < 8 !< [
+          v: v shl 1
+          if [peek src + [c !n % row #]] = 35 !< [v: v bor 1 !<]
+          inc c
+        ]
+      ]
+      poke GFX_PATTERN + r !n v
+      inc r
+    ]
+    gfx-fill-pat-refresh
+  ]
+]
+'fill-pattern :['bytes array Byte
+  if bytes # > 0 [
+    'r 0 !<
+    while r < 8 !< [
+      poke GFX_PATTERN + r !n bytes at [r !n % bytes #]
+      inc r
+    ]
+    gfx-fill-pat-refresh
+  ]
+]
+'line-pattern :['s String
+  if s # > 0 [
+    'src s !addr
+    'v 0 !<
+    'c 0 !<
+    while c < 8 !< [
+      v: v shl 1
+      if [peek src + [c !n % s #]] = 35 !< [v: v bor 1 !<]
+      inc c
+    ]
+    poke GFX_LINE_PATTERN v
+    gfx-line-pat-on: [either v < 255 !< [1] [0]] !<
+  ]
+]
+'line-pattern :['b Byte
+  poke GFX_LINE_PATTERN b
+  gfx-line-pat-on: [either b < 255 !< [1] [0]] !<
 ]
 
 ; One row of cells set to value, unrolled by four.
@@ -266,7 +370,7 @@ def map-ram [poke 1 0x30 !<]
 ; bytes count more than its cycles).
 'clear-graphics :[
   memset GFX_BITMAP 0 !< 8000
-  memset GFX_SCREEN [16 + gfx-paper-color !n] !< 1000
+  memset GFX_SCREEN 16 !< 1000
 ]
 
 
@@ -282,7 +386,6 @@ def map-ram [poke 1 0x30 !<]
     poke 0xd011 0x3b !<
     poke 0xd016 0xc8 !<
     poke 0xd020 gfx-border-color
-    poke 0xd021 gfx-paper-color
     clear-graphics
   ]
 ]
@@ -358,6 +461,57 @@ def map-ram [poke 1 0x30 !<]
   gfx-plot-xy x !n y !n
 ]
 
+; Patterned point: write the fill-pattern bit at the
+; absolute screen position (set or clear). Public
+; plot dispatches here only when a fill pattern is
+; on; internal outline walks keep gfx-plot-xy, so a
+; fill pattern never leaks into a line.
+'gfx-plot-pat-xy :[noinline 'ux Number 'uy Number
+  if ux < 320 and uy < 200 [
+    'cy [uy shr 3] !<
+    'addr GFX_BITMAP + [[[cy !n] shl 8] + [[cy !n] shl 6]] + [ux band 0xfff8] + [uy band 7]
+    'mask gfx-mask-table at [ux band 7] !<
+    either [[peek GFX_PATTERN + [uy band 7]] band mask] > 0 !< [
+      poke addr [peek addr] bor mask
+    ] [
+      poke addr [peek addr] band [mask bxor 255] !<
+    ]
+  ]
+]
+
+; One line-pattern step: write set/clear from the
+; phase byte's top bit, then rotate the phase. The
+; point is clipped here; callers that walk off
+; screen still call it, so clipped steps consume
+; their bit and the dash phase is position-true.
+'gfx-linepat-plot-xy :[noinline 'ux Number 'uy Number
+  if ux < 320 and uy < 200 [
+    'cy [uy shr 3] !<
+    'addr GFX_BITMAP + [[[cy !n] shl 8] + [[cy !n] shl 6]] + [ux band 0xfff8] + [uy band 7]
+    'mask gfx-mask-table at [ux band 7] !<
+    either [[peek GFX_LINE_PHASE] band 128] > 0 !< [
+      poke addr [peek addr] bor mask
+    ] [
+      poke addr [peek addr] band [mask bxor 255] !<
+    ]
+  ]
+  'ph peek GFX_LINE_PHASE
+  poke GFX_LINE_PHASE [ph shl 1 bor [ph shr 7]] !<
+]
+'gfx-linepat-reset :[
+  poke GFX_LINE_PHASE peek GFX_LINE_PATTERN
+]
+; Outline point for circle/ellipse: line pattern
+; when on, plain set otherwise. One flag test per
+; plotted point keeps one body per outline shape.
+'gfx-outline-plot-xy :['ux Number 'uy Number
+  either gfx-line-pat-on > 0 !< [
+    gfx-linepat-plot-xy ux uy
+  ] [
+    gfx-plot-xy ux uy
+  ]
+]
+
 'gfx-unplot-xy :['ux Number 'uy Number
   if ux < 320 and uy < 200 [
     'cy [uy shr 3] !<
@@ -419,6 +573,27 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
+
+; Patterned byte span: whole bytes become the
+; pattern row byte, edge bytes merge it under their
+; masks. pat is the fill row for this y.
+'gfx-span-bytes-pat :[noinline 'addr Number 'left Byte 'right Byte 'bytes Number 'pat Byte
+  if bytes = 0 [
+    'm left band right
+    poke addr [[peek addr] band [m bxor 255] bor [pat band m]] !<
+  ]
+  if bytes > 0 [
+    poke addr [[peek addr] band [left bxor 255] bor [pat band left]] !<
+    addr: addr + 8
+    'n [bytes - 1] !<
+    while n > 0 !< [
+      poke addr pat
+      addr: addr + 8
+      dec n
+    ]
+    poke addr [[peek addr] band [right bxor 255] bor [pat band right]] !<
+  ]
+]
 
 ; Horizontal span, endpoints inclusive, order free,
 ; clipped. Byte span: a masked first byte, whole
@@ -641,11 +816,16 @@ def map-ram [poke 1 0x30 !<]
     either x = tx and y = ty [
       done: true
     ] [
-      if err >= 32768 - [ady shr 1] [
+      ; Snapshot err for both tests (the textbook e2):
+      ; testing the updated err steps y too often and
+      ; the walk never reaches the endpoint on slopes
+      ; like dx=160, ady=100.
+      'e err
+      if e >= 32768 - [ady shr 1] [
         err: err - ady
         x: x + sx
       ]
-      if err <= 32768 + [dx shr 1] [
+      if e <= 32768 + [dx shr 1] [
         err: err + dx
         y: y + sy
       ]
@@ -653,7 +833,156 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
+; One filled row under the fill pattern: clip like
+; gfx-hline, span with the pattern row byte.
+'gfx-fill-span-pat :[noinline 'x1 SNumber 'x2 SNumber 'y SNumber
+  'uy y !n
+  if uy < 200 [
+    'lo x1
+    'hi x2
+    if x2 < x1 [lo: x2 hi: x1]
+    if lo < 0 [lo: 0]
+    if hi > 319 [hi: 319]
+    if lo <= hi [
+      'ulo lo !n
+      'uhi hi !n
+      'row uy band 248
+      gfx-span-bytes-pat
+        GFX_BITMAP + [row shl 5] + [row shl 3] + [ulo band 0xfff8] + [uy band 7]
+        [255 shr [ulo band 7]] !<
+        [[255 shl [7 - [uhi band 7]]] band 255] !<
+        [uhi shr 3] - [ulo shr 3]
+        peek GFX_PATTERN + [uy band 7]
+    ]
+  ]
+]
+; Filled row dispatch for fill-circle's generic
+; paths: pattern span when on, plain hline when off.
+'gfx-fill-row :['x1 SNumber 'x2 SNumber 'y SNumber
+  either gfx-fill-pat-on > 0 !< [
+    gfx-fill-span-pat x1 x2 y
+  ] [
+    gfx-hline x1 x2 y
+  ]
+]
+
+; Patterned line: signed Bresenham walk (the gfx-diag
+; shape) writing the rotating line-pattern bit.
+; Phase is reset by the dispatching primitive, so
+; rect can keep one phase around its perimeter.
+'gfx-line-pat :[noinline 'x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  either y1 = y2 and y1 >= 0 and y1 < 200
+      and x1 >= 0 and x1 < 320 and x2 >= 0 and x2 < 320 [
+    ; Horizontal on screen: one span byte value, the
+    ; phase byte rotated by the start offset (the
+    ; byte is constant across columns because the
+    ; phase advances 8 per byte column).
+    'lo x1
+    'hi x2
+    if x2 < x1 [lo: x2 hi: x1]
+    'phase peek GFX_LINE_PHASE
+    ; Span byte left to right: advance the phase to
+    ; the left end first (a right-to-left walk maps
+    ; pattern bits bit-reversed into the byte, which
+    ; no rotation of the phase byte expresses).
+    'adv [[x1 - lo] !n band 7] !<
+    if adv > 0 !< [
+      phase: [[phase shl adv] bor [phase shr [8 - adv !n]]] !<
+    ]
+    'rot [lo !n band 7] !<
+    'spanbyte phase
+    if rot > 0 !< [
+      spanbyte: [[phase shr rot] bor [phase shl [8 - rot !n]]] !<
+    ]
+    'uy y1 !n
+    gfx-span-bytes-pat
+      GFX_BITMAP + [[uy band 248] shl 5] + [[uy band 248] shl 3]
+        + [lo !n band 0xfff8] + [uy band 7]
+      [255 shr [lo !n band 7]] !<
+      [[255 shl [7 - [hi !n band 7]]] band 255] !<
+      [hi !n shr 3] - [lo !n shr 3]
+      spanbyte
+    'steps [[hi - lo + 1] !n band 7] !<
+    if steps > 0 !< [
+      'ph0 peek GFX_LINE_PHASE
+      poke GFX_LINE_PHASE
+        [[ph0 shl steps] bor [ph0 shr [8 - steps !n]]] !<
+    ]
+  ] [
+  either x1 = x2 and x1 >= 0 and x1 < 320
+      and y1 >= 0 and y1 < 200 and y2 >= 0 and y2 < 200 [
+    ; Vertical on screen: column walk, phase bit
+    ; per row, either direction.
+    'ux x1 !n
+    'uy y1 !n
+    'addr GFX_BITMAP + [[uy band 248] shl 5]
+      + [[uy band 248] shl 3] + [ux band 0xfff8] + [uy band 7]
+    'mask [128 shr [ux band 7]] !<
+    'nmask [mask bxor 255] !<
+    'yb [uy band 7] !<
+    'count [[gfx-abs [y2 - y1]] + 1] !<
+    while count > 0 !< [
+      'ph peek GFX_LINE_PHASE
+      either ph >= 128 !< [
+        poke addr [[peek addr] bor mask] !<
+      ] [
+        poke addr [[peek addr] band nmask] !<
+      ]
+      poke GFX_LINE_PHASE [[ph shl 1] bor [ph shr 7]] !<
+      dec count
+      if count > 0 !< [
+        either y2 >= y1 [
+          inc yb
+          either yb = 8 !< [yb: 0 !< addr: addr + 313] [inc addr]
+        ] [
+          either yb > 0 !< [dec yb dec addr] [
+            yb: 7 !< addr: addr - 313
+          ]
+        ]
+      ]
+    ]
+  ] [
+  'dx [gfx-abs [x2 - x1]] !n
+  'sx 1
+  if x2 < x1 [sx: 65535]
+  'ady [gfx-abs [y2 - y1]] !n
+  'sy 1
+  if y2 < y1 [sy: 65535]
+  'err dx - ady + 32768
+  'x [x1 !n] + 512
+  'y [y1 !n] + 512
+  'tx [x2 !n] + 512
+  'ty [y2 !n] + 512
+  'done false
+  while [done] ! [
+    gfx-linepat-plot-xy x - 512 y - 512
+    either x = tx and y = ty [
+      done: true
+    ] [
+      ; Snapshot err for both tests (the textbook e2):
+      ; testing the updated err steps y too often and
+      ; the walk never reaches the endpoint on slopes
+      ; like dx=160, ady=100.
+      'e err
+      if e >= 32768 - [ady shr 1] [
+        err: err - ady
+        x: x + sx
+      ]
+      if e <= 32768 + [dx shr 1] [
+        err: err + dx
+        y: y + sy
+      ]
+    ]
+  ]
+  ]
+  ]
+]
+
 'gfx-line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  either gfx-line-pat-on > 0 !< [
+    gfx-linepat-reset
+    gfx-line-pat x1 y1 x2 y2
+  ] [
   if y1 = y2 [gfx-hline x1 x2 y1]
   if [y1 = y2] ! [
     if x1 = x2 [gfx-vline x1 y1 y2]
@@ -663,6 +992,7 @@ def map-ram [poke 1 0x30 !<]
       if onscreen [gfx-rawdiag x1 y1 x2 y2]
       if [onscreen] ! [gfx-diag x1 y1 x2 y2]
     ]
+  ]
   ]
 ]
 
@@ -689,18 +1019,117 @@ def map-ram [poke 1 0x30 !<]
 
 ; --- rectangles -----------------------------------------
 'gfx-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  either w > 0 and h > 0 and gfx-line-pat-on > 0 !< [
+    gfx-linepat-reset
+    gfx-line-pat x y [x + w - 1] y
+    gfx-line-pat [x + w - 1] y [x + w - 1] [y + h - 1]
+    gfx-line-pat [x + w - 1] [y + h - 1] x [y + h - 1]
+    gfx-line-pat x [y + h - 1] x y
+  ] [
   if w > 0 and h > 0 [
     gfx-hline x [x + w - 1] y
     gfx-hline x [x + w - 1] [y + h - 1]
     gfx-vline x y [y + h - 1]
     gfx-vline [x + w - 1] y [y + h - 1]
   ]
+  ]
 ]
 
 ; Filled rectangle: one byte-span per row, so an
 ; aligned box is whole bytes and an unaligned one
 ; pays only the two edge masks per row.
+; One byte column under the fill pattern: mask is
+; the column coverage (255 whole), pattern row from
+; the absolute y band, bit 1 sets bit 0 clears.
+'gfx-fill-col-pat :[noinline 'addr Number 'mask Byte
+    'count Byte 'yb Byte
+  'nmask [mask bxor 255] !<
+  while count > 0 !< [
+    either yb = 0 !< and count >= 8 !< [
+      poke addr [[peek addr] band nmask bor [[peek GFX_PATTERN] band mask]] !<
+      poke addr + 1 [[peek addr + 1] band nmask bor [[peek GFX_PATTERN + 1] band mask]] !<
+      poke addr + 2 [[peek addr + 2] band nmask bor [[peek GFX_PATTERN + 2] band mask]] !<
+      poke addr + 3 [[peek addr + 3] band nmask bor [[peek GFX_PATTERN + 3] band mask]] !<
+      poke addr + 4 [[peek addr + 4] band nmask bor [[peek GFX_PATTERN + 4] band mask]] !<
+      poke addr + 5 [[peek addr + 5] band nmask bor [[peek GFX_PATTERN + 5] band mask]] !<
+      poke addr + 6 [[peek addr + 6] band nmask bor [[peek GFX_PATTERN + 6] band mask]] !<
+      poke addr + 7 [[peek addr + 7] band nmask bor [[peek GFX_PATTERN + 7] band mask]] !<
+      count: count - 8 !<
+      if count > 0 !< [addr: addr + 320]
+    ] [
+      'pat peek GFX_PATTERN + yb !n
+      poke addr [[peek addr] band nmask bor [pat band mask]] !<
+      dec count
+      if count > 0 !< [
+        inc yb
+        either yb = 8 !< [yb: 0 !< addr: addr + 313] [inc addr]
+      ]
+    ]
+  ]
+]
+'gfx-fill-col-pat-255 :[noinline 'addr Number
+    'count Byte 'yb Byte
+  while count > 0 !< [
+    either yb = 0 !< and count >= 8 !< [
+      poke addr peek GFX_PATTERN
+      poke addr + 1 peek GFX_PATTERN + 1
+      poke addr + 2 peek GFX_PATTERN + 2
+      poke addr + 3 peek GFX_PATTERN + 3
+      poke addr + 4 peek GFX_PATTERN + 4
+      poke addr + 5 peek GFX_PATTERN + 5
+      poke addr + 6 peek GFX_PATTERN + 6
+      poke addr + 7 peek GFX_PATTERN + 7
+      count: count - 8 !<
+      if count > 0 !< [addr: addr + 320]
+    ] [
+      poke addr peek GFX_PATTERN + yb !n
+      dec count
+      if count > 0 !< [
+        inc yb
+        either yb = 8 !< [yb: 0 !< addr: addr + 313] [inc addr]
+      ]
+    ]
+  ]
+]
+
 'gfx-fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  either w > 0 and h > 0 and gfx-fill-pat-on > 0 !< [
+    either x >= 0 and y >= 0 and x + w <= 320 and y + h <= 200 [
+      ; On screen patterned: column-major like the
+      ; solid fill, pattern row per absolute y.
+      'paddr GFX_BITMAP + [[y !n band 248] shl 5]
+        + [[y !n band 248] shl 3]
+        + [x !n band 0xfff8] + [y !n band 7]
+      'pleft [255 shr [x !n band 7]] !<
+      'pright [[255 shl [7 - [[x + w - 1] !n band 7]]] band 255] !<
+      'pbytes [[[x + w - 1] !n shr 3] - [x !n shr 3]] !<
+      'pyb [y !n band 7] !<
+      'pcol 0 !<
+      while pcol <= pbytes [
+        either pbytes = 0 [
+          gfx-fill-col-pat paddr [pleft band pright] !< h !< pyb
+        ] [
+          either pcol = 0 [
+            gfx-fill-col-pat paddr pleft h !< pyb
+          ] [
+            either pcol = pbytes [
+              gfx-fill-col-pat paddr pright h !< pyb
+            ] [
+              gfx-fill-col-pat-255 paddr h !< pyb
+            ]
+          ]
+        ]
+        inc pcol
+        paddr: paddr + 8
+      ]
+    ] [
+      'prow 0
+      while prow < h [
+        gfx-fill-span-pat x [x + w - 1] [y + prow]
+        inc prow
+      ]
+    ]
+  ] [
   if w > 0 and h > 0 [
     'onscreen x >= 0 and y >= 0 and x + w <= 320 and y + h <= 200
     if onscreen [
@@ -744,24 +1173,26 @@ def map-ram [poke 1 0x30 !<]
       ]
     ]
   ]
+  ]
 ]
 
 ; --- circles and ellipses -------------------------------
 ; Midpoint circle, eight symmetries.
 'gfx-circle :['cx SNumber 'cy SNumber 'r SNumber
   if r >= 0 [
+    if gfx-line-pat-on > 0 !< [gfx-linepat-reset]
     'x r
     'y 0
     'err 1 - r
     while x >= y [
-      gfx-plot-xy [cx + x] !n [cy + y] !n
-      gfx-plot-xy [cx - x] !n [cy + y] !n
-      gfx-plot-xy [cx + x] !n [cy - y] !n
-      gfx-plot-xy [cx - x] !n [cy - y] !n
-      gfx-plot-xy [cx + y] !n [cy + x] !n
-      gfx-plot-xy [cx - y] !n [cy + x] !n
-      gfx-plot-xy [cx + y] !n [cy - x] !n
-      gfx-plot-xy [cx - y] !n [cy - x] !n
+      gfx-outline-plot-xy [cx + x] !n [cy + y] !n
+      gfx-outline-plot-xy [cx - x] !n [cy + y] !n
+      gfx-outline-plot-xy [cx + x] !n [cy - y] !n
+      gfx-outline-plot-xy [cx - x] !n [cy - y] !n
+      gfx-outline-plot-xy [cx + y] !n [cy + x] !n
+      gfx-outline-plot-xy [cx - y] !n [cy + x] !n
+      gfx-outline-plot-xy [cx + y] !n [cy - x] !n
+      gfx-outline-plot-xy [cx - y] !n [cy - x] !n
       inc y
       either err < 0 [
         err: err + y * 2 + 1
@@ -826,9 +1257,18 @@ def map-ram [poke 1 0x30 !<]
     'right gfx-rmask at [x2 band 7] !<
     'bytes [x2 shr 3] - [x1 shr 3]
     'xoff x1 band 0xfff8
-    gfx-span-bytes addr-top + xoff left right bytes
-    if dy > 0 !< [
-      gfx-span-bytes addr-bot + xoff left right bytes
+    either gfx-fill-pat-on > 0 !< [
+      gfx-span-bytes-pat addr-top + xoff left right bytes
+        peek GFX_PATTERN + yb-top !n
+      if dy > 0 !< [
+        gfx-span-bytes-pat addr-bot + xoff left right bytes
+          peek GFX_PATTERN + yb-bot !n
+      ]
+    ] [
+      gfx-span-bytes addr-top + xoff left right bytes
+      if dy > 0 !< [
+        gfx-span-bytes addr-bot + xoff left right bytes
+      ]
     ]
     rem: rem - dy !n * 2 - 1
     inc dy
@@ -870,8 +1310,8 @@ def map-ram [poke 1 0x30 !<]
           half2: half2 - half * 2 + 1
           dec half
         ]
-        gfx-hline [cx - half !sn] [cx + half !sn] [cy + dy]
-        if dy > 0 [gfx-hline [cx - half !sn] [cx + half !sn] [cy - dy]]
+        gfx-fill-row [cx - half !sn] [cx + half !sn] [cy + dy]
+        if dy > 0 [gfx-fill-row [cx - half !sn] [cx + half !sn] [cy - dy]]
         rem: rem - dy !n * 2 - 1
         inc dy
       ]
@@ -882,8 +1322,8 @@ def map-ram [poke 1 0x30 !<]
       'dy2l 0 !l
       while dy <= r [
         half: [sqrt rrl - dy2l] !n
-        gfx-hline [cx - half !sn] [cx + half !sn] [cy + dy]
-        if dy > 0 [gfx-hline [cx - half !sn] [cx + half !sn] [cy - dy]]
+        gfx-fill-row [cx - half !sn] [cx + half !sn] [cy + dy]
+        if dy > 0 [gfx-fill-row [cx - half !sn] [cx + half !sn] [cy - dy]]
         dy2l: dy2l + [dy !l] * 2 !l + 1 !l
         inc dy
       ]
@@ -904,6 +1344,7 @@ def map-ram [poke 1 0x30 !<]
 ; binary sqrt; this form is measured in the bench.
 'gfx-ellipse :['cx SNumber 'cy SNumber 'rx SNumber 'ry SNumber
   if rx > 0 and ry > 0 [
+    if gfx-line-pat-on > 0 !< [gfx-linepat-reset]
     'rx2 [rx !l] * [rx !l]
     'ry2 [ry !l] * [ry !l]
     'bias 268435456 !l
@@ -917,10 +1358,10 @@ def map-ram [poke 1 0x30 !<]
     't1 q2 * [ry !l]
     d1: d1 - t1
     while dx < dy [
-      gfx-plot-xy [cx + x] !n [cy + y] !n
-      gfx-plot-xy [cx - x] !n [cy + y] !n
-      gfx-plot-xy [cx + x] !n [cy - y] !n
-      gfx-plot-xy [cx - x] !n [cy - y] !n
+      gfx-outline-plot-xy [cx + x] !n [cy + y] !n
+      gfx-outline-plot-xy [cx - x] !n [cy + y] !n
+      gfx-outline-plot-xy [cx + x] !n [cy - y] !n
+      gfx-outline-plot-xy [cx - x] !n [cy - y] !n
       'neg d1 < bias
       inc x
       dx: dx + 8 !l * ry2
@@ -941,10 +1382,10 @@ def map-ram [poke 1 0x30 !<]
     't4 q2 * ry2
     d2: d2 - t4
     while y >= 0 [
-      gfx-plot-xy [cx + x] !n [cy + y] !n
-      gfx-plot-xy [cx - x] !n [cy + y] !n
-      gfx-plot-xy [cx + x] !n [cy - y] !n
-      gfx-plot-xy [cx - x] !n [cy - y] !n
+      gfx-outline-plot-xy [cx + x] !n [cy + y] !n
+      gfx-outline-plot-xy [cx - x] !n [cy + y] !n
+      gfx-outline-plot-xy [cx + x] !n [cy - y] !n
+      gfx-outline-plot-xy [cx - x] !n [cy - y] !n
       either d2 > bias [
         dec y
         dy: dy - 8 !l * rx2
@@ -988,14 +1429,25 @@ def map-ram [poke 1 0x30 !<]
       'c col + i !sn
       if c >= 0 and c < 40 [
         'glyph GFX_CHARSET + [gfx-glyph peek src] * 8
-        poke dst peek glyph
-        poke dst + 1 peek glyph + 1
-        poke dst + 2 peek glyph + 2
-        poke dst + 3 peek glyph + 3
-        poke dst + 4 peek glyph + 4
-        poke dst + 5 peek glyph + 5
-        poke dst + 6 peek glyph + 6
-        poke dst + 7 peek glyph + 7
+        either gfx-fill-pat-on > 0 !< [
+          poke dst [peek glyph] band [peek GFX_PATTERN]
+          poke dst + 1 [peek glyph + 1] band [peek GFX_PATTERN + 1]
+          poke dst + 2 [peek glyph + 2] band [peek GFX_PATTERN + 2]
+          poke dst + 3 [peek glyph + 3] band [peek GFX_PATTERN + 3]
+          poke dst + 4 [peek glyph + 4] band [peek GFX_PATTERN + 4]
+          poke dst + 5 [peek glyph + 5] band [peek GFX_PATTERN + 5]
+          poke dst + 6 [peek glyph + 6] band [peek GFX_PATTERN + 6]
+          poke dst + 7 [peek glyph + 7] band [peek GFX_PATTERN + 7]
+        ] [
+          poke dst peek glyph
+          poke dst + 1 peek glyph + 1
+          poke dst + 2 peek glyph + 2
+          poke dst + 3 peek glyph + 3
+          poke dst + 4 peek glyph + 4
+          poke dst + 5 peek glyph + 5
+          poke dst + 6 peek glyph + 6
+          poke dst + 7 peek glyph + 7
+        ]
       ]
       dst: dst + 8
       inc src
@@ -1138,7 +1590,11 @@ def map-ram [poke 1 0x30 !<]
               s: s bor [[peek sptr + 1] shr rqb] !<
             ]
           ]
-          gfx-blit-apply daddr [s band m] !< m
+          either gfx-fill-pat-on > 0 !< [
+            gfx-blit-apply daddr [s band m band [peek GFX_PATTERN + yb !n]] !< m
+          ] [
+            gfx-blit-apply daddr [s band m] !< m
+          ]
           if [first and q0 < 0] ! [inc sptr]
           first: false
           daddr: daddr + 8
@@ -1242,8 +1698,20 @@ def map-ram [poke 1 0x30 !<]
   gfx-color-box fg !< bg !< x !sn y !sn w !sn h !sn]
 'color-box :['fg GfxColor 'bg GfxColor 'x SNumber 'y SNumber 'w SNumber 'h SNumber
   gfx-color-box fg !< bg !< x y w h]
-'plot :['x Number 'y Number gfx-plot-xy x y]
-'plot :['x SNumber 'y SNumber gfx-plot x y]
+'plot :['x Number 'y Number
+  either gfx-fill-pat-on > 0 !< [
+    gfx-plot-pat-xy x y
+  ] [
+    gfx-plot-xy x y
+  ]
+]
+'plot :['x SNumber 'y SNumber
+  either gfx-fill-pat-on > 0 !< [
+    gfx-plot-pat-xy x !n y !n
+  ] [
+    gfx-plot x y
+  ]
+]
 'rawplot :['x Number 'y Number drop gfx-rawplot-xy x y]
 'rawplot :['x SNumber 'y SNumber drop gfx-rawplot-xy x !n y !n]
 'unplot :['x Number 'y Number gfx-unplot-xy x y]
@@ -1251,6 +1719,10 @@ def map-ram [poke 1 0x30 !<]
 'point :['x Number 'y Number gfx-point-xy x y]
 'point :['x SNumber 'y SNumber gfx-point-xy x !n y !n]
 'gfx-line-xy :['x1 Number 'y1 Number 'x2 Number 'y2 Number
+  either gfx-line-pat-on > 0 !< [
+    gfx-linepat-reset
+    gfx-line-pat x1 !sn y1 !sn x2 !sn y2 !sn
+  ] [
   if y1 = y2 [gfx-hline x1 !sn x2 !sn y1 !sn]
   if [y1 = y2] ! [
     if x1 = x2 [gfx-vline x1 !sn y1 !sn y2 !sn]
@@ -1259,6 +1731,7 @@ def map-ram [poke 1 0x30 !<]
       if onscreen [gfx-rawdiag x1 !sn y1 !sn x2 !sn y2 !sn]
       if [onscreen] ! [gfx-diag x1 !sn y1 !sn x2 !sn y2 !sn]
     ]
+  ]
   ]
 ]
 'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number

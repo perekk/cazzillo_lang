@@ -28,7 +28,6 @@ include "lib/c64-graphics.cazz"
     w: w + 7 if w >= 80 [w: w - 60]
     h: h + 11 if h >= 60 [h: h - 48]
     c: c + 1 !< if c > 15 [c: 1 !<]]]
-paper BLACK
 border BLUE
 cia-start
 graphics hires

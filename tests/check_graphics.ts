@@ -17,7 +17,8 @@
 // Bench numbers are emulated milliseconds (KERNAL
 // jiffy clock, about 16 ms granularity).
 
-const GOLDEN_CHECKSUM = 3171570998; // pure bitmap + color-box + blit/grab
+const GOLDEN_CHECKSUM = 2745297865; // pure bitmap + color-box + blit/grab
+const GOLDEN_PATTERN_CHECKSUM = 3255791451; // pattern probe
 
 const root = new URL("..", import.meta.url).pathname;
 const tmp = await Deno.makeTempDir({ prefix: "cazz-gfx-" });
@@ -91,11 +92,13 @@ async function compileRun(name: string): Promise<Uint8Array> {
 const viceDir = Deno.env.get("CAZZ_VICE_DIRECTORY");
 const mem = await compileRun("graphics_probe");
 const benchMem = await compileRun("graphics_bench_probe");
+const patternMem = await compileRun("graphics_pattern_probe");
 
 // ---- oracle -------------------------------------------------
-const bitmap = new Uint8Array(8000);
-const cells = new Uint8Array(1000).fill(0x10);
-let pen = 1, paper = 0;
+let bitmap = new Uint8Array(8000);
+let cells = new Uint8Array(1000).fill(0x10);
+let fillPat: number[] | null = null;
+let linePat = 255;
 const BLACK = 0, WHITE = 1, RED = 2, CYAN = 3, PURPLE = 4, GREEN = 5,
   BLUE = 6, YELLOW = 7, ORANGE = 8, BROWN = 9, LIGHT_GREEN = 13,
   LIGHT_BLUE = 14;
@@ -236,7 +239,7 @@ function gtext(col: number, row: number, text: string) {
     if (c < 0 || c >= 40) continue;
     const g = glyphIndex(text.charCodeAt(i)) * 8;
     const dst = row * 320 + c * 8;
-    for (let k = 0; k < 8; k++) bitmap[dst + k] = chargen[g + k];
+    for (let k = 0; k < 8; k++) bitmap[dst + k] = chargen[g + k] & (fillPat === null ? 255 : fillPat[k]);
   }
 }
 function colorBox(fg: number, bg: number, x: number, y: number,
@@ -252,18 +255,14 @@ function colorBox(fg: number, bg: number, x: number, y: number,
 
 // The oracle picture, same order as the probe.
 plot(0, 0); plot(319, 0); plot(0, 199); plot(319, 199);
-pen = RED; paper = BLUE;
 plot(10, 10); unplot(10, 10); plot(11, 10); rawplot(20, 10);
-pen = WHITE; paper = BLACK;
 line(0, 20, 319, 20);
-pen = CYAN;
 line(300, 24, 20, 24);
 line(-50, 28, 400, 28);
 line(3, 32, 13, 32);
 line(100, 36, 100, 36);
 line(0, -5, 319, -5);
 line(0, 200, 319, 200);
-pen = WHITE;
 line(40, 0, 40, 199);
 line(48, 180, 48, 20);
 line(56, -20, 56, 250);
@@ -271,47 +270,37 @@ line(61, 3, 61, 13);
 line(64, 100, 64, 100);
 line(-1, 0, -1, 199);
 line(320, 0, 320, 199);
-pen = YELLOW;
 line(0, 40, 319, 80);
 line(80, 0, 120, 199);
 line(319, 120, 0, 90);
 line(0, 150, 200, 50);
 line(-50, -50, 100, 100);
 line(200, 30, 200, 30);
-pen = GREEN;
 rect(10, 50, 100, 90);
 rect(200, 90, 150, 50);
 rect(-20, 170, 60, 220);
-pen = PURPLE;
 fillRect(120, 50, 64, 16);
 fillRect(201, 51, 37, 13);
 fillRect(-10, 180, 50, 40);
 fillRect(250, 50, 0, 10);
-pen = WHITE;
 circle(250, 30, 0);
 circle(260, 30, 1);
 circle(280, 40, 5);
 circle(40, 140, 20);
 circle(0, 100, 80);
 circle(319, 199, 30);
-pen = ORANGE;
 circleSine(100, 60, 20);
-pen = LIGHT_BLUE;
 fillCircle(250, 60, 0);
 fillCircle(265, 60, 3);
 fillCircle(160, 140, 25);
 fillCircle(0, 0, 20);
-pen = LIGHT_GREEN;
 fillCircle(220, 170, 10, true);
-pen = WHITE;
 ellipse(250, 100, 30, 10);
 ellipse(290, 150, 10, 30);
 ellipse(160, 100, 150, 90);
 ellipse(100, 100, 0, 10);
 ellipse(100, 100, 10, 0);
-pen = BROWN;
 ellipseSine(60, 60, 40, 20);
-pen = YELLOW; paper = BLACK;
 gtext(0, 0, "CAZZILLO");
 gtext(35, 24, "207!");
 gtext(0, 12, "a-z 09");
@@ -324,9 +313,111 @@ colorBox(CYAN, BLACK, 10, 10, 20, 20);
 colorBox(GREEN, PURPLE, -8, 190, 16, 20);
 colorBox(YELLOW, BLACK, 315, 195, 20, 20);
 line(0, 0, 30, 10);
+line(-10, 110, 150, 10);
 plot(300, 10);
 plot(310, 190);
 
+
+
+// Pattern oracle: fill tile aligned absolute (bit 1
+// sets, bit 0 clears inside the shape), line byte
+// rotated along the walk MSB first, phase reset per
+// primitive (rect keeps one phase around). Default
+// full. gtext/blit AND the fill tile; grab is raw.
+let linePhase = 255;
+const patBit = (x: number, y: number) =>
+  fillPat === null ? 1 : (fillPat[y & 7] >> (7 - (x & 7))) & 1;
+function setPix0(x: number, y: number, v: number) {
+  if (x < 0 || x >= 320 || y < 0 || y >= 200) return;
+  const i = (y & 248) * 40 + (x & 0xfff8) + (y & 7);
+  if (v) bitmap[i] |= 128 >> (x & 7); else bitmap[i] &= ~(128 >> (x & 7));
+}
+function plotPat(x: number, y: number) { setPix0(x, y, patBit(x, y)); }
+function fillRectPat(x: number, y: number, w: number, h: number) {
+  for (let r = 0; r < h; r++) for (let c = 0; c < w; c++)
+    setPix0(x + c, y + r, patBit(x + c, y + r));
+}
+function fillCirclePat(cx: number, cy: number, r: number) {
+  for (let dy = -r; dy <= r; dy++) {
+    const half = Math.floor(Math.sqrt(r * r + r - dy * dy));
+    for (let x = cx - half; x <= cx + half; x++)
+      setPix0(x, cy + dy, patBit(x, cy + dy));
+  }
+}
+function linePatWalk(x1: number, y1: number, x2: number, y2: number) {
+  // Mirrors the library gfx-diag formulation exactly
+  // (biased err, snapshot step tests): the textbook
+  // e2 form tie-breaks differently on some slopes.
+  let x = x1, y = y1;
+  const dx = Math.abs(x2 - x1), sx = x1 < x2 ? 1 : -1;
+  const ady = Math.abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
+  let err = dx - ady + 32768;
+  for (;;) {
+    setPix0(x, y, (linePhase >> 7) & 1);
+    linePhase = ((linePhase << 1) | (linePhase >> 7)) & 255;
+    if (x === x2 && y === y2) break;
+    const e = err;
+    if (e >= 32768 - (ady >> 1)) { err -= ady; x += sx; }
+    if (e <= 32768 + (dx >> 1)) { err += dx; y += sy; }
+  }
+}
+function linePatLine(x1: number, y1: number, x2: number, y2: number) {
+  linePhase = linePat;
+  linePatWalk(x1, y1, x2, y2);
+}
+function rectPat(x: number, y: number, w: number, h: number) {
+  linePhase = linePat;
+  linePatWalk(x, y, x + w - 1, y);
+  linePatWalk(x + w - 1, y, x + w - 1, y + h - 1);
+  linePatWalk(x + w - 1, y + h - 1, x, y + h - 1);
+  linePatWalk(x, y + h - 1, x, y);
+}
+function circlePat(cx: number, cy: number, r: number) {
+  linePhase = linePat;
+  let x = r, y = 0, err = 1 - r;
+  const step = (px: number, py: number) => {
+    setPix0(px, py, (linePhase >> 7) & 1);
+    linePhase = ((linePhase << 1) | (linePhase >> 7)) & 255;
+  };
+  while (x >= y) {
+    step(cx + x, cy + y); step(cx - x, cy + y);
+    step(cx + x, cy - y); step(cx - x, cy - y);
+    step(cx + y, cy + x); step(cx - y, cy + x);
+    step(cx + y, cy - x); step(cx - y, cy - x);
+    y++;
+    if (err < 0) err += y * 2 + 1;
+    else { x--; err += (y - x) * 2 + 1; }
+  }
+}
+function ellipsePat(cx: number, cy: number, rx: number, ry: number) {
+  linePhase = linePat;
+  const rx2 = rx * rx, ry2 = ry * ry;
+  let x = 0, y = ry;
+  let dx = 0, dy = 8 * rx2 * ry;
+  let d1 = 4 * ry2 - 4 * rx2 * ry + rx2;
+  const step = (px: number, py: number) => {
+    setPix0(px, py, (linePhase >> 7) & 1);
+    linePhase = ((linePhase << 1) | (linePhase >> 7)) & 255;
+  };
+  const plot4 = () => {
+    step(cx + x, cy + y); step(cx - x, cy + y);
+    step(cx + x, cy - y); step(cx - x, cy - y);
+  };
+  while (dx < dy) {
+    plot4();
+    if (d1 < 0) { x++; dx += 8 * ry2; d1 += dx + 4 * ry2; }
+    else { x++; y--; dx += 8 * ry2; dy -= 8 * rx2; d1 += dx - dy + 4 * ry2; }
+  }
+  let d2 = ry2 * (2 * x + 1) * (2 * x + 1) +
+    4 * rx2 * (y - 1) * (y - 1) - 4 * rx2 * ry2;
+  while (y >= 0) {
+    plot4();
+    if (d2 > 0) { y--; dy -= 8 * rx2; d2 += 4 * rx2 - dy; }
+    else { y--; x++; dx += 8 * ry2; dy -= 8 * rx2; d2 += dx - dy + 4 * rx2; }
+  }
+}
+const checker = [0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55];
+const stripes = [0xf0, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f];
 
 // blit/grab oracle, pixel-wise, packed row-major
 // array ceil(w/8) bytes/row, MSB leftmost.
@@ -345,7 +436,7 @@ function blit(arr: number[], x: number, y: number, w: number, h: number) {
   for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
     const px = x + c, py = y + r;
     if (px < 0 || px >= 320 || py < 0 || py >= 200) continue;
-    const src = (arr[r * stride + (c >> 3)] >> (7 - (c & 7))) & 1;
+    const src = ((arr[r * stride + (c >> 3)] >> (7 - (c & 7))) & 1) & patBit(px, py);
     const dst = getPix(px, py);
     setPix(px, py, blitMode === "set" ? src :
       blitMode === "clear" ? dst & ~src :
@@ -385,7 +476,6 @@ grab(blitBg, -3, 30, 20, 4);
 blit(blitBg, 150, 160, 20, 4);
 grab(blitBg, 305, 190, 20, 4);
 blit(blitBg, 200, 160, 20, 4);
-
 // ---- comparison ---------------------------------------------
 let failures = 0;
 function check(name: string, ok: boolean, detail = "") {
@@ -438,6 +528,69 @@ for (const byte of [...gotBitmap, ...gotCells]) {
 }
 check("golden checksum", GOLDEN_CHECKSUM === 0 || hash === GOLDEN_CHECKSUM,
   `fnv1a bitmap+cells = ${hash}`);
+
+// Pattern probe oracle: fresh bitmap/cells, solid
+// shapes first so pattern 0 bits visibly clear.
+bitmap = new Uint8Array(8000);
+cells = new Uint8Array(1000).fill(0x10);
+fillPat = null;
+linePat = 255;
+blitMode = "set";
+fillRect(0, 150, 120, 50);
+fillCircle(280, 40, 24);
+fillPat = checker;
+fillRectPat(8, 160, 64, 24);
+fillCirclePat(280, 40, 18);
+plotPat(100, 160); plotPat(101, 160); plotPat(102, 161);
+gtext(20, 20, "PAT");
+blit(blitSrc, 120, 160, 20, 4);
+fillPat = stripes;
+fillRectPat(-10, 185, 60, 30);
+linePat = 0xaa;
+linePatLine(0, 100, 319, 60);
+rectPat(230, 120, 80, 60);
+circlePat(60, 60, 25);
+ellipsePat(160, 60, 50, 20);
+linePat = 136;
+linePatLine(0, 190, 319, 190);
+linePatLine(315, 0, 315, 199);
+linePatLine(160, 100, 0, 0);
+fillPat = null;
+linePat = 255;
+fillRect(260, 185, 40, 10);
+line(0, 195, 100, 195);
+
+{
+  const gotB = patternMem.subarray(0xe000, 0xe000 + 8000);
+  const gotC = patternMem.subarray(0xc400, 0xc400 + 1000);
+  let pd = 0; const shownP: string[] = [];
+  for (let i = 0; i < 8000; i++) {
+    if (gotB[i] === bitmap[i]) continue;
+    const cellRow = Math.floor(i / 320), inRow = i % 320;
+    const y = cellRow * 8 + (inRow % 8), x = inRow - (inRow % 8);
+    for (let b = 0; b < 8; b++) {
+      const got = (gotB[i] >> (7 - b)) & 1;
+      const want = (bitmap[i] >> (7 - b)) & 1;
+      if (got !== want) {
+        pd++;
+        if (shownP.length < 20) shownP.push(`pixel ${x + b},${y} got ${got} want ${want}`);
+      }
+    }
+  }
+  check("pattern bitmap oracle", pd === 0,
+    pd ? `${pd} pixels differ: ${shownP.join("; ")}` : "8000/8000 bytes");
+  let cd = 0;
+  for (let i = 0; i < 1000; i++) if (gotC[i] !== cells[i]) cd++;
+  check("pattern cell colours oracle", cd === 0, `${cd}/1000 differ`);
+  let ph = 0x811c9dc5;
+  for (const byte of [...gotB, ...gotC]) {
+    ph ^= byte;
+    ph = Math.imul(ph, 0x01000193) >>> 0;
+  }
+  check("pattern golden checksum",
+    GOLDEN_PATTERN_CHECKSUM === 0 || ph === GOLDEN_PATTERN_CHECKSUM,
+    `fnv1a bitmap+cells = ${ph}`);
+}
 
 // Timer and check values are poked by the probe to
 // known RAM ($C800 bench Longs in bench order, $C900

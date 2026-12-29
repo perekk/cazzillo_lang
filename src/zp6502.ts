@@ -1923,6 +1923,7 @@ export function analyzeZpByteRanges(ast: Token) {
     type RangeEvent = {
         map: Map<Token, number>, key: Token,
         expr?: Token, constant?: number, arrayKey?: Token,
+        enclosing?: FunctionSignature,
     };
     const events: RangeEvent[] = [];
     // Interval events join into zpScalarInterval. An event is
@@ -1935,6 +1936,7 @@ export function analyzeZpByteRanges(ast: Token) {
         key: Token, cap: number, floor?: number, expr?: Token,
         boundExpr?: Token, add?: number, lengthKey?: Token,
         arrayKey?: Token, constantInterval?: ZpInterval,
+        enclosing?: FunctionSignature,
     };
     const scalarRange = (type: ValueType): ZpInterval | undefined =>
         type === "byte" || type === "bool" ? { lo: 0, hi: 255 }
@@ -2223,7 +2225,7 @@ export function analyzeZpByteRanges(ast: Token) {
                     const cap = range.hi;
                     if (def.internalType === "byte" || def.internalType === "bool") {
                         seed(S.zpByteScalarMax, def.token);
-                        events.push({ map: S.zpByteScalarMax, key: def.token, expr: child });
+                        events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, expr: child });
                     }
                     seedInterval(def.token);
                     // A guarded self-step i: i + k under while
@@ -2245,13 +2247,13 @@ export function analyzeZpByteRanges(ast: Token) {
                     const guard = guards.get(def.token)?.[0];
                     if (step !== undefined && guard !== undefined
                         && zpExprReferencesDef(inner, def.token)) {
-                        intervalEvents.push({
+                        intervalEvents.push({ enclosing: current,
                             key: def.token, cap, floor: range.lo,
                             boundExpr: guard.boundExpr,
                             add: step - (guard.strict ? 1 : 0),
                         });
                     } else {
-                        intervalEvents.push({
+                        intervalEvents.push({ enclosing: current,
                             key: def.token, cap, floor: range.lo, expr: child,
                         });
                     }
@@ -2265,7 +2267,7 @@ export function analyzeZpByteRanges(ast: Token) {
                     } else if (child.type === "array" && child.childs.length === 1
                         && child.childs[0].type === "array_block") {
                         for (const element of child.childs[0].childs) {
-                            events.push({ map: S.zpByteArrayElemMax, key: def.token, expr: element });
+                            events.push({ enclosing: current, map: S.zpByteArrayElemMax, key: def.token, expr: element });
                         }
                     } else if (child.type === "word" && zpValueDef(child) !== undefined
                         && zpIsByteArrayDef(zpValueDef(child)!)) {
@@ -2273,9 +2275,9 @@ export function analyzeZpByteRanges(ast: Token) {
                         // bound both, which this analysis does not
                         // track. Poison rather than guess.
                         S.zpByteArraysPoisoned = true;
-                        events.push({ map: S.zpByteArrayElemMax, key: def.token, constant: 255 });
+                        events.push({ enclosing: current, map: S.zpByteArrayElemMax, key: def.token, constant: 255 });
                     } else {
-                        events.push({ map: S.zpByteArrayElemMax, key: def.token, constant: 255 });
+                        events.push({ enclosing: current, map: S.zpByteArrayElemMax, key: def.token, constant: 255 });
                     }
                 }
             }
@@ -2292,7 +2294,7 @@ export function analyzeZpByteRanges(ast: Token) {
                     // while i < bound, inc i: afterwards
                     // i <= bound. The byte maximum gets the
                     // same bound through the interval.
-                    intervalEvents.push({
+                    intervalEvents.push({ enclosing: current,
                         key: def.token, cap, floor: range.lo,
                         boundExpr: guard.boundExpr,
                         add: guard.strict ? 0 : 1,
@@ -2301,17 +2303,17 @@ export function analyzeZpByteRanges(ast: Token) {
                         seed(S.zpByteScalarMax, def.token);
                         events.push(guard.strict
                             ? {
-                                map: S.zpByteScalarMax, key: def.token,
+                                enclosing: current, map: S.zpByteScalarMax, key: def.token,
                                 expr: guard.boundExpr,
                             }
-                            : { map: S.zpByteScalarMax, key: def.token, constant: 255 });
+                            : { enclosing: current, map: S.zpByteScalarMax, key: def.token, constant: 255 });
                     }
                 } else {
                     // Unguarded repeated inc reaches the cap.
-                    intervalEvents.push({ key: def.token, cap, floor: range.lo });
+                    intervalEvents.push({ enclosing: current, key: def.token, cap, floor: range.lo });
                     if (def.internalType === "byte") {
                         seed(S.zpByteScalarMax, def.token);
-                        events.push({ map: S.zpByteScalarMax, key: def.token, constant: 255 });
+                        events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, constant: 255 });
                     }
                 }
             }
@@ -2329,10 +2331,10 @@ export function analyzeZpByteRanges(ast: Token) {
                 const range = scalarRange(def.internalType)!;
                 const cap = range.hi;
                 seedInterval(def.token);
-                intervalEvents.push({ key: def.token, cap, floor: range.lo });
+                intervalEvents.push({ enclosing: current, key: def.token, cap, floor: range.lo });
                 if (def.internalType === "byte") {
                     seed(S.zpByteScalarMax, def.token);
-                    events.push({ map: S.zpByteScalarMax, key: def.token, constant: 255 });
+                    events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, constant: 255 });
                 }
             }
         }
@@ -2342,7 +2344,7 @@ export function analyzeZpByteRanges(ast: Token) {
             if (def !== undefined && zpIsByteArrayDef(def)) {
                 if (def.global) {
                     seed(S.zpByteArrayElemMax, def.token);
-                    events.push({ map: S.zpByteArrayElemMax, key: def.token, expr: token.childs[2] });
+                    events.push({ enclosing: current, map: S.zpByteArrayElemMax, key: def.token, expr: token.childs[2] });
                 } else {
                     S.zpByteArraysPoisoned = true;
                 }
@@ -2369,7 +2371,7 @@ export function analyzeZpByteRanges(ast: Token) {
                         map: S.zpByteScalarMax, key: valueDef.token, arrayKey: iterableDef.token,
                     });
                     seedInterval(valueDef.token);
-                    intervalEvents.push({
+                    intervalEvents.push({ enclosing: current,
                         key: valueDef.token, cap: 255,
                         arrayKey: iterableDef.token,
                     });
@@ -2386,7 +2388,7 @@ export function analyzeZpByteRanges(ast: Token) {
             if (indexDef !== undefined) noteWrite(indexDef.token);
             if (indexDef !== undefined && iterableDef !== undefined) {
                 seedInterval(indexDef.token);
-                intervalEvents.push({
+                intervalEvents.push({ enclosing: current,
                     key: indexDef.token, cap: 65535,
                     lengthKey: iterableDef.token,
                 });
@@ -2470,6 +2472,43 @@ export function analyzeZpByteRanges(ast: Token) {
                 expr: site.args[index],
             });
         });
+    }
+    // Writes in functions nothing can call do not widen
+    // intervals, the same reachability the parameter
+    // join above uses: a library setter nobody calls
+    // (the graphics pattern flags) must not keep its
+    // flag's interval unknown, or every dispatch test
+    // on it stays live and the patterned variants can
+    // never be pruned. Unknown-referenced signatures
+    // (address taken, word block) count as callable,
+    // and so do their callees, transitively.
+    const writeReachable = new Set(reachable);
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const ref of unknownRefs) {
+            if ((ref.enclosing === undefined
+                || writeReachable.has(ref.enclosing))
+                && !writeReachable.has(ref.signature)) {
+                writeReachable.add(ref.signature);
+                changed = true;
+            }
+        }
+        for (const site of callSites) {
+            if ((site.enclosing === undefined
+                || writeReachable.has(site.enclosing))
+                && !writeReachable.has(site.signature)) {
+                writeReachable.add(site.signature);
+                changed = true;
+            }
+        }
+    }
+    const liveEvent = (e: { enclosing?: FunctionSignature }) =>
+        e.enclosing === undefined || writeReachable.has(e.enclosing);
+    for (let i = events.length - 1; i >= 0; i--) {
+        if (!liveEvent(events[i])) events.splice(i, 1);
+    }
+    for (let i = intervalEvents.length - 1; i >= 0; i--) {
+        if (!liveEvent(intervalEvents[i])) intervalEvents.splice(i, 1);
     }
     // Guard refinement: stamp reads under a while/if/either
     // condition that proves the variable below a bound. The

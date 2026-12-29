@@ -38,7 +38,6 @@ include "lib/c64-graphics.cazz"
   [65535 !l - tb shl 16] + [65535 !l - ta]
 ]
 
-paper BLACK
 border BLUE
 graphics hires
 copy-charset default-charset

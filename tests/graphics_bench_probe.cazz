@@ -129,7 +129,6 @@ include "lib/trig.cazz"
 'sink 0
 'sink-long 0 !l
 
-paper BLACK
 border BLUE
 graphics hires
 copy-charset default-charset

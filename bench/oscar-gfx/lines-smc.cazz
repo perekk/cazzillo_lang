@@ -30,7 +30,6 @@ include "lib/c64-graphics-smc.cazz"
   while x < 320 [line-smc 160 100 x !sn 199 dec x c: c + 1 !< if c > 15 [c: 1 !<]]
   y: 199
   while y < 200 [line-smc 160 100 0 y !sn dec y c: c + 1 !< if c > 15 [c: 1 !<]]]
-paper BLACK
 border BLUE
 cia-start
 graphics hires
