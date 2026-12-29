@@ -1,7 +1,7 @@
-; Lores 80x50: the same primitive names as hires,
-; dispatched by graphics mode onto the text screen
+; Lores 80x50: the same primitive names as hires, separate slim
+; library on the text screen
 ; as PETSCII quadrants, Byte coordinates.
-include "lib/c64-graphics.cazz"
+include "lib/c64-lores.cazz"
 
 border BLUE
 graphics lores

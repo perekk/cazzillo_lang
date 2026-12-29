@@ -2,7 +2,7 @@
 ; then the oracle scene left on the text screen.
 ; tests/check_lores.ts mirrors the scene in TS and
 ; compares screen $0400 and color RAM $D800.
-include "lib/c64-graphics.cazz"
+include "lib/c64-lores.cazz"
 'store-long :['addr Number 'value Long
   poke addr [value band 255] !<
   poke addr + 1 [value shr 8 band 255] !<
