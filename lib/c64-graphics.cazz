@@ -701,14 +701,17 @@ def map-ram [poke 1 0x30 !<]
 ; body (xp/xm/yp/ym, chosen once per line); the
 ; minor direction is tested only on minor steps.
 ; X-major bodies accumulate the pixels of one byte
+; X-major bodies accumulate the pixels of one byte
 ; column in a Byte (bits), flushed when y steps or
-; the column ends, and unroll the eight steps of a
-; full column with literal masks; the partial first
-; and last columns run the same walk in a loop.
-; Y-major bodies unroll one 8-row cell band.
+; the column ends; full columns and Y-major cell
+; bands run an inner Byte loop over the eight steps.
+; The flush/write is indexed, poke col + yb with a
+; Byte offset, the natural form the byte-indexed
+; peek/poke lowering turns into LDA/STA (base),Y.
 'gfx-rawdiag-xp :['addr Number 'mask Byte 'yb Byte
     'count Number 'head Byte 'err Number
     'dy2 Number 'dx2 Number 'ydir Byte
+  'col addr - yb !n
   'bits 0 !<
   'n head
   while n > 0 !< [
@@ -716,121 +719,43 @@ def map-ram [poke 1 0x30 !<]
     dec n
     err: err - dy2
     if err < 512 [
-      poke addr [peek addr] bor bits
+      poke col + yb [peek col + yb] bor bits
       bits: 0 !<
       err: err + dx2
       either ydir = 1 !< [
-        either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
+        either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
       ] [
-        either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
+        either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
       ]
     ]
     mask: mask shr 1
   ]
-  if bits > 0 !< [poke addr [peek addr] bor bits bits: 0 !<]
-  addr: addr + 8
+  if bits > 0 !< [poke col + yb [peek col + yb] bor bits bits: 0 !<]
+  col: col + 8
   count: count - head !n
   'cols [count shr 3] !<
   'tail [count band 7] !<
   while cols > 0 !< [
-      bits: bits bor 128 !<
+    mask: 128 !<
+    n: 8 !<
+    while n > 0 !< [
+      bits: bits bor mask
+      dec n
       err: err - dy2
       if err < 512 [
-        poke addr [peek addr] bor bits
+        poke col + yb [peek col + yb] bor bits
         bits: 0 !<
         err: err + dx2
         either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
+          either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
         ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
+          either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
         ]
       ]
-      bits: bits bor 64 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 32 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 16 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 8 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 4 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 2 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 1 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-    if bits > 0 !< [poke addr [peek addr] bor bits bits: 0 !<]
-    addr: addr + 8
+      mask: mask shr 1
+    ]
+    if bits > 0 !< [poke col + yb [peek col + yb] bor bits bits: 0 !<]
+    col: col + 8
     dec cols
   ]
   mask: 128 !<
@@ -840,22 +765,23 @@ def map-ram [poke 1 0x30 !<]
     dec n
     err: err - dy2
     if err < 512 [
-      poke addr [peek addr] bor bits
+      poke col + yb [peek col + yb] bor bits
       bits: 0 !<
       err: err + dx2
       either ydir = 1 !< [
-        either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
+        either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
       ] [
-        either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
+        either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
       ]
     ]
     mask: mask shr 1
   ]
-  if bits > 0 !< [poke addr [peek addr] bor bits]
+  if bits > 0 !< [poke col + yb [peek col + yb] bor bits]
 ]
 'gfx-rawdiag-xm :['addr Number 'mask Byte 'yb Byte
     'count Number 'head Byte 'err Number
     'dy2 Number 'dx2 Number 'ydir Byte
+  'col addr - yb !n
   'bits 0 !<
   'n head
   while n > 0 !< [
@@ -863,121 +789,43 @@ def map-ram [poke 1 0x30 !<]
     dec n
     err: err - dy2
     if err < 512 [
-      poke addr [peek addr] bor bits
+      poke col + yb [peek col + yb] bor bits
       bits: 0 !<
       err: err + dx2
       either ydir = 1 !< [
-        either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
+        either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
       ] [
-        either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
+        either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
       ]
     ]
     mask: mask shl 1
   ]
-  if bits > 0 !< [poke addr [peek addr] bor bits bits: 0 !<]
-  addr: addr - 8
+  if bits > 0 !< [poke col + yb [peek col + yb] bor bits bits: 0 !<]
+  col: col - 8
   count: count - head !n
   'cols [count shr 3] !<
   'tail [count band 7] !<
   while cols > 0 !< [
-      bits: bits bor 1 !<
+    mask: 1 !<
+    n: 8 !<
+    while n > 0 !< [
+      bits: bits bor mask
+      dec n
       err: err - dy2
       if err < 512 [
-        poke addr [peek addr] bor bits
+        poke col + yb [peek col + yb] bor bits
         bits: 0 !<
         err: err + dx2
         either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
+          either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
         ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
+          either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
         ]
       ]
-      bits: bits bor 2 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 4 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 8 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 16 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 32 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 64 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-      bits: bits bor 128 !<
-      err: err - dy2
-      if err < 512 [
-        poke addr [peek addr] bor bits
-        bits: 0 !<
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
-        ]
-      ]
-    if bits > 0 !< [poke addr [peek addr] bor bits bits: 0 !<]
-    addr: addr - 8
+      mask: mask shl 1
+    ]
+    if bits > 0 !< [poke col + yb [peek col + yb] bor bits bits: 0 !<]
+    col: col - 8
     dec cols
   ]
   mask: 1 !<
@@ -987,315 +835,149 @@ def map-ram [poke 1 0x30 !<]
     dec n
     err: err - dy2
     if err < 512 [
-      poke addr [peek addr] bor bits
+      poke col + yb [peek col + yb] bor bits
       bits: 0 !<
       err: err + dx2
       either ydir = 1 !< [
-        either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
+        either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
       ] [
-        either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
+        either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
       ]
     ]
     mask: mask shl 1
   ]
-  if bits > 0 !< [poke addr [peek addr] bor bits]
+  if bits > 0 !< [poke col + yb [peek col + yb] bor bits]
 ]
 'gfx-rawdiag-yp :['addr Number 'mask Byte 'yb Byte
     'count Number 'head Byte 'err Number
     'dx2 Number 'dy2 Number 'xdir Byte
+  'base addr - yb !n
+  'row yb
   'n head
   while n > 0 !< [
-    poke addr [peek addr] bor mask
+    poke base + row [peek base + row] bor mask
     dec n
     err: err - dx2
     if err < 512 [
       err: err + dy2
       either xdir = 1 !< [
         mask: mask shr 1
-        if mask = 0 !< [mask: 128 !< addr: addr + 8]
+        if mask = 0 !< [mask: 128 !< base: base + 8]
       ] [
         mask: mask shl 1
-        if mask = 0 !< [mask: 1 !< addr: addr - 8]
+        if mask = 0 !< [mask: 1 !< base: base - 8]
       ]
     ]
-    either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
+    either row < 7 !< [inc row] [row: 0 !< base: base + 320]
   ]
   count: count - head !n
   'cols [count shr 3] !<
   'tail [count band 7] !<
   while cols > 0 !< [
-      poke addr [peek addr] bor mask
+    row: 0 !<
+    n: 8 !<
+    while n > 0 !< [
+      poke base + row [peek base + row] bor mask
+      dec n
       err: err - dx2
       if err < 512 [
         err: err + dy2
         either xdir = 1 !< [
           mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
+          if mask = 0 !< [mask: 128 !< base: base + 8]
         ] [
           mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
+          if mask = 0 !< [mask: 1 !< base: base - 8]
         ]
       ]
-      addr: addr + 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr + 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr + 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr + 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr + 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr + 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr + 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr + 313
+      inc row
+    ]
+    base: base + 320
     dec cols
   ]
-  yb: 0 !<
+  row: 0 !<
   n: tail
   while n > 0 !< [
-    poke addr [peek addr] bor mask
+    poke base + row [peek base + row] bor mask
     dec n
     err: err - dx2
     if err < 512 [
       err: err + dy2
       either xdir = 1 !< [
         mask: mask shr 1
-        if mask = 0 !< [mask: 128 !< addr: addr + 8]
+        if mask = 0 !< [mask: 128 !< base: base + 8]
       ] [
         mask: mask shl 1
-        if mask = 0 !< [mask: 1 !< addr: addr - 8]
+        if mask = 0 !< [mask: 1 !< base: base - 8]
       ]
     ]
-    either yb < 7 !< [inc yb inc addr] [yb: 0 !< addr: addr + 313]
+    either row < 7 !< [inc row] [row: 0 !< base: base + 320]
   ]
 ]
 'gfx-rawdiag-ym :['addr Number 'mask Byte 'yb Byte
     'count Number 'head Byte 'err Number
     'dx2 Number 'dy2 Number 'xdir Byte
+  'base addr - yb !n
+  'row yb
   'n head
   while n > 0 !< [
-    poke addr [peek addr] bor mask
+    poke base + row [peek base + row] bor mask
     dec n
     err: err - dx2
     if err < 512 [
       err: err + dy2
       either xdir = 1 !< [
         mask: mask shr 1
-        if mask = 0 !< [mask: 128 !< addr: addr + 8]
+        if mask = 0 !< [mask: 128 !< base: base + 8]
       ] [
         mask: mask shl 1
-        if mask = 0 !< [mask: 1 !< addr: addr - 8]
+        if mask = 0 !< [mask: 1 !< base: base - 8]
       ]
     ]
-    either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
+    either row > 0 !< [dec row] [row: 7 !< base: base - 320]
   ]
   count: count - head !n
   'cols [count shr 3] !<
   'tail [count band 7] !<
   while cols > 0 !< [
-      poke addr [peek addr] bor mask
+    row: 7 !<
+    n: 8 !<
+    while n > 0 !< [
+      poke base + row [peek base + row] bor mask
+      dec n
       err: err - dx2
       if err < 512 [
         err: err + dy2
         either xdir = 1 !< [
           mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
+          if mask = 0 !< [mask: 128 !< base: base + 8]
         ] [
           mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
+          if mask = 0 !< [mask: 1 !< base: base - 8]
         ]
       ]
-      addr: addr - 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr - 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr - 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr - 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr - 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr - 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr - 1
-      poke addr [peek addr] bor mask
-      err: err - dx2
-      if err < 512 [
-        err: err + dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
-        ]
-      ]
-      addr: addr - 313
+      dec row
+    ]
+    base: base - 320
     dec cols
   ]
-  yb: 7 !<
+  row: 7 !<
   n: tail
   while n > 0 !< [
-    poke addr [peek addr] bor mask
+    poke base + row [peek base + row] bor mask
     dec n
     err: err - dx2
     if err < 512 [
       err: err + dy2
       either xdir = 1 !< [
         mask: mask shr 1
-        if mask = 0 !< [mask: 128 !< addr: addr + 8]
+        if mask = 0 !< [mask: 128 !< base: base + 8]
       ] [
         mask: mask shl 1
-        if mask = 0 !< [mask: 1 !< addr: addr - 8]
+        if mask = 0 !< [mask: 1 !< base: base - 8]
       ]
     ]
-    either yb > 0 !< [dec yb dec addr] [yb: 7 !< addr: addr - 313]
+    either row > 0 !< [dec row] [row: 7 !< base: base - 320]
   ]
 ]
 'gfx-rawdiag :[noinline 'x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
