@@ -202,6 +202,11 @@ blit(spr, 60, 36, 8, 6, "OR");
 blit(spr, 60, 36, 8, 6, "clear");
 blit(spr, 20, 36, 8, 6, "xor");
 blit(spr, 20, 36, 8, 6, "AND");
+const bgodd = grab(31, 15, 24, 12);
+cur = BLUE;
+fillRect(30, 14, 26, 14);
+blit(bgodd, 31, 15, 24, 12, "set");
+blit(spr, 21, 37, 8, 6, "OR");
 
 let screenBad = 0, colorBad = 0;
 for (let cy = 0; cy < 25; cy++) {
@@ -232,6 +237,8 @@ console.log(`bench cycles: 100 lines ${longAt(51200)}, ` +
   `1000 plot Byte ${longAt(51216)}, 100 clear-graphics ${longAt(51220)}`);
 console.log(`bench cycles: 100 blit set 16x16 ${longAt(51232)}, ` +
   `100 blit OR 16x16 ${longAt(51236)}, 100 grab 16x16 ${longAt(51240)}`);
+console.log(`bench cycles: 100 blit set 24x12 odd ${longAt(51244)}, ` +
+  `100 blit OR 24x12 odd ${longAt(51248)}, 100 grab 24x12 odd ${longAt(51252)}`);
 console.log(`point 0 0 stored: ${mem[51212]} (want 1)`);
 // clear-graphics is CLS + colour fill: cursor vars
 // CURX/CURY/CURSOR homed (0,0,$0400), print after it
