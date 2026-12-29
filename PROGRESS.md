@@ -43,3 +43,7 @@ Base a561f74, branch gabriele-nadia-gfx. Piano: cazzillo-gabriele-elena-gfx/GFX-
   (dx 16..319). Build ~17.7k cicli => crossover ~98px, soglia 96.
   Hit dx319 33404 (104/px con celle) vs Oscar SMC 26675 senza celle,
   plain-C 47372. Emitter a template-copy abbasserebbe soglia.
+- 82% SMC template-copy: build 17.7k->4.9k cicli, oracolo fnv
+  invariato. miss dx16/32/64/128/319 = 9685/11166/14185/20232/38134
+  vs pure 6810/11035/19587/36603/86000: crossover ~33px, soglia 32.
+  Hit 4786/6279/9302/15310/33180. Inline emitter respinto (+11KB).
