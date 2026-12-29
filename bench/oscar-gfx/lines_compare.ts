@@ -64,6 +64,18 @@ const smcSym = await Deno.readTextFile(`${here}lines-smc.sym`);
 const smcEnd = parseInt(smcSym.match(/^END_PRG\s+([0-9a-f]+)/mi)![1], 16);
 const smcSize = (await Deno.stat(`${tmp}/cazz-smc.prg`)).size;
 const smcMem = await viceDump(`${tmp}/cazz-smc.prg`, smcEnd);
+// Cazzillo rawline pure + rawline-smc (pixels only)
+async function cazzVariant(file: string, extra: string[]) {
+  await run(["deno", "run", "--allow-all", "cazz.ts",
+    "c64", "compile", `bench/oscar-gfx/${file}.cazz`, ...extra]);
+  await Deno.copyFile(`${here}${file}.prg`, `${tmp}/${file}.prg`);
+  const sym = await Deno.readTextFile(`${here}${file}.sym`);
+  const end = parseInt(sym.match(/^END_PRG\s+([0-9a-f]+)/mi)![1], 16);
+  return { size: (await Deno.stat(`${tmp}/${file}.prg`)).size,
+    mem: await viceDump(`${tmp}/${file}.prg`, end) };
+}
+const raw = await cazzVariant("lines-raw", []);
+const rawSmc = await cazzVariant("lines-raw-smc", ["--allow-selfmod"]);
 // Oscar variants
 async function oscarVariant(name: string, extra: string[]) {
   const c = await run([oscar, "-O3", "-n", ...extra, "lines.c"], here);
@@ -92,6 +104,8 @@ const rows = [
   ["Cazzillo pen+line-smc --allow-selfmod", smcSize, smcMem],
   ["Oscar bm_line + cell colouring", oscCol.size, oscCol.mem],
   ["Oscar bm_line bitmap only", oscBmp.size, oscBmp.mem],
+  ["Cazzillo rawline pure (pixels only)", raw.size, raw.mem],
+  ["Cazzillo rawline-smc --allow-selfmod (pixels only)", rawSmc.size, rawSmc.mem],
 ] as const;
 let md = `# 1040 lines centre to every border pixel — measured ${
   new Date().toISOString().slice(0,10)}\n\n` +
@@ -144,6 +158,12 @@ md += `\n## Reading\n\n` +
   `dasm reads #>label-1 as (#>label)-1, so the return ` +
   `address landed 256 bytes low and the first ` +
   `generated line never returned (tests/smc_probe).\n\n` +
+  `Rawline (pixels only, no clip/cell, endpoints ` +
+  `assumed on screen like rawplot) is the honest ` +
+  `walk comparison against Oscar bitmap-only; ` +
+  `rawline-smc is the same generated loop with the ` +
+  `dirty flag never armed. Cells diff for raw rows ` +
+  `is the clear colour everywhere (no cell pokes).\n\n` +
   `Levers to recover diagonals, by frequency ` +
   `(1040 lines, ~136k pixels): (1) extend SMC y-major and ` +
   `shrink its carried pure fallback - most ` +

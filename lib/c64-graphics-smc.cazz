@@ -112,7 +112,7 @@ include "lib/c64-graphics.cazz"
 ; x-major, on screen, dx at least gfx-smc-threshold
 ; (measured crossover, see bench/oscar-gfx). Every
 ; other shape takes the pure path unchanged.
-'gfx-diag-smc :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+'gfx-diag-smc2 :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber 'raw Byte
   'sdx x2 - x1
   'xdir 1 !<
   if sdx < 0 [sdx: 0 - sdx xdir: 0 !<]
@@ -123,20 +123,28 @@ include "lib/c64-graphics.cazz"
   'dy sdy !n
   'onscreen x1 >= 0 and x1 < 320 and x2 >= 0 and x2 < 320
     and y1 >= 0 and y1 < 200 and y2 >= 0 and y2 < 200
-  if [onscreen] ! or dx < dy or dx < gfx-smc-threshold [
-    gfx-diag-fast x1 y1 x2 y2
-  ]
+  'handled false
   if onscreen and dx >= dy and dx >= gfx-smc-threshold [
+    handled: true
     'ux x1 !n
     'uy y1 !n
     'row uy band 248
     'addr GFX_BITMAP + [row shl 5] + [row shl 3]
       + [ux band 0xfff8] + [uy band 7]
     'yb [uy band 7] !<
-    'dirkey xdir !n + ydir !n * 2 + yb !n * 4
+    'dirkey xdir !n + ydir !n * 2 + yb !n * 4 + raw !n * 32
     if [dx = gfx-smc-key-dx] ! or [dy = gfx-smc-key-dy] !
         or [dirkey = gfx-smc-key-dir] ! [
       gfx-smc-build dx dy xdir ydir yb
+      if raw = 1 !< [
+        ; Raw: dirty flag never armed, so the
+        ; generated loop never pokes a cell. Patch
+        ; the LDA #1 that arms it on cell entry
+        ; (offsets depend on the direction blocks).
+        'buf gfx-smc-buffer !addr
+        either ydir = 1 !< [poke buf + 95 0 !<] [poke buf + 93 0 !<]
+        either xdir = 1 !< [poke buf + 141 0 !<] [poke buf + 143 0 !<]
+      ]
       gfx-smc-key-dx: dx
       gfx-smc-key-dy: dy
       gfx-smc-key-dir: dirkey
@@ -150,18 +158,33 @@ include "lib/c64-graphics.cazz"
     'err [dx - dy] * 2 + 1024
     poke 7 err !<
     poke 8 [err shr 8] !<
-    poke 9 1 !<
+    either raw = 1 !< [poke 9 0 !<] [poke 9 1 !<]
     poke 10 [dx shr 8] !<
     poke 12 gfx-smc-buffer !addr !<
     poke 13 [gfx-smc-buffer !addr shr 8] !<
     gfx_smc_call
   ]
+  handled
 ]
 
 'line-smc :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
   if y1 = y2 [gfx-hline x1 x2 y1]
   if [y1 = y2] ! [
     if x1 = x2 [gfx-vline x1 y1 y2]
-    if [x1 = x2] ! [gfx-diag-smc x1 y1 x2 y2]
+    if [x1 = x2] ! [if [gfx-diag-smc2 x1 y1 x2 y2 0 !<] ! [gfx-diag-fast x1 y1 x2 y2]]
   ]
+]
+; Raw generated line: pixels only, no cell colour,
+; endpoints assumed on screen like rawline. Same
+; generated loop with the dirty flag never armed;
+; shapes outside the SMC domain take gfx-rawdiag.
+'rawline-smc :['x1 Number 'y1 Number 'x2 Number 'y2 Number
+  if y1 = y2 [gfx-rawhline x1 !sn x2 !sn y1 !sn]
+  if [y1 = y2] ! [
+    if x1 = x2 [gfx-rawvline x1 !sn y1 !sn y2 !sn]
+    if [x1 = x2] ! [if [gfx-diag-smc2 x1 !sn y1 !sn x2 !sn y2 !sn 1 !<] ! [gfx-rawdiag x1 !sn y1 !sn x2 !sn y2 !sn]]
+  ]
+]
+'rawline-smc :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  rawline-smc x1 !n y1 !n x2 !n y2 !n
 ]

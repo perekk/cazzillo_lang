@@ -54,13 +54,14 @@
 ; clash, declared, not hidden). Changing pen or paper
 ; alone repaints nothing; it applies to what is drawn
 ; next and to clear-graphics. unplot clears the pixel
-; and leaves the cell colour alone. rawplot is the one
-; exception: no clipping, no cell colour, pixel only.
-; It assumes 0<=x<320 and 0<=y<200; outside that range
+; and leaves the cell colour alone. rawplot and
+; rawline are the exceptions: no clipping, no cell
+; colour, pixels only. They assume both endpoints
+; on screen (0<=x<320, 0<=y<200); outside that range
 ; behaviour is undefined and may write outside the
-; bitmap, exactly like Oscar64 bm_set. plot is the
-; checked form: clipping plus cell colour over the
-; shared raw core.
+; bitmap, exactly like Oscar64 bm_set/bm_line. plot
+; and line are the checked forms: clipping plus cell
+; colour over the shared raw cores.
 include "lib/c64.cazz"
 
 ; Colours 0-15, the VIC-II palette.
@@ -613,6 +614,140 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
+
+; Raw line cores: pixels only, no clip, no cell
+; colour, both endpoints assumed on screen. Same
+; Bresenham walk/tie-breaking as gfx-diag-fast with
+; the cell address, dirty flag and cell poke removed
+; from the loop entirely: the octant/direction tests
+; that remain are the major-axis dispatch and the
+; xdir/ydir step signs, decided once per line.
+'gfx-rawdiag-xmajor :['addr Number 'mask Byte 'yb Byte
+    'count Number 'err Number 't Number 'dy2 Number 'dx2 Number
+    'xdir Byte 'ydir Byte
+  while count > 0 [
+    poke addr [peek addr] bor mask
+    dec count
+    if count > 0 [
+      err: err - dy2
+      if err <= t [
+        err: err + dx2
+        either ydir = 1 !< [
+          either yb < 7 !< [inc yb inc addr] [
+            yb: 0 !< addr: addr + 313
+          ]
+        ] [
+          either yb > 0 !< [dec yb dec addr] [
+            yb: 7 !< addr: addr - 313
+          ]
+        ]
+      ]
+      either xdir = 1 !< [
+        mask: mask shr 1
+        if mask = 0 !< [mask: 128 !< addr: addr + 8]
+      ] [
+        mask: mask shl 1
+        if mask = 0 !< [mask: 1 !< addr: addr - 8]
+      ]
+    ]
+  ]
+]
+'gfx-rawdiag-ymajor :['addr Number 'mask Byte 'yb Byte
+    'count Number 'err Number 't Number 'dx2 Number 'dy2 Number
+    'xdir Byte 'ydir Byte
+  while count > 0 [
+    poke addr [peek addr] bor mask
+    dec count
+    if count > 0 [
+      err: err + dx2
+      if err >= t [
+        err: err - dy2
+        either xdir = 1 !< [
+          mask: mask shr 1
+          if mask = 0 !< [mask: 128 !< addr: addr + 8]
+        ] [
+          mask: mask shl 1
+          if mask = 0 !< [mask: 1 !< addr: addr - 8]
+        ]
+      ]
+      either ydir = 1 !< [
+        either yb < 7 !< [inc yb inc addr] [
+          yb: 0 !< addr: addr + 313
+        ]
+      ] [
+        either yb > 0 !< [dec yb dec addr] [
+          yb: 7 !< addr: addr - 313
+        ]
+      ]
+    ]
+  ]
+]
+'gfx-rawdiag :[noinline 'x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  'xdir 1 !<
+  'dx [x2 - x1] !n
+  if x2 < x1 [dx: [x1 - x2] !n xdir: 0 !<]
+  'ydir 1 !<
+  'dy [y2 - y1] !n
+  if y2 < y1 [dy: [y1 - y2] !n ydir: 0 !<]
+  'row y1 !n band 248
+  'addr GFX_BITMAP + [row shl 5] + [row shl 3]
+    + [x1 !n band 0xfff8] + [y1 !n band 7]
+  'mask [128 shr [x1 !n band 7]] !<
+  'yb [y1 !n band 7] !<
+  'err [dx - dy] * 2 + 1024
+  if dx >= dy [
+    gfx-rawdiag-xmajor addr mask yb dx + 1 err
+      dx + 1024 - dy * 2 dy * 2 dx * 2 xdir ydir
+  ]
+  if dx < dy [
+    gfx-rawdiag-ymajor addr mask yb dy + 1 err
+      1024 - dy + dx * 2 dx * 2 dy * 2 xdir ydir
+  ]
+]
+; Raw horizontal/vertical: span bytes / mask walk,
+; no cell span. Endpoints on screen, order free.
+'gfx-rawhline :[noinline 'x1 SNumber 'x2 SNumber 'y SNumber
+  'lo [x1 + x2 - [gfx-abs x2 - x1]] !n shr 1
+  'hi [x1 + x2 + [gfx-abs x2 - x1]] !n shr 1
+  'row y !n band 248
+  gfx-span-bytes
+    GFX_BITMAP + [row shl 5] + [row shl 3]
+      + [lo band 0xfff8] + [y !n band 7]
+    [255 shr [lo band 7]] !<
+    [[255 shl [7 - [hi band 7]]] band 255] !<
+    [hi shr 3] - [lo shr 3]
+]
+'gfx-rawvline :[noinline 'x SNumber 'y1 SNumber 'y2 SNumber
+  'rvlo [y1 + y2 - [gfx-abs y2 - y1]] !n shr 1
+  'rvhi [y1 + y2 + [gfx-abs y2 - y1]] !n shr 1
+  'rvrow0 rvlo band 248
+  'rvaddr GFX_BITMAP + [rvrow0 shl 5] + [rvrow0 shl 3]
+    + [x !n band 0xfff8] + [rvlo band 7]
+  'rvmask [128 shr [x !n band 7]] !<
+  'rvrow rvlo band 7
+  'rvcount rvhi - rvlo + 1
+  while rvcount > 0 [
+    poke rvaddr [peek rvaddr] bor rvmask
+    dec rvcount
+    if rvcount > 0 [
+      inc rvrow
+      either rvrow = 8 [
+        rvrow: 0
+        rvaddr: rvaddr + 313
+      ] [
+        inc rvaddr
+      ]
+    ]
+  ]
+]
+'gfx-rawline-xy :['x1 Number 'y1 Number 'x2 Number 'y2 Number
+  if y1 = y2 [gfx-rawhline x1 !sn x2 !sn y1 !sn]
+  if [y1 = y2] ! [
+    if x1 = x2 [gfx-rawvline x1 !sn y1 !sn y2 !sn]
+    if [x1 = x2] ! [gfx-rawdiag x1 !sn y1 !sn x2 !sn y2 !sn]
+  ]
+]
+
 ; Oblique line, Bresenham, endpoints inclusive. The
 ; walk stays signed so a line crossing the screen
 ; edge keeps its pattern; plot clips each point.
@@ -1026,6 +1161,10 @@ def map-ram [poke 1 0x30 !<]
   gfx-line-xy x1 y1 x2 y2]
 'line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
   gfx-line x1 y1 x2 y2]
+'rawline :['x1 Number 'y1 Number 'x2 Number 'y2 Number
+  gfx-rawline-xy x1 y1 x2 y2]
+'rawline :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  gfx-rawline-xy x1 !n y1 !n x2 !n y2 !n]
 'rect :['x Number 'y Number 'w Number 'h Number
   gfx-rect x !sn y !sn w !sn h !sn]
 'rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
