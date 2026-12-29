@@ -1,0 +1,17 @@
+include "lib/c64.cazz"
+; SID voice 1 pulse, envelope, volume, gate off v0
+sid-volume 12 !<
+sid-tone 1 4660 SID_PULSE
+sid-envelope 1 0x25 !< 0xa7 !<
+sid-noise 2 20000
+sid-off 1 !<
+; joystick idle in VICE: no direction pressed
+poke 0xc800 joy2
+poke 0xc801 [joy-fire? joy2] !<
+; raster waits land on the asked lines
+wait-frame
+poke 0xc802 peek 0xd012
+wait-raster 100 !<
+poke 0xc803 peek 0xd012
+wait-raster 200 !<
+poke 0xc804 peek 0xd012

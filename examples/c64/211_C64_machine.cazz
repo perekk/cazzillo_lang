@@ -1,0 +1,22 @@
+; Raster wait, joystick port 2, SID: one game
+; step per frame, fire beeps, directions move.
+include "lib/c64-graphics.cazz"
+graphics hires
+copy-charset default-charset
+color-box WHITE BLACK 0 0 320 200
+gtext 8 2 "JOY2 + FIRE"
+sid-volume 15 !<
+'x 160 'y 100
+loop 'i' 250 [
+  wait-frame
+  'joy joy2
+  if joy-left? joy [x: x - 2]
+  if joy-right? joy [x: x + 2]
+  if joy-up? joy [y: y - 2]
+  if joy-down? joy [y: y + 2]
+  either joy-fire? joy [
+    sid-tone 0 8000 SID_PULSE] [
+    sid-off 0 !<]
+  clear-graphics
+  fill-circle x y 10]
+graphics text

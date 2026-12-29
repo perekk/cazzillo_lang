@@ -292,3 +292,63 @@ def scroll_up [asm "JSR SCROLL_UP"]
     ]
     nl
 ]
+; --- machine: raster, joystick, SID --------------------
+; wait-raster line: spin until VIC raster low byte
+; ($D012) equals line (Byte, so lines 256+ alias
+; their low byte; PAL frame is 312 lines). Returns
+; at once if already there: the multiplexing form,
+; call it for a line still ahead this frame.
+; wait-frame: next frame start (raster 0), leaving
+; line 0 first so a game loop gets one step/frame.
+'wait-raster :['line Byte
+  while [peek 0xd012] < line or [peek 0xd012] > line []]
+'wait-frame :[
+  while [peek 0xd012] = 0 !< []
+  while [peek 0xd012] > 0 !< []]
+
+; Joystick port 2 ($DC00, active low): joy2 reads
+; once and returns pressed mask, bit set = pressed.
+; Test the mask with joy-up? etc or band JOY_FIRE,
+; so one frame sees one consistent reading.
+def JOY_UP 1
+def JOY_DOWN 2
+def JOY_LEFT 4
+def JOY_RIGHT 8
+def JOY_FIRE 16
+'joy2 :[ [[peek 0xdc00] bxor 255] band 31]
+'joy-up? :['joy Byte [joy band JOY_UP] > 0 !<]
+'joy-down? :['joy Byte [joy band JOY_DOWN] > 0 !<]
+'joy-left? :['joy Byte [joy band JOY_LEFT] > 0 !<]
+'joy-right? :['joy Byte [joy band JOY_RIGHT] > 0 !<]
+'joy-fire? :['joy Byte [joy band JOY_FIRE] > 0 !<]
+
+; SID minimum: volume, one gated tone/noise per
+; voice 0..2, gate off. freq is the SID frequency
+; register value (Hz * 16777216 / 985248 PAL).
+; sid-tone sets pulse width half and a plain
+; envelope; sid-envelope overrides AD/SR bytes.
+def SID_TRIANGLE 16
+def SID_SAW 32
+def SID_PULSE 64
+def SID_NOISE 128
+'sid-volume :['v Byte poke 0xd418 [v band 15] !<]
+'sid-envelope :['voice Byte 'ad Byte 'sr Byte
+  if voice < 3 !< [
+    poke 0xd405 + voice * 7 ad
+    poke 0xd406 + voice * 7 sr]]
+'sid-tone :['voice Byte 'freq Number 'wave Byte
+  if voice < 3 !< [
+    'base 0xd400 + voice * 7
+    poke base freq !<
+    poke base + 1 [freq shr 8] !<
+    poke base + 2 0 !<
+    poke base + 3 8 !<
+    sid-envelope voice 0x09 !< 0xf0 !<
+    poke base + 4 [wave bor 1] !<]]
+'sid-noise :['voice Byte 'freq Number
+  sid-tone voice freq SID_NOISE]
+'sid-off :['voice Byte
+  if voice < 3 !< [
+    ; SID control is write-only: gate off is a
+    ; plain zero, never a read-modify-write.
+    poke 0xd404 + voice * 7 0 !<]]
