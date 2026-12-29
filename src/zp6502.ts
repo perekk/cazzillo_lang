@@ -12,7 +12,7 @@ import {
     S, areTypesEqual, exit, findSuitableSignature, foreachBinderDef, getLongFromLiteral,
     getNumberFromLiteral, getReturnTypeOfAWord, getWordDefinition, humanReadableType,
     is6502Target, isArrayLikeType, isDefinitionAlias, isMacroSignature, isParameter, isRomArrayType, logError,
-    printDescriptorFor, printModeOf, romArrayBytes, romArrayTableFor, sizeOfContextWithMetadata,
+    printDescriptorFor, printModeOf, romArrayBytes, romArrayTableFor, runtimePureDefinitionOf, sizeOfContextWithMetadata,
     sizeOfValueType,
 } from "./ast.ts";
 import type {
@@ -1800,6 +1800,35 @@ export function pruneZpProvablyDeadBranches(ast: Token): number {
                 }
             }
             walk(parent.childs[i], new Map(env));
+            // Any assignment nested inside the statement
+            // (a loop body setting `done`, a branch setting
+            // `ok`) invalidates the tracked proof: the
+            // sequence env only knows straight-line
+            // assignments it saw itself. A call may mutate
+            // captured locals, so it clears every proof.
+            {
+                let hasCall = false;
+                const assigned = new Set<Token>();
+                const scan = (t: Token) => {
+                    if (t.simBody || t.type === "word_block") return;
+                    if ((t.type === "set_word" || t.type === "lit_word")
+                        && t.childs[0]?.type !== "ref_block") {
+                        const def = zpValueDef(t);
+                        if (def !== undefined) assigned.add(def.token);
+                    }
+                    if ((t.type === "inc" || t.type === "dec")
+                        && t.childs.length === 1) {
+                        const def = zpValueDef(t.childs[0]);
+                        if (def !== undefined) assigned.add(def.token);
+                    }
+                    if (t.type === "word" && zpValueDef(t) === undefined
+                        && t.childs.length > 0) hasCall = true;
+                    t.childs.forEach(scan);
+                };
+                scan(parent.childs[i]);
+                if (hasCall) env.clear();
+                else for (const defToken of assigned) env.delete(defToken);
+            }
             // Track a Bool local's proven value for later
             // statements in this sequence.
             if ((child.type === "set_word" || child.type === "lit_word")
@@ -22499,6 +22528,7 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
     const functionContexts = new Map<Context, { name: string, def: VarDefinitionFunction }>();
     const macroContexts = new Set<Context>();
     const nakedContexts = new Set<Context>();
+    const pureContexts = new Set<Context>();
 
     const collectContexts = (token: Token) => {
         if (token.context !== undefined && !contextSeen.has(token.context)) {
@@ -22520,6 +22550,7 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
                     functionContexts.set(body.context, { name, def });
                     if (isMacroSignature(signature)) macroContexts.add(body.context);
                     if (def.naked) nakedContexts.add(body.context);
+                    if (runtimePureDefinitionOf(signature.token)) pureContexts.add(body.context);
                 }
             }
         }
@@ -22757,9 +22788,10 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
         for (const [name, def] of entries) {
             if (isDefinitionAlias(context, name)) continue;
             if (def.type === "function") {
-                // A naked function has no address slot: its
-                // name is the label.
-                if (!def.naked) {
+                // A naked or pure runtime function has no
+                // address slot: its name is the label.
+                if (!def.naked
+                    && !def.signatures.some(sig => runtimePureDefinitionOf(sig.token))) {
                     functionSlotBytes += sizeOfValueType(context, "addr", target, true, 1)
                         * def.signatures.length;
                 }
@@ -22770,7 +22802,9 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
             const root = rootOf(context);
             // Naked parameters are signature only: no slot is
             // ever allocated for them, live body or not.
-            if (nakedContexts.has(root)) continue;
+            // Pure runtime locals overlay one shared area
+            // (or claim nothing when dead): not inventoried.
+            if (nakedContexts.has(root) || pureContexts.has(root)) continue;
             if (macroContexts.has(root)) {
                 macroVarCount++;
                 macroVarBytes += size;
