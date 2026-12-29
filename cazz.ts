@@ -31,7 +31,8 @@ import {
 } from "./src/parser.ts";
 import { sim } from "./src/sim.ts";
 import {
-    checkVcsSubset, compileLiteral, emitters6502, optimizeAsm, scanCalledLabels,
+    checkVcsSubset, compileLiteral, emitters6502, optimizeAsm, pruneProgInit6502,
+    scanCalledLabels,
 } from "./src/backend6502.ts";
 import { compileLiteralX86, emittersX86, gasComments } from "./src/x86.ts";
 import { compileLiteralM68k, emittersM68k, parseAmigaHunk, wrapAmigaAdf, wrapAmigaDosAdf } from "./src/m68k.ts";
@@ -389,6 +390,10 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
             // today compile(prog) runs once per pipeline (CLI
             // and compileCazzillo), macro expansions never
             // generate asm.
+            // Init on demand: drop prelude inits nothing
+            // in the generated program references, before
+            // scanning roots, so their JSRs root no body.
+            ret = pruneProgInit6502(ret, ast, target);
             const savedRoots = S.nakedCodegenRoots;
             S.nakedCodegenRoots = scanCalledLabels(ret);
             try {

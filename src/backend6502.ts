@@ -5334,6 +5334,97 @@ export function scanCalledLabels(asm: Assembly): Set<string> {
     return called;
 }
 
+// Init on demand (C64/VIC-20): the prog prelude always
+// emitted heap-pointer init, JSR INITSTACK (classic data
+// stack SP16), JSR CTX_INITSTACK (context stack CTX_SP16)
+// and JSR CLS. Those JSRs also rooted the naked bodies, so
+// a program touching none of them still paid every init.
+// Here, once the whole program is generated, each init
+// survives only if the rest of the generated code -- or a
+// naked body reachable from it, transitively, exactly the
+// nakedBodiesAsm liveness rule -- references what it
+// initialises: HEAPTOP, SP16, CTX_SP16, or the text
+// cursor state CLS sets up (CLS/EMIT/CURSOR/CURX/CURY).
+// The first occurrence of each init line is the prelude's;
+// a later identical line is user code and counts as a use.
+export function pruneProgInit6502(asm: Assembly, prog: Token, target: Target): Assembly {
+    if (!is6502Target(target) || target === "vcs") return asm;
+    const initAt = new Map<string, number[]>();
+    const claim = (key: string, index: number, span = 1) => {
+        if (!initAt.has(key)) {
+            initAt.set(key, Array.from({ length: span }, (_, i) => index + i));
+        }
+    };
+    asm.forEach((line, index) => {
+        const code = line.trim();
+        if (code === "; INIT HEAP") claim("heap", index, 5);
+        else if (code === "JSR INITSTACK") claim("sp16", index);
+        else if (code === "JSR CTX_INITSTACK") claim("ctx", index);
+        else if (code === "JSR CLS") claim("cls", index);
+    });
+    if (initAt.size === 0) return asm;
+    const initLines = new Set([...initAt.values()].flat());
+    const rest = asm.filter((_, index) => !initLines.has(index));
+
+    // Naked bodies reachable from the rest of the program.
+    const definitions = new Map<string, string[]>();
+    const ownerByLabel = new Map<string, string>();
+    for (const child of prog.childs) {
+        if (nakedDefinitionOf(child) === undefined) continue;
+        const codeToken = nakedAsmToken(child).childs[0];
+        const lines = codeToken.type === "array_block"
+            ? codeToken.childs.map(t => t.txt) : [codeToken.txt];
+        definitions.set(child.txt, lines);
+        ownerByLabel.set(child.txt, child.txt);
+        for (const line of lines) {
+            const label = line.trim().match(/^([A-Za-z_][A-Za-z0-9_]*):/);
+            if (label !== null && !ownerByLabel.has(label[1])) {
+                ownerByLabel.set(label[1], child.txt);
+            }
+        }
+    }
+    const aliases: Record<string, string> = target === "vic20"
+        ? { CLS: "CLS_VIC20", EMIT: "EMIT_VIC20", SCROLL_UP: "SCROLL_UP_VIC20" }
+        : {};
+    const liveBodies: string[] = [];
+    const seen = new Set<string>();
+    const worklist = [...scanCalledLabels(rest)]
+        .map(name => ownerByLabel.get(aliases[name] ?? name))
+        .filter((name): name is string => name !== undefined);
+    while (worklist.length > 0) {
+        const name = worklist.pop()!;
+        if (seen.has(name)) continue;
+        seen.add(name);
+        liveBodies.push(...definitions.get(name)!);
+        for (const called of scanCalledLabels(definitions.get(name)!)) {
+            const owner = ownerByLabel.get(aliases[called] ?? called);
+            if (owner !== undefined && !seen.has(owner)) worklist.push(owner);
+        }
+    }
+
+    // Zero-page EQU definitions name every cell; they are
+    // declarations, not uses.
+    const codeOf = (lines: Assembly) => lines
+        .map(line => line.split(";")[0])
+        .filter(line => !/^\s*[A-Za-z_][A-Za-z0-9_]*\s*=/.test(line))
+        .join("\n");
+    const restCode = codeOf(rest);
+    const bodyCode = codeOf(liveBodies);
+    const references = (pattern: RegExp) =>
+        pattern.test(restCode) || pattern.test(bodyCode);
+    const needed: Record<string, boolean> = {
+        heap: references(/\bHEAPTOP\b/),
+        sp16: references(/(?<![A-Za-z0-9_])SP16\b|\bINITSTACK\b/),
+        ctx: references(/\bCTX_SP16\b|\bCTX_INITSTACK\b/),
+        cls: references(/\b(?:CLS|EMIT|CURSOR|CURX|CURY)\b/),
+    };
+    const drop = new Set<number>();
+    for (const [key, indices] of initAt) {
+        if (!needed[key]) indices.forEach(index => drop.add(index));
+    }
+    return asm.filter((_, index) => !drop.has(index));
+}
+
 // Bodies of the live naked definitions, emitted once with
 // the runtime after END_PRG, in definition order. Liveness is one rule for
 // runtime and user naked definitions alike: a body is

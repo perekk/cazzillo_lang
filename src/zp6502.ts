@@ -7719,11 +7719,15 @@ export function compileRecordZpRegister(
         });
         asm.push(...advanceCursor(size));
     }
-    asm.push(
-        "PLA", `STA R${reg}+1`, "PLA", `STA R${reg}`,
-        "; this is a record, release one byte on the stack",
-        "INC CTX_SP16",
-    );
+    asm.push("PLA", `STA R${reg}+1`, "PLA", `STA R${reg}`);
+    if (context.parent !== undefined) {
+        // Release the parent-context byte pushed above;
+        // without a parent nothing was pushed.
+        asm.push(
+            "; this is a record, release one byte on the stack",
+            "INC CTX_SP16",
+        );
+    }
     return asm;
 }
 
