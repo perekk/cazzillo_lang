@@ -1,0 +1,62 @@
+; Byte-indexed peek/poke probe: result bytes at $C800,
+; oracle in tests/peekpoke_byte_probe.ts.
+include "lib/c64.cazz"
+'out 51200 'i 0 !< 'acc 0 !< 'base 0x500 'base2 0x4f0
+'cnt 0 'k 300
+
+; literal base + Byte index fill, var base + Byte index read
+i: 0 !<
+while i < 250 !< [
+  poke 0x500 + i !n i bxor 90 !<
+  i: i + 1 !<]
+'sum :['p Number 'a 0 !< 'j 0 !<
+  while j < 250 !< [
+    a: a bxor [peek p + j] !<
+    j: j + 1 !<]
+  a]
+poke out sum base
+
+; computed Byte index i+3, wrapping at 254+3=1
+i: 254 !<
+poke 0x600 + [i + 3 !<] !n 0x77 !<
+poke out + 1 peek 0x601
+; i-1 wrapping at 0-1=255
+i: 0 !<
+poke 0x600 + [i - 1 !<] !n 0x42 !<
+poke out + 2 peek 0x6ff
+
+; page-crossing literal base and var base
+i: 0 !<
+while i < 32 !< [
+  poke 0x4f0 + i !n i + 0x20 !<
+  i: i + 1 !<]
+acc: 0 !< i: 0 !<
+while i < 32 !< [
+  acc: acc bxor [peek base2 + i] !<
+  i: i + 1 !<]
+poke out + 3 acc
+
+; Number loop index, provably byte range
+loop 'j' 200 [poke 0x700 + j j !<]
+acc: 0 !<
+loop 'j' 200 [acc: acc bxor [peek 0x700 + j] !<]
+poke out + 4 acc
+
+; Number index not provably byte: general path, k=300
+poke 0x700 + k 0x99 !<
+poke out + 5 peek 0x82c
+
+; impure computed index: call increments cnt, index is 1
+'next :[cnt: cnt + 1 cnt !<]
+poke 0x500 + next !n 0x66 !<
+poke out + 6 peek 0x501
+poke out + 7 cnt !<
+
+; value side effect changes i before address evaluates:
+; general order is value first, so the store lands at
+; 0x500+9, not 0x500+3.
+'bump :[i: 9 !< 0x55 !<]
+i: 3 !<
+poke 0x500 + i !n bump
+poke out + 8 peek 0x509
+poke out + 9 peek 0x503
