@@ -479,14 +479,31 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
                     ? codeToken.childs.map((t: Token) => t.txt)
                     : [codeToken.txt]);
             }
+            // A call to a label defined inside a naked body
+            // (PRINT_STRING_REG, the register entry past the
+            // classic stack pops) roots that body, exactly as
+            // nakedBodiesAsm decides emission: without the
+            // owner map this closure never scanned EMIT for a
+            // prin-string-only program and the pure SCROLL_UP
+            // it calls stayed dead while EMIT was emitted.
+            const nakedOwner = new Map<string, string>();
+            for (const [name, lines] of nakedLines) {
+                nakedOwner.set(name, name);
+                for (const line of lines) {
+                    const label = line.trim().match(/^([A-Za-z_][A-Za-z0-9_]*):/);
+                    if (label !== null && !nakedOwner.has(label[1])) {
+                        nakedOwner.set(label[1], name);
+                    }
+                }
+            }
             const called = scanCalledLabels(ret);
             const livePure = new Set<string>();
             const liveNaked = new Set<string>();
             for (let changed = true; changed;) {
                 changed = false;
                 for (const name of [...called]) {
-                    const nakedName = vic20Aliases[name] ?? name;
-                    if (nakedLines.has(nakedName) && !liveNaked.has(nakedName)) {
+                    const nakedName = nakedOwner.get(vic20Aliases[name] ?? name);
+                    if (nakedName !== undefined && !liveNaked.has(nakedName)) {
                         liveNaked.add(nakedName);
                         changed = true;
                         for (const label of scanCalledLabels(nakedLines.get(nakedName)!)) {
