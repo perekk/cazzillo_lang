@@ -1179,8 +1179,41 @@ export function collectReservedHeader(source: string, includedName: string, loc:
     }
 }
 
+function checkRequiresHeader(source: string, includedName: string, loc: Location) {
+    for (const line of source.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed === "") continue;
+        if (!trimmed.startsWith(";")) break;
+        const match = trimmed.match(/^;\s*requires:\s*(.*)$/);
+        if (match === null) continue;
+        const list = match[1].match(/^\[([^\]]*)\]\s*$/);
+        if (list === null) {
+            logError(loc, `${includedName}: malformed requires header '${trimmed}', write ; requires: [selfmod]`);
+            exit();
+        }
+        const features = list[1].trim().split(/\s+/).filter(name => name !== "");
+        const unknown = features.filter(name => name !== "selfmod");
+        if (features.length === 0 || unknown.length > 0) {
+            logError(loc, `${includedName}: unknown feature${unknown.length === 1 ? "" : "s"} ${unknown.join(" ")} in requires header, known features are selfmod`);
+            exit();
+        }
+        if (features.includes("selfmod")) {
+            if (!S.selfmodRequiredBy.includes(includedName)) {
+                S.selfmodRequiredBy.push(includedName);
+            }
+            const current = S.compileTarget;
+            if (!S.allowSelfmod && current !== "sim" && current !== "simdebug") {
+                logError(loc, `${includedName} requires self-modifying code (generated loops in an executable RAM buffer), which is off by default so programs stay ROM-safe; compile with --allow-selfmod to allow it`);
+                exit();
+            }
+        }
+        return;
+    }
+}
+
 function checkTargetsHeader(source: string, includedName: string, loc: Location) {
     collectReservedHeader(source, includedName, loc);
+    checkRequiresHeader(source, includedName, loc);
     for (const line of source.split("\n")) {
         const trimmed = line.trim();
         if (trimmed === "") continue;
@@ -1607,6 +1640,7 @@ type CaxxOptionsSnapshot = {
     zpPoolConfigured: typeof S.zpPoolConfigured;
     zpNoInline: boolean;
     allocReportEnabled: boolean;
+    allowSelfmod: boolean;
     zpFallbackReportEnabled: boolean;
     compilerLogLevel: typeof S.compilerLogLevel;
     showMacroExpansion: typeof S.showMacroExpansion;
@@ -1636,6 +1670,7 @@ function snapshotCaxxOptions(vocabulary: Vocabulary): CaxxOptionsSnapshot {
         zpPoolConfigured: S.zpPoolConfigured,
         zpNoInline: S.zpNoInline,
         allocReportEnabled: S.allocReportEnabled,
+        allowSelfmod: S.allowSelfmod,
         zpFallbackReportEnabled: S.zpFallbackReportEnabled,
         compilerLogLevel: S.compilerLogLevel,
         showMacroExpansion: S.showMacroExpansion,
@@ -1667,6 +1702,7 @@ function restoreCaxxOptions(snapshot: CaxxOptionsSnapshot) {
     S.zpPoolConfigured = snapshot.zpPoolConfigured;
     S.zpNoInline = snapshot.zpNoInline;
     S.allocReportEnabled = snapshot.allocReportEnabled;
+    S.allowSelfmod = snapshot.allowSelfmod;
     S.zpFallbackReportEnabled = snapshot.zpFallbackReportEnabled;
     S.compilerLogLevel = snapshot.compilerLogLevel;
     S.showMacroExpansion = snapshot.showMacroExpansion;
@@ -2290,7 +2326,7 @@ function caxxProgramOptionsKey(): string {
         S.vic20Ram, S.amigaDos, S.sharpOrigin ?? null,
         S.sharpRam ?? null, S.sharpRom ?? null, S.compact,
         S.targetNumberWidth, S.zpPoolConfigured ?? null,
-        S.compilerLogLevel,
+        S.compilerLogLevel, S.allowSelfmod,
     ]);
 }
 

@@ -725,6 +725,7 @@ function usage() {
     console.log("        [--sharp-ram=BYTES] Sharp PC-1500 RAM budget in bytes (default 1792, sharp target only)");
     console.log("        --sharp-rom=REV declared Sharp PC-1500 system ROM revision (mandatory on the sharp target, e.g. A03)");
     console.log("        [--compact] optimise for space, paying speed (sharp target only for now)");
+    console.log("        [--allow-selfmod] allow libraries that declare ; requires: [selfmod] (generated code in an executable RAM buffer); off by default, programs stay ROM-safe");
     console.log("        [--alloc-report] print variable sharing analysis (read-only)");
     console.log("        [--zp-fallback-report] print zp classic-fallback sites by category/file/line (read-only)");
     console.log("        [--show-macro-expansion=NAME] show step by step the rewrites of macro NAME (repeatable, comma list allowed): call site, arguments, body execution (author locals only), returned template, hygiene renaming, final expansion; unnamed nested expansions summarized indented, named ones traced in full");
@@ -859,6 +860,8 @@ async function main() {
                 console.error(`ERROR: '--sharp-ram' wants a positive byte count`);
                 usage(); exit();
             }
+        } else if (option === "--allow-selfmod") {
+            S.allowSelfmod = true;
         } else if (option === "--alloc-report") {
             S.allocReportEnabled = true;
         } else if (option === "--zp-fallback-report") {
@@ -881,7 +884,7 @@ async function main() {
         } else if (option === "--verbose") {
             S.compilerLogLevel = "verbose";
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--sharp-rom=REV', '--compact', '--alloc-report', '--zp-fallback-report', '--show-macro-expansion=NAME', '--no-caxx', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--sharp-rom=REV', '--compact', '--allow-selfmod', '--alloc-report', '--zp-fallback-report', '--show-macro-expansion=NAME', '--no-caxx', '--quiet' and '--verbose'`);
             usage();
             exit();
         }
@@ -1014,6 +1017,9 @@ async function main() {
     const compiled = compile(S.vocabulary, astProgram, target);
     const asm = isX86Target(target) ? gasComments(compiled) : compiled;
     if (S.zpFallbackReportEnabled) console.log(zpFallbackReportText());
+    if (S.selfmodRequiredBy.length > 0 && S.compilerLogLevel !== "quiet") {
+        console.log(`selfmod: executable RAM buffer required by ${S.selfmodRequiredBy.join(", ")} (--allow-selfmod)`);
+    }
     if (S.zpAllocationComments.length > 0) asm.unshift(...S.zpAllocationComments);
     if (is6502Target(target)) {
         optimizeAsm(asm, target);

@@ -1,0 +1,140 @@
+; SMC diagonal oracle + timing probe. Draws the same
+; scene with line-smc (threshold forced to 0, so even
+; short x-major lines generate code) and with the pure
+; line, checksums bitmap+cells after each, then times
+; pure vs SMC (cache miss and hit) at several lengths.
+; Results are Longs at $C800 + 4*index, read from the
+; RAM dump by the harness. Index map:
+;  0 fnv scene SMC   1 fnv scene pure   2 fnv scene SMC again (cache)
+;  3.. pure cycles dx=16,32,64,128,319 (dy=dx*5/8)
+;  8.. SMC miss cycles same lengths (direction alternates, cache thrash)
+; 13.. SMC hit cycles same lengths
+include "lib/c64-graphics-smc.cazz"
+
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<
+]
+'cia-start :[
+  poke 0xdd0e 0 !<
+  poke 0xdd0f 0 !<
+  poke 0xdd04 255 !<
+  poke 0xdd05 255 !<
+  poke 0xdd06 255 !<
+  poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !<
+  poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !<
+  poke 0xdd0e 0x01 !<
+]
+'cia-elapsed :[
+  poke 0xdd0e 0 !<
+  poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]
+]
+'fnv :[
+  'h 2166136261 !l
+  'i 0
+  while i < 8000 [
+    h: [h bxor [peek GFX_BITMAP + i] !l] * 16777619 !l
+    inc i
+  ]
+  i: 0
+  while i < 1000 [
+    h: [h bxor [peek GFX_SCREEN + i] !l] * 16777619 !l
+    inc i
+  ]
+  h
+]
+'scene-smc :[
+  pen WHITE paper BLACK clear-graphics
+  line-smc 0 0 319 199
+  pen RED
+  line-smc 319 0 0 199
+  pen CYAN
+  line-smc 0 199 319 0
+  line-smc 319 199 0 0
+  pen YELLOW paper BLUE
+  line-smc 10 10 40 25
+  line-smc 40 25 10 10
+  line-smc 100 100 131 120
+  line-smc 100 100 132 120
+  line-smc 100 100 133 120
+  line-smc 0 0 30 10
+  pen GREEN paper BLACK
+  line-smc 200 50 60 90
+  line-smc 100 10 120 190
+  line-smc 10 190 190 10
+  line-smc 5 5 12 12
+  line-smc 300 180 301 181
+  line-smc 50 150 49 151
+]
+'scene-pure :[
+  pen WHITE paper BLACK clear-graphics
+  line 0 0 319 199
+  pen RED
+  line 319 0 0 199
+  pen CYAN
+  line 0 199 319 0
+  line 319 199 0 0
+  pen YELLOW paper BLUE
+  line 10 10 40 25
+  line 40 25 10 10
+  line 100 100 131 120
+  line 100 100 132 120
+  line 100 100 133 120
+  line 0 0 30 10
+  pen GREEN paper BLACK
+  line 200 50 60 90
+  line 100 10 120 190
+  line 10 190 190 10
+  line 5 5 12 12
+  line 300 180 301 181
+  line 50 150 49 151
+]
+
+pen WHITE
+paper BLACK
+border BLUE
+graphics hires
+gfx-smc-threshold: 0
+scene-smc
+store-long 51200 fnv
+scene-pure
+store-long 51204 fnv
+scene-smc
+store-long 51208 fnv
+
+; Timing: pure, SMC miss (dy changes every rep so the
+; cache never hits), SMC hit. 20 reps each length.
+pen WHITE paper BLACK
+clear-graphics
+'idx 3
+'dx 16
+while dx <= 319 [
+  'dy dx * 5 / 8
+  cia-start
+  loop 'i' 20 [line 0 0 dx !sn dy !sn]
+  store-long 51200 + idx * 4 cia-elapsed
+  cia-start
+  'k 0
+  while k < 20 [
+    if [k band 1] = 0 [line-smc 0 0 dx !sn dy !sn]
+    if [k band 1] = 1 [line-smc dx !sn 0 0 dy !sn]
+    inc k
+  ]
+  store-long 51200 + [idx + 5] * 4 cia-elapsed
+  cia-start
+  loop 'i' 20 [line-smc 0 0 dx !sn dy !sn]
+  store-long 51200 + [idx + 10] * 4 cia-elapsed
+  inc idx
+  dx: dx * 2
+  if dx = 256 [dx: 319]
+]
+
+graphics text
+print "DONE"

@@ -1540,6 +1540,14 @@ export type CompilerState = {
     zpReturnStack: ZpReturnFrame[];
     zpAccumulatorInlinePlans: Set<ZpInlinePlan>;
     allocReportEnabled: boolean;
+    // Self-modifying code gate: a library file may declare
+    // `; requires: [selfmod]` in its header; including it
+    // without --allow-selfmod is a compile error, so the
+    // default program stays ROM-safe. The compiler knows
+    // only the flag and the declaration, never what the
+    // generated code does.
+    allowSelfmod: boolean;
+    selfmodRequiredBy: string[];
     zpFallbackReportEnabled: boolean;
     zpFallbackEntries: Map<string, ZpFallbackEntry>;
     compilerLogLevel: CompilerLogLevel;
@@ -1855,6 +1863,8 @@ export const S: CompilerState = {
     // nothing is recorded or printed. Counts are emitted
     // occurrences, so a statement in a duplicated function
     // body counts once per emitted copy.
+    allowSelfmod: false,
+    selfmodRequiredBy: [],
     zpFallbackReportEnabled: false,
     zpFallbackEntries: new Map<string, ZpFallbackEntry>(),
     compilerLogLevel: "normal",
@@ -2179,6 +2189,8 @@ export function resetCompilerState() {
     S.zpRegisterResultBodies = new Map<Token, Token>();
     S.zpRegisterVoidBodies = new Set<Token>();
     S.allocReportEnabled = false;
+    S.allowSelfmod = false;
+    S.selfmodRequiredBy = [];
     S.zpFallbackReportEnabled = false;
     S.zpFallbackEntries = new Map();
     S.compilerLogLevel = "normal";

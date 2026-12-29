@@ -1,0 +1,289 @@
+; targets: [c64]
+; requires: [selfmod]
+; reserved: [$02-$0d]
+; Self-modifying diagonal for the C64 hi-res graphics
+; library: a Bresenham loop generated at runtime into
+; an executable RAM buffer, specialised on direction
+; and on the dx/dy immediates, in the Oscar64 style.
+; This file is separate from lib/c64-graphics.cazz on
+; purpose: including the graphics library alone costs
+; no buffer and stays ROM-safe; including this file
+; without --allow-selfmod is a compile error.
+;
+; Prototype scope, declared: x-major lines only
+; (dx >= dy), both endpoints on screen. Anything else
+; takes the pure gfx-diag-fast path, pixel- and
+; cell-identical. The generated loop uses zp $02-$0d
+; (declared reserved above; BASIC zero page, untouched
+; by the KERNAL IRQ handler and by the compiler pool)
+; and a 160-byte RAM buffer in the program image.
+; Not reentrant: an IRQ handler must not draw with
+; this word (the buffer and zp slots are shared).
+; A one-entry cache keyed on (dx, dy, xdir, ydir, yb)
+; skips the rebuild on identical repeats; the cell
+; colour is read from its slot at run time, so pen
+; changes do not invalidate the cache.
+include "lib/c64-graphics.cazz"
+
+'gfx-smc-buffer array [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
+'gfx-smc-pos 0
+'gfx-smc-key-dx 65535
+'gfx-smc-key-dy 0
+'gfx-smc-key-dir 0
+'gfx-smc-threshold 96
+
+'smc-emit :['b Byte
+  poke gfx-smc-buffer !addr + gfx-smc-pos b
+  inc gfx-smc-pos
+]
+'smc-smc-emit-imm :['v Number
+  smc-emit v !<
+  smc-emit [v shr 8] !<
+]
+; Patch the branch at `bpos` to land on `target`.
+'smc-smc-emit-patch :['bpos Number 'target Number
+  poke gfx-smc-buffer !addr + bpos + 1 [target - bpos - 2] !<
+]
+
+; Call the generated loop: push return-1, jump indirect
+; through the buffer pointer at zp $0c.
+'gfx_smc_call :[ naked asm [
+    "LDA #>gfx_smc_done-1"
+    "PHA"
+    "LDA #<gfx_smc_done-1"
+    "PHA"
+    "JMP ($000C)"
+    "gfx_smc_done:"
+    "RTS"
+]]
+
+; Build the x-major loop. zp: PTR $02, MASK $04,
+; CELL $05, ERR $07, DIRTY $09, CNTHI $0a, TMPY $0b.
+'gfx-smc-build :['dx Number 'dy Number 'xdir Byte 'ydir Byte 'yb Byte
+  gfx-smc-pos: 0
+  ; LDX #dx-lo / LDY #yb
+  smc-emit 0xa2 !< smc-emit dx !<
+  smc-emit 0xa0 !< smc-emit yb
+  'loop gfx-smc-pos
+  ; LDA MASK / ORA (PTR),Y / STA (PTR),Y
+  smc-emit 0xa5 !< smc-emit 0x04 !<
+  smc-emit 0x11 !< smc-emit 0x02 !<
+  smc-emit 0x91 !< smc-emit 0x02 !<
+  ; LDA DIRTY / BEQ nodirty
+  smc-emit 0xa5 !< smc-emit 0x09 !<
+  'b-nodirty gfx-smc-pos
+  smc-emit 0xf0 !< smc-emit 0 !<
+  ; LDA #0 / STA DIRTY / STY TMPY / LDY #0
+  smc-emit 0xa9 !< smc-emit 0 !<
+  smc-emit 0x85 !< smc-emit 0x09 !<
+  smc-emit 0x84 !< smc-emit 0x0b !<
+  smc-emit 0xa0 !< smc-emit 0 !<
+  ; LDA gfx-cell-value / STA (CELL),Y / LDY TMPY
+  smc-emit 0xad !< smc-smc-emit-imm gfx-cell-value !addr
+  smc-emit 0x91 !< smc-emit 0x05 !<
+  smc-emit 0xa4 !< smc-emit 0x0b !<
+  'nodirty gfx-smc-pos
+  smc-smc-emit-patch b-nodirty nodirty
+  ; count: TXA / BNE decx / LDA CNTHI / BEQ done /
+  ; DEC CNTHI / decx: DEX
+  smc-emit 0x8a !<
+  'b-decx gfx-smc-pos
+  smc-emit 0xd0 !< smc-emit 0 !<
+  smc-emit 0xa5 !< smc-emit 0x0a !<
+  'b-done gfx-smc-pos
+  smc-emit 0xf0 !< smc-emit 0 !<
+  smc-emit 0xc6 !< smc-emit 0x0a !<
+  'decx gfx-smc-pos
+  smc-smc-emit-patch b-decx decx
+  smc-emit 0xca !<
+  ; y test on old err: SEC / LDA #u-lo / SBC ERR /
+  ; LDA #u-hi / SBC ERR+1 / BCC noy, u = dx+1024
+  smc-emit 0x38 !<
+  smc-emit 0xa9 !< smc-emit [dx + 1024] !<
+  smc-emit 0xe5 !< smc-emit 0x07 !<
+  smc-emit 0xa9 !< smc-emit [[dx + 1024] shr 8] !<
+  smc-emit 0xe5 !< smc-emit 0x08 !<
+  'b-noy gfx-smc-pos
+  smc-emit 0x90 !< smc-emit 0 !<
+  ; y step: err += dx2-dy2
+  smc-emit 0x18 !<
+  smc-emit 0xa5 !< smc-emit 0x07 !<
+  smc-emit 0x69 !< smc-emit [dx * 2 - dy * 2] !<
+  smc-emit 0x85 !< smc-emit 0x07 !<
+  smc-emit 0xa5 !< smc-emit 0x08 !<
+  smc-emit 0x69 !< smc-emit [[dx * 2 - dy * 2] shr 8] !<
+  smc-emit 0x85 !< smc-emit 0x08 !<
+  'b-xstep1 0
+  if ydir = 1 !< [
+    ; INY / CPY #8 / BNE xstep / LDY #0 / PTR += 320 /
+    ; CELL += 40 / DIRTY = 1
+    smc-emit 0xc8 !<
+    smc-emit 0xc0 !< smc-emit 8 !<
+    b-xstep1: gfx-smc-pos
+    smc-emit 0xd0 !< smc-emit 0 !<
+    smc-emit 0xa0 !< smc-emit 0 !<
+    smc-emit 0x18 !<
+    smc-emit 0xa5 !< smc-emit 0x02 !<
+    smc-emit 0x69 !< smc-emit 0x40 !<
+    smc-emit 0x85 !< smc-emit 0x02 !<
+    smc-emit 0xa5 !< smc-emit 0x03 !<
+    smc-emit 0x69 !< smc-emit 1 !<
+    smc-emit 0x85 !< smc-emit 0x03 !<
+    smc-emit 0x18 !<
+    smc-emit 0xa5 !< smc-emit 0x05 !<
+    smc-emit 0x69 !< smc-emit 40 !<
+    smc-emit 0x85 !< smc-emit 0x05 !<
+    smc-emit 0x90 !< smc-emit 2 !<
+    smc-emit 0xe6 !< smc-emit 0x06 !<
+    smc-emit 0xa9 !< smc-emit 1 !<
+    smc-emit 0x85 !< smc-emit 0x09 !<
+  ]
+  if ydir = 0 !< [
+    ; DEY / BPL xstep / LDY #7 / PTR -= 320 /
+    ; CELL -= 40 / DIRTY = 1
+    smc-emit 0x88 !<
+    b-xstep1: gfx-smc-pos
+    smc-emit 0x10 !< smc-emit 0 !<
+    smc-emit 0xa0 !< smc-emit 7 !<
+    smc-emit 0x38 !<
+    smc-emit 0xa5 !< smc-emit 0x02 !<
+    smc-emit 0xe9 !< smc-emit 0x40 !<
+    smc-emit 0x85 !< smc-emit 0x02 !<
+    smc-emit 0xa5 !< smc-emit 0x03 !<
+    smc-emit 0xe9 !< smc-emit 1 !<
+    smc-emit 0x85 !< smc-emit 0x03 !<
+    smc-emit 0x38 !<
+    smc-emit 0xa5 !< smc-emit 0x05 !<
+    smc-emit 0xe9 !< smc-emit 40 !<
+    smc-emit 0x85 !< smc-emit 0x05 !<
+    smc-emit 0xb0 !< smc-emit 2 !<
+    smc-emit 0xc6 !< smc-emit 0x06 !<
+    smc-emit 0xa9 !< smc-emit 1 !<
+    smc-emit 0x85 !< smc-emit 0x09 !<
+  ]
+  'b-xstep2 gfx-smc-pos
+  smc-emit 0x4c !< smc-smc-emit-imm 0
+  'noy gfx-smc-pos
+  smc-smc-emit-patch b-noy noy
+  ; no y step: err -= dy2
+  smc-emit 0x38 !<
+  smc-emit 0xa5 !< smc-emit 0x07 !<
+  smc-emit 0xe9 !< smc-emit [dy * 2] !<
+  smc-emit 0x85 !< smc-emit 0x07 !<
+  smc-emit 0xa5 !< smc-emit 0x08 !<
+  smc-emit 0xe9 !< smc-emit [[dy * 2] shr 8] !<
+  smc-emit 0x85 !< smc-emit 0x08 !<
+  'xstep gfx-smc-pos
+  smc-smc-emit-patch b-xstep1 xstep
+  poke gfx-smc-buffer !addr + b-xstep2 + 1
+    [gfx-smc-buffer !addr + xstep] !<
+  poke gfx-smc-buffer !addr + b-xstep2 + 2
+    [[gfx-smc-buffer !addr + xstep] shr 8] !<
+  'b-next 0
+  if xdir = 1 !< [
+    ; LSR MASK / BNE next / LDA #$80 / STA MASK /
+    ; PTR += 8 / CELL += 1 / DIRTY = 1
+    smc-emit 0x46 !< smc-emit 0x04 !<
+    b-next: gfx-smc-pos
+    smc-emit 0xd0 !< smc-emit 0 !<
+    smc-emit 0xa9 !< smc-emit 0x80 !<
+    smc-emit 0x85 !< smc-emit 0x04 !<
+    smc-emit 0x18 !<
+    smc-emit 0xa5 !< smc-emit 0x02 !<
+    smc-emit 0x69 !< smc-emit 8 !<
+    smc-emit 0x85 !< smc-emit 0x02 !<
+    smc-emit 0x90 !< smc-emit 2 !<
+    smc-emit 0xe6 !< smc-emit 0x03 !<
+    smc-emit 0xe6 !< smc-emit 0x05 !<
+    smc-emit 0xd0 !< smc-emit 2 !<
+    smc-emit 0xe6 !< smc-emit 0x06 !<
+    smc-emit 0xa9 !< smc-emit 1 !<
+    smc-emit 0x85 !< smc-emit 0x09 !<
+  ]
+  if xdir = 0 !< [
+    ; ASL MASK / BNE next / LDA #1 / STA MASK /
+    ; PTR -= 8 / CELL -= 1 / DIRTY = 1
+    smc-emit 0x06 !< smc-emit 0x04 !<
+    b-next: gfx-smc-pos
+    smc-emit 0xd0 !< smc-emit 0 !<
+    smc-emit 0xa9 !< smc-emit 1 !<
+    smc-emit 0x85 !< smc-emit 0x04 !<
+    smc-emit 0x38 !<
+    smc-emit 0xa5 !< smc-emit 0x02 !<
+    smc-emit 0xe9 !< smc-emit 8 !<
+    smc-emit 0x85 !< smc-emit 0x02 !<
+    smc-emit 0xb0 !< smc-emit 2 !<
+    smc-emit 0xc6 !< smc-emit 0x03 !<
+    smc-emit 0xa5 !< smc-emit 0x05 !<
+    smc-emit 0xd0 !< smc-emit 2 !<
+    smc-emit 0xc6 !< smc-emit 0x06 !<
+    smc-emit 0xc6 !< smc-emit 0x05 !<
+    smc-emit 0xa9 !< smc-emit 1 !<
+    smc-emit 0x85 !< smc-emit 0x09 !<
+  ]
+  'next gfx-smc-pos
+  smc-smc-emit-patch b-next next
+  ; JMP loop / done: RTS
+  smc-emit 0x4c !< smc-smc-emit-imm gfx-smc-buffer !addr + loop
+  'done gfx-smc-pos
+  smc-smc-emit-patch b-done done
+  smc-emit 0x60 !<
+]
+
+; Diagonal with the generated loop when it pays:
+; x-major, on screen, dx at least gfx-smc-threshold
+; (measured crossover, see bench/oscar-gfx). Every
+; other shape takes the pure path unchanged.
+'gfx-diag-smc :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  'sdx x2 - x1
+  'xdir 1 !<
+  if sdx < 0 [sdx: 0 - sdx xdir: 0 !<]
+  'dx sdx !n
+  'sdy y2 - y1
+  'ydir 1 !<
+  if sdy < 0 [sdy: 0 - sdy ydir: 0 !<]
+  'dy sdy !n
+  'onscreen x1 >= 0 and x1 < 320 and x2 >= 0 and x2 < 320
+    and y1 >= 0 and y1 < 200 and y2 >= 0 and y2 < 200
+  if [onscreen] ! or dx < dy or dx < gfx-smc-threshold [
+    gfx-diag-fast x1 y1 x2 y2
+  ]
+  if onscreen and dx >= dy and dx >= gfx-smc-threshold [
+    'ux x1 !n
+    'uy y1 !n
+    'row uy band 248
+    'addr GFX_BITMAP + [row shl 5] + [row shl 3]
+      + [ux band 0xfff8] + [uy band 7]
+    'yb [uy band 7] !<
+    'dirkey xdir !n + ydir !n * 2 + yb !n * 4
+    if [dx = gfx-smc-key-dx] ! or [dy = gfx-smc-key-dy] !
+        or [dirkey = gfx-smc-key-dir] ! [
+      gfx-smc-build dx dy xdir ydir yb
+      gfx-smc-key-dx: dx
+      gfx-smc-key-dy: dy
+      gfx-smc-key-dir: dirkey
+    ]
+    poke 2 [addr - yb !n] !<
+    poke 3 [[addr - yb !n] shr 8] !<
+    poke 4 [128 shr [ux band 7]] !<
+    'cell GFX_SCREEN + [row shl 2] + row + [ux shr 3]
+    poke 5 cell !<
+    poke 6 [cell shr 8] !<
+    'err [dx - dy] * 2 + 1024
+    poke 7 err !<
+    poke 8 [err shr 8] !<
+    poke 9 1 !<
+    poke 10 [dx shr 8] !<
+    poke 12 gfx-smc-buffer !addr !<
+    poke 13 [gfx-smc-buffer !addr shr 8] !<
+    gfx_smc_call
+  ]
+]
+
+'line-smc :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  if y1 = y2 [gfx-hline x1 x2 y1]
+  if [y1 = y2] ! [
+    if x1 = x2 [gfx-vline x1 y1 y2]
+    if [x1 = x2] ! [gfx-diag-smc x1 y1 x2 y2]
+  ]
+]

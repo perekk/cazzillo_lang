@@ -33,3 +33,13 @@ Base a561f74, branch gabriele-nadia-gfx. Piano: cazzillo-gabriele-elena-gfx/GFX-
   base; corpo onscreen ~2.2KB): fill raro nel lander, tradeoff byte
   da decidere con Perekk. check_graphics OK golden invariato,
   fallback207 0, 207 prg 19756.
+- 75% SMC v1: flag --allow-selfmod + header ; requires: [selfmod]
+  (errore senza flag verificato, report compilazione, chiave caxx).
+  lib/c64-graphics-smc.cazz separata: emitter Cazzillo x-major,
+  buffer RAM 160B, zp $02-$0d riservati, cache 1-entry, fallback
+  puro fuori dominio. Oracolo scena multi-ottante: fnv SMC=puro=SMC2
+  1421919117. Timing/dx: pure 7032/11464/20373/38147/89684,
+  miss 23188/24665/27641/33583/51227, hit 5501/6959/9926/15852/33404
+  (dx 16..319). Build ~17.7k cicli => crossover ~98px, soglia 96.
+  Hit dx319 33404 (104/px con celle) vs Oscar SMC 26675 senza celle,
+  plain-C 47372. Emitter a template-copy abbasserebbe soglia.
