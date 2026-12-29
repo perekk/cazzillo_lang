@@ -2202,6 +2202,27 @@ export function zpUnwrapExpr(ast: Token): Token {
     return token;
 }
 
+export function zpEitherBranchParts(token: Token): { statements: Token[], expr: Token } | undefined {
+    let branch = token;
+    while ((branch.type === "block" || branch.type === "group") && branch.childs.length === 1
+        && (branch.childs[0].type === "block" || branch.childs[0].type === "group")) {
+        branch = branch.childs[0];
+    }
+    if ((branch.type === "block" || branch.type === "group") && branch.childs.length > 1) {
+        const statements = branch.childs.slice(0, -1);
+        const expr = zpUnwrapExpr(branch.childs[branch.childs.length - 1]);
+        let bad = false;
+        const scan = (t: Token) => {
+            if (["lit_word","ref_block","struct","return","foreach"].includes(t.type)) bad = true;
+            for (const c of t.childs) scan(c);
+        };
+        statements.forEach(scan);
+        if (bad) return undefined;
+        return { statements, expr };
+    }
+    return { statements: [], expr: zpUnwrapExpr(token) };
+}
+
 // Split a byte plus into (expr, invariant) when one operand is
 // a byte variable or a literal and the range analysis proves
 // the sum cannot wrap. Either operand order qualifies.
@@ -5692,21 +5713,19 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
         // with statements keeps the classic path (its
         // statements would clobber live registers below
         // a nonzero destination).
-        const branch = (token: Token): Token | undefined => {
-            const unwrapped = zpUnwrapExpr(token);
-            return unwrapped === token || token.type === "block"
-                || token.type === "group" ? unwrapped : undefined;
-        };
-        const thenExpr = branch(ast.childs[1]);
-        const elseExpr = branch(ast.childs[2]);
-        if (thenExpr === undefined || elseExpr === undefined) {
-            return undefined;
-        }
+        const thenParts = zpEitherBranchParts(ast.childs[1]);
+        const elseParts = zpEitherBranchParts(ast.childs[2]);
+        if (thenParts === undefined || elseParts === undefined) return undefined;
         const condition = zpBoolBranchRegistersNeeded(ast.childs[0]);
-        const thenNeeded = zpExprRegistersNeeded(thenExpr);
-        const elseNeeded = zpExprRegistersNeeded(elseExpr);
+        const thenNeeded = zpExprRegistersNeeded(thenParts.expr);
+        const elseNeeded = zpExprRegistersNeeded(elseParts.expr);
         if (condition === undefined || thenNeeded === undefined
             || elseNeeded === undefined) return undefined;
+        // Statement branches compile through compileNode and may
+        // clobber temporaries: admit only at R0 by reporting the
+        // full register file as needed.
+        if (thenParts.statements.length > 0 || elseParts.statements.length > 0)
+            return ZP_REGISTER_COUNT;
         return Math.max(condition, thenNeeded, elseNeeded);
     }
     const call = zpFunctionCall(ast);
@@ -8700,14 +8719,18 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         const elseLabel = `zp_either_else_${id}`;
         const doneLabel = `zp_either_done_${id}`;
         const branchAsm = (token: Token): Assembly => {
-            const expr = zpUnwrapExpr(token);
+            const parts = zpEitherBranchParts(token)!;
+            const expr = parts.expr;
+            const statementAsm = parts.statements.flatMap(statement =>
+                compileNode(S.vocabulary, statement, S.compileTarget as Target));
             if (expr.out === "byte" || expr.out === "bool") {
                 return [
+                    ...statementAsm,
                     ...compileExprToZpRegister(expr, reg, false),
                     ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
                 ];
             }
-            return compileExprToZpRegister(expr, reg, needHigh);
+            return [...statementAsm, ...compileExprToZpRegister(expr, reg, needHigh)];
         };
         return [
             `; zp: value either into R${reg}`,
