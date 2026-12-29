@@ -1,0 +1,24 @@
+; Residual classic forms in registers: !addr, string
+; compare, naked/asm call staging (gotoxy), profile block
+; value, foreach print/call/string/long/pair/struct/
+; nested/iterable-expression, at/change on a struct-field
+; pair base, value either pair/struct, recursive either.
+include "lib/c64.cazz"
+cls
+'str "ABC" 'a str !addr 'i 69 'ai i !addr
+poke ai 240 !< prin peek [a + 1] prin " " print i
+print str = "ABC" print str < "ABD"
+'dbl :[ naked 'n Number asm Number [ "JSR POP16" "ASL STACKACCESS" "ROL STACKACCESS+1" "JSR PUSH16" "RTS" ]]
+print dbl 21 gotoxy 0 !< 5 !< emit 88 !< print ""
+'ms profile [ 's 0 loop 'j' 10 [s: s + j] print s ] print ms >= 0 !l
+'nums array [1 2 3] 'sum 0 'add :['n Number sum: sum + n]
+foreach nums '_' 'v' [add v] print sum
+foreach "ab" . "cd" '_' 'v' [prin v] print ""
+'longs array [100000 !l 200000 !l] foreach longs '_' 'v' [prin v prin " "] print ""
+'rows array [array [1 2] array [3]] foreach rows '_' 'v' [print v]
+struct P ['x Number] struct Bag ['items array Number 'ps array P]
+'bag new Bag ['items array [10 20 30] 'ps array [new P ['x 7]]]
+change [bag -> items] 1 99 print [bag -> items] at 1
+foreach [bag -> ps] '_' 'v' [print v -> x]
+'flag [peek 1024] = 88 'c either flag [nums] [array [9]] print c
+'fact :['n Number either n = 0 [1] [n * [fact n - 1]]] print fact 5
