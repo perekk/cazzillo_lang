@@ -727,8 +727,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 227434,
-      "asmSha256": "fc2c249449162c3c0cc9f0f8d4853cf2721d24763b2c255e027fdb34f6259214"
+      "asmLength": 193794,
+      "asmSha256": "6db422723d5fdcccd5e7842d988573076f9b190ca5afb67c62df7d3f8fd1a5db"
     },
     {
       "id": "example:c64/208_C64_zp_residual_forms.cazz:c64-zp",
