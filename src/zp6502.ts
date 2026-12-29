@@ -17937,6 +17937,113 @@ export function zpPureFillPlan(
     return { base, count, value: valueLiteral & 255 };
 }
 
+// Pure-copy constant plan, the fill's sibling:
+// 'addr BASE while addr < END [poke addr peek [addr + OFF]
+// inc addr] with BASE/END/OFF literal. The strided
+// indexed form (chunk LDA/STA absolute,X pairs, X over
+// the stride) reorders the sequential copy, so a chunk
+// is only taken when the reorder is provably exact:
+// every read must keep its sequential relationship to
+// the write that could clobber its source (before it
+// for a forward copy, after it for a backward one).
+// The scroll shape (960 bytes, offset 40) admits
+// chunk 24 x 40 -- the hand column loop -- and rejects
+// the smaller chunks that would clobber unread rows.
+export type ZpPureCopyPlan = {
+    base: number, count: number, offset: number,
+    chunk: number, iterations: number,
+};
+export function zpPureCopyChunk(
+    count: number, offset: number,
+): { chunk: number, iterations: number } | undefined {
+    let best: { chunk: number, iterations: number, score: number }
+        | undefined;
+    for (let chunk = 1; chunk <= 64; chunk++) {
+        if (count % chunk !== 0) continue;
+        const iterations = count / chunk;
+        if (iterations > 256) continue;
+        // Position of destination d in the strided order.
+        const pos = (d: number) =>
+            (d % iterations) * chunk + Math.floor(d / iterations);
+        let safe = true;
+        for (let d = 0; d < count && safe; d++) {
+            const clobber = d + offset;
+            if (clobber < 0 || clobber >= count) continue;
+            if (offset > 0 && pos(d) > pos(clobber)) safe = false;
+            if (offset < 0 && pos(d) < pos(clobber)) safe = false;
+        }
+        if (!safe) continue;
+        const bytes = 2 + chunk * 6 + 5;
+        const cycles = iterations * (chunk * 9 + 7);
+        const score = bytes + cycles / 512;
+        if (best === undefined || score < best.score) {
+            best = { chunk, iterations, score };
+        }
+    }
+    return best;
+}
+export function zpPureCopyPlan(
+    assign: Token, loop: Token,
+): ZpPureCopyPlan | undefined {
+    const a = zpUnwrapExpr(assign);
+    if ((a.type !== "set_word" && a.type !== "lit_word")
+        || a.childs.length !== 1) return undefined;
+    const base = zpConstantLiteral(a.childs[0]);
+    if (base === undefined || loop.type !== "while"
+        || loop.childs.length !== 2) return undefined;
+    const condition = loop.childs[0];
+    if ((condition.type !== "lt" && condition.type !== "lteq")
+        || condition.childs.length !== 2) return undefined;
+    const addrToken = zpUnwrapExpr(condition.childs[0]);
+    if (addrToken.type !== "word" || addrToken.txt !== a.txt
+        || addrToken.out !== "number") return undefined;
+    const addr = zpScalarVariable(addrToken);
+    if (addr === undefined || addr.size !== 2) return undefined;
+    const end = zpConstantLiteral(condition.childs[1]);
+    if (end === undefined) return undefined;
+    const body = loop.childs[1];
+    if (body.type !== "block" || body.childs.length !== 2) return undefined;
+    const poke = body.childs[0];
+    if (poke.type !== "poke" || poke.childs.length !== 2) return undefined;
+    const pokeAddr = zpUnwrapExpr(poke.childs[0]);
+    if (pokeAddr.type !== "word" || pokeAddr.txt !== a.txt) return undefined;
+    let value = zpUnwrapExpr(poke.childs[1]);
+    while ((value.type === "cast_byte" || value.type === "cast_number")
+        && value.childs.length === 1) {
+        value = zpUnwrapExpr(value.childs[0]);
+    }
+    if (value.type !== "peek" || value.childs.length !== 1) return undefined;
+    const src = zpUnwrapExpr(value.childs[0]);
+    let offset: number | undefined;
+    if (src.type === "word" && src.txt === a.txt) {
+        offset = 0;
+    } else if ((src.type === "plus" || src.type === "minus")
+        && src.childs.length === 2) {
+        const lhs = zpUnwrapExpr(src.childs[0]);
+        const rhs = zpConstantLiteral(src.childs[1]);
+        if (lhs.type === "word" && lhs.txt === a.txt && rhs !== undefined) {
+            offset = src.type === "plus" ? rhs : -rhs;
+        } else if (src.type === "plus") {
+            const rhsWord = zpUnwrapExpr(src.childs[1]);
+            const lhsLit = zpConstantLiteral(src.childs[0]);
+            if (rhsWord.type === "word" && rhsWord.txt === a.txt
+                && lhsLit !== undefined) offset = lhsLit;
+        }
+    }
+    if (offset === undefined) return undefined;
+    const advance = body.childs[1];
+    if (advance.type !== "inc" || advance.childs.length !== 1
+        || zpUnwrapExpr(advance.childs[0]).txt !== a.txt) return undefined;
+    const count = end - base + (condition.type === "lteq" ? 1 : 0);
+    if (count <= 0 || base + count > 65536
+        || base + offset < 0 || base + offset + count > 65536) {
+        return undefined;
+    }
+    const shape = zpPureCopyChunk(count, offset);
+    if (shape === undefined) return undefined;
+    return { base, count, offset, ...shape };
+}
+
 // Statement-sequence plan around a pure fill: suppress
 // the dead base assignment, and when a run of constant
 // byte pokes to distinct zero-page addresses (outside
@@ -17953,7 +18060,15 @@ export function zpSequencePlan(
     const plan = new Map<Token, { asm: Assembly, xZero?: boolean }>();
     for (let i = 0; i + 1 < children.length; i++) {
         const fill = zpPureFillPlan(children[i], children[i + 1]);
-        if (fill === undefined) continue;
+        if (fill === undefined) {
+            const copy = zpPureCopyPlan(children[i], children[i + 1]);
+            if (copy !== undefined) {
+                plan.set(children[i], {
+                    asm: [`; zp: base assignment of '${zpUnwrapExpr(children[i]).txt}' dead, pure copy propagates ${copy.base}`],
+                });
+            }
+            continue;
+        }
         plan.set(children[i], {
             asm: [`; zp: base assignment of '${zpUnwrapExpr(children[i]).txt}' dead, pure fill propagates ${fill.base}`],
         });
@@ -18078,6 +18193,57 @@ export function compilePokeInductionWhileZpRegister(ast: Token): Assembly | unde
         }
     }
     if (step === undefined) return undefined;
+    // Pure-copy constant form: base propagated from the
+    // preceding assignment, value peek [addr + OFF]. The
+    // strided chunk shape and its exactness proof live in
+    // zpPureCopyPlan; the addr slot ends exact, written
+    // back only when read outside the loop.
+    if (step === 1 && endLiteral !== undefined) {
+        const siblings = ast.parent?.childs ?? [];
+        const at = siblings.indexOf(ast);
+        const copy = at > 0
+            ? zpPureCopyPlan(siblings[at - 1], ast) : undefined;
+        if (copy !== undefined) {
+            const id = S.zpLabelIndex++;
+            const loop = `zp_purecopy_loop_${id}`;
+            const asm: Assembly = [
+                `; zp pure-copy constant: ${copy.base}..${copy.base + copy.count} from offset ${copy.offset}, chunk ${copy.chunk} x ${copy.iterations}`,
+                "LDX #0",
+                `${loop}:`,
+            ];
+            for (let i = 0; i < copy.chunk; i++) {
+                asm.push(
+                    `LDA ${copy.base + copy.offset + i * copy.iterations},X`,
+                    `STA ${copy.base + i * copy.iterations},X`);
+            }
+            // A wide chunk outgrows the branch range: close
+            // with BEQ over a JMP, the hand loop's shape.
+            if (copy.chunk * 6 + 5 > 127) {
+                asm.push("INX", `CPX #${copy.iterations & 255}`,
+                    `BEQ zp_purecopy_done_${id}`, `JMP ${loop}`,
+                    `zp_purecopy_done_${id}:`);
+            } else {
+                asm.push("INX", `CPX #${copy.iterations & 255}`,
+                    `BNE ${loop}`);
+            }
+            const addrDef = zpValueDef(addrToken);
+            const inside = (token: Token): boolean => {
+                for (let p: Token | undefined = token;
+                    p !== undefined; p = p.parent) {
+                    if (p === ast) return true;
+                }
+                return false;
+            };
+            if (!(addrDef !== undefined
+                && addrDef.reference.every(inside))) {
+                const exit = (endLiteral + (inclusive ? 1 : 0)) & 65535;
+                asm.push(`LDA #${exit & 255}`, `STA ${addr.address}`,
+                    `LDA #${(exit >> 8) & 255}`,
+                    `STA ${addr.address + 1}`);
+            }
+            return asm;
+        }
+    }
     // Value form.
     let value = zpUnwrapExpr(poke.childs[1]);
     while ((value.type === "cast_byte" || value.type === "cast_number")
