@@ -1,0 +1,117 @@
+; Lunar lander: Battlezone hills, pads, sprite ship.
+; Joy2 left/right thrust, fire vertical thrust.
+include "lib/c64-graphics.cazz"
+spr 'ship' '[
+  ".......##......."
+  "......####......"
+  ".....#....#....."
+  "....########...."
+  "...##..##..##..."
+  "..##...##...##.."
+  ".###...##...###."
+  "##.....##.....##"]
+spr 'flame' '[
+  ".......##......."
+  ".......##......."
+  "......####......"
+  "......####......"
+  ".......##......."
+  ".......##......."]
+'heights array [0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !<]
+'seed 12345 'score 0 'lives 3 'round 1
+'px 0 !sn 'py 0 !sn 'vx 0 !sn 'vy 0 !sn 'fuel 0
+'pad1x 0 'pad1w 0 'pad1y 0 'pad2x 0 'pad2w 0 'pad2y 0
+'old-fuel-w 0 'old-speed-w 0 'thrusting false
+'rnd16 :[seed: [[seed * 25173] + 13849] band 65535 seed]
+'digits array ["0" "1" "2" "3" "4" "5" "6" "7" "8" "9"]
+'digit :['col Number 'd Number gtext col 0 digits at d]
+'hud :[
+  gtext 0 0 "SCORE" digit 6 [score / 100] % 10
+  digit 7 [score / 10] % 10 digit 8 score % 10
+  gtext 11 0 "LIVES" digit 17 lives
+  gtext 20 0 "FUEL" rect 208 1 80 6
+  gtext 20 1 "VEL" rect 208 9 80 6]
+'bar :['y Number 'old Number 'nw Number
+  if nw > old [fill-rect [208 + old] y [nw - old] 4]
+  if nw < old [loop 'i' [old - nw] [
+    loop 'j' 4 [unplot [208 + nw + i] [y + j]]]]]
+'terrain :[
+  graphics hires copy-charset default-charset
+  color-box WHITE BLACK 0 0 320 200
+  color-box CYAN BLACK 0 0 320 24
+  seed: [12345 + [round * 977]] band 65535
+  'ys array [0 0 0 0 0 0 0 0 0 0 0]
+  'y 150
+  loop 'i' 11 [
+    y: y + [[rnd16 % 29] - 14]
+    if y < 122 [y: 122] if y > 174 [y: 174]
+    change ys i y]
+  pad1x: 32 + [rnd16 % 5] * 32 pad1w: 28 + [rnd16 % 3] * 8
+  pad2x: 192 + [rnd16 % 3] * 32 pad2w: 20 + [rnd16 % 3] * 8
+  pad1y: ys at [pad1x / 32] pad2y: ys at [pad2x / 32]
+  loop 'i' 10 [
+    'x1 i * 32 'x2 x1 + 32
+    'y1 ys at i 'y2 ys at [i + 1]
+    loop 'x' 32 [
+      change heights [x1 + x]
+        [y1 + [[y2 - y1] * x] / 32] !<]]
+  loop 'x' pad1w [change heights [pad1x + x] pad1y !<]
+  loop 'x' pad2w [change heights [pad2x + x] pad2y !<]
+  loop 'i' 10 [line [i * 32] [ys at i]
+    [[i + 1] * 32] [ys at [i + 1]]]
+  color-box YELLOW BLACK pad1x [pad1y - 8] pad1w 16
+  color-box GREEN BLACK pad2x [pad2y - 8] pad2w 16
+  line pad1x pad1y [pad1x + pad1w] pad1y
+  line pad2x pad2y [pad2x + pad2w] pad2y
+  hud old-fuel-w: 0 old-speed-w: 0]
+'reset-ship :[
+  px: 2560 !sn py: 640 !sn vx: 24 !sn vy: 0 !sn
+  fuel: 600 spr-use 0 ship spr-color 0 YELLOW spr-on 0]
+'boom :[
+  spr-off 0 sid-noise 1 4000
+  loop 'i' 24 [wait-frame
+    circle [px / 16] !n [py / 16] !n i]
+  sid-off 1 !<]
+'play :[
+  terrain reset-ship 'state 0
+  while state = 0 [
+    wait-frame 'joy joy2
+    if [joy-left? joy] and [fuel > 0] [vx: vx - 2 fuel: fuel - 1]
+    if [joy-right? joy] and [fuel > 0] [vx: vx + 2 fuel: fuel - 1]
+    thrusting: [joy-fire? joy] and [fuel > 0]
+    either thrusting [
+      vy: vy - 4 fuel: fuel - 2 sid-noise 0 12000
+      spr-use 0 flame] [
+      sid-off 0 !< spr-use 0 ship]
+    vy: vy + 1 px: px + vx py: py + vy
+    if px < 0 !sn [px: 0 !sn vx: 0 !sn]
+    if px > 4864 !sn [px: 4864 !sn vx: 0 !sn]
+    if py < 384 !sn [py: 384 !sn vy: 0 !sn]
+    'sx [px / 16] !n 'sy [py / 16] !n
+    spr-move 0 [sx - 8] !sn [sy - 8] !sn
+    'fw fuel * 78 / 600 bar 2 old-fuel-w fw old-fuel-w: fw
+    'sp [[vx !n] + [vy !n]] band 127
+    'sw sp * 78 / 64 if sw > 78 [sw: 78]
+    bar 10 old-speed-w sw old-speed-w: sw
+    'ground [heights at sx] !n
+    if [sy + 8] >= ground [
+      'on-pad [[sx >= pad1x] and [sx < [pad1x + pad1w]]] or
+        [[sx >= pad2x] and [sx < [pad2x + pad2w]]]
+      either [on-pad] and [vy < 24 !sn] and [vy > -8 !sn]
+        and [vx < 16 !sn] and [vx > -16 !sn] [
+        'mult 2 if pad2w < 36 [mult: 3] if pad2w < 28 [mult: 5]
+        score: score + [100 * mult] + fuel / 10
+        sid-tone 1 8000 SID_TRIANGLE
+        loop 'i' 30 [wait-frame] sid-off 1 !<
+        round: round + 1 state: 1] [
+        boom lives: lives - 1 state: 2]]]]
+sid-volume 12 !<
+while lives > 0 [play]
+graphics hires copy-charset default-charset
+clear-graphics color-box RED BLACK 0 0 320 200
+gtext 15 10 "GAME OVER"
+gtext 12 12 "FIRE = NEW GAME"
+while [joy-fire? joy2] = false [wait-frame]
+score: 0 lives: 3 round: 1
+while lives > 0 [play]
+graphics text
