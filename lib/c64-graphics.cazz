@@ -445,6 +445,36 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
+; One byte column of a filled rectangle, count rows
+; from yb inside its first cell: whole cell bands
+; unrolled, address steps +1 inside a band and +313
+; into the next. Masked form for the two edge columns,
+; plain 0xFF for whole columns between them.
+'gfx-fill-col-mask :[noinline 'addr Number 'mask Byte
+    'count Byte 'yb Byte
+  while count > 0 [
+    either yb = 0 !< and count >= 8 [
+      poke addr [peek addr] bor mask
+      poke addr + 1 [peek addr + 1] bor mask
+      poke addr + 2 [peek addr + 2] bor mask
+      poke addr + 3 [peek addr + 3] bor mask
+      poke addr + 4 [peek addr + 4] bor mask
+      poke addr + 5 [peek addr + 5] bor mask
+      poke addr + 6 [peek addr + 6] bor mask
+      poke addr + 7 [peek addr + 7] bor mask
+      count: count - 8 !<
+      if count > 0 [addr: addr + 320]
+    ] [
+      poke addr [peek addr] bor mask
+      dec count
+      if count > 0 [
+        inc yb
+        either yb = 8 !< [yb: 0 !< addr: addr + 313] [inc addr]
+      ]
+    ]
+  ]
+]
+
 ; Vertical span, endpoints inclusive, order free,
 ; clipped. The bitmap address steps by 1 inside a
 ; cell and by 313 into the next cell row.
@@ -462,35 +492,7 @@ def map-ram [poke 1 0x30 !<]
       'cellrow ulo band 248
       'addr GFX_BITMAP + [cellrow shl 5] + [cellrow shl 3] + [ux band 0xfff8] + [ulo band 7]
       'mask [128 shr [ux band 7]] !<
-      'row ulo band 7
-      while count > 0 [
-        either row = 0 and count >= 8 [
-          poke addr [peek addr] bor mask
-          poke addr + 1 [peek addr + 1] bor mask
-          poke addr + 2 [peek addr + 2] bor mask
-          poke addr + 3 [peek addr + 3] bor mask
-          poke addr + 4 [peek addr + 4] bor mask
-          poke addr + 5 [peek addr + 5] bor mask
-          poke addr + 6 [peek addr + 6] bor mask
-          poke addr + 7 [peek addr + 7] bor mask
-          count: count - 8
-          if count > 0 [
-            addr: addr + 320
-          ]
-        ] [
-          poke addr [peek addr] bor mask
-          dec count
-          if count > 0 [
-            inc row
-            either row = 8 [
-              row: 0
-              addr: addr + 313
-            ] [
-              inc addr
-            ]
-          ]
-        ]
-      ]
+      gfx-fill-col-mask addr mask [count !<] [[ulo band 7] !<]
     ]
   ]
 ]
@@ -602,24 +604,12 @@ def map-ram [poke 1 0x30 !<]
   'rvhi y2 !n
   if y2 < y1 [rvlo: y2 !n rvhi: y1 !n]
   'rvrow0 rvlo band 248
-  'rvaddr GFX_BITMAP + [rvrow0 shl 5] + [rvrow0 shl 3]
-    + [x !n band 0xfff8] + [rvlo band 7]
-  'rvmask [128 shr [x !n band 7]] !<
-  'rvrow rvlo band 7
-  'rvcount rvhi - rvlo + 1
-  while rvcount > 0 [
-    poke rvaddr [peek rvaddr] bor rvmask
-    dec rvcount
-    if rvcount > 0 [
-      inc rvrow
-      either rvrow = 8 [
-        rvrow: 0
-        rvaddr: rvaddr + 313
-      ] [
-        inc rvaddr
-      ]
-    ]
-  ]
+  gfx-fill-col-mask
+    GFX_BITMAP + [rvrow0 shl 5] + [rvrow0 shl 3]
+      + [x !n band 0xfff8] + [rvlo band 7]
+    [128 shr [x !n band 7]] !<
+    [rvhi - rvlo + 1] !<
+    [[rvlo band 7] !<]
 ]
 'gfx-rawline-xy :['x1 Number 'y1 Number 'x2 Number 'y2 Number
   if y1 = y2 [gfx-rawhline x1 !sn x2 !sn y1 !sn]
@@ -676,35 +666,6 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
-; One byte column of a filled rectangle, count rows
-; from yb inside its first cell: whole cell bands
-; unrolled, address steps +1 inside a band and +313
-; into the next. Masked form for the two edge columns,
-; plain 0xFF for whole columns between them.
-'gfx-fill-col-mask :[noinline 'addr Number 'mask Byte
-    'count Byte 'yb Byte
-  while count > 0 [
-    either yb = 0 !< and count >= 8 [
-      poke addr [peek addr] bor mask
-      poke addr + 1 [peek addr + 1] bor mask
-      poke addr + 2 [peek addr + 2] bor mask
-      poke addr + 3 [peek addr + 3] bor mask
-      poke addr + 4 [peek addr + 4] bor mask
-      poke addr + 5 [peek addr + 5] bor mask
-      poke addr + 6 [peek addr + 6] bor mask
-      poke addr + 7 [peek addr + 7] bor mask
-      count: count - 8 !<
-      if count > 0 [addr: addr + 320]
-    ] [
-      poke addr [peek addr] bor mask
-      dec count
-      if count > 0 [
-        inc yb
-        either yb = 8 !< [yb: 0 !< addr: addr + 313] [inc addr]
-      ]
-    ]
-  ]
-]
 'gfx-fill-col-255 :[noinline 'addr Number
     'count Byte 'yb Byte
   while count > 0 [
