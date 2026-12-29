@@ -13,7 +13,9 @@
 ; color RAM of every cell touched. One foreground
 ; colour per 2x2 cell; background is global $D021,
 ; set with `background`. unplot and the raw words
-; never touch colour. No color-box here: that stays
+; never touch colour. clear-graphics is the text
+; CLS plus a colour-RAM fill with the current colour.
+; No color-box here: that stays
 ; in the hires library, where colour is zonal. No
 ; hardware sprites, ellipse, gtext, patterns,
 ; blit/grab or SMC in this library.
@@ -53,10 +55,13 @@ def LIGHT_GREY 15
 'gfx-abs :['v SNumber
   either v < 0 [0 - v] [v]
 ]
-; Clear to spaces, color RAM filled with the current
-; colour, background register left alone.
+; Clear is the text-mode CLS (spaces, cursor homed)
+; plus the color RAM filled with the current colour:
+; after it, print and drawing start top-left in the
+; current colour, exactly like normal text. The
+; background register is left alone.
 'clear-graphics :[
-  memset 1024 32 !< 1000
+  CLS
   memset 0xd800 peek 646 1000
 ]
 

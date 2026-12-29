@@ -58,6 +58,19 @@ loop 'i' 1000 [
   px2: px2 + 37 !< if px2 >= 80 !< [px2: px2 - 80 !<]
   py2: py2 + 23 !< if py2 >= 50 !< [py2: py2 - 50 !<]]
 store-long 51216 cia-elapsed
+; bench: 100 clear-graphics
+cia-start
+loop 'i' 100 [clear-graphics]
+store-long 51220 cia-elapsed
+; cursor: dirty the text cursor vars, clear, then
+; print must land top-left (CLS semantics)
+poke 118 17 !< poke 119 9 !< poke 120 200 !< poke 121 7 !<
+color WHITE
+clear-graphics
+poke 51224 peek 118 poke 51225 peek 119
+poke 51226 peek 120 poke 51227 peek 121
+prin "A"
+poke 51228 peek 1024
 
 ; oracle scene: pen colour per shape, raw and
 ; unplot leave colour RAM alone, clear fills with

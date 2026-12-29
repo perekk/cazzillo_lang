@@ -161,8 +161,15 @@ const longAt = (a: number) =>
   mem[a] + mem[a + 1] * 256 + mem[a + 2] * 65536 + mem[a + 3] * 16777216;
 console.log(`bench cycles: 100 lines ${longAt(51200)}, ` +
   `100 fill-rect 20x12 ${longAt(51204)}, 1000 rawplot Byte ${longAt(51208)}, ` +
-  `1000 plot Byte ${longAt(51216)}`);
+  `1000 plot Byte ${longAt(51216)}, 100 clear-graphics ${longAt(51220)}`);
 console.log(`point 0 0 stored: ${mem[51212]} (want 1)`);
-if (screenBad || colorBad || mem[51212] !== 1)
-  throw new Error(`lores oracle FAILED: screen ${screenBad}/1000 color ${colorBad}/1000`);
+// clear-graphics is CLS + colour fill: cursor vars
+// CURX/CURY/CURSOR homed (0,0,$0400), print after it
+// lands top-left ('A' = screen code 1 at $0400).
+const cursor = [mem[51224], mem[51225], mem[51226], mem[51227]];
+console.log(`cursor after clear: ${cursor} (want 0,0,0,4), ` +
+  `print-after-clear cell: ${mem[51228]} (want 1)`);
+const cursorBad = cursor.join() !== "0,0,0,4" || mem[51228] !== 1;
+if (screenBad || colorBad || mem[51212] !== 1 || cursorBad)
+  throw new Error(`lores oracle FAILED: screen ${screenBad}/1000 color ${colorBad}/1000 cursor ${cursorBad}`);
 console.log("ok   lores oracle screen 1000/1000 color 1000/1000");
