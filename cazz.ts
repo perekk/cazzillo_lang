@@ -40,7 +40,7 @@ import {
     compileBlockZpCmpSwap, compileCallStatementZpRegister, compileChangeZpRegister,
     compileEitherZpRegister, compileExprToZpRegister, compileForeach, compileIfWhileZpRegister,
     compileIncZpRegister, compilePairExprToZpRegisters, compilePokeZpRegister,
-    compilePrintZpRegister, compileRefBlockZpRegister, compileSetArrowZpRegister,
+    compileEmitZpRegister, compilePrintZpRegister, compileRefBlockZpRegister, compileSetArrowZpRegister,
     compileSetWordZpRegister, compileStructExprToZpRegister, configureZpPool, labelNumbering,
     prepareZpFunctionCalls, printAllocReport, recordZpFallback, zpDivModCseAnalyseBlock, zpGenericCseAnalyseBlock, zpGenericCseRegister, zpGenericCseUnregister,
     zpDivModCseRegister, zpDivModCseUnregister, zpFallbackReportText, zpIsPairType,
@@ -245,7 +245,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         if (ast.type === "ref_block") return compileRefBlockZpRegister(vocabulary, ast, target);
         const cmpSwapAsm = compileBlockZpCmpSwap(vocabulary, ast, target);
         if (cmpSwapAsm !== undefined) return cmpSwapAsm;
-        const zpAsm = compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIncZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileEitherZpRegister(vocabulary, ast, target) ?? compileIfWhileZpRegister(vocabulary, ast, target);
+        const zpAsm = compileEmitZpRegister(ast) ?? compilePrintZpRegister(ast) ?? compileSetWordZpRegister(ast) ?? compileChangeZpRegister(ast) ?? compilePokeZpRegister(ast) ?? compileIncZpRegister(ast) ?? compileCallStatementZpRegister(ast) ?? compileSetArrowZpRegister(ast) ?? compileEitherZpRegister(vocabulary, ast, target) ?? compileIfWhileZpRegister(vocabulary, ast, target);
         if (zpAsm !== undefined) return zpAsm;
         recordZpFallback(ast);
     }

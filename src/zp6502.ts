@@ -10337,6 +10337,19 @@ export function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
     return undefined;
 }
 
+export function compileEmitZpRegister(ast: Token): Assembly | undefined {
+    if (ast.type !== "emit" || ast.childs.length !== 1) return undefined;
+    if (zpTokenContainsNewInteger(ast)) return undefined;
+    const needed = zpExprRegistersNeeded(ast.childs[0]);
+    if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+    return [
+        "; zp-registers: emit byte register expression",
+        ...compileExprToZpRegister(ast.childs[0], 0, false),
+        "LDA R0",
+        "JSR EMIT",
+    ];
+}
+
 export function compilePrintZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "__prin") return undefined;
     if (ast.childs.length !== 2) return undefined;
