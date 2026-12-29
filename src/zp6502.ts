@@ -17876,6 +17876,130 @@ export function zpAsmWritesY(asm: Assembly, pointers: string[]): boolean {
     return false;
 }
 
+
+// Pure-store constant fill plan for an assignment+while
+// pair: 'addr BASE while addr < END [poke addr V inc addr]
+// with BASE/END/V literal. Shared by the fill codegen
+// below (which re-derives it from the preceding sibling)
+// and the statement-sequence pass, which suppresses the
+// base assignment: the fill never reads the addr slot
+// (indexed absolute stores) and writes the exact exit
+// value back when addr is read afterwards, so the entry
+// store is dead in every copy that takes this form. The
+// classic copy, which would read the slot in its plain
+// while, keeps the assignment (see zpSequencePlan use in
+// compileRefBlockZpRegister).
+export type ZpPureFillPlan = {
+    base: number, count: number, value: number,
+};
+export function zpPureFillPlan(
+    assign: Token, loop: Token,
+): ZpPureFillPlan | undefined {
+    const a = zpUnwrapExpr(assign);
+    if ((a.type !== "set_word" && a.type !== "lit_word")
+        || a.childs.length !== 1) return undefined;
+    const base = zpConstantLiteral(a.childs[0]);
+    if (base === undefined || loop.type !== "while"
+        || loop.childs.length !== 2) return undefined;
+    const condition = loop.childs[0];
+    if ((condition.type !== "lt" && condition.type !== "lteq")
+        || condition.childs.length !== 2) return undefined;
+    const addrToken = zpUnwrapExpr(condition.childs[0]);
+    if (addrToken.type !== "word" || addrToken.txt !== a.txt
+        || addrToken.out !== "number") return undefined;
+    const addr = zpScalarVariable(addrToken);
+    if (addr === undefined || addr.size !== 2) return undefined;
+    const end = zpConstantLiteral(condition.childs[1]);
+    if (end === undefined) return undefined;
+    const body = loop.childs[1];
+    if (body.type !== "block" || body.childs.length !== 2) return undefined;
+    const poke = body.childs[0];
+    if (poke.type !== "poke" || poke.childs.length !== 2) return undefined;
+    const pokeAddr = zpUnwrapExpr(poke.childs[0]);
+    if (pokeAddr.type !== "word" || pokeAddr.txt !== a.txt) return undefined;
+    let value = zpUnwrapExpr(poke.childs[1]);
+    while ((value.type === "cast_byte" || value.type === "cast_number")
+        && value.childs.length === 1) {
+        value = zpUnwrapExpr(value.childs[0]);
+    }
+    const valueLiteral = zpConstantLiteral(value);
+    if (valueLiteral === undefined) return undefined;
+    const advance = body.childs[1];
+    if (advance.type !== "inc" || advance.childs.length !== 1
+        || zpUnwrapExpr(advance.childs[0]).txt !== a.txt) return undefined;
+    const count = end - base + (condition.type === "lteq" ? 1 : 0);
+    if (count <= 0 || base + count > 65536) return undefined;
+    const chunkFits = [1, 2, 4, 8].some(chunk => {
+        const iterations = Math.floor(count / chunk);
+        return iterations >= 1 && iterations <= 256;
+    });
+    if (!chunkFits) return undefined;
+    return { base, count, value: valueLiteral & 255 };
+}
+
+// Statement-sequence plan around a pure fill: suppress
+// the dead base assignment, and when a run of constant
+// byte pokes to distinct zero-page addresses (outside
+// the fill range) immediately precedes it, emit the run
+// grouped by value with the zero group in X, so the
+// fill's LDX #0 is shared instead of repeated (the CLS
+// cursor-home shape: LDX #0 / STX CURX..CURSOR, then the
+// indexed fill). Non-zero groups keep LDA/STA. Returns
+// per-token actions for the sequence compiler; tokens
+// not in the map compile normally.
+export function zpSequencePlan(
+    children: Token[],
+): Map<Token, { asm: Assembly, xZero?: boolean }> {
+    const plan = new Map<Token, { asm: Assembly, xZero?: boolean }>();
+    for (let i = 0; i + 1 < children.length; i++) {
+        const fill = zpPureFillPlan(children[i], children[i + 1]);
+        if (fill === undefined) continue;
+        plan.set(children[i], {
+            asm: [`; zp: base assignment of '${zpUnwrapExpr(children[i]).txt}' dead, pure fill propagates ${fill.base}`],
+        });
+        // Constant poke run ending just before the assignment.
+        const pokes: { token: Token, address: number, value: number }[] = [];
+        for (let j = i - 1; j >= 0; j--) {
+            const token = zpUnwrapExpr(children[j]);
+            if (token.type !== "poke" || token.childs.length !== 2) break;
+            const address = zpConstantLiteral(token.childs[0]);
+            let value = zpUnwrapExpr(token.childs[1]);
+            while ((value.type === "cast_byte" || value.type === "cast_number")
+                && value.childs.length === 1) {
+                value = zpUnwrapExpr(value.childs[0]);
+            }
+            const valueLiteral = zpConstantLiteral(value);
+            if (address === undefined || address >= 256
+                || valueLiteral === undefined
+                || (address >= fill.base && address < fill.base + fill.count)
+                || pokes.some(poke => poke.address === address)) break;
+            pokes.unshift({ token: children[j], address, value: valueLiteral & 255 });
+        }
+        if (!pokes.some(poke => poke.value === 0)) continue;
+        const groups = new Map<number, typeof pokes>();
+        for (const poke of pokes) {
+            if (!groups.has(poke.value)) groups.set(poke.value, []);
+            groups.get(poke.value)!.push(poke);
+        }
+        let first = true;
+        for (const [value, group] of groups) {
+            const asm: Assembly = value === 0
+                ? ["; zp: constant poke run, zero group in X shared with pure fill index",
+                    "LDX #0", ...group.map(poke => `STX ${poke.address}`)]
+                : [`LDA #${value}`, ...group.map(poke => `STA ${poke.address}`)];
+            plan.set(group[0].token, { asm, xZero: first ? true : undefined });
+            for (const poke of group.slice(1)) {
+                plan.set(poke.token, { asm: [] });
+            }
+            first = false;
+        }
+        // LDA/STA groups after the zero group keep X, so
+        // the fill index is still zero at loop entry.
+        plan.set(children[i + 1], { asm: [], xZero: true });
+    }
+    return plan;
+}
+
 // Poke-induction fill: while addr < end [poke addr value
 // inc addr] (and <=, and addr: addr + step for a constant
 // step). The plain form recomputes the 16-bit compare and
@@ -18036,7 +18160,9 @@ export function compilePokeInductionWhileZpRegister(ast: Token): Assembly | unde
                 const exit = (endLiteral + (inclusive ? 1 : 0)) & 65535;
                 const asm: Assembly = [
                     `; zp pure-store constant fill: ${base}..${base + count} value ${valueLiteral & 255}, chunk ${best.chunk} x ${best.iterations}${best.remainder > 0 ? ` + ${best.remainder} tail` : ""}`,
-                    "LDX #0",
+                    ...(S.zpPureFillXZero
+                        ? ["; zp: X already zero from constant poke run"]
+                        : ["LDX #0"]),
                     `LDA #${valueLiteral & 255}`,
                     `${loop}:`,
                 ];
@@ -19937,9 +20063,17 @@ export function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, ta
             `JMP AFTER_${ast.functionIndex}`,
             `ZPCALL_${ast.functionIndex}:`,
         );
+        const seqPlan = zpSequencePlan(ast.childs);
         for (const child of ast.childs) {
             if (isParameter(child)) continue;
+            const action = seqPlan.get(child);
+            if (action !== undefined && child.type !== "while") {
+                ret = ret.concat(action.asm);
+                continue;
+            }
+            S.zpPureFillXZero = action?.xZero === true;
             ret = ret.concat(compileNode(vocabulary, child, target));
+            S.zpPureFillXZero = false;
         }
         ret.push("RTS", `AFTER_${ast.functionIndex}:`);
         labelNumbering(ret);
@@ -19966,6 +20100,7 @@ export function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, ta
                 `ZPCALL_${ast.functionIndex}:`,
             );
         };
+        S.zpCompilingClassicCopy = true;
         for (let i = 0; i < ast.childs.length; i++) {
             if (!isParameter(ast.childs[i])) emitEntry();
             let generateAssemblyChild = true;
@@ -19985,6 +20120,7 @@ export function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, ta
                 ret = ret.concat(childEpilogue);
             }
         }
+        S.zpCompilingClassicCopy = false;
         emitEntry();
         ret = ret.concat(emitter.emit(ast, target));
         labelNumbering(ret);
@@ -20015,13 +20151,21 @@ export function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, ta
             out: ast.parent?.functionSignature?.out ?? "void",
         }];
         try {
+            const seqPlan = zpSequencePlan(ast.childs);
             for (const child of ast.childs) {
                 if (isParameter(child) || child === finalExpr) continue;
                 if (child === substitution?.assignment) {
                     zpBody.push(`; zp: single-use local ${child.txt} element load deferred to its only read, store skipped`);
                     continue;
                 }
+                const action = seqPlan.get(child);
+                if (action !== undefined && child.type !== "while") {
+                    zpBody.push(...action.asm);
+                    continue;
+                }
+                S.zpPureFillXZero = action?.xZero === true;
                 zpBody.push(...compileNode(vocabulary, child, target));
+                S.zpPureFillXZero = false;
             }
             if (substitution !== undefined) {
                 S.zpSingleUseSubstitutions.set(substitution.read, substitution.expr);

@@ -15,7 +15,7 @@ import {
     S, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, dumpAst, exit,
     getWordDefinition, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isMacroSignature, isX86Target,
     numberWidthForTarget,
-    logError, MacroCompileError, nakedDefinitionOf, parseMacroTraceFilter, resetCompilerState,
+    logError, MacroCompileError, nakedDefinitionOf, runtimePureDefinitionOf, parseMacroTraceFilter, resetCompilerState,
     splitMacroTraceEntries,
     sizeOfValueType, tokenToString, verboseLogging, VIC20_LAYOUTS, VIC20_RAM_NAMES, vic20Layout,
 } from "./src/ast.ts";
@@ -45,7 +45,7 @@ import {
     compileSetWordZpRegister, compileStructExprToZpRegister, configureZpPool, labelNumbering,
     prepareZpFunctionCalls, printAllocReport, recordZpFallback, zpDivModCseAnalyseBlock, zpGenericCseAnalyseBlock, zpGenericCseRegister, zpGenericCseUnregister,
     zpDivModCseRegister, zpDivModCseUnregister, zpFallbackReportText, zpIsPairType,
-    zpIsStructType, zpIsWide64Type, zpMultCseAnalyseBlock, zpMultCseRegister, zpMultCseUnregister,
+    zpIsStructType, zpIsWide64Type, zpMultCseAnalyseBlock, zpMultCseRegister, zpMultCseUnregister, zpSequencePlan,
 } from "./src/zp6502.ts";
 import { setCompileNode } from "./src/zp6502.ts";
 import {
@@ -124,6 +124,8 @@ function checkSyntaxRuntime(ast: Token, target: Target) {
     scan(ast);
 }
 
+const wrappingRuntimePure = new Set<Token>();
+
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (S.hostOnProgress) {
         S.progressNodesCompiled++;
@@ -174,6 +176,23 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         // types keep byte-identical assembly.
         if (/^(ADD64|SUB64|MUL64|DIV64|MOD64|SDIV|SMOD|BINBCD64|PRINT_SBYTE|PRINT_SNUMBER|PRINT_SLONG|PRINT_S2LONG|PRINT_2LONG|NUM2STR_S|NUM2STR_U64|PRINT_VALUE2)/.test(ast.txt)) return [];
         return [`; naked definition '${ast.txt}' (body emitted with the runtime)`];
+    }
+
+    // A pure runtime definition compiles its body here,
+    // wrapped in markers: the prog pass below decides
+    // liveness from the generated calls and relocates a
+    // live body after END_PRG like a naked one, dropping
+    // a dead one whole (see runtimePureDefinitionOf).
+    if (runtimePureDefinitionOf(ast) && is6502Target(target)
+        && !wrappingRuntimePure.has(ast)) {
+        wrappingRuntimePure.add(ast);
+        try {
+            return [`; runtime-pure begin ${ast.txt}`,
+                ...compile(vocabulary, ast, target),
+                `; runtime-pure end ${ast.txt}`];
+        } finally {
+            wrappingRuntimePure.delete(ast);
+        }
     }
 
     // A signature inlined at every call site needs no
@@ -346,6 +365,10 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         ? zpGenericCseAnalyseBlock(ast.childs) : [];
     if (genericPlans.length > 0) zpGenericCseRegister(genericPlans);
 
+    const seqPlan = S.zpRegistersEnabled && is6502Target(target)
+        && !S.zpCompilingClassicCopy
+        && (ast.type === "block" || ast.type === "prog")
+        ? zpSequencePlan(ast.childs) : undefined;
     for (let i = 0; i < ast.childs.length; i++) {
         let generateAssemblyChild: boolean = true;
         if (emitter.childPrelude) {
@@ -359,7 +382,16 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
                 generateAssemblyChild = false;
             }
         }
-        if (generateAssemblyChild) ret = ret.concat(compile(vocabulary, ast.childs[i], target));
+        if (generateAssemblyChild) {
+            const action = seqPlan?.get(ast.childs[i]);
+            if (action !== undefined && ast.childs[i].type !== "while") {
+                ret = ret.concat(action.asm);
+            } else {
+                S.zpPureFillXZero = action?.xZero === true;
+                ret = ret.concat(compile(vocabulary, ast.childs[i], target));
+                S.zpPureFillXZero = false;
+            }
+        }
         if (emitter.childEpilogue) {
             const retAsseblyChildEpilogue = emitter.childEpilogue(ast, i, target);
             labelNumbering(retAsseblyChildEpilogue);
@@ -393,11 +425,105 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
             // Init on demand: drop prelude inits nothing
             // in the generated program references, before
             // scanning roots, so their JSRs root no body.
+            // Pure runtime bodies: extract the marked
+            // segments, keep exactly those the generated
+            // code calls (by runtime label or ZPCALL entry,
+            // transitively through live naked and pure
+            // bodies -- EMIT's JMP CLS roots CLS), drop the
+            // rest, and relocate live ones after END_PRG
+            // like naked bodies, so an unused routine costs
+            // nothing and a used one pays no jump-over.
+            const pureSegments: { name: string, lines: Assembly }[] = [];
+            if (is6502Target(target)) {
+                const kept: Assembly = [];
+                for (let i = 0; i < ret.length; i++) {
+                    const begin = ret[i].match(/^; runtime-pure begin (\S+)$/);
+                    if (begin === null) { kept.push(ret[i]); continue; }
+                    const lines: Assembly = [];
+                    i++;
+                    while (i < ret.length
+                        && !ret[i].startsWith("; runtime-pure end ")) {
+                        lines.push(ret[i++]);
+                    }
+                    pureSegments.push({ name: begin[1], lines });
+                }
+                ret = kept;
+            }
+            // Prune after extraction: a pure body's own
+            // screen constants must not root the CLS init.
             ret = pruneProgInit6502(ret, ast, target);
+            const vic20Aliases: Record<string, string> = target === "vic20"
+                ? { CLS: "CLS_VIC20", EMIT: "EMIT_VIC20", SCROLL_UP: "SCROLL_UP_VIC20" }
+                : {};
+            const nakedLines = new Map<string, Assembly>();
+            for (const child of ast.childs) {
+                if (nakedDefinitionOf(child) === undefined) continue;
+                const asmToken = child.childs[0].childs.find(
+                    (c: Token) => c.type === "asm");
+                const codeToken = asmToken?.childs[0];
+                if (codeToken === undefined) continue;
+                nakedLines.set(child.txt, codeToken.type === "array_block"
+                    ? codeToken.childs.map((t: Token) => t.txt)
+                    : [codeToken.txt]);
+            }
+            const called = scanCalledLabels(ret);
+            const livePure = new Set<string>();
+            const liveNaked = new Set<string>();
+            for (let changed = true; changed;) {
+                changed = false;
+                for (const name of [...called]) {
+                    const nakedName = vic20Aliases[name] ?? name;
+                    if (nakedLines.has(nakedName) && !liveNaked.has(nakedName)) {
+                        liveNaked.add(nakedName);
+                        changed = true;
+                        for (const label of scanCalledLabels(nakedLines.get(nakedName)!)) {
+                            if (!called.has(label)) { called.add(label); changed = true; }
+                        }
+                    }
+                }
+                for (const segment of pureSegments) {
+                    if (livePure.has(segment.name)) continue;
+                    // On VIC-20 the plain label belongs to
+                    // the *_VIC20 naked body; the pure body
+                    // of that name is shadowed and dead.
+                    const byName = called.has(segment.name)
+                        && vic20Aliases[segment.name] === undefined;
+                    const byEntry = segment.lines.some(line =>
+                        /^ZPCALL_\d+:$/.test(line.trim())
+                        && called.has(line.trim().slice(0, -1)));
+                    if (byName || byEntry) {
+                        livePure.add(segment.name);
+                        changed = true;
+                        for (const label of scanCalledLabels(segment.lines)) {
+                            if (!called.has(label)) { called.add(label); changed = true; }
+                        }
+                    }
+                }
+            }
             const savedRoots = S.nakedCodegenRoots;
-            S.nakedCodegenRoots = scanCalledLabels(ret);
+            S.nakedCodegenRoots = called;
             try {
-                ret = ret.concat(emitter.emit(ast, target));
+                const emitted = emitter.emit(ast, target);
+                const liveLines = pureSegments
+                    .filter(segment => livePure.has(segment.name))
+                    .flatMap(segment => {
+                        const lines = segment.lines.filter(line =>
+                            !/^JMP AFTER_\d+$/.test(line.trim())
+                            && !/^AFTER_\d+:$/.test(line.trim()));
+                        const entry = lines.findIndex(line =>
+                            /^ZPCALL_\d+:$/.test(line.trim()));
+                        lines.splice(entry === -1 ? 0 : entry, 0,
+                            `; pure runtime routine '${segment.name}' (live: called from generated code)`,
+                            `${segment.name}:`);
+                        return lines;
+                    });
+                const endPrg = emitted.indexOf("END_PRG:");
+                if (liveLines.length > 0 && endPrg !== -1) {
+                    emitted.splice(endPrg + 2, 0, ...liveLines);
+                } else if (liveLines.length > 0) {
+                    emitted.push(...liveLines);
+                }
+                ret = ret.concat(emitted);
             } finally {
                 S.nakedCodegenRoots = savedRoots;
             }

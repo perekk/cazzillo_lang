@@ -12,7 +12,7 @@ import {
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
     isArrayLikeType, isDerivedType, isMacroSignature, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
-    macroTraceFilterMatches, nakedDefinitionOf, numberMask, parseLiteralBigInt, setUnionInstantiator, signatureDisplayIns, sizeOfContextMetadata, sizeOfValueType,
+    macroTraceFilterMatches, nakedDefinitionOf, runtimePureDefinitionOf, numberMask, parseLiteralBigInt, setUnionInstantiator, signatureDisplayIns, sizeOfContextMetadata, sizeOfValueType,
     resetCompilerState, tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
 import type {
@@ -1305,7 +1305,8 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
             || (token.type === "literal" && token.literalType?.[0] === "word")
             || txt.startsWith("__");
         const isExemptFile = exemptReservedWords
-            || filename.endsWith("/lib/core.cazz");
+            || filename.endsWith("/lib/core.cazz")
+            || filename.endsWith("/lib/runtime.cazz");
         if (isWordMention && txt.startsWith("__") && !isExemptFile
             && !(token.type === "literal" && token.literalType === "string")) {
             logError(loc, `word '${txt}' starts with '__', which is reserved for compiler and macro-generated names`);
@@ -12815,9 +12816,12 @@ export function checkForUnusedCode(ast: Token) {
                 inNaked || nakedDefinitionOf(child) !== undefined);
             if (child.type === "lit_word") {
                 if (child.childs.length === 1 && child.childs[0].grabFromStack) continue;
-                // Naked definitions stay: nakedBodiesAsm
-                // decides liveness from the generated code.
-                if (nakedDefinitionOf(child) !== undefined) continue;
+                // Naked and pure runtime definitions stay:
+                // post-codegen liveness decides from the
+                // generated calls (nakedBodiesAsm and the
+                // runtime-pure segment pass in compile()).
+                if (nakedDefinitionOf(child) !== undefined
+                    || runtimePureDefinitionOf(child)) continue;
                 // A rom-array declaration is a data asset,
                 // like a naked table: a kernel may read the
                 // emitted <name>_table label from asm with
@@ -12907,10 +12911,11 @@ export function checkForUnusedCode(ast: Token) {
                     // the simulator (see scanSimReferences).
                     if (def.simOnly || simReferencedDefs.has(def)) return true;
                     if (def.type === "function") {
-                        // Naked definitions stay registered:
-                        // nakedBodiesAsm decides liveness from
-                        // the generated code.
-                        return def.naked || def.reference.length > 0
+                        // Naked and pure runtime definitions
+                        // stay registered: post-codegen
+                        // liveness decides from generated calls.
+                        return def.naked || def.signatures.some(sig => runtimePureDefinitionOf(sig.token))
+                            || def.reference.length > 0
                     } else {
                         // Hidden foreach scan state: no source word
                         // references it, but the loop needs the slots.

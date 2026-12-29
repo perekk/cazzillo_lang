@@ -1538,6 +1538,8 @@ export type CompilerState = {
     zpClassicEntryDeadSignatures: Set<FunctionSignature>;
     zpInlineStack: ZpInlineFrame[];
     zpReturnStack: ZpReturnFrame[];
+    zpPureFillXZero: boolean;
+    zpCompilingClassicCopy: boolean;
     zpAccumulatorInlinePlans: Set<ZpInlinePlan>;
     allocReportEnabled: boolean;
     // Self-modifying code gate: a library file may declare
@@ -1846,6 +1848,8 @@ export const S: CompilerState = {
     zpClassicEntryDeadSignatures: new Set<FunctionSignature>(),
     zpInlineStack: [],
     zpReturnStack: [],
+    zpPureFillXZero: false,
+    zpCompilingClassicCopy: false,
     zpAccumulatorInlinePlans: new Set<ZpInlinePlan>(),
     // Allocation analysis (opt-in report, --alloc-report). Whole-program:
     // it inventories variables and contexts, builds the call graph and
@@ -2170,6 +2174,8 @@ export function resetCompilerState() {
     S.zpClassicEntryDeadSignatures = new Set();
     S.zpInlineStack = [];
     S.zpReturnStack = [];
+    S.zpPureFillXZero = false;
+    S.zpCompilingClassicCopy = false;
     S.targetNumberWidth = 16;
     S.zpAllocationComments = [];
     S.zpUnsafeSignatures = new Set<FunctionSignature>();
@@ -3442,6 +3448,20 @@ export function nakedDefinitionOf(token: Token): VarDefinitionFunction | undefin
     if (token.type !== "lit_word") return undefined;
     const def = getWordDefinition(token.context, token.txt);
     return def?.type === "function" && def.naked ? def : undefined;
+}
+
+// A pure (non-naked) top-level function defined in the
+// system runtime file is a runtime routine like a naked
+// one: its name is the asm label callers JSR, and its
+// liveness is decided after code generation from the
+// generated calls, not by word references (prelude and
+// EMIT reach CLS by JSR/JMP, never by a Cazzillo call).
+export function runtimePureDefinitionOf(token: Token | undefined): boolean {
+    return token !== undefined && token.type === "lit_word"
+        && token.loc.filename.endsWith("/lib/runtime.cazz")
+        && /^[A-Za-z_][A-Za-z0-9_]*$/.test(token.txt)
+        && token.childs[0]?.type === "ref_block"
+        && nakedDefinitionOf(token) === undefined;
 }
 
 export function getFunctionIndex(): number {

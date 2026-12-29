@@ -177,29 +177,23 @@
     "RTS"
 ]]
 
-; Clear the screen and home the cursor (CURX, CURY,
-; CURSOR). Called by the program init (only when the
-; program has text output) and by EMIT. Hand loop, four
-; stores per turn: smaller than staging the general
-; MEMSET when MEMSET is not already live (measured).
-'CLS :[ naked asm [
-    "LDX #4"
-    "STX CURSOR+1"
-    "LDX #0"
-    "STX CURX"
-    "STX CURY"
-    "STX CURSOR"
-    "LDA #$20"
-    "LOOP_CLS:"
-    "STA $0400,X"
-    "STA $04FA,X"
-    "STA $05F4,X"
-    "STA $06EE,X"
-    "INX"
-    "CPX #$FA"
-    "BNE LOOP_CLS"
-    "RTS"
-]]
+; Clear the screen and home the cursor (CURX $76, CURY
+; $77, CURSOR $78/$79). Called by the program init (only
+; when the program has text output) and by EMIT. Pure
+; Cazzillo: the constant poke run homes the cursor with
+; the zero group in X, shared with the pure-store fill
+; index, and the fill unrolls to four indexed stores per
+; turn -- the same 32 bytes the hand loop emitted. The
+; comparison is the internal __lt primitive because this
+; file is prepended before lib/core.cazz defines '<'.
+'CLS :[
+    poke 121 4 !<
+    poke 118 0 !<
+    poke 119 0 !<
+    poke 120 0 !<
+    'addr 1024
+    while addr __lt 2024 [poke addr 32 !< inc addr]
+]
 
 ; Convert STACKACCESS to packed BCD in BCD (3 bytes, 5
 ; digits), destroying STACKACCESS. PRINT_INT and NUM2STR
