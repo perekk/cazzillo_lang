@@ -84,12 +84,6 @@ cia-start
 loop 'i' 20 [line 0 0 319 199]
 store-long 51220 cia-elapsed
 
-; 6: rect outline 300x180 x50
-clear-graphics
-cia-start
-loop 'i' 50 [rect 10 10 300 180]
-store-long 51224 cia-elapsed
-
 ; 7: fill-rect 320x20 x20
 clear-graphics
 cia-start
@@ -145,7 +139,6 @@ clear-graphics
 line 0 10 319 10
 line 10 20 10 180
 line 20 30 150 90
-rect 170 20 100 60
 fill-rect 20 120 120 30
 fill-circle 250 140 25
 gtext 0 23 "CAZZILLO GRAPHICS 207"

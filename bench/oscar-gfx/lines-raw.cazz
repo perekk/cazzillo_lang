@@ -1,4 +1,4 @@
-; 1040 lines centre to every border pixel, raw: no pen, no cell colour. Twin of rect100.c. Results (Long cycles)
+; 1040 lines centre to every border pixel, raw: bitmap only. Results (Long cycles)
 ; at $C800: [0]=hires+clear+1040 lines total,
 ; [1]=clear+1040 lines loop only. Scene left in RAM
 ; for bitmap/cell dump comparison.

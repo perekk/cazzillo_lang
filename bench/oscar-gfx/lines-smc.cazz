@@ -1,4 +1,4 @@
-; iteration. Twin of rect100.c. Results (Long cycles)
+; iteration. Results (Long cycles)
 ; at $C800: [0]=hires+clear+1040 lines total,
 ; [1]=clear+1040 lines loop only. Scene left in RAM
 ; for bitmap/cell dump comparison.

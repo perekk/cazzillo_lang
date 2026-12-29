@@ -134,52 +134,23 @@ md += `\nCompile wall: Cazzillo ${cc.ms.toFixed(0)} ms, ` +
   `Oscar bitmap ${oscBmp.ms.toFixed(0)} ms ` +
   `(host shared, indicative only).\n`;
 md += `\n## Reading\n\n` +
-  `Pure Cazzillo vs Oscar same visual work: ` +
-  `0.80x cycles (win), 1.35x bytes (lose). ` +
-  `Oscar bitmap-only is 0.32x our cycles and ` +
-  `0.42x our bytes but colours no cells: its ` +
-  `generated-code bm_line walk is the meat here, ` +
-  `~10.5k cycles/line vs our pure ~32.4k. ` +
-  `Colouring cells at user level costs Oscar ` +
-  `+2343 bytes and ~+30k cycles/line (per-pixel ` +
-  `cell poke walk); we colour only on cell entry ` +
-  `inside the core. Bitmap diff 51 pixels is ` +
-  `Bresenham tie-breaking; cells identical at ` +
-  `same visual work.\n\n` +
+  `Bitmap-only parity (colour is color-box, separate): ` +
+  `Oscar generated-code bm_line walk is the meat, ` +
+  `~10.5k cycles/line against our pure line/rawline ` +
+  `~27-29k. Guard-stamp range proof now reaches the ` +
+  `line parameters (while x < 320), so the generic ` +
+  `signed/clipped diagonal leaves the binary; ` +
+  `hline/vline stay for the axis lines. Bitmap diff zero: ` +
+  `same Bresenham tie-breaking.\n\n` +
   `SMC variant (--allow-selfmod, declared separate): ` +
-  `24.1M cycles, 0.72x pure, still 2.2x Oscar ` +
-  `bitmap-only, at 15669 bytes: it carries the pure ` +
-  `diag fallback plus build/template/buffer, many ` +
-  `lines here are y-major or short and stay pure, ` +
-  `and dx/dy change every line so the cache rebuilds ` +
-  `every time. Bitmap diff vs pure is the same 51 ` +
-  `tie-breaking pixels as Oscar. This row was invalid ` +
-  `until the generated-loop return push was fixed: ` +
-  `dasm reads #>label-1 as (#>label)-1, so the return ` +
-  `address landed 256 bytes low and the first ` +
-  `generated line never returned (tests/smc_probe).\n\n` +
-  `Rawline (pixels only, no clip/cell, endpoints ` +
-  `assumed on screen like rawplot) is the honest ` +
-  `walk comparison against Oscar bitmap-only; ` +
-  `rawline-smc is the same generated loop with the ` +
-  `dirty flag never armed. Cells diff for raw rows ` +
-  `is the clear colour everywhere (no cell pokes).\n\n` +
-  `Levers to recover diagonals, by frequency ` +
-  `(1040 lines, ~136k pixels): (1) extend SMC y-major and ` +
-  `shrink its carried pure fallback - most ` +
-  `lines here are x-major but cache rebuild per ` +
-  `line (dx/dy change every line) must be ` +
-  `measured against Oscar rebuild; (2) pure ` +
-  `diag core: per-pixel poke+mask+dirty+err in ` +
-  `zp is ~247 cycles/pixel vs Oscar generated ` +
-  `~79 - specialise octant/direction at line ` +
-  `entry (8 cores or generated), strength-reduce ` +
-  `cell dirty test; (3) bytes: range analysis ` +
-  `does not prove these loop coordinates ` +
-  `on-screen through SNumber line params, so ` +
-  `generic signed/clipped diag + hline + vline ` +
-  `all stay (7460 B); proving on-screen here ` +
-  `is the same DCE lever that won circle100.\n`;
+  `still about 2.1x Oscar bitmap-only cycles at ` +
+  `several times the bytes: pure fallback plus ` +
+  `build/template/buffer, y-major/short lines stay ` +
+  `pure, dx/dy change every line so the cache ` +
+  `rebuilds every time.\n\n` +
+  `Levers left: SMC y-major, cheaper rebuild, ` +
+  `smaller carried fallback; pure diag octant/` +
+  `direction specialisation.\n`;
 console.log(md);
 await Deno.writeTextFile(`${here}LINES.md`, md);
 await Deno.writeTextFile(`${tmp}/keep.txt`, tmp);

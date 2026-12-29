@@ -2104,7 +2104,23 @@ export function analyzeZpByteRanges(ast: Token) {
                 for (const signature of def.signatures) {
                     if (signature.token.childs[0] !== token) continue;
                     const params: VarDefinitionValue[] = [];
-                    for (const child of token.childs.filter(isParameter).reverse()) {
+                    // Written order from source locations:
+                    // ref_block childs are declaration order
+                    // before grouping and reversed after it,
+                    // and this analysis runs on both sides of
+                    // that flip (the first run prunes), so
+                    // childs order alone maps arguments onto
+                    // the wrong parameters in one of them.
+                    const paramChildren = token.childs.filter(isParameter);
+                    const located = paramChildren.every(c => c.loc !== undefined)
+                        && new Set(paramChildren.map(c =>
+                            `${c.loc!.filename}:${c.loc!.row}:${c.loc!.col}`)).size
+                            === paramChildren.length;
+                    const ordered = located
+                        ? [...paramChildren].sort((a, b) =>
+                            a.loc!.row - b.loc!.row || a.loc!.col - b.loc!.col)
+                        : paramChildren.reverse();
+                    for (const child of ordered) {
                         const paramDef = zpValueDef(child);
                         if (paramDef !== undefined) {
                             params.push(paramDef);
@@ -2455,6 +2471,78 @@ export function analyzeZpByteRanges(ast: Token) {
             });
         });
     }
+    // Guard refinement: stamp reads under a while/if/either
+    // condition that proves the variable below a bound. The
+    // stamp holds in traversal order until the variable is
+    // assigned or incremented; a nested definition body runs
+    // at call time, outside the guard, and gets no stamp.
+    const stamp = (token: Token, guards: Map<Token, number>, literalBoundsOnly = false) => {
+        if (token.type === "word_block" || token.simBody) return;
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            const hi = def === undefined ? undefined : guards.get(def.token);
+            if (hi !== undefined) {
+                token.zpRangeHi = token.zpRangeHi === undefined
+                    ? hi : Math.min(token.zpRangeHi, hi);
+            }
+        }
+        const withGuard = (cond: Token): Map<Token, number> => {
+            const found = guardOf(cond);
+            if (found === undefined) return guards;
+            // Before the fixpoint a variable bound's
+            // interval is still its seed (a Byte bound
+            // reads hi 0 from the unfilled byte maximum),
+            // which would stamp reads with a bound nobody
+            // proved. Only literal bounds stamp early;
+            // variable bounds stamp in the second pass.
+            if (literalBoundsOnly
+                && zpConstantLiteral(found.guard.boundExpr) === undefined) {
+                return guards;
+            }
+            const bound = zpIntervalOf(found.guard.boundExpr);
+            if (bound.hi >= 65535) return guards;
+            const hi = bound.hi - (found.guard.strict ? 1 : 0);
+            if (hi < 0) return guards;
+            const inner = new Map(guards);
+            const existing = inner.get(found.def.token);
+            inner.set(found.def.token,
+                existing === undefined ? hi : Math.min(existing, hi));
+            return inner;
+        };
+        if (token.type === "while" && token.childs.length === 2) {
+            stamp(token.childs[0], guards, literalBoundsOnly);
+            stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
+            return;
+        }
+        if (token.type === "if" && token.childs.length === 2) {
+            stamp(token.childs[0], guards, literalBoundsOnly);
+            stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
+            return;
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            stamp(token.childs[0], guards, literalBoundsOnly);
+            stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
+            stamp(token.childs[2], guards, literalBoundsOnly);
+            return;
+        }
+        if (token.type === "ref_block") {
+            for (const child of token.childs) stamp(child, new Map(), literalBoundsOnly);
+            return;
+        }
+        const assigned = (token.type === "set_word" || token.type === "lit_word")
+            ? zpValueDef(token)
+            : (token.type === "inc" || token.type === "dec") && token.childs.length === 1
+                ? zpValueDef(token.childs[0]) : undefined;
+        for (const child of token.childs) stamp(child, guards, literalBoundsOnly);
+        if (assigned !== undefined) guards.delete(assigned.token);
+    };
+    // Stamp before the fixpoint too: parameter intervals
+    // join call-site argument intervals, and a guarded
+    // read (while x < 320) must carry its bound into that
+    // join or the callee keeps the unguarded interval.
+    // Literal bounds are known already; variable bounds
+    // get their stamp from the second pass below.
+    stamp(ast, new Map(), true);
     // Least fixpoint: bounds only grow, capped at 255. A
     // self-referential assignment not capped by mod/div would
     // climb one step per round, so it jumps straight to 255.
@@ -2546,61 +2634,6 @@ export function analyzeZpByteRanges(ast: Token) {
         const value = zpConstantLiteral(expr);
         if (value !== undefined) S.zpExactConstants.set(key, value);
     }
-    // Guard refinement: stamp reads under a while/if/either
-    // condition that proves the variable below a bound. The
-    // stamp holds in traversal order until the variable is
-    // assigned or incremented; a nested definition body runs
-    // at call time, outside the guard, and gets no stamp.
-    const stamp = (token: Token, guards: Map<Token, number>) => {
-        if (token.type === "word_block" || token.simBody) return;
-        if (token.type === "word" && token.childs.length === 0) {
-            const def = zpValueDef(token);
-            const hi = def === undefined ? undefined : guards.get(def.token);
-            if (hi !== undefined) {
-                token.zpRangeHi = token.zpRangeHi === undefined
-                    ? hi : Math.min(token.zpRangeHi, hi);
-            }
-        }
-        const withGuard = (cond: Token): Map<Token, number> => {
-            const found = guardOf(cond);
-            if (found === undefined) return guards;
-            const bound = zpIntervalOf(found.guard.boundExpr);
-            if (bound.hi >= 65535) return guards;
-            const hi = bound.hi - (found.guard.strict ? 1 : 0);
-            if (hi < 0) return guards;
-            const inner = new Map(guards);
-            const existing = inner.get(found.def.token);
-            inner.set(found.def.token,
-                existing === undefined ? hi : Math.min(existing, hi));
-            return inner;
-        };
-        if (token.type === "while" && token.childs.length === 2) {
-            stamp(token.childs[0], guards);
-            stamp(token.childs[1], withGuard(token.childs[0]));
-            return;
-        }
-        if (token.type === "if" && token.childs.length === 2) {
-            stamp(token.childs[0], guards);
-            stamp(token.childs[1], withGuard(token.childs[0]));
-            return;
-        }
-        if (token.type === "either" && token.childs.length === 3) {
-            stamp(token.childs[0], guards);
-            stamp(token.childs[1], withGuard(token.childs[0]));
-            stamp(token.childs[2], guards);
-            return;
-        }
-        if (token.type === "ref_block") {
-            for (const child of token.childs) stamp(child, new Map());
-            return;
-        }
-        const assigned = (token.type === "set_word" || token.type === "lit_word")
-            ? zpValueDef(token)
-            : (token.type === "inc" || token.type === "dec") && token.childs.length === 1
-                ? zpValueDef(token.childs[0]) : undefined;
-        for (const child of token.childs) stamp(child, guards);
-        if (assigned !== undefined) guards.delete(assigned.token);
-    };
     stamp(ast, new Map());
 }
 

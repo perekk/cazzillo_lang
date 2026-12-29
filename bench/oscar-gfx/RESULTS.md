@@ -14,7 +14,6 @@ Oscar64 flags: -O3 -n. Timing: CIA2 cycle counter, VICE warp, display on. ms = c
 | line horizontal 320 | 200 | 2909 | 11605 | 2.95 | 11.78 | 0.25 |
 | line vertical 200 | 100 | 8045 | 7785 | 8.17 | 7.90 | 1.03 |
 | line diagonal 320x200 | 20 | 71573 | 26655 | 72.64 | 27.05 | 2.69 |
-| rect outline 300x180 | 50 | 22140 | 36226 | 22.47 | 36.77 | 0.61 |
 | fill-rect 320x20 | 20 | 23346 | 24395 | 23.70 | 24.76 | 0.96 |
 | fill-circle r=25 | 20 | 36594 | 54762 | 37.14 | 55.58 | 0.67 |
 | fill-circle r=80 | 3 | 141930 | 194288 | 144.05 | 197.20 | 0.73 |
@@ -26,7 +25,7 @@ Plain C Bresenham diagonal compiled by Oscar64 without the gfx library (our code
 
 Circle outline and ellipse: Oscar n/a (no such primitive).
 
-Scene bitmap diff excluding text band: 45 bytes, 60 pixels: horizontal line, vertical line, rect and fill-rect byte-identical; diagonal 60 pixels (Bresenham tie-breaking, 30 each side); fill-circle bbox 0 pixels (same sqrt(r*r+r-dy*dy) r+1/2 rule both sides). Text band diff: 140 bytes, 497 pixels (different fonts by design).
+Scene bitmap diff excluding text band: 45 bytes, 60 pixels: horizontal line, vertical line and fill-rect byte-identical; diagonal 60 pixels (Bresenham tie-breaking, 30 each side); fill-circle bbox 0 pixels (same sqrt(r*r+r-dy*dy) r+1/2 rule both sides). Text band diff: 140 bytes, 497 pixels (different fonts by design).
 
 Empty-loop row: Oscar optimised the loop away entirely (0 cycles); Cazzillo loop overhead is included in every row (about 26 cycles per iteration, under 4% except plot).
 

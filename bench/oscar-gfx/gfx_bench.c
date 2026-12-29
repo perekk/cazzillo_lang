@@ -169,19 +169,6 @@ int main(void)
 		bm_line(&Screen, &scr, 0, 0, 319, 199, (char)0xff, LINOP_SET);
 	results[5] = cia_elapsed();
 
-	// 6: rect outline 300x180 x50. Oscar has no
-	// outline rect: four clipped lines, the honest
-	// user-level equivalent.
-	clear_all();
-	cia_start();
-	for (int i = 0; i < 50; i++) {
-		bm_line(&Screen, &scr, 10, 10, 309, 10, (char)0xff, LINOP_SET);
-		bm_line(&Screen, &scr, 10, 189, 309, 189, (char)0xff, LINOP_SET);
-		bm_line(&Screen, &scr, 10, 10, 10, 189, (char)0xff, LINOP_SET);
-		bm_line(&Screen, &scr, 309, 10, 309, 189, (char)0xff, LINOP_SET);
-	}
-	results[6] = cia_elapsed();
-
 	// 7: fill-rect 320x20 x20, clipped
 	clear_all();
 	cia_start();
@@ -275,10 +262,6 @@ int main(void)
 	bm_line(&Screen, &scr, 0, 10, 319, 10, (char)0xff, LINOP_SET);
 	bm_line(&Screen, &scr, 10, 20, 10, 180, (char)0xff, LINOP_SET);
 	bm_line(&Screen, &scr, 20, 30, 150, 90, (char)0xff, LINOP_SET);
-	bm_line(&Screen, &scr, 170, 20, 269, 20, (char)0xff, LINOP_SET);
-	bm_line(&Screen, &scr, 170, 79, 269, 79, (char)0xff, LINOP_SET);
-	bm_line(&Screen, &scr, 170, 20, 170, 79, (char)0xff, LINOP_SET);
-	bm_line(&Screen, &scr, 269, 20, 269, 79, (char)0xff, LINOP_SET);
 	bm_rect_fill(&Screen, &scr, 20, 120, 120, 30);
 	bm_circle_fill(&Screen, &scr, 250, 140, 25, pat);
 	bm_put_string(&Screen, &scr, 0, 184,

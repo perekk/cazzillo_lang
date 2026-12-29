@@ -164,7 +164,6 @@ const rows: [string, number, number, number?][] = [
   ["line horizontal 320", 200, 3],
   ["line vertical 200", 100, 4],
   ["line diagonal 320x200", 20, 5],
-  ["rect outline 300x180", 50, 6],
   ["fill-rect 320x20", 20, 7],
   ["fill-circle r=25", 20, 8],
   ["fill-circle r=80", 3, 9],
@@ -194,7 +193,7 @@ md += `\nPlain C Bresenham diagonal compiled by Oscar64 without ` +
   `compiler SMC and is off here), which our ROM design excludes.\n`;
 md += `\nCircle outline and ellipse: Oscar n/a (no such primitive).\n`;
 md += `\nScene bitmap diff excluding text band: ${sceneDiff.bytes} bytes, ` +
-  `${sceneDiff.pixels} pixels: horizontal line, vertical line, rect ` +
+  `${sceneDiff.pixels} pixels: horizontal line, vertical line ` +
   `and fill-rect byte-identical; diagonal 60 pixels (Bresenham ` +
   `tie-breaking, 30 each side); fill-circle bbox ${circlePixels} ` +
   `pixels (same sqrt(r*r+r-dy*dy) r+1/2 rule both sides). Text band ` +

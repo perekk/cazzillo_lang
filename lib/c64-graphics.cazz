@@ -586,8 +586,9 @@ def map-ram [poke 1 0x30 !<]
 ; Raw horizontal/vertical: span bytes / mask walk,
 ; no cell span. Endpoints on screen, order free.
 'gfx-rawhline :[noinline 'x1 SNumber 'x2 SNumber 'y SNumber
-  'lo [x1 + x2 - [gfx-abs x2 - x1]] !n shr 1
-  'hi [x1 + x2 + [gfx-abs x2 - x1]] !n shr 1
+  'lo x1 !n
+  'hi x2 !n
+  if x2 < x1 [lo: x2 !n hi: x1 !n]
   'row y !n band 248
   gfx-span-bytes
     GFX_BITMAP + [row shl 5] + [row shl 3]
@@ -597,8 +598,9 @@ def map-ram [poke 1 0x30 !<]
     [hi shr 3] - [lo shr 3]
 ]
 'gfx-rawvline :[noinline 'x SNumber 'y1 SNumber 'y2 SNumber
-  'rvlo [y1 + y2 - [gfx-abs y2 - y1]] !n shr 1
-  'rvhi [y1 + y2 + [gfx-abs y2 - y1]] !n shr 1
+  'rvlo y1 !n
+  'rvhi y2 !n
+  if y2 < y1 [rvlo: y2 !n rvhi: y1 !n]
   'rvrow0 rvlo band 248
   'rvaddr GFX_BITMAP + [rvrow0 shl 5] + [rvrow0 shl 3]
     + [x !n band 0xfff8] + [rvlo band 7]
@@ -674,6 +676,56 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
+; One byte column of a filled rectangle, count rows
+; from yb inside its first cell: whole cell bands
+; unrolled, address steps +1 inside a band and +313
+; into the next. Masked form for the two edge columns,
+; plain 0xFF for whole columns between them.
+'gfx-fill-col-mask :[noinline 'addr Number 'mask Byte
+    'count Byte 'yb Byte
+  while count > 0 [
+    either yb = 0 !< and count >= 8 [
+      poke addr [peek addr] bor mask
+      poke addr + 1 [peek addr + 1] bor mask
+      poke addr + 2 [peek addr + 2] bor mask
+      poke addr + 3 [peek addr + 3] bor mask
+      poke addr + 4 [peek addr + 4] bor mask
+      poke addr + 5 [peek addr + 5] bor mask
+      poke addr + 6 [peek addr + 6] bor mask
+      poke addr + 7 [peek addr + 7] bor mask
+      count: count - 8 !<
+      if count > 0 [addr: addr + 320]
+    ] [
+      poke addr [peek addr] bor mask
+      dec count
+      if count > 0 [
+        inc yb
+        either yb = 8 !< [yb: 0 !< addr: addr + 313] [inc addr]
+      ]
+    ]
+  ]
+]
+'gfx-fill-col-255 :[noinline 'addr Number
+    'count Byte 'yb Byte
+  while count > 0 [
+    either yb = 0 !< and count >= 8 [
+      poke addr 255 !< poke addr + 1 255 !<
+      poke addr + 2 255 !< poke addr + 3 255 !<
+      poke addr + 4 255 !< poke addr + 5 255 !<
+      poke addr + 6 255 !< poke addr + 7 255 !<
+      count: count - 8 !<
+      if count > 0 [addr: addr + 320]
+    ] [
+      poke addr 255 !<
+      dec count
+      if count > 0 [
+        inc yb
+        either yb = 8 !< [yb: 0 !< addr: addr + 313] [inc addr]
+      ]
+    ]
+  ]
+]
+
 ; --- rectangles -----------------------------------------
 'gfx-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
   if w > 0 and h > 0 [
@@ -691,10 +743,8 @@ def map-ram [poke 1 0x30 !<]
   if w > 0 and h > 0 [
     'onscreen x >= 0 and y >= 0 and x + w <= 320 and y + h <= 200
     if onscreen [
-      ; Fully on screen: masks, byte count and cell
-      ; row computed once, the row address advances
-      ; incrementally, cell colours written once per
-      ; touched cell row instead of once per row.
+      ; Fully on screen: masks and byte count computed
+      ; once, columns filled top to bottom.
       'ux x !n
       'uy y !n
       'uhi [x + w - 1] !n
@@ -703,21 +753,29 @@ def map-ram [poke 1 0x30 !<]
         + [ux band 0xfff8] + [uy band 7]
       'left [255 shr [ux band 7]] !<
       'right [[255 shl [7 - [uhi band 7]]] band 255] !<
-      'bytes [uhi shr 3] - [ux shr 3]
+      'bytes [[uhi shr 3] - [ux shr 3]] !<
       'yb [uy band 7] !<
-      'row 0
-      while row < h [
-        gfx-span-bytes addr left right bytes
-        inc row
-        if row < h [
-          either yb < 7 !< [
-            inc yb
-            inc addr
+      ; Column-major: one column loop per byte column
+      ; instead of a span call per row, the Oscar
+      ; bitblit shape. Edge columns masked, whole
+      ; columns plain 0xFF.
+      'col 0 !<
+      while col <= bytes [
+        either bytes = 0 [
+          gfx-fill-col-mask addr [left band right] !< h !< yb
+        ] [
+          either col = 0 [
+            gfx-fill-col-mask addr left h !< yb
           ] [
-            yb: 0 !<
-            addr: addr + 313
+            either col = bytes [
+              gfx-fill-col-mask addr right h !< yb
+            ] [
+              gfx-fill-col-255 addr h !< yb
+            ]
           ]
         ]
+        inc col
+        addr: addr + 8
       ]
     ]
     if [onscreen] ! [
