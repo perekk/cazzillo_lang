@@ -52,3 +52,15 @@ Base a561f74, branch gabriele-nadia-gfx. Piano: cazzillo-gabriele-elena-gfx/GFX-
   prg bench 19589 (-406), scena/oracolo invariati, probe Byte
   tutte relazioni ok. Delta8 puro e 8 ottanti respinti: SMC copre
   dx>=32, sotto domina setup; byte extra non ripagati in frequenza.
+- 100% finale (Oscar suite 2 corse, accordo <0.1%): diag pura
+  71559 (224/px) vs Oscar SMC 26672, plain-C 47372; fill r25
+  36571 vs 54787 (0.67), r80 141686 vs 194098 (0.73) con celle;
+  hline 2911, vline 8021, rect 22097, fill-rect 23323, text 19147.
+  prg bench 19589 (+2025 vs base 17564: corpi major ~1KB + span
+  onscreen ~2.2KB - confronti generici; tradeoff da Perekk),
+  207 19452 fallback 0. check_graphics OK golden 663182129.
+  SMC probe finale fnv uguale, dx319 pure 76923 miss 37991 hit
+  33210; soglia 32. Nessun gate globale (parent), nessun push.
+  Residui dichiarati: SMC solo x-major on-screen, non rientrante;
+  t/dy2/dx2 assoluti (param oltre pool zp); target puro 160/px
+  non raggiunto (224), coperto da SMC sopra soglia.
