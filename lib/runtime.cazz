@@ -3913,9 +3913,10 @@
 ; lib/c64.cazz. Pure Cazzillo: the constant pure-copy
 ; unrolls to the hand column loop (chunk 24 x 40, the
 ; only stride whose reorder cannot clobber unread
-; rows), then the pure fill clears the bottom line.
-; 167 bytes against the hand body's 276, cycles within
-; a few percent. __lt as in CLS above.
+; rows), countdown, then the pure fill clears the
+; bottom line at chunk 4. 172 bytes against the hand
+; body's 276, cycles within a percent. __lt as in
+; CLS above.
 'SCROLL_UP :[
     'addr 1024
     while addr __lt 1984 [poke addr peek [addr + 40] inc addr]

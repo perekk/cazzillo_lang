@@ -17951,13 +17951,14 @@ export function zpPureFillPlan(
 // the smaller chunks that would clobber unread rows.
 export type ZpPureCopyPlan = {
     base: number, count: number, offset: number,
-    chunk: number, iterations: number,
+    chunk: number, iterations: number, countdown: boolean,
 };
 export function zpPureCopyChunk(
-    count: number, offset: number,
-): { chunk: number, iterations: number } | undefined {
-    let best: { chunk: number, iterations: number, score: number }
-        | undefined;
+    count: number, offset: number, base: number,
+): { chunk: number, iterations: number, countdown: boolean }
+    | undefined {
+    let best: { chunk: number, iterations: number,
+        countdown: boolean, score: number } | undefined;
     for (let chunk = 1; chunk <= 64; chunk++) {
         if (count % chunk !== 0) continue;
         const iterations = count / chunk;
@@ -17973,11 +17974,25 @@ export function zpPureCopyChunk(
             if (offset < 0 && pos(d) < pos(clobber)) safe = false;
         }
         if (!safe) continue;
-        const bytes = 2 + chunk * 6 + 5;
-        const cycles = iterations * (chunk * 9 + 7);
-        const score = bytes + cycles / 512;
+        // Countdown form (X = iterations-1 down to 0,
+        // addresses shifted by -1) drops the CPX and is
+        // two bytes and two cycles per iteration cheaper;
+        // it needs the sign flag, so iterations <= 128,
+        // and a base that survives the -1 shift. Score is
+        // bytes plus eight times cycles per byte copied:
+        // a small hot copy widens its chunk, a large rare
+        // one stays compact (the pure-fill weight).
+        const countdown = iterations <= 128 && base >= 1
+            && base + offset >= 1;
+        const wide = chunk * 6 + 5 > 127;
+        const bytes = 2 + chunk * 6
+            + (countdown ? (wide ? 6 : 3) : (wide ? 8 : 5));
+        const cycles = 2 + iterations
+            * (chunk * 9 + (countdown ? (wide ? 7 : 5)
+                : (wide ? 9 : 7))) - 1;
+        const score = bytes + 8 * cycles / count;
         if (best === undefined || score < best.score) {
-            best = { chunk, iterations, score };
+            best = { chunk, iterations, countdown, score };
         }
     }
     return best;
@@ -18039,7 +18054,7 @@ export function zpPureCopyPlan(
         || base + offset < 0 || base + offset + count > 65536) {
         return undefined;
     }
-    const shape = zpPureCopyChunk(count, offset);
+    const shape = zpPureCopyChunk(count, offset, base);
     if (shape === undefined) return undefined;
     return { base, count, offset, ...shape };
 }
@@ -18206,22 +18221,34 @@ export function compilePokeInductionWhileZpRegister(ast: Token): Assembly | unde
         if (copy !== undefined) {
             const id = S.zpLabelIndex++;
             const loop = `zp_purecopy_loop_${id}`;
+            const shift = copy.countdown ? -1 : 0;
             const asm: Assembly = [
-                `; zp pure-copy constant: ${copy.base}..${copy.base + copy.count} from offset ${copy.offset}, chunk ${copy.chunk} x ${copy.iterations}`,
-                "LDX #0",
+                `; zp pure-copy constant: ${copy.base}..${copy.base + copy.count} from offset ${copy.offset}, chunk ${copy.chunk} x ${copy.iterations}${copy.countdown ? " countdown" : ""}`,
+                `LDX #${copy.countdown
+                    ? copy.iterations - 1 : 0}`,
                 `${loop}:`,
             ];
             for (let i = 0; i < copy.chunk; i++) {
                 asm.push(
-                    `LDA ${copy.base + copy.offset + i * copy.iterations},X`,
-                    `STA ${copy.base + i * copy.iterations},X`);
+                    `LDA ${copy.base + copy.offset + shift + i * copy.iterations},X`,
+                    `STA ${copy.base + shift + i * copy.iterations},X`);
             }
             // A wide chunk outgrows the branch range: close
-            // with BEQ over a JMP, the hand loop's shape.
+            // with a branch over a JMP, the hand loop's
+            // shape. Countdown exits on the sign flag.
             if (copy.chunk * 6 + 5 > 127) {
-                asm.push("INX", `CPX #${copy.iterations & 255}`,
-                    `BEQ zp_purecopy_done_${id}`, `JMP ${loop}`,
-                    `zp_purecopy_done_${id}:`);
+                if (copy.countdown) {
+                    asm.push("DEX",
+                        `BMI zp_purecopy_done_${id}`,
+                        `JMP ${loop}`, `zp_purecopy_done_${id}:`);
+                } else {
+                    asm.push("INX",
+                        `CPX #${copy.iterations & 255}`,
+                        `BEQ zp_purecopy_done_${id}`,
+                        `JMP ${loop}`, `zp_purecopy_done_${id}:`);
+                }
+            } else if (copy.countdown) {
+                asm.push("DEX", `BPL ${loop}`);
             } else {
                 asm.push("INX", `CPX #${copy.iterations & 255}`,
                     `BNE ${loop}`);
@@ -18286,12 +18313,22 @@ export function compilePokeInductionWhileZpRegister(ast: Token): Assembly | unde
     // change addr, and the loop body is the single pure
     // poke plus the unit advance already proved above, so
     // unrolling into indexed absolute stores at chunk
-    // offsets is exact. Chunk 2/4/8 (1 when it fits) is
-    // chosen by bytes plus cycles/512, a frequency-neutral
-    // weight: a rare fill prefers bytes, a hot loop the
-    // wider chunk only when it also wins that score. The
-    // remainder, if any, is plain absolute stores. The
-    // addr slot ends exact, as in the generic form.
+    // offsets is exact. The remainder, if any, is plain
+    // absolute stores. The addr slot ends exact, as in
+    // the generic form.
+    //
+    // Shape choice is bytes plus eight times cycles per
+    // byte stored, a declared frequency weight: loop
+    // overhead dominates a small fill (the 40-byte scroll
+    // clear line, paid per printed line), so it widens
+    // its chunk; a large rare fill (the 1000-byte text
+    // clear, once at startup) stays at the compact chunk
+    // whose per-byte cost is already low. Candidates:
+    // chunk 1/2/4/8 indexed loops, countdown (X from
+    // iterations-1, addresses shifted -1, no CPX) when
+    // iterations fit the sign flag, count-up when X is
+    // already zero from a poke run, and a straight line
+    // of absolute stores for tiny fills.
     if (step === 1 && endLiteral !== undefined
         && valueLiteral !== undefined) {
         const siblings = ast.parent?.childs ?? [];
@@ -18306,39 +18343,79 @@ export function compilePokeInductionWhileZpRegister(ast: Token): Assembly | unde
             : endLiteral - base + (inclusive ? 1 : 0);
         if (base !== undefined && count > 0
             && base + count <= 65536) {
-            let best: { chunk: number, iterations: number,
-                remainder: number, score: number } | undefined;
+            type Shape = { chunk: number, iterations: number,
+                remainder: number, countdown: boolean,
+                straight: boolean, score: number };
+            let best: Shape | undefined;
+            const consider = (shape: Shape) => {
+                if (best === undefined || shape.score < best.score) {
+                    best = shape;
+                }
+            };
             for (const chunk of [1, 2, 4, 8]) {
                 const iterations = Math.floor(count / chunk);
                 if (iterations === 0 || iterations > 256) continue;
                 const remainder = count - iterations * chunk;
-                const bytes = 4 + chunk * 3 + 6 + remainder * 3 + 8;
-                const cycles = iterations * (chunk * 5 + 7)
-                    + remainder * 4;
-                const score = bytes + cycles / 512;
-                if (best === undefined || score < best.score) {
-                    best = { chunk, iterations, remainder, score };
+                for (const countdown of [true, false]) {
+                    if (countdown && (iterations > 128 || base < 1)) {
+                        continue;
+                    }
+                    const ldx = !countdown && S.zpPureFillXZero
+                        ? 0 : 2;
+                    const bytes = ldx + 2 + chunk * 3
+                        + (countdown ? 3 : 5) + remainder * 3;
+                    const cycles = ldx + 2 + iterations
+                        * (chunk * 5 + (countdown ? 5 : 7)) - 1
+                        + remainder * 4;
+                    consider({ chunk, iterations, remainder,
+                        countdown, straight: false,
+                        score: bytes + 8 * cycles / count });
                 }
             }
+            if (count <= 16) {
+                const bytes = 2 + count * 3;
+                const cycles = 2 + count * 4;
+                consider({ chunk: count, iterations: 1,
+                    remainder: 0, countdown: false,
+                    straight: true,
+                    score: bytes + 8 * cycles / count });
+            }
             if (best !== undefined) {
+                const shape: Shape = best;
                 const id = S.zpLabelIndex++;
                 const loop = `zp_purefill_loop_${id}`;
                 const exit = (endLiteral + (inclusive ? 1 : 0)) & 65535;
                 const asm: Assembly = [
-                    `; zp pure-store constant fill: ${base}..${base + count} value ${valueLiteral & 255}, chunk ${best.chunk} x ${best.iterations}${best.remainder > 0 ? ` + ${best.remainder} tail` : ""}`,
-                    ...(S.zpPureFillXZero
-                        ? ["; zp: X already zero from constant poke run"]
-                        : ["LDX #0"]),
-                    `LDA #${valueLiteral & 255}`,
-                    `${loop}:`,
+                    `; zp pure-store constant fill: ${base}..${base + count} value ${valueLiteral & 255}, ${shape.straight ? "straight line" : `chunk ${shape.chunk} x ${shape.iterations}${shape.remainder > 0 ? ` + ${shape.remainder} tail` : ""}${shape.countdown ? " countdown" : ""}`}`,
                 ];
-                for (let i = 0; i < best.chunk; i++) {
-                    asm.push(`STA ${base + i * best.iterations},X`);
-                }
-                asm.push("INX", `CPX #${best.iterations & 255}`,
-                    `BNE ${loop}`);
-                for (let i = 0; i < best.remainder; i++) {
-                    asm.push(`STA ${base + best.chunk * best.iterations + i}`);
+                if (shape.straight) {
+                    asm.push(`LDA #${valueLiteral & 255}`);
+                    for (let i = 0; i < count; i++) {
+                        asm.push(`STA ${base + i}`);
+                    }
+                } else {
+                    if (shape.countdown) {
+                        asm.push(`LDX #${shape.iterations - 1}`);
+                    } else if (S.zpPureFillXZero) {
+                        asm.push("; zp: X already zero from constant poke run");
+                    } else {
+                        asm.push("LDX #0");
+                    }
+                    asm.push(`LDA #${valueLiteral & 255}`, `${loop}:`);
+                    const shift = shape.countdown ? -1 : 0;
+                    for (let i = 0; i < shape.chunk; i++) {
+                        asm.push(`STA ${base + shift + i * shape.iterations},X`);
+                    }
+                    if (shape.countdown) {
+                        asm.push("DEX", `BPL ${loop}`);
+                    } else {
+                        asm.push("INX",
+                            `CPX #${shape.iterations & 255}`,
+                            `BNE ${loop}`);
+                    }
+                    for (let i = 0; i < shape.remainder; i++) {
+                        asm.push(`STA ${base + shape.chunk * shape.iterations + i}`);
+                    }
                 }
                 // Writeback only when addr is read outside
                 // this loop; a loop-local addr (the CLS
