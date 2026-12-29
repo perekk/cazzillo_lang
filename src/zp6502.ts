@@ -1555,6 +1555,10 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     }
     const full: ZpInterval = token.out === "snumber" ? { lo: -32768, hi: 32767 }
         : token.out === "sbyte" ? { lo: -128, hi: 127 }
+        : token.out === "slong" ? { lo: -2147483648, hi: 2147483647 }
+        : token.out === "s2long" ? { lo: -9007199254740991, hi: 9007199254740991 }
+        : token.out === "long" ? { lo: 0, hi: 4294967295 }
+        : token.out === "2long" ? { lo: 0, hi: 9007199254740991 }
         : { lo: 0, hi: token.out === "byte" || token.out === "bool" ? 255 : 65535 };
     if (token.out === "bool") return { lo: 0, hi: 1 };
     if (token.type === "literal") {
@@ -18638,7 +18642,7 @@ export function compilePokeInductionWhileZpRegister(ast: Token): Assembly | unde
         if (copy !== undefined) {
             const id = S.zpLabelIndex++;
             const loop = `zp_purecopy_loop_${id}`;
-            const shift = copy.countdown ? -1 : 0;
+            const shift = 0; // X counts iterations-1..0 over base+X
             const asm: Assembly = [
                 `; zp pure-copy constant: ${copy.base}..${copy.base + copy.count} from offset ${copy.offset}, chunk ${copy.chunk} x ${copy.iterations}${copy.countdown ? " countdown" : ""}`,
                 `LDX #${copy.countdown
@@ -18819,7 +18823,7 @@ export function compilePokeInductionWhileZpRegister(ast: Token): Assembly | unde
                         asm.push("LDX #0");
                     }
                     asm.push(`LDA #${valueLiteral & 255}`, `${loop}:`);
-                    const shift = shape.countdown ? -1 : 0;
+                    const shift = 0; // X counts iterations-1..0 over base+X
                     for (let i = 0; i < shape.chunk; i++) {
                         asm.push(`STA ${base + shift + i * shape.iterations},X`);
                     }
