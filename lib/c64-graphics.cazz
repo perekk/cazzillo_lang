@@ -698,13 +698,17 @@ def map-ram [poke 1 0x30 !<]
 ; is u -= 2*minor, and u <= 0 steps the minor axis
 ; and adds 2*major, exactly the old recurrence.
 ; Direction of the major axis is specialised per
-; body (xp/xm/yp/ym, chosen once per line); the
-; minor direction is tested only on minor steps.
-; X-major bodies accumulate the pixels of one byte
+; body (xp/xm/yp/ym, chosen once per line). The
+; X-major minor step is arithmetic, not a direction
+; test: yb advances by ystep (+1 or 255) and wraps
+; through band 7 exactly when it leaves 0..7, which
+; is when col advances by colstep (+320 or -320).
 ; X-major bodies accumulate the pixels of one byte
 ; column in a Byte (bits), flushed when y steps or
-; the column ends; full columns and Y-major cell
-; bands run an inner Byte loop over the eight steps.
+; the column ends; a full column loops while mask
+; is nonzero (the mask itself counts the eight
+; steps), a Y-major cell band while row is in 0..7
+; (dec wraps to 255), so neither pays a counter.
 ; The flush/write is indexed, poke col + yb with a
 ; Byte offset, the natural form the byte-indexed
 ; peek/poke lowering turns into LDA/STA (base),Y.
@@ -712,6 +716,8 @@ def map-ram [poke 1 0x30 !<]
     'count Number 'head Byte 'err Number
     'dy2 Number 'dx2 Number 'ydir Byte
   'col addr - yb !n
+  'ystep either ydir = 1 !< [1 !<] [255 !<]
+  'colstep either ydir = 1 !< [320] [65216]
   'bits 0 !<
   'n head
   while n > 0 !< [
@@ -722,11 +728,8 @@ def map-ram [poke 1 0x30 !<]
       poke col + yb [peek col + yb] bor bits
       bits: 0 !<
       err: err + dx2
-      either ydir = 1 !< [
-        either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
-      ] [
-        either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
-      ]
+      yb: yb + ystep
+      if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
     ]
     mask: mask shr 1
   ]
@@ -737,20 +740,15 @@ def map-ram [poke 1 0x30 !<]
   'tail [count band 7] !<
   while cols > 0 !< [
     mask: 128 !<
-    n: 8 !<
-    while n > 0 !< [
+    while mask > 0 !< [
       bits: bits bor mask
-      dec n
       err: err - dy2
       if err < 512 [
         poke col + yb [peek col + yb] bor bits
         bits: 0 !<
         err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
-        ] [
-          either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
-        ]
+        yb: yb + ystep
+        if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
       ]
       mask: mask shr 1
     ]
@@ -768,11 +766,8 @@ def map-ram [poke 1 0x30 !<]
       poke col + yb [peek col + yb] bor bits
       bits: 0 !<
       err: err + dx2
-      either ydir = 1 !< [
-        either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
-      ] [
-        either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
-      ]
+      yb: yb + ystep
+      if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
     ]
     mask: mask shr 1
   ]
@@ -782,6 +777,8 @@ def map-ram [poke 1 0x30 !<]
     'count Number 'head Byte 'err Number
     'dy2 Number 'dx2 Number 'ydir Byte
   'col addr - yb !n
+  'ystep either ydir = 1 !< [1 !<] [255 !<]
+  'colstep either ydir = 1 !< [320] [65216]
   'bits 0 !<
   'n head
   while n > 0 !< [
@@ -792,11 +789,8 @@ def map-ram [poke 1 0x30 !<]
       poke col + yb [peek col + yb] bor bits
       bits: 0 !<
       err: err + dx2
-      either ydir = 1 !< [
-        either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
-      ] [
-        either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
-      ]
+      yb: yb + ystep
+      if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
     ]
     mask: mask shl 1
   ]
@@ -807,20 +801,15 @@ def map-ram [poke 1 0x30 !<]
   'tail [count band 7] !<
   while cols > 0 !< [
     mask: 1 !<
-    n: 8 !<
-    while n > 0 !< [
+    while mask > 0 !< [
       bits: bits bor mask
-      dec n
       err: err - dy2
       if err < 512 [
         poke col + yb [peek col + yb] bor bits
         bits: 0 !<
         err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
-        ] [
-          either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
-        ]
+        yb: yb + ystep
+        if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
       ]
       mask: mask shl 1
     ]
@@ -838,11 +827,8 @@ def map-ram [poke 1 0x30 !<]
       poke col + yb [peek col + yb] bor bits
       bits: 0 !<
       err: err + dx2
-      either ydir = 1 !< [
-        either yb < 7 !< [inc yb] [yb: 0 !< col: col + 320]
-      ] [
-        either yb > 0 !< [dec yb] [yb: 7 !< col: col - 320]
-      ]
+      yb: yb + ystep
+      if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
     ]
     mask: mask shl 1
   ]
@@ -875,10 +861,8 @@ def map-ram [poke 1 0x30 !<]
   'tail [count band 7] !<
   while cols > 0 !< [
     row: 0 !<
-    n: 8 !<
-    while n > 0 !< [
+    while row < 8 !< [
       poke base + row [peek base + row] bor mask
-      dec n
       err: err - dx2
       if err < 512 [
         err: err + dy2
@@ -941,10 +925,8 @@ def map-ram [poke 1 0x30 !<]
   'tail [count band 7] !<
   while cols > 0 !< [
     row: 7 !<
-    n: 8 !<
-    while n > 0 !< [
+    while row < 8 !< [
       poke base + row [peek base + row] bor mask
-      dec n
       err: err - dx2
       if err < 512 [
         err: err + dy2

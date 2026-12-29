@@ -97,3 +97,67 @@ per-step 16-bit addr inc/dec becomes a Byte
 offset inc/dec. It does not reach unrolled on
 x-major diag/shallow: +6257 cycles (+17.8%) for
 -3129 bytes on 207. Final form is Perekk's choice.
+
+## Indexed loop squeezed by hand — measured 2026-12-30 (Laura)
+
+Perekk's decision: SMC stays (separate future work,
+aim Oscar parity there); the pure library form is
+Jacopo's indexed loop, no manual unroll, no naked
+core. Two hand levers on the loop bodies, each
+measured on this bench, scene byte-identical
+0 bytes/0 pixels throughout:
+
+1. Minor step arithmetic instead of direction
+   tests (x-major): yb advances by ystep (+1/255),
+   wraps through band 7 exactly when leaving 0..7,
+   col advances by colstep (+320/-320) then.
+   Diag 41408 -> 39654, prg -134 B.
+2. Full columns loop while mask nonzero, Y-major
+   bands while row in 0..7: the mask/row itself
+   counts the eight steps, no counter dec/test.
+   Diag 39654 -> 37764.
+
+| line | Jacopo loop | Laura loop | unrolled ref |
+|---|---:|---:|---:|
+| diag 320x200 | 41405 | 37764 | 35148 |
+| shallow 320x40 | 30381 | 27913 | 22633 |
+| steep 40x200 | 22044 | 21310 | 20088 |
+| reverse diag | 41407 | 37900 | 36985 |
+| negative slope | 41263 | 37861 | 36900 |
+| rawline diag | 40861 | 37214 | 34616 |
+| diag 160x100 | 21795 | 20060 | 18777 |
+| shallow 320x8 | 28087 | 25846 | 20041 |
+
+Centre-to-borders 1040 lines: pure 16565 ->
+15526 cycles/line, rawline 15549, bitmap diff 0
+vs Oscar and vs line-smc (13611 rerun, Oscar
+bitmap-only 10483). Bytes: example 207 24348 ->
+23916, gfx_bench 15013 -> 14782, lines program
+7543 -> 7398, diag bench prg 16214. Bodies
+272 -> 250 lines. Diag now 1.30x cc65 29092,
+1.42x Oscar 26660; gap to unrolled 2616 cycles
+(+7.4%) for -3561 bytes on 207 vs unrolled+Hilde.
+
+Discarded with measure: err as SNumber with
+err <= 0 sign test (diag +646, signed compare
+dearer than high-byte), err shr 8 < 2 test
+(+6037), flush accumulating bits over the peek
+(+1957), xstep/basestep table form in Y-major
+(steep +309, prg +97), single fused count loop
+head/columns/tail (diag 48885, Number count
+dec/test per pixel), inverted err branch and
+negated while test (neutral, worse reading).
+Bits-from-run-formula rejected on paper: three
+different flush formulas at step/column/tail
+ends, readability loss for a shallow-only win.
+
+Residual, declared: per pixel err -= dy2 (16-bit,
+~17) plus err < 512 generic compare (~10; the
+low-byte compare against 0 is redundant since
+err < 512 is exactly high byte < 2 — a generic
+compiler lever candidate, not implemented here),
+bits bor mask (~9), mask shift (~5), loop test
+(~8). Next candidates: that compare lowering,
+full unroll of known-trip-8 loops in the
+compiler (discussed, not commissioned), Byte
+dy2/dx2 specialisation when minor/major <= 127.
