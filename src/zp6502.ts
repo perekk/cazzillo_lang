@@ -5081,6 +5081,54 @@ export function prepareZpFunctionCalls(ast: Token): void {
         }
     }
 
+    // Quad register-result duplication is pruned when the
+    // classic copy stays alive anyway (not classic-dead),
+    // the function is not recursive (frame/tail want the
+    // register result), and a body statement still falls
+    // back classic: duplicating a body of classic quad
+    // statements buys only the result pop at the caller
+    // and measured +2852 .prg bytes on 188_decimal. The
+    // shared body keeps the whole boundary -- parameter
+    // slots written by the caller, ZPCALL entry, result
+    // popped as four cells -- with one copy. A body whose
+    // statements all take the register path (or only a
+    // final expression) keeps its duplicated register
+    // body, as does every classic-dead signature.
+    for (const signature of allSignatures) {
+        if (!zpIsWide64Type(signature.out)) continue;
+        if (S.zpClassicDeadSignatures.has(signature)) continue;
+        if (S.zpRecursiveFrameSignatures.has(signature)) continue;
+        const body = signature.token.childs[0];
+        if (!S.zpRegisterResultBodies.has(body)) continue;
+        const finalExpr = S.zpRegisterResultBodies.get(body);
+        const statementZp = (statement: Token): boolean => {
+            if (zpStatementZpCompilable(statement)) return true;
+            if ((statement.type === "set_word" || statement.type === "lit_word")
+                && zp64Variable(statement) !== undefined) {
+                const needed = zp64RegistersNeeded(statement.childs[0]);
+                return needed !== undefined && needed <= ZP_REGISTER_COUNT;
+            }
+            if (statement.type === "__prin"
+                && zpIsWide64Type(zpUnwrapExpr(statement.childs[0]).out)) {
+                const needed = zp64RegistersNeeded(statement.childs[0]);
+                return needed !== undefined && needed <= ZP_REGISTER_COUNT;
+            }
+            if (statement.type === "word" && statement.out === "void") {
+                const call = zpFunctionCall(statement);
+                if (call === undefined) return false;
+                const needed = zpCallRegistersNeeded(statement, call);
+                return needed !== undefined && needed <= ZP_REGISTER_COUNT;
+            }
+            return false;
+        };
+        const statements = body.childs.filter(child =>
+            !isParameter(child) && child !== finalExpr
+            && child.type !== "inline" && child.type !== "noinline");
+        if (statements.some(statement => !statementZp(statement))) {
+            S.zpRegisterResultBodies.delete(body);
+        }
+    }
+
     // Shared bodies (no duplicated ZPCALL copy: early
     // return, or a final expression the register path does
     // not support) keep their one body, but the same site
