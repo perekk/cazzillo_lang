@@ -3201,6 +3201,12 @@ function tryCaxxTokenize(
 }
 
 export function tokenizeProgram(source: string, filename: string, vocabulary: Vocabulary, target: string): AST {
+    // One compilation starts here: instantiated union
+    // definitions still pending belong to a previous
+    // compilation's programs (their template tokens are
+    // in none of this one's), so they can never flush
+    // and would only accumulate in a long-lived host.
+    unionPendingDefinitions.length = 0;
     // The entry file may declare reserved ranges too.
     collectReservedHeader(source, filename, { row: 1, col: 1, filename });
     // .caxx library cache: when the program starts with
@@ -3601,7 +3607,9 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
     };
 }
 
-function cloneExpansionProgram(node: ExpansionScopeNode, loc: Location): Token {
+function cloneExpansionProgram(
+    node: ExpansionScopeNode, loc: Location,
+): { prog: Token, tokens: Token[], contexts: Context[] } {
     const plan = node.clonePlan!;
     const contexts: Context[] = plan.contexts.map(context => ({
         parent: undefined,
@@ -3634,7 +3642,7 @@ function cloneExpansionProgram(node: ExpansionScopeNode, loc: Location): Token {
         if (elementIndex >= 0) contexts[i].element = tokens[elementIndex];
     }
     tokens[0].loc = loc;
-    return tokens[0];
+    return { prog: tokens[0], tokens, contexts };
 }
 
 type ExpansionProgramSnapshot = {
@@ -3754,32 +3762,83 @@ function buildExpansionScopeTemplate(
     if (ancestor.clonePlan === undefined) {
         ancestor.clonePlan = buildExpansionClonePlan(ancestor.template!);
     }
-    const astProgram = cloneExpansionProgram(ancestor, loc);
+    const cloned = cloneExpansionProgram(ancestor, loc);
+    const astProgram = cloned.prog;
 
     // Appending an overload pushes a signature into the
     // shared function spec it finds; clone the function
-    // specs in the existing containers first so new
-    // signatures do not leak into the ancestor scope's
-    // template, where the overloads are not in scope yet.
-    // (A macro expansion inside an appended definition could
-    // also define an overload; cloning the container specs
-    // covers that too. Containers created during the batch
-    // start empty, and specs created during the batch belong
-    // to this template already.)
-    const cloneFunctionSpecs = (container: Token) => {
-        const vars = container.context!.varsDefinition;
-        for (const [name, spec] of Object.entries(vars)) {
-            if (spec.type === "function") {
-                vars[name] = { ...spec, signatures: [...spec.signatures] };
+    // specs first so new signatures do not leak into the
+    // ancestor scope's template, where the overloads are
+    // not in scope yet. (A macro expansion inside an
+    // appended definition could also define an overload;
+    // cloning every spec the cloned contexts reference
+    // covers that too, aliases included. Containers
+    // created during the batch start empty, and specs
+    // created during the batch belong to this template
+    // already.)
+    //
+    // A union template signature and the combinations
+    // instantiated from it are cloned with the spec, and
+    // their token pointers remapped to the cloned
+    // definition tokens. The instantiated combination's
+    // definition token is not part of the template (it
+    // executes only for the expansion that needs it, then
+    // leaves), so flushUnionPendingDefinitions inserts it
+    // after the template definition it finds in the
+    // program by identity: with the ancestor's signature
+    // objects shared, that identity is the ancestor
+    // template's token, absent from this clone, and the
+    // combination never executes here. Ordinary
+    // signatures stay shared: their definition tokens are
+    // in the template and execute by index.
+    {
+        const tokenMap = new Map(ancestor.clonePlan!.tokens
+            .map((token, i) => [token, cloned.tokens[i]] as const));
+        const signatureMap = new Map<FunctionSignature, FunctionSignature>();
+        const specMap = new Map<VarDefinitionSpec, VarDefinitionSpec>();
+        const cloneSignature = (signature: FunctionSignature) => {
+            if (signature.insSets === undefined
+                && signature.instantiatedFrom === undefined) {
+                return signature;
+            }
+            let copy = signatureMap.get(signature);
+            if (copy === undefined) {
+                copy = {
+                    ...signature,
+                    token: tokenMap.get(signature.token) ?? signature.token,
+                };
+                signatureMap.set(signature, copy);
+            }
+            return copy;
+        };
+        for (const context of cloned.contexts) {
+            for (const spec of Object.values(context.varsDefinition)) {
+                if (spec.type !== "function" || specMap.has(spec)) continue;
+                specMap.set(spec, {
+                    ...spec,
+                    signatures: spec.signatures.map(cloneSignature),
+                });
             }
         }
-    };
-    cloneFunctionSpecs(astProgram);
-    {
-        let container = astProgram;
-        while (container.childs.at(-1)?.expansionLevelBlock) {
-            container = container.childs.at(-1)!;
-            cloneFunctionSpecs(container);
+        for (const [signature, copy] of signatureMap) {
+            if (signature.instantiatedFrom !== undefined) {
+                copy.instantiatedFrom =
+                    signatureMap.get(signature.instantiatedFrom)
+                    ?? signature.instantiatedFrom;
+            }
+        }
+        for (const context of cloned.contexts) {
+            const vars = context.varsDefinition;
+            for (const [name, spec] of Object.entries(vars)) {
+                const copy = specMap.get(spec);
+                if (copy !== undefined) vars[name] = copy;
+            }
+        }
+        for (const token of cloned.tokens) {
+            if (token.functionSignature !== undefined) {
+                const copy = signatureMap.get(token.functionSignature);
+                if (copy !== undefined) token.functionSignature = copy;
+            }
         }
     }
 

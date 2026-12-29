@@ -1831,13 +1831,30 @@ export function createVocabulary(): Vocabulary {
                                 logError(token.loc, `'${token.txt}' word is undefined`);
                                 exit();
                             }
-                            if (refBlock.functionIndex === undefined) {
-                                refBlock.functionIndex = getFunctionIndex();
-                                simEnv.addresses[refBlock.functionIndex] = refBlock;
-                                // The removed definition never
-                                // went through buildLinks.
+                            // The definition did not run in
+                            // this simulator, so its body may
+                            // not be in simulator order: an
+                            // instantiated union combination
+                            // inserted into an earlier
+                            // expansion template had its
+                            // parameters reversed there and
+                            // restored on the way out, while
+                            // functionIndex kept the value
+                            // that run assigned. Trust neither:
+                            // relink unless the parameters are
+                            // already reversed (a recursive
+                            // direct call, whose body is
+                            // executing in that order), and
+                            // register the body in this
+                            // simulator's address table.
+                            if (!refBlock.parameterReversed) {
                                 buildLinks(refBlock, signature!.token);
                                 refBlock.index = 0;
+                            }
+                            if (refBlock.functionIndex === undefined
+                                || simEnv.addresses[refBlock.functionIndex] !== refBlock) {
+                                refBlock.functionIndex = getFunctionIndex();
+                                simEnv.addresses[refBlock.functionIndex] = refBlock;
                             }
                             simEnv.retStack.push(token);
                             simEnv.ctxStack.push(-1);

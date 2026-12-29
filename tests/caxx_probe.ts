@@ -211,6 +211,34 @@ await equivalence("small std", `include "lib/std.cazz"
 print x + 1
 `);
 
+// A union combination instantiated in one expansion
+// scope (Number/Number for '<', whose template is the
+// first member pair Byte/Byte) must still expand after
+// a new definition grows the scope: the descendant
+// template clones the ancestor's specs, and the
+// instantiated definition token -- inserted only for
+// the expansion that needs it -- must execute there
+// too, not just in the scope that instantiated it.
+await equivalence("union comparisons across scope growth", `include "lib/core.cazz"
+print 1 < 2
+'x 7
+print 3 < 4
+'b 200 !<
+print b < 255
+'y 8
+print 5 = 5
+print b <= 255
+'m :['a array Word Integer '[ [{a}] ]]
+'r m 1
+'z 9
+'s m 2
+print s
+'show :['n Integer n + 1]
+print show 1
+'w 10
+print show 2
+`);
+
 await equivalence("loop cond case", `include "lib/std.cazz"
 'total 0
 loop 'i' 5 '[ total: total + i ]
