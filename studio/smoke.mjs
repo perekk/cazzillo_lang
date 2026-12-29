@@ -838,7 +838,8 @@ console.log("smoke: fast-load exception fallback ok");
     // fast load must not fire into Stella.
     els.target.value = "c64";
     els.target.listeners.change();
-    if (pageSandbox.__studio.target !== "c64" || els.zp.disabled !== false ||
+    if (pageSandbox.__studio.target !== "c64" || els.zp.disabled !== true ||
+        els.zp.checked !== true ||
         !els.download.hidden ||
         els["demo-menu"].children.length !== demoCount + 1 ||
         els["example-menu"].children.length !== exampleCount + 1 ||

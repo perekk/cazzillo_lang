@@ -1304,7 +1304,9 @@ function recursiveSlotSaveRestore(token: Token, target: Target):
 // classic path whole, and a recursive signature is
 // zp-unsafe (no duplicated register body, classic
 // entry alive), so the same jump serves the zp
-// default and --classic alike. The VCS refuses
+// default and the VIC-20 --classic escape alike (the
+// C64 classic whole-program mode was removed; this
+// classic entry/fallback path is what remains). The VCS refuses
 // recursive functions before code generation.
 function tailCallAsm(token: Token): Assembly | undefined {
     if (!token.tailCall) return undefined;

@@ -264,7 +264,7 @@ convention documented in the code.
 ]
 ```
 
-The zero-page register backend is the C64 default (`--zp-registers` is kept for compatibility; `--classic` selects the classic stack escape hatch). In it, small user functions are inlined at the
+The zero-page register backend is the only C64 backend (`--zp-registers` is kept for compatibility; `--classic` was removed on the C64 once the zp audit reached zero fallback on the examples, and is a clear error there — it remains the VIC-20 escape hatch). In it, small user functions are inlined at the
 call site: the body is emitted in place of the `JSR`, arguments are
 evaluated exactly as for a call (once, in order), and a function inlined
 at every site loses its standalone body. The automatic heuristic inlines
@@ -277,8 +277,8 @@ inlining, `noinline` prevents it; they compose with
 macros (already inserted at every call) and functions referenced as
 values are never inlined, and forcing `inline` on one of them is an
 error. `--no-inline` switches inlining off entirely, automatic and
-forced, for debugging and honest benchmarks. The classic backend and
-the simulator accept the directives and ignore them, so the same source
+forced, for debugging and honest benchmarks. The VIC-20 classic
+backend and the simulator accept the directives and ignore them, so the same source
 compiles everywhere with the same output (see
 `examples/c64/160_C64_zp_inline.cazz`). A function that is not inlined
 keeps a register entry point next to the classic one; when every call
@@ -310,7 +310,15 @@ how a program coexists with other zero-page code, or claims tape/serial
 areas it does not use.
 
 Statements the zp backend cannot compile in registers fall back to
-the classic stack path individually. `--zp-fallback-report` prints those emitted fallback sites aggregated by
+the classic stack path individually: removing the C64 classic
+whole-program mode did not remove that machinery. What remains is
+the per-statement fallback dispatch, the classic entry copy of a
+function whose classic entry is still reachable (above), the
+naked runtime helpers with their data-stack ABI
+(`STACKACCESS`/`PUSH16`/`POP16`), and the classic data-stack page
+itself (`$C000`–`$C0FF` on the C64, the layout stack page on the
+VIC-20, whose whole-program `--classic` escape also remains).
+`--zp-fallback-report` prints those emitted fallback sites aggregated by
 category and source file/line — record construction, array-of-struct
 access, composite/string print, pair/early return, impure conditions
 and unsupported/register-pressure forms — so completing the zp
@@ -662,8 +670,9 @@ deno run --allow-all cazz.ts c64 compile examples/c64/30_C64_life.cazz
 deno run --allow-all cazz.ts c64 run examples/c64/30_C64_life.cazz
 ```
 
-The zero-page register backend is the default; `--classic` selects the
-classic stack code generation as an escape hatch.
+The zero-page register backend is the only C64 backend;
+`--classic` is a clear error there (it remains the VIC-20
+escape hatch, below).
 
 ### VIC-20
 
@@ -681,6 +690,10 @@ deno run --allow-all cazz.ts vic20 run examples/vic20/184_VIC20_demo.cazz --vic2
 
 `lib/vic20.cazz` names the VIC-I registers and the charset/screen
 helpers the demo uses.
+
+The VIC-20 keeps the `--classic` whole-program escape hatch
+(classic stack code generation instead of zp registers); only
+the C64 lost it.
 
 ### Atari VCS (2600)
 
@@ -872,7 +885,7 @@ the `C64` examples whenever you want to see the machine underneath.
   a `return` -- is guaranteed to reuse the activation, so it can be
   used as a loop with constant stack (examples `194`, `195`, `196`
   and `197`). That guarantee covers the simulator, x86, the 6502
-  targets (C64 zero-page default and classic, VIC-20 through the
+  targets (C64 zero-page, VIC-20 through the
   same backend, run not yet verified there), Amiga (bare-metal and
   DOS) and the Sharp PC-1500 (compact and non-compact); the VCS
   refuses recursive functions. A call inside a
@@ -901,12 +914,12 @@ the `C64` examples whenever you want to see the machine underneath.
   sized for programs that fit the machine.
 - Generated code never modifies itself; it must be able to run from
   ROM. There are no optimisation flags to gate that behind.
-- On the 6502 zero-page backend, `Long` and the newer signed/64-bit
-  types have no register lowering yet: a statement mentioning them
-  falls back to the classic stack path whole, while neighbouring
-  statements still use registers (`--zp-fallback-report` lists the
-  sites). The output is identical classic, zp and simulator; it is a
-  speed matter, not a correctness one.
+- On the 6502 zero-page backend, a statement the register path
+  cannot compile falls back to the classic stack path whole, while
+  neighbouring statements still use registers
+  (`--zp-fallback-report` lists the sites; the examples audit at
+  zero fallback). The output is identical zp and simulator; it is
+  a speed matter, not a correctness one.
 - The VCS target is NTSC only, and its subset is deliberately narrow
   (see above): what does not fit 128 bytes of RAM is a compile-time
   error with a name, not silent corruption.

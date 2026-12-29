@@ -16,9 +16,12 @@
 //                ADF), dosCommand/dosArgs: the command name and
 //                argument line the DOS ADF startup-sequence runs }
 //                (target defaults to "c64";
-//                the VCS backend only exists as zp-registers, so
-//                zpRegisters is forced on for it here as well as
-//                in the page, whatever the caller asked)
+//                the C64 and VCS backends only exist as
+//                zp-registers -- classic was removed on C64
+//                and remains only as the VIC-20 escape -- so
+//                zpRegisters is forced on for them here as
+//                well as in the page, whatever the caller
+//                asked)
 // Messages out: { type: "progress", progress } zero or more times,
 //               throttled, then exactly one result:
 //               { type: "result", ok: true, asm, diagnostics, ms }
@@ -84,7 +87,7 @@ self.onmessage = async (event) => {
             files,
             entry,
             target,
-            zpRegisters: target === "vcs" ? true : zpRegisters,
+            zpRegisters: target === "c64" || target === "vcs" ? true : zpRegisters,
             vic20Ram: event.data.vic20Ram,
             sharpRom: target === "sharp" ? event.data.sharpRom : undefined,
             compact: target === "sharp" && event.data.compact === true,

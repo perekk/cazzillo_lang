@@ -715,7 +715,7 @@ function usage() {
     console.log("        <action> 'run' or 'compile'");
     console.log("        <filename> must have .cazz extension");
     console.log("        [--zp-registers] zero-page register code generation (c64 default; kept for compatibility)");
-    console.log("        [--classic] classic stack code generation (c64 escape hatch)");
+    console.log("        [--classic] classic stack code generation (vic20 escape hatch only; removed on c64)");
     console.log("        [--no-inline] disable zp function inlining, automatic and forced (debug/benchmarks)");
     console.log("        [--zp-pool=START-END] zero-page hot slot pool interval, repeatable; declared intervals are the complete pool");
     console.log("        [--zp-pool-param=START-END] pool interval preferred for function parameter slots, repeatable");
@@ -903,9 +903,25 @@ async function main() {
         console.error("ERROR: '--compact' optimises for space on the sharp target only for now");
         usage(); exit();
     }
-    // The zp register backend is the C64 default; --classic is
-    // the explicit escape hatch. The VCS has no classic-stack
-    // room to spare: there zp is the target, not an option.
+    // The zp register backend is the only C64 backend:
+    // --classic was removed there once the zp audit reached
+    // zero fallback on the examples. It remains the VIC-20
+    // escape hatch. The VCS has no classic-stack room to
+    // spare: there zp is the target, not an option, and
+    // --classic keeps being overridden exactly as before.
+    // Removing the C64 entry point does not remove the
+    // classic machinery: the zp dispatch still falls back
+    // per statement to the classic stack path, functions
+    // whose classic entry is still reachable keep that copy
+    // next to the register body, and the naked runtime
+    // helpers keep their data-stack ABI (STACKACCESS/PUSH16/
+    // POP16 over the $C000-$C0FF page on C64). Only the
+    // whole-program classic compile is gone on C64.
+    if (S.compileTarget === "c64" && zpRegistersChoice === false) {
+        console.error("ERROR: '--classic' was removed for the c64 target: zp registers are the only C64 backend (the classic escape hatch remains on vic20)");
+        usage();
+        exit();
+    }
     S.zpRegistersEnabled = S.compileTarget === "vcs" || S.compileTarget === "c64" || S.compileTarget === "vic20"
         ? (zpRegistersChoice ?? true)
         : false;
@@ -1203,8 +1219,14 @@ export interface CompileCazzilloOptions {
     files: Record<string, string>;
     entry: string;
     target?: Target;
-    // Zero-page register backend: default on for c64/vcs.
-    // Pass false for the classic stack escape hatch.
+    // Zero-page register backend: default on for c64/vic20/vcs.
+    // Pass false for the classic stack escape hatch on vic20
+    // only: on c64 false throws, the classic whole-program
+    // backend was removed there (the internal zp fallback
+    // and the naked runtime helpers keep the classic
+    // data-stack ABI regardless). On vcs false is overridden
+    // to true, as before; on amiga/sharp/x86 it is the
+    // ordinary no-zp value.
     zpRegisters?: boolean;
     // Disable zp function inlining, automatic and forced
     // (the CLI --no-inline flag): debug and honest call-cost
@@ -1239,9 +1261,9 @@ export interface CompileCazzilloOptions {
     zpPoolParam?: string[];
     // Allocation analysis (the CLI --alloc-report flag): the
     // report lines come back in the result instead of being
-    // printed. The analysis also runs for a classic compile,
-    // as in the CLI; with zpRegisters the report shows the
-    // actual hot-variable assignment.
+    // printed. The analysis also runs for a vic20 classic
+    // compile, as in the CLI; with zpRegisters the report
+    // shows the actual hot-variable assignment.
     allocReport?: boolean;
     // Zp fallback report (the CLI --zp-fallback-report flag):
     // statement sites the zp dispatch emitted through the
@@ -1295,6 +1317,10 @@ export interface CompileCazzilloResult {
 
 export async function compileCazzillo(options: CompileCazzilloOptions): Promise<CompileCazzilloResult> {
     const target: Target = options.target ?? "c64";
+    if (target === "c64" && options.zpRegisters === false) {
+        throw new Error(
+            "zpRegisters: false (classic) was removed for the c64 target: zp registers are the only C64 backend (the classic escape hatch remains on vic20)");
+    }
     resetCompilerState();
     S.compileTarget = target;
     S.compilerLogLevel = options.logLevel ?? "normal";

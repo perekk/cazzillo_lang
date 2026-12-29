@@ -231,14 +231,16 @@ function setTarget(next, { announce = true } = {}) {
         els.downloadHunk.hidden = true;
     }
     els.target.value = target;
-    // The VCS backend only exists as zp-registers: force it on
-    // and lock the checkbox there, without forgetting the C64
-    // setting (the checkbox state itself is left untouched and
-    // run() forces zp on for vcs regardless). The Amiga
-    // backend has no zero-page mode at all, so the checkbox
-    // is locked there too.
-    els.zp.disabled = target === "vcs" || target === "amiga" ||
-        target === "sharp";
+    // The C64 and VCS backends only exist as zp-registers:
+    // the classic whole-program compile was removed on C64
+    // and never existed on VCS, so the checkbox is locked
+    // on there. It stays live only on the VIC-20, whose
+    // classic escape hatch remains, without forgetting that
+    // setting across target switches (run() forces the
+    // value per target regardless). The Amiga and Sharp
+    // backends have no zero-page mode at all, so the
+    // checkbox is locked there too.
+    els.zp.disabled = target !== "vic20";
     els.download.textContent = target === "vcs" ? "download .bin ROM"
         : target === "sharp" ? "download .bin"
         : target === "amiga" ? "download .adf" : "download .prg";
@@ -975,7 +977,7 @@ async function run() {
     clearDiagnostics();
     const runTarget = target;
     const runAmigaDos = runTarget === "amiga" && amigaMode === "dos";
-    const zpRegisters = runTarget === "vcs" ? true
+    const zpRegisters = runTarget === "c64" || runTarget === "vcs" ? true
         : runTarget === "sharp" || runTarget === "amiga" ? false
         : els.zp.checked;
     runStartedAt = performance.now();
@@ -1011,8 +1013,8 @@ async function run() {
             log(`compilation failed in ${compiled.ms.toFixed(0)} ms: ${compiled.message}`);
             if (/out of memory|memory/i.test(compiled.message || "")) {
                 log("the browser ran out of memory compiling this program" +
-                    (zpRegisters && runTarget === "c64"
-                        ? "; try turning --zp-registers off and pressing Run again"
+                    (zpRegisters && runTarget === "vic20"
+                        ? "; try turning zp registers off (classic) and pressing Run again"
                         : "; try closing other tabs and pressing Run again"));
             }
             return;
@@ -1214,8 +1216,8 @@ async function run() {
         log("error: " + message);
         if (/out of memory|memory/i.test(message)) {
             log("the browser ran out of memory" +
-                (zpRegisters && runTarget === "c64"
-                    ? "; try turning --zp-registers off and pressing Run again"
+                (zpRegisters && runTarget === "vic20"
+                    ? "; try turning zp registers off (classic) and pressing Run again"
                     : "; try closing other tabs and pressing Run again"));
         }
     } finally {
@@ -1233,7 +1235,8 @@ function loadEntry(entry, { announce = true } = {}) {
     }
     setTarget(entry.target || "c64", { announce: false });
     populateMenus();
-    els.zp.checked = entry.zpRegisters;
+    els.zp.checked = target === "c64" || target === "vcs"
+        ? true : entry.zpRegisters;
     els.current.textContent = `${entry.kind === "demo" ? "Demo" : "Example"}: ${entry.title}` +
         (entry.file ? ` (${entry.file})` : " (inline source)");
     els.demoMenu.value = entry.kind === "demo" ? entry.id : "";
