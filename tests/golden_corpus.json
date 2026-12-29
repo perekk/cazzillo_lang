@@ -8,7 +8,7 @@
     "example:amiga:error": 8,
     "example:amiga:ok": 62,
     "example:c64-zp:error": 10,
-    "example:c64-zp:ok": 187,
+    "example:c64-zp:ok": 188,
     "example:freebsd:error": 8,
     "example:freebsd:ok": 61,
     "example:linux:error": 9,
@@ -21,7 +21,7 @@
     "probe:vcs:error": 1,
     "sim:sim:error": 7,
     "sim:sim:ok": 33,
-    "total": 641,
+    "total": 642,
     "variant:c64-zp-alloc-report:ok": 12,
     "variant:c64-zp-fallback-report:ok": 12,
     "variant:c64-zp-no-inline:ok": 12,
@@ -727,8 +727,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 301866,
-      "asmSha256": "303da135d5d742ca6ed0980ec971de4143a640c4f9a080068f9910305310d848"
+      "asmLength": 302215,
+      "asmSha256": "ef8ea04c01ccd9cf22c2d98608c8f5bdfa02db39d25a646c366fc84ec848b24e"
     },
     {
       "id": "example:c64/208_C64_zp_residual_forms.cazz:c64-zp",
@@ -745,6 +745,14 @@
       "status": "ok",
       "asmLength": 21309,
       "asmSha256": "ba9e4b2440967b3de38a6821cf1dd7f06d388faa5550926b6ab2882ee1855267"
+    },
+    {
+      "id": "example:c64/210_C64_sprites.cazz:c64-zp",
+      "kind": "example",
+      "mode": "c64-zp",
+      "status": "ok",
+      "asmLength": 82091,
+      "asmSha256": "b485c852235709469b1c479d5cae353fd66aec0ebfddcfe144bb4cb476d4949f"
     },
     {
       "id": "example:c64/22_C64_preprocess.cazz:c64-zp",
