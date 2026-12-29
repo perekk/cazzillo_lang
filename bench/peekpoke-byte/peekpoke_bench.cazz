@@ -1,0 +1,148 @@
+; Hilde micro-bench: peek/poke Byte index + Byte ops.
+; CIA cycles stored as Longs at $C800 + 4*n.
+include "lib/c64.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+
+'src array 256 Byte 'dst array 256 Byte
+'base 0xd800 'base2 0x400
+'i 0 !< 'v 0 !< 'acc 0 !<
+
+; 0: empty Byte loop 100x250 (loop overhead baseline)
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [i: i + 1 !<]]
+store-long 51200 cia-elapsed
+
+; 1: literal base poke+peek, Byte index
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    poke 0x400 + i !n peek 0xd800 + i !n
+    i: i + 1 !<]]
+store-long 51204 cia-elapsed
+
+; 2: variable Number base poke+peek, Byte index
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    poke base2 + i peek base + i
+    i: i + 1 !<]]
+store-long 51208 cia-elapsed
+
+; 3: array change/at Byte index (reference)
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    change dst i src at i
+    i: i + 1 !<]]
+store-long 51212 cia-elapsed
+
+; 4: Byte ops chain shr/bor/band
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    v: [[i shr 2 !<] bor 0x30 !<] band 0x3f !<
+    i: i + 1 !<]]
+store-long 51216 cia-elapsed
+poke 0xc840 v
+
+; 5: poke literal base, Byte value var
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    poke 0x400 + i !n i
+    i: i + 1 !<]]
+store-long 51220 cia-elapsed
+
+; 6: peek literal base into Byte acc xor
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    acc: acc bxor [peek 0xd800 + i !n] !<
+    i: i + 1 !<]]
+store-long 51224 cia-elapsed
+poke 0xc841 acc
+
+; 7: Byte +/- in loop (acc = acc + i - 3)
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    acc: acc + i - 3 !<
+    i: i + 1 !<]]
+store-long 51228 cia-elapsed
+poke 0xc842 acc
+
+; 8: literal base poke+peek, Number loop index
+cia-start
+loop 'r' 100 [
+  loop 'j' 250 [
+    poke 0x400 + j peek 0xd800 + j]]
+store-long 51232 cia-elapsed
+
+'w 2 !< 'm 0x30 !< 'n 0x3f !<
+; 9: Byte ops variable operands
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    v: [[i shr w !<] bor m] band n
+    i: i + 1 !<]]
+store-long 51236 cia-elapsed
+poke 0xc843 v
+; 10: acc + i - w Byte vars
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    acc: acc + i - w !<
+    i: i + 1 !<]]
+store-long 51240 cia-elapsed
+poke 0xc844 acc
+; 11: poke var base + Byte idx, literal value
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    poke base2 + i 7 !<
+    i: i + 1 !<]]
+store-long 51244 cia-elapsed
+; 12: computed Byte index i+3 both sides
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    poke 0x400 + [i + 3 !<] !n peek 0xd800 + [i + 3 !<] !n
+    i: i + 1 !<]]
+store-long 51248 cia-elapsed
+; 13: peek var base + Byte idx into acc xor
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    acc: acc bxor [peek base + i] !<
+    i: i + 1 !<]]
+store-long 51252 cia-elapsed
+poke 0xc845 acc
