@@ -110,14 +110,11 @@ def GFX_HEIGHT 200
 'gfx-cell-value 0x10 !<
 'gfx-active false
 
-; Interrupt vectors saved by graphics hires and
-; restored by graphics text: the one piece of entry
-; state the fixed layout cannot reconstruct, since a
-; program may have installed its own handler.
-'gfx-saved-nmi-lo 0 !<
-'gfx-saved-nmi-hi 0 !<
-'gfx-saved-irq-lo 0 !<
-'gfx-saved-irq-hi 0 !<
+; Interrupt vectors are not saved: there is no
+; handler-installing word yet, so entry assumes no
+; own handler; a program that poked its own vectors
+; restores them itself. graphics text writes the
+; known KERNAL defaults back.
 
 ; --- memory map words -----------------------------------
 ; Processor port $01. map-rom is the power-on map
@@ -250,10 +247,6 @@ def map-ram [poke 1 0x30 !<]
 
 'gfx-hires-on :[
   if [gfx-active] ! [
-    gfx-saved-nmi-lo: peek 0xfffa
-    gfx-saved-nmi-hi: peek 0xfffb
-    gfx-saved-irq-lo: peek 0xfffe
-    gfx-saved-irq-hi: peek 0xffff
     gfx_install_trampoline
     map-no-rom
     ; VIC bank 3 ($C000-$FFFF), screen at $C400, bitmap
@@ -280,13 +273,14 @@ def map-ram [poke 1 0x30 !<]
     poke 0xd016 0xc8 !<
     poke 0xd018 0x15 !<
     poke 0xdd00 [[peek 0xdd00] bor 3]
-    ; Vectors live in RAM under the KERNAL: restore the
-    ; saved values while the graphics map still shows
-    ; that RAM, then bank the ROMs back in.
-    poke 0xfffa gfx-saved-nmi-lo
-    poke 0xfffb gfx-saved-nmi-hi
-    poke 0xfffe gfx-saved-irq-lo
-    poke 0xffff gfx-saved-irq-hi
+    ; Vectors live in RAM under the KERNAL: write the
+    ; known KERNAL defaults (NMI $FE43, IRQ $FF48)
+    ; while the graphics map still shows that RAM,
+    ; then bank the ROMs back in.
+    poke 0xfffa 0x43 !<
+    poke 0xfffb 0xfe !<
+    poke 0xfffe 0x48 !<
+    poke 0xffff 0xff !<
     map-rom
     gfx-active: false
   ]
