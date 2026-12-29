@@ -5419,7 +5419,10 @@ export function pruneProgInit6502(asm: Assembly, prog: Token, target: Target): A
         // Direct screen pokes (entities) also assume the
         // cleared text page the prelude always provided.
         cls: references(/\b(?:CLS|EMIT|CURSOR|CURX|CURY)\b/)
-            || references(/#(?:1024|2023|2024)\b|\$(?:0400|07E7|07E8)\b|\b(?:1024|2023|2024)\b/),
+            // Screen constants may survive only in codegen
+            // comments (add-immediate 1024), so scan raw asm.
+            || /\b(?:1024|2023|2024)\b|\$(?:0400|07E7|07E8)\b/
+                .test(rest.join("\n")),
     };
     const drop = new Set<number>();
     for (const [key, indices] of initAt) {
