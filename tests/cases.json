@@ -1517,5 +1517,17 @@
     "source": "examples/c64/208_C64_zp_residual_forms.cazz",
     "zpRegisters": false,
     "expectScreen": ["66 240", "Y", "Y", "42", "", "X", "45", "Y", "6", "abcd", "100000 200000", "[1 2]", "[3]", "99", "7", "[9]", "120"]
+  },
+  {
+    "name": "209-zp-residual-final",
+    "source": "examples/c64/209_C64_zp_residual_final.cazz",
+    "zpRegisters": true,
+    "expectScreen": ["HI", "42", "cba", "ok", "42", "42", "111", "DONE"]
+  },
+  {
+    "name": "209-classic-residual-final",
+    "source": "examples/c64/209_C64_zp_residual_final.cazz",
+    "zpRegisters": false,
+    "expectScreen": ["HI", "42", "cba", "ok", "42", "42", "111", "DONE"]
   }
 ]

@@ -1,0 +1,21 @@
+; Final residual forms in registers, zero classic
+; fallback: asm macro pair/Long results, recursive
+; pair parameter and result over string at + join,
+; error in either branches of every width, a discarded
+; call result, a call in a value-either condition.
+include "lib/c64.cazz"
+'dupstr :['s String '[asm String ["NOP"]]]
+'inc_l :['n Long '[asm Long [
+    "JSR POP16" "INC STACKACCESS" "JSR PUSH16"]]]
+print dupstr "HI" print inc_l 41 !l
+'rev :['s String 'n Number
+    either n = 0 [""] ['c s at [n - 1] 'rest "" rest: rev s [n - 1] c . rest]]
+print rev "abc" 3
+print either 1 < 2 ["ok"] [error "no"]
+print either 1 < 2 [42 !l] [error "no"]
+print either 1 < 2 [42 !2l] [error "no"]
+'bump :['n Number n + 1]
+'more :['n Number n < 10]
+print either [more 3] [111] [222]
+print "DONE"
+bump 41

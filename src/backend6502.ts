@@ -4929,13 +4929,33 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 exit();
             } else {
                 if (is6502Target(target)) {
-                    // len, address, index on the stack
+                    // len, address, index on the stack. The
+                    // full 16-bit index adds to the base (the
+                    // old form loaded only its low byte into
+                    // Y, wrapping past 255), and HEAPTOP
+                    // advances past the fresh one-byte string
+                    // (the old form incremented STACKACCESS
+                    // instead, so the next allocation
+                    // overwrote the character: a recursive
+                    // string reverse printed "aaa" classic,
+                    // "cba" in registers and the simulator).
                     return [
                         "JSR POP16",
-                        "LDY STACKACCESS",      // index in Y
+                        "LDA STACKACCESS",
+                        "STA AUX",              // index in AUX
+                        "LDA STACKACCESS+1",
+                        "STA AUX+1",
                         "JSR SWAP16",           // address, len
                         "JSR POP16",            // drop len
                         "JSR POP16",            // address in STACKACCESS
+                        "CLC",
+                        "LDA STACKACCESS",
+                        "ADC AUX",
+                        "STA STACKACCESS",
+                        "LDA STACKACCESS+1",
+                        "ADC AUX+1",
+                        "STA STACKACCESS+1",
+                        "LDY #0",
                         "LDA (STACKACCESS),Y",
                         "TAY",                  // char in Y
                         "LDA #1",
@@ -4951,9 +4971,9 @@ export const emitters6502: Record<TokenType, Emitter> = {
                         "TYA",
                         "LDY #0",
                         "STA (STACKACCESS),Y",  // save in (HEAPTOP) location
-                        "INC STACKACCESS",
+                        "INC HEAPTOP",
                         "BNE AT_STRING_NO_CARRY_@",
-                        "INC STACKACCESS+1",
+                        "INC HEAPTOP+1",
                         "AT_STRING_NO_CARRY_@:",
                     ];
                 }
