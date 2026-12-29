@@ -5575,7 +5575,8 @@ export function prepareZpFunctionCalls(ast: Token): void {
         const container = root.parent;
         if (container?.type === "ref_block"
             && (site.enclosing === undefined
-                || !S.zpInlineSuppressedSignatures.has(site.enclosing))) {
+                || (!S.zpInlineSuppressedSignatures.has(site.enclosing)
+                    && !S.zpClassicDeadSignatures.has(site.enclosing)))) {
             return false;
         }
         const exprFits = (expr: Token | undefined): boolean => {
@@ -5645,18 +5646,28 @@ export function prepareZpFunctionCalls(ast: Token): void {
             }
         }
     };
-    for (let changed = true; changed;) {
-        changed = false;
-        for (const signature of allSignatures) {
-            if (S.zpInlineSuppressedSignatures.has(signature)) continue;
-            const sites = inlineCallSites.filter(site => site.callee === signature);
-            if (sites.length === 0) continue;
-            if (sites.every(siteZpReachable)) {
-                S.zpInlineSuppressedSignatures.add(signature);
-                changed = true;
+    const computeInlineSuppressed = (): boolean => {
+        let added = false;
+        for (let changed = true; changed;) {
+            changed = false;
+            for (const signature of allSignatures) {
+                if (S.zpInlineSuppressedSignatures.has(signature)) continue;
+                const sites = inlineCallSites.filter(site => site.callee === signature);
+                if (sites.length === 0) continue;
+                if (sites.every(site => siteZpReachable(site)
+                    || (S.zpInlineSites.has(site.token)
+                        && site.enclosing !== undefined
+                        && (S.zpClassicDeadSignatures.has(site.enclosing)
+                            || S.zpInlineSuppressedSignatures.has(site.enclosing))
+                        && siteZpCompiled(site, signature)))) {
+                    S.zpInlineSuppressedSignatures.add(signature);
+                    changed = true;
+                    added = true;
+                }
             }
         }
-    }
+        return added;
+    };
 
     // Dead classic entry: a signature with a duplicated
     // ZPCALL body whose every call site provably compiles as
@@ -5951,7 +5962,9 @@ export function prepareZpFunctionCalls(ast: Token): void {
         }
         return true;
     };
-    for (let changed = true; changed;) {
+    const computeClassicDead = (): boolean => {
+      let added = false;
+      for (let changed = true; changed;) {
         changed = false;
         for (const signature of allSignatures) {
             if (S.zpClassicDeadSignatures.has(signature)) continue;
@@ -5971,8 +5984,16 @@ export function prepareZpFunctionCalls(ast: Token): void {
             if (!sites.every(site => siteZpCompiled(site, signature))) continue;
             S.zpClassicDeadSignatures.add(signature);
             changed = true;
+            added = true;
         }
     }
+      return added;
+    };
+    // Joint fixpoint: a classic-dead caller only runs its
+    // ZPCALL copy, so an inline site inside it can suppress
+    // the callee standalone body; a newly suppressed callee
+    // can in turn make more callers classic-dead.
+    while (computeInlineSuppressed() || computeClassicDead()) {}
 
     // Quad register-result duplication is pruned when the
     // classic copy stays alive anyway (not classic-dead),

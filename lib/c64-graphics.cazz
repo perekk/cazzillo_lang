@@ -745,16 +745,13 @@ def map-ram [poke 1 0x30 !<]
     if onscreen [
       ; Fully on screen: masks and byte count computed
       ; once, columns filled top to bottom.
-      'ux x !n
-      'uy y !n
-      'uhi [x + w - 1] !n
-      'crow uy band 248
-      'addr GFX_BITMAP + [crow shl 5] + [crow shl 3]
-        + [ux band 0xfff8] + [uy band 7]
-      'left [255 shr [ux band 7]] !<
-      'right [[255 shl [7 - [uhi band 7]]] band 255] !<
-      'bytes [[uhi shr 3] - [ux shr 3]] !<
-      'yb [uy band 7] !<
+      'addr GFX_BITMAP + [[y !n band 248] shl 5]
+        + [[y !n band 248] shl 3]
+        + [x !n band 0xfff8] + [y !n band 7]
+      'left [255 shr [x !n band 7]] !<
+      'right [[255 shl [7 - [[x + w - 1] !n band 7]]] band 255] !<
+      'bytes [[[x + w - 1] !n shr 3] - [x !n shr 3]] !<
+      'yb [y !n band 7] !<
       ; Column-major: one column loop per byte column
       ; instead of a span call per row, the Oscar
       ; bitblit shape. Edge columns masked, whole
