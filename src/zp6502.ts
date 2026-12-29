@@ -1553,19 +1553,26 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     while ((token.type === "block" || token.type === "group") && token.childs.length === 1) {
         token = token.childs[0];
     }
-    const full: ZpInterval = { lo: 0, hi: token.out === "byte" || token.out === "bool" ? 255 : 65535 };
+    const full: ZpInterval = token.out === "snumber" ? { lo: -32768, hi: 32767 }
+        : token.out === "sbyte" ? { lo: -128, hi: 127 }
+        : { lo: 0, hi: token.out === "byte" || token.out === "bool" ? 255 : 65535 };
     if (token.out === "bool") return { lo: 0, hi: 1 };
     if (token.type === "literal") {
-        const value = zpConstantLiteral(token);
+        let value = zpConstantLiteral(token);
+        if (value !== undefined && token.out === "snumber" && value > 32767) value -= 65536;
+        if (value !== undefined && token.out === "sbyte" && value > 127) value -= 256;
         return value === undefined ? full : { lo: value, hi: value };
     }
     if (token.type === "word" && token.childs.length === 0) {
         const def = zpValueDef(token);
         if (def !== undefined && !S.zpRangeUnknownDefs.has(def.token)) {
             const interval = S.zpScalarInterval.get(def.token);
-            if (interval !== undefined) {
+            if (interval !== undefined && interval.hi >= interval.lo) {
+                const stepped = zpRecurrenceSteppedHi.get(token);
+                const baseHi = stepped === undefined
+                    ? interval.hi : Math.max(interval.hi, stepped);
                 const hi = token.zpRangeHi === undefined
-                    ? interval.hi : Math.min(interval.hi, token.zpRangeHi);
+                    ? baseHi : Math.min(baseHi, token.zpRangeHi);
                 return { lo: Math.min(interval.lo, hi), hi };
             }
             if (def.internalType === "byte" || def.internalType === "bool") {
@@ -1583,13 +1590,20 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     }
     if (token.type === "peek") return { lo: 0, hi: 255 };
     if ((token.type === "cast_byte" || token.type === "cast_number"
+        || token.type === "cast_snumber" || token.type === "cast_sbyte"
         || token.type === "cast_bool") && token.childs.length === 1) {
         const inner = zpIntervalOf(token.childs[0]);
         if (token.type === "cast_bool") return { lo: 0, hi: 1 };
         if (token.type === "cast_byte") {
-            return inner.hi <= 255 ? inner : { lo: 0, hi: 255 };
+            return inner.lo >= 0 && inner.hi <= 255 ? inner : { lo: 0, hi: 255 };
         }
-        return inner;
+        if (token.type === "cast_sbyte") {
+            return inner.lo >= -128 && inner.hi <= 127 ? inner : full;
+        }
+        if (token.type === "cast_snumber") {
+            return inner.lo >= -32768 && inner.hi <= 32767 ? inner : full;
+        }
+        return inner.lo >= 0 && inner.hi <= 65535 ? inner : full;
     }
     if (token.type === "either" && token.childs.length === 3) {
         const then = zpIntervalOf(token.childs[1]);
@@ -1605,17 +1619,18 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         const rightLiteral = zpConstantLiteral(token.childs[1]);
         switch (token.type) {
             case "plus": {
-                const hi = left.hi + right.hi;
-                return hi <= 65535
-                    ? { lo: left.lo + right.lo, hi } : full;
+                const lo = left.lo + right.lo, hi = left.hi + right.hi;
+                return lo >= full.lo && hi <= full.hi ? { lo, hi } : full;
             }
-            case "minus":
-                return left.lo >= right.hi
-                    ? { lo: left.lo - right.hi, hi: left.hi - right.lo } : full;
+            case "minus": {
+                const lo = left.lo - right.hi, hi = left.hi - right.lo;
+                return lo >= full.lo && hi <= full.hi ? { lo, hi } : full;
+            }
             case "mult": {
-                const hi = left.hi * right.hi;
-                return hi <= 65535
-                    ? { lo: left.lo * right.lo, hi } : full;
+                const products = [left.lo * right.lo, left.lo * right.hi,
+                    left.hi * right.lo, left.hi * right.hi];
+                const lo = Math.min(...products), hi = Math.max(...products);
+                return lo >= full.lo && hi <= full.hi ? { lo, hi } : full;
             }
             case "div":
                 // Signed division truncates toward zero:
@@ -1640,11 +1655,13 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                 return right.hi > 0
                     ? { lo: 0, hi: Math.min(left.hi, right.hi - 1) } : full;
             case "band":
-                return { lo: 0, hi: Math.min(left.hi, right.hi) };
+                return left.lo >= 0 && right.lo >= 0
+                    ? { lo: 0, hi: Math.min(left.hi, right.hi) } : full;
             case "bor":
             case "bxor": {
                 // Bits above the wider operand's highest set
                 // bit stay zero in the result.
+                if (left.lo < 0 || right.lo < 0) return full;
                 const widest = Math.max(left.hi, right.hi);
                 let hi = 1;
                 while (hi <= widest) hi <<= 1;
@@ -1675,6 +1692,144 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     return full;
 }
 
+
+// Compile-time truth of a Bool expression from intervals:
+// comparisons whose operand intervals decide them, and/or/not
+// composition, bool literals. Undefined = not proven; every
+// consumer keeps the general form. This is the generic lever
+// behind on-screen specialisation: a library branch guarded
+// by a coordinate test becomes dead when the call sites'
+// intervals (joined into the parameters) prove the test.
+export function zpProvablyBool(ast: Token,
+    env: Map<Token, boolean> = new Map()): boolean | undefined {
+    let token = ast;
+    while ((token.type === "block" || token.type === "group") && token.childs.length === 1) {
+        token = token.childs[0];
+    }
+    if (token.type === "literal" && token.out === "bool") return token.txt === "true";
+    if (token.type === "word" && token.childs.length === 0) {
+        const def = zpValueDef(token);
+        return def === undefined ? undefined : env.get(def.token);
+    }
+    if (token.type === "not" && token.childs.length === 1) {
+        const inner = zpProvablyBool(token.childs[0], env);
+        return inner === undefined ? undefined : !inner;
+    }
+    if ((token.type === "and" || token.type === "or") && token.childs.length === 2) {
+        const a = zpProvablyBool(token.childs[0], env);
+        const b = zpProvablyBool(token.childs[1], env);
+        if (token.type === "and") {
+            if (a === false || b === false) return false;
+            return a === true && b === true ? true : undefined;
+        }
+        if (a === true || b === true) return true;
+        return a === false && b === false ? false : undefined;
+    }
+    if (token.childs.length === 2
+        && ["lt", "lteq", "gt", "gteq", "eq"].includes(token.type)) {
+        const l = zpIntervalOf(token.childs[0]);
+        const r = zpIntervalOf(token.childs[1]);
+        switch (token.type) {
+            case "lt": return l.hi < r.lo ? true : l.lo >= r.hi ? false : undefined;
+            case "lteq": return l.hi <= r.lo ? true : l.lo > r.hi ? false : undefined;
+            case "gt": return l.lo > r.hi ? true : l.hi <= r.lo ? false : undefined;
+            case "gteq": return l.lo >= r.hi ? true : l.hi < r.lo ? false : undefined;
+            case "eq":
+                if (l.lo === l.hi && r.lo === r.hi) return l.lo === r.lo;
+                return l.hi < r.lo || r.hi < l.lo ? false : undefined;
+        }
+    }
+    return undefined;
+}
+
+// Remove if/either branches the interval analysis proves
+// dead, splicing the live branch into the statement sequence.
+// A Bool local assigned a proven expression earlier in the
+// same sequence (the library `onscreen` shape) carries its
+// proof to the following tests until reassigned. Run after
+// checkForUnusedCode (dead library call sites must not widen
+// parameter intervals) and before a second checkForUnusedCode,
+// which then drops callees only the dead branch referenced:
+// that is where the generic signed/clipped path leaves the
+// binary. Conditions with side effects are never pruned: a
+// proven comparison over pure operands has none by
+// construction (intervals only prove pure arithmetic).
+// If tokens forming a bounded recurrence pair: the joined
+// interval is the invariant after the pair, while between
+// step and reset the value legitimately exceeds it, so the
+// reset test itself must never be pruned by that interval.
+let zpRecurrenceProtected = new WeakSet<Token>();
+// Reads of the recurrence variable inside its own reset
+// test (and reset assignment) see the stepped value, up
+// to invariant hi + step: their interval widens to that,
+// while every other read keeps the invariant.
+let zpRecurrenceSteppedHi = new WeakMap<Token, number>();
+
+export function pruneZpProvablyDeadBranches(ast: Token): number {
+    let pruned = 0;
+    const pureCond = (token: Token): boolean =>
+        (token.type !== "word" || zpValueDef(token) !== undefined)
+        && !["poke", "peek", "change", "asm", "print", "prin", "__prin", "emit"]
+            .includes(token.type)
+        && token.childs.every(pureCond);
+    const walkSeq = (parent: Token, env: Map<Token, boolean>) => {
+        const unwrapStmt = (t: Token): Token => {
+            let inner = t;
+            while ((inner.type === "block" || inner.type === "group")
+                && inner.childs.length === 1) inner = inner.childs[0];
+            return inner;
+        };
+        for (let i = 0; i < parent.childs.length; i++) {
+            const child = unwrapStmt(parent.childs[i]);
+            if ((child.type === "if" || child.type === "either")
+                && !zpRecurrenceProtected.has(child)
+                && pureCond(child.childs[0])) {
+                const truth = zpProvablyBool(child.childs[0], env);
+                if (truth !== undefined) {
+                    pruned++;
+                    // Keep the live branch block whole: its
+                    // context owns the definitions inside it,
+                    // splicing statements out would orphan
+                    // their slots.
+                    const live = child.type === "if"
+                        ? (truth ? [child.childs[1]] : [])
+                        : [truth ? child.childs[1] : child.childs[2]];
+                    parent.childs.splice(i, 1, ...live);
+                    i--;
+                    continue;
+                }
+            }
+            walk(parent.childs[i], new Map(env));
+            // Track a Bool local's proven value for later
+            // statements in this sequence.
+            if ((child.type === "set_word" || child.type === "lit_word")
+                && child.childs.length === 1 && child.childs[0].type !== "ref_block") {
+                const def = zpValueDef(child);
+                if (def !== undefined) {
+                    const value = pureCond(child.childs[0])
+                        ? zpProvablyBool(child.childs[0], env) : undefined;
+                    if (value === undefined) env.delete(def.token);
+                    else env.set(def.token, value);
+                }
+            }
+            if ((child.type === "inc" || child.type === "dec")
+                && child.childs.length === 1) {
+                const def = zpValueDef(child.childs[0]);
+                if (def !== undefined) env.delete(def.token);
+            }
+        }
+    };
+    const walk = (token: Token, env: Map<Token, boolean>) => {
+        if (token.simBody || token.type === "word_block") return;
+        // A nested definition runs at call time: proofs from
+        // the enclosing sequence do not hold inside it.
+        const inner = token.type === "ref_block" ? new Map<Token, boolean>() : env;
+        walkSeq(token, inner);
+    };
+    walk(ast, new Map());
+    return pruned;
+}
+
 export function zpExprReferencesDef(ast: Token, defToken: Token): boolean {
     if (ast.type === "word" && ast.childs.length === 0
         && zpValueDef(ast)?.token === defToken) return true;
@@ -1703,9 +1858,104 @@ export function analyzeZpByteRanges(ast: Token) {
     // with inc i proves i <= bound after the step), or a
     // foreach index over an array of known length.
     type IntervalEvent = {
-        key: Token, cap: number, expr?: Token,
+        key: Token, cap: number, floor?: number, expr?: Token,
         boundExpr?: Token, add?: number, lengthKey?: Token,
-        arrayKey?: Token,
+        arrayKey?: Token, constantInterval?: ZpInterval,
+    };
+    const scalarRange = (type: ValueType): ZpInterval | undefined =>
+        type === "byte" || type === "bool" ? { lo: 0, hi: 255 }
+        : type === "number" ? { lo: 0, hi: 65535 }
+        : type === "snumber" ? { lo: -32768, hi: 32767 }
+        : type === "sbyte" ? { lo: -128, hi: 127 } : undefined;
+    // Interprocedural parameter intervals: a parameter's
+    // interval is the join of its argument intervals over
+    // every call site (fixpoint, so wrappers propagate).
+    // A signature referenced other than by a direct call
+    // (address taken, word block, asm) or never called
+    // poisons its parameters to the full type range.
+    const paramDefsOf = new Map<FunctionSignature, VarDefinitionValue[]>();
+    const callSites: Array<{
+        signature: FunctionSignature, args: Token[],
+        enclosing: FunctionSignature | undefined,
+    }> = [];
+    const unknownRefs: Array<{
+        signature: FunctionSignature,
+        enclosing: FunctionSignature | undefined,
+    }> = [];
+    const paramDefTokens = new Set<Token>();
+    // Bounded recurrence x: x + k; if x >= B [x: x - D]
+    // with 0 < k <= D, adjacent in one sequence: after the
+    // pair x <= max(previous hi, B - 1) and x >=
+    // min(previous lo, B - D), so joining [B - D, B - 1]
+    // with every other assignment is sound. The two
+    // assignments are covered by that one event instead of
+    // widening on the self-reference. This is the
+    // deterministic index-derived coordinate shape.
+    const recurrenceCovered = new Set<Token>();
+    zpRecurrenceProtected = new WeakSet<Token>();
+    zpRecurrenceSteppedHi = new WeakMap<Token, number>();
+    const recurrenceEvents: Array<{ key: Token, interval: ZpInterval }> = [];
+    const selfStep = (assign: Token, sign: "plus" | "minus") => {
+        const def = zpValueDef(assign);
+        if (def === undefined || assign.childs.length !== 1) return undefined;
+        const inner = zpUnwrapExpr(assign.childs[0]);
+        if (inner.type !== sign || inner.childs.length !== 2) return undefined;
+        const isSelf = (side: Token) => {
+            const word = zpUnwrapExpr(side);
+            return word.type === "word" && word.childs.length === 0
+                && zpValueDef(word)?.token === def.token;
+        };
+        if (!isSelf(inner.childs[0])) return undefined;
+        const amount = zpConstantLiteral(inner.childs[1]);
+        return amount === undefined ? undefined : { def, amount };
+    };
+    const scanRecurrence = (token: Token) => {
+        if (token.simBody || token.type === "word_block") return;
+        const unwrapStmt = (t: Token): Token => {
+            let inner = t;
+            while ((inner.type === "block" || inner.type === "group")
+                && inner.childs.length === 1) inner = inner.childs[0];
+            return inner;
+        };
+        for (let i = 0; i + 1 < token.childs.length; i++) {
+            const stepAssign = unwrapStmt(token.childs[i]);
+            const ifToken = unwrapStmt(token.childs[i + 1]);
+            if (stepAssign.type !== "set_word" || ifToken.type !== "if"
+                || ifToken.childs.length !== 2) continue;
+            const step = selfStep(stepAssign, "plus");
+            if (step === undefined || step.amount <= 0) continue;
+            const cond = zpUnwrapExpr(ifToken.childs[0]);
+            if ((cond.type !== "gteq" && cond.type !== "gt")
+                || cond.childs.length !== 2) continue;
+            const condWord = zpUnwrapExpr(cond.childs[0]);
+            if (condWord.type !== "word"
+                || zpValueDef(condWord)?.token !== step.def.token) continue;
+            const bound = zpConstantLiteral(cond.childs[1]);
+            const body = ifToken.childs[1].childs.map(unwrapStmt);
+            if (bound === undefined || body.length !== 1
+                || body[0].type !== "set_word") continue;
+            const back = selfStep(body[0], "minus");
+            if (back === undefined || back.def.token !== step.def.token
+                || back.amount < step.amount) continue;
+            const hi = cond.type === "gteq" ? bound - 1 : bound;
+            recurrenceCovered.add(stepAssign);
+            recurrenceCovered.add(body[0]);
+            zpRecurrenceProtected.add(ifToken);
+            const markStepped = (t: Token) => {
+                if (t.type === "word" && t.childs.length === 0
+                    && zpValueDef(t)?.token === step.def.token) {
+                    zpRecurrenceSteppedHi.set(t, hi + step.amount);
+                }
+                for (const c of t.childs) markStepped(c);
+            };
+            markStepped(ifToken.childs[0]);
+            markStepped(body[0].childs[0]);
+            recurrenceEvents.push({
+                key: step.def.token,
+                interval: { lo: hi + 1 - back.amount, hi },
+            });
+        }
+        for (const child of token.childs) scanRecurrence(child);
     };
     const intervalEvents: IntervalEvent[] = [];
     const writeCounts = new Map<Token, number>();
@@ -1755,12 +2005,67 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
-    const scan = (token: Token, guards: Map<Token, Guard[]> = new Map()) => {
+    const scan = (token: Token, guards: Map<Token, Guard[]> = new Map(),
+        enclosing: FunctionSignature | undefined = undefined) => {
+        let current = enclosing;
         // Macro definitions run at compile time; quoted code is
         // data. Neither writes runtime storage in a way this
         // analysis can or needs to track. A naked sim body
         // is simulator-only code, likewise untracked.
-        if (token.type === "word_block" || token.simBody) return;
+        if (token.simBody) return;
+        if (token.type === "word_block") {
+            for (const child of token.childs) {
+                const def = getWordDefinition(child.context, child.txt);
+                if (def?.type === "function") {
+                    for (const signature of def.signatures) {
+                        unknownRefs.push({ signature, enclosing: current });
+                    }
+                }
+            }
+            return;
+        }
+        if (token.type === "ref_block") {
+            for (const def of Object.values(token.context?.parent?.varsDefinition ?? {})) {
+                if (def.type !== "function") continue;
+                for (const signature of def.signatures) {
+                    if (signature.token.childs[0] !== token) continue;
+                    const params: VarDefinitionValue[] = [];
+                    for (const child of token.childs.filter(isParameter).reverse()) {
+                        const paramDef = zpValueDef(child);
+                        if (paramDef !== undefined) {
+                            params.push(paramDef);
+                            paramDefTokens.add(paramDef.token);
+                        }
+                    }
+                    paramDefsOf.set(signature, params);
+                    current = signature;
+                }
+            }
+        }
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function") {
+                const signature = token.functionSignature !== undefined
+                    && def.signatures.includes(token.functionSignature)
+                    ? token.functionSignature
+                    : findSuitableSignature(token.childs, def.signatures);
+                if (signature !== undefined && !isMacroSignature(signature)) {
+                    callSites.push({ signature, args: token.childs, enclosing: current });
+                } else if (signature === undefined) {
+                    for (const sig of def.signatures) {
+                        unknownRefs.push({ signature: sig, enclosing: current });
+                    }
+                }
+            }
+        }
+        if (token.type === "addr" && token.childs[0]?.type === "word") {
+            const def = getWordDefinition(token.childs[0].context, token.childs[0].txt);
+            if (def?.type === "function") {
+                for (const signature of def.signatures) {
+                    unknownRefs.push({ signature, enclosing: current });
+                }
+            }
+        }
         if (token.type === "lit_word") {
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function"
@@ -1770,8 +2075,7 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         if (token.type === "word" && token.childs.length === 0) {
             const def = zpValueDef(token);
-            if (def !== undefined && (def.internalType === "byte" || def.internalType === "bool"
-                || def.internalType === "number")) {
+            if (def !== undefined && scalarRange(def.internalType) !== undefined) {
                 const reads = S.zpScalarReads.get(def.token) ?? [];
                 reads.push(token);
                 S.zpScalarReads.set(def.token, reads);
@@ -1791,8 +2095,7 @@ export function analyzeZpByteRanges(ast: Token) {
             const def = zpValueDef(token);
             const child = token.childs[0];
             if (def !== undefined && child.type !== "ref_block") {
-                if (def.internalType === "byte" || def.internalType === "bool"
-                    || def.internalType === "number") {
+                if (scalarRange(def.internalType) !== undefined) {
                     noteWrite(def.token);
                     if (token.type === "lit_word" && isTopLevel(token)
                         && !child.grabFromStack) {
@@ -1819,12 +2122,16 @@ export function analyzeZpByteRanges(ast: Token) {
                     }
                 }
                 if (child.grabFromStack || child.type.endsWith("_type")) {
-                    // Function parameter: initial value unknown.
-                    S.zpRangeUnknownDefs.add(def.token);
-                } else if (def.internalType === "byte" || def.internalType === "bool"
-                    || def.internalType === "number") {
-                    const cap = def.internalType === "number" ? 65535 : 255;
-                    if (def.internalType !== "number") {
+                    // Function parameter: interval joins from
+                    // call sites below; poisoned there when no
+                    // direct call proves it.
+                    seedInterval(def.token);
+                } else if (recurrenceCovered.has(token)) {
+                    // Covered by the bounded-recurrence event.
+                } else if (scalarRange(def.internalType) !== undefined) {
+                    const range = scalarRange(def.internalType)!;
+                    const cap = range.hi;
+                    if (def.internalType === "byte" || def.internalType === "bool") {
                         seed(S.zpByteScalarMax, def.token);
                         events.push({ map: S.zpByteScalarMax, key: def.token, expr: child });
                     }
@@ -1849,11 +2156,14 @@ export function analyzeZpByteRanges(ast: Token) {
                     if (step !== undefined && guard !== undefined
                         && zpExprReferencesDef(inner, def.token)) {
                         intervalEvents.push({
-                            key: def.token, cap, boundExpr: guard.boundExpr,
+                            key: def.token, cap, floor: range.lo,
+                            boundExpr: guard.boundExpr,
                             add: step - (guard.strict ? 1 : 0),
                         });
                     } else {
-                        intervalEvents.push({ key: def.token, cap, expr: child });
+                        intervalEvents.push({
+                            key: def.token, cap, floor: range.lo, expr: child,
+                        });
                     }
                 } else if (zpIsByteArrayDef(def)) {
                     seed(S.zpByteArrayElemMax, def.token);
@@ -1882,10 +2192,10 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         if (token.type === "inc" && token.childs.length === 1) {
             const def = zpValueDef(token.childs[0]);
-            if (def !== undefined && (def.internalType === "byte"
-                || def.internalType === "number")) {
+            if (def !== undefined && scalarRange(def.internalType) !== undefined) {
                 noteWrite(def.token);
-                const cap = def.internalType === "number" ? 65535 : 255;
+                const range = scalarRange(def.internalType)!;
+                const cap = range.hi;
                 const guard = guards.get(def.token)?.[0];
                 seedInterval(def.token);
                 if (guard !== undefined) {
@@ -1893,7 +2203,8 @@ export function analyzeZpByteRanges(ast: Token) {
                     // i <= bound. The byte maximum gets the
                     // same bound through the interval.
                     intervalEvents.push({
-                        key: def.token, cap, boundExpr: guard.boundExpr,
+                        key: def.token, cap, floor: range.lo,
+                        boundExpr: guard.boundExpr,
                         add: guard.strict ? 0 : 1,
                     });
                     if (def.internalType === "byte") {
@@ -1907,7 +2218,7 @@ export function analyzeZpByteRanges(ast: Token) {
                     }
                 } else {
                     // Unguarded repeated inc reaches the cap.
-                    intervalEvents.push({ key: def.token, cap });
+                    intervalEvents.push({ key: def.token, cap, floor: range.lo });
                     if (def.internalType === "byte") {
                         seed(S.zpByteScalarMax, def.token);
                         events.push({ map: S.zpByteScalarMax, key: def.token, constant: 255 });
@@ -1917,8 +2228,7 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         if (token.type === "dec" && token.childs.length === 1) {
             const def = zpValueDef(token.childs[0]);
-            if (def !== undefined && (def.internalType === "byte"
-                || def.internalType === "number")) {
+            if (def !== undefined && scalarRange(def.internalType) !== undefined) {
                 noteWrite(def.token);
                 // Dec wraps from zero to the cap, and the
                 // tracked guards are upper bounds only, so
@@ -1926,9 +2236,10 @@ export function analyzeZpByteRanges(ast: Token) {
                 // the interval reaches the cap. A countdown
                 // loop keeps correctness, not the byte-range
                 // proof an inc loop gets from its guard.
-                const cap = def.internalType === "number" ? 65535 : 255;
+                const range = scalarRange(def.internalType)!;
+                const cap = range.hi;
                 seedInterval(def.token);
-                intervalEvents.push({ key: def.token, cap });
+                intervalEvents.push({ key: def.token, cap, floor: range.lo });
                 if (def.internalType === "byte") {
                     seed(S.zpByteScalarMax, def.token);
                     events.push({ map: S.zpByteScalarMax, key: def.token, constant: 255 });
@@ -1994,28 +2305,82 @@ export function analyzeZpByteRanges(ast: Token) {
             }
         }
         if (token.type === "while" && token.childs.length === 2) {
-            scan(token.childs[0], guards);
+            scan(token.childs[0], guards, current);
             const found = guardOf(token.childs[0]);
             if (found === undefined) {
-                scan(token.childs[1], guards);
+                scan(token.childs[1], guards, current);
             } else {
                 const inner = new Map(guards);
                 inner.set(found.def.token, [
                     found.guard, ...(guards.get(found.def.token) ?? []),
                 ]);
-                scan(token.childs[1], inner);
+                scan(token.childs[1], inner, current);
             }
             return;
         }
         if (token.type === "ref_block") {
             // A nested definition body runs when called, not
             // under the enclosing loop guard.
-            for (const child of token.childs) scan(child, new Map());
+            for (const child of token.childs) scan(child, new Map(), current);
             return;
         }
-        for (const child of token.childs) scan(child, guards);
+        for (const child of token.childs) scan(child, guards, current);
     };
+    scanRecurrence(ast);
+    for (const event of recurrenceEvents) {
+        seedInterval(event.key);
+        intervalEvents.push({
+            key: event.key, cap: 65535, floor: -32768,
+            constantInterval: event.interval,
+        });
+    }
     scan(ast);
+    // Reachable signatures from top-level code: call sites
+    // in dead library functions must not widen parameter
+    // intervals (the analysis runs before unused removal,
+    // so the prune can feed that single DCE pass).
+    const reachable = new Set<FunctionSignature>();
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const site of callSites) {
+            if ((site.enclosing === undefined || reachable.has(site.enclosing))
+                && !reachable.has(site.signature)) {
+                reachable.add(site.signature);
+                changed = true;
+            }
+        }
+    }
+    const liveCallSites = callSites.filter(site =>
+        site.enclosing === undefined || reachable.has(site.enclosing));
+    const unknownSignatures = new Set(unknownRefs
+        .filter(ref => ref.enclosing === undefined || reachable.has(ref.enclosing))
+        .map(ref => ref.signature));
+    // Parameter intervals from call sites.
+    const calledSignatures = new Set(liveCallSites.map(site => site.signature));
+    for (const [signature, params] of paramDefsOf) {
+        if (!calledSignatures.has(signature)
+            || unknownSignatures.has(signature)) {
+            for (const param of params) S.zpRangeUnknownDefs.add(param.token);
+        }
+    }
+    for (const site of liveCallSites) {
+        const params = paramDefsOf.get(site.signature);
+        if (params === undefined || params.length !== site.args.length) {
+            if (params !== undefined) {
+                for (const param of params) S.zpRangeUnknownDefs.add(param.token);
+            }
+            continue;
+        }
+        params.forEach((param, index) => {
+            const range = scalarRange(param.internalType);
+            if (range === undefined) return;
+            seedInterval(param.token);
+            intervalEvents.push({
+                key: param.token, cap: range.hi, floor: range.lo,
+                expr: site.args[index],
+            });
+        });
+    }
     // Least fixpoint: bounds only grow, capped at 255. A
     // self-referential assignment not capped by mod/div would
     // climb one step per round, so it jumps straight to 255.
@@ -2040,19 +2405,34 @@ export function analyzeZpByteRanges(ast: Token) {
                 changed = true;
             }
         }
+        // Recompute intervals from the previous round each
+        // time: joining into the live map would let a
+        // not-yet-known operand widen a parameter to the
+        // full range in round one and never narrow again
+        // (wrapper chains need the least fixpoint).
+        const previousIntervals = S.zpScalarInterval;
+        const nextIntervals = new Map<Token, ZpInterval>();
+        for (const event of intervalEvents) {
+            if (!nextIntervals.has(event.key)) {
+                nextIntervals.set(event.key, { lo: 65536, hi: -1 });
+            }
+        }
         for (const event of intervalEvents) {
             if (S.zpRangeUnknownDefs.has(event.key)) continue;
             let interval: ZpInterval;
-            if (event.boundExpr !== undefined) {
+            const floor = event.floor ?? 0;
+            if (event.constantInterval !== undefined) {
+                interval = event.constantInterval;
+            } else if (event.boundExpr !== undefined) {
                 const bound = zpIntervalOf(event.boundExpr);
                 interval = bound.hi >= 65535
-                    ? { lo: 0, hi: event.cap }
-                    : { lo: 0, hi: Math.min(event.cap, bound.hi + (event.add ?? 0)) };
+                    ? { lo: floor, hi: event.cap }
+                    : { lo: floor, hi: Math.min(event.cap, bound.hi + (event.add ?? 0)) };
             } else if (event.lengthKey !== undefined) {
                 const length = S.zpUnknownLengths.has(event.lengthKey)
                     ? undefined : S.zpKnownLengths.get(event.lengthKey);
                 interval = length === undefined
-                    ? { lo: 0, hi: event.cap }
+                    ? { lo: floor, hi: event.cap }
                     : { lo: 0, hi: Math.max(0, length - 1) };
             } else if (event.arrayKey !== undefined) {
                 interval = {
@@ -2065,19 +2445,25 @@ export function analyzeZpByteRanges(ast: Token) {
                 const cappedSelf = inner.type === "mod" || inner.type === "div"
                     || inner.type === "band" || inner.type === "shr";
                 interval = zpExprReferencesDef(event.expr, event.key) && !cappedSelf
-                    ? { lo: 0, hi: event.cap }
+                    ? { lo: floor, hi: event.cap }
                     : zpIntervalOf(event.expr);
-                if (interval.hi > event.cap) interval = { lo: 0, hi: event.cap };
+                if (interval.lo < floor || interval.hi > event.cap) {
+                    interval = { lo: floor, hi: event.cap };
+                }
             } else {
-                interval = { lo: 0, hi: event.cap };
+                interval = { lo: floor, hi: event.cap };
             }
-            const current = S.zpScalarInterval.get(event.key)!;
-            const lo = Math.min(current.lo, interval.lo);
-            const hi = Math.max(current.hi, interval.hi);
-            if (lo !== current.lo || hi !== current.hi) {
-                S.zpScalarInterval.set(event.key, { lo, hi });
-                changed = true;
-            }
+            const current = nextIntervals.get(event.key)!;
+            nextIntervals.set(event.key, {
+                lo: Math.min(current.lo, interval.lo),
+                hi: Math.max(current.hi, interval.hi),
+            });
+        }
+        S.zpScalarInterval = nextIntervals;
+        for (const [key, interval] of nextIntervals) {
+            const previous = previousIntervals.get(key);
+            if (previous === undefined || previous.lo !== interval.lo
+                || previous.hi !== interval.hi) changed = true;
         }
         if (!changed) break;
     }
@@ -3306,7 +3692,8 @@ export function zpByteCompareOperands(left: Token, right: Token): boolean {
         const literal = zpConstantLiteral(token);
         return literal !== undefined && literal >= 0 && literal <= 255;
     };
-    if (zpIntervalOf(left).hi <= 255 && zpIntervalOf(right).hi <= 255) return true;
+    const li = zpIntervalOf(left), ri = zpIntervalOf(right);
+    if (li.lo >= 0 && li.hi <= 255 && ri.lo >= 0 && ri.hi <= 255) return true;
     return (zpIsByteExpr(left) && (zpIsByteExpr(right) || smallLiteral(right)))
         || (zpIsByteExpr(right) && smallLiteral(left));
 }
@@ -3469,7 +3856,8 @@ export function zpMultConstant(ast: Token): { plan: ZpMultPlan, operand: Token }
 // either way.
 export function zpExprProvablyByteRange(ast: Token): boolean {
     if (zpIsByteExpr(ast)) return true;
-    if (zpIntervalOf(ast).hi <= 255) return true;
+    const interval = zpIntervalOf(ast);
+    if (interval.lo >= 0 && interval.hi <= 255) return true;
     let token = ast;
     while ((token.type === "block" || token.type === "group" || token.type === "cast_number")
         && token.childs.length === 1) {
@@ -4239,7 +4627,7 @@ export function zpIsPureExpr(ast: Token): boolean {
     }
     if (ast.type === "plus" || ast.type === "minus" || ast.type === "mult"
         || ast.type === "div" || ast.type === "mod"
-        || ast.type === "band" || ast.type === "bor" || ast.type === "bxor"
+        || ast.txt.includes("band") || ast.type === "bor" || ast.type === "bxor"
         || ast.type === "shl" || ast.type === "shr"
         || ast.type === "and" || ast.type === "or"
         || zpComparisonTruth(ast.type) !== undefined) {
@@ -6216,7 +6604,7 @@ export function zpLongRegistersNeeded(ast: Token): number | undefined {
         return child === undefined ? undefined : Math.max(2, child);
     }
     if ((ast.type === "plus" || ast.type === "minus"
-        || ast.type === "band" || ast.type === "bor" || ast.type === "bxor")
+        || ast.txt.includes("band") || ast.type === "bor" || ast.type === "bxor")
         && ast.childs.length === 2) {
         if (zpLongConstant(ast.childs[1]) !== undefined
             || zpDirectLong(ast.childs[1]) !== undefined
@@ -6523,7 +6911,7 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
         && (ast.out === "byte" || ast.out === "sbyte" || ast.out === "number" || ast.out === "snumber")) {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
-    if ((ast.type === "band" || ast.type === "bor" || ast.type === "bxor")
+    if ((ast.txt.includes("band") || ast.type === "bor" || ast.type === "bxor")
         && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte" || ast.out === "sbyte" || ast.out === "snumber")) {
         // A literal operand is an immediate AND/ORA/EOR in
         // place and a zero-page scalar is a direct operand:
@@ -8735,7 +9123,7 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
         }
     }
     if ((ast.type === "plus" || ast.type === "minus"
-        || ast.type === "band" || ast.type === "bor" || ast.type === "bxor")
+        || ast.txt.includes("band") || ast.type === "bor" || ast.type === "bxor")
         && ast.childs.length === 2) {
         const rightRefs = zpLongDirectRefs(ast.childs[1]);
         if (rightRefs !== undefined) {
@@ -9532,8 +9920,8 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
-    if (ast.type === "band" || ast.type === "bor" || ast.type === "bxor") {
-        const op = ast.type === "band" ? "AND" : ast.type === "bor" ? "ORA" : "EOR";
+    if (ast.txt.includes("band") || ast.type === "bor" || ast.type === "bxor") {
+        const op = ast.txt.includes("band") ? "AND" : ast.type === "bor" ? "ORA" : "EOR";
         const byteOut = ast.out === "byte";
         const rightLiteral = zpConstantLiteral(ast.childs[1]);
         const leftLiteral = zpConstantLiteral(ast.childs[0]);
@@ -9547,10 +9935,10 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         const byteOpAsm = (target: string, operand: string,
             literalByte: number | undefined): Assembly => {
             if (literalByte !== undefined) {
-                const identity = ast.type === "band"
+                const identity = ast.txt.includes("band")
                     ? literalByte === 255 : literalByte === 0;
                 if (identity) return [];
-                const annihilator = ast.type === "band"
+                const annihilator = ast.txt.includes("band")
                     ? literalByte === 0
                     : ast.type === "bor" && literalByte === 255;
                 if (annihilator) {
@@ -9580,7 +9968,7 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                     `LDA R${reg}`,
                     `${op} ${source.address + 1}`,
                     `STA R${reg}`,
-                    ...(needHigh && ast.type === "band"
+                    ...(needHigh && ast.txt.includes("band")
                         ? ["LDA #0", `STA R${reg}+1`] : []),
                 ];
             }

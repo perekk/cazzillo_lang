@@ -43,7 +43,7 @@ import {
     compileIncZpRegister, compilePairExprToZpRegisters, compilePokeZpRegister,
     compile64Expr, compileEmitZpRegister, compilePrintZpRegister, compileRefBlockZpRegister, compileSetArrowZpRegister,
     compileSetWordZpRegister, compileStructExprToZpRegister, configureZpPool, labelNumbering,
-    prepareZpFunctionCalls, printAllocReport, recordZpFallback, zpDivModCseAnalyseBlock, zpGenericCseAnalyseBlock, zpGenericCseRegister, zpGenericCseUnregister,
+    prepareZpFunctionCalls, printAllocReport, pruneZpProvablyDeadBranches, recordZpFallback, zpDivModCseAnalyseBlock, zpGenericCseAnalyseBlock, zpGenericCseRegister, zpGenericCseUnregister,
     zpDivModCseRegister, zpDivModCseUnregister, zpFallbackReportText, zpIsPairType,
     zpIsStructType, zpIsWide64Type, zpMultCseAnalyseBlock, zpMultCseRegister, zpMultCseUnregister, zpSequencePlan,
 } from "./src/zp6502.ts";
@@ -1102,6 +1102,16 @@ async function main() {
     const compileStart = performance.now();
     if (target === "vcs") checkVcsSubset(astProgram, filename);
     optimizeSecondPass(astProgram);
+    // Interval-proven dead branches (on-screen graphics
+    // paths above all): prune before the single unused
+    // pass, which then drops callees only the dead branch
+    // referenced. Parameter intervals join only call
+    // sites in reachable functions, so dead library code
+    // does not widen them.
+    if (S.zpRegistersEnabled && is6502Target(target)) {
+        analyzeZpByteRanges(astProgram);
+        pruneZpProvablyDeadBranches(astProgram);
+    }
     checkForUnusedCode(astProgram);
     checkSyntaxRuntime(astProgram, target);
     buildLinks(astProgram, undefined);
@@ -1520,6 +1530,10 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         if (target === "vcs") checkVcsSubset(astProgram, filename);
         reportProgress({ phase: "checking", macrosExpanded: S.macroExpansionIndex });
         optimizeSecondPass(astProgram);
+        if (S.zpRegistersEnabled && is6502Target(target)) {
+            analyzeZpByteRanges(astProgram);
+            pruneZpProvablyDeadBranches(astProgram);
+        }
         checkForUnusedCode(astProgram);
         checkSyntaxRuntime(astProgram, target);
         buildLinks(astProgram, undefined);
