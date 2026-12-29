@@ -2212,7 +2212,12 @@ export function zpEitherBranchParts(token: Token): { statements: Token[], expr: 
         const expr = zpUnwrapExpr(branch.childs[branch.childs.length - 1]);
         let bad = false;
         const scan = (t: Token) => {
-            if (["lit_word","ref_block","struct","return","foreach"].includes(t.type)) bad = true;
+            // A local value definition is an ordinary
+            // statement (the profile macro's 'start time);
+            // a function/struct definition, return or
+            // foreach keeps the classic path.
+            if (["ref_block","struct","return","foreach"].includes(t.type)) bad = true;
+            if (t.type === "lit_word" && t.childs[0]?.type === "ref_block") bad = true;
             for (const c of t.childs) scan(c);
         };
         statements.forEach(scan);
@@ -2220,6 +2225,27 @@ export function zpEitherBranchParts(token: Token): { statements: Token[], expr: 
         return { statements, expr };
     }
     return { statements: [], expr: zpUnwrapExpr(token) };
+}
+
+// Statements of a block value expression ([ 'start time
+// ... [end - start] * 16 ], the profile shape, and the
+// ['ok streq a b ok] string-compare template): compiled
+// as ordinary statements, then the final expression
+// lands in the destination register. The register-need
+// proofs report the full register file for such a block,
+// so it is only admitted at R0 where the statements
+// clobbering temporaries harms nothing live.
+export function zpBlockValueParts(ast: Token):
+    { statements: Token[], expr: Token } | undefined {
+    if ((ast.type !== "block" && ast.type !== "group")
+        || ast.childs.length <= 1) return undefined;
+    const parts = zpEitherBranchParts(ast);
+    return parts !== undefined && parts.statements.length > 0
+        ? parts : undefined;
+}
+export function zpBlockStatementsAsm(statements: Token[]): Assembly {
+    return statements.flatMap(statement =>
+        compileNode(S.vocabulary, statement, S.compileTarget as Target));
 }
 
 // Split a byte plus into (expr, invariant) when one operand is
@@ -5296,6 +5322,25 @@ export function zpPairExprRegistersNeeded(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpPairExprRegistersNeeded(ast.childs[0]);
     }
+    const blockParts = zpBlockValueParts(ast);
+    if (blockParts !== undefined) {
+        return zpPairExprRegistersNeeded(blockParts.expr) === undefined
+            ? undefined : ZP_REGISTER_COUNT;
+    }
+    if (ast.type === "either" && ast.childs.length === 3
+        && zpIsPairType(ast.out)) {
+        const thenParts = zpEitherBranchParts(ast.childs[1]);
+        const elseParts = zpEitherBranchParts(ast.childs[2]);
+        if (thenParts === undefined || elseParts === undefined) return undefined;
+        const condition = zpBoolBranchRegistersNeeded(ast.childs[0]);
+        const thenNeeded = zpPairExprRegistersNeeded(thenParts.expr);
+        const elseNeeded = zpPairExprRegistersNeeded(elseParts.expr);
+        if (condition === undefined || thenNeeded === undefined
+            || elseNeeded === undefined) return undefined;
+        if (thenParts.statements.length > 0
+            || elseParts.statements.length > 0) return ZP_REGISTER_COUNT;
+        return Math.max(condition, thenNeeded, elseNeeded);
+    }
     if (!zpIsPairType(ast.out)) return undefined;
     if (zpTypeContainsUnsupportedNewInteger(ast.context, ast.out)) return undefined;
     if (zpPairVariable(ast) !== undefined) return 2;
@@ -5407,6 +5452,25 @@ export function zpStructExprRegistersNeeded(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpStructExprRegistersNeeded(ast.childs[0]);
     }
+    const blockParts = zpBlockValueParts(ast);
+    if (blockParts !== undefined) {
+        return zpStructExprRegistersNeeded(blockParts.expr) === undefined
+            ? undefined : ZP_REGISTER_COUNT;
+    }
+    if (ast.type === "either" && ast.childs.length === 3
+        && zpIsStructType(ast.out)) {
+        const thenParts = zpEitherBranchParts(ast.childs[1]);
+        const elseParts = zpEitherBranchParts(ast.childs[2]);
+        if (thenParts === undefined || elseParts === undefined) return undefined;
+        const condition = zpBoolBranchRegistersNeeded(ast.childs[0]);
+        const thenNeeded = zpStructExprRegistersNeeded(thenParts.expr);
+        const elseNeeded = zpStructExprRegistersNeeded(elseParts.expr);
+        if (condition === undefined || thenNeeded === undefined
+            || elseNeeded === undefined) return undefined;
+        if (thenParts.statements.length > 0
+            || elseParts.statements.length > 0) return ZP_REGISTER_COUNT;
+        return Math.max(condition, thenNeeded, elseNeeded);
+    }
     if (!zpIsStructType(ast.out)) return undefined;
     if (zpTypeContainsUnsupportedNewInteger(ast.context, ast.out)) return undefined;
     if (zpStructVariable(ast) !== undefined) return 1;
@@ -5470,6 +5534,11 @@ export function zpLongRegistersNeeded(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return zpLongRegistersNeeded(ast.childs[0]);
     }
+    const blockParts = zpBlockValueParts(ast);
+    if (blockParts !== undefined) {
+        return zpLongOperandNeeded(blockParts.expr) === undefined
+            ? undefined : ZP_REGISTER_COUNT;
+    }
     if (!zpIsWide32Type(ast.out)) return undefined;
     if (zpLongConstant(ast) !== undefined) return 2;
     if (zpLongVariable(ast) !== undefined) return 2;
@@ -5524,19 +5593,16 @@ export function zpLongRegistersNeeded(ast: Token): number | undefined {
         return Math.max(left, 2 + count);
     }
     if (ast.type === "either" && ast.childs.length === 3) {
-        const branch = (token: Token): Token | undefined => {
-            const unwrapped = zpUnwrapExpr(token);
-            return unwrapped === token || token.type === "block"
-                || token.type === "group" ? unwrapped : undefined;
-        };
-        const thenExpr = branch(ast.childs[1]);
-        const elseExpr = branch(ast.childs[2]);
-        if (thenExpr === undefined || elseExpr === undefined) return undefined;
+        const thenParts = zpEitherBranchParts(ast.childs[1]);
+        const elseParts = zpEitherBranchParts(ast.childs[2]);
+        if (thenParts === undefined || elseParts === undefined) return undefined;
         const condition = zpBoolBranchRegistersNeeded(ast.childs[0]);
-        const thenNeeded = zpLongOperandNeeded(thenExpr);
-        const elseNeeded = zpLongOperandNeeded(elseExpr);
+        const thenNeeded = zpLongOperandNeeded(thenParts.expr);
+        const elseNeeded = zpLongOperandNeeded(elseParts.expr);
         if (condition === undefined || thenNeeded === undefined
             || elseNeeded === undefined) return undefined;
+        if (thenParts.statements.length > 0
+            || elseParts.statements.length > 0) return ZP_REGISTER_COUNT;
         return Math.max(2, condition, thenNeeded, elseNeeded);
     }
     if (ast.type === "mult" && ast.childs.length === 2) {
@@ -5664,6 +5730,11 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
     }
     if (ast.type === "addr" && ast.out === "number") {
         return zpAddrRegistersNeeded(ast);
+    }
+    const blockParts = zpBlockValueParts(ast);
+    if (blockParts !== undefined) {
+        return zpExprRegistersNeeded(blockParts.expr) === undefined
+            ? undefined : ZP_REGISTER_COUNT;
     }
     if (isNewIntegerType(ast.out) && ast.out !== "snumber" && ast.out !== "sbyte" && ast.out !== "slong") {
         return undefined;
@@ -6776,6 +6847,38 @@ export function compileStructExprToZpRegister(ast: Token, reg: number): Assembly
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compileStructExprToZpRegister(ast.childs[0], reg);
     }
+    const structBlock = zpBlockValueParts(ast);
+    if (structBlock !== undefined) {
+        return [
+            `; zp: block value statements, struct result into R${reg}`,
+            ...zpBlockStatementsAsm(structBlock.statements),
+            ...compileStructExprToZpRegister(structBlock.expr, reg),
+        ];
+    }
+    if (ast.type === "either" && ast.childs.length === 3) {
+        const id = S.zpLabelIndex++;
+        const thenLabel = `zp_seither_then_${id}`;
+        const elseLabel = `zp_seither_else_${id}`;
+        const doneLabel = `zp_seither_done_${id}`;
+        const branchAsm = (token: Token): Assembly => {
+            const parts = zpEitherBranchParts(token)!;
+            return [
+                ...zpBlockStatementsAsm(parts.statements),
+                ...compileStructExprToZpRegister(parts.expr, reg),
+            ];
+        };
+        return [
+            `; zp: value either into R${reg}`,
+            ...compileZpBoolBranch(ast.childs[0], thenLabel, elseLabel,
+                "body", reg),
+            `${thenLabel}:`,
+            ...branchAsm(ast.childs[1]),
+            `JMP ${doneLabel}`,
+            `${elseLabel}:`,
+            ...branchAsm(ast.childs[2]),
+            `${doneLabel}:`,
+        ];
+    }
     const variable = zpStructVariable(ast);
     if (variable !== undefined) {
         return [
@@ -6934,6 +7037,38 @@ export function compileRecordZpRegister(
 export function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compilePairExprToZpRegisters(ast.childs[0], reg);
+    }
+    const pairBlock = zpBlockValueParts(ast);
+    if (pairBlock !== undefined) {
+        return [
+            `; zp: block value statements, pair result into R${reg}/R${reg + 1}`,
+            ...zpBlockStatementsAsm(pairBlock.statements),
+            ...compilePairExprToZpRegisters(pairBlock.expr, reg),
+        ];
+    }
+    if (ast.type === "either" && ast.childs.length === 3) {
+        const id = S.zpLabelIndex++;
+        const thenLabel = `zp_peither_then_${id}`;
+        const elseLabel = `zp_peither_else_${id}`;
+        const doneLabel = `zp_peither_done_${id}`;
+        const branchAsm = (token: Token): Assembly => {
+            const parts = zpEitherBranchParts(token)!;
+            return [
+                ...zpBlockStatementsAsm(parts.statements),
+                ...compilePairExprToZpRegisters(parts.expr, reg),
+            ];
+        };
+        return [
+            `; zp: value either into R${reg}/R${reg + 1}`,
+            ...compileZpBoolBranch(ast.childs[0], thenLabel, elseLabel,
+                "body", reg),
+            `${thenLabel}:`,
+            ...branchAsm(ast.childs[1]),
+            `JMP ${doneLabel}`,
+            `${elseLabel}:`,
+            ...branchAsm(ast.childs[2]),
+            `${doneLabel}:`,
+        ];
     }
     const variable = zpPairVariable(ast);
     if (variable !== undefined) {
@@ -7757,6 +7892,14 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compileLongExpr(ast.childs[0], reg);
     }
+    const longBlock = zpBlockValueParts(ast);
+    if (longBlock !== undefined) {
+        return [
+            `; zp: block value statements, Long result into R${reg}/R${reg + 1}`,
+            ...zpBlockStatementsAsm(longBlock.statements),
+            ...compileLongOperand(longBlock.expr, reg),
+        ];
+    }
     const bytes = zpLongRegBytes(reg);
     const constant = zpLongConstant(ast);
     if (constant !== undefined) {
@@ -7794,10 +7937,12 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
             `; zp: value either into R${reg}/R${reg + 1}`,
             ...compileZpBoolBranch(ast.childs[0], thenLabel, elseLabel, "body", reg),
             `${thenLabel}:`,
-            ...compileLongOperand(zpUnwrapExpr(ast.childs[1]), reg),
+            ...zpBlockStatementsAsm(zpEitherBranchParts(ast.childs[1])!.statements),
+            ...compileLongOperand(zpEitherBranchParts(ast.childs[1])!.expr, reg),
             `JMP ${doneLabel}`,
             `${elseLabel}:`,
-            ...compileLongOperand(zpUnwrapExpr(ast.childs[2]), reg),
+            ...zpBlockStatementsAsm(zpEitherBranchParts(ast.childs[2])!.statements),
+            ...compileLongOperand(zpEitherBranchParts(ast.childs[2])!.expr, reg),
             `${doneLabel}:`,
         ];
     }
@@ -8281,6 +8426,16 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
     }
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         return compileExprToZpRegister(ast.childs[0], reg, needHigh, macTarget);
+    }
+    const scalarBlock = zpBlockValueParts(ast);
+    if (scalarBlock !== undefined) {
+        return [
+            `; zp: block value statements, result into R${reg}`,
+            ...zpBlockStatementsAsm(scalarBlock.statements),
+            ...(zpIsWide32Type(scalarBlock.expr.out)
+                ? compileLongOperand(scalarBlock.expr, reg)
+                : compileExprToZpRegister(scalarBlock.expr, reg, needHigh)),
+        ];
     }
     if (zpIsWide32Type(ast.out)) {
         return compileLongExpr(ast, reg);
