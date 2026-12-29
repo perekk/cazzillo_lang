@@ -1,0 +1,99 @@
+; Pure diagonal bench (Giorgio): same CIA2 timing
+; and result slots $C800+4*index as gfx_bench.
+; 0 diag 320x200 x20        1 shallow 320x40 x20
+; 2 steep 40x200 x20         3 reverse 319,199->0,0 x20
+; 4 negative slope x20       5 rawline diag x20
+; 6 diag 160x100 x40         7 shallow 320x8 x20
+; Then a scene (all octants, clipping, pattern dash,
+; modes via line-pattern) for bitmap byte identity.
+include "lib/c64-graphics.cazz"
+
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<
+]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<
+]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]
+]
+
+graphics hires
+
+clear-graphics
+cia-start
+loop 'i' 20 [line 0 0 319 199]
+store-long 51200 cia-elapsed
+
+clear-graphics
+cia-start
+loop 'i' 20 [line 0 0 319 39]
+store-long 51204 cia-elapsed
+
+clear-graphics
+cia-start
+loop 'i' 20 [line 0 0 39 199]
+store-long 51208 cia-elapsed
+
+clear-graphics
+cia-start
+loop 'i' 20 [line 319 199 0 0]
+store-long 51212 cia-elapsed
+
+clear-graphics
+cia-start
+loop 'i' 20 [line 0 199 319 0]
+store-long 51216 cia-elapsed
+
+clear-graphics
+cia-start
+loop 'i' 20 [rawline 0 0 319 199]
+store-long 51220 cia-elapsed
+
+clear-graphics
+cia-start
+loop 'i' 40 [line 0 0 159 99]
+store-long 51224 cia-elapsed
+
+clear-graphics
+cia-start
+loop 'i' 20 [line 0 0 319 7]
+store-long 51228 cia-elapsed
+
+; Scene: octants from centre, clipped diagonals,
+; shallow/steep both signs, pattern dash diagonal.
+clear-graphics
+loop 'i' 40 [
+  line 160 100 [i * 8] 0
+  line 160 100 [i * 8] 199
+]
+loop 'i' 25 [
+  line 160 100 0 [i * 8]
+  line 160 100 319 [i * 8]
+]
+line -50 -30 200 150
+line 370 230 100 40
+line -20 220 340 -20
+line 10 10 300 30
+line 300 30 10 10
+line 10 190 30 10
+line 30 10 10 190
+line-pattern 0b10110000 !<
+line 0 0 319 199
+line 319 0 0 199
+line-pattern 255 !<
+rawline 5 195 315 5
+rawline 315 195 5 5
+
+graphics text
+print "DONE"
