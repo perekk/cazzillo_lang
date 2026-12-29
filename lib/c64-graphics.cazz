@@ -89,6 +89,26 @@
 ; zone bytes are only read while a pattern is on.
 ; rawplot/rawline differ only by contract: no clipping,
 ; endpoints assumed on screen, undefined outside.
+;
+; Lores sketch (2026-12-29, design draft in
+; cazzillo-lores-design.md, choices awaiting Perekk):
+; graphics lores selects the standard text screen
+; ($0400, system charset, KERNAL alive) read as an
+; 80x50 grid of PETSCII quadrants, two per cell axis.
+; The same primitive names dispatch on gfx-mode at
+; runtime: plot/unplot/point/rawplot, line/rawline,
+; rect/fill-rect, circle/fill-circle, color-box and
+; clear-graphics write text memory and color RAM
+; instead of the bitmap, with Byte coordinates and
+; clipping at 80x50. A cell holds one foreground
+; colour for its four quadrants; the background is
+; the global $D021 register, so color-box bg is
+; accepted for signature symmetry and ignored here,
+; and clear-graphics leaves the background alone.
+; Ellipse, gtext, patterns, blit/grab and the SMC
+; variants are hires-only in this sketch; hardware
+; sprites are out of lores by design (software
+; sprites via blit/grab are the intended path).
 include "lib/c64.cazz"
 
 ; Colours 0-15, the VIC-II palette.
@@ -142,6 +162,12 @@ def GFX_HEIGHT 200
 'gfx-border-color 0 !<
 'gfx-fill-pat-on 0 !<
 'gfx-line-pat-on 0 !<
+; Graphics mode: 0 text, 1 hires, 2 lores. The
+; $D011 bitmap bit cannot tell lores from text, so
+; the public primitives dispatch on this byte; when
+; no graphics lores is reachable its interval never
+; reaches 2 and the lores bodies leave the binary.
+'gfx-mode 0 !<
 
 ; Interrupt vectors are not saved: there is no
 ; handler-installing word yet, so entry assumes no
@@ -369,8 +395,13 @@ def map-ram [poke 1 0x30 !<]
 ; shared naked body (clear runs once per round, so
 ; bytes count more than its cycles).
 'clear-graphics :[
-  memset GFX_BITMAP 0 !< 8000
-  memset GFX_SCREEN 16 !< 1000
+  either gfx-mode = 2 !< [
+    memset 1024 32 !< 1000
+    memset 0xd800 1 !< 1000
+  ] [
+    memset GFX_BITMAP 0 !< 8000
+    memset GFX_SCREEN 16 !< 1000
+  ]
 ]
 
 
@@ -386,12 +417,14 @@ def map-ram [poke 1 0x30 !<]
     poke 0xd011 0x3b !<
     poke 0xd016 0xc8 !<
     poke 0xd020 gfx-border-color
+    gfx-mode: 1 !<
     clear-graphics
   ]
 ]
 
 'gfx-text-on :[
-  if [[peek 0xd011] band 32] = 32 [
+  if [[peek 0xd011] band 32] = 32 or gfx-mode = 2 !< [
+    gfx-mode: 0 !<
     ; Fixed text page, known values, nothing saved:
     ; screen $0400, charset $1000, VIC bank 0.
     ; Border/background colours stay as they are:
@@ -424,7 +457,11 @@ def map-ram [poke 1 0x30 !<]
     either name = "'text'" or name = "text" [
       '[gfx-text-on]
     ] [
-      error mode "graphics: write graphics hires, graphics hires-end or graphics text; other placements are not implemented yet"
+      either name = "'lores'" or name = "lores" [
+        '[gfx-lores-on]
+      ] [
+        error mode "graphics: write graphics hires, graphics hires-end, graphics lores or graphics text; other placements are not implemented yet"
+      ]
     ]
   ]
 ]
@@ -1647,33 +1684,389 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
+
+; --- lores 80x50 text quadrants -----------------------
+; One text cell is 2x2 quadrant pixels. The quadrant
+; mask bits are TL=1 TR=2 BL=4 BR=8 and the table maps
+; a mask to the system-charset screen code whose glyph
+; is exactly those quadrants (verified glyph by glyph
+; against the chargen ROM: all sixteen exist). Plot is
+; read-modify-write on the cell: decode the current
+; code back to a mask (a non-quadrant character decodes
+; as empty and is replaced), OR the bit, write the code.
+'gfx-lores-quad rom-array Byte [32 126 124 226 123 97 255 236 108 127 225 251 98 252 254 160]
+'gfx-lores-bits rom-array Byte [1 2 4 8]
+
+; Reverse decode, code -> mask, non-quadrant = 0.
+; 256 bytes of table against a search loop in every
+; plot: the frequency rule, plot is the hot word.
+'gfx-lores-rev rom-array Byte [
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 5 12 0 0 0 0 0 0 0 0 0 8 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 4 2 0 1 9
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  15 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  0 10 3 0 0 0 0 0 0 0 0 0 7 0 0 0
+  0 0 0 0 0 0 0 0 0 0 0 11 13 0 14 6]
+
+'gfx-lores-mask :['code Byte
+  gfx-lores-rev at code
+]
+
+; Cell address from quadrant coordinates, Byte in.
+'gfx-lores-addr :['x Byte 'y Byte
+  'cy [y shr 1] !n
+  1024 + [cy shl 5] + [cy shl 3] + [[x shr 1] !n]
+]
+
+; Raw core: quadrant only, no clip, coordinates
+; assumed inside 80x50, the rawplot contract.
+'gfx-lores-rawplot :['x Byte 'y Byte
+  'addr gfx-lores-addr x y
+  'bit gfx-lores-bits at [[y band 1] shl 1 bor [x band 1]]
+  poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bit]
+]
+'gfx-lores-plot :['x Byte 'y Byte
+  if x < 80 !< and y < 50 !< [gfx-lores-rawplot x y]
+]
+'gfx-lores-unplot :['x Byte 'y Byte
+  if x < 80 !< and y < 50 !< [
+    'addr gfx-lores-addr x y
+    'bit gfx-lores-bits at [[y band 1] shl 1 bor [x band 1]]
+    poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] band [bit bxor 255]]
+  ]
+]
+'gfx-lores-point :['x Byte 'y Byte
+  'on false
+  if x < 80 !< and y < 50 !< [
+    'bit gfx-lores-bits at [[y band 1] shl 1 bor [x band 1]]
+    on: [[gfx-lores-mask [peek [gfx-lores-addr x y]]] band bit] > 0 !<
+  ]
+  on
+]
+
+; Signed entry for the walks: clip, then Byte core.
+'gfx-lores-plot-sn :['x SNumber 'y SNumber
+  if x >= 0 and x < 80 and y >= 0 and y < 50 [
+    gfx-lores-rawplot x !< y !<
+  ]
+]
+
+; Horizontal span, clipped and clamped, Byte loop.
+'gfx-lores-hline :['x1 SNumber 'x2 SNumber 'y SNumber
+  if y >= 0 and y < 50 [
+    if x1 > x2 ['t x1 x1: x2 x2: t]
+    if x1 < 0 [x1: 0]
+    if x2 > 79 [x2: 79]
+    if x1 <= x2 [
+      'bits either [y band 1] = 0 [3 !<] [12 !<]
+      'x x1 !<
+      if [x band 1 !<] = 1 !< [gfx-lores-rawplot x y !< inc x]
+      while x + 1 !< <= x2 !< [
+        'addr gfx-lores-addr x y !<
+        poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bits]
+        x: x + 2 !<
+      ]
+      if x <= x2 !< [gfx-lores-rawplot x y !<]
+    ]
+  ]
+]
+'gfx-lores-vline :['x SNumber 'y1 SNumber 'y2 SNumber
+  if x >= 0 and x < 80 [
+    if y1 > y2 ['t y1 y1: y2 y2: t]
+    if y1 < 0 [y1: 0]
+    if y2 > 49 [y2: 49]
+    if y1 <= y2 [
+      'bits either [x band 1] = 0 [5 !<] [10 !<]
+      'y y1 !<
+      if [y band 1 !<] = 1 !< [gfx-lores-rawplot x !< y inc y]
+      while y + 1 !< <= y2 !< [
+        'addr gfx-lores-addr x !< y
+        poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bits]
+        y: y + 2 !<
+      ]
+      if y <= y2 !< [gfx-lores-rawplot x !< y]
+    ]
+  ]
+]
+
+; Bresenham, textbook form, clipped point by point.
+'gfx-lores-line-sn :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  'dx gfx-abs [x2 - x1]
+  'sx either x1 < x2 [1] [-1]
+  'dy 0 - [gfx-abs [y2 - y1]]
+  'sy either y1 < y2 [1] [-1]
+  'err dx + dy
+  'x x1
+  'y y1
+  'steps either dx >= 0 - dy [dx + 1] [0 - dy + 1]
+  loop 'i' steps [
+    gfx-lores-plot-sn x y
+    'e2 err * 2
+    if e2 >= dy [err: err + dy x: x + sx]
+    if e2 <= dx [err: err + dx y: y + sy]
+  ]
+]
+
+; On-screen line: Byte walk, rawplot core directly,
+; no per-point clip. Same Bresenham tie-breaking.
+'gfx-lores-line-byte :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
+  'dx gfx-abs [x2 !sn - x1 !sn]
+  'xup x1 < x2
+  'dy 0 - [gfx-abs [y2 !sn - y1 !sn]]
+  'yup y1 < y2
+  'err dx + dy
+  'x x1
+  'y y1
+  'steps either dx >= 0 - dy [dx + 1] [0 - dy + 1]
+  loop 'i' steps [
+    gfx-lores-rawplot x y
+    'e2 err * 2
+    if e2 >= dy [err: err + dy either xup [inc x] [dec x]]
+    if e2 <= dx [err: err + dx either yup [inc y] [dec y]]
+  ]
+]
+'gfx-lores-line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  either x1 >= 0 and x1 < 80 and x2 >= 0 and x2 < 80
+      and y1 >= 0 and y1 < 50 and y2 >= 0 and y2 < 50 [
+    gfx-lores-line-byte x1 !< y1 !< x2 !< y2 !<
+  ] [
+    gfx-lores-line-sn x1 y1 x2 y2
+  ]
+]
+
+'gfx-lores-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    gfx-lores-hline x [x + w - 1] y
+    gfx-lores-hline x [x + w - 1] [y + h - 1]
+    gfx-lores-vline x y [y + h - 1]
+    gfx-lores-vline [x + w - 1] y [y + h - 1]
+  ]
+]
+'gfx-lores-fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    'row y
+    while row < y + h [
+      gfx-lores-hline x [x + w - 1] row
+      inc row
+    ]
+  ]
+]
+
+; Midpoint circle, same walk as the hires outline.
+'gfx-lores-circle :['cx SNumber 'cy SNumber 'r SNumber
+  if r >= 0 [
+    'x r
+    'y 0
+    'err 1 - r
+    while x >= y [
+      gfx-lores-plot-sn [cx + x] [cy + y]
+      gfx-lores-plot-sn [cx - x] [cy + y]
+      gfx-lores-plot-sn [cx + x] [cy - y]
+      gfx-lores-plot-sn [cx - x] [cy - y]
+      gfx-lores-plot-sn [cx + y] [cy + x]
+      gfx-lores-plot-sn [cx - y] [cy + x]
+      gfx-lores-plot-sn [cx + y] [cy - x]
+      gfx-lores-plot-sn [cx - y] [cy - x]
+      inc y
+      either err < 0 [
+        err: err + y * 2 + 1
+      ] [
+        dec x
+        err: err + [y - x] * 2 + 1
+      ]
+    ]
+  ]
+]
+
+; Filled circle, same r+1/2 rule as hires: half width
+; sqrt(r*r + r - dy*dy) per row span.
+'gfx-lores-fill-circle :['cx SNumber 'cy SNumber 'r SNumber
+  if r >= 0 and r < 128 [
+    'rr r !n
+    'dy 0
+    while dy <= r [
+      'half [sqrt [rr * rr + rr - dy !n * dy !n]] !sn
+      gfx-lores-hline [cx - half] [cx + half] [cy + dy]
+      if dy > 0 [gfx-lores-hline [cx - half] [cx + half] [cy - dy]]
+      inc dy
+    ]
+  ]
+]
+
+; Colour is zonal and foreground-only here: fg goes
+; to color RAM for every cell the quadrant rectangle
+; touches, bg is ignored (global $D021, see header).
+'gfx-lores-color-box :['fg Byte 'bg Byte
+    'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    'x2 x + w - 1
+    'y2 y + h - 1
+    if x < 0 [x: 0]
+    if y < 0 [y: 0]
+    if x2 > 79 [x2: 79]
+    if y2 > 49 [y2: 49]
+    if x <= x2 and y <= y2 [
+      'cy [y !<] shr 1
+      while cy <= [y2 !<] shr 1 [
+        'cx [x !<] shr 1
+        while cx <= [x2 !<] shr 1 [
+          poke 0xd800 + [cy !n] * 40 + [cx !n] fg
+          inc cx
+        ]
+        inc cy
+      ]
+    ]
+  ]
+]
+
+; Enter lores: standard text page and charset, KERNAL
+; alive, border from the border word, screen cleared
+; to spaces with white color RAM. The background
+; register is the programmer's and is left alone.
+'gfx-lores-on :[
+  if [gfx-mode = 2 !<] ! [
+    gfx-text-on
+    poke 0xd015 0 !<
+    poke 0xd011 0x1b !<
+    poke 0xd016 0xc8 !<
+    poke 0xd018 0x15 !<
+    poke 0xdd00 [[peek 0xdd00] bor 3]
+    poke 0xd020 gfx-border-color
+    gfx-mode: 2 !<
+    clear-graphics
+  ]
+]
+
 ; --- public coordinate overloads ------------------------
 ; Number/Number and SNumber/SNumber over the internal
 ; SNumber bodies above. Literals adapt to either.
+; Mode dispatch: gfx-mode 2 is lores (80x50 text
+; quadrants), anything else is the hires body. Byte
+; overloads are the lores-native form; in hires they
+; widen to the same bodies.
 'color-box :['fg GfxColor 'bg GfxColor 'x Number 'y Number 'w Number 'h Number
-  gfx-color-box fg !< bg !< x !sn y !sn w !sn h !sn]
-'color-box :['fg GfxColor 'bg GfxColor 'x SNumber 'y SNumber 'w SNumber 'h SNumber
-  gfx-color-box fg !< bg !< x y w h]
-'plot :['x Number 'y Number
-  either gfx-fill-pat-on > 0 !< [
-    gfx-plot-pat-xy x y
+  either gfx-mode = 2 !< [
+    gfx-lores-color-box fg !< bg !< x !sn y !sn w !sn h !sn
   ] [
-    gfx-plot-xy x y
+    gfx-color-box fg !< bg !< x !sn y !sn w !sn h !sn
+  ]
+]
+'color-box :['fg GfxColor 'bg GfxColor 'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  either gfx-mode = 2 !< [
+    gfx-lores-color-box fg !< bg !< x y w h
+  ] [
+    gfx-color-box fg !< bg !< x y w h
+  ]
+]
+'color-box :['fg GfxColor 'bg GfxColor 'x Byte 'y Byte 'w Byte 'h Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-color-box fg !< bg !< x !sn y !sn w !sn h !sn
+  ] [
+    gfx-color-box fg !< bg !< x !sn y !sn w !sn h !sn
+  ]
+]
+'plot :['x Number 'y Number
+  either gfx-mode = 2 !< [
+    if x < 80 and y < 50 [gfx-lores-rawplot x !< y !<]
+  ] [
+    either gfx-fill-pat-on > 0 !< [
+      gfx-plot-pat-xy x y
+    ] [
+      gfx-plot-xy x y
+    ]
   ]
 ]
 'plot :['x SNumber 'y SNumber
-  either gfx-fill-pat-on > 0 !< [
-    gfx-plot-pat-xy x !n y !n
+  either gfx-mode = 2 !< [
+    gfx-lores-plot-sn x y
   ] [
-    gfx-plot x y
+    either gfx-fill-pat-on > 0 !< [
+      gfx-plot-pat-xy x !n y !n
+    ] [
+      gfx-plot x y
+    ]
   ]
 ]
-'rawplot :['x Number 'y Number drop gfx-rawplot-xy x y]
-'rawplot :['x SNumber 'y SNumber drop gfx-rawplot-xy x !n y !n]
-'unplot :['x Number 'y Number gfx-unplot-xy x y]
-'unplot :['x SNumber 'y SNumber gfx-unplot-xy x !n y !n]
-'point :['x Number 'y Number gfx-point-xy x y]
-'point :['x SNumber 'y SNumber gfx-point-xy x !n y !n]
+'plot :['x Byte 'y Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-plot x y
+  ] [
+    gfx-plot-xy x !n y !n
+  ]
+]
+'rawplot :['x Number 'y Number
+  either gfx-mode = 2 !< [
+    gfx-lores-rawplot x !< y !<
+  ] [
+    drop gfx-rawplot-xy x y
+  ]
+]
+'rawplot :['x SNumber 'y SNumber
+  either gfx-mode = 2 !< [
+    gfx-lores-rawplot x !< y !<
+  ] [
+    drop gfx-rawplot-xy x !n y !n
+  ]
+]
+'rawplot :['x Byte 'y Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-rawplot x y
+  ] [
+    drop gfx-rawplot-xy x !n y !n
+  ]
+]
+'unplot :['x Number 'y Number
+  either gfx-mode = 2 !< [
+    if x < 80 and y < 50 [gfx-lores-unplot x !< y !<]
+  ] [
+    gfx-unplot-xy x y
+  ]
+]
+'unplot :['x SNumber 'y SNumber
+  either gfx-mode = 2 !< [
+    if x >= 0 and x < 80 and y >= 0 and y < 50 [gfx-lores-unplot x !< y !<]
+  ] [
+    gfx-unplot-xy x !n y !n
+  ]
+]
+'unplot :['x Byte 'y Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-unplot x y
+  ] [
+    gfx-unplot-xy x !n y !n
+  ]
+]
+'point :['x Number 'y Number
+  either gfx-mode = 2 !< [
+    either x < 80 and y < 50 [gfx-lores-point x !< y !<] [false]
+  ] [
+    gfx-point-xy x y
+  ]
+]
+'point :['x SNumber 'y SNumber
+  either gfx-mode = 2 !< [
+    either x >= 0 and x < 80 and y >= 0 and y < 50 [gfx-lores-point x !< y !<] [false]
+  ] [
+    gfx-point-xy x !n y !n
+  ]
+]
+'point :['x Byte 'y Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-point x y
+  ] [
+    gfx-point-xy x !n y !n
+  ]
+]
 'gfx-line-xy :['x1 Number 'y1 Number 'x2 Number 'y2 Number
   either gfx-line-pat-on > 0 !< [
     gfx-linepat-reset
@@ -1691,29 +2084,131 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number
-  gfx-line-xy x1 y1 x2 y2]
+  either gfx-mode = 2 !< [
+    gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn
+  ] [
+    gfx-line-xy x1 y1 x2 y2
+  ]
+]
 'line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  gfx-line x1 y1 x2 y2]
+  either gfx-mode = 2 !< [
+    gfx-lores-line x1 y1 x2 y2
+  ] [
+    gfx-line x1 y1 x2 y2
+  ]
+]
+'line :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn
+  ] [
+    gfx-line-xy x1 !n y1 !n x2 !n y2 !n
+  ]
+]
 'rawline :['x1 Number 'y1 Number 'x2 Number 'y2 Number
-  gfx-rawline-xy x1 y1 x2 y2]
+  either gfx-mode = 2 !< [
+    gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn
+  ] [
+    gfx-rawline-xy x1 y1 x2 y2
+  ]
+]
 'rawline :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  gfx-rawline-xy x1 !n y1 !n x2 !n y2 !n]
+  either gfx-mode = 2 !< [
+    gfx-lores-line x1 y1 x2 y2
+  ] [
+    gfx-rawline-xy x1 !n y1 !n x2 !n y2 !n
+  ]
+]
+'rawline :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn
+  ] [
+    gfx-rawline-xy x1 !n y1 !n x2 !n y2 !n
+  ]
+]
 'rect :['x Number 'y Number 'w Number 'h Number
-  gfx-rect x !sn y !sn w !sn h !sn]
+  either gfx-mode = 2 !< [
+    gfx-lores-rect x !sn y !sn w !sn h !sn
+  ] [
+    gfx-rect x !sn y !sn w !sn h !sn
+  ]
+]
 'rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
-  gfx-rect x y w h]
+  either gfx-mode = 2 !< [
+    gfx-lores-rect x y w h
+  ] [
+    gfx-rect x y w h
+  ]
+]
+'rect :['x Byte 'y Byte 'w Byte 'h Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-rect x !sn y !sn w !sn h !sn
+  ] [
+    gfx-rect x !sn y !sn w !sn h !sn
+  ]
+]
 'fill-rect :['x Number 'y Number 'w Number 'h Number
-  gfx-fill-rect x !sn y !sn w !sn h !sn]
+  either gfx-mode = 2 !< [
+    gfx-lores-fill-rect x !sn y !sn w !sn h !sn
+  ] [
+    gfx-fill-rect x !sn y !sn w !sn h !sn
+  ]
+]
 'fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
-  gfx-fill-rect x y w h]
+  either gfx-mode = 2 !< [
+    gfx-lores-fill-rect x y w h
+  ] [
+    gfx-fill-rect x y w h
+  ]
+]
+'fill-rect :['x Byte 'y Byte 'w Byte 'h Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-fill-rect x !sn y !sn w !sn h !sn
+  ] [
+    gfx-fill-rect x !sn y !sn w !sn h !sn
+  ]
+]
 'circle :['cx Number 'cy Number 'r Number
-  gfx-circle cx !sn cy !sn r !sn]
+  either gfx-mode = 2 !< [
+    gfx-lores-circle cx !sn cy !sn r !sn
+  ] [
+    gfx-circle cx !sn cy !sn r !sn
+  ]
+]
 'circle :['cx SNumber 'cy SNumber 'r SNumber
-  gfx-circle cx cy r]
+  either gfx-mode = 2 !< [
+    gfx-lores-circle cx cy r
+  ] [
+    gfx-circle cx cy r
+  ]
+]
+'circle :['cx Byte 'cy Byte 'r Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-circle cx !sn cy !sn r !sn
+  ] [
+    gfx-circle cx !sn cy !sn r !sn
+  ]
+]
 'fill-circle :['cx Number 'cy Number 'r Number
-  gfx-fill-circle cx !sn cy !sn r !sn]
+  either gfx-mode = 2 !< [
+    gfx-lores-fill-circle cx !sn cy !sn r !sn
+  ] [
+    gfx-fill-circle cx !sn cy !sn r !sn
+  ]
+]
 'fill-circle :['cx SNumber 'cy SNumber 'r SNumber
-  gfx-fill-circle cx cy r]
+  either gfx-mode = 2 !< [
+    gfx-lores-fill-circle cx cy r
+  ] [
+    gfx-fill-circle cx cy r
+  ]
+]
+'fill-circle :['cx Byte 'cy Byte 'r Byte
+  either gfx-mode = 2 !< [
+    gfx-lores-fill-circle cx !sn cy !sn r !sn
+  ] [
+    gfx-fill-circle cx !sn cy !sn r !sn
+  ]
+]
 'ellipse :['cx Number 'cy Number 'rx Number 'ry Number
   gfx-ellipse cx !sn cy !sn rx !sn ry !sn]
 'ellipse :['cx SNumber 'cy SNumber 'rx SNumber 'ry SNumber

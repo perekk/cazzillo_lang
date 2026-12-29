@@ -1,0 +1,73 @@
+; Lores probe: bench first (CIA cycles at $C800),
+; then the oracle scene left on the text screen.
+; tests/check_lores.ts mirrors the scene in TS and
+; compares screen $0400 and color RAM $D800.
+include "lib/c64-graphics.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+
+border BLUE
+graphics lores
+; bench: 100 deterministic lines
+cia-start
+'x 0 'y 0
+loop 'i' 100 [
+  line x y [79 - x] [49 - y]
+  x: x + 37 if x >= 80 [x: x - 80]
+  y: y + 23 if y >= 50 [y: y - 50]]
+store-long 51200 cia-elapsed
+; bench: 100 fill-rects
+clear-graphics
+cia-start
+'x2 0 'y2 0
+loop 'i' 100 [
+  fill-rect x2 y2 20 12
+  x2: x2 + 37 if x2 >= 60 [x2: x2 - 60]
+  y2: y2 + 23 if y2 >= 38 [y2: y2 - 38]]
+store-long 51204 cia-elapsed
+; bench: 1000 rawplot, Byte coordinates
+clear-graphics
+cia-start
+'bx 0 !< 'by 0 !<
+loop 'i' 1000 [
+  rawplot bx by
+  bx: bx + 37 !< if bx >= 80 !< [bx: bx - 80 !<]
+  by: by + 23 !< if by >= 50 !< [by: by - 50 !<]]
+store-long 51208 cia-elapsed
+
+; oracle scene
+clear-graphics
+color-box YELLOW BLACK 0 0 80 4
+color-box CYAN BLACK 60 40 20 10
+line 0 0 79 49
+line 79 0 0 49
+line -10 60 90 -10
+rect 4 4 72 42
+fill-rect 10 30 16 12
+circle 24 16 10
+fill-circle 56 16 9
+rawplot 1 1
+rawline 2 47 20 40
+'px 70 !< 'py 5 !<
+plot px py
+unplot 40 25
+color-box RED BLACK 36 21 8 8
+poke 51212 0 !<
+if point 0 0 [poke 51212 1 !<]
+; color RAM is not in the RAM dump: copy it to $C900
+'ci 0
+while ci < 1000 [poke 51456 + ci peek 0xd800 + ci inc ci]

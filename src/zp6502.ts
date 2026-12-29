@@ -595,11 +595,20 @@ export function zpScalarVariable(ast: Token): { address: number, size: number } 
 // the direct operand is only used where the copy into R<reg+1>
 // would have happened, after the left operand is evaluated.
 export function zpDirectScalar(ast: Token): { address: number, size: number } | undefined {
+    // A single-use substitution replaces this read with
+    // its argument expression (inline forwarding): the
+    // parameter slot was never written, so a direct
+    // operand on it would read a stale shared slot.
+    // Found by the lores rawplot: mask [peek addr]
+    // inlined into a static-table index emitted
+    // LDY <param slot> and lost the peek entirely.
+    if (S.zpSingleUseSubstitutions.get(ast) !== undefined) return undefined;
     let token = ast;
     while ((token.type === "block" || token.type === "group") && token.childs.length === 1) {
         token = token.childs[0];
     }
     if (token.type !== "word") return undefined;
+    if (S.zpSingleUseSubstitutions.get(token) !== undefined) return undefined;
     if (zpIsXIndex(token)) return undefined;
     const variable = zpScalarVariable(token);
     if (variable === undefined || variable.address >= 256) return undefined;
