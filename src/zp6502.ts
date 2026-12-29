@@ -4987,9 +4987,49 @@ export function prepareZpFunctionCalls(ast: Token): void {
                     }
                     continue;
                 }
-                case "foreach":
+                case "foreach": {
                     if (child === parent.childs[3]) continue;
-                    return false;
+                    if (child !== parent.childs[0]) return false;
+                    // Iterable expression: evaluated in
+                    // registers by the zp cursor scan when
+                    // that scan claims the foreach. Claim
+                    // proof, conservative: pair expression
+                    // fits, element class is cursor-copied,
+                    // no return inside a clobbering body,
+                    // and no enclosing loop form could have
+                    // exhausted the ZPC slots first.
+                    const info = parent.foreachInfo;
+                    if (info === undefined || !exprFitsZp(parent.childs[0])) {
+                        return false;
+                    }
+                    const elementOk = ["byte", "sbyte", "bool", "number",
+                        "snumber", "long", "slong", "string"]
+                        .includes(info.elementType as string)
+                        || zpIsStructType(info.elementType)
+                        || zpIsPairType(info.elementType);
+                    if (!elementOk) return false;
+                    let bad = false;
+                    let clobbers = false;
+                    let hasReturn = false;
+                    const scanBody = (t: Token) => {
+                        if (t.simBody) return;
+                        if (t.type === "asm" || t.type === "__prin"
+                            || (t.type === "word" && zpIsFunctionCall(t))) {
+                            clobbers = true;
+                        }
+                        if (t.type === "return") hasReturn = true;
+                        for (const c of t.childs) scanBody(c);
+                    };
+                    scanBody(parent.childs[3]);
+                    if (clobbers && hasReturn) bad = true;
+                    for (let anc = parent.parent; anc !== undefined;
+                        anc = anc.parent) {
+                        if (anc.type === "while" || anc.type === "foreach") {
+                            bad = true;
+                        }
+                    }
+                    return !bad;
+                }
                 case "while":
                 case "if":
                     if (child === parent.childs[1]) continue;
@@ -19687,26 +19727,61 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
     const info = ast.foreachInfo!;
     const iterable = ast.childs[0];
     const body = ast.childs[3];
-    if (iterable.type !== "word" || info.iterableType === "string") return undefined;
-    if (info.elementType !== "byte" && info.elementType !== "sbyte" && info.elementType !== "number"
-        && info.elementType !== "snumber"
-        && !zpIsStructType(info.elementType)) return undefined;
+    // Element classes the cursor scan copies generically:
+    // 1-byte (byte/sbyte/bool, string characters), 2-byte
+    // (number/snumber/struct address) and 4-byte
+    // (long/slong/pair) elements. A string iterable binds
+    // one-character strings, heap-copied as in the classic
+    // scan. 2Long elements stay with the quad work.
+    const elementOk = ["byte", "sbyte", "bool", "number", "snumber",
+        "long", "slong", "string"].includes(info.elementType as string)
+        || zpIsStructType(info.elementType)
+        || zpIsPairType(info.elementType);
+    if (!elementOk
+        || zpTypeContainsUnsupportedNewInteger(ast.context, info.elementType)) {
+        return undefined;
+    }
     if (S.zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) return undefined;
-    let forbidden = false;
+    // A body that calls, prints or runs asm may claim the
+    // ZPC slots itself (a callee's own foreach/at base
+    // cache) and re-enter this very scan: the cursor form
+    // below saves cursor/end/index on the hardware stack
+    // around such a body. A return inside would unbalance
+    // that save, and an enclosing X/Y-resident loop form
+    // would lose its register, so those keep the classic
+    // scan. The counted/dual forms keep their own stricter
+    // body proofs and simply do not claim such bodies.
+    let bodyClobbers = false;
+    let bodyHasReturn = false;
     const scan = (token: Token) => {
-        if (token.type === "asm" || token.type === "ref_block"
-            || token.type === "__prin") forbidden = true;
-        if (token.type === "word") {
-            const def = getWordDefinition(token.context, token.txt);
-            if (zpIsFunctionCall(token)) forbidden = true;
+        if (token.simBody) return;
+        if (token.type === "asm" || token.type === "__prin") {
+            bodyClobbers = true;
+        }
+        if (token.type === "return") bodyHasReturn = true;
+        if (token.type === "word" && zpIsFunctionCall(token)) {
+            bodyClobbers = true;
         }
         for (const child of token.childs) scan(child);
     };
     scan(body);
-    if (forbidden) return undefined;
-    const varDef = getWordDefinition(iterable.context, iterable.txt);
-    if (varDef === undefined || varDef.type !== "value" || varDef.address < 0) return undefined;
-    const slot = varDef.address;
+    if (bodyClobbers && (bodyHasReturn || S.zpXIndex !== undefined
+        || S.zpSeqPageY || S.zpSeqAbsoluteY)) return undefined;
+    // Iterable: a pair variable reads its slot; any other
+    // pair expression (call, join, either, literal)
+    // evaluates once into registers at entry, snapshot
+    // semantics unchanged.
+    const varDef = iterable.type === "word" && iterable.childs.length === 0
+        ? getWordDefinition(iterable.context, iterable.txt) : undefined;
+    const iterableSlot = varDef?.type === "value" && varDef.address >= 0
+        && zpIsPairType(varDef.internalType) ? varDef.address : undefined;
+    if (iterableSlot === undefined) {
+        const needed = zpPairExprRegistersNeeded(iterable);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) {
+            return undefined;
+        }
+    }
+    const slot = iterableSlot ?? -1;
     // Counted form: known length <= 255 and a body that compiles
     // statement by statement in the register path (nothing that
     // clobbers X). With an index binder X counts up and CPX #len
@@ -19720,12 +19795,14 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
     // included), which beats both the counted form with an
     // index binder (factor one, address recomputed per
     // element) and the single-cursor scan below.
-    const dualPlan = zpIsStructType(info.elementType)
+    const dualPlan = iterableSlot === undefined || bodyClobbers
+        || zpIsStructType(info.elementType)
         ? undefined : zpForeachDualPlan(ast, knownLength);
     if (dualPlan !== undefined) {
         return compileForeachDualZp(vocabulary, ast, target, slot, dualPlan);
     }
-    if (knownLength !== undefined && knownLength <= 255 && S.zpXIndex === undefined) {
+    if (iterableSlot !== undefined && !bodyClobbers
+        && knownLength !== undefined && knownLength <= 255 && S.zpXIndex === undefined) {
         const indexDef0 = foreachBinderDef(ast, info.indexName);
         const valueDef0 = foreachBinderDef(ast, info.valueName);
         const elementSize0 = foreachElementSize(ast, info);
@@ -19906,15 +19983,23 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
     const trampoline = `foreach_done_${id}`;
     const endLabel = `foreach_end_${id}`;
     const ret: Assembly = [
-        `; foreach ${iterable.sourceTxt} ${info.indexName ?? "_"} ${info.valueName}: zp cursor in ${pointer}`,
-        `LDA ${slot}`,
-        `STA ${pointer}`,
-        `LDA ${slot + 1}`,
-        `STA ${pointer}+1`,
-        `LDA ${slot + 2}`,
-        `STA ${end}`,
-        `LDA ${slot + 3}`,
-        `STA ${end + 1}`,
+        `; foreach ${iterable.sourceTxt} ${info.indexName ?? "_"} ${info.valueName}: zp cursor in ${pointer}${bodyClobbers ? ", scan state saved around the clobbering body" : ""}`,
+        ...(iterableSlot !== undefined ? [
+            `LDA ${slot}`,
+            `STA ${pointer}`,
+            `LDA ${slot + 1}`,
+            `STA ${pointer}+1`,
+            `LDA ${slot + 2}`,
+            `STA ${end}`,
+            `LDA ${slot + 3}`,
+            `STA ${end + 1}`,
+        ] : [
+            ...compilePairExprToZpRegisters(iterable, 0),
+            "LDA R0", `STA ${pointer}`,
+            "LDA R0+1", `STA ${pointer}+1`,
+            "LDA R1", `STA ${end}`,
+            "LDA R1+1", `STA ${end + 1}`,
+        ]),
     ];
     for (let i = 0; i < Math.log2(elementSize); i++) {
         ret.push(`ASL ${end}`, `ROL ${end + 1}`);
@@ -19940,7 +20025,34 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
             `STA ${indexDef.address + 1}`,
         );
     }
-    if (valueDef !== undefined) {
+    if (valueDef !== undefined && info.iterableType === "string") {
+        // One-character string element, copied into fresh
+        // arena space exactly as the classic scan, so a
+        // value the body kept survives later iterations.
+        const heapDone = `foreach_heap_${id}`;
+        segment.push(
+            "LDY #0",
+            `LDA (${pointer}),Y`,
+            "PHA",
+            "LDA HEAPTOP",
+            `STA ${valueDef.address}`,
+            "STA TOS",
+            "LDA HEAPTOP+1",
+            `STA ${valueDef.address + 1}`,
+            "STA TOS+1",
+            "LDA #1",
+            `STA ${valueDef.address + 2}`,
+            "LDA #0",
+            `STA ${valueDef.address + 3}`,
+            "PLA",
+            "LDY #0",
+            "STA (TOS),Y",
+            "INC HEAPTOP",
+            `BNE ${heapDone}`,
+            "INC HEAPTOP+1",
+            `${heapDone}:`,
+        );
+    } else if (valueDef !== undefined) {
         for (let offset = 0; offset < elementSize; offset++) {
             segment.push(
                 `LDY #${offset}`,
@@ -19949,9 +20061,33 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
             );
         }
     }
+    if (bodyClobbers) {
+        segment.push(
+            `LDA ${pointer}`, "PHA",
+            `LDA ${pointer}+1`, "PHA",
+            `LDA ${end}`, "PHA",
+            `LDA ${end + 1}`, "PHA",
+            ...(indexDef !== undefined ? [
+                `LDA ${hiddenIndex}`, "PHA",
+                `LDA ${hiddenIndex + 1}`, "PHA",
+            ] : []),
+        );
+    }
     S.zpBaseCacheSlotsUsed++;
     segment.push(...compileNode(vocabulary, body, target));
     S.zpBaseCacheSlotsUsed--;
+    if (bodyClobbers) {
+        segment.push(
+            ...(indexDef !== undefined ? [
+                "PLA", `STA ${hiddenIndex + 1}`,
+                "PLA", `STA ${hiddenIndex}`,
+            ] : []),
+            "PLA", `STA ${end + 1}`,
+            "PLA", `STA ${end}`,
+            "PLA", `STA ${pointer}+1`,
+            "PLA", `STA ${pointer}`,
+        );
+    }
     if (elementSize === 1) {
         const advanceDone = `foreach_advance_${id}`;
         segment.push(
