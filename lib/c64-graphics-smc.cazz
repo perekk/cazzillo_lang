@@ -73,11 +73,14 @@ include "lib/c64-graphics.cazz"
 ]
 
 ; Call the generated loop: push return-1, jump indirect
-; through the buffer pointer at zp $0c.
+; through the buffer pointer at zp $0c. The parentheses
+; matter: dasm reads #>label-1 as (#>label)-1, which
+; pushed a return address 256 bytes too low and the
+; generated loop never returned to its caller.
 'gfx_smc_call :[ naked asm [
-    "LDA #>gfx_smc_done-1"
+    "LDA #>(gfx_smc_done-1)"
     "PHA"
-    "LDA #<gfx_smc_done-1"
+    "LDA #<(gfx_smc_done-1)"
     "PHA"
     "JMP ($000C)"
     "gfx_smc_done:"

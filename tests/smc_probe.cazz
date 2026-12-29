@@ -1,0 +1,12 @@
+; Regression probe for the SMC generated loop: one
+; x-major line through line-smc, then a marker. The
+; generated loop is called by pushing return-1 and
+; jumping indirect; a dasm precedence slip in that
+; push (#>label-1 reads as (#>label)-1) sent the
+; return 256 bytes low and the program never came
+; back from the first generated line.
+include "lib/c64-graphics-smc.cazz"
+graphics hires
+line-smc 0 0 160 100
+poke 0xc800 42 !<
+loop 'i' 1 []

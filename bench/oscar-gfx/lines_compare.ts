@@ -133,15 +133,20 @@ md += `\n## Reading\n\n` +
   `Bresenham tie-breaking; cells identical at ` +
   `same visual work.\n\n` +
   `SMC variant (--allow-selfmod, declared separate): ` +
-  `INVALID in this program - it stops after the ` +
-  `first line (bitmap 101 nonzero bytes, timer ` +
-  `garbage) although each border alone and the ` +
-  `smc_probe scene work. Unexpected bug to ` +
-  `investigate before quoting SMC numbers here; ` +
-  `do not read the SMC row as a measurement.\n\n` +
+  `24.1M cycles, 0.72x pure, still 2.2x Oscar ` +
+  `bitmap-only, at 15669 bytes: it carries the pure ` +
+  `diag fallback plus build/template/buffer, many ` +
+  `lines here are y-major or short and stay pure, ` +
+  `and dx/dy change every line so the cache rebuilds ` +
+  `every time. Bitmap diff vs pure is the same 51 ` +
+  `tie-breaking pixels as Oscar. This row was invalid ` +
+  `until the generated-loop return push was fixed: ` +
+  `dasm reads #>label-1 as (#>label)-1, so the return ` +
+  `address landed 256 bytes low and the first ` +
+  `generated line never returned (tests/smc_probe).\n\n` +
   `Levers to recover diagonals, by frequency ` +
-  `(1040 lines, ~136k pixels): (1) fix SMC in ` +
-  `real programs and extend it y-major - most ` +
+  `(1040 lines, ~136k pixels): (1) extend SMC y-major and ` +
+  `shrink its carried pure fallback - most ` +
   `lines here are x-major but cache rebuild per ` +
   `line (dx/dy change every line) must be ` +
   `measured against Oscar rebuild; (2) pure ` +
