@@ -1516,6 +1516,8 @@ export type CompilerState = {
     zpPoolConfigured: ZpPoolInterval[] | undefined;
     zpAllocationComments: string[];
     zpUnsafeSignatures: Set<FunctionSignature>;
+    zpRecursiveFrameSignatures: Set<FunctionSignature>;
+    zpRecursiveSelfCalls: Map<Token, number[]>;
     zpSpillSlotDefinitions: string[];
     nakedCodegenRoots: Set<string> | undefined;
     zpMultCseStores: Map<Token, string>;
@@ -1757,6 +1759,8 @@ export const S: CompilerState = {
     // prepareZpFunctionCalls() before code generation, and the static
     // spill slot definitions emitted with the runtime.
     zpUnsafeSignatures: new Set<FunctionSignature>(),
+    zpRecursiveFrameSignatures: new Set<FunctionSignature>(),
+    zpRecursiveSelfCalls: new Map<Token, number[]>(),
     zpSpillSlotDefinitions: [],
     // Labels the generated code (prelude/init plus user code) calls
     // with JSR/JMP (call on x86), collected by compile() for the
@@ -2159,6 +2163,8 @@ export function resetCompilerState() {
     S.targetNumberWidth = 16;
     S.zpAllocationComments = [];
     S.zpUnsafeSignatures = new Set<FunctionSignature>();
+    S.zpRecursiveFrameSignatures = new Set<FunctionSignature>();
+    S.zpRecursiveSelfCalls = new Map<Token, number[]>();
     S.zpSpillSlotDefinitions = [];
     S.nakedCodegenRoots = undefined;
     S.zpMultCseStores = new Map<Token, string>();

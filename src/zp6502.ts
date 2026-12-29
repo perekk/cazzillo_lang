@@ -367,7 +367,8 @@ export function zpFallbackCategory(ast: Token): string | undefined {
     const scanRecursive = (token: Token) => {
         if (token.type === "ref_block" || token.type === "word_block") return;
         if (token.type === "word"
-            && token.functionSignature?.recursive === true) {
+            && token.functionSignature?.recursive === true
+            && !S.zpRecursiveFrameSignatures.has(token.functionSignature)) {
             hasRecursiveCall = true;
         }
         for (const child of token.childs) scanRecursive(child);
@@ -3986,6 +3987,8 @@ export function zpIsPureExpr(ast: Token): boolean {
 // allocation analysis sees the caller -> callee edge.
 export function prepareZpFunctionCalls(ast: Token): void {
     S.zpUnsafeSignatures = new Set();
+    S.zpRecursiveFrameSignatures = new Set();
+    S.zpRecursiveSelfCalls = new Map();
     S.zpSpillSlotDefinitions = [];
     S.zpRegisterResultBodies = new Map();
     S.zpRegisterVoidBodies = new Set();
@@ -4192,6 +4195,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
         }
     }
 
+    const unsafeBeforeCycle = new Set(S.zpUnsafeSignatures);
     // A signature that can reach itself is recursive (directly or
     // mutually): parameter slots and spill slots would be
     // overwritten by the inner activation, so it falls back.
@@ -4207,6 +4211,70 @@ export function prepareZpFunctionCalls(ast: Token): void {
             if (seen.has(node)) continue;
             seen.add(node);
             for (const next of edges.get(node) ?? []) stack.push(next);
+        }
+    }
+
+    // Direct scalar recursion gets a zp frame: self-call sites
+    // save live own slots on hardware stack after arguments are
+    // staged, tail self-calls jump to ZPCALL. Other unsafe causes
+    // (asm/address-taken), nested definitions, foreach and wide
+    // pair/struct/2Long signatures stay classic in this phase.
+    {
+        const scalarFrame = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "sbyte" || t === "bool" || t === "long" || t === "slong";
+        for (const signature of allSignatures) {
+            if (signature.recursive !== true || unsafeBeforeCycle.has(signature)) continue;
+            if (!(scalarFrame(signature.out) || signature.out === "void")) continue;
+            if (!signature.ins.every(scalarFrame)) continue;
+            const body = signature.token.childs[0];
+            if (body?.type !== "ref_block" || body.context === undefined) continue;
+            let bad = false;
+            const scanBad = (t: Token) => {
+                if (t.simBody) return;
+                if (t !== body && (t.type === "ref_block" || t.type === "foreach" || t.type === "asm")) bad = true;
+                for (const c of t.childs) scanBad(c);
+            };
+            scanBad(body);
+            if (bad) continue;
+            S.zpRecursiveFrameSignatures.add(signature);
+            // Own slots read somewhere in body: dead locals/params
+            // are not saved (selective frame).
+            const readDefs = new Set<VarDefinitionValue>();
+            const scanReads = (t: Token) => {
+                if (t.type === "word" && t.childs.length === 0) {
+                    const d = getWordDefinition(t.context, t.txt);
+                    if (d?.type === "value") readDefs.add(d);
+                }
+                for (const c of t.childs) scanReads(c);
+            };
+            scanReads(body);
+            const slots = new Map<number, number>();
+            const seenContexts = new Set<Context>();
+            const collect = (t: Token) => {
+                if (t.simBody) return;
+                const context = t.context;
+                if (context !== undefined && !seenContexts.has(context)
+                    && (t.type === "ref_block" || t.type === "block" || t.type === "array_block")) {
+                    seenContexts.add(context);
+                    for (const [name, varDef] of Object.entries(context.varsDefinition)) {
+                        if (isDefinitionAlias(context, name)) continue;
+                        if (varDef.type !== "value" || varDef.simOnly || varDef.address === -1) continue;
+                        if (!readDefs.has(varDef)) continue;
+                        const size = varDef.internalType === "long" || varDef.internalType === "slong" ? 4
+                            : varDef.internalType === "number" || varDef.internalType === "snumber" ? 2 : 1;
+                        if (!scalarFrame(varDef.internalType)) { bad = true; continue; }
+                        slots.set(varDef.address, Math.max(slots.get(varDef.address) ?? 0, size));
+                    }
+                }
+                for (const c of t.childs) collect(c);
+            };
+            collect(body);
+            if (bad) { S.zpRecursiveFrameSignatures.delete(signature); continue; }
+            const bytes: number[] = [];
+            for (const [address, size] of [...slots.entries()].sort((a,b)=>a[0]-b[0]))
+                for (let i=0;i<size;i++) bytes.push(address+i);
+            for (const site of inlineCallSites)
+                if (site.callee === signature && site.enclosing === signature)
+                    S.zpRecursiveSelfCalls.set(site.token, bytes);
         }
     }
 
@@ -4228,7 +4296,8 @@ export function prepareZpFunctionCalls(ast: Token): void {
         (scalar(t) || zpIsPairType(t) || zpIsStructType(t))
         && !zpTypeContainsUnsupportedNewInteger(context, t);
     for (const signature of allSignatures) {
-        if (S.zpUnsafeSignatures.has(signature)) continue;
+        if (S.zpUnsafeSignatures.has(signature)
+            && !S.zpRecursiveFrameSignatures.has(signature)) continue;
         if (!(eligible(signature.out, signature.token.context)
             || signature.out === "void")) continue;
         if (!signature.ins.every(t => eligible(t, signature.token.context))) continue;
@@ -5023,7 +5092,8 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         ? ast.functionSignature
         : findSuitableSignature(ast.childs, def.signatures);
     if (signature === undefined || isMacroSignature(signature)
-        || S.zpUnsafeSignatures.has(signature)) return undefined;
+        || (S.zpUnsafeSignatures.has(signature)
+            && !S.zpRecursiveFrameSignatures.has(signature))) return undefined;
     const scalar = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "sbyte" || t === "bool";
     const eligible = (t: ValueType) => (scalar(t) || zpIsWide32Type(t)
         || zpIsPairType(t) || zpIsStructType(t))
@@ -5815,6 +5885,8 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
         && reg + needed <= ZP_REGISTER_COUNT
         && reg + totalWidth <= ZP_REGISTER_COUNT;
     const inlinePlan = S.zpInlineSites.get(ast);
+    const recursiveFrame = S.zpRecursiveSelfCalls.get(ast);
+    const recursiveTail = recursiveFrame !== undefined && ast.tailCall && reg === 0;
     const resultInRegister = inlinePlan !== undefined || call.resultInRegister;
     const asm: Assembly = [
         inlinePlan !== undefined
@@ -5822,7 +5894,7 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
             : `; zp: call ${ast.txt}, arguments into parameter slots, ${call.resultIsVoid ? "void result" : call.resultIsPair ? `pair result into R${reg}/R${reg + 1}` : `result into R${reg}`}`,
     ];
     let argsLabel = "";
-    if (ast.childs.length > 1 && !stageInRegisters) {
+    if (ast.childs.length > 1 && !stageInRegisters && recursiveFrame === undefined) {
         argsLabel = `ZP_ARGS_${S.zpLabelIndex++}`;
         S.zpSpillSlotDefinitions.push(`${argsLabel} DS ${2 * totalWidth}`);
     }
@@ -6205,7 +6277,7 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
         }
         for (const child of token.childs) readRanges(child, out);
     };
-    const directSafe = argsLabel === "" && ast.childs.every((child, j) => {
+    const directSafe = recursiveFrame === undefined && argsLabel === "" && ast.childs.every((child, j) => {
         if (directArgs[j] !== undefined) return true;
         if (!zpIsPureExpr(child)) return false;
         const reads: Array<{ address: number, size: number }> = [];
@@ -6230,7 +6302,7 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
     const impureIndices = ast.childs
         .map((child, j) => directArgs[j] === undefined && !zpIsPureExpr(child) ? j : -1)
         .filter(j => j >= 0);
-    const forwardIndex = argsLabel === "" && ast.childs.length > 1
+    const forwardIndex = recursiveFrame === undefined && argsLabel === "" && ast.childs.length > 1
         && impureIndices.length === 1
         && call.params[impureIndices[0]].kind === "scalar"
         && ast.childs.every((child, j) => j === impureIndices[0]
@@ -6292,7 +6364,12 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
                     : call.params[i].kind === "long"
                         ? compileLongExpr(ast.childs[i], stageReg)
                         : compileExprToZpRegister(ast.childs[i], stageReg, call.params[i].size === 2)));
-            if (argsLabel !== "") {
+            if (recursiveFrame !== undefined && !stageInRegisters && ast.childs.length > 1) {
+                asm.push(`; zp: recursive argument ${i} staged on hardware stack`);
+                for (let k = 0; k < widths[i]; k++) {
+                    asm.push(`LDA R${reg + k}+1`, "PHA", `LDA R${reg + k}`, "PHA");
+                }
+            } else if (argsLabel !== "") {
                 asm.push(`; zp: stage argument ${i} in ${argsLabel}`);
                 for (let k = 0; k < widths[i]; k++) {
                     asm.push(
@@ -6304,7 +6381,22 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
                 }
             }
         }
-        for (let i = 0; i < ast.childs.length; i++) {
+        if (recursiveFrame !== undefined && !recursiveTail) {
+            asm.push(`; zp: recursive frame save ${recursiveFrame.length} live own slot bytes`);
+            for (const address of recursiveFrame) asm.push(`LDA ${address}`, "PHA");
+        }
+        if (recursiveFrame !== undefined && !stageInRegisters && ast.childs.length > 1) {
+            for (let i = ast.childs.length - 1; i >= 0; i--) {
+                const param = call.params[i];
+                asm.push(`; zp: recursive argument ${i} from hardware stack into parameter ${param.name}`);
+                for (let k = 0; k < widths[i]; k++) {
+                    asm.push("PLA", `STA ${param.address + 2 * k}`);
+                    if (param.size === 2 || param.size === 4)
+                        asm.push("PLA", `STA ${param.address + 2 * k + 1}`);
+                    else asm.push("PLA");
+                }
+            }
+        } else for (let i = 0; i < ast.childs.length; i++) {
             if (inlinePlan?.redirects[i] !== undefined) continue;
             const param = call.params[i];
             asm.push(`; zp: argument ${i} into parameter ${param.name} at ${param.address}`);
@@ -6324,7 +6416,10 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
         }
     }
     let spillLabel = "";
-    if (reg > 0) {
+    if (reg > 0 && recursiveFrame !== undefined) {
+        asm.push(`; zp: recursive spill live temporaries R0..R${reg - 1} on hardware stack`);
+        for (let r = 0; r < reg; r++) asm.push(`LDA R${r}+1`, "PHA", `LDA R${r}`, "PHA");
+    } else if (reg > 0) {
         spillLabel = `ZP_SPILL_${S.zpLabelIndex++}`;
         S.zpSpillSlotDefinitions.push(`${spillLabel} DS ${2 * reg}`);
         asm.push(`; zp: spill live temporaries R0..R${reg - 1} to ${spillLabel}`);
@@ -6339,6 +6434,9 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
     }
     if (inlinePlan !== undefined) {
         asm.push(...compileZpInlineBody(ast, inlinePlan, needHigh));
+    } else if (recursiveTail) {
+        asm.push(`; zp: tail recursive jump, constant stack`, `JMP ${call.entryLabel}`);
+        return asm;
     } else {
         asm.push(`JSR ${call.entryLabel}`);
     }
@@ -6405,7 +6503,15 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
     } else {
         asm.push("JSR POP16");
     }
-    if (reg > 0) {
+    if (reg > 0 && recursiveFrame !== undefined) {
+        asm.push(`; zp: recursive restore live temporaries R0..R${reg - 1} from hardware stack`);
+        for (let r = reg - 1; r >= 0; r--) asm.push("PLA", `STA R${r}`, "PLA", `STA R${r}+1`);
+    }
+    if (recursiveFrame !== undefined && !recursiveTail) {
+        asm.push(`; zp: recursive frame restore ${recursiveFrame.length} live own slot bytes`);
+        for (const address of [...recursiveFrame].reverse()) asm.push("PLA", `STA ${address}`);
+    }
+    if (reg > 0 && recursiveFrame === undefined) {
         asm.push(`; zp: restore live temporaries R0..R${reg - 1} from ${spillLabel}`);
         for (let r = 0; r < reg; r++) {
             asm.push(
@@ -17536,10 +17642,12 @@ export function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, ta
     // entry body and the duplicated zp body below: the same
     // statements compile twice and the store refreshes the slot
     // before every reuse in each copy.
-    const divModPlans = zpDivModCseAnalyseBlock(ast.childs.filter((child) =>
+    const recursiveFrameBody = ast.parent?.functionSignature !== undefined
+        && S.zpRecursiveFrameSignatures.has(ast.parent.functionSignature);
+    const divModPlans = recursiveFrameBody ? [] : zpDivModCseAnalyseBlock(ast.childs.filter((child) =>
         !isParameter(child) && child.type !== "inline" && child.type !== "noinline"));
     if (divModPlans.length > 0) zpDivModCseRegister(divModPlans);
-    const genericPlans = zpGenericCseAnalyseBlock(ast.childs.filter((child) =>
+    const genericPlans = recursiveFrameBody ? [] : zpGenericCseAnalyseBlock(ast.childs.filter((child) =>
         !isParameter(child) && child.type !== "inline" && child.type !== "noinline"));
     if (genericPlans.length > 0) zpGenericCseRegister(genericPlans);
     let ret: Assembly = [];
