@@ -38,7 +38,6 @@ include "lib/c64-graphics.cazz"
   [65535 !l - tb shl 16] + [65535 !l - ta]
 ]
 
-pen WHITE
 paper BLACK
 border BLUE
 graphics hires

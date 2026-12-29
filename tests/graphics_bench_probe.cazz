@@ -129,7 +129,6 @@ include "lib/trig.cazz"
 'sink 0
 'sink-long 0 !l
 
-pen WHITE
 paper BLACK
 border BLUE
 graphics hires

@@ -5,10 +5,10 @@
 ; header for the memory map and the colour-clash rule.
 include "lib/c64-graphics.cazz"
 
-pen WHITE
 paper BLACK
 border BLUE
 graphics hires
+color-box WHITE BLACK 0 0 320 200
 copy-charset default-charset
 
 gtext 1 1 "CAZZILLO GRAPHICS"
@@ -19,5 +19,5 @@ circle 70 70 34
 fill-circle 250 140 26
 line 20 180 300 36
 fill-rect 140 96 40 24
-pen YELLOW
+color-box YELLOW BLACK 104 184 24 8
 gtext 13 23 "207"

@@ -1,4 +1,3 @@
-; 1040 lines centre to every border pixel, pen colour changes each
 ; iteration. Twin of rect100.c. Results (Long cycles)
 ; at $C800: [0]=hires+clear+1040 lines total,
 ; [1]=clear+1040 lines loop only. Scene left in RAM
@@ -24,20 +23,19 @@ include "lib/c64-graphics.cazz"
 'draw :[
   'c 1 !<
   'x 0
-  while x < 320 [pen c line 160 100 x 0 inc x c: c + 1 !< if c > 15 [c: 1 !<]]
+  while x < 320 [line 160 100 x 0 inc x c: c + 1 !< if c > 15 [c: 1 !<]]
   'y 0
-  while y < 200 [pen c line 160 100 319 y inc y c: c + 1 !< if c > 15 [c: 1 !<]]
+  while y < 200 [line 160 100 319 y inc y c: c + 1 !< if c > 15 [c: 1 !<]]
   x: 319
-  while x < 320 [pen c line 160 100 x 199 dec x c: c + 1 !< if c > 15 [c: 1 !<]]
+  while x < 320 [line 160 100 x 199 dec x c: c + 1 !< if c > 15 [c: 1 !<]]
   y: 199
-  while y < 200 [pen c line 160 100 0 y dec y c: c + 1 !< if c > 15 [c: 1 !<]]]
+  while y < 200 [line 160 100 0 y dec y c: c + 1 !< if c > 15 [c: 1 !<]]]
 paper BLACK
 border BLUE
 cia-start
 graphics hires
 draw
 store-long 51200 cia-elapsed
-pen [1 !<]
 cia-start
 clear-graphics
 draw

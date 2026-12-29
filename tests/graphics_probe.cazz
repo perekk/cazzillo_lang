@@ -107,13 +107,11 @@ include "lib/trig.cazz"
 'sink 0
 'sink-long 0 !l
 
-pen WHITE
 paper BLACK
 border BLUE
 graphics hires
 copy-charset default-charset
 
-pen WHITE
 paper BLACK
 border BLUE
 graphics hires
@@ -130,7 +128,6 @@ poke 51472 [sin 192 !<] !<
 poke 51473 [cos 0 !<] !<
 poke 51474 [cos 64 !<] !<
 
-pen WHITE
 paper BLACK
 clear-graphics
 
@@ -138,23 +135,19 @@ plot 0 0
 plot 319 0
 plot 0 199
 plot 319 199
-pen RED
 paper BLUE
 plot 10 10
 unplot 10 10
 plot 11 10
 rawplot 20 10
-pen WHITE
 paper BLACK
 line 0 20 319 20
-pen CYAN
 line 300 24 20 24
 line -50 28 400 28
 line 3 32 13 32
 line 100 36 100 36
 line 0 -5 319 -5
 line 0 200 319 200
-pen WHITE
 line 40 0 40 199
 line 48 180 48 20
 line 56 -20 56 250
@@ -162,64 +155,51 @@ line 61 3 61 13
 line 64 100 64 100
 line -1 0 -1 199
 line 320 0 320 199
-pen YELLOW
 line 0 40 319 80
 line 80 0 120 199
 line 319 120 0 90
 line 0 150 200 50
 line -50 -50 100 100
 line 200 30 200 30
-pen GREEN
 rect 10 50 100 90
 rect 200 90 150 50
 rect -20 170 60 220
-pen PURPLE
 fill-rect 120 50 64 16
 fill-rect 201 51 37 13
 fill-rect -10 180 50 40
 fill-rect 250 50 0 10
-pen WHITE
 circle 250 30 0
 circle 260 30 1
 circle 280 40 5
 circle 40 140 20
 circle 0 100 80
 circle 319 199 30
-pen ORANGE
 circle-sine 100 60 20
-pen LIGHT_BLUE
 fill-circle 250 60 0
 fill-circle 265 60 3
 fill-circle 160 140 25
 fill-circle 0 0 20
-pen LIGHT_GREEN
 fill-circle-oscar 220 170 10
-pen WHITE
 ellipse 250 100 30 10
 ellipse 290 150 10 30
 ellipse 160 100 150 90
 ellipse 100 100 0 10
 ellipse 100 100 10 0
-pen BROWN
 ellipse-sine 60 60 40 20
-pen YELLOW
 paper BLACK
 gtext 0 0 "CAZZILLO"
 gtext 35 24 "207!"
 gtext 0 12 "a-z 09"
 gtext 40 0 "OFF"
 gtext 0 25 "OFF"
-cell-color 5 5 RED BLUE
-cell-color 40 0 RED BLUE
-cell-color -1 0 RED BLUE
-pen RED
-paper BLUE
+color-box RED BLUE 40 40 8 8
+color-box RED BLUE 320 0 8 8
+color-box RED BLUE -8 0 8 8
+color-box CYAN BLACK 10 10 20 20
+color-box GREEN PURPLE -8 190 16 20
+color-box YELLOW BLACK 315 195 20 20
 line 0 0 30 10
-pen GREEN
-paper PURPLE
 plot 300 10
-pen WHITE
-paper BLACK
 plot 310 190
 point-a: point 310 190
 point-b: point 311 190

@@ -1,7 +1,6 @@
 ; Screenshot subject: filled circle, centre 160,100,
 ; r=40, white on black. Same in circle_fill.c.
 include "lib/c64-graphics.cazz"
-pen WHITE
 paper BLACK
 border BLACK
 graphics hires

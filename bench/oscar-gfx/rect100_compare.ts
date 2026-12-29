@@ -79,7 +79,7 @@ function diff(a: Uint8Array, b: Uint8Array, base: number, n: number) {
   return { bytes, bits };
 }
 const rows = [
-  ["Cazzillo pen+rect (cells coloured)", cazzSize, cazzMem],
+  ["Cazzillo rect (bitmap only)", cazzSize, cazzMem],
   ["Oscar 4x bm_line + cell colouring", oscCol.size, oscCol.mem],
   ["Oscar 4x bm_line bitmap only", oscBmp.size, oscBmp.mem],
 ] as const;
@@ -87,7 +87,7 @@ let md = `# 100 deterministic rects — measured ${
   new Date().toISOString().slice(0,10)}\n\n` +
   `Geometry/colour from index, identical both sides: ` +
   `x+=37 mod 240, y+=53 mod 140, w=20..79 (+7 mod 60), ` +
-  `h=12..59 (+11 mod 48), pen colour 1..15 cycling. ` +
+  `h=12..59 (+11 mod 48), colour var 1..15 cycling (unused, bitmap only). ` +
   `Hires bitmap $E000, cells $C400, CIA2 cycles, ` +
   `VICE warp PAL display on, Oscar -O3 -n.\n\n` +
   `| program | .prg bytes | total hires+clear+100 | ` +

@@ -46,22 +46,15 @@
 ; Coordinates: origin top-left, x 0..319, y 0..199,
 ; signed parameters, silent clipping everywhere: a
 ; pixel outside the screen is ignored, lines and shapes
-; clip point by point or span by span. Colour is the
-; hardware truth: pen and paper are the foreground and
-; background of an 8x8 cell, so drawing a pixel also
-; sets its cell to the current pen/paper pair and older
-; pixels in that cell change colour with it (the colour
-; clash, declared, not hidden). Changing pen or paper
-; alone repaints nothing; it applies to what is drawn
-; next and to clear-graphics. unplot clears the pixel
-; and leaves the cell colour alone. rawplot and
-; rawline are the exceptions: no clipping, no cell
-; colour, pixels only. They assume both endpoints
-; on screen (0<=x<320, 0<=y<200); outside that range
-; behaviour is undefined and may write outside the
-; bitmap, exactly like Oscar64 bm_set/bm_line. plot
-; and line are the checked forms: clipping plus cell
-; colour over the shared raw cores.
+; clip point by point or span by span. Primitives are
+; bitmap only (Perekk 2026-12-29): no cell colour is
+; written by plot/line/rect/fill-rect/circle/ellipse/
+; fill-circle/gtext, exactly like Oscar64. Colour is
+; explicit and zonal: color-box fg bg x y w h sets
+; both colours of every 8x8 cell the pixel rectangle
+; touches, rounded outward, clipped to the screen.
+; rawplot/rawline differ only by contract: no clipping,
+; endpoints assumed on screen, undefined outside.
 include "lib/c64.cazz"
 
 ; Colours 0-15, the VIC-II palette.
@@ -105,10 +98,8 @@ def GFX_HEIGHT 200
 
 ; Drawing state. Byte globals, written by pen/paper/
 ; border, read by every primitive.
-'gfx-pen-color 1 !<
 'gfx-paper-color 0 !<
 'gfx-border-color 0 !<
-'gfx-cell-value 0x10 !<
 
 ; Interrupt vectors are not saved: there is no
 ; handler-installing word yet, so entry assumes no
@@ -190,23 +181,57 @@ def map-ram [poke 1 0x30 !<]
 ]]
 
 
-; --- colour state ---------------------------------------
-'pen :['c GfxColor gfx-pen-color: c !< gfx-cell-value: [gfx-pen-color !n * 16 + gfx-paper-color !n] !<]
-'paper :['c GfxColor gfx-paper-color: c !< gfx-cell-value: [gfx-pen-color !n * 16 + gfx-paper-color !n] !<]
+; --- colour ---------------------------------------------
+; paper is the background colour register and the bg
+; nibble clear-graphics writes (fg white); border the
+; border register. There is no pen: foreground colour
+; lives in cells, set explicitly with color-box.
+'paper :['c GfxColor gfx-paper-color: c !< poke 0xd021 gfx-paper-color]
 'border :['c GfxColor
   gfx-border-color: c !<
   poke 0xd020 gfx-border-color
 ]
 
-; The cell colour byte for the current pen/paper pair.
-'gfx-cell-byte :[ gfx-cell-value ]
+; One row of cells set to value, unrolled by four.
+; Defined before color-box, its only caller.
+'gfx-cell-span :[noinline 'cell Number 'count Number 'value Byte
+  'n count !<
+  while n >= 4 !< [
+    poke cell value poke cell + 1 value
+    poke cell + 2 value poke cell + 3 value
+    cell: cell + 4
+    n: n - 4 !<
+  ]
+  while n > 0 !< [
+    poke cell value
+    inc cell
+    dec n
+  ]
+]
 
-; Set one cell directly, cell coordinates 0..39, 0..24,
-; clipped. This is the escape hatch under the clash:
-; the caller names both colours of the cell.
-'gfx-cell-color :['col SNumber 'row SNumber 'fg Byte 'bg Byte
-  if col >= 0 and col < 40 and row >= 0 and row < 25 [
-    poke GFX_SCREEN + row !n * 40 + col !n [fg !n * 16 + bg !n] !<
+; color-box fg bg x y w h: both colours of every cell
+; the pixel rectangle touches (rounded outward to whole
+; cells), clipped to the screen. The one colour word:
+; colour a zone once, then draw pure bitmap into it.
+'gfx-color-box :['fg Byte 'bg Byte
+    'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    'x1 x 'y1 y 'x2 x + w - 1 'y2 y + h - 1
+    if x1 < 0 [x1: 0]
+    if y1 < 0 [y1: 0]
+    if x2 > 319 [x2: 319]
+    if y2 > 199 [y2: 199]
+    if x1 <= x2 and y1 <= y2 [
+      'value [fg !n * 16 + bg !n] !<
+      'cell GFX_SCREEN + [y1 !n shr 3] * 40 + [x1 !n shr 3]
+      'count [x2 !n shr 3] - [x1 !n shr 3] + 1
+      'rows [y2 !n shr 3] - [y1 !n shr 3] + 1
+      while rows > 0 [
+        gfx-cell-span cell count value
+        cell: cell + 40
+        dec rows
+      ]
+    ]
   ]
 ]
 
@@ -241,7 +266,7 @@ def map-ram [poke 1 0x30 !<]
 ; bytes count more than its cycles).
 'clear-graphics :[
   memset GFX_BITMAP 0 !< 8000
-  memset GFX_SCREEN gfx-cell-value 1000
+  memset GFX_SCREEN [16 + gfx-paper-color !n] !< 1000
 ]
 
 
@@ -326,11 +351,7 @@ def map-ram [poke 1 0x30 !<]
 ]
 
 'gfx-plot-xy :['ux Number 'uy Number
-  if ux < 320 and uy < 200 [
-    'addr gfx-rawplot-xy ux uy
-    poke GFX_SCREEN + [[addr - GFX_BITMAP] shr 3]
-      gfx-cell-value
-  ]
+  if ux < 320 and uy < 200 [drop gfx-rawplot-xy ux uy]
 ]
 
 'gfx-plot :['x SNumber 'y SNumber
@@ -398,21 +419,6 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
-; Cell colours for one span, unrolled by four.
-'gfx-cell-span :[noinline 'cell Number 'count Number
-  'n count !<
-  while n >= 4 !< [
-    poke cell gfx-cell-value poke cell + 1 gfx-cell-value
-    poke cell + 2 gfx-cell-value poke cell + 3 gfx-cell-value
-    cell: cell + 4
-    n: n - 4 !<
-  ]
-  while n > 0 !< [
-    poke cell gfx-cell-value
-    inc cell
-    dec n
-  ]
-]
 
 ; Horizontal span, endpoints inclusive, order free,
 ; clipped. Byte span: a masked first byte, whole
@@ -435,15 +441,13 @@ def map-ram [poke 1 0x30 !<]
       'right [[255 shl [7 - [uhi band 7]]] band 255] !<
       'bytes [uhi shr 3] - [ulo shr 3]
       gfx-span-bytes addr left right bytes
-      gfx-cell-span GFX_SCREEN + [row shl 2] + row + [ulo shr 3] bytes + 1
     ]
   ]
 ]
 
 ; Vertical span, endpoints inclusive, order free,
 ; clipped. The bitmap address steps by 1 inside a
-; cell and by 313 into the next cell row; the cell
-; colour is written once per touched cell.
+; cell and by 313 into the next cell row.
 'gfx-vline :['x SNumber 'y1 SNumber 'y2 SNumber
   'ux x !n
   if ux < 320 [
@@ -458,9 +462,6 @@ def map-ram [poke 1 0x30 !<]
       'cellrow ulo band 248
       'addr GFX_BITMAP + [cellrow shl 5] + [cellrow shl 3] + [ux band 0xfff8] + [ulo band 7]
       'mask [128 shr [ux band 7]] !<
-      'cell GFX_SCREEN + [cellrow shl 2] + cellrow + [ux shr 3]
-      'cb gfx-cell-value
-      poke cell cb
       'row ulo band 7
       while count > 0 [
         either row = 0 and count >= 8 [
@@ -475,8 +476,6 @@ def map-ram [poke 1 0x30 !<]
           count: count - 8
           if count > 0 [
             addr: addr + 320
-            cell: cell + 40
-            poke cell gfx-cell-value
           ]
         ] [
           poke addr [peek addr] bor mask
@@ -486,8 +485,6 @@ def map-ram [poke 1 0x30 !<]
             either row = 8 [
               row: 0
               addr: addr + 313
-              cell: cell + 40
-              poke cell gfx-cell-value
             ] [
               inc addr
             ]
@@ -499,127 +496,9 @@ def map-ram [poke 1 0x30 !<]
 ]
 
 
-; Oblique line with both endpoints on screen: the
-; same Bresenham walk and tie-breaking as gfx-diag,
-; but the bitmap address, pixel mask and cell address
-; advance incrementally instead of recomputing plot
-; per point. err holds twice the classic Bresenham
-; error biased by 1024, so the step test is a plain
-; unsigned Number compare against a threshold computed
-; once. The walk dispatches once on the major axis:
-; the major step is unconditional (host oracle: pixel
-; and cell-poke sequences identical to the two-test
-; form for every dx,dy and octant), so the loop pays
-; one compare and no saved old error. Cell colour is
-; written only when the walk enters a new cell (dirty
-; flag, set by the step that crosses the cell edge;
-; the first pixel always colours its cell, including
-; cell (0,0)).
-'gfx-diag-xmajor :['addr Number 'mask Byte 'cell Number 'yb Byte
-    'count Number 'err Number 't Number 'dy2 Number 'dx2 Number
-    'xdir Byte 'ydir Byte
-  'dirty 1 !<
-  while count > 0 [
-    poke addr [peek addr] bor mask
-    if dirty > 0 !< [poke cell gfx-cell-value dirty: 0 !<]
-    dec count
-    if count > 0 [
-      err: err - dy2
-      if err <= t [
-        err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [
-            yb: 0 !< addr: addr + 313 cell: cell + 40 dirty: 1 !<
-          ]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [
-            yb: 7 !< addr: addr - 313 cell: cell - 40 dirty: 1 !<
-          ]
-        ]
-      ]
-      either xdir = 1 !< [
-        mask: mask shr 1
-        if mask = 0 !< [
-          mask: 128 !< addr: addr + 8 inc cell dirty: 1 !<
-        ]
-      ] [
-        mask: mask shl 1
-        if mask = 0 !< [
-          mask: 1 !< addr: addr - 8 dec cell dirty: 1 !<
-        ]
-      ]
-    ]
-  ]
-]
-'gfx-diag-ymajor :['addr Number 'mask Byte 'cell Number 'yb Byte
-    'count Number 'err Number 't Number 'dx2 Number 'dy2 Number
-    'xdir Byte 'ydir Byte
-  'dirty 1 !<
-  while count > 0 [
-    poke addr [peek addr] bor mask
-    if dirty > 0 !< [poke cell gfx-cell-value dirty: 0 !<]
-    dec count
-    if count > 0 [
-      err: err + dx2
-      if err >= t [
-        err: err - dy2
-        either xdir = 1 !< [
-          mask: mask shr 1
-          if mask = 0 !< [
-            mask: 128 !< addr: addr + 8 inc cell dirty: 1 !<
-          ]
-        ] [
-          mask: mask shl 1
-          if mask = 0 !< [
-            mask: 1 !< addr: addr - 8 dec cell dirty: 1 !<
-          ]
-        ]
-      ]
-      either ydir = 1 !< [
-        either yb < 7 !< [inc yb inc addr] [
-          yb: 0 !< addr: addr + 313 cell: cell + 40 dirty: 1 !<
-        ]
-      ] [
-        either yb > 0 !< [dec yb dec addr] [
-          yb: 7 !< addr: addr - 313 cell: cell - 40 dirty: 1 !<
-        ]
-      ]
-    ]
-  ]
-]
-'gfx-diag-fast :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  'sdx x2 - x1
-  'xdir 1 !<
-  if sdx < 0 [sdx: 0 - sdx xdir: 0 !<]
-  'dx sdx !n
-  'sdy y2 - y1
-  'ydir 1 !<
-  if sdy < 0 [sdy: 0 - sdy ydir: 0 !<]
-  'dy sdy !n
-  'ux x1 !n
-  'uy y1 !n
-  'row uy band 248
-  'addr GFX_BITMAP + [row shl 5] + [row shl 3] + [ux band 0xfff8] + [uy band 7]
-  'mask [128 shr [ux band 7]] !<
-  'cell GFX_SCREEN + [row shl 2] + row + [ux shr 3]
-  'yb [uy band 7] !<
-  'err [dx - dy] * 2 + 1024
-  if dx >= dy [
-    gfx-diag-xmajor addr mask cell yb dx + 1 err
-      dx + 1024 - dy * 2 dy * 2 dx * 2 xdir ydir
-  ]
-  if dx < dy [
-    gfx-diag-ymajor addr mask cell yb dy + 1 err
-      1024 - dy + dx * 2 dx * 2 dy * 2 xdir ydir
-  ]
-]
-
-
 ; Raw line cores: pixels only, no clip, no cell
 ; colour, both endpoints assumed on screen. Same
-; Bresenham walk/tie-breaking as gfx-diag-fast with
-; the cell address, dirty flag and cell poke removed
-; from the loop entirely: the octant/direction tests
+; Bresenham walk/tie-breaking, bitmap only: the octant/direction tests
 ; that remain are the major-axis dispatch and the
 ; xdir/ydir step signs, decided once per line.
 'gfx-rawdiag-xmajor :['addr Number 'mask Byte 'yb Byte
@@ -789,7 +668,7 @@ def map-ram [poke 1 0x30 !<]
     if [x1 = x2] ! [
       'onscreen x1 >= 0 and x1 < 320 and x2 >= 0 and x2 < 320
         and y1 >= 0 and y1 < 200 and y2 >= 0 and y2 < 200
-      if onscreen [gfx-diag-fast x1 y1 x2 y2]
+      if onscreen [gfx-rawdiag x1 y1 x2 y2]
       if [onscreen] ! [gfx-diag x1 y1 x2 y2]
     ]
   ]
@@ -825,12 +704,10 @@ def map-ram [poke 1 0x30 !<]
       'left [255 shr [ux band 7]] !<
       'right [[255 shl [7 - [uhi band 7]]] band 255] !<
       'bytes [uhi shr 3] - [ux shr 3]
-      'cell GFX_SCREEN + [crow shl 2] + crow + [ux shr 3]
       'yb [uy band 7] !<
       'row 0
       while row < h [
         gfx-span-bytes addr left right bytes
-        if row = 0 or yb = 0 !< [gfx-cell-span cell bytes + 1]
         inc row
         if row < h [
           either yb < 7 !< [
@@ -839,7 +716,6 @@ def map-ram [poke 1 0x30 !<]
           ] [
             yb: 0 !<
             addr: addr + 313
-            cell: cell + 40
           ]
         ]
       ]
@@ -916,12 +792,8 @@ def map-ram [poke 1 0x30 !<]
   'row ucy band 248
   'addr-top GFX_BITMAP + [row shl 5] + [row shl 3] + [ucy band 7]
   'addr-bot addr-top
-  'cell-top GFX_SCREEN + [row shl 2] + row
-  'cell-bot cell-top
   'yb-top [ucy band 7] !<
   'yb-bot yb-top
-  'dirty-top 1 !<
-  'dirty-bot 0 !<
   'rem r * r + r
   'half r !<
   'half2 r * r
@@ -939,16 +811,8 @@ def map-ram [poke 1 0x30 !<]
     'bytes [x2 shr 3] - [x1 shr 3]
     'xoff x1 band 0xfff8
     gfx-span-bytes addr-top + xoff left right bytes
-    if dirty-top > 0 !< [
-      gfx-cell-span cell-top + [x1 shr 3] bytes + 1
-      dirty-top: 0 !<
-    ]
     if dy > 0 !< [
       gfx-span-bytes addr-bot + xoff left right bytes
-      if dirty-bot > 0 !< [
-        gfx-cell-span cell-bot + [x1 shr 3] bytes + 1
-        dirty-bot: 0 !<
-      ]
     ]
     rem: rem - dy !n * 2 - 1
     inc dy
@@ -956,14 +820,10 @@ def map-ram [poke 1 0x30 !<]
       either yb-top < 7 !< [inc yb-top inc addr-top] [
         yb-top: 0 !<
         addr-top: addr-top + 313
-        cell-top: cell-top + 40
-        dirty-top: 1 !<
       ]
       either yb-bot > 0 !< [dec yb-bot dec addr-bot] [
         yb-bot: 7 !<
         addr-bot: addr-bot - 313
-        cell-bot: cell-bot - 40
-        dirty-bot: 1 !<
       ]
     ]
   ]
@@ -1100,13 +960,12 @@ def map-ram [poke 1 0x30 !<]
 ; Assumes a font installed at GFX_CHARSET by
 ; copy-charset (or written there directly).
 ; at the right edge, no wrap. Each glyph overwrites
-; its cell bitmap and cell colour; the destination
+; its cell bitmap only (colour via color-box);
 ; steps one cell (8 bytes) per character.
 'gfx-gtext :['col SNumber 'row SNumber 's String
   'urow row !n
   if urow < 25 [
     'dst GFX_BITMAP + urow * 320 + col !n * 8
-    'cell GFX_SCREEN + urow * 40 + col !n
     'src s !addr
     'i 0 !<
     while i < s # !< [
@@ -1121,10 +980,8 @@ def map-ram [poke 1 0x30 !<]
         poke dst + 5 peek glyph + 5
         poke dst + 6 peek glyph + 6
         poke dst + 7 peek glyph + 7
-        poke cell gfx-cell-value
       ]
       dst: dst + 8
-      inc cell
       inc src
       inc i
     ]
@@ -1134,10 +991,10 @@ def map-ram [poke 1 0x30 !<]
 ; --- public coordinate overloads ------------------------
 ; Number/Number and SNumber/SNumber over the internal
 ; SNumber bodies above. Literals adapt to either.
-'cell-color :['col Number 'row Number 'fg GfxColor 'bg GfxColor
-  gfx-cell-color col !sn row !sn fg !< bg !<]
-'cell-color :['col SNumber 'row SNumber 'fg GfxColor 'bg GfxColor
-  gfx-cell-color col row fg !< bg !<]
+'color-box :['fg GfxColor 'bg GfxColor 'x Number 'y Number 'w Number 'h Number
+  gfx-color-box fg !< bg !< x !sn y !sn w !sn h !sn]
+'color-box :['fg GfxColor 'bg GfxColor 'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  gfx-color-box fg !< bg !< x y w h]
 'plot :['x Number 'y Number gfx-plot-xy x y]
 'plot :['x SNumber 'y SNumber gfx-plot x y]
 'rawplot :['x Number 'y Number drop gfx-rawplot-xy x y]
@@ -1152,7 +1009,7 @@ def map-ram [poke 1 0x30 !<]
     if x1 = x2 [gfx-vline x1 !sn y1 !sn y2 !sn]
     if [x1 = x2] ! [
       'onscreen x1 < 320 and x2 < 320 and y1 < 200 and y2 < 200
-      if onscreen [gfx-diag-fast x1 !sn y1 !sn x2 !sn y2 !sn]
+      if onscreen [gfx-rawdiag x1 !sn y1 !sn x2 !sn y2 !sn]
       if [onscreen] ! [gfx-diag x1 !sn y1 !sn x2 !sn y2 !sn]
     ]
   ]

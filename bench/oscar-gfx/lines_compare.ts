@@ -100,8 +100,8 @@ function diff(a: Uint8Array, b: Uint8Array, base: number, n: number) {
   return { bytes, bits };
 }
 const rows = [
-  ["Cazzillo pen+line pure (cells coloured)", cazzSize, cazzMem],
-  ["Cazzillo pen+line-smc --allow-selfmod", smcSize, smcMem],
+  ["Cazzillo line pure (bitmap only)", cazzSize, cazzMem],
+  ["Cazzillo line-smc --allow-selfmod", smcSize, smcMem],
   ["Oscar bm_line + cell colouring", oscCol.size, oscCol.mem],
   ["Oscar bm_line bitmap only", oscBmp.size, oscBmp.mem],
   ["Cazzillo rawline pure (pixels only)", raw.size, raw.mem],

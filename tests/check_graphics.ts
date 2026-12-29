@@ -17,7 +17,7 @@
 // Bench numbers are emulated milliseconds (KERNAL
 // jiffy clock, about 16 ms granularity).
 
-const GOLDEN_CHECKSUM = 663182129; // + diag from cell (0,0) probe
+const GOLDEN_CHECKSUM = 2624139963; // pure bitmap + color-box
 
 const root = new URL("..", import.meta.url).pathname;
 const tmp = await Deno.makeTempDir({ prefix: "cazz-gfx-" });
@@ -103,7 +103,6 @@ const BLACK = 0, WHITE = 1, RED = 2, CYAN = 3, PURPLE = 4, GREEN = 5,
 function plot(x: number, y: number) {
   if (x < 0 || x >= 320 || y < 0 || y >= 200) return;
   bitmap[(y & 248) * 40 + (x & 0xfff8) + (y & 7)] |= 128 >> (x & 7);
-  cells[(y >> 3) * 40 + (x >> 3)] = pen * 16 + paper;
 }
 // rawplot: pixel only, no clip, no cell colour;
 // the probe calls it in a fresh cell while pen is
@@ -238,12 +237,17 @@ function gtext(col: number, row: number, text: string) {
     const g = glyphIndex(text.charCodeAt(i)) * 8;
     const dst = row * 320 + c * 8;
     for (let k = 0; k < 8; k++) bitmap[dst + k] = chargen[g + k];
-    cells[row * 40 + c] = pen * 16 + paper;
   }
 }
-function cellColor(col: number, row: number, fg: number, bg: number) {
-  if (col < 0 || col >= 40 || row < 0 || row >= 25) return;
-  cells[row * 40 + col] = fg * 16 + bg;
+function colorBox(fg: number, bg: number, x: number, y: number,
+  w: number, h: number) {
+  if (w <= 0 || h <= 0) return;
+  const x1 = Math.max(0, x), y1 = Math.max(0, y);
+  const x2 = Math.min(319, x + w - 1), y2 = Math.min(199, y + h - 1);
+  if (x1 > x2 || y1 > y2) return;
+  for (let r = y1 >> 3; r <= y2 >> 3; r++)
+    for (let c = x1 >> 3; c <= x2 >> 3; c++)
+      cells[r * 40 + c] = fg * 16 + bg;
 }
 
 // The oracle picture, same order as the probe.
@@ -313,14 +317,14 @@ gtext(35, 24, "207!");
 gtext(0, 12, "a-z 09");
 gtext(40, 0, "OFF");
 gtext(0, 25, "OFF");
-cellColor(5, 5, RED, BLUE);
-cellColor(40, 0, RED, BLUE);
-cellColor(-1, 0, RED, BLUE);
-pen = RED; paper = BLUE;
+colorBox(RED, BLUE, 40, 40, 8, 8);
+colorBox(RED, BLUE, 320, 0, 8, 8);
+colorBox(RED, BLUE, -8, 0, 8, 8);
+colorBox(CYAN, BLACK, 10, 10, 20, 20);
+colorBox(GREEN, PURPLE, -8, 190, 16, 20);
+colorBox(YELLOW, BLACK, 315, 195, 20, 20);
 line(0, 0, 30, 10);
-pen = GREEN; paper = PURPLE;
 plot(300, 10);
-pen = WHITE; paper = BLACK;
 plot(310, 190);
 
 // ---- comparison ---------------------------------------------

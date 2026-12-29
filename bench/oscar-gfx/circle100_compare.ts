@@ -79,7 +79,7 @@ function diff(a: Uint8Array, b: Uint8Array, base: number, n: number) {
   return { bytes, bits };
 }
 const rows = [
-  ["Cazzillo pen+fill-circle (cells coloured)", cazzSize, cazzMem],
+  ["Cazzillo fill-circle (bitmap only)", cazzSize, cazzMem],
   ["Oscar bm_circle_fill + cell colouring", oscCol.size, oscCol.mem],
   ["Oscar bm_circle_fill bitmap only", oscBmp.size, oscBmp.mem],
 ] as const;
@@ -87,7 +87,7 @@ let md = `# 100 deterministic filled circles — measured ${
   new Date().toISOString().slice(0,10)}\n\n` +
   `Geometry/colour from index, identical both sides: ` +
   `cx=40..279 (+37 mod 240), cy=40..159 (+53 mod 120), ` +
-  `r=8..37 (+7 mod 30), pen colour 1..15 cycling, all ` +
+  `r=8..37 (+7 mod 30), colour var 1..15 cycling (unused, bitmap only), all ` +
   `fully on-screen. ` +
   `Hires bitmap $E000, cells $C400, CIA2 cycles, ` +
   `VICE warp PAL display on, Oscar -O3 -n.\n\n` +

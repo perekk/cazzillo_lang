@@ -51,21 +51,19 @@ include "lib/c64-graphics-smc.cazz"
   h
 ]
 'scene-smc :[
-  pen WHITE paper BLACK clear-graphics
+  paper BLACK clear-graphics
   line-smc 0 0 319 199
-  pen RED
   line-smc 319 0 0 199
-  pen CYAN
   line-smc 0 199 319 0
   line-smc 319 199 0 0
-  pen YELLOW paper BLUE
+  paper BLUE
   line-smc 10 10 40 25
   line-smc 40 25 10 10
   line-smc 100 100 131 120
   line-smc 100 100 132 120
   line-smc 100 100 133 120
   line-smc 0 0 30 10
-  pen GREEN paper BLACK
+  paper BLACK
   line-smc 200 50 60 90
   line-smc 100 10 120 190
   line-smc 10 190 190 10
@@ -74,21 +72,19 @@ include "lib/c64-graphics-smc.cazz"
   line-smc 50 150 49 151
 ]
 'scene-pure :[
-  pen WHITE paper BLACK clear-graphics
+  paper BLACK clear-graphics
   line 0 0 319 199
-  pen RED
   line 319 0 0 199
-  pen CYAN
   line 0 199 319 0
   line 319 199 0 0
-  pen YELLOW paper BLUE
+  paper BLUE
   line 10 10 40 25
   line 40 25 10 10
   line 100 100 131 120
   line 100 100 132 120
   line 100 100 133 120
   line 0 0 30 10
-  pen GREEN paper BLACK
+  paper BLACK
   line 200 50 60 90
   line 100 10 120 190
   line 10 190 190 10
@@ -97,7 +93,6 @@ include "lib/c64-graphics-smc.cazz"
   line 50 150 49 151
 ]
 
-pen WHITE
 paper BLACK
 border BLUE
 graphics hires
@@ -111,7 +106,7 @@ store-long 51208 fnv
 
 ; Timing: pure, SMC miss (dy changes every rep so the
 ; cache never hits), SMC hit. 20 reps each length.
-pen WHITE paper BLACK
+paper BLACK
 clear-graphics
 'idx 3
 'dx 16

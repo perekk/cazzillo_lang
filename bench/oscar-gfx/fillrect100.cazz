@@ -1,4 +1,3 @@
-; 100 deterministic fill-rects, pen colour changes each
 ; iteration. Twin of fillrect100.c. Results (Long cycles)
 ; at $C800: [0]=hires+clear+100 fill-rects total,
 ; [1]=clear+100 fill-rects loop only. Scene left in RAM
@@ -23,7 +22,6 @@ include "lib/c64-graphics.cazz"
 'draw100 :[
   'x 0 'y 0 'w 20 'h 12 'c 1 !<
   loop 'i' 100 [
-    pen c
     fill-rect x y w h
     x: x + 37 if x >= 240 [x: x - 240]
     y: y + 53 if y >= 140 [y: y - 140]
@@ -36,7 +34,6 @@ cia-start
 graphics hires
 draw100
 store-long 51200 cia-elapsed
-pen [1 !<]
 cia-start
 clear-graphics
 draw100

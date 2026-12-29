@@ -12,17 +12,15 @@
 ;
 ; Prototype scope, declared: x-major lines only
 ; (dx >= dy), both endpoints on screen. Anything else
-; takes the pure gfx-diag-fast path, pixel- and
-; cell-identical. The generated loop uses zp $02-$0d
+; takes the pure gfx-line path, pixel-identical
+; (primitives are bitmap only; colour is color-box). The generated loop uses zp $02-$0d
 ; (declared reserved above; BASIC zero page, untouched
 ; by the KERNAL IRQ handler and by the compiler pool)
 ; and a 160-byte RAM buffer in the program image.
 ; Not reentrant: an IRQ handler must not draw with
 ; this word (the buffer and zp slots are shared).
 ; A one-entry cache keyed on (dx, dy, xdir, ydir, yb)
-; skips the rebuild on identical repeats; the cell
-; colour is read from its slot at run time, so pen
-; changes do not invalidate the cache.
+; skips the rebuild on identical repeats.
 include "lib/c64-graphics.cazz"
 
 'gfx-smc-buffer array [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
@@ -94,8 +92,8 @@ include "lib/c64-graphics.cazz"
   if xdir = 0 !< [gfx-smc-copy gfx-smc-xminus !addr buf + 115 31 !<]
   poke buf + 1 dx !<
   poke buf + 3 yb
-  poke buf + 23 gfx-cell-value !addr !<
-  poke buf + 24 [gfx-cell-value !addr shr 8] !<
+  poke buf + 23 GFX_SCREEN !<
+  poke buf + 24 [GFX_SCREEN shr 8] !<
   poke buf + 41 [dx + 1024] !<
   poke buf + 45 [[dx + 1024] shr 8] !<
   poke buf + 54 [dx * 2 - dy * 2] !<
@@ -171,7 +169,7 @@ include "lib/c64-graphics.cazz"
   if y1 = y2 [gfx-hline x1 x2 y1]
   if [y1 = y2] ! [
     if x1 = x2 [gfx-vline x1 y1 y2]
-    if [x1 = x2] ! [if [gfx-diag-smc2 x1 y1 x2 y2 0 !<] ! [gfx-diag-fast x1 y1 x2 y2]]
+    if [x1 = x2] ! [if [gfx-diag-smc2 x1 y1 x2 y2 1 !<] ! [gfx-line x1 y1 x2 y2]]
   ]
 ]
 ; Raw generated line: pixels only, no cell colour,
