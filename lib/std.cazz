@@ -5,22 +5,6 @@ include "lib/core.cazz"
 ; def loop [( 'i 0 while ( i < ]
 ; def do [ ) ( ]
 
-; LOOP: loop i n [body] runs body with i from 0 to
-; n - 1. The binder is a Syntax Word name, known or
-; not, quoted or plain; the limit is a Syntax Number
-; expression -- 10, n, n + 2, [n + 2] are one form --
-; bound once to a hygienic temporary before the first
-; iteration, so a body that modifies the limit
-; variable does not move the limit (while is the
-; moving-condition form). The body arrives as Syntax
-; elements grouped in the caller context; references
-; to the binder resolve to the declaration this
-; expansion writes around them, shadowing an outer
-; variable of the same name, which is intact after.
-'loop :['var Syntax Word 'n Syntax Number 'body array Syntax any
-  'tn gensym
-  '[ [ '{tn} [{n}] '{var} 0 while {var} < {tn} [{body} {var}: {var} + 1] ] ] !syntax
-]
 
 
 ; 'nanosleep :['msec Number  
@@ -129,6 +113,50 @@ struct Stack [
 '>= :[ infix priority 70 'a array Word String 'b array Word String '[ [ 'ok strlt {a} {b} ok ! ] ] ]
 ; Bool equality: the core has no = for Bool Bool either.
 '= :[ infix priority 70 'a array Word Bool 'b array Word Bool '[ [ 'ok either {a} [{b}] [{b} !] ok ] ] ]
+
+; LOOP: loop i n [body] runs body with i from 0 to
+; n - 1. The binder is a Syntax Word name, known or
+; not, quoted or plain; the limit is a Syntax Integer
+; expression -- any integer type, signed or not, cast
+; included: 10, 8 !<, n, n + 2, [n + 2] are one form --
+; bound once to a hygienic temporary before the first
+; iteration, so a body that modifies the limit
+; variable does not move the limit (while is the
+; moving-condition form). The binder takes the limit's
+; type, so a Long limit counts past Number range and a
+; negative signed limit runs zero iterations. The body
+; arrives as Syntax elements grouped in the caller
+; context; references to the binder resolve to the
+; declaration this expansion writes around them,
+; shadowing an outer variable of the same name, which
+; is intact after.
+'loop :['var Syntax Word 'n Syntax Integer 'body array Syntax any
+  'tn gensym
+  'tipo-n n -> tipo
+  either tipo-n = "Byte" [
+    '[ [ '{tn} [{n}] '{var} 0 !< while {var} < {tn} [{body} {var}: {var} + 1 !<] ] ] !syntax
+  ] [
+  either tipo-n = "SByte" [
+    '[ [ '{tn} [{n}] '{var} 0 !sb while {var} < {tn} [{body} {var}: {var} + 1 !sb] ] ] !syntax
+  ] [
+  either tipo-n = "SNumber" [
+    '[ [ '{tn} [{n}] '{var} 0 !sn while {var} < {tn} [{body} {var}: {var} + 1 !sn] ] ] !syntax
+  ] [
+  either tipo-n = "Long" [
+    '[ [ '{tn} [{n}] '{var} 0 !l while {var} < {tn} [{body} {var}: {var} + 1 !l] ] ] !syntax
+  ] [
+  either tipo-n = "SLong" [
+    '[ [ '{tn} [{n}] '{var} 0 !sl while {var} < {tn} [{body} {var}: {var} + 1 !sl] ] ] !syntax
+  ] [
+  either tipo-n = "2Long" [
+    '[ [ '{tn} [{n}] '{var} 0 !2l while {var} < {tn} [{body} {var}: {var} + 1 !2l] ] ] !syntax
+  ] [
+  either tipo-n = "S2Long" [
+    '[ [ '{tn} [{n}] '{var} 0 !s2l while {var} < {tn} [{body} {var}: {var} + 1 !s2l] ] ] !syntax
+  ] [
+    '[ [ '{tn} [{n}] '{var} 0 while {var} < {tn} [{body} {var}: {var} + 1] ] ] !syntax
+  ] ] ] ] ] ] ]
+]
 
 ; CASE: choice on a value, arms are label/block pairs,
 ; else last and optional:

@@ -6,7 +6,8 @@
 // one name as the lit-word node (parola 'i', tipo
 // Word); splicing it as '{var} declares the binder and
 // {var} references it. loop is one Syntax definition:
-// binder Syntax Word, limit Syntax Number bound once
+// binder Syntax Word, limit Syntax Integer (any integer
+// type, cast included) bound once, binder typed as limit
 // to a hygienic temporary, body array Syntax any whose
 // binder references resolve to the declaration the
 // expansion writes around them. Mixed Syntax /
@@ -100,6 +101,16 @@ const cases: Case[] = [
     { name: "loop body assignment binder", source: `${HEAD}loop i 10 [print i i: i + 4]`, output: "0\n5" },
     { name: "loop in function", source: `${HEAD}'f :['n Number 's 0 loop i n [s: s + i] s]\nprint f 5`, output: "10" },
     { name: "loop zero", source: `${HEAD}loop i 0 [print i]\nprint 9`, output: "9" },
+    { name: "loop byte cast limit", source: `${HEAD}'s 0\nloop i 8 !< [s: s + i]\nprint s`, output: "28" },
+    { name: "loop sbyte cast limit", source: `${HEAD}loop i 3 !sb [print i]`, output: "0\n1\n2" },
+    { name: "loop snumber cast limit", source: `${HEAD}loop i 3 !sn [print i]`, output: "0\n1\n2" },
+    { name: "loop long cast limit", source: `${HEAD}loop i 3 !l [print i]`, output: "0\n1\n2" },
+    { name: "loop slong cast limit", source: `${HEAD}loop i 3 !sl [print i]`, output: "0\n1\n2" },
+    { name: "loop byte variable limit", source: `${HEAD}'b 3 !<\nloop i b [print i]`, output: "0\n1\n2" },
+    { name: "loop negative signed limit", source: `${HEAD}loop i 0 - 3 !sn [print i]\nprint 9`, output: "9" },
+    { name: "loop long past number", source: `${HEAD}'s 0\nloop i 70000 !l [s: i !n]\nprint s`, output: "4463" },
+    { name: "while byte index", source: `${HEAD}'w 0 !<\nwhile w < 3 !< [print w w: w + 1 !<]`, output: "0\n1\n2" },
+    { name: "while snumber index", source: `${HEAD}'w 0 !sn\nwhile w < 3 !sn [print w w: w + 1 !sn]`, output: "0\n1\n2" },
     { name: "loop limit type error", source: `${HEAD}loop i "x" [print i]`, error: "loop" },
     { name: "loop binder literal error", source: `${HEAD}loop 42 3 [print 1]`, error: "expects a word name" },
 
