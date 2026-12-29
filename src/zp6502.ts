@@ -227,15 +227,11 @@ export function configureZpPool(generalSpecs: string[], parameterSpecs: string[]
 // slot, wrapping at eight bits; SLong rides the Long
 // register pair with signed compare/shift/div/print. The
 // 64-bit types (2Long/S2Long) ride four registers
-// R<reg>..R<reg+3> for variables, constants, casts,
-// binary helpers, assignment, print and the whole call
-// boundary (8-byte parameter staging slots, ZPCALL body,
-// result in R0..R3 or four stack cells from a shared
-// body, void/drop, final/early return, recursive frame
-// and tail jump). Forms with no quad lowering yet
-// (comparisons, shifts, struct/array elements) fall
-// back to the classic stack path whole, under the
-// declared signed-or-2long-classic-fallback category. A form the SNumber lowering does
+// R<reg>..R<reg+3>: variables, constants, casts,
+// binary helpers, comparisons, shift/bnot/not, inc/dec,
+// assignment, print and the whole call boundary.
+// Composites (arrays, struct fields, foreach) still
+// fall back whole under the declared category. A form
 // not cover (a wider signed promotion, a composite the
 // register path cannot take) likewise falls back whole
 // through its own register-need proof, never partially.
@@ -3962,9 +3958,12 @@ export function zpIsPureExpr(ast: Token): boolean {
     // short-circuit). CSE/LICM use signature.pure directly.
     if (zpScalarVariable(ast) !== undefined) return true;
     if (zpLongVariable(ast) !== undefined) return true;
+    if (zp64Variable(ast) !== undefined) return true;
     if (ast.type === "at" || ast.type === "peek" || ast.type === "lenght"
         || ast.type === "cast_byte" || ast.type === "cast_number" || ast.type === "cast_long"
-        || ast.type === "cast_snumber"
+        || ast.type === "cast_snumber" || ast.type === "cast_sbyte"
+        || ast.type === "cast_slong" || ast.type === "cast_2long"
+        || ast.type === "cast_s2long"
         || ast.type === "cast_bool" || ast.type === "not"
         || ast.type === "bnot") {
         return ast.childs.every(child => zpIsPureExpr(child)
@@ -5335,7 +5334,9 @@ export function zpPairExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "cast_string" && ast.childs.length === 1) {
         const child = ast.childs[0];
         if (child.out === "string") return zpPairExprRegistersNeeded(child);
-        const needed = zpIsWide32Type(child.out)
+        const needed = zpIsWide64Type(child.out)
+            ? zp64RegistersNeeded(child)
+            : zpIsWide32Type(child.out)
             ? zpLongRegistersNeeded(child)
             : zpExprRegistersNeeded(child);
         return needed === undefined ? undefined : Math.max(2, needed);
@@ -5448,7 +5449,8 @@ export function zpStructExprRegistersNeeded(ast: Token): number | undefined {
 // a struct field of type Long, and (until their own steps)
 // Long multiplication/division and Long calls.
 export function zpLongOperandNeeded(ast: Token): number | undefined {
-    return zpIsWide32Type(ast.out)
+    return zpIsWide64Type(ast.out) ? zp64RegistersNeeded(ast)
+        : zpIsWide32Type(ast.out)
         ? zpLongRegistersNeeded(ast)
         : zpExprRegistersNeeded(ast);
 }
@@ -5590,20 +5592,20 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
     if (ast.type === "word") {
-        // A scalar/Long-result call may take 2Long
-        // arguments: zpCallRegistersNeeded proves each
-        // argument through its own kind, so the blanket
-        // new-integer refusal below must not block it.
         const call = zpFunctionCall(ast);
         if (call !== undefined && !call.resultIsPair && !call.resultIsStruct
             && !call.resultIsVoid && !call.resultIsQuad) {
             return zpCallRegistersNeeded(ast, call);
         }
     }
-    if ((isNewIntegerType(ast.out) && ast.out !== "snumber" && ast.out !== "sbyte" && ast.out !== "slong")
-        || zpTokenContainsNewInteger(ast)) {
+    if (isNewIntegerType(ast.out) && ast.out !== "snumber" && ast.out !== "sbyte" && ast.out !== "slong") {
         return undefined;
     }
+    // A quad sub-expression inside a narrow/bool result
+    // (comparison, cast down, either condition) proves
+    // itself through the quad register need below; every
+    // other form recurses into these same proofs, and a
+    // quad-typed result already returned above.
     if (zpIsWide32Type(ast.out)) {
         return zpLongRegistersNeeded(ast);
     }
@@ -5625,33 +5627,24 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
     if (ast.type === "peek" && ast.childs.length === 1 && ast.out === "byte") {
         return zpExprRegistersNeeded(ast.childs[0]);
     }
-    if (ast.type === "cast_byte" && ast.childs.length === 1 && ast.out === "byte") {
-        // From a Long: the pair evaluates and only its low
-        // byte survives, exactly the classic truncation.
-        return zpExprRegistersNeeded(ast.childs[0]);
-    }
-    if (ast.type === "cast_bool" && ast.childs.length === 1 && ast.out === "bool") {
-        // Any nonzero byte is true, at the operand's width.
-        return ast.childs[0].out === "long"
-            ? zpLongRegistersNeeded(ast.childs[0])
-            : zpExprRegistersNeeded(ast.childs[0]);
-    }
-    if (ast.type === "cast_sbyte" && ast.childs.length === 1
-        && ast.out === "sbyte") {
-        return zpExprRegistersNeeded(ast.childs[0]);
-    }
-    if (ast.type === "cast_snumber" && ast.childs.length === 1
-        && ast.out === "snumber") {
-        // Bits already in the register (Byte zero-extended,
-        // Number reinterpreted, Long truncated to its low
-        // register): the cast is transparent.
-        return zpExprRegistersNeeded(ast.childs[0]);
-    }
-    if (ast.type === "cast_number" && ast.childs.length === 1 && ast.out === "number") {
-        // Byte to number: registers already hold the zero-extended
-        // value, so the cast is transparent. This is what lets a
-        // byte-array element feed a number context (an index, a
-        // number variable) without leaving the register path.
+    if ((ast.type === "cast_byte" || ast.type === "cast_sbyte"
+        || ast.type === "cast_number" || ast.type === "cast_snumber"
+        || ast.type === "cast_bool") && ast.childs.length === 1) {
+        // Cast down from a quad: the quad evaluates into
+        // R<reg>..R<reg+3> and only the low bytes (or any
+        // nonzero byte, for Bool) survive, exactly the
+        // classic truncation.
+        if (zpIsWide64Type(ast.childs[0].out)) {
+            return zp64RegistersNeeded(ast.childs[0]);
+        }
+        if (ast.type === "cast_bool") {
+            // Any nonzero byte is true, at the operand's width.
+            return zpIsWide32Type(ast.childs[0].out)
+                ? zpLongRegistersNeeded(ast.childs[0])
+                : zpExprRegistersNeeded(ast.childs[0]);
+        }
+        // Byte zero-extended, Number reinterpreted, Long
+        // truncated to its low register: transparent.
         return zpExprRegistersNeeded(ast.childs[0]);
     }
     if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2
@@ -5678,6 +5671,10 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
         return Math.max(left, 1 + right);
     }
     if (zpComparisonTruth(ast.type) !== undefined && ast.childs.length === 2 && ast.out === "bool") {
+        if (zpIsWide64Type(ast.childs[0].out)
+            || zpIsWide64Type(ast.childs[1].out)) {
+            return zp64CompareRegistersNeeded(ast);
+        }
         // A wider operand against SNumber promotes to
         // SLong/S2Long: no zp form, classic whole.
         if ((zpIsSignedType(ast.childs[0].out)
@@ -6977,11 +6974,15 @@ export function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly 
         // !str through the register entry of the conversion
         // routine; the pair it pushes pops straight into
         // R<reg>/R<reg+1>.
-        const entry = child.out === "long" ? "NUM2STR32_REG"
+        const entry = child.out === "2long" ? "NUM2STR_U64"
+            : child.out === "s2long" ? "NUM2STR_S64"
+            : child.out === "long" ? "NUM2STR32_REG"
             : child.out === "slong" ? "NUM2STR_S32"
             : child.out === "bool" ? "BOOL2STR_REG"
             : child.out === "snumber" || child.out === "sbyte" ? "NUM2STR_S16" : "NUM2STR_REG";
-        const setup = child.out === "snumber" || child.out === "sbyte"
+        const setup = zpIsWide64Type(child.out)
+            ? [...compile64Expr(child, reg), ...zp64PushAsm(reg)]
+            : child.out === "snumber" || child.out === "sbyte"
             ? [...compileExprToZpRegister(child, reg),
                 `LDA R${reg}`, "STA TOS",
                 `LDA R${reg}+1`, "STA TOS+1",
@@ -7565,6 +7566,12 @@ export function compileAtZpLong(ast: Token, reg: number, dest: string[]): Assemb
 // operand widened (narrow value in R<reg>, high register
 // zeroed), which is the mixed-operation semantics.
 export function compileLongOperand(ast: Token, reg: number): Assembly {
+    if (zpIsWide64Type(ast.out)) {
+        // Truncate to the low 32 bits: they are already
+        // the whole of R<reg>/R<reg+1> after the quad.
+        return [...compile64Expr(ast, reg),
+            `; zp: 2Long R${reg}..R${reg + 3} truncated to Long in R${reg}/R${reg + 1}`];
+    }
     if (zpIsWide32Type(ast.out)) return compileLongExpr(ast, reg);
     if (ast.out === "snumber" || ast.out === "sbyte") {
         // Sign extension: the high register is the sign
@@ -8210,6 +8217,42 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
     }
     if (zpIsWide32Type(ast.out)) {
         return compileLongExpr(ast, reg);
+    }
+    if ((ast.type === "cast_byte" || ast.type === "cast_sbyte"
+        || ast.type === "cast_number" || ast.type === "cast_snumber"
+        || ast.type === "cast_bool") && ast.childs.length === 1
+        && zpIsWide64Type(ast.childs[0].out)) {
+        const bytes = zp64RegBytes(reg);
+        const head = compile64Expr(ast.childs[0], reg);
+        if (ast.type === "cast_bool") {
+            const id = S.zpLabelIndex++;
+            return [...head,
+                `; zp: 2Long R${reg}..R${reg + 3} to bool, any nonzero byte`,
+                `LDA ${bytes[0]}`,
+                ...bytes.slice(1).map(b => `ORA ${b}`),
+                `BEQ zp64_bool_zero_${id}`,
+                "LDA #1",
+                `zp64_bool_zero_${id}:`,
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : [])];
+        }
+        if (ast.type === "cast_byte" || ast.type === "cast_sbyte") {
+            return [...head,
+                `; zp: 2Long R${reg}..R${reg + 3} truncated to ${ast.out} in R${reg}`,
+                ...(needHigh
+                    ? ast.type === "cast_sbyte"
+                        ? [`LDA R${reg}`, "ASL", "LDA #0", "SBC #0",
+                            "EOR #$FF", `STA R${reg}+1`]
+                        : ["LDA #0", `STA R${reg}+1`]
+                    : [])];
+        }
+        return [...head,
+            `; zp: 2Long R${reg}..R${reg + 3} truncated to ${ast.out} in R${reg}`];
+    }
+    if (zpComparisonTruth(ast.type) !== undefined && ast.childs.length === 2
+        && (zpIsWide64Type(ast.childs[0].out)
+            || zpIsWide64Type(ast.childs[1].out))) {
+        return compile64CompareToBool(ast, reg, needHigh);
     }
     if (normalizeSByte && needHigh && ast.out === "sbyte"
         && ast.type !== "literal" && ast.type !== "word"
@@ -10499,22 +10542,104 @@ export function zp64Variable(ast: Token): { address: number, size: number } | un
 export function zp64RegBytes(reg: number): string[] {
     return [0,1,2,3].flatMap(k => [`R${reg+k}`, `R${reg+k}+1`]);
 }
-export function zp64Constant(ast: Token): bigint | undefined {
+// Exact constant bits of a literal/cast chain at its own
+// type width, converted the classic way at each cast:
+// signed sources sign-extend, unsigned zero-extend,
+// narrowing keeps the low bits. A bare literal keeps its
+// declared type reading, so the Number literal -5 is
+// 65531 widened to a quad (comparisons do not adapt
+// literals), while -5 !sn sign-extends from 16 bits and
+// -1 !l zero-extends from 32.
+export function zpIntegerConstantBits(ast: Token):
+    { bits: bigint, width: number, signed: boolean } | undefined {
     const token = zpUnwrapExpr(ast);
-    if ((token.type === "cast_2long" || token.type === "cast_s2long") && token.childs.length === 1) {
-        const inner = zpUnwrapExpr(token.childs[0]);
-        if (inner.type === "literal") {
-            try { return BigInt(inner.txt.replace(/_/g, "")) & ((1n<<64n)-1n); } catch { return undefined; }
-        }
-        const c = zp64Constant(token.childs[0]);
-        if (c !== undefined) return c;
-        const l = zpLongConstant(token.childs[0]);
-        return l === undefined ? undefined : BigInt(l >>> 0);
+    const widthOf = (t: ValueType | undefined) =>
+        t === "byte" || t === "sbyte" || t === "bool" ? 8
+        : t === "number" || t === "snumber" ? 16
+        : t === "long" || t === "slong" ? 32
+        : zpIsWide64Type(t) ? 64 : undefined;
+    const signedOf = (t: ValueType | undefined) =>
+        t === "sbyte" || t === "snumber" || t === "slong" || t === "s2long";
+    if (token.type === "literal") {
+        const width = widthOf(token.out);
+        if (width === undefined) return undefined;
+        try {
+            const value = token.out === "bool"
+                ? (token.txt === "true" ? 1n : 0n)
+                : BigInt(token.txt.replace(/_/g, ""));
+            return { bits: value & ((1n << BigInt(width)) - 1n),
+                width, signed: signedOf(token.out) };
+        } catch { return undefined; }
     }
-    if (token.type === "literal" && zpIsWide64Type(token.out)) {
-        try { return BigInt(token.txt.replace(/_/g, "")) & ((1n<<64n)-1n); } catch { return undefined; }
+    const castOut: Record<string, ValueType> = {
+        cast_byte: "byte", cast_sbyte: "sbyte",
+        cast_number: "number", cast_snumber: "snumber",
+        cast_long: "long", cast_slong: "slong",
+        cast_2long: "2long", cast_s2long: "s2long",
+        cast_bool: "bool",
+    };
+    const out = castOut[token.type];
+    if (out !== undefined && token.childs.length === 1) {
+        const child = zpIntegerConstantBits(token.childs[0]);
+        if (child === undefined) return undefined;
+        const width = widthOf(out)!;
+        let bits = child.bits;
+        if (child.signed && width > child.width
+            && (bits >> BigInt(child.width - 1)) !== 0n) {
+            bits |= ((1n << BigInt(width)) - 1n)
+                ^ ((1n << BigInt(child.width)) - 1n);
+        }
+        if (out === "bool") bits = bits === 0n ? 0n : 1n;
+        return { bits: bits & ((1n << BigInt(width)) - 1n),
+            width, signed: signedOf(out) };
     }
     return undefined;
+}
+export function zp64Constant(ast: Token): bigint | undefined {
+    const token = zpUnwrapExpr(ast);
+    if (!zpIsWide64Type(token.out)
+        && token.type !== "cast_2long" && token.type !== "cast_s2long") {
+        return undefined;
+    }
+    return zpIntegerConstantBits(token)?.bits;
+}
+// A narrower operand converted to the promoted quad type
+// as a constant, when it is a literal/cast chain: the
+// conversion reads the operand at its own type first.
+export function zp64ConvertedConstant(ast: Token): bigint | undefined {
+    const constant = zpIntegerConstantBits(ast);
+    if (constant === undefined) return undefined;
+    let bits = constant.bits;
+    if (constant.signed && constant.width < 64
+        && (bits >> BigInt(constant.width - 1)) !== 0n) {
+        bits |= ((1n << 64n) - 1n)
+            ^ ((1n << BigInt(constant.width)) - 1n);
+    }
+    return bits;
+}
+// Shift count constant at its own type reading: any
+// value at/past 64 (a negative signed count reads huge)
+// is the defined 0 result.
+export function zp64ShiftCountConstant(ast: Token): bigint | undefined {
+    return zpIntegerConstantBits(ast)?.bits;
+}
+// A shift count read straight from its variable slot,
+// whatever its width: bytes above the low one prove the
+// count at/past 64 (negative signed counts included).
+export function zp64ShiftCountSlot(ast: Token): string[] | undefined {
+    const token = zpUnwrapExpr(ast);
+    if (token.type !== "word" || token.childs.length !== 0
+        || zpIsXIndex(token)) return undefined;
+    const variable = zp64Variable(token) ?? zpLongVariable(token)
+        ?? zpScalarVariable(token);
+    if (variable === undefined) return undefined;
+    return Array.from({ length: variable.size },
+        (_, k) => `${variable.address + k}`);
+}
+export function zp64OperandNeeded(child: Token): number | undefined {
+    return zpIsWide64Type(child.out) ? zp64RegistersNeeded(child)
+        : zpIsWide32Type(child.out) ? zpLongRegistersNeeded(child)
+        : zpExprRegistersNeeded(child);
 }
 export function zp64RegistersNeeded(ast: Token): number | undefined {
     const token = zpUnwrapExpr(ast);
@@ -10542,6 +10667,20 @@ export function zp64RegistersNeeded(ast: Token): number | undefined {
         }
         return undefined;
     }
+    if ((token.type === "bnot" || token.type === "not") && token.childs.length === 1) {
+        const needed = zp64OperandNeeded(token.childs[0]);
+        return needed === undefined ? undefined : Math.max(4, needed);
+    }
+    if ((token.type === "shl" || token.type === "shr") && token.childs.length === 2) {
+        const left = zp64OperandNeeded(token.childs[0]);
+        if (left === undefined) return undefined;
+        if (zp64ShiftCountConstant(token.childs[1]) !== undefined
+            || zp64ShiftCountSlot(token.childs[1]) !== undefined) {
+            return Math.max(4, left);
+        }
+        const count = zp64OperandNeeded(token.childs[1]);
+        return count === undefined ? undefined : Math.max(4, left, count);
+    }
     if (token.type === "either" && token.childs.length === 3) {
         const a = zpEitherBranchParts(token.childs[1]); const b = zpEitherBranchParts(token.childs[2]);
         if (a === undefined || b === undefined || a.statements.length || b.statements.length) return undefined;
@@ -10560,6 +10699,48 @@ function zp64PopAsm(reg: number): Assembly {
     const out: Assembly = [];
     for (let k=0;k<4;k++) out.push("JSR POP16", "LDA TOS", `STA R${reg+k}`, "LDA TOS+1", `STA R${reg+k}+1`);
     return out;
+}
+// Shift a quad in place by a literal count on eight byte
+// references: bit shifts through the carry chain, then a
+// byte move. Count at/past 64 is the defined 0, signed
+// shr fills from the sign bit below that.
+export function zp64ShiftAsm(bytes: string[], type: "shl" | "shr",
+    count: number, signed = false): Assembly {
+    if (count >= 64) return ["LDA #0", ...bytes.map(b => `STA ${b}`)];
+    if (count === 0) return [];
+    const byteShift = Math.floor(count / 8);
+    const bitShift = count % 8;
+    const asm: Assembly = [];
+    for (let i = 0; i < bitShift; i++) {
+        if (type === "shl") {
+            asm.push(`ASL ${bytes[0]}`,
+                ...bytes.slice(1).map(b => `ROL ${b}`));
+        } else if (signed) {
+            asm.push(`LDA ${bytes[7]}`, "CMP #$80",
+                ...[...bytes].reverse().map(b => `ROR ${b}`));
+        } else {
+            asm.push(`LSR ${bytes[7]}`,
+                ...[...bytes].reverse().slice(1).map(b => `ROR ${b}`));
+        }
+    }
+    if (byteShift > 0) {
+        if (type === "shl") {
+            for (let k = 7; k >= byteShift; k--) {
+                asm.push(`LDA ${bytes[k - byteShift]}`, `STA ${bytes[k]}`);
+            }
+            asm.push("LDA #0");
+            for (let k = 0; k < byteShift; k++) asm.push(`STA ${bytes[k]}`);
+        } else {
+            for (let k = 0; k + byteShift < 8; k++) {
+                asm.push(`LDA ${bytes[k + byteShift]}`, `STA ${bytes[k]}`);
+            }
+            if (signed) {
+                asm.push(`LDA ${bytes[7]}`, "ASL", "LDA #0", "SBC #0", "EOR #$FF");
+            } else asm.push("LDA #0");
+            for (let k = 8 - byteShift; k < 8; k++) asm.push(`STA ${bytes[k]}`);
+        }
+    }
+    return asm;
 }
 export function compile64Expr(ast: Token, reg: number): Assembly {
     const token = zpUnwrapExpr(ast);
@@ -10580,6 +10761,11 @@ export function compile64Expr(ast: Token, reg: number): Assembly {
         }
         return out;
     }
+    const operandAsmAs = (child: Token, out: ValueType): Assembly =>
+        zpIsWide64Type(child.out) ? compile64Expr(child, reg)
+        : compile64Expr({ ...child,
+            type: out === "s2long" ? "cast_s2long" : "cast_2long",
+            childs: [child], out } as Token, reg);
     if ((token.type === "cast_2long" || token.type === "cast_s2long") && token.childs.length === 1) {
         const child = token.childs[0];
         if (zpIsWide64Type(child.out)) return compile64Expr(child, reg);
@@ -10602,6 +10788,88 @@ export function compile64Expr(ast: Token, reg: number): Assembly {
         }
         throw new Error(`compile64Expr unsupported call ${token.txt}`);
     }
+    if ((token.type === "bnot" || token.type === "not") && token.childs.length === 1) {
+        const head = operandAsmAs(token.childs[0], token.out!);
+        if (token.type === "bnot") {
+            return [...head,
+                `; zp: bnot 2Long R${reg}..R${reg + 3} at 64-bit width`,
+                ...bytes.flatMap(b => [`LDA ${b}`, "EOR #$FF", `STA ${b}`])];
+        }
+        // Postfix ! is 1 - x modulo 2^64, as classic computes.
+        const asm: Assembly = [...head,
+            `; zp: not 2Long R${reg}..R${reg + 3} as 1 - value, wrap modulo 2^64`,
+            "SEC", "LDA #1", `SBC ${bytes[0]}`, `STA ${bytes[0]}`];
+        for (let k = 1; k < 8; k++) {
+            asm.push("LDA #0", `SBC ${bytes[k]}`, `STA ${bytes[k]}`);
+        }
+        return asm;
+    }
+    if ((token.type === "shl" || token.type === "shr") && token.childs.length === 2) {
+        const signed = token.out === "s2long";
+        const head = operandAsmAs(token.childs[0], token.out!);
+        const countConstant = zp64ShiftCountConstant(token.childs[1]);
+        if (countConstant !== undefined) {
+            const count = countConstant >= 64n ? 64 : Number(countConstant);
+            return [...head,
+                `; zp: 2Long R${reg}..R${reg + 3} ${token.txt} ${countConstant} in place${count >= 64 ? ", the defined 0 at 64-bit width" : ""}`,
+                ...zp64ShiftAsm(bytes, token.type, count, signed)];
+        }
+        const id = S.zpLabelIndex++;
+        const loop = `zp64_shift_loop_${id}`;
+        const done = `zp64_shift_done_${id}`;
+        const zero = `zp64_shift_zero_${id}`;
+        const oneShift = token.type === "shl"
+            ? [`ASL ${bytes[0]}`, ...bytes.slice(1).map(b => `ROL ${b}`)]
+            : signed
+            ? [`LDA ${bytes[7]}`, "CMP #$80",
+                ...[...bytes].reverse().map(b => `ROR ${b}`)]
+            : [`LSR ${bytes[7]}`,
+                ...[...bytes].reverse().slice(1).map(b => `ROR ${b}`)];
+        const slot = zp64ShiftCountSlot(token.childs[1]);
+        if (slot !== undefined) {
+            // Count read from its slot after the value is in
+            // registers: the classic evaluation order, and a
+            // count naming the value variable itself still
+            // reads the original slot.
+            const high = slot.slice(1);
+            return [...head,
+                `; zp: 2Long R${reg}..R${reg + 3} ${token.txt} by slot count ${slot[0]}.., count >= 64 yields 0`,
+                ...(high.length > 0
+                    ? [`LDA ${high[0]}`,
+                        ...high.slice(1).map(b => `ORA ${b}`),
+                        `BNE ${zero}`] : []),
+                `LDA ${slot[0]}`, "CMP #64", `BCS ${zero}`,
+                "TAY", `BEQ ${done}`,
+                `${loop}:`, ...oneShift, "DEY", `BNE ${loop}`,
+                `JMP ${done}`,
+                `${zero}:`, "LDA #0", ...bytes.map(b => `STA ${b}`),
+                `${done}:`];
+        }
+        // General count: value staged on the data stack
+        // while the count evaluates into the same quad
+        // (converted unsigned, so a negative signed count
+        // sign-extends and proves itself at/past 64), the
+        // proven count or the 64 sentinel waits in Y across
+        // the pop, which touches only A and X.
+        const have = `zp64_shift_have_${id}`;
+        return [...head, ...zp64PushAsm(reg),
+            ...operandAsmAs(token.childs[1], "2long"),
+            `; zp: 2Long shift count in R${reg}..R${reg + 3}, count >= 64 yields 0`,
+            `LDA ${bytes[1]}`,
+            ...bytes.slice(2).map(b => `ORA ${b}`),
+            `BNE ${zero}`,
+            `LDA ${bytes[0]}`, "CMP #64", `BCS ${zero}`,
+            "TAY", `JMP ${have}`,
+            `${zero}:`, "LDY #64",
+            `${have}:`, ...zp64PopAsm(reg),
+            "CPY #64", `BCS zp64_shift_clear_${id}`,
+            "CPY #0", `BEQ ${done}`,
+            `${loop}:`, ...oneShift, "DEY", `BNE ${loop}`,
+            `JMP ${done}`,
+            `zp64_shift_clear_${id}:`, "LDA #0",
+            ...bytes.map(b => `STA ${b}`),
+            `${done}:`];
+    }
     if (token.type === "either" && token.childs.length === 3) {
         const id = S.zpLabelIndex++;
         return [`; zp: 2Long either into R${reg}..R${reg+3}`,
@@ -10610,9 +10878,8 @@ export function compile64Expr(ast: Token, reg: number): Assembly {
             `zp64_else_${id}:`, ...compile64Expr(zpEitherBranchParts(token.childs[2])!.expr, reg), `zp64_done_${id}:`];
     }
     if (["plus","minus","mult","div","mod","band","bor","bxor"].includes(token.type) && token.childs.length === 2) {
-        const operandAsm = (child: Token): Assembly => zpIsWide64Type(zpUnwrapExpr(child).out)
-            ? compile64Expr(child, reg)
-            : compile64Expr({ ...child, type: token.out === "s2long" ? "cast_s2long" : "cast_2long", childs: [child], out: token.out } as Token, reg);
+        const operandAsm = (child: Token): Assembly =>
+            operandAsmAs(child, token.out!);
         const helper = token.type === "plus" ? "ADD64" : token.type === "minus" ? "SUB64"
             : token.type === "mult" ? "MUL64"
             : token.type === "div" ? (token.out === "s2long" ? "SDIV64" : "DIV64")
@@ -10634,9 +10901,197 @@ export function compile64Expr(ast: Token, reg: number): Assembly {
     throw new Error(`compile64Expr unsupported ${token.type}`);
 }
 
+// Quad comparison: promotion to 64 bits, signed when
+// either operand is signed (an unsigned quad operand
+// reinterprets, a narrower signed operand sign-extends,
+// a narrower unsigned operand zero-extends -- the
+// convertClassicTopAsm reading, through the same cast
+// wrapper the quad binary forms use). A direct right
+// operand (constant, quad slot, unsigned Long/scalar
+// slot zero-extended) compares three-way most
+// significant byte first against the left quad in
+// registers; any other right operand evaluates after
+// the left is staged on the data stack, and one 64-bit
+// subtraction decides less (carry unsigned, N xor V
+// signed) with the OR of the difference bytes deciding
+// equality. Two quads never need eight registers.
+export function zp64CompareSigned(ast: Token): boolean | undefined {
+    if (zpComparisonTruth(ast.type) === undefined
+        || ast.childs.length !== 2) return undefined;
+    const numeric = (t: ValueType | undefined) =>
+        t === "byte" || t === "sbyte" || t === "bool"
+        || t === "number" || t === "snumber"
+        || t === "long" || t === "slong" || zpIsWide64Type(t);
+    if (!numeric(ast.childs[0].out) || !numeric(ast.childs[1].out)) {
+        return undefined;
+    }
+    if (!zpIsWide64Type(ast.childs[0].out)
+        && !zpIsWide64Type(ast.childs[1].out)) return undefined;
+    const signed = (t: ValueType | undefined) =>
+        t === "sbyte" || t === "snumber" || t === "slong" || t === "s2long";
+    return signed(ast.childs[0].out) || signed(ast.childs[1].out);
+}
+export function zp64DirectRefs(ast: Token): string[] | undefined {
+    const constant = zp64ConvertedConstant(ast);
+    if (constant !== undefined) {
+        return Array.from({ length: 8 }, (_, k) =>
+            `#${Number((constant >> BigInt(8 * k)) & 255n)}`);
+    }
+    const token = zpUnwrapExpr(ast);
+    if (token.type !== "word" || token.childs.length !== 0
+        || zpIsXIndex(token)) return undefined;
+    const quad = zp64Variable(token);
+    if (quad !== undefined) {
+        return Array.from({ length: 8 }, (_, k) => `${quad.address + k}`);
+    }
+    if (token.out === "long") {
+        const variable = zpLongVariable(token);
+        if (variable !== undefined) {
+            return [...Array.from({ length: 4 },
+                (_, k) => `${variable.address + k}`),
+                "#0", "#0", "#0", "#0"];
+        }
+    }
+    if (token.out === "byte" || token.out === "bool"
+        || token.out === "number") {
+        const variable = zpScalarVariable(token);
+        if (variable !== undefined) {
+            return [`${variable.address}`,
+                variable.size === 2 ? `${variable.address + 1}` : "#0",
+                "#0", "#0", "#0", "#0", "#0", "#0"];
+        }
+    }
+    return undefined;
+}
+export function zp64CompareRegistersNeeded(ast: Token): number | undefined {
+    if (zp64CompareSigned(ast) === undefined) return undefined;
+    const left = zp64OperandNeeded(ast.childs[0]);
+    if (left === undefined) return undefined;
+    if (zp64DirectRefs(ast.childs[1]) !== undefined) {
+        return Math.max(4, left);
+    }
+    const right = zp64OperandNeeded(ast.childs[1]);
+    return right === undefined ? undefined : Math.max(4, left, right);
+}
+function zp64CompareAsm(ast: Token, reg: number,
+    outcomes: { less: Assembly, equal: Assembly, greater: Assembly },
+    fallthrough?: "less" | "equal" | "greater"): Assembly {
+    const signed = zp64CompareSigned(ast)!;
+    const promoted: ValueType = signed ? "s2long" : "2long";
+    const bytes = zp64RegBytes(reg);
+    const id = S.zpLabelIndex++;
+    const less = `zp64_cmp_less_${id}`;
+    const equal = `zp64_cmp_equal_${id}`;
+    const greater = `zp64_cmp_greater_${id}`;
+    const operandAsm = (child: Token): Assembly =>
+        zpIsWide64Type(child.out) ? compile64Expr(child, reg)
+        : compile64Expr({ ...child,
+            type: signed ? "cast_s2long" : "cast_2long",
+            childs: [child], out: promoted } as Token, reg);
+    const core: Assembly = [];
+    const refs = zp64DirectRefs(ast.childs[1]);
+    if (refs !== undefined) {
+        core.push(...operandAsm(ast.childs[0]),
+            `; zp: ${signed ? "signed" : "unsigned"} 64-bit three-way compare R${reg}..R${reg + 3} against ${refs[0]}.., select ${ast.type}`);
+        for (let k = 7; k >= 0; k--) {
+            if (signed && k === 7 && ast.type !== "eq") {
+                if (refs[k].startsWith("#")) {
+                    core.push(`LDA ${bytes[k]}`, "EOR #$80",
+                        `CMP #${Number(refs[k].slice(1)) ^ 128}`,
+                        `BCC ${less}`, `BNE ${greater}`);
+                } else {
+                    // Both sign bits flip: compare the flipped
+                    // right byte against the flipped left byte
+                    // in TOS, which swaps less and greater.
+                    core.push(`LDA ${bytes[k]}`, "EOR #$80", "STA TOS",
+                        `LDA ${refs[k]}`, "EOR #$80", "CMP TOS",
+                        `BCC ${greater}`, `BNE ${less}`);
+                }
+            } else {
+                core.push(`LDA ${bytes[k]}`, `CMP ${refs[k]}`,
+                    `BCC ${less}`, `BNE ${greater}`);
+            }
+        }
+        core.push(`JMP ${equal}`);
+    } else {
+        core.push(...operandAsm(ast.childs[0]), ...zp64PushAsm(reg),
+            ...operandAsm(ast.childs[1]),
+            `; zp: ${signed ? "signed" : "unsigned"} 64-bit subtraction compare, left staged on data stack, select ${ast.type}`,
+            "LDA #0", "STA NOS", "SEC");
+        for (let cell = 0; cell < 4; cell++) {
+            core.push("JSR POP16");
+            for (const half of [0, 1]) {
+                const k = cell * 2 + half;
+                core.push(`LDA ${half === 0 ? "TOS" : "TOS+1"}`,
+                    `SBC ${bytes[k]}`);
+                if (k === 7) {
+                    // Keep the final difference byte in TOS:
+                    // its sign with V is signed-less, and the
+                    // ORA into NOS would overwrite it in A.
+                    core.push("STA TOS", "ORA NOS", "STA NOS", "LDA TOS");
+                } else {
+                    core.push("ORA NOS", "STA NOS");
+                }
+            }
+        }
+        // Capture signed-less in TOS before LDA NOS
+        // overwrites N; carry survives both for unsigned.
+        // A holds the final difference byte again here.
+        const noFlip = `zp64_cmp_sflip_${id}`;
+        core.push(`BVC ${noFlip}`, "EOR #$80", `${noFlip}:`, "STA TOS",
+            "LDA NOS", `BEQ ${equal}`,
+            ...(signed ? ["LDA TOS", `BMI ${less}`] : [`BCC ${less}`]),
+            `JMP ${greater}`);
+    }
+    const trampolines: Assembly = [];
+    const order = (["equal", "less", "greater"] as const)
+        .filter(outcome => outcome !== fallthrough);
+    if (fallthrough !== undefined) order.push(fallthrough);
+    const labels = { less, equal, greater };
+    for (const outcome of order) {
+        trampolines.push(`${labels[outcome]}:`, ...outcomes[outcome]);
+    }
+    return [...core, ...trampolines];
+}
+export function compile64CompareToBool(ast: Token, reg: number,
+    needHigh = true): Assembly {
+    const truth = zpComparisonTruth(ast.type)!;
+    const id = S.zpLabelIndex++;
+    const done = `zp64_cmp_done_${id}`;
+    const outcome = (value: boolean): Assembly => [
+        `LDA #${value ? 1 : 0}`, `JMP ${done}`];
+    return [
+        ...zp64CompareAsm(ast, reg, {
+            less: outcome(truth.less),
+            equal: outcome(truth.equal),
+            greater: outcome(truth.greater),
+        }),
+        `${done}:`, `STA R${reg}`,
+        ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+    ];
+}
+export function compile64CompareBranch(ast: Token, reg: number,
+    negate: boolean, body: string, end: string,
+    fallthrough: "body" | "end" = "body"): Assembly {
+    const truth = zpComparisonTruth(ast.type)!;
+    const target = (value: boolean) => (value !== negate) ? body : end;
+    const fallthroughLabel = fallthrough === "body" ? body : end;
+    const outcomes = {
+        less: target(truth.less), equal: target(truth.equal),
+        greater: target(truth.greater),
+    };
+    const fall = (["less", "equal", "greater"] as const)
+        .find(outcome => outcomes[outcome] === fallthroughLabel);
+    const jump = (outcome: "less" | "equal" | "greater"): Assembly =>
+        outcome === fall ? [] : [`JMP ${outcomes[outcome]}`];
+    return zp64CompareAsm(ast, reg, {
+        less: jump("less"), equal: jump("equal"),
+        greater: jump("greater"),
+    }, fall);
+}
+
 export function compileEmitZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "emit" || ast.childs.length !== 1) return undefined;
-    if (zpTokenContainsNewInteger(ast)) return undefined;
     const needed = zpExprRegistersNeeded(ast.childs[0]);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     return [
@@ -10658,7 +11113,9 @@ export function compilePrintZpRegister(ast: Token): Assembly | undefined {
             zpUnwrapExpr(ast.childs[0]).out === "s2long" ? "JSR PRINT_S2LONG" : "JSR PRINT_2LONG",
             ...(printModeOf(ast) >= 2 ? ["LDA #13", "JSR EMIT"] : [])];
     }
-    if (zpTokenContainsNewInteger(ast)) return undefined;
+    // A narrow/bool/string result over a quad (compare,
+    // cast down, !str) proves itself through the needed
+    // checks below; anything unproven stays classic.
     const valueType = getReturnTypeOfAWord(ast.childs[0]);
     const mode = printModeOf(ast);
     const newLineAsm = mode >= 2 ? ["LDA #13", "JSR EMIT"] : [];
@@ -14020,6 +14477,11 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
             if (bitTest !== undefined) {
                 return zpBandBitBranchAsm(bitTest, body, end, fallthrough);
             }
+            if (zpIsWide64Type(condition.childs[0].out)
+                || zpIsWide64Type(condition.childs[1].out)) {
+                return compile64CompareBranch(condition, reg,
+                    false, body, end, fallthrough);
+            }
             if (zpIsWide32Type(condition.childs[0].out) || zpIsWide32Type(condition.childs[1].out)) {
                 // 32-bit branch compare: a plain Long variable
                 // on the left compares straight from its slot
@@ -15286,6 +15748,34 @@ export function zpSeqEntryAsm(seqArrays: ZpSeqArray[], indexName: string,
 
 export function compileIncZpRegister(ast: Token): Assembly | undefined {
     if (ast.childs.length !== 1) return undefined;
+    const quadVariable = (ast.type === "inc" || ast.type === "dec")
+        ? zp64Variable(zpUnwrapExpr(ast.childs[0])) : undefined;
+    if (quadVariable !== undefined) {
+        // Quad inc/dec in place on the slot, wrapping
+        // modulo 2^64: INC carry chain, SEC/SBC borrow
+        // chain, no register touched.
+        if (ast.type === "dec") {
+            const ret: Assembly = [
+                `; zp-registers: dec 2Long ${ast.childs[0].txt} in place at ${quadVariable.address}, wrap modulo 2^64`,
+                "SEC"];
+            for (let k = 0; k < 8; k++) {
+                ret.push(`LDA ${quadVariable.address + k}`,
+                    `SBC #${k === 0 ? 1 : 0}`,
+                    `STA ${quadVariable.address + k}`);
+            }
+            return ret;
+        }
+        const id = S.zpLabelIndex++;
+        const done = `zp64_inc_done_${id}`;
+        const ret: Assembly = [
+            `; zp-registers: inc 2Long ${ast.childs[0].txt} in place at ${quadVariable.address}, wrap modulo 2^64`];
+        for (let k = 0; k < 8; k++) {
+            ret.push(`INC ${quadVariable.address + k}`);
+            if (k < 7) ret.push(`BNE ${done}`);
+        }
+        ret.push(`${done}:`);
+        return ret;
+    }
     if (ast.type === "dec") {
         // Plain scalar dec in place on the slot: DEC for a
         // byte, SEC/SBC borrow chain for Number/Long. The
