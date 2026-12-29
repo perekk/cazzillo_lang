@@ -4,7 +4,7 @@
 //
 // Examples are split by class under examples/ and the folder
 // is the declaration: core examples compile on every
-// executable target (C64 zp and classic, VIC-20 16k, x86-64
+// executable target (C64 zp, VIC-20 16k, x86-64
 // linux and freebsd, Amiga bare-metal and AmigaDOS),
 // platform examples only on their own target, Sharp examples
 // not here at all (check_sharp covers them with the LCD).
@@ -335,8 +335,8 @@ async function mapPool<T, R>(items: T[], jobs: number, fn: (item: T) => Promise<
 
 const EXAMPLE_CLASSES = ["core", "c64", "vic20", "vcs", "amiga", "sharp", "x86"];
 const CLASS_MODES: Record<string, string[]> = {
-    core: ["c64-zp", "c64-classic", "vic20-16k", "linux", "freebsd", "amiga", "amiga-dos"],
-    c64: ["c64-zp", "c64-classic"],
+    core: ["c64-zp", "vic20-16k", "linux", "freebsd", "amiga", "amiga-dos"],
+    c64: ["c64-zp"],
     vic20: ["vic20-16k"],
     vcs: ["vcs"],
     amiga: ["amiga", "amiga-dos"],
@@ -369,7 +369,6 @@ export async function buildCorpus(
     const tasks: CompileTask[] = [];
     const modes: { mode: string; options: Partial<CompileRequest> }[] = [
         { mode: "c64-zp", options: { target: "c64", zpRegisters: true } },
-        { mode: "c64-classic", options: { target: "c64", zpRegisters: false } },
         { mode: "vcs", options: { target: "vcs" } },
         { mode: "vic20-16k", options: { target: "vic20", vic20Ram: "16k" } },
         { mode: "linux", options: { target: "linux" } },
@@ -579,7 +578,7 @@ function parseArgs(): { update: boolean; jobs: number; only?: string } {
 // full regeneration would put them: examples by filename
 // then mode, then variants, probes and simulator entries.
 const MODE_ORDER = [
-    "c64-zp", "c64-classic", "vcs", "vic20-16k",
+    "c64-zp", "vcs", "vic20-16k",
     "linux", "freebsd", "amiga", "amiga-dos",
 ];
 function entryOrder(entry: Entry): [number, string, number] {

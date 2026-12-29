@@ -34,10 +34,30 @@ function check(label: string, condition: boolean) {
     if (!condition) failures++;
 }
 
-// The original crash: Life classic, then Caves classic, one process.
-const lifeClassic = await compileExample("examples/c64/30_C64_life.cazz", false);
-const cavesClassic = await compileExample("examples/c64/52_C64_caves.cazz", false);
-check("life then caves classic in one process", lifeClassic.length > 0 && cavesClassic.length > 0);
+// The original crash: Life, then Caves, one process (zp:
+// the C64 classic whole-program mode was removed).
+const lifeZp = await compileExample("examples/c64/30_C64_life.cazz", true);
+const cavesFirst = await compileExample("examples/c64/52_C64_caves.cazz", true);
+check("life then caves zp in one process", lifeZp.length > 0 && cavesFirst.length > 0);
+
+// Classic removal contract: zpRegisters:false throws a
+// clear error on c64 (the default target), and stays the
+// working escape hatch on vic20.
+let classicError = "";
+try {
+    await compileExample("examples/c64/30_C64_life.cazz", false);
+} catch (e) {
+    classicError = (e as Error).message;
+}
+check("c64 zpRegisters:false throws the classic-removed error",
+    classicError.includes("zpRegisters: false (classic) was removed for the c64 target"));
+const vic20Classic = await compileCazzillo({
+    files: { ...files, "/main.cazz": "include \"lib/core.cazz\"\nprint 42\n" },
+    entry: "/main.cazz", target: "vic20", zpRegisters: false,
+    logLevel: "quiet",
+});
+check("vic20 zpRegisters:false still compiles classic",
+    vic20Classic.asm.length > 0);
 
 // Recompiling the same program must produce identical asm every
 // time (alias/group counters reset, no state leaks).
@@ -70,10 +90,13 @@ check("zp fallback report absent by default",
     fallbackPlain.zpFallbackReport === undefined);
 check("zp fallback report does not change asm",
     fallbackPlain.asm === fallbackReported.asm);
-check("zp fallback report names categories and lines",
-    (fallbackReported.zpFallbackReport ?? "").includes("zp fallback report:")
-    && (fallbackReported.zpFallbackReport ?? "").includes("/main.cazz:6:")
-    && (fallbackReported.zpFallbackReport ?? "").includes("unsupported-or-register-pressure"));
+// This source used to fall back (record construction /
+// composite print); the residual zp work brought it to
+// zero fallback, which is what licensed removing the C64
+// classic mode. The report must say so, not invent sites.
+check("zp fallback report is zero for the former fallback source",
+    (fallbackReported.zpFallbackReport ?? "").includes(
+        "zp fallback report: 0 emitted fallback occurrence(s), 0 site(s)"));
 
 if (failures > 0) {
     console.log(`${failures} failure(s)`);

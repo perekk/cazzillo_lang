@@ -81,8 +81,8 @@ the ROM images as above.
 ## How a case runs
 
 1. The source is copied to a temp directory and compiled in a
-   compile worker (`--zp-registers` or `--classic` per case;
-   zp is the compiler default); the asm is written to the temp directory and assembled
+   compile worker (zp registers, the only C64 backend since
+   the classic whole-program mode was removed); the asm is written to the temp directory and assembled
    with dasm there, so build artifacts never land in the
    repository. Includes resolve in the worker's virtual
    filesystem (`lib/*.cazz` read once by the runner). With
@@ -121,36 +121,38 @@ Append an entry to `cases.json`:
 }
 ```
 
-`zpRegisters` and `expectMemory` are optional. `expectScreen` lists
+`zpRegisters` and `expectMemory` are optional (`zpRegisters`
+is historical: C64 cases always compile zp now). `expectScreen` lists
 the non-empty screen lines from the top, trailing spaces trimmed.
-An `allocReport` case instead compiles with `--alloc-report` (plus
-`--zp-registers` when `zpRegisters` is set, which also activates
+An `allocReport` case instead compiles with `--alloc-report` on
+zp registers (which also activates
 hot-variable allocation into the R8-R13 zero-page pool) and checks
 that the printed report contains the listed substrings; it does not
 run the emulator.
 
 ## Benchmark case
 
-The `bench-*` cases are comparative and are excluded from the
-default suite (run them with the `bench` or `all` filter): the
-same source (`tests/bench_loop.cazz`, nested loops with comparisons,
+The `bench-*` cases are excluded from the
+default suite (run them with the `bench` or `all` filter): each
+source (`tests/bench_loop.cazz`, nested loops with comparisons,
 assignments and `inc`, `tests/bench_array.cazz`, nested loops
 with `change`/`at` on fixed-address arrays, and
 `tests/bench_divmod.cazz`, nested loops updating indexes with
-`% 64` and `/ 2`) is compiled and run twice, once with the
-classic stack path (`--classic`) and once with zp registers. The program
+`% 64` and `/ 2`) is compiled and run once on zp registers
+(the zp-vs-classic comparison retired with the C64 classic
+whole-program mode). The program
 prints its result, then the elapsed time measured by `profile`,
 which reads the KERNAL jiffy clock (1/60 s granularity, reported
 in ms). Warp mode makes the host run as fast as it can, but it
 does not change how many emulated cycles the program executes, so
-jiffy time is deterministic *emulated* time: the two versions are
-directly comparable, and repeated runs give the same numbers. The
-suite checks that both versions print the correct result and that
-the register version is not slower; it never asserts an exact
+jiffy time is deterministic *emulated* time: runs are
+directly comparable across compiler changes, and repeated runs
+give the same numbers. The suite checks the correct result and
+reports the time; it never asserts an exact
 millisecond value, because the jiffy granularity is coarse
 (about 16 ms) and the absolute number is emulated time, not a
 promise about any particular real machine. The iteration count
-is chosen so both versions take many jiffies, keeping the ratio
+is chosen so the run takes many jiffies, keeping the number
 meaningful without slowing the suite down.
 
 ## Limits
@@ -174,7 +176,7 @@ compiler's observable output, separate from the behavioural
 suite above. Examples live by class under `examples/`
 (core, c64, vic20, vcs, amiga, sharp, x86) and the folder is
 the declaration: core examples compile on every executable
-target (C64 zp/classic, VIC-20, linux, freebsd, Amiga,
+target (C64 zp, VIC-20, linux, freebsd, Amiga,
 AmigaDOS), platform examples only on their own target, Sharp
 examples are covered by check_sharp instead. It compiles
 through
@@ -281,7 +283,9 @@ once, the asm is compared with the corpus and, when a
 suite case covers that example/mode, executed in VICE
 from the same asm; then check_x86. Compilation of every
 example class stays in the frequent level via the golden
-matrix; classic remains the differential oracle vs zp.
+matrix. (The C64 classic mode, its golden entries and its
+suite twins were removed once zp reached zero fallback on
+the examples.)
 The exotic level (Amiga FS-UAE, Sharp, VCS execution)
 runs on request or before an important push:
 

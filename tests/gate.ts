@@ -7,8 +7,11 @@
 // case covers that example/mode, assembled and executed
 // in VICE from the same asm -- plus check_x86.
 // Compilation of every example class stays here via the
-// golden matrix, exotic classes included; classic stays
-// as the differential oracle against zp.
+// golden matrix, exotic classes included. The C64 classic
+// whole-program mode was removed once zp reached zero
+// fallback on the examples; its golden entries and suite
+// twins went with it, which is most of the frequent-gate
+// saving this removal buys.
 //
 // Exotic level (on request / before an important push):
 // execution on the rare platforms -- Amiga FS-UAE,
@@ -57,7 +60,7 @@ async function subprocess(args: string[]): Promise<{ ok: boolean; detail: string
 // golden matrix compiles that example in that mode.
 function goldenIdFor(testCase: TestCase): string | null {
     if (!testCase.source.startsWith("examples/")) return null;
-    const mode = testCase.zpRegisters ? "c64-zp" : "c64-classic";
+    const mode = "c64-zp";
     return `example:${testCase.source.slice("examples/".length)}:${mode}`;
 }
 

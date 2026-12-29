@@ -20,8 +20,9 @@
 //   deno run --allow-all tests/run_tests.ts [case-name-substring|all] [--jobs=N]
 //
 // With no argument the default suite runs: every case except the
-// benchmark cases, which compile and run twice (classic and
-// --zp-registers) and assert on emulated time. Pass "bench" (or
+// benchmark cases, which run once on zp registers (the only
+// C64 backend; the zp-vs-classic comparison retired with the
+// classic whole-program mode) and report emulated time. Pass "bench" (or
 // any substring matching benchmark case names) to run benchmarks,
 // or "all" to run every case including benchmarks.
 //
@@ -60,19 +61,18 @@ export type TestCase = {
     source: string; // path relative to the repository root
     zpRegisters?: boolean;
     expectScreen: string[];
-    // A benchmark case runs the same source twice, classic stack
-    // path and --zp-registers, checks both print the expected
-    // result line (expectScreen[0]) and reports the elapsed
-    // emulated time each version prints on the next line. A
-    // benchmark may print a third line with a second elapsed
-    // time for an alternative algorithm in the same program
-    // (bench_foreach: while+at time, then foreach time); it is
-    // reported for both code paths and must not be slower than
-    // the first time under --zp-registers.
+    // A benchmark case runs the source once on zp registers,
+    // checks it prints the expected result line
+    // (expectScreen[0]) and reports the elapsed emulated time
+    // it prints on the next line. A benchmark may print a
+    // third line with a second elapsed time for an
+    // alternative algorithm in the same program
+    // (bench_foreach: while+at time, then foreach time); the
+    // alternative must not be slower than the first time.
     benchmark?: boolean;
     // An alloc-report case only compiles the source with
-    // --alloc-report (plus --zp-registers when zpRegisters is set,
-    // to check the actual hot-variable assignment) and checks that
+    // --alloc-report on zp registers (to check the actual
+    // hot-variable assignment) and checks that
     // the printed analysis contains the expected substrings; it
     // does not run the emulator.
     allocReport?: string[];
@@ -158,7 +158,7 @@ async function compileSource(
             "c64", "compile", `${options.workDir}/${options.sourceName}`,
         ];
         if (options.allocReport) compileArgs.push("--alloc-report");
-        compileArgs.push(testCase.zpRegisters ? "--zp-registers" : "--classic");
+        compileArgs.push("--zp-registers");
         const compile = await runWithTimeout(Deno.execPath(), compileArgs, {
             cwd: repoRoot,
             timeoutSeconds: options.timeoutSeconds,
@@ -169,7 +169,7 @@ async function compileSource(
     return pool.compile({
         entry: `/${testCase.source}`,
         source,
-        zpRegisters: testCase.zpRegisters ?? false,
+        zpRegisters: true,
         allocReport: options.allocReport,
         timeoutSeconds: options.timeoutSeconds,
     });
@@ -368,37 +368,29 @@ export function runCaseAsm(
     return runCase(testCase, tools, asm);
 }
 
-// Comparative benchmark: same source, classic stack path versus
-// --zp-registers. The program prints its result, then the elapsed
-// time from profile (KERNAL jiffy clock, 1/60 s granularity, in
-// ms). Warp mode changes host wall-clock speed, not emulated
-// cycles, so jiffy time is deterministic emulated time and the
-// two versions are directly comparable. No exact time is asserted:
-// only that both results are correct and the register version is
-// not slower than the stack version.
+// Benchmark: one zp-registers run (the zp-vs-classic
+// comparison retired with the C64 classic whole-program
+// mode). The program prints its result, then the elapsed
+// time from profile (KERNAL jiffy clock, 1/60 s granularity,
+// in ms). Warp mode changes host wall-clock speed, not
+// emulated cycles, so jiffy time is deterministic emulated
+// time and runs stay comparable across compiler changes. No
+// exact time is asserted: the result must be correct and
+// the time is reported.
 async function runBenchmark(
     testCase: TestCase,
     tools: { x64sc: string; xvfbRun: string | null; dasm: string; pool: CompilePool | null },
 ): Promise<CaseResult> {
-    const stack = await runCase({ ...testCase, zpRegisters: false }, tools);
-    if (!stack.ok) return { name: testCase.name, ok: false, detail: `stack version failed:\n${stack.detail}` };
     const zp = await runCase({ ...testCase, zpRegisters: true }, tools);
     if (!zp.ok) return { name: testCase.name, ok: false, detail: `zp-registers version failed:\n${zp.detail}` };
-    const stackMs = parseInt(stack.screen![1], 10);
     const zpMs = parseInt(zp.screen![1], 10);
-    const ratio = zpMs > 0 ? (stackMs / zpMs).toFixed(2) : "inf";
-    let detail = `result ${stack.screen![0]}, stack ${stackMs} ms, zp-registers ${zpMs} ms, ratio ${ratio}x (emulated jiffy time)`;
-    if (zpMs > stackMs) {
-        return { name: testCase.name, ok: false, detail: `zp-registers slower than stack: ${detail}` };
-    }
-    // Optional second algorithm time on the third line, printed
-    // by both versions of the same program.
-    if (/^\d+$/.test(stack.screen![2] ?? "") && /^\d+$/.test(zp.screen![2] ?? "")) {
-        const stackAltMs = parseInt(stack.screen![2], 10);
+    let detail = `result ${zp.screen![0]}, zp-registers ${zpMs} ms (emulated jiffy time)`;
+    // Optional second algorithm time on the third line.
+    if (/^\d+$/.test(zp.screen![2] ?? "")) {
         const zpAltMs = parseInt(zp.screen![2], 10);
         const altRatio = zpAltMs > 0 ? (zpMs / zpAltMs).toFixed(2) : "inf";
-        detail += `; alternative: stack ${stackAltMs} ms, zp-registers ${zpAltMs} ms, zp alternative vs zp first ${altRatio}x`;
-        if (zpAltMs > zpMs || zpAltMs > stackAltMs) {
+        detail += `; alternative: zp-registers ${zpAltMs} ms, alternative vs first ${altRatio}x`;
+        if (zpAltMs > zpMs) {
             return { name: testCase.name, ok: false, detail: `alternative algorithm not faster under zp-registers: ${detail}` };
         }
     }
