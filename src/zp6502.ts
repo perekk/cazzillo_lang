@@ -643,6 +643,143 @@ export function zpPointerOffset(
     return undefined;
 }
 
+// A base plus a byte-range index, `poke 0x400 + i !n v`,
+// `peek base + i` with i Byte (or provably 0..255): the
+// index is exactly the 6502 Y register, so the access is
+// LDA/STA $0400,Y for a literal base or LDA/STA (base),Y
+// for a Number variable base, with no 16-bit address add
+// and no TOS pointer round trip. This is the natural
+// screen/color copy loop a user writes; before this form
+// it cost ~91 cycles per poke+peek pair in address
+// arithmetic alone. The index value is exact in Y (byte
+// wrap is Y wrap), base+index wraps modulo 65536 in
+// hardware exactly as the 16-bit add did, and a peek
+// still reads memory at the same point: the index setup
+// only reads the index variable, after the poke value,
+// matching the general evaluation order.
+export type ZpByteIndexedAddress =
+    | { kind: "literal", base: number, index: Token }
+    | { kind: "pointer", address: number, index: Token }
+    | { kind: "varpointer", address: number, index: Token };
+
+export function zpByteIndexedAddress(
+    ast: Token,
+): ZpByteIndexedAddress | undefined {
+    const token = zpUnwrapExpr(ast);
+    if (token.type !== "plus" || token.childs.length !== 2) return undefined;
+    if (token.out !== "number") return undefined;
+    for (const side of [0, 1]) {
+        const index = token.childs[side];
+        const base = token.childs[1 - side];
+        if (!zpExprProvablyByteRange(index)) continue;
+        const literalBase = zpConstantLiteral(base);
+        if (literalBase !== undefined && literalBase <= 65535) {
+            return { kind: "literal", base: literalBase, index };
+        }
+        // A Number variable base: already an indirect
+        // pointer when it lives in zero page, else copied
+        // through TOS once per access (still no add).
+        let baseToken = zpUnwrapExpr(base);
+        while (baseToken.type === "cast_number" && baseToken.childs.length === 1) {
+            baseToken = zpUnwrapExpr(baseToken.childs[0]);
+        }
+        if (baseToken.type !== "word" || baseToken.childs.length !== 0) continue;
+        if (S.zpSingleUseSubstitutions.get(baseToken) !== undefined) continue;
+        if (zpIsXIndex(baseToken) || zpIsForeachValue(baseToken)) continue;
+        const variable = zpScalarVariable(baseToken);
+        if (variable === undefined || variable.size !== 2) continue;
+        return variable.address < 256
+            ? { kind: "pointer", address: variable.address, index }
+            : { kind: "varpointer", address: variable.address, index };
+    }
+    return undefined;
+}
+
+// Load a byte-range index into Y without touching A, so a
+// poke value already in the accumulator survives: a
+// literal, a scalar variable (its low byte; a Number
+// variable only when provably 0..255, a cast_byte reads
+// the low byte by definition), or such a variable plus
+// or minus a small literal (INY/DEY, wrapping in Y
+// exactly as Byte arithmetic wraps).
+export function zpByteIndexYSetupPreservingA(
+    indexToken: Token,
+): Assembly | undefined {
+    let token = zpUnwrapExpr(indexToken);
+    let truncated = false;
+    while ((token.type === "cast_number" || token.type === "cast_byte")
+        && token.childs.length === 1) {
+        if (token.type === "cast_byte") truncated = true;
+        token = zpUnwrapExpr(token.childs[0]);
+    }
+    const literal = zpConstantLiteral(token);
+    if (literal !== undefined && literal <= 255) return [`LDY #${literal}`];
+    const variableY = (t: Token): Assembly | undefined => {
+        const word = zpUnwrapExpr(t);
+        if (word.type !== "word" || word.childs.length !== 0) return undefined;
+        if (S.zpSingleUseSubstitutions.get(word) !== undefined) return undefined;
+        if (zpIsXIndex(word) || zpIsForeachValue(word)) return undefined;
+        if (word.out === "sbyte") return undefined;
+        const variable = zpScalarVariable(word);
+        if (variable === undefined) return undefined;
+        if (variable.size === 2 && !truncated
+            && !zpExprProvablyByteRange(word)) return undefined;
+        return [`LDY ${variable.address}`];
+    };
+    const direct = variableY(token);
+    if (direct !== undefined) return direct;
+    if ((token.type === "plus" || token.type === "minus")
+        && token.childs.length === 2
+        && (zpIsByteExpr(token) || truncated)) {
+        const setup = variableY(token.childs[0]);
+        const offset = zpConstantLiteral(token.childs[1]);
+        if (setup !== undefined && offset !== undefined
+            && offset >= 1 && offset <= 4) {
+            return [...setup,
+                ...Array.from({ length: offset },
+                    () => token.type === "plus" ? "INY" : "DEY")];
+        }
+        if (token.type === "plus") {
+            const setup2 = variableY(token.childs[1]);
+            const offset2 = zpConstantLiteral(token.childs[0]);
+            if (setup2 !== undefined && offset2 !== undefined
+                && offset2 >= 1 && offset2 <= 4) {
+                return [...setup2,
+                    ...Array.from({ length: offset2 }, () => "INY")];
+            }
+        }
+    }
+    return undefined;
+}
+
+// The operand for a byte-indexed access once Y holds the
+// index; a varpointer base is copied through TOS by the
+// caller at the point where A is free.
+export function zpByteIndexedOperand(
+    indexed: ZpByteIndexedAddress,
+): string {
+    if (indexed.kind === "literal") {
+        const base = indexed.base < 256
+            ? `$${indexed.base.toString(16).toUpperCase().padStart(2, "0")}`
+            : `$${indexed.base.toString(16).toUpperCase().padStart(4, "0")}`;
+        return `${base},Y`;
+    }
+    if (indexed.kind === "pointer") return `(${indexed.address}),Y`;
+    return "(TOS),Y";
+}
+
+export function zpByteIndexedTosCopy(
+    indexed: ZpByteIndexedAddress,
+): Assembly {
+    if (indexed.kind !== "varpointer") return [];
+    return [
+        `LDA ${indexed.address}`,
+        "STA TOS",
+        `LDA ${indexed.address}+1`,
+        "STA TOS+1",
+    ];
+}
+
 // A Long variable the register path can load and store
 // directly: a value of type Long at a fixed address, four
 // contiguous little-endian bytes. In expression registers a
@@ -10508,6 +10645,21 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
             ];
         }
+        const indexed = zpByteIndexedAddress(ast.childs[0]);
+        if (indexed !== undefined) {
+            const ySetup = zpByteIndexYSetupPreservingA(indexed.index);
+            if (ySetup !== undefined) {
+                const operand = zpByteIndexedOperand(indexed);
+                return [
+                    `; zp: peek byte-indexed ${operand}, no address add`,
+                    ...zpByteIndexedTosCopy(indexed),
+                    ...ySetup,
+                    `LDA ${operand}`,
+                    `STA R${reg}`,
+                    ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+                ];
+            }
+        }
         const direct = zpDirectScalar(ast.childs[0]);
         if (direct !== undefined && direct.size === 2) {
             return [
@@ -11748,6 +11900,33 @@ export function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
                 `LDY #${pointerOffset.offset}`,
                 `LDA (${pointerOffset.address}),Y`,
             ];
+        }
+        const indexed = zpByteIndexedAddress(token.childs[0]);
+        if (indexed !== undefined) {
+            const operand = zpByteIndexedOperand(indexed);
+            const ySetup = zpByteIndexYSetupPreservingA(indexed.index);
+            if (ySetup !== undefined) {
+                return [
+                    `; zp: peek byte-indexed ${operand} into accumulator, no address add`,
+                    ...zpByteIndexedTosCopy(indexed),
+                    ...ySetup,
+                    `LDA ${operand}`,
+                ];
+            }
+            if (zpIsPureExpr(indexed.index)) {
+                const indexAccumulator =
+                    compileByteExprToAccumulator(indexed.index);
+                if (indexAccumulator !== undefined) {
+                    return [
+                        `; zp: peek byte-indexed ${operand} at computed index into accumulator, no address add`,
+                        ...indexAccumulator,
+                        "TAY",
+                        ...zpByteIndexedTosCopy(indexed),
+                        `LDA ${operand}`,
+                    ];
+                }
+            }
+            return undefined;
         }
         const direct = zpDirectScalar(token.childs[0]);
         if (direct === undefined || direct.size !== 2) return undefined;
@@ -15960,6 +16139,60 @@ export function compilePokeZpRegister(ast: Token): Assembly | undefined {
             "LDA R0",
             `STA (${pointerOffset.address}),Y`,
         ];
+    }
+    const indexed = zpByteIndexedAddress(ast.childs[0]);
+    if (indexed !== undefined) {
+        // Base + byte index: the value evaluates first, as
+        // in the general path, then the index loads into Y
+        // (preserving A when it is a plain variable) and
+        // the store is one indexed instruction.
+        const operand = zpByteIndexedOperand(indexed);
+        const ySetup = zpByteIndexYSetupPreservingA(indexed.index);
+        const accumulator = compileByteExprToAccumulator(ast.childs[1]);
+        if (accumulator !== undefined && ySetup !== undefined) {
+            if (indexed.kind !== "varpointer") {
+                return [
+                    `; zp-registers: poke byte through accumulator to byte-indexed ${operand}, no address add`,
+                    ...accumulator,
+                    ...ySetup,
+                    `STA ${operand}`,
+                ];
+            }
+            return [
+                `; zp-registers: poke byte to byte-indexed ${operand} through TOS pointer copy, no address add`,
+                ...accumulator,
+                "STA R0",
+                ...zpByteIndexedTosCopy(indexed),
+                ...ySetup,
+                "LDA R0",
+                `STA ${operand}`,
+            ];
+        }
+        if (accumulator !== undefined && zpIsPureExpr(indexed.index)) {
+            const indexAccumulator = compileByteExprToAccumulator(indexed.index);
+            if (indexAccumulator !== undefined) {
+                return [
+                    `; zp-registers: poke byte to byte-indexed ${operand}, value parked on stack while index evaluates`,
+                    ...accumulator,
+                    "PHA",
+                    ...indexAccumulator,
+                    "TAY",
+                    ...zpByteIndexedTosCopy(indexed),
+                    "PLA",
+                    `STA ${operand}`,
+                ];
+            }
+        }
+        if (ySetup !== undefined) {
+            return [
+                `; zp-registers: poke byte to byte-indexed ${operand}, no address add`,
+                ...compileExprToZpRegister(ast.childs[1], 0, false),
+                ...zpByteIndexedTosCopy(indexed),
+                ...ySetup,
+                "LDA R0",
+                `STA ${operand}`,
+            ];
+        }
     }
     const direct = zpDirectScalar(ast.childs[0]);
     if (direct !== undefined && direct.size === 2) {
