@@ -5,12 +5,18 @@
 ; file instead pulls no hires bodies and no runtime
 ; mode dispatch. Standard text screen $0400, system
 ; charset, KERNAL alive, Byte coordinates native,
-; Number/SNumber overloads clip at 80x50. One
-; foreground colour per 2x2 cell in color RAM;
-; background is global $D021, the programmer's, so
-; color-box bg is accepted and ignored, clear leaves
-; background alone. No hardware sprites, ellipse,
-; gtext, patterns, blit/grab or SMC in this library.
+; Number/SNumber overloads clip at 80x50. Colour is
+; the normal-text model (Perekk 2026-12-29): set the
+; current colour with `color`, then draw; plot, line,
+; rect, fill-rect, circle and fill-circle write it
+; (KERNAL location 646, shared with print) into the
+; color RAM of every cell touched. One foreground
+; colour per 2x2 cell; background is global $D021,
+; set with `background`. unplot and the raw words
+; never touch colour. No color-box here: that stays
+; in the hires library, where colour is zonal. No
+; hardware sprites, ellipse, gtext, patterns,
+; blit/grab or SMC in this library.
 include "lib/c64.cazz"
 
 def BLACK 0
@@ -35,12 +41,23 @@ def LIGHT_GREY 15
   gfx-border-color: c !<
   poke 0xd020 gfx-border-color
 ]
+; Current colour lives in KERNAL location 646, the
+; same byte print uses: `color RED` then drawing and
+; printing are both red, one source of truth.
+'color :['c GfxColor
+  poke 646 c !<
+]
+'background :['c GfxColor
+  poke 0xd021 c !<
+]
 'gfx-abs :['v SNumber
   either v < 0 [0 - v] [v]
 ]
+; Clear to spaces, color RAM filled with the current
+; colour, background register left alone.
 'clear-graphics :[
   memset 1024 32 !< 1000
-  memset 0xd800 1 !< 1000
+  memset 0xd800 peek 646 1000
 ]
 
 ; --- lores 80x50 text quadrants -----------------------
@@ -86,15 +103,28 @@ def LIGHT_GREY 15
   1024 + [cy shl 5] + [cy shl 3] + [[x shr 1] !n]
 ]
 
-; Raw core: quadrant only, no clip, coordinates
-; assumed inside 80x50, the rawplot contract.
+; Raw core: quadrant only, no clip, no colour,
+; coordinates assumed inside 80x50, the rawplot
+; contract, void like before the pen model so the
+; raw path pays nothing for colour.
 'gfx-lores-rawplot :['x Byte 'y Byte
   'addr gfx-lores-addr x y
   'bit gfx-lores-bits at [[y band 1] shl 1 bor [x band 1]]
   poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bit]
 ]
+; Coloured core: quadrant plus the given colour into
+; the cell, the pen model. Color RAM $D800 sits at a
+; fixed +54272 from screen $0400. The colour is a
+; parameter so walks hoist the peek 646 out of their
+; loop; single plots pass peek 646 directly.
+'gfx-lores-cplot-col :['x Byte 'y Byte 'col Byte
+  'addr gfx-lores-addr x y
+  'bit gfx-lores-bits at [[y band 1] shl 1 bor [x band 1]]
+  poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bit]
+  poke addr + 54272 col
+]
 'gfx-lores-plot :['x Byte 'y Byte
-  if x < 80 !< and y < 50 !< [gfx-lores-rawplot x y]
+  if x < 80 !< and y < 50 !< [gfx-lores-cplot-col x y peek 646]
 ]
 'gfx-lores-unplot :['x Byte 'y Byte
   if x < 80 !< and y < 50 !< [
@@ -115,26 +145,44 @@ def LIGHT_GREY 15
 ; Signed entry for the walks: clip, then Byte core.
 'gfx-lores-plot-sn :['x SNumber 'y SNumber
   if x >= 0 and x < 80 and y >= 0 and y < 50 [
+    gfx-lores-cplot-col x !< y !< peek 646
+  ]
+]
+'gfx-lores-rawplot-sn :['x SNumber 'y SNumber
+  if x >= 0 and x < 80 and y >= 0 and y < 50 [
     gfx-lores-rawplot x !< y !<
   ]
 ]
 
 ; Horizontal span, clipped and clamped, Byte loop.
-'gfx-lores-hline :['x1 SNumber 'x2 SNumber 'y SNumber
+'gfx-lores-hline :['x1 SNumber 'x2 SNumber 'y SNumber 'docolor Byte
   if y >= 0 and y < 50 [
     if x1 > x2 ['t x1 x1: x2 x2: t]
     if x1 < 0 [x1: 0]
     if x2 > 79 [x2: 79]
     if x1 <= x2 [
       'bits either [y band 1] = 0 [3 !<] [12 !<]
+      'col peek 646
       'x x1 !<
-      if [x band 1 !<] = 1 !< [gfx-lores-rawplot x y !< inc x]
+      if [x band 1 !<] = 1 !< [
+        either docolor > 0 !< [
+          gfx-lores-cplot-col x y !< col
+        ] [
+          gfx-lores-rawplot x y !<
+        ]
+        inc x]
       while x + 1 !< <= x2 !< [
         'addr gfx-lores-addr x y !<
         poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bits]
+        if docolor > 0 !< [poke addr + 54272 col]
         x: x + 2 !<
       ]
-      if x <= x2 !< [gfx-lores-rawplot x y !<]
+      if x <= x2 !< [
+        either docolor > 0 !< [
+          gfx-lores-cplot-col x y !< col
+        ] [
+          gfx-lores-rawplot x y !<
+        ]]
     ]
   ]
 ]
@@ -145,20 +193,22 @@ def LIGHT_GREY 15
     if y2 > 49 [y2: 49]
     if y1 <= y2 [
       'bits either [x band 1] = 0 [5 !<] [10 !<]
+      'col peek 646
       'y y1 !<
-      if [y band 1 !<] = 1 !< [gfx-lores-rawplot x !< y inc y]
+      if [y band 1 !<] = 1 !< [gfx-lores-cplot-col x !< y col inc y]
       while y + 1 !< <= y2 !< [
         'addr gfx-lores-addr x !< y
         poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bits]
+        poke addr + 54272 col
         y: y + 2 !<
       ]
-      if y <= y2 !< [gfx-lores-rawplot x !< y]
+      if y <= y2 !< [gfx-lores-cplot-col x !< y col]
     ]
   ]
 ]
 
 ; Bresenham, textbook form, clipped point by point.
-'gfx-lores-line-sn :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+'gfx-lores-line-sn :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber 'docolor Byte
   'dx gfx-abs [x2 - x1]
   'sx either x1 < x2 [1] [-1]
   'dy 0 - [gfx-abs [y2 - y1]]
@@ -168,16 +218,39 @@ def LIGHT_GREY 15
   'y y1
   'steps either dx >= 0 - dy [dx + 1] [0 - dy + 1]
   loop 'i' steps [
-    gfx-lores-plot-sn x y
+    either docolor > 0 !< [
+      gfx-lores-plot-sn x y
+    ] [
+      gfx-lores-rawplot-sn x y
+    ]
     'e2 err * 2
     if e2 >= dy [err: err + dy x: x + sx]
     if e2 <= dx [err: err + dx y: y + sy]
   ]
 ]
 
-; On-screen line: Byte walk, rawplot core directly,
-; no per-point clip. Same Bresenham tie-breaking.
+; On-screen line: Byte walk, plot core directly, no
+; per-point clip. The rawline twin below is the raw contract:
+; quadrants only, colour RAM untouched. Same
+; Bresenham tie-breaking either way.
 'gfx-lores-line-byte :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
+  'dx gfx-abs [x2 !sn - x1 !sn]
+  'xup x1 < x2
+  'dy 0 - [gfx-abs [y2 !sn - y1 !sn]]
+  'yup y1 < y2
+  'err dx + dy
+  'x x1
+  'y y1
+  'steps either dx >= 0 - dy [dx + 1] [0 - dy + 1]
+  'col peek 646
+  loop 'i' steps [
+    gfx-lores-cplot-col x y col
+    'e2 err * 2
+    if e2 >= dy [err: err + dy either xup [inc x] [dec x]]
+    if e2 <= dx [err: err + dx either yup [inc y] [dec y]]
+  ]
+]
+'gfx-lores-rawline-byte :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
   'dx gfx-abs [x2 !sn - x1 !sn]
   'xup x1 < x2
   'dy 0 - [gfx-abs [y2 !sn - y1 !sn]]
@@ -193,19 +266,23 @@ def LIGHT_GREY 15
     if e2 <= dx [err: err + dx either yup [inc y] [dec y]]
   ]
 ]
-'gfx-lores-line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+'gfx-lores-line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber 'docolor Byte
   either x1 >= 0 and x1 < 80 and x2 >= 0 and x2 < 80
       and y1 >= 0 and y1 < 50 and y2 >= 0 and y2 < 50 [
-    gfx-lores-line-byte x1 !< y1 !< x2 !< y2 !<
+    either docolor > 0 !< [
+      gfx-lores-line-byte x1 !< y1 !< x2 !< y2 !<
+    ] [
+      gfx-lores-rawline-byte x1 !< y1 !< x2 !< y2 !<
+    ]
   ] [
-    gfx-lores-line-sn x1 y1 x2 y2
+    gfx-lores-line-sn x1 y1 x2 y2 docolor
   ]
 ]
 
 'gfx-lores-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
   if w > 0 and h > 0 [
-    gfx-lores-hline x [x + w - 1] y
-    gfx-lores-hline x [x + w - 1] [y + h - 1]
+    gfx-lores-hline x [x + w - 1] y 1 !<
+    gfx-lores-hline x [x + w - 1] [y + h - 1] 1 !<
     gfx-lores-vline x y [y + h - 1]
     gfx-lores-vline [x + w - 1] y [y + h - 1]
   ]
@@ -214,7 +291,10 @@ def LIGHT_GREY 15
   if w > 0 and h > 0 [
     'row y
     while row < y + h [
-      gfx-lores-hline x [x + w - 1] row
+      ; Colour once per cell row: the second quadrant
+      ; row of a cell pair rewrites the same cells.
+      'docolor either row = y or [row band 1] = 0 [1 !<] [0 !<]
+      gfx-lores-hline x [x + w - 1] row docolor
       inc row
     ]
   ]
@@ -254,42 +334,17 @@ def LIGHT_GREY 15
     'dy 0
     while dy <= r [
       'half [sqrt [rr * rr + rr - dy !n * dy !n]] !sn
-      gfx-lores-hline [cx - half] [cx + half] [cy + dy]
-      if dy > 0 [gfx-lores-hline [cx - half] [cx + half] [cy - dy]]
+      gfx-lores-hline [cx - half] [cx + half] [cy + dy] 1 !<
+      if dy > 0 [gfx-lores-hline [cx - half] [cx + half] [cy - dy] 1 !<]
       inc dy
-    ]
-  ]
-]
-
-; Colour is zonal and foreground-only here: fg goes
-; to color RAM for every cell the quadrant rectangle
-; touches, bg is ignored (global $D021, see header).
-'gfx-lores-color-box :['fg Byte 'bg Byte
-    'x SNumber 'y SNumber 'w SNumber 'h SNumber
-  if w > 0 and h > 0 [
-    'x2 x + w - 1
-    'y2 y + h - 1
-    if x < 0 [x: 0]
-    if y < 0 [y: 0]
-    if x2 > 79 [x2: 79]
-    if y2 > 49 [y2: 49]
-    if x <= x2 and y <= y2 [
-      'cy [y !<] shr 1
-      while cy <= [y2 !<] shr 1 [
-        'cx [x !<] shr 1
-        while cx <= [x2 !<] shr 1 [
-          poke 0xd800 + [cy !n] * 40 + [cx !n] fg
-          inc cx
-        ]
-        inc cy
-      ]
     ]
   ]
 ]
 
 ; Enter lores: standard text page and charset, KERNAL
 ; alive, border from the border word, screen cleared
-; to spaces with white color RAM. The background
+; to spaces, color RAM at the current colour. The
+; background
 ; register is the programmer's and is left alone.
 'gfx-lores-on :[
   poke 0xd015 0 !<
@@ -308,9 +363,6 @@ def LIGHT_GREY 15
   poke 0xdd00 [[peek 0xdd00] bor 3]
 ]
 
-; --- public coordinate overloads ------------------------
-; Number/Number and SNumber/SNumber over the internal
-
 ; --- public overloads, direct lores bodies -----------
 'graphics :['mode Syntax Word
   'name mode -> parola !str
@@ -324,14 +376,8 @@ def LIGHT_GREY 15
     ]
   ]
 ]
-'color-box :['fg GfxColor 'bg GfxColor 'x Number 'y Number 'w Number 'h Number
-  gfx-lores-color-box fg !< bg !< x !sn y !sn w !sn h !sn]
-'color-box :['fg GfxColor 'bg GfxColor 'x SNumber 'y SNumber 'w SNumber 'h SNumber
-  gfx-lores-color-box fg !< bg !< x y w h]
-'color-box :['fg GfxColor 'bg GfxColor 'x Byte 'y Byte 'w Byte 'h Byte
-  gfx-lores-color-box fg !< bg !< x !sn y !sn w !sn h !sn]
 'plot :['x Number 'y Number
-  if x < 80 and y < 50 [gfx-lores-rawplot x !< y !<]]
+  if x < 80 and y < 50 [gfx-lores-cplot-col x !< y !< peek 646]]
 'plot :['x SNumber 'y SNumber gfx-lores-plot-sn x y]
 'plot :['x Byte 'y Byte gfx-lores-plot x y]
 'rawplot :['x Number 'y Number gfx-lores-rawplot x !< y !<]
@@ -348,17 +394,17 @@ def LIGHT_GREY 15
   either x >= 0 and x < 80 and y >= 0 and y < 50 [gfx-lores-point x !< y !<] [false]]
 'point :['x Byte 'y Byte gfx-lores-point x y]
 'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number
-  gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn]
+  gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn 1 !<]
 'line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  gfx-lores-line x1 y1 x2 y2]
+  gfx-lores-line x1 y1 x2 y2 1 !<]
 'line :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
   gfx-lores-line-byte x1 y1 x2 y2]
 'rawline :['x1 Number 'y1 Number 'x2 Number 'y2 Number
-  gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn]
+  gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn 0 !<]
 'rawline :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  gfx-lores-line x1 y1 x2 y2]
+  gfx-lores-line x1 y1 x2 y2 0 !<]
 'rawline :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
-  gfx-lores-line-byte x1 y1 x2 y2]
+  gfx-lores-rawline-byte x1 y1 x2 y2]
 'rect :['x Number 'y Number 'w Number 'h Number
   gfx-lores-rect x !sn y !sn w !sn h !sn]
 'rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber

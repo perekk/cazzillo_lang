@@ -1,21 +1,24 @@
 ; Lores 80x50: the same primitive names as hires, separate slim
-; library on the text screen
-; as PETSCII quadrants, Byte coordinates.
+; library on the text screen as PETSCII quadrants, Byte
+; coordinates. Colour is the text model: set `color`, then draw.
 include "lib/c64-lores.cazz"
 
 border BLUE
 graphics lores
-color-box YELLOW BLACK 0 0 80 4
-color-box CYAN BLACK 56 36 24 14
+color YELLOW
 line 0 0 79 49
 line 79 0 0 49
+color WHITE
 rect 4 4 72 42
+color CYAN
 fill-rect 10 32 16 10
+color WHITE
 circle 24 16 10
+color RED
 fill-circle 56 16 9
+color YELLOW
 'x 0 !< 'y 0 !<
 loop 'i' 120 [
   plot x y
   x: x + 37 !< if x >= 80 !< [x: x - 80 !<]
   y: y + 23 !< if y >= 50 !< [y: y - 50 !<]]
-color-box RED BLACK 36 21 8 8

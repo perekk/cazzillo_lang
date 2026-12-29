@@ -20,14 +20,14 @@ include "lib/c64-lores.cazz"
 'draw-bricks :[
   loop 'r' 5 [loop 'c' 10 [
     if [bricks at [r * 10 + c]] = 1 !< [
-      color-box [r + 2] BLACK [c * 8] [6 + r * 3] 8 2
+      color [r + 2]
       fill-rect [c * 8] [6 + r * 3] 7 2]]]]
 'setup :[
-  graphics lores border BLACK poke 0xd021 0 !<
+  graphics lores border BLACK background BLACK
   loop 'i' 50 [change bricks i 1 !<]
   left: 50 pad: 34 bx: 640 !sn by: 704 !sn
   vx: 4 !sn vy: -6 !sn state: 0
-  draw-bricks hud fill-rect pad 46 12 2]
+  draw-bricks hud color WHITE fill-rect pad 46 12 2]
 'play :[setup
   while state = 0 [wait-frame
     if snd0 > 0 [snd0: snd0 - 1 if snd0 = 0 [sid-off 0 !<]]
@@ -38,9 +38,9 @@ include "lib/c64-lores.cazz"
     if [pad = oldpad] ! [
       either pad < oldpad [
         unplot [oldpad + 11] 46 unplot [oldpad + 11] 47
-        color-box WHITE BLACK pad 46 1 2 plot pad 46 plot pad 47] [
+        color WHITE plot pad 46 plot pad 47] [
         unplot oldpad 46 unplot oldpad 47
-        color-box WHITE BLACK [pad + 11] 46 1 2
+        color WHITE
         plot [pad + 11] 46 plot [pad + 11] 47]]
     'ox [[bx + 8] shr 4] !n 'oy [[by + 8] shr 4] !n
     bx: bx + vx by: by + vy
@@ -64,17 +64,16 @@ include "lib/c64-lores.cazz"
         hud beep 1 12000 SID_TRIANGLE
         if left = 0 [state: 1]]]
     if y >= 49 [state: 2]
-    if [x = ox] ! or [y = oy] ! [
-      unplot ox oy color-box YELLOW BLACK x y 1 1]
-    plot x y]
+    if [x = ox] ! or [y = oy] ! [unplot ox oy]
+    color YELLOW plot x y]
   sid-off 0 !< sid-off 1 !<]
 sid-volume 12 !<
 while lives > 0 [play
   either state = 1 [score: score + 100] [
     lives: lives - 1 sid-noise 1 3000
     loop 'i' 40 [wait-frame] sid-off 1 !<]]
-graphics lores border BLACK poke 0xd021 0 !<
-color-box WHITE BLACK 0 0 80 50 fill-rect 20 20 40 8 hud
+graphics lores border BLACK background BLACK
+color WHITE fill-rect 20 20 40 8 hud
 while key-a = false [wait-frame]
 score: 0 lives: 3
 while lives > 0 [play lives: lives - 1]

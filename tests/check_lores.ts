@@ -58,22 +58,24 @@ if (mem.length < 65536) throw new Error("no RAM dump: probe did not reach END_PR
 const QUAD = [32,126,124,226,123,97,255,236,108,127,225,251,98,252,254,160];
 const grid = new Uint8Array(80 * 50);
 const cells = new Uint8Array(1000).fill(1);
-const BLACK = 0, YELLOW = 7, CYAN = 3, RED = 2;
-function plot(x: number, y: number) {
+const WHITE = 1, RED = 2, CYAN = 3, PURPLE = 4, GREEN = 5, YELLOW = 7;
+let cur = WHITE;
+function plot(x: number, y: number, raw = false) {
   if (x < 0 || x >= 80 || y < 0 || y >= 50) return;
   grid[y * 80 + x] = 1;
+  if (!raw) cells[(y >> 1) * 40 + (x >> 1)] = cur;
 }
 function unplot(x: number, y: number) {
   if (x < 0 || x >= 80 || y < 0 || y >= 50) return;
   grid[y * 80 + x] = 0;
 }
-function line(x1: number, y1: number, x2: number, y2: number) {
+function line(x1: number, y1: number, x2: number, y2: number, raw = false) {
   let x = x1, y = y1;
   const dx = Math.abs(x2 - x1), sx = x1 < x2 ? 1 : -1;
   const dy = -Math.abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
   let err = dx + dy;
   for (;;) {
-    plot(x, y);
+    plot(x, y, raw);
     if (x === x2 && y === y2) break;
     const e2 = 2 * err;
     if (e2 >= dy) { err += dy; x += sx; }
@@ -112,28 +114,26 @@ function fillCircle(cx: number, cy: number, r: number) {
     if (dy > 0) hline(cx - half, cx + half, cy - dy);
   }
 }
-function colorBox(fg: number, _bg: number, x: number, y: number, w: number, h: number) {
-  const x2 = Math.min(79, x + w - 1), y2 = Math.min(49, y + h - 1);
-  const x1 = Math.max(0, x), y1 = Math.max(0, y);
-  for (let cy = y1 >> 1; cy <= y2 >> 1; cy++)
-    for (let cx = x1 >> 1; cx <= x2 >> 1; cx++) cells[cy * 40 + cx] = fg;
-}
-
 // scene, same order as the probe
-colorBox(YELLOW, BLACK, 0, 0, 80, 4);
-colorBox(CYAN, BLACK, 60, 40, 20, 10);
+cur = WHITE; cells.fill(cur);
+cur = YELLOW;
 line(0, 0, 79, 49);
+cur = CYAN;
 line(79, 0, 0, 49);
 line(-10, 60, 90, -10);
+cur = WHITE;
 rect(4, 4, 72, 42);
+cur = GREEN;
 fillRect(10, 30, 16, 12);
+cur = WHITE;
 circle(24, 16, 10);
+cur = RED;
 fillCircle(56, 16, 9);
-plot(1, 1);
-line(2, 47, 20, 40);
+plot(1, 1, true);
+line(2, 47, 20, 40, true);
+cur = PURPLE;
 plot(70, 5);
 unplot(40, 25);
-colorBox(RED, BLACK, 36, 21, 8, 8);
 
 let screenBad = 0, colorBad = 0;
 for (let cy = 0; cy < 25; cy++) {
@@ -160,7 +160,8 @@ for (let cy = 0; cy < 25; cy++) {
 const longAt = (a: number) =>
   mem[a] + mem[a + 1] * 256 + mem[a + 2] * 65536 + mem[a + 3] * 16777216;
 console.log(`bench cycles: 100 lines ${longAt(51200)}, ` +
-  `100 fill-rect 20x12 ${longAt(51204)}, 1000 rawplot Byte ${longAt(51208)}`);
+  `100 fill-rect 20x12 ${longAt(51204)}, 1000 rawplot Byte ${longAt(51208)}, ` +
+  `1000 plot Byte ${longAt(51216)}`);
 console.log(`point 0 0 stored: ${mem[51212]} (want 1)`);
 if (screenBad || colorBad || mem[51212] !== 1)
   throw new Error(`lores oracle FAILED: screen ${screenBad}/1000 color ${colorBad}/1000`);
