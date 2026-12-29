@@ -142,18 +142,18 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
 
 // The real libraries. Graphics: pen/paper/border used
 // to shift everything below by +6, cell-color by +12
-// more, so plot (written 1022) reported 1040. Core:
+// more, so plot (written 1006) reported 1040. Core:
 // the Integer comparisons shifted 'and (written 99) to
 // 414. A union-free library is untouched either way.
 {
     const tokens = tokenize(`include "lib/c64-graphics.cazz"\n'x 1`);
-    check("graphics: border definition on written row 197",
-        rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [197]);
+    check("graphics: border definition on written row 195",
+        rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [195]);
     check("graphics: cell-color definitions on written rows",
         rowsOf(tokens, "cell-color", "lib/c64-graphics.cazz"),
-        [1018, 1020]);
-    check("graphics: plot on written rows 1022/1023",
-        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [1022, 1023]);
+        [1002, 1004]);
+    check("graphics: plot on written rows 1006/1007",
+        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [1006, 1007]);
 }
 {
     const tokens = tokenize(`include "lib/core.cazz"\n'x 1`);
@@ -162,8 +162,8 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
 }
 {
     const tokens = tokenize(`include "lib/c64.cazz"\n'x 1`);
-    check("c64 (no unions): gotoxy on written row 117",
-        rowsOf(tokens, "gotoxy", "lib/c64.cazz")[0], 117);
+    check("c64 (no unions): gotoxy on written row 119",
+        rowsOf(tokens, "gotoxy", "lib/c64.cazz")[0], 119);
 }
 
 // End to end: a capture warning below a union definitiond

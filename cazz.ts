@@ -563,6 +563,10 @@ type SlotOwner = {
     provisional: number,
     apply: (address: number) => void,
     def?: object,
+    // Locals of a pure runtime routine overlay one shared
+    // area (see assignAddressToLocalWords): offset within
+    // that area, routines never active at once.
+    pureOffset?: number,
 };
 
 function assignAddressToLocalWords(ast: Token, target: Target): SlotOwner[] {
@@ -663,7 +667,79 @@ function assignAddressToLocalWords(ast: Token, target: Target): SlotOwner[] {
             scan(ast);
         }
     }
-    const traverseContext = (token: Token) => {
+    // Pure runtime routines (CLS, SCROLL_UP) are leaf
+    // screen routines reached by JSR from naked code,
+    // never nested inside one another: their locals
+    // overlay one shared area instead of each claiming
+    // absolute slots -- on the VCS the dead text routines
+    // alone exhausted the 128-byte RAM. A pure routine
+    // that calls another pure routine opts out.
+    const pureNames = new Set(ast.childs
+        .filter(c => runtimePureDefinitionOf(c)).map(c => c.txt));
+    const pureLeaf = (token: Token): boolean => {
+        let leaf = true;
+        const scan = (t: Token) => {
+            if (t !== token && t.type === "word" && pureNames.has(t.txt)) leaf = false;
+            t.childs.forEach(scan);
+        };
+        scan(token);
+        return leaf;
+    };
+    const pureOffsets = new Map<string, number>();
+    // Reachability of runtime routines through asm
+    // JSR/JMP labels and word references, from top-level
+    // statements through definition bodies: a pure
+    // routine nothing reaches (CLS/SCROLL_UP on the VCS,
+    // where print/emit are excluded) claims no slot at
+    // all; its compiled segment is dropped post-codegen.
+    const defNames = new Set(ast.childs
+        .filter(c => c.type === "lit_word" && c.childs[0]?.type === "ref_block")
+        .map(c => c.txt));
+    const refsOf = (token: Token): Set<string> => {
+        const refs = new Set<string>();
+        const scan = (t: Token) => {
+            if (t.type === "word" && defNames.has(t.txt)) refs.add(t.txt);
+            if (t.type === "asm") {
+                const text = t.childs.map(c => c.txt).join(" ");
+                for (const m of text.matchAll(/\b(?:JSR|JMP)\s+([A-Za-z_]\w*)/g)) {
+                    if (defNames.has(m[1])) refs.add(m[1]);
+                }
+            }
+            t.childs.forEach(scan);
+        };
+        scan(token);
+        return refs;
+    };
+    const pureReachable = new Set<string>();
+    {
+        const edges = new Map<string, Set<string>>();
+        for (const child of ast.childs) {
+            if (child.type === "lit_word" && child.childs[0]?.type === "ref_block") {
+                edges.set(child.txt, refsOf(child.childs[0]));
+            }
+        }
+        const queue: string[] = [];
+        for (const child of ast.childs) {
+            if (child.type === "lit_word" && child.childs[0]?.type === "ref_block") continue;
+            for (const ref of refsOf(child)) queue.push(ref);
+        }
+        const seen = new Set<string>();
+        while (queue.length > 0) {
+            const name = queue.pop()!;
+            if (seen.has(name)) continue;
+            seen.add(name);
+            if (pureNames.has(name)) pureReachable.add(name);
+            for (const ref of edges.get(name) ?? []) queue.push(ref);
+        }
+    }
+    const traverseContext = (token: Token, pureRoutine?: string, pureDead = false) => {
+        if (runtimePureDefinitionOf(token)) {
+            if (!pureReachable.has(token.txt)) pureDead = true;
+            else if (pureLeaf(token)) {
+                pureRoutine = token.txt;
+                if (!pureOffsets.has(pureRoutine)) pureOffsets.set(pureRoutine, 0);
+            }
+        }
         // Sim bodies allocate no codegen storage.
         if (token.simBody) return;
         const context = token.context;
@@ -694,8 +770,12 @@ function assignAddressToLocalWords(ast: Token, target: Target): SlotOwner[] {
                 if (varDef.type === "function") {
                     // Naked functions have no slot address:
                     // skipping them also keeps every other
-                    // address exactly where it was.
-                    if (varDef.naked) continue;
+                    // address exactly where it was. Pure
+                    // runtime routines are the same: their
+                    // name is the asm label, no slot holds
+                    // their address.
+                    if (varDef.naked
+                        || varDef.signatures.some(sig => runtimePureDefinitionOf(sig.token))) continue;
                     if (target === "vcs" && compileTimeOnlyDefs.has(varDef)) continue;
                     const size = sizeOfValueType(context, "addr", target, true, 1);
                     for (let i = 0; i < varDef.signatures.length; i++) {
@@ -711,10 +791,18 @@ function assignAddressToLocalWords(ast: Token, target: Target): SlotOwner[] {
                         }
                     }
                 } else if (varDef.type === "value") {
-                    if (varDef.address === -1) {
+                    if (pureDead && varDef.address === -1) {
+                        varDef.address = 0;
+                    } else if (varDef.address === -1) {
                         const size = sizeOfValueType(context, varDef.out, target, true, 1);
                         varDef.address = claimSlot(size, token.loc, key,
                             addr => { varDef.address = addr; }, varDef);
+                        if (pureRoutine !== undefined) {
+                            const owner = owners[owners.length - 1];
+                            owner.pureOffset = pureOffsets.get(pureRoutine)!;
+                            pureOffsets.set(pureRoutine,
+                                owner.pureOffset + size);
+                        }
                         if (verboseLogging()) console.log(`Computed the address of ${key}, size ${size} address: ${varDef.address}`);
                     }
                 }
@@ -724,7 +812,7 @@ function assignAddressToLocalWords(ast: Token, target: Target): SlotOwner[] {
 
         for (let i = 0; i < token.childs.length; i++) {
             const child = token.childs[i];
-            traverseContext(child);
+            traverseContext(child, pureRoutine, pureDead);
         }
     };
 
@@ -772,7 +860,21 @@ function allocateAbsoluteSlots(ast: Token, target: Target) {
     };
     const groups: Group[] = [];
     const groupBySlot = new Map<number, Group>();
+    let pureGroup: Group | undefined;
     for (const owner of owners) {
+        if (owner.pureOffset !== undefined) {
+            if (pureGroup === undefined) {
+                pureGroup = {
+                    size: 0, loc: owner.loc, key: owner.key,
+                    order: owner.provisional, members: [],
+                };
+                groups.push(pureGroup);
+            }
+            pureGroup.size = Math.max(pureGroup.size,
+                owner.pureOffset + owner.size);
+            pureGroup.members.push(owner);
+            continue;
+        }
         const slot = owner.def !== undefined ? slotByDef.get(owner.def) : undefined;
         if (slot === undefined) {
             groups.push({
@@ -820,7 +922,9 @@ function allocateAbsoluteSlots(ast: Token, target: Target) {
             logError(group.loc, `too many variables for the VCS 128-byte RAM: the absolute slot area $C2-$D1 is exhausted at '${group.key}'; hot variables use the $94-$9F/$B2-$C1 pool, reduce variables/functions${reservedNote}`);
             exit();
         }
-        for (const member of group.members) member.apply(address);
+        for (const member of group.members) {
+            member.apply(address + (member.pureOffset ?? 0));
+        }
         address += group.size;
     }
     if (S.allocReportEnabled) {
