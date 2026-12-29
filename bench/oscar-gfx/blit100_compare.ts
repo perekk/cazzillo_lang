@@ -46,9 +46,9 @@ const cyc = (m: Uint8Array, i: number) => {
   return m[a] | (m[a+1] << 8) | (m[a+2] << 16) | (m[a+3] << 24);
 };
 // Cazzillo
-async function cazzVariant(name: string, src: string) {
+async function cazzVariant(name: string, src: string, extra: string[] = []) {
   const c = await run(["deno", "run", "--allow-all", "cazz.ts",
-    "c64", "compile", `bench/oscar-gfx/${src}`]);
+    "c64", "compile", `bench/oscar-gfx/${src}`, ...extra]);
   await Deno.copyFile(`${here}${src.replace(".cazz",".prg")}`, `${tmp}/${name}.prg`);
   const sym = await Deno.readTextFile(`${here}${src.replace(".cazz",".sym")}`);
   const endPrg = parseInt(sym.match(/^END_PRG\s+([0-9a-f]+)/mi)![1], 16);
@@ -57,6 +57,7 @@ async function cazzVariant(name: string, src: string) {
   return { size, mem, ms: c.ms };
 }
 const cc = await cazzVariant("cazz", "blit100.cazz");
+const cs = await cazzVariant("cazz-smc", "blit100-smc.cazz", ["--allow-selfmod"]);
 const cazzSize = cc.size, cazzMem = cc.mem;
 // Oscar variants
 async function oscarVariant(name: string, extra: string[]) {
@@ -82,6 +83,7 @@ function diff(a: Uint8Array, b: Uint8Array, base: number, n: number) {
 }
 const rows = [
   ["Cazzillo blit/grab pure", cazzSize, cazzMem],
+  ["Cazzillo blit-smc/grab-smc --allow-selfmod", cs.size, cs.mem],
   ["Oscar bm_bitblit (runtime-generated loop)", oscBmp.size, oscBmp.mem],
 ] as const;
 let md = `# 100 deterministic 48x32 blits + 100 grabs — measured ${
@@ -94,7 +96,10 @@ let md = `# 100 deterministic 48x32 blits + 100 grabs — measured ${
   `code at runtime unconditionally (BLIT_CODE); Cazzillo ` +
   `blit/grab are pure compiled code and clip; Oscar side is ` +
   `unclipped bmu_bitblit (positions on screen; clipped ` +
-  `bm_bitblit smeared a single test blit in this build).\n\n` +
+  `bm_bitblit smeared a single test blit in this build). ` +
+  `SMC variant: generated row loop cached per phase ` +
+  `(8 blit + 8 grab slots, 384 B each in a 6144 B heap ` +
+  `buffer), pure fallback off screen / wide / pattern.\n\n` +
   `| program | .prg bytes | total hires+clear+100 blit | ` +
   `clear+100 blit | 100 grab | cycles/blit* | cycles/grab |\n` +
   `|---|---:|---:|---:|---:|---:|---:|\n`;

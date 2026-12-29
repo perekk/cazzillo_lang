@@ -1,0 +1,60 @@
+; Generated blit/grab oracle probe: blit-smc/grab-smc
+; in every mode and phase, grab+restamp, and the pure
+; fallback shapes (clipped, wide, fill pattern on).
+; tests/check_graphics.ts compares bitmap $E000 and
+; cells $C400 against the same pixel oracle as blit.
+include "lib/c64-graphics-smc.cazz"
+
+'blit-src array [
+  255 !< 129 !< 240 !<
+  129 !< 66 !< 144 !<
+  129 !< 36 !< 144 !<
+  255 !< 24 !< 240 !<
+]
+'blit-bg array 12 Byte
+'blit-wide array 48 Byte
+'pat-checker array ["#.#.#.#." ".#.#.#.#"]
+'pat-full array [255 !<]
+'fill-wide :[
+  'i 0
+  while i < 48 [change blit-wide i [i * 37 + 11] !< inc i]]
+fill-wide
+border BLUE
+graphics hires
+color-box WHITE BLACK 0 0 320 200
+blit-smc blit-src 13 7 20 4
+blit-mode xor
+blit-smc blit-src 13 7 20 4
+blit-smc blit-src 21 15 20 4
+blit-mode OR
+fill-rect 40 20 20 4
+blit-smc blit-src 43 20 20 4
+blit-mode clear
+blit-smc blit-src 43 20 20 4
+blit-mode AND
+fill-rect 70 20 20 4
+blit-smc blit-src 73 20 20 4
+blit-mode set
+blit-smc blit-src 0 40 20 4
+blit-smc blit-src 17 46 20 4
+blit-smc blit-src 34 52 20 4
+blit-smc blit-src 51 58 20 4
+blit-smc blit-src 68 64 20 4
+blit-smc blit-src 85 70 20 4
+blit-smc blit-src 102 76 20 4
+blit-smc blit-src 119 82 20 4
+grab-smc blit-bg 13 15 20 4
+blit-smc blit-bg 100 160 20 4
+grab-smc blit-bg 51 58 20 4
+blit-smc blit-bg 140 160 20 4
+blit-smc blit-src -5 -2 20 4
+blit-smc blit-src 310 197 20 4
+grab-smc blit-bg -3 30 20 4
+blit-smc blit-bg 180 160 20 4
+grab-smc blit-bg 305 190 20 4
+blit-smc blit-bg 220 160 20 4
+blit-smc blit-wide 0 180 96 4
+fill-pattern pat-checker
+blit-smc blit-src 260 100 20 4
+fill-pattern pat-full
+blit-smc blit-src 260 120 20 4

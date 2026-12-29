@@ -1,0 +1,60 @@
+; 100 deterministic 48x32 blits (set mode) + 100
+; grabs, twin of blit100.c. Results (Long cycles) at
+; $C800: [0]=hires+clear+100 blits, [1]=clear+100
+; blits, [2]=100 grabs. Scene left for dump compare.
+; Pattern byte(y,cx) identical both sides; ours is
+; packed row-major, Oscar's is cell-major bitmap.
+include "lib/c64-graphics-smc.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'sprite array 192 Byte
+'bg array 192 Byte
+'fill-sprite :[
+  'y 0
+  while y < 32 [
+    'cx 0
+    while cx < 6 [
+      change sprite y * 6 + cx
+        [y * 37 + cx * 91 + [[y bxor cx] * 13] band 255] !<
+      inc cx]
+    inc y]]
+'draw100 :[
+  'x 0 'y 0
+  loop 'i' 100 [
+    blit-smc sprite x y 48 32
+    x: x + 37 if x >= 240 [x: x - 240]
+    y: y + 53 if y >= 140 [y: y - 140]]]
+'grab100 :[
+  'x 0 'y 0
+  loop 'i' 100 [
+    grab-smc bg x y 48 32
+    x: x + 37 if x >= 240 [x: x - 240]
+    y: y + 53 if y >= 140 [y: y - 140]]]
+fill-sprite
+border BLUE
+cia-start
+graphics hires
+draw100
+store-long 51200 cia-elapsed
+cia-start
+clear-graphics
+draw100
+store-long 51204 cia-elapsed
+cia-start
+grab100
+store-long 51208 cia-elapsed
+loop 'i' 1 []

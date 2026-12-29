@@ -189,3 +189,280 @@ include "lib/c64-graphics.cazz"
 'rawline-smc :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
   rawline-smc x1 !n y1 !n x2 !n y2 !n
 ]
+
+; --- generated blit / grab ------------------------------
+; blit-smc / grab-smc: a row loop generated at runtime
+; into a heap buffer, specialised on phase (x band 7),
+; width (columns unrolled), height and blit mode, in
+; the Oscar64 style. Sixteen cache slots, eight phases
+; for blit and eight for grab, 384 bytes each in a
+; 6144-byte heap array: a moving sprite revisits the
+; same phases, so the build cost amortises instead of
+; being paid per call. Domain, declared: fully on
+; screen, at most 10 destination columns (blit) or
+; 10 array bytes per row (grab), fill pattern off for
+; blit. Anything else takes the pure blit/grab path,
+; pixel-identical. zp: SRC/BMP $02, DST/ARR $04,
+; YB $06, S $07, T $08, call pointer $0c. Same
+; non-reentrancy as the generated diagonal.
+'gfx-bsmc-buffer array 6144 Byte
+'gfx-bsmc-valid array [0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !< 0 !<]
+'gfx-bsmc-key-w array 16 Byte
+'gfx-bsmc-key-h array 16 Byte
+'gfx-bsmc-key-mode array 16 Byte
+'gfx-bsmc-buf 0
+'gfx-bsmc-ip 0
+
+'gfx-bsmc-emit :['b Byte
+  poke gfx-bsmc-buf + gfx-bsmc-ip b
+  inc gfx-bsmc-ip]
+'gfx-bsmc-emit2 :['a Byte 'b Byte
+  gfx-bsmc-emit a
+  gfx-bsmc-emit b]
+'gfx-bsmc-shl :['n Number
+  'i 0 while i < n [gfx-bsmc-emit 0x0a !< inc i]]
+'gfx-bsmc-shr :['n Number
+  'i 0 while i < n [gfx-bsmc-emit 0x4a !< inc i]]
+
+; A = source byte, apply blit mode with mask m to the
+; destination byte at (DST),Y with Y = dy.
+'gfx-bsmc-apply :['mode Byte 'm Byte 'dy Byte
+  either mode = 0 !< [
+    either m = 255 !< [
+      gfx-bsmc-emit2 0xa0 !< dy
+      gfx-bsmc-emit2 0x91 !< 4 !<
+    ] [
+      gfx-bsmc-emit2 0x29 !< m
+      gfx-bsmc-emit2 0x85 !< 7 !<
+      gfx-bsmc-emit2 0xa0 !< dy
+      gfx-bsmc-emit2 0xb1 !< 4 !<
+      gfx-bsmc-emit2 0x29 !< [m bxor 255] !<
+      gfx-bsmc-emit2 0x05 !< 7 !<
+      gfx-bsmc-emit2 0x91 !< 4 !<
+    ]
+  ] [
+    either mode = 1 !< [
+      if m < 255 !< [gfx-bsmc-emit2 0x29 !< m]
+      gfx-bsmc-emit2 0x49 !< 255 !<
+      gfx-bsmc-emit2 0xa0 !< dy
+      gfx-bsmc-emit2 0x31 !< 4 !<
+      gfx-bsmc-emit2 0x91 !< 4 !<
+    ] [
+      either mode = 2 !< [
+        if m < 255 !< [gfx-bsmc-emit2 0x29 !< m]
+        gfx-bsmc-emit2 0xa0 !< dy
+        gfx-bsmc-emit2 0x51 !< 4 !<
+        gfx-bsmc-emit2 0x91 !< 4 !<
+      ] [
+        either mode = 3 !< [
+          if m < 255 !< [gfx-bsmc-emit2 0x29 !< m]
+          gfx-bsmc-emit2 0xa0 !< dy
+          gfx-bsmc-emit2 0x11 !< 4 !<
+          gfx-bsmc-emit2 0x91 !< 4 !<
+        ] [
+          if m < 255 !< [gfx-bsmc-emit2 0x09 !< [m bxor 255] !<]
+          gfx-bsmc-emit2 0xa0 !< dy
+          gfx-bsmc-emit2 0x31 !< 4 !<
+          gfx-bsmc-emit2 0x91 !< 4 !<
+        ]
+      ]
+    ]
+  ]
+]
+
+; One blit destination column c at phase p.
+'gfx-bsmc-blit-col :['c Number 'p Byte 'mode Byte 'm Byte
+  either p = 0 !< [
+    gfx-bsmc-emit2 0xa0 !< c !<
+    gfx-bsmc-emit2 0xb1 !< 2 !<
+  ] [
+    either c = 0 [
+      gfx-bsmc-emit2 0xa0 !< 0 !<
+      gfx-bsmc-emit2 0xb1 !< 2 !<
+      gfx-bsmc-shr p !n
+    ] [
+      gfx-bsmc-emit2 0xa0 !< [c - 1] !<
+      gfx-bsmc-emit2 0xb1 !< 2 !<
+      gfx-bsmc-shl 8 - p !n
+      gfx-bsmc-emit2 0x85 !< 7 !<
+      gfx-bsmc-emit 0xc8 !<
+      gfx-bsmc-emit2 0xb1 !< 2 !<
+      gfx-bsmc-shr p !n
+      gfx-bsmc-emit2 0x05 !< 7 !<
+    ]
+  ]
+  gfx-bsmc-apply mode m [c * 8] !<
+]
+
+; One grab array byte j at phase p, mask m.
+'gfx-bsmc-grab-col :['j Number 'p Byte 'm Byte
+  either p = 0 !< [
+    gfx-bsmc-emit2 0xa0 !< [j * 8] !<
+    gfx-bsmc-emit2 0xb1 !< 2 !<
+  ] [
+    gfx-bsmc-emit2 0xa0 !< [j * 8] !<
+    gfx-bsmc-emit2 0xb1 !< 2 !<
+    gfx-bsmc-shl p !n
+    gfx-bsmc-emit2 0x85 !< 7 !<
+    gfx-bsmc-emit2 0xa0 !< [j * 8 + 8] !<
+    gfx-bsmc-emit2 0xb1 !< 2 !<
+    gfx-bsmc-shr 8 - p !n
+    gfx-bsmc-emit2 0x05 !< 7 !<
+  ]
+  if m < 255 !< [gfx-bsmc-emit2 0x29 !< m]
+  gfx-bsmc-emit2 0x85 !< 8 !<
+  gfx-bsmc-emit2 0xa0 !< j !<
+  gfx-bsmc-emit2 0xa5 !< 8 !<
+  gfx-bsmc-emit2 0x91 !< 4 !<
+]
+
+; Row tail: X counts rows, YB the row inside its cell.
+; The bitmap pointer (zp bmp) advances 1 inside a cell
+; band, 313 across bands; the array pointer (zp arr)
+; advances by stride. Then jump back to the row loop
+; at buffer+2 (after the LDX #h entry).
+'gfx-bsmc-tail :['stride Byte 'bmp Byte 'arr Byte
+  gfx-bsmc-emit 0xca !<
+  gfx-bsmc-emit2 0xd0 !< 1 !<
+  gfx-bsmc-emit 0x60 !<
+  gfx-bsmc-emit2 0xe6 !< 6 !<
+  gfx-bsmc-emit2 0xa5 !< 6 !<
+  gfx-bsmc-emit2 0xc9 !< 8 !<
+  gfx-bsmc-emit2 0xf0 !< 9 !<
+  gfx-bsmc-emit2 0xe6 !< bmp
+  gfx-bsmc-emit2 0xd0 !< 2 !<
+  gfx-bsmc-emit2 0xe6 !< bmp + 1 !<
+  gfx-bsmc-emit 0x4c !<
+  'patch gfx-bsmc-ip
+  gfx-bsmc-emit 0 !<
+  gfx-bsmc-emit 0 !<
+  gfx-bsmc-emit2 0xa9 !< 0 !<
+  gfx-bsmc-emit2 0x85 !< 6 !<
+  gfx-bsmc-emit 0x18 !<
+  gfx-bsmc-emit2 0xa5 !< bmp
+  gfx-bsmc-emit2 0x69 !< 57 !<
+  gfx-bsmc-emit2 0x85 !< bmp
+  gfx-bsmc-emit2 0xa5 !< bmp + 1 !<
+  gfx-bsmc-emit2 0x69 !< 1 !<
+  gfx-bsmc-emit2 0x85 !< bmp + 1 !<
+  poke gfx-bsmc-buf + patch [gfx-bsmc-buf + gfx-bsmc-ip] !<
+  poke gfx-bsmc-buf + patch + 1 [[gfx-bsmc-buf + gfx-bsmc-ip] shr 8] !<
+  gfx-bsmc-emit 0x18 !<
+  gfx-bsmc-emit2 0xa5 !< arr
+  gfx-bsmc-emit2 0x69 !< stride
+  gfx-bsmc-emit2 0x85 !< arr
+  gfx-bsmc-emit2 0x90 !< 2 !<
+  gfx-bsmc-emit2 0xe6 !< arr + 1 !<
+  gfx-bsmc-emit 0x4c !<
+  gfx-bsmc-emit [gfx-bsmc-buf + 2] !<
+  gfx-bsmc-emit [[gfx-bsmc-buf + 2] shr 8] !<
+]
+
+'gfx-bsmc-build-blit :['slot Number 'w Number 'h Number
+    'p Byte 'mode Byte
+  gfx-bsmc-buf: gfx-bsmc-buffer !addr + slot * 384
+  gfx-bsmc-ip: 0
+  'nbytes [p !n + w + 7] shr 3
+  'stride [w + 7] shr 3
+  'mf [255 shr p !n] !<
+  'ml [[255 shl [7 - [[p !n + w - 1] band 7]]] band 255] !<
+  gfx-bsmc-emit2 0xa2 !< h !<
+  'c 0
+  while c < nbytes [
+    'm 255 !<
+    if c = 0 [m: mf]
+    if c = nbytes - 1 [m: m band ml]
+    gfx-bsmc-blit-col c p mode m
+    inc c
+  ]
+  gfx-bsmc-tail stride !< 4 !< 2 !<
+]
+
+'gfx-bsmc-build-grab :['slot Number 'w Number 'h Number 'p Byte
+  gfx-bsmc-buf: gfx-bsmc-buffer !addr + slot * 384
+  gfx-bsmc-ip: 0
+  'stride [w + 7] shr 3
+  'ml 255 !<
+  if [w band 7] > 0 [ml: [[255 shl [8 - [w band 7]]] band 255] !<]
+  gfx-bsmc-emit2 0xa2 !< h !<
+  'j 0
+  while j < stride [
+    'm 255 !<
+    if j = stride - 1 [m: ml]
+    gfx-bsmc-grab-col j p m
+    inc j
+  ]
+  gfx-bsmc-tail stride !< 2 !< 4 !<
+]
+
+'gfx-bsmc-call-slot :['slot Number 'src Number 'dst Number 'yb Byte
+  poke 2 src !<
+  poke 3 [src shr 8] !<
+  poke 4 dst !<
+  poke 5 [dst shr 8] !<
+  poke 6 yb
+  'buf gfx-bsmc-buffer !addr + slot * 384
+  poke 12 buf !<
+  poke 13 [buf shr 8] !<
+  gfx_smc_call
+]
+
+'gfx-blit-smc :['arr array Byte
+    'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  'p [x !n band 7] !<
+  'nbytes [p !n + w !n + 7] shr 3
+  either x >= 0 and y >= 0 and w > 0 and h > 0
+      and x + w <= 320 and y + h <= 200 and nbytes <= 10
+      and gfx-fill-pat-on = 0 !< [
+    'slot p !n
+    if [gfx-bsmc-valid at slot] = 0 !<
+        or [[gfx-bsmc-key-w at slot] = w !<] !
+        or [[gfx-bsmc-key-h at slot] = h !<] !
+        or [[gfx-bsmc-key-mode at slot] = gfx-blit-mode-value] ! [
+      gfx-bsmc-build-blit slot w !n h !n p gfx-blit-mode-value
+      change gfx-bsmc-valid slot 1 !<
+      change gfx-bsmc-key-w slot w !<
+      change gfx-bsmc-key-h slot h !<
+      change gfx-bsmc-key-mode slot gfx-blit-mode-value
+    ]
+    'ux x !n 'uy y !n
+    'dst GFX_BITMAP + [[uy band 248] shl 5]
+      + [[uy band 248] shl 3] + [ux band 0xfff8] + [uy band 7]
+    gfx-bsmc-call-slot slot arr !addr dst [uy band 7] !<
+  ] [
+    gfx-blit arr x y w h
+  ]
+]
+
+'gfx-grab-smc :['arr array Byte
+    'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  'p [x !n band 7] !<
+  'stride [w !n + 7] shr 3
+  either x >= 0 and y >= 0 and w > 0 and h > 0
+      and x + w <= 320 and y + h <= 200 and stride <= 10 [
+    'slot 8 + p !n
+    if [gfx-bsmc-valid at slot] = 0 !<
+        or [[gfx-bsmc-key-w at slot] = w !<] !
+        or [[gfx-bsmc-key-h at slot] = h !<] ! [
+      gfx-bsmc-build-grab slot w !n h !n p
+      change gfx-bsmc-valid slot 1 !<
+      change gfx-bsmc-key-w slot w !<
+      change gfx-bsmc-key-h slot h !<
+    ]
+    'ux x !n 'uy y !n
+    'bmp GFX_BITMAP + [[uy band 248] shl 5]
+      + [[uy band 248] shl 3] + [ux band 0xfff8] + [uy band 7]
+    gfx-bsmc-call-slot slot bmp arr !addr [uy band 7] !<
+  ] [
+    gfx-grab arr x y w h
+  ]
+]
+
+'blit-smc :['arr array Byte 'x Number 'y Number 'w Number 'h Number
+  gfx-blit-smc arr x !sn y !sn w !sn h !sn]
+'blit-smc :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  gfx-blit-smc arr x y w h]
+'grab-smc :['arr array Byte 'x Number 'y Number 'w Number 'h Number
+  gfx-grab-smc arr x !sn y !sn w !sn h !sn]
+'grab-smc :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  gfx-grab-smc arr x y w h]

@@ -34,10 +34,10 @@ async function run(cmd: string[], cwd = root): Promise<string> {
   return text;
 }
 
-async function compileRun(name: string): Promise<Uint8Array> {
+async function compileRun(name: string, extra: string[] = []): Promise<Uint8Array> {
   const compileOut = await run([
     "deno", "run", "--allow-all", "cazz.ts", "c64", "compile",
-    `tests/${name}.cazz`, "--alloc-report",
+    `tests/${name}.cazz`, "--alloc-report", ...extra,
   ]);
   // Slot margin below the reserved $C400 screen, declared
   // every run: the reserved header makes crossing it a
@@ -93,6 +93,7 @@ const viceDir = Deno.env.get("CAZZ_VICE_DIRECTORY");
 const mem = await compileRun("graphics_probe");
 const benchMem = await compileRun("graphics_bench_probe");
 const patternMem = await compileRun("graphics_pattern_probe");
+const blitSmcMem = await compileRun("graphics_blit_smc_probe", ["--allow-selfmod"]);
 
 // ---- oracle -------------------------------------------------
 let bitmap = new Uint8Array(8000);
@@ -590,6 +591,67 @@ line(0, 195, 100, 195);
   check("pattern golden checksum",
     GOLDEN_PATTERN_CHECKSUM === 0 || ph === GOLDEN_PATTERN_CHECKSUM,
     `fnv1a bitmap+cells = ${ph}`);
+}
+
+
+// Generated blit/grab probe oracle: same pixel oracle,
+// blit-smc/grab-smc shapes plus pure fallback shapes.
+bitmap = new Uint8Array(8000);
+cells = new Uint8Array(1000).fill(0x10);
+fillPat = null;
+linePat = 255;
+blitMode = "set";
+blit(blitSrc, 13, 7, 20, 4);
+blitMode = "xor";
+blit(blitSrc, 13, 7, 20, 4);
+blit(blitSrc, 21, 15, 20, 4);
+blitMode = "OR";
+fillRect(40, 20, 20, 4);
+blit(blitSrc, 43, 20, 20, 4);
+blitMode = "clear";
+blit(blitSrc, 43, 20, 20, 4);
+blitMode = "and";
+fillRect(70, 20, 20, 4);
+blit(blitSrc, 73, 20, 20, 4);
+blitMode = "set";
+for (let i = 0; i < 8; i++) blit(blitSrc, 17 * i, 40 + 6 * i, 20, 4);
+grab(blitBg, 13, 15, 20, 4);
+blit(blitBg, 100, 160, 20, 4);
+grab(blitBg, 51, 58, 20, 4);
+blit(blitBg, 140, 160, 20, 4);
+blit(blitSrc, -5, -2, 20, 4);
+blit(blitSrc, 310, 197, 20, 4);
+grab(blitBg, -3, 30, 20, 4);
+blit(blitBg, 180, 160, 20, 4);
+grab(blitBg, 305, 190, 20, 4);
+blit(blitBg, 220, 160, 20, 4);
+blit(Array.from({length: 48}, (_, i) => (i * 37 + 11) & 255), 0, 180, 96, 4);
+fillPat = checker;
+blit(blitSrc, 260, 100, 20, 4);
+fillPat = null;
+blit(blitSrc, 260, 120, 20, 4);
+{
+  const gotB = blitSmcMem.subarray(0xe000, 0xe000 + 8000);
+  const gotC = blitSmcMem.subarray(0xc400, 0xc400 + 1000);
+  let pd = 0; const shownS: string[] = [];
+  for (let i = 0; i < 8000; i++) {
+    if (gotB[i] === bitmap[i]) continue;
+    const cellRow = Math.floor(i / 320), inRow = i % 320;
+    const y = cellRow * 8 + (inRow % 8), x = inRow - (inRow % 8);
+    for (let b = 0; b < 8; b++) {
+      const got = (gotB[i] >> (7 - b)) & 1;
+      const want = (bitmap[i] >> (7 - b)) & 1;
+      if (got !== want) {
+        pd++;
+        if (shownS.length < 20) shownS.push(`pixel ${x + b},${y} got ${got} want ${want}`);
+      }
+    }
+  }
+  check("blit-smc/grab-smc bitmap oracle", pd === 0,
+    pd ? `${pd} pixels differ: ${shownS.join("; ")}` : "8000/8000 bytes");
+  let cd = 0;
+  for (let i = 0; i < 1000; i++) if (gotC[i] !== cells[i]) cd++;
+  check("blit-smc/grab-smc cell colours oracle", cd === 0, `${cd}/1000 differ`);
 }
 
 // Timer and check values are poked by the probe to
