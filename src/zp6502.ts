@@ -4778,6 +4778,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
         }
         const exprFits = (expr: Token | undefined): boolean => {
             if (expr === undefined) return false;
+            expr = zpUnwrapExpr(expr);
             const needed = zpIsWide64Type(expr.out)
                 ? zp64RegistersNeeded(expr)
                 : zpIsPairType(expr.out)
@@ -4792,7 +4793,8 @@ export function prepareZpFunctionCalls(ast: Token): void {
                 return root === site.token && root.out === "void";
             case "set_word":
                 return (zpScalarVariable(root) !== undefined
-                    || zpLongVariable(root) !== undefined)
+                    || zpLongVariable(root) !== undefined
+                    || zp64Variable(root) !== undefined)
                     && exprFits(root.childs[0]);
             case "__prin":
                 return exprFits(root.childs[0]);
@@ -4870,7 +4872,10 @@ export function prepareZpFunctionCalls(ast: Token): void {
     // (non-duplicated) enclosing body emits it once.
     const exprFitsZp = (expr: Token | undefined): boolean => {
         if (expr === undefined) return false;
-        const needed = zpIsPairType(expr.out)
+        expr = zpUnwrapExpr(expr);
+        const needed = zpIsWide64Type(expr.out)
+            ? zp64RegistersNeeded(expr)
+            : zpIsPairType(expr.out)
             ? zpPairExprRegistersNeeded(expr)
             : zpIsStructType(expr.out)
                 ? zpStructExprRegistersNeeded(expr)
@@ -4957,13 +4962,22 @@ export function prepareZpFunctionCalls(ast: Token): void {
                     if (parent.parent?.type === "record") continue;
                     if (parent.childs.length !== 1) return false;
                     if (zpStatementZpCompilable(parent)) return true;
-                    // Pair and struct assignments take the
-                    // register path too (compileSetWordZpRegister).
+                    // Pair, struct and 2Long assignments take
+                    // the register path too
+                    // (compileSetWordZpRegister).
                     return (zpPairVariable(parent) !== undefined
-                        || zpStructVariable(parent) !== undefined)
+                        || zpStructVariable(parent) !== undefined
+                        || zp64Variable(parent) !== undefined)
                         && exprFitsZp(parent.childs[0]);
                 }
                 case "__prin":
+                    // Quad print takes the register path
+                    // (compilePrintZpRegister) even though
+                    // zpStatementZpCompilable refuses it for
+                    // the loop plans.
+                    return zpStatementZpCompilable(parent)
+                        || (zpIsWide64Type(zpUnwrapExpr(parent.childs[0]).out)
+                            && exprFitsZp(parent.childs[0]));
                 case "change":
                 case "poke":
                     return zpStatementZpCompilable(parent);
@@ -5523,6 +5537,17 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         // A bracketed sub-expression, [tab at j]: transparent.
         return zpExprRegistersNeeded(ast.childs[0]);
+    }
+    if (ast.type === "word") {
+        // A scalar/Long-result call may take 2Long
+        // arguments: zpCallRegistersNeeded proves each
+        // argument through its own kind, so the blanket
+        // new-integer refusal below must not block it.
+        const call = zpFunctionCall(ast);
+        if (call !== undefined && !call.resultIsPair && !call.resultIsStruct
+            && !call.resultIsVoid && !call.resultIsQuad) {
+            return zpCallRegistersNeeded(ast, call);
+        }
     }
     if ((isNewIntegerType(ast.out) && ast.out !== "snumber" && ast.out !== "sbyte" && ast.out !== "slong")
         || zpTokenContainsNewInteger(ast)) {
