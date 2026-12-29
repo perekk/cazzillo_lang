@@ -3959,6 +3959,17 @@ export function zpIsPureExpr(ast: Token): boolean {
     if (zpScalarVariable(ast) !== undefined) return true;
     if (zpLongVariable(ast) !== undefined) return true;
     if (zp64Variable(ast) !== undefined) return true;
+    if (ast.type === "addr") {
+        // Slot/load forms read at most the variable's own
+        // address word; pair/struct forms are as pure as
+        // the expression producing the value.
+        const plan = zpAddrPlan(ast);
+        if (plan === undefined) return false;
+        return plan.form === "slot" || plan.form === "load"
+            || zpIsPureExpr(ast.childs[0])
+            || zpPairVariable(ast.childs[0]) !== undefined
+            || zpStructVariable(ast.childs[0]) !== undefined;
+    }
     if (ast.type === "at" || ast.type === "peek" || ast.type === "lenght"
         || ast.type === "cast_byte" || ast.type === "cast_number" || ast.type === "cast_long"
         || ast.type === "cast_snumber" || ast.type === "cast_sbyte"
@@ -5586,6 +5597,59 @@ export function zpLongRegistersNeeded(ast: Token): number | undefined {
     return undefined;
 }
 
+// !addr in registers, mirroring getAsmAddressOfWord /
+// getAsmAddressOfLiteral exactly: a plain variable of
+// scalar/Long/addr type yields its slot address as an
+// immediate (poke through it writes the variable); a
+// pair or struct variable yields the address word stored
+// in its slot (the data/record address); any other pair
+// expression evaluates into R<reg>/R<reg+1> and the
+// address half is the result, a struct expression into
+// R<reg>. A scalar non-variable expression keeps the
+// classic path: its classic address is a data-stack
+// artefact with no register meaning. This is what lets
+// peek [s !addr + i] -- the streq/strlt inner loop --
+// stay in registers.
+export type ZpAddrPlan =
+    | { form: "slot" | "load", address: number }
+    | { form: "pair" | "struct" };
+export function zpAddrPlan(ast: Token): ZpAddrPlan | undefined {
+    if (ast.type !== "addr" || ast.childs.length !== 1) return undefined;
+    const child = ast.childs[0];
+    if (child.type === "word" && child.childs.length === 0) {
+        const def = getWordDefinition(child.context, child.txt);
+        if (def?.type === "value" && def.address >= 0) {
+            const redirect = zpInlineRedirectFor(child);
+            if (redirect?.kind === "literal") return undefined;
+            const address = redirect?.kind === "var"
+                ? redirect.def.address : def.address;
+            if (address < 0) return undefined;
+            if (zpIsPairType(def.internalType)
+                || zpIsStructType(def.internalType)) {
+                return { form: "load", address };
+            }
+            if (["number", "byte", "bool", "snumber", "sbyte",
+                "long", "slong", "addr"].includes(def.internalType as string)) {
+                return { form: "slot", address };
+            }
+            return undefined;
+        }
+    }
+    if (zpIsPairType(child.out)) return { form: "pair" };
+    if (zpIsStructType(child.out)) return { form: "struct" };
+    return undefined;
+}
+export function zpAddrRegistersNeeded(ast: Token): number | undefined {
+    const plan = zpAddrPlan(ast);
+    if (plan === undefined) return undefined;
+    if (plan.form === "slot" || plan.form === "load") return 1;
+    if (plan.form === "pair") {
+        const needed = zpPairExprRegistersNeeded(ast.childs[0]);
+        return needed === undefined ? undefined : Math.max(2, needed);
+    }
+    return zpStructExprRegistersNeeded(ast.childs[0]);
+}
+
 export function zpExprRegistersNeeded(ast: Token): number | undefined {
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
         // A bracketed sub-expression, [tab at j]: transparent.
@@ -5597,6 +5661,9 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
             && !call.resultIsVoid && !call.resultIsQuad) {
             return zpCallRegistersNeeded(ast, call);
         }
+    }
+    if (ast.type === "addr" && ast.out === "number") {
+        return zpAddrRegistersNeeded(ast);
     }
     if (isNewIntegerType(ast.out) && ast.out !== "snumber" && ast.out !== "sbyte" && ast.out !== "slong") {
         return undefined;
@@ -8333,6 +8400,37 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             `LDA R${reg + 1}`,
             `STA R${reg}`,
             ...(needHigh ? [`LDA R${reg + 1}+1`, `STA R${reg}+1`] : []),
+        ];
+    }
+    if (ast.type === "addr") {
+        const plan = zpAddrPlan(ast)!;
+        if (plan.form === "slot") {
+            return [
+                `; zp: address of variable ${ast.childs[0].txt} slot ${plan.address} into R${reg}`,
+                `LDA #<${plan.address}`,
+                `STA R${reg}`,
+                ...(needHigh ? [`LDA #>${plan.address}`, `STA R${reg}+1`] : []),
+            ];
+        }
+        if (plan.form === "load") {
+            return [
+                `; zp: data address stored in ${ast.childs[0].txt} slot ${plan.address} into R${reg}`,
+                `LDA ${plan.address}`,
+                `STA R${reg}`,
+                ...(needHigh ? [`LDA ${plan.address + 1}`, `STA R${reg}+1`] : []),
+            ];
+        }
+        if (plan.form === "pair") {
+            // Address half already lands in R<reg>; the
+            // length half in R<reg+1> is discarded.
+            return [
+                ...compilePairExprToZpRegisters(ast.childs[0], reg),
+                `; zp: !addr of a pair expression is its address half in R${reg}`,
+            ];
+        }
+        return [
+            ...compileStructExprToZpRegister(ast.childs[0], reg),
+            `; zp: !addr of a struct expression is its record address in R${reg}`,
         ];
     }
     if (ast.type === "cast_sbyte" && ast.childs.length === 1) {
