@@ -810,6 +810,66 @@ export function zpPairArrayVariable(ast: Token):
     return { address, elementType, defToken: varDef.token };
 }
 
+// Element access on a pair expression base -- [bag ->
+// items] at i, [get] at i, change [bag -> items] i v --
+// not only on an array variable: the base pair evaluates
+// once, its data address waits on the hardware stack
+// while the index (and, for change, the value) evaluates,
+// preserving the classic array/index/value order, then
+// the element pointer forms through TOS. Element classes
+// mirror the variable forms plus bool and pair elements.
+export function zpAtElementInfo(base: Token):
+    { elementType: ValueType, elementSize: number } | undefined {
+    if (!isArrayLikeType(base.out)) return undefined;
+    const elementType = base.out[1];
+    if (zpTypeContainsUnsupportedNewInteger(base.context, elementType)) {
+        return undefined;
+    }
+    const elementSize = elementType === "byte" || elementType === "sbyte"
+        || elementType === "bool" ? 1
+        : elementType === "number" || elementType === "snumber"
+            || zpIsStructType(elementType) ? 2
+        : zpIsWide32Type(elementType) || zpIsPairType(elementType) ? 4
+        : undefined;
+    return elementSize === undefined
+        ? undefined : { elementType, elementSize };
+}
+export function zpAtBaseRegistersNeeded(ast: Token): number | undefined {
+    if (ast.type !== "at" || ast.childs.length !== 2) return undefined;
+    const info = zpAtElementInfo(ast.childs[0]);
+    if (info === undefined) return undefined;
+    if (ast.out === undefined
+        || !areTypesEqual(info.elementType, ast.out)) return undefined;
+    const base = zpPairExprRegistersNeeded(ast.childs[0]);
+    const index = zpExprRegistersNeeded(ast.childs[1]);
+    if (base === undefined || index === undefined) return undefined;
+    return Math.max(base, index, info.elementSize === 4 ? 2 : 1);
+}
+export function compileAtBaseExpr(
+    ast: Token, reg: number, destBytes: string[],
+): Assembly {
+    const info = zpAtElementInfo(ast.childs[0])!;
+    const asm: Assembly = [
+        `; zp: element of pair-expression base into ${destBytes[0]}`,
+        ...compilePairExprToZpRegisters(ast.childs[0], reg),
+        `LDA R${reg}`, "PHA",
+        `LDA R${reg}+1`, "PHA",
+        ...compileExprToZpRegister(ast.childs[1], reg),
+        ...zpScaleIndexAsm(reg, info.elementSize),
+        "PLA", "STA TOS+1",
+        "PLA", "STA TOS",
+        "CLC",
+        "LDA TOS", `ADC R${reg}`, "STA TOS",
+        "LDA TOS+1", `ADC R${reg}+1`, "STA TOS+1",
+        "LDY #0",
+    ];
+    destBytes.forEach((dest, k) => {
+        if (k > 0) asm.push("INY");
+        asm.push("LDA (TOS),Y", `STA ${dest}`);
+    });
+    return asm;
+}
+
 // String and array values are address+length pairs. The fixed
 // slot layout is the same for both: data address at address,
 // address+1, length at address+2, address+3 (the classic stack
@@ -2352,7 +2412,25 @@ export function zpStatementZpCompilable(ast: Token): boolean {
                 && Math.max(value, index) <= ZP_REGISTER_COUNT;
         }
         const array = zpArrayVariable(ast.childs[0]);
-        if (array === undefined) return false;
+        if (array === undefined) {
+            // Pair-expression base change (compileChangeZpRegister
+            // generic form): base, index and value each fit.
+            const info = zpAtElementInfo(ast.childs[0]);
+            if (info === undefined || ast.childs[2].out === undefined
+                || !areTypesEqual(info.elementType, ast.childs[2].out)) {
+                return false;
+            }
+            const base = zpPairExprRegistersNeeded(ast.childs[0]);
+            const index = zpExprRegistersNeeded(ast.childs[1]);
+            const value = zpIsPairType(info.elementType)
+                ? zpPairExprRegistersNeeded(ast.childs[2])
+                : zpIsStructType(info.elementType)
+                    ? zpStructExprRegistersNeeded(ast.childs[2])
+                    : zpExprRegistersNeeded(ast.childs[2]);
+            return base !== undefined && index !== undefined
+                && value !== undefined
+                && Math.max(base, index, value) <= ZP_REGISTER_COUNT;
+        }
         const value = zpExprRegistersNeeded(ast.childs[2]);
         const index = zpExprRegistersNeeded(ast.childs[1]);
         // A Long value occupies R0/R1, so the index evaluates
@@ -5578,10 +5656,12 @@ export function zpPairExprRegistersNeeded(ast: Token): number | undefined {
     }
     if (ast.type === "at" && ast.childs.length === 2) {
         const array = zpPairArrayVariable(ast.childs[0]);
-        if (array === undefined || ast.out === undefined
-            || !areTypesEqual(array.elementType, ast.out)) return undefined;
-        const index = zpExprRegistersNeeded(ast.childs[1]);
-        return index === undefined ? undefined : Math.max(2, index);
+        if (array !== undefined && ast.out !== undefined
+            && areTypesEqual(array.elementType, ast.out)) {
+            const index = zpExprRegistersNeeded(ast.childs[1]);
+            return index === undefined ? undefined : Math.max(2, index);
+        }
+        return zpAtBaseRegistersNeeded(ast);
     }
     if (ast.type === "cast_string" && ast.childs.length === 1) {
         const child = ast.childs[0];
@@ -5683,10 +5763,12 @@ export function zpStructExprRegistersNeeded(ast: Token): number | undefined {
         // Element of an array of structs: the record address
         // stored at base + index * 2.
         const array = zpStructArrayVariable(ast.childs[0]);
-        if (array === undefined
-            || ast.out === undefined || !areTypesEqual(array.elementType, ast.out)) return undefined;
-        const index = zpExprRegistersNeeded(ast.childs[1]);
-        return index === undefined ? undefined : Math.max(1, index);
+        if (array !== undefined && ast.out !== undefined
+            && areTypesEqual(array.elementType, ast.out)) {
+            const index = zpExprRegistersNeeded(ast.childs[1]);
+            return index === undefined ? undefined : Math.max(1, index);
+        }
+        return zpAtBaseRegistersNeeded(ast);
     }
     const record = zpRecordDefinition(ast);
     if (record !== undefined) {
@@ -5754,9 +5836,11 @@ export function zpLongRegistersNeeded(ast: Token): number | undefined {
     }
     if (ast.type === "at" && ast.childs.length === 2) {
         const array = zpArrayVariable(ast.childs[0]);
-        if (array === undefined || array.elementSize !== 4) return undefined;
-        const index = zpExprRegistersNeeded(ast.childs[1]);
-        return index === undefined ? undefined : Math.max(2, index);
+        if (array !== undefined && array.elementSize === 4) {
+            const index = zpExprRegistersNeeded(ast.childs[1]);
+            return index === undefined ? undefined : Math.max(2, index);
+        }
+        return zpAtBaseRegistersNeeded(ast);
     }
     if ((ast.type === "cast_long" || ast.type === "cast_slong") && ast.childs.length === 1) {
         const child = zpLongOperandNeeded(ast.childs[0]);
@@ -5965,10 +6049,12 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
         return 1;
     }
     if (ast.type === "at" && ast.childs.length === 2
-        && (ast.out === "number" || ast.out === "byte" || ast.out === "sbyte" || ast.out === "snumber")
-        && zpArrayVariable(ast.childs[0]) !== undefined) {
-        // Index evaluated into the result register itself.
-        return zpExprRegistersNeeded(ast.childs[1]);
+        && (ast.out === "number" || ast.out === "byte" || ast.out === "sbyte" || ast.out === "snumber" || ast.out === "bool")) {
+        if (zpArrayVariable(ast.childs[0]) !== undefined) {
+            // Index evaluated into the result register itself.
+            return zpExprRegistersNeeded(ast.childs[1]);
+        }
+        return zpAtBaseRegistersNeeded(ast);
     }
     if (ast.type === "peek" && ast.childs.length === 1 && ast.out === "byte") {
         return zpExprRegistersNeeded(ast.childs[0]);
@@ -7116,6 +7202,10 @@ export function compileStructExprToZpRegister(ast: Token, reg: number): Assembly
             `STA R${reg}+1`,
         ];
     }
+    if (ast.type === "at" && ast.childs.length === 2
+        && zpStructArrayVariable(ast.childs[0]) === undefined) {
+        return compileAtBaseExpr(ast, reg, [`R${reg}`, `R${reg}+1`]);
+    }
     if (ast.type === "at" && ast.childs.length === 2) {
         const array = zpStructArrayVariable(ast.childs[0])!;
         return [
@@ -7371,6 +7461,11 @@ export function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly 
             `LDA R${reg}`, "ADC TOS", "STA HEAPTOP",
             `LDA R${reg}+1`, "ADC TOS+1", "STA HEAPTOP+1",
         ];
+    }
+    if (ast.type === "at" && ast.childs.length === 2
+        && zpPairArrayVariable(ast.childs[0]) === undefined) {
+        return compileAtBaseExpr(ast, reg,
+            [`R${reg}`, `R${reg}+1`, `R${reg + 1}`, `R${reg + 1}+1`]);
     }
     if (ast.type === "at" && ast.childs.length === 2) {
         const array = zpPairArrayVariable(ast.childs[0])!;
@@ -8181,7 +8276,9 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
         ];
     }
     if (ast.type === "at" && ast.childs.length === 2) {
-        return compileAtZpLong(ast, reg, bytes);
+        return zpArrayVariable(ast.childs[0]) !== undefined
+            ? compileAtZpLong(ast, reg, bytes)
+            : compileAtBaseExpr(ast, reg, bytes);
     }
     if (ast.type === "word") {
         const call = zpFunctionCall(ast);
@@ -9303,6 +9400,17 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         }
         asm.push(...zpShiftLeftAsm(reg, plan.finalShift));
         return asm;
+    }
+    if (ast.type === "at" && zpArrayVariable(ast.childs[0]) === undefined) {
+        const size = ast.out === "number" || ast.out === "snumber" ? 2 : 1;
+        return [
+            ...compileAtBaseExpr(ast, reg,
+                size === 2 ? [`R${reg}`, `R${reg}+1`] : [`R${reg}`]),
+            ...(needHigh && size === 1 && ast.out !== "sbyte"
+                ? ["LDA #0", `STA R${reg}+1`] : []),
+            ...(needHigh && ast.out === "sbyte"
+                ? [`LDA R${reg}`, "ASL", "LDA #0", "SBC #0", "EOR #$FF", `STA R${reg}+1`] : []),
+        ];
     }
     if (ast.type === "at") {
         return [
@@ -13240,7 +13348,66 @@ export function compileChangeZpRegister(ast: Token): Assembly | undefined {
         ];
     }
     const array = zpArrayVariable(ast.childs[0]);
-    if (array === undefined) return undefined;
+    if (array === undefined) {
+        // change on a pair-expression base (struct field,
+        // call result, either) or a bool/pair-element array
+        // variable: classic array/index/value order, base
+        // address and index saved on the hardware stack
+        // while the value evaluates into R0/R1, element
+        // pointer through TOS, store truncating/zero-
+        // extending exactly as the variable forms.
+        const info = zpAtElementInfo(ast.childs[0]);
+        if (info === undefined || ast.childs[2].out === undefined
+            || !areTypesEqual(info.elementType, ast.childs[2].out)) {
+            return undefined;
+        }
+        const baseNeeded = zpPairExprRegistersNeeded(ast.childs[0]);
+        const indexNeeded = zpExprRegistersNeeded(ast.childs[1]);
+        const valueNeeded = zpIsPairType(info.elementType)
+            ? zpPairExprRegistersNeeded(ast.childs[2])
+            : zpIsStructType(info.elementType)
+                ? zpStructExprRegistersNeeded(ast.childs[2])
+                : zpExprRegistersNeeded(ast.childs[2]);
+        if (baseNeeded === undefined || indexNeeded === undefined
+            || valueNeeded === undefined
+            || Math.max(baseNeeded, indexNeeded, valueNeeded)
+                > ZP_REGISTER_COUNT) return undefined;
+        const valueAsm = zpIsPairType(info.elementType)
+            ? compilePairExprToZpRegisters(ast.childs[2], 0)
+            : zpIsStructType(info.elementType)
+                ? compileStructExprToZpRegister(ast.childs[2], 0)
+                : zpIsWide32Type(info.elementType)
+                    ? compileLongOperand(ast.childs[2], 0)
+                    : compileExprToZpRegister(ast.childs[2], 0,
+                        info.elementSize === 2);
+        const valueBytes = info.elementSize === 1 ? ["R0"]
+            : info.elementSize === 2 ? ["R0", "R0+1"]
+            : ["R0", "R0+1", "R1", "R1+1"];
+        const store: Assembly = ["LDY #0"];
+        valueBytes.forEach((byte, k) => {
+            if (k > 0) store.push("INY");
+            store.push(`LDA ${byte}`, "STA (TOS),Y");
+        });
+        return [
+            `; zp-registers: change element of pair-expression base, no 16-bit stack`,
+            ...compilePairExprToZpRegisters(ast.childs[0], 0),
+            "LDA R0", "PHA",
+            "LDA R0+1", "PHA",
+            ...compileExprToZpRegister(ast.childs[1], 0),
+            "LDA R0", "PHA",
+            "LDA R0+1", "PHA",
+            ...valueAsm,
+            "PLA", "STA R2+1",
+            "PLA", "STA R2",
+            ...zpScaleIndexAsm(2, info.elementSize),
+            "PLA", "STA TOS+1",
+            "PLA", "STA TOS",
+            "CLC",
+            "LDA TOS", "ADC R2", "STA TOS",
+            "LDA TOS+1", "ADC R2+1", "STA TOS+1",
+            ...store,
+        ];
+    }
     const valueNeeded = zpExprRegistersNeeded(ast.childs[2]);
     const indexNeeded = zpExprRegistersNeeded(ast.childs[1]);
     if (valueNeeded === undefined || indexNeeded === undefined) return undefined;
