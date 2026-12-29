@@ -5,12 +5,14 @@ include "lib/c64-lores.cazz"
  1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<
  1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<
  1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<]
-'score 0 'lives 3 'left 50 'pad 34
+'score 0 'lives 3 'left 50 'pad 34 'snd0 0 'snd1 0
 'bx 0 !sn 'by 0 !sn 'vx 0 !sn 'vy 0 !sn 'state 0
 'key-a :[poke 0xdc00 0xfd !< [[peek 0xdc01] band 4] = 0]
 'key-d :[poke 0xdc00 0xfb !< [[peek 0xdc01] band 4] = 0]
 'digit :['col Number 'd Number
   poke [1024 + col] [48 + d] !< poke [55296 + col] 1 !<]
+'beep :['voice Byte 'freq Number 'wave Byte
+  sid-tone voice freq wave either voice = 0 !< [snd0: 4] [snd1: 4]]
 'hud :[digit 0 [score / 100] % 10 digit 1 [score / 10] % 10
   digit 2 score % 10 digit 38 lives]
 'erase :['x Number 'y Number 'w Number 'h Number
@@ -28,35 +30,37 @@ include "lib/c64-lores.cazz"
   draw-bricks hud fill-rect pad 46 12 2]
 'play :[setup
   while state = 0 [wait-frame
-    erase pad 46 12 2
+    if snd0 > 0 [snd0: snd0 - 1 if snd0 = 0 [sid-off 0 !<]]
+    if snd1 > 0 [snd1: snd1 - 1 if snd1 = 0 [sid-off 1 !<]]
+    'oldpad pad
     if key-a and pad > 0 [pad: pad - 1]
     if key-d and pad < 68 [pad: pad + 1]
-    color-box WHITE BLACK pad 46 12 2 fill-rect pad 46 12 2
-    'ox [bx / 16] !n 'oy [by / 16] !n unplot ox oy
+    if [pad = oldpad] ! [
+      either pad < oldpad [erase [oldpad + 11] 46 1 2] [erase oldpad 46 1 2]
+      color-box WHITE BLACK pad 46 12 2 fill-rect pad 46 12 2]
+    'ox [[bx + 8] / 16] !n 'oy [[by + 8] / 16] !n
     bx: bx + vx by: by + vy
-    if bx < 0 !sn [bx: 0 !sn vx: 0 !sn - vx sid-tone 0 6000 SID_PULSE]
-    if bx > 1264 !sn [bx: 1264 !sn vx: 0 !sn - vx sid-tone 0 6000 SID_PULSE]
-    if by < 32 !sn [by: 32 !sn vy: 0 !sn - vy sid-tone 0 6000 SID_PULSE]
-    'x [bx / 16] !n 'y [by / 16] !n
-    if y >= 45 and vy > 0 !sn and x >= pad and x < [pad + 12] [
-      by: 720 !sn vy: -8 !sn vx: [[x - pad - 6] * 2] !sn
-      if vx = 0 !sn [vx: 3 !sn] sid-tone 0 9000 SID_PULSE]
-    if y >= 6 and y < 21 [
+    if bx < 0 !sn [bx: 0 !sn vx: 0 !sn - vx beep 0 6000 SID_PULSE]
+    if bx > 1264 !sn [bx: 1264 !sn vx: 0 !sn - vx beep 0 6000 SID_PULSE]
+    if by < 32 !sn [by: 32 !sn vy: 0 !sn - vy beep 0 6000 SID_PULSE]
+    'x [[bx + 8] / 16] !n 'y [[by + 8] / 16] !n
+    if y = 45 and oy < 45 and vy > 0 !sn and x >= pad and x < [pad + 12] [
+      by: 712 !sn vy: -8 !sn 'off x - pad
+      either off < 2 [vx: -8 !sn] [either off < 4 [vx: -6 !sn] [
+        either off < 6 [vx: -3 !sn] [either off < 8 [vx: 3 !sn] [
+          either off < 10 [vx: 6 !sn] [vx: 8 !sn]]]]]
+      beep 0 9000 SID_PULSE]
+    if y >= 6 and y < 21 and [x % 8] < 7 and [[y - 6] % 3] < 2 [
       'r [y - 6] / 3 'c x / 8 'idx r * 10 + c
       if [bricks at idx] = 1 !< [
         change bricks idx 0 !< left: left - 1 score: score + 10
         erase [c * 8] [6 + r * 3] 7 2
         either oy < [6 + r * 3] or oy > [7 + r * 3] [
-          vy: 0 !sn - vy
-          vx: vx + [[x - [c * 8] - 3] * 2] !sn] [
-          vx: 0 !sn - vx vy: vy + [[y - [6 + r * 3]] * 2 - 1] !sn]
-        if vx > 12 !sn [vx: 12 !sn] if vx < -12 !sn [vx: -12 !sn]
-        if vx = 0 !sn [vx: 3 !sn]
-        if vy > 12 !sn [vy: 12 !sn] if vy < -12 !sn [vy: -12 !sn]
-        if vy = 0 !sn [vy: -6 !sn] hud
-        sid-tone 1 12000 SID_TRIANGLE
+          vy: 0 !sn - vy] [vx: 0 !sn - vx]
+        hud beep 1 12000 SID_TRIANGLE
         if left = 0 [state: 1]]]
     if y >= 49 [state: 2]
+    if [x = ox] ! or [y = oy] ! [unplot ox oy]
     color-box YELLOW BLACK x y 1 1 plot x y]
   sid-off 0 !< sid-off 1 !<]
 sid-volume 12 !<
