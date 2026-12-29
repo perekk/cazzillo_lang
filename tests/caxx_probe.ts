@@ -146,6 +146,24 @@ const caseC = parseCase(`include "probe-lib.cazz"
 check("case C repeats B (hit)", caseC.ok && caseC.outcome === "hit",
     `${caseC.error} outcome=${caseC.outcome}`);
 
+// The same declaration after a block statement, which
+// does not cut the grouping segment: recognised in
+// statement position, and still nothing leaks into
+// the next case over the same snapshot.
+const caseA2 = parseCase(`include "probe-lib.cazz"
+[ 'helper 2 'seen with-helper '[helper] ]
+'Mio [Byte Number]
+'show :['n Mio n]
+'result show 5
+`);
+check("case A2 union after block parses", caseA2.ok,
+    `${caseA2.error} outcome=${caseA2.outcome}`);
+const caseBUnion2 = parseCase(`include "probe-lib.cazz"
+'show :['n Mio n]
+`);
+check("case B has no union from A2", !caseBUnion2.ok,
+    "Mio unexpectedly resolved");
+
 // Invalidation: the library source changes under the
 // same include path.
 const changedLib = LIB.replace("'base 10", "'base 11");

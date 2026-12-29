@@ -5,8 +5,10 @@
 // textual clones. Two signatures that can match the same
 // call collide and are refused at definition time
 // (Perekk, 2026-12-29: no most-specific-wins), diagnostics
-// name the signature as written, and the first-style
-// refusal and the lowercase union-name warning survive.
+// name the signature as written, the first-style
+// refusal and the lowercase union-name warning survive,
+// and a declaration is recognised in statement position
+// whatever shape the previous statement had.
 //
 // Run: deno run --allow-all tests/union_signatures_probe.ts
 
@@ -127,6 +129,71 @@ check("first-style refusal survives",
         `'first :['l Lista l at 0]`,
     ].join("\n")).map(m => m.includes("depends on the concrete member")),
     [true]);
+
+// A declaration after a bare value statement: a block
+// statement does not cut the grouping segment the way a
+// definition or a void call does, so the declaration
+// sat mid-segment and grouped as a value assignment of
+// the type block (Byte unhandled) -- the caxx_probe
+// case A failure. Statement position is nothing owed
+// and no parameter slot open, whatever shape the
+// previous statement had.
+check("declaration after a block statement",
+    errors([
+        `[ 'helper 2 ]`,
+        `'Mio [Byte Number]`,
+        `'show :['n Mio n]`,
+        `'w show 5`,
+    ].join("\n")),
+    []);
+check("declaration after a block in a body",
+    errors([
+        `'f :[ [ 'helper 2 ] 'Mio [Byte Number]`,
+        `      'g :['n Mio n] g 5 ]`,
+        `'w f`,
+    ].join("\n")),
+    []);
+// The bare value before the declaration keeps its own
+// diagnostic: the declaration leaves no code, it does
+// not absorb the value before it.
+check("bare value before declaration still errors",
+    errors([
+        `5`,
+        `'Mio [Byte Number]`,
+        `'show :['n Mio n]`,
+    ].join("\n")).map(m => m.includes("'5' should not return unhandled")),
+    [true]);
+// At the end of a body the declaration is transparent:
+// the value before it is the return value.
+check("declaration after the return value",
+    errors([
+        `'f :[ 5 'Mio [Byte Number] ]`,
+        `'w f`,
+    ].join("\n")),
+    []);
+// An inline union parameter is a parameter, in second
+// position too, and its name does not become a union.
+check("inline union parameter in second position",
+    errors([
+        `'pen :['a Number 'c [Byte Number] a + c]`,
+        `'w pen 1 5`,
+    ].join("\n")),
+    []);
+check("parameter name is not a union",
+    errors([
+        `'pen :['c [Byte Number] c]`,
+        `'show :['n c n]`,
+    ].join("\n")).map(m => m.includes("unknown word 'c'")),
+    [true]);
+// Inside an array literal the same two tokens are
+// elements, not a declaration: no registration, and
+// the element sequence keeps its own error.
+check("array elements are not a declaration",
+    errors([
+        `'a array [ 'uno 'Mio [Byte Number] ]`,
+        `'show :['n Mio n]`,
+    ].join("\n")).length > 0,
+    true);
 
 // Lowercase union names warn, as before.
 check("lowercase union name warns",

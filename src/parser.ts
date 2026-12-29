@@ -6690,7 +6690,7 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean, bind
         S.syntaxCaptureDepth++;
         try {
             groupByExpectedArityOutZero(block.childs, vocabulary, sequence, true,
-                !single);
+                !single, true);
         } finally {
             S.syntaxCaptureDepth--;
             S.deferMacroExpansion--;
@@ -10335,7 +10335,7 @@ function multiPostfixClaimsAcrossCut(
     return false;
 }
 
-function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean, syntaxElements = false) {
+function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean, syntaxElements = false, elementSequence = false) {
     let childLeft = 0;
     let lastPointer = 0;
     let startingNewSequence = true;
@@ -10662,7 +10662,24 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         // both tokens from the sequence. Statement
         // position only, so a parameter or a value
         // assignment is never read as a declaration.
-        if (token.type === "lit_word" && j === lastPointer
+        // Statement position is not just the start of the
+        // uncut segment: segmentation is lazy, so a bare
+        // value statement (a block, a literal, a word)
+        // does not cut the segment the way a definition
+        // or a void call does, and a declaration after it
+        // sat mid-segment and grouped as a value
+        // assignment of the type block (Byte unhandled).
+        // Nothing owed and no parameter slot open is the
+        // position a definition could start in, whatever
+        // shape the previous statement had. Element
+        // sequences (Syntax captures, array literals) are
+        // not statement sequences: there the same two
+        // tokens are grammar elements, and only the
+        // segment-start form registers, as before.
+        if (token.type === "lit_word"
+            && (j === lastPointer
+                || (!syntaxElements && !elementSequence
+                    && childLeft <= 0 && slots.length === 0))
             && sequence[j + 1]?.type === "block"
             && registerUnionDeclaration(token, sequence[j + 1], vocabulary)) {
             sequence.splice(j, 2);
@@ -11125,7 +11142,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 try {
                     groupByExpectedArityOutZero(token.childs, vocabulary,
                         definitions.concat(currentDefinitions), doTypeCheck,
-                        !token.syntaxSingle);
+                        !token.syntaxSingle, true);
                 } finally {
                     S.deferMacroExpansion--;
                     S.syntaxCaptureDepth--;
@@ -11164,7 +11181,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
         }
         if (token.type === "array_block" && !token.preGrouped) {
             const childs = token.childs;
-            groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+            groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck, false, true);
             typeCheckArrayBlock(token);
         }
         if (token.type === "either") out = (childLeft > 0 ? 1 : 0);
