@@ -3,7 +3,7 @@
 // type before tokenizing, and the clones inserted their
 // own lines into the row count, so every diagnostic
 // below a union definition pointed rows too low (+6 in
-// lib/c64-graphics.cazz below pen/paper/border, +315 in
+// lib/c64-graphics.cazz below the colour words, +315 in
 // lib/core.cazz below the Integer comparisons). A union
 // is a signature now -- one definition, parameter type
 // sets -- so rows and columns are the written ones by
@@ -140,20 +140,20 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
         rowsOf(tokens, "after"), [4]);
 }
 
-// The real libraries. Graphics: pen/paper/border used
-// to shift everything below by +6, cell-color by +12
-// more, so plot (written 1006) reported 1040. Core:
+// The real libraries. Graphics: the colour words used
+// to shift everything below them, so plot reported rows
+// too low. Core:
 // the Integer comparisons shifted 'and (written 99) to
 // 414. A union-free library is untouched either way.
 {
     const tokens = tokenize(`include "lib/c64-graphics.cazz"\n'x 1`);
-    check("graphics: border definition on written row 195",
-        rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [195]);
-    check("graphics: cell-color definitions on written rows",
-        rowsOf(tokens, "cell-color", "lib/c64-graphics.cazz"),
-        [1002, 1004]);
-    check("graphics: plot on written rows 1006/1007",
-        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [1006, 1007]);
+    check("graphics: border definition on written row 230",
+        rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [230]);
+    check("graphics: color-box definitions on written rows",
+        rowsOf(tokens, "color-box", "lib/c64-graphics.cazz"),
+        [1652, 1654]);
+    check("graphics: plot on written rows 1656/1663",
+        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [1656, 1663]);
 }
 {
     const tokens = tokenize(`include "lib/core.cazz"\n'x 1`);
