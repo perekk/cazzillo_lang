@@ -386,7 +386,7 @@ await equivalence("vcs pong",
             && caxxStats.fileBuilds === buildsAfterProg1,
         `builds delta=${caxxStats.fileBuilds - buildsAfterProg1}`);
 
-    // Edit the middle link: std and c64 rebuild, the
+    // Edit the middle link: std, memset and c64 rebuild, the
     // runtime+core cumulative link hits.
     const edited = {
         ...chainFiles,
@@ -400,9 +400,9 @@ await equivalence("vcs pong",
     const prog3 = await compileChain(edited, "programma3.cazz");
     const prog3NoCache = await compileChain(
         edited, "programma3.cazz", { caxx: false });
-    check("chain middle edit rebuilds std+c64 from core hit",
+    check("chain middle edit rebuilds std+memset+c64 from core hit",
         prog3.asm === prog3NoCache.asm
-            && caxxStats.fileBuilds - builds1 === 2
+            && caxxStats.fileBuilds - builds1 === 3
             && caxxStats.fileHits - hits1 === 1,
         `builds delta=${caxxStats.fileBuilds - builds1} `
         + `hits delta=${caxxStats.fileHits - hits1}`);
