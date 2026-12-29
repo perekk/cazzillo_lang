@@ -19963,12 +19963,14 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
     // index binder (factor one, address recomputed per
     // element) and the single-cursor scan below.
     const dualPlan = iterableSlot === undefined || bodyClobbers
+        || info.iterableType === "string"
         || zpIsStructType(info.elementType)
         ? undefined : zpForeachDualPlan(ast, knownLength);
     if (dualPlan !== undefined) {
         return compileForeachDualZp(vocabulary, ast, target, slot, dualPlan);
     }
     if (iterableSlot !== undefined && !bodyClobbers
+        && info.iterableType !== "string"
         && knownLength !== undefined && knownLength <= 255 && S.zpXIndex === undefined) {
         const indexDef0 = foreachBinderDef(ast, info.indexName);
         const valueDef0 = foreachBinderDef(ast, info.valueName);
