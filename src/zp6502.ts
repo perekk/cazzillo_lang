@@ -2307,7 +2307,9 @@ export function zpStatementZpCompilable(ast: Token): boolean {
     }
     if (ast.type === "__prin" && ast.childs.length === 2) {
         const expr = ast.childs[0];
-        const needed = zpIsPairType(expr.out)
+        const needed = zpIsWide64Type(expr.out)
+            ? zp64RegistersNeeded(expr)
+            : zpIsPairType(expr.out)
             ? zpPairExprRegistersNeeded(expr)
             : zpIsStructType(expr.out)
                 ? zpStructExprRegistersNeeded(expr)
@@ -4239,9 +4241,11 @@ export function prepareZpFunctionCalls(ast: Token): void {
     // save live own slots on hardware stack after arguments are
     // staged, tail self-calls jump to ZPCALL. Other unsafe causes
     // (asm/address-taken), nested definitions, foreach and wide
-    // pair/struct/2Long signatures stay classic in this phase.
+    // pair/struct signatures stay classic in this phase; a
+    // 2Long parameter/result/local rides the frame as its
+    // full 8 slot bytes, saved/restored like any scalar.
     {
-        const scalarFrame = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "sbyte" || t === "bool" || t === "long" || t === "slong";
+        const scalarFrame = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "sbyte" || t === "bool" || t === "long" || t === "slong" || zpIsWide64Type(t);
         for (const signature of allSignatures) {
             if (signature.recursive !== true || unsafeBeforeCycle.has(signature)) continue;
             if (!(scalarFrame(signature.out) || signature.out === "void")) continue;
@@ -4280,7 +4284,8 @@ export function prepareZpFunctionCalls(ast: Token): void {
                         if (isDefinitionAlias(context, name)) continue;
                         if (varDef.type !== "value" || varDef.simOnly || varDef.address === -1) continue;
                         if (!readDefs.has(varDef)) continue;
-                        const size = varDef.internalType === "long" || varDef.internalType === "slong" ? 4
+                        const size = zpIsWide64Type(varDef.internalType) ? 8
+                            : varDef.internalType === "long" || varDef.internalType === "slong" ? 4
                             : varDef.internalType === "number" || varDef.internalType === "snumber" ? 2 : 1;
                         if (!scalarFrame(varDef.internalType)) { bad = true; continue; }
                         slots.set(varDef.address, Math.max(slots.get(varDef.address) ?? 0, size));
@@ -4314,8 +4319,9 @@ export function prepareZpFunctionCalls(ast: Token): void {
     const scalar = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "sbyte" || t === "bool"
         || t === "long" || t === "slong";
     const eligible = (t: ValueType, context: Context | undefined) =>
-        (scalar(t) || zpIsPairType(t) || zpIsStructType(t))
-        && !zpTypeContainsUnsupportedNewInteger(context, t);
+        zpIsWide64Type(t)
+        || ((scalar(t) || zpIsPairType(t) || zpIsStructType(t))
+            && !zpTypeContainsUnsupportedNewInteger(context, t));
     for (const signature of allSignatures) {
         if (S.zpUnsafeSignatures.has(signature)
             && !S.zpRecursiveFrameSignatures.has(signature)) continue;
@@ -4329,7 +4335,9 @@ export function prepareZpFunctionCalls(ast: Token): void {
         const last = nonParams[nonParams.length - 1];
         let finalExpr: Token | undefined;
         const neededFor = (expr: Token): number | undefined =>
-            zpIsPairType(signature.out)
+            zpIsWide64Type(signature.out)
+                ? zp64RegistersNeeded(expr)
+                : zpIsPairType(signature.out)
                 ? zpPairExprRegistersNeeded(expr)
                 : zpIsStructType(signature.out)
                     ? zpStructExprRegistersNeeded(expr)
@@ -4425,7 +4433,8 @@ export function prepareZpFunctionCalls(ast: Token): void {
             (sum, child) => sum + estimateBodyBytes(child), 0);
     };
     const exprNeededFor = (out: ValueType, expr: Token): number | undefined =>
-        zpIsPairType(out) ? zpPairExprRegistersNeeded(expr)
+        zpIsWide64Type(out) ? zp64RegistersNeeded(expr)
+        : zpIsPairType(out) ? zpPairExprRegistersNeeded(expr)
         : zpIsStructType(out) ? zpStructExprRegistersNeeded(expr)
         : zpExprRegistersNeeded(expr);
     for (const signature of allSignatures) {
@@ -4641,6 +4650,9 @@ export function prepareZpFunctionCalls(ast: Token): void {
             return overlap;
         };
         return signature.ins.map((paramType, i) => {
+            // No quad redirect: compile64Expr reads the
+            // parameter slot, so the slot write must happen.
+            if (zpIsWide64Type(paramType)) return undefined;
             if (paramAssigned.has(paramDefs[i])) return undefined;
             let arg = site.token.childs[i];
             while ((arg.type === "block" || arg.type === "group") && arg.childs.length === 1) {
@@ -4766,7 +4778,9 @@ export function prepareZpFunctionCalls(ast: Token): void {
         }
         const exprFits = (expr: Token | undefined): boolean => {
             if (expr === undefined) return false;
-            const needed = zpIsPairType(expr.out)
+            const needed = zpIsWide64Type(expr.out)
+                ? zp64RegistersNeeded(expr)
+                : zpIsPairType(expr.out)
                 ? zpPairExprRegistersNeeded(expr)
                 : zpIsStructType(expr.out)
                     ? zpStructExprRegistersNeeded(expr)
@@ -5087,7 +5101,7 @@ export type ZpFunctionCall = {
     // or Long (little-endian). kind says how the argument
     // expression is evaluated: a pair and a Long take two
     // registers, scalar and struct one each.
-    params: Array<{ name: string, address: number, size: number, kind: "scalar" | "pair" | "struct" | "long" }>,
+    params: Array<{ name: string, address: number, size: number, kind: "scalar" | "pair" | "struct" | "long" | "quad" }>,
     // True when the callee body leaves its result in registers
     // (R0, plus R1 for a pair) instead of on the data stack
     // (see zpRegisterResultBodies). Always false for void, where
@@ -5096,6 +5110,7 @@ export type ZpFunctionCall = {
     resultIsPair: boolean,
     resultIsStruct: boolean,
     resultIsLong: boolean,
+    resultIsQuad: boolean,
     resultIsVoid: boolean,
 };
 
@@ -5116,9 +5131,10 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         || (S.zpUnsafeSignatures.has(signature)
             && !S.zpRecursiveFrameSignatures.has(signature))) return undefined;
     const scalar = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "sbyte" || t === "bool";
-    const eligible = (t: ValueType) => (scalar(t) || zpIsWide32Type(t)
-        || zpIsPairType(t) || zpIsStructType(t))
-        && !zpTypeContainsUnsupportedNewInteger(ast.context, t);
+    const eligible = (t: ValueType) => zpIsWide64Type(t)
+        || ((scalar(t) || zpIsWide32Type(t)
+            || zpIsPairType(t) || zpIsStructType(t))
+            && !zpTypeContainsUnsupportedNewInteger(ast.context, t));
     if (!(eligible(signature.out) || signature.out === "void")) return undefined;
     if (!signature.ins.every(eligible)) return undefined;
     if (ast.childs.length !== signature.ins.length) return undefined;
@@ -5139,6 +5155,8 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
             params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 4, kind: "pair" });
         } else if (zpIsStructType(paramDef.internalType)) {
             params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 2, kind: "struct" });
+        } else if (zpIsWide64Type(paramDef.internalType)) {
+            params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 8, kind: "quad" });
         } else if (zpIsWide32Type(paramDef.internalType)) {
             params.push({ name: paramTokens[i].txt, address: paramDef.address, size: 4, kind: "long" });
         } else if (scalar(paramDef.internalType)) {
@@ -5157,6 +5175,7 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         resultIsPair: zpIsPairType(signature.out),
         resultIsStruct: zpIsStructType(signature.out),
         resultIsLong: zpIsWide32Type(signature.out),
+        resultIsQuad: zpIsWide64Type(signature.out),
         resultIsVoid: signature.out === "void",
     };
 }
@@ -5170,13 +5189,15 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
 // Live caller temporaries below the destination are spilled
 // around the call itself, not counted here.
 export function zpCallRegistersNeeded(ast: Token, call: ZpFunctionCall): number | undefined {
-    const widths = call.params.map(p => p.size === 4 ? 2 : 1);
+    const widths = call.params.map(p => p.size === 8 ? 4 : p.size === 4 ? 2 : 1);
     const totalWidth = widths.reduce((a, b) => a + b, 0);
     let offset = 0;
-    let stagedNeeded = call.resultIsPair || call.resultIsLong ? 2 : 1;
-    let staticNeeded = call.resultIsPair || call.resultIsLong ? 2 : 1;
+    let stagedNeeded = call.resultIsQuad ? 4 : call.resultIsPair || call.resultIsLong ? 2 : 1;
+    let staticNeeded = call.resultIsQuad ? 4 : call.resultIsPair || call.resultIsLong ? 2 : 1;
     for (let i = 0; i < ast.childs.length; i++) {
-        const childNeeded = call.params[i].kind === "pair"
+        const childNeeded = call.params[i].kind === "quad"
+            ? zp64RegistersNeeded(ast.childs[i])
+            : call.params[i].kind === "pair"
             ? zpPairExprRegistersNeeded(ast.childs[i])
             : call.params[i].kind === "struct"
                 ? zpStructExprRegistersNeeded(ast.childs[i])
@@ -5866,7 +5887,9 @@ export function compileZpInlineBody(ast: Token, plan: ZpInlinePlan, needHigh = t
                 S.zpSingleUseSubstitutions.set(substitution.read, substitution.expr);
             }
             try {
-                if (zpIsPairType(plan.signature.out)) {
+                if (zpIsWide64Type(plan.signature.out)) {
+                    asm.push(...compile64Expr(plan.finalExpr, 0));
+                } else if (zpIsPairType(plan.signature.out)) {
                     asm.push(...compilePairExprToZpRegisters(plan.finalExpr, 0));
                 } else if (zpIsStructType(plan.signature.out)) {
                     asm.push(...compileStructExprToZpRegister(plan.finalExpr, 0));
@@ -5895,7 +5918,7 @@ export function compileZpInlineBody(ast: Token, plan: ZpInlinePlan, needHigh = t
 }
 
 export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, needHigh = true): Assembly {
-    const widths = call.params.map(p => p.size === 4 ? 2 : 1);
+    const widths = call.params.map(p => p.size === 8 ? 4 : p.size === 4 ? 2 : 1);
     const offsets: number[] = [];
     let totalWidth = 0;
     for (const w of widths) { offsets.push(totalWidth); totalWidth += w; }
@@ -6005,6 +6028,27 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
             }
             return out;
         };
+        if (param.kind === "quad") {
+            const constant = zp64Constant(ast.childs[i]);
+            if (constant !== undefined) {
+                const asm: Assembly = [
+                    `; zp: argument ${i} 2Long literal directly into parameter ${param.name} at ${param.address}`,
+                ];
+                let loaded: number | undefined;
+                for (let k = 0; k < 8; k++) {
+                    const byte = Number((constant >> BigInt(8 * k)) & 255n);
+                    if (byte !== loaded) { asm.push(`LDA #${byte}`); loaded = byte; }
+                    asm.push(`STA ${param.address + k}`);
+                }
+                return asm;
+            }
+            const variable = zp64Variable(token);
+            if (variable !== undefined) {
+                return sourceDisjoint(variable.address, 8)
+                    ? copyBytes(variable.address, 8) : undefined;
+            }
+            return undefined;
+        }
         if (param.kind === "long") {
             const constant = zpLongConstant(ast.childs[i]);
             if (constant !== undefined) {
@@ -6356,7 +6400,9 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
             }
             const param = call.params[i];
             const stageReg = stageInRegisters ? reg + offsets[i] : reg;
-            asm.push(...(param.kind === "pair"
+            asm.push(...(param.kind === "quad"
+                ? compile64Expr(ast.childs[i], stageReg)
+                : param.kind === "pair"
                 ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
                 : param.kind === "struct"
                     ? compileStructExprToZpRegister(ast.childs[i], stageReg)
@@ -6366,7 +6412,7 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
             asm.push(`; zp: argument ${i} into parameter ${param.name} at ${param.address}`);
             for (let k = 0; k < widths[i]; k++) {
                 asm.push(`LDA R${stageReg + k}`, `STA ${param.address + 2 * k}`);
-                if (param.size === 2 || param.size === 4) {
+                if (param.size >= 2) {
                     asm.push(`LDA R${stageReg + k}+1`, `STA ${param.address + 2 * k + 1}`);
                 }
             }
@@ -6376,7 +6422,9 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
         for (let i = 0; i < ast.childs.length; i++) {
             if (inlinePlan?.redirects[i] !== undefined) continue;
             const stageReg = stageInRegisters ? reg + offsets[i] : reg;
-            asm.push(...(call.params[i].kind === "pair"
+            asm.push(...(call.params[i].kind === "quad"
+                ? compile64Expr(ast.childs[i], stageReg)
+                : call.params[i].kind === "pair"
                 ? compilePairExprToZpRegisters(ast.childs[i], stageReg)
                 : call.params[i].kind === "struct"
                     ? compileStructExprToZpRegister(ast.childs[i], stageReg)
@@ -6408,9 +6456,14 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
             for (let i = ast.childs.length - 1; i >= 0; i--) {
                 const param = call.params[i];
                 asm.push(`; zp: recursive argument ${i} from hardware stack into parameter ${param.name}`);
-                for (let k = 0; k < widths[i]; k++) {
+                // Staging pushed registers ascending (high
+                // byte then low), so the stack top is the
+                // last register's low byte: pop descending.
+                // Ascending pop reversed a Long/2Long
+                // argument's registers.
+                for (let k = widths[i] - 1; k >= 0; k--) {
                     asm.push("PLA", `STA ${param.address + 2 * k}`);
-                    if (param.size === 2 || param.size === 4)
+                    if (param.size >= 2)
                         asm.push("PLA", `STA ${param.address + 2 * k + 1}`);
                     else asm.push("PLA");
                 }
@@ -6428,7 +6481,7 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
                     load[0],
                     `STA ${param.address + 2 * k}`,
                 );
-                if (param.size === 2 || param.size === 4) {
+                if (param.size >= 2) {
                     asm.push(load[1], `STA ${param.address + 2 * k + 1}`);
                 }
             }
@@ -6463,7 +6516,17 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
         // Nothing to collect: the callee left no result on the
         // data stack and none in registers.
     } else if (resultInRegister) {
-        if (call.resultIsPair || call.resultIsLong) {
+        if (call.resultIsQuad) {
+            if (reg !== 0) {
+                // Descending: destination R<reg>..R<reg+3>
+                // overlaps the R0..R3 source when reg <= 3.
+                asm.push("; zp: 2Long result in R0..R3, copy to destination registers");
+                for (let k = 3; k >= 0; k--) {
+                    asm.push(`LDA R${k}`, `STA R${reg + k}`,
+                        `LDA R${k}+1`, `STA R${reg + k}+1`);
+                }
+            }
+        } else if (call.resultIsPair || call.resultIsLong) {
             if (reg !== 0) {
                 // Copy length first when the destination overlaps
                 // R1 (reg === 1), so it is not overwritten by the
@@ -6487,6 +6550,14 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
                 `STA R${reg}`,
                 ...(needHigh ? ["LDA R0+1", `STA R${reg}+1`] : []),
             );
+        }
+    } else if (call.resultIsQuad) {
+        // Shared classic body: four cells, lowest on top
+        // (the order zp64PushAsm/zp64PopAsm use).
+        asm.push("; zp: 2Long result on data stack, pop four cells into R0..R3 offset");
+        for (let k = 0; k < 4; k++) {
+            asm.push("JSR POP16", "LDA TOS", `STA R${reg + k}`,
+                "LDA TOS+1", `STA R${reg + k}+1`);
         }
     } else if (call.resultIsLong) {
         // Classic Long stack convention: low cell on top,
@@ -6542,7 +6613,7 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
         }
     }
     if (!resultInRegister && !call.resultIsPair && !call.resultIsLong
-        && !call.resultIsVoid && needHigh) {
+        && !call.resultIsQuad && !call.resultIsVoid && needHigh) {
         asm.push(
             "LDA TOS",
             `STA R${reg}`,
@@ -6552,7 +6623,7 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
             `STA R${reg}+1`,
         );
     } else if (!resultInRegister && !call.resultIsPair && !call.resultIsLong
-        && !call.resultIsVoid) {
+        && !call.resultIsQuad && !call.resultIsVoid) {
         asm.push("LDA TOS", `STA R${reg}`);
     }
     return asm;
@@ -10380,11 +10451,20 @@ export function zp64RegistersNeeded(ast: Token): number | undefined {
         return needed === undefined ? undefined : Math.max(4, needed);
     }
     if (["plus","minus","mult","div","mod","band","bor","bxor"].includes(token.type) && token.childs.length === 2) {
-        const operand = (child: Token) => zpIsWide64Type(child.out) ? zp64RegistersNeeded(child)
-            : zpIsWide32Type(child.out) ? zpLongRegistersNeeded(child)
+        // A bracketed operand carries out=never; dispatch
+        // on the unwrapped expression's type.
+        const operand = (child: Token) => zpIsWide64Type(zpUnwrapExpr(child).out) ? zp64RegistersNeeded(child)
+            : zpIsWide32Type(zpUnwrapExpr(child).out) ? zpLongRegistersNeeded(child)
             : zpExprRegistersNeeded(child);
         const l = operand(token.childs[0]); const r = operand(token.childs[1]);
         return l === undefined || r === undefined ? undefined : Math.max(4, l, r);
+    }
+    if (token.type === "word") {
+        const call = zpFunctionCall(token);
+        if (call !== undefined && call.resultIsQuad) {
+            return zpCallRegistersNeeded(token, call);
+        }
+        return undefined;
     }
     if (token.type === "either" && token.childs.length === 3) {
         const a = zpEitherBranchParts(token.childs[1]); const b = zpEitherBranchParts(token.childs[2]);
@@ -10439,6 +10519,13 @@ export function compile64Expr(ast: Token, reg: number): Assembly {
             ...(signed ? [`LDA R${reg}+1`, `BMI zp64_neg_${id}`, "LDA #0", `JMP zp64_ext_${id}`, `zp64_neg_${id}:`, "LDA #255", `zp64_ext_${id}:`] : ["LDA #0"]),
             `STA R${reg+1}`, `STA R${reg+1}+1`, `STA R${reg+2}`, `STA R${reg+2}+1`, `STA R${reg+3}`, `STA R${reg+3}+1`];
     }
+    if (token.type === "word") {
+        const call = zpFunctionCall(token);
+        if (call !== undefined && call.resultIsQuad) {
+            return compileZpCall(token, call, reg);
+        }
+        throw new Error(`compile64Expr unsupported call ${token.txt}`);
+    }
     if (token.type === "either" && token.childs.length === 3) {
         const id = S.zpLabelIndex++;
         return [`; zp: 2Long either into R${reg}..R${reg+3}`,
@@ -10447,7 +10534,7 @@ export function compile64Expr(ast: Token, reg: number): Assembly {
             `zp64_else_${id}:`, ...compile64Expr(zpEitherBranchParts(token.childs[2])!.expr, reg), `zp64_done_${id}:`];
     }
     if (["plus","minus","mult","div","mod","band","bor","bxor"].includes(token.type) && token.childs.length === 2) {
-        const operandAsm = (child: Token): Assembly => zpIsWide64Type(child.out)
+        const operandAsm = (child: Token): Assembly => zpIsWide64Type(zpUnwrapExpr(child).out)
             ? compile64Expr(child, reg)
             : compile64Expr({ ...child, type: token.out === "s2long" ? "cast_s2long" : "cast_2long", childs: [child], out: token.out } as Token, reg);
         const helper = token.type === "plus" ? "ADD64" : token.type === "minus" ? "SUB64"
@@ -10487,12 +10574,12 @@ export function compileEmitZpRegister(ast: Token): Assembly | undefined {
 export function compilePrintZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "__prin") return undefined;
     if (ast.childs.length !== 2) return undefined;
-    if (zpIsWide64Type(ast.childs[0].out)) {
+    if (zpIsWide64Type(zpUnwrapExpr(ast.childs[0]).out)) {
         const needed = zp64RegistersNeeded(ast.childs[0]);
         if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
         return [`; zp-registers: ${ast.txt} of a 2Long register expression`,
             ...compile64Expr(ast.childs[0], 0), ...zp64PushAsm(0),
-            ast.childs[0].out === "s2long" ? "JSR PRINT_S2LONG" : "JSR PRINT_2LONG",
+            zpUnwrapExpr(ast.childs[0]).out === "s2long" ? "JSR PRINT_S2LONG" : "JSR PRINT_2LONG",
             ...(printModeOf(ast) >= 2 ? ["LDA #13", "JSR EMIT"] : [])];
     }
     if (zpTokenContainsNewInteger(ast)) return undefined;
@@ -17910,7 +17997,9 @@ export function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, ta
         const zpBody: Assembly = [
             voidBody
                 ? "; zp: entry with parameter slots already written, void result"
-                : ast.parent?.functionSignature?.out === "long"
+                : zpIsWide64Type(ast.parent?.functionSignature?.out)
+                    ? "; zp: entry with parameter slots already written, result in R0..R3"
+                    : ast.parent?.functionSignature?.out === "long"
                     || zpIsPairType(ast.parent?.functionSignature?.out)
                     ? "; zp: entry with parameter slots already written, result in R0/R1"
                     : "; zp: entry with parameter slots already written, result in R0",
@@ -17937,6 +18026,11 @@ export function compileRefBlockZpRegister(vocabulary: Vocabulary, ast: Token, ta
             if (voidBody || finalExpr === undefined) {
                 // Void body, or every path leaves through an
                 // early return: fall through to the end label.
+            } else if (zpIsWide64Type(finalExpr.out)) {
+                zpBody.push(
+                    "; zp: final 2Long expression into R0..R3",
+                    ...compile64Expr(finalExpr, 0),
+                );
             } else if (zpIsPairType(finalExpr.out)) {
                 zpBody.push(
                     "; zp: final pair expression into R0/R1, address then length",

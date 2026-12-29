@@ -1,0 +1,35 @@
+; Quad (2Long/S2Long) call boundary probe: params, return,
+; void/drop, final/early return, nested and recursive (frame
+; + tail) calls. Sim, classic and --zp-registers (VICE) must
+; all print: 7 0 0 0 9 / 42 107 / 700 / Y N / 3 -15 15 15 5050 DONE
+include "lib/c64.cazz"
+'add64 :['a 2Long 'b S2Long a + b]
+'sub64 :['a S2Long 'b S2Long a - b]
+'clamp64 :['v S2Long if v < 0 !s2l [return 0 !s2l] v]
+'show64 :['v S2Long prin v prin " "]
+'mix :['n Number 'v 2Long v + n]
+'mix2 :['v 2Long 'n Number v * n]
+'isbig :['v 2Long v > 10 !2l]
+'cd :['v S2Long if v <= 0 !s2l [return 0 !s2l] [cd v - 1 !s2l] + v]
+'acc :['v S2Long 'a S2Long if v <= 0 !s2l [return a] acc [v - 1 !s2l] [a + v]]
+'x 18446744073709551615 !2l
+'y -5 !s2l
+print add64 10 !2l -3 !s2l
+print add64 x 1 !s2l
+print sub64 y y
+print clamp64 -9 !s2l
+print clamp64 9 !s2l
+show64 add64 40 !2l 2 !s2l
+print mix 7 100 !2l
+print mix2 100 !2l 7
+prin isbig 20 !2l prin " " print isbig 2 !2l
+drop add64 1 !2l 2 !s2l
+drop x
+'z add64 [add64 1 !2l 2 !s2l] !2l [clamp64 -4 !s2l]
+print z
+z: sub64 10 !s2l 25 !s2l
+print z
+print cd 5 !s2l
+print acc 5 !s2l 0 !s2l
+print acc 100 !s2l 0 !s2l
+prin "DONE"

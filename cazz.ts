@@ -40,11 +40,11 @@ import {
     compileBlockZpCmpSwap, compileCallStatementZpRegister, compileChangeZpRegister,
     compileEitherZpRegister, compileExprToZpRegister, compileForeach, compileIfWhileZpRegister,
     compileIncZpRegister, compilePairExprToZpRegisters, compilePokeZpRegister,
-    compileEmitZpRegister, compilePrintZpRegister, compileRefBlockZpRegister, compileSetArrowZpRegister,
+    compile64Expr, compileEmitZpRegister, compilePrintZpRegister, compileRefBlockZpRegister, compileSetArrowZpRegister,
     compileSetWordZpRegister, compileStructExprToZpRegister, configureZpPool, labelNumbering,
     prepareZpFunctionCalls, printAllocReport, recordZpFallback, zpDivModCseAnalyseBlock, zpGenericCseAnalyseBlock, zpGenericCseRegister, zpGenericCseUnregister,
     zpDivModCseRegister, zpDivModCseUnregister, zpFallbackReportText, zpIsPairType,
-    zpIsStructType, zpMultCseAnalyseBlock, zpMultCseRegister, zpMultCseUnregister,
+    zpIsStructType, zpIsWide64Type, zpMultCseAnalyseBlock, zpMultCseRegister, zpMultCseUnregister,
 } from "./src/zp6502.ts";
 import { setCompileNode } from "./src/zp6502.ts";
 import {
@@ -205,7 +205,9 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         const expr = ast.childs[0];
         const ret: Assembly = [`; zp: inline return from inlined body`];
         if (frame.out !== "void" && expr !== undefined) {
-            if (zpIsPairType(frame.out)) {
+            if (zpIsWide64Type(frame.out)) {
+                ret.push(...compile64Expr(expr, 0));
+            } else if (zpIsPairType(frame.out)) {
                 ret.push(...compilePairExprToZpRegisters(expr, 0));
             } else if (zpIsStructType(frame.out)) {
                 ret.push(...compileStructExprToZpRegister(expr, 0));
@@ -229,7 +231,9 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
         const expr = ast.childs[0];
         const ret: Assembly = [`; zp: early return from duplicated zp body`];
         if (frame.out !== "void" && expr !== undefined) {
-            if (zpIsPairType(frame.out)) {
+            if (zpIsWide64Type(frame.out)) {
+                ret.push(...compile64Expr(expr, 0));
+            } else if (zpIsPairType(frame.out)) {
                 ret.push(...compilePairExprToZpRegisters(expr, 0));
             } else if (zpIsStructType(frame.out)) {
                 ret.push(...compileStructExprToZpRegister(expr, 0));
