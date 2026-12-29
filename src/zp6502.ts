@@ -10145,7 +10145,26 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         const byteRangeShift = !byteOut && needHigh
             && literal !== undefined && literal >= 3 && literal < 16
             && zpExprProvablyByteRange(ast.childs[0]);
-        const headNeedHigh = !byteRangeShift && !byteOut && (needHigh
+        // Variable count, only the low byte wanted: a shl
+        // low byte depends on the operand low byte alone,
+        // and a shr of a byte-range operand never pulls
+        // bits down from a high byte, so both shift one
+        // byte in the loop (the mask shapes 255 shr/shl
+        // [x band 7]). A count interval below the width
+        // (band 7 above all) also drops the >= width
+        // guard and the count high-byte test.
+        const countInterval = literal === undefined
+            ? zpIntervalOf(ast.childs[1]) : undefined;
+        const countBounded = countInterval !== undefined
+            && countInterval.lo >= 0 && countInterval.hi < width
+            && !zpIsWide32Type(ast.childs[1].out);
+        const variableByteShift = !byteOut && !needHigh
+            && literal === undefined
+            && (ast.type === "shl"
+                || (ast.out !== "snumber" && ast.out !== "sbyte"
+                    && zpExprProvablyByteRange(ast.childs[0])));
+        const headNeedHigh = !byteRangeShift && !variableByteShift
+            && !byteOut && (needHigh
             || (ast.type === "shr" && (literal === undefined
                 || (literal > 0 && literal < width))));
         const head = compileExprToZpRegister(ast.childs[0], reg, headNeedHigh);
@@ -10216,7 +10235,7 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         const loop = `zp_bit_shift_loop_${id}`;
         const done = `zp_bit_shift_done_${id}`;
         const zero = `zp_bit_shift_zero_${id}`;
-        const oneShift = byteOut
+        const oneShift = byteOut || variableByteShift
             ? [ast.type === "shl" ? `ASL R${reg}` : `LSR R${reg}`]
             : ast.type === "shl"
                 ? [`ASL R${reg}`, `ROL R${reg}+1`]
@@ -10234,7 +10253,8 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             ]
             : direct !== undefined
             ? [
-                ...(direct.size === 2 ? [`LDA ${direct.address + 1}`, `BNE ${zero}`] : []),
+                ...(direct.size === 2 && !countBounded
+                    ? [`LDA ${direct.address + 1}`, `BNE ${zero}`] : []),
                 `LDA ${direct.address}`,
             ]
             : zpIsWide32Type(ast.childs[1].out)
@@ -10247,28 +10267,31 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 `LDA R${reg + 1}`,
             ]
             : [
-                ...compileExprToZpRegister(ast.childs[1], reg + 1, true),
-                `LDA R${reg + 1}+1`,
-                `BNE ${zero}`,
+                ...compileExprToZpRegister(ast.childs[1], reg + 1,
+                    !countBounded),
+                ...(countBounded ? [] : [`LDA R${reg + 1}+1`, `BNE ${zero}`]),
                 `LDA R${reg + 1}`,
             ];
         return [
             ...head,
             ...countAsm,
-            `; zp: R${reg} ${ast.txt} by variable count, count >= ${width} yields 0`,
-            `CMP #${width}`,
-            `BCS ${zero}`,
+            countBounded
+                ? `; zp: R${reg} ${ast.txt} by variable count proven below ${width}`
+                : `; zp: R${reg} ${ast.txt} by variable count, count >= ${width} yields 0`,
+            ...(countBounded ? [] : [`CMP #${width}`, `BCS ${zero}`]),
             "TAY",
             `BEQ ${done}`,
             `${loop}:`,
             ...oneShift,
             "DEY",
             `BNE ${loop}`,
-            `JMP ${done}`,
-            `${zero}:`,
-            "LDA #0",
-            `STA R${reg}`,
-            ...(needHigh ? [`STA R${reg}+1`] : []),
+            ...(countBounded ? [] : [
+                `JMP ${done}`,
+                `${zero}:`,
+                "LDA #0",
+                `STA R${reg}`,
+                ...(needHigh ? [`STA R${reg}+1`] : []),
+            ]),
             `${done}:`,
             ...clearHigh,
         ];
