@@ -1,0 +1,43 @@
+; 100 deterministic filled circles, pen colour
+; changes each iteration. Twin of circle100.c.
+; Results (Long cycles) at $C800: [0]=hires+
+; clear+100 circles, [1]=clear+100 loop only.
+; Scene left in RAM for bitmap/cell dump.
+include "lib/c64-graphics.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'draw100 :[
+  'x 40 'y 40 'r 8 'c 1 !<
+  loop 'i' 100 [
+    pen c
+    fill-circle x y r
+    x: x + 37 if x >= 280 [x: x - 240]
+    y: y + 53 if y >= 160 [y: y - 120]
+    r: r + 7 if r >= 38 [r: r - 30]
+    c: c + 1 !< if c > 15 [c: 1 !<]]]
+paper BLACK
+border BLUE
+cia-start
+graphics hires
+draw100
+store-long 51200 cia-elapsed
+pen [1 !<]
+cia-start
+clear-graphics
+draw100
+store-long 51204 cia-elapsed
+loop 'i' 1 []
