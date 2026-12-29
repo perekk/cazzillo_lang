@@ -10337,6 +10337,140 @@ export function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
     return undefined;
 }
 
+
+export function zpIsWide64Type(type: ValueType | undefined): boolean {
+    return type === "2long" || type === "s2long";
+}
+export function zp64Variable(ast: Token): { address: number, size: number } | undefined {
+    if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
+    if (ast.type === "word" && ast.childs.length !== 0) return undefined;
+    const varDef = getWordDefinition(ast.context, ast.txt);
+    if (varDef?.type !== "value" || !zpIsWide64Type(varDef.internalType)) return undefined;
+    if (ast.type === "word" && !zpIsWide64Type(ast.out)) return undefined;
+    return { address: varDef.address, size: 8 };
+}
+export function zp64RegBytes(reg: number): string[] {
+    return [0,1,2,3].flatMap(k => [`R${reg+k}`, `R${reg+k}+1`]);
+}
+export function zp64Constant(ast: Token): bigint | undefined {
+    const token = zpUnwrapExpr(ast);
+    if ((token.type === "cast_2long" || token.type === "cast_s2long") && token.childs.length === 1) {
+        const inner = zpUnwrapExpr(token.childs[0]);
+        if (inner.type === "literal") {
+            try { return BigInt(inner.txt.replace(/_/g, "")) & ((1n<<64n)-1n); } catch { return undefined; }
+        }
+        const c = zp64Constant(token.childs[0]);
+        if (c !== undefined) return c;
+        const l = zpLongConstant(token.childs[0]);
+        return l === undefined ? undefined : BigInt(l >>> 0);
+    }
+    if (token.type === "literal" && zpIsWide64Type(token.out)) {
+        try { return BigInt(token.txt.replace(/_/g, "")) & ((1n<<64n)-1n); } catch { return undefined; }
+    }
+    return undefined;
+}
+export function zp64RegistersNeeded(ast: Token): number | undefined {
+    const token = zpUnwrapExpr(ast);
+    if (zp64Variable(token) !== undefined || zp64Constant(token) !== undefined) return 4;
+    if ((token.type === "cast_2long" || token.type === "cast_s2long") && token.childs.length === 1) {
+        const child = token.childs[0];
+        const needed = zpIsWide64Type(child.out) ? zp64RegistersNeeded(child)
+            : zpIsWide32Type(child.out) ? zpLongRegistersNeeded(child)
+            : zpExprRegistersNeeded(child);
+        return needed === undefined ? undefined : Math.max(4, needed);
+    }
+    if (["plus","minus","mult","div","mod","band","bor","bxor"].includes(token.type) && token.childs.length === 2) {
+        const operand = (child: Token) => zpIsWide64Type(child.out) ? zp64RegistersNeeded(child)
+            : zpIsWide32Type(child.out) ? zpLongRegistersNeeded(child)
+            : zpExprRegistersNeeded(child);
+        const l = operand(token.childs[0]); const r = operand(token.childs[1]);
+        return l === undefined || r === undefined ? undefined : Math.max(4, l, r);
+    }
+    if (token.type === "either" && token.childs.length === 3) {
+        const a = zpEitherBranchParts(token.childs[1]); const b = zpEitherBranchParts(token.childs[2]);
+        if (a === undefined || b === undefined || a.statements.length || b.statements.length) return undefined;
+        const c = zpBoolBranchRegistersNeeded(token.childs[0]);
+        const l = zp64RegistersNeeded(a.expr); const r = zp64RegistersNeeded(b.expr);
+        return c === undefined || l === undefined || r === undefined ? undefined : Math.max(4,c,l,r);
+    }
+    return undefined;
+}
+function zp64PushAsm(reg: number): Assembly {
+    const out: Assembly = [];
+    for (let k=3;k>=0;k--) out.push(`LDA R${reg+k}`, "STA TOS", `LDA R${reg+k}+1`, "STA TOS+1", "JSR PUSH16");
+    return out;
+}
+function zp64PopAsm(reg: number): Assembly {
+    const out: Assembly = [];
+    for (let k=0;k<4;k++) out.push("JSR POP16", "LDA TOS", `STA R${reg+k}`, "LDA TOS+1", `STA R${reg+k}+1`);
+    return out;
+}
+export function compile64Expr(ast: Token, reg: number): Assembly {
+    const token = zpUnwrapExpr(ast);
+    const bytes = zp64RegBytes(reg);
+    const variable = zp64Variable(token);
+    if (variable !== undefined) {
+        return [`; zp: load 2Long ${token.txt} into R${reg}..R${reg+3}`,
+            ...bytes.flatMap((b,k)=>[`LDA ${variable.address+k}`, `STA ${b}`])];
+    }
+    const constant = zp64Constant(token);
+    if (constant !== undefined) {
+        const out: Assembly = [`; zp: 2Long constant into R${reg}..R${reg+3}`];
+        let loaded: number | undefined;
+        for (let k=0;k<8;k++) {
+            const byte = Number((constant >> BigInt(8*k)) & 255n);
+            if (byte !== loaded) { out.push(`LDA #${byte}`); loaded = byte; }
+            out.push(`STA ${bytes[k]}`);
+        }
+        return out;
+    }
+    if ((token.type === "cast_2long" || token.type === "cast_s2long") && token.childs.length === 1) {
+        const child = token.childs[0];
+        if (zpIsWide64Type(child.out)) return compile64Expr(child, reg);
+        if (zpIsWide32Type(child.out)) {
+            const id = S.zpLabelIndex++;
+            return [...compileLongExpr(child, reg),
+                ...(child.out === "slong" ? [`LDA R${reg+1}+1`, `BMI zp64_neg_${id}`, "LDA #0", `JMP zp64_ext_${id}`, `zp64_neg_${id}:`, "LDA #255", `zp64_ext_${id}:`] : ["LDA #0"]),
+                `STA R${reg+2}`, `STA R${reg+2}+1`, `STA R${reg+3}`, `STA R${reg+3}+1`];
+        }
+        const id = S.zpLabelIndex++;
+        const signed = child.out === "snumber" || child.out === "sbyte";
+        return [...compileExprToZpRegister(child, reg, true),
+            ...(signed ? [`LDA R${reg}+1`, `BMI zp64_neg_${id}`, "LDA #0", `JMP zp64_ext_${id}`, `zp64_neg_${id}:`, "LDA #255", `zp64_ext_${id}:`] : ["LDA #0"]),
+            `STA R${reg+1}`, `STA R${reg+1}+1`, `STA R${reg+2}`, `STA R${reg+2}+1`, `STA R${reg+3}`, `STA R${reg+3}+1`];
+    }
+    if (token.type === "either" && token.childs.length === 3) {
+        const id = S.zpLabelIndex++;
+        return [`; zp: 2Long either into R${reg}..R${reg+3}`,
+            ...compileZpBoolBranch(token.childs[0], `zp64_then_${id}`, `zp64_else_${id}`, "body", reg),
+            `zp64_then_${id}:`, ...compile64Expr(zpEitherBranchParts(token.childs[1])!.expr, reg), `JMP zp64_done_${id}`,
+            `zp64_else_${id}:`, ...compile64Expr(zpEitherBranchParts(token.childs[2])!.expr, reg), `zp64_done_${id}:`];
+    }
+    if (["plus","minus","mult","div","mod","band","bor","bxor"].includes(token.type) && token.childs.length === 2) {
+        const operandAsm = (child: Token): Assembly => zpIsWide64Type(child.out)
+            ? compile64Expr(child, reg)
+            : compile64Expr({ ...child, type: token.out === "s2long" ? "cast_s2long" : "cast_2long", childs: [child], out: token.out } as Token, reg);
+        const helper = token.type === "plus" ? "ADD64" : token.type === "minus" ? "SUB64"
+            : token.type === "mult" ? "MUL64"
+            : token.type === "div" ? (token.out === "s2long" ? "SDIV64" : "DIV64")
+            : token.type === "mod" ? (token.out === "s2long" ? "SMOD64" : "MOD64") : undefined;
+        if (helper !== undefined) {
+            return [`; zp: 2Long ${token.type} via shared ${helper}, operands staged on data stack`,
+                ...operandAsm(token.childs[0]), ...zp64PushAsm(reg),
+                ...operandAsm(token.childs[1]), ...zp64PushAsm(reg),
+                `JSR ${helper}`, ...zp64PopAsm(reg)];
+        }
+        // Bitwise quad-quad: stage left on hardware stack bytes.
+        const op = token.type === "band" ? "AND" : token.type === "bor" ? "ORA" : "EOR";
+        return [`; zp: 2Long ${token.type} bytewise, left staged on hardware stack`,
+            ...operandAsm(token.childs[0]),
+            ...[...bytes].reverse().flatMap(b=>[`LDA ${b}`,"PHA"]),
+            ...operandAsm(token.childs[1]),
+            ...bytes.flatMap(b=>["PLA", `${op} ${b}`, `STA ${b}`])];
+    }
+    throw new Error(`compile64Expr unsupported ${token.type}`);
+}
+
 export function compileEmitZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "emit" || ast.childs.length !== 1) return undefined;
     if (zpTokenContainsNewInteger(ast)) return undefined;
@@ -10353,6 +10487,14 @@ export function compileEmitZpRegister(ast: Token): Assembly | undefined {
 export function compilePrintZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "__prin") return undefined;
     if (ast.childs.length !== 2) return undefined;
+    if (zpIsWide64Type(ast.childs[0].out)) {
+        const needed = zp64RegistersNeeded(ast.childs[0]);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+        return [`; zp-registers: ${ast.txt} of a 2Long register expression`,
+            ...compile64Expr(ast.childs[0], 0), ...zp64PushAsm(0),
+            ast.childs[0].out === "s2long" ? "JSR PRINT_S2LONG" : "JSR PRINT_2LONG",
+            ...(printModeOf(ast) >= 2 ? ["LDA #13", "JSR EMIT"] : [])];
+    }
     if (zpTokenContainsNewInteger(ast)) return undefined;
     const valueType = getReturnTypeOfAWord(ast.childs[0]);
     const mode = printModeOf(ast);
@@ -11776,6 +11918,14 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
             }
         }
         return ret;
+    }
+    const quadVariable = zp64Variable(ast);
+    if (quadVariable !== undefined) {
+        const needed = zp64RegistersNeeded(ast.childs[0]);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
+        return [`; zp-registers: assignment to 2Long ${ast.txt}`,
+            ...compile64Expr(ast.childs[0], 0),
+            ...zp64RegBytes(0).flatMap((b,k)=>[`LDA ${b}`, `STA ${quadVariable.address+k}`])];
     }
     const longVariable = zpLongVariable(ast);
     if (longVariable !== undefined) {
