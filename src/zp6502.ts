@@ -15313,6 +15313,33 @@ export function compilePokeZpRegister(ast: Token): Assembly | undefined {
     // hand-written kernel would pay, not a pointer round trip.
     const knownAddress = zpConstantLiteral(ast.childs[0]);
     if (knownAddress !== undefined) {
+        // Read-modify-write on a known address:
+        // poke $DD00 [[peek $DD00] band 252] is
+        // LDA/AND/STA, the hardware-register shape.
+        // Scoped to this poke form: a general
+        // accumulator bitwise regressed 207 by 75 bytes.
+        let rmw = zpUnwrapExpr(ast.childs[1]);
+        while (rmw.type === "cast_byte" && rmw.childs.length === 1) {
+            rmw = zpUnwrapExpr(rmw.childs[0]);
+        }
+        if ((rmw.type === "band" || rmw.type === "bor"
+            || rmw.type === "bxor") && rmw.childs.length === 2) {
+            for (const side of [0, 1]) {
+                const peek = zpUnwrapExpr(rmw.childs[side]);
+                const mask = zpConstantLiteral(rmw.childs[1 - side]);
+                if (peek.type !== "peek" || peek.childs.length !== 1
+                    || zpConstantLiteral(peek.childs[0]) !== knownAddress
+                    || mask === undefined) continue;
+                const op = rmw.type === "band" ? "AND"
+                    : rmw.type === "bor" ? "ORA" : "EOR";
+                return [
+                    `; zp-registers: poke known address ${knownAddress} read-modify-write ${rmw.type} ${mask & 255}`,
+                    `LDA ${knownAddress}`,
+                    `${op} #${mask & 255}`,
+                    `STA ${knownAddress}`,
+                ];
+            }
+        }
         const knownValue = zpConstantLiteral(ast.childs[1]);
         const accumulator = knownValue !== undefined
             ? [`LDA #${knownValue & 255}`]
@@ -17959,6 +17986,92 @@ export function compilePokeInductionWhileZpRegister(ast: Token): Assembly | unde
         // load it once and keep it resident in A, like a
         // literal (alias contract in the header comment).
         resident = step === 1 && zpScalarVariable(value) !== undefined;
+    }
+    // Pure-store constant form: base, end and value all
+    // known at compile time. The base is propagated from
+    // the immediately preceding statement when it binds or
+    // assigns addr a literal ('addr 1024 while addr < 2024
+    // [poke addr 32 !< inc addr] is the text-page clear);
+    // nothing between that statement and the loop can
+    // change addr, and the loop body is the single pure
+    // poke plus the unit advance already proved above, so
+    // unrolling into indexed absolute stores at chunk
+    // offsets is exact. Chunk 2/4/8 (1 when it fits) is
+    // chosen by bytes plus cycles/512, a frequency-neutral
+    // weight: a rare fill prefers bytes, a hot loop the
+    // wider chunk only when it also wins that score. The
+    // remainder, if any, is plain absolute stores. The
+    // addr slot ends exact, as in the generic form.
+    if (step === 1 && endLiteral !== undefined
+        && valueLiteral !== undefined) {
+        const siblings = ast.parent?.childs ?? [];
+        const at = siblings.indexOf(ast);
+        const previous = at > 0 ? zpUnwrapExpr(siblings[at - 1]) : undefined;
+        const base = previous !== undefined
+            && (previous.type === "set_word" || previous.type === "lit_word")
+            && previous.txt === addrToken.txt
+            && previous.childs.length === 1
+            ? zpConstantLiteral(previous.childs[0]) : undefined;
+        const count = base === undefined ? 0
+            : endLiteral - base + (inclusive ? 1 : 0);
+        if (base !== undefined && count > 0
+            && base + count <= 65536) {
+            let best: { chunk: number, iterations: number,
+                remainder: number, score: number } | undefined;
+            for (const chunk of [1, 2, 4, 8]) {
+                const iterations = Math.floor(count / chunk);
+                if (iterations === 0 || iterations > 256) continue;
+                const remainder = count - iterations * chunk;
+                const bytes = 4 + chunk * 3 + 6 + remainder * 3 + 8;
+                const cycles = iterations * (chunk * 5 + 7)
+                    + remainder * 4;
+                const score = bytes + cycles / 512;
+                if (best === undefined || score < best.score) {
+                    best = { chunk, iterations, remainder, score };
+                }
+            }
+            if (best !== undefined) {
+                const id = S.zpLabelIndex++;
+                const loop = `zp_purefill_loop_${id}`;
+                const exit = (endLiteral + (inclusive ? 1 : 0)) & 65535;
+                const asm: Assembly = [
+                    `; zp pure-store constant fill: ${base}..${base + count} value ${valueLiteral & 255}, chunk ${best.chunk} x ${best.iterations}${best.remainder > 0 ? ` + ${best.remainder} tail` : ""}`,
+                    "LDX #0",
+                    `LDA #${valueLiteral & 255}`,
+                    `${loop}:`,
+                ];
+                for (let i = 0; i < best.chunk; i++) {
+                    asm.push(`STA ${base + i * best.iterations},X`);
+                }
+                asm.push("INX", `CPX #${best.iterations & 255}`,
+                    `BNE ${loop}`);
+                for (let i = 0; i < best.remainder; i++) {
+                    asm.push(`STA ${base + best.chunk * best.iterations + i}`);
+                }
+                // Writeback only when addr is read outside
+                // this loop; a loop-local addr (the CLS
+                // shape) needs no slot reconstruction.
+                const addrDef = zpValueDef(addrToken);
+                const inside = (token: Token): boolean => {
+                    for (let p: Token | undefined = token;
+                        p !== undefined; p = p.parent) {
+                        if (p === ast) return true;
+                    }
+                    return false;
+                };
+                const deadAfter = addrDef !== undefined
+                    && addrDef.reference.every(inside);
+                if (!deadAfter) {
+                    asm.push(
+                        `LDA #${exit & 255}`,
+                        `STA ${addr.address}`,
+                        `LDA #${(exit >> 8) & 255}`,
+                        `STA ${addr.address + 1}`,
+                    );
+                }
+                return asm;
+            }
+        }
     }
     if (S.zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) return undefined;
     const pointer = `ZPC${S.zpBaseCacheSlotsUsed}`;
