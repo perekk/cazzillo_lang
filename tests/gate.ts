@@ -20,15 +20,23 @@
 //
 // Usage:
 //   deno run --allow-all tests/gate.ts [frequent|exotic|all]
-//       [--jobs=N] [--only=TEXT]
+//       [--jobs=N] [--only=TEXT] [--update]
+//       [--allow-result-change]
 // --only restricts the unified pass to golden ids / case
 // names containing TEXT and probes to matching names;
 // x86/exotic sections are skipped under --only.
-// Section times are printed every run.
+// --update registers the golden entries built by the
+// unified pass itself (compile once, execute/verify,
+// register; see tests/unified_corpus.ts) instead of
+// failing on golden differences, and runs that pass last
+// so nothing is registered when another section is red.
+// A status transition, a changed simulator result or a
+// failing execution case still blocks registration;
+// --allow-result-change declares an approved result/
+// status/entry-set change. Section times are printed
+// every run.
 
-import { buildCorpus, checkCorpus, type CompileTask } from "./golden_corpus.ts";
-import { findViceTools, runAllocReport, runCaseAsm, type TestCase } from "./run_tests.ts";
-import { CompilePool, readLibFiles, type CompileOutcome } from "./compile_pool.ts";
+import { runUnifiedCorpus } from "./unified_corpus.ts";
 
 const repoRoot = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 
@@ -56,130 +64,85 @@ async function subprocess(args: string[]): Promise<{ ok: boolean; detail: string
     return { ok: out.success, detail: `exit ${out.code}` };
 }
 
-// Map a suite case to its golden entry id, when the
-// golden matrix compiles that example in that mode.
-function goldenIdFor(testCase: TestCase): string | null {
-    if (!testCase.source.startsWith("examples/")) return null;
-    const mode = "c64-zp";
-    return `example:${testCase.source.slice("examples/".length)}:${mode}`;
-}
-
-async function unifiedPass(jobs: number, only?: string): Promise<{ ok: boolean; detail: string }> {
-    const cases = (JSON.parse(await Deno.readTextFile(`${repoRoot}/tests/cases.json`)) as TestCase[])
-        .filter((c) => !c.benchmark)
-        .filter((c) => only === undefined || c.name.includes(only) || c.source.includes(only));
-    const allocCases = cases.filter((c) => c.allocReport);
-    const execCases = cases.filter((c) => !c.allocReport);
-    const byGoldenId = new Map<string, TestCase[]>();
-    const unmapped: TestCase[] = [];
-    for (const testCase of execCases) {
-        const id = goldenIdFor(testCase);
-        if (id === null) unmapped.push(testCase);
-        else byGoldenId.set(id, [...(byGoldenId.get(id) ?? []), testCase]);
-    }
-
-    const tools = await findViceTools(null);
-    if (tools === null) return { ok: false, detail: "dasm/x64sc not found" };
-
-    let executed = 0;
-    let execFailures = 0;
-    const failureLines: string[] = [];
-    const hook = async (task: CompileTask, outcome: CompileOutcome) => {
-        const mapped = byGoldenId.get(task.id);
-        if (!mapped) return;
-        for (const testCase of mapped) {
-            executed++;
-            if (!outcome.ok || outcome.asm === undefined) {
-                execFailures++;
-                failureLines.push(`${testCase.name}: compilation failed in unified pass`);
-                continue;
-            }
-            const result = await runCaseAsm(testCase, outcome.asm, tools);
-            if (!result.ok) {
-                execFailures++;
-                failureLines.push(`${testCase.name}: ${result.detail.split("\n")[0]}`);
-            }
-        }
-    };
-
-    const { entries, slowestCompile, slowestByMode } = await buildCorpus(jobs, only, hook);
-    const differences = await checkCorpus(entries, only);
-    for (const line of differences.slice(0, 20)) console.log(`  golden diff: ${line}`);
-    if (differences.length > 20) console.log(`  ... and ${differences.length - 20} more golden diffs`);
-    console.log(`golden: ${entries.length} entries, ${differences.length} difference(s), slowest ${slowestCompile}`);
-    const slowModes = Object.entries(slowestByMode)
-        .sort((a, b) => b[1] - a[1])
-        .map(([mode, s]) => `${mode} ${s.toFixed(1)}s`)
-        .join(", ");
-    console.log(`slowest compile by mode: ${slowModes}`);
-
-    // Cases the golden matrix does not compile (none at
-    // the time of writing) and alloc-report cases compile
-    // separately; both are counted and declared.
-    let extraFailures = 0;
-    if (unmapped.length > 0 || allocCases.length > 0) {
-        const pool = new CompilePool(1, await readLibFiles(repoRoot));
-        try {
-            for (const testCase of allocCases) {
-                const result = await runAllocReport(testCase, pool);
-                executed++;
-                if (!result.ok) {
-                    extraFailures++;
-                    failureLines.push(`${testCase.name}: ${result.detail.split("\n")[0]}`);
-                }
-            }
-        } finally {
-            pool.close();
-        }
-    }
-    for (const line of failureLines.slice(0, 20)) console.log(`  FAIL ${line}`);
-    const ok = differences.length === 0 && execFailures === 0 && extraFailures === 0
-        && unmapped.length === 0;
-    return {
-        ok,
-        detail: `${entries.length} golden entries, ${executed} VICE/alloc cases executed ` +
-            `from the same compilations, ${execFailures + extraFailures} exec failures, ` +
-            `${unmapped.length} unmapped cases`,
-    };
-}
-
 async function main() {
     let level = "frequent";
     let jobs = 2; // RAM: jobs=3 OOM-killed the unified pass
     let only: string | undefined;
     let skipProbes = false;
+    let update = false;
+    let allowResultChange = false;
     for (const arg of Deno.args) {
         if (arg === "frequent" || arg === "exotic" || arg === "all") level = arg;
         else if (arg.startsWith("--jobs=")) jobs = Math.max(1, Number(arg.slice(7)) || 1);
         else if (arg.startsWith("--only=")) only = arg.slice(7);
         else if (arg === "--no-probes") skipProbes = true;
+        else if (arg === "--update") update = true;
+        else if (arg === "--allow-result-change") allowResultChange = true;
         else {
-            console.error(`unknown argument "${arg}": expected frequent|exotic|all, --jobs=N, --only=TEXT`);
+            console.error(`unknown argument "${arg}": expected frequent|exotic|all, ` +
+                `--jobs=N, --only=TEXT, --update, --allow-result-change`);
             Deno.exit(2);
         }
     }
+    if (allowResultChange && !update) {
+        console.error("--allow-result-change only makes sense with --update");
+        Deno.exit(2);
+    }
+    if (update && level === "exotic") {
+        console.error("--update registers golden entries, which the exotic level does not build; " +
+            "use frequent or all");
+        Deno.exit(2);
+    }
     const sections: Section[] = [];
     const started = performance.now();
-
-    if (level === "frequent" || level === "all") {
-        if (only === undefined && !skipProbes) {
-            sections.push(await runSection("probes", () =>
-                subprocess([`${repoRoot}/tests/run_probes.ts`, `--jobs=${jobs}`])));
-        }
-        sections.push(await runSection("unified golden+VICE", () => unifiedPass(jobs, only)));
-        if (only === undefined) {
-            sections.push(await runSection("x86", () =>
-                subprocess([`${repoRoot}/tests/check_x86.ts`])));
-        }
-    }
-    if (level === "exotic" || level === "all") {
+    const unified = () => runSection(
+        update ? "unified golden+VICE (register)" : "unified golden+VICE",
+        async () => {
+            const result = await runUnifiedCorpus({ jobs, only, update, allowResultChange });
+            return { ok: result.ok, detail: result.detail };
+        },
+    );
+    const exotic = async () => {
         sections.push(await runSection("exotic sharp", () =>
             subprocess([`${repoRoot}/tests/check_sharp.ts`])));
         sections.push(await runSection("exotic vcs", () =>
             subprocess([`${repoRoot}/tests/check_vcs.ts`])));
         sections.push(await runSection("exotic amiga", () =>
             subprocess([`${repoRoot}/tests/check_amiga.ts`])));
+    };
+
+    if (level === "frequent" || level === "all") {
+        if (only === undefined && !skipProbes) {
+            sections.push(await runSection("probes", () =>
+                subprocess([`${repoRoot}/tests/run_probes.ts`, `--jobs=${jobs}`])));
+        }
+        // Check mode keeps the historical order. Update
+        // mode registers last: probes, x86 and exotic
+        // verify first, and a red section means the
+        // unified pass runs in check mode and registers
+        // nothing.
+        if (!update) sections.push(await unified());
+        if (only === undefined) {
+            sections.push(await runSection("x86", () =>
+                subprocess([`${repoRoot}/tests/check_x86.ts`])));
+        }
+        if (update && level === "all") await exotic();
+        if (update) {
+            if (sections.every((s) => s.ok)) {
+                sections.push(await unified());
+            } else {
+                console.log("\n== unified golden+VICE (register) ==");
+                console.log("-- skipped: an earlier section failed, golden NOT registered");
+                sections.push({
+                    name: "unified golden+VICE (register)",
+                    seconds: 0,
+                    ok: false,
+                    detail: "skipped, earlier section failed",
+                });
+            }
+        }
     }
+    if (level === "exotic" || (level === "all" && !update)) await exotic();
 
     const total = (performance.now() - started) / 1000;
     console.log(`\n== gate ${level} summary ==`);

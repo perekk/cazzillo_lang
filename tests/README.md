@@ -206,6 +206,27 @@ Regenerate the snapshot only after an approved semantic change:
 deno run --allow-all tests/golden_corpus.ts --update
 ```
 
+Update is one loop, not regenerate-then-recheck: each entry is
+compiled once, the behavioural checks the corpus carries for it
+run from that same compilation (C64 VICE and alloc-report cases
+from `tests/cases.json`, simulator entries against their
+recorded output), and only when they all pass is that
+compilation's asm/result registered as the new golden. A
+status transition (ok <-> error/timeout), a changed simulator
+result, a removed entry or a failing execution case blocks the
+update and leaves `golden_corpus.json` untouched, so a bug is
+never registered as the new truth; modes with no behavioural
+case (VIC-20, VCS, linux, freebsd, Amiga) are guarded by that
+status-transition check, their execution checks staying in the
+gate exotic sections and `check_x86`. When the approved change
+itself alters a recorded result, a status or the entry set,
+declare it with `--allow-result-change` (execution cases must
+still pass against `cases.json`). The same loop is the gate's
+unified pass: `tests/gate.ts frequent --update` registers from
+the gate compilation itself, after probes/x86 pass, with no
+second compile-everything pass. `--only=TEXT` restricts both
+forms to matching entries and their cases.
+
 Never regenerate to make a refactoring pass. A refactoring that
 changes the corpus is wrong until proven otherwise; see
 `docs/refactor-plan.md`.
