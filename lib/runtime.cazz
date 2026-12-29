@@ -209,24 +209,26 @@
 
 ; Clear the screen and home the cursor (CURX, CURY,
 ; CURSOR). Called by the program init (only when the
-; program has text output) and by EMIT. The fill is the
-; general MEMSET: 1000 spaces at $0400, cursor home.
+; program has text output) and by EMIT. Hand loop, four
+; stores per turn: smaller than staging the general
+; MEMSET when MEMSET is not already live (measured).
 'CLS :[ naked asm [
+    "LDX #4"
+    "STX CURSOR+1"
     "LDX #0"
     "STX CURX"
     "STX CURY"
     "STX CURSOR"
-    "STX AUX"
-    "LDA #4"
-    "STA CURSOR+1"
-    "STA AUX+1"
-    "LDA #$E8"
-    "STA LEN"
-    "LDA #3"
-    "STA LEN+1"
     "LDA #$20"
-    "STA SAVE_X"
-    "JMP MEMSET"
+    "LOOP_CLS:"
+    "STA $0400,X"
+    "STA $04FA,X"
+    "STA $05F4,X"
+    "STA $06EE,X"
+    "INX"
+    "CPX #$FA"
+    "BNE LOOP_CLS"
+    "RTS"
 ]]
 
 ; Convert STACKACCESS to packed BCD in BCD (3 bytes, 5

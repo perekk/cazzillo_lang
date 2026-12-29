@@ -108,7 +108,6 @@ def GFX_HEIGHT 200
 'gfx-paper-color 0 !<
 'gfx-border-color 0 !<
 'gfx-cell-value 0x10 !<
-'gfx-active false
 
 ; Interrupt vectors are not saved: there is no
 ; handler-installing word yet, so entry assumes no
@@ -246,7 +245,7 @@ def map-ram [poke 1 0x30 !<]
 
 
 'gfx-hires-on :[
-  if [gfx-active] ! [
+  if [[peek 0xd011] band 32] = 0 [
     gfx_install_trampoline
     map-no-rom
     ; VIC bank 3 ($C000-$FFFF), screen at $C400, bitmap
@@ -258,13 +257,12 @@ def map-ram [poke 1 0x30 !<]
     poke 0xd016 0xc8 !<
     poke 0xd020 gfx-border-color
     poke 0xd021 gfx-paper-color
-    gfx-active: true
     clear-graphics
   ]
 ]
 
 'gfx-text-on :[
-  if gfx-active [
+  if [[peek 0xd011] band 32] = 32 [
     ; Fixed text page, known values, nothing saved:
     ; screen $0400, charset $1000, VIC bank 0.
     ; Border/background colours stay as they are:
@@ -282,7 +280,6 @@ def map-ram [poke 1 0x30 !<]
     poke 0xfffe 0x48 !<
     poke 0xffff 0xff !<
     map-rom
-    gfx-active: false
   ]
 ]
 
