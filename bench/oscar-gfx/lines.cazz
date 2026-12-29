@@ -1,0 +1,45 @@
+; 1040 lines centre to every border pixel, pen colour changes each
+; iteration. Twin of rect100.c. Results (Long cycles)
+; at $C800: [0]=hires+clear+1040 lines total,
+; [1]=clear+1040 lines loop only. Scene left in RAM
+; for bitmap/cell dump comparison.
+include "lib/c64-graphics.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0d 127 !<
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'draw :[
+  'c 1 !<
+  'x 0
+  while x < 320 [pen c line 160 100 x 0 inc x c: c + 1 !< if c > 15 [c: 1 !<]]
+  'y 0
+  while y < 200 [pen c line 160 100 319 y inc y c: c + 1 !< if c > 15 [c: 1 !<]]
+  x: 319
+  while x < 320 [pen c line 160 100 x 199 dec x c: c + 1 !< if c > 15 [c: 1 !<]]
+  y: 199
+  while y < 200 [pen c line 160 100 0 y dec y c: c + 1 !< if c > 15 [c: 1 !<]]]
+paper BLACK
+border BLUE
+cia-start
+graphics hires
+draw
+store-long 51200 cia-elapsed
+pen [1 !<]
+cia-start
+clear-graphics
+draw
+store-long 51204 cia-elapsed
+loop 'i' 1 []
