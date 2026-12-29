@@ -58,7 +58,7 @@ if (mem.length < 65536) throw new Error("no RAM dump: probe did not reach END_PR
 const QUAD = [32,126,124,226,123,97,255,236,108,127,225,251,98,252,254,160];
 const grid = new Uint8Array(80 * 50);
 const cells = new Uint8Array(1000).fill(1);
-const WHITE = 1, RED = 2, CYAN = 3, PURPLE = 4, GREEN = 5, YELLOW = 7;
+const WHITE = 1, RED = 2, CYAN = 3, PURPLE = 4, GREEN = 5, BLUE = 6, YELLOW = 7;
 let cur = WHITE;
 function plot(x: number, y: number, raw = false) {
   if (x < 0 || x >= 80 || y < 0 || y >= 50) return;
@@ -134,6 +134,74 @@ line(2, 47, 20, 40, true);
 cur = PURPLE;
 plot(70, 5);
 unplot(40, 25);
+// blit/grab oracle, from the documented array format:
+// bit plane ceil(w/8)*h bytes MSB-left, then one
+// colour byte per touched screen cell, row by row.
+type Plane = { bits: Uint8Array; colors: Uint8Array; stride: number };
+function grab(x: number, y: number, w: number, h: number): Plane {
+  const stride = Math.ceil(w / 8);
+  const bits = new Uint8Array(stride * h);
+  const cx0 = Math.floor(x / 2), cx1 = Math.floor((x + w - 1) / 2);
+  const cy0 = Math.floor(y / 2), cy1 = Math.floor((y + h - 1) / 2);
+  const colors = new Uint8Array((cx1 - cx0 + 1) * (cy1 - cy0 + 1));
+  for (let r = 0; r < h; r++)
+    for (let c = 0; c < w; c++) {
+      const qx = x + c, qy = y + r;
+      if (qx >= 0 && qx < 80 && qy >= 0 && qy < 50 && grid[qy * 80 + qx])
+        bits[r * stride + (c >> 3)] |= 128 >> (c & 7);
+    }
+  let ci = 0;
+  for (let cy = cy0; cy <= cy1; cy++)
+    for (let cx = cx0; cx <= cx1; cx++, ci++)
+      colors[ci] = cx >= 0 && cx < 40 && cy >= 0 && cy < 25
+        ? cells[cy * 40 + cx] : 0;
+  return { bits, colors, stride };
+}
+function blit(p: Plane, x: number, y: number, w: number, h: number,
+    mode: "set" | "clear" | "xor" | "OR" | "AND") {
+  const cx0 = Math.floor(x / 2), cx1 = Math.floor((x + w - 1) / 2);
+  const cy0 = Math.floor(y / 2), cy1 = Math.floor((y + h - 1) / 2);
+  let ci = 0;
+  for (let cy = cy0; cy <= cy1; cy++)
+    for (let cx = cx0; cx <= cx1; cx++, ci++) {
+      let smask = 0;
+      for (let q = 0; q < 4; q++) {
+        const qx = cx * 2 + (q & 1), qy = cy * 2 + (q >> 1);
+        if (qx < x || qx >= x + w || qy < y || qy >= y + h) continue;
+        const c = qx - x, r = qy - y;
+        const bit = p.bits[r * p.stride + (c >> 3)] >> (7 - (c & 7)) & 1;
+        if (qx >= 0 && qx < 80 && qy >= 0 && qy < 50) {
+          const i = qy * 80 + qx;
+          if (mode === "set") grid[i] = bit;
+          else if (mode === "clear") grid[i] &= bit ^ 1;
+          else if (mode === "xor") grid[i] ^= bit;
+          else if (mode === "OR") grid[i] |= bit;
+          else grid[i] &= bit;
+        }
+        if (bit) smask |= 1 << q;
+      }
+      if (cx >= 0 && cx < 40 && cy >= 0 && cy < 25 &&
+          (mode === "set" || (mode === "OR" && smask > 0)))
+        cells[cy * 40 + cx] = p.colors[ci];
+    }
+}
+const bg = grab(-3, 41, 20, 12);
+cur = BLUE;
+fillRect(0, 40, 18, 10);
+blit(bg, -3, 41, 20, 12, "set");
+cur = BLUE;
+fillRect(58, 34, 12, 10);
+const spr: Plane = {
+  bits: new Uint8Array([231, 153, 255, 126, 60, 24]),
+  colors: new Uint8Array([
+    2, 2, 3, 3, 2, 7, 7, 3, 5, 5, 5, 5,
+    4, 5, 5, 4, 9, 7, 7, 9, 9, 1, 1, 9]),
+  stride: 1,
+};
+blit(spr, 60, 36, 8, 6, "OR");
+blit(spr, 60, 36, 8, 6, "clear");
+blit(spr, 20, 36, 8, 6, "xor");
+blit(spr, 20, 36, 8, 6, "AND");
 
 let screenBad = 0, colorBad = 0;
 for (let cy = 0; cy < 25; cy++) {
@@ -162,6 +230,8 @@ const longAt = (a: number) =>
 console.log(`bench cycles: 100 lines ${longAt(51200)}, ` +
   `100 fill-rect 20x12 ${longAt(51204)}, 1000 rawplot Byte ${longAt(51208)}, ` +
   `1000 plot Byte ${longAt(51216)}, 100 clear-graphics ${longAt(51220)}`);
+console.log(`bench cycles: 100 blit set 16x16 ${longAt(51232)}, ` +
+  `100 blit OR 16x16 ${longAt(51236)}, 100 grab 16x16 ${longAt(51240)}`);
 console.log(`point 0 0 stored: ${mem[51212]} (want 1)`);
 // clear-graphics is CLS + colour fill: cursor vars
 // CURX/CURY/CURSOR homed (0,0,$0400), print after it

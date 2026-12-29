@@ -16,9 +16,13 @@
 ; never touch colour. clear-graphics is the text
 ; CLS plus a colour-RAM fill with the current colour.
 ; No color-box here: that stays
-; in the hires library, where colour is zonal. No
-; hardware sprites, ellipse, gtext, patterns,
-; blit/grab or SMC in this library.
+; in the hires library, where colour is zonal.
+; blit/grab carry colour too (Perekk 2026-12-29):
+; the array holds a bit plane then a colour plane,
+; documented at the blit section below, so a software
+; sprite saves and restores its background exactly,
+; colours included. No hardware sprites, ellipse,
+; gtext, patterns or SMC in this library.
 include "lib/c64.cazz"
 
 def BLACK 0
@@ -368,6 +372,298 @@ def LIGHT_GREY 15
   poke 0xdd00 [[peek 0xdd00] bor 3]
 ]
 
+; --- blit/grab with colour ---------------------------
+; Same names and modes as the hires library, but the
+; array carries colour (Perekk 2026-12-29): in a
+; text-cell graphics the colour is half the drawing,
+; so a software sprite saves and restores its
+; background exactly, colours included.
+;
+;   blit-mode xor
+;   blit ship x y 16 16
+;   grab background x y 16 16
+;
+; Array format, two planes in one Byte array:
+; 1. Bit plane, identical to hires: quadrants packed
+;    1 bit per pixel, ceil(w/8) bytes per row, h rows,
+;    most significant bit leftmost. Size ceil(w/8)*h.
+; 2. Colour plane, right after the bit plane: one
+;    byte per screen cell the rectangle touches, row
+;    by row, left to right. The touched cells run
+;    from cell column floor(x/2) to floor((x+w-1)/2)
+;    and cell row floor(y/2) to floor((y+h-1)/2), so
+;    the plane is
+;      (floor((x+w-1)/2)-floor(x/2)+1) *
+;      (floor((y+h-1)/2)-floor(y/2)+1) bytes
+;    and entry (row, col) of the plane is the colour
+;    of screen cell (floor(x/2)+col, floor(y/2)+row).
+;    The plane size therefore depends on the parity
+;    of x and y: a 16x16 rectangle at even x,y needs
+;    32 bit bytes + 8x8 colour bytes = 96; at odd
+;    x,y it touches 9x9 cells, 32 + 81 = 113. That
+;    parity dependence is inherent, not a choice:
+;    colour lives per screen cell, and only the
+;    touched-cell plane makes grab at odd coordinates
+;    plus blit set an exact restore. A sprite built
+;    or grabbed at one parity stamped at the other
+;    reads its colour plane with the destination
+;    parity's row width, so its colours shift; stamp
+;    at the parity it was defined at.
+;
+; Modes, per quadrant inside the rectangle (outside
+; untouched, partial edge cells included):
+;   set    dst = src, colour written for every
+;          touched cell
+;   OR     dst = dst | src, colour written only in
+;          cells where the sprite has a lit quadrant
+;          (the whole cell takes the sprite colour,
+;          the one-foreground-per-cell hardware limit)
+;   clear  dst = dst & ~src, colour untouched
+;   xor    dst = dst ^ src, colour untouched
+;   AND    dst = dst & src, colour untouched
+; clear/xor/AND leave colour alone, like unplot.
+; OR/AND are uppercase because lowercase or/and are
+; the infix Bool operators, as in hires. grab ignores
+; the mode, captures bits and colours, and zeroes
+; bits and colours outside the screen, so grab then
+; blit set at the same place restores it exactly.
+; Both clip silently to 80x50 on every edge.
+'gfx-blit-mode-value 0 !<
+
+'blit-mode :['mode Syntax Word
+  'name mode -> parola !str
+  either name = "set" or name = "'set'" or name = "SET" or name = "'SET'" [
+    '[gfx-blit-mode-value: 0 !<]
+  ] [
+    either name = "clear" or name = "'clear'" or name = "CLEAR" or name = "'CLEAR'" [
+      '[gfx-blit-mode-value: 1 !<]
+    ] [
+      either name = "xor" or name = "'xor'" or name = "XOR" or name = "'XOR'" [
+        '[gfx-blit-mode-value: 2 !<]
+      ] [
+        either name = "OR" or name = "'OR'" [
+          '[gfx-blit-mode-value: 3 !<]
+        ] [
+          either name = "AND" or name = "'AND'" [
+            '[gfx-blit-mode-value: 4 !<]
+          ] [
+            error mode "blit-mode: write blit-mode set, clear, xor, OR or AND"
+          ]
+        ]
+      ]
+    ]
+  ]
+]
+
+; Floor division by 2 for signed coordinates: cell
+; column/row of a quadrant, negative included.
+'gfx-lores-floor2 :['v SNumber
+  either v >= 0 [v shr 1] [0 - [[1 - v] shr 1]]
+]
+
+; The walk is per touched cell, clipped to the
+; screen first so the inner loop is Byte/Number
+; only: the cell is the natural unit here, its
+; quadrant mask and its colour are read and written
+; in one pass. The bit-plane source is a rotating
+; mask over two row pointers (top and bottom
+; quadrant rows of the cell row), no variable shifts
+; or index arithmetic per quadrant.
+'gfx-lores-blit :['arr array Byte
+    'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    'stride [[w !n + 7] shr 3]
+    'base arr !addr
+    'colorbase base + stride * h !n
+    'mode gfx-blit-mode-value
+    'cx0 gfx-lores-floor2 x
+    'cx1 gfx-lores-floor2 [x + w - 1]
+    'cy0 gfx-lores-floor2 y
+    'cy1 gfx-lores-floor2 [y + h - 1]
+    'cw cx1 - cx0 + 1
+    if cx0 < 0 [cx0: 0]
+    if cx1 > 39 [cx1: 39]
+    if cy0 < 0 [cy0: 0]
+    if cy1 > 24 [cy1: 24]
+    if cx0 <= cx1 and cy0 <= cy1 [
+      'qx0 either x < 0 [0 !<] [x !<]
+      'qx1 either x + w - 1 > 79 [79 !<] [[x + w - 1] !<]
+      'qy0 either y < 0 [0 !<] [y !<]
+      'qy1 either y + h - 1 > 49 [49 !<] [[y + h - 1] !<]
+      'ci [cy0 - gfx-lores-floor2 y] !n * cw !n
+        + [cx0 - gfx-lores-floor2 x] !n
+      'addr 1024 + cy0 !n * 40 + cx0 !n
+      'col0 cx0 * 2 - x
+      'row0 cy0 * 2 - y
+      'rowptr base + row0 !n * stride
+        + [col0 !n shr 3]
+      if col0 < 0 [rowptr: rowptr - 8192]
+      'mstart [128 shr [col0 !n band 7]] !<
+      'cy cy0 !<
+      while cy <= cy1 !< [
+        'topin [cy shl 1] >= qy0 and [cy shl 1] <= qy1
+        'botin [cy shl 1] + 1 !< >= qy0
+          and [cy shl 1] + 1 !< <= qy1
+        'topptr rowptr
+        'botptr rowptr + stride
+        'mleft mstart
+        'cx cx0 !<
+        while cx <= cx1 !< [
+          'leftin [cx shl 1] >= qx0 and [cx shl 1] <= qx1
+          'rightin [cx shl 1] + 1 !< >= qx0
+            and [cx shl 1] + 1 !< <= qx1
+          'mright mleft shr 1
+          'topright topptr
+          'botright botptr
+          if mleft = 1 !< [
+            mright: 128 !<
+            topright: topptr + 1
+            botright: botptr + 1]
+          'rmask 0 !<
+          'smask 0 !<
+          if topin [
+            if leftin [
+              rmask: rmask bor 1 !<
+              if [[peek topptr] band mleft] > 0 !< [
+                smask: smask bor 1 !<]]
+            if rightin [
+              rmask: rmask bor 2 !<
+              if [[peek topright] band mright] > 0 !< [
+                smask: smask bor 2 !<]]
+          ]
+          if botin [
+            if leftin [
+              rmask: rmask bor 4 !<
+              if [[peek botptr] band mleft] > 0 !< [
+                smask: smask bor 4 !<]]
+            if rightin [
+              rmask: rmask bor 8 !<
+              if [[peek botright] band mright] > 0 !< [
+                smask: smask bor 8 !<]]
+          ]
+          'old gfx-lores-mask [peek addr]
+          'nmask old
+          if mode = 0 !< [
+            nmask: [old band [rmask bxor 255]] bor smask]
+          if mode = 1 !< [nmask: old band [smask bxor 255]]
+          if mode = 2 !< [nmask: old bxor smask]
+          if mode = 3 !< [nmask: old bor smask]
+          if mode = 4 !< [
+            nmask: old band [smask bor [rmask bxor 255]]]
+          poke addr gfx-lores-quad at nmask
+          if mode = 0 !< [poke addr + 54272 peek colorbase + ci]
+          if mode = 3 !< [
+            if smask > 0 !< [poke addr + 54272 peek colorbase + ci]]
+          if mleft = 1 !< [
+            topptr: topptr + 1
+            botptr: botptr + 1]
+          mleft: mright shr 1
+          if mleft = 0 !< [
+            mleft: 128 !<
+            topptr: topptr + 1
+            botptr: botptr + 1]
+          inc ci
+          inc addr
+          inc cx
+        ]
+        ci: ci + cw !n - [cx1 - cx0 + 1] !n
+        addr: addr + 40 - [cx1 - cx0 + 1] !n
+        rowptr: rowptr + stride * 2
+        inc cy
+      ]
+    ]
+  ]
+]
+
+'gfx-lores-grab :['arr array Byte
+    'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    'stride [[w !n + 7] shr 3]
+    'base arr !addr
+    'colorbase base + stride * h !n
+    'cx0 gfx-lores-floor2 x
+    'cx1 gfx-lores-floor2 [x + w - 1]
+    'cy0 gfx-lores-floor2 y
+    'cy1 gfx-lores-floor2 [y + h - 1]
+    'cw cx1 - cx0 + 1
+    'ch cy1 - cy0 + 1
+    ; Both planes zeroed first: clipped and off-screen
+    ; bits and colours read as zero, restore is exact.
+    memset base 0 !< stride * h !n
+    memset colorbase 0 !< cw !n * ch !n
+    if cx0 < 0 [cx0: 0]
+    if cx1 > 39 [cx1: 39]
+    if cy0 < 0 [cy0: 0]
+    if cy1 > 24 [cy1: 24]
+    if cx0 <= cx1 and cy0 <= cy1 [
+      'qx0 either x < 0 [0 !<] [x !<]
+      'qx1 either x + w - 1 > 79 [79 !<] [[x + w - 1] !<]
+      'qy0 either y < 0 [0 !<] [y !<]
+      'qy1 either y + h - 1 > 49 [49 !<] [[y + h - 1] !<]
+      'ci [cy0 - gfx-lores-floor2 y] !n * cw !n
+        + [cx0 - gfx-lores-floor2 x] !n
+      'addr 1024 + cy0 !n * 40 + cx0 !n
+      'col0 cx0 * 2 - x
+      'row0 cy0 * 2 - y
+      'rowptr base + row0 !n * stride
+        + [col0 !n shr 3]
+      if col0 < 0 [rowptr: rowptr - 8192]
+      'mstart [128 shr [col0 !n band 7]] !<
+      'cy cy0 !<
+      while cy <= cy1 !< [
+        'topin [cy shl 1] >= qy0 and [cy shl 1] <= qy1
+        'botin [cy shl 1] + 1 !< >= qy0
+          and [cy shl 1] + 1 !< <= qy1
+        'topptr rowptr
+        'botptr rowptr + stride
+        'mleft mstart
+        'cx cx0 !<
+        while cx <= cx1 !< [
+          'leftin [cx shl 1] >= qx0 and [cx shl 1] <= qx1
+          'rightin [cx shl 1] + 1 !< >= qx0
+            and [cx shl 1] + 1 !< <= qx1
+          'mright mleft shr 1
+          'topright topptr
+          'botright botptr
+          if mleft = 1 !< [
+            mright: 128 !<
+            topright: topptr + 1
+            botright: botptr + 1]
+          'old gfx-lores-mask [peek addr]
+          poke colorbase + ci peek addr + 54272
+          if topin [
+            if leftin and [old band 1 !<] > 0 !< [
+              poke topptr [[peek topptr] bor mleft]]
+            if rightin and [old band 2 !<] > 0 !< [
+              poke topright [[peek topright] bor mright]]
+          ]
+          if botin [
+            if leftin and [old band 4 !<] > 0 !< [
+              poke botptr [[peek botptr] bor mleft]]
+            if rightin and [old band 8 !<] > 0 !< [
+              poke botright [[peek botright] bor mright]]
+          ]
+          if mleft = 1 !< [
+            topptr: topptr + 1
+            botptr: botptr + 1]
+          mleft: mright shr 1
+          if mleft = 0 !< [
+            mleft: 128 !<
+            topptr: topptr + 1
+            botptr: botptr + 1]
+          inc ci
+          inc addr
+          inc cx
+        ]
+        ci: ci + cw !n - [cx1 - cx0 + 1] !n
+        addr: addr + 40 - [cx1 - cx0 + 1] !n
+        rowptr: rowptr + stride * 2
+        inc cy
+      ]
+    ]
+  ]
+]
+
 ; --- public overloads, direct lores bodies -----------
 'graphics :['mode Syntax Word
   'name mode -> parola !str
@@ -434,3 +730,15 @@ def LIGHT_GREY 15
   gfx-lores-fill-circle cx cy r]
 'fill-circle :['cx Byte 'cy Byte 'r Byte
   gfx-lores-fill-circle cx !sn cy !sn r !sn]
+'blit :['arr array Byte 'x Number 'y Number 'w Number 'h Number
+  gfx-lores-blit arr x !sn y !sn w !sn h !sn]
+'blit :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  gfx-lores-blit arr x y w h]
+'blit :['arr array Byte 'x Byte 'y Byte 'w Byte 'h Byte
+  gfx-lores-blit arr x !sn y !sn w !sn h !sn]
+'grab :['arr array Byte 'x Number 'y Number 'w Number 'h Number
+  gfx-lores-grab arr x !sn y !sn w !sn h !sn]
+'grab :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  gfx-lores-grab arr x y w h]
+'grab :['arr array Byte 'x Byte 'y Byte 'w Byte 'h Byte
+  gfx-lores-grab arr x !sn y !sn w !sn h !sn]

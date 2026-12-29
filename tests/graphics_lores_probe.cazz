@@ -62,6 +62,24 @@ store-long 51216 cia-elapsed
 cia-start
 loop 'i' 100 [clear-graphics]
 store-long 51220 cia-elapsed
+; bench: blit/grab 16x16 quadrants at even 32,16,
+; array 32 bit bytes + 64 colour bytes
+color GREEN
+fill-rect 30 14 20 20
+'bg16 array 96 Byte
+grab bg16 32 16 16 16
+blit-mode set
+cia-start
+loop 'i' 100 [blit bg16 32 16 16 16]
+store-long 51232 cia-elapsed
+blit-mode OR
+cia-start
+loop 'i' 100 [blit bg16 32 16 16 16]
+store-long 51236 cia-elapsed
+cia-start
+loop 'i' 100 [grab bg16 32 16 16 16]
+store-long 51240 cia-elapsed
+blit-mode set
 ; cursor: dirty the text cursor vars, clear, then
 ; print must land top-left (CLS semantics)
 poke 118 17 !< poke 119 9 !< poke 120 200 !< poke 121 7 !<
@@ -98,6 +116,34 @@ plot px py
 unplot 40 25
 poke 51212 0 !<
 if point 0 0 [poke 51212 1 !<]
+; blit/grab: grab an odd, clipped rectangle (x=-3
+; y=41 w=20 h=12: 36 bit bytes + 11x7 colour bytes),
+; scribble over it, blit set restores bits+colours
+'bg array 113 Byte
+grab bg -3 41 20 12
+color BLUE
+fill-rect 0 40 18 10
+blit-mode set
+blit bg -3 41 20 12
+; OR sprite 8x6 at even 60,36 over a blue patch:
+; 6 bit bytes + 4x3 colour bytes, colour written
+; only in cells with a lit quadrant (the 9s in the
+; last two colour rows must not land)
+color BLUE
+fill-rect 58 34 12 10
+'spr array [231 !< 153 !< 255 !< 126 !< 60 !< 24 !<
+  2 !< 2 !< 3 !< 3 !< 2 !< 7 !< 7 !< 3 !< 5 !< 5 !< 5 !< 5 !<
+  4 !< 5 !< 5 !< 4 !< 9 !< 7 !< 7 !< 9 !< 9 !< 1 !< 1 !< 9 !<]
+blit-mode OR
+blit spr 60 36 8 6
+; clear/xor/AND move bits only, colour RAM untouched
+blit-mode clear
+blit spr 60 36 8 6
+blit-mode xor
+blit spr 20 36 8 6
+blit-mode AND
+blit spr 20 36 8 6
+blit-mode set
 ; color RAM is not in the RAM dump: copy it to $C900
 'ci 0
 while ci < 1000 [poke 51456 + ci peek 0xd800 + ci inc ci]
