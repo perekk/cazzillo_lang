@@ -1,0 +1,168 @@
+; Glyph sprite prototype probe: bench first (CIA
+; cycles at $C800, 88 longs), then oracle scene.
+; check_glyph.ts mirrors the scene independently
+; and prints the bench table. Order of benches:
+; size A 12x6 cells, size B 8x8 cells; per size
+; parities 00 10 01 11 (x odd, y odd); per parity:
+; bit-pure set, bit-pure OR, bit-pure grab,
+; bit-pure restore, glyph set, glyph OR, glyph
+; grab, glyph restore, Elena set, Elena OR,
+; Elena grab. 100 iterations each, loop included.
+include "lib/c64-lores.cazz"
+include "bench/glyph-sprite/glyph_indexed.cazz"
+include "bench/glyph-sprite/glyph_naked.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'slot 51200
+'record :[store-long slot cia-elapsed slot: slot + 4]
+
+'shape-a "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
+'colors-a "222222222222277777777772733333333337344444444443455555555554666666666666"
+'shape-b ".......##.............####...........######.........########.......##########.....############...##############.#####################.####.#########..####..#######...####...#####....####....###.....####.....#......#..#...........#....#.........#......#...."
+'colors-b "2222222227777772733333373444444345555554666666661111111133333333"
+
+'glyph-a array 144 Byte
+'glyph-b array 128 Byte
+'bit-a array 127 Byte
+'bit-b array 113 Byte
+'bg-bit array 127 Byte
+'bg-glyph array 182 Byte
+build-glyph-sprite glyph-a shape-a colors-a 12 !< 6 !<
+build-glyph-sprite glyph-b shape-b colors-b 8 !< 8 !<
+
+; One bench block per parity, helper words keep
+; the probe readable; each records one long.
+'bench-a :['ox Byte 'oy Byte
+  'x 20 !< + ox 'y 14 !< + oy
+  'w 24 !< 'h 12 !<
+  'dw 12 !< + ox 'dh 6 !< + oy
+  'cx x shr 1 'cy y shr 1
+  build-bit-sprite bit-a shape-a colors-a 12 !< 6 !< ox oy
+  blit-mode set
+  cia-start loop 'i' 100 [
+    gfx-lores-blit-generic bit-a x !sn y !sn w !sn h !sn] record
+  blit-mode OR
+  cia-start loop 'i' 100 [
+    gfx-lores-blit-generic bit-a x !sn y !sn w !sn h !sn] record
+  cia-start loop 'i' 100 [
+    gfx-lores-grab-generic bg-bit x !sn y !sn w !sn h !sn] record
+  blit-mode set
+  cia-start loop 'i' 100 [
+    gfx-lores-blit-generic bg-bit x !sn y !sn w !sn h !sn] record
+  cia-start loop 'i' 100 [stamp-glyphs-idx glyph-a x y 12 !< 6 !<] record
+  blit-mode OR
+  cia-start loop 'i' 100 [stamp-glyphs-idx glyph-a x y 12 !< 6 !<] record
+  cia-start loop 'i' 100 [grab-cells-idx bg-glyph cx cy dw dh] record
+  cia-start loop 'i' 100 [stamp-cells-idx bg-glyph cx cy dw dh] record
+  blit-mode set
+  cia-start loop 'i' 100 [stamp-glyphs-fast glyph-a x y 12 !< 6 !<] record
+  blit-mode OR
+  cia-start loop 'i' 100 [stamp-glyphs-fast glyph-a x y 12 !< 6 !<] record
+  cia-start loop 'i' 100 [grab-cells-fast bg-glyph cx cy dw dh] record
+  cia-start loop 'i' 100 [stamp-cells-fast bg-glyph cx cy dw dh] record
+  blit-mode set
+  cia-start loop 'i' 100 [blit bit-a x y w h] record
+  blit-mode OR
+  cia-start loop 'i' 100 [blit bit-a x y w h] record
+  cia-start loop 'i' 100 [grab bg-bit x y w h] record
+  blit-mode set]
+'bench-b :['ox Byte 'oy Byte
+  'x 20 !< + ox 'y 14 !< + oy
+  'w 16 !< 'h 16 !<
+  'dw 8 !< + ox 'dh 8 !< + oy
+  'cx x shr 1 'cy y shr 1
+  build-bit-sprite bit-b shape-b colors-b 8 !< 8 !< ox oy
+  blit-mode set
+  cia-start loop 'i' 100 [
+    gfx-lores-blit-generic bit-b x !sn y !sn w !sn h !sn] record
+  blit-mode OR
+  cia-start loop 'i' 100 [
+    gfx-lores-blit-generic bit-b x !sn y !sn w !sn h !sn] record
+  cia-start loop 'i' 100 [
+    gfx-lores-grab-generic bg-bit x !sn y !sn w !sn h !sn] record
+  blit-mode set
+  cia-start loop 'i' 100 [
+    gfx-lores-blit-generic bg-bit x !sn y !sn w !sn h !sn] record
+  cia-start loop 'i' 100 [stamp-glyphs-idx glyph-b x y 8 !< 8 !<] record
+  blit-mode OR
+  cia-start loop 'i' 100 [stamp-glyphs-idx glyph-b x y 8 !< 8 !<] record
+  cia-start loop 'i' 100 [grab-cells-idx bg-glyph cx cy dw dh] record
+  cia-start loop 'i' 100 [stamp-cells-idx bg-glyph cx cy dw dh] record
+  blit-mode set
+  cia-start loop 'i' 100 [stamp-glyphs-fast glyph-b x y 8 !< 8 !<] record
+  blit-mode OR
+  cia-start loop 'i' 100 [stamp-glyphs-fast glyph-b x y 8 !< 8 !<] record
+  cia-start loop 'i' 100 [grab-cells-fast bg-glyph cx cy dw dh] record
+  cia-start loop 'i' 100 [stamp-cells-fast bg-glyph cx cy dw dh] record
+  blit-mode set
+  cia-start loop 'i' 100 [blit bit-b x y w h] record
+  blit-mode OR
+  cia-start loop 'i' 100 [blit bit-b x y w h] record
+  cia-start loop 'i' 100 [grab bg-bit x y w h] record
+  blit-mode set]
+
+graphics lores
+color WHITE
+clear-graphics
+color GREEN
+fill-rect 16 10 32 24
+bench-a 0 !< 0 !<
+bench-a 1 !< 0 !<
+bench-a 0 !< 1 !<
+bench-a 1 !< 1 !<
+bench-b 0 !< 0 !<
+bench-b 1 !< 0 !<
+bench-b 0 !< 1 !<
+bench-b 1 !< 1 !<
+
+; Oracle scene: deterministic pattern, every cell
+; a quadrant glyph and a colour from its position.
+'idx 0
+while idx < 1000 [
+  poke 1024 + idx gfx-lores-quad at [idx band 15] !<
+  poke 0xd800 + idx [idx % 13 + 1] !<
+  inc idx]
+; glyph OR diagonal parity, bit OR same ship and
+; parity elsewhere: identical result expected.
+build-bit-sprite bit-a shape-a colors-a 12 !< 6 !< 1 !< 1 !<
+blit-mode OR
+stamp-glyphs-idx glyph-a 5 !< 5 !< 12 !< 6 !<
+blit bit-a 45 !< 5 !< 24 !< 12 !<
+; glyph set even parity, bit set even elsewhere.
+build-bit-sprite bit-a shape-a colors-a 12 !< 6 !< 0 !< 0 !<
+blit-mode set
+stamp-glyphs-idx glyph-a 4 !< 22 !< 12 !< 6 !<
+blit bit-a 44 !< 22 !< 24 !< 12 !<
+; shift x only OR, shift y only OR.
+blit-mode OR
+stamp-glyphs-fast glyph-a 5 !< 36 !< 12 !< 6 !<
+stamp-glyphs-fast glyph-a 44 !< 37 !< 12 !< 6 !<
+; grab-cells, scribble, stamp-cells restore exact.
+grab-cells-idx bg-glyph 2 !< 2 !< 13 !< 7 !<
+color BLUE
+fill-rect 4 4 26 14
+stamp-cells-idx bg-glyph 2 !< 2 !< 13 !< 7 !<
+; clipped glyph OR at right/bottom edges.
+stamp-glyphs-fast glyph-a 71 !< 43 !< 12 !< 6 !<
+blit-mode set
+grab-cells-fast bg-glyph 20 !< 20 !< 13 !< 7 !<
+color BLUE
+fill-rect 40 40 26 14
+stamp-cells-fast bg-glyph 20 !< 20 !< 13 !< 7 !<
+; color RAM copy for the dump
+'ci 0
+while ci < 1000 [poke 51968 + ci peek 0xd800 + ci inc ci]
