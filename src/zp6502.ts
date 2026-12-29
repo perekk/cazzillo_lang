@@ -2792,6 +2792,59 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
 // label in and/or), so that outcome falls through and only the
 // other pays a trampoline JMP.
 export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string, fallthrough: "body" | "end" = "body", signed = false): Assembly {
+    // Byte relational: one CMP decides on the carry.
+    // lt/gteq compare left-right (carry clear/set);
+    // gt/lteq swap the operands, which CMP allows in
+    // both directions (immediate against slot included).
+    // Signed bytes keep the three-way path below.
+    if (byteOperands && type !== "eq" && !signed) {
+        const left = leftRef ?? `R${reg}`;
+        const right = rightRef ?? `R${reg + 1}`;
+        const swap = type === "gt" || type === "lteq";
+        let branch = (type === "lt" || type === "gt") ? "BCC" : "BCS";
+        if (negate) branch = branch === "BCC" ? "BCS" : "BCC";
+        const id = S.zpLabelIndex++;
+        const skip = `zp_br_byte_${id}`;
+        const trueIsFallthrough = fallthrough === "body";
+        return [
+            `; zp: unsigned byte carry compare ${left} against ${right}, branch on ${negate ? "not " : ""}${type}`,
+            `LDA ${swap ? right : left}`,
+            `CMP ${swap ? left : right}`,
+            ...(trueIsFallthrough
+                ? [`${branch} ${skip}`, `JMP ${end}`, `${skip}:`]
+                : [`${branch === "BCC" ? "BCS" : "BCC"} ${skip}`,
+                    `JMP ${body}`, `${skip}:`]),
+        ];
+    }
+    // Number against immediate zero: gt is nonzero,
+    // lteq is zero, lt/gteq are constant. One ORA of
+    // the two bytes replaces the high-first compare.
+    if (!byteOperands && type !== "eq" && !signed
+        && leftRef !== undefined
+        && rightRef === "#0" && rightHighRef === "#0") {
+        const id = S.zpLabelIndex++;
+        const skip = `zp_br_zero_${id}`;
+        const trueIsFallthrough = fallthrough === "body";
+        if (type === "lt" || type === "gteq") {
+            const alwaysTrue = (type === "gteq") !== negate;
+            const target = alwaysTrue ? body : end;
+            return target === (fallthrough === "body" ? body : end)
+                ? [`; zp: unsigned compare ${leftRef} against #0 is always ${alwaysTrue}`]
+                : [`; zp: unsigned compare ${leftRef} against #0 is always ${alwaysTrue}`,
+                    `JMP ${target}`];
+        }
+        let branch = type === "gt" ? "BNE" : "BEQ";
+        if (negate) branch = branch === "BNE" ? "BEQ" : "BNE";
+        return [
+            `; zp: unsigned zero compare ${leftRef} against #0, branch on ${negate ? "not " : ""}${type}`,
+            `LDA ${leftHighRef ?? `R${reg}+1`}`,
+            `ORA ${leftRef}`,
+            ...(trueIsFallthrough
+                ? [`${branch} ${skip}`, `JMP ${end}`, `${skip}:`]
+                : [`${branch === "BNE" ? "BEQ" : "BNE"} ${skip}`,
+                    `JMP ${body}`, `${skip}:`]),
+        ];
+    }
     // Slot against an immediate bound, the loop-guard shape
     // i < 8191: compare high bytes first, so the common
     // less-than outcome is LDA/CMP/BCC instead of a 16-bit

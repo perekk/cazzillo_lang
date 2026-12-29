@@ -47,3 +47,8 @@ Base a561f74, branch gabriele-nadia-gfx. Piano: cazzillo-gabriele-elena-gfx/GFX-
   invariato. miss dx16/32/64/128/319 = 9685/11166/14185/20232/38134
   vs pure 6810/11035/19587/36603/86000: crossover ~33px, soglia 32.
   Hit 4786/6279/9302/15310/33180. Inline emitter respinto (+11KB).
+- 88% confronti generici zp (Byte carry singolo CMP, Number vs 0
+  ORA): diag 80515->71557 (224/px), fill r25 36574 r80 141818,
+  prg bench 19589 (-406), scena/oracolo invariati, probe Byte
+  tutte relazioni ok. Delta8 puro e 8 ottanti respinti: SMC copre
+  dx>=32, sotto domina setup; byte extra non ripagati in frequenza.
