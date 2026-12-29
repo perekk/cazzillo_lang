@@ -7,9 +7,17 @@
 // literal non-adaptation in comparisons (b = -5 is
 // false, the Number literal zero-extends), shift count
 // at/past 64 or negative is 0, arithmetic shr for
-// S2Long, inc/dec wrap modulo 2^64. The quad call
-// boundary and quad composites are not covered here;
-// they keep the classic fallback.
+// S2Long, inc/dec wrap modulo 2^64. A second program
+// covers quad composites: sized/literal quad arrays
+// (change/at/inc element, foreach with a quad-operator
+// body, composite print, pair-expression base), struct
+// quad fields (arrow/set_arrow/inc, record, composite
+// print, the scalar field beside them), a function
+// taking a quad array and one returning a quad struct,
+// and Decimal as a struct over a raw S2Long (raw arrow,
+// set_arrow, inc, record/array of Decimal, temporary
+// compare -- the priority-directive stack leak made
+// 1!d < 2!d print N on the 6502).
 //
 // Run: deno run --allow-all tests/quad_zp_probe.ts
 // Exit code is non-zero when a case stops behaving.
@@ -138,6 +146,71 @@ check("asm has quad compare/shift forms",
         && asm.includes("bnot 2Long")
         && asm.includes("inc 2Long")
         && asm.includes("dec 2Long"));
+
+
+// Quad composites + Decimal.
+const compPath = `${dir}/quadcomp.cazz`;
+Deno.writeTextFileSync(compPath, String.raw`include "lib/c64.cazz"
+include "lib/decimal.cazz"
+struct Rec [ 'n Number 'u 2Long 's S2Long ]
+struct Fat [ 'tot Decimal 'righe Number ]
+struct Bag [ 'items array 2Long 'rec Rec ]
+'sumq :['a array 2Long 'acc 0 !2l foreach a '_' 'v' [acc: acc + v] acc]
+'mkrec :['k Number new Rec ['n k 'u k !2l * 10000000000 !2l 's -5 !s2l]]
+'arr array 3 2Long
+change arr 0 18446744073709551615 !2l
+change arr 1 70000 !2l
+change arr 2 5 !2l
+inc arr at 1
+prin arr at 0 prin " " prin arr at 1 prin " " prin sumq arr prin " "
+'sarr array [-1 !s2l 2 !s2l -3 !s2l]
+'acc 0 !s2l
+foreach sarr 'i' 'v' [acc: acc + v + i !s2l]
+prin acc prin " "
+'r mkrec 7
+prin r -> n prin " " prin r -> u prin " " prin r -> s prin " "
+inc r -> u
+r -> s: -9 !s2l
+prin r prin " "
+prin sarr prin " "
+'bag new Bag ['items array [10 !2l 20 !2l] 'rec r]
+change [bag -> items] 0 999 !2l
+prin [bag -> items] at 0 prin " " prin bag -> rec -> u prin " "
+'d 15 !d / 10
+prin d -> raw prin " "
+inc d
+prin d -> raw prin " "
+d -> raw: 2500000 !s2l
+prin d -> raw prin " "
+'fat new Fat ['tot [1 !d] 'righe 7]
+prin fat -> righe prin " " prin fat -> tot -> raw prin " "
+'prezzi array [1 !d 2 !d]
+change prezzi 1 3 !d
+prin [prezzi at 1] -> raw prin " "
+prin 1 !d < 2 !d prin " "
+prin 2 !d < 1 !d prin " DONE"
+`);
+
+const compSim = await runCli(["sim", compPath, "--quiet"]);
+check("composites sim succeeds", compSim.success, compSim.stderr);
+check("composites sim output",
+    compSim.stdout.trim() === "18446744073709551615 70001 70005 1 7 70000000000 -5 [N 7 U 70000000001 S -9] [-1 2 -3] 999 70000000001 2 1000002 2500000 7 1000000 3000000 Y N DONE",
+    JSON.stringify(compSim.stdout.trim()));
+
+const compZp = await runCli(["c64", "compile", compPath,
+    "--quiet", "--zp-fallback-report"]);
+check("composites zp compile succeeds", compZp.success, compZp.stderr);
+check("composites zp zero classic fallback",
+    (compZp.stdout + compZp.stderr).includes(
+        "zp fallback report: 0 emitted fallback occurrence(s), 0 site(s)"),
+    compZp.stdout + compZp.stderr);
+const compAsm = Deno.readTextFileSync(`${dir}/quadcomp.asm`);
+check("composites asm forms",
+    compAsm.includes("2Long field raw at offset 0")
+        && compAsm.includes("change arr 2Long element")
+        && compAsm.includes("pair-expression base at index")
+        && compAsm.includes("foreach a _ v: zp cursor")
+        && compAsm.includes("no child generation for 'priority'"));
 
 if (failures > 0) {
     console.log(`${failures} quad zp case(s) failed`);

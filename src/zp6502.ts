@@ -229,16 +229,24 @@ export function configureZpPool(generalSpecs: string[], parameterSpecs: string[]
 // 64-bit types (2Long/S2Long) ride four registers
 // R<reg>..R<reg+3>: variables, constants, casts,
 // binary helpers, comparisons, shift/bnot/not, inc/dec,
-// assignment, print and the whole call boundary.
-// Composites (arrays, struct fields, foreach) still
-// fall back whole under the declared category. A form
-// not cover (a wider signed promotion, a composite the
+// assignment, print and the whole call boundary, and
+// inside composites: sized/literal arrays (change, at,
+// foreach, composite print) and struct fields (arrow,
+// set_arrow, record construction, composite print), so
+// a scalar field of a struct that also holds a quad --
+// and a Decimal, a struct whose raw field is S2Long --
+// is no longer poisoned by its neighbour. A form not
+// covered (a wider signed promotion, a composite the
 // register path cannot take) likewise falls back whole
 // through its own register-need proof, never partially.
-// Does this type mention a stage-1 integer other than
-// SNumber anywhere inside it (array element, struct
-// field, word/addr payload)? Struct fields are walked
-// with a visited set, as in typeContainsNewInteger.
+// Does this type mention a quad where the register path
+// cannot take one directly: a bare 2Long/S2Long (the
+// quad proofs decide those forms themselves), or a
+// word/addr/syntax payload? An array element or struct
+// field of quad type is supported, so containers do not
+// poison; only a syntax/addr payload nested inside one
+// still does. Struct fields are walked with a visited
+// set, as in typeContainsNewInteger.
 export function zpTypeContainsUnsupportedNewInteger(
     context: Context | undefined, type: ValueType | undefined,
     seen: Set<string> = new Set(),
@@ -246,10 +254,17 @@ export function zpTypeContainsUnsupportedNewInteger(
     if (type === undefined || type === "snumber" || type === "sbyte" || type === "slong") return false;
     if (isNewIntegerType(type)) return true;
     if (typeof type === "string") return false;
-    if (type[0] === "array" || type[0] === "romarray"
-        || type[0] === "addr" || type[0] === "word") {
+    if (type[0] === "addr" || type[0] === "word" || type[0] === "syntax") {
         return zpTypeContainsUnsupportedNewInteger(
             context, type[1] as ValueType, seen);
+    }
+    if (type[0] === "array" || type[0] === "romarray") {
+        const element = type[1] as ValueType;
+        return Array.isArray(element)
+            && (element[0] === "addr" || element[0] === "word"
+                || element[0] === "syntax")
+            ? zpTypeContainsUnsupportedNewInteger(context, element, seen)
+            : false;
     }
     if (type[0] === "usertype") {
         if (seen.has(type[1]) || context === undefined) return false;
@@ -257,7 +272,10 @@ export function zpTypeContainsUnsupportedNewInteger(
         const def = getWordDefinition(context, type[1]);
         if (def?.type !== "struct") return false;
         return def.elements.some(element =>
-            zpTypeContainsUnsupportedNewInteger(context, element.type, seen));
+            Array.isArray(element.type)
+            && (element.type[0] === "addr" || element.type[0] === "word"
+                || element.type[0] === "syntax" || element.type[0] === "array")
+            && zpTypeContainsUnsupportedNewInteger(context, element.type, seen));
     }
     return false;
 }
@@ -772,6 +790,44 @@ export function zpArrayVariable(ast: Token): { address: number, elementSize: num
     const redirect = zpInlineRedirectFor(ast);
     const address = redirect?.kind === "var" ? redirect.def.address : varDef.address;
     return { address, elementSize: zpIsWide32Type(elementType) ? 4 : elementType === "byte" || elementType === "sbyte" ? 1 : 2, defToken: varDef.token };
+}
+
+// An array variable whose elements are quads (2Long/
+// S2Long, eight bytes each). Kept separate from
+// zpArrayVariable for the same reason as the struct and
+// pair forms below: its many callers assume an element
+// of at most four bytes they can load into one register
+// or a pair, while a quad element loads into four
+// registers through compile64Expr and stores through
+// the quad change form. The slot layout is the pair
+// layout above: data pointer, then length.
+export function zpQuadArrayVariable(ast: Token):
+    { address: number, elementType: ValueType, defToken: Token } | undefined {
+    if (ast.type !== "word" || ast.childs.length !== 0) return undefined;
+    const varDef = getWordDefinition(ast.context, ast.txt);
+    if (varDef === undefined || varDef.type !== "value") return undefined;
+    const internalType = varDef.internalType;
+    if (typeof internalType === "string" || internalType[0] !== "array") return undefined;
+    const elementType = internalType[1];
+    if (elementType !== "2long" && elementType !== "s2long") return undefined;
+    const redirect = zpInlineRedirectFor(ast);
+    const address = redirect?.kind === "var" ? redirect.def.address : varDef.address;
+    return { address, elementType, defToken: varDef.token };
+}
+
+// A quad array as a pair expression (a struct field, a
+// call result, a literal): the pair proof decides whether
+// the base can evaluate into registers, and at/change
+// take the data pointer from there. The variable form
+// above is the special case with a slot address.
+export function zpQuadArrayBase(ast: Token):
+    { elementType: ValueType, needed: number } | undefined {
+    const token = zpUnwrapExpr(ast);
+    if (!Array.isArray(token.out) || token.out[0] !== "array"
+        || !zpIsWide64Type(token.out[1])) return undefined;
+    const needed = zpPairExprRegistersNeeded(ast);
+    return needed === undefined ? undefined
+        : { elementType: token.out[1], needed };
 }
 
 // An array variable whose elements are struct record
@@ -2345,7 +2401,15 @@ export function zpDerivedPlusParts(ast: Token): {
 }
 
 export function zpStatementZpCompilable(ast: Token): boolean {
-    if (zpTokenContainsNewInteger(ast)) return false;
+    // No blanket quad poison: every form below proves
+    // itself through its own register-need check, quad
+    // and composite forms included, and a form with no
+    // proof returns false at the end.
+    // Declaration directives emit nothing in either copy.
+    if (["infix", "postfix", "prefix", "priority",
+        "inline", "noinline", "naked", "sim"].includes(ast.type)) {
+        return true;
+    }
     // A splice group/block around statements is transparent:
     // either branches arrive as block[group[statement]],
     // and compile() already walks through the group.
@@ -2384,10 +2448,18 @@ export function zpStatementZpCompilable(ast: Token): boolean {
             && Math.max(value, 1 + address) <= ZP_REGISTER_COUNT;
     }
     if (ast.type === "set_word" || ast.type === "lit_word") {
-        if (ast.childs.length !== 1
-            || (zpScalarVariable(ast) === undefined
-                && zpLongVariable(ast) === undefined)) return false;
-        const needed = zpExprRegistersNeeded(ast.childs[0]);
+        if (ast.childs.length !== 1) return false;
+        const expr = ast.childs[0];
+        const needed = zp64Variable(ast) !== undefined
+            ? zp64RegistersNeeded(expr)
+            : zpPairVariable(ast) !== undefined
+            ? zpPairExprRegistersNeeded(expr)
+            : zpStructVariable(ast) !== undefined
+                ? zpStructExprRegistersNeeded(expr)
+                : zpScalarVariable(ast) !== undefined
+                    || zpLongVariable(ast) !== undefined
+                    ? zpExprRegistersNeeded(expr)
+                    : undefined;
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     }
     if (ast.type === "__prin" && ast.childs.length === 2) {
@@ -2410,6 +2482,19 @@ export function zpStatementZpCompilable(ast: Token): boolean {
             const index = zpExprRegistersNeeded(ast.childs[1]);
             return value !== undefined && index !== undefined
                 && Math.max(value, index) <= ZP_REGISTER_COUNT;
+        }
+        const quadBase = zpQuadArrayBase(ast.childs[0]);
+        if (quadBase !== undefined) {
+            // Destination (base + index) waits on the
+            // hardware stack while the quad value evaluates
+            // at R0, so the need is the widest of base,
+            // index and value, each evaluated in turn.
+            const value = zp64RegistersNeeded(ast.childs[2]);
+            const index = zpExprRegistersNeeded(ast.childs[1]);
+            return value !== undefined && index !== undefined
+                && ast.childs[2].out !== undefined
+                && areTypesEqual(quadBase.elementType, ast.childs[2].out)
+                && Math.max(quadBase.needed, value, index) <= ZP_REGISTER_COUNT;
         }
         const array = zpArrayVariable(ast.childs[0]);
         if (array === undefined) {
@@ -4074,6 +4159,11 @@ export function zpIsPureExpr(ast: Token): boolean {
             || zpPairVariable(ast.childs[0]) !== undefined
             || zpStructVariable(ast.childs[0]) !== undefined;
     }
+    if (zpPairVariable(ast) !== undefined) return true;
+    if (zpStructVariable(ast) !== undefined) return true;
+    if (ast.type === "arrow" && ast.childs.length === 2) {
+        return zpIsPureExpr(ast.childs[0]);
+    }
     if (ast.type === "at" || ast.type === "peek" || ast.type === "lenght"
         || ast.type === "cast_byte" || ast.type === "cast_number" || ast.type === "cast_long"
         || ast.type === "cast_snumber" || ast.type === "cast_sbyte"
@@ -4082,7 +4172,10 @@ export function zpIsPureExpr(ast: Token): boolean {
         || ast.type === "cast_bool" || ast.type === "not"
         || ast.type === "bnot") {
         return ast.childs.every(child => zpIsPureExpr(child)
-            || (ast.type === "at" && zpArrayVariable(child) !== undefined)
+            || (ast.type === "at" && (zpArrayVariable(child) !== undefined
+                || zpQuadArrayVariable(child) !== undefined
+                || zpStructArrayVariable(child) !== undefined
+                || zpPairArrayVariable(child) !== undefined))
             || (ast.type === "lenght" && zpPairVariable(child) !== undefined));
     }
     if (ast.type === "either" && ast.childs.length === 3) {
@@ -4932,21 +5025,17 @@ export function prepareZpFunctionCalls(ast: Token): void {
             case "word":
                 return root === site.token && root.out === "void";
             case "set_word":
+            case "lit_word":
                 return (zpScalarVariable(root) !== undefined
                     || zpLongVariable(root) !== undefined
-                    || zp64Variable(root) !== undefined)
+                    || zp64Variable(root) !== undefined
+                    || zpPairVariable(root) !== undefined
+                    || zpStructVariable(root) !== undefined)
                     && exprFits(root.childs[0]);
             case "__prin":
                 return exprFits(root.childs[0]);
-            case "change": {
-                const array = zpArrayVariable(root.childs[0]);
-                if (array === undefined) return false;
-                const value = zpExprRegistersNeeded(root.childs[2]);
-                const index = zpExprRegistersNeeded(root.childs[1]);
-                const valueWidth = array.elementSize === 4 ? 2 : 1;
-                return value !== undefined && index !== undefined
-                    && Math.max(value, valueWidth + index) <= ZP_REGISTER_COUNT;
-            }
+            case "change":
+                return zpStatementZpCompilable(root);
             case "poke":
                 return exprFits(root.childs[0]) && exprFits(root.childs[1]);
             case "set_arrow":
@@ -5039,11 +5128,15 @@ export function prepareZpFunctionCalls(ast: Token): void {
         // proof left the function slot unwritten (rnd inside
         // new Entity in entities_in_progress jumped through
         // it to READY), so no shortcut may skip the climb
-        // for a record site.
+        // for a record site. An array literal element is
+        // the same shape (the literal construction and its
+        // enclosing statement decide), so it climbs too.
         let inRecord = false;
         for (let parent = site.token.parent; parent !== undefined;
             parent = parent.parent) {
-            if (parent.type === "record") inRecord = true;
+            if (parent.type === "record" || parent.type === "array_block") {
+                inRecord = true;
+            }
         }
         if (!inRecord && S.zpInlineSites.has(site.token)
             && siteZpReachable(site)) return true;
@@ -5133,6 +5226,14 @@ export function prepareZpFunctionCalls(ast: Token): void {
                 }
                 case "record":
                 case "new":
+                case "array_block":
+                    // An array literal element call is a zp
+                    // call only when the whole literal and
+                    // its enclosing statement compile in
+                    // registers, exactly as a record field:
+                    // keep climbing, the statement shape
+                    // decides (pair assignment, print, a
+                    // call argument, a final expression).
                     continue;
                 case "set_word":
                 case "lit_word": {
@@ -5214,7 +5315,6 @@ export function prepareZpFunctionCalls(ast: Token): void {
                             && needed <= ZP_REGISTER_COUNT;
                     }
                     return false;
-                case "array_block":
                 case "word_block":
                 case "struct":
                 case "asm":
@@ -5698,6 +5798,7 @@ export function zpRecordFieldRegistersNeeded(type: ValueType, expr: Token): numb
     if (!areTypesEqual(type, getReturnTypeOfAWord(expr))) return undefined;
     if (zpIsPairType(type)) return zpPairExprRegistersNeeded(expr);
     if (zpIsStructType(type)) return zpStructExprRegistersNeeded(expr);
+    if (zpIsWide64Type(type)) return zp64RegistersNeeded(expr);
     if (zpIsWide32Type(type)) return zpLongRegistersNeeded(expr);
     if (type === "number" || type === "byte" || type === "sbyte" || type === "bool"
         || type === "snumber") {
@@ -7250,7 +7351,7 @@ export function compileStructExprToZpRegister(ast: Token, reg: number): Assembly
 // because a nested construction or call overwrites it. Field
 // bytes store straight from the registers: one byte scalar,
 // two number/struct address, four pair (address then length)
-// or Long little-endian -- the classic heap layout.
+// or Long, eight quad, little-endian -- the classic heap layout.
 export function compileRecordZpRegister(
     ast: Token,
     record: { structDef: VarDefinitionStruct, record: Token },
@@ -7316,6 +7417,8 @@ export function compileRecordZpRegister(
             asm.push(...compilePairExprToZpRegisters(expr, reg));
         } else if (zpIsStructType(type)) {
             asm.push(...compileStructExprToZpRegister(expr, reg));
+        } else if (zpIsWide64Type(type)) {
+            asm.push(...compile64Expr(expr, reg));
         } else if (zpIsWide32Type(type)) {
             asm.push(...compileLongExpr(expr, reg));
         } else {
@@ -7324,6 +7427,7 @@ export function compileRecordZpRegister(
         asm.push("PLA", "STA HEAPADD + 1", "PLA", "STA HEAPADD", "LDY #0");
         const bytes = size === 1 ? [`R${reg}`]
             : size === 2 ? [`R${reg}`, `R${reg}+1`]
+            : size === 8 ? zp64RegBytes(reg)
             : [`R${reg}`, `R${reg}+1`, `R${reg + 1}`, `R${reg + 1}+1`];
         bytes.forEach((byte, i) => {
             if (i > 0) asm.push("INY");
@@ -7612,6 +7716,8 @@ export function compileArrayLiteralZpRegisters(ast: Token, reg: number): Assembl
             asm.push(...compilePairExprToZpRegisters(element, reg));
         } else if (zpIsStructType(elementType)) {
             asm.push(...compileStructExprToZpRegister(element, reg));
+        } else if (zpIsWide64Type(elementType)) {
+            asm.push(...compile64Expr(element, reg));
         } else if (zpIsWide32Type(elementType)) {
             asm.push(...compileLongExpr(element, reg));
         } else {
@@ -7620,6 +7726,7 @@ export function compileArrayLiteralZpRegisters(ast: Token, reg: number): Assembl
         asm.push("PLA", "STA HEAPADD + 1", "PLA", "STA HEAPADD", "LDY #0");
         const bytes = elementSize === 1 ? [`R${reg}`]
             : elementSize === 2 ? [`R${reg}`, `R${reg}+1`]
+            : elementSize === 8 ? zp64RegBytes(reg)
             : [`R${reg}`, `R${reg}+1`, `R${reg + 1}`, `R${reg + 1}+1`];
         bytes.forEach((byte, i) => {
             if (i > 0) asm.push("INY");
@@ -11236,6 +11343,29 @@ export function zp64OperandNeeded(child: Token): number | undefined {
 export function zp64RegistersNeeded(ast: Token): number | undefined {
     const token = zpUnwrapExpr(ast);
     if (zp64Variable(token) !== undefined || zp64Constant(token) !== undefined) return 4;
+    if (token.type === "arrow" && token.childs.length === 2) {
+        // Quad field of a struct expression: the record
+        // address lands in R<reg> and is dereferenced in
+        // place through TOS into R<reg>..R<reg+3>.
+        const field = zpStructField(token);
+        if (field === undefined || !zpIsWide64Type(field.type)) return undefined;
+        const base = zpStructExprRegistersNeeded(token.childs[0]);
+        return base === undefined ? undefined : Math.max(4, base);
+    }
+    if (token.type === "at" && token.childs.length === 2) {
+        // Quad element of a quad array: the index evaluates
+        // into R<reg> itself, scales by eight, and the
+        // element loads over it. A pair-expression base
+        // evaluates first and its data pointer waits on
+        // the hardware stack across the index.
+        const array = zpQuadArrayBase(token.childs[0]);
+        if (array === undefined
+            || token.out === undefined
+            || !areTypesEqual(array.elementType, token.out)) return undefined;
+        const index = zpExprRegistersNeeded(token.childs[1]);
+        return index === undefined ? undefined
+            : Math.max(4, array.needed, index);
+    }
     if ((token.type === "cast_2long" || token.type === "cast_s2long") && token.childs.length === 1) {
         const child = token.childs[0];
         const needed = zpIsWide64Type(child.out) ? zp64RegistersNeeded(child)
@@ -11352,6 +11482,82 @@ export function compile64Expr(ast: Token, reg: number): Assembly {
             out.push(`STA ${bytes[k]}`);
         }
         return out;
+    }
+    if (token.type === "arrow" && token.childs.length === 2) {
+        const field = zpStructField(token)!;
+        return [
+            ...compileStructExprToZpRegister(token.childs[0], reg),
+            `; zp: 2Long field ${token.childs[1].txt} at offset ${field.offset} through TOS into R${reg}..R${reg + 3}`,
+            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, 8),
+            ...bytes.flatMap((byte, k) => [
+                ...(k > 0 ? ["INY"] : []),
+                "LDA (TOS),Y", `STA ${byte}`,
+            ]),
+        ];
+    }
+    if (token.type === "at" && token.childs.length === 2) {
+        const load8: Assembly = bytes.flatMap((byte, k) => [
+            ...(k > 0 ? ["INY"] : []),
+            "LDA (TOS),Y", `STA ${byte}`,
+        ]);
+        const array = zpQuadArrayVariable(token.childs[0]);
+        if (array === undefined) {
+            // Pair-expression base (bag -> items, a call
+            // result): classic order is base, then index,
+            // so the data pointer waits on the hardware
+            // stack across the index evaluation.
+            return [
+                ...compilePairExprToZpRegisters(token.childs[0], reg),
+                `LDA R${reg}`, "PHA", `LDA R${reg}+1`, "PHA",
+                ...compileExprToZpRegister(token.childs[1], reg),
+                `; zp: pair-expression base at index in R${reg}, 2Long element scaled by eight`,
+                ...zpScaleIndexAsm(reg, 8),
+                "PLA", "STA TOS+1", "PLA", "STA TOS",
+                "CLC",
+                "LDA TOS", `ADC R${reg}`, "STA TOS",
+                "LDA TOS+1", `ADC R${reg}+1`, "STA TOS+1",
+                "LDY #0",
+                ...load8,
+            ];
+        }
+        const literalIndex = zpConstantLiteral(token.childs[1]);
+        if (literalIndex !== undefined) {
+            return [
+                `; zp: ${token.childs[0].txt} at literal index ${literalIndex}, 2Long element scaled by eight, no len+address pair`,
+                ...zpElementPointerLiteralIndexAsm(literalIndex,
+                    { address: array.address, elementSize: 8 }),
+                "LDY #0",
+                ...load8,
+            ];
+        }
+        if (!zpIsPureExpr(token.childs[1])) {
+            // Classic order is array, then index: an index
+            // that can reassign the array variable must not
+            // move the element being read, so the data
+            // pointer waits on the hardware stack across
+            // the index evaluation.
+            return [
+                `LDA ${array.address}`, "PHA",
+                `LDA ${array.address + 1}`, "PHA",
+                ...compileExprToZpRegister(token.childs[1], reg),
+                `; zp: ${token.childs[0].txt} at index in R${reg}, 2Long element scaled by eight, base saved across impure index`,
+                ...zpScaleIndexAsm(reg, 8),
+                "PLA", "STA TOS+1", "PLA", "STA TOS",
+                "CLC",
+                "LDA TOS", `ADC R${reg}`, "STA TOS",
+                "LDA TOS+1", `ADC R${reg}+1`, "STA TOS+1",
+                "LDY #0",
+                ...load8,
+            ];
+        }
+        return [
+            ...compileExprToZpRegister(token.childs[1], reg),
+            `; zp: ${token.childs[0].txt} at index in R${reg}, 2Long element scaled by eight, no len+address pair`,
+            ...zpScaleIndexAsm(reg, 8),
+            ...zpElementPointerAsm(reg, array.address),
+            "LDY #0",
+            ...load8,
+        ];
     }
     const operandAsmAs = (child: Token, out: ValueType): Assembly =>
         zpIsWide64Type(child.out) ? compile64Expr(child, reg)
@@ -13347,6 +13553,54 @@ export function compileChangeZpRegister(ast: Token): Assembly | undefined {
             "INY", "LDA R0+1", "STA (TOS),Y",
         ];
     }
+    const quadArray = zpQuadArrayVariable(ast.childs[0]);
+    const quadBase = quadArray === undefined
+        ? zpQuadArrayBase(ast.childs[0]) : undefined;
+    if (quadArray !== undefined || quadBase !== undefined) {
+        // change arr i quad: classic evaluation order
+        // (array, index, value) preserved by pushing the
+        // data pointer and the index on the hardware
+        // stack before the value evaluates at R0..R3, so
+        // a value that reassigns the array or the index
+        // variable cannot move the destination -- the
+        // inc/dec element form (change arr i [arr at i
+        // + 1]) reads the element inside the value and
+        // still stores to the element the index named.
+        const elementType = quadArray?.elementType ?? quadBase!.elementType;
+        if (ast.childs[2].out === undefined
+            || !areTypesEqual(elementType, ast.childs[2].out)) {
+            return undefined;
+        }
+        const valueNeeded = zp64RegistersNeeded(ast.childs[2]);
+        const indexNeeded = zpExprRegistersNeeded(ast.childs[1]);
+        if (valueNeeded === undefined || indexNeeded === undefined
+            || Math.max(quadBase?.needed ?? 0, valueNeeded, indexNeeded)
+                > ZP_REGISTER_COUNT) {
+            return undefined;
+        }
+        return [
+            `; zp-registers: change ${ast.childs[0].txt} 2Long element from a register expression, no 16-bit stack`,
+            ...(quadArray !== undefined
+                ? [`LDA ${quadArray.address}`, "PHA",
+                    `LDA ${quadArray.address + 1}`, "PHA"]
+                : [...compilePairExprToZpRegisters(ast.childs[0], 0),
+                    "LDA R0", "PHA", "LDA R0+1", "PHA"]),
+            ...compileExprToZpRegister(ast.childs[1], 0),
+            "LDA R0", "PHA", "LDA R0+1", "PHA",
+            ...compile64Expr(ast.childs[2], 0),
+            "PLA", "STA R4+1", "PLA", "STA R4",
+            ...zpScaleIndexAsm(4, 8),
+            "PLA", "STA TOS+1", "PLA", "STA TOS",
+            "CLC",
+            "LDA TOS", "ADC R4", "STA TOS",
+            "LDA TOS+1", "ADC R4+1", "STA TOS+1",
+            "LDY #0",
+            ...zp64RegBytes(0).flatMap((byte, k) => [
+                ...(k > 0 ? ["INY"] : []),
+                `LDA ${byte}`, "STA (TOS),Y",
+            ]),
+        ];
+    }
     const array = zpArrayVariable(ast.childs[0]);
     if (array === undefined) {
         // change on a pair-expression base (struct field,
@@ -14935,6 +15189,10 @@ export function zpSetArrowZpNeeded(ast: Token): {
     } else if (zpIsStructType(field.type)) {
         if (value.out === undefined || !areTypesEqual(field.type, value.out)) return undefined;
         valueNeeded = zpStructExprRegistersNeeded(value);
+    } else if (zpIsWide64Type(field.type)) {
+        if (!zpIsWide64Type(value.out)) return undefined;
+        valueNeeded = zp64RegistersNeeded(value);
+        valueWidth = 4;
     } else if (zpIsWide32Type(field.type)) {
         if (!zpIsWide32Type(value.out)) return undefined;
         valueNeeded = zpLongRegistersNeeded(value);
@@ -14965,11 +15223,14 @@ export function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
         ? compilePairExprToZpRegisters(ast.childs[2], 0)
         : zpIsStructType(field.type)
             ? compileStructExprToZpRegister(ast.childs[2], 0)
-            : zpIsWide32Type(field.type)
-                ? compileLongExpr(ast.childs[2], 0)
-                : compileExprToZpRegister(ast.childs[2], 0,
-                    field.type === "number" || field.type === "snumber");
+            : zpIsWide64Type(field.type)
+                ? compile64Expr(ast.childs[2], 0)
+                : zpIsWide32Type(field.type)
+                    ? compileLongExpr(ast.childs[2], 0)
+                    : compileExprToZpRegister(ast.childs[2], 0,
+                        field.type === "number" || field.type === "snumber");
     const size = field.type === "byte" || field.type === "sbyte" || field.type === "bool" ? 1
+        : valueWidth === 4 ? 8
         : valueWidth === 2 ? 4 : 2;
     const baseAsm = baseVariable !== undefined
         ? zpFieldPointerAsm(`${baseVariable.address}`,
@@ -14979,6 +15240,7 @@ export function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
                 field.offset, size)];
     const bytes = size === 1 ? ["R0"]
         : size === 2 ? ["R0", "R0+1"]
+        : size === 8 ? zp64RegBytes(0)
         : ["R0", "R0+1", "R1", "R1+1"];
     const store: Assembly = [];
     bytes.forEach((byte, i) => {
@@ -19894,20 +20156,11 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
     const info = ast.foreachInfo!;
     const iterable = ast.childs[0];
     const body = ast.childs[3];
-    // Element classes the cursor scan copies generically:
-    // 1-byte (byte/sbyte/bool, string characters), 2-byte
-    // (number/snumber/struct address) and 4-byte
-    // (long/slong/pair) elements. A string iterable binds
-    // one-character strings, heap-copied as in the classic
-    // scan. 2Long elements stay with the quad work.
     const elementOk = ["byte", "sbyte", "bool", "number", "snumber",
-        "long", "slong", "string"].includes(info.elementType as string)
+        "long", "slong", "string", "2long", "s2long"].includes(info.elementType as string)
         || zpIsStructType(info.elementType)
         || zpIsPairType(info.elementType);
-    if (!elementOk
-        || zpTypeContainsUnsupportedNewInteger(ast.context, info.elementType)) {
-        return undefined;
-    }
+    if (!elementOk) return undefined;
     if (S.zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) return undefined;
     // A body that calls, prints or runs asm may claim the
     // ZPC slots itself (a callee's own foreach/at base
@@ -19965,6 +20218,7 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
     const dualPlan = iterableSlot === undefined || bodyClobbers
         || info.iterableType === "string"
         || zpIsStructType(info.elementType)
+        || zpIsWide64Type(info.elementType)
         ? undefined : zpForeachDualPlan(ast, knownLength);
     if (dualPlan !== undefined) {
         return compileForeachDualZp(vocabulary, ast, target, slot, dualPlan);
@@ -19988,6 +20242,21 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
             if (statement.type === "set_word" && info.indexName !== undefined
                 && statement.txt === info.indexName) countedOk = false;
         }
+        // Quad operators stage their operands on the data stack
+        // (PUSH16/POP16 around the 64-bit helpers), and the data
+        // stack pointer lives in X: a counted body containing
+        // one would lose its counter. The cursor form below has
+        // no X state and takes those bodies instead.
+        const scanQuadOp = (token: Token) => {
+            if (["+", "-", "*", "/", "mod", "<", ">", "<=", ">=", "=",
+                "<>", "<<", ">>", "bnot", "not", "and", "or"].includes(token.txt)
+                && (zpIsWide64Type(token.out)
+                    || token.childs.some((child) => zpIsWide64Type(child.out)))) {
+                countedOk = false;
+            }
+            for (const child of token.childs) scanQuadOp(child);
+        };
+        scanQuadOp(body);
         if (countedOk && indexDef0 !== undefined) {
             const scanShare = (token: Token) => {
                 if (token.type === "word" && token.txt !== info.indexName) {
