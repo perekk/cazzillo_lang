@@ -15,3 +15,12 @@ wait-raster 100 !<
 poke 0xc803 peek 0xd012
 wait-raster 200 !<
 poke 0xc804 peek 0xd012
+
+; predicates on synthetic masks: each bit alone
+poke 0xc805 [joy-up? JOY_UP !<] !<
+poke 0xc806 [joy-down? JOY_DOWN !<] !<
+poke 0xc807 [joy-left? JOY_LEFT !<] !<
+poke 0xc808 [joy-right? JOY_RIGHT !<] !<
+poke 0xc809 [joy-fire? JOY_FIRE !<] !<
+poke 0xc80a [joy-left? JOY_RIGHT !<] !<
+poke 0xc80b [joy-fire? 31 !<] !<

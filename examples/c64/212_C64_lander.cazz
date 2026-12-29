@@ -1,8 +1,22 @@
 ; Lunar lander: Battlezone hills, pads, sprite ship.
 ; Joy2 left/right thrust, fire vertical thrust.
+; Keyboard duplicates: A/D lateral, W thrust (VICE joy setup).
 ; Physics in 64ths of a pixel: gravity +1, thrust -4, lateral +-1,
 ; initial vx 12 (0.19 px/frame).
 include "lib/c64-graphics.cazz"
+; Keyboard matrix CIA1: drive column on $DC00, read rows
+; $DC01 active low. A/W column 1, D column 2. Read joy2
+; BEFORE scanning: $DC00 is also joystick port 2.
+'key-a :[poke 0xdc00 0xfd !< [[peek 0xdc01] band 4] = 0]
+'key-w :[poke 0xdc00 0xfd !< [[peek 0xdc01] band 2] = 0]
+'key-d :[poke 0xdc00 0xfb !< [[peek 0xdc01] band 4] = 0]
+; One input mask per frame: joy2 plus WASD folded in,
+; column drive restored to $FF for the next joy read.
+'input :['joy joy2
+  if key-a [joy: joy bor JOY_LEFT]
+  if key-d [joy: joy bor JOY_RIGHT]
+  if key-w [joy: joy bor JOY_FIRE]
+  poke 0xdc00 0xff !< joy]
 spr 'ship' '[
   ".......##......."
   "......####......"
@@ -77,7 +91,7 @@ spr 'flame' '[
 'play :[
   terrain reset-ship 'state 0
   while state = 0 [
-    wait-frame 'joy joy2
+    wait-frame 'joy input
     if [joy-left? joy] and [fuel > 0] [vx: vx - 1 fuel: fuel - 1]
     if [joy-right? joy] and [fuel > 0] [vx: vx + 1 fuel: fuel - 1]
     thrusting: [joy-fire? joy] and [fuel > 0]
@@ -112,8 +126,8 @@ while lives > 0 [play]
 graphics hires copy-charset default-charset
 clear-graphics color-box RED BLACK 0 0 320 200
 gtext 15 10 "GAME OVER"
-gtext 12 12 "FIRE = NEW GAME"
-while [joy-fire? joy2] = false [wait-frame]
+gtext 10 12 "FIRE/W = NEW GAME"
+while [joy-fire? input] = false [wait-frame]
 score: 0 lives: 3 round: 1
 while lives > 0 [play]
 graphics text

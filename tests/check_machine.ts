@@ -20,4 +20,7 @@ eq("joy idle", m[0xc800], 0); eq("joy fire idle", m[0xc801], 0);
 if (m[0xc802] > 2) throw new Error(`wait-frame raster ${m[0xc802]}`); console.log(`ok wait-frame raster ${m[0xc802]}`);
 if (m[0xc803] < 100 || m[0xc803] > 102) throw new Error(`wait-raster 100 got ${m[0xc803]}`); console.log(`ok wait-raster 100 -> ${m[0xc803]}`);
 if (m[0xc804] < 200 || m[0xc804] > 202) throw new Error(`wait-raster 200 got ${m[0xc804]}`); console.log(`ok wait-raster 200 -> ${m[0xc804]}`);
+for (let i=0;i<5;i++) eq(`joy predicate ${i}`, m[0xc805+i], 1);
+eq("joy predicate cross", m[0xc80a], 0);
+eq("joy predicate all", m[0xc80b], 1);
 console.log("SID shadow D400..", [...m.slice(0xd400, 0xd419)].map(x=>x.toString(16)).join(" "));
