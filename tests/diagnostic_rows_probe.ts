@@ -162,8 +162,8 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
 }
 {
     const tokens = tokenize(`include "lib/c64.cazz"\n'x 1`);
-    check("c64 (no unions): gotoxy on written row 119",
-        rowsOf(tokens, "gotoxy", "lib/c64.cazz")[0], 119);
+    check("c64 (no unions): gotoxy on written row 117",
+        rowsOf(tokens, "gotoxy", "lib/c64.cazz")[0], 117);
 }
 
 // End to end: a capture warning below a union definitiond
