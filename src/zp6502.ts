@@ -4047,7 +4047,19 @@ export function zpIsPureExpr(ast: Token): boolean {
 // R8..R13 hot pool, so neither needs spilling; a hot local of the
 // caller cannot share a slot with a callee local, because the
 // allocation analysis sees the caller -> callee edge.
+// Signatures unsafe only because the body contains inline
+// asm (gotoxy): no recursion cycle, address never taken,
+// never reassigned. A register caller may still stage the
+// arguments into the parameter slots and enter at ZPCALL,
+// spilling live temporaries around the JSR exactly as for
+// an ordinary zp call whose result stays on the data
+// stack; the asm clobbering the hot pool would break a
+// classic caller with a live hot variable just the same,
+// so that stays the asm author's contract. Inlining and
+// register-result duplication still refuse these.
+export let zpAsmCallSignatures = new Set<FunctionSignature>();
 export function prepareZpFunctionCalls(ast: Token): void {
+    zpAsmCallSignatures = new Set();
     S.zpUnsafeSignatures = new Set();
     S.zpRecursiveFrameSignatures = new Set();
     S.zpRecursiveSelfCalls = new Map();
@@ -4080,10 +4092,15 @@ export function prepareZpFunctionCalls(ast: Token): void {
             : findSuitableSignature(token.childs, def.signatures);
         return isMacroSignature(signature) ? undefined : signature;
     };
+    const asmMarked = new Set<FunctionSignature>();
+    const otherMarked = new Set<FunctionSignature>();
     const markUnsafeByName = (context: Context | undefined, name: string) => {
         const def = getWordDefinition(context, name);
         if (def?.type === "function") {
-            for (const signature of def.signatures) S.zpUnsafeSignatures.add(signature);
+            for (const signature of def.signatures) {
+                S.zpUnsafeSignatures.add(signature);
+                otherMarked.add(signature);
+            }
         }
     };
 
@@ -4132,15 +4149,16 @@ export function prepareZpFunctionCalls(ast: Token): void {
                     }
                 }
             }
-            // Inline asm anywhere in the body can clobber registers
-            // and hot slots invisibly: keep the whole function on
-            // the classic path when called from a register
-            // expression.
+            // Inline asm anywhere in the body can clobber
+            // registers invisibly: no inlining, no register
+            // result, but a staged ZPCALL entry remains
+            // sound (see zpAsmCallSignatures).
             const hasAsm = (t: Token): boolean =>
                 t.type === "asm"
                 || t.childs.some(hasAsm);
             if (current !== undefined && hasAsm(token)) {
                 S.zpUnsafeSignatures.add(current);
+                asmMarked.add(current);
             }
         }
         if (token.type === "word_block") {
@@ -4258,6 +4276,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
     }
 
     const unsafeBeforeCycle = new Set(S.zpUnsafeSignatures);
+    const cycleMarked = new Set<FunctionSignature>();
     // A signature that can reach itself is recursive (directly or
     // mutually): parameter slots and spill slots would be
     // overwritten by the inner activation, so it falls back.
@@ -4268,6 +4287,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
             const node = stack.pop()!;
             if (node === start) {
                 S.zpUnsafeSignatures.add(start);
+                cycleMarked.add(start);
                 break;
             }
             if (seen.has(node)) continue;
@@ -4275,6 +4295,9 @@ export function prepareZpFunctionCalls(ast: Token): void {
             for (const next of edges.get(node) ?? []) stack.push(next);
         }
     }
+
+    zpAsmCallSignatures = new Set([...asmMarked].filter(signature =>
+        !otherMarked.has(signature) && !cycleMarked.has(signature)));
 
     // Direct scalar recursion gets a zp frame: self-call sites
     // save live own slots on hardware stack after arguments are
@@ -4926,7 +4949,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
         const needed = zpBoolBranchRegistersNeeded(condition);
         return needed !== undefined && needed <= ZP_REGISTER_COUNT;
     };
-    const siteZpCompiled = (site: InlineCallSite): boolean => {
+    const siteZpCompiled = (site: InlineCallSite, candidate?: FunctionSignature): boolean => {
         // A call inside a record field initializer is a zp
         // call only when the whole enclosing construction and
         // statement compile in registers: the climb below
@@ -5045,8 +5068,16 @@ export function prepareZpFunctionCalls(ast: Token): void {
                     // The caller's final expression: classic
                     // in its classic copy, registers in its
                     // ZPCALL copy or inline expansion.
+                    // A self-call in the candidate's own
+                    // final expression compiles in registers
+                    // in the ZPCALL copy that remains once
+                    // the classic copy is dead: the proof is
+                    // circular only in appearance, since the
+                    // classic copy is exactly what is being
+                    // removed (recursive either fact).
                     if (site.enclosing === undefined
                         || (!S.zpClassicDeadSignatures.has(site.enclosing)
+                            && site.enclosing !== candidate
                             && !S.zpInlineSuppressedSignatures.has(site.enclosing))) {
                         return false;
                     }
@@ -5104,7 +5135,10 @@ export function prepareZpFunctionCalls(ast: Token): void {
         changed = false;
         for (const signature of allSignatures) {
             if (S.zpClassicDeadSignatures.has(signature)) continue;
-            if (S.zpUnsafeSignatures.has(signature)) continue;
+            if (S.zpUnsafeSignatures.has(signature)
+                && (otherMarked.has(signature)
+                    || (!S.zpRecursiveFrameSignatures.has(signature)
+                        && !zpAsmCallSignatures.has(signature)))) continue;
             if (S.zpInlineSuppressedSignatures.has(signature)) continue;
             const def = getWordDefinition(signature.token.context,
                 signature.token.txt);
@@ -5114,7 +5148,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
                 && !S.zpRegisterVoidBodies.has(body)) continue;
             if (!definitionEmittedOnce(signature)) continue;
             const sites = inlineCallSites.filter(site => site.callee === signature);
-            if (!sites.every(siteZpCompiled)) continue;
+            if (!sites.every(site => siteZpCompiled(site, signature))) continue;
             S.zpClassicDeadSignatures.add(signature);
             changed = true;
         }
@@ -5177,7 +5211,10 @@ export function prepareZpFunctionCalls(ast: Token): void {
     // final expression classic, so it does not help its
     // callees become classic-dead; no fixpoint needed here.
     for (const signature of allSignatures) {
-        if (S.zpUnsafeSignatures.has(signature)) continue;
+        if (S.zpUnsafeSignatures.has(signature)
+            && (otherMarked.has(signature)
+                || (!S.zpRecursiveFrameSignatures.has(signature)
+                    && !zpAsmCallSignatures.has(signature)))) continue;
         if (S.zpInlineSuppressedSignatures.has(signature)) continue;
         if (S.zpClassicDeadSignatures.has(signature)) continue;
         const def = getWordDefinition(signature.token.context,
@@ -5188,7 +5225,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
             || S.zpRegisterVoidBodies.has(body)) continue;
         if (!definitionEmittedOnce(signature)) continue;
         const sites = inlineCallSites.filter(site => site.callee === signature);
-        if (!sites.every(siteZpCompiled)) continue;
+        if (!sites.every(site => siteZpCompiled(site, signature))) continue;
         S.zpClassicEntryDeadSignatures.add(signature);
     }
 
@@ -5229,8 +5266,10 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
         ? ast.functionSignature
         : findSuitableSignature(ast.childs, def.signatures);
     if (signature === undefined || isMacroSignature(signature)
+        || def.naked
         || (S.zpUnsafeSignatures.has(signature)
-            && !S.zpRecursiveFrameSignatures.has(signature))) return undefined;
+            && !S.zpRecursiveFrameSignatures.has(signature)
+            && !zpAsmCallSignatures.has(signature))) return undefined;
     const scalar = (t: ValueType) => t === "number" || t === "snumber" || t === "byte" || t === "sbyte" || t === "bool";
     const eligible = (t: ValueType) => zpIsWide64Type(t)
         || ((scalar(t) || zpIsWide32Type(t)
@@ -5313,6 +5352,123 @@ export function zpCallRegistersNeeded(ast: Token, call: ZpFunctionCall): number 
     // choose static staging, whose need is the smaller bound
     // already accounted by the caller's register arithmetic.
     return stagedNeeded <= ZP_REGISTER_COUNT ? stagedNeeded : staticNeeded;
+}
+
+// Naked asm call staging: the body expects its arguments
+// on the classic data stack and leaves its result there,
+// entered by a plain JSR to the definition name. A
+// register caller evaluates each argument in registers
+// and pushes it in classic order (pair: length below
+// address; Long: high cell below low), so argument
+// expressions stay in registers instead of dragging the
+// whole statement classic. Live temporaries below the
+// destination spill on the hardware stack around the
+// whole sequence, which is re-entrant (a naked call in a
+// recursive body, or in its own argument, restores its
+// own spill). The result pops into the destination
+// register(s) before the spill restore.
+export type ZpNakedCall = {
+    label: string,
+    ins: ValueType[],
+    out: ValueType,
+};
+export function zpNakedCall(ast: Token): ZpNakedCall | undefined {
+    if (ast.type !== "word") return undefined;
+    const def = getWordDefinition(ast.context, ast.txt);
+    if (def?.type !== "function" || !def.naked) return undefined;
+    const signature = ast.functionSignature !== undefined
+        && def.signatures.includes(ast.functionSignature)
+        ? ast.functionSignature
+        : findSuitableSignature(ast.childs, def.signatures);
+    if (signature === undefined || isMacroSignature(signature)) {
+        return undefined;
+    }
+    if (ast.childs.length !== signature.ins.length) return undefined;
+    const eligible = (t: ValueType) =>
+        t === "number" || t === "snumber" || t === "byte"
+        || t === "sbyte" || t === "bool" || zpIsWide32Type(t)
+        || zpIsPairType(t) || zpIsStructType(t);
+    if (!signature.ins.every(eligible)) return undefined;
+    if (!(eligible(signature.out) || signature.out === "void")) {
+        return undefined;
+    }
+    if (zpTypeContainsUnsupportedNewInteger(ast.context, signature.out)
+        || signature.ins.some(t =>
+            zpTypeContainsUnsupportedNewInteger(ast.context, t))) {
+        return undefined;
+    }
+    return { label: ast.txt, ins: signature.ins, out: signature.out };
+}
+export function zpNakedCallRegistersNeeded(
+    ast: Token, call: ZpNakedCall,
+): number | undefined {
+    let needed = zpIsPairType(call.out) || zpIsWide32Type(call.out)
+        ? 2 : 1;
+    for (let i = 0; i < ast.childs.length; i++) {
+        const type = call.ins[i];
+        const childNeeded = zpIsPairType(type)
+            ? zpPairExprRegistersNeeded(ast.childs[i])
+            : zpIsStructType(type)
+                ? zpStructExprRegistersNeeded(ast.childs[i])
+                : zpExprRegistersNeeded(ast.childs[i]);
+        if (childNeeded === undefined) return undefined;
+        needed = Math.max(needed, childNeeded);
+    }
+    return needed;
+}
+export function compileZpNakedCall(
+    ast: Token, call: ZpNakedCall, reg: number, needHigh = true,
+): Assembly {
+    const asm: Assembly = [
+        `; zp: naked call ${call.label}, arguments staged in registers and pushed in classic order`,
+    ];
+    for (let r = 0; r < reg; r++) {
+        asm.push(`LDA R${r}+1`, "PHA", `LDA R${r}`, "PHA");
+    }
+    const pushCell = (lo: string, hi: string | undefined): Assembly => [
+        `LDA ${lo}`, "STA STACKACCESS",
+        hi !== undefined ? `LDA ${hi}` : "LDA #0",
+        "STA STACKACCESS+1",
+        "JSR PUSH16",
+    ];
+    for (let i = 0; i < ast.childs.length; i++) {
+        const type = call.ins[i];
+        if (zpIsPairType(type)) {
+            asm.push(...compilePairExprToZpRegisters(ast.childs[i], reg));
+            asm.push(...pushCell(`R${reg + 1}`, `R${reg + 1}+1`));
+            asm.push(...pushCell(`R${reg}`, `R${reg}+1`));
+        } else if (zpIsWide32Type(type)) {
+            asm.push(...compileLongOperand(ast.childs[i], reg));
+            asm.push(...pushCell(`R${reg + 1}`, `R${reg + 1}+1`));
+            asm.push(...pushCell(`R${reg}`, `R${reg}+1`));
+        } else if (zpIsStructType(type)) {
+            asm.push(...compileStructExprToZpRegister(ast.childs[i], reg));
+            asm.push(...pushCell(`R${reg}`, `R${reg}+1`));
+        } else {
+            const wide = type === "number" || type === "snumber";
+            asm.push(...compileExprToZpRegister(ast.childs[i], reg, wide));
+            asm.push(...pushCell(`R${reg}`, wide ? `R${reg}+1` : undefined));
+        }
+    }
+    asm.push(`JSR ${call.label}`);
+    const popCell = (dest: string, high: boolean): Assembly => [
+        "JSR POP16",
+        "LDA STACKACCESS", `STA ${dest}`,
+        ...(high ? ["LDA STACKACCESS+1", `STA ${dest}+1`] : []),
+    ];
+    if (zpIsPairType(call.out)) {
+        asm.push(...popCell(`R${reg}`, true));
+        asm.push(...popCell(`R${reg + 1}`, true));
+    } else if (zpIsWide32Type(call.out)) {
+        asm.push(...popCell(`R${reg}`, true));
+        asm.push(...popCell(`R${reg + 1}`, true));
+    } else if (call.out !== "void") {
+        asm.push(...popCell(`R${reg}`, needHigh));
+    }
+    for (let r = reg - 1; r >= 0; r--) {
+        asm.push("PLA", `STA R${r}`, "PLA", `STA R${r}+1`);
+    }
+    return asm;
 }
 
 // Registers needed for a string/array pair expression, address
@@ -5406,6 +5562,10 @@ export function zpPairExprRegistersNeeded(ast: Token): number | undefined {
     const call = zpFunctionCall(ast);
     if (call !== undefined && call.resultIsPair) {
         return zpCallRegistersNeeded(ast, call);
+    }
+    const naked = zpNakedCall(ast);
+    if (naked !== undefined && zpIsPairType(naked.out)) {
+        return zpNakedCallRegistersNeeded(ast, naked);
     }
     return undefined;
 }
@@ -5507,6 +5667,10 @@ export function zpStructExprRegistersNeeded(ast: Token): number | undefined {
     const call = zpFunctionCall(ast);
     if (call !== undefined && call.resultIsStruct) {
         return zpCallRegistersNeeded(ast, call);
+    }
+    const naked = zpNakedCall(ast);
+    if (naked !== undefined && zpIsStructType(naked.out)) {
+        return zpNakedCallRegistersNeeded(ast, naked);
     }
     return undefined;
 }
@@ -5640,6 +5804,10 @@ export function zpLongRegistersNeeded(ast: Token): number | undefined {
         const call = zpFunctionCall(ast);
         if (call !== undefined && call.resultIsLong) {
             return zpCallRegistersNeeded(ast, call);
+        }
+        const naked = zpNakedCall(ast);
+        if (naked !== undefined && zpIsWide32Type(naked.out)) {
+            return zpNakedCallRegistersNeeded(ast, naked);
         }
     }
     if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2) {
@@ -5963,6 +6131,12 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
     const call = zpFunctionCall(ast);
     if (call !== undefined && !call.resultIsPair && !call.resultIsStruct && !call.resultIsVoid) {
         return zpCallRegistersNeeded(ast, call);
+    }
+    const naked = zpNakedCall(ast);
+    if (naked !== undefined && naked.out !== "void"
+        && !zpIsPairType(naked.out) && !zpIsStructType(naked.out)
+        && !zpIsWide32Type(naked.out)) {
+        return zpNakedCallRegistersNeeded(ast, naked);
     }
     return undefined;
 }
@@ -6925,6 +7099,10 @@ export function compileStructExprToZpRegister(ast: Token, reg: number): Assembly
     if (call !== undefined && call.resultIsStruct) {
         return compileZpCall(ast, call, reg);
     }
+    const naked = zpNakedCall(ast);
+    if (naked !== undefined && zpIsStructType(naked.out)) {
+        return compileZpNakedCall(ast, naked, reg);
+    }
     // Unreachable when zpStructExprRegistersNeeded accepted the
     // expression; keep a loud marker instead of silent bad code.
     return [`; zp: unsupported struct expression ${ast.txt}`];
@@ -7262,6 +7440,10 @@ export function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly 
     const call = zpFunctionCall(ast);
     if (call !== undefined && call.resultIsPair) {
         return compileZpCall(ast, call, reg);
+    }
+    const naked = zpNakedCall(ast);
+    if (naked !== undefined && zpIsPairType(naked.out)) {
+        return compileZpNakedCall(ast, naked, reg);
     }
     // Unreachable when zpPairExprRegistersNeeded accepted the
     // expression; keep a loud marker instead of silent bad code.
@@ -7966,6 +8148,10 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
         if (call !== undefined && call.resultIsLong) {
             return compileZpCall(ast, call, reg);
         }
+        const naked = zpNakedCall(ast);
+        if (naked !== undefined && zpIsWide32Type(naked.out)) {
+            return compileZpNakedCall(ast, naked, reg);
+        }
     }
     if ((ast.type === "plus" || ast.type === "minus"
         || ast.type === "band" || ast.type === "bor" || ast.type === "bxor")
@@ -8531,6 +8717,11 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
     const call = zpFunctionCall(ast);
     if (call !== undefined && !call.resultIsPair) {
         return compileZpCall(ast, call, reg, needHigh);
+    }
+    const naked = zpNakedCall(ast);
+    if (naked !== undefined && naked.out !== "void"
+        && !zpIsPairType(naked.out)) {
+        return compileZpNakedCall(ast, naked, reg, needHigh);
     }
     if (ast.type === "arrow") {
         const field = zpStructField(ast)!;
@@ -14493,6 +14684,14 @@ export function compilePokeZpRegister(ast: Token): Assembly | undefined {
 // register expression.
 export function compileCallStatementZpRegister(ast: Token): Assembly | undefined {
     if (ast.type !== "word" || ast.out !== "void") return undefined;
+    const naked = zpNakedCall(ast);
+    if (naked !== undefined && naked.out === "void") {
+        const needed = zpNakedCallRegistersNeeded(ast, naked);
+        if (needed === undefined || needed > ZP_REGISTER_COUNT) {
+            return undefined;
+        }
+        return compileZpNakedCall(ast, naked, 0);
+    }
     const call = zpFunctionCall(ast);
     if (call === undefined || !call.resultIsVoid) return undefined;
     const needed = zpCallRegistersNeeded(ast, call);
