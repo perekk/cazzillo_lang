@@ -5251,6 +5251,16 @@ export const emitters6502: Record<TokenType, Emitter> = {
         },
     },
     "priority": {
+        // Declaration metadata: the priority number is not
+        // a runtime value. Without this the child literal
+        // pushed a cell on the data stack at every call of
+        // a priority-declared word (the Decimal operators
+        // and !d), leaking one cell per call and corrupting
+        // anything staged under the call -- a quad compare
+        // with a Decimal temporary on the right read the
+        // leaked priority as its left operand. The x86 and
+        // m68k tables already skip the child this way.
+        childPrelude: () => undefined,
         emit: _token => {
             return []
         },
