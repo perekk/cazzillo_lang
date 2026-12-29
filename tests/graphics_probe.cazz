@@ -211,6 +211,9 @@ gtext 0 25 "OFF"
 cell-color 5 5 RED BLUE
 cell-color 40 0 RED BLUE
 cell-color -1 0 RED BLUE
+pen RED
+paper BLUE
+line 0 0 30 10
 pen GREEN
 paper PURPLE
 plot 300 10

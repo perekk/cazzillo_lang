@@ -17,7 +17,7 @@
 // Bench numbers are emulated milliseconds (KERNAL
 // jiffy clock, about 16 ms granularity).
 
-const GOLDEN_CHECKSUM = 633413202; // fill-circle r+1/2 rule + rawplot pixel
+const GOLDEN_CHECKSUM = 663182129; // + diag from cell (0,0) probe
 
 const root = new URL("..", import.meta.url).pathname;
 const tmp = await Deno.makeTempDir({ prefix: "cazz-gfx-" });
@@ -316,6 +316,8 @@ gtext(0, 25, "OFF");
 cellColor(5, 5, RED, BLUE);
 cellColor(40, 0, RED, BLUE);
 cellColor(-1, 0, RED, BLUE);
+pen = RED; paper = BLUE;
+line(0, 0, 30, 10);
 pen = GREEN; paper = PURPLE;
 plot(300, 10);
 pen = WHITE; paper = BLACK;

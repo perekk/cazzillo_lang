@@ -375,17 +375,20 @@ def map-ram [poke 1 0x30 !<]
 ]
 
 ; --- lines ----------------------------------------------
-'gfx-abs :['v SNumber either v < 0 [0 - v] [v]]
-'gfx-sign :['v SNumber either v < 0 [-1] [1]]
+'gfx-abs :['v SNumber
+  if v < 0 [v: 0 - v]
+  v
+]
 
 
 ; One horizontal byte span: masked first byte, whole
 ; 0xFF bytes eight addresses apart unrolled by four,
 ; masked last byte. bytes is last-first byte index.
 'gfx-span-bytes :['addr Number 'left Byte 'right Byte 'bytes Number
-  either bytes = 0 [
+  if bytes = 0 [
     poke addr [peek addr] bor [left band right] !<
-  ] [
+  ]
+  if bytes > 0 [
     poke addr [peek addr] bor left
     addr: addr + 8
     'n [bytes - 1] !<
@@ -435,8 +438,9 @@ def map-ram [poke 1 0x30 !<]
 'gfx-hline :['x1 SNumber 'x2 SNumber 'y SNumber
   'uy y !n
   if uy < 200 [
-    'lo either x1 < x2 [x1] [x2]
-    'hi either x1 < x2 [x2] [x1]
+    'lo x1
+    'hi x2
+    if x2 < x1 [lo: x2 hi: x1]
     if lo < 0 [lo: 0]
     if hi > 319 [hi: 319]
     if lo <= hi [
@@ -460,8 +464,9 @@ def map-ram [poke 1 0x30 !<]
 'gfx-vline :['x SNumber 'y1 SNumber 'y2 SNumber
   'ux x !n
   if ux < 320 [
-    'lo either y1 < y2 [y1] [y2]
-    'hi either y1 < y2 [y2] [y1]
+    'lo y1
+    'hi y2
+    if y2 < y1 [lo: y2 hi: y1]
     if lo < 0 [lo: 0]
     if hi > 199 [hi: 199]
     if lo <= hi [
@@ -600,10 +605,14 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 'gfx-diag-fast :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  'dx [either x2 >= x1 [x2 - x1] [x1 - x2]] !n
-  'dy [either y2 >= y1 [y2 - y1] [y1 - y2]] !n
-  'xdir either x2 >= x1 [1 !<] [0 !<]
-  'ydir either y2 >= y1 [1 !<] [0 !<]
+  'sdx x2 - x1
+  'xdir 1 !<
+  if sdx < 0 [sdx: 0 - sdx xdir: 0 !<]
+  'dx sdx !n
+  'sdy y2 - y1
+  'ydir 1 !<
+  if sdy < 0 [sdy: 0 - sdy ydir: 0 !<]
+  'dy sdy !n
   'ux x1 !n
   'uy y1 !n
   'row uy band 248
@@ -612,10 +621,11 @@ def map-ram [poke 1 0x30 !<]
   'cell GFX_SCREEN + [row shl 2] + row + [ux shr 3]
   'yb [uy band 7] !<
   'err [dx - dy] * 2 + 1024
-  either dx >= dy [
+  if dx >= dy [
     gfx-diag-xmajor addr mask cell yb dx + 1 err
       dx + 1024 - dy * 2 dy * 2 dx * 2 xdir ydir
-  ] [
+  ]
+  if dx < dy [
     gfx-diag-ymajor addr mask cell yb dy + 1 err
       1024 - dy + dx * 2 dx * 2 dy * 2 xdir ydir
   ]
@@ -626,9 +636,11 @@ def map-ram [poke 1 0x30 !<]
 ; edge keeps its pattern; plot clips each point.
 'gfx-diag :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
   'dx [gfx-abs [x2 - x1]] !n
-  'sx either x2 >= x1 [1] [65535]
+  'sx 1
+  if x2 < x1 [sx: 65535]
   'ady [gfx-abs [y2 - y1]] !n
-  'sy either y2 >= y1 [1] [65535]
+  'sy 1
+  if y2 < y1 [sy: 65535]
   'err dx - ady + 32768
   'x [x1 !n] + 512
   'y [y1 !n] + 512
@@ -654,13 +666,15 @@ def map-ram [poke 1 0x30 !<]
 ]
 
 'gfx-line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  cond [
-    y1 = y2 [gfx-hline x1 x2 y1]
-    x1 = x2 [gfx-vline x1 y1 y2]
-    true    [either x1 >= 0 and x1 < 320 and x2 >= 0 and x2 < 320
-               and y1 >= 0 and y1 < 200 and y2 >= 0 and y2 < 200
-               [gfx-diag-fast x1 y1 x2 y2]
-               [gfx-diag x1 y1 x2 y2]]
+  if y1 = y2 [gfx-hline x1 x2 y1]
+  if [y1 = y2] ! [
+    if x1 = x2 [gfx-vline x1 y1 y2]
+    if [x1 = x2] ! [
+      'onscreen x1 >= 0 and x1 < 320 and x2 >= 0 and x2 < 320
+        and y1 >= 0 and y1 < 200 and y2 >= 0 and y2 < 200
+      if onscreen [gfx-diag-fast x1 y1 x2 y2]
+      if [onscreen] ! [gfx-diag x1 y1 x2 y2]
+    ]
   ]
 ]
 
@@ -679,7 +693,8 @@ def map-ram [poke 1 0x30 !<]
 ; pays only the two edge masks per row.
 'gfx-fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
   if w > 0 and h > 0 [
-    either x >= 0 and y >= 0 and x + w <= 320 and y + h <= 200 [
+    'onscreen x >= 0 and y >= 0 and x + w <= 320 and y + h <= 200
+    if onscreen [
       ; Fully on screen: masks, byte count and cell
       ; row computed once, the row address advances
       ; incrementally, cell colours written once per
@@ -711,7 +726,8 @@ def map-ram [poke 1 0x30 !<]
           ]
         ]
       ]
-    ] [
+    ]
+    if [onscreen] ! [
       'row 0
       while row < h [
         gfx-hline x [x + w - 1] [y + row]
@@ -762,15 +778,28 @@ def map-ram [poke 1 0x30 !<]
 'gfx-fill-circle :['cx SNumber 'cy SNumber 'r SNumber
   if r >= 0 [
     'dy 0
-    while dy <= r [
-      'half either r < 256 [
-        sqrt [r !n * r !n + r !n - dy !n * dy !n]
-      ] [
-        [sqrt [[r !l] * [r !l] + [r !l] - [dy !l] * [dy !l]]] !n
+    'half 0
+    if r !n < 256 [
+      'rr r !n * r !n + r !n
+      'dy2 0
+      while dy <= r [
+        half: sqrt rr - dy2
+        gfx-hline [cx - half !sn] [cx + half !sn] [cy + dy]
+        if dy > 0 [gfx-hline [cx - half !sn] [cx + half !sn] [cy - dy]]
+        dy2: dy2 + dy !n * 2 + 1
+        inc dy
       ]
-      gfx-hline [cx - half] [cx + half] [cy + dy]
-      if dy > 0 [gfx-hline [cx - half] [cx + half] [cy - dy]]
-      inc dy
+    ]
+    if r !n >= 256 [
+      'rrl [r !l] * [r !l] + [r !l]
+      'dy2l 0 !l
+      while dy <= r [
+        half: [sqrt rrl - dy2l] !n
+        gfx-hline [cx - half !sn] [cx + half !sn] [cy + dy]
+        if dy > 0 [gfx-hline [cx - half !sn] [cx + half !sn] [cy - dy]]
+        dy2l: dy2l + [dy !l] * 2 !l + 1 !l
+        inc dy
+      ]
     ]
   ]
 ]
@@ -795,26 +824,35 @@ def map-ram [poke 1 0x30 !<]
     'y ry
     'dx 0 !l
     'dy 8 !l * rx2 * [ry !l]
-    'd1 bias + 4 !l * ry2 - 4 !l * rx2 * [ry !l] + rx2
+    'q1 4 !l * ry2
+    'q2 4 !l * rx2
+    'd1 bias + rx2 + q1
+    't1 q2 * [ry !l]
+    d1: d1 - t1
     while dx < dy [
       gfx-plot-xy [cx + x] !n [cy + y] !n
       gfx-plot-xy [cx - x] !n [cy + y] !n
       gfx-plot-xy [cx + x] !n [cy - y] !n
       gfx-plot-xy [cx - x] !n [cy - y] !n
-      either d1 < bias [
-        inc x
-        dx: dx + 8 !l * ry2
-        d1: d1 + dx + 4 !l * ry2
-      ] [
-        inc x
+      'neg d1 < bias
+      inc x
+      dx: dx + 8 !l * ry2
+      if neg [d1: d1 + dx + 4 !l * ry2]
+      if [neg] ! [
         dec y
-        dx: dx + 8 !l * ry2
         dy: dy - 8 !l * rx2
         d1: d1 + dx - dy + 4 !l * ry2
       ]
     ]
-    'd2 bias + ry2 * [2 !l * [x !l] + 1 !l] * [2 !l * [x !l] + 1 !l]
-      + 4 !l * rx2 * [y !l - 1 !l] * [y !l - 1 !l] - 4 !l * rx2 * ry2
+    'a1 2 !l * [x !l] + 1 !l
+    'b1 [y !l] - 1 !l
+    't2 ry2 * a1
+    't3 q2 * b1
+    'd2 bias + t2 * a1
+    't5 t3 * b1
+    d2: d2 + t5
+    't4 q2 * ry2
+    d2: d2 - t4
     while y >= 0 [
       gfx-plot-xy [cx + x] !n [cy + y] !n
       gfx-plot-xy [cx - x] !n [cy + y] !n
@@ -896,12 +934,14 @@ def map-ram [poke 1 0x30 !<]
 'point :['x Number 'y Number gfx-point-xy x y]
 'point :['x SNumber 'y SNumber gfx-point-xy x !n y !n]
 'gfx-line-xy :['x1 Number 'y1 Number 'x2 Number 'y2 Number
-  cond [
-    y1 = y2 [gfx-hline x1 !sn x2 !sn y1 !sn]
-    x1 = x2 [gfx-vline x1 !sn y1 !sn y2 !sn]
-    true [either x1 < 320 and x2 < 320 and y1 < 200 and y2 < 200
-      [gfx-diag-fast x1 !sn y1 !sn x2 !sn y2 !sn]
-      [gfx-diag x1 !sn y1 !sn x2 !sn y2 !sn]]
+  if y1 = y2 [gfx-hline x1 !sn x2 !sn y1 !sn]
+  if [y1 = y2] ! [
+    if x1 = x2 [gfx-vline x1 !sn y1 !sn y2 !sn]
+    if [x1 = x2] ! [
+      'onscreen x1 < 320 and x2 < 320 and y1 < 200 and y2 < 200
+      if onscreen [gfx-diag-fast x1 !sn y1 !sn x2 !sn y2 !sn]
+      if [onscreen] ! [gfx-diag x1 !sn y1 !sn x2 !sn y2 !sn]
+    ]
   ]
 ]
 'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number

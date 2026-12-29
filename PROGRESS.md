@@ -18,3 +18,9 @@ Base a561f74, branch gabriele-nadia-gfx. Piano: cazzillo-gabriele-elena-gfx/GFX-
   via R0/R1, t/dy2/dx2/yb assoluti (11 param oltre pool zp).
   Leve generiche candidate in zpCompareBranchAsm (Byte carry,
   Number vs 0 ORA) da misurare a parte.
+- 45% F1 + fallback zero: fill r25 187915->126882, r80 662022->476086
+  (rr/dy2 incrementale, either->if, span-bytes either->if, hline lo/hi,
+  cond linea->if, ellisse d1/d2 a passi con temporanei Long).
+  fallback207 8->0. check_graphics OK, golden 663182129 (probe diag
+  da cella 0,0 pen RED: oracolo celle passa, bug chiuso con probe).
+  prg bench 17718, 207 17566 (+989 vs base: corpi major).
