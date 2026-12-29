@@ -1004,6 +1004,237 @@ def map-ram [poke 1 0x30 !<]
   ]
 ]
 
+; --- blit / grab ----------------------------------------
+; Packed-pixel rectangles between a Byte array and
+; the bitmap: the software-sprite primitive. Array
+; layout is row-major packed bits, ceil(w/8) bytes
+; per row, most significant bit leftmost, exactly
+; the bytes a sprite definition would hold. The
+; array must hold at least ceil(w/8)*h bytes.
+;
+;   blit-mode xor
+;   blit ship x y 24 21
+;   grab background x y 24 21
+;
+; blit stamps the array onto the bitmap under the
+; global mode (default set); grab copies the bitmap
+; rectangle back into the array, ignoring the mode,
+; bits outside w in the last byte zeroed. Both clip
+; silently to the screen, source offset included,
+; so a sprite can slide off any edge. Modes, per
+; pixel inside the rectangle (outside untouched):
+;   set    dst = src          clear  dst = dst & ~src
+;   xor    dst = dst ^ src    OR     dst = dst | src
+;   AND    dst = dst & src
+; OR/AND are uppercase because lowercase or/and are
+; the infix Bool operators and cannot be captured
+; as a marker word (blit-mode or would parse the
+; next statement as its right operand).
+; Software sprite: grab the background, blit the
+; ship (or blit-mode or for a masked look), blit
+; the background back to restore. A direct
+; screen-to-screen copy is design only for now
+; (Perekk 2026-12-29), not implemented.
+'gfx-blit-mode-value 0 !<
+
+'blit-mode :['mode Syntax Word
+  'name mode -> parola !str
+  either name = "set" or name = "'set'" or name = "SET" or name = "'SET'" [
+    '[gfx-blit-mode-value: 0 !<]
+  ] [
+    either name = "clear" or name = "'clear'" or name = "CLEAR" or name = "'CLEAR'" [
+      '[gfx-blit-mode-value: 1 !<]
+    ] [
+      either name = "xor" or name = "'xor'" or name = "XOR" or name = "'XOR'" [
+        '[gfx-blit-mode-value: 2 !<]
+      ] [
+        either name = "OR" or name = "'OR'" [
+          '[gfx-blit-mode-value: 3 !<]
+        ] [
+          either name = "AND" or name = "'AND'" [
+            '[gfx-blit-mode-value: 4 !<]
+          ] [
+            error mode "blit-mode: write blit-mode set, clear, xor, OR or AND"
+          ]
+        ]
+      ]
+    ]
+  ]
+]
+
+; One destination byte under the mode: s already
+; masked to the rectangle, m the rectangle mask.
+'gfx-blit-apply :['daddr Number 's Byte 'm Byte
+  'd peek daddr
+  either gfx-blit-mode-value = 0 !< [
+    poke daddr [[d band [m bxor 255]] bor s] !<
+  ] [
+    either gfx-blit-mode-value = 1 !< [
+      poke daddr [d band [s bxor 255]] !<
+    ] [
+      either gfx-blit-mode-value = 2 !< [
+        poke daddr [d bxor s] !<
+      ] [
+        either gfx-blit-mode-value = 3 !< [
+          poke daddr [d bor s] !<
+        ] [
+          poke daddr [[d band [m bxor 255]] bor [d band s]] !<
+        ]
+      ]
+    ]
+  ]
+]
+
+'gfx-blit :['arr array Byte
+    'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    'sx 0 !sn 'sy 0 !sn 'dx x 'dy y 'cw w 'ch h
+    if x < 0 [sx: 0 - x dx: 0 cw: w + x]
+    if y < 0 [sy: 0 - y dy: 0 ch: h + y]
+    if dx + cw > 320 [cw: 320 - dx]
+    if dy + ch > 200 [ch: 200 - dy]
+    if cw > 0 and ch > 0 and dx < 320 and dy < 200 [
+      'stride [[w !n + 7] shr 3]
+      'src arr !addr
+      'udx dx !n 'udy dy !n
+      'rowaddr GFX_BITMAP + [[udy band 248] shl 5]
+        + [[udy band 248] shl 3]
+        + [udx band 0xfff8] + [udy band 7]
+      'yb [udy band 7] !<
+      'first-mask [255 shr [udx band 7]] !<
+      'last-mask [[255 shl [7 - [[udx + cw !n - 1] band 7]]] band 255] !<
+      'nbytes [[[udx band 7] + cw !n + 7] shr 3]
+      'aligned [[udx band 7] = [sx !n band 7]]
+      ; Source phase is constant across columns: qb
+      ; is the bit shift, qi0 the first source byte.
+      ; q0 < 0 only when clipping left by less than
+      ; a byte; that first byte is peeled in the row
+      ; loop by the first flag.
+      'q0 sx - [udx band 7] !sn
+      'qb [[q0 !n] band 7] !<
+      'rqb [8 - qb !n] !<
+      'qi0 0
+      if q0 >= 0 [qi0: q0 !n shr 3]
+      'srcrow src + sy !n * stride + qi0
+      'rows ch !<
+      'cols nbytes !<
+      while rows > 0 !< [
+        'daddr rowaddr
+        'sptr srcrow
+        'c cols
+        'first true
+        while c > 0 !< [
+          'm 255 !<
+          if c = cols [m: first-mask]
+          if c = 1 !< [m: m band last-mask]
+          's 0 !<
+          either aligned [
+            s: peek sptr
+          ] [
+            either first and q0 < 0 [
+              s: [peek sptr] shr [0 - q0] !n
+            ] [
+              s: [peek sptr] shl qb
+              s: s bor [[peek sptr + 1] shr rqb] !<
+            ]
+          ]
+          gfx-blit-apply daddr [s band m] !< m
+          if [first and q0 < 0] ! [inc sptr]
+          first: false
+          daddr: daddr + 8
+          dec c
+        ]
+        srcrow: srcrow + stride
+        dec rows
+        if rows > 0 !< [
+          either yb < 7 !< [inc yb inc rowaddr] [
+            yb: 0 !< rowaddr: rowaddr + 313
+          ]
+        ]
+      ]
+    ]
+  ]
+]
+
+'gfx-grab :['arr array Byte
+    'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  if w > 0 and h > 0 [
+    'sx 0 !sn 'sy 0 !sn 'dx x 'dy y 'cw w 'ch h
+    if x < 0 [sx: 0 - x dx: 0 cw: w + x]
+    if y < 0 [sy: 0 - y dy: 0 ch: h + y]
+    if dx + cw > 320 [cw: 320 - dx]
+    if dy + ch > 200 [ch: 200 - dy]
+    'stride [[w !n + 7] shr 3]
+    'dst arr !addr
+    ; Rows outside the screen and bytes outside the
+    ; clipped span read as zero, so a grabbed sprite
+    ; blitted back at the same place restores it.
+    'r 0
+    while r < h [
+      'c 0
+      while c < stride [
+        poke dst + r !n * stride + c 0 !<
+        inc c
+      ]
+      inc r
+    ]
+    if cw > 0 and ch > 0 and dx < 320 and dy < 200 [
+      'udx dx !n 'udy dy !n
+      'rowaddr GFX_BITMAP + [[udy band 248] shl 5]
+        + [[udy band 248] shl 3]
+        + [udx band 0xfff8] + [udy band 7]
+      'yb [udy band 7] !<
+      'first-mask [255 shr [sx !n band 7]] !<
+      'last-mask [[255 shl [7 - [[sx !n + cw !n - 1] band 7]]] band 255] !<
+      'j0 [sx !n shr 3]
+      'nbytes [[[sx !n band 7] + cw !n + 7] shr 3]
+      'aligned [[udx band 7] = [sx !n band 7]]
+      'q0 [udx band 7] !sn - [sx !n band 7] !sn
+      'qb [[q0 !n] band 7] !<
+      'rqb [8 - qb !n] !<
+      'qi0 0
+      if q0 >= 0 [qi0: q0 !n shr 3]
+      'dstrow dst + sy !n * stride + j0
+      'rows ch !<
+      'cols nbytes !<
+      while rows > 0 !< [
+        'sptr rowaddr + qi0 * 8
+        'dptr dstrow
+        'c cols
+        'first true
+        while c > 0 !< [
+          'm 255 !<
+          if c = cols [m: first-mask]
+          if c = 1 !< [m: m band last-mask]
+          's 0 !<
+          either aligned [
+            s: peek sptr
+          ] [
+            either first and q0 < 0 [
+              s: [peek sptr] shr [0 - q0] !n
+            ] [
+              s: [peek sptr] shl qb
+              s: s bor [[peek sptr + 8] shr rqb] !<
+            ]
+          ]
+          poke dptr [s band m] !<
+          if [first and q0 < 0] ! [sptr: sptr + 8]
+          first: false
+          inc dptr
+          dec c
+        ]
+        dstrow: dstrow + stride
+        dec rows
+        if rows > 0 !< [
+          either yb < 7 !< [inc yb inc rowaddr] [
+            yb: 0 !< rowaddr: rowaddr + 313
+          ]
+        ]
+      ]
+    ]
+  ]
+]
+
 ; --- public coordinate overloads ------------------------
 ; Number/Number and SNumber/SNumber over the internal
 ; SNumber bodies above. Literals adapt to either.
@@ -1062,3 +1293,11 @@ def map-ram [poke 1 0x30 !<]
   gfx-gtext col !sn row !sn s]
 'gtext :['col SNumber 'row SNumber 's String
   gfx-gtext col row s]
+'blit :['arr array Byte 'x Number 'y Number 'w Number 'h Number
+  gfx-blit arr x !sn y !sn w !sn h !sn]
+'blit :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  gfx-blit arr x y w h]
+'grab :['arr array Byte 'x Number 'y Number 'w Number 'h Number
+  gfx-grab arr x !sn y !sn w !sn h !sn]
+'grab :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  gfx-grab arr x y w h]

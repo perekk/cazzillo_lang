@@ -17,7 +17,7 @@
 // Bench numbers are emulated milliseconds (KERNAL
 // jiffy clock, about 16 ms granularity).
 
-const GOLDEN_CHECKSUM = 2624139963; // pure bitmap + color-box
+const GOLDEN_CHECKSUM = 3171570998; // pure bitmap + color-box + blit/grab
 
 const root = new URL("..", import.meta.url).pathname;
 const tmp = await Deno.makeTempDir({ prefix: "cazz-gfx-" });
@@ -326,6 +326,65 @@ colorBox(YELLOW, BLACK, 315, 195, 20, 20);
 line(0, 0, 30, 10);
 plot(300, 10);
 plot(310, 190);
+
+
+// blit/grab oracle, pixel-wise, packed row-major
+// array ceil(w/8) bytes/row, MSB leftmost.
+const blitSrc = [255,129,240, 129,66,144, 129,36,144, 255,24,240];
+const blitBg = new Array(12).fill(0);
+let blitMode = "set";
+function getPix(x: number, y: number) {
+  return (bitmap[(y & 248) * 40 + (x & 0xfff8) + (y & 7)] >> (7 - (x & 7))) & 1;
+}
+function setPix(x: number, y: number, v: number) {
+  const i = (y & 248) * 40 + (x & 0xfff8) + (y & 7);
+  if (v) bitmap[i] |= 128 >> (x & 7); else bitmap[i] &= ~(128 >> (x & 7));
+}
+function blit(arr: number[], x: number, y: number, w: number, h: number) {
+  const stride = Math.ceil(w / 8);
+  for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
+    const px = x + c, py = y + r;
+    if (px < 0 || px >= 320 || py < 0 || py >= 200) continue;
+    const src = (arr[r * stride + (c >> 3)] >> (7 - (c & 7))) & 1;
+    const dst = getPix(px, py);
+    setPix(px, py, blitMode === "set" ? src :
+      blitMode === "clear" ? dst & ~src :
+      blitMode === "xor" ? dst ^ src :
+      blitMode === "OR" ? dst | src : dst & src);
+  }
+}
+function grab(arr: number[], x: number, y: number, w: number, h: number) {
+  const stride = Math.ceil(w / 8);
+  arr.fill(0);
+  for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
+    const px = x + c, py = y + r;
+    if (px < 0 || px >= 320 || py < 0 || py >= 200) continue;
+    if (getPix(px, py)) arr[r * stride + (c >> 3)] |= 128 >> (c & 7);
+  }
+}
+blit(blitSrc, 13, 7, 20, 4);
+blitMode = "xor";
+blit(blitSrc, 13, 7, 20, 4);
+blit(blitSrc, 21, 15, 20, 4);
+blitMode = "OR";
+fillRect(40, 20, 20, 4);
+blit(blitSrc, 43, 20, 20, 4);
+blitMode = "clear";
+blit(blitSrc, 43, 20, 20, 4);
+blitMode = "and";
+fillRect(70, 20, 20, 4);
+blit(blitSrc, 73, 20, 20, 4);
+blitMode = "set";
+blit(blitSrc, -5, -2, 20, 4);
+blit(blitSrc, 310, 197, 20, 4);
+blit(blitSrc, 400, 0, 20, 4);
+blit(blitSrc, 0, 0, 0, 4);
+grab(blitBg, 13, 15, 20, 4);
+blit(blitBg, 100, 160, 20, 4);
+grab(blitBg, -3, 30, 20, 4);
+blit(blitBg, 150, 160, 20, 4);
+grab(blitBg, 305, 190, 20, 4);
+blit(blitBg, 200, 160, 20, 4);
 
 // ---- comparison ---------------------------------------------
 let failures = 0;

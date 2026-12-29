@@ -107,6 +107,13 @@ include "lib/trig.cazz"
 'sink 0
 'sink-long 0 !l
 
+'blit-src array [
+  255 !< 129 !< 240 !<
+  129 !< 66 !< 144 !<
+  129 !< 36 !< 144 !<
+  255 !< 24 !< 240 !<
+]
+'blit-bg array 12 Byte
 paper BLACK
 border BLUE
 graphics hires
@@ -210,5 +217,28 @@ poke 51476 [either point-b [1] [0]] !<
 poke 51477 [either point-c [1] [0]] !<
 poke 51478 [either point-d [1] [0]] !<
 
+blit blit-src 13 7 20 4
+blit-mode xor
+blit blit-src 13 7 20 4
+blit blit-src 21 15 20 4
+blit-mode OR
+fill-rect 40 20 20 4
+blit blit-src 43 20 20 4
+blit-mode clear
+blit blit-src 43 20 20 4
+blit-mode AND
+fill-rect 70 20 20 4
+blit blit-src 73 20 20 4
+blit-mode set
+blit blit-src -5 -2 20 4
+blit blit-src 310 197 20 4
+blit blit-src 400 0 20 4
+blit blit-src 0 0 0 4
+grab blit-bg 13 15 20 4
+blit blit-bg 100 160 20 4
+grab blit-bg -3 30 20 4
+blit blit-bg 150 160 20 4
+grab blit-bg 305 190 20 4
+blit blit-bg 200 160 20 4
 graphics text
 print "DONE"
