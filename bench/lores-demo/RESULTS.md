@@ -117,3 +117,71 @@ base: `examples/c64/215_C64_lores_ships.png`
 player; state forced in a throwaway variant,
 hit -> explode -> respawn verified by Ugo via
 monitor-poked bullet).
+
+## Beam chasing (Aldo, 2026-12-30)
+
+Perekk saw much flicker: the old loop restored
+both saucers right after wait-frame and redrew
+them 1.64 frames later, so the beam passed over
+erased/partial saucers. Now one saucer updates
+per frame, alternating, restore/grab/stamp in a
+row only after wait-raster (threshold semantics,
+same as Amiga: already past returns at once)
+says the beam is below old and new position
+(raster 53+4*bottom-quadrant: first text row 51
+PAL, quadrant 4 lines, +2 margin). Each saucer
+still steps once every two frames (25/s). The
+player redraw takes the frame instead of a
+saucer while A/D is held: saucers pause, declared
+(saucer 17.3k + player 10.8k + logic 1.1k does
+not fit 19,656). Bullet now moves 1 quadrant
+per frame instead of 2 per two-frame step, same
+speed. Border: red work, green wait/free.
+
+Measured work per frame iteration, wait excluded
+(CIA/VICE warp PAL, probe_frame, A/B alternating
+so the stamp plan cache misses as in the demo,
+builds constant 15, oracle 1000/1000):
+
+| frame | cycles | PAL frames |
+|---|---:|---:|
+| even-X saucer + keys+bullet | 17,749 | 0.90 |
+| odd-X saucer + keys+bullet | 18,406 | 0.94 |
+| player redraw + keys+bullet | 11,898 | 0.61 |
+| explosion update + keys+bullet | 17,310 | 0.88 |
+| one saucer odd alone | 17,312 | 0.88 |
+| player alone | 10,806 | 0.55 |
+| keys+bullet | 1,124 | 0.06 |
+
+Before: 32,270-33,500 typical step (1.64-1.70),
+46,275 A/D held, 37,118 explosion. Every frame
+now fits one PAL frame of work. Beam window:
+saucer work 17.3k = 275 raster lines, saucer
+height 48 lines, 275+48 = 323 > 312 by 11 lines
+in the worst geometry, so the last stamp rows
+can in principle be written just as the beam
+reaches them; rows are written top-down ahead of
+the beam, no erased interval exists. The boom
+(72 lines tall, 275 work lines) can tear briefly
+at its bottom rows; the other saucer is intact.
+Static screenshots cannot prove absence of
+flicker: final judge is Perekk's eye in VICE.
+Demo prg 24,984 B (was 24,446).
+
+## Four half-size saucers? (probe_small)
+
+12x6 quadrants is a quarter of the cells of
+24x12, but one update costs 10,813 even /
+11,175 odd-X, 62% of a big saucer's 17,312:
+the fixed wrapper per restore/grab/stamp call
+dominates, area is not the cost. Grouped by
+operation: two small 19,230, four small 36,702;
+frame four small+keys+bullet (player still)
+37,805 = 1.92 frames; frame two small+player+
+keys+bullet 32,309 = 1.64. So four half-size
+saucers do not fit one frame, and two per frame
+alternating (each 25/s, as now) is 20.4k with
+logic, over the frame, with no room for the
+player. Halving does not buy four: keep two big
+saucers beam-chased. Builds constant 9, oracle
+1000/1000. Demo not redesigned, Perekk's choice.

@@ -1,0 +1,179 @@
+; Small-saucer probe: 12x6-quadrant saucers
+; (half the 24x12 demo saucer linearly, a quarter
+; of the cells), four of them. One update even/odd,
+; two and four grouped by operation, and whole
+; frames with keys+bullet and the player redraw.
+; Separate program from probe_frame so small
+; geometries do not evict demo SMC slots.
+; 100 iterations, longs at $C800, oracle pattern.
+include "lib/c64-lores-smc.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'slot 51200
+'builds-at 51472
+'record :[store-long slot cia-elapsed slot: slot + 4
+  poke builds-at glyph-smc-builds !<
+  builds-at: builds-at + 1]
+'shape-small "....####......########...##########.############.##.####.##...#......#.."
+'col-s1 "666333633113777777"
+'col-s2 "444222422118888888"
+'col-s3 "333111311557777777"
+'col-s4 "222888288771111111"
+'spr-s1 array 200 Byte
+'spr-s2 array 200 Byte
+'spr-s3 array 200 Byte
+'spr-s4 array 200 Byte
+'bg-s1 array 64 Byte
+'bg-s2 array 64 Byte
+'bg-s3 array 64 Byte
+'bg-s4 array 64 Byte
+'shape-player ".......##..............##.............####........#...####...#...###..####..###..##############.##################..##....##..##"
+'col-p "33377333337777733711117355555555"
+'spr-p array 310 Byte
+'bg-p array 80 Byte
+'quad rom-array Byte [32 126 124 226 123 97 255
+  236 108 127 225 251 98 252 254 160]
+'key-a :[poke 0xdc00 0xfd !<
+  [[peek 0xdc01] band 4] = 0]
+'key-d :[poke 0xdc00 0xfb !<
+  [[peek 0xdc01] band 4] = 0]
+'key-space :[poke 0xdc00 0x7f !<
+  [[peek 0xdc01] band 16] = 0]
+'keys :[if key-a [] if key-d []
+  if key-space [] poke 0xdc00 255 !<]
+'pattern :[loop 'i' 1000 [
+  poke 1024 + i quad at [i band 15] !<
+  poke 55296 + i [[i % 13] + 1] !<]]
+'bcode 0 !< 'bcol 0 !< 'bdrawn 0 !<
+'bullet :[bcode: peek 1644 bcol: peek 55940
+  color YELLOW plot 40 !< 30 !< plot 40 !< 31 !<
+  bdrawn: 1 !<]
+'unbullet :[if bdrawn > 0 !< [
+  poke 1644 bcode poke 55940 bcol bdrawn: 0 !<]]
+'one :['bg array Byte 'spr array Byte
+    'x Byte 'y Byte 'w Byte 'h Byte
+  restore-cells-q-smc bg
+  grab-cells-q-smc bg x y w h
+  stamp-glyphs-smc spr x y]
+'prime-small :[
+  grab-cells-q-smc bg-s1 10 !< 10 !< 12 !< 6 !<
+  grab-cells-q-smc bg-s2 30 !< 14 !< 12 !< 6 !<
+  grab-cells-q-smc bg-s3 50 !< 10 !< 12 !< 6 !<
+  grab-cells-q-smc bg-s4 62 !< 20 !< 12 !< 6 !<
+  stamp-glyphs-smc spr-s1 10 !< 10 !<
+  stamp-glyphs-smc spr-s2 30 !< 14 !<
+  stamp-glyphs-smc spr-s3 50 !< 10 !<
+  stamp-glyphs-smc spr-s4 62 !< 20 !<]
+'restore-small :[
+  restore-cells-q-smc bg-s1
+  restore-cells-q-smc bg-s2
+  restore-cells-q-smc bg-s3
+  restore-cells-q-smc bg-s4]
+'four :[
+  restore-cells-q-smc bg-s1
+  restore-cells-q-smc bg-s2
+  restore-cells-q-smc bg-s3
+  restore-cells-q-smc bg-s4
+  grab-cells-q-smc bg-s1 10 !< 10 !< 12 !< 6 !<
+  grab-cells-q-smc bg-s2 30 !< 14 !< 12 !< 6 !<
+  grab-cells-q-smc bg-s3 50 !< 10 !< 12 !< 6 !<
+  grab-cells-q-smc bg-s4 62 !< 20 !< 12 !< 6 !<
+  stamp-glyphs-smc spr-s1 10 !< 10 !<
+  stamp-glyphs-smc spr-s2 30 !< 14 !<
+  stamp-glyphs-smc spr-s3 50 !< 10 !<
+  stamp-glyphs-smc spr-s4 62 !< 20 !<]
+'two :[
+  restore-cells-q-smc bg-s1
+  restore-cells-q-smc bg-s2
+  grab-cells-q-smc bg-s1 10 !< 10 !< 12 !< 6 !<
+  grab-cells-q-smc bg-s2 30 !< 14 !< 12 !< 6 !<
+  stamp-glyphs-smc spr-s1 10 !< 10 !<
+  stamp-glyphs-smc spr-s2 30 !< 14 !<]
+'player :[one bg-p spr-p 32 !< 40 !< 16 !< 8 !<]
+
+build-glyph-sprite4 spr-s1 shape-small col-s1 12 !< 6 !<
+build-glyph-sprite4 spr-s2 shape-small col-s2 12 !< 6 !<
+build-glyph-sprite4 spr-s3 shape-small col-s3 12 !< 6 !<
+build-glyph-sprite4 spr-s4 shape-small col-s4 12 !< 6 !<
+build-glyph-sprite4 spr-p shape-player col-p 16 !< 8 !<
+graphics lores border BLACK background BLACK
+color WHITE clear-graphics
+blit-mode OR
+stamp-glyphs-smc spr-s1 0 !< 0 !<
+stamp-glyphs-smc spr-s1 1 !< 0 !<
+stamp-glyphs-smc spr-p 0 !< 0 !<
+grab-cells-q-smc bg-s1 0 !< 0 !< 12 !< 6 !<
+restore-cells-q-smc bg-s1
+grab-cells-q-smc bg-s1 1 !< 0 !< 12 !< 6 !<
+restore-cells-q-smc bg-s1
+grab-cells-q-smc bg-p 0 !< 0 !< 16 !< 8 !<
+restore-cells-q-smc bg-p
+poke 51490 glyph-smc-builds !<
+pattern
+prime-small
+cia-start
+loop 'i' 100 [
+  either [i band 1 !<] = 0 !< [
+    one bg-s1 spr-s1 10 !< 10 !< 12 !< 6 !<] [
+    one bg-s2 spr-s2 30 !< 14 !< 12 !< 6 !<]]
+record
+restore-small
+grab-cells-q-smc bg-s1 11 !< 10 !< 12 !< 6 !<
+grab-cells-q-smc bg-s2 31 !< 14 !< 12 !< 6 !<
+stamp-glyphs-smc spr-s1 11 !< 10 !<
+stamp-glyphs-smc spr-s2 31 !< 14 !<
+cia-start
+loop 'i' 100 [
+  either [i band 1 !<] = 0 !< [
+    one bg-s1 spr-s1 11 !< 10 !< 12 !< 6 !<] [
+    one bg-s2 spr-s2 31 !< 14 !< 12 !< 6 !<]]
+record
+restore-cells-q-smc bg-s1
+restore-cells-q-smc bg-s2
+prime-small
+cia-start
+loop 'i' 100 [four]
+record
+restore-small
+prime-small
+cia-start
+loop 'i' 100 [two]
+record
+restore-small
+; frame: four small + keys+bullet, player still
+prime-small
+grab-cells-q-smc bg-p 32 !< 40 !< 16 !< 8 !<
+stamp-glyphs-smc spr-p 32 !< 40 !<
+bullet
+cia-start
+loop 'i' 100 [unbullet keys four bullet]
+record
+restore-small
+restore-cells-q-smc bg-p
+unbullet
+; frame: two small + player redraw + keys+bullet
+prime-small
+grab-cells-q-smc bg-p 32 !< 40 !< 16 !< 8 !<
+stamp-glyphs-smc spr-p 32 !< 40 !<
+bullet
+cia-start
+loop 'i' 100 [unbullet keys two player bullet]
+record
+restore-small
+restore-cells-q-smc bg-p
+unbullet
+pattern

@@ -13,30 +13,35 @@
 ; Sprites are Marco's form: build-glyph-sprite4
 ; pre-shifts the four parity variants at definition
 ; time, stamp/grab/restore are the generated SMC
-; words with Sergio's wrapper levers (inline
-; last-geometry ensure, last-plan stamp cache,
-; Y-continuous generated rows), so compile with
-; --allow-selfmod:
+; words, so compile with --allow-selfmod:
 ;   cazz c64 compile 215_C64_lores_ships.cazz
 ;     --allow-selfmod
 ; Without the flag the include is a compile error
 ; (declared); outside the SMC domain the library
 ; falls back to the pure aligned stamp, same result.
 ; This demo stays on screen, OR mode, Y even (orbit
-; and player quantized): measured frame work is
-; 1.64-1.70 PAL frames with the player still (a
-; static player is not redrawn: saucers and
-; explosions never reach its rows, declared), so
-; the loop runs one step every two frames; holding
-; A/D pays the player redraw on top, 2.35 frames.
-; Restore/grab/stamp are grouped by operation so
-; the second saucer hits Sergio's last-geometry
-; ensure fast path; the last-plan stamp cache
-; cannot hit here, the two saucers are different
-; sprites alternating, declared in bench/lores-demo.
-; Border meter: red at frame start,
-; green when the loop work is done, then wait-frame:
-; the red/green split in the border is the load.
+; and player quantized).
+;
+; Beam chasing, no flicker: one saucer is updated
+; per frame, alternating, and its restore/grab/
+; stamp run in a row only after the raster beam
+; has passed below the saucer (wait-raster is a
+; threshold: already past returns at once). The
+; old saucer stays whole on screen for its whole
+; frame and the new one is whole before the beam
+; reaches it next frame: no erased interval. Each
+; saucer still steps once every two frames, 25/s,
+; as when both were updated in one 1.64-frame step
+; and flickered. The player redraw takes the frame
+; instead of a saucer while A/D is held (saucers
+; pause, declared: saucer plus player redraw does
+; not fit one frame). The boom update is bigger
+; than the beam window and can tear briefly; the
+; other saucer stays intact. Measured in
+; bench/lores-demo.
+; Border meter: red while working, green while
+; waiting for the beam or free: the red bands are
+; the real load, the wait is not work.
 include "lib/c64-lores-smc.cazz"
 
 ; Saucer 24x12, one shape, two colour schemes.
@@ -76,6 +81,7 @@ include "lib/c64-lores-smc.cazz"
 'sx array 2 Byte 'sy array 2 Byte
 'ex array 2 Byte 'ey array 2 Byte
 'ang 0 !< 'px 32 !< 'oldpx 32 !< 'drawn 0 !< 'pdrawn 0 !<
+ 'turn 0 !< 'ny 0 !< 'bot 0 !<
 'bullet 0 !< 'bx 0 !< 'by 0 !< 'bdrawn 0 !<
 'baddr 0 'bcode 0 !< 'bcol 0 !< 'shot 0 !<
 
@@ -119,6 +125,40 @@ include "lib/c64-lores-smc.cazz"
     change tm id [tm at id] + 1 !<
     if [tm at id] >= 6 !< [
       change st id 0 !< sid-off 0 !<]]]
+
+; Raster line just below a sprite whose bottom is
+; quadrant row b: first text row is raster 51 PAL,
+; a quadrant is 4 raster lines, +2 lines margin.
+'below :['b Byte [53 + b * 4] !<]
+; One saucer, behind the beam: wait until the beam
+; is below old and new position, then restore,
+; grab and stamp in a row. Angle: ship 0 at ang,
+; ship 1 at ang+32; ang advances after ship 1, so
+; each saucer steps once every two frames.
+'update-ship :['bg array Byte 'spr array Byte 'id Byte
+  'a either id = 0 !< [ang] [[ang + 32 !<] band 63 !<]
+  ny: orbit-y at a
+  either [st at id] = 0 !< [
+    bot: [sy at id] + 12 !<
+    if ny + 12 !< > bot [bot: ny + 12 !<]
+    poke 0xd020 5 !< wait-raster below bot
+    poke 0xd020 2 !<
+    restore-ship bg place id a
+    grab-ship bg id draw-ship spr id] [
+    poke 0xd020 5 !<
+    wait-raster below [ey at id] + 18 !<
+    poke 0xd020 2 !<
+    restore-ship bg grab-ship bg id
+    draw-ship spr id advance-boom id
+    if [st at id] = 0 !< [place id a]]
+  if id = 1 !< [ang: [ang + 1 !<] band 63 !<]]
+'update-player :[
+  poke 0xd020 5 !< wait-raster below 48 !<
+  poke 0xd020 2 !<
+  if pdrawn > 0 !< [restore-cells-q-smc bg-p]
+  grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<
+  stamp-glyphs-smc spr-p px 40 !<
+  oldpx: px pdrawn: 1 !<]
 
 build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<
 build-glyph-sprite4 spr-b shape-ship col-b 24 !< 12 !<
@@ -165,23 +205,26 @@ loop 'i' 110 [
   color star-col at [i % 6] !<
   plot [i * 37 + 11] % 80 2 + [i * 23] % 48]
 sid-volume 15 !<
+; Prime both saucers and the player whole, then
+; chase the beam one update per frame.
+place 0 !< ang place 1 !< 32 !<
+grab-ship bg-a 0 !< grab-ship bg-b 1 !<
+drawn: 1 !<
+draw-ship spr-a 0 !< draw-ship spr-b 1 !<
+grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<
+stamp-glyphs-smc spr-p px 40 !< pdrawn: 1 !<
+wait-frame
 while true [
-  wait-frame
   poke 0xd020 2 !<
   if shot > 0 !< [shot: shot - 1 !<
     if shot = 0 !< [sid-off 1 !<]]
   if bdrawn > 0 !< [
     poke baddr bcode poke baddr + 54272 bcol
     bdrawn: 0 !<]
-  restore-ship bg-a
-  restore-ship bg-b
-  ang: [ang + 1 !<] band 63 !<
-  place 0 !< ang
-  place 1 !< [ang + 32 !<] band 63 !<
   if key-a and px >= 2 !< [px: px - 2 !<]
   if key-d and px <= 62 !< [px: px + 2 !<]
   if bullet > 0 !< [
-    by: by - 2 !<
+    by: by - 1 !<
     if by < 2 !< [bullet: 0 !<]
     if bullet > 0 !< and hit? 0 !< [explode 0 !<]
     if bullet > 0 !< and hit? 1 !< [explode 1 !<]]
@@ -189,22 +232,16 @@ while true [
     bx: px + 8 !< by: 38 !< bullet: 1 !<
     sid-tone 1 9000 SID_PULSE shot: 2 !<]
   poke 0xdc00 255 !<
-  grab-ship bg-a 0 !<
-  grab-ship bg-b 1 !<
-  drawn: 1 !<
-  draw-ship spr-a 0 !<
-  draw-ship spr-b 1 !<
-  if pdrawn = 0 !< or [px = oldpx] ! [
-    if pdrawn > 0 !< [restore-cells-q-smc bg-p]
-    grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<
-    stamp-glyphs-smc spr-p px 40 !<
-    oldpx: px pdrawn: 1 !<]
+  either px = oldpx [
+    either turn = 0 !< [
+      update-ship bg-a spr-a 0 !<] [
+      update-ship bg-b spr-b 1 !<]
+    turn: [turn + 1 !<] band 1 !<] [
+    update-player]
   if bullet > 0 !< [
     baddr: 1024 + [by shr 1] !n * 40 + [bx shr 1] !n
     bcode: peek baddr bcol: peek baddr + 54272
     color YELLOW plot bx by plot bx by + 1 !<
     bdrawn: 1 !<]
-  advance-boom 0 !<
-  advance-boom 1 !<
   poke 0xd020 5 !<
 ]

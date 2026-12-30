@@ -1,18 +1,16 @@
-; Frame-work probe for demo 215: CIA cycles for
-; one full loop step (restore all, key scans,
-; grab all, stamp all, bullet plot) at even and
-; odd saucer X (Y even by demo design), and for
-; an explosion step (24x18 restore/grab plus the
-; big warm boom sprite stamp, other saucer; the
-; player is static and not redrawn, demo rule),
-; plus component scenes. Pure fill-circle discs
-; measured separately: that is why the explosion
-; is a pre-shifted sprite, declared.
+; Frame-work probe for demo 215 beam chasing:
+; CIA cycles for one frame iteration (logic keys+
+; bullet, then ONE saucer restore/grab/stamp, the
+; wait for the beam excluded: it is idle, not
+; work), alternating saucer A/B like the demo so
+; the stamp plan cache misses as in the demo.
+; Player frame, explosion ship update, components,
+; The 12x6 four-saucer question is probe_small:
+; its geometries would evict demo SMC slots here.
 ; 100 iterations each, results as longs at $C800.
 ; Background is a scribble pattern; after the
 ; benches every background is restored, so the
-; checker can oracle screen+colour 1000/1000
-; against the pattern: grab/restore exactness.
+; checker can oracle screen+colour 1000/1000.
 include "lib/c64-lores-smc.cazz"
 'store-long :['addr Number 'value Long
   poke addr [value band 255] !<
@@ -74,31 +72,12 @@ include "lib/c64-lores-smc.cazz"
   bdrawn: 1 !<]
 'unbullet :[if bdrawn > 0 !< [
   poke 1644 bcode poke 55940 bcol bdrawn: 0 !<]]
-
-'frame :['ax Byte 'ay Byte 'bx Byte 'by Byte
-  restore-cells-q-smc bg-a
-  restore-cells-q-smc bg-b
-  keys
-  grab-cells-q-smc bg-a ax ay 24 !< 12 !<
-  grab-cells-q-smc bg-b bx by 24 !< 12 !<
-  stamp-glyphs-smc spr-a ax ay
-  stamp-glyphs-smc spr-b bx by
-  bullet]
-'frame-move :['ax Byte 'ay Byte 'bx Byte 'by Byte
-  frame ax ay bx by
-  restore-cells-q-smc bg-p
-  grab-cells-q-smc bg-p 32 !< 40 !< 16 !< 8 !<
-  stamp-glyphs-smc spr-p 32 !< 40 !<]
-'boom-frame :[
-  restore-cells-q-smc bg-a
-  restore-cells-q-smc bg-b
-  keys
-  grab-cells-q-smc bg-a 42 !< 20 !< 18 !< 18 !<
-  grab-cells-q-smc bg-b 17 !< 6 !< 24 !< 12 !<
-  stamp-glyphs-smc spr-b 17 !< 6 !<
-  stamp-glyphs-smc spr-x3 39 !< 20 !<
-  bullet]
-'prime :['ax Byte 'ay Byte 'bx Byte 'by Byte
+'one :['bg array Byte 'spr array Byte
+    'x Byte 'y Byte 'w Byte 'h Byte
+  restore-cells-q-smc bg
+  grab-cells-q-smc bg x y w h
+  stamp-glyphs-smc spr x y]
+'prime-ships :['ax Byte 'ay Byte 'bx Byte 'by Byte
   grab-cells-q-smc bg-a ax ay 24 !< 12 !<
   grab-cells-q-smc bg-b bx by 24 !< 12 !<
   grab-cells-q-smc bg-p 32 !< 40 !< 16 !< 8 !<
@@ -106,6 +85,10 @@ include "lib/c64-lores-smc.cazz"
   stamp-glyphs-smc spr-b bx by
   stamp-glyphs-smc spr-p 32 !< 40 !<
   bullet]
+'restore-ships :[
+  restore-cells-q-smc bg-a
+  restore-cells-q-smc bg-b
+  restore-cells-q-smc bg-p unbullet]
 
 build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<
 build-glyph-sprite4 spr-b shape-ship col-b 24 !< 12 !<
@@ -115,8 +98,6 @@ build-glyph-sprite4 spr-x2 shape-x2 col-x 24 !< 18 !<
 build-glyph-sprite4 spr-x3 shape-x3 col-x 24 !< 18 !<
 graphics lores border BLACK background BLACK
 color WHITE clear-graphics
-; No generic prebuild: exact warm only, like the
-; demo; builds must stay constant through scenes.
 blit-mode OR
 stamp-glyphs-smc spr-a 0 !< 0 !<
 stamp-glyphs-smc spr-a 1 !< 0 !<
@@ -135,74 +116,78 @@ grab-cells-q-smc bg-a 1 !< 0 !< 24 !< 12 !<
 restore-cells-q-smc bg-a
 poke 51490 glyph-smc-builds !<
 pattern
-prime 42 !< 22 !< 14 !< 6 !<
+; frame even-X: keys+bullet+one saucer, A/B alternate
+prime-ships 42 !< 22 !< 14 !< 6 !<
+poke 51492 0 !<
 cia-start
-loop 'i' 100 [unbullet frame 42 !< 22 !< 14 !< 6 !<]
+loop 'i' 100 [unbullet keys
+  either [i band 1 !<] = 0 !< [
+    one bg-a spr-a 42 !< 22 !< 24 !< 12 !<] [
+    one bg-b spr-b 14 !< 6 !< 24 !< 12 !<]
+  bullet]
 record
-restore-cells-q-smc bg-a
-restore-cells-q-smc bg-b
-restore-cells-q-smc bg-p
-unbullet
-prime 39 !< 22 !< 17 !< 6 !<
+restore-ships
+; frame odd-X
+prime-ships 39 !< 22 !< 17 !< 6 !<
+poke 51492 1 !<
 cia-start
-loop 'i' 100 [unbullet frame 39 !< 22 !< 17 !< 6 !<]
+loop 'i' 100 [unbullet keys
+  either [i band 1 !<] = 0 !< [
+    one bg-a spr-a 39 !< 22 !< 24 !< 12 !<] [
+    one bg-b spr-b 17 !< 6 !< 24 !< 12 !<]
+  bullet]
 record
-restore-cells-q-smc bg-a
-restore-cells-q-smc bg-b
-restore-cells-q-smc bg-p
-unbullet
-prime 39 !< 22 !< 17 !< 6 !<
+restore-ships
+; player frame: keys+bullet+player redraw
+prime-ships 39 !< 22 !< 17 !< 6 !<
+poke 51492 2 !<
 cia-start
-loop 'i' 100 [unbullet frame-move 39 !< 22 !< 17 !< 6 !<]
+loop 'i' 100 [unbullet keys
+  one bg-p spr-p 32 !< 40 !< 16 !< 8 !<
+  bullet]
 record
-restore-cells-q-smc bg-a
-restore-cells-q-smc bg-b
-restore-cells-q-smc bg-p
-unbullet
+restore-ships
+; explosion ship update: restore saucer bg, grab
+; 18x18 centre, stamp boom, keys+bullet
 grab-cells-q-smc bg-a 42 !< 20 !< 18 !< 18 !<
 grab-cells-q-smc bg-b 17 !< 6 !< 24 !< 12 !<
 grab-cells-q-smc bg-p 32 !< 40 !< 16 !< 8 !<
+stamp-glyphs-smc spr-x3 39 !< 20 !<
+stamp-glyphs-smc spr-b 17 !< 6 !<
+stamp-glyphs-smc spr-p 32 !< 40 !<
+bullet
 poke 51491 glyph-smc-builds !<
+poke 51492 3 !<
 cia-start
-loop 'i' 100 [unbullet boom-frame]
+loop 'i' 100 [unbullet keys
+  restore-cells-q-smc bg-a
+  grab-cells-q-smc bg-a 42 !< 20 !< 18 !< 18 !<
+  stamp-glyphs-smc spr-x3 39 !< 20 !<
+  bullet]
 record
-restore-cells-q-smc bg-a
-restore-cells-q-smc bg-b
-restore-cells-q-smc bg-p
-unbullet
-
-prime 39 !< 22 !< 17 !< 6 !<
+restore-ships
+; one saucer alone odd, A/B alternate
+prime-ships 39 !< 22 !< 17 !< 6 !<
+poke 51492 4 !<
 cia-start
 loop 'i' 100 [
-  restore-cells-q-smc bg-a
-  restore-cells-q-smc bg-b
-  grab-cells-q-smc bg-a 39 !< 22 !< 24 !< 12 !<
-  grab-cells-q-smc bg-b 17 !< 6 !< 24 !< 12 !<
-  stamp-glyphs-smc spr-a 39 !< 22 !<
-  stamp-glyphs-smc spr-b 17 !< 6 !<]
+  either [i band 1 !<] = 0 !< [
+    one bg-a spr-a 39 !< 22 !< 24 !< 12 !<] [
+    one bg-b spr-b 17 !< 6 !< 24 !< 12 !<]]
 record
-restore-cells-q-smc bg-a
-restore-cells-q-smc bg-b
-restore-cells-q-smc bg-p
-unbullet
+restore-ships
+; player alone
 grab-cells-q-smc bg-p 32 !< 40 !< 16 !< 8 !<
 stamp-glyphs-smc spr-p 32 !< 40 !<
+poke 51492 5 !<
 cia-start
-loop 'i' 100 [
-  restore-cells-q-smc bg-p
-  grab-cells-q-smc bg-p 32 !< 40 !< 16 !< 8 !<
-  stamp-glyphs-smc spr-p 32 !< 40 !<]
+loop 'i' 100 [one bg-p spr-p 32 !< 40 !< 16 !< 8 !<]
 record
 restore-cells-q-smc bg-p
+; keys+bullet alone
+poke 51492 6 !<
 cia-start
 loop 'i' 100 [unbullet keys bullet]
 record
 unbullet
-cia-start
-loop 'i' 100 [
-  color RED fill-circle 51 !< 28 !< 8 !<
-  color ORANGE fill-circle 51 !< 28 !< 6 !<
-  color YELLOW fill-circle 51 !< 28 !< 4 !<
-  color WHITE fill-circle 51 !< 28 !< 2 !<]
-record
 pattern
