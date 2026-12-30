@@ -120,6 +120,67 @@ include "lib/core.cazz"
 'OS_SEEK_CUR :[ '[1] ]
 'OS_SEEK_END :[ '[2] ]
 
+; OS FILESYSTEM ABSTRACTION (Teresa, 2026-12-30):
+; the low words the filesystem section of
+; lib/file.cazz is written against, same names and
+; signatures in both OS libraries. Only the numbers
+; in this block differ per OS: syscall numbers and
+; the stat/dirent field offsets. Paths arrive as
+; the address of a NUL-terminated byte string.
+; os-stat fills a 256-byte buffer; the mode field
+; is read as two bytes (it fits: type bits plus
+; permissions) and the size as eight, at the
+; declared offsets. os-dir-read fills buf with
+; dirent records; each record carries its total
+; length as a u16 at OS_DIRENT_RECLEN_OFF and the
+; NUL-terminated name at OS_DIRENT_NAME_OFF. The
+; base argument is the scratch qword address
+; getdirentries writes its cookie to; Linux
+; getdents64 has no such argument and ignores it.
+; Declared version floor: fstatat (552) and the
+; ino64 getdirentries (554) are FreeBSD 12
+; syscalls; on an older kernel they return ENOSYS
+; through os-error/file-error, a clean errno, not
+; a crash. The ELF brand floor stays 10.0, so the
+; rest of the library still runs there.
+'SYS_fstatat :[ '[552] ]
+'SYS_getdirentries :[ '[554] ]
+'SYS_mkdir :[ '[136] ]
+'SYS_rmdir :[ '[137] ]
+'SYS_unlink :[ '[10] ]
+'SYS_rename :[ '[128] ]
+'SYS_getcwd :[ '[326] ]
+'SYS_chdir :[ '[12] ]
+'os-stat :['path Number 'buf Number
+  syscall5 SYS_fstatat [0 - 100] path buf 0
+]
+'OS_STAT_MODE_OFF :[ '[24] ]
+'OS_STAT_SIZE_OFF :[ '[112] ]
+'OS_STAT_BUFSIZE :[ '[256] ]
+'os-dir-read :['fd Number 'buf Number 'len Number 'base Number
+  syscall5 SYS_getdirentries fd buf len base
+]
+'OS_DIRENT_RECLEN_OFF :[ '[16] ]
+'OS_DIRENT_NAME_OFF :[ '[24] ]
+'os-mkdir :['path Number 'mode Number
+  syscall4 SYS_mkdir path mode 0
+]
+'os-rmdir :['path Number
+  syscall3 SYS_rmdir path 0
+]
+'os-unlink :['path Number
+  syscall3 SYS_unlink path 0
+]
+'os-rename :['old-path Number 'new-path Number
+  syscall4 SYS_rename old-path new-path 0
+]
+'os-getcwd :['buf Number 'len Number
+  syscall4 SYS_getcwd buf len 0
+]
+'os-chdir :['path Number
+  syscall3 SYS_chdir path 0
+]
+
 ; OS VECTOR (Teresa, 2026-12-30): the argc/argv/envp
 ; vector address the backend prelude stored in
 ; __cazz_os_vector at _start (Linux: rsp at entry;

@@ -81,7 +81,7 @@ async function runCommand(cmd: string, args: string[], cwd?: string,
 // Returns stdout bytes, exit code, asm text and binary
 // size; throws with the failing step named.
 async function compileAndRun(source: string,
-    opts?: { args?: string[]; env?: Record<string, string>; stdin?: string }) {
+    opts?: { args?: string[]; env?: Record<string, string>; stdin?: string; cwd?: string }) {
     const id = caseIndex++;
     const files = { ...libFiles, "/main.cazz": source };
     const { asm } = await compileCazzillo({
@@ -95,7 +95,7 @@ async function compileAndRun(source: string,
     if (!assembled.success) throw new Error(`as failed: ${assembled.stderr}`);
     const linked = await runCommand("ld", ["-o", binPath, objPath]);
     if (!linked.success) throw new Error(`ld failed: ${linked.stderr}`);
-    const ran = await runCommand(binPath, opts?.args ?? [], undefined,
+    const ran = await runCommand(binPath, opts?.args ?? [], opts?.cwd,
         { env: opts?.env, stdin: opts?.stdin });
     return {
         asm,
@@ -138,7 +138,7 @@ async function checkAgainstSimulator(name: string, source: string) {
 }
 
 async function checkExpected(name: string, source: string, expected: string,
-    opts?: { args?: string[]; env?: Record<string, string>; stdin?: string }) {
+    opts?: { args?: string[]; env?: Record<string, string>; stdin?: string; cwd?: string }) {
     try {
         const native = await compileAndRun(source, opts);
         // Expected is compared as latin-1 bytes, so a raw
@@ -1170,6 +1170,37 @@ print read-key
 `);
     check("freebsd os stdin read number and shim",
         asm.includes("# NUMBER 3") && asm.includes("neg rax"));
+}
+
+// OS base group 3: filesystem. Linux runs the probe
+// source itself in a fresh temporary directory (it
+// creates and removes its own files and prints one
+// ok line per comparison); FreeBSD is compile-only,
+// asm inspected for the syscall numbers and the
+// stat/dirent offsets of the ino64 layout.
+{
+    const fsDir = `${dir}/fsprobe`;
+    Deno.mkdirSync(fsDir);
+    const probe = read("tests/os_fs_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "OS FS PROBE ALL OK\n";
+    await checkExpected("os filesystem probe", probe, expected,
+        { cwd: fsDir });
+    check("os filesystem probe cleans up",
+        [...Deno.readDirSync(fsDir)].length === 0);
+}
+{
+    const { asm } = await compileFreeBsd(
+        read("bench/os-lib/os_fs_probe_freebsd.cazz"));
+    const numbers = [552, 554, 136, 137, 10, 128, 326, 12];
+    check("freebsd os filesystem syscall numbers",
+        numbers.every(n => asm.includes(`# NUMBER ${n}`)),
+        `(${numbers.join(" ")})`);
+    check("freebsd os filesystem stat/dirent offsets",
+        asm.includes("# NUMBER 112") && asm.includes("# NUMBER 24")
+        && asm.includes("neg rax"));
 }
 
 console.log(failures === 0

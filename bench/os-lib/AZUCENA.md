@@ -82,3 +82,65 @@ ok still eof
 ok no error at eof
 OS STDIN PROBE ALL OK
 ```
+
+## Group 3: filesystem
+
+Asm inspected: fstatat 552, getdirentries 554,
+mkdir 136, rmdir 137, unlink 10, rename 128,
+getcwd 326, chdir 12; stat mode offset 24, size
+offset 112, dirent reclen offset 16, name offset
+24 (the FreeBSD 12 ino64 layouts); carry-flag shim
+present. Declared floor: fstatat and the ino64
+getdirentries are FreeBSD 12 syscalls; on an older
+kernel they return ENOSYS through file-error, a
+clean errno, not a crash.
+
+```fish
+~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_fs_probe_freebsd.cazz
+~/mio_linguaggio_cazzillo/bench/os-lib/os_fs_probe_freebsd
+echo $status
+ls
+```
+
+Expected output, exit status 0, and the temporary
+directory empty afterwards (the probe removes
+everything it made):
+
+```
+ok make-dir
+ok make-dir existing refused
+ok make-dir errno
+ok is-dir? yes
+ok is-file? dir no
+ok write inside
+ok is-file? yes
+ok is-dir? file no
+ok file-size path
+ok file-size missing zero
+ok file-size missing errno
+ok is-dir? missing no
+ok list-dir count
+ok list-dir name
+ok list-dir no error
+ok list-dir missing empty
+ok list-dir missing errno
+ok rename-file
+ok renamed exists
+ok old name gone
+ok read renamed
+ok rename missing refused
+ok current-dir nonempty
+ok change-dir in
+ok current-dir inside longer
+ok list inside
+ok change-dir back
+ok current-dir restored
+ok change-dir missing refused
+ok remove-dir nonempty refused
+ok delete-file
+ok delete missing refused
+ok delete errno
+ok remove-dir
+ok dir gone
+OS FS PROBE ALL OK
+```

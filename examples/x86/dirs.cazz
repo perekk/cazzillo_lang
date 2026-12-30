@@ -1,0 +1,19 @@
+; Directory example: where we are and what is in
+; it. For FreeBSD change the first include to
+; lib/freebsd.cazz; nothing else changes,
+; lib/file.cazz is identical for both systems.
+; Run: deno run --allow-all cazz.ts linux compile examples/x86/dirs.cazz
+; then: examples/x86/dirs
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/file.cazz"
+
+prin "cartella: " print current-dir
+'names list-dir "."
+foreach names 'i' 'name' [
+  either is-dir? name [
+    prin "  [dir] " print name
+  ] [
+    prin "  " prin name prin " (" prin file-size name print " byte)"
+  ]
+]

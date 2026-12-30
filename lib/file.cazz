@@ -45,8 +45,13 @@
 ; permission directive (allow file-read in the
 ; current folder) will gate both levels here, so it
 ; cannot be bypassed by dropping to the fine level.
-; Out of this step: directories and full stat, stdin,
-; argv, sockets.
+; The filesystem section at the end of this file
+; (Teresa, 2026-12-30) adds stat basics, directory
+; listing, mkdir/rmdir, delete, rename and the
+; current directory, on the os-stat/os-dir-read/
+; os-mkdir/os-unlink/os-rename/os-getcwd abstraction
+; of the OS libraries. stdin, argv and sockets live
+; in lib/os.cazz.
 
 derive File SNumber
 
@@ -327,4 +332,206 @@ derive File SNumber
   ] [
     false
   ]
+]
+
+; ----------------------------------------------------------------
+; Filesystem (Teresa, 2026-12-30): stat basics,
+; directories, delete, rename, current directory.
+; Same error shape as above: file-error holds the
+; positive errno, 0 on success, and a failed word
+; returns false, 0 or "" as declared per word.
+;
+;   is-dir? "src"          ; Bool
+;   is-file? "src/main"    ; Bool, regular file
+;   file-size "dati.bin"   ; Number, path overload
+;   list-dir "."           ; array String, names
+;   make-dir "nuova"       ; Bool, mode 0755
+;   remove-dir "nuova"     ; Bool, must be empty
+;   delete-file "vecchio"  ; Bool
+;   rename-file "a" "b"    ; Bool
+;   current-dir            ; String
+;   change-dir "src"       ; Bool
+;
+; list-dir returns bare names, "." and ".."
+; excluded, in the order the kernel gives them (no
+; sorting promised); an unreadable directory gives
+; an empty array with file-error set, an empty
+; directory an empty array with file-error 0.
+; is-dir?/is-file? follow symbolic links (the stat
+; is not lstat, declared). Full stat (times, owner,
+; permissions as a word) is out of this step.
+; ----------------------------------------------------------------
+
+; Internal: read n little-endian bytes of buf at
+; offset as a Number (stat and dirent fields).
+'file-get :['buf String 'off Number 'n Number
+  'v 0
+  'mul 1
+  'i 0
+  while i < n [
+    v: v + [peek [buf !addr + off + i]] !n * mul
+    mul: mul * 256
+    inc i
+  ]
+  v
+]
+
+; Internal: stat path into the shared buffer.
+; True on success; file-error set either way.
+'file-stat-buf ""
+'file-stat-fill :['path String
+  file-errno: 0 !sn
+  file-stat-buf: file-spaces OS_STAT_BUFSIZE
+  'cstr file-cstr path
+  [file-failed [os-stat cstr !addr file-stat-buf !addr]] !
+]
+
+; Internal: the mode type bits of path, or 0 with
+; file-error set. S_IFMT is 61440 on both systems;
+; directory 16384, regular file 32768.
+'file-mode-type :['path String
+  either file-stat-fill path [
+    [file-get file-stat-buf OS_STAT_MODE_OFF 2] band 61440
+  ] [
+    0
+  ]
+]
+
+'is-dir? :['path String
+  [file-mode-type path] = 16384
+]
+
+'is-file? :['path String
+  [file-mode-type path] = 32768
+]
+
+; Path overload of file-size: size in bytes without
+; opening the file; 0 with file-error set on error
+; (an empty file is 0 with file-error 0).
+'file-size :['path String
+  either file-stat-fill path [
+    file-get file-stat-buf OS_STAT_SIZE_OFF 8
+  ] [
+    0
+  ]
+]
+
+'list-dir :['path String
+  file-errno: 0 !sn
+  'cap 16
+  'names array cap String
+  'count 0
+  'f open-read path
+  either file-open? f [
+    'buf file-spaces 8192
+    'base file-spaces 8
+    'done false
+    while done ! [
+      'raw os-dir-read [f !SNumber] !n buf !addr 8192 base !addr
+      either file-failed raw [
+        done: true
+      ] [
+        either raw = 0 [
+          done: true
+        ] [
+          'off 0
+          while off < raw [
+            'reclen file-get buf [off + OS_DIRENT_RECLEN_OFF] 2
+            'name-addr buf !addr + off + OS_DIRENT_NAME_OFF
+            'len 0
+            while [peek [name-addr + len]] !n > 0 [ inc len ]
+            'name file-spaces len
+            'i 0
+            while i < len [
+              poke [name !addr + i] peek [name-addr + i]
+              inc i
+            ]
+            if [[name = "."] or [name = ".."]] ! [
+              if count = cap [
+                'bigger array cap * 2 String
+                'j 0
+                while j < count [
+                  change bigger j [names at j]
+                  inc j
+                ]
+                names: bigger
+                cap: cap * 2
+              ]
+              change names count name
+              inc count
+            ]
+            either reclen > 0 [
+              off: off + reclen
+            ] [
+              off: raw
+            ]
+          ]
+        ]
+      ]
+    ]
+    'saved file-errno
+    drop close-file f
+    file-errno: saved
+  ] [
+    ; open-read already set file-error
+  ]
+  'out array count String
+  'k 0
+  while k < count [
+    change out k [names at k]
+    inc k
+  ]
+  out
+]
+
+'make-dir :['path String
+  file-errno: 0 !sn
+  'cstr file-cstr path
+  [file-failed [os-mkdir cstr !addr 493]] !
+]
+
+'remove-dir :['path String
+  file-errno: 0 !sn
+  'cstr file-cstr path
+  [file-failed [os-rmdir cstr !addr]] !
+]
+
+'delete-file :['path String
+  file-errno: 0 !sn
+  'cstr file-cstr path
+  [file-failed [os-unlink cstr !addr]] !
+]
+
+'rename-file :['old-path String 'new-path String
+  file-errno: 0 !sn
+  'cold file-cstr old-path
+  'cnew file-cstr new-path
+  [file-failed [os-rename cold !addr cnew !addr]] !
+]
+
+'current-dir :[
+  file-errno: 0 !sn
+  'buf file-spaces 4096
+  'raw os-getcwd buf !addr 4096
+  either file-failed raw [
+    ""
+  ] [
+    'len 0
+    while [len < 4096] and [[peek [buf !addr + len]] !n > 0] [
+      inc len
+    ]
+    'out file-spaces len
+    'i 0
+    while i < len [
+      poke [out !addr + i] peek [buf !addr + i]
+      inc i
+    ]
+    out
+  ]
+]
+
+'change-dir :['path String
+  file-errno: 0 !sn
+  'cstr file-cstr path
+  [file-failed [os-chdir cstr !addr]] !
 ]
