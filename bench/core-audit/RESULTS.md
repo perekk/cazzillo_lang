@@ -134,5 +134,6 @@ Programmi: 207 23.916 -> 23.874 B, 213 5.430 invariato,
 214 8.623, plasma 3.317 invariato, CRC16 1.235 invariato.
 Probe tests/mul_const_probe.ts 25/25 VICE (wrap *320/*65535,
 byte-only, derived entry i=3, mai entrato, step 7).
-Oracolo grafica verde. Golden: conteggio diff senza
-rigenerare, integrazione decide.
+Oracolo grafica verde. Golden jobs=2: 116 diff su 646, totali invariati
+503 ok/50 error, nessuna transizione; include diff stale
+preesistenti (72 a base Elena), non rigenerato.
