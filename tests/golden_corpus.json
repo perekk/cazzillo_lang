@@ -8,7 +8,7 @@
     "example:amiga:error": 8,
     "example:amiga:ok": 62,
     "example:c64-zp:error": 11,
-    "example:c64-zp:ok": 192,
+    "example:c64-zp:ok": 194,
     "example:freebsd:error": 14,
     "example:freebsd:ok": 61,
     "example:linux:error": 9,
@@ -21,7 +21,7 @@
     "probe:vcs:error": 1,
     "sim:sim:error": 7,
     "sim:sim:ok": 33,
-    "total": 659,
+    "total": 661,
     "variant:c64-zp-alloc-report:ok": 12,
     "variant:c64-zp-fallback-report:ok": 12,
     "variant:c64-zp-no-inline:ok": 12,
@@ -695,8 +695,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 147861,
-      "asmSha256": "21aad0c21a21e76755dbdd108501f397cc17c64ab5f99281843f2fc38e179abb"
+      "asmLength": 145744,
+      "asmSha256": "6b09febad75e8257eb4d56b74af66380d69b6ad72492470b7454be5b9ddd5b9a"
     },
     {
       "id": "example:c64/195_tail_recursion_c64.cazz:c64-zp",
@@ -727,8 +727,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 358526,
-      "asmSha256": "128c827bf3887c5a741263e216524cfe24d8d15cbd5f462ab25d7134c588ab81"
+      "asmLength": 351582,
+      "asmSha256": "d892780cebf05ba09eef12035315b067638d0d1a513da7ba2f915005a1a33f88"
     },
     {
       "id": "example:c64/208_C64_zp_residual_forms.cazz:c64-zp",
@@ -751,24 +751,24 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 85110,
-      "asmSha256": "939cc6897f6bd4fdc6f17687ff90e5b5eaa4660a581fdad22e405a95ae550972"
+      "asmLength": 110084,
+      "asmSha256": "82c173f811802132e07a96f40dfd3d3704aeb2156504adbafbc8584a22b3b706"
     },
     {
       "id": "example:c64/211_C64_machine.cazz:c64-zp",
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 102007,
-      "asmSha256": "012d724c405252f50a27b9a2f4c095f5d6724aaa869ba21cec9fb59ad567cc05"
+      "asmLength": 102145,
+      "asmSha256": "b9ec4c3516c9086486dd6f32c6d9052193b5c8b0c66bf9eefa7909d4f5b48fc7"
     },
     {
       "id": "example:c64/212_C64_lander.cazz:c64-zp",
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 445760,
-      "asmSha256": "efe4327a7c42cfddd2d7657b58d43e8c5cd4410eda8107db06ad84a284eb2072"
+      "asmLength": 439237,
+      "asmSha256": "2d923ef0288d8b14e92f591376bd5f2009ddb4e54e95a453bb6198c3089ba50d"
     },
     {
       "id": "example:c64/213_C64_lores.cazz:c64-zp",
@@ -784,7 +784,7 @@
       "mode": "c64-zp",
       "status": "ok",
       "asmLength": 151960,
-      "asmSha256": "0be59968939f7d36b842c9d4f8fb0801bf5214a4e8b52b1bc202e03fdcaaa003"
+      "asmSha256": "6dd15b11b255f8c6dae794d44d08705744771056f38d969130ed9e7aca6cfe05"
     },
     {
       "id": "example:c64/215_C64_lores_ships.cazz:c64-zp",
@@ -794,12 +794,28 @@
       "diagnostics": [
         {
           "filename": "/main.cazz",
-          "row": 45,
+          "row": 48,
           "col": 1,
           "message": "lib/c64-lores-smc.cazz requires self-modifying code (generated loops in an executable RAM buffer), which is off by default so programs stay ROM-safe; compile with --allow-selfmod to allow it",
           "warning": false
         }
       ]
+    },
+    {
+      "id": "example:c64/216_C64_virtual_sprites.cazz:c64-zp",
+      "kind": "example",
+      "mode": "c64-zp",
+      "status": "ok",
+      "asmLength": 139831,
+      "asmSha256": "3387599467771471553d0c96b5d41f2c11efa50ac4bb3ec1fe7f7a7614a8c974"
+    },
+    {
+      "id": "example:c64/217_C64_virtual_sprites_32.cazz:c64-zp",
+      "kind": "example",
+      "mode": "c64-zp",
+      "status": "ok",
+      "asmLength": 277915,
+      "asmSha256": "e2230a1ff3e34cc8822e92d098fd286e96e4eb4089b8acdc893c8fd52b66c3ba"
     },
     {
       "id": "example:c64/22_C64_preprocess.cazz:c64-zp",
@@ -2549,16 +2565,16 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 34004,
-      "asmSha256": "3bdb4d7329960a847c14bb8bf0606b5c307caaf810ec80814894b37c9b1884c1"
+      "asmLength": 34232,
+      "asmSha256": "5a3ec70d84af6f2b17b34504d283774b57c000f9a7b2bee538c691a2d005da48"
     },
     {
       "id": "example:core/194_tail_recursion.cazz:vic20-16k",
       "kind": "example",
       "mode": "vic20-16k",
       "status": "ok",
-      "asmLength": 33058,
-      "asmSha256": "871ed4a23333d8ea026c767f0b89df68b5bac2fa4701809aa22581514607339b"
+      "asmLength": 33286,
+      "asmSha256": "9004ab57537546d4a0ce4397d51e835736a93ddfc9186570d0b7b52c47fb4b94"
     },
     {
       "id": "example:core/194_tail_recursion.cazz:linux",
@@ -4761,8 +4777,8 @@
       "kind": "example",
       "mode": "vic20-16k",
       "status": "ok",
-      "asmLength": 63334,
-      "asmSha256": "bc198eb190854e8dabad93ff67fe6e9ce96da2009ee767723ee2f33e3e489b29"
+      "asmLength": 61845,
+      "asmSha256": "2b70c3dbf699ac34d0a69e37883b3ee1565b31e91a5c0ef39f91b2922f360ffe"
     },
     {
       "id": "example:x86/24_freebsd_gol.cazz:linux",
