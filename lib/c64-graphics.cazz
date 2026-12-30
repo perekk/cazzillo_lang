@@ -2322,47 +2322,55 @@ def GFX_VS_XMSB 16
     change gfx-vs [hw * 8 + GFX_VS_FRAME] [32 + [slot band 15]] !<
   ]
 ]
+; Virtual spr-move body, split out of spr-move:
+; with the body inline in the either else branch
+; the condition fell to the classic stack path
+; (measured about 1000 cycles per call in the
+; demo 216 orbit loop, bench/virtual-sprites);
+; split, with Byte parameters staged by the
+; wrapper, record-address peek/poke instead of
+; array indexing and conditional state/flag
+; writes, it measures about 600. Same semantics
+; as gfx-vs-touch + gfx-vs-flag: ceiling (in
+; the wrapper, before the Byte cast), lazy
+; init, high-water count, plan dirty on a new
+; instance or a Y change.
+'gfx-vs-move :['hw Byte 'vxlo Byte 'xmsb Byte 'ny Byte
+  if gfx-vs-init = 0 !< [gfx-vs-init-table]
+  'rec [gfx-vs !addr] + hw !n * 8
+  'staddr [gfx-vs !addr] + GFX_VS_STATE
+  'st peek staddr
+  'dirty 0 !<
+  if hw >= gfx-vs-count [
+    gfx-vs-count: hw + 1 !<
+    poke 98 gfx-vs-count
+    dirty: 1 !<
+  ]
+  either [peek rec + 1] = ny [] [dirty: 1 !<]
+  if dirty > 0 !< [poke staddr [st bor 16] !<]
+  poke rec vxlo
+  poke rec + 1 ny
+  'fl peek rec + 4
+  either xmsb > 0 !< [
+    if [fl band 16] = 0 !< [poke rec + 4 [fl bor 16] !<]
+  ] [
+    either [fl band 16] = 0 !< [] [
+      poke rec + 4 [fl band 239] !<
+    ]
+  ]
+]
 'spr-move :['hw Number 'x Number 'y Number
   'vx [x + 24] band 511
-  either hw !< < 8 !< and gfx-vs-on = 0 !< [
+  either hw < 8 and gfx-vs-on = 0 !< [
     poke 0xd000 + hw * 2 vx !<
     poke 0xd001 + hw * 2 [y + 50] !<
     gfx-spr-reg-bit 0xd010 hw vx >= 256
   ] [
-    ; Virtual fast path, inlined touch/flag: this
-    ; setter runs per sprite per frame (measured
-    ; about 1113 cycles through the generic calls,
-    ; bench/virtual-sprites), so base index and
-    ; state update are computed once here. Same
-    ; semantics as gfx-vs-touch + gfx-vs-flag:
-    ; ceiling, lazy init, high-water count, plan
-    ; dirty on Y change, .
     if hw >= 32 [
       print "SPRITE OVER 31"
       while true []
     ]
-    if gfx-vs-init = 0 !< [gfx-vs-init-table]
-    'b hw * 8
-    'ny [y + 50] !<
-    'st [gfx-vs at GFX_VS_STATE]
-    if hw >= gfx-vs-count !n [
-      gfx-vs-count: [hw + 1] !<
-      poke 98 gfx-vs-count
-      st: st bor 16
-    ]
-    either [gfx-vs at [b + GFX_VS_Y]] = ny [] [
-      st: st bor 16
-    ]
-    change gfx-vs GFX_VS_STATE st !<
-    change gfx-vs [b + GFX_VS_XLO] vx !<
-    change gfx-vs [b + GFX_VS_Y] ny
-    'fl [gfx-vs at [b + GFX_VS_FLAGS]]
-    either vx >= 256 [
-      change gfx-vs [b + GFX_VS_FLAGS] [fl bor GFX_VS_XMSB] !<
-    ] [
-      change gfx-vs [b + GFX_VS_FLAGS]
-        [fl band [GFX_VS_XMSB bxor 255]] !<
-    ]
+    gfx-vs-move hw !< vx !< [vx shr 8] !< [y + 50] !<
   ]
 ]
 'spr-move :['hw Number 'x SNumber 'y SNumber
