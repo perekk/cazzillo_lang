@@ -72,6 +72,228 @@ include "lib/core.cazz"
   drop syscall3 SYS_nanosleep delay !addr 0
 ]
 
+; OS FILE ABSTRACTION (Rosa, 2026-12-30): the low words
+; lib/file.cazz is written against, same names and
+; signatures in lib/linux.cazz and lib/freebsd.cazz, so
+; the portable file library above them is one identical
+; text for both systems. Only the numbers in this block
+; differ per OS: syscall numbers and open flag values.
+; Results are the raw kernel return as Number: a value
+; whose SNumber reading is negative is -errno (the
+; FreeBSD carry-flag shim already normalises to that
+; shape). Paths arrive as the address of a NUL-terminated
+; byte string built by lib/file.cazz.
+'syscall5 :['n Number 'a Number 'b Number 'c Number 'd Number
+  '[ asm Number [
+    "mov rax, rdi"
+    "mov rdi, rsi"
+    "mov rsi, rdx"
+    "mov rdx, rcx"
+    "mov r10, r8"
+    "syscall"
+    "jnc syscall_ok_@"
+    "neg rax"
+    "syscall_ok_@:"
+  ]]]
+'SYS_lseek :[ '[478] ]
+'OS_O_RDONLY :[ '[0] ]
+'OS_O_WRONLY :[ '[1] ]
+'OS_O_CREAT :[ '[512] ]
+'OS_O_TRUNC :[ '[1024] ]
+'OS_O_APPEND :[ '[8] ]
+'os-open :['path Number 'flags Number 'mode Number
+  syscall5 SYS_openat [0 - 100] path flags mode
+]
+'os-read :['fd Number 'buf Number 'len Number
+  syscall4 SYS_read fd buf len
+]
+'os-write :['fd Number 'buf Number 'len Number
+  syscall4 SYS_write fd buf len
+]
+'os-close :['fd Number
+  syscall3 SYS_close fd 0
+]
+'os-seek :['fd Number 'offset Number 'whence Number
+  syscall4 SYS_lseek fd offset whence
+]
+'OS_SEEK_SET :[ '[0] ]
+'OS_SEEK_CUR :[ '[1] ]
+'OS_SEEK_END :[ '[2] ]
+
+; OS FILESYSTEM ABSTRACTION (Teresa, 2026-12-30):
+; the low words the filesystem section of
+; lib/file.cazz is written against, same names and
+; signatures in both OS libraries. Only the numbers
+; in this block differ per OS: syscall numbers and
+; the stat/dirent field offsets. Paths arrive as
+; the address of a NUL-terminated byte string.
+; os-stat fills a 256-byte buffer; the mode field
+; is read as two bytes (it fits: type bits plus
+; permissions) and the size as eight, at the
+; declared offsets. os-dir-read fills buf with
+; dirent records; each record carries its total
+; length as a u16 at OS_DIRENT_RECLEN_OFF and the
+; NUL-terminated name at OS_DIRENT_NAME_OFF. The
+; base argument is the scratch qword address
+; getdirentries writes its cookie to; Linux
+; getdents64 has no such argument and ignores it.
+; Declared version floor: fstatat (552) and the
+; ino64 getdirentries (554) are FreeBSD 12
+; syscalls; on an older kernel they return ENOSYS
+; through os-error/file-error, a clean errno, not
+; a crash. The ELF brand floor stays 10.0, so the
+; rest of the library still runs there.
+'SYS_fstatat :[ '[552] ]
+'SYS_getdirentries :[ '[554] ]
+'SYS_mkdir :[ '[136] ]
+'SYS_rmdir :[ '[137] ]
+'SYS_unlink :[ '[10] ]
+'SYS_rename :[ '[128] ]
+'SYS_getcwd :[ '[326] ]
+'SYS_chdir :[ '[12] ]
+'os-stat :['path Number 'buf Number
+  syscall5 SYS_fstatat [0 - 100] path buf 0
+]
+'OS_STAT_MODE_OFF :[ '[24] ]
+'OS_STAT_SIZE_OFF :[ '[112] ]
+'OS_STAT_BUFSIZE :[ '[256] ]
+'os-dir-read :['fd Number 'buf Number 'len Number 'base Number
+  syscall5 SYS_getdirentries fd buf len base
+]
+'OS_DIRENT_RECLEN_OFF :[ '[16] ]
+'OS_DIRENT_NAME_OFF :[ '[24] ]
+'os-mkdir :['path Number 'mode Number
+  syscall4 SYS_mkdir path mode 0
+]
+'os-rmdir :['path Number
+  syscall3 SYS_rmdir path 0
+]
+'os-unlink :['path Number
+  syscall3 SYS_unlink path 0
+]
+'os-rename :['old-path Number 'new-path Number
+  syscall4 SYS_rename old-path new-path 0
+]
+'os-getcwd :['buf Number 'len Number
+  syscall4 SYS_getcwd buf len 0
+]
+'os-chdir :['path Number
+  syscall3 SYS_chdir path 0
+]
+
+; OS PROCESS/TIME ABSTRACTION (Valentina,
+; 2026-12-30): exit, nanosleep and the realtime
+; clock for lib/os.cazz, same names in both OS
+; libraries. CLOCK_REALTIME is 0 on both systems;
+; the timespec is two qwords (seconds, nanoseconds)
+; on both. FreeBSD exit (1) ends the whole process;
+; Linux uses exit_group for the same shape.
+'os-exit :['code Number
+  syscall3 SYS_exit code 0
+]
+'os-nanosleep :['buf Number 'rem Number
+  syscall3 SYS_nanosleep buf rem
+]
+'os-clock-realtime :['buf Number
+  syscall4 SYS_clock_gettime 0 buf 0
+]
+
+; OS SOCKET ABSTRACTION (Valentina, 2026-12-30):
+; TCP sockets and poll for lib/os.cazz, same names
+; in both OS libraries. Only the numbers differ:
+; syscall numbers, SOL_SOCKET/SO_REUSEADDR, and the
+; sockaddr_in header (FreeBSD: length byte 16 at 0,
+; family byte at 1; Linux: family as u16 at 0; port
+; big-endian at 2 and the IPv4 bytes at 4 on both).
+; AF_INET, SOCK_STREAM and POLLIN agree. os-sockaddr
+; packs a 16-byte sockaddr_in at buf from port and
+; the packed IPv4 number a*16777216+b*65536+c*256+d.
+; pollfd is fd i32, events i16, revents i16 on both.
+'syscall6 :['n Number 'a Number 'b Number 'c Number 'd Number 'e Number
+  '[ asm Number [
+    "mov rax, rdi"
+    "mov rdi, rsi"
+    "mov rsi, rdx"
+    "mov rdx, rcx"
+    "mov r10, r8"
+    "mov r8, r9"
+    "syscall"
+    "jnc syscall_ok_@"
+    "neg rax"
+    "syscall_ok_@:"
+  ]]]
+'SYS_accept :[ '[30] ]
+'SYS_getsockname :[ '[32] ]
+'SYS_socket :[ '[97] ]
+'SYS_connect :[ '[98] ]
+'SYS_bind :[ '[104] ]
+'SYS_setsockopt :[ '[105] ]
+'SYS_listen :[ '[106] ]
+'SYS_poll :[ '[209] ]
+'OS_AF_INET :[ '[2] ]
+'OS_SOCK_STREAM :[ '[1] ]
+'OS_SOL_SOCKET :[ '[65535] ]
+'OS_SO_REUSEADDR :[ '[4] ]
+'OS_POLLIN :[ '[1] ]
+'os-socket :[
+  syscall4 SYS_socket OS_AF_INET OS_SOCK_STREAM 0
+]
+'os-bind :['fd Number 'addr Number 'len Number
+  syscall4 SYS_bind fd addr len
+]
+'os-listen :['fd Number 'backlog Number
+  syscall3 SYS_listen fd backlog
+]
+'os-accept :['fd Number
+  syscall4 SYS_accept fd 0 0
+]
+'os-connect :['fd Number 'addr Number 'len Number
+  syscall4 SYS_connect fd addr len
+]
+'os-setsockopt-reuse :['fd Number 'value-addr Number
+  syscall6 SYS_setsockopt fd OS_SOL_SOCKET
+    OS_SO_REUSEADDR value-addr 4
+]
+'os-getsockname :['fd Number 'addr Number 'len-addr Number
+  syscall4 SYS_getsockname fd addr len-addr
+]
+'os-poll :['fds Number 'nfds Number 'timeout Number
+  syscall4 SYS_poll fds nfds timeout
+]
+'os-sockaddr :['buf Number 'port Number 'ip Number
+  poke buf 16 !<
+  poke buf + 1 2 !<
+  poke buf + 2 [port / 256] !<
+  poke buf + 3 [port % 256] !<
+  poke buf + 4 [ip shr 24] !<
+  poke buf + 5 [ip shr 16] !<
+  poke buf + 6 [ip shr 8] !<
+  poke buf + 7 ip !<
+]
+
+; OS VECTOR (Teresa, 2026-12-30): the argc/argv/envp
+; vector address the backend prelude stored in
+; __cazz_os_vector at _start (Linux: rsp at entry;
+; FreeBSD: rdi at entry -- the one entry difference,
+; declared in src/x86.ts; the vector layout, argc then
+; argv pointers, NULL, envp pointers, NULL, is the
+; same). os-vector reads it back; os-peek64 reads one
+; qword (a pointer or argc) at an address. These two
+; words are the whole abstraction lib/os.cazz needs
+; for args/env, and their text is identical in both
+; OS libraries.
+'os_vector :[ naked
+  asm Number [
+    "mov rax, QWORD PTR [rip + __cazz_os_vector]"
+    "ret"
+  ]
+  sim '[ 0 ] ]
+'os-vector :[ '[os_vector] ]
+'os-peek64 :['addr Number
+  '[ asm Number [
+    "mov rax, QWORD PTR [rdi]"
+  ]]]
+
 ; TIME and PROFILE (stage 4, twin of lib/linux.cazz):
 ; clock_gettime with CLOCK_MONOTONIC, which is 4 on
 ; FreeBSD (1 on Linux -- the clock ids differ, like the

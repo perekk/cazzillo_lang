@@ -1,0 +1,667 @@
+; targets: [linux freebsd]
+; Portable operating-system library (Teresa,
+; 2026-12-30, overnight delegation from Perekk).
+; Include the OS library first, then this file:
+;   include "lib/linux.cazz"    ; or lib/freebsd.cazz
+;   include "lib/os.cazz"
+; and, for the filesystem words, lib/file.cazz as
+; well (order between file and os does not matter).
+; This text is totally identical for Linux and
+; FreeBSD, the same form as lib/file.cazz: every OS
+; difference (syscall numbers, flag values, struct
+; layouts, the _start entry register) lives in the
+; os-* abstraction of the two OS libraries, and the
+; words below speak only to that abstraction. Zero
+; libraries, direct syscalls, static no-libc binary.
+;
+; Error shape, as in lib/file.cazz: a word that can
+; fail sets os-error (the positive errno, 0 when the
+; last call succeeded) and returns a declared empty
+; or false value. No exceptions, no silent failures.
+;
+; Sections: arguments and environment, standard
+; input, exit/sleep/date-time, sockets and poll.
+; The filesystem words (stat, directories, rename,
+; current directory) live in lib/file.cazz with the
+; rest of the file surface.
+
+'os-errno 0 !sn
+'os-error :[ os-errno ]
+
+; Internal: record a raw kernel result. True when it
+; is -errno (os-errno set to the positive errno).
+'os-failed :['raw Number
+  either raw !sn < 0 !sn [
+    os-errno: 0 !sn - raw !sn
+    true
+  ] [
+    false
+  ]
+]
+
+; Internal: a fresh String of n spaces, the packed
+; byte buffer the kernel reads into and writes from.
+; Same helper as file-spaces in lib/file.cazz,
+; duplicated under this name so lib/os.cazz stands
+; alone without the file library; built by doubling.
+'os-buffer :['n Number
+  's ""
+  'chunk " "
+  'm n
+  while m > 0 [
+    if m % 2 = 1 [ s: s . chunk ]
+    m: m / 2
+    chunk: chunk . chunk
+  ]
+  s
+]
+
+; Internal: copy len bytes at addr into a fresh
+; String.
+'os-copy-bytes :['addr Number 'len Number
+  's os-buffer len
+  'i 0
+  while i < len [
+    poke [s !addr + i] peek [addr + i]
+    inc i
+  ]
+  s
+]
+
+; Internal: the NUL-terminated string at addr as a
+; fresh String copy (the kernel's own strings are
+; never handed out, so the caller may mutate the
+; result freely).
+'os-string-at :['addr Number
+  'len 0
+  while [peek [addr + len]] !n > 0 [ inc len ]
+  os-copy-bytes addr len
+]
+
+; Internal: path as a NUL-terminated packed string,
+; the shape the os-* path words take.
+'os-cstr :['path String
+  's os-buffer path # + 1
+  'i 0
+  while i < path # [
+    poke [s !addr + i] peek [path !addr + i]
+    inc i
+  ]
+  poke [s !addr + path #] 0 !<
+  s
+]
+
+; Internal: write n little-endian bytes of value
+; into buf at offset; read them back. Struct fields
+; the kernel exchanges (timespec, sockaddr, pollfd,
+; stat) are packed and unpacked byte by byte here,
+; so no alignment or width assumption leaks in.
+'os-put :['buf String 'off Number 'value Number 'n Number
+  'i 0
+  'v value
+  while i < n [
+    poke [buf !addr + off + i] [v % 256] !<
+    v: v / 256
+    inc i
+  ]
+]
+'os-get :['buf String 'off Number 'n Number
+  'v 0
+  'mul 1
+  'i 0
+  while i < n [
+    v: v + [peek [buf !addr + off + i]] !n * mul
+    mul: mul * 256
+    inc i
+  ]
+  v
+]
+
+; ----------------------------------------------------------------
+; Arguments and environment. The backend prelude
+; stores the argc/argv/envp vector address at
+; _start (Linux rsp, FreeBSD rdi: the declared entry
+; difference); os-vector/os-peek64 in the OS
+; libraries are the whole abstraction. The vector
+; layout is the same on both: argc, the argv
+; pointers, NULL, the envp pointers, NULL.
+;
+;   'a args            ; array String, argv[1..]
+;   'name program-name ; String, argv[0]
+;   'e env             ; array String, "KEY=value"
+;   'home get-env "HOME" ; String, "" when absent
+;
+; args excludes the program name, which has its own
+; word. Every call rebuilds fresh String copies.
+; get-env of an absent name and of an empty value
+; both give "": tell them apart by scanning env.
+; ----------------------------------------------------------------
+'program-name :[
+  'argc os-peek64 os-vector
+  either argc > 0 [
+    os-string-at os-peek64 [os-vector + 8]
+  ] [
+    ""
+  ]
+]
+
+'args :[
+  'argc os-peek64 os-vector
+  'n either argc > 0 [ argc - 1 ] [ 0 ]
+  'out array n String
+  'i 0
+  while i < n [
+    change out i os-string-at os-peek64 [os-vector + [i + 2] * 8]
+    inc i
+  ]
+  out
+]
+
+'env :[
+  'argc os-peek64 os-vector
+  'base os-vector + [argc + 2] * 8
+  'n 0
+  while [os-peek64 [base + n * 8]] > 0 [ inc n ]
+  'out array n String
+  'i 0
+  while i < n [
+    change out i os-string-at os-peek64 [base + i * 8]
+    inc i
+  ]
+  out
+]
+
+'get-env :['name String
+  'all env
+  'found ""
+  'i 0
+  while i < all # [
+    'entry all at i
+    'match entry # > name #
+    'j 0
+    while [j < name #] and match [
+      if [[peek [entry !addr + j]] !n = [peek [name !addr + j]] !n] ! [
+        match: false
+      ]
+      inc j
+    ]
+    if match and [[peek [entry !addr + name #]] !n = 61] [
+      found: os-copy-bytes [entry !addr + name # + 1]
+        [entry # - name # - 1]
+      i: all #
+    ]
+    inc i
+  ]
+  found
+]
+
+; ----------------------------------------------------------------
+; Standard input. read-line returns one line without
+; its newline (a trailing carriage return is also
+; stripped, so CRLF input reads clean); read-key
+; returns one byte as a Number 0..255. End of input
+; is declared, not hidden: stdin-eof? is true after
+; a call that hit the end, so an empty line ("",
+; eof false) tells apart from no more input ("",
+; eof true), and a last line without newline comes
+; back whole with eof true. On error os-error holds
+; the errno and eof is true. Reads are one byte per
+; syscall: no buffering state, so read-line and
+; read-key mix freely in any order, at the declared
+; cost of a syscall per byte (line input, not bulk
+; transfer; read-bytes on a File is the bulk path).
+;
+; No termios raw mode, declared: the terminal stays
+; in its canonical mode with echo, so on a terminal
+; read-key delivers bytes only after Enter, exactly
+; like read-line; on a pipe or a redirected file
+; both deliver immediately. A raw-mode word (single
+; keypress, no echo, for editors and games) needs
+; the termios layout, which differs per OS, and is
+; a declared future step, not invented here.
+; ----------------------------------------------------------------
+'os-stdin-eof false
+'stdin-eof? :[ os-stdin-eof ]
+
+'read-key :[
+  os-errno: 0 !sn
+  'buf os-buffer 1
+  'raw os-read 0 buf !addr 1
+  either os-failed raw [
+    os-stdin-eof: true
+    0
+  ] [
+    either raw = 0 [
+      os-stdin-eof: true
+      0
+    ] [
+      os-stdin-eof: false
+      [peek buf !addr] !n
+    ]
+  ]
+]
+
+'read-line :[
+  'cap 64
+  'buf os-buffer cap
+  'len 0
+  'done false
+  while done ! [
+    'k read-key
+    either stdin-eof? [
+      done: true
+    ] [
+      either k = 10 [
+        done: true
+      ] [
+        if len = cap [
+          'bigger os-buffer cap * 2
+          'i 0
+          while i < len [
+            poke [bigger !addr + i] peek [buf !addr + i]
+            inc i
+          ]
+          buf: bigger
+          cap: cap * 2
+        ]
+        poke [buf !addr + len] k !<
+        inc len
+      ]
+    ]
+  ]
+  if [len > 0] and [[peek [buf !addr + len - 1]] !n = 13] [
+    dec len
+  ]
+  os-copy-bytes buf !addr len
+]
+
+; ----------------------------------------------------------------
+; Exit, sleep, date and time (Valentina,
+; 2026-12-30).
+;
+;   exit-with 7        ; end the process, code 7
+;   exit               ; end the process, code 0
+;   sleep-ms 250       ; sleep 250 milliseconds
+;   't now             ; epoch seconds, Number
+;   'd date-time       ; DateTime, UTC
+;   print date-time-string
+;
+; exit-with never returns; the code reaches the
+; shell as its low byte, as everywhere. sleep-ms
+; restarts after a signal interruption (EINTR, 4 on
+; both systems) with the kernel's remainder, so it
+; sleeps at least the asked time. now is seconds
+; since 1970-01-01 00:00:00 UTC from the realtime
+; clock. date-time converts in UTC, declared: no
+; timezone database, no local time, no DST -- a
+; program that wants local time adds its offset to
+; now and calls civil-from-epoch itself. Weekday is
+; 0 Sunday .. 6 Saturday. civil-from-epoch is the
+; pure conversion, exact for any epoch second from
+; 1970 on (the Gregorian leap rule, century years
+; included); before 1970 is out of the declared
+; range.
+; ----------------------------------------------------------------
+'exit-with :['code Number
+  drop os-exit code
+]
+'exit :[ exit-with 0 ]
+
+'sleep-ms :['ms Number
+  os-errno: 0 !sn
+  'buf os-buffer 16
+  'rem os-buffer 16
+  os-put buf 0 ms / 1000 8
+  os-put buf 8 [ms % 1000] * 1000000 8
+  'done false
+  while done ! [
+    'raw os-nanosleep buf !addr rem !addr
+    either os-failed raw [
+      either os-errno = 4 !sn [
+        os-errno: 0 !sn
+        os-put buf 0 os-get rem 0 8 8
+        os-put buf 8 os-get rem 8 8 8
+      ] [
+        done: true
+      ]
+    ] [
+      done: true
+    ]
+  ]
+]
+
+'now :[
+  os-errno: 0 !sn
+  'buf os-buffer 16
+  'raw os-clock-realtime buf !addr
+  either os-failed raw [
+    0
+  ] [
+    os-get buf 0 8
+  ]
+]
+
+struct DateTime [
+  'year Number 'month Number 'day Number
+  'hour Number 'minute Number 'second Number
+  'weekday Number
+]
+
+; Pure civil conversion (the days-from-civil inverse
+; of the Gregorian calendar, era arithmetic so the
+; 100/400-year leap rules come out exact).
+'civil-from-epoch :['secs Number
+  'days secs / 86400
+  'day-secs secs % 86400
+  'z days + 719468
+  'era z / 146097
+  'doe z - era * 146097
+  'yoe [doe - doe / 1460 + doe / 36524 - doe / 146096] / 365
+  'y yoe + era * 400
+  'doy doe - [365 * yoe + yoe / 4 - yoe / 100]
+  'mp [5 * doy + 2] / 153
+  'd doy - [153 * mp + 2] / 5 + 1
+  'm mp + either mp < 10 [3] [0 - 9]
+  if m <= 2 [ inc y ]
+  new DateTime [
+    'year y 'month m 'day d
+    'hour day-secs / 3600
+    'minute [day-secs % 3600] / 60
+    'second day-secs % 60
+    'weekday [days + 4] % 7
+  ]
+]
+
+'date-time :[ civil-from-epoch now ]
+
+; Internal: two digits, zero padded.
+'os-pad2 :['n Number
+  either n < 10 [ "0" . n !str ] [ n !str ]
+]
+
+; "YYYY-MM-DD HH:MM:SS" in UTC.
+'date-time-string :[
+  'd date-time
+  'mo os-pad2 [d -> month]
+  'dy os-pad2 [d -> day]
+  'hh os-pad2 [d -> hour]
+  'mi os-pad2 [d -> minute]
+  'ss os-pad2 [d -> second]
+  [d -> year] !str . "-" . mo . "-" . dy . " "
+    . hh . ":" . mi . ":" . ss
+]
+
+; ----------------------------------------------------------------
+; TCP sockets and poll (Valentina, 2026-12-30).
+; The foundation an X11 client stands on: a stream
+; socket plus a timed wait for readability. IPv4
+; only in this step, dotted-quad hosts (and
+; "localhost"); no DNS, no IPv6, no Unix-domain
+; socket yet -- all declared, the X11 Unix socket
+; is the natural next step on this same surface.
+;
+;   'server tcp-listen 0        ; 0 = ephemeral port
+;   'port socket-port server
+;   'client tcp-connect "127.0.0.1" port
+;   'peer tcp-accept server
+;   drop socket-send client "ciao"
+;   if socket-readable? peer 1000 [
+;     print socket-recv peer 4096 ]
+;   drop socket-close peer
+;
+; Socket is derived from SNumber like File: a failed
+; word returns a Socket socket-open? refuses, with
+; os-error holding the errno. tcp-accept and
+; socket-recv block; socket-readable? with a
+; timeout is the non-blocking wait (a negative
+; timeout waits forever, poll semantics), and it
+; also reports a hung-up peer as readable so the
+; following recv sees the end. socket-recv returns
+; one read, up to max bytes: "" with os-error 0 is
+; the peer closing, "" with os-error set is an
+; error. socket-send writes the whole string or
+; fails. Declared: sending to a peer that already
+; closed can raise SIGPIPE, whose default action
+; ends the process; ignoring it needs a signal word
+; this step does not invent.
+; ----------------------------------------------------------------
+derive Socket SNumber
+
+'socket-open? :['s Socket [s !SNumber] >= 0 !sn ]
+'print :[ priority 10 's array Word Socket
+  '[ print [s !SNumber] !str ] ]
+'prin :[ priority 10 's array Word Socket
+  '[ prin [s !SNumber] !str ] ]
+
+; Internal: dotted quad (or "localhost") as the
+; packed number a*16777216+b*65536+c*256+d.
+; os-errno 22 (EINVAL, both systems) when malformed.
+'os-parse-ipv4 :['host String
+  either host = "localhost" [
+    2130706433
+  ] [
+    'parts 0
+    'value 0
+    'part 0
+    'digits 0
+    'bad false
+    'i 0
+    while i <= host # [
+      'c either i < host # [
+        [peek [host !addr + i]] !n
+      ] [
+        46
+      ]
+      either c = 46 [
+        if [digits = 0] or [part > 255] [ bad: true ]
+        value: value * 256 + part
+        inc parts
+        part: 0
+        digits: 0
+      ] [
+        either [c >= 48] and [c <= 57] [
+          part: part * 10 + c - 48
+          inc digits
+          if part > 255 [ bad: true ]
+        ] [
+          bad: true
+        ]
+      ]
+      inc i
+    ]
+    either bad or [[parts = 4] !] [
+      os-errno: 22 !sn
+      0
+    ] [
+      value
+    ]
+  ]
+]
+
+; Internal: a fresh stream socket as raw fd, or the
+; -errno shape with os-errno set.
+'os-new-socket :[
+  'raw os-socket
+  drop os-failed raw
+  raw
+]
+
+'tcp-listen :['port Number
+  os-errno: 0 !sn
+  'fd os-new-socket
+  either fd !sn < 0 !sn [
+    -1 !sn !Socket
+  ] [
+    'one os-buffer 4
+    os-put one 0 1 4
+    drop os-setsockopt-reuse fd one !addr
+    'addr os-buffer 16
+    os-sockaddr addr !addr port 0
+    'raw os-bind fd addr !addr 16
+    either os-failed raw [
+      'saved os-errno
+      drop os-close fd
+      os-errno: saved
+      -1 !sn !Socket
+    ] [
+      'raw2 os-listen fd 16
+      either os-failed raw2 [
+        'saved2 os-errno
+        drop os-close fd
+        os-errno: saved2
+        -1 !sn !Socket
+      ] [
+        fd !sn !Socket
+      ]
+    ]
+  ]
+]
+
+'tcp-connect :['host String 'port Number
+  os-errno: 0 !sn
+  'ip os-parse-ipv4 host
+  either os-errno > 0 !sn [
+    -1 !sn !Socket
+  ] [
+    'fd os-new-socket
+    either fd !sn < 0 !sn [
+      -1 !sn !Socket
+    ] [
+      'addr os-buffer 16
+      os-sockaddr addr !addr port ip
+      'raw os-connect fd addr !addr 16
+      either os-failed raw [
+        'saved os-errno
+        drop os-close fd
+        os-errno: saved
+        -1 !sn !Socket
+      ] [
+        fd !sn !Socket
+      ]
+    ]
+  ]
+]
+
+'tcp-accept :['server Socket
+  os-errno: 0 !sn
+  either socket-open? server [
+    'raw os-accept [server !SNumber] !n
+    either os-failed raw [
+      -1 !sn !Socket
+    ] [
+      raw !sn !Socket
+    ]
+  ] [
+    os-errno: 9 !sn
+    -1 !sn !Socket
+  ]
+]
+
+; The local port of a socket: how a tcp-listen 0
+; program learns its ephemeral port. 0 on error.
+'socket-port :['s Socket
+  os-errno: 0 !sn
+  either socket-open? s [
+    'addr os-buffer 16
+    'len os-buffer 4
+    os-put len 0 16 4
+    'raw os-getsockname [s !SNumber] !n addr !addr len !addr
+    either os-failed raw [
+      0
+    ] [
+      [peek [addr !addr + 2]] !n * 256
+        + [peek [addr !addr + 3]] !n
+    ]
+  ] [
+    os-errno: 9 !sn
+    0
+  ]
+]
+
+'socket-send :['s Socket 'data String
+  os-errno: 0 !sn
+  either socket-open? s [
+    'sent 0
+    'ok true
+    while ok and [sent < data #] [
+      'raw os-write [s !SNumber] !n
+        data !addr + sent data # - sent
+      either os-failed raw [
+        either os-errno = 4 !sn [
+          os-errno: 0 !sn
+        ] [
+          ok: false
+        ]
+      ] [
+        sent: sent + raw
+      ]
+    ]
+    ok
+  ] [
+    os-errno: 9 !sn
+    false
+  ]
+]
+
+'socket-recv :['s Socket 'limit Number
+  os-errno: 0 !sn
+  either socket-open? s [
+    'buf os-buffer limit
+    'raw 0 - 4
+    while raw = 0 - 4 [
+      raw: os-read [s !SNumber] !n buf !addr limit
+      if os-failed raw [
+        if os-errno = 4 !sn [
+          os-errno: 0 !sn
+          raw: 0 - 4
+        ]
+      ]
+    ]
+    either raw !sn < 0 !sn [
+      ""
+    ] [
+      os-copy-bytes buf !addr raw
+    ]
+  ] [
+    os-errno: 9 !sn
+    ""
+  ]
+]
+
+'socket-close :['s Socket
+  os-errno: 0 !sn
+  either socket-open? s [
+    'raw os-close [s !SNumber] !n
+    [os-failed raw] !
+  ] [
+    os-errno: 9 !sn
+    false
+  ]
+]
+
+; Wait up to timeout milliseconds for the socket to
+; become readable (or hang up). False on timeout
+; with os-error 0, false on error with os-error set.
+'socket-readable? :['s Socket 'timeout-ms Number
+  os-errno: 0 !sn
+  either socket-open? s [
+    'fds os-buffer 8
+    os-put fds 0 [s !SNumber] !n 4
+    os-put fds 4 OS_POLLIN 2
+    os-put fds 6 0 2
+    'raw os-poll fds !addr 1 timeout-ms
+    either os-failed raw [
+      false
+    ] [
+      either raw = 0 [
+        false
+      ] [
+        'revents os-get fds 6 2
+        [revents band 17] > 0
+      ]
+    ]
+  ] [
+    os-errno: 9 !sn
+    false
+  ]
+]

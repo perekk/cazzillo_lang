@@ -2347,6 +2347,10 @@ export function analyzeZpByteRanges(ast: Token) {
                     } else if (child.type === "array" && child.childs.length === 1
                         && child.childs[0].type === "array_block") {
                         length = child.childs[0].childs.length;
+                    } else if (child.type === "array" && child.childs.length === 2) {
+                        // Sized allocation array 7 Byte: the
+                        // literal count is the length.
+                        length = zpConstantLiteral(child.childs[0]);
                     } else if (child.type === "literal" && child.out === "string") {
                         length = child.txt.length;
                     }
@@ -3420,6 +3424,55 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
         `LDA #${value ? 1 : 0}`,
         `JMP ${done}`,
     ];
+    // Unsigned against a multiple of 256 (right low byte
+    // immediate 0): the low byte cannot change the outcome
+    // of < or >=, which are decided by the high byte alone
+    // (x < k*256 iff hi < k, x >= k*256 iff hi >= k); the
+    // other relations read the low byte only when the high
+    // bytes are equal (x <= k*256 iff hi < k or hi = k with
+    // lo = 0, and symmetrically for > and =). Signed keeps
+    // the general path: the bound's high byte is not a plain
+    // unsigned threshold there.
+    if (!byteOperands && !signed && rightRef === "#0"
+        && rightHighRef !== undefined && rightHighRef.startsWith("#")) {
+        const k = Number(rightHighRef.slice(1));
+        const head = [
+            `; zp: unsigned compare R${reg} against #${k * 256}, multiple of 256, high byte decides${type === "lt" || type === "gteq" ? "" : ", low byte only on equal high bytes"}, select ${type}`,
+            `LDA R${reg}+1`,
+            `CMP #${k}`,
+        ];
+        const finish = (valueAsm: Assembly): Assembly => [
+            ...valueAsm,
+            `STA R${reg}`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        ];
+        if (type === "lt" || type === "gteq") {
+            const trueBranch = type === "lt" ? "BCC" : "BCS";
+            return finish([
+                ...head,
+                `${trueBranch} ${less}`,
+                "LDA #0",
+                `JMP ${done}`,
+                `${less}:`,
+                "LDA #1",
+                `${done}:`,
+            ]);
+        }
+        // hi < k is less, hi > k is greater, hi = k splits
+        // on lo = 0 (equal) against lo > 0 (greater).
+        return finish([
+            ...head,
+            `BCC ${less}`,
+            `BNE ${greater}`,
+            `LDA R${reg}`,
+            `BNE ${greater}`,
+            ...outcome(equal, truth.equal),
+            ...outcome(less, truth.less),
+            `${greater}:`,
+            `LDA #${truth.greater ? 1 : 0}`,
+            `${done}:`,
+        ]);
+    }
     const signedHigh: Assembly = !signed || type === "eq" ? [] :
         rightHighRef !== undefined && rightHighRef.startsWith("#")
             ? [`LDA R${reg}+1`, "EOR #$80",
@@ -3521,6 +3574,61 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
                 ? [`${branch} ${skip}`, `JMP ${end}`, `${skip}:`]
                 : [`${branch === "BNE" ? "BEQ" : "BNE"} ${skip}`,
                     `JMP ${body}`, `${skip}:`]),
+        ];
+    }
+    // Unsigned against a multiple of 256 (right low byte
+    // immediate 0), left in a slot or in R<reg>: < and >=
+    // are decided by the high byte alone (x < k*256 iff
+    // hi < k), the other relations read the low byte only
+    // when the high bytes are equal. The err < 512 minor
+    // step test of the diagonal is this shape. Signed
+    // keeps the general path below.
+    if (!byteOperands && !signed && rightRef === "#0"
+        && rightHighRef !== undefined && rightHighRef.startsWith("#")) {
+        const k = Number(rightHighRef.slice(1));
+        const left = leftRef ?? `R${reg}`;
+        const leftHigh = leftHighRef ?? `R${reg}+1`;
+        const truth = zpComparisonTruth(type)!;
+        const id = S.zpLabelIndex++;
+        const less = `zp_br_m256_less_${id}`;
+        const greater = `zp_br_m256_greater_${id}`;
+        const target = (value: boolean) => (value !== negate) ? body : end;
+        const fallthroughLabel = fallthrough === "body" ? body : end;
+        const comment = `; zp: unsigned compare ${left} against #${k * 256}, multiple of 256, high byte decides${type === "lt" || type === "gteq" ? "" : ", low byte only on equal high bytes"}, branch on ${negate ? "not " : ""}${type}`;
+        if (type === "lt" || type === "gteq") {
+            const skip = `zp_br_m256_skip_${id}`;
+            // True on carry clear for lt, set for gteq.
+            let branch = type === "lt" ? "BCC" : "BCS";
+            if (negate) branch = branch === "BCC" ? "BCS" : "BCC";
+            const trueIsFallthrough = fallthrough === "body";
+            return [
+                comment,
+                `LDA ${leftHigh}`,
+                `CMP #${k}`,
+                ...(trueIsFallthrough
+                    ? [`${branch} ${skip}`, `JMP ${end}`, `${skip}:`]
+                    : [`${branch === "BCC" ? "BCS" : "BCC"} ${skip}`,
+                        `JMP ${body}`, `${skip}:`]),
+            ];
+        }
+        const lessFallsThrough = target(truth.less) === fallthroughLabel;
+        const outcome = (label: string, value: boolean) => [
+            `${label}:`,
+            `JMP ${target(value)}`,
+        ];
+        return [
+            comment,
+            `LDA ${leftHigh}`,
+            `CMP #${k}`,
+            `BCC ${less}`,
+            `BNE ${greater}`,
+            `LDA ${left}`,
+            `BNE ${greater}`,
+            `JMP ${target(truth.equal)}`,
+            ...(lessFallsThrough
+                ? [...outcome(greater, truth.greater), `${less}:`]
+                : [...outcome(less, truth.less), `${greater}:`,
+                    `JMP ${target(truth.greater)}`]),
         ];
     }
     // Slot against an immediate bound, the loop-guard shape
@@ -3915,38 +4023,38 @@ export function zpLongPow2DivisorShift(ast: Token): number | undefined {
 
 // R<reg> = R<reg> / 2^shift, unsigned: logical shift right of
 // the 16-bit pair. Shift 8 or more just moves the high byte down.
-export function zpShiftRightAsm(reg: number, shift: number): Assembly {
+export function zpShiftRightAsm(reg: number, shift: number, lo: string = `R${reg}`, hi: string = `R${reg}+1`): Assembly {
     if (shift === 0) return [];
     if (shift === 15) {
         // Only bit 15 survives, into bit 0: through the carry
         // instead of seven accumulator shifts.
-        return [`LDA R${reg}+1`, "ASL", "LDA #0", "ROL",
-            `STA R${reg}`, "LDA #0", `STA R${reg}+1`];
+        return [`LDA ${hi}`, "ASL", "LDA #0", "ROL",
+            `STA ${lo}`, "LDA #0", `STA ${hi}`];
     }
     if (shift === 8) {
-        return [`LDA R${reg}+1`, `STA R${reg}`, "LDA #0", `STA R${reg}+1`];
+        return [`LDA ${hi}`, `STA ${lo}`, "LDA #0", `STA ${hi}`];
     }
     if (shift > 8) {
-        const asm: Assembly = [`LDA R${reg}+1`];
+        const asm: Assembly = [`LDA ${hi}`];
         for (let i = 8; i < shift; i++) asm.push("LSR");
-        asm.push(`STA R${reg}`, "LDA #0", `STA R${reg}+1`);
+        asm.push(`STA ${lo}`, "LDA #0", `STA ${hi}`);
         return asm;
     }
     if (shift >= 3) {
         // High byte rides in the accumulator: LSR A is two
         // cycles against five for LSR zp, ROR zp stays.
-        const asm: Assembly = [`LDA R${reg}+1`];
+        const asm: Assembly = [`LDA ${hi}`];
         for (let i = 0; i < shift; i++) {
             asm.push("LSR");
-            asm.push(`ROR R${reg}`);
+            asm.push(`ROR ${lo}`);
         }
-        asm.push(`STA R${reg}+1`);
+        asm.push(`STA ${hi}`);
         return asm;
     }
     const asm: Assembly = [];
     for (let i = 0; i < shift; i++) {
-        asm.push(`LSR R${reg}+1`);
-        asm.push(`ROR R${reg}`);
+        asm.push(`LSR ${hi}`);
+        asm.push(`ROR ${lo}`);
     }
     return asm;
 }
@@ -4111,8 +4219,12 @@ export function zpMultPlan(k: number): ZpMultPlan | undefined {
             rest >>= 1;
         }
     }
+    // Horner emission cost: copy the operand once, one
+    // accumulator shift per bit below the top digit, one
+    // 16-bit add/subtract per further digit, final shift.
     const estimate = (terms: ZpMultTerm[]) =>
-        24 + 10 * terms[terms.length - 1].shift + 22 * terms.length + 10 * finalShift;
+        24 + 7 * terms[terms.length - 1].shift
+        + 20 * (terms.length - 1) + 7 * finalShift;
     const binaryCost = estimate(binaryTerms);
     const nafCost = estimate(nafTerms);
     const terms = nafCost < binaryCost ? nafTerms : binaryTerms;
@@ -4782,38 +4894,38 @@ export function zpDivModCseUnregister(plans: ZpDivModCsePlan[]): void {
 // byte shifted the rest. Count 0..15; a count at or past
 // the width is the defined 0 at the call site, never the
 // sign fill.
-export function zpArithShiftRightAsm(reg: number, shift: number, needHigh = true): Assembly {
+export function zpArithShiftRightAsm(reg: number, shift: number, needHigh = true, lo: string = `R${reg}`, hi: string = `R${reg}+1`): Assembly {
     if (shift === 0) return [];
     if (shift < 8) {
-        const asm: Assembly = [`LDA R${reg}+1`];
+        const asm: Assembly = [`LDA ${hi}`];
         for (let i = 0; i < shift; i++) {
-            asm.push("CMP #$80", "ROR", `ROR R${reg}`);
+            asm.push("CMP #$80", "ROR", `ROR ${lo}`);
         }
-        if (needHigh) asm.push(`STA R${reg}+1`);
+        if (needHigh) asm.push(`STA ${hi}`);
         return asm;
     }
-    const asm: Assembly = [`LDA R${reg}+1`];
+    const asm: Assembly = [`LDA ${hi}`];
     for (let i = 8; i < shift; i++) asm.push("CMP #$80", "ROR");
-    asm.push(`STA R${reg}`);
+    asm.push(`STA ${lo}`);
     if (needHigh) {
-        asm.push("ASL", "LDA #0", "SBC #0", "EOR #$FF", `STA R${reg}+1`);
+        asm.push("ASL", "LDA #0", "SBC #0", "EOR #$FF", `STA ${hi}`);
     }
     return asm;
 }
 
-export function zpShiftLeftAsm(reg: number, shift: number): Assembly {
+export function zpShiftLeftAsm(reg: number, shift: number, lo: string = `R${reg}`, hi: string = `R${reg}+1`): Assembly {
     if (shift === 0) return [];
-    if (shift >= 16) return ["LDA #0", `STA R${reg}`, `STA R${reg}+1`];
+    if (shift >= 16) return ["LDA #0", `STA ${lo}`, `STA ${hi}`];
     if (shift === 15) {
         // Only bit 0 survives, into bit 15: through the carry
         // instead of seven accumulator shifts.
-        return [`LDA R${reg}`, "LSR", "LDA #0", "ROR",
-            `STA R${reg}+1`, "LDA #0", `STA R${reg}`];
+        return [`LDA ${lo}`, "LSR", "LDA #0", "ROR",
+            `STA ${hi}`, "LDA #0", `STA ${lo}`];
     }
     if (shift >= 8) {
-        const asm: Assembly = [`LDA R${reg}`];
+        const asm: Assembly = [`LDA ${lo}`];
         for (let i = 8; i < shift; i++) asm.push("ASL");
-        asm.push(`STA R${reg}+1`, "LDA #0", `STA R${reg}`);
+        asm.push(`STA ${hi}`, "LDA #0", `STA ${lo}`);
         return asm;
     }
     if (shift >= 3) {
@@ -4821,18 +4933,18 @@ export function zpShiftLeftAsm(reg: number, shift: number): Assembly {
         // cycles against five for ASL zp, ROL zp stays.
         // Callers are expression contexts where A is
         // scratch (shl, constant-multiply chains).
-        const asm: Assembly = [`LDA R${reg}`];
+        const asm: Assembly = [`LDA ${lo}`];
         for (let i = 0; i < shift; i++) {
             asm.push("ASL");
-            asm.push(`ROL R${reg}+1`);
+            asm.push(`ROL ${hi}`);
         }
-        asm.push(`STA R${reg}`);
+        asm.push(`STA ${lo}`);
         return asm;
     }
     const asm: Assembly = [];
     for (let i = 0; i < shift; i++) {
-        asm.push(`ASL R${reg}`);
-        asm.push(`ROL R${reg}+1`);
+        asm.push(`ASL ${lo}`);
+        asm.push(`ROL ${hi}`);
     }
     return asm;
 }
@@ -7291,6 +7403,8 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
         return Math.max(left, 1 + right, ast.out === "snumber" || ast.out === "sbyte" ? 5 : 4);
     }
     if (ast.type === "lenght" && ast.childs.length === 1 && ast.out === "number") {
+        // A proven length is a literal load, one register.
+        if (zpKnownLengthOf(ast) !== undefined) return 1;
         // Length of a pair expression: the pair lands in the
         // destination and the next register, length is the second.
         return zpPairExprRegistersNeeded(ast.childs[0]);
@@ -10031,6 +10145,23 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         ];
     }
     if (ast.type === "lenght") {
+        // Proven length (string/array literal, or every
+        // assignment to the variable the same literal
+        // length, the zpKnownLengths proof the loop bounds
+        // already trust): a literal load instead of loading
+        // the whole address+length pair to read its second
+        // half. Unproven lengths keep the pair path.
+        const knownLength = zpKnownLengthOf(ast);
+        if (knownLength !== undefined) {
+            return [
+                `; zp: known length ${knownLength} into R${reg}`,
+                `LDA #${knownLength & 255}`,
+                `STA R${reg}`,
+                ...(needHigh
+                    ? [`LDA #${(knownLength >> 8) & 255}`, `STA R${reg}+1`]
+                    : []),
+            ];
+        }
         return [
             ...compilePairExprToZpRegisters(ast.childs[0], reg),
             `; zp: length is the second half of the pair in R${reg + 1}`,
@@ -10546,35 +10677,70 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 `zp_mult01_done_${id}:`,
             ];
         }
-        // Shifted copy of the operand in R<reg+1>, accumulator in
-        // R<reg>: each signed digit adds or subtracts the copy,
-        // shifted progressively between digits, then the final
-        // power-of-two factor shifts the accumulator.
+        // Horner chain from the most significant signed digit:
+        // the accumulator starts as the operand itself (the top
+        // digit is always +1), each step shifts it left once
+        // and adds or subtracts the unshifted operand copy in
+        // R<reg+1> when a digit is present, then the final
+        // power-of-two factor shifts the accumulator. This
+        // replaces the older zero-plus-shifted-terms chain,
+        // which paid a 16-bit add per term plus progressive
+        // shifts of the copy (R0*40 estimated 118 cycles; the
+        // Horner form is five shifts and one add, ~63). The
+        // low byte rides in the accumulator across shifts.
+        // When only the low byte is needed the whole chain is
+        // 8-bit: (x*k) mod 256 depends only on x mod 256.
+        if (!needHigh) {
+            const kb = plan.k & 255;
+            if (kb === 0) {
+                return [...head,
+                    `; zp: R${reg} * ${plan.k} low byte only is 0`,
+                    "LDA #0", `STA R${reg}`];
+            }
+            const top = 31 - Math.clz32(kb);
+            const asm: Assembly = [
+                ...head,
+                `; zp: R${reg} * ${plan.k} low byte only by 8-bit Horner chain, wrap modulo 256`,
+                `LDA R${reg}`,
+                `STA R${reg + 1}`,
+            ];
+            for (let shift = top - 1; shift >= 0; shift--) {
+                asm.push("ASL");
+                if ((kb >> shift) & 1) asm.push("CLC", `ADC R${reg + 1}`);
+            }
+            asm.push(`STA R${reg}`);
+            return asm;
+        }
+        const digits = new Map(plan.terms.map(term => [term.shift, term.sign]));
+        const topShift = plan.terms[plan.terms.length - 1].shift;
         const asm: Assembly = [
             ...head,
-            `; zp: R${reg} * ${plan.k} by shift/add/subtract chain, estimated ${plan.estimatedCycles} cycles, wrap modulo 65536`,
+            `; zp: R${reg} * ${plan.k} by Horner shift/add/subtract chain, wrap modulo 65536`,
             `LDA R${reg}`,
             `STA R${reg + 1}`,
             `LDA R${reg}+1`,
             `STA R${reg + 1}+1`,
-            "LDA #0",
-            `STA R${reg}`,
-            `STA R${reg}+1`,
+            `LDA R${reg}`,
         ];
-        let currentShift = 0;
-        for (const term of plan.terms) {
-            asm.push(...zpShiftLeftAsm(reg + 1, term.shift - currentShift));
-            currentShift = term.shift;
-            asm.push(
-                term.sign === 1 ? "CLC" : "SEC",
-                `LDA R${reg}`,
-                `${term.sign === 1 ? "ADC" : "SBC"} R${reg + 1}`,
-                `STA R${reg}`,
-                `LDA R${reg}+1`,
-                `${term.sign === 1 ? "ADC" : "SBC"} R${reg + 1}+1`,
-                `STA R${reg}+1`,
-            );
+        let aHoldsLow = true;
+        for (let shift = topShift - 1; shift >= 0; shift--) {
+            asm.push("ASL", `ROL R${reg}+1`);
+            aHoldsLow = true;
+            const sign = digits.get(shift);
+            if (sign !== undefined) {
+                asm.push(
+                    sign === 1 ? "CLC" : "SEC",
+                    `${sign === 1 ? "ADC" : "SBC"} R${reg + 1}`,
+                    `STA R${reg}`,
+                    `LDA R${reg}+1`,
+                    `${sign === 1 ? "ADC" : "SBC"} R${reg + 1}+1`,
+                    `STA R${reg}+1`,
+                    ...(shift > 0 ? [`LDA R${reg}`] : []),
+                );
+                aHoldsLow = shift > 0;
+            }
         }
+        if (aHoldsLow) asm.push(`STA R${reg}`);
         asm.push(...zpShiftLeftAsm(reg, plan.finalShift));
         return asm;
     }
@@ -13354,6 +13520,31 @@ export function zpSlotDirectSelfAssign(
                     return [comment, "LDA #0", `STA ${target}`,
                         ...(variable.size === 2 ? [`STA ${target + 1}`] : [])];
                 }
+                // Literal count through the accumulator
+                // forms: ASL/LSR A is two cycles against
+                // five for the memory shift, so from three
+                // steps (two for a byte) the slot form of
+                // the register shift helpers wins.
+                if (variable.size === 2 && literal >= 3) {
+                    return [comment,
+                        ...(expr.type === "shl"
+                            ? zpShiftLeftAsm(0, literal,
+                                `${target}`, `${target + 1}`)
+                            : expr.out === "snumber"
+                            ? zpArithShiftRightAsm(0, literal, true,
+                                `${target}`, `${target + 1}`)
+                            : zpShiftRightAsm(0, literal,
+                                `${target}`, `${target + 1}`))];
+                }
+                if (variable.size === 1 && literal >= 2
+                    && expr.out !== "sbyte") {
+                    const asm: Assembly = [comment, `LDA ${target}`];
+                    for (let i = 0; i < literal; i++) {
+                        asm.push(expr.type === "shl" ? "ASL" : "LSR");
+                    }
+                    asm.push(`STA ${target}`);
+                    return asm;
+                }
                 const asm: Assembly = [comment];
                 for (let i = 0; i < literal; i++) asm.push(...oneShift);
                 return asm;
@@ -14624,6 +14815,130 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
                 `LDA ${source.address + 1}`,
                 `STA ${variable.address + 1}`,
             ];
+        }
+    }
+    // Destination-direct literal shift / bitwise: the
+    // result lands in the target slot, no R0 round trip.
+    // Shift of a plain scalar (byte widened included)
+    // loads the operand into the slot and shifts there
+    // through the accumulator forms; band/bor/bxor with a
+    // literal mask evaluates the inner expression into R0
+    // and applies the per-byte op straight into the slot,
+    // identity bytes copying and annihilator bytes loading
+    // the constant. The bench shapes accN: i !n shl 3 and
+    // accN: [i !n + 1000] band 65528 are these.
+    if (variable.size === 2) {
+        const expr = zpUnwrapExpr(ast.childs[0]);
+        const target = variable.address;
+        const lo = `${target}`;
+        const hi = `${target + 1}`;
+        if ((expr.type === "shl" || expr.type === "shr")
+            && expr.childs.length === 2
+            && (expr.out === "number" || expr.out === "snumber")) {
+            const count = zpConstantLiteral(expr.childs[1]);
+            let operandToken = zpUnwrapExpr(expr.childs[0]);
+            if (operandToken.type === "cast_number"
+                && operandToken.childs.length === 1) {
+                operandToken = zpUnwrapExpr(operandToken.childs[0]);
+            }
+            const source = zpScalarVariable(operandToken);
+            if (count !== undefined && source !== undefined
+                && !zpIsXIndex(operandToken)
+                && operandToken.out !== "sbyte"
+                && !(source.address < target + 2
+                    && target < source.address + source.size)) {
+                const comment = `; zp-registers: assignment to ${ast.txt} from literal ${expr.txt} straight into its slot at ${target}, no R0 round trip, no 16-bit stack`;
+                if (count >= 16) {
+                    return [comment, "LDA #0", `STA ${lo}`, `STA ${hi}`];
+                }
+                if (source.size === 1 && expr.type === "shl" && count >= 3) {
+                    // Byte operand: high byte is the operand
+                    // shifted right 8-count (or the whole
+                    // byte past 8), low byte it shifted left.
+                    const asm: Assembly = [comment, `LDA ${source.address}`];
+                    if (count >= 8) {
+                        for (let i = 8; i < count; i++) asm.push("ASL");
+                        asm.push(`STA ${hi}`, "LDA #0", `STA ${lo}`);
+                    } else {
+                        for (let i = count; i < 8; i++) asm.push("LSR");
+                        asm.push(`STA ${hi}`, `LDA ${source.address}`);
+                        for (let i = 0; i < count; i++) asm.push("ASL");
+                        asm.push(`STA ${lo}`);
+                    }
+                    return asm;
+                }
+                if (source.size === 1 && expr.type === "shr" && count >= 1) {
+                    if (count >= 8) {
+                        return [comment, "LDA #0", `STA ${lo}`, `STA ${hi}`];
+                    }
+                    const asm: Assembly = [comment, `LDA ${source.address}`];
+                    for (let i = 0; i < count; i++) asm.push("LSR");
+                    asm.push(`STA ${lo}`, "LDA #0", `STA ${hi}`);
+                    return asm;
+                }
+                return [
+                    comment,
+                    `LDA ${source.address}`,
+                    `STA ${lo}`,
+                    ...(source.size === 2
+                        ? [`LDA ${source.address + 1}`, `STA ${hi}`]
+                        : ["LDA #0", `STA ${hi}`]),
+                    ...(expr.type === "shl"
+                        ? zpShiftLeftAsm(0, count, lo, hi)
+                        : expr.out === "snumber"
+                        ? zpArithShiftRightAsm(0, count, true, lo, hi)
+                        : zpShiftRightAsm(0, count, lo, hi)),
+                ];
+            }
+        }
+        if ((expr.type === "band" || expr.type === "bor" || expr.type === "bxor")
+            && expr.childs.length === 2
+            && (expr.out === "number" || expr.out === "snumber")) {
+            const mask = zpConstantLiteral(expr.childs[1])
+                ?? zpConstantLiteral(expr.childs[0]);
+            if (mask !== undefined) {
+                const inner = zpConstantLiteral(expr.childs[1]) !== undefined
+                    ? expr.childs[0] : expr.childs[1];
+                const op = expr.type === "band" ? "AND"
+                    : expr.type === "bor" ? "ORA" : "EOR";
+                const byteDestAsm = (dest: string, sourceByte: string,
+                    maskByte: number): Assembly => {
+                    const identity = expr.type === "band"
+                        ? maskByte === 255 : maskByte === 0;
+                    if (identity) return [`LDA ${sourceByte}`, `STA ${dest}`];
+                    const annihilator = expr.type === "band"
+                        ? maskByte === 0
+                        : expr.type === "bor" && maskByte === 255;
+                    if (annihilator) {
+                        return [`LDA #${expr.type === "bor" ? 255 : 0}`,
+                            `STA ${dest}`];
+                    }
+                    return [`LDA ${sourceByte}`, `${op} #${maskByte}`,
+                        `STA ${dest}`];
+                };
+                const source = zpScalarVariable(zpUnwrapExpr(inner));
+                if (source !== undefined && source.size === 2
+                    && !zpIsXIndex(zpUnwrapExpr(inner))
+                    && !(source.address < target + 2
+                        && target < source.address + 2)) {
+                    return [
+                        `; zp-registers: assignment to ${ast.txt} from literal ${expr.txt} ${mask} straight into its slot at ${target}, no R0 round trip, no 16-bit stack`,
+                        ...byteDestAsm(lo, `${source.address}`, mask & 255),
+                        ...byteDestAsm(hi, `${source.address + 1}`,
+                            (mask >> 8) & 255),
+                    ];
+                }
+                const innerNeeded = zpExprRegistersNeeded(inner);
+                if (innerNeeded !== undefined
+                    && innerNeeded <= ZP_REGISTER_COUNT) {
+                    return [
+                        `; zp-registers: assignment to ${ast.txt} from literal ${expr.txt} ${mask} straight into its slot at ${target}, no 16-bit stack`,
+                        ...compileExprToZpRegister(inner, 0, true),
+                        ...byteDestAsm(lo, "R0", mask & 255),
+                        ...byteDestAsm(hi, "R0+1", (mask >> 8) & 255),
+                    ];
+                }
+            }
         }
     }
     const ret: Assembly = [
@@ -20844,6 +21159,160 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
     return ret;
 }
 
+// Derived-induction poke: while i < limit [poke base + i*k
+// value inc i] with i Byte, base/k/limit/value literals.
+// The natural form recomputes i*k and the 16-bit address
+// every iteration (167 cycles/element in the core audit);
+// here a ZPC pointer starts at base + i*k (computed once,
+// so a nonzero entry i is exact) and advances by k, the
+// classic strength reduction. Covered form is deliberately
+// narrow and declared: single poke of a literal byte, inc
+// last, no other statement, address range inside RAM above
+// zero page with no 16-bit wrap, so the poke cannot write
+// the index slot or the pointer slot. Anything else keeps
+// the general path (mul-by-constant Horner included). The
+// index slot is exact at exit, including never-entered.
+export function compileDerivedInductionWhileZpRegister(ast: Token): Assembly | undefined {
+    // An outer X-index loop is safe: this form never touches X.
+    // Sequential/foreach contexts keep Y or cursors live, and
+    // this form loads Y, so those still refuse.
+    if (S.zpSeqCopyOffset !== undefined || S.zpSeqPageY || S.zpSeqAbsoluteY
+        || S.zpForeachValue !== undefined
+        || S.zpStridedAccesses !== undefined || S.zpScanAccesses !== undefined) {
+        return undefined;
+    }
+    if (S.zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) return undefined;
+    if (ast.type !== "while" || ast.childs.length !== 2) return undefined;
+    const condition = ast.childs[0];
+    if (condition.type !== "lt" || condition.childs.length !== 2) return undefined;
+    const indexToken = zpUnwrapExpr(condition.childs[0]);
+    if (indexToken.type !== "word" || indexToken.childs.length !== 0
+        || indexToken.out !== "byte") return undefined;
+    const index = zpScalarVariable(indexToken);
+    if (index === undefined || index.size !== 1) return undefined;
+    const limit = zpConstantLiteral(condition.childs[1]);
+    if (limit === undefined || limit < 1 || limit > 255) return undefined;
+    const body = ast.childs[1];
+    if (body.type !== "block" || body.childs.length !== 2) return undefined;
+    const poke = zpUnwrapExpr(body.childs[0]);
+    const advance = zpUnwrapExpr(body.childs[1]);
+    if (poke.type !== "poke" || poke.childs.length !== 2) return undefined;
+    const isInc = advance.type === "inc" && advance.childs.length === 1
+        && zpUnwrapExpr(advance.childs[0]).txt === indexToken.txt;
+    let isPlusOne = false;
+    if (advance.type === "set_word" && advance.txt === indexToken.txt
+        && advance.childs.length === 1) {
+        const expr = zpUnwrapExpr(advance.childs[0]);
+        if (expr.type === "plus" && expr.childs.length === 2) {
+            for (const side of [0, 1]) {
+                const baseSide = zpUnwrapExpr(expr.childs[side]);
+                if (baseSide.type === "word" && baseSide.txt === indexToken.txt
+                    && zpConstantLiteral(expr.childs[1 - side]) === 1) {
+                    isPlusOne = true;
+                }
+            }
+        }
+    }
+    if (!isInc && !isPlusOne) return undefined;
+    const value = zpConstantLiteral(poke.childs[1]);
+    if (value === undefined) return undefined;
+    const address = zpUnwrapExpr(poke.childs[0]);
+    if (address.type !== "plus" || address.childs.length !== 2) return undefined;
+    let base: number | undefined;
+    let step: number | undefined;
+    for (const side of [0, 1]) {
+        const maybeBase = zpConstantLiteral(address.childs[side]);
+        const mult = zpUnwrapExpr(address.childs[1 - side]);
+        if (maybeBase === undefined || mult.type !== "mult"
+            || mult.childs.length !== 2) continue;
+        for (const mSide of [0, 1]) {
+            const k = zpConstantLiteral(mult.childs[mSide]);
+            let operand = zpUnwrapExpr(mult.childs[1 - mSide]);
+            if (operand.type === "cast_number" && operand.childs.length === 1) {
+                operand = zpUnwrapExpr(operand.childs[0]);
+            }
+            if (k !== undefined && k >= 1 && k <= 255
+                && operand.type === "word" && operand.txt === indexToken.txt
+                && zpScalarVariable(operand)?.address === index.address) {
+                base = maybeBase;
+                step = k;
+            }
+        }
+    }
+    if (base === undefined || step === undefined) return undefined;
+    if (base < 256 || base + (limit - 1) * step > 65535) return undefined;
+    const pointer = `ZPC${S.zpBaseCacheSlotsUsed}`;
+    const id = S.zpLabelIndex++;
+    const loop = `zp_derived_loop_${id}`;
+    const done = `zp_derived_done_${id}`;
+    // Entry pointer base + i*step, computed once by the same
+    // Horner chain as mul-by-constant, in R0/R1.
+    const asm: Assembly = [
+        `; zp derived induction: poke ${base} + ${indexToken.txt}*${step} strength-reduced to ${pointer} += ${step}`,
+        `LDA ${index.address}`,
+        "STA R0",
+        "LDA #0",
+        "STA R0+1",
+    ];
+    if (step === 1) {
+        // R0 already holds i*1.
+    } else if ((step & (step - 1)) === 0) {
+        asm.push(...zpShiftLeftAsm(0, Math.log2(step)));
+    } else {
+        const plan = zpMultPlan(step)!;
+        const digits = new Map(plan.terms.map(term => [term.shift, term.sign]));
+        const topShift = plan.terms[plan.terms.length - 1].shift;
+        asm.push("LDA R0", "STA R1", "LDA R0+1", "STA R1+1", "LDA R0");
+        let aHoldsLow = true;
+        for (let shift = topShift - 1; shift >= 0; shift--) {
+            asm.push("ASL", "ROL R0+1");
+            aHoldsLow = true;
+            const sign = digits.get(shift);
+            if (sign !== undefined) {
+                asm.push(
+                    sign === 1 ? "CLC" : "SEC",
+                    `${sign === 1 ? "ADC" : "SBC"} R1`,
+                    "STA R0",
+                    "LDA R0+1",
+                    `${sign === 1 ? "ADC" : "SBC"} R1+1`,
+                    "STA R0+1",
+                    ...(shift > 0 ? ["LDA R0"] : []),
+                );
+                aHoldsLow = shift > 0;
+            }
+        }
+        if (aHoldsLow) asm.push("STA R0");
+        asm.push(...zpShiftLeftAsm(0, plan.finalShift));
+    }
+    asm.push(
+        "CLC",
+        "LDA R0",
+        `ADC #${base & 255}`,
+        `STA ${pointer}`,
+        "LDA R0+1",
+        `ADC #${(base >> 8) & 255}`,
+        `STA ${pointer}+1`,
+        `${loop}:`,
+        `LDA ${index.address}`,
+        `CMP #${limit}`,
+        `BCS ${done}`,
+        `LDA #${value & 255}`,
+        "LDY #0",
+        `STA (${pointer}),Y`,
+        "CLC",
+        `LDA ${pointer}`,
+        `ADC #${step}`,
+        `STA ${pointer}`,
+        "BCC " + `zp_derived_nc_${id}`,
+        `INC ${pointer}+1`,
+        `zp_derived_nc_${id}:`,
+        `INC ${index.address}`,
+        `JMP ${loop}`,
+        `${done}:`,
+    );
+    return asm;
+}
+
 // While loop with array-base LICM and derived pointers: hoist
 // the data pointers of qualifying arrays into ZPC slots
 // before the loop, compile the loop with the caches active,
@@ -20862,6 +21331,8 @@ function compileIfWhileZpRegisterBase(vocabulary: Vocabulary, ast: Token, target
     }
     const pokeFill = compilePokeInductionWhileZpRegister(ast);
     if (pokeFill !== undefined) return pokeFill;
+    const derived = compileDerivedInductionWhileZpRegister(ast);
+    if (derived !== undefined) return derived;
     const strided = compileStridedWhileZpRegister(vocabulary, ast, target);
     if (strided !== undefined) return strided;
     const body = ast.childs[1];

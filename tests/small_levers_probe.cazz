@@ -1,0 +1,103 @@
+include "lib/c64.cazz"
+; Quinto small-levers probe. Result bytes at $C800.
+; Lever 1: unsigned compare against multiples of 256,
+; branch form (if) and bool form (either), borders
+; 511/512/513, 255/256, 767/768, 0, 65535; signed and
+; non-multiple controls keep the general path.
+'x 0 'r 0 !< 'sx -1 !sn
+'probe-cmp :['v Number
+  x: v
+  r: 0 !<
+  if x < 512 [r: r + 1 !<]
+  if x <= 512 [r: r + 2 !<]
+  if x > 512 [r: r + 4 !<]
+  if x >= 512 [r: r + 8 !<]
+  if x = 512 [r: r + 16 !<]
+  r]
+poke 0xc800 probe-cmp 511
+poke 0xc801 probe-cmp 512
+poke 0xc802 probe-cmp 513
+poke 0xc803 probe-cmp 0
+poke 0xc804 probe-cmp 65535
+poke 0xc805 probe-cmp 256
+'probe-bool :['v Number
+  x: v
+  r: either x < 768 [1 !<] [0 !<]
+  r: r + either x <= 768 [2 !<] [0 !<]
+  r: r + either x > 768 [4 !<] [0 !<]
+  r: r + either x >= 768 [8 !<] [0 !<]
+  r: r + either x = 768 [16 !<] [0 !<]
+  r]
+poke 0xc806 probe-bool 767
+poke 0xc807 probe-bool 768
+poke 0xc808 probe-bool 769
+poke 0xc809 probe-bool 0
+; expression on the left, bench shape
+x: 111
+r: 0 !<
+if x + 400 < 512 [r: 1 !<]
+poke 0xc80a r
+x: 112
+r: 0 !<
+if x + 400 < 512 [r: 1 !<]
+poke 0xc80b r
+; signed control: -1 < 512 true, 512 < 512 false,
+; -512 >= 512 false (general path)
+sx: -1 !sn
+r: either sx < 512 [1 !<] [0 !<]
+poke 0xc80c r
+sx: 512 !sn
+r: either sx < 512 [1 !<] [0 !<]
+poke 0xc80d r
+sx: -512 !sn
+r: either sx >= 512 [1 !<] [0 !<]
+poke 0xc80e r
+; non-multiple control 511
+x: 511
+r: either x < 511 [1 !<] [0 !<]
+poke 0xc80f r
+x: 510
+r: either x < 511 [1 !<] [0 !<]
+poke 0xc810 r
+; Lever 2: known string/array length
+'s "hello cazzillo"
+poke 0xc811 s # !<
+poke 0xc812 "abc" # !<
+'t s
+poke 0xc813 t # !<
+'u "xy"
+u: "abcd"
+poke 0xc814 u # !<
+'w "same"
+w: "size"
+poke 0xc815 w # !<
+'arr array 7 Byte
+poke 0xc816 arr # !<
+'len-of :['v String v #]
+poke 0xc817 [len-of "12345"] !<
+poke 0xc818 [len-of s] !<
+; Lever 3: literal shift/band destination-direct
+'b 200 !< 'n 4660 'm 0
+m: b !n shl 3
+poke 0xc819 m !< poke 0xc81a [m shr 8] !<
+m: b !n shl 10
+poke 0xc81b m !< poke 0xc81c [m shr 8] !<
+m: n shr 4
+poke 0xc81d m !< poke 0xc81e [m shr 8] !<
+m: n shl 16
+poke 0xc81f m !< poke 0xc820 [m shr 8] !<
+m: [n + 1000] band 65528
+poke 0xc821 m !< poke 0xc822 [m shr 8] !<
+m: n band 255
+poke 0xc823 m !< poke 0xc824 [m shr 8] !<
+n: n shl 3
+poke 0xc825 n !< poke 0xc826 [n shr 8] !<
+n: n shr 5
+poke 0xc827 n !< poke 0xc828 [n shr 8] !<
+b: b shl 2
+poke 0xc829 b
+'sn -100 !sn 'sm 0 !sn
+sm: sn shr 2
+poke 0xc82a sm !< poke 0xc82b [sm shr 8] !<
+sm: sm shr 3
+poke 0xc82c sm !< poke 0xc82d [sm shr 8] !<

@@ -1,0 +1,28 @@
+; File library example: whole-file words and the fine
+; descriptor level. For FreeBSD change the first
+; include to lib/freebsd.cazz; nothing else changes,
+; lib/file.cazz is identical for both systems.
+; Run: deno run --allow-all cazz.ts linux run examples/x86/file.cazz
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/file.cazz"
+
+either write-file "cazzillo-note.txt" "prima riga" [
+  print "scritto cazzillo-note.txt"
+] [
+  prin "errore di scrittura, errno " print file-error
+]
+drop append-file "cazzillo-note.txt" " + seconda"
+prin "contenuto: " print read-file "cazzillo-note.txt"
+prin "esiste: " print file-exists? "cazzillo-note.txt"
+
+'f open-read "cazzillo-note.txt"
+prin "dimensione: " print file-size f
+'head read-bytes f 5
+prin "primi 5 byte: " print head
+drop seek-file f 0
+prin "riletto: " print read-bytes f 100
+drop close-file f
+
+drop read-file "cazzillo-absent.txt"
+prin "assente, errno: " print file-error

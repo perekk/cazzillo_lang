@@ -3043,6 +3043,16 @@ export function createVocabulary(): Vocabulary {
                 return ["usertype", structName];
             },
             preprocessTokens: (ast, _vocabulary) => {
+                // 'new' is a vocabulary word: used as a
+                // binder name ('new Number in a signature)
+                // or without its struct/block it reaches
+                // here short of operands. That is a clear
+                // diagnostic, never a compiler crash.
+                if (ast[1] === undefined || ast[2] === undefined) {
+                    logError(ast[0].loc,
+                        `'new' expects a struct name and a block, like new Persona [...]; it is a vocabulary word and cannot be a binder name`);
+                    exit();
+                }
                 if (ast[1].type === "word") {
                     createLiteralFromToken(ast[1], ["word", "any"]);
                 }

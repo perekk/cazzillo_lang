@@ -690,67 +690,276 @@ def map-ram [poke 1 0x30 !<]
 
 ; Raw line cores: pixels only, no clip, no cell
 ; colour, both endpoints assumed on screen. Same
-; Bresenham walk/tie-breaking, bitmap only: the octant/direction tests
-; that remain are the major-axis dispatch and the
-; xdir/ydir step signs, decided once per line.
-'gfx-rawdiag-xmajor :['addr Number 'mask Byte 'yb Byte
-    'count Number 'err Number 't Number 'dy2 Number 'dx2 Number
-    'xdir Byte 'ydir Byte
-  while count > 0 [
-    poke addr [peek addr] bor mask
-    dec count
-    if count > 0 [
+; Bresenham walk/tie-breaking as gfx-diag, bitmap
+; only. The error term is biased by 511+major, so
+; the minor-axis step test is err < 512 (a high-byte
+; compare) instead of a 16-bit compare against a
+; threshold variable: with u = err - 511 the walk
+; is u -= 2*minor, and u <= 0 steps the minor axis
+; and adds 2*major, exactly the old recurrence.
+; Direction of the major axis is specialised per
+; body (xp/xm/yp/ym, chosen once per line). The
+; X-major minor step is arithmetic, not a direction
+; test: yb advances by ystep (+1 or 255) and wraps
+; through band 7 exactly when it leaves 0..7, which
+; is when col advances by colstep (+320 or -320).
+; X-major bodies accumulate the pixels of one byte
+; column in a Byte (bits), flushed when y steps or
+; the column ends; a full column loops while mask
+; is nonzero (the mask itself counts the eight
+; steps), a Y-major cell band while row is in 0..7
+; (dec wraps to 255), so neither pays a counter.
+; The flush/write is indexed, poke col + yb with a
+; Byte offset, the natural form the byte-indexed
+; peek/poke lowering turns into LDA/STA (base),Y.
+'gfx-rawdiag-xp :['addr Number 'mask Byte 'yb Byte
+    'count Number 'head Byte 'err Number
+    'dy2 Number 'dx2 Number 'ydir Byte
+  'col addr - yb !n
+  'ystep either ydir = 1 !< [1 !<] [255 !<]
+  'colstep either ydir = 1 !< [320] [65216]
+  'bits 0 !<
+  'n head
+  while n > 0 !< [
+    bits: bits bor mask
+    dec n
+    err: err - dy2
+    if err < 512 [
+      poke col + yb [peek col + yb] bor bits
+      bits: 0 !<
+      err: err + dx2
+      yb: yb + ystep
+      if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
+    ]
+    mask: mask shr 1
+  ]
+  if bits > 0 !< [poke col + yb [peek col + yb] bor bits bits: 0 !<]
+  col: col + 8
+  count: count - head !n
+  'cols [count shr 3] !<
+  'tail [count band 7] !<
+  while cols > 0 !< [
+    mask: 128 !<
+    while mask > 0 !< [
+      bits: bits bor mask
       err: err - dy2
-      if err <= t [
+      if err < 512 [
+        poke col + yb [peek col + yb] bor bits
+        bits: 0 !<
         err: err + dx2
-        either ydir = 1 !< [
-          either yb < 7 !< [inc yb inc addr] [
-            yb: 0 !< addr: addr + 313
-          ]
-        ] [
-          either yb > 0 !< [dec yb dec addr] [
-            yb: 7 !< addr: addr - 313
-          ]
-        ]
+        yb: yb + ystep
+        if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
       ]
+      mask: mask shr 1
+    ]
+    if bits > 0 !< [poke col + yb [peek col + yb] bor bits bits: 0 !<]
+    col: col + 8
+    dec cols
+  ]
+  mask: 128 !<
+  n: tail
+  while n > 0 !< [
+    bits: bits bor mask
+    dec n
+    err: err - dy2
+    if err < 512 [
+      poke col + yb [peek col + yb] bor bits
+      bits: 0 !<
+      err: err + dx2
+      yb: yb + ystep
+      if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
+    ]
+    mask: mask shr 1
+  ]
+  if bits > 0 !< [poke col + yb [peek col + yb] bor bits]
+]
+'gfx-rawdiag-xm :['addr Number 'mask Byte 'yb Byte
+    'count Number 'head Byte 'err Number
+    'dy2 Number 'dx2 Number 'ydir Byte
+  'col addr - yb !n
+  'ystep either ydir = 1 !< [1 !<] [255 !<]
+  'colstep either ydir = 1 !< [320] [65216]
+  'bits 0 !<
+  'n head
+  while n > 0 !< [
+    bits: bits bor mask
+    dec n
+    err: err - dy2
+    if err < 512 [
+      poke col + yb [peek col + yb] bor bits
+      bits: 0 !<
+      err: err + dx2
+      yb: yb + ystep
+      if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
+    ]
+    mask: mask shl 1
+  ]
+  if bits > 0 !< [poke col + yb [peek col + yb] bor bits bits: 0 !<]
+  col: col - 8
+  count: count - head !n
+  'cols [count shr 3] !<
+  'tail [count band 7] !<
+  while cols > 0 !< [
+    mask: 1 !<
+    while mask > 0 !< [
+      bits: bits bor mask
+      err: err - dy2
+      if err < 512 [
+        poke col + yb [peek col + yb] bor bits
+        bits: 0 !<
+        err: err + dx2
+        yb: yb + ystep
+        if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
+      ]
+      mask: mask shl 1
+    ]
+    if bits > 0 !< [poke col + yb [peek col + yb] bor bits bits: 0 !<]
+    col: col - 8
+    dec cols
+  ]
+  mask: 1 !<
+  n: tail
+  while n > 0 !< [
+    bits: bits bor mask
+    dec n
+    err: err - dy2
+    if err < 512 [
+      poke col + yb [peek col + yb] bor bits
+      bits: 0 !<
+      err: err + dx2
+      yb: yb + ystep
+      if yb > 7 !< [yb: yb band 7 !< col: col + colstep]
+    ]
+    mask: mask shl 1
+  ]
+  if bits > 0 !< [poke col + yb [peek col + yb] bor bits]
+]
+'gfx-rawdiag-yp :['addr Number 'mask Byte 'yb Byte
+    'count Number 'head Byte 'err Number
+    'dx2 Number 'dy2 Number 'xdir Byte
+  'base addr - yb !n
+  'row yb
+  'n head
+  while n > 0 !< [
+    poke base + row [peek base + row] bor mask
+    dec n
+    err: err - dx2
+    if err < 512 [
+      err: err + dy2
       either xdir = 1 !< [
         mask: mask shr 1
-        if mask = 0 !< [mask: 128 !< addr: addr + 8]
+        if mask = 0 !< [mask: 128 !< base: base + 8]
       ] [
         mask: mask shl 1
-        if mask = 0 !< [mask: 1 !< addr: addr - 8]
+        if mask = 0 !< [mask: 1 !< base: base - 8]
       ]
     ]
+    either row < 7 !< [inc row] [row: 0 !< base: base + 320]
   ]
-]
-'gfx-rawdiag-ymajor :['addr Number 'mask Byte 'yb Byte
-    'count Number 'err Number 't Number 'dx2 Number 'dy2 Number
-    'xdir Byte 'ydir Byte
-  while count > 0 [
-    poke addr [peek addr] bor mask
-    dec count
-    if count > 0 [
-      err: err + dx2
-      if err >= t [
-        err: err - dy2
+  count: count - head !n
+  'cols [count shr 3] !<
+  'tail [count band 7] !<
+  while cols > 0 !< [
+    row: 0 !<
+    while row < 8 !< [
+      poke base + row [peek base + row] bor mask
+      err: err - dx2
+      if err < 512 [
+        err: err + dy2
         either xdir = 1 !< [
           mask: mask shr 1
-          if mask = 0 !< [mask: 128 !< addr: addr + 8]
+          if mask = 0 !< [mask: 128 !< base: base + 8]
         ] [
           mask: mask shl 1
-          if mask = 0 !< [mask: 1 !< addr: addr - 8]
+          if mask = 0 !< [mask: 1 !< base: base - 8]
         ]
       ]
-      either ydir = 1 !< [
-        either yb < 7 !< [inc yb inc addr] [
-          yb: 0 !< addr: addr + 313
-        ]
+      inc row
+    ]
+    base: base + 320
+    dec cols
+  ]
+  row: 0 !<
+  n: tail
+  while n > 0 !< [
+    poke base + row [peek base + row] bor mask
+    dec n
+    err: err - dx2
+    if err < 512 [
+      err: err + dy2
+      either xdir = 1 !< [
+        mask: mask shr 1
+        if mask = 0 !< [mask: 128 !< base: base + 8]
       ] [
-        either yb > 0 !< [dec yb dec addr] [
-          yb: 7 !< addr: addr - 313
-        ]
+        mask: mask shl 1
+        if mask = 0 !< [mask: 1 !< base: base - 8]
       ]
     ]
+    either row < 7 !< [inc row] [row: 0 !< base: base + 320]
+  ]
+]
+'gfx-rawdiag-ym :['addr Number 'mask Byte 'yb Byte
+    'count Number 'head Byte 'err Number
+    'dx2 Number 'dy2 Number 'xdir Byte
+  'base addr - yb !n
+  'row yb
+  'n head
+  while n > 0 !< [
+    poke base + row [peek base + row] bor mask
+    dec n
+    err: err - dx2
+    if err < 512 [
+      err: err + dy2
+      either xdir = 1 !< [
+        mask: mask shr 1
+        if mask = 0 !< [mask: 128 !< base: base + 8]
+      ] [
+        mask: mask shl 1
+        if mask = 0 !< [mask: 1 !< base: base - 8]
+      ]
+    ]
+    either row > 0 !< [dec row] [row: 7 !< base: base - 320]
+  ]
+  count: count - head !n
+  'cols [count shr 3] !<
+  'tail [count band 7] !<
+  while cols > 0 !< [
+    row: 7 !<
+    while row < 8 !< [
+      poke base + row [peek base + row] bor mask
+      err: err - dx2
+      if err < 512 [
+        err: err + dy2
+        either xdir = 1 !< [
+          mask: mask shr 1
+          if mask = 0 !< [mask: 128 !< base: base + 8]
+        ] [
+          mask: mask shl 1
+          if mask = 0 !< [mask: 1 !< base: base - 8]
+        ]
+      ]
+      dec row
+    ]
+    base: base - 320
+    dec cols
+  ]
+  row: 7 !<
+  n: tail
+  while n > 0 !< [
+    poke base + row [peek base + row] bor mask
+    dec n
+    err: err - dx2
+    if err < 512 [
+      err: err + dy2
+      either xdir = 1 !< [
+        mask: mask shr 1
+        if mask = 0 !< [mask: 128 !< base: base + 8]
+      ] [
+        mask: mask shl 1
+        if mask = 0 !< [mask: 1 !< base: base - 8]
+      ]
+    ]
+    either row > 0 !< [dec row] [row: 7 !< base: base - 320]
   ]
 ]
 'gfx-rawdiag :[noinline 'x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
@@ -765,14 +974,27 @@ def map-ram [poke 1 0x30 !<]
     + [x1 !n band 0xfff8] + [y1 !n band 7]
   'mask [128 shr [x1 !n band 7]] !<
   'yb [y1 !n band 7] !<
-  'err [dx - dy] * 2 + 1024
   if dx >= dy [
-    gfx-rawdiag-xmajor addr mask yb dx + 1 err
-      dx + 1024 - dy * 2 dy * 2 dx * 2 xdir ydir
+    'head either xdir = 1 !< [8 - [x1 !n band 7]] [[x1 !n band 7] + 1]
+    if head > dx + 1 [head: dx + 1]
+    either xdir = 1 !< [
+      gfx-rawdiag-xp addr mask yb dx + 1 [head !<]
+        511 + dx dy * 2 dx * 2 ydir
+    ] [
+      gfx-rawdiag-xm addr mask yb dx + 1 [head !<]
+        511 + dx dy * 2 dx * 2 ydir
+    ]
   ]
   if dx < dy [
-    gfx-rawdiag-ymajor addr mask yb dy + 1 err
-      1024 - dy + dx * 2 dx * 2 dy * 2 xdir ydir
+    'head either ydir = 1 !< [8 - yb !n] [yb !n + 1]
+    if head > dy + 1 [head: dy + 1]
+    either ydir = 1 !< [
+      gfx-rawdiag-yp addr mask yb dy + 1 [head !<]
+        511 + dy dx * 2 dy * 2 xdir
+    ] [
+      gfx-rawdiag-ym addr mask yb dy + 1 [head !<]
+        511 + dy dx * 2 dy * 2 xdir
+    ]
   ]
 ]
 ; Raw horizontal/vertical: span bytes / mask walk,

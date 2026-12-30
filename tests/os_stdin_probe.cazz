@@ -1,0 +1,38 @@
+; Standard input probe (Teresa, 2026-12-30). Feed it
+; exactly these bytes on stdin (note the empty line,
+; the CRLF line and the final byte with no newline):
+;   printf 'prima riga\n\nseconda\r\nX' | ./os_stdin_probe
+; Linux here; for FreeBSD change the include to
+; lib/freebsd.cazz (see bench/os-lib/AZUCENA.md).
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+
+check "first line" [read-line] = "prima riga"
+check "first line not eof" [stdin-eof?] !
+check "empty line" [read-line] = ""
+check "empty line not eof" [stdin-eof?] !
+check "crlf line stripped" [read-line] = "seconda"
+check "read-key byte" read-key = 88
+check "read-key not eof" [stdin-eof?] !
+check "read-key at eof zero" read-key = 0
+check "eof declared" stdin-eof?
+check "read-line at eof empty" [read-line] = ""
+check "still eof" stdin-eof?
+check "no error at eof" os-error = 0 !sn
+
+either fails = 0 [
+  print "OS STDIN PROBE ALL OK"
+] [
+  prin "OS STDIN PROBE FAILS " print fails
+]

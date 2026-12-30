@@ -200,9 +200,15 @@
 //     with rdi pointing at the argc/argv/envp vector,
 //     rsi the cleanup function, and rsp offset 8 from
 //     16-alignment; ps_strings sits above the argument
-//     strings. Both are ignored beyond the declared
-//     layout (exposing them is still undecided): the
-//     prelude pushes rbp and aligns rsp itself, so the
+//     strings. The vector layout itself is the same
+//     (argc, argv pointers, NULL, envp pointers, NULL);
+//     only where its address arrives differs. The
+//     prelude stores that address in __cazz_os_vector
+//     before anything can clobber it (rsp on Linux,
+//     rdi on FreeBSD), so lib/os.cazz can expose
+//     args/env identically on both systems through the
+//     os-vector word of the OS libraries. The prelude
+//     then pushes rbp and aligns rsp itself, so the
 //     entry alignment difference cannot leak into
 //     frames or call sites.
 //
@@ -1348,10 +1354,11 @@ function shiftEmitter(op: "shl" | "shr"): X86Emitter {
 // Program prelude: entry point and program frame.
 // Heap segments are mapped lazily on first allocation. _start receives argc/argv/envp (Linux: on the
 // stack at rsp; FreeBSD amd64: rdi points at the vector,
-// rsi is the cleanup function); they are ignored beyond
-// the declared layout (the plan leaves exposing them
-// undecided). The FreeBSD variant first emits the ELF
-// brand note (see the stage-4 header section).
+// rsi is the cleanup function); the prelude stores the
+// vector address in __cazz_os_vector for lib/os.cazz
+// (args/env) before pushing rbp. The FreeBSD variant
+// first emits the ELF brand note (see the stage-4
+// header section).
 function progPreludeAsm(token: Token, target: Target): Assembly {
     osTarget = target === "freebsd" ? "freebsd" : "linux";
     usedRuntime.clear();
@@ -1383,6 +1390,9 @@ function progPreludeAsm(token: Token, target: Target): Assembly {
         "\t.text",
         "\t.globl _start",
         "_start:",
+        osTarget === "freebsd"
+            ? "\tmov QWORD PTR [rip + __cazz_os_vector], rdi\t; argc/argv/envp vector (FreeBSD: rdi)"
+            : "\tmov QWORD PTR [rip + __cazz_os_vector], rsp\t; argc/argv/envp vector (Linux: rsp)",
         "\tpush rbp",
         "\tmov rbp, rsp",
         "\tand rsp, -16",
@@ -2811,6 +2821,9 @@ function progEmitAsm(token: Token): Assembly {
         "",
         "\t.section .bss",
         ...globals,
+        "\t.balign 8",
+        "__cazz_os_vector:",
+        "\t.skip 8\t; argc/argv/envp vector address, stored by _start",
         "\t.balign 8",
         "__cazz_heap_segments:",
         "\t.skip 8\t; segment list head",

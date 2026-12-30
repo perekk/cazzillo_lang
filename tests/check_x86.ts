@@ -53,10 +53,22 @@ const decoder = new TextDecoder();
 const dir = Deno.makeTempDirSync();
 let caseIndex = 0;
 
-async function runCommand(cmd: string, args: string[], cwd?: string) {
-    const out = await new Deno.Command(cmd, {
+async function runCommand(cmd: string, args: string[], cwd?: string,
+    opts?: { env?: Record<string, string>; stdin?: string }) {
+    const command = new Deno.Command(cmd, {
         args, cwd, stdout: "piped", stderr: "piped",
-    }).output();
+        env: opts?.env, stdin: opts?.stdin === undefined ? undefined : "piped",
+    });
+    let out;
+    if (opts?.stdin === undefined) {
+        out = await command.output();
+    } else {
+        const child = command.spawn();
+        const writer = child.stdin.getWriter();
+        await writer.write(new TextEncoder().encode(opts.stdin));
+        await writer.close();
+        out = await child.output();
+    }
     return {
         success: out.success,
         code: out.code,
@@ -68,7 +80,8 @@ async function runCommand(cmd: string, args: string[], cwd?: string) {
 // Compile one program for linux, assemble, link, run.
 // Returns stdout bytes, exit code, asm text and binary
 // size; throws with the failing step named.
-async function compileAndRun(source: string) {
+async function compileAndRun(source: string,
+    opts?: { args?: string[]; env?: Record<string, string>; stdin?: string; cwd?: string }) {
     const id = caseIndex++;
     const files = { ...libFiles, "/main.cazz": source };
     const { asm } = await compileCazzillo({
@@ -82,7 +95,8 @@ async function compileAndRun(source: string) {
     if (!assembled.success) throw new Error(`as failed: ${assembled.stderr}`);
     const linked = await runCommand("ld", ["-o", binPath, objPath]);
     if (!linked.success) throw new Error(`ld failed: ${linked.stderr}`);
-    const ran = await runCommand(binPath, []);
+    const ran = await runCommand(binPath, opts?.args ?? [], opts?.cwd,
+        { env: opts?.env, stdin: opts?.stdin });
     return {
         asm,
         stdout: ran.stdout,
@@ -123,9 +137,10 @@ async function checkAgainstSimulator(name: string, source: string) {
     }
 }
 
-async function checkExpected(name: string, source: string, expected: string) {
+async function checkExpected(name: string, source: string, expected: string,
+    opts?: { args?: string[]; env?: Record<string, string>; stdin?: string; cwd?: string }) {
     try {
-        const native = await compileAndRun(source);
+        const native = await compileAndRun(source, opts);
         // Expected is compared as latin-1 bytes, so a raw
         // emit byte like 147 can be written as \x93.
         const expectedBytes = new Uint8Array(
@@ -1098,6 +1113,146 @@ if (hello !== undefined && heap193 !== undefined) {
         && heap193.asm.includes("mov eax, 11")
         && heap193.asm.includes("mov r10d, 0x22")
         && heap193.asm.includes("mov eax, 60"));
+}
+
+
+// OS base library (Teresa, 2026-12-30), group 1:
+// args/env over the _start vector. Linux runs with
+// real argv/env; FreeBSD is compile-only, asm
+// inspected for the rdi vector store.
+await checkExpected("os args and env", `
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+'a args
+print a #
+print a at 0
+print a at 1
+print program-name # > 0
+print get-env "CAZZILLO_PROBE"
+print [get-env "CAZZILLO_PROBE_ABSENT_XYZ"] = ""
+print env # > 0
+`, "2\nuno\ndue tre\nY\nvalore\nY\nY\n",
+    { args: ["uno", "due tre"], env: { CAZZILLO_PROBE: "valore" } });
+{
+    const { asm } = await compileFreeBsd(`
+include "lib/std.cazz"
+include "lib/freebsd.cazz"
+include "lib/os.cazz"
+print args #
+print get-env "HOME"
+`);
+    check("freebsd os vector from rdi",
+        asm.includes("mov QWORD PTR [rip + __cazz_os_vector], rdi")
+        && asm.includes("__cazz_os_vector:"));
+}
+
+
+// OS base group 2: stdin line/key, declared EOF.
+await checkExpected("os stdin line and key", `
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+print read-line
+print read-line
+print [stdin-eof?] !
+print read-key
+drop read-key
+print stdin-eof?
+`, "prima\n\nY\n88\nY\n", { stdin: "prima\n\nX" });
+{
+    const { asm } = await compileFreeBsd(`
+include "lib/std.cazz"
+include "lib/freebsd.cazz"
+include "lib/os.cazz"
+print read-line
+print read-key
+`);
+    check("freebsd os stdin read number and shim",
+        asm.includes("# NUMBER 3") && asm.includes("neg rax"));
+}
+
+// OS base group 3: filesystem. Linux runs the probe
+// source itself in a fresh temporary directory (it
+// creates and removes its own files and prints one
+// ok line per comparison); FreeBSD is compile-only,
+// asm inspected for the syscall numbers and the
+// stat/dirent offsets of the ino64 layout.
+{
+    const fsDir = `${dir}/fsprobe`;
+    Deno.mkdirSync(fsDir);
+    const probe = read("tests/os_fs_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "OS FS PROBE ALL OK\n";
+    await checkExpected("os filesystem probe", probe, expected,
+        { cwd: fsDir });
+    check("os filesystem probe cleans up",
+        [...Deno.readDirSync(fsDir)].length === 0);
+}
+{
+    const { asm } = await compileFreeBsd(
+        read("bench/os-lib/os_fs_probe_freebsd.cazz"));
+    const numbers = [552, 554, 136, 137, 10, 128, 326, 12];
+    check("freebsd os filesystem syscall numbers",
+        numbers.every(n => asm.includes(`# NUMBER ${n}`)),
+        `(${numbers.join(" ")})`);
+    check("freebsd os filesystem stat/dirent offsets",
+        asm.includes("# NUMBER 112") && asm.includes("# NUMBER 24")
+        && asm.includes("neg rax"));
+}
+
+// OS base group 4: exit code, sleep, civil
+// date/time (UTC declared). Linux runs both probes;
+// the exit probe must stop at code 7. FreeBSD is
+// compile-only, asm inspected for exit 1,
+// clock_gettime 232, nanosleep 240.
+{
+    const probe = read("tests/os_time_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "OS TIME PROBE ALL OK\n";
+    await checkExpected("os time probe", probe, expected);
+    const exitRun = await compileAndRun(read("tests/os_exit_probe.cazz"));
+    check("os exit code 7",
+        exitRun.code === 7
+        && decoder.decode(exitRun.stdout) === "before exit\n",
+        `(exit ${exitRun.code})`);
+}
+{
+    const { asm } = await compileFreeBsd(
+        read("bench/os-lib/os_time_probe_freebsd.cazz"));
+    check("freebsd os time syscall numbers",
+        asm.includes("# NUMBER 232") && asm.includes("# NUMBER 240")
+        && asm.includes("neg rax"));
+    const exitAsm = (await compileFreeBsd(
+        read("bench/os-lib/os_exit_probe_freebsd.cazz"))).asm;
+    check("freebsd os exit syscall number",
+        exitAsm.includes("# NUMBER 1"));
+}
+
+// OS base group 5: TCP sockets and poll, loopback
+// client/server in one process on an ephemeral
+// port. FreeBSD is compile-only, asm inspected for
+// the socket syscall numbers and SOL_SOCKET.
+{
+    const probe = read("tests/os_socket_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "OS SOCKET PROBE ALL OK\n";
+    await checkExpected("os socket probe", probe, expected);
+}
+{
+    const { asm } = await compileFreeBsd(
+        read("bench/os-lib/os_socket_probe_freebsd.cazz"));
+    const numbers = [30, 32, 97, 98, 104, 105, 106, 209, 65535];
+    check("freebsd os socket syscall numbers",
+        numbers.every(n => asm.includes(`# NUMBER ${n}`))
+        && asm.includes("neg rax"),
+        `(${numbers.join(" ")})`);
 }
 
 console.log(failures === 0

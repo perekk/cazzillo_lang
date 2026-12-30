@@ -1,0 +1,156 @@
+; Nadia core-audit micro-bench. CIA totals Long at $C800+4*n.
+include "lib/c64.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+struct Ent ['pos Number 'life Byte]
+'ent new Ent ['pos 1234 'life 7 !<]
+'bytes array 256 Byte 'dst array 256 Byte 'addr 1024 'nums array 256 Number
+'vB 37 !< 'accB 0 !< 'shB 2 !< 'hits 0 !<
+'vN 1234 'wN 2345 'accN 0 'errN 400
+'s "hello cazzillo"
+'f1 :['x Byte x + 1 !<]
+'f2 :['a Number 'b Number a + b]
+'i 0 !<
+
+
+; 0: empty
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    
+    i: i + 1 !<]]
+store-long 51200 cia-elapsed
+
+; 1: fill poke base+i
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    poke 0x400 + i !n 65 !<
+    i: i + 1 !<]]
+store-long 51204 cia-elapsed
+
+; 2: fill change array
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    change bytes i 65 !<
+    i: i + 1 !<]]
+store-long 51208 cia-elapsed
+
+; 3: copy array
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    change dst i bytes at i
+    i: i + 1 !<]]
+store-long 51212 cia-elapsed
+
+; 4: scan sum at
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: accB + [bytes at i]
+    i: i + 1 !<]]
+store-long 51216 cia-elapsed
+
+; 5: map in place +1
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    change bytes i [bytes at i] + 1 !<
+    i: i + 1 !<]]
+store-long 51220 cia-elapsed
+
+; 6: strided at i*2
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: bytes at [i * 2 !<] !<
+    i: i + 1 !<]]
+store-long 51224 cia-elapsed
+
+; 7: derived poke base+i*40
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    poke 0x4000 + i !n * 40 65 !<
+    i: i + 1 !<]]
+store-long 51228 cia-elapsed
+
+; 8: invariant wN*40+i
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: wN * 40 + i !n
+    i: i + 1 !<]]
+store-long 51232 cia-elapsed
+
+; 9: two arrays sum
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: [bytes at i] + [dst at i]
+    i: i + 1 !<]]
+store-long 51236 cia-elapsed
+
+; 10: seq poke addr inc
+cia-start
+loop 'r' 100 [
+  addr: 1024
+  i: 0 !<
+  while i < 250 !< [
+    poke addr 65 !<
+    inc addr
+    i: i + 1 !<]]
+store-long 51240 cia-elapsed
+
+; 11: search at=7
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    if [bytes at i] = 7 !< [inc hits]
+    i: i + 1 !<]]
+store-long 51244 cia-elapsed
+
+; 12: reduce Number arr
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: accN + [nums at i]
+    i: i + 1 !<]]
+store-long 51248 cia-elapsed
+
+; 13: nested row/col poke
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    poke 0x400 + [i shr 4 !<] !n * 40 + [i band 15 !<] !n 65 !<
+    i: i + 1 !<]]
+store-long 51252 cia-elapsed

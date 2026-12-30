@@ -1,0 +1,79 @@
+; File library probe (Rosa, 2026-12-30): the whole
+; round trip with byte-for-byte comparisons, run in a
+; temporary directory. Linux here; for FreeBSD change
+; the include to lib/freebsd.cazz (see
+; bench/file-lib/AZUCENA.md) -- everything else in
+; this file, and in lib/file.cazz, is identical.
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/file.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+
+; Whole file, string form.
+check "write-file" write-file "probe.txt" "ciao cazzillo"
+check "read-file" [read-file "probe.txt"] = "ciao cazzillo"
+check "append-file" append-file "probe.txt" " + riga"
+check "read after append" [read-file "probe.txt"] = "ciao cazzillo + riga"
+check "exists yes" file-exists? "probe.txt"
+check "exists no" [file-exists? "probe-absent.txt"] !
+check "exists error errno" file-error > 0 !sn
+
+; Binary, bytes 0 and 255 included.
+'data array [0 !< 255 !< 65 !< 0 !< 127 !< 255 !<]
+check "write-file bytes" write-file "probe.bin" data
+'back read-file-bytes "probe.bin"
+'same back # = data #
+'i 0
+while i < data # [
+  if [back at i] = [data at i] ! [ same: false ]
+  inc i
+]
+check "read-file-bytes identical" same
+check "append bytes" append-file "probe.bin" data
+'back2 read-file-bytes "probe.bin"
+check "appended size" back2 # = 12
+check "appended tail" [back2 at 11] = 255 !<
+
+; Fine level: pieces, seek, size.
+'f open-write "probe-fine.bin"
+check "open-write" file-open? f
+check "write piece 1" [write-bytes f data] = 6
+check "write piece 2" [write-bytes f data] = 6
+check "close-write" close-file f
+'g open-read "probe-fine.bin"
+check "open-read" file-open? g
+check "file-size" [file-size g] = 12
+'piece read-bytes g 4
+check "read piece" [piece # = 4] and [[piece at 1] = 255 !<]
+check "seek-file" seek-file g 6
+'piece2 read-bytes g 6
+check "read after seek" [piece2 # = 6] and [[piece2 at 0] = 0 !<] and [[piece2 at 5] = 255 !<]
+'piece3 read-bytes g 6
+check "read at eof empty" piece3 # = 0
+check "eof no error" file-error = 0 !sn
+check "close-read" close-file g
+
+; Errors are clean values, not crashes.
+'missing read-file "probe-absent.txt"
+check "missing read empty" missing = ""
+check "missing read errno" file-error > 0 !sn
+check "write bad dir" [write-file "no-such-dir/probe.txt" "x"] !
+check "write bad dir errno" file-error > 0 !sn
+'bad open-read "probe-absent.txt"
+check "open missing refused" [file-open? bad] !
+check "close invalid false" [close-file bad] !
+
+either fails = 0 [
+  print "FILE PROBE ALL OK"
+] [
+  prin "FILE PROBE FAILS " print fails
+]

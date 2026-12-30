@@ -1,0 +1,537 @@
+; targets: [linux freebsd]
+; Portable file library (Rosa, 2026-12-30, design
+; approved by Perekk). Include the OS library first,
+; then this file:
+;   include "lib/linux.cazz"    ; or lib/freebsd.cazz
+;   include "lib/file.cazz"
+; This text is totally identical for Linux and
+; FreeBSD: every OS difference (syscall numbers, open
+; flag values) lives in the os-open/os-read/os-write/
+; os-close/os-seek abstraction of the two OS libraries,
+; and the words below speak only to that abstraction.
+; Zero libraries, direct syscalls, static no-libc
+; binary, as everywhere on x86.
+;
+; Two levels, as designed. Comfortable whole-file
+; words, REBOL style:
+;   'text read-file "config.txt"        ; String
+;   'data read-file-bytes "dati.bin"    ; array Byte
+;   write-file "out.txt" text           ; Bool, truncates
+;   write-file "out.bin" data           ; Byte overload
+;   append-file "log.txt" "riga nuova"  ; Bool
+;   file-exists? "config.txt"           ; Bool
+; Fine level, explicit descriptor:
+;   'f open-read "dati.bin"   ; open-write, open-append
+;   'buf read-bytes f 4096    ; array Byte, up to 4096
+;   'n write-bytes f buf      ; Number written
+;   seek-file f 100           ; Bool, from start
+;   file-size f               ; Number, position kept
+;   close-file f              ; Bool
+; The descriptor is the library type File, derived
+; from SNumber: a plain Number is not a File and a
+; File is not a Number, only these words wrap and
+; unwrap it. An open that fails returns a File that
+; file-open? refuses; every word that can fail sets
+; file-error (the positive errno, 0 when the last
+; call succeeded) and returns a declared empty/false
+; value: no exceptions, no silent failures, the
+; program decides. read-file of an empty file and of
+; a missing file both give "": tell them apart with
+; file-error. Whole-file reading sizes the file with
+; seek, so it wants a seekable file, not a pipe.
+; Created files get mode 0644 (before umask).
+;
+; Declared future hook, not enforced now: the header
+; permission directive (allow file-read in the
+; current folder) will gate both levels here, so it
+; cannot be bypassed by dropping to the fine level.
+; The filesystem section at the end of this file
+; (Teresa, 2026-12-30) adds stat basics, directory
+; listing, mkdir/rmdir, delete, rename and the
+; current directory, on the os-stat/os-dir-read/
+; os-mkdir/os-unlink/os-rename/os-getcwd abstraction
+; of the OS libraries. stdin, argv and sockets live
+; in lib/os.cazz.
+
+derive File SNumber
+
+'file-errno 0 !sn
+'file-error :[ file-errno ]
+'file-open? :['f File [f !SNumber] >= 0 !sn ]
+'as-string :['f File [f !SNumber] !str ]
+'print :[ priority 10 'f array Word File '[ print as-string {f} ] ]
+'prin :[ priority 10 'f array Word File '[ prin as-string {f} ] ]
+
+; Internal: record a raw kernel result. True when it
+; is -errno (file-errno set to the positive errno).
+'file-failed :['raw Number
+  either raw !sn < 0 !sn [
+    file-errno: 0 !sn - raw !sn
+    true
+  ] [
+    false
+  ]
+]
+
+; Internal: a fresh String of n spaces, the packed
+; byte buffer the kernel reads into and writes from
+; (array Byte elements are wider than a byte on x86,
+; a String's bytes are packed). Built by doubling.
+'file-spaces :['n Number
+  's ""
+  'chunk " "
+  'm n
+  while m > 0 [
+    if m % 2 = 1 [ s: s . chunk ]
+    m: m / 2
+    chunk: chunk . chunk
+  ]
+  s
+]
+
+; Internal: path as a NUL-terminated packed string.
+'file-cstr :['path String
+  's file-spaces path # + 1
+  'i 0
+  while i < path # [
+    poke [s !addr + i] peek [path !addr + i]
+    inc i
+  ]
+  poke [s !addr + path #] 0 !<
+  s
+]
+
+'file-open-flags :['path String 'flags Number
+  file-errno: 0 !sn
+  'cstr file-cstr path
+  'raw os-open cstr !addr flags 420
+  either file-failed raw [
+    -1 !sn !File
+  ] [
+    raw !sn !File
+  ]
+]
+'open-read :['path String
+  file-open-flags path OS_O_RDONLY
+]
+'open-write :['path String
+  file-open-flags path OS_O_WRONLY bor OS_O_CREAT bor OS_O_TRUNC
+]
+'open-append :['path String
+  file-open-flags path OS_O_WRONLY bor OS_O_CREAT bor OS_O_APPEND
+]
+
+'close-file :['f File
+  file-errno: 0 !sn
+  either file-open? f [
+    either file-failed os-close [f !SNumber] !n [ false ] [ true ]
+  ] [
+    file-errno: 9 !sn
+    false
+  ]
+]
+
+; Up to n bytes in one read; the array length is the
+; byte count actually read (0 at end of file, or on
+; error with file-error set).
+'read-bytes :['f File 'n Number
+  file-errno: 0 !sn
+  'out array 0 Byte
+  if file-open? f [
+    'buf file-spaces n
+    'raw os-read [f !SNumber] !n buf !addr n
+    if [file-failed raw] ! [
+      'got raw
+      'data array got Byte
+      'i 0
+      while i < got [
+        change data i peek [buf !addr + i]
+        inc i
+      ]
+      out: data
+    ]
+  ]
+  out
+]
+
+; Internal: write a packed string fully, looping over
+; partial writes. Returns the byte count written.
+'file-write-packed :['f File 'buf String
+  'off 0
+  'bad false
+  while [off < buf #] and [bad !] [
+    'raw os-write [f !SNumber] !n [buf !addr + off] [buf # - off]
+    either file-failed raw [
+      bad: true
+    ] [
+      either raw = 0 [ bad: true ] [ off: off + raw ]
+    ]
+  ]
+  off
+]
+
+'write-bytes :['f File 'data array Byte
+  file-errno: 0 !sn
+  'written 0
+  if file-open? f [
+    'buf file-spaces data #
+    'i 0
+    while i < data # [
+      poke [buf !addr + i] data at i
+      inc i
+    ]
+    written: file-write-packed f buf
+  ]
+  written
+]
+
+'seek-file :['f File 'pos Number
+  file-errno: 0 !sn
+  either file-open? f [
+    either file-failed os-seek [f !SNumber] !n pos OS_SEEK_SET [
+      false
+    ] [
+      true
+    ]
+  ] [
+    file-errno: 9 !sn
+    false
+  ]
+]
+
+; Size in bytes, current position restored.
+'file-size :['f File
+  file-errno: 0 !sn
+  'size 0
+  if file-open? f [
+    'cur os-seek [f !SNumber] !n 0 OS_SEEK_CUR
+    if [file-failed cur] ! [
+      'end os-seek [f !SNumber] !n 0 OS_SEEK_END
+      if [file-failed end] ! [
+        size: end
+        drop os-seek [f !SNumber] !n cur OS_SEEK_SET
+      ]
+    ]
+  ]
+  size
+]
+
+; Internal: read exactly size bytes from the current
+; position into a fresh packed string (shorter only
+; at end of file or on error, file-error set then).
+'file-read-packed :['f File 'size Number
+  'buf file-spaces size
+  'off 0
+  'bad false
+  while [off < size] and [bad !] [
+    'raw os-read [f !SNumber] !n [buf !addr + off] [size - off]
+    either file-failed raw [
+      bad: true
+    ] [
+      either raw = 0 [ bad: true ] [ off: off + raw ]
+    ]
+  ]
+  either off = size [
+    buf
+  ] [
+    'short file-spaces off
+    'i 0
+    while i < off [
+      poke [short !addr + i] peek [buf !addr + i]
+      inc i
+    ]
+    short
+  ]
+]
+
+'read-file :['path String
+  'f open-read path
+  'text ""
+  if file-open? f [
+    'size file-size f
+    if file-error = 0 !sn [
+      text: file-read-packed f size
+    ]
+    'saved file-errno
+    drop close-file f
+    file-errno: saved
+  ]
+  text
+]
+
+; The array Byte overload form of read-file, declared
+; with its own name because overloads resolve on
+; parameters, not on the result type.
+'read-file-bytes :['path String
+  'text read-file path
+  'data array text # Byte
+  'i 0
+  while i < text # [
+    change data i peek [text !addr + i]
+    inc i
+  ]
+  data
+]
+
+'write-file :['path String 'content String
+  'f open-write path
+  'ok false
+  if file-open? f [
+    'written file-write-packed f content
+    ok: written = content #
+    'saved file-errno
+    either close-file f [] [ ok: false ]
+    if saved > 0 !sn [ file-errno: saved ]
+  ]
+  ok
+]
+'write-file :['path String 'content array Byte
+  'f open-write path
+  'ok false
+  if file-open? f [
+    'written write-bytes f content
+    ok: written = content #
+    'saved file-errno
+    either close-file f [] [ ok: false ]
+    if saved > 0 !sn [ file-errno: saved ]
+  ]
+  ok
+]
+
+'append-file :['path String 'content String
+  'f open-append path
+  'ok false
+  if file-open? f [
+    'written file-write-packed f content
+    ok: written = content #
+    'saved file-errno
+    either close-file f [] [ ok: false ]
+    if saved > 0 !sn [ file-errno: saved ]
+  ]
+  ok
+]
+'append-file :['path String 'content array Byte
+  'f open-append path
+  'ok false
+  if file-open? f [
+    'written write-bytes f content
+    ok: written = content #
+    'saved file-errno
+    either close-file f [] [ ok: false ]
+    if saved > 0 !sn [ file-errno: saved ]
+  ]
+  ok
+]
+
+'file-exists? :['path String
+  'f open-read path
+  either file-open? f [
+    drop close-file f
+    file-errno: 0 !sn
+    true
+  ] [
+    false
+  ]
+]
+
+; ----------------------------------------------------------------
+; Filesystem (Teresa, 2026-12-30): stat basics,
+; directories, delete, rename, current directory.
+; Same error shape as above: file-error holds the
+; positive errno, 0 on success, and a failed word
+; returns false, 0 or "" as declared per word.
+;
+;   is-dir? "src"          ; Bool
+;   is-file? "src/main"    ; Bool, regular file
+;   file-size "dati.bin"   ; Number, path overload
+;   list-dir "."           ; array String, names
+;   make-dir "nuova"       ; Bool, mode 0755
+;   remove-dir "nuova"     ; Bool, must be empty
+;   delete-file "vecchio"  ; Bool
+;   rename-file "a" "b"    ; Bool
+;   current-dir            ; String
+;   change-dir "src"       ; Bool
+;
+; list-dir returns bare names, "." and ".."
+; excluded, in the order the kernel gives them (no
+; sorting promised); an unreadable directory gives
+; an empty array with file-error set, an empty
+; directory an empty array with file-error 0.
+; is-dir?/is-file? follow symbolic links (the stat
+; is not lstat, declared). Full stat (times, owner,
+; permissions as a word) is out of this step.
+; ----------------------------------------------------------------
+
+; Internal: read n little-endian bytes of buf at
+; offset as a Number (stat and dirent fields).
+'file-get :['buf String 'off Number 'n Number
+  'v 0
+  'mul 1
+  'i 0
+  while i < n [
+    v: v + [peek [buf !addr + off + i]] !n * mul
+    mul: mul * 256
+    inc i
+  ]
+  v
+]
+
+; Internal: stat path into the shared buffer.
+; True on success; file-error set either way.
+'file-stat-buf ""
+'file-stat-fill :['path String
+  file-errno: 0 !sn
+  file-stat-buf: file-spaces OS_STAT_BUFSIZE
+  'cstr file-cstr path
+  [file-failed [os-stat cstr !addr file-stat-buf !addr]] !
+]
+
+; Internal: the mode type bits of path, or 0 with
+; file-error set. S_IFMT is 61440 on both systems;
+; directory 16384, regular file 32768.
+'file-mode-type :['path String
+  either file-stat-fill path [
+    [file-get file-stat-buf OS_STAT_MODE_OFF 2] band 61440
+  ] [
+    0
+  ]
+]
+
+'is-dir? :['path String
+  [file-mode-type path] = 16384
+]
+
+'is-file? :['path String
+  [file-mode-type path] = 32768
+]
+
+; Path overload of file-size: size in bytes without
+; opening the file; 0 with file-error set on error
+; (an empty file is 0 with file-error 0).
+'file-size :['path String
+  either file-stat-fill path [
+    file-get file-stat-buf OS_STAT_SIZE_OFF 8
+  ] [
+    0
+  ]
+]
+
+'list-dir :['path String
+  file-errno: 0 !sn
+  'cap 16
+  'names array cap String
+  'count 0
+  'f open-read path
+  either file-open? f [
+    'buf file-spaces 8192
+    'base file-spaces 8
+    'done false
+    while done ! [
+      'raw os-dir-read [f !SNumber] !n buf !addr 8192 base !addr
+      either file-failed raw [
+        done: true
+      ] [
+        either raw = 0 [
+          done: true
+        ] [
+          'off 0
+          while off < raw [
+            'reclen file-get buf [off + OS_DIRENT_RECLEN_OFF] 2
+            'name-addr buf !addr + off + OS_DIRENT_NAME_OFF
+            'len 0
+            while [peek [name-addr + len]] !n > 0 [ inc len ]
+            'name file-spaces len
+            'i 0
+            while i < len [
+              poke [name !addr + i] peek [name-addr + i]
+              inc i
+            ]
+            if [[name = "."] or [name = ".."]] ! [
+              if count = cap [
+                'bigger array cap * 2 String
+                'j 0
+                while j < count [
+                  change bigger j [names at j]
+                  inc j
+                ]
+                names: bigger
+                cap: cap * 2
+              ]
+              change names count name
+              inc count
+            ]
+            either reclen > 0 [
+              off: off + reclen
+            ] [
+              off: raw
+            ]
+          ]
+        ]
+      ]
+    ]
+    'saved file-errno
+    drop close-file f
+    file-errno: saved
+  ] [
+    ; open-read already set file-error
+  ]
+  'out array count String
+  'k 0
+  while k < count [
+    change out k [names at k]
+    inc k
+  ]
+  out
+]
+
+'make-dir :['path String
+  file-errno: 0 !sn
+  'cstr file-cstr path
+  [file-failed [os-mkdir cstr !addr 493]] !
+]
+
+'remove-dir :['path String
+  file-errno: 0 !sn
+  'cstr file-cstr path
+  [file-failed [os-rmdir cstr !addr]] !
+]
+
+'delete-file :['path String
+  file-errno: 0 !sn
+  'cstr file-cstr path
+  [file-failed [os-unlink cstr !addr]] !
+]
+
+'rename-file :['old-path String 'new-path String
+  file-errno: 0 !sn
+  'cold file-cstr old-path
+  'cnew file-cstr new-path
+  [file-failed [os-rename cold !addr cnew !addr]] !
+]
+
+'current-dir :[
+  file-errno: 0 !sn
+  'buf file-spaces 4096
+  'raw os-getcwd buf !addr 4096
+  either file-failed raw [
+    ""
+  ] [
+    'len 0
+    while [len < 4096] and [[peek [buf !addr + len]] !n > 0] [
+      inc len
+    ]
+    'out file-spaces len
+    'i 0
+    while i < len [
+      poke [out !addr + i] peek [buf !addr + i]
+      inc i
+    ]
+    out
+  ]
+]
+
+'change-dir :['path String
+  file-errno: 0 !sn
+  'cstr file-cstr path
+  [file-failed [os-chdir cstr !addr]] !
+]

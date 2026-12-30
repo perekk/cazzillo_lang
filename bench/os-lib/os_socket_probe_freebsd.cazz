@@ -1,0 +1,70 @@
+; TCP socket + poll probe (Valentina, 2026-12-30):
+; one process, loopback client and server on an
+; ephemeral port, real comparisons both ways, poll
+; timeout, end-of-stream, refused and malformed
+; connects. Linux here; for FreeBSD change the
+; include to lib/freebsd.cazz (see
+; bench/os-lib/AZUCENA.md).
+include "lib/std.cazz"
+include "lib/freebsd.cazz"
+include "lib/os.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+
+'server tcp-listen 0
+check "listen open" socket-open? server
+'port socket-port server
+check "ephemeral port" port > 0
+
+'client tcp-connect "127.0.0.1" port
+check "connect open" socket-open? client
+'peer tcp-accept server
+check "accept open" socket-open? peer
+
+check "send client" socket-send client "ciao server"
+check "poll readable" socket-readable? peer 2000
+'got socket-recv peer 4096
+check "recv server side" got = "ciao server"
+check "recv no error" os-error = 0 !sn
+check "poll timeout false" [socket-readable? peer 50] !
+check "poll timeout no error" os-error = 0 !sn
+
+check "send reply" socket-send peer "ciao client"
+'back socket-recv client 4096
+check "recv client side" back = "ciao client"
+
+'local tcp-connect "localhost" port
+check "connect localhost" socket-open? local
+'peer2 tcp-accept server
+check "accept second" socket-open? peer2
+drop socket-close local
+drop socket-close peer2
+
+check "close client" socket-close client
+'end socket-recv peer 4096
+check "recv end empty" end = ""
+check "recv end no error" os-error = 0 !sn
+
+check "close server" socket-close server
+'refused tcp-connect "127.0.0.1" port
+check "connect refused closed" [socket-open? refused] !
+check "connect refused errno" os-error > 0 !sn
+
+'bad tcp-connect "999.1.1.1" port
+check "connect malformed closed" [socket-open? bad] !
+check "connect malformed errno" os-error = 22 !sn
+
+drop socket-close peer
+either fails = 0 [
+  print "OS SOCKET PROBE ALL OK"
+] [
+  prin "OS SOCKET PROBE FAILS " print fails
+]
