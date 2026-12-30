@@ -21,6 +21,7 @@ async function run(cmd: string[]): Promise<string> {
 }
 for (const src of ["bench/lores-demo/probe_frame.cazz",
     "bench/lores-demo/probe_small.cazz",
+    "bench/lores-demo/probe_ad.cazz",
     "examples/c64/215_C64_lores_ships.cazz"]) {
   console.log((await run(["deno", "run", "--allow-all", "cazz.ts",
     "c64", "compile", src, "--allow-selfmod"]))
@@ -73,13 +74,23 @@ const frame = await runProbe("probe_frame", [
   "explosion ship update+keys+bullet",
   "one saucer odd restore/grab/stamp",
   "player restore/grab/stamp", "keys+bullet"]);
+const QUAD = [32,126,124,226,123,97,255,236,108,127,225,251,98,252,254,160];
+const ad = await runProbe("probe_ad", [
+  "A/D frame even-X saucer+player+keys+bullet",
+  "A/D frame odd-X saucer+player+keys+bullet"]);
+let adScr = 0, adCol = 0;
+for (let i = 0; i < 1000; i++) {
+  if (ad.mem[0x400 + i] === QUAD[i & 15]) adScr++;
+  if ((ad.col[i] & 15) === (i % 13) + 1) adCol++;
+}
+console.log(`oracle probe_ad: screen ${adScr}/1000 colour ${adCol}/1000`);
+if (adScr !== 1000 || adCol !== 1000) throw new Error("ad oracle mismatch");
 const mem = frame.mem;
 const small = await runProbe("probe_small", [
   "small 12x6 one even", "small 12x6 one odd-X",
   "four small grouped", "two small grouped",
   "frame four small+keys+bullet player still",
   "frame two small+player+keys+bullet"]);
-const QUAD = [32,126,124,226,123,97,255,236,108,127,225,251,98,252,254,160];
 const col = frame.col;
 let scrOk = 0, colOk = 0;
 for (let i = 0; i < 1000; i++) {

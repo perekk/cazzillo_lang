@@ -32,10 +32,13 @@
 ; reaches it next frame: no erased interval. Each
 ; saucer still steps once every two frames, 25/s,
 ; as when both were updated in one 1.64-frame step
-; and flickered. The player redraw takes the frame
-; instead of a saucer while A/D is held (saucers
-; pause, declared: saucer plus player redraw does
-; not fit one frame). The boom update is bigger
+; and flickered. Saucer and player updates use
+; update-glyphs-smc (restore+grab+stamp in one
+; call). The player redraw still takes the frame
+; instead of a saucer while A/D is held: saucer
+; plus player moving measures 19,940 cycles,
+; over one PAL frame (bench/lores-demo). Boom
+; update is bigger
 ; than the beam window and can tear briefly; the
 ; other saucer stays intact. Measured in
 ; bench/lores-demo.
@@ -143,8 +146,8 @@ include "lib/c64-lores-smc.cazz"
     if ny + 12 !< > bot [bot: ny + 12 !<]
     poke 0xd020 5 !< wait-raster below bot
     poke 0xd020 2 !<
-    restore-ship bg place id a
-    grab-ship bg id draw-ship spr id] [
+    place id a
+    update-glyphs-smc bg spr [sx at id] [sy at id]] [
     poke 0xd020 5 !<
     wait-raster below [ey at id] + 18 !<
     poke 0xd020 2 !<
@@ -155,9 +158,7 @@ include "lib/c64-lores-smc.cazz"
 'update-player :[
   poke 0xd020 5 !< wait-raster below 48 !<
   poke 0xd020 2 !<
-  if pdrawn > 0 !< [restore-cells-q-smc bg-p]
-  grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<
-  stamp-glyphs-smc spr-p px 40 !<
+  update-glyphs-smc bg-p spr-p px 40 !<
   oldpx: px pdrawn: 1 !<]
 
 build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<

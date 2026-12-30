@@ -74,9 +74,7 @@ include "lib/c64-lores-smc.cazz"
   poke 1644 bcode poke 55940 bcol bdrawn: 0 !<]]
 'one :['bg array Byte 'spr array Byte
     'x Byte 'y Byte 'w Byte 'h Byte
-  restore-cells-q-smc bg
-  grab-cells-q-smc bg x y w h
-  stamp-glyphs-smc spr x y]
+  update-glyphs-smc bg spr x y]
 'prime-ships :['ax Byte 'ay Byte 'bx Byte 'by Byte
   grab-cells-q-smc bg-a ax ay 24 !< 12 !<
   grab-cells-q-smc bg-b bx by 24 !< 12 !<

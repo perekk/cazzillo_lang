@@ -1224,8 +1224,7 @@ include "lib/c64-lores-glyph.cazz"
 ; (rectangle = sprite size from its header),
 ; stamp it there, mode from blit-mode. The three
 ; -smc words in one naked call, same domain and
-; fallback per phase. Name candidate declared for
-; Perekk: update-glyphs-smc.
+; fallback per phase.
 'update-glyphs-smc :['bg array Byte 'spr array Byte
     'x Byte 'y Byte
   poke 16 bg !addr !<

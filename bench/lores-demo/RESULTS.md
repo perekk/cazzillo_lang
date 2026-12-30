@@ -276,3 +276,25 @@ ship intact). Next lever if four small saucers
 are wanted: frame four small is 1.12 frames, and
 fusion plus update-word adoption is the measured
 path under one frame.
+
+## Update word adopted in demo (Elena, 2026-12-30)
+
+Perekk adopted `update-glyphs-smc bg spr x y`.
+Demo 215 switches saucer and player updates to
+it; explosion keeps restore/grab/stamp because
+its background grab is the 18-wide centre while
+the boom sprite is 24 wide, so the update word
+(sprite-size grab) is not the same operation.
+Frame probe `one` also uses the word; fixed
+position numbers move slightly against it
+(even saucer frame 11,624 -> 12,143, odd
+12,416 -> 12,911, player 7,890 -> 8,389),
+consistent with Dario's fixed-position wash.
+New separate `probe_ad.cazz` (probe_frame heap
+plus SMC buffer is near $A000; adding the A/D
+benches there hung VICE) measures saucer+player
+both moving, keys+bullet included: even-X
+19,930 and odd-X 19,940 cycles = 1.01 PAL
+frames, over 19,656, so the A/D saucer pause
+stays, declared. Oracle probe_ad/frame/small
+screen+colour 1000/1000, builds constant 15.
