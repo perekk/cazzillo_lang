@@ -3420,6 +3420,55 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
         `LDA #${value ? 1 : 0}`,
         `JMP ${done}`,
     ];
+    // Unsigned against a multiple of 256 (right low byte
+    // immediate 0): the low byte cannot change the outcome
+    // of < or >=, which are decided by the high byte alone
+    // (x < k*256 iff hi < k, x >= k*256 iff hi >= k); the
+    // other relations read the low byte only when the high
+    // bytes are equal (x <= k*256 iff hi < k or hi = k with
+    // lo = 0, and symmetrically for > and =). Signed keeps
+    // the general path: the bound's high byte is not a plain
+    // unsigned threshold there.
+    if (!byteOperands && !signed && rightRef === "#0"
+        && rightHighRef !== undefined && rightHighRef.startsWith("#")) {
+        const k = Number(rightHighRef.slice(1));
+        const head = [
+            `; zp: unsigned compare R${reg} against #${k * 256}, multiple of 256, high byte decides${type === "lt" || type === "gteq" ? "" : ", low byte only on equal high bytes"}, select ${type}`,
+            `LDA R${reg}+1`,
+            `CMP #${k}`,
+        ];
+        const finish = (valueAsm: Assembly): Assembly => [
+            ...valueAsm,
+            `STA R${reg}`,
+            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        ];
+        if (type === "lt" || type === "gteq") {
+            const trueBranch = type === "lt" ? "BCC" : "BCS";
+            return finish([
+                ...head,
+                `${trueBranch} ${less}`,
+                "LDA #0",
+                `JMP ${done}`,
+                `${less}:`,
+                "LDA #1",
+                `${done}:`,
+            ]);
+        }
+        // hi < k is less, hi > k is greater, hi = k splits
+        // on lo = 0 (equal) against lo > 0 (greater).
+        return finish([
+            ...head,
+            `BCC ${less}`,
+            `BNE ${greater}`,
+            `LDA R${reg}`,
+            `BNE ${greater}`,
+            ...outcome(equal, truth.equal),
+            ...outcome(less, truth.less),
+            `${greater}:`,
+            `LDA #${truth.greater ? 1 : 0}`,
+            `${done}:`,
+        ]);
+    }
     const signedHigh: Assembly = !signed || type === "eq" ? [] :
         rightHighRef !== undefined && rightHighRef.startsWith("#")
             ? [`LDA R${reg}+1`, "EOR #$80",
@@ -3521,6 +3570,61 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
                 ? [`${branch} ${skip}`, `JMP ${end}`, `${skip}:`]
                 : [`${branch === "BNE" ? "BEQ" : "BNE"} ${skip}`,
                     `JMP ${body}`, `${skip}:`]),
+        ];
+    }
+    // Unsigned against a multiple of 256 (right low byte
+    // immediate 0), left in a slot or in R<reg>: < and >=
+    // are decided by the high byte alone (x < k*256 iff
+    // hi < k), the other relations read the low byte only
+    // when the high bytes are equal. The err < 512 minor
+    // step test of the diagonal is this shape. Signed
+    // keeps the general path below.
+    if (!byteOperands && !signed && rightRef === "#0"
+        && rightHighRef !== undefined && rightHighRef.startsWith("#")) {
+        const k = Number(rightHighRef.slice(1));
+        const left = leftRef ?? `R${reg}`;
+        const leftHigh = leftHighRef ?? `R${reg}+1`;
+        const truth = zpComparisonTruth(type)!;
+        const id = S.zpLabelIndex++;
+        const less = `zp_br_m256_less_${id}`;
+        const greater = `zp_br_m256_greater_${id}`;
+        const target = (value: boolean) => (value !== negate) ? body : end;
+        const fallthroughLabel = fallthrough === "body" ? body : end;
+        const comment = `; zp: unsigned compare ${left} against #${k * 256}, multiple of 256, high byte decides${type === "lt" || type === "gteq" ? "" : ", low byte only on equal high bytes"}, branch on ${negate ? "not " : ""}${type}`;
+        if (type === "lt" || type === "gteq") {
+            const skip = `zp_br_m256_skip_${id}`;
+            // True on carry clear for lt, set for gteq.
+            let branch = type === "lt" ? "BCC" : "BCS";
+            if (negate) branch = branch === "BCC" ? "BCS" : "BCC";
+            const trueIsFallthrough = fallthrough === "body";
+            return [
+                comment,
+                `LDA ${leftHigh}`,
+                `CMP #${k}`,
+                ...(trueIsFallthrough
+                    ? [`${branch} ${skip}`, `JMP ${end}`, `${skip}:`]
+                    : [`${branch === "BCC" ? "BCS" : "BCC"} ${skip}`,
+                        `JMP ${body}`, `${skip}:`]),
+            ];
+        }
+        const lessFallsThrough = target(truth.less) === fallthroughLabel;
+        const outcome = (label: string, value: boolean) => [
+            `${label}:`,
+            `JMP ${target(value)}`,
+        ];
+        return [
+            comment,
+            `LDA ${leftHigh}`,
+            `CMP #${k}`,
+            `BCC ${less}`,
+            `BNE ${greater}`,
+            `LDA ${left}`,
+            `BNE ${greater}`,
+            `JMP ${target(truth.equal)}`,
+            ...(lessFallsThrough
+                ? [...outcome(greater, truth.greater), `${less}:`]
+                : [...outcome(less, truth.less), `${greater}:`,
+                    `JMP ${target(truth.greater)}`]),
         ];
     }
     // Slot against an immediate bound, the loop-guard shape

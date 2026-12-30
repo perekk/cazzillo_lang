@@ -1,0 +1,61 @@
+include "lib/c64.cazz"
+; Quinto small-levers probe. Result bytes at $C800.
+; Lever 1: unsigned compare against multiples of 256,
+; branch form (if) and bool form (either), borders
+; 511/512/513, 255/256, 767/768, 0, 65535; signed and
+; non-multiple controls keep the general path.
+'x 0 'r 0 !< 'sx -1 !sn
+'probe-cmp :['v Number
+  x: v
+  r: 0 !<
+  if x < 512 [r: r + 1 !<]
+  if x <= 512 [r: r + 2 !<]
+  if x > 512 [r: r + 4 !<]
+  if x >= 512 [r: r + 8 !<]
+  if x = 512 [r: r + 16 !<]
+  r]
+poke 0xc800 probe-cmp 511
+poke 0xc801 probe-cmp 512
+poke 0xc802 probe-cmp 513
+poke 0xc803 probe-cmp 0
+poke 0xc804 probe-cmp 65535
+poke 0xc805 probe-cmp 256
+'probe-bool :['v Number
+  x: v
+  r: either x < 768 [1 !<] [0 !<]
+  r: r + either x <= 768 [2 !<] [0 !<]
+  r: r + either x > 768 [4 !<] [0 !<]
+  r: r + either x >= 768 [8 !<] [0 !<]
+  r: r + either x = 768 [16 !<] [0 !<]
+  r]
+poke 0xc806 probe-bool 767
+poke 0xc807 probe-bool 768
+poke 0xc808 probe-bool 769
+poke 0xc809 probe-bool 0
+; expression on the left, bench shape
+x: 111
+r: 0 !<
+if x + 400 < 512 [r: 1 !<]
+poke 0xc80a r
+x: 112
+r: 0 !<
+if x + 400 < 512 [r: 1 !<]
+poke 0xc80b r
+; signed control: -1 < 512 true, 512 < 512 false,
+; -512 >= 512 false (general path)
+sx: -1 !sn
+r: either sx < 512 [1 !<] [0 !<]
+poke 0xc80c r
+sx: 512 !sn
+r: either sx < 512 [1 !<] [0 !<]
+poke 0xc80d r
+sx: -512 !sn
+r: either sx >= 512 [1 !<] [0 !<]
+poke 0xc80e r
+; non-multiple control 511
+x: 511
+r: either x < 511 [1 !<] [0 !<]
+poke 0xc80f r
+x: 510
+r: either x < 511 [1 !<] [0 !<]
+poke 0xc810 r
