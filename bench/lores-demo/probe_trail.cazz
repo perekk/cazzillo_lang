@@ -177,7 +177,10 @@ restore-cells-q-smc bg-p
 store-long 51204 count-bad !l
 ; Cadence, demo scheduling: raster-90 pacing,
 ; saucer behind beam (wait below bullet row
-; too, erase there), player behind beam,
+; too, erase there), player whole after the
+; saucer (split erase at raster 90 hid the
+; player while moving: erased before the beam
+; reached its rows, stamped after it passed),
 ; bullet last. 50 iterations each, CIA cycles
 ; at 51208/51212. Period must be one PAL
 ; frame whether the player moves or not.
@@ -203,15 +206,12 @@ loop 'i' 50 [
   wait-raster 90 !<
   by2: by2 - 1 !< if by2 < 30 !< [by2: 38 !<]
   px2: [32 + [[i band 1 !<] * 2 !<]] !<
-  restore-cells-q-smc bg-p
-  grab-cells-q-smc bg-p px2 40 !< 16 !< 8 !<
   'bot2 either by2 + 2 !< > 32 !< [by2 + 2 !<] [32 !<]
   wait-raster below2 bot2
   erase-b2
   sx2: [20 + [i band 1 !<]] !<
   update-glyphs-smc bg-a spr-a sx2 22 !<
-  px2: [32 + [[i band 1 !<] * 2 !<]] !<
-  stamp-glyphs-smc spr-p px2 40 !<
+  update-glyphs-smc bg-p spr-p px2 40 !<
   draw-b2]
 record
 erase-b2

@@ -40,7 +40,9 @@
 ; behind the beam while A/D is held, and the
 ; loop is paced one iteration per PAL frame
 ; at raster 90, so the saucers keep the same
-; cadence whether the player moves or not:
+; cadence whether the player moves or not.
+; The player updates whole after the saucer
+; (see update-player):
 ; saucer plus player plus keys and bullet
 ; measures 16,882 cycles of work, under one
 ; PAL frame (19,656) with margin
@@ -171,20 +173,22 @@ include "lib/c64-lores-smc.cazz"
     draw-ship spr id advance-boom id
     if [st at id] = 0 !< [place id a]]
   if id = 1 !< [ang: [ang + 1 !<] band 63 !<]]
-; Player update split around the saucer: erase
-; and grab at raster 90 (after the beam showed
-; the player, before any grab), stamp after
-; the saucer, before the beam reaches the
-; player rows next frame. One update-glyphs
-; call behind the beam stretched the A/D
-; period to two frames: the beam windows of
-; saucer and player do not fit one frame in
-; sequence, the work does.
-'player-erase :[
-  restore-cells-q-smc bg-p
-  grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<]
-'player-draw :[
-  stamp-glyphs-smc spr-p px 40 !<
+; Player update whole, after the saucer: the
+; split form (erase/grab at raster 90, stamp
+; after the saucer) erased the player before
+; the beam reached its rows (raster 211..243)
+; and stamped it after the beam had passed, so
+; while A/D was held the player was never in
+; screen memory when the beam showed its rows:
+; invisible moving, back on release. Whole
+; update after the saucer stamps before the
+; beam reaches row 211 in the same frame the
+; saucer wait started, or just after it in the
+; next, and the next erase is a full period
+; later: visible every frame. The saucer wait
+; absorbs the slack, period stays one frame.
+'update-player :[
+  update-glyphs-smc bg-p spr-p px 40 !<
   oldpx: px pdrawn: 1 !<]
 
 build-glyph-sprite4 spr-a shape-ship col-a 18 !< 10 !<
@@ -258,7 +262,7 @@ keyboard-irq-off
 ; (its wait also goes below the bullet's row,
 ; so the bullet is erased there after a full
 ; frame shown, before any background grab),
-; player split around the saucer, bullet drawn
+; player whole after the saucer, bullet drawn
 ; before
 ; the beam reaches its row. The saucer wait
 ; absorbs the slack, so the period is one
@@ -280,12 +284,11 @@ while true [
   if bullet = 0 !< and [key-down? KEY_SPACE] [
     bx: px + 8 !< by: 38 !< bullet: 1 !<
     sid-tone 1 9000 SID_PULSE shot: 2 !<]
-  if [px = oldpx] ! [player-erase]
   either turn = 0 !< [
     update-ship bg-a spr-a 0 !<] [
     update-ship bg-b spr-b 1 !<]
   turn: [turn + 1 !<] band 1 !<
-  if [px = oldpx] ! [player-draw]
+  if [px = oldpx] ! [update-player]
   if bullet > 0 !< [
     stamp-domino bg-bullet bx by YELLOW !<
     bdrawn: 1 !<]

@@ -495,3 +495,36 @@ beam-window scheduling. Correlation for
 virtual sprites: their raster IRQ plus KERNAL
 keyboard IRQ share the line; keyboard-irq-off
 is the declared way to remove that jitter.
+
+## Gabriele: player invisible while A/D held (2026-12-30)
+
+Perekk: holding A/D the player ship disappears,
+on release it returns, displaced. Root cause in
+Elena's split player update: erase/grab at
+raster 90 erased the player before the beam
+reached its rows (raster 211..243), stamp after
+the saucer landed after the beam had passed, so
+while moving the player was never in screen
+memory when its rows were shown. At the px edge
+px=oldpx, no erase, visible again.
+
+Reproduced with shoot215.py (VICE GUI Xvfb,
+XTEST D/A alternating every 12 frames so px
+never reaches the edge, 96 grabbed frames,
+largest component in the player band): still
+50/50 player-sized, moving 48/96, released
+50/50. Fix: player updates whole
+(update-glyphs-smc) after the saucer, bullet
+still last; stamp lands before the beam reaches
+row 211 or just after it next frame, next erase
+a full period later. After: moving 96/96,
+still/released 50/50, screenshot
+demo215_player_after.png.
+
+check_demo OK: trail bad 0, oracle screen and
+colour 1000/1000, A/D work 16,882/16,890.
+Period probe prints half-period (CIA total for
+50 iterations divided by 100): still 9,775 and
+A/D 9,897 printed, i.e. period 19,550 still /
+19,794 A/D cycles, one PAL frame either way
+(baseline e3ee7b5 prints the same still value).
