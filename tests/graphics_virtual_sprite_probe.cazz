@@ -37,7 +37,10 @@ loop i 12 [
 ; Virtual 0 and 1 overlap each other, nothing else.
 spr-move 0 250 20
 spr-move 1 254 24
-loop f 3 [wait-blank spr-commit]
+; First explicit commit installs virtual mode;
+; wait-blank auto-commits after that.
+spr-commit
+loop f 3 [wait-blank]
 ; Register copy first: the query loop below is
 ; slow enough to miss raster 240 (wait-raster is
 ; a threshold, it would return next frame).
@@ -71,9 +74,7 @@ loop i 16 [
   spr-move i 6 + [i band 7] * 38 [either [i < 8] [0] [44]]
 ]
 wait-blank
-spr-commit
 wait-blank
-spr-commit
 'eb 0
 loop i 16 [
   if [gfx-vs at [GFX_VS_ASSIGNED + i]] < 8 !< [
@@ -84,7 +85,6 @@ poke 0xc492 eb !<
 poke 0xc493 [eb shr 8] !<
 loop i 8 [spr-move i + 8 6 + i * 38 40]
 wait-blank
-spr-commit
 'ea 0
 loop i 16 [
   if [gfx-vs at [GFX_VS_ASSIGNED + i]] < 8 !< [
@@ -100,7 +100,6 @@ loop i 4 [spr-off i + 12]
 ; frame B returns to 0..7 (mask ff).
 loop i 12 [spr-expand-y i false spr-move i 8 + i * 25 60]
 wait-blank
-spr-commit
 'ma 0
 loop i 12 [
   if [gfx-vs at [GFX_VS_ASSIGNED + i]] < 8 !< [
@@ -110,7 +109,6 @@ poke 0xc441 [ma shr 8] !<
 wait-blank
 poke 0xc445 [raster-line] !<
 poke 0xc446 [raster-line shr 8] !<
-spr-commit
 'mb 0
 loop i 12 [
   if [gfx-vs at [GFX_VS_ASSIGNED + i]] < 8 !< [

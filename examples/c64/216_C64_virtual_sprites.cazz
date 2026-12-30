@@ -1,5 +1,10 @@
-; Virtual sprites: n balls, one orbit, multiplexed
-; by spr-commit. Change only n: 8, 9, 16, 32.
+; Virtual sprites: n balls, one orbit, multiplexed.
+; Change only n: 8, 9, 16, 32. One explicit
+; spr-commit after setup installs virtual mode;
+; then wait-blank auto-commits the dirty shadow
+; at the start of the blank, so the loop only
+; moves balls. Explicit spr-commit remains for
+; control when a program wants it.
 include "lib/c64-graphics.cazz"
 include "lib/trig.cazz"
 spr ball [
@@ -12,6 +17,7 @@ spr ball [
 graphics hires
 color-box WHITE BLACK 0 0 320 200
 loop i n [spr-use i ball spr-color i i + 1 - i / 15 * 15 spr-on i]
+spr-commit
 't 0
 while true [
   wait-blank
@@ -19,6 +25,5 @@ while true [
     'a [t + i * 256 / n] !<
     spr-move i 148 + 132 * [cos a] !sn / 127 88 + 82 * [sin a] / 127
   ]
-  spr-commit
   inc t
 ]

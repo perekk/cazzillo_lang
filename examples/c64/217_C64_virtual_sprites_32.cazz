@@ -7,9 +7,10 @@
 ; (frame slots shared), colours cycle 1..15.
 ; The grid drifts +-4 px sideways, one step
 ; every 16 frames; set step to 0 for the static
-; variant. Moves go after spr-commit: they
-; write the shadow table only, so the commit
-; starts as early in the blank as possible and
+; variant. One explicit spr-commit after setup
+; installs virtual mode; then wait-blank
+; auto-commits the dirty shadow at the start of
+; the blank and moves write the shadow only, so
 ; the new x is picked up by the reuse interrupt
 ; / next commit. Y never changes, so after the
 ; first full commit the cached plan is reused.
@@ -136,10 +137,10 @@ loop i 32 [
   spr-on i
   spr-move i 6 + [i band 7] * 38 [i / 8] * 59
 ]
+spr-commit
 't 0
 while true [
   wait-blank
-  spr-commit
   'ph [t / 16] band 15
   'dx [either [ph < 8] [ph] [16 - ph]] - 4
   'row t band 3

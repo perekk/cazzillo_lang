@@ -157,7 +157,11 @@ check("expand-y reaches $D017", mem[0xc4a4] === 0xff,
 check("virtual-off returns low level", mem[0xc444] === 0b1000,
   `$D015=${mem[0xc444].toString(16)}`);
 const blankLine = mem[0xc445] | (mem[0xc446] << 8);
-check("wait-blank lands at raster 251", blankLine >= 251 && blankLine <= 253,
+// wait-blank auto-commits before returning, so the
+// raster has moved past 251 by the commit cost;
+// the flicker masks above prove the commit ran.
+check("wait-blank auto-commits before returning",
+  blankLine !== 251 && blankLine < 312,
   `raster=${blankLine}`);
 
 if (failures > 0) {

@@ -409,6 +409,7 @@ def map-ram [poke 1 0x30 !<]
       poke 0xd01a 0 !<
       poke 0xd019 1 !<
       gfx-vs-on: 0 !<
+      sync-hook: 0
     ]
     poke 0xd015 0 !<
     poke 0xd011 0x1b !<
@@ -2328,14 +2329,40 @@ def GFX_VS_XMSB 16
     poke 0xd001 + hw * 2 [y + 50] !<
     gfx-spr-reg-bit 0xd010 hw vx >= 256
   ] [
-    gfx-vs-touch hw
-    change gfx-vs [hw * 8 + GFX_VS_XLO] vx !<
-    either [[gfx-vs at [hw * 8 + GFX_VS_Y]] = [y + 50] !<] [] [
-      change gfx-vs GFX_VS_STATE
-        [[gfx-vs at GFX_VS_STATE] bor 16] !<
+    ; Virtual fast path, inlined touch/flag: this
+    ; setter runs per sprite per frame (measured
+    ; about 1113 cycles through the generic calls,
+    ; bench/virtual-sprites), so base index and
+    ; state update are computed once here. Same
+    ; semantics as gfx-vs-touch + gfx-vs-flag:
+    ; ceiling, lazy init, high-water count, plan
+    ; dirty on Y change, .
+    if hw >= 32 [
+      print "SPRITE OVER 31"
+      while true []
     ]
-    change gfx-vs [hw * 8 + GFX_VS_Y] [y + 50] !<
-    gfx-vs-flag hw GFX_VS_XMSB vx >= 256
+    if gfx-vs-init = 0 !< [gfx-vs-init-table]
+    'b hw * 8
+    'ny [y + 50] !<
+    'st [gfx-vs at GFX_VS_STATE]
+    if hw >= gfx-vs-count !n [
+      gfx-vs-count: [hw + 1] !<
+      poke 98 gfx-vs-count
+      st: st bor 16
+    ]
+    either [gfx-vs at [b + GFX_VS_Y]] = ny [] [
+      st: st bor 16
+    ]
+    change gfx-vs GFX_VS_STATE st !<
+    change gfx-vs [b + GFX_VS_XLO] vx !<
+    change gfx-vs [b + GFX_VS_Y] ny
+    'fl [gfx-vs at [b + GFX_VS_FLAGS]]
+    either vx >= 256 [
+      change gfx-vs [b + GFX_VS_FLAGS] [fl bor GFX_VS_XMSB] !<
+    ] [
+      change gfx-vs [b + GFX_VS_FLAGS]
+        [fl band [GFX_VS_XMSB bxor 255]] !<
+    ]
   ]
 ]
 'spr-move :['hw Number 'x SNumber 'y SNumber
@@ -2713,6 +2740,27 @@ def GFX_VS_XMSB 16
     "STA $D011"
     "JMP gfx_vs_out"
     "gfx_vs_done:"
+    ; Last event done: re-arm the whole chain for
+    ; the next frame instead of stopping. If the
+    ; next commit slips a frame (logic overran),
+    ; the bands repeat with the same assignment
+    ; instead of collapsing to the first occupants
+    ; only. Commit entry disables/acks and re-arms
+    ; its own first event, virtual-off disables.
+    "LDA $53"
+    "BEQ gfx_vs_stop"
+    "LDA #$00"
+    "STA $52"
+    "LDY #$00"
+    "LDA ($54),Y"
+    "STA $D012"
+    "LDA $D011"
+    "AND #$7F"
+    "STA $D011"
+    "LDA #$01"
+    "STA $D01A"
+    "JMP gfx_vs_out"
+    "gfx_vs_stop:"
     "LDA #$00"
     "STA $D01A"
     "gfx_vs_out:"
@@ -3534,8 +3582,32 @@ def GFX_VS_XMSB 16
     "STA $63"
     "JMP gfx_vc_finish"
 ]]
+; Auto-commit trampoline for the frame-sync hook
+; (lib/c64.cazz): spr-commit registers its address
+; in sync-hook, so wait-blank/wait-frame commit at
+; the earliest line of the blank/frame and the
+; game loop needs no commit word. Every frame,
+; dirty or not: the commit re-arms the reuse
+; interrupt chain and harvests collisions, so a
+; skipped commit leaves only the first band on
+; screen next frame. Cost is the commit itself
+; (warm cached plan about 1829 cycles, cold
+; sort/assign more; bench/virtual-sprites).
+; Explicit spr-commit remains for control (first
+; commit, mid-frame commit, no wait).
+'gfx_vs_auto :[ naked asm [
+    "JMP gfx_vs_commit_core"
+]]
+'gfx-vs-auto-addr :[ '[ asm Number [
+    "LDA #<gfx_vs_auto"
+    "STA STACKACCESS"
+    "LDA #>gfx_vs_auto"
+    "STA STACKACCESS+1"
+    "JSR PUSH16"
+]]]
 'spr-commit :[
   if gfx-vs-init = 0 !< [gfx-vs-init-table]
+  sync-hook: gfx-vs-auto-addr
   if gfx-vs-on = 0 !< [
     ; Re-entry: stop any raster interrupt before
     ; adopting/installing. Steady-state commits
@@ -3585,6 +3657,7 @@ def GFX_VS_XMSB 16
   poke 0xd015 0 !<
   gfx_install_trampoline
   gfx-vs-on: 0 !<
+  sync-hook: 0
 ]
 
 'read-collisions :[

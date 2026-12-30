@@ -320,13 +320,41 @@ def scroll_up [asm "JSR SCROLL_UP"]
 ; From 251 to the first sprite line 50 of the next
 ; frame there are 111 lines, about 7000 cycles PAL
 ; (63 cycles/line): the game-loop convention is
-; wait-blank first, then commit/logic in that
-; budget. wait-frame keeps its raster-0 meaning.
+; wait-blank first, then logic in that budget.
+; wait-frame keeps its raster-0 meaning.
+; Frame sync hook: a library that owns per-frame
+; state (virtual sprites, lib/c64-graphics.cazz)
+; registers a naked routine address here once it
+; is active; wait-blank/wait-frame call it right
+; after the wait, so the state commits at the
+; earliest line of the blank/frame and the game
+; loop needs no explicit commit word. Nothing
+; registers by default: sync-hook stays provably
+; 0 and the check/call leave the binary entirely
+; (zero DCE cost without virtual sprites).
+'sync-hook 0
+'frame_sync_call :[ naked asm [
+    "LDA #>(frame_sync_done-1)"
+    "PHA"
+    "LDA #<(frame_sync_done-1)"
+    "PHA"
+    "JMP ($000C)"
+    "frame_sync_done:"
+    "RTS"
+]]
+'frame-sync :[
+  if sync-hook > 0 [
+    poke 12 sync-hook !<
+    poke 13 [sync-hook shr 8] !<
+    frame_sync_call
+  ]
+]
 'wait-raster :['line Byte
   while [peek 0xd012] < line []]
 'wait-frame :[
   while [peek 0xd012] = 0 !< []
-  while [peek 0xd012] > 0 !< []]
+  while [peek 0xd012] > 0 !< []
+  frame-sync]
 'raster-line :[
   [[peek 0xd011] band 128] * 2 + [peek 0xd012] !n]
 ; Hide/show the display: clearing DEN (bit 4
@@ -337,7 +365,8 @@ def scroll_up [asm "JSR SCROLL_UP"]
 'screen-on :[poke 0xd011 [[peek 0xd011] bor 16] !<]
 'wait-blank :[
   while raster-line >= 251 []
-  while raster-line < 251 []]
+  while raster-line < 251 []
+  frame-sync]
 
 ; Joystick port 2 ($DC00, active low): joy2 reads
 ; once and returns pressed mask, bit set = pressed.

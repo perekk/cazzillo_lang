@@ -1,0 +1,37 @@
+; Zeno probe: demo 216 loop instrumented.
+; Log per iteration at $7000, 8 bytes:
+; raster@blank-lo, raster@blank-hi,
+; raster@moves-done-lo/hi, raster@commit-done-lo/hi,
+; zp $52 event idx, zp $53 event bytes.
+include "lib/c64-graphics.cazz"
+include "lib/trig.cazz"
+spr ball [
+  "....######...."  "..##########.."
+  ".############."  "##############"
+  "##############"  ".############."
+  "..##########.."  "....######...."
+]
+'n 16
+graphics hires
+color-box WHITE BLACK 0 0 320 200
+loop i n [spr-use i ball spr-color i i + 1 - i / 15 * 15 spr-on i]
+spr-commit
+'t 0
+'log 0x7000
+loop f 120 [
+  wait-blank
+  poke log + f * 8 raster-line !<
+  poke log + f * 8 + 1 [raster-line shr 8] !<
+  loop i n [
+    'a [t + i * 256 / n] !<
+    spr-move i 148 + 132 * [cos a] !sn / 127 88 + 82 * [sin a] / 127
+  ]
+  poke log + f * 8 + 2 raster-line !<
+  poke log + f * 8 + 3 [raster-line shr 8] !<
+  poke log + f * 8 + 4 raster-line !<
+  poke log + f * 8 + 5 [raster-line shr 8] !<
+  poke log + f * 8 + 6 [peek 82] !<
+  poke log + f * 8 + 7 [peek 83] !<
+  inc t
+]
+print "DONE216"

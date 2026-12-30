@@ -258,3 +258,60 @@ frame A f0f, frame B ff, union all 12);
 `check_graphics.ts` and `check_machine.ts` green.
 Full gate not run: targeted verification only,
 declared.
+
+## Auto-commit and the one-row frame (Zeno)
+
+Perekk reported demo 216 pausing seconds and demo
+217 collapsing to one row after a while. Measured
+with instrumented probes (`probe216.cazz`,
+`probe217.cazz`, raster logged per iteration,
+VICE warp): demo 216's loop moved 16 balls after
+wait-blank (moves done near raster 120) and only
+then committed cold (done near raster 264), so
+the reuse triggers were already past when armed
+and only the first 8 occupants displayed; the
+iteration period was 2 frames. Demo 217's warm
+commit fit the blank, but 8 moves plus the reuse
+handler overran into the next blank, so commits
+also slipped to alternate frames — and on a
+frame with no commit the reuse interrupt chain
+was never re-armed, collapsing the display to
+the first band. That alternate-frame collapse is
+the pause/one-row symptom.
+
+Fixes, in the library:
+
+- Frame-sync hook: `wait-blank`/`wait-frame`
+  (lib/c64.cazz) call a registered naked routine
+  right after the wait. `spr-commit` registers
+  the virtual-sprite auto-commit, so the loop
+  needs no commit word; explicit `spr-commit`
+  remains for the first commit and for control.
+  No registration without virtual sprites:
+  no-sprite graphics still 3621 bytes (DCE zero).
+  Auto-commit runs every frame, dirty or not:
+  it re-arms the reuse chain and harvests
+  collisions. Cost is the commit itself (warm
+  about 1829 cycles, cold more, table above).
+- The raster handler re-arms its whole event
+  chain for the next frame after the last event
+  instead of stopping, so a commit that slips a
+  frame repeats the bands with the same
+  assignment instead of collapsing to one row.
+- `spr-move` virtual path inlined (touch/flag,
+  base index and state update once), same
+  semantics.
+
+Demos 216/217: one explicit `spr-commit` after
+setup, loop is wait-blank + moves only. Probe
+after fix: 216 commit done near raster 64 (was
+264), all 16 events processed; 217 warm commit
+done near raster 278, all 48 event bytes
+processed. Iteration period is still 2 frames
+at n=16 orbit / 32 grid (moves + handler +
+commit over one PAL frame), declared: motion
+steps at 25 Hz, display complete every frame.
+Screenshot `demo217_autocommit.png` counts 32.
+`check_virtual_sprites` (probe migrated to the
+auto-commit convention), `check_graphics` and
+`check_machine` green. Full gate not run.
