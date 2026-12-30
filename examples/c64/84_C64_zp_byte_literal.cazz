@@ -1,17 +1,19 @@
 ; Byte literal adaptation: an integer literal is a number by
 ; default, and it only becomes a byte where a byte type is
 ; already declared by somebody else. Included contexts: the
-; other operand of a plus/minus, assignment to a byte variable
-; or field, a function parameter declared Byte, and a return
-; path of a function that returns byte on another path. A
+; other operand of an arithmetic or comparison operator,
+; assignment to a byte variable, field or array element, a
+; function parameter declared Byte, a return path or either
+; branch that returns byte, an array literal whose element
+; type is declared, and poke/emit. A
 ; literal outside 0..255 in those contexts is a compile error,
 ; never a silent truncation; the !< cast stays explicit. In an
 ; expression [100] is 100, so a bracketed literal adapts in
 ; exactly the same contexts, nested brackets included, and
 ; stays a number in exactly the same excluded ones.
-; Excluded on purpose: comparisons (promotion stays possible),
-; print and bare expressions, multiplication (its result is
-; number), change values and at indexes. A declaration like
+; Excluded on purpose: print and bare expressions, and at
+; indexes / shift counts, which declare no single type. A
+; declaration like
 ; 'z 40 still declares a number: the initializer decides the
 ; type there, nobody declared byte. Output is identical with
 ; and without --zp-registers.
@@ -47,17 +49,19 @@ print p -> b         ; 69, literal for a declared byte field
 p -> b: 70           ; assignment to a byte field
 print p -> b         ; 70
 
-; excluded contexts: the literal stays a number
-print x < 300        ; Y, comparison promotes
+; comparisons and multiplication adapt too: x < 300 and
+; y * 300 would be range errors, widen explicitly instead
+print x !n < 300     ; Y, explicit promotion to number
 print 40             ; 40, bare literal is number
 y: 200
 print y * 2          ; 400, multiplication result is number
+prin y < 201 prin " " print either y < 201 [7] [y]  ; Y 7, both adapt
 'z 40                ; z is number, nobody declared byte
 print z + 300        ; 340
 print 300 !<         ; 44, the cast still truncates explicitly
 
 'arr byte-array '[10 20]
-change arr 1 99 !<   ; change value keeps the explicit cast
+change arr 1 99      ; change value adapts to the element type
 print arr at 1       ; 99
 print arr at 0       ; 10, index literal stays number
 
@@ -98,3 +102,5 @@ prin y prin " " prin f [40] prin " " prin gb 9 prin " " print q -> b
 q -> b: [70]
 poke 1024 [65]
 prin q -> b prin " " print peek 1024
+'bytes array [0 !< 1 2]  ; mixed initializer: byte declared, literals adapt
+prin bytes at 1 prin " " prin bytes at 2 prin " " emit 65 print ""  ; 1 2 A

@@ -7,7 +7,7 @@
 // facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptLiteralToByte, areTypesEqual, assertChildNumber, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
+    S, adaptArrayLiteralElements, areTypesEqual, assertChildNumber, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord, givenTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
@@ -164,7 +164,11 @@ function storeSignatureThatMatches(token: Token): FunctionSignature | undefined 
                 signature => "    " + token.txt + "(" + signatureDisplayIns(signature).join(", ") + ")"
             ).join("\n");
             const actualSignature = token.txt + "(" + token.childs.map(child => humanReadableType(givenTypeOfAWord(child))).join(", ") + ")";
-            logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
+            if (S.ambiguousLiteralCall !== undefined) {
+                logError(token.loc, `the word '${token.txt}': ${S.ambiguousLiteralCall}:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
+            } else {
+                logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
+            }
             exit();
 
         }
@@ -8259,6 +8263,7 @@ function typeCheckArrayBlock(block: Token) {
         logError(block.loc, `'${block.txt}' is empty. Cannot infer its type`);
         exit();
     }
+    adaptArrayLiteralElements(block);
     let elementType;
     for (let i = 0; i < block.childs.length; i++) {
         const child = block.childs[i];
@@ -9008,8 +9013,7 @@ export function typeCheck(token: Token, vocabulary: Vocabulary) {
             let found = false;
             for (let j = 0; j < varDefElements.length; j++) {
                 if (child.txt === varDefElements[j].name) {
-                    if (isNumericValueType(varDefElements[j].def.out) &&
-                        adaptLiteralToType(child.childs[0], varDefElements[j].def.out, `the field '${child.txt}'`)) {
+                    if (adaptLiteralToType(child.childs[0], varDefElements[j].def.out, `the field '${child.txt}'`)) {
                         child.ins = [varDefElements[j].def.out];
                         const recordVarDef = childRecord.context.varsDefinition[child.txt];
                         if (recordVarDef?.type === "value") {
@@ -9146,8 +9150,8 @@ function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueTy
         if (t.type === "ref_block") return;
         if (t.type === "return") {
             const returnOut = t.childs[0]?.out ?? "void";
-            if (asmOut === "byte" && t.childs[0] !== undefined) {
-                adaptLiteralToByte(t.childs[0], `the sim body of '${functionName}'`);
+            if (isNumericValueType(asmOut) && t.childs[0] !== undefined) {
+                adaptLiteralToType(t.childs[0], asmOut, `the sim body of '${functionName}'`);
             }
             const adaptedOut = t.childs[0]?.out ?? "void";
             if (!areTypesEqual(asmOut, adaptedOut) && adaptedOut !== "never") {
@@ -9159,8 +9163,8 @@ function processSimBody(definitionToken: Token, simToken: Token, asmOut: ValueTy
     };
     tokens.forEach(checkReturns);
 
-    if (asmOut === "byte" && tokens.length > 0) {
-        adaptLiteralToByte(tokens[tokens.length - 1], `the sim body of '${functionName}'`);
+    if (isNumericValueType(asmOut) && tokens.length > 0) {
+        adaptLiteralToType(tokens[tokens.length - 1], asmOut, `the sim body of '${functionName}'`);
     }
     const simOut = getReturnValueByGroup(group);
     if (!areTypesEqual(asmOut, simOut) && simOut !== "never") {

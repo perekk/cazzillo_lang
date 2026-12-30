@@ -9,7 +9,7 @@
 // docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptLiteralToByte, adaptLiteralToType, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType,
+    S, adaptArrayLiteralElements, adaptLiteralToByte, adaptLiteralToType, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType,
     bnotOperandType, containsDerivedType, containsSyntaxType, DERIVED_BASES, dumpAst, exit, findSuitableSignature, getAsmSignature,
     getAsmVarName, getFunctionIndex, getReturnTypeOfAWord, getVarNamesInText, getWordDefinition,
     getWordOffsetAndLevel, givenTypeOfAWord, humanReadableToken, humanReadableType, isArrayLikeType,
@@ -647,7 +647,7 @@ function incDecInstruction(delta: 1 | -1): Instruction {
 // Division truncated, remainder dividend sign, div-by-zero
 // quotient all-ones / remainder dividend (RISC-V style).
 function arithSim(simEnv: any, token: Token, op: string) {
-    const [t1, t2] = numericOperandTypes(token, op === "+" || op === "-");
+    const [t1, t2] = numericOperandTypes(token, true);
     const out = getReturnTypeOfAWord(token);
     const bRaw = simPopTyped(simEnv, t2);
     const aRaw = simPopTyped(simEnv, t1);
@@ -664,7 +664,7 @@ function arithSim(simEnv: any, token: Token, op: string) {
     simPushTyped(simEnv, out, r & maskForType(out));
 }
 function compareSim(simEnv: any, token: Token, op: string) {
-    const [t1, t2] = numericOperandTypes(token);
+    const [t1, t2] = numericOperandTypes(token, true);
     const promoted = promoteNumeric(t1, t2);
     const bRaw = simPopTyped(simEnv, t2);
     const aRaw = simPopTyped(simEnv, t1);
@@ -815,7 +815,14 @@ export function createVocabulary(): Vocabulary {
             position: "prefix",
             priority: 10,
             userFunction: false,
-            ins: () => ["byte"],
+            ins: token => {
+                // Like poke: a literal adapts to the declared
+                // Byte, emit 147 needs no cast, 300 errors.
+                if (token.childs.length === 1) {
+                    adaptLiteralToByte(token.childs[0], "'emit'");
+                }
+                return ["byte"];
+            },
             out: () => "void",
             sim: (simEnv, _token) => {
                 emit(simEnv, stackPop(simEnv));
@@ -859,11 +866,11 @@ export function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 90,
             userFunction: false,
-            ins: token => numericOperandTypes(token),
+            ins: token => numericOperandTypes(token, true),
             out: token => {
                 // Byte * Byte is Number; a Long operand
                 // widens the other and yields Long.
-                const [type1, type2] = numericOperandTypes(token);
+                const [type1, type2] = numericOperandTypes(token, true);
                 const promoted = promoteNumeric(type1, type2);
                 if (promoted === "byte") return "number";
                 if (promoted === "sbyte") return "snumber";
@@ -879,12 +886,12 @@ export function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 90,
             userFunction: false,
-            ins: token => numericOperandTypes(token),
+            ins: token => numericOperandTypes(token, true),
             out: token => {
                 // A byte dividend stays byte: the quotient can
                 // never exceed it. No promotion to number. A
                 // Long operand on either side yields Long.
-                const [type1, type2] = numericOperandTypes(token);
+                const [type1, type2] = numericOperandTypes(token, true);
                 // Historical rule, generalized: a Byte/SByte
                 // dividend stays Byte/SByte even against a
                 // Number divisor (quotient/remainder cannot
@@ -905,12 +912,12 @@ export function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 90,
             userFunction: false,
-            ins: token => numericOperandTypes(token),
+            ins: token => numericOperandTypes(token, true),
             out: token => {
                 // A byte dividend stays byte: the remainder can
                 // never exceed it. No promotion to number. A
                 // Long operand on either side yields Long.
-                const [type1, type2] = numericOperandTypes(token);
+                const [type1, type2] = numericOperandTypes(token, true);
                 // Historical rule, generalized: a Byte/SByte
                 // dividend stays Byte/SByte even against a
                 // Number divisor (quotient/remainder cannot
@@ -982,7 +989,7 @@ export function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => numericOperandTypes(token),
+            ins: token => numericOperandTypes(token, true),
             out: () => "bool",
             sim: (simEnv, token) => compareSim(simEnv, token, "<"),
         },
@@ -994,7 +1001,7 @@ export function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => numericOperandTypes(token),
+            ins: token => numericOperandTypes(token, true),
             out: () => "bool",
             sim: (simEnv, token) => compareSim(simEnv, token, "<="),
         },
@@ -1006,7 +1013,7 @@ export function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => numericOperandTypes(token),
+            ins: token => numericOperandTypes(token, true),
             out: () => "bool",
             sim: (simEnv, token) => compareSim(simEnv, token, "="),
         },
@@ -1018,7 +1025,7 @@ export function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => numericOperandTypes(token),
+            ins: token => numericOperandTypes(token, true),
             out: () => "bool",
             sim: (simEnv, token) => compareSim(simEnv, token, ">"),
         },
@@ -1030,7 +1037,7 @@ export function createVocabulary(): Vocabulary {
             position: "infix",
             priority: 70,
             userFunction: false,
-            ins: token => numericOperandTypes(token),
+            ins: token => numericOperandTypes(token, true),
             out: () => "bool",
             sim: (simEnv, token) => compareSim(simEnv, token, ">="),
         },
@@ -1138,6 +1145,32 @@ export function createVocabulary(): Vocabulary {
             userFunction: false,
             ins: token => {
                 console.assert(token.childs.length === 3, "'Either' should have 3 childs");
+
+                // A literal branch adapts to the type the
+                // other branch declares, like a return path:
+                // either c [40] [b] is Byte when b is, and
+                // 300 against a Byte branch is a range error.
+                // A branch block ending in a literal adapts
+                // that last expression.
+                const adaptBranch = (branch: Token, type: ValueType) => {
+                    if (adaptLiteralToType(branch, type,
+                        "the other branch of 'either'")) return true;
+                    if ((branch.type === "block" || branch.type === "group")
+                        && branch.childs.length > 0
+                        && adaptLiteralToType(branch.childs[branch.childs.length - 1],
+                            type, "the other branch of 'either'")) {
+                        branch.out = type;
+                        return true;
+                    }
+                    return false;
+                };
+                if (!areTypesEqual(getReturnTypeOfAWord(token.childs[1]),
+                        getReturnTypeOfAWord(token.childs[2]))) {
+                    adaptBranch(token.childs[1],
+                        getReturnTypeOfAWord(token.childs[2]))
+                        || adaptBranch(token.childs[2],
+                            getReturnTypeOfAWord(token.childs[1]));
+                }
 
                 const typeThen = getReturnTypeOfAWord(token.childs[1]);
                 const typeElse = getReturnTypeOfAWord(token.childs[2]);
@@ -1404,6 +1437,7 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
 
+                adaptArrayLiteralElements(token);
                 let elementType;
                 for (let i = 0; i < token.childs.length; i++) {
                     const child = token.childs[i];
@@ -1577,7 +1611,7 @@ export function createVocabulary(): Vocabulary {
                 // never assigned to a variable declared in
                 // advance is fine: the trap never returns.
                 const varDef = getValueDefinition(token);
-                if (isNumericValueType(varDef.out)) adaptLiteralToType(child, varDef.out, `the assignment to ${humanReadableType(varDef.out)} variable '${token.txt}'`);
+                adaptLiteralToType(child, varDef.out, `the assignment to ${humanReadableType(varDef.out)} variable '${token.txt}'`);
                 return [varDef.out];
             },
             out: () => "void",
@@ -1681,7 +1715,11 @@ export function createVocabulary(): Vocabulary {
                             signature => "    " + token.txt + "(" + signatureDisplayIns(signature).join(", ") + ")"
                         ).join("\n");
                         const actualSignature = token.txt + "(" + token.childs.map(child => humanReadableType(givenTypeOfAWord(child))).join(", ") + ")";
-                        logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
+                        if (S.ambiguousLiteralCall !== undefined) {
+                            logError(token.loc, `the word '${token.txt}': ${S.ambiguousLiteralCall}:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
+                        } else {
+                            logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}\nbut it was given:\n    ${actualSignature}`);
+                        }
                         exit();
                     }
                     return signature.ins;
@@ -1704,7 +1742,9 @@ export function createVocabulary(): Vocabulary {
                         const strSignatures = varDef.signatures.map(
                             signature => signatureDisplayIns(signature).join(",")
                         ).join("\n");
-                        logError(token.loc, `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}, no one found!`);
+                        logError(token.loc, S.ambiguousLiteralCall !== undefined
+                            ? `the word '${token.txt}': ${S.ambiguousLiteralCall}:\n${strSignatures}`
+                            : `the word '${token.txt}' expects one of the following signatures:\n${strSignatures}, no one found!`);
                         exit();
                     }
                     return signature.out;
@@ -2971,7 +3011,7 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
 
-                if (isNumericValueType(type.internalType)) adaptLiteralToType(token.childs[2], type.internalType, `the assignment to field '${componentName}'`);
+                adaptLiteralToType(token.childs[2], type.internalType, `the assignment to field '${componentName}'`);
                 return [["usertype", structName], ["word", "any"], type.internalType];
             },
             out: () => {
@@ -3429,6 +3469,13 @@ export function createVocabulary(): Vocabulary {
                     logError(token.childs[1].loc, `'change' index must be Byte, SByte, Number or SNumber, not ${humanReadableType(indexType)}`);
                     exit();
                 }
+                // The value adapts to the declared element
+                // type, like an assignment to an element:
+                // change arr i 99 needs no cast on a Byte
+                // array, and 300 is a range error. The index
+                // declares no single type and stays Number.
+                adaptLiteralToType(token.childs[2], arrayType[1],
+                    `'change' into an array of ${humanReadableType(arrayType[1])}`);
                 return [arrayType, indexType, arrayType[1]]
             },
             out: () => "void",
@@ -3947,7 +3994,9 @@ function getReturnValueByRefBlock(block: Token, recursiveName?: string): ValueTy
     // return path of the same function already returns a byte:
     // the byte type is declared there, not by the literal.
     const declaredReturn = returns.map(token => getReturnTypeOfAWord(token))
-        .find(type => isNumericValueType(type) && type !== "number");
+        .find(type => (isNumericValueType(type) && type !== "number")
+            || (type instanceof Array && type[0] === "array"
+                && type[1] !== "number"));
     if (declaredReturn !== undefined) {
         for (const token of returns) {
             const literal = token.type === "return" ? token.childs[0] : token;

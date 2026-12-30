@@ -2,7 +2,7 @@ include "lib/core.cazz"
 def a 10
 def b [a + 1]
 def c [a + b + 2]
-def time_expr [[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
+def time_expr [[[peek 160] !l shl 16] + [[256 * [peek 161] !n] + peek 162] !l]
 
 'time time_expr
 

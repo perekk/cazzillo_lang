@@ -360,11 +360,22 @@ because which byte is meant would be hidden; write the explicit
 mask there, or cast with `!<` for the low byte.
 
 `Long` is a fixed unsigned 32-bit integer on every target, wrapping
-modulo 2^32. A literal is always a `Number`
-by default — a `Long` literal needs the postfix `!l` cast, with no
-adaptation from context and no promotion based on the value: `70000`
-alone is an error on the C64 (past the `Number` range), `70000 !l` is a
-`Long`, and `-1 !l` is 4294967295. `!l` also accepts `Byte`, `Number`,
+modulo 2^32. A literal is a `Number` by default, and it adapts to
+another integer type only where that type is already declared by
+somebody else: the other operand of an arithmetic or comparison
+operator, an assignment target (variable, field, array element), a
+parameter, a return path or `either` branch, an array literal whose
+element type is declared, `poke`/`emit`. So `b < 201`, `b * 2` and
+`change arr i 99` need no cast when `b` and `arr` are `Byte`, while
+`b < 300`, `b * 300` and `b > -1` are range errors, never promotion
+or truncation — widen explicitly (`b !n < 300`) when that is meant.
+A bare literal still declares a `Number` (`'z 40`), an index and a
+shift count declare no single type and stay `Number`, and a literal
+fitting two overloads with no exact `Number` signature is ambiguous
+and refused until a cast chooses. For a `Long` with nobody declaring
+it, the postfix `!l` cast is the way: `70000` alone is an error on
+the C64 (past the `Number` range), `70000 !l` is a `Long`, and
+`-1 !l` is 4294967295. `!l` also accepts `Byte`, `Number`,
 `Long` and `Bool` values. Mixing a `Byte` or `Number` with a `Long`
 widens the smaller operand and yields a `Long` — including division and
 modulo, whose result is a `Long` when either operand is — while

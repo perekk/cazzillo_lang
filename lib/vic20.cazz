@@ -71,7 +71,7 @@ def SCREEN_SIZE 506
 
 ; Screen base of the running layout ($1E00 unexpanded/3k,
 ; $1000 on 8k and up), from KERNAL cell 648.
-'screen_start :[ [peek 648] * 256]
+'screen_start :[ [peek 648] !n * 256]
 'color_ram :[ either screen_start = 7680 [38400] [37888]]
 
 def cls [emit 147 !<]
@@ -193,7 +193,7 @@ def cls [emit 147 !<]
 
 ; KERNAL jiffy clock $A0-$A2, as on the C64 (lib/c64.cazz):
 ; time is a Long tick count, profile milliseconds.
-'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
+'time :[[[peek 160] !l shl 16] + [[256 * [peek 161] !n] + peek 162] !l]
 'profile :['code array Word any
     '[[
         'start time

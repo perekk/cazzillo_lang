@@ -17,7 +17,7 @@ while true [
   wait-blank
   loop i n [
     'a [t + i * 256 / n] !<
-    spr-move i 148 + 132 * [cos a] / 127 88 + 82 * [sin a] / 127
+    spr-move i 148 + 132 * [cos a] !sn / 127 88 + 82 * [sin a] / 127
   ]
   spr-commit
   inc t

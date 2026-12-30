@@ -8,7 +8,7 @@ include "lib/core.cazz"
 ; 53 xx and yy as bytes
 ; 24 WORDADD = FIXED 
 
-'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
+'time :[[[peek 160] !l shl 16] + [[256 * [peek 161] !n] + peek 162] !l]
 
 def SCREEN_START 1024
 def cls [emit 147 !<]

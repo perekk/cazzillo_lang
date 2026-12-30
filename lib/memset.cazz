@@ -5,8 +5,8 @@
 ; runtime copy could not (it is prepended before std).
 'MEMSET :[ naked
     sim '[ 'i 0
-        while i < [[peek 114] + 256 * [peek 115]] [
-            poke [[peek 125] + 256 * [peek 126] + i] [peek 116]
+        while i < [[peek 114] + 256 * [peek 115] !n] [
+            poke [[peek 125] + 256 * [peek 126] !n + i] [peek 116]
             inc i ] ]
     asm [
     "LDY #0"

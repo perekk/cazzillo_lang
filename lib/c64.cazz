@@ -12,7 +12,7 @@ def cls [emit 147 !<]
 ; low), read as a Long tick count: no 16-bit wrap at
 ; 65536 ticks. The extra peek/shift sits outside any
 ; profiled block (start is read before it, end after).
-'time :[[[peek 160] !l shl 16] + [[256 * peek 161] + peek 162] !l]
+'time :[[[peek 160] !l shl 16] + [[256 * [peek 161] !n] + peek 162] !l]
 
 ; returns the timing in milliseconds as a Long (ticks *
 ; 16), so it no longer wraps past 4096 ticks. Assigning
@@ -55,7 +55,7 @@ def start_random [
 
 
 def rand_byte [[peek 0xD41B]]
-def rand_word [[rand_byte * 256 + rand_byte]]
+def rand_word [[[rand_byte] !n * 256 + rand_byte]]
 'rnd :['limit Number rand_word % limit]
 
 ; 'rnd :['limit Number

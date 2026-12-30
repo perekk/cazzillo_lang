@@ -1636,6 +1636,11 @@ export type CompilerState = {
     hostVirtualFiles: Map<string, string> | null;
     hostDiagnostics: CazzilloDiagnostic[] | null;
     hostCwd: string | null;
+    // Set by findSuitableSignature when a call is refused
+    // only because a literal fits two overloads equally:
+    // the caller that reports the missing signature reads
+    // it to name the ambiguity instead of a plain mismatch.
+    ambiguousLiteralCall: string | undefined;
     expansionSnapshotPlans: WeakMap<Token, ExpansionSnapshotPlan>;
     expansionDcePlans: WeakMap<Token, ExpansionDcePlan | null>;
     zpLabelIndex: number;
@@ -1961,6 +1966,7 @@ export const S: CompilerState = {
     hostVirtualFiles: null,
     hostDiagnostics: null,
     hostCwd: null,
+    ambiguousLiteralCall: undefined,
     expansionSnapshotPlans: new WeakMap<Token, ExpansionSnapshotPlan>(),
     expansionDcePlans: new WeakMap<Token, ExpansionDcePlan | null>(),
     zpLabelIndex: 0,
@@ -2605,6 +2611,7 @@ export function isUnknownExpansionType(token: Token): boolean {
 }
 
 export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Array<FunctionSignature>): FunctionSignature | undefined {
+    S.ambiguousLiteralCall = undefined;
 
     // One parameter against one accepted type. A union
     // parameter accepts a set of types: it is compatible
@@ -2617,7 +2624,7 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
         if (childOuputType === "never") return true;
         if ((childOuputType as string) === "any") return true;
         if (isUnknownExpansionType(tokenChilds[j])) return true;
-        if (isNumericValueType(currentSignatureType) && isIntegerLiteral(tokenChilds[j])) return true;
+        if (isAdaptableLiteralToType(tokenChilds[j], currentSignatureType)) return true;
         if (currentSignatureType instanceof Array) {
             const [sign1, sign2] = currentSignatureType;
             if (sign1 === "word" && (sign2 === "any" || areTypesEqual(sign2, childOuputType))) {
@@ -2714,7 +2721,7 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
         return exactMatches(b) - exactMatches(a)
             || specific(a) - specific(b);
     });
-    const chosen = exact ?? ordered.find(compatible);
+    let chosen = exact ?? ordered.find(compatible);
     if (chosen === undefined) return undefined;
 
     // Mixed Syntax / non-Syntax overloads in unbracketed
@@ -2729,12 +2736,96 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
         && sig.ins.some((t, j) => {
             const child = tokenChilds[j];
             return parameterTypes(sig, j).some(containsSyntaxType)
-                !== parameterTypes(chosen, j).some(containsSyntaxType)
+                !== parameterTypes(chosen!, j).some(containsSyntaxType)
                 && child.type !== "block"
                 && child.type !== "syntax_block"
                 && child.type !== "word_block";
         }));
     if (ambiguous) return undefined;
+
+    // Literal adaptation must not silently pick an overload.
+    // A literal is a Number by default, so an exact Number
+    // signature wins over an adaptable Byte one, as plot
+    // (Number against SNumber) has always relied on. But
+    // with no exact signature, a literal that fits two
+    // overloads differing only in the literal's parameter
+    // type (Byte against Long, array Byte against array
+    // Long) is ambiguous: refusing here makes the caller
+    // report it, and an explicit cast chooses. A literal
+    // that fits only one of them selects that one, so
+    // f 300 reaches the Long overload and f -1 the SByte.
+    if (exact === undefined && signatures.length > 1
+        && tokenChilds.some(child => isIntegerLiteral(child)
+            || arrayLiteralChain(child) !== undefined)) {
+        const fits = (sig: FunctionSignature) => sig.ins.every((t, j) =>
+            parameterTypes(sig, j).some(member =>
+                !isAdaptableLiteralToType(tokenChilds[j], member)
+                || literalFitsType(tokenChilds[j], member)));
+        const fitting = signatures.filter(sig => compatible(sig) && fits(sig));
+        const tupleOf = (sig: FunctionSignature) => sig.ins
+            .map((t, j) => parameterTypes(sig, j)
+                .map(member => JSON.stringify(member)).join("|"))
+            .join(",");
+        const distinct = [...new Map(fitting.map(sig =>
+            [tupleOf(sig), sig])).values()];
+        const differsOnlyInLiteral = (a: FunctionSignature, b: FunctionSignature) =>
+            a.ins.every((t, j) => {
+                const typesA = parameterTypes(a, j), typesB = parameterTypes(b, j);
+                if (typesA.map(m => JSON.stringify(m)).join("|")
+                    === typesB.map(m => JSON.stringify(m)).join("|")) return true;
+                return typesA.some(m => isAdaptableLiteralToType(tokenChilds[j], m)
+                        && literalFitsType(tokenChilds[j], m))
+                    && typesB.some(m => isAdaptableLiteralToType(tokenChilds[j], m)
+                        && literalFitsType(tokenChilds[j], m));
+            });
+        const base = fitting.includes(chosen!) ? chosen! : distinct[0];
+        const rival = base === undefined ? undefined
+            : distinct.find(sig => tupleOf(sig) !== tupleOf(base)
+                && differsOnlyInLiteral(base, sig));
+        if (rival !== undefined && base !== undefined) {
+            const positions = base.ins
+                .map((t, j) => ({ j, types: parameterTypes(base, j),
+                    rivalTypes: parameterTypes(rival, j) }))
+                .filter(({ j, types, rivalTypes }) =>
+                    types.map(m => JSON.stringify(m)).join("|")
+                        !== rivalTypes.map(m => JSON.stringify(m)).join("|"));
+            S.ambiguousLiteralCall = "ambiguous call: "
+                + positions.map(({ j, types, rivalTypes }) =>
+                    `the literal at position ${j + 1} fits both `
+                    + `${types.map(m => humanReadableType(m)).join(" / ")} and `
+                    + `${rivalTypes.map(m => humanReadableType(m)).join(" / ")}`)
+                    .join(", ")
+                + "; write an explicit cast on the literal to choose the overload";
+            return undefined;
+        }
+        // The literal's range selected the fitting overload
+        // over a compatible one it does not fit.
+        if (base !== undefined && !fitting.includes(chosen!)) {
+            chosen = base;
+        }
+    }
+
+    // The same ambiguity inside one union parameter: a
+    // literal fitting two members, neither of them its
+    // default Number, must not silently instantiate the
+    // first member (Integer [Byte Long] called with 40).
+    if (chosen.insSets !== undefined) {
+        for (let j = 0; j < chosen.ins.length; j++) {
+            const fittingMembers = parameterTypes(chosen, j).filter(member =>
+                isAdaptableLiteralToType(tokenChilds[j], member)
+                && literalFitsType(tokenChilds[j], member));
+            if (fittingMembers.length > 1
+                && !fittingMembers.some(member => areTypesEqual(member,
+                    getReturnTypeOfAWord(tokenChilds[j])))) {
+                S.ambiguousLiteralCall = "ambiguous call: "
+                    + `the literal at position ${j + 1} fits both `
+                    + fittingMembers.map(m => humanReadableType(m)).join(" and ")
+                    + " of the union parameter; write an explicit cast "
+                    + "on the literal to choose";
+                return undefined;
+            }
+        }
+    }
 
     // A union template matched: specialise it to the
     // concrete combination this call uses (cached in
@@ -2745,9 +2836,8 @@ export function findSuitableSignature(tokenChilds: Array<Token>, signatures: Arr
         : chosen;
 
     for (let j = 0; j < concrete.ins.length; j++) {
-        if (isNumericValueType(concrete.ins[j])) {
-            adaptLiteralToType(tokenChilds[j], concrete.ins[j], `parameter ${j + 1} declared ${typeNameOf(concrete.ins[j])}`);
-        }
+        adaptLiteralToType(tokenChilds[j], concrete.ins[j],
+            `parameter ${j + 1} declared ${typeNameOf(concrete.ins[j])}`);
     }
     return concrete;
 }
@@ -2897,17 +2987,25 @@ export function givenTypeOfAWord(token: Token): ValueType {
 
 // Byte literal adaptation. An integer literal is a number by
 // default, and it only becomes a byte where a byte type is
-// already declared by somebody else: the other operand of a
-// plus/minus, the variable (or struct field) being assigned,
-// a function parameter declared Byte, another return path
-// of the same function, or poke. It never decides on its own:
-// print, comparisons, multiplication/division/modulo, change
-// and at indexes keep the literal a number, and the !< cast
-// stays the explicit way to truncate a computed value. A
+// already declared by somebody else: the other operand of an
+// arithmetic or comparison operator, the variable (or struct
+// field, or array element) being assigned, a function
+// parameter declared Byte, another return path or either
+// branch of the same expression, an array literal whose
+// element type is declared by its context or by a non-literal
+// element, or poke/emit. It never decides on its own: print
+// and bare expressions keep the literal a number, an index
+// (at/change) and a shift count declare no single type (a
+// Number index into a large array stays legal), and the !<
+// cast stays the explicit way to truncate a computed value
+// or to declare a byte where nobody else did ('x 0 !<). A
 // literal outside 0..255 in a byte context is a compile error,
-// never a silent truncation. This runs in the shared type
-// checker, so it applies to every target and to both code
-// paths.
+// never a silent truncation; the same holds for every numeric
+// type, with its own range. Where a literal fits two overloads
+// and neither is its default Number, the call is ambiguous
+// and refused, never silently resolved by declaration order.
+// This runs in the shared type checker, so it applies to
+// every target and to both code paths.
 //
 // In an expression [100] is 100, so adaptation sees through
 // a chain of single-child wrappers (hand-written blocks,
@@ -2941,15 +3039,102 @@ export function isIntegerLiteral(token: Token): boolean {
     return integerLiteralChain(token) !== undefined;
 }
 
+function literalRangeOf(type: ValueType): [bigint, bigint] {
+    const w = BigInt(widthForType(type));
+    return isSignedType(type)
+        ? [-(1n << (w - 1n)), (1n << (w - 1n)) - 1n]
+        : [0n, (1n << w) - 1n];
+}
+
+// The array literal behind a token, seeing through the same
+// single-child wrappers as an integer literal: `array [1 2]`
+// is an array token holding one array_block of elements.
+function arrayLiteralChain(token: Token): Token[] | undefined {
+    const chain: Token[] = [];
+    let current = token;
+    while ((current.type === "group" || current.type === "block")
+        && current.childs.length === 1) {
+        if (current.out !== undefined
+            && !(current.out instanceof Array && current.out[0] === "array")) {
+            return undefined;
+        }
+        chain.push(current);
+        current = current.childs[0];
+    }
+    if (current.type !== "array" || current.childs.length !== 1
+        || current.childs[0].type !== "array_block") return undefined;
+    chain.push(current);
+    return chain;
+}
+
+function elementTypeOf(token: Token): ValueType | undefined {
+    if (token.out !== undefined) return token.out;
+    if (token.type === "word") {
+        const def = getWordDefinition(token.context, token.txt);
+        if (def?.type === "value") return def.out;
+        if (def?.type === "function") return token.functionSignature?.out;
+    }
+    return undefined;
+}
+
+// Could this token take the declared type by literal
+// adaptation alone: an integer literal for a numeric type,
+// or an array literal whose elements each either already
+// have the element type or adapt to it, recursively.
+export function isAdaptableLiteralToType(token: Token, type: ValueType): boolean {
+    if (isNumericValueType(type)) return isIntegerLiteral(token);
+    if (type instanceof Array && type[0] === "array") {
+        const chain = arrayLiteralChain(token);
+        if (chain === undefined) return false;
+        const elements = chain[chain.length - 1].childs[0].childs;
+        return elements.length > 0 && elements.every(element =>
+            isAdaptableLiteralToType(element, type[1])
+            || areTypesEqual(type[1], elementTypeOf(element) ?? "void"));
+    }
+    return false;
+}
+
+// Does the literal also fit the declared type's range, so
+// adaptation would succeed rather than error? Overload
+// resolution uses this: a literal that fits only one of two
+// overloads is not ambiguous, it selects the fitting one.
+export function literalFitsType(token: Token, type: ValueType): boolean {
+    if (isNumericValueType(type)) {
+        const chain = integerLiteralChain(token);
+        if (chain === undefined) return false;
+        if (type === "number") return true;
+        const value = parseLiteralBigInt(chain[chain.length - 1].txt);
+        const [lo, hi] = literalRangeOf(type);
+        return value >= lo && value <= hi;
+    }
+    if (type instanceof Array && type[0] === "array") {
+        const chain = arrayLiteralChain(token);
+        if (chain === undefined) return false;
+        const elements = chain[chain.length - 1].childs[0].childs;
+        return elements.length > 0 && elements.every(element =>
+            literalFitsType(element, type[1])
+            || areTypesEqual(type[1], elementTypeOf(element) ?? "void"));
+    }
+    return false;
+}
+
 export function adaptLiteralToType(token: Token, type: ValueType, context: string): boolean {
+    if (type instanceof Array && type[0] === "array") {
+        if (!isAdaptableLiteralToType(token, type)) return false;
+        const chain = arrayLiteralChain(token)!;
+        const elements = chain[chain.length - 1].childs[0].childs;
+        for (const element of elements) {
+            adaptLiteralToType(element, type[1], context);
+        }
+        for (const node of chain) node.out = type;
+        return true;
+    }
     const chain = integerLiteralChain(token);
     if (chain === undefined || !isNumericValueType(type)) return false;
     const literal = chain[chain.length - 1];
     if (type !== "number") {
         const value = parseLiteralBigInt(literal.txt);
-        const w = BigInt(widthForType(type));
-        const lo = isSignedType(type) ? -(1n << (w - 1n)) : 0n;
-        const hi = isSignedType(type) ? (1n << (w - 1n)) - 1n : (1n << w) - 1n;
+        const [lo, hi] = literalRangeOf(type);
         if (value < lo || value > hi) {
             logError(literal.loc, `the literal ${literal.txt} does not fit in ${typeNameOf(type)} (${lo}..${hi}) where ${context} expects ${typeNameOf(type)}; use an explicit cast if truncation is intended`);
             exit();
@@ -2961,6 +3146,29 @@ export function adaptLiteralToType(token: Token, type: ValueType, context: strin
     for (const node of chain) node.out = type;
     literal.internalValueType = type;
     return true;
+}
+
+// An array literal with no declared context still adapts
+// its integer literals to the element type a non-literal
+// element declares: array [0 !< 1 2] is an array of Byte,
+// array [1 2] stays an array of Number because nobody
+// declared Byte. Called before the element type check,
+// which then reports any remaining mismatch as before.
+export function adaptArrayLiteralElements(block: Token) {
+    const literalShaped = (element: Token): boolean =>
+        isIntegerLiteral(element)
+        || (arrayLiteralChain(element) !== undefined
+            && arrayLiteralChain(element)![arrayLiteralChain(element)!.length - 1]
+                .childs[0].childs.every(literalShaped));
+    const declared = block.childs
+        .filter(element => !literalShaped(element))
+        .map(element => elementTypeOf(element))
+        .find(type => type !== undefined && type !== "number");
+    if (declared === undefined) return;
+    for (const element of block.childs) {
+        adaptLiteralToType(element, declared,
+            "an array literal whose other elements declare that type");
+    }
 }
 export function adaptLiteralToByte(token: Token, context: string): boolean {
     return adaptLiteralToType(token, "byte", context);
@@ -3287,15 +3495,20 @@ export function getAsmVarName(token: Token): string {
     return name;
 }
 
-// plus/minus with one byte operand and one integer literal:
-// the literal is elaborated as a byte, so the result is a
-// byte wrapping modulo 256 like byte op byte.
+// An operator with one typed operand and one integer
+// literal: the literal takes the operand's declared type,
+// so byte + 1 wraps modulo 256, byte < 300 is a range error
+// instead of a promoted comparison, and byte * 2 stays the
+// Number multiplication of two bytes.
 export function adaptByteLiteralOperands(token: Token) {
     if (token.childs.length !== 2) return;
     const [left, right] = token.childs;
     const lt = getReturnTypeOfAWord(left), rt = getReturnTypeOfAWord(right);
-    if (isNumericValueType(lt) && lt !== "number") adaptLiteralToType(right, lt, `'${token.txt}' with a ${typeNameOf(lt)} operand`);
-    if (isNumericValueType(rt) && rt !== "number") adaptLiteralToType(left, rt, `'${token.txt}' with a ${typeNameOf(rt)} operand`);
+    const op = ({ __lt: "<", __lteq: "<=", __eq: "=", __gt: ">",
+        __gteq: ">=" } as Record<string, string>)[token.txt]
+        ?? token.sourceTxt ?? token.txt;
+    if (isNumericValueType(lt) && lt !== "number") adaptLiteralToType(right, lt, `'${op}' with a ${typeNameOf(lt)} operand`);
+    if (isNumericValueType(rt) && rt !== "number") adaptLiteralToType(left, rt, `'${op}' with a ${typeNameOf(rt)} operand`);
 }
 
 type Spec = Array<["type", ValueType] | ["token", TokenType] | "any">
