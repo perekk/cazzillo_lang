@@ -76,8 +76,12 @@ self.onmessage = async (event) => {
         // Counter-bearing updates (tokens, nodesTotal) always go
         // out: throttling them away when a cache hit makes
         // tokenizing fast would lose the real counts entirely.
+        // A fileDone event always goes out too: it becomes a
+        // permanent console line with the file's final macro
+        // count and expansion time, and there is one per file.
         if (progress.phase !== lastPhase || progress.tokens !== undefined
-            || progress.nodesTotal !== undefined || now - lastSentAt >= 100) {
+            || progress.nodesTotal !== undefined || progress.fileDone
+            || now - lastSentAt >= 100) {
             lastPhase = progress.phase;
             lastSentAt = now;
             self.postMessage({ type: "progress", progress });

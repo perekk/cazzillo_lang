@@ -958,19 +958,51 @@ export class CazzilloCompileError extends Error {
     }
 }
 
-// Host progress reporting (studio Run feedback). Phases are the
-// real pipeline stages of compileCazzillo(); the counters are
-// real too: entry-file tokens after tokenizing, macro expansions
-// so far while parsing (the total is not known in advance --
-// expansions create new calls), and AST nodes compiled out of
-// the pre-counted total while generating code. No invented
-// percentages: a phase without a known total reports its count.
+// Host progress reporting (studio Run feedback, CLI live
+// line). Phases are the real pipeline stages; the counters
+// are real too: entry-file tokens after tokenizing, macro
+// expansions so far while parsing (the total is not known
+// in advance -- expansions create new calls), and AST nodes
+// compiled out of the pre-counted total while generating
+// code. No invented percentages: a phase without a known
+// total reports its count.
+//
+// Per-file expansion progress (Perekk's format: live
+// "file c64.cazz 123 macro expanded", then at the end of
+// the file "file c64.cazz 345 macro expanded in 10.34
+// sec"): every expansion is attributed to one file, the
+// file being processed when its outermost expansion was
+// triggered -- a .caxx chain link being built is such a
+// stage, so its done event streams as soon as the link
+// finishes -- or, where the parser has no explicit file
+// boundary (whole-program grouping, the entry file after
+// a cache hit), the file the outermost macro call is
+// written in. Nested expansions count towards the
+// outermost one's file, and fileMs is the outermost
+// expansion time attributed the same way, so the per-file
+// counts and times sum to the expansions that ran in this
+// compilation. A file served from the .caxx cache expands
+// nothing here and emits no file events. fileDone fires
+// once per file with its final totals (at its stage end,
+// or at the end of parsing for files without a stage); an
+// expansion attributed to a finished file in a later
+// phase (union instantiation while checking or
+// generating) reopens it and a second fileDone with the
+// new totals flushes at the end of the compilation.
 export interface CompileProgress {
     phase: "tokenizing" | "parsing" | "checking" | "generating" | "optimizing";
     tokens?: number;
     macrosExpanded?: number;
     nodesCompiled?: number;
     nodesTotal?: number;
+    // File the expansion progress belongs to (full path as
+    // written in token locations; hosts display the base
+    // name), expansions attributed to it so far, and on a
+    // fileDone event its attributed expansion time.
+    file?: string;
+    fileMacrosExpanded?: number;
+    fileMs?: number;
+    fileDone?: boolean;
 }
 
 export function numberMask(): bigint {
@@ -1633,6 +1665,20 @@ export type CompilerState = {
     hostOnProgress: ((progress: CompileProgress) => void) | null;
     progressNodesCompiled: number;
     progressNodesTotal: number;
+    // Per-file expansion progress (see CompileProgress):
+    // attributed count/time per file in first-attribution
+    // order, the explicit file stage being processed (a
+    // .caxx chain link) and the file the current outermost
+    // expansion is attributed to. Bookkeeping runs only
+    // while a host listens (hostOnProgress non-null), so a
+    // compilation nobody watches pays nothing for it.
+    // progressClearLine lets a host with a transient live
+    // line (the CLI) clear it before permanent diagnostic
+    // output prints over it.
+    progressFiles: Map<string, { macros: number, ms: number, done: boolean }>;
+    progressStageFile: string | null;
+    progressOutermostFile: string | null;
+    progressClearLine: (() => void) | null;
     hostVirtualFiles: Map<string, string> | null;
     hostDiagnostics: CazzilloDiagnostic[] | null;
     hostCwd: string | null;
@@ -1963,6 +2009,10 @@ export const S: CompilerState = {
     hostOnProgress: null,
     progressNodesCompiled: 0,
     progressNodesTotal: 0,
+    progressFiles: new Map(),
+    progressStageFile: null,
+    progressOutermostFile: null,
+    progressClearLine: null,
     hostVirtualFiles: null,
     hostDiagnostics: null,
     hostCwd: null,
@@ -2212,6 +2262,11 @@ export function resetCompilerState() {
     S.macroGroupIndex = 0;
     S.macroExpansionMs = 0;
     S.macroExpansionDepth = 0;
+    S.progressFiles = new Map();
+    S.progressStageFile = null;
+    S.progressOutermostFile = null;
+    S.progressNodesCompiled = 0;
+    S.progressNodesTotal = 0;
     S.multiPostfixDefined = false;
     S.deferMacroExpansion = 0;
     S.syntaxCaptureDepth = 0;
@@ -3327,6 +3382,9 @@ export function logError(loc: Location, msg: string, warning: boolean = false) {
     }
     // --quiet: errors only, warnings stay silent.
     if (warning && S.compilerLogLevel === "quiet") return;
+    // Permanent output must not print over a transient
+    // progress live line on the same terminal.
+    if (S.progressClearLine) S.progressClearLine();
     const line = loc.filename in S.sourceCode ? S.sourceCode[loc.filename].split("\n")[loc.row - 1] : `<cannot retrieve the source line in file ${loc.filename}>`;
     console.log(line);
     console.log(" ".repeat(loc.col - 1) + `^ (row: ${loc.row} col: ${loc.col})`);
@@ -3341,6 +3399,7 @@ export function exit(): never {
     if (S.hostDiagnostics !== null) {
         throw new CazzilloCompileError(S.hostDiagnostics);
     }
+    if (S.progressClearLine) S.progressClearLine();
     Deno.exit(1);
 }
 

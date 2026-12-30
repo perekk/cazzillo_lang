@@ -393,6 +393,104 @@ export function reportProgress(progress: CompileProgress) {
     if (S.hostOnProgress) S.hostOnProgress(progress);
 }
 
+// Per-file expansion progress (see CompileProgress in
+// ast.ts for the attribution semantics). All bookkeeping
+// is gated on a host listening, so an unwatched
+// compilation pays one null check per expansion and
+// allocates no event objects.
+function progressFileEntry(file: string) {
+    let entry = S.progressFiles.get(file);
+    if (entry === undefined) {
+        entry = { macros: 0, ms: 0, done: false };
+        S.progressFiles.set(file, entry);
+    }
+    return entry;
+}
+
+// An outermost expansion starts: attribute it (and every
+// expansion nested inside it) to the explicit file stage
+// being processed, or to the file the call is written in.
+function beginOutermostExpansion(macroCall: Token) {
+    if (!S.hostOnProgress) return;
+    S.progressOutermostFile = S.progressStageFile ?? macroCall.loc.filename;
+    progressFileEntry(S.progressOutermostFile);
+}
+
+function endOutermostExpansion(ms: number) {
+    if (!S.hostOnProgress || S.progressOutermostFile === null) return;
+    progressFileEntry(S.progressOutermostFile).ms += ms;
+    S.progressOutermostFile = null;
+}
+
+// One expansion counted (macroExpansionIndex already
+// incremented): live per-file counter event.
+function noteMacroExpansion() {
+    if (!S.hostOnProgress) return;
+    const file = S.progressOutermostFile;
+    if (file === null) {
+        reportProgress({
+            phase: "parsing", macrosExpanded: S.macroExpansionIndex,
+        });
+        return;
+    }
+    const entry = progressFileEntry(file);
+    entry.macros++;
+    // An expansion after the file's done event (a later
+    // phase reopening it) owes a second done flush.
+    entry.done = false;
+    reportProgress({
+        phase: "parsing",
+        macrosExpanded: S.macroExpansionIndex,
+        file,
+        fileMacrosExpanded: entry.macros,
+    });
+}
+
+function finishProgressFile(file: string) {
+    if (!S.hostOnProgress) return;
+    const entry = progressFileEntry(file);
+    if (entry.done) return;
+    entry.done = true;
+    // A file that expanded nothing in this compilation
+    // (the naked runtime definitions, a cache hit) has no
+    // done line to report; a later expansion reopens it.
+    if (entry.macros === 0) return;
+    reportProgress({
+        phase: "parsing",
+        macrosExpanded: S.macroExpansionIndex,
+        file,
+        fileMacrosExpanded: entry.macros,
+        fileMs: entry.ms,
+        fileDone: true,
+    });
+}
+
+// Done events for every attributed file not finished yet,
+// in first-attribution order: at the end of parsing, and
+// again at the end of the compilation for files a later
+// phase reopened.
+export function flushProgressFiles() {
+    if (!S.hostOnProgress) return;
+    for (const file of S.progressFiles.keys()) {
+        finishProgressFile(file);
+    }
+}
+
+// An explicit file stage (a .caxx chain link build):
+// expansions triggered while it runs belong to that file,
+// and its done event streams when the stage ends. A cache
+// hit emits no stage and no file events at all.
+function beginProgressStage(file: string) {
+    if (!S.hostOnProgress) return;
+    S.progressStageFile = file;
+    progressFileEntry(file);
+}
+
+function endProgressStage(file: string) {
+    if (S.progressStageFile === file) S.progressStageFile = null;
+    finishProgressFile(file);
+}
+
 function identifyToken(vocabulary: Vocabulary, txt: string): { type: TokenType, literalType: ValueType | undefined } | undefined {
     for (const [tokenType, instr] of Object.entries(vocabulary)) {
         if (txt === instr.txt) return { type: tokenType as TokenType, literalType: undefined };
@@ -2984,6 +3082,11 @@ function tryCaxxChain(
         // compilations follow the same path.
         for (let j = start; j < links.length; j++) {
             const link = links[j];
+            // Progress stage: expansions this link triggers
+            // belong to its file, whose done event streams
+            // when the link finishes below. A throw leaves
+            // the stage to the fallback reset.
+            beginProgressStage(link.path);
             const buildStart = performance.now();
             const stageDiagnostics: CazzilloDiagnostic[] = [];
             const stageOutput: string[] = [];
@@ -3040,6 +3143,7 @@ function tryCaxxChain(
                 new Map(chainPaths.slice(0, j + 1)
                     .map(path => [path, sources.get(path)!])),
                 "build");
+            endProgressStage(link.path);
         }
 
         const userTokens = tokenizer(
@@ -5356,11 +5460,14 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
     if (S.macroExpansionDepth > 0) return doMacroInner(vocabulary, sequence, macroCall);
     const start = performance.now();
     S.macroExpansionDepth++;
+    beginOutermostExpansion(macroCall);
     try {
         return doMacroInner(vocabulary, sequence, macroCall);
     } finally {
         S.macroExpansionDepth--;
-        S.macroExpansionMs += performance.now() - start;
+        const ms = performance.now() - start;
+        S.macroExpansionMs += ms;
+        endOutermostExpansion(ms);
     }
 }
 
@@ -5671,7 +5778,7 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     // nested inside a definition being appended expand after
     // their outer expansion.
     const expansionId = ++S.macroExpansionIndex;
-    reportProgress({ phase: "parsing", macrosExpanded: S.macroExpansionIndex });
+    noteMacroExpansion();
     const scopeNode = expansionScopeNodeFor(completeCode);
     const astProgram = buildExpansionScopeTemplate(scopeNode, completeCode, vocabulary, macroCall.loc);
     astProgram.loc = macroCall.loc;
@@ -7076,11 +7183,14 @@ function expandAsmMacro(vocabulary: Vocabulary, macroCall: Token, signature: Fun
     if (S.macroExpansionDepth === 0) {
         const start = performance.now();
         S.macroExpansionDepth++;
+        beginOutermostExpansion(macroCall);
         try {
             return expandAsmMacroInner(vocabulary, macroCall, signature);
         } finally {
             S.macroExpansionDepth--;
-            S.macroExpansionMs += performance.now() - start;
+            const ms = performance.now() - start;
+            S.macroExpansionMs += ms;
+            endOutermostExpansion(ms);
         }
     }
     return expandAsmMacroInner(vocabulary, macroCall, signature);
@@ -7117,7 +7227,7 @@ function expandAsmMacroInner(vocabulary: Vocabulary, macroCall: Token, signature
     asmToken.expectedArity = signature.ins.length + 1;
     asmToken.expectedArityOut = signature.out === "void" ? 0 : 1;
     S.macroExpansionIndex++;
-    reportProgress({ phase: "parsing", macrosExpanded: S.macroExpansionIndex });
+    noteMacroExpansion();
     return asmToken;
 }
 
@@ -12022,6 +12132,12 @@ function parseInner(vocabulary: Vocabulary, program: AST, filename: string): Tok
             .join("\n"));
         S.macroTraceSuppressed.clear();
     }
+    // Per-file expansion progress: files without an
+    // explicit stage (whole-program grouping, the entry
+    // file) finish here, with exact totals; a later phase
+    // reopening one flushes again at the end of the
+    // compilation.
+    flushProgressFiles();
     return astProgram;
 }
 

@@ -667,6 +667,19 @@ snapshot is rebuilt, never trusted. `--no-caxx` (or
 directory, and `CAZZ_CAXX_DEBUG=1` reports hit/build/fallback
 on stderr. Output is identical with and without the cache.
 
+Compilation progress streams on stderr, never stdout: on a
+terminal a live line shows the current phase and, while a
+file's macros expand, the file with its growing counter
+(`file c64.cazz 123 macro expanded`), replaced by a
+permanent line when the file finishes (`file c64.cazz 345
+macro expanded in 10.34 sec`). `--progress` asks for the
+per-file lines explicitly -- the sober form for pipes and
+logs, where the live line never appears; `--quiet` and
+`--verbose` turn the automatic terminal line off. A file
+served from the `.caxx` cache expands nothing in that
+compilation and prints no line. Cazzillo Studio's console
+shows the same live counter and per-file lines.
+
 ### Commodore 64
 
 You will need [dasm](https://dasm-assembler.github.io/) to assemble the

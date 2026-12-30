@@ -335,10 +335,24 @@ function clearStatusLine() {
 }
 
 function describeProgress(progress) {
+    // A finished file is a permanent console line in
+    // Perekk's format, with its final attributed macro
+    // count and expansion time; the caller logs it with
+    // log(), not the transient status line.
+    if (progress.fileDone) {
+        const name = (progress.file || "").split("/").pop();
+        const seconds = String(Number(((progress.fileMs || 0) / 1000).toFixed(2)));
+        return `file ${name} ${progress.fileMacrosExpanded || 0} macro expanded in ${seconds} sec`;
+    }
     switch (progress.phase) {
         case "tokenizing":
             return "compiling: tokenizing...";
         case "parsing": {
+            // Live per-file counter while a file expands.
+            if (progress.file !== undefined) {
+                const name = progress.file.split("/").pop();
+                return `compiling: file ${name} ${progress.fileMacrosExpanded || 0} macro expanded...`;
+            }
             const parts = [];
             if (progress.tokens !== undefined) parts.push(`${progress.tokens} tokens`);
             if (progress.macrosExpanded) parts.push(`${progress.macrosExpanded} macro expansions`);
@@ -984,7 +998,10 @@ async function run() {
         const dosCommand = (currentEntry ? currentEntry.id : "cazzillo")
             .replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 30);
         const compiled = await compileInWorker(files, allowSelfmod, runTarget, (progress) => {
-            logStatus(describeProgress(progress));
+            // Finished files stay in the console; everything
+            // else is the transient status line.
+            if (progress.fileDone) log(describeProgress(progress));
+            else logStatus(describeProgress(progress));
         }, runAmigaDos ? {
             amigaDos: true,
             command: dosCommand,

@@ -293,6 +293,17 @@ console.log(`smoke: cazzillo -> asm ok (${reply.asm.length} bytes, ${reply.ms.to
         generating.some((p) => p.nodesCompiled > p.nodesTotal)) {
         fail(`generating progress counters wrong: ${JSON.stringify(generating)}`);
     }
+    // Per-file expansion progress: at least the entry file
+    // finishes with a fileDone event carrying its final
+    // attributed macro count and expansion time (library
+    // files served from the in-process cache emit none).
+    const fileDone = layer1Progress.filter((p) => p.fileDone);
+    if (fileDone.length === 0
+        || fileDone.some((p) => !p.file || !p.file.endsWith(".cazz")
+            || typeof p.fileMacrosExpanded !== "number"
+            || typeof p.fileMs !== "number" || p.fileMs < 0)) {
+        fail(`progress stream has no valid fileDone event: ${JSON.stringify(fileDone)}`);
+    }
     if ("logLines" in reply) {
         fail("worker result still carries suppressed-debug-line counting; quiet mode should not generate them");
     }

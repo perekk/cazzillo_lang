@@ -26,7 +26,7 @@ import type {
 import { buildLinks, createVocabulary } from "./src/vocabulary.ts";
 import {
     absoluteFileName, analyzeDeadInits, checkForUnusedCode, collectReservedHeader,
-    optimizeSecondPass, parse, prettyPrintFunctionSignature, readFile, reportProgress,
+    flushProgressFiles, optimizeSecondPass, parse, prettyPrintFunctionSignature, readFile, reportProgress,
     tokenizeProgram, typeCheck, unwrapSingleChild,
 } from "./src/parser.ts";
 import { sim } from "./src/sim.ts";
@@ -998,8 +998,9 @@ function usage() {
     console.log("        [--show-macro-expansion='NAME[T1,T2]'] only the overload of NAME with those parameter types (short captured type, e.g. '<[Long,Long]', or long form 'array Word Long'); suppressed expansions counted in a closing summary");
     console.log("        [--show-macro-expansion='@file:row:col'] only the macro call at that site (NAME@file:row:col also accepted, file may be a path suffix); signature, position and :full combine");
     console.log("        [--no-caxx] disable the .caxx library cache (parsed library prefix snapshots in .caxx/, CAZZ_CAXX_DIR moves them, CAZZ_CAXX=0 also disables)");
-    console.log("        [--quiet] no compiler output except errors and explicitly requested reports (--alloc-report, --show-macro-expansion); simulator program output stays");
+    console.log("        [--quiet] no compiler output except errors and explicitly requested reports (--alloc-report, --show-macro-expansion, --progress); simulator program output stays");
     console.log("        [--verbose] full compiler tracing for debugging (AST dumps, [PROG], macro expansion and simulator step tracing); the default prints only a four-line summary");
+    console.log("        [--progress] compilation progress on stderr: one 'file NAME N macro expanded in T sec' line per file as it finishes expanding; on a terminal a live line also shows the current file and its growing macro counter (the live line is on by default when stderr is a terminal and neither --quiet nor --verbose is given; stdout never carries progress)");
 }
 
 async function executeShellCommand(cmd: string, args: string[] = [], inheritStdout: boolean = false) {
@@ -1055,8 +1056,88 @@ async function printOutputSize(path: string) {
     } catch { /* assembler already reported its failure */ }
 }
 
+// Seconds with up to two decimals, trailing zeros dropped
+// (2.1, not 2.10): the summary and the per-file progress
+// lines share the format.
+function progressSeconds(ms: number): string {
+    return String(Number((ms / 1000).toFixed(2)));
+}
+
+// CLI progress display, on stderr only: stdout keeps the
+// summary (or the simulator program's output) exactly as
+// before. On a terminal one live line is rewritten in
+// place -- current phase, and while parsing the current
+// file with its growing macro counter ("file c64.cazz 123
+// macro expanded") -- throttled to ten rewrites a second
+// so the display never becomes the bottleneck. A finished
+// file replaces the live line with a permanent one ("file
+// c64.cazz 345 macro expanded in 10.34 sec"); without a
+// terminal only those permanent lines print, one per file
+// as it finishes, which is the sober --progress form for
+// logs and pipes.
+function createCliProgress(live: boolean) {
+    const encoder = new TextEncoder();
+    const write = (text: string) =>
+        Deno.stderr.writeSync(encoder.encode(text));
+    let liveShown = false;
+    let lastPhase = "";
+    let lastWriteAt = 0;
+    const clearLive = () => {
+        if (live && liveShown) {
+            write("\r\x1b[K");
+            liveShown = false;
+        }
+    };
+    const handler = (progress: CompileProgress) => {
+        if (progress.fileDone) {
+            clearLive();
+            const name = (progress.file ?? "").split("/").pop();
+            write(`file ${name} ${progress.fileMacrosExpanded ?? 0} macro expanded in ${progressSeconds(progress.fileMs ?? 0)} sec\n`);
+            lastPhase = progress.phase;
+            return;
+        }
+        if (!live) return;
+        // A generic parsing update (a cache restore
+        // reporting the restored counter) must not replace
+        // the per-file live line it interrupts.
+        if (progress.phase === "parsing" && progress.file === undefined
+            && liveShown && lastPhase === "parsing") return;
+        let text: string;
+        switch (progress.phase) {
+            case "tokenizing":
+                text = "tokenizing...";
+                break;
+            case "parsing":
+                text = progress.file !== undefined
+                    ? `file ${progress.file.split("/").pop()} ${progress.fileMacrosExpanded ?? 0} macro expanded`
+                    : progress.macrosExpanded !== undefined
+                        ? `parsing ${progress.macrosExpanded} macro expanded`
+                        : "parsing...";
+                break;
+            case "checking":
+                text = "checking...";
+                break;
+            case "generating":
+                text = progress.nodesTotal
+                    ? `generating ${progress.nodesCompiled ?? 0}/${progress.nodesTotal} nodes`
+                    : "generating...";
+                break;
+            case "optimizing":
+                text = "optimizing...";
+                break;
+        }
+        const now = performance.now();
+        if (progress.phase === lastPhase && now - lastWriteAt < 100) return;
+        lastPhase = progress.phase;
+        lastWriteAt = now;
+        write("\r\x1b[K" + text);
+        liveShown = true;
+    };
+    return { handler, clearLive, finish: clearLive };
+}
+
 function printCompileSummary(parsingMs: number, compilingMs: number) {
-    const seconds = (ms: number) => String(Number((ms / 1000).toFixed(2)));
+    const seconds = progressSeconds;
     console.log(`cazzillo v. ${CAZZILLO_VERSION}`);
     console.log(`${S.macroExpansionIndex} macro expanded in ${seconds(S.macroExpansionMs)} sec`);
     console.log(`parsing ${seconds(Math.max(0, parsingMs - S.macroExpansionMs))} sec`);
@@ -1087,6 +1168,7 @@ async function main() {
     const zpPoolParamSpecs: string[] = [];
     let zpRegistersChoice: boolean | undefined;
     let amigaDosChoice = false;
+    let progressChoice = false;
     for (const option of Deno.args.slice(optionStart)) {
         if (option === "--zp-registers") {
             zpRegistersChoice = true;
@@ -1148,8 +1230,10 @@ async function main() {
             S.compilerLogLevel = "quiet";
         } else if (option === "--verbose") {
             S.compilerLogLevel = "verbose";
+        } else if (option === "--progress") {
+            progressChoice = true;
         } else {
-            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--sharp-rom=REV', '--compact', '--allow-selfmod', '--alloc-report', '--zp-fallback-report', '--show-macro-expansion=NAME', '--no-caxx', '--quiet' and '--verbose'`);
+            console.error(`ERROR: unknown option '${option}', supported options are '--zp-registers', '--classic', '--no-inline', '--zp-pool=START-END', '--zp-pool-param=START-END', '--vic20-ram=LAYOUT', '--amiga-dos', '--sharp-origin=ADDR', '--sharp-ram=BYTES', '--sharp-rom=REV', '--compact', '--allow-selfmod', '--alloc-report', '--zp-fallback-report', '--show-macro-expansion=NAME', '--no-caxx', '--quiet', '--verbose' and '--progress'`);
             usage();
             exit();
         }
@@ -1225,15 +1309,36 @@ async function main() {
 
     if (verboseLogging()) console.log("Cazzillo Lang: ", target);
 
+    // Progress on stderr: --progress asks for it outright
+    // (it is an explicitly requested report, so it survives
+    // --quiet and --verbose); otherwise a terminal gets
+    // the live line by default at the normal log level,
+    // and a pipe or log file gets nothing, so captured
+    // output stays exactly what it was.
+    const progressEnabled = progressChoice
+        || (Deno.stderr.isTerminal() && S.compilerLogLevel === "normal");
+    const cliProgress = progressEnabled
+        ? createCliProgress(Deno.stderr.isTerminal()) : undefined;
+    if (cliProgress) {
+        S.hostOnProgress = cliProgress.handler;
+        S.progressClearLine = cliProgress.clearLive;
+    }
+
     S.macroExpansionMs = 0;
     S.macroExpansionDepth = 0;
     const parseStart = performance.now();
     S.vocabulary = createVocabulary();
+    reportProgress({ phase: "tokenizing" });
     const source = readFile(filename);
     const program = tokenizeProgram(source, filename, S.vocabulary, Deno.args[0]);
+    reportProgress({
+        phase: "parsing", tokens: program.length,
+        macrosExpanded: S.macroExpansionIndex,
+    });
     const astProgram = parse(S.vocabulary, program, filename);
     const parsingMs = performance.now() - parseStart;
     const compileStart = performance.now();
+    reportProgress({ phase: "checking", macrosExpanded: S.macroExpansionIndex });
     if (target === "vcs") checkVcsSubset(astProgram, filename);
     optimizeSecondPass(astProgram);
     // Interval-proven dead branches (on-screen graphics
@@ -1267,6 +1372,11 @@ async function main() {
     if (verboseLogging()) console.log(tokenToString(astProgram));
 
     if (action === "sim" || action === "simdebug") {
+        // Progress ends before the program runs: its
+        // stdout is the program's own output, and the
+        // stderr live line must not sit under it.
+        flushProgressFiles();
+        cliProgress?.finish();
         // The simulator's stdout is the program's output:
         // the summary would pollute it, so it prints only
         // in verbose (debug) mode, before the run.
@@ -1289,6 +1399,12 @@ async function main() {
     }
 
     if (S.zpRegistersEnabled && is6502Target(target)) prepareZpFunctionCalls(astProgram);
+    S.progressNodesCompiled = 0;
+    S.progressNodesTotal = S.hostOnProgress ? countAstNodes(astProgram) : 0;
+    reportProgress({
+        phase: "generating", nodesCompiled: 0,
+        nodesTotal: S.progressNodesTotal,
+    });
     const compiled = compile(S.vocabulary, astProgram, target);
     const asm = isX86Target(target) ? gasComments(compiled) : compiled;
     if (S.zpFallbackReportEnabled) console.log(zpFallbackReportText());
@@ -1297,9 +1413,15 @@ async function main() {
     }
     if (S.zpAllocationComments.length > 0) asm.unshift(...S.zpAllocationComments);
     if (is6502Target(target)) {
+        reportProgress({ phase: "optimizing" });
         optimizeAsm(asm, target);
         addIndent(asm);
     }
+    // Files a checking/generating expansion reopened get
+    // their second done line now, and the live line clears
+    // before the summary and the external assembler.
+    flushProgressFiles();
+    cliProgress?.finish();
 
     await Deno.writeTextFile(basename + ".asm", asm.join("\n"));
     if (S.compilerLogLevel !== "quiet") {
@@ -1719,6 +1841,10 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             sharpBytes = assembled.bytes.length;
             sharpFree = budget - assembled.bytes.length;
         }
+        // Files a checking/generating expansion reopened
+        // after their parse-end done event flush their new
+        // totals before the host sees the result.
+        flushProgressFiles();
         return {
             asm: asm.join("\n"), binary, sharpOrigin, sharpBytes, sharpFree,
             diagnostics: S.hostDiagnostics, allocReport,
