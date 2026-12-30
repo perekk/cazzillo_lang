@@ -60,7 +60,7 @@ const els = {
     editor: document.getElementById("editor"),
     source: document.getElementById("source"),
     run: document.getElementById("run"),
-    zp: document.getElementById("zp"),
+    allowSelfmod: document.getElementById("allow-selfmod"),
     target: document.getElementById("target"),
     vic20Ram: document.getElementById("vic20-ram"),
     vic20RamLabel: document.getElementById("vic20-ram-label"),
@@ -231,16 +231,12 @@ function setTarget(next, { announce = true } = {}) {
         els.downloadHunk.hidden = true;
     }
     els.target.value = target;
-    // The C64 and VCS backends only exist as zp-registers:
-    // the classic whole-program compile was removed on C64
-    // and never existed on VCS, so the checkbox is locked
-    // on there. It stays live only on the VIC-20, whose
-    // classic escape hatch remains, without forgetting that
-    // setting across target switches (run() forces the
-    // value per target regardless). The Amiga and Sharp
-    // backends have no zero-page mode at all, so the
-    // checkbox is locked there too.
-    els.zp.disabled = target !== "vic20";
+    // No zp-registers choice in the Studio any more: the
+    // C64, VIC-20 and VCS backends compile with zp
+    // registers, full stop (classic survives only as a
+    // CLI/API escape on the VIC-20). The Amiga and Sharp
+    // backends have no zero-page mode. The one visible
+    // compile permission is allow-selfmod, below.
     els.download.textContent = target === "vcs" ? "download .bin ROM"
         : target === "sharp" ? "download .bin"
         : target === "amiga" ? "download .adf" : "download .prg";
@@ -288,7 +284,7 @@ function setTarget(next, { announce = true } = {}) {
               "for BASIC, it stays in your browser's IndexedDB; " +
               "compiled programs write the LCD directly)"
             : target === "vcs"
-            ? "target: Atari VCS (experimental; zp-registers forced on, Stella emulator, VCS demos in the menu). " +
+            ? "target: Atari VCS (experimental; Stella emulator, VCS demos in the menu). " +
               "Press Run to compile for the VCS; the ROM is also offered as a .bin download."
             : target === "vic20"
                 ? "target: Commodore VIC-20 (xvic emulator; the RAM selector sets both the " +
@@ -392,7 +388,7 @@ function showDiagnostics(diagnostics) {
     editor.setDiagnostics(own);
 }
 
-function compileInWorker(files, zpRegisters, compileTarget, onProgress, dos = null) {
+function compileInWorker(files, allowSelfmod, compileTarget, onProgress, dos = null) {
     return new Promise((resolve, reject) => {
         const worker = new Worker("compiler-worker.js", { type: "module" });
         const timer = setTimeout(() => {
@@ -414,7 +410,7 @@ function compileInWorker(files, zpRegisters, compileTarget, onProgress, dos = nu
             reject(new Error("compiler worker error: " + (event.message || "unknown")));
         };
         worker.postMessage({
-            files, entry: "/main.cazz", zpRegisters, target: compileTarget,
+            files, entry: "/main.cazz", allowSelfmod, target: compileTarget,
             vic20Ram: els.vic20Ram.value,
             sharpRom: els.sharpRom ? els.sharpRom.value : undefined,
             compact: !!(els.sharpCompact && els.sharpCompact.checked),
@@ -977,19 +973,17 @@ async function run() {
     clearDiagnostics();
     const runTarget = target;
     const runAmigaDos = runTarget === "amiga" && amigaMode === "dos";
-    const zpRegisters = runTarget === "c64" || runTarget === "vcs" ? true
-        : runTarget === "sharp" || runTarget === "amiga" ? false
-        : els.zp.checked;
+    const allowSelfmod = !!(els.allowSelfmod && els.allowSelfmod.checked);
     runStartedAt = performance.now();
     log(`--- run #${runCount} (target ${runTarget}` +
         `${runTarget === "amiga" ? `, mode ${runAmigaDos ? "amiga-dos" : "bare-metal"}` : ""}` +
-        `, zp-registers ${zpRegisters ? "on" : "off"}) ---`);
+        `${allowSelfmod ? ", allow-selfmod on" : ""}) ---`);
     try {
         logStatus("compiling...");
         const files = { ...vfs.files, "/main.cazz": getSource() };
         const dosCommand = (currentEntry ? currentEntry.id : "cazzillo")
             .replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 30);
-        const compiled = await compileInWorker(files, zpRegisters, runTarget, (progress) => {
+        const compiled = await compileInWorker(files, allowSelfmod, runTarget, (progress) => {
             logStatus(describeProgress(progress));
         }, runAmigaDos ? {
             amigaDos: true,
@@ -1013,9 +1007,7 @@ async function run() {
             log(`compilation failed in ${compiled.ms.toFixed(0)} ms: ${compiled.message}`);
             if (/out of memory|memory/i.test(compiled.message || "")) {
                 log("the browser ran out of memory compiling this program" +
-                    (zpRegisters && runTarget === "vic20"
-                        ? "; try turning zp registers off (classic) and pressing Run again"
-                        : "; try closing other tabs and pressing Run again"));
+                    "; try closing other tabs and pressing Run again");
             }
             return;
         }
@@ -1216,9 +1208,7 @@ async function run() {
         log("error: " + message);
         if (/out of memory|memory/i.test(message)) {
             log("the browser ran out of memory" +
-                (zpRegisters && runTarget === "vic20"
-                    ? "; try turning zp registers off (classic) and pressing Run again"
-                    : "; try closing other tabs and pressing Run again"));
+                "; try closing other tabs and pressing Run again");
         }
     } finally {
         els.run.disabled = false;
@@ -1235,8 +1225,13 @@ function loadEntry(entry, { announce = true } = {}) {
     }
     setTarget(entry.target || "c64", { announce: false });
     populateMenus();
-    els.zp.checked = target === "c64" || target === "vcs"
-        ? true : entry.zpRegisters;
+    // The catalog entry declares whether it needs the
+    // self-modifying-code permission; loading it sets
+    // the visible checkbox, absent means off, so a
+    // previous entry's permission never leaks across.
+    if (els.allowSelfmod) {
+        els.allowSelfmod.checked = entry.allowSelfmod === true;
+    }
     els.current.textContent = `${entry.kind === "demo" ? "Demo" : "Example"}: ${entry.title}` +
         (entry.file ? ` (${entry.file})` : " (inline source)");
     els.demoMenu.value = entry.kind === "demo" ? entry.id : "";
@@ -1245,7 +1240,7 @@ function loadEntry(entry, { announce = true } = {}) {
     if (announce) {
         log(`loaded ${entry.kind} "${entry.title}" from ` +
             (entry.file ? `examples/${entry.file}` : "the inline studio catalog") +
-            ` (target ${target}, zp-registers ${entry.zpRegisters ? "on" : "off"}); press Run`);
+            ` (target ${target}${entry.allowSelfmod ? ", allow-selfmod on" : ""}); press Run`);
     }
 }
 

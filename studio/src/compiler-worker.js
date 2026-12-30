@@ -8,20 +8,21 @@
 // compileCazzillo() resets state too.
 //
 // Message in:  { files: {"/main.cazz": "...", "/lib/core.cazz": "..."},
-//                entry: "/main.cazz", zpRegisters: boolean,
+//                entry: "/main.cazz", allowSelfmod: boolean,
 //                target: "c64" | "vcs" | "vic20" | "amiga" | "sharp",
 //                vic20Ram: layout name for vic20,
 //                amigaDos: boolean (amiga target only: emit an
 //                AmigaDOS HUNK command instead of the bare-metal
 //                ADF), dosCommand/dosArgs: the command name and
 //                argument line the DOS ADF startup-sequence runs }
-//                (target defaults to "c64";
-//                the C64 and VCS backends only exist as
-//                zp-registers -- classic was removed on C64
-//                and remains only as the VIC-20 escape -- so
-//                zpRegisters is forced on for them here as
-//                well as in the page, whatever the caller
-//                asked)
+//                (target defaults to "c64"; zp registers are
+//                not a caller choice any more: C64, VIC-20
+//                and VCS always compile with zp here,
+//                whatever the caller asked, and the Amiga
+//                and Sharp backends have no zp mode.
+//                allowSelfmod is the visible Studio
+//                checkbox: off unless the user, or the
+//                catalog entry they loaded, turned it on)
 // Messages out: { type: "progress", progress } zero or more times,
 //               throttled, then exactly one result:
 //               { type: "result", ok: true, asm, diagnostics, ms }
@@ -44,7 +45,7 @@ import { parseAmigaHunk, wrapAmigaAdf, wrapAmigaDosAdf } from "../../src/m68k.ts
 import { assembleM68k, assembleM68kHunk } from "./m68k-assembler.js";
 
 self.onmessage = async (event) => {
-    const { files, entry, zpRegisters } = event.data;
+    const { files, entry } = event.data;
     const target = event.data.target === "vcs" || event.data.target === "vic20" ||
         event.data.target === "amiga" || event.data.target === "sharp"
         ? event.data.target : "c64";
@@ -87,7 +88,9 @@ self.onmessage = async (event) => {
             files,
             entry,
             target,
-            zpRegisters: target === "c64" || target === "vcs" ? true : zpRegisters,
+            zpRegisters: target === "c64" || target === "vic20" ||
+                target === "vcs",
+            allowSelfmod: event.data.allowSelfmod === true,
             vic20Ram: event.data.vic20Ram,
             sharpRom: target === "sharp" ? event.data.sharpRom : undefined,
             compact: target === "sharp" && event.data.compact === true,

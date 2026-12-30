@@ -27,7 +27,8 @@
 //
 // 3. Curated catalog: every demo/example in dist/examples.json is
 //    compiled in a fresh vm worker context and assembled with browser
-//    dasm, using its declared target and zpRegisters flag, in
+//    dasm, using its declared target and flags (zpRegisters
+//    for the API, allowSelfmod when declared), in
 //    parallel child processes. A menu entry that stops compiling
 //    fails the deploy; a VCS entry must assemble to exactly a
 //    4096-byte raw ROM (dasm format 3). Layer 2 also runs the VCS
@@ -116,7 +117,7 @@ async function compileCatalogEntry(entry) {
         data: {
             files: { ...vfs.files, "/main.cazz": entry.source },
             entry: "/main.cazz",
-            zpRegisters: entry.zpRegisters,
+            allowSelfmod: entry.allowSelfmod === true,
             target: entry.target || "c64",
             vic20Ram: entry.vic20Ram,
             sharpRom: entry.target === "sharp" ? "A03" : undefined,
@@ -263,7 +264,7 @@ await import(join(distDir, "compiler-worker.js"));
 
 const files = { ...vfs.files, "/main.cazz": vfs.example };
 await globalThis.self.onmessage({
-    data: { files, entry: "/main.cazz", zpRegisters: true, target: "c64" },
+    data: { files, entry: "/main.cazz", target: "c64" },
 });
 
 if (!reply || !reply.ok) {
@@ -361,7 +362,7 @@ function makeElement(id) {
 }
 const els = {};
 for (const id of [
-    "editor", "source", "run", "zp", "target", "console", "asm", "emulator", "emulator-status",
+    "editor", "source", "run", "allow-selfmod", "target", "console", "asm", "emulator", "emulator-status",
     "download", "download-asm", "version", "demo-menu", "example-menu", "current",
     "layout", "divider", "toggle-emulator", "vic20-ram", "vic20-ram-label",
     "amiga-mode", "amiga-mode-label", "download-hunk",
@@ -682,8 +683,9 @@ if (!pageSandbox.__studio.emulatorReady || !els["emulator-status"].hidden) {
 console.log("smoke: fast-load fallback ok (unverified -> idle boot -> inject retry -> program boot -> ready)");
 
 // Menu loading: unsaved changes + confirm "no" keeps the editor and
-// restores the menu; confirm "yes" loads the entry and its zp flag,
-// without auto-running.
+// restores the menu; confirm "yes" loads the entry and sets the
+// allow-selfmod checkbox from its declaration (n-queens declares
+// none, so off), without auto-running. There is no zp checkbox.
 const nQueens = catalog.find((e) => e.id === "n-queens");
 els.source.value = "; unsaved edit\n";
 confirmAnswer = false;
@@ -695,14 +697,16 @@ if (els.source.value !== "; unsaved edit\n" || els["example-menu"].value !== "")
 confirmAnswer = true;
 els["example-menu"].value = "n-queens";
 els["example-menu"].listeners.change();
-if (els.source.value !== nQueens.source || els.zp.checked !== nQueens.zpRegisters ||
+if (els.source.value !== nQueens.source ||
+    els["allow-selfmod"].checked !== (nQueens.allowSelfmod === true) ||
+    els.zp !== undefined ||
     pageSandbox.__studio.currentEntry.id !== "n-queens") {
-    fail("menu load did not install the selected example and its zp flag");
+    fail("menu load did not install the selected example and its allow-selfmod flag");
 }
 if (pageSandbox.__studio.runCount !== 2) {
     fail("menu load auto-ran the program; loading must not run");
 }
-console.log("smoke: menu load ok (confirm guard, zp flag applied, no auto-run)");
+console.log("smoke: menu load ok (confirm guard, allow-selfmod flag applied, no zp checkbox, no auto-run)");
 
 // Negative: a compile error ends the compiling phase with the
 // diagnostic in the console and no status line left hanging.
@@ -772,7 +776,7 @@ console.log("smoke: fast-load exception fallback ok");
     els.target.listeners.change();
     const vcsDemoCount = catalog.filter((e) => e.kind === "demo" && e.target === "vcs").length;
     const vcsExampleCount = catalog.filter((e) => e.kind === "example" && e.target === "vcs").length;
-    if (pageSandbox.__studio.target !== "vcs" || els.zp.disabled !== true ||
+    if (pageSandbox.__studio.target !== "vcs" || els.zp !== undefined ||
         els["demo-menu"].children.length !== vcsDemoCount + 1 ||
         els["example-menu"].children.length !== vcsExampleCount + 1 ||
         !els["demo-menu"].children.some((o) => o.value === "vcs-rainbow") ||
@@ -790,10 +794,10 @@ console.log("smoke: fast-load exception fallback ok");
     els["demo-menu"].value = "vcs-rainbow";
     els["demo-menu"].listeners.change();
     if (pageSandbox.__studio.target !== "vcs" || els.target.value !== "vcs" ||
-        els.zp.disabled !== true || els.source.value !== vcsDemo.source ||
+        els.zp !== undefined || els.source.value !== vcsDemo.source ||
         !els.current.textContent.includes("inline source") ||
         !els.download.hidden) {
-        fail(`vcs demo load did not switch target/lock zp/hide stale downloads; ` +
+        fail(`vcs demo load did not switch target/hide stale downloads; ` +
             `target=${pageSandbox.__studio.target} current=${JSON.stringify(els.current.textContent)}`);
     }
     await els.run.listeners.click();
@@ -829,7 +833,7 @@ console.log("smoke: fast-load exception fallback ok");
         !els.console.textContent.includes("VCS program running in Stella")) {
         fail(`Stella start message not recorded; console:\n${els.console.textContent}`);
     }
-    console.log("smoke: VCS page Run ok (target switch, zp locked, 4096-byte .bin, Stella iframe)");
+    console.log("smoke: VCS page Run ok (target switch, 4096-byte .bin, Stella iframe)");
 
     // Back to C64 through the selector: menus regenerated with
     // the C64 entries, VICE prewarm restarted, and -- the
@@ -838,8 +842,7 @@ console.log("smoke: fast-load exception fallback ok");
     // fast load must not fire into Stella.
     els.target.value = "c64";
     els.target.listeners.change();
-    if (pageSandbox.__studio.target !== "c64" || els.zp.disabled !== true ||
-        els.zp.checked !== true ||
+    if (pageSandbox.__studio.target !== "c64" || els.zp !== undefined ||
         !els.download.hidden ||
         els["demo-menu"].children.length !== demoCount + 1 ||
         els["example-menu"].children.length !== exampleCount + 1 ||
@@ -1028,8 +1031,8 @@ console.log("smoke: fast-load exception fallback ok");
 // the raster demo from the menu, Run, and check the worker
 // produced the ADF (no dasm on this path), the .adf
 // download is offered, the PUAE iframe boots it, and the
-// start message lands. zp-registers is locked off: the
-// m68k backend has no zero-page mode.
+// start message lands. No zp choice exists in the page:
+// the m68k backend has no zero-page mode.
 {
     const amigaDemo = catalog.find((e) => e.id === "amiga-raster");
     if (!amigaDemo || amigaDemo.target !== "amiga" || amigaDemo.zpRegisters !== false) {
@@ -1040,7 +1043,7 @@ console.log("smoke: fast-load exception fallback ok");
     els.target.listeners.change();
     if (pageSandbox.__studio.target !== "amiga" ||
         pageSandbox.__studio.emulatorSystem !== "amiga" ||
-        els.zp.disabled !== true ||
+        els.zp !== undefined ||
         !els.emulator.src.startsWith("emulator-amiga.html?adf=") ||
         // The idle boot must carry a real blank-ADF Blob:
         // an empty gameUrl makes EmulatorJS download the
@@ -1086,7 +1089,7 @@ console.log("smoke: fast-load exception fallback ok");
         !els.console.textContent.includes("Amiga program booting in PUAE on AROS")) {
         fail(`PUAE start message not recorded; console:\n${els.console.textContent}`);
     }
-    console.log("smoke: Amiga page Run ok (worker ADF, .adf download, PUAE iframe, zp locked)");
+    console.log("smoke: Amiga page Run ok (worker ADF, .adf download, PUAE iframe)");
 
     // Resident floppy swap: with the core started, later
     // Amiga Runs hand the ADF to the iframe page's swapAdf
@@ -1284,7 +1287,9 @@ console.log("smoke: fast-load exception fallback ok");
             (entry.file !== null && typeof entry.file !== "string") ||
             (entry.amigaMode !== undefined &&
              entry.amigaMode !== "bare" && entry.amigaMode !== "dos") ||
-            typeof entry.zpRegisters !== "boolean") {
+            typeof entry.zpRegisters !== "boolean" ||
+            (entry.allowSelfmod !== undefined &&
+             typeof entry.allowSelfmod !== "boolean")) {
             fail(`malformed catalog entry: ${JSON.stringify({ ...entry, source: undefined })}`);
         }
     }
@@ -1763,7 +1768,7 @@ console.log("smoke: fast-load exception fallback ok");
     els.target.listeners.change();
     if (pageSandbox.__studio.target !== "sharp" ||
         pageSandbox.__studio.emulatorSystem !== "sharp" ||
-        els.zp.disabled !== true ||
+        els.zp !== undefined ||
         els["emulator-pc1500"].src !== "emulator-pc1500.html" ||
         els["emulator-pc1500"].hidden !== false ||
         els.emulator.hidden !== true ||
@@ -1772,7 +1777,7 @@ console.log("smoke: fast-load exception fallback ok");
         !els.source.value.includes("FATT 5") ||
         !els.console.textContent.includes("target: Sharp PC-1500 (LH5801 backend")) {
         fail(`target selector did not switch to Sharp; target=${pageSandbox.__studio.target} ` +
-            `system=${pageSandbox.__studio.emulatorSystem} zpDisabled=${els.zp.disabled} ` +
+            `system=${pageSandbox.__studio.emulatorSystem} ` +
             `src=${JSON.stringify(els["emulator-pc1500"].src)} ` +
             `menus=${els["demo-menu"].children.length}/${els["example-menu"].children.length}`);
     }

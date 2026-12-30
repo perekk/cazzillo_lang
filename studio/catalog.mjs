@@ -14,7 +14,13 @@
 // target the simulator or FreeBSD, and a few currently do not compile
 // on this branch. The studio menu only lists programs that are useful
 // to open, read, edit and run on the C64, and smoke.mjs compiles and
-// assembles every entry below with its declared zpRegisters flag.
+// assembles every entry below with its declared flags. An entry
+// may declare allowSelfmod: true when it includes a library that
+// requires self-modifying code; loading it in the Studio then
+// turns the visible allow-selfmod checkbox on (absent means off).
+// zpRegisters stays declared per entry for the smoke gate and
+// the embedding API, but it is no longer a Studio choice: the
+// page and the worker always compile C64/VIC-20/VCS with zp.
 //
 // AmigaDOS entries are not curated here: build.mjs sweeps
 // every examples/*.cazz through the AmigaDOS Run pipeline

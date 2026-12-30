@@ -1539,6 +1539,14 @@ export interface CompileCazzilloOptions {
     // one on/off switch, whole program, speed paid.
     // Sharp target only for now; other targets throw.
     compact?: boolean;
+    // Self-modifying code permission (the CLI
+    // --allow-selfmod flag): libraries declaring
+    // ; requires: [selfmod] (generated loops in an
+    // executable RAM buffer) are a compile error
+    // unless this is true, so programs stay ROM-safe
+    // by default. The permission belongs to whoever
+    // compiles; a source cannot grant it to itself.
+    allowSelfmod?: boolean;
     zpPoolParam?: string[];
     // Allocation analysis (the CLI --alloc-report flag): the
     // report lines come back in the result instead of being
@@ -1622,6 +1630,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     S.sharpRam = options.sharpRam;
     S.sharpRom = options.sharpRom;
     S.compact = options.compact ?? false;
+    S.allowSelfmod = options.allowSelfmod ?? false;
     if (target === "sharp") sharpRomRevision(S.sharpRom);
     else if (S.sharpRom !== undefined) {
         throw new Error("sharpRom is a sharp target option");
