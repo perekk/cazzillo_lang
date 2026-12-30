@@ -794,7 +794,7 @@
       "diagnostics": [
         {
           "filename": "/main.cazz",
-          "row": 40,
+          "row": 45,
           "col": 1,
           "message": "lib/c64-lores-smc.cazz requires self-modifying code (generated loops in an executable RAM buffer), which is off by default so programs stay ROM-safe; compile with --allow-selfmod to allow it",
           "warning": false
