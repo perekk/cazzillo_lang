@@ -794,7 +794,7 @@
       "diagnostics": [
         {
           "filename": "/main.cazz",
-          "row": 53,
+          "row": 54,
           "col": 1,
           "message": "lib/c64-lores-smc.cazz requires self-modifying code (generated loops in an executable RAM buffer), which is off by default so programs stay ROM-safe; compile with --allow-selfmod to allow it",
           "warning": false
@@ -806,8 +806,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 146249,
-      "asmSha256": "b0f40777c262afa4cd0d54b0ab1869145ed97e84aa696b1e1d9b60ca4fce2c28"
+      "asmLength": 147579,
+      "asmSha256": "21d111978cb2beb9d758162a2c4a185a3e93a717311a1c8bb6aaa84ff70caf85"
     },
     {
       "id": "example:c64/217_C64_virtual_sprites_32.cazz:c64-zp",
