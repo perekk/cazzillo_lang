@@ -76,3 +76,28 @@ poke 0xc816 arr # !<
 'len-of :['v String v #]
 poke 0xc817 [len-of "12345"] !<
 poke 0xc818 [len-of s] !<
+; Lever 3: literal shift/band destination-direct
+'b 200 !< 'n 4660 'm 0
+m: b !n shl 3
+poke 0xc819 m !< poke 0xc81a [m shr 8] !<
+m: b !n shl 10
+poke 0xc81b m !< poke 0xc81c [m shr 8] !<
+m: n shr 4
+poke 0xc81d m !< poke 0xc81e [m shr 8] !<
+m: n shl 16
+poke 0xc81f m !< poke 0xc820 [m shr 8] !<
+m: [n + 1000] band 65528
+poke 0xc821 m !< poke 0xc822 [m shr 8] !<
+m: n band 255
+poke 0xc823 m !< poke 0xc824 [m shr 8] !<
+n: n shl 3
+poke 0xc825 n !< poke 0xc826 [n shr 8] !<
+n: n shr 5
+poke 0xc827 n !< poke 0xc828 [n shr 8] !<
+b: b shl 2
+poke 0xc829 b
+'sn -100 !sn 'sm 0 !sn
+sm: sn shr 2
+poke 0xc82a sm !< poke 0xc82b [sm shr 8] !<
+sm: sm shr 3
+poke 0xc82c sm !< poke 0xc82d [sm shr 8] !<
