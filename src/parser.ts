@@ -539,6 +539,61 @@ export function absoluteFileName(path: string): string {
     return "/" + parts.join("/");
 }
 
+// Resolve an include path. A relative include is tried
+// against the working directory first (the historical
+// behaviour, so compiling from the repo root resolves
+// exactly as before), then against the directory of
+// the including file (a project spread over several
+// files), then against the compiler's own root (so
+// include "lib/std.cazz" finds the system library when
+// the compiler is invoked from anywhere). The first
+// candidate that exists wins; if none exists the
+// working-directory candidate is returned, so the
+// not-found error names the path it always named.
+let compilerRootCache: string | undefined | null = null;
+function compilerRoot(): string | undefined {
+    if (compilerRootCache !== null) return compilerRootCache ?? undefined;
+    try {
+        compilerRootCache = decodeURIComponent(
+            new URL("../", import.meta.url).pathname);
+    } catch {
+        compilerRootCache = undefined;
+    }
+    return compilerRootCache;
+}
+
+function includeCandidateExists(path: string): boolean {
+    if (S.hostVirtualFiles !== null) {
+        return S.hostVirtualFiles.has(path);
+    }
+    if (typeof Deno === "undefined") return false;
+    try {
+        return Deno.statSync(path).isFile;
+    } catch {
+        return false;
+    }
+}
+
+export function resolveIncludeFile(
+    include: string,
+    fromFile: string,
+): string {
+    const trimmed = include.trim();
+    if (trimmed.startsWith("/")) return absoluteFileName(trimmed);
+    const candidates = [absoluteFileName(trimmed)];
+    const fromAbs = absoluteFileName(fromFile);
+    const fromDir = fromAbs.slice(0, fromAbs.lastIndexOf("/"));
+    candidates.push(absoluteFileName(fromDir + "/" + trimmed));
+    const root = compilerRoot();
+    if (root !== undefined) {
+        candidates.push(absoluteFileName(root + trimmed));
+    }
+    for (const candidate of candidates) {
+        if (includeCandidateExists(candidate)) return candidate;
+    }
+    return candidates[0];
+}
+
 // Synchronous on purpose: the whole parse pipeline below is sync, so a
 // compilation is one straight-line computation with no promise churn in
 // the hot recursion (groupFunctionToken/parseBlock run tens of thousands
@@ -1499,18 +1554,19 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
                     // tokenized, so a cycle back to a file
                     // still being included is a no-op too
                     // instead of recursing forever. Paths
-                    // compare after absoluteFileName
+                    // compare after resolution and
                     // normalization, so "lib/std.cazz",
                     // "./lib/std.cazz" and
                     // "lib/../lib/std.cazz" are one file.
-                    const filename = absoluteFileName(currentToken.txt);
+                    const includedPath = resolveIncludeFile(
+                        currentToken.txt, filename);
                     ret.pop(); // pop the string
                     ret.pop(); // ... and "include"
-                    if (!includedFiles.has(filename)) {
-                        includedFiles.add(filename);
-                        const source = readFile(filename);
+                    if (!includedFiles.has(includedPath)) {
+                        includedFiles.add(includedPath);
+                        const source = readFile(includedPath);
                         checkTargetsHeader(source, currentToken.txt, previousToken.loc);
-                        const included = tokenizer(source, filename, vocabulary, false, includedFiles);
+                        const included = tokenizer(source, includedPath, vocabulary, false, includedFiles);
                         ret = ret.concat(included);
                     }
                 }
@@ -2492,7 +2548,8 @@ function caxxProgramDeps(
     const entryAbs = absoluteFileName(filename);
     const queue: Array<[string, string]> = [[entryAbs, source]];
     if (target === "c64" || target === "vcs" || target === "vic20") {
-        const runtimeAbs = absoluteFileName("lib/runtime.cazz");
+        const runtimeAbs = resolveIncludeFile(
+            "lib/runtime.cazz", filename);
         const runtimeSource = readCaxxDepSource(runtimeAbs);
         if (runtimeSource === undefined) return undefined;
         queue.push([runtimeAbs, runtimeSource]);
@@ -2502,7 +2559,7 @@ function caxxProgramDeps(
         if (sources.has(path)) continue;
         sources.set(path, text);
         for (const include of scanAllIncludes(text)) {
-            const depAbs = absoluteFileName(include);
+            const depAbs = resolveIncludeFile(include, path);
             if (sources.has(depAbs)) continue;
             const depSource = readCaxxDepSource(depAbs);
             if (depSource === undefined) return undefined;
@@ -2959,9 +3016,9 @@ function tryCaxxChain(
                 throw new Error(`caxx: chain source unavailable: ${path}`);
             }
             const deps = scanLeadingIncludes(text)
-                .map(include => absoluteFileName(include));
+                .map(include => resolveIncludeFile(include, path));
             const all = scanAllIncludes(text)
-                .map(include => absoluteFileName(include));
+                .map(include => resolveIncludeFile(include, path));
             if (all.length !== deps.length
                 || all.some((dep, i) => dep !== deps[i])) {
                 throw new Error(
@@ -2973,9 +3030,11 @@ function tryCaxxChain(
             sources.set(path, text);
             chainPaths.push(path);
         };
-        if (runtime) visit(absoluteFileName("lib/runtime.cazz"));
+        if (runtime) {
+            visit(resolveIncludeFile("lib/runtime.cazz", filename));
+        }
         for (const include of leading) {
-            visit(absoluteFileName(include));
+            visit(resolveIncludeFile(include, filename));
         }
         if (chainPaths.length === 0) return undefined;
 
@@ -3187,7 +3246,8 @@ function tryCaxxTokenize(
         return undefined;
     }
     const entryAbs = absoluteFileName(filename);
-    const runtimeAbs = absoluteFileName("lib/runtime.cazz");
+    const runtimeAbs = resolveIncludeFile(
+        "lib/runtime.cazz", filename);
     const compilerHash = caxxCompilerHash();
     const headerBase: Omit<CaxxHeader, "deps"> = {
         magic: "caxx",
@@ -3201,7 +3261,8 @@ function tryCaxxTokenize(
         kind: "prefix",
         entry: "",
         options: "",
-        leadingIncludes: leading.map(path => absoluteFileName(path)),
+        leadingIncludes: leading.map(path =>
+            resolveIncludeFile(path, filename)),
     };
     const diskEnabled = compilerHash !== undefined
         && caxxDiskEnabled(S.caxxDisk

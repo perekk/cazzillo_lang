@@ -1,2 +1,19 @@
 #!/bin/sh
-exec deno run --allow-all cazz.ts "$@"
+# Launch the compiler that lives next to this script,
+# from any working directory: resolve $0 through PATH
+# and symlinks (portable sh, Linux and FreeBSD).
+self=$0
+case $self in
+*/*) ;;
+*) self=$(command -v "$self") ;;
+esac
+while [ -L "$self" ]; do
+    dir=$(dirname "$self")
+    link=$(readlink "$self")
+    case $link in
+    /*) self=$link ;;
+    *) self=$dir/$link ;;
+    esac
+done
+dir=$(CDPATH= cd "$(dirname "$self")" && pwd -P)
+exec deno run --allow-all "$dir/cazz.ts" "$@"

@@ -1,11 +1,12 @@
 # OS base library probes on azucena (FreeBSD)
 
-FreeBSD is **not** declared verified until these run
-natively on azucena. Here each probe was only
-cross-compiled for the freebsd target and the
-generated asm inspected (syscall numbers, flag
-values, struct offsets, carry-flag error shim,
-static ELF branded for FreeBSD 10.0). The portable
+FreeBSD was declared verified on 2026-12-31, when
+all five groups below ran natively on azucena at
+main e288c7f and printed ALL OK. Before that run
+each probe was only cross-compiled for the freebsd
+target and the generated asm inspected (syscall
+numbers, flag values, struct offsets, carry-flag
+error shim, static ELF branded for FreeBSD 10.0). The portable
 libraries `lib/os.cazz` and `lib/file.cazz` are
 byte-identical for both systems; each
 `bench/os-lib/*_freebsd.cazz` is the matching
@@ -15,16 +16,17 @@ changed from `lib/linux.cazz` to `lib/freebsd.cazz`.
 On azucena, in the repo, with fish:
 
 ```fish
-cd ~/mio_linguaggio_cazzillo
+cd ~/src/mio_linguaggio_cazzillo
 git pull
 mkdir -p /tmp/os-probe
 cd /tmp/os-probe
 ```
 
 (Adjust the repo path to where the checkout lives.
-Compile each probe from the repo, then run the
-binary from the temporary directory: the probes
-create and remove their own files there.)
+The cazz wrapper resolves its own directory, so it
+compiles from any working directory; run the
+binaries from the temporary directory, where the
+probes create and remove their own files.)
 
 ## Group 1: arguments and environment
 
@@ -34,8 +36,8 @@ Linux stores rsp instead, the declared entry
 difference.
 
 ```fish
-~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_args_probe_freebsd.cazz
-env CAZZILLO_PROBE=valore ~/mio_linguaggio_cazzillo/bench/os-lib/os_args_probe_freebsd uno "due tre"
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_args_probe_freebsd.cazz
+env CAZZILLO_PROBE=valore ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_args_probe_freebsd uno "due tre"
 echo $status
 ```
 
@@ -60,8 +62,8 @@ termios raw mode (declared in lib/os.cazz): the
 terminal stays canonical with echo.
 
 ```fish
-~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_stdin_probe_freebsd.cazz
-printf 'prima riga\n\nseconda\r\nX' | ~/mio_linguaggio_cazzillo/bench/os-lib/os_stdin_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_stdin_probe_freebsd.cazz
+printf 'prima riga\n\nseconda\r\nX' | ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_stdin_probe_freebsd
 echo $status
 ```
 
@@ -96,8 +98,8 @@ kernel they return ENOSYS through file-error, a
 clean errno, not a crash.
 
 ```fish
-~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_fs_probe_freebsd.cazz
-~/mio_linguaggio_cazzillo/bench/os-lib/os_fs_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_fs_probe_freebsd.cazz
+~/src/mio_linguaggio_cazzillo/bench/os-lib/os_fs_probe_freebsd
 echo $status
 ls
 ```
@@ -153,11 +155,11 @@ present. Date/time is UTC, declared: no timezone
 database, no local time.
 
 ```fish
-~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_time_probe_freebsd.cazz
-~/mio_linguaggio_cazzillo/bench/os-lib/os_time_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_time_probe_freebsd.cazz
+~/src/mio_linguaggio_cazzillo/bench/os-lib/os_time_probe_freebsd
 echo $status
-~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_exit_probe_freebsd.cazz
-~/mio_linguaggio_cazzillo/bench/os-lib/os_exit_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_exit_probe_freebsd.cazz
+~/src/mio_linguaggio_cazzillo/bench/os-lib/os_exit_probe_freebsd
 echo $status
 ```
 
@@ -180,8 +182,8 @@ present, including the new syscall6 word. IPv4
 dotted-quad only, no DNS: declared in lib/os.cazz.
 
 ```fish
-~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_socket_probe_freebsd.cazz
-~/mio_linguaggio_cazzillo/bench/os-lib/os_socket_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_socket_probe_freebsd.cazz
+~/src/mio_linguaggio_cazzillo/bench/os-lib/os_socket_probe_freebsd
 echo $status
 ```
 
