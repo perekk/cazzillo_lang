@@ -442,6 +442,15 @@ def KEY_Q 62 def KEY_STOP 63
 ; can be down at once (A/D held while SPACE fires)
 ; and each is asked on its own. No queue, no IRQ
 ; needed, the answer is this instant.
+; The KERNAL IRQ scans the keyboard 60x/s and
+; queues PETSCII in its buffer: a held key keeps
+; filling it, and the scan drives the same CIA
+; lines key-down? reads. A game scanning directly
+; can switch that IRQ off (CIA1 mask $DC0D) and
+; back on; jiffy clock and cursor blink stop
+; with it, declared. Direct scan unaffected.
+'keyboard-irq-off :[poke 0xdc0d 127 !< 'ack peek 0xdc0d]
+'keyboard-irq-on :[poke 0xdc0d 129 !<]
 'key-down? :['key Byte
   poke 0xdc00 kbd-pa-select at [key shr 3]
   'rows peek 0xdc01

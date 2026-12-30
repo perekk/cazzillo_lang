@@ -451,3 +451,47 @@ screenshot demo215_24x12.png both saucers
 whole. Returning to large saucers is now a
 visual choice, not a frame necessity; 18x10
 keeps ~2,770 margin. Demo zero peek/poke stays.
+
+## Elena: bullet trail + A/D cadence (2026-12-30)
+
+Perekk screenshot: many persistent yellow bullet
+dominoes; holding A/D slowed the saucers a
+little (before: stopped). Two root causes.
+
+Trail: the bullet was erased after the saucer
+update, so a bullet crossing a saucer
+destination rectangle was grabbed into the
+saved background and fossilised on restore
+after the saucer moved away. Fix: update-ship
+waits below the bullet row too and erases the
+bullet there, after a full frame shown, before
+any background grab (saucer or player).
+
+Cadence: the loop had no frame pacing. Still,
+one iteration was work-speed (~0.55 frame);
+A/D held, the player wait below row 48
+stretched the period, so saucers slowed even
+though work is 16,882 cycles. Beam windows of
+saucer and player in sequence do not fit one
+frame (probe A/D period 2.000 frames with the
+old order). Fix: every iteration starts at
+raster 90; player erase/grab there, saucer
+behind the beam, player stamp after, bullet
+last. probe_trail: period still 19,709 and
+A/D 19,706 cycles/iteration over 50, both
+1.003 PAL frames; oracle bad cells 0 after
+long crossing sequence and final restore.
+
+Keyboard IRQ hypothesis (Perekk): KERNAL IRQ
+scans keyboard and queues buffer; held key
+fills it (VICE -keybuf: buffer count 10) and
+drives the same CIA lines key-down? reads.
+New library words keyboard-irq-off/on (CIA1
+mask $DC0D, jiffy/cursor stop declared); demo
+switches it off, direct scan unaffected. IRQ
+cost itself is not the period doubling: probe
+period was 2 frames with no key held, from
+beam-window scheduling. Correlation for
+virtual sprites: their raster IRQ plus KERNAL
+keyboard IRQ share the line; keyboard-irq-off
+is the declared way to remove that jitter.

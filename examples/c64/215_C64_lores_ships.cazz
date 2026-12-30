@@ -37,13 +37,14 @@
 ; and flickered. Saucer and player updates use
 ; update-glyphs-smc (restore+grab+stamp in one
 ; call). The player redraws in the same iteration
-; as the saucer while A/D is held, behind the beam
-; below the player, so the saucers no longer pause
-; while the player moves: saucer plus player plus
-; keys and bullet measures 17,728 cycles of work,
-; under one PAL frame (19,656) with margin, so
-; the saucers keep their cadence while the
-; player moves (bench/lores-demo). Boom
+; behind the beam while A/D is held, and the
+; loop is paced one iteration per PAL frame
+; at raster 90, so the saucers keep the same
+; cadence whether the player moves or not:
+; saucer plus player plus keys and bullet
+; measures 16,882 cycles of work, under one
+; PAL frame (19,656) with margin
+; (bench/lores-demo). Boom
 ; update is bigger than the beam window and can tear briefly; the
 ; other saucer stays intact. Measured in
 ; bench/lores-demo.
@@ -133,6 +134,18 @@ include "lib/c64-lores-smc.cazz"
 ; quadrant row b: first text row is raster 51 PAL,
 ; a quadrant is 4 raster lines, +2 lines margin.
 'below :['b Byte [53 + b * 4] !<]
+; Erase the bullet before any background grab
+; (saucer or player): drawn across a saucer
+; destination it used to be grabbed into the
+; saved background and fossilised as a yellow
+; trail when that background was restored
+; after the saucer moved away. Called behind
+; the beam in update-ship, after the bullet
+; has been shown for a full frame.
+'erase-bullet :[
+  if bdrawn > 0 !< [
+    restore-domino bg-bullet
+    bdrawn: 0 !<]]
 ; One saucer, behind the beam: wait until the beam
 ; is below old and new position, then restore,
 ; grab and stamp in a row. Angle: ship 0 at ang,
@@ -144,21 +157,34 @@ include "lib/c64-lores-smc.cazz"
   either [st at id] = 0 !< [
     bot: [sy at id] + 10 !<
     if ny + 10 !< > bot [bot: ny + 10 !<]
+    if bdrawn > 0 !< and by + 2 !< > bot [bot: by + 2 !<]
     border GREEN wait-raster below bot
     border RED
+    erase-bullet
     place id a
     update-glyphs-smc bg spr [sx at id] [sy at id]] [
     border GREEN
     wait-raster below [ey at id] + 18 !<
     border RED
+    erase-bullet
     restore-ship bg grab-ship bg id
     draw-ship spr id advance-boom id
     if [st at id] = 0 !< [place id a]]
   if id = 1 !< [ang: [ang + 1 !<] band 63 !<]]
-'update-player :[
-  border GREEN wait-raster below 48 !<
-  border RED
-  update-glyphs-smc bg-p spr-p px 40 !<
+; Player update split around the saucer: erase
+; and grab at raster 90 (after the beam showed
+; the player, before any grab), stamp after
+; the saucer, before the beam reaches the
+; player rows next frame. One update-glyphs
+; call behind the beam stretched the A/D
+; period to two frames: the beam windows of
+; saucer and player do not fit one frame in
+; sequence, the work does.
+'player-erase :[
+  restore-cells-q-smc bg-p
+  grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<]
+'player-draw :[
+  stamp-glyphs-smc spr-p px 40 !<
   oldpx: px pdrawn: 1 !<]
 
 build-glyph-sprite4 spr-a shape-ship col-a 18 !< 10 !<
@@ -219,9 +245,26 @@ draw-ship spr-a 0 !< draw-ship spr-b 1 !<
 grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<
 stamp-glyphs-smc spr-p px 40 !< pdrawn: 1 !<
 screen-on
-wait-frame
+keyboard-irq-off
+; Frame pacing: one iteration per PAL frame,
+; always. The loop used to run at work speed
+; when A/D was up (one saucer update, about
+; 0.55 frame) and at one frame when A/D was
+; held (the player wait below row 48 stretched
+; the period), so the saucers visibly slowed
+; while the player moved even though the work
+; fits one frame. Now every iteration starts
+; at raster 90: logic, saucer behind the beam
+; (its wait also goes below the bullet's row,
+; so the bullet is erased there after a full
+; frame shown, before any background grab),
+; player split around the saucer, bullet drawn
+; before
+; the beam reaches its row. The saucer wait
+; absorbs the slack, so the period is one
+; frame whether the player moves or not.
 while true [
-  border RED
+  border GREEN wait-raster 90 !< border RED
   if shot > 0 !< [shot: shot - 1 !<
     if shot = 0 !< [sid-off 1 !<]]
   ; key-down? asks each key on its own, so A/D and
@@ -237,25 +280,12 @@ while true [
   if bullet = 0 !< and [key-down? KEY_SPACE] [
     bx: px + 8 !< by: 38 !< bullet: 1 !<
     sid-tone 1 9000 SID_PULSE shot: 2 !<]
-  ; One saucer every frame, alternating, and the
-  ; player too when it moved: both behind the beam.
+  if [px = oldpx] ! [player-erase]
   either turn = 0 !< [
     update-ship bg-a spr-a 0 !<] [
     update-ship bg-b spr-b 1 !<]
   turn: [turn + 1 !<] band 1 !<
-  if [px = oldpx] ! [update-player]
-  ; Erase the old bullet and draw the new one in
-  ; the same behind-the-beam section as the ships:
-  ; erasing at the loop top, right after the draw
-  ; and before any wait, took it off screen before
-  ; the beam ever reached its row. The bullet is a
-  ; vertical domino: stamp-domino saves the cell
-  ; or two it touches, straddle included, and
-  ; restore-domino puts them back exact, so no
-  ; quadrant stays behind as a trail.
-  if bdrawn > 0 !< [
-    restore-domino bg-bullet
-    bdrawn: 0 !<]
+  if [px = oldpx] ! [player-draw]
   if bullet > 0 !< [
     stamp-domino bg-bullet bx by YELLOW !<
     bdrawn: 1 !<]

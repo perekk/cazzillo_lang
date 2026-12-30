@@ -49,6 +49,7 @@ async function run(cmd: string[]): Promise<string> {
 for (const src of ["bench/lores-demo/probe_frame.cazz",
     "bench/lores-demo/probe_small.cazz",
     "bench/lores-demo/probe_ad.cazz",
+    "bench/lores-demo/probe_trail.cazz",
     "examples/c64/215_C64_lores_ships.cazz"]) {
   console.log((await run(["deno", "run", "--allow-all", "cazz.ts",
     "c64", "compile", src, "--allow-selfmod"]))
@@ -101,6 +102,10 @@ const frame = await runProbe("probe_frame", [
   "explosion ship update+keys+bullet",
   "one saucer odd restore/grab/stamp",
   "player restore/grab/stamp", "keys+bullet"]);
+const trail = await runProbe("probe_trail", [
+  "trail bad OLD order (x100)", "trail bad NEW order (x100)",
+  "period still 50 iter", "period A/D 50 iter",
+  "trail bad final (x100)"]);
 const QUAD = [32,126,124,226,123,97,255,236,108,127,225,251,98,252,254,160];
 const ad = await runProbe("probe_ad", [
   "A/D frame even-X saucer+player+keys+bullet",
