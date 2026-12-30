@@ -152,6 +152,90 @@ def LIGHT_GREY 15
   on
 ]
 
+; One text cell, whole: set-cell-mask writes the
+; quadrant mask (TL=1 TR=2 BL=4 BR=8, the plot bit
+; order, mask 0..15) and the colour of cell cx,cy,
+; replacing whatever glyph was there, right half
+; included: the bullet form, a solid left column
+; is mask 5. save-cell / restore-cell keep one
+; cell exact, screen code and colour, in a 4-byte
+; array the caller owns, so several saved cells
+; nest freely, one array each; a quadrant
+; rectangle spanning cells is grab-cells-q in
+; lib/c64-lores-glyph.cazz instead. Cell
+; coordinates are 0..39 by 0..24, unchecked, the
+; rawplot contract. The saved form is the cell
+; address and its two bytes, so restore does not
+; recompute the address from coordinates.
+
+
+'set-cell-mask :['cx Byte 'cy Byte 'mask Byte
+    'col Byte
+  'addr 1024 + [cy !n * 40] + cx !n
+  poke addr gfx-lores-quad at mask
+  poke addr + 54272 col]
+'save-cell :['arr array Byte 'cx Byte 'cy Byte
+  'addr 1024 + [cy !n * 40] + cx !n
+  'base arr !addr
+  poke base addr !< poke base + 1 [addr shr 8] !<
+  poke base + 2 peek addr
+  poke base + 3 peek addr + 54272]
+'restore-cell :['arr array Byte
+  'base arr !addr
+  'addr [peek base] !n + [[peek base + 1] !n shl 8]
+  poke addr peek base + 2
+  poke addr + 54272 peek base + 3]
+; Save and set in one word, one address computed:
+; the moving one-cell sprite, a bullet that leaves
+; the background exact behind it via restore-cell.
+'stamp-cell-mask :['arr array Byte 'cx Byte
+    'cy Byte 'mask Byte 'col Byte
+  'addr 1024 + [cy !n * 40] + cx !n
+  'base arr !addr
+  poke base addr !< poke base + 1 [addr shr 8] !<
+  poke base + 2 peek addr
+  poke base + 3 peek addr + 54272
+  poke addr gfx-lores-quad at mask
+  poke addr + 54272 col]
+
+; A vertical domino, 1x2 quadrants at x,y, solid
+; in one colour, background saved exact in an
+; 8-byte array and restored by restore-domino:
+; the bullet as a library word. Any parity: an
+; odd x fills the right half of its cell, an odd
+; y straddles two cells, both saved. The whole
+; touched cell is replaced, the other half is
+; occluded until restore, as with set-cell-mask.
+'stamp-domino :['arr array Byte 'x Byte 'y Byte
+    'col Byte
+  'addr 1024 + [[y shr 1] !n * 40] + [x shr 1] !n
+  'base arr !addr
+  poke base addr !< poke base + 1 [addr shr 8] !<
+  poke base + 2 peek addr
+  poke base + 3 peek addr + 54272
+  either [y band 1] = 0 [
+    poke base + 6 0 !<
+    'mask either [x band 1] = 0 [5 !<] [10 !<]
+    poke addr gfx-lores-quad at mask
+    poke addr + 54272 col] [
+    poke base + 6 1 !<
+    poke base + 4 peek addr + 40
+    poke base + 5 peek addr + 54312
+    'top either [x band 1] = 0 [4 !<] [8 !<]
+    poke addr gfx-lores-quad at top
+    poke addr + 54272 col
+    'bot either [x band 1] = 0 [1 !<] [2 !<]
+    poke addr + 40 gfx-lores-quad at bot
+    poke addr + 54312 col]]
+'restore-domino :['arr array Byte
+  'base arr !addr
+  'addr [peek base] !n + [[peek base + 1] !n shl 8]
+  poke addr peek base + 2
+  poke addr + 54272 peek base + 3
+  if [peek base + 6] > 0 !< [
+    poke addr + 40 peek base + 4
+    poke addr + 54312 peek base + 5]]
+
 ; Signed entry for the walks: clip, then Byte core.
 'gfx-lores-plot-sn :['x SNumber 'y SNumber
   if x >= 0 and x < 80 and y >= 0 and y < 50 [

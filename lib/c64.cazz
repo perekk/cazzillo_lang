@@ -349,6 +349,106 @@ def JOY_FIRE 16
 'joy-right? :['joy Byte [joy band JOY_RIGHT] > 0 !<]
 'joy-fire? :['joy Byte [joy band JOY_FIRE] > 0 !<]
 
+; Keyboard, direct CIA1 matrix scan. The matrix is
+; 8x8: write $DC00 with one bit low to select that
+; PA line, read $DC01, a low PB bit is a pressed
+; key on the crossing. A key code is PA*8+PB, the
+; same numbering the KERNAL leaves in location 197
+; (64 there means no key), so KEY_A is 10 both for
+; a 197 reading and for key-down? below. Matrix,
+; PA line by PA line, PB0 first:
+;  PA0 DELETE RETURN CRSR-RT F7 F1 F3 F5 CRSR-DN
+;  PA1 3 W A 4 Z S E LSHIFT
+;  PA2 5 R D 6 C F T X
+;  PA3 7 Y G 8 B H U V
+;  PA4 9 I J 0 M K O N
+;  PA5 + P L - . : @ ,
+;  PA6 pound * ; HOME RSHIFT = ^ /
+;  PA7 1 left-arrow CTRL 2 SPACE C= Q STOP
+; RESTORE is not in the matrix (it is the NMI).
+; The scan assumes the KERNAL CIA direction setup
+; ($DC00 outputs, $DC01 inputs) and every word
+; here restores $DC00 to $FF, no line selected,
+; before returning: the joystick ports share these
+; lines, so a port-1 stick reads as keys and a
+; port-2 stick can pull a PA line low, hardware
+; facts no scan can separate. The KERNAL IRQ scan
+; drives the same lines: if it lands between a
+; select and its read, that one answer can be
+; wrong for a frame, as with any direct scan;
+; three keys on a matrix rectangle can also ghost
+; a phantom fourth. Both declared, not hidden.
+def KEY_DELETE 0 def KEY_RETURN 1
+def KEY_CRSR_RIGHT 2 def KEY_F7 3
+def KEY_F1 4 def KEY_F3 5 def KEY_F5 6
+def KEY_CRSR_DOWN 7
+def KEY_3 8 def KEY_W 9 def KEY_A 10 def KEY_4 11
+def KEY_Z 12 def KEY_S 13 def KEY_E 14
+def KEY_LSHIFT 15
+def KEY_5 16 def KEY_R 17 def KEY_D 18 def KEY_6 19
+def KEY_C 20 def KEY_F 21 def KEY_T 22 def KEY_X 23
+def KEY_7 24 def KEY_Y 25 def KEY_G 26 def KEY_8 27
+def KEY_B 28 def KEY_H 29 def KEY_U 30 def KEY_V 31
+def KEY_9 32 def KEY_I 33 def KEY_J 34 def KEY_0 35
+def KEY_M 36 def KEY_K 37 def KEY_O 38 def KEY_N 39
+def KEY_PLUS 40 def KEY_P 41 def KEY_L 42
+def KEY_MINUS 43 def KEY_DOT 44 def KEY_COLON 45
+def KEY_AT 46 def KEY_COMMA 47
+def KEY_POUND 48 def KEY_STAR 49 def KEY_SEMICOLON 50
+def KEY_HOME 51 def KEY_RSHIFT 52 def KEY_EQUALS 53
+def KEY_UP_ARROW 54 def KEY_SLASH 55
+def KEY_1 56 def KEY_LEFT_ARROW 57 def KEY_CTRL 58
+def KEY_2 59 def KEY_SPACE 60 def KEY_COMMODORE 61
+def KEY_Q 62 def KEY_STOP 63
+'kbd-pa-select rom-array Byte
+  [254 253 251 247 239 223 191 127]
+'kbd-pb-bit rom-array Byte [1 2 4 8 16 32 64 128]
+; One key, right now: the game form, several keys
+; can be down at once (A/D held while SPACE fires)
+; and each is asked on its own. No queue, no IRQ
+; needed, the answer is this instant.
+'key-down? :['key Byte
+  poke 0xdc00 kbd-pa-select at [key shr 3]
+  'rows peek 0xdc01
+  poke 0xdc00 255 !<
+  [rows band [kbd-pb-bit at [key band 7]]] = 0]
+; Which key is down right now, as a matrix code
+; 0..63, or 64 when none is: the first pressed in
+; PA-then-PB scan order when several are down, so
+; it cannot report a chord, key-down? is for that.
+'which-key-code :[
+  'code 64 !< 'pa 0 !<
+  while pa < 8 !< and code = 64 !< [
+    poke 0xdc00 kbd-pa-select at pa
+    'rows peek 0xdc01
+    if rows < 255 !< [
+      'pb 0 !<
+      while pb < 8 !< and code = 64 !< [
+        if [rows band [kbd-pb-bit at pb]] = 0 !< [
+          code: [pa shl 3] bor pb]
+        inc pb]]
+    inc pa]
+  poke 0xdc00 255 !<
+  code]
+; The same key as PETSCII, unshifted: letters and
+; digits as themselves, SPACE 32, RETURN 13, the
+; cursor and function keys their PETSCII codes.
+; 0 when no key is down, and 0 for the keys with
+; no unshifted PETSCII (SHIFT, CTRL, C=): shifted
+; characters are not composed here, declared.
+'kbd-petscii rom-array Byte [
+  20 13 29 136 133 134 135 17
+  51 87 65 52 90 83 69 0
+  53 82 68 54 67 70 84 88
+  55 89 71 56 66 72 85 86
+  57 73 74 48 77 75 79 78
+  43 80 76 45 46 58 64 44
+  92 42 59 19 0 61 94 47
+  49 95 0 50 32 0 81 3]
+'which-key :[
+  'code which-key-code
+  either code = 64 !< [0 !<] [kbd-petscii at code]]
+
 ; SID minimum: volume, one gated tone/noise per
 ; voice 0..2, gate off. freq is the SID frequency
 ; register value (Hz * 16777216 / 985248 PAL).

@@ -34,12 +34,16 @@
 ; as when both were updated in one 1.64-frame step
 ; and flickered. Saucer and player updates use
 ; update-glyphs-smc (restore+grab+stamp in one
-; call). The player redraw still takes the frame
-; instead of a saucer while A/D is held: saucer
-; plus player moving measures 19,940 cycles,
-; over one PAL frame (bench/lores-demo). Boom
-; update is bigger
-; than the beam window and can tear briefly; the
+; call). The player redraws in the same iteration
+; as the saucer while A/D is held, behind the beam
+; below the player, so the saucers no longer pause
+; while the player moves: saucer plus player plus
+; keys and bullet measures 20,002 cycles of work,
+; just over one PAL frame (19,656), so that
+; iteration spans two frames when the saucer is
+; high and one when it is low enough for the beam
+; anchor to absorb it (bench/lores-demo). Boom
+; update is bigger than the beam window and can tear briefly; the
 ; other saucer stays intact. Measured in
 ; bench/lores-demo.
 ; Border meter: red while working, green while
@@ -86,15 +90,9 @@ include "lib/c64-lores-smc.cazz"
 'ang 0 !< 'px 32 !< 'oldpx 32 !< 'drawn 0 !< 'pdrawn 0 !<
  'turn 0 !< 'ny 0 !< 'bot 0 !<
 'bullet 0 !< 'bx 0 !< 'by 0 !< 'bdrawn 0 !<
-'baddr 0 'bcode 0 !< 'bcol 0 !< 'bcode2 0 !< 'bcol2 0 !<
- 'shot 0 !<
-
-'key-a :[poke 0xdc00 0xfd !<
-  [[peek 0xdc01] band 4] = 0]
-'key-d :[poke 0xdc00 0xfb !<
-  [[peek 0xdc01] band 4] = 0]
-'key-space :[poke 0xdc00 0x7f !<
-  [[peek 0xdc01] band 16] = 0]
+'shot 0 !<
+; The bullet's saved background (stamp-domino).
+'bg-bullet array 8 Byte
 'place :['id Byte 'a Byte
   change sx id orbit-x at a
   change sy id orbit-y at a]
@@ -145,20 +143,20 @@ include "lib/c64-lores-smc.cazz"
   either [st at id] = 0 !< [
     bot: [sy at id] + 12 !<
     if ny + 12 !< > bot [bot: ny + 12 !<]
-    poke 0xd020 5 !< wait-raster below bot
-    poke 0xd020 2 !<
+    border GREEN wait-raster below bot
+    border RED
     place id a
     update-glyphs-smc bg spr [sx at id] [sy at id]] [
-    poke 0xd020 5 !<
+    border GREEN
     wait-raster below [ey at id] + 18 !<
-    poke 0xd020 2 !<
+    border RED
     restore-ship bg grab-ship bg id
     draw-ship spr id advance-boom id
     if [st at id] = 0 !< [place id a]]
   if id = 1 !< [ang: [ang + 1 !<] band 63 !<]]
 'update-player :[
-  poke 0xd020 5 !< wait-raster below 48 !<
-  poke 0xd020 2 !<
+  border GREEN wait-raster below 48 !<
+  border RED
   update-glyphs-smc bg-p spr-p px 40 !<
   oldpx: px pdrawn: 1 !<]
 
@@ -217,60 +215,43 @@ grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<
 stamp-glyphs-smc spr-p px 40 !< pdrawn: 1 !<
 wait-frame
 while true [
-  poke 0xd020 2 !<
+  border RED
   if shot > 0 !< [shot: shot - 1 !<
     if shot = 0 !< [sid-off 1 !<]]
-  ; Erase the bullet before it moves: by is still
-  ; the drawn value, and an odd by means the two
-  ; quadrants straddle two cells, both saved.
-  if bdrawn > 0 !< [
-    poke baddr bcode poke baddr + 54272 bcol
-    if [by band 1 !<] = 1 !< [
-      poke baddr + 40 bcode2
-      poke baddr + 54312 bcol2]
-    bdrawn: 0 !<]
-  if key-a and px >= 2 !< [px: px - 2 !<]
-  if key-d and px <= 62 !< [px: px + 2 !<]
+  ; key-down? asks each key on its own, so A/D and
+  ; SPACE can be down together; it restores the
+  ; CIA column select itself, nothing to clean up.
+  if [key-down? KEY_A] and px >= 2 !< [px: px - 2 !<]
+  if [key-down? KEY_D] and px <= 62 !< [px: px + 2 !<]
   if bullet > 0 !< [
     by: by - 1 !<
     if by < 2 !< [bullet: 0 !<]
     if bullet > 0 !< and hit? 0 !< [explode 0 !<]
     if bullet > 0 !< and hit? 1 !< [explode 1 !<]]
-  if bullet = 0 !< and key-space [
+  if bullet = 0 !< and [key-down? KEY_SPACE] [
     bx: px + 8 !< by: 38 !< bullet: 1 !<
-    baddr: 1784 + [bx shr 1] !n
     sid-tone 1 9000 SID_PULSE shot: 2 !<]
-  poke 0xdc00 255 !<
-  either px = oldpx [
-    either turn = 0 !< [
-      update-ship bg-a spr-a 0 !<] [
-      update-ship bg-b spr-b 1 !<]
-    turn: [turn + 1 !<] band 1 !<] [
-    update-player]
-  ; Draw the bullet: bx is even, so it is the left
-  ; half of its cell, poked as a solid quadrant
-  ; glyph (97 = top+bottom left, 123 = bottom
-  ; left, 126 = top left): the right half of the
-  ; cell is occluded for the frame and restored
-  ; exact with the rest. baddr is the top cell,
-  ; set at spawn (row 19) and stepped up one cell
-  ; exactly when by turns odd, the step that
-  ; crosses into the cell above. An odd by
-  ; straddles two cells: save and colour both, or
-  ; the lower quadrant stays behind as a trail.
+  ; One saucer every frame, alternating, and the
+  ; player too when it moved: both behind the beam.
+  either turn = 0 !< [
+    update-ship bg-a spr-a 0 !<] [
+    update-ship bg-b spr-b 1 !<]
+  turn: [turn + 1 !<] band 1 !<
+  if [px = oldpx] ! [update-player]
+  ; Erase the old bullet and draw the new one in
+  ; the same behind-the-beam section as the ships:
+  ; erasing at the loop top, right after the draw
+  ; and before any wait, took it off screen before
+  ; the beam ever reached its row. The bullet is a
+  ; vertical domino: stamp-domino saves the cell
+  ; or two it touches, straddle included, and
+  ; restore-domino puts them back exact, so no
+  ; quadrant stays behind as a trail.
+  if bdrawn > 0 !< [
+    restore-domino bg-bullet
+    bdrawn: 0 !<]
   if bullet > 0 !< [
-    either [by band 1 !<] = 1 !< [
-      baddr: baddr - 40
-      bcode2: peek baddr + 40
-      bcol2: peek baddr + 54312
-      poke baddr + 54312 YELLOW !<
-      poke baddr + 40 126 !<
-      bcode: peek baddr bcol: peek baddr + 54272
-      poke baddr + 54272 YELLOW !<
-      poke baddr 123 !<] [
-      bcode: peek baddr bcol: peek baddr + 54272
-      poke baddr + 54272 YELLOW !<
-      poke baddr 97 !<]
+    stamp-domino bg-bullet bx by YELLOW !<
     bdrawn: 1 !<]
-  poke 0xd020 5 !<
+  border GREEN
 ]

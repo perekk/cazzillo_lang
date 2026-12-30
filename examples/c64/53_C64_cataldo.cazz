@@ -7,12 +7,9 @@ include "lib/c64.cazz"
 def SPACE_CHAR [32 !<]
 def HEAD_CHAR [81 !<]
 
-def KEY_W 9
-def KEY_A 10
-def KEY_S 13
-def KEY_D 18
-def KEY_ESC 63
-def KEY_SPACE 60
+; KEY_W/KEY_A/KEY_S/KEY_D/KEY_STOP/KEY_SPACE are
+; the matrix codes from lib/c64.cazz, the numbering
+; location 197 uses.
 
 cls
 'head 1024 + 12 * 40 + 20

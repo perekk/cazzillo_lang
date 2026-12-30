@@ -363,3 +363,34 @@ now measures under one PAL frame (19,084 <
 19,656): the saucer pause while A/D is held could
 be revisited, but the beam window, not just the
 cycle count, decides that; not changed here.
+
+Didactic refactor (Rosa): demo 215 has no peek/poke
+left. Keyboard is library words in lib/c64.cazz:
+key-down? KEY_A/KEY_D/KEY_SPACE (KEY_* are the
+matrix codes, PA*8+PB, the location-197 numbering;
+each scan restores $DC00 to $FF), which-key-code
+(first pressed, 64 = none) and which-key (its
+unshifted PETSCII, 0 = none/no PETSCII). Border
+meter is border GREEN/RED. The bullet is
+stamp-domino/restore-domino in lib/c64-lores.cazz
+(set-cell-mask/save-cell/restore-cell/
+stamp-cell-mask beside them), and its erase moved
+into the behind-the-beam section: erasing at the
+loop top, right after the draw and before any
+wait, took it off screen before the beam reached
+its row, so the bullet was effectively invisible.
+The A/D pause is removed: saucer and player update
+in the same iteration. Measured check_demo.ts
+before (5883c6d) -> after: keys+bullet 686 ->
+1,707 cycles (library words cost more than the
+inline pokes, declared), A/D saucer+player+keys+
+bullet 19,082 -> 20,002, just over one PAL frame
+(19,656): while A/D is held that iteration spans
+two frames when the saucer is high and one when
+the beam anchor absorbs it, saucers keep moving,
+player steps at half rate in the two-frame case.
+Oracle screen+colour 1000/1000 in probe_frame,
+probe_ad and probe_small, builds constant 15/15/9.
+Demo prg 26,054 -> 26,432 B. DCE: example 213
+(lores, no new words) 5,430 B and 53 (KEY_* from
+the library now) 566 B, both unchanged.

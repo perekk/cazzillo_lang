@@ -794,7 +794,7 @@
       "diagnostics": [
         {
           "filename": "/main.cazz",
-          "row": 48,
+          "row": 52,
           "col": 1,
           "message": "lib/c64-lores-smc.cazz requires self-modifying code (generated loops in an executable RAM buffer), which is off by default so programs stay ROM-safe; compile with --allow-selfmod to allow it",
           "warning": false
@@ -927,7 +927,7 @@
       "mode": "c64-zp",
       "status": "ok",
       "asmLength": 11315,
-      "asmSha256": "e630fd9b01e3c2f990afe880a73229f2a07cfb8ef93fe1128c36d4db344b8c02"
+      "asmSha256": "62e0715b165c8fd0c62c7262cd8bc993b9e775db57c3973c466676cf731f8f81"
     },
     {
       "id": "example:c64/55_C64_dec_as_macro.cazz:c64-zp",
