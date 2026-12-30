@@ -131,9 +131,28 @@ check("flicker frame A shows 8", pop(ma) === 8, `mask=${ma.toString(16)}`);
 check("flicker frame B shows 8", pop(mb) === 8, `mask=${mb.toString(16)}`);
 check("flicker rotation covers all 12", (ma | mb) === 0xfff,
   `A=${ma.toString(16)} B=${mb.toString(16)}`);
-check("flicker A is virtual 0..7", ma === 0xff, `mask=${ma.toString(16)}`);
-check("flicker B rotates starved 8..11 in", mb === 0xf0f,
+check("flicker A rotates starved 8..11 in", ma === 0xf0f,
+  `mask=${ma.toString(16)}`);
+check("flicker B returns to virtual 0..7", mb === 0xff,
   `mask=${mb.toString(16)}`);
+
+// Expand-y occupancy: row at y=40 is inside the
+// 42-line span of the expanded row at y=0, so no
+// reuse; at y=44 every channel is reused.
+const ea = mem[0xc490] | (mem[0xc491] << 8);
+const eb = mem[0xc492] | (mem[0xc493] << 8);
+check("expand-y blocks reuse at y+40", ea === 0xff,
+  `mask=${ea.toString(16)}`);
+check("expand-y reuse allowed at y+44", eb === 0xffff,
+  `mask=${eb.toString(16)}`);
+const eAssigned = [...mem.slice(0xc494, 0xc494 + 16)];
+check("expand-y row 2 reuses row 1 channels",
+  eAssigned.every((c) => c < 8) &&
+    [...Array(8).keys()].every(
+      (ch) => eAssigned.filter((c) => c === ch).length === 2),
+  `got ${eAssigned}`);
+check("expand-y reaches $D017", mem[0xc4a4] === 0xff,
+  `$D017=${mem[0xc4a4].toString(16)}`);
 
 check("virtual-off returns low level", mem[0xc444] === 0b1000,
   `$D015=${mem[0xc444].toString(16)}`);

@@ -6,6 +6,11 @@
 ; excludes the raster handler itself, whose cost
 ; is counted separately in RESULTS.md. Result:
 ; total cycles for 200 commits, Long at $C800.
+; Those are warm commits: the scene never
+; changes, so the cached plan is reused. A
+; second timed loop at $C804 sets the plan
+; dirty bit directly each time, forcing the
+; full sort/assign cold commit.
 include "lib/c64-graphics.cazz"
 spr ball [
   "....######...."
@@ -54,3 +59,18 @@ poke 0xc800 elapsed !<
 poke 0xc801 [elapsed shr 8] !<
 poke 0xc802 [elapsed shr 16] !<
 poke 0xc803 [elapsed shr 24] !<
+'state [gfx-vs !addr] + GFX_VS_STATE
+sei
+cia-start
+loop r 200 [
+  poke state [[peek state] bor 16] !<
+  spr-commit
+]
+'cold cia-elapsed
+poke 0xd01a 0 !<
+poke 0xd019 1 !<
+cli
+poke 0xc804 cold !<
+poke 0xc805 [cold shr 8] !<
+poke 0xc806 [cold shr 16] !<
+poke 0xc807 [cold shr 24] !<

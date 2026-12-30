@@ -63,13 +63,17 @@ for (const n of [8, 9, 16, 32]) {
     `${tmp}/commit_bench_${n}.prg`, `${tmp}/commit_bench_${n}.sym`);
   const total = (mem[0xc800] | (mem[0xc801] << 8) |
     (mem[0xc802] << 16) | (mem[0xc803] << 24)) >>> 0;
-  console.log(`n=${n}: commit ${(total / 200).toFixed(1)} cycles ` +
-    `(200 commits, ${total} total), prg ${size} bytes`);
+  const cold = (mem[0xc804] | (mem[0xc805] << 8) |
+    (mem[0xc806] << 16) | (mem[0xc807] << 24)) >>> 0;
+  console.log(`n=${n}: warm commit ${(total / 200).toFixed(1)} cycles, ` +
+    `cold commit ${(cold / 200).toFixed(1)} cycles ` +
+    `(200 commits each), prg ${size} bytes`);
 }
 
 for (const [label, path] of [
   ["210 low-level sprites only", "examples/c64/210_C64_sprites.cazz"],
   ["216 virtual demo n=16", "examples/c64/216_C64_virtual_sprites.cazz"],
+  ["217 virtual demo n=32 grid", "examples/c64/217_C64_virtual_sprites_32.cazz"],
   ["graphics, no sprites", "bench/virtual-sprites/nospr.cazz"],
 ] as const) {
   console.log(`${label}: prg ${await compile(path)} bytes`);

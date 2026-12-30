@@ -2216,7 +2216,22 @@ def map-ram [poke 1 0x30 !<]
 ; commit state: bit0 collision snapshot may be
 ; nonzero, bit1 age update is a no-op, bit2 ages
 ; are all zero; it lets a quiet frame skip the
-; snapshot and age loops entirely.
+; snapshot and age loops entirely. Bit3: the
+; cached plan (order, assignment, events, first
+; occupants at events+48..55, their count at
+; events+56) shows every instance; bit4: a
+; plan-affecting setter (Y, on/off, expand-y,
+; count, adoption) ran since. A commit with bit3
+; set and bit4 clear reuses the plan and only
+; reprograms the first occupants: the full
+; sort/assign at 32 instances measured 16,712
+; cycles, which from wait-blank (raster 251)
+; ends near raster 204 with the interrupt off,
+; so most bands never displayed (demo 217
+; showed one row of 32). X, colour, frame,
+; expand-x and priority do not dirty the plan:
+; the interrupt reads them from the record, and
+; first occupants are reprogrammed every commit.
 ; Table layout: 32 records of 8 bytes (field
 ; offsets below, index = instance*8 + field),
 ; then channel map, free times, order, assigned,
@@ -2273,13 +2288,22 @@ def GFX_VS_XMSB 16
     ; force an age update for the new instance.
     poke 98 gfx-vs-count
     change gfx-vs GFX_VS_STATE
-      [[gfx-vs at GFX_VS_STATE] band 253] !<
+      [[[gfx-vs at GFX_VS_STATE] band 253] bor 16] !<
   ]
 ]
 'gfx-vs-flag :['idx Number 'bit Number 'on Bool
   'v [gfx-vs at [idx * 8 + GFX_VS_FLAGS]] !n
+  'old v
   either on [v: v bor bit] [v: v band [bit bxor 255]]
   change gfx-vs [idx * 8 + GFX_VS_FLAGS] v !<
+  ; On/off and expand-y change the plan; the
+  ; other flags are read live from the record.
+  if [bit = 1 or bit = 4] [
+    either [v = old] [] [
+      change gfx-vs GFX_VS_STATE
+        [[gfx-vs at GFX_VS_STATE] bor 16] !<
+    ]
+  ]
 ]
 'gfx-spr-bit :['hw Number 1 shl [hw band 7]]
 'gfx-spr-reg-bit :['reg Number 'hw Number 'on Bool
@@ -2306,6 +2330,10 @@ def GFX_VS_XMSB 16
   ] [
     gfx-vs-touch hw
     change gfx-vs [hw * 8 + GFX_VS_XLO] vx !<
+    either [[gfx-vs at [hw * 8 + GFX_VS_Y]] = [y + 50] !<] [] [
+      change gfx-vs GFX_VS_STATE
+        [[gfx-vs at GFX_VS_STATE] bor 16] !<
+    ]
     change gfx-vs [hw * 8 + GFX_VS_Y] [y + 50] !<
     gfx-vs-flag hw GFX_VS_XMSB vx >= 256
   ]
@@ -2927,6 +2955,13 @@ def GFX_VS_XMSB 16
     "ORA $63"
     "STA ($54),Y"
     "gfx_vc_sort_check:"
+    "LDY #$3F"
+    "LDA ($54),Y"
+    "AND #$18"
+    "CMP #$08"
+    "BNE gfx_vc_slow"
+    "JMP gfx_vc_fast"
+    "gfx_vc_slow:"
     "LDA $62"
     "CMP #$02"
     "BCS gfx_vc_check_body"
@@ -3208,6 +3243,12 @@ def GFX_VS_XMSB 16
     "LDA $5D"
     "STA ($6C),Y"
     "LDA $61"
+    "CLC"
+    "ADC #$30"
+    "TAY"
+    "LDA $5D"
+    "STA ($54),Y"
+    "LDA $61"
     "ASL"
     "TAX"
     "LDA $5D"
@@ -3284,6 +3325,9 @@ def GFX_VS_XMSB 16
     "INX"
     "JMP gfx_vc_assign_loop"
     "gfx_vc_events_sort:"
+    "LDA $5B"
+    "LDY #$38"
+    "STA ($54),Y"
     "LDA $5C"
     "LSR"
     "CLC"
@@ -3358,13 +3402,16 @@ def GFX_VS_XMSB 16
     "STA $53"
     "LDY #$3F"
     "LDA ($54),Y"
-    "AND #$FD"
+    "AND #$E5"
     "STA $5B"
-    "AND #$04"
-    "BEQ gfx_vc_state_store"
     "LDA $63"
     "CMP $62"
     "BNE gfx_vc_state_store"
+    "LDA $5B"
+    "ORA #$08"
+    "STA $5B"
+    "AND #$04"
+    "BEQ gfx_vc_state_store"
     "LDA $5B"
     "ORA #$02"
     "STA $5B"
@@ -3384,6 +3431,108 @@ def GFX_VS_XMSB 16
     "STA $D01A"
     "gfx_vc_done:"
     "RTS"
+    "gfx_vc_fast:"
+    "LDA #$00"
+    "STA $56"
+    "STA $57"
+    "STA $58"
+    "STA $59"
+    "STA $5A"
+    "LDY #$38"
+    "LDA ($54),Y"
+    "STA $5B"
+    "LDX #$00"
+    "gfx_vc_fast_loop:"
+    "CPX $5B"
+    "BCC gfx_vc_fast_body"
+    "JMP gfx_vc_fast_done"
+    "gfx_vc_fast_body:"
+    "STX $61"
+    "TXA"
+    "CLC"
+    "ADC #$30"
+    "TAY"
+    "LDA ($54),Y"
+    "STA $5D"
+    "LDY $61"
+    "STA ($6C),Y"
+    "LDA $5D"
+    "ASL"
+    "ASL"
+    "ASL"
+    "CLC"
+    "ADC #$04"
+    "TAY"
+    "LDA ($50),Y"
+    "STA $5E"
+    "LDA $61"
+    "ASL"
+    "TAX"
+    "LDA $5D"
+    "ASL"
+    "ASL"
+    "ASL"
+    "TAY"
+    "LDA ($50),Y"
+    "STA $D000,X"
+    "INY"
+    "LDA ($50),Y"
+    "STA $D001,X"
+    "INY"
+    "LDA ($50),Y"
+    "LDX $61"
+    "STA $C7F8,X"
+    "INY"
+    "LDA ($50),Y"
+    "STA $D027,X"
+    "LDX $61"
+    "LDA gfx_vs_bits,X"
+    "ORA $56"
+    "STA $56"
+    "LDA $5E"
+    "AND #$1E"
+    "BEQ gfx_vc_fast_next"
+    "LDA $5E"
+    "AND #$10"
+    "BEQ gfx_vc_fsh_expy"
+    "LDX $61"
+    "LDA gfx_vs_bits,X"
+    "ORA $57"
+    "STA $57"
+    "gfx_vc_fsh_expy:"
+    "LDA $5E"
+    "AND #$04"
+    "BEQ gfx_vc_fsh_prio"
+    "LDX $61"
+    "LDA gfx_vs_bits,X"
+    "ORA $58"
+    "STA $58"
+    "gfx_vc_fsh_prio:"
+    "LDA $5E"
+    "AND #$08"
+    "BEQ gfx_vc_fsh_expx"
+    "LDX $61"
+    "LDA gfx_vs_bits,X"
+    "ORA $59"
+    "STA $59"
+    "gfx_vc_fsh_expx:"
+    "LDA $5E"
+    "AND #$02"
+    "BEQ gfx_vc_fast_next"
+    "LDX $61"
+    "LDA gfx_vs_bits,X"
+    "ORA $5A"
+    "STA $5A"
+    "gfx_vc_fast_next:"
+    "LDX $61"
+    "INX"
+    "JMP gfx_vc_fast_loop"
+    "gfx_vc_fast_done:"
+    "LDA $53"
+    "STA $5C"
+    "LDA $62"
+    "STA $63"
+    "JMP gfx_vc_finish"
 ]]
 'spr-commit :[
   if gfx-vs-init = 0 !< [gfx-vs-init-table]
@@ -3393,6 +3542,10 @@ def GFX_VS_XMSB 16
     ; let the core stop and re-arm it.
     poke 0xd01a 0 !<
     poke 0xd019 1 !<
+    ; Adoption may rewrite records 0..7: no
+    ; cached plan survives re-entry.
+    change gfx-vs GFX_VS_STATE
+      [[[gfx-vs at GFX_VS_STATE] band 247] bor 16] !<
     ; First commit (or after virtual-off/text):
     ; adopt the low-level register state, install
     ; table pointers and the IRQ vector. While

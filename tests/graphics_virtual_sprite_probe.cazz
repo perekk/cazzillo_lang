@@ -10,6 +10,9 @@
 ;   $C445 raster-line after wait-blank (lo/hi)
 ;   $C450 collision? 0..11, $C460 bg-collision?
 ;   $C470 assigned channel 0..11, $C480 order
+;   $C490 expand-y assigned masks, frame A/B
+;   $C494 assigned channel 0..15, expand frame B
+;   $C4a4 $D017 in expand frame A
 include "lib/c64-graphics.cazz"
 spr ball [
   "....######...."
@@ -48,9 +51,54 @@ loop i 12 [
   poke 0xc470 + i [gfx-vs at [GFX_VS_ASSIGNED + i]]
   poke 0xc480 + i [gfx-vs at [GFX_VS_ORDER + i]]
 ]
-; Flicker: 12 instances, one band. Frame A shows
-; 0..7, frame B rotates the starved 8..11 in.
-loop i 12 [spr-move i 8 + i * 25 60]
+; Expand-y occupancy: 0..7 expanded at y=0
+; hold their channels for 42 raster lines
+; (VIC Y 50, free at 92, reuse from 94). Row
+; 8..15 at y=44 (VIC 94) reuses every channel:
+; all 16 assigned, row 2 on row 1 channels.
+; Two commits: new instances age once from
+; their initial unassigned state and sort
+; starved-first, so the first commit may not
+; show everyone; the second, ages settled,
+; must. Then the same row at y=40 (VIC 90) is
+; inside the 42-line span: no channel may be
+; reused, mask 0..7 only.
+loop i 16 [
+  spr-use i ball
+  spr-color i 1 + i - i / 15 * 15
+  spr-on i
+  spr-expand-y i [i < 8]
+  spr-move i 6 + [i band 7] * 38 [either [i < 8] [0] [44]]
+]
+wait-blank
+spr-commit
+wait-blank
+spr-commit
+'eb 0
+loop i 16 [
+  if [gfx-vs at [GFX_VS_ASSIGNED + i]] < 8 !< [
+    eb: eb bor [1 shl i]]
+  poke 0xc494 + i [gfx-vs at [GFX_VS_ASSIGNED + i]]
+]
+poke 0xc492 eb !<
+poke 0xc493 [eb shr 8] !<
+loop i 8 [spr-move i + 8 6 + i * 38 40]
+wait-blank
+spr-commit
+'ea 0
+loop i 16 [
+  if [gfx-vs at [GFX_VS_ASSIGNED + i]] < 8 !< [
+    ea: ea bor [1 shl i]]]
+poke 0xc490 ea !<
+poke 0xc491 [ea shr 8] !<
+wait-raster 240 !<
+poke 0xc4a4 peek 0xd017
+loop i 4 [spr-off i + 12]
+; Flicker: 12 instances, one band. Instances
+; 8..11 starved in the expand-y frame above, so
+; frame A rotates them in first (mask f0f) and
+; frame B returns to 0..7 (mask ff).
+loop i 12 [spr-expand-y i false spr-move i 8 + i * 25 60]
 wait-blank
 spr-commit
 'ma 0

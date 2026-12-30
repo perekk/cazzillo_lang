@@ -156,3 +156,105 @@ Full gate not run: targeted verification only, declared.
 5. Type-error diagnostics on the large graphics library can take
    minutes; iterating on an extracted standalone section turns
    them into seconds.
+
+## 32 on screen at once (Katia follow-up)
+
+Demo 217: 8 x 4 grid, exactly 8 per raster band,
+rows 59 lines apart (x = 6 + col*38, y = row*59),
+eight full-height 24x21 shapes cycling over the
+32 instances (shared frame slots), colours 1..15.
+First screenshot showed only 8 sprites, one row.
+Root cause: the n=32 commit measured 16,712
+cycles; started at wait-blank (raster 251) it ends
+near raster 204 with the raster interrupt disabled
+for its whole duration, so most reuse bands never
+fire and the first occupants are programmed after
+their lines have passed. No grid arrangement fixes
+that: the commit itself is the bottleneck.
+
+Fix, in the library: a cached plan. When a commit
+shows every instance, its order/assignment/events/
+first occupants are kept (state bit3); setters that
+can change the plan — spr-move with a new Y,
+spr-on/spr-off, spr-expand-y, a new instance,
+adoption after virtual-off/text — set a dirty bit
+(bit4). A clean commit reuses the plan and only
+reprograms the first occupants; X, colour, frame,
+expand-x and priority stay live because the
+interrupt reads them from the record and first
+occupants are reprogrammed every commit. Collision
+harvest/snapshot still run before the fast path.
+Flicker scenes never cache (not everyone shown),
+so rotation is unchanged.
+
+`run_bench.ts` now measures both: warm (scene
+unchanged, cached plan) and cold (dirty bit set
+directly each commit, full sort/assign):
+
+| n  | warm cycles | cold cycles | prg bytes |
+|----|-------------|-------------|-----------|
+| 8  | 1788        | 3899        | 9445      |
+| 9  | 1822        | 4307        | 9445      |
+| 16 | 1824        | 8101        | 9445      |
+| 32 | 1829        | 16780       | 9517      |
+
+Warm commit is flat in n (8 first occupants) and
+fits the ~7000-cycle blank with room for logic.
+Sizes: no-sprite graphics still 3621 bytes (zero
+DCE cost); example 210 grew 6742 -> 6941 and demo
+216 9540 -> 9999 (dirty checks in the setters,
+reachable with a variable index); demo 217 is
+25,500 bytes, mostly the eight ASCII shape
+definitions. Raster handler unchanged, 373 bytes.
+
+Screenshots `demo217_static32.png` and
+`demo217_moving32.png`, reproduced by
+`shoot32.py` (VICE GUI under Xvfb, ffmpeg x11grab,
+60 frames each, connected-component count): both
+kept frames count **32 components, 8 per row**.
+The moving variant drifts +-4 px sideways, one
+step every 16 frames, updating one row per frame
+in rotation. That staggering is forced by a second
+measured limit: `spr-move` costs about 1113 cycles
+(CIA-timed, 50 x 32 moves), so moving all 32 every
+frame is about 35,600 cycles against a 19,656-cycle
+PAL frame; commits slip to alternate frames and
+bands are lost (16 of 32 in the best captured
+frame). Eight moves per frame (~8900 cycles) fit.
+Setter cost is the next lever if full 32-sprite
+motion every frame is wanted.
+
+Declared limit that remains: a scene whose Y (or
+on/off, expand-y) changes every frame at n=32 pays
+the cold commit, 16,780 cycles, which does not fit
+the blank — demo 216's orbit at n=32 still cannot
+show all 32. The cache covers static scenes and
+X-only motion; Y motion at 32 needs a cheaper cold
+commit (incremental assignment, or building the
+plan during the frame and swapping it in the
+blank), a separate step.
+
+Expand-y occupancy was already in the scheduler:
+height 42 ($2A) instead of 21 when the flag is set,
+channel free at Y+42, reuse only from Y+44. Cost
+from the asm: about 11-13 cycles per instance in
+the cold commit only, 11 bytes; warm commits are
+unaffected (expand-y changes dirty the plan, the
+flag itself is read live). Kept, with a dedicated
+oracle section: an expanded row at y=0 blocks
+reuse by a row at y=40 (mask 0..7 only, $D017=ff)
+and allows it at y=44 (all 16 assigned, every
+channel used exactly twice). One behaviour the
+probe exposed: newly touched instances age once
+from their initial unassigned state and sort
+starved-first on their first commit, which can
+displace shown sprites for a frame or two before
+ages settle; declared, not changed here.
+
+Verification: `check_virtual_sprites.ts` green
+including the expand-y section and flicker
+rotation (phases swapped by the expand-y ages:
+frame A f0f, frame B ff, union all 12);
+`check_graphics.ts` and `check_machine.ts` green.
+Full gate not run: targeted verification only,
+declared.
