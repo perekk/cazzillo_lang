@@ -422,3 +422,99 @@ Sequences: `demo216_sequence.png`,
 green; `check_graphics` timed out at 110 s
 after the slot checks on this host, declared.
 Full gate not run.
+
+## Cold commit and demo 216 at 50 Hz (Mario, base e288c7f)
+
+Profile first, CIA timer, demo 216 orbit loop,
+200 steps, n=16: period 39,380 cycles/step
+(2 PAL frames), logic+move 19,419 (logic alone
+5,717, spr-move about 856-1,029 cycles/call
+depending on Y change), cold commit in orbit
+about 9,200 (orbit+commit minus logic+move),
+warm commit 1,897, reuse handler about 2,220
+per step (logic+move with interrupts on minus
+off). All 16 instances assigned every frame,
+8 reuse events. n=8/9 already stepped at one
+frame; n=32 period averaged about 5.3 frames
+with logic+move 36,880 and orbit commit about
+25,249, so no single lever reaches 50 Hz there.
+
+Levers, each measured and committed separately:
+
+- spr-move virtual body split out of the either
+  else branch (the condition fell to the classic
+  stack path with the body inline), Byte
+  parameters, record-address peek/poke:
+  logic+move 19,419 -> 15,196, demo 216 prg
+  10,554 -> 10,088 bytes.
+- Plan validation on Y change: state bit4 is
+  structural dirty (on/off, expand-y, count,
+  adoption), bit5 is Y dirty. A complete cached
+  plan with only Y changes is validated against
+  the new Y values (per-channel predecessor end
+  lines in the free-time area, triggers moved,
+  out-of-order triggers re-sorted); a separation
+  failure tries exchanging the remaining event
+  suffixes of two channels, valid when both
+  junctions fit; no swap fits, the full cold
+  sort/assign runs. Simulation of the orbit:
+  validation with repair falls back to cold on
+  about 3% of steps at n=16. Orbit commit
+  about 9,181 -> 5,049 cycles/step average.
+- Naked spr-move core (declared, like the
+  commit core and handler): the split Cazzillo
+  body still measured about 600 cycles/call.
+  Parameters staged in zp $63-$66, order and
+  assigned pointers restored by the core, state
+  dirty bits set under SEI with the interrupt
+  flag restored. Logic+move 15,194 -> 11,782.
+- Cheaper handler, harvest and snapshot:
+  channel map stores record offsets, harvest
+  skips channels with no collision bit, the
+  handler skips shadow updates when the
+  instance has no xmsb/expand/priority and the
+  channel shadow bits are clear, and skips the
+  enable write when already enabled; snapshot
+  fast loop when the age update is a no-op.
+- Record offsets in validation and warm apply,
+  first occupants stored as record offsets,
+  spr-move wrapper inline.
+
+After, same CIA probes, 200 steps, period
+distribution from raw timer timestamps:
+
+| n  | avg cycles/step | median | 1-frame steps |
+|----|-----------------|--------|---------------|
+| 8  | 19,643          | 19,658 | 199/199       |
+| 9  | 19,614          | 19,665 | 197/199       |
+| 16 | 26,672          | 20,272 | 132/199       |
+| 32 | 66,110          | 62,628 | 0/199         |
+
+Demo 216 at its shipped n=16 steps at a median
+of one PAL frame (50 Hz), with about a third of
+steps still taking two frames when the moves
+finish after raster 251: busy total is under
+one frame (logic+move 11,654, validated commit
+about 4,850, handler about 2,220), so the
+residual is phase headroom, not total work.
+The demo logic itself (angle multiply plus two
+Number table reads, about 5,705 cycles/step)
+is now the largest single block; an incremental
+angle measured 2,244 cycles/step cheaper in a
+probe and was not taken, as a demo-side change
+rather than a library lever. At n=32 the median
+step is about 3.2 frames: logic+move 22,731,
+orbit commit about 17,076, handler 24 events;
+50 Hz at n=32 needs cheaper logic and handler
+invocations, not only a cheaper commit.
+
+Sizes: demo 216 prg 11,648 bytes (10,554
+before, +1,094 for validation, naked setter
+and inline wrapper); graphics with no sprites
+unchanged at 3,621 bytes (DCE zero).
+check_virtual_sprites, check_machine and
+check_graphics green; demos 215 (with
+--allow-selfmod), 216, 217 and 218 compile;
+screenshot demo216_mario.png counts 16
+components. Full gate and golden refresh not
+run: targeted verification only, declared.
