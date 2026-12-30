@@ -364,3 +364,61 @@ dominates and occasionally pushes the step to
 cheaper cold commit / incremental plan, not
 demo arithmetic. `check_virtual_sprites`
 green. Full gate not run.
+
+## Pause investigation (Ilaria, base e3ee7b5)
+
+Perekk still saw seconds-long pauses on the PAL
+x64sc route in both 216 and 217: frozen screen,
+8 sprites lit at random (216), one row lit
+(217). Reproduced with a CIA2 chained-timer
+probe (24-bit, no monitor breakpoints, which
+distort raster timing): before the fix the
+iteration period was median 60,632 cycles
+(216, about 3 PAL frames) and 39,306 (217,
+2 frames), with p90 1.62M and maxima 7.8M /
+4.2M cycles in 200 iterations. That is the
+pause: not a deadlock, a cascade. Logic ran
+after wait-blank, in the same budget as the
+reuse interrupts and the commit; when it
+slipped past the blank, wait-blank waited a
+whole extra frame, the commit armed a first
+reuse trigger already in the past so every
+reuse band was lost until the next frame
+(only first occupants / one row showed), and
+flicker-age reordering plus KERNAL keyboard
+IRQ load made the next step likelier to slip
+again.
+
+Fix, root side: demos move during the visible
+frame and wait-blank commits at the blank
+(216 also precomputes the orbit phase step
+instead of dividing per ball, 217 increments x
+instead of multiplying per sprite, both turn
+the keyboard IRQ off like demo 215 since they
+read no keys); spr-move compares the index as
+Byte so the hot setter leaves the classic
+stack path; and the commit core recovers a
+late commit: if the first reuse trigger is
+already past in the visible frame it arms the
+next raster line instead, so the handler
+processes every due event at once rather than
+losing the bands for a frame.
+
+After, same timer probe, long run: 216 period
+median 39,381 cycles (2 frames, 25 Hz steps),
+p99 43,602, max 106,998 over 1,404 iterations;
+217 median 19,694 (1 frame), 1,463/1,956 steps
+at 1 frame and 491 at 2, max 85,200. No
+seconds-long step. GUI watchdog x64sc PAL,
+12 s at 25 fps capture: 216 max identical run
+3 captured frames, 16 components in 116/300
+frames (rest overlap/tearing/flicker); 217
+32 components in 276/300, 24 in 24, max
+identical run 10 captured frames (x only
+changes every 16 PAL frames by design).
+Sequences: `demo216_sequence.png`,
+`demo217_sequence.png` (8 frames over 12 s).
+`check_virtual_sprites` and `check_machine`
+green; `check_graphics` timed out at 110 s
+after the slot checks on this host, declared.
+Full gate not run.

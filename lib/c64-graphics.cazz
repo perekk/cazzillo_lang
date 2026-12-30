@@ -2324,7 +2324,7 @@ def GFX_VS_XMSB 16
 ]
 'spr-move :['hw Number 'x Number 'y Number
   'vx [x + 24] band 511
-  either hw < 8 and gfx-vs-on = 0 !< [
+  either hw !< < 8 !< and gfx-vs-on = 0 !< [
     poke 0xd000 + hw * 2 vx !<
     poke 0xd001 + hw * 2 [y + 50] !<
     gfx-spr-reg-bit 0xd010 hw vx >= 256
@@ -3470,7 +3470,32 @@ def GFX_VS_XMSB 16
     "BEQ gfx_vc_done"
     "LDY #$00"
     "LDA ($54),Y"
+    "STA $61"
+    ; Late commit recovery: if the first reuse
+    ; trigger is already past in the visible
+    ; frame, arming it would lose every reuse
+    ; band until the next frame (only the first
+    ; occupants show). Arm the next line instead:
+    ; the handler processes every due event at
+    ; once and then arms the next future trigger.
+    ; In the blank the trigger is next frame's,
+    ; so arm it unchanged.
+    "LDA $D011"
+    "AND #$80"
+    "BNE gfx_vc_arm_trigger"
+    "LDA $D012"
+    "CMP #$FB"
+    "BCS gfx_vc_arm_trigger"
+    "CMP $61"
+    "BCC gfx_vc_arm_trigger"
+    "CLC"
+    "ADC #$01"
     "STA $D012"
+    "JMP gfx_vc_arm_done"
+    "gfx_vc_arm_trigger:"
+    "LDA $61"
+    "STA $D012"
+    "gfx_vc_arm_done:"
     "LDA $D011"
     "AND #$7F"
     "STA $D011"

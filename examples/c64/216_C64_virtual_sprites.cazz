@@ -1,9 +1,14 @@
 ; Virtual sprites: n balls, one orbit, multiplexed.
 ; Change only n: 8, 9, 16, 32. One explicit
 ; spr-commit after setup installs virtual mode;
-; then wait-blank auto-commits the dirty shadow
-; at the start of the blank, so the loop only
-; moves balls. Explicit spr-commit remains for
+; then the loop moves balls during the visible
+; frame and wait-blank auto-commits the dirty
+; shadow at the start of the blank. Moving
+; after wait-blank instead put logic in the
+; same budget as the reuse interrupts and the
+; commit, slipped past the blank, and paused
+; for whole frames. Explicit spr-commit
+; remains for
 ; control when a program wants it. The orbit is
 ; precomputed once into 256-entry tables: trig
 ; and divisions per ball per frame made the
@@ -29,12 +34,14 @@ graphics hires
 color-box WHITE BLACK 0 0 320 200
 loop i n [spr-use i ball spr-color i i + 1 - i / 15 * 15 spr-on i]
 spr-commit
+keyboard-irq-off
+'step 256 / n
 't 0
 while true [
-  wait-blank
   loop i n [
-    'a [t + i * 256 / n] band 255
+    'a [t + i * step] band 255
     spr-move i ox at a oy at a
   ]
   inc t
+  wait-blank
 ]

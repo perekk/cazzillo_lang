@@ -14,14 +14,13 @@
 ; the new x is picked up by the reuse interrupt
 ; / next commit. Y never changes, so after the
 ; first full commit the cached plan is reused.
-; One row moves per frame, rotating: spr-move
-; measures about 1113 cycles, so moving all 32
-; every frame (about 35,600) cannot fit a
-; 19,656-cycle frame and commits would slip to
-; alternate frames, losing bands. Eight moves
-; (about 8,900) fit easily and the drift is
-; slow enough that rows lagging up to 3 frames
-; behind dx is invisible.
+; One row moves per frame, rotating, during
+; the visible frame; wait-blank then commits
+; at the blank. Moving after wait-blank put
+; logic in the same budget as the reuse
+; interrupts and slipped whole frames. The
+; drift is slow enough that rows lagging up
+; to 3 frames behind dx is invisible.
 include "lib/c64-graphics.cazz"
 spr ball [
   ".........######........."  "......############......"
@@ -138,14 +137,19 @@ loop i 32 [
   spr-move i 6 + [i band 7] * 38 [i / 8] * 59
 ]
 spr-commit
+keyboard-irq-off
 't 0
 while true [
-  wait-blank
-  'ph [t / 16] band 15
+  'ph [t shr 4] band 15
   'dx [either [ph < 8] [ph] [16 - ph]] - 4
   'row t band 3
+  'base row * 8
+  'x 6 + dx
+  'y row * 59
   loop c 8 [
-    spr-move row * 8 + c 6 + dx + c * 38 row * 59
+    spr-move base + c x y
+    x: x + 38
   ]
   t: t + step
+  wait-blank
 ]
