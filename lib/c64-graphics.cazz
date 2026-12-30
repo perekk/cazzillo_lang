@@ -2300,6 +2300,26 @@ def GFX_VS_XMSB 16
   loop c 8 [
     change gfx-vs [GFX_VS_CHAN + c] 255 !<
   ]
+  ; Install the naked cores' zp table pointers
+  ; here, so a virtual setter before the first
+  ; spr-commit already finds them; spr-commit
+  ; installs the same values again on entry.
+  'base gfx-vs !addr
+  poke 80 base !<
+  poke 81 [base shr 8] !<
+  poke 84 [base + GFX_VS_EVENTS] !<
+  poke 85 [[base + GFX_VS_EVENTS] shr 8] !<
+  poke 100 [base + GFX_VS_ORDER] !<
+  poke 101 [[base + GFX_VS_ORDER] shr 8] !<
+  poke 102 [base + GFX_VS_ASSIGNED] !<
+  poke 103 [[base + GFX_VS_ASSIGNED] shr 8] !<
+  poke 104 [base + GFX_VS_SNAP] !<
+  poke 105 [[base + GFX_VS_SNAP] shr 8] !<
+  poke 106 [base + GFX_VS_BGSNAP] !<
+  poke 107 [[base + GFX_VS_BGSNAP] shr 8] !<
+  poke 108 [base + GFX_VS_CHAN] !<
+  poke 109 [[base + GFX_VS_CHAN] shr 8] !<
+  poke 98 0 !<
   gfx-vs-init: 1 !<
 ]
 ; Touch a virtual index: ceiling, lazy table
@@ -2355,36 +2375,111 @@ def GFX_VS_XMSB 16
 ; (measured about 1000 cycles per call in the
 ; demo 216 orbit loop, bench/virtual-sprites);
 ; split, with Byte parameters staged by the
-; wrapper, record-address peek/poke instead of
-; array indexing and conditional state/flag
-; writes, it measures about 600. Same semantics
-; as gfx-vs-touch + gfx-vs-flag: ceiling (in
-; the wrapper, before the Byte cast), lazy
-; init, high-water count, plan dirty on a new
-; instance or a Y change.
+; wrapper and record-address peek/poke, the
+; Cazzillo body measured about 600, still the
+; largest single cost in the orbit loop after
+; the commit. This setter runs per sprite per
+; frame, so its core is naked like the commit
+; core and the raster handler (declared,
+; measured in bench/virtual-sprites); the
+; wrapper, ceiling check and lazy init stay
+; ordinary Cazzillo. Same semantics as
+; gfx-vs-touch + gfx-vs-flag: ceiling (in
+; spr-move, before the Byte cast), lazy init,
+; high-water count, structural dirty on a new
+; instance, Y dirty on a Y change. Parameters
+; are staged in zp $63-$66, which the raster
+; handler does not touch; staging overwrites
+; the order/assigned pointers at $64-$67, so
+; the core restores them from the table base
+; before returning. The state dirty bits are
+; set under SEI with the interrupt flag
+; restored, so the handler's collision bit0
+; cannot be lost to a read-modify-write race.
+'gfx_vs_move_core :[ naked asm [
+    "LDA #$00"
+    "STA $67"
+    "LDA $63"
+    "CMP $62"
+    "BCC gfx_vm_y_check"
+    "CLC"
+    "ADC #$01"
+    "STA $62"
+    "LDA #$10"
+    "STA $67"
+    "gfx_vm_y_check:"
+    "LDA $63"
+    "ASL"
+    "ASL"
+    "ASL"
+    "TAY"
+    "INY"
+    "LDA ($50),Y"
+    "CMP $66"
+    "BEQ gfx_vm_write"
+    "LDA $67"
+    "ORA #$20"
+    "STA $67"
+    "gfx_vm_write:"
+    "LDA $63"
+    "ASL"
+    "ASL"
+    "ASL"
+    "TAY"
+    "LDA $64"
+    "STA ($50),Y"
+    "INY"
+    "LDA $66"
+    "STA ($50),Y"
+    "INY"
+    "INY"
+    "INY"
+    "LDA ($50),Y"
+    "PHA"
+    "LDA $65"
+    "BEQ gfx_vm_xmsb_off"
+    "PLA"
+    "ORA #$10"
+    "JMP gfx_vm_flags"
+    "gfx_vm_xmsb_off:"
+    "PLA"
+    "AND #$EF"
+    "gfx_vm_flags:"
+    "STA ($50),Y"
+    "LDA $67"
+    "BEQ gfx_vm_restore"
+    "PHP"
+    "SEI"
+    "LDY #$3F"
+    "LDA ($54),Y"
+    "ORA $67"
+    "STA ($54),Y"
+    "PLP"
+    "gfx_vm_restore:"
+    "LDA $50"
+    "CLC"
+    "ADC #$10"
+    "STA $64"
+    "LDA $51"
+    "ADC #$01"
+    "STA $65"
+    "LDA $50"
+    "CLC"
+    "ADC #$30"
+    "STA $66"
+    "LDA $51"
+    "ADC #$01"
+    "STA $67"
+    "RTS"
+]]
 'gfx-vs-move :['hw Byte 'vxlo Byte 'xmsb Byte 'ny Byte
   if gfx-vs-init = 0 !< [gfx-vs-init-table]
-  'rec [gfx-vs !addr] + hw !n * 8
-  'staddr [gfx-vs !addr] + GFX_VS_STATE
-  'st peek staddr
-  'dirty 0 !<
-  if hw >= gfx-vs-count [
-    gfx-vs-count: hw + 1 !<
-    poke 98 gfx-vs-count
-    dirty: 16 !<
-  ]
-  either [peek rec + 1] = ny [] [dirty: dirty bor 32 !<]
-  if dirty > 0 !< [poke staddr [st bor dirty] !<]
-  poke rec vxlo
-  poke rec + 1 ny
-  'fl peek rec + 4
-  either xmsb > 0 !< [
-    if [fl band 16] = 0 !< [poke rec + 4 [fl bor 16] !<]
-  ] [
-    either [fl band 16] = 0 !< [] [
-      poke rec + 4 [fl band 239] !<
-    ]
-  ]
+  poke 99 hw
+  poke 100 vxlo
+  poke 101 xmsb
+  poke 102 ny
+  gfx_vs_move_core
+  gfx-vs-count: [peek 98] !<
 ]
 'spr-move :['hw Number 'x Number 'y Number
   'vx [x + 24] band 511
