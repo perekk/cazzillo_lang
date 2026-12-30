@@ -1,0 +1,14 @@
+empty
+fill poke base+i
+fill change array
+copy array
+scan sum at
+map in place +1
+strided at i*2
+derived poke base+i*40
+invariant wN*40+i
+two arrays sum
+seq poke addr inc
+search at=7
+reduce Number arr
+nested row/col poke

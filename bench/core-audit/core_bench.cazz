@@ -1,0 +1,334 @@
+; Nadia core-audit micro-bench. CIA totals Long at $C800+4*n.
+include "lib/c64.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+struct Ent ['pos Number 'life Byte]
+'ent new Ent ['pos 1234 'life 7 !<]
+'bytes array 256 Byte 'nums array 256 Number
+'vB 37 !< 'accB 0 !< 'shB 2 !< 'hits 0 !<
+'vN 1234 'wN 2345 'accN 0 'errN 400
+'s "hello cazzillo"
+'f1 :['x Byte x + 1 !<]
+'f2 :['a Number 'b Number a + b]
+'i 0 !<
+
+; 0: empty
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    
+    i: i + 1 !<]]
+store-long 51200 cia-elapsed
+
+; 1: Byte+Byte
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: accB + vB
+    i: i + 1 !<]]
+store-long 51204 cia-elapsed
+
+; 2: Byte+lit3
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: accB + 3 !<
+    i: i + 1 !<]]
+store-long 51208 cia-elapsed
+
+; 3: Number+Number
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: accN + vN
+    i: i + 1 !<]]
+store-long 51212 cia-elapsed
+
+; 4: Number+Byte
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: accN + vB !n
+    i: i + 1 !<]]
+store-long 51216 cia-elapsed
+
+; 5: Byte<200 if
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    if i < 200 !< [inc hits]
+    i: i + 1 !<]]
+store-long 51220 cia-elapsed
+
+; 6: Number<512 if
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    if i !n + 400 < 512 [inc hits]
+    i: i + 1 !<]]
+store-long 51224 cia-elapsed
+
+; 7: Number<Number if
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    if i !n < wN [inc hits]
+    i: i + 1 !<]]
+store-long 51228 cia-elapsed
+
+; 8: Byte=7 if
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    if i = 7 !< [inc hits]
+    i: i + 1 !<]]
+store-long 51232 cia-elapsed
+
+; 9: at Byte arr
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: bytes at i
+    i: i + 1 !<]]
+store-long 51236 cia-elapsed
+
+; 10: at Number arr
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: nums at i
+    i: i + 1 !<]]
+store-long 51240 cia-elapsed
+
+; 11: change Byte arr
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    change bytes i vB
+    i: i + 1 !<]]
+store-long 51244 cia-elapsed
+
+; 12: accB+at
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: accB + [bytes at i]
+    i: i + 1 !<]]
+store-long 51248 cia-elapsed
+
+; 13: struct field rw
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: ent -> pos
+    ent -> pos: accN + 1
+    i: i + 1 !<]]
+store-long 51252 cia-elapsed
+
+; 14: call 1param Byte
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: f1 i
+    i: i + 1 !<]]
+store-long 51256 cia-elapsed
+
+; 15: call 2param Number
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: f2 i !n wN
+    i: i + 1 !<]]
+store-long 51260 cia-elapsed
+
+; 16: Byte*10
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: [i * 10 !<] !<
+    i: i + 1 !<]]
+store-long 51264 cia-elapsed
+
+; 17: Number*40
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: i !n * 40
+    i: i + 1 !<]]
+store-long 51268 cia-elapsed
+
+; 18: Number*Number
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: i !n * wN
+    i: i + 1 !<]]
+store-long 51272 cia-elapsed
+
+; 19: Number/10
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: [i !n + 1000] / 10
+    i: i + 1 !<]]
+store-long 51276 cia-elapsed
+
+; 20: Number%10
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: [i !n + 1000] % 10
+    i: i + 1 !<]]
+store-long 51280 cia-elapsed
+
+; 21: Byte shr2
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: i shr 2 !<
+    i: i + 1 !<]]
+store-long 51284 cia-elapsed
+
+; 22: Byte shr var
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: i shr shB
+    i: i + 1 !<]]
+store-long 51288 cia-elapsed
+
+; 23: Number shl3
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: i !n shl 3
+    i: i + 1 !<]]
+store-long 51292 cia-elapsed
+
+; 24: Number band fff8
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: [i !n + 1000] band 65528
+    i: i + 1 !<]]
+store-long 51296 cia-elapsed
+
+; 25: either assign
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: either i < 200 !< [1 !<] [2 !<]
+    i: i + 1 !<]]
+store-long 51300 cia-elapsed
+
+; 26: and if
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    if [i < 200 !<] and [i > 3 !<] [inc hits]
+    i: i + 1 !<]]
+store-long 51304 cia-elapsed
+
+; 27: string length
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: s #
+    i: i + 1 !<]]
+store-long 51308 cia-elapsed
+
+; 28: i*40
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: i !n * 40
+    i: i + 1 !<]]
+store-long 51312 cia-elapsed
+
+; 29: poke lit+i
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    poke 0x400 + i !n vB
+    i: i + 1 !<]]
+store-long 51316 cia-elapsed
+
+; 30: peek lit+i
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: peek 0xd800 + i !n
+    i: i + 1 !<]]
+store-long 51320 cia-elapsed
+
+; 31: at masked idx
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: bytes at [i band 15 !<]
+    i: i + 1 !<]]
+store-long 51324 cia-elapsed
+
+; 32: at Number masked
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accN: nums at [i band 15 !<]
+    i: i + 1 !<]]
+store-long 51328 cia-elapsed
+
+; 33: foreach Byte sum
+cia-start
+loop 'r' 100 [
+  foreach bytes '_' 'v' [accB: accB + v]]
+store-long 51332 cia-elapsed
+
+poke 0xc900 accB
+poke 0xc901 hits
