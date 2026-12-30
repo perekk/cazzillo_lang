@@ -232,10 +232,10 @@ include "lib/core.cazz"
   poke buf + 1 0 !<
   poke buf + 2 [port / 256] !<
   poke buf + 3 [port % 256] !<
-  poke buf + 4 [ip / 16777216] !<
-  poke buf + 5 [ip / 65536 % 256] !<
-  poke buf + 6 [ip / 256 % 256] !<
-  poke buf + 7 [ip % 256] !<
+  poke buf + 4 [ip shr 24] !<
+  poke buf + 5 [ip shr 16] !<
+  poke buf + 6 [ip shr 8] !<
+  poke buf + 7 ip !<
 ]
 
 ; OS VECTOR (Teresa, 2026-12-30): the argc/argv/envp
