@@ -1,7 +1,6 @@
 ; Size probe: pre-shifted glyph, pure only.
 include "lib/c64-lores.cazz"
-include "bench/glyph-sprite/glyph_indexed.cazz"
-include "bench/glyph-sprite/glyph_preshift.cazz"
+include "lib/c64-lores-glyph.cazz"
 'spr array 654 Byte
 'bg array 182 Byte
 'shape "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."

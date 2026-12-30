@@ -1,5 +1,12 @@
 # Sprite lores a glifi, shift al volo (prototipo)
 
+> Promozione 2026-12-30 (decisione Perekk): le parole
+> indicizzate e pre-shiftate misurate qui vivono ora in
+> `lib/c64-lores-glyph.cazz`; `glyph_indexed.cazz` e
+> `glyph_preshift.cazz` non esistono più in bench e le
+> probe li includono dalla libreria. Questo README e i
+> RESULTS restano la storia della misura.
+
 Idea di Perekk, 2026-12-29: invece di sprite pre-shiftati,
 calcolare gli shift al volo, "un loop su N caratteri e
 scegliere un altro carattere al posto dell'attuale".

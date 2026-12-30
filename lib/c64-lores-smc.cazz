@@ -4,9 +4,8 @@
 ; Generated-code lores glyph sprites (Marco, Perekk
 ; 2026-12-30): the sprite is pre-shifted into the
 ; four parity variants at definition time
-; (build-glyph-sprite4, bench/glyph-sprite/
-; glyph_preshift.cazz, prototype dependency declared:
-; final library home is Perekk's design decision),
+; (build-glyph-sprite4 in lib/c64-lores-glyph.cazz,
+; the pure glyph library this file builds on),
 ; so the hot stamp is always an aligned cell copy.
 ; This file generates that copy at runtime into an
 ; executable RAM buffer, specialised on geometry
@@ -38,9 +37,7 @@
 ; not reentrant: an IRQ handler must not stamp.
 ; Words carry the -smc suffix like hires line-smc /
 ; blit-smc, declared choice coherent with hires.
-include "lib/c64-lores.cazz"
-include "bench/glyph-sprite/glyph_indexed.cazz"
-include "bench/glyph-sprite/glyph_preshift.cazz"
+include "lib/c64-lores-glyph.cazz"
 
 'gfx-gsmc-buffer array 14336 Byte
 'gfx-gsmc-suboff array 16 Number

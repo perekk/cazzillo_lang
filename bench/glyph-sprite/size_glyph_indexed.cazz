@@ -1,7 +1,7 @@
 ; Size probe: glyph mechanism, pure Cazzillo only
 ; (stamp set/OR, grab-cells, stamp-cells).
 include "lib/c64-lores.cazz"
-include "bench/glyph-sprite/glyph_indexed.cazz"
+include "lib/c64-lores-glyph.cazz"
 'spr array 144 Byte
 'bg array 182 Byte
 graphics lores

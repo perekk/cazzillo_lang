@@ -9,7 +9,7 @@
 ; grab, glyph restore, Elena set, Elena OR,
 ; Elena grab. 100 iterations each, loop included.
 include "lib/c64-lores.cazz"
-include "bench/glyph-sprite/glyph_indexed.cazz"
+include "lib/c64-lores-glyph.cazz"
 include "bench/glyph-sprite/glyph_naked.cazz"
 'store-long :['addr Number 'value Long
   poke addr [value band 255] !<

@@ -1,0 +1,584 @@
+; targets: [c64]
+; C64 lores glyph software sprites, pure Cazzillo
+; (Perekk idea 2026-12-29, promoted from bench to
+; library 2026-12-30): a sprite is a grid of
+; quadrant glyphs, one byte per cell, plus a
+; colour plane one byte per cell, the same shape
+; as text screen memory, so stamping is a cell
+; copy and background grab/restore is exact,
+; colours included. Sits beside the bit-plane
+; blit/grab in lib/c64-lores.cazz, it does not
+; replace it: glyph sprites are native to the
+; text page and fast at grab/restore, the bit
+; plane keeps arbitrary quadrant rectangles and
+; per-parity colour chosen by its builder.
+; Including this file pulls lib/c64-lores.cazz.
+; ROM-clean: no generated code here; the SMC
+; stamp in lib/c64-lores-smc.cazz builds on this
+; library behind --allow-selfmod.
+;
+; Two sprite forms.
+; Base form: quadrant masks cw*ch row-major
+; (0-15, the glyph identity, character chosen
+; through the quad table at write time), then
+; colours cw*ch row-major. cw/ch are CELLS, the
+; sprite is 2*cw by 2*ch quadrants.
+; build-glyph-sprite defines one from ASCII rows;
+; stamp-glyphs-idx stamps it at quadrant x/y of
+; any parity, merging neighbour halves on the
+; fly through mask tables; grab-cells-idx /
+; stamp-cells-idx copy a cell rectangle exactly
+; for background save/restore.
+; Pre-shifted form, the one to stamp in a game:
+; build-glyph-sprite4 takes the user size w/h in
+; quadrants, any parity, odd sizes pad transparent
+; inside cw=ceil(w/2), ch=ceil(h/2) cells, and
+; builds the four parity variants 0/0, 1/0, 0/1,
+; 1/1 once at definition, so every stamp is an
+; aligned cell copy and the colour of each
+; touched cell is chosen at build time. Layout:
+; 4-byte header [w h cw ch], then the variants
+; concatenated, each masks dw*dh then colours
+; dw*dh with dw/dh the touched cells
+; floor((ox+w-1)/2)+1 by floor((oy+h-1)/2)+1.
+; Memory: 24x12 quadrants = 654 bytes against
+; 144 for the base form; odd 15x11 = 388 bytes.
+; stamp-glyphs-pre is the pure aligned stamp;
+; glyph-expand-variants builds the shifted
+; variants from a base sprite in variant 0/0,
+; for a sprite grabbed from screen and reused.
+; grab-cells-q / restore-cells-q save and restore
+; the background under an arbitrary quadrant
+; rectangle, any parity, no even measure imposed:
+; header [cx cy dw dh], screen codes, colours.
+;
+; Modes and limits, declared: mode comes from
+; blit-mode, set and OR only, other modes do
+; nothing in the stamp words. set preserves
+; background quadrants outside the sprite
+; rectangle in partial edge cells and writes
+; colour in every touched cell; OR merges
+; quadrants and writes colour only where the
+; sprite has a lit quadrant. One foreground
+; colour per cell is hardware: a touched cell
+; takes the colour of the main source cell.
+; Coordinates are Byte quadrants, clipping at
+; the right and bottom edges only; left/top
+; clipping does not exist to take. Indexed pure
+; words keep cw*ch (variant dw*dh) <= 255 cells,
+; the Byte-index domain they were measured in.
+include "lib/c64-lores.cazz"
+
+; --- base form, shift on the fly -----------------
+; Half merges, mask -> mask: right column moved to
+; the left, left column to the right, bottom row
+; to the top, top row to the bottom, and the four
+; single-quadrant moves for the diagonal shift.
+'glyph-xr rom-array Byte [0 0 1 1 0 0 1 1 4 4 5 5 4 4 5 5]
+'glyph-xl rom-array Byte [0 2 0 2 8 10 8 10 0 2 0 2 8 10 8 10]
+'glyph-yb rom-array Byte [0 0 0 0 1 1 1 1 2 2 2 2 3 3 3 3]
+'glyph-yt rom-array Byte [0 4 8 12 0 4 8 12 0 4 8 12 0 4 8 12]
+'glyph-nw rom-array Byte [0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1]
+'glyph-ne rom-array Byte [0 0 0 0 2 2 2 2 0 0 0 0 2 2 2 2]
+'glyph-sw rom-array Byte [0 0 4 4 0 0 4 4 0 0 4 4 0 0 4 4]
+'glyph-se rom-array Byte [0 8 0 8 0 8 0 8 0 8 0 8 0 8 0 8]
+
+'stamp-glyphs-idx :['arr array Byte 'x Byte 'y Byte
+    'cw Byte 'ch Byte
+  'mode gfx-blit-mode-value
+  if [mode = 0 !< or mode = 3 !<] and cw > 0 !< and ch > 0 !< [
+    'ox x band 1 !< 'oy y band 1 !<
+    'cx0 x shr 1 'cy0 y shr 1
+    'dw cw + ox 'dh ch + oy
+    if cx0 >= 40 !< [dw: 0 !<]
+    if cy0 >= 25 !< [dh: 0 !<]
+    if dw > 40 !< - cx0 [dw: 40 !< - cx0]
+    if dh > 25 !< - cy0 [dh: 25 !< - cy0]
+    'total [cw !n * ch !n] !< ; domain cw*ch<=255
+    ; One loop body per parity, dispatched once:
+    ; the generic per-cell parity dispatch measured
+    ; slower than the bit-plane walk on the diagonal.
+    if ox = 0 !< and oy = 0 !< [
+    'addr 1024 + cy0 !n * 40 + cx0 !n
+    'caddr addr + 54272
+    'bi 0 !< 'crow 0 !<
+    'j 0 !<
+    while j < dh [
+      'ci crow
+      'i 0 !<
+      while i < dw [
+        'smask [arr at bi] !<
+        'cover 15 !<
+        if mode = 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[gfx-lores-mask [peek addr + i !n] band [cover bxor 15 !<]]
+              bor smask]
+          poke caddr + i !n [arr at [total + ci]] !<]
+        if mode = 3 !< and smask > 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke caddr + i !n [arr at [total + ci]] !<]
+        inc bi
+        if i + 1 !< < cw [inc ci]
+        inc i
+      ]
+      addr: addr + 40
+      caddr: caddr + 40
+      bi: bi + cw - dw
+      if j + 1 !< < ch [crow: crow + cw]
+      inc j
+    ]
+    ]
+    if ox = 1 !< and oy = 0 !< [
+    'addr 1024 + cy0 !n * 40 + cx0 !n
+    'caddr addr + 54272
+    'bi 0 !< 'crow 0 !<
+    'j 0 !<
+    while j < dh [
+      'ci crow
+      'i 0 !<
+      while i < dw [
+        'smask either i = 0 !< [glyph-xl at [[arr at bi] !<]] [either i = cw [glyph-xr at [[arr at [bi - 1 !<]] !<]] [[glyph-xr at [[arr at [bi - 1 !<]] !<]] bor [glyph-xl at [[arr at bi] !<]]]]
+        'cover either i = 0 !< [10 !<] [either i = cw [5 !<] [15 !<]]
+        if mode = 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[gfx-lores-mask [peek addr + i !n] band [cover bxor 15 !<]]
+              bor smask]
+          poke caddr + i !n [arr at [total + ci]] !<]
+        if mode = 3 !< and smask > 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke caddr + i !n [arr at [total + ci]] !<]
+        inc bi
+        if i + 1 !< < cw [inc ci]
+        inc i
+      ]
+      addr: addr + 40
+      caddr: caddr + 40
+      bi: bi + cw - dw
+      if j + 1 !< < ch [crow: crow + cw]
+      inc j
+    ]
+    ]
+    if ox = 0 !< and oy = 1 !< [
+    'addr 1024 + cy0 !n * 40 + cx0 !n
+    'caddr addr + 54272
+    'bi 0 !< 'crow 0 !<
+    'j 0 !<
+    while j < dh [
+      'ci crow
+      'i 0 !<
+      while i < dw [
+        'smask either j = 0 !< [glyph-yt at [[arr at bi] !<]] [either j = ch [glyph-yb at [[arr at [bi - cw]] !<]] [[glyph-yb at [[arr at [bi - cw]] !<]] bor [glyph-yt at [[arr at bi] !<]]]]
+        'cover either j = 0 !< [12 !<] [either j = ch [3 !<] [15 !<]]
+        if mode = 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[gfx-lores-mask [peek addr + i !n] band [cover bxor 15 !<]]
+              bor smask]
+          poke caddr + i !n [arr at [total + ci]] !<]
+        if mode = 3 !< and smask > 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke caddr + i !n [arr at [total + ci]] !<]
+        inc bi
+        if i + 1 !< < cw [inc ci]
+        inc i
+      ]
+      addr: addr + 40
+      caddr: caddr + 40
+      bi: bi + cw - dw
+      if j + 1 !< < ch [crow: crow + cw]
+      inc j
+    ]
+    ]
+    if ox = 1 !< and oy = 1 !< [
+    'addr 1024 + cy0 !n * 40 + cx0 !n
+    'caddr addr + 54272
+    'bi 0 !< 'crow 0 !<
+    'j 0 !<
+    while j < dh [
+      'ci crow
+      'i 0 !<
+      while i < dw [
+        'smask 0 !<
+        if i > 0 !< and j > 0 !< [
+          smask: smask bor [glyph-nw at [[arr at [bi - cw - 1 !<]] !<]]]
+        if i < cw and j > 0 !< [
+          smask: smask bor [glyph-ne at [[arr at [bi - cw]] !<]]]
+        if i > 0 !< and j < ch [
+          smask: smask bor [glyph-sw at [[arr at [bi - 1 !<]] !<]]]
+        if i < cw and j < ch [
+          smask: smask bor [glyph-se at [[arr at bi] !<]]]
+        'cover [either i = 0 !< [10 !<] [either i = cw [5 !<] [15 !<]]] band [either j = 0 !< [12 !<] [either j = ch [3 !<] [15 !<]]]
+        if mode = 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[gfx-lores-mask [peek addr + i !n] band [cover bxor 15 !<]]
+              bor smask]
+          poke caddr + i !n [arr at [total + ci]] !<]
+        if mode = 3 !< and smask > 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke caddr + i !n [arr at [total + ci]] !<]
+        inc bi
+        if i + 1 !< < cw [inc ci]
+        inc i
+      ]
+      addr: addr + 40
+      caddr: caddr + 40
+      bi: bi + cw - dw
+      if j + 1 !< < ch [crow: crow + cw]
+      inc j
+    ]
+    ]
+  ]
+]
+
+'grab-cells-idx :['arr array Byte 'cx Byte 'cy Byte
+    'cw Byte 'ch Byte
+  'dw cw 'dh ch
+  if cx >= 40 !< [dw: 0 !<]
+  if cy >= 25 !< [dh: 0 !<]
+  if dw > 40 !< - cx [dw: 40 !< - cx]
+  if dh > 25 !< - cy [dh: 25 !< - cy]
+  'total [cw !n * ch !n] !< ; domain cw*ch<=255
+  'addr 1024 + cy !n * 40 + cx !n
+  'caddr addr + 54272
+  'idx 0 !<
+  'j 0 !<
+  while j < dh [
+    'i 0 !<
+    while i < dw [
+      change arr idx peek addr + i !n
+      change arr [total + idx] peek caddr + i !n
+      inc idx
+      inc i
+    ]
+    addr: addr + 40
+      caddr: caddr + 40
+    idx: idx + cw - dw
+    inc j
+  ]
+]
+
+'stamp-cells-idx :['arr array Byte 'cx Byte 'cy Byte
+    'cw Byte 'ch Byte
+  'dw cw 'dh ch
+  if cx >= 40 !< [dw: 0 !<]
+  if cy >= 25 !< [dh: 0 !<]
+  if dw > 40 !< - cx [dw: 40 !< - cx]
+  if dh > 25 !< - cy [dh: 25 !< - cy]
+  'total [cw !n * ch !n] !< ; domain cw*ch<=255
+  'addr 1024 + cy !n * 40 + cx !n
+  'caddr addr + 54272
+  'idx 0 !<
+  'j 0 !<
+  while j < dh [
+    'i 0 !<
+    while i < dw [
+      poke addr + i !n [arr at idx] !<
+      poke caddr + i !n [arr at [total + idx]] !<
+      inc idx
+      inc i
+    ]
+    addr: addr + 40
+      caddr: caddr + 40
+    idx: idx + cw - dw
+    inc j
+  ]
+]
+
+; Readable definition of a base glyph sprite:
+; ASCII shape rows concatenated (2*cw by 2*ch
+; characters, '#' lit) plus one colour digit per
+; cell concatenated, into the glyph+colour format
+; above. For a sprite stamped at any parity prefer
+; build-glyph-sprite4 below, which takes the user
+; size in quadrants and pre-shifts every variant.
+'build-glyph-sprite :['arr array Byte 'shape String
+    'colors String 'cw Byte 'ch Byte
+  'total cw !n * ch !n
+  'idx 0
+  while idx < total [
+    change arr idx 0 !<
+    change arr [total + idx]
+      [peek colors !addr + idx] - 48 !<
+    inc idx
+  ]
+  'qy 0 !<
+  while qy < [ch shl 1] [
+    'qx 0 !<
+    while qx < [cw shl 1] [
+      if [peek shape !addr + qy !n * [cw !n shl 1] + qx !n]
+          = 35 !< [
+        'cell [qy shr 1] !n * cw !n + [qx shr 1] !n
+        'bit gfx-lores-bits at
+          [[qy band 1 !<] shl 1 bor [qx band 1 !<]]
+        change arr cell [[arr at cell] !<] bor bit
+      ]
+      inc qx
+    ]
+    inc qy
+  ]
+]
+
+; Same readable definition into the lores
+; bit-plane format for a chosen parity: bits
+; packed MSB-left, then one colour byte per
+; touched cell using the same main-cell colour
+; rule as stamp-glyphs, so the two mechanisms
+; must produce identical screen+colour.
+'build-bit-sprite :['arr array Byte 'shape String
+    'colors String 'cw Byte 'ch Byte 'ox Byte 'oy Byte
+  'w cw shl 1 'h ch shl 1
+  'stride [w !n + 7] shr 3
+  'idx 0
+  while idx < stride * h !n [change arr idx 0 !< inc idx]
+  'qy 0 !<
+  while qy < h [
+    'qx 0 !<
+    while qx < w [
+      if [peek shape !addr + qy !n * w !n + qx !n] = 35 !< [
+        'bidx qy !n * stride + [qx !n shr 3]
+        change arr bidx [[arr at bidx] !<] bor
+          [128 shr [qx band 7 !<]] !<
+      ]
+      inc qx
+    ]
+    inc qy
+  ]
+  'dw cw + ox 'dh ch + oy
+  'ci stride * h !n
+  'j 0 !<
+  while j < dh [
+    'mj either j < ch [j] [ch - 1 !<]
+    'i 0 !<
+    while i < dw [
+      'mi either i < cw [i] [cw - 1 !<]
+      change arr ci
+        [peek colors !addr + mj !n * cw !n + mi !n] - 48 !<
+      inc ci
+      inc i
+    ]
+    inc j
+  ]
+]
+
+; --- pre-shifted variants ------------------------
+; Variant geometry helpers: touched cells and the
+; offset of a parity variant inside the array.
+'glyph-variant-dw :['w Byte 'ox Byte
+  [[ox + w - 1 !<] shr 1] + 1 !<
+]
+'glyph-variant-offset :['w Byte 'h Byte
+    'ox Byte 'oy Byte
+  'off 0
+  'p 0 !<
+  while p < [oy shl 1 bor ox] [
+    'dw glyph-variant-dw w [p band 1 !<]
+    'dh glyph-variant-dw h [p shr 1]
+    off: off + 2 * dw !n * dh !n
+    inc p
+  ]
+  off
+]
+
+; Expand the base sprite in varr variant 0/0 into
+; the three shifted variants. A sprite grabbed from
+; screen for reuse goes through here too: grab-cells
+; into variant 0/0 (masks, not screen codes: the
+; caller converts), then expand once.
+'glyph-expand-variants :['varr array Byte
+  'w [varr at 0] !< 'h [varr at 1] !<
+  'cw [varr at 2] !< 'ch [varr at 3] !<
+  'total cw !n * ch !n
+  'parity 1 !<
+  while parity < 4 !< [
+    'ox parity band 1 !< 'oy parity shr 1
+    'dw glyph-variant-dw w ox 'dh glyph-variant-dw h oy
+    'off 4 + glyph-variant-offset w h ox oy
+    'cells dw !n * dh !n
+    'j 0 !<
+    while j < dh [
+      'i 0 !<
+      while i < dw [
+        'bi [j !n * cw !n + i !n] !<
+        'smask 0 !<
+        if ox = 1 !< and oy = 0 !< [
+          smask: either i = 0 !< [glyph-xl at [[varr at [bi + 4 !<]] !<]] [either i = cw [glyph-xr at [[varr at [bi + 3 !<]] !<]] [[glyph-xr at [[varr at [bi + 3 !<]] !<]] bor [glyph-xl at [[varr at [bi + 4 !<]] !<]]]]]
+        if ox = 0 !< and oy = 1 !< [
+          smask: either j = 0 !< [glyph-yt at [[varr at [bi + 4 !<]] !<]] [either j = ch [glyph-yb at [[varr at [bi - cw + 4 !<]] !<]] [[glyph-yb at [[varr at [bi - cw + 4 !<]] !<]] bor [glyph-yt at [[varr at [bi + 4 !<]] !<]]]]]
+        if ox = 1 !< and oy = 1 !< [
+          if i > 0 !< and j > 0 !< [
+            smask: smask bor [glyph-nw at [[varr at [bi - cw + 3 !<]] !<]]]
+          if i < cw and j > 0 !< [
+            smask: smask bor [glyph-ne at [[varr at [bi - cw + 4 !<]] !<]]]
+          if i > 0 !< and j < ch [
+            smask: smask bor [glyph-sw at [[varr at [bi + 3 !<]] !<]]]
+          if i < cw and j < ch [
+            smask: smask bor [glyph-se at [[varr at [bi + 4 !<]] !<]]]]
+        'dst varr !addr + off + j !n * dw !n + i !n
+        poke dst smask
+        'mi either i < cw [i] [cw - 1 !<]
+        'mj either j < ch [j] [ch - 1 !<]
+        dst: varr !addr + off + cells + j !n * dw !n + i !n
+        'src varr !addr + 4 + total + mj !n * cw !n + mi !n
+        poke dst peek src
+        inc i
+      ]
+      inc j
+    ]
+    inc parity
+  ]
+]
+
+; Definition word: ASCII shape rows w by h
+; quadrants (any parity,
+; odd rows pad transparent) plus cw*ch colour
+; digits in, header + four parity variants ready.
+; Cost once at load.
+'build-glyph-sprite4 :['arr array Byte 'shape String
+    'colors String 'w Byte 'h Byte
+  'cw [w + 1 !<] shr 1 'ch [h + 1 !<] shr 1
+  change arr 0 w
+  change arr 1 h
+  change arr 2 cw
+  change arr 3 ch
+  'total cw !n * ch !n
+  'idx 0
+  while idx < total [
+    'mi 4 + idx
+    change arr mi 0 !<
+    'ci2 mi + total
+    change arr ci2 [peek colors !addr + idx] - 48 !<
+    inc idx
+  ]
+  'qy 0 !<
+  while qy < h [
+    'qx 0 !<
+    while qx < w [
+      if [peek shape !addr + qy !n * w !n + qx !n] = 35 !< [
+        'cell [qy shr 1] !n * cw !n + [qx shr 1] !n
+        'bit gfx-lores-bits at
+          [[qy band 1 !<] shl 1 bor [qx band 1 !<]]
+        'celli 4 + cell
+        change arr celli [[arr at celli] !<] bor bit
+      ]
+      inc qx
+    ]
+    inc qy
+  ]
+  glyph-expand-variants arr
+]
+
+; Pure aligned stamp of the parity variant, clipped
+; right/bottom, mode set/OR from blit-mode. This is
+; the fallback outside the SMC domain and the pure
+; comparison column. Domain dw*dh <= 255.
+'stamp-glyphs-pre :['arr array Byte 'x Byte 'y Byte
+  'w [arr at 0] !< 'h [arr at 1] !<
+  'cw [arr at 2] !< 'ch [arr at 3] !<
+  'mode gfx-blit-mode-value
+  if [mode = 0 !< or mode = 3 !<] and cw > 0 !< and ch > 0 !< [
+    'ox x band 1 !< 'oy y band 1 !<
+    'cx0 x shr 1 'cy0 y shr 1
+    'dw glyph-variant-dw w ox 'dh glyph-variant-dw h oy
+    'vdw dw 'vdh dh
+    if cx0 >= 40 !< [dw: 0 !<]
+    if cy0 >= 25 !< [dh: 0 !<]
+    if dw > 40 !< - cx0 [dw: 40 !< - cx0]
+    if dh > 25 !< - cy0 [dh: 25 !< - cy0]
+    'off 4 + glyph-variant-offset w h ox oy
+    'cells vdw !n * vdh !n
+    'addr 1024 + cy0 !n * 40 + cx0 !n
+    'caddr addr + 54272
+    'j 0 !<
+    while j < dh [
+      'i 0 !<
+      while i < dw [
+        'idx [j !n * vdw !n + i !n] !<
+        'smask peek [arr !addr + off + idx !n]
+        'coverx 15 !<
+        if i = 0 !< and ox = 1 !< [coverx: 10 !<]
+        if i = vdw - 1 !< and [ox + w] band 1 !< = 1 !< [
+          coverx: 5 !<]
+        'covery 15 !<
+        if j = 0 !< and oy = 1 !< [covery: 12 !<]
+        if j = vdh - 1 !< and [oy + h] band 1 !< = 1 !< [
+          covery: 3 !<]
+        'cover coverx band covery
+        if mode = 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[[gfx-lores-mask peek addr + i !n] band [cover bxor 15 !<]]
+              bor smask]
+          poke caddr + i !n peek [arr !addr + off + cells + idx !n]]
+        if mode = 3 !< and smask > 0 !< [
+          poke addr + i !n gfx-lores-quad at
+            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke caddr + i !n peek [arr !addr + off + cells + idx !n]]
+        inc i
+      ]
+      addr: addr + 40
+      caddr: caddr + 40
+      inc j
+    ]
+  ]
+]
+
+; Background grab/restore, arbitrary quadrant
+; rectangle w/h any parity (Perekk: no even measure
+; imposed): header [cx cy dw dh] = touched cells
+; and origin cell, then screen codes dw*dh, then
+; colours dw*dh. Restore exact from the header.
+'grab-cells-q :['arr array Byte 'x Byte 'y Byte
+    'w Byte 'h Byte
+  'cx x shr 1 'cy y shr 1
+  'dw [[x band 1 !<] + w + 1 !<] shr 1
+  'dh [[y band 1 !<] + h + 1 !<] shr 1
+  if cx >= 40 !< [dw: 0 !<]
+  if cy >= 25 !< [dh: 0 !<]
+  if dw > 40 !< - cx [dw: 40 !< - cx]
+  if dh > 25 !< - cy [dh: 25 !< - cy]
+  change arr 0 cx
+  change arr 1 cy
+  change arr 2 dw
+  change arr 3 dh
+  'cells dw !n * dh !n
+  'addr 1024 + cy !n * 40 + cx !n
+  'caddr addr + 54272
+  'j 0 !<
+  while j < dh [
+    'i 0 !<
+    while i < dw [
+      'idx [j !n * dw !n + i !n] !<
+      'mi 4 + idx !n
+      change arr mi peek addr + i !n
+      'ci2 mi + cells
+      change arr ci2 peek caddr + i !n
+      inc i
+    ]
+    addr: addr + 40
+    caddr: caddr + 40
+    inc j
+  ]
+]
+'restore-cells-q :['arr array Byte
+  'cx [arr at 0] !< 'cy [arr at 1] !<
+  'dw [arr at 2] !< 'dh [arr at 3] !<
+  'cells dw !n * dh !n
+  'addr 1024 + cy !n * 40 + cx !n
+  'caddr addr + 54272
+  'j 0 !<
+  while j < dh [
+    'i 0 !<
+    while i < dw [
+      'idx [j !n * dw !n + i !n] !<
+      'mi 4 + idx !n
+      poke addr + i !n [arr at mi] !<
+      poke caddr + i !n [arr at [mi + cells]] !<
+      inc i
+    ]
+    addr: addr + 40
+    caddr: caddr + 40
+    inc j
+  ]
+]
