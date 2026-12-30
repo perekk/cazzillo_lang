@@ -20502,27 +20502,18 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
                 const accResident = carry !== undefined
                     && carry.size === 1
                     && bodyStatements[0].deadStore === true;
-                const plain: Assembly = [
-                    `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} small counted loop, index in X${accResident ? ", hot Byte resident in accumulator" : ""}, no group setup`,
-                    ...(unroll.varToken.out === "byte" ? [] : [
-                        `LDA ${xPlan.address + 1}`,
-                        `BEQ zp_xindex_ok_${id}`,
-                        `JMP zp_end_rem_${id}`,
-                        `zp_xindex_ok_${id}:`,
-                    ]),
-                    `LDX ${xPlan.address}`,
-                    `CPX #${unroll.limit}`,
-                    // Trampolines: the plain body can be far
-                    // past branch range (nested loops).
-                    `BCC zp_xindex_go_${id}`,
-                    `JMP zp_xindex_store_${id}`,
-                    `zp_xindex_go_${id}:`,
-                    ...(accResident ? [`LDA ${carry!.address}`] : []),
-                    `${start}:`,
-                ];
+                // Compile the body first so its size bound
+                // decides each branch form: a direct branch
+                // when the distance provably fits the 6502
+                // range, the trampoline only when it does
+                // not (nested loops can push the plain body
+                // far past range). The unconditional
+                // trampoline cost +2 cycles on every
+                // iteration of short bodies.
+                const bodyAsm: Assembly = [];
                 if (accResident) {
                     const done = `zp_carry_shift_${S.zpLabelIndex++}`;
-                    plain.push(
+                    bodyAsm.push(
                         `; zp-registers: shift-and-xor on carry in accumulator, slot ${carry!.address} written back after the loop`,
                         "ASL",
                         `BCC ${done}`,
@@ -20534,18 +20525,56 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
                 } else {
                     S.zpXCountdown = false;
                     S.zpSeqCopyOffset = undefined;
-                    plain.push(...compileNode(vocabulary, ast.childs[1], target));
+                    bodyAsm.push(...compileNode(vocabulary, ast.childs[1], target));
                 }
-                plain.push(
+                const bodyBound = zpAsmUpperBoundBytes(bodyAsm);
+                // Back branch: CPX (2) + BCC (2) after the
+                // body, offset -(body + 4) must stay >= -128.
+                const directBack = bodyBound !== undefined
+                    && bodyBound + 4 <= 128;
+                // Entry branch: forward over the accumulator
+                // load (2 when resident), the body, and the
+                // tail through the store label: CPX + branch
+                // (4, or 7 with the trampoline JMP and its
+                // label) plus the writeback STA (2 when
+                // resident). Offset must stay <= 127.
+                const tailBytes = (directBack ? 4 : 7)
+                    + (accResident ? 2 : 0);
+                const directEntry = bodyBound !== undefined
+                    && (accResident ? 2 : 0) + bodyBound + tailBytes <= 127;
+                const plain: Assembly = [
+                    `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} small counted loop, index in X${accResident ? ", hot Byte resident in accumulator" : ""}, no group setup, ${directBack ? "direct branch back" : "trampoline back"} (body ${bodyBound === undefined ? "size unbounded" : `at most ${bodyBound} bytes`})`,
+                    ...(unroll.varToken.out === "byte" ? [] : [
+                        `LDA ${xPlan.address + 1}`,
+                        `BEQ zp_xindex_ok_${id}`,
+                        `JMP zp_end_rem_${id}`,
+                        `zp_xindex_ok_${id}:`,
+                    ]),
+                    `LDX ${xPlan.address}`,
                     `CPX #${unroll.limit}`,
-                    `BCS zp_xindex_done_${id}`,
-                    `JMP ${start}`,
-                    `zp_xindex_done_${id}:`,
+                    ...(directEntry
+                        ? [`BCS zp_xindex_store_${id}`]
+                        : [
+                            `BCC zp_xindex_go_${id}`,
+                            `JMP zp_xindex_store_${id}`,
+                            `zp_xindex_go_${id}:`,
+                        ]),
+                    ...(accResident ? [`LDA ${carry!.address}`] : []),
+                    `${start}:`,
+                    ...bodyAsm,
+                    `CPX #${unroll.limit}`,
+                    ...(directBack
+                        ? [`BCC ${start}`]
+                        : [
+                            `BCS zp_xindex_done_${id}`,
+                            `JMP ${start}`,
+                            `zp_xindex_done_${id}:`,
+                        ]),
                     ...(accResident ? [`STA ${carry!.address}`] : []),
                     `zp_xindex_store_${id}:`,
                     `STX ${xPlan.address}`,
                     `zp_end_rem_${id}:`,
-                );
+                ];
                 S.zpSeqPtrs = [];
                 S.zpSeqArrays = [];
                 S.zpSeqIndexInc = undefined;
