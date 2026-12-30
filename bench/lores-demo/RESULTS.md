@@ -185,3 +185,94 @@ logic, over the frame, with no room for the
 player. Halving does not buy four: keep two big
 saucers beam-chased. Builds constant 9, oracle
 1000/1000. Demo not redesigned, Perekk's choice.
+
+## Wrapper lever (Dario, 2026-12-30)
+
+Profile first (`probe_profile.cazz`, CIA/VICE warp
+PAL, 100 iterations, A/B alternating so the old
+stamp plan cache missed as in the demo, generated
+bodies alone by staging zp once and subtracting
+staging): a 12x6 update was 10,828 cycles of which
+the three generated bodies are 2,259 (grab 625,
+restore 625, stamp OR 1,009); isolated wrappers
+were restore 1,861, grab 1,033, stamp 3,730
+(plan-hit stamp still 2,230), and in the
+restore+grab+stamp sequence each op evicted the
+single last-geometry ensure entry, adding about
+648 cycles per call of slow ensure. The wrapper,
+not the area, was the cost, as probe_small said.
+
+Lever taken: naked staging cores in
+`lib/c64-lores-smc.cazz`. The Cazzillo words stage
+arguments in zp $10-$16 and call one void naked
+core; it computes geometry, hash-validates the
+slot against one 128-byte cache table
+(valid/key/kdw/kdh planes, zeroed at first staging
+because heap arrays are not zero-filled) and calls
+the same generated body with the same pointers, or
+bails to the previous Cazzillo wrapper as slow
+path (slot miss/rebuild, outside domain, pure
+fallback). Buffer/cache bases stay staged in zp
+$0e/$0f/$1c/$1d behind a first-call flag. No plan
+cache: naked geometry+ensure replaces it. Inline
+wrappers rejected measured: static layout passed
+$C000 in the profile probe. Two bugs found and
+fixed on the way, both in the new core: domain
+bail RTS popped the domain subroutine return and
+continued out of domain; stamp buf computation
+overwrote the screen pointer, so fast stamps
+wrote to slot*640 instead of the screen (oracle
+still passed because backgrounds restored; the
+update probe's cold/set/out-of-domain sequence
+exposed it).
+
+Measured after (same probes):
+
+| step | before | after |
+|---|---:|---:|
+| small 12x6 one even | 10,813 | 5,556 |
+| small 12x6 one odd-X | 11,173 | 6,043 |
+| four small grouped | 36,702 | 20,876 |
+| frame four small+keys+bullet | 37,805 | 21,976 (1.12 fr) |
+| frame two small+player+keys | 32,309 | 18,306 (0.93 fr) |
+| frame even saucer+keys+bullet | 17,748 | 11,624 (0.59 fr) |
+| frame odd saucer+keys+bullet | 18,405 | 12,416 (0.63 fr) |
+| player frame | 11,897 | 7,890 |
+| explosion update frame | 17,310 | 13,614 |
+| one saucer odd alone | 17,312 | 11,321 |
+| player alone | 10,806 | 6,789 |
+
+Residual small wrapper is still 890-1,172 cycles
+per call over the body (Cazzillo call ABI, staging
+pokes, flag check, naked geometry/ensure);
+bodies are now 41% of a small update. Demo prg
+24,984 -> 25,985 B (+1,001: naked core plus slow
+paths kept); including the library unused still
+DCEs to the same 668 B as the pure glyph library,
+and without `--allow-selfmod` the demo error row
+is unchanged. Builds constant 15 demo / 9 small,
+oracle screen+colour 1000/1000 in check_demo,
+check_glyph_smc and check_lores.
+
+`update-glyphs-smc bg spr x y` (name candidate
+declared for Perekk) is the three phases in one
+naked call, bail result per phase, slow word
+completes only the remaining phases. Measured
+(`probe_update.cazz`, cold/set/odd-size/out-of-
+domain exercised, oracle 1000/1000): alternating
+fixed position it is a wash (small 5,805 vs 5,695
+three calls, big odd 11,558 vs 11,535); moving
+small sprite it pays (6,046 vs 6,652). Demo not
+switched to it pending the name decision.
+
+Fusion restore+grab rejected with numbers: a
+dual-destination generated body saves at most
+12 cycles per overlap cell (36 vs 48) plus strip
+calls for the non-overlap, about 180 cycles on a
+moving 12x6 and 792 on a 24x12, for a new
+generated op, slot-cache pressure and a wide
+oracle surface (partial/total/no overlap, other
+ship intact). Next lever if four small saucers
+are wanted: frame four small is 1.12 frames, and
+fusion plus update-word adoption is the measured
+path under one frame.

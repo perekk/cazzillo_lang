@@ -1,0 +1,262 @@
+; Wrapper profile probe (Dario): restore/grab/
+; stamp separated, small 12x6 and big 24x12,
+; even/odd X, alternating A/B sprites like the
+; demo (stamp plan cache misses) vs same sprite
+; repeated (plan hit), plus generated-body-only
+; cost by staging zp once and calling the naked
+; trampoline directly. Isolated repeats hit the
+; inline last-geometry ensure; in the restore+
+; grab+stamp sequence each op evicts the previous
+; last-geometry entry, so all three pay the slow
+; ensure there. 100 iterations, longs at $C800,
+; builds recorded per record.
+include "lib/c64-lores-smc.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'slot 51200
+'builds-at 51472
+'record :[store-long slot cia-elapsed slot: slot + 4
+  poke builds-at glyph-smc-builds !<
+  builds-at: builds-at + 1]
+'shape-small "....####......########...##########.############.##.####.##...#......#.."
+'col-s1 "666333633113777777"
+'col-s2 "444222422118888888"
+'shape-ship "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
+'col-a "666663366666666333333666663331133366633111111336631777777136777777777777"
+'col-b "444442244444444222222444442228822444422111111224421888888124888888888888"
+'spr-s1 array 200 Byte
+'spr-s2 array 200 Byte
+'bg-s1 array 64 Byte
+'bg-s2 array 64 Byte
+'spr-a array 654 Byte
+'spr-b array 654 Byte
+'bg-a array 240 Byte
+'bg-b array 240 Byte
+'quad rom-array Byte [32 126 124 226 123 97 255
+  236 108 127 225 251 98 252 254 160]
+'pattern :[loop 'i' 1000 [
+  poke 1024 + i quad at [i band 15] !<
+  poke 55296 + i [[i % 13] + 1] !<]]
+'one :['bg array Byte 'spr array Byte
+    'x Byte 'y Byte 'w Byte 'h Byte
+  restore-cells-q-smc bg
+  grab-cells-q-smc bg x y w h
+  stamp-glyphs-smc spr x y]
+; stage zp once for a generated body: src/col/
+; scr/buf, then the loop only calls the body.
+'stage :['buf Number 'src Number 'col Number
+    'scr Number
+  poke 2 src !< poke 3 [src shr 8] !<
+  poke 4 col !< poke 5 [col shr 8] !<
+  poke 6 scr !< poke 7 [scr shr 8] !<
+  poke 8 [scr + 54272] !<
+  poke 9 [[scr + 54272] shr 8] !<
+  poke 12 buf !< poke 13 [buf shr 8] !<]
+
+build-glyph-sprite4 spr-s1 shape-small col-s1 12 !< 6 !<
+build-glyph-sprite4 spr-s2 shape-small col-s2 12 !< 6 !<
+build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<
+build-glyph-sprite4 spr-b shape-ship col-b 24 !< 12 !<
+graphics lores border BLACK background BLACK
+color WHITE clear-graphics
+blit-mode OR
+pattern
+; warm every slot used below (exact geometries)
+stamp-glyphs-smc spr-s1 10 !< 10 !<
+stamp-glyphs-smc spr-s1 11 !< 10 !<
+stamp-glyphs-smc spr-a 14 !< 6 !<
+stamp-glyphs-smc spr-a 15 !< 6 !<
+grab-cells-q-smc bg-s1 10 !< 10 !< 12 !< 6 !<
+grab-cells-q-smc bg-s1 11 !< 10 !< 12 !< 6 !<
+grab-cells-q-smc bg-a 14 !< 6 !< 24 !< 12 !<
+grab-cells-q-smc bg-a 15 !< 6 !< 24 !< 12 !<
+restore-cells-q-smc bg-s1
+grab-cells-q-smc bg-s1 11 !< 10 !< 12 !< 6 !<
+restore-cells-q-smc bg-s1
+grab-cells-q-smc bg-a 15 !< 6 !< 24 !< 12 !<
+restore-cells-q-smc bg-a
+poke 51490 glyph-smc-builds !<
+pattern
+grab-cells-q-smc bg-s1 10 !< 10 !< 12 !< 6 !<
+grab-cells-q-smc bg-s2 30 !< 14 !< 12 !< 6 !<
+grab-cells-q-smc bg-a 14 !< 6 !< 24 !< 12 !<
+grab-cells-q-smc bg-b 42 !< 22 !< 24 !< 12 !<
+; 0 empty loop
+cia-start
+loop 'i' 100 []
+record
+; 1-3 small even restore/grab/stamp alt A/B
+restore-cells-q-smc bg-s1
+restore-cells-q-smc bg-s2
+grab-cells-q-smc bg-s1 10 !< 10 !< 12 !< 6 !<
+grab-cells-q-smc bg-s2 30 !< 14 !< 12 !< 6 !<
+stamp-glyphs-smc spr-s1 10 !< 10 !<
+stamp-glyphs-smc spr-s2 30 !< 14 !<
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  restore-cells-q-smc bg-s1] [restore-cells-q-smc bg-s2]]
+record
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  grab-cells-q-smc bg-s1 10 !< 10 !< 12 !< 6 !<] [
+  grab-cells-q-smc bg-s2 30 !< 14 !< 12 !< 6 !<]]
+record
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  stamp-glyphs-smc spr-s1 10 !< 10 !<] [
+  stamp-glyphs-smc spr-s2 30 !< 14 !<]]
+record
+; 4 small even stamp same sprite (plan hit)
+cia-start
+loop 'i' 100 [stamp-glyphs-smc spr-s1 10 !< 10 !<]
+record
+; 4b/4c repeat restore/grab (variance check)
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  restore-cells-q-smc bg-s1] [restore-cells-q-smc bg-s2]]
+record
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  grab-cells-q-smc bg-s1 10 !< 10 !< 12 !< 6 !<] [
+  grab-cells-q-smc bg-s2 30 !< 14 !< 12 !< 6 !<]]
+record
+; 5-7 small odd restore/grab/stamp alt
+grab-cells-q-smc bg-s1 11 !< 10 !< 12 !< 6 !<
+grab-cells-q-smc bg-s2 31 !< 14 !< 12 !< 6 !<
+restore-cells-q-smc bg-s1
+restore-cells-q-smc bg-s2
+grab-cells-q-smc bg-s1 11 !< 10 !< 12 !< 6 !<
+grab-cells-q-smc bg-s2 31 !< 14 !< 12 !< 6 !<
+stamp-glyphs-smc spr-s1 11 !< 10 !<
+stamp-glyphs-smc spr-s2 31 !< 14 !<
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  restore-cells-q-smc bg-s1] [restore-cells-q-smc bg-s2]]
+record
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  grab-cells-q-smc bg-s1 11 !< 10 !< 12 !< 6 !<] [
+  grab-cells-q-smc bg-s2 31 !< 14 !< 12 !< 6 !<]]
+record
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  stamp-glyphs-smc spr-s1 11 !< 10 !<] [
+  stamp-glyphs-smc spr-s2 31 !< 14 !<]]
+record
+; 8-10 big even restore/grab/stamp alt
+grab-cells-q-smc bg-a 14 !< 6 !< 24 !< 12 !<
+grab-cells-q-smc bg-b 42 !< 22 !< 24 !< 12 !<
+restore-cells-q-smc bg-a
+restore-cells-q-smc bg-b
+grab-cells-q-smc bg-a 14 !< 6 !< 24 !< 12 !<
+grab-cells-q-smc bg-b 42 !< 22 !< 24 !< 12 !<
+stamp-glyphs-smc spr-a 14 !< 6 !<
+stamp-glyphs-smc spr-b 42 !< 22 !<
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  restore-cells-q-smc bg-a] [restore-cells-q-smc bg-b]]
+record
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  grab-cells-q-smc bg-a 14 !< 6 !< 24 !< 12 !<] [
+  grab-cells-q-smc bg-b 42 !< 22 !< 24 !< 12 !<]]
+record
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  stamp-glyphs-smc spr-a 14 !< 6 !<] [
+  stamp-glyphs-smc spr-b 42 !< 22 !<]]
+record
+; 11-13 big odd restore/grab/stamp alt
+grab-cells-q-smc bg-a 15 !< 6 !< 24 !< 12 !<
+grab-cells-q-smc bg-b 39 !< 22 !< 24 !< 12 !<
+restore-cells-q-smc bg-a
+restore-cells-q-smc bg-b
+grab-cells-q-smc bg-a 15 !< 6 !< 24 !< 12 !<
+grab-cells-q-smc bg-b 39 !< 22 !< 24 !< 12 !<
+stamp-glyphs-smc spr-a 15 !< 6 !<
+stamp-glyphs-smc spr-b 39 !< 22 !<
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  restore-cells-q-smc bg-a] [restore-cells-q-smc bg-b]]
+record
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  grab-cells-q-smc bg-a 15 !< 6 !< 24 !< 12 !<] [
+  grab-cells-q-smc bg-b 39 !< 22 !< 24 !< 12 !<]]
+record
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  stamp-glyphs-smc spr-a 15 !< 6 !<] [
+  stamp-glyphs-smc spr-b 39 !< 22 !<]]
+record
+; 14 big odd stamp same sprite (plan hit)
+cia-start
+loop 'i' 100 [stamp-glyphs-smc spr-a 15 !< 6 !<]
+record
+; 15 small even one alt (sequence context)
+grab-cells-q-smc bg-s1 10 !< 10 !< 12 !< 6 !<
+grab-cells-q-smc bg-s2 30 !< 14 !< 12 !< 6 !<
+stamp-glyphs-smc spr-s1 10 !< 10 !<
+stamp-glyphs-smc spr-s2 30 !< 14 !<
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  one bg-s1 spr-s1 10 !< 10 !< 12 !< 6 !<] [
+  one bg-s2 spr-s2 30 !< 14 !< 12 !< 6 !<]]
+record
+; 16 big odd one alt (sequence context)
+grab-cells-q-smc bg-a 15 !< 6 !< 24 !< 12 !<
+grab-cells-q-smc bg-b 39 !< 22 !< 24 !< 12 !< 
+stamp-glyphs-smc spr-a 15 !< 6 !<
+stamp-glyphs-smc spr-b 39 !< 22 !<
+cia-start
+loop 'i' 100 [either [i band 1 !<] = 0 !< [
+  one bg-a spr-a 15 !< 6 !< 24 !< 12 !<] [
+  one bg-b spr-b 39 !< 22 !< 24 !< 12 !<]]
+record
+; generated bodies: stage-only baseline,
+; then stage+call (body = difference; staging
+; repeated because the body advances the screen
+; pointers, a bare repeated stamp would walk).
+'buf1 gfx-gsmc-ensure 2 !< 0 !< 0 !< 6 !< 3 !<
+cia-start
+loop 'i' 100 [stage buf1 bg-s1 !addr + 4
+  bg-s1 !addr + 22 1229]
+record
+cia-start
+loop 'i' 100 [stage buf1 bg-s1 !addr + 4
+  bg-s1 !addr + 22 1229 gfx_gsmc_call]
+record
+'buf2 gfx-gsmc-ensure 0 !< 3 !< 0 !< 6 !< 3 !<
+cia-start
+loop 'i' 100 [stage buf2 spr-s1 !addr + 4
+  spr-s1 !addr + 22 1229 gfx_gsmc_call]
+record
+'buf3 gfx-gsmc-ensure 2 !< 0 !< 0 !< 12 !< 6 !<
+cia-start
+loop 'i' 100 [stage buf3 bg-a !addr + 4
+  bg-a !addr + 76 1229]
+record
+cia-start
+loop 'i' 100 [stage buf3 bg-a !addr + 4
+  bg-a !addr + 76 1229 gfx_gsmc_call]
+record
+'buf4 gfx-gsmc-ensure 0 !< 3 !< 0 !< 12 !< 6 !<
+cia-start
+loop 'i' 100 [stage buf4 spr-a !addr + 4
+  spr-a !addr + 76 1229 gfx_gsmc_call]
+record
+pattern

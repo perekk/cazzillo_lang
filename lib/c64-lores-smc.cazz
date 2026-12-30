@@ -1,6 +1,6 @@
 ; targets: [c64]
 ; requires: [selfmod]
-; reserved: [$02-$0f]
+; reserved: [$02-$1f]
 ; Generated-code lores glyph sprites (Marco, Perekk
 ; 2026-12-30): the sprite is pre-shifted into the
 ; four parity variants at definition time
@@ -15,13 +15,24 @@
 ; 16 stamp slots of 640 bytes plus 16 grab/restore
 ; slots of 256, keyed on op/mode/parity/dw/dh,
 ; a moving sprite reuses its slots like
-; hires blit-smc. Wrapper levers (Sergio): inline
-; last-geometry ensure fast path with noinline hash
-; miss, last-plan stamp cache (same sprite/parity/
-; mode grouped, generation-checked against slot
-; rebuilds), Y continuous across generated rows
-; when cells <= 255 (screen pointers jump the gap,
-; source pointers stay). glyph-smc-prebuild builds every
+; hires blit-smc. Wrapper levers: Sergio inline
+; last-geometry ensure, Y continuous across
+; generated rows when cells <= 255; Dario naked
+; staging cores below (measured wrapper dominated:
+; a 12x6 update was 10,813 cycles of which the
+; three generated bodies are 2,259). The Cazzillo
+; words stage arguments in zp $10-$16 and call a
+; void naked core; the core computes geometry,
+; hash-validates the slot against the cache tables
+; and calls the generated body, or bails (zp $1e
+; = 1) to the Cazzillo slow path, which is the
+; previous wrapper: domain outside, slot miss or
+; rebuild, pure fallback. The fast path only runs
+; where the slow path would call the same generated
+; body with the same pointers, so it cannot
+; diverge. No plan cache: naked geometry+ensure
+; replaces the Cazzillo plan hit. zp $10-$1f is
+; staging/scratch, declared reserved above. glyph-smc-prebuild builds every
 ; slot a sprite needs at load, so no build hitch
 ; lands in a frame. Including this file without
 ; --allow-selfmod is a compile error; the pure
@@ -33,19 +44,22 @@
 ; right/bottom (Byte coordinates: no left/top clip
 ; exists to take). The 14K heap buffer plus program
 ; heap must stay below $A000 (BASIC ROM): a program
-; whose heap crosses it executes ROM, declared. zp $02-$0d pointers/tmp/call (hires SMC zone),
+; whose heap crosses it executes ROM, declared. zp $02-$0d body pointers/tmp/call, $10-$1f staging,
 ; not reentrant: an IRQ handler must not stamp.
 ; Words carry the -smc suffix like hires line-smc /
 ; blit-smc, declared choice coherent with hires.
 include "lib/c64-lores-glyph.cazz"
 
-'gfx-gsmc-buffer array 14336 Byte
+'gfx_gsmc_buffer array 14336 Byte
 'gfx-gsmc-suboff array 16 Number
 'gfx-gsmc-covers rom-array Byte [1 2 3 4 5 8 10 12 15]
-'gfx-gsmc-valid array 32 Byte
-'gfx-gsmc-key array 32 Byte
-'gfx-gsmc-kdw array 32 Byte
-'gfx-gsmc-kdh array 32 Byte
+; slot cache one table, zeroed at first staging
+; (heap arrays are not zero-filled): valid[32] key[32]
+; kdw[32] kdh[32] at offsets 0/32/64/96, so the
+; naked core needs one staged base pointer
+; (array descriptors are not label-addressable).
+'gfx_gsmc_cache array 128 Byte
+'gfx-gsmc-staged 0 !<
 'gfx-gsmc-buf 0
 'gfx-gsmc-ip 0
 'glyph-smc-builds 0
@@ -54,15 +68,6 @@ include "lib/c64-lores-glyph.cazz"
 'gfx-gsmc-lastdh 0 !<
 'gfx-gsmc-lastslot 0
 'gfx-gsmc-lastbuf 0
-'gfx-gsmc-planarr 0
-'gfx-gsmc-planparity 255 !<
-'gfx-gsmc-planmode 255 !<
-'gfx-gsmc-plansrc 0
-'gfx-gsmc-plancol 0
-'gfx-gsmc-planbuf 0
-'gfx-gsmc-plandw 0 !<
-'gfx-gsmc-plandh 0 !<
-'gfx-gsmc-planbuilds 0
 
 'gfx_gsmc_call :[ naked asm [
     "LDA #>(gfx_gsmc_done-1)"
@@ -186,8 +191,8 @@ include "lib/c64-lores-glyph.cazz"
 'gfx-gsmc-build :['slot Number 'op Byte 'mode Byte
     'parity Byte 'dw Byte 'dh Byte
   gfx-gsmc-buf: either op = 0 !< [
-    gfx-gsmc-buffer !addr + slot * 640] [
-    gfx-gsmc-buffer !addr + 10240 + slot * 256]
+    gfx_gsmc_buffer !addr + slot * 640] [
+    gfx_gsmc_buffer !addr + 10240 + slot * 256]
   gfx-gsmc-ip: 0
   gfx-gsmc-cont: either dw !n * dh !n <= 255 [1 !<] [0 !<]
   inc glyph-smc-builds
@@ -284,23 +289,23 @@ include "lib/c64-lores-glyph.cazz"
     [dw !n + dh !n * 5 + parity !n * 7 + mode !n] band 15] [
     [dw !n + dh !n * 9 + op !n * 4] band 15]
   'idx slot + either op = 0 !< [0] [16]
-  if [gfx-gsmc-valid at idx] = 0 !<
-      or [[gfx-gsmc-key at idx] = key] !
-      or [[gfx-gsmc-kdw at idx] = dw] !
-      or [[gfx-gsmc-kdh at idx] = dh] ! [
+  if [gfx_gsmc_cache at idx] = 0 !<
+      or [[gfx_gsmc_cache at [idx + 32]] = key] !
+      or [[gfx_gsmc_cache at [idx + 64]] = dw] !
+      or [[gfx_gsmc_cache at [idx + 96]] = dh] ! [
     gfx-gsmc-build slot op mode parity dw dh
-    change gfx-gsmc-valid idx 1 !<
-    change gfx-gsmc-key idx key
-    change gfx-gsmc-kdw idx dw
-    change gfx-gsmc-kdh idx dh
+    change gfx_gsmc_cache idx 1 !<
+    change gfx_gsmc_cache [idx + 32] key
+    change gfx_gsmc_cache [idx + 64] dw
+    change gfx_gsmc_cache [idx + 96] dh
   ]
   gfx-gsmc-lastkey: key
   gfx-gsmc-lastdw: dw
   gfx-gsmc-lastdh: dh
   gfx-gsmc-lastslot: slot
   gfx-gsmc-lastbuf: either op = 0 !< [
-    gfx-gsmc-buffer !addr + [slot shl 9] + [slot shl 7]] [
-    gfx-gsmc-buffer !addr + 10240 + [slot shl 8]]
+    gfx_gsmc_buffer !addr + [slot shl 9] + [slot shl 7]] [
+    gfx_gsmc_buffer !addr + 10240 + [slot shl 8]]
   gfx-gsmc-lastbuf
 ]
 'gfx-gsmc-ensure :[inline 'op Byte 'mode Byte 'parity Byte
@@ -350,60 +355,721 @@ include "lib/c64-lores-glyph.cazz"
   ]
 ]
 
-; Stamp with last-plan cache: same sprite, parity
-; and mode as the previous stamp (grouped ships)
-; skips geometry, offset and ensure entirely.
-'stamp-glyphs-smc :['arr array Byte 'x Byte 'y Byte
+; Naked staging core (Dario): one void naked word,
+; kind in zp $16 (0 stamp, 1 grab-q, 2 restore-q,
+; 3 grab-cells, 4 stamp-cells, 5 update), arguments staged
+; by the Cazzillo wrappers in zp $10 arr, $12 x/cx,
+; $13 y/cy, $14 w/dw/mode, $15 h/dh. Result zp $1e:
+; 0 generated body ran, 1 bail to the slow word.
+; Scratch $17 dw, $18 dh, $19 key, $1a slot,
+; $1b/$1f tmp, $1c/$1d cache base persistent, $0e/$0f buffer base, $0b mul hi;
+; pointers $02 src, $04 colour, $06 screen,
+; $08 colour screen, $0c generated body, as the
+; generated code expects. Hash/key/slot formulas
+; replicate gfx-gsmc-ensure-slow exactly; the
+; cache tables carry underscore names so this
+; core can reference their labels, and the slow
+; path references them in Cazzillo so DCE keeps
+; them. Bail cases: mode not set/OR, zero w/h,
+; geometry outside the declared domain, slot not
+; built for this geometry (slow path builds it).
+'GFX_GSMC_FAST :[ naked asm [
+    "LDA #1"
+    "STA $1e"
+    "LDA $16"
+    "BNE gg_d1"
+    "JMP gg_stamp"
+    "gg_d1:"
+    "CMP #1"
+    "BNE gg_d2"
+    "JMP gg_grabq"
+    "gg_d2:"
+    "CMP #2"
+    "BNE gg_d3"
+    "JMP gg_restoreq"
+    "gg_d3:"
+    "CMP #3"
+    "BNE gg_d4"
+    "JMP gg_grabcells"
+    "gg_d4:"
+    "CMP #5"
+    "BNE gg_d5"
+    "JMP gg_update"
+    "gg_d5:"
+    "JMP gg_stampcells"
+    "gg_bail:"
+    "RTS"
+    ; mul: A * $1f -> $06/$07 (screen ptr, set later), clobbers A X $1b $0b $1f
+    "gg_mul:"
+    "STA $1b"
+    "LDA #0"
+    "STA $0b"
+    "STA $06"
+    "STA $07"
+    "gg_mul_loop:"
+    "LDA $1f"
+    "BEQ gg_mul_done"
+    "LSR $1f"
+    "BCC gg_mul_shift"
+    "LDA $06"
+    "CLC"
+    "ADC $1b"
+    "STA $06"
+    "LDA $07"
+    "ADC $0b"
+    "STA $07"
+    "gg_mul_shift:"
+    "ASL $1b"
+    "ROL $0b"
+    "JMP gg_mul_loop"
+    "gg_mul_done:"
+    "RTS"
+    ; screen addr $06/$07 from cx $12 cy $13
+    "gg_scr:"
+    "LDA $13"
+    "LSR"
+    "LSR"
+    "LSR"
+    "STA $1b"
+    "LDA $13"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $06"
+    "LDA $13"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "CLC"
+    "ADC $06"
+    "STA $06"
+    "LDA $1b"
+    "ADC #4"
+    "STA $07"
+    "LDA $06"
+    "CLC"
+    "ADC $12"
+    "STA $06"
+    "BCC gg_scr_done"
+    "INC $07"
+    "gg_scr_done:"
+    "RTS"
+    ; src $02 = arr + A, colour $04 = src + dw*dh
+    "gg_cells_src:"
+    "CLC"
+    "ADC $10"
+    "STA $02"
+    "LDA $11"
+    "ADC #0"
+    "STA $03"
+    "LDA $17"
+    "STA $1f"
+    "LDA $18"
+    "JSR gg_mul"
+    "LDA $02"
+    "CLC"
+    "ADC $06"
+    "STA $04"
+    "LDA $03"
+    "ADC $07"
+    "STA $05"
+    "RTS"
+    ; grab/restore domain, carry set = bail
+    "gg_domain_gr:"
+    "LDA $17"
+    "BEQ gg_dom_fail"
+    "CMP #41"
+    "BCS gg_dom_fail"
+    "LDA $18"
+    "BEQ gg_dom_fail"
+    "LDA $12"
+    "CMP #40"
+    "BCS gg_dom_fail"
+    "LDA $13"
+    "CMP #25"
+    "BCS gg_dom_fail"
+    "LDA $12"
+    "CLC"
+    "ADC $17"
+    "CMP #41"
+    "BCS gg_dom_fail"
+    "LDA $13"
+    "CLC"
+    "ADC $18"
+    "CMP #26"
+    "BCS gg_dom_fail"
+    "CLC"
+    "RTS"
+    "gg_dom_fail:"
+    "SEC"
+    "RTS"
+    ; grab/restore slot/key, op in A, dw $17 dh $18
+    "gg_hash_gr:"
+    "PHA"
+    "LDA $18"
+    "ASL"
+    "ASL"
+    "ASL"
+    "CLC"
+    "ADC $18"
+    "CLC"
+    "ADC $17"
+    "STA $1b"
+    "PLA"
+    "PHA"
+    "ASL"
+    "ASL"
+    "CLC"
+    "ADC $1b"
+    "AND #15"
+    "STA $1a"
+    "PLA"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "STA $19"
+    "RTS"
+    ; validate slot against cache $1c/$1d, stage
+    ; colour screen + body $0c from buffer $0e/$0f
+    "gg_bail_go:"
+    "RTS"
+    "gg_go:"
+    "LDY $1a"
+    "LDA $16"
+    "BEQ gg_idx"
+    "TYA"
+    "CLC"
+    "ADC #16"
+    "TAY"
+    "gg_idx:"
+    "LDA ($1c),Y"
+    "BEQ gg_bail_go"
+    "TYA"
+    "CLC"
+    "ADC #32"
+    "TAY"
+    "LDA ($1c),Y"
+    "CMP $19"
+    "BNE gg_bail_go"
+    "TYA"
+    "CLC"
+    "ADC #32"
+    "TAY"
+    "LDA ($1c),Y"
+    "CMP $17"
+    "BNE gg_bail_go"
+    "TYA"
+    "CLC"
+    "ADC #32"
+    "TAY"
+    "LDA ($1c),Y"
+    "CMP $18"
+    "BNE gg_bail_go"
+    "LDA $06"
+    "STA $08"
+    "LDA $07"
+    "CLC"
+    "ADC #$d4"
+    "STA $09"
+    "LDA $16"
+    "BEQ gg_bufstamp"
+    "LDA $0e"
+    "STA $0c"
+    "LDA $0f"
+    "CLC"
+    "ADC #$28"
+    "CLC"
+    "ADC $1a"
+    "STA $0d"
+    "JMP gg_call"
+    "gg_bufstamp:"
+    "LDA $1a"
+    "STA $10"
+    "LDA #0"
+    "STA $11"
+    "ASL $10"
+    "ROL $11"
+    "ASL $10"
+    "ROL $11"
+    "ASL $10"
+    "ROL $11"
+    "ASL $10"
+    "ROL $11"
+    "ASL $10"
+    "ROL $11"
+    "ASL $10"
+    "ROL $11"
+    "ASL $10"
+    "ROL $11"
+    "ASL $10"
+    "ROL $11"
+    "ASL $10"
+    "ROL $11"
+    "LDA $1a"
+    "LSR"
+    "STA $1f"
+    "LDA $1a"
+    "AND #1"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ASL"
+    "CLC"
+    "ADC $10"
+    "STA $10"
+    "LDA $11"
+    "ADC $1f"
+    "STA $11"
+    "LDA $10"
+    "CLC"
+    "ADC $0e"
+    "STA $0c"
+    "LDA $11"
+    "ADC $0f"
+    "STA $0d"
+    "gg_call:"
+    "LDA #>(gg_done-1)"
+    "PHA"
+    "LDA #<(gg_done-1)"
+    "PHA"
+    "JMP ($000c)"
+    "gg_done:"
+    "LDA #0"
+    "STA $1e"
+    "RTS"
+    "gg_bail_gr:"
+    "RTS"
+    "gg_grabq:"
+    "LDA $12"
+    "AND #1"
+    "STA $1b"
+    "LDA $12"
+    "LSR"
+    "STA $12"
+    "LDA $1b"
+    "CLC"
+    "ADC $14"
+    "ADC #1"
+    "LSR"
+    "STA $17"
+    "LDA $13"
+    "AND #1"
+    "STA $1b"
+    "LDA $13"
+    "LSR"
+    "STA $13"
+    "LDA $1b"
+    "CLC"
+    "ADC $15"
+    "ADC #1"
+    "LSR"
+    "STA $18"
+    "JSR gg_domain_gr"
+    "BCC gg_grab_dom_ok"
+    "RTS"
+    "gg_grab_dom_ok:"
+    "LDY #0"
+    "LDA $12"
+    "STA ($10),Y"
+    "INY"
+    "LDA $13"
+    "STA ($10),Y"
+    "INY"
+    "LDA $17"
+    "STA ($10),Y"
+    "INY"
+    "LDA $18"
+    "STA ($10),Y"
+    "LDA #2"
+    "JSR gg_hash_gr"
+    "LDA #4"
+    "JSR gg_cells_src"
+    "JSR gg_scr"
+    "JMP gg_go"
+    "gg_restoreq:"
+    "LDY #0"
+    "LDA ($10),Y"
+    "STA $12"
+    "INY"
+    "LDA ($10),Y"
+    "STA $13"
+    "INY"
+    "LDA ($10),Y"
+    "STA $17"
+    "INY"
+    "LDA ($10),Y"
+    "STA $18"
+    "JSR gg_domain_gr"
+    "BCC gg_rest_dom_ok"
+    "RTS"
+    "gg_rest_dom_ok:"
+    "LDA #3"
+    "JSR gg_hash_gr"
+    "LDA #4"
+    "JSR gg_cells_src"
+    "JSR gg_scr"
+    "JMP gg_go"
+    "gg_grabcells:"
+    "JMP gg_cells"
+    "gg_stampcells:"
+    "gg_bail_ce:"
+    "RTS"
+    "gg_cells:"
+    "LDA $14"
+    "STA $17"
+    "LDA $15"
+    "STA $18"
+    "JSR gg_domain_gr"
+    "BCC gg_cells_dom_ok"
+    "RTS"
+    "gg_cells_dom_ok:"
+    "LDA $16"
+    "CMP #3"
+    "BNE gg_cells_op3"
+    "LDA #2"
+    "JMP gg_cells_hash"
+    "gg_cells_op3:"
+    "LDA #3"
+    "gg_cells_hash:"
+    "JSR gg_hash_gr"
+    "LDA #0"
+    "JSR gg_cells_src"
+    "JSR gg_scr"
+    "JMP gg_go"
+    "gg_bail2:"
+    "JMP gg_bail"
+    "gg_stamp:"
+    "LDA $14"
+    "BEQ gg_mode_ok"
+    "CMP #3"
+    "BNE gg_bail2"
+    "gg_mode_ok:"
+    "LDY #0"
+    "LDA ($10),Y"
+    "BEQ gg_bail2"
+    "STA $15"
+    "INY"
+    "LDA ($10),Y"
+    "BEQ gg_bail2"
+    "STA $0b"
+    "LDA $12"
+    "AND #1"
+    "STA $1b"
+    "LDA $12"
+    "LSR"
+    "STA $12"
+    "LDA $1b"
+    "CLC"
+    "ADC $15"
+    "SEC"
+    "SBC #1"
+    "LSR"
+    "CLC"
+    "ADC #1"
+    "STA $17"
+    "CMP #14"
+    "BCS gg_bail2"
+    "LDA $13"
+    "AND #1"
+    "STA $1f"
+    "LDA $13"
+    "LSR"
+    "STA $13"
+    "LDA $1f"
+    "CLC"
+    "ADC $0b"
+    "SEC"
+    "SBC #1"
+    "LSR"
+    "CLC"
+    "ADC #1"
+    "STA $18"
+    "CMP #17"
+    "BCS gg_bail2"
+    "LDA $12"
+    "CLC"
+    "ADC $17"
+    "CMP #41"
+    "BCS gg_bail2"
+    "LDA $13"
+    "CLC"
+    "ADC $18"
+    "CMP #26"
+    "BCS gg_bail2"
+    ; pk in $19: ox $1b oy $1f w $15 h $0b mode $14
+    "LDA $1b"
+    "CLC"
+    "ADC $15"
+    "AND #1"
+    "ASL"
+    "ASL"
+    "STA $19"
+    "LDA $1f"
+    "CLC"
+    "ADC $0b"
+    "AND #1"
+    "ASL"
+    "ASL"
+    "ASL"
+    "ORA $19"
+    "STA $19"
+    "LDA $1f"
+    "ASL"
+    "ORA $1b"
+    "ORA $19"
+    "STA $19"
+    "LDA $18"
+    "ASL"
+    "ASL"
+    "CLC"
+    "ADC $18"
+    "CLC"
+    "ADC $17"
+    "STA $1b"
+    "LDA $19"
+    "ASL"
+    "ASL"
+    "ASL"
+    "SEC"
+    "SBC $19"
+    "CLC"
+    "ADC $1b"
+    "CLC"
+    "ADC $14"
+    "AND #15"
+    "STA $1a"
+    "LDA $19"
+    "ASL"
+    "ASL"
+    "ORA $14"
+    "STA $19"
+    ; dw00 $14 dh00 $15; key bits: ox bit2 oy bit3,
+    ; (ox+w)&1 bit4, (oy+h)&1 bit5
+    "LDA $15"
+    "CLC"
+    "ADC #1"
+    "LSR"
+    "STA $14"
+    "LDA $0b"
+    "CLC"
+    "ADC #1"
+    "LSR"
+    "STA $15"
+    "LDA $10"
+    "CLC"
+    "ADC #4"
+    "STA $02"
+    "LDA $11"
+    "ADC #0"
+    "STA $03"
+    "LDA $19"
+    "AND #12"
+    "BEQ gg_off2"
+    "LDA $15"
+    "STA $1f"
+    "LDA $14"
+    "JSR gg_mul"
+    "JSR gg_src_add2"
+    "gg_off2:"
+    "LDA $19"
+    "AND #8"
+    "BEQ gg_off3"
+    ; dw10 = dw00 + (w even); w even iff key bit4>>2
+    ; equals ox bit2
+    "LDA $14"
+    "STA $1b"
+    "LDA $19"
+    "AND #16"
+    "LSR"
+    "LSR"
+    "EOR $19"
+    "AND #4"
+    "BNE gg_dw10_ok"
+    "INC $1b"
+    "gg_dw10_ok:"
+    "LDA $15"
+    "STA $1f"
+    "LDA $1b"
+    "JSR gg_mul"
+    "JSR gg_src_add2"
+    "gg_off3:"
+    "LDA $19"
+    "AND #12"
+    "CMP #12"
+    "BNE gg_src_done"
+    ; dh01 = dh00 + (h even), same test on bits 5/3
+    "LDA $15"
+    "STA $1b"
+    "LDA $19"
+    "AND #32"
+    "LSR"
+    "LSR"
+    "EOR $19"
+    "AND #8"
+    "BNE gg_dh01_ok"
+    "INC $1b"
+    "gg_dh01_ok:"
+    "LDA $1b"
+    "STA $1f"
+    "LDA $14"
+    "JSR gg_mul"
+    "JSR gg_src_add2"
+    "gg_src_done:"
+    "LDA $17"
+    "STA $1f"
+    "LDA $18"
+    "JSR gg_mul"
+    "LDA $02"
+    "CLC"
+    "ADC $06"
+    "STA $04"
+    "LDA $03"
+    "ADC $07"
+    "STA $05"
+    "JSR gg_scr"
+    "JMP gg_go"
+    ; update: $10 bg, $12 x, $13 y, $14/$15 sprite,
+    ; $18 mode. Restore, grab sprite-size rect,
+    ; stamp, one naked call. Bail result phase:
+    ; 1 restore, 2 grab, 3 stamp, 0 done; the slow
+    ; word completes only the remaining phases,
+    ; exact because a bailing phase ran no body
+    ; (grab may have written the new header, which
+    ; the slow grab rewrites before grabbing).
+    "gg_update:"
+    "LDA $15"
+    "PHA"
+    "LDA $14"
+    "PHA"
+    "LDA $18"
+    "PHA"
+    "LDA $13"
+    "PHA"
+    "LDA $12"
+    "PHA"
+    "LDA #1"
+    "STA $1e"
+    "LDA #2"
+    "STA $16"
+    "JSR gg_restoreq"
+    "LDA $1e"
+    "BEQ gg_up_grab"
+    "LDA #1"
+    "STA $1e"
+    "JMP gg_up_out"
+    "gg_up_grab:"
+    "TSX"
+    "LDA $0101,X"
+    "STA $12"
+    "LDA $0102,X"
+    "STA $13"
+    "LDA $0104,X"
+    "STA $1b"
+    "LDA $0105,X"
+    "STA $0b"
+    "LDY #0"
+    "LDA ($1b),Y"
+    "STA $14"
+    "INY"
+    "LDA ($1b),Y"
+    "STA $15"
+    "LDA #1"
+    "STA $1e"
+    "LDA #1"
+    "STA $16"
+    "JSR gg_grabq"
+    "LDA $1e"
+    "BEQ gg_up_stamp"
+    "LDA #2"
+    "STA $1e"
+    "JMP gg_up_out"
+    "gg_up_stamp:"
+    "TSX"
+    "LDA $0101,X"
+    "STA $12"
+    "LDA $0102,X"
+    "STA $13"
+    "LDA $0103,X"
+    "STA $14"
+    "LDA $0104,X"
+    "STA $10"
+    "LDA $0105,X"
+    "STA $11"
+    "LDA #1"
+    "STA $1e"
+    "LDA #0"
+    "STA $16"
+    "JSR gg_stamp"
+    "LDA $1e"
+    "BEQ gg_up_ok"
+    "LDA #3"
+    "STA $1e"
+    "JMP gg_up_out"
+    "gg_up_ok:"
+    "LDA #0"
+    "STA $1e"
+    "gg_up_out:"
+    "PLA"
+    "PLA"
+    "PLA"
+    "PLA"
+    "PLA"
+    "RTS"
+    "gg_src_add2:"
+    "ASL $06"
+    "ROL $07"
+    "LDA $02"
+    "CLC"
+    "ADC $06"
+    "STA $02"
+    "LDA $03"
+    "ADC $07"
+    "STA $03"
+    "RTS"
+]]
+
+; Slow paths: the previous wrappers, reached on
+; naked bail (first use builds the slot, outside
+; the domain the pure words run, same result).
+'gfx-gsmc-stamp-slow :['arr array Byte 'x Byte 'y Byte
   'mode gfx-blit-mode-value
   'ox x band 1 !< 'oy y band 1 !<
   'cx x shr 1 'cy y shr 1
   'parity ox bor [oy shl 1]
-  either arr !addr = gfx-gsmc-planarr
-      and parity = gfx-gsmc-planparity
-      and mode = gfx-gsmc-planmode
-      and glyph-smc-builds = gfx-gsmc-planbuilds
-      and cx + gfx-gsmc-plandw <= 40 !<
-      and cy + gfx-gsmc-plandh <= 25 !< [
-    gfx-gsmc-call gfx-gsmc-planbuf gfx-gsmc-plansrc
-      gfx-gsmc-plancol
+  'w [arr at 0] !< 'h [arr at 1] !<
+  'dw [[ox + w - 1 !<] shr 1] + 1 !<
+  'dh [[oy + h - 1 !<] shr 1] + 1 !<
+  either [mode = 0 !< or mode = 3 !<] and dw <= 13 !<
+      and dh <= 16 !< and cx + dw <= 40 !<
+      and cy + dh <= 25 !< [
+    'pk parity bor [[[ox + w] band 1 !<] shl 2]
+      bor [[[oy + h] band 1 !<] shl 3]
+    'buf gfx-gsmc-ensure 0 !< mode pk dw dh
+    'dw00 [w + 1 !<] shr 1 'dh00 [h + 1 !<] shr 1
+    'off 0
+    if ox = 1 !< or oy = 1 !< [
+      off: off + 2 * dw00 !n * dh00 !n]
+    if oy = 1 !< [
+      off: off + 2 * [[[1 !< + w - 1 !<] shr 1] + 1 !<] !n * dh00 !n]
+    if ox = 1 !< and oy = 1 !< [
+      off: off + 2 * dw00 !n * [[[1 !< + h - 1 !<] shr 1] + 1 !<] !n]
+    'src arr !addr + 4 + off
+    gfx-gsmc-call buf src [src + dw !n * dh !n]
       1024 + [cy !n shl 5] + [cy !n shl 3] + cx !n
   ] [
-    'w [arr at 0] !< 'h [arr at 1] !<
-    'dw [[ox + w - 1 !<] shr 1] + 1 !<
-    'dh [[oy + h - 1 !<] shr 1] + 1 !<
-    either [mode = 0 !< or mode = 3 !<] and dw <= 13 !<
-        and dh <= 16 !< and cx + dw <= 40 !<
-        and cy + dh <= 25 !< [
-      'pk parity bor [[[ox + w] band 1 !<] shl 2]
-        bor [[[oy + h] band 1 !<] shl 3]
-      'buf gfx-gsmc-ensure 0 !< mode pk dw dh
-      'dw00 [w + 1 !<] shr 1 'dh00 [h + 1 !<] shr 1
-      'off 0
-      if ox = 1 !< or oy = 1 !< [
-        off: off + 2 * dw00 !n * dh00 !n]
-      if oy = 1 !< [
-        off: off + 2 * [[[1 !< + w - 1 !<] shr 1] + 1 !<] !n * dh00 !n]
-      if ox = 1 !< and oy = 1 !< [
-        off: off + 2 * dw00 !n * [[[1 !< + h - 1 !<] shr 1] + 1 !<] !n]
-      'src arr !addr + 4 + off
-      gfx-gsmc-planarr: arr !addr
-      gfx-gsmc-planparity: parity
-      gfx-gsmc-planmode: mode
-      gfx-gsmc-plansrc: src
-      gfx-gsmc-plancol: src + dw !n * dh !n
-      gfx-gsmc-planbuf: buf
-      gfx-gsmc-plandw: dw
-      gfx-gsmc-plandh: dh
-      gfx-gsmc-planbuilds: glyph-smc-builds
-      gfx-gsmc-call buf src gfx-gsmc-plancol
-        1024 + [cy !n shl 5] + [cy !n shl 3] + cx !n
-    ] [
-      stamp-glyphs-pre arr x y
-    ]
+    stamp-glyphs-pre arr x y
   ]
 ]
 
-'grab-cells-smc :['arr array Byte 'cx Byte 'cy Byte
+'gfx-gsmc-grab-cells-slow :['arr array Byte 'cx Byte 'cy Byte
     'dw Byte 'dh Byte
   either dw <= 40 !< and cx + dw <= 40 !<
       and cy + dh <= 25 !< [
@@ -416,7 +1082,7 @@ include "lib/c64-lores-glyph.cazz"
   ]
 ]
 
-'stamp-cells-smc :['arr array Byte 'cx Byte 'cy Byte
+'gfx-gsmc-stamp-cells-slow :['arr array Byte 'cx Byte 'cy Byte
     'dw Byte 'dh Byte
   either dw <= 40 !< and cx + dw <= 40 !<
       and cy + dh <= 25 !< [
@@ -429,9 +1095,7 @@ include "lib/c64-lores-glyph.cazz"
   ]
 ]
 
-; Arbitrary quadrant rectangle grab/restore with
-; header, generated copy inside the domain.
-'grab-cells-q-smc :['arr array Byte 'x Byte 'y Byte
+'gfx-gsmc-grab-q-slow :['arr array Byte 'x Byte 'y Byte
     'w Byte 'h Byte
   'cx x shr 1 'cy y shr 1
   'dw [[x band 1 !<] + w + 1 !<] shr 1
@@ -450,7 +1114,7 @@ include "lib/c64-lores-glyph.cazz"
     grab-cells-q arr x y w h
   ]
 ]
-'restore-cells-q-smc :['arr array Byte
+'gfx-gsmc-restore-q-slow :['arr array Byte
   'cx [arr at 0] !< 'cy [arr at 1] !<
   'dw [arr at 2] !< 'dh [arr at 3] !<
   either dw <= 40 !< and cx + dw <= 40 !<
@@ -462,4 +1126,127 @@ include "lib/c64-lores-glyph.cazz"
   ] [
     restore-cells-q arr
   ]
+]
+
+; Public words: stage zp, naked core, slow on bail.
+'stamp-glyphs-smc :['arr array Byte 'x Byte 'y Byte
+  poke 16 arr !addr !<
+  poke 17 [arr !addr shr 8] !<
+  poke 18 x
+  poke 19 y
+  poke 20 gfx-blit-mode-value
+  poke 22 0 !<
+  if gfx-gsmc-staged = 0 !< [
+    poke 14 gfx_gsmc_buffer !addr !<
+    poke 15 [gfx_gsmc_buffer !addr shr 8] !<
+    poke 28 gfx_gsmc_cache !addr !<
+    poke 29 [gfx_gsmc_cache !addr shr 8] !<
+    loop 'gfx-gsmc-i' 128 [change gfx_gsmc_cache gfx-gsmc-i 0 !<]
+    gfx-gsmc-staged: 1 !<]
+  GFX_GSMC_FAST
+  if [peek 30] = 1 !< [gfx-gsmc-stamp-slow arr x y]
+]
+'grab-cells-q-smc :['arr array Byte 'x Byte 'y Byte
+    'w Byte 'h Byte
+  poke 16 arr !addr !<
+  poke 17 [arr !addr shr 8] !<
+  poke 18 x
+  poke 19 y
+  poke 20 w
+  poke 21 h
+  poke 22 1 !<
+  if gfx-gsmc-staged = 0 !< [
+    poke 14 gfx_gsmc_buffer !addr !<
+    poke 15 [gfx_gsmc_buffer !addr shr 8] !<
+    poke 28 gfx_gsmc_cache !addr !<
+    poke 29 [gfx_gsmc_cache !addr shr 8] !<
+    loop 'gfx-gsmc-i' 128 [change gfx_gsmc_cache gfx-gsmc-i 0 !<]
+    gfx-gsmc-staged: 1 !<]
+  GFX_GSMC_FAST
+  if [peek 30] = 1 !< [gfx-gsmc-grab-q-slow arr x y w h]
+]
+'restore-cells-q-smc :['arr array Byte
+  poke 16 arr !addr !<
+  poke 17 [arr !addr shr 8] !<
+  poke 22 2 !<
+  if gfx-gsmc-staged = 0 !< [
+    poke 14 gfx_gsmc_buffer !addr !<
+    poke 15 [gfx_gsmc_buffer !addr shr 8] !<
+    poke 28 gfx_gsmc_cache !addr !<
+    poke 29 [gfx_gsmc_cache !addr shr 8] !<
+    loop 'gfx-gsmc-i' 128 [change gfx_gsmc_cache gfx-gsmc-i 0 !<]
+    gfx-gsmc-staged: 1 !<]
+  GFX_GSMC_FAST
+  if [peek 30] = 1 !< [gfx-gsmc-restore-q-slow arr]
+]
+'grab-cells-smc :['arr array Byte 'cx Byte 'cy Byte
+    'dw Byte 'dh Byte
+  poke 16 arr !addr !<
+  poke 17 [arr !addr shr 8] !<
+  poke 18 cx
+  poke 19 cy
+  poke 20 dw
+  poke 21 dh
+  poke 22 3 !<
+  if gfx-gsmc-staged = 0 !< [
+    poke 14 gfx_gsmc_buffer !addr !<
+    poke 15 [gfx_gsmc_buffer !addr shr 8] !<
+    poke 28 gfx_gsmc_cache !addr !<
+    poke 29 [gfx_gsmc_cache !addr shr 8] !<
+    loop 'gfx-gsmc-i' 128 [change gfx_gsmc_cache gfx-gsmc-i 0 !<]
+    gfx-gsmc-staged: 1 !<]
+  GFX_GSMC_FAST
+  if [peek 30] = 1 !< [gfx-gsmc-grab-cells-slow arr cx cy dw dh]
+]
+'stamp-cells-smc :['arr array Byte 'cx Byte 'cy Byte
+    'dw Byte 'dh Byte
+  poke 16 arr !addr !<
+  poke 17 [arr !addr shr 8] !<
+  poke 18 cx
+  poke 19 cy
+  poke 20 dw
+  poke 21 dh
+  poke 22 4 !<
+  if gfx-gsmc-staged = 0 !< [
+    poke 14 gfx_gsmc_buffer !addr !<
+    poke 15 [gfx_gsmc_buffer !addr shr 8] !<
+    poke 28 gfx_gsmc_cache !addr !<
+    poke 29 [gfx_gsmc_cache !addr shr 8] !<
+    loop 'gfx-gsmc-i' 128 [change gfx_gsmc_cache gfx-gsmc-i 0 !<]
+    gfx-gsmc-staged: 1 !<]
+  GFX_GSMC_FAST
+  if [peek 30] = 1 !< [gfx-gsmc-stamp-cells-slow arr cx cy dw dh]
+]
+
+; One-call sprite update: restore the background
+; under the sprite's old position (bg header),
+; grab the background under its new position
+; (rectangle = sprite size from its header),
+; stamp it there, mode from blit-mode. The three
+; -smc words in one naked call, same domain and
+; fallback per phase. Name candidate declared for
+; Perekk: update-glyphs-smc.
+'update-glyphs-smc :['bg array Byte 'spr array Byte
+    'x Byte 'y Byte
+  poke 16 bg !addr !<
+  poke 17 [bg !addr shr 8] !<
+  poke 18 x
+  poke 19 y
+  poke 20 spr !addr !<
+  poke 21 [spr !addr shr 8] !<
+  poke 24 gfx-blit-mode-value
+  poke 22 5 !<
+  if gfx-gsmc-staged = 0 !< [
+    poke 14 gfx_gsmc_buffer !addr !<
+    poke 15 [gfx_gsmc_buffer !addr shr 8] !<
+    poke 28 gfx_gsmc_cache !addr !<
+    poke 29 [gfx_gsmc_cache !addr shr 8] !<
+    loop 'gfx-gsmc-i' 128 [change gfx_gsmc_cache gfx-gsmc-i 0 !<]
+    gfx-gsmc-staged: 1 !<]
+  GFX_GSMC_FAST
+  'r peek 30
+  if r = 1 !< [restore-cells-q-smc bg]
+  if r = 1 !< or r = 2 !< [
+    grab-cells-q-smc bg x y [spr at 0] !< [spr at 1] !<]
+  if r > 0 !< [stamp-glyphs-smc spr x y]
 ]
