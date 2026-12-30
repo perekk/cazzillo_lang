@@ -137,3 +137,39 @@ byte-only, derived entry i=3, mai entrato, step 7).
 Oracolo grafica verde. Golden jobs=2: 116 diff su 646, totali invariati
 503 ok/50 error, nessuna transizione; include diff stale
 preesistenti (72 a base Elena), non rigenerato.
+
+## Quinto: tre leve piccole chiare
+
+1. Confronto unsigned contro multiplo di 256: < e >=
+   decisi dal solo byte alto, <=/>/= byte basso solo a
+   parita' di byte alto; branch e bool. Signed resta sul
+   percorso generale (dichiarato). Bench Number<512
+   49.1 -> 38.4 netti. Diagonale Laura stessa harness:
+   diag 37781 -> 36043, shallow 27930 -> 25452, steep
+   21317 -> 19310, scena fnv1a 28008c0c identica,
+   bench prg 16214 -> 15998 B.
+2. Lunghezza nota: s # con lunghezza provata (literal,
+   assegnazioni tutte stessa lunghezza literal, array
+   dimensionato con conteggio literal aggiunto alla
+   prova) diventa load letterale invece di caricare la
+   coppia indirizzo+lunghezza. Alias/parametro/riassegnazione
+   diversa restano runtime. Bench string length
+   55.8 -> 23.6 netti (resta la copia di assegnazione).
+3. Shift/band letterali destinazione diretta: assegnazione
+   Number da shl/shr letterale di scalare (cast Byte
+   incluso) e da band/bor/bxor con maschera letterale
+   atterra nello slot target senza round trip R0;
+   self-shift letterale >=3 (byte >=2) in accumulatore.
+   Bench Number shl3 42.9 -> 30.0, band fff8 49.3 -> 46.1
+   (domina l'add interno). Espressione gia' in posto prima:
+   il residuo era la copia R0->slot.
+
+Programmi: 207 23874 -> 23643 B, 213 5430 invariato,
+214 8623 -> 8641 B (+18 dichiarati, siti confronto/band
+piu' grandi in byte ma meno cicli), plasma 3317
+invariato, CRC16 1235 -> 1219 B. Probe
+tests/small_levers_probe.ts 46/46 VICE (bordi 511/512/513,
+767/768/769, signed e non-multiplo controlli, lunghezza
+alias/parametro/riassegnazione, shift count>=16 e shr
+signed). Oracoli grafica e lores verdi. deno check pulito.
+Golden jobs=2: 150 differenze (Paolo 116, +34 asm piu corte/diverse), inclusi timeout di compilazione 207/210 sotto carico e voci nuove preesistenti; nessuna rigenerazione.
