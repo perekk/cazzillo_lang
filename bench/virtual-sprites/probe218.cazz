@@ -1,0 +1,39 @@
+; Aldo probe: demo 218 loop instrumented, n=9
+; from the start (no SPACE). Log per iteration
+; at $7000, 6 bytes: raster after wait-blank
+; (auto-commit done) lo/hi, raster after the
+; moves lo/hi, zp $52 event idx, $53 event
+; bytes. If moves end past raster 251 the next
+; wait-blank slips a frame and the commit runs
+; on alternate frames.
+include "lib/c64-graphics.cazz"
+include "lib/trig.cazz"
+spr ball [
+  "....######...."  "..##########.."
+  ".############."  "##############"
+  "##############"  ".############."
+  "..##########.."  "....######...."
+]
+'n 9
+graphics hires
+color-box WHITE BLACK 0 0 320 200
+loop i n [spr-use i ball spr-color i i + 1 spr-on i]
+spr-commit
+'t 0
+'log 0x7000
+loop f 60 [
+  wait-blank
+  poke log + f * 6 raster-line !<
+  poke log + f * 6 + 1 [raster-line shr 8] !<
+  if key-down? KEY_SPACE [inc t]
+  loop i n [
+    'a [t + i * 256 / n] !<
+    spr-move i 148 + 120 * [cos a] !sn / 127 88 + 74 * [sin a] / 127
+  ]
+  poke log + f * 6 + 2 raster-line !<
+  poke log + f * 6 + 3 [raster-line shr 8] !<
+  poke log + f * 6 + 4 [peek 82] !<
+  poke log + f * 6 + 5 [peek 83] !<
+  inc t
+]
+print "DONE218"
