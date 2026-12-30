@@ -2220,16 +2220,43 @@ def map-ram [poke 1 0x30 !<]
 ; snapshot and age loops entirely. Bit3: the
 ; cached plan (order, assignment, events, first
 ; occupants at events+48..55, their count at
-; events+56) shows every instance; bit4: a
-; plan-affecting setter (Y, on/off, expand-y,
-; count, adoption) ran since. A commit with bit3
-; set and bit4 clear reuses the plan and only
-; reprograms the first occupants: the full
+; events+56, event-sort flag at events+57)
+; shows every instance; bit4: a structural
+; setter (on/off, expand-y, count, adoption)
+; ran since; bit5: a Y changed since. A commit
+; with bit3 set and bit4 clear reuses the plan:
+; with bit5 clear it only reprograms the first
+; occupants, with bit5 set it first validates
+; the plan against the new Y values (below).
+; The full
 ; sort/assign at 32 instances measured 16,712
 ; cycles, which from wait-blank (raster 251)
 ; ends near raster 204 with the interrupt off,
 ; so most bands never displayed (demo 217
-; showed one row of 32). X, colour, frame,
+; showed one row of 32). Validation walks the
+; cached events in order, keeping each
+; channel's previous end line in the free-time
+; area: an instance still separated from its
+; channel predecessor by height+2 keeps its
+; channel, its trigger moves to the new end
+; line, and out-of-order triggers are re-sorted
+; after the first occupants are reprogrammed.
+; A separation failure tries a suffix swap:
+; the remaining events of this channel and of
+; another channel exchange channel labels,
+; which is valid when this instance fits the
+; other channel's predecessor and that
+; channel's next instance fits this one's;
+; internal separations of both suffixes are
+; unchanged. No swap fits: the full cold
+; sort/assign runs, so the validated path is
+; an optimisation with a runtime-checked
+; condition, never a semantics change: every
+; instance still shows, collisions and flicker
+; are untouched (a complete plan has no
+; flicker), and channel assignment stays
+; stable while it remains feasible.
+; X, colour, frame,
 ; expand-x and priority do not dirty the plan:
 ; the interrupt reads them from the record, and
 ; first occupants are reprogrammed every commit.
@@ -2344,10 +2371,10 @@ def GFX_VS_XMSB 16
   if hw >= gfx-vs-count [
     gfx-vs-count: hw + 1 !<
     poke 98 gfx-vs-count
-    dirty: 1 !<
+    dirty: 16 !<
   ]
-  either [peek rec + 1] = ny [] [dirty: 1 !<]
-  if dirty > 0 !< [poke staddr [st bor 16] !<]
+  either [peek rec + 1] = ny [] [dirty: dirty bor 32 !<]
+  if dirty > 0 !< [poke staddr [st bor dirty] !<]
   poke rec vxlo
   poke rec + 1 ny
   'fl peek rec + 4
@@ -3015,8 +3042,293 @@ def GFX_VS_XMSB 16
     "LDA ($54),Y"
     "AND #$18"
     "CMP #$08"
-    "BNE gfx_vc_slow"
+    "BEQ gfx_vc_plan_check"
+    "JMP gfx_vc_slow"
+    "gfx_vc_plan_check:"
+    "LDY #$3F"
+    "LDA ($54),Y"
+    "AND #$20"
+    "BNE gfx_vc_validate"
     "JMP gfx_vc_fast"
+    ; Validate the cached plan against new Y
+    ; values (state bit5). prevEnd per channel
+    ; lives in the free-time area ($6C)+8..15,
+    ; which only the cold assign uses and
+    ; overwrites. $5B event byte index, $5C
+    ; threshold/scan, $5D prevEnd of this
+    ; channel, $5E packed/prevEnd of the other,
+    ; $5F channel, $60 virtual, $61 last
+    ; trigger, $63 Y of this instance.
+    "gfx_vc_validate:"
+    "LDY #$39"
+    "LDA #$00"
+    "STA ($54),Y"
+    "LDY #$38"
+    "LDA ($54),Y"
+    "STA $63"
+    "LDX #$00"
+    "gfx_vc_val_init:"
+    "CPX $63"
+    "BCS gfx_vc_val_events"
+    "TXA"
+    "CLC"
+    "ADC #$30"
+    "TAY"
+    "LDA ($54),Y"
+    "ASL"
+    "ASL"
+    "ASL"
+    "TAY"
+    "INY"
+    "LDA ($50),Y"
+    "STA $5D"
+    "INY"
+    "INY"
+    "INY"
+    "LDA ($50),Y"
+    "AND #$04"
+    "BEQ gfx_vc_val_h21"
+    "LDA #$2A"
+    "JMP gfx_vc_val_hdone"
+    "gfx_vc_val_h21:"
+    "LDA #$15"
+    "gfx_vc_val_hdone:"
+    "CLC"
+    "ADC $5D"
+    "BCC gfx_vc_val_store"
+    "LDA #$FF"
+    "gfx_vc_val_store:"
+    "STA $5E"
+    "TXA"
+    "CLC"
+    "ADC #$08"
+    "TAY"
+    "LDA $5E"
+    "STA ($6C),Y"
+    "INX"
+    "JMP gfx_vc_val_init"
+    "gfx_vc_val_events:"
+    "LDA #$00"
+    "STA $5B"
+    "STA $61"
+    "gfx_vc_val_loop:"
+    "LDA $5B"
+    "CMP $53"
+    "BCC gfx_vc_val_body"
+    "JMP gfx_vc_fast"
+    "gfx_vc_val_body:"
+    "TAY"
+    "INY"
+    "LDA ($54),Y"
+    "STA $5E"
+    "AND #$07"
+    "STA $5F"
+    "LDA $5E"
+    "LSR"
+    "LSR"
+    "LSR"
+    "STA $60"
+    "ASL"
+    "ASL"
+    "ASL"
+    "TAY"
+    "INY"
+    "LDA ($50),Y"
+    "STA $63"
+    "LDA $5F"
+    "CLC"
+    "ADC #$08"
+    "TAY"
+    "LDA ($6C),Y"
+    "STA $5D"
+    "CMP #$FE"
+    "BCS gfx_vc_val_repair"
+    "CLC"
+    "ADC #$02"
+    "CMP $63"
+    "BEQ gfx_vc_val_ok"
+    "BCC gfx_vc_val_ok"
+    "JMP gfx_vc_val_repair"
+    "gfx_vc_val_ok:"
+    "LDA $5D"
+    "CMP $61"
+    "BCS gfx_vc_val_trig_ok"
+    "LDY #$39"
+    "LDA #$01"
+    "STA ($54),Y"
+    "gfx_vc_val_trig_ok:"
+    "LDA $5D"
+    "STA $61"
+    "LDY $5B"
+    "STA ($54),Y"
+    "LDA $60"
+    "ASL"
+    "ASL"
+    "ASL"
+    "CLC"
+    "ADC #$04"
+    "TAY"
+    "LDA ($50),Y"
+    "AND #$04"
+    "BEQ gfx_vc_val_h21b"
+    "LDA #$2A"
+    "JMP gfx_vc_val_hdoneb"
+    "gfx_vc_val_h21b:"
+    "LDA #$15"
+    "gfx_vc_val_hdoneb:"
+    "CLC"
+    "ADC $63"
+    "BCC gfx_vc_val_storeb"
+    "LDA #$FF"
+    "gfx_vc_val_storeb:"
+    "STA $5D"
+    "LDA $5F"
+    "CLC"
+    "ADC #$08"
+    "TAY"
+    "LDA $5D"
+    "STA ($6C),Y"
+    "LDA $5B"
+    "CLC"
+    "ADC #$02"
+    "STA $5B"
+    "JMP gfx_vc_val_loop"
+    ; Separation failure: try a suffix swap
+    ; with channel X. This instance must fit
+    ; X's predecessor, and X's next remaining
+    ; instance (if any) must fit this channel's
+    ; predecessor. Then the remaining events
+    ; of the two channels exchange labels and
+    ; the current event is retried, where it
+    ; now fits by construction.
+    "gfx_vc_val_repair:"
+    "LDX #$00"
+    "gfx_vc_rep_loop:"
+    "LDY #$38"
+    "LDA ($54),Y"
+    "STA $5C"
+    "CPX $5C"
+    "BCC gfx_vc_rep_body"
+    "JMP gfx_vc_slow"
+    "gfx_vc_rep_body:"
+    "CPX $5F"
+    "BEQ gfx_vc_rep_next"
+    "TXA"
+    "CLC"
+    "ADC #$08"
+    "TAY"
+    "LDA ($6C),Y"
+    "STA $5E"
+    "CMP #$FE"
+    "BCS gfx_vc_rep_next"
+    "CLC"
+    "ADC #$02"
+    "CMP $63"
+    "BEQ gfx_vc_rep_fits"
+    "BCC gfx_vc_rep_fits"
+    "JMP gfx_vc_rep_next"
+    "gfx_vc_rep_fits:"
+    "LDA $5B"
+    "CLC"
+    "ADC #$02"
+    "STA $5C"
+    "gfx_vc_rep_scan:"
+    "LDA $5C"
+    "CMP $53"
+    "BCS gfx_vc_rep_swap"
+    "TAY"
+    "INY"
+    "LDA ($54),Y"
+    "AND #$07"
+    "STA $61"
+    "TXA"
+    "CMP $61"
+    "BNE gfx_vc_rep_scan_next"
+    "LDY $5C"
+    "INY"
+    "LDA ($54),Y"
+    "LSR"
+    "LSR"
+    "LSR"
+    "ASL"
+    "ASL"
+    "ASL"
+    "TAY"
+    "INY"
+    "LDA ($50),Y"
+    "STA $61"
+    "LDA $5D"
+    "CMP #$FE"
+    "BCS gfx_vc_rep_next"
+    "CLC"
+    "ADC #$02"
+    "CMP $61"
+    "BEQ gfx_vc_rep_swap"
+    "BCC gfx_vc_rep_swap"
+    "JMP gfx_vc_rep_next"
+    "gfx_vc_rep_scan_next:"
+    "LDA $5C"
+    "CLC"
+    "ADC #$02"
+    "STA $5C"
+    "JMP gfx_vc_rep_scan"
+    "gfx_vc_rep_next:"
+    "INX"
+    "JMP gfx_vc_rep_loop"
+    "gfx_vc_rep_swap:"
+    "LDA $5B"
+    "STA $5C"
+    "gfx_vc_swap_loop:"
+    "LDA $5C"
+    "CMP $53"
+    "BCS gfx_vc_swap_done"
+    "TAY"
+    "INY"
+    "LDA ($54),Y"
+    "STA $61"
+    "AND #$07"
+    "CMP $5F"
+    "BEQ gfx_vc_swap_to_d"
+    "STA $5E"
+    "TXA"
+    "CMP $5E"
+    "BNE gfx_vc_swap_next"
+    "LDA $61"
+    "AND #$F8"
+    "ORA $5F"
+    "JMP gfx_vc_swap_store"
+    "gfx_vc_swap_to_d:"
+    "LDA $61"
+    "AND #$F8"
+    "STA $61"
+    "TXA"
+    "ORA $61"
+    "gfx_vc_swap_store:"
+    "STA $61"
+    "LDY $5C"
+    "INY"
+    "STA ($54),Y"
+    "LDA $61"
+    "LSR"
+    "LSR"
+    "LSR"
+    "TAY"
+    "LDA $61"
+    "AND #$07"
+    "STA ($66),Y"
+    "gfx_vc_swap_next:"
+    "LDA $5C"
+    "CLC"
+    "ADC #$02"
+    "STA $5C"
+    "JMP gfx_vc_swap_loop"
+    "gfx_vc_swap_done:"
+    "LDY #$39"
+    "LDA #$01"
+    "STA ($54),Y"
+    "LDA #$00"
+    "STA $61"
+    "JMP gfx_vc_val_loop"
     "gfx_vc_slow:"
     "LDA $62"
     "CMP #$02"
@@ -3442,6 +3754,9 @@ def GFX_VS_XMSB 16
     "INX"
     "JMP gfx_vc_ev_loop"
     "gfx_vc_finish:"
+    "LDY #$39"
+    "LDA #$00"
+    "STA ($54),Y"
     "LDA $56"
     "STA $D015"
     "LDA $57"
@@ -3458,7 +3773,7 @@ def GFX_VS_XMSB 16
     "STA $53"
     "LDY #$3F"
     "LDA ($54),Y"
-    "AND #$E5"
+    "AND #$C5"
     "STA $5B"
     "LDA $63"
     "CMP $62"
@@ -3613,6 +3928,14 @@ def GFX_VS_XMSB 16
     "STA $5C"
     "LDA $62"
     "STA $63"
+    "LDY #$39"
+    "LDA ($54),Y"
+    "BEQ gfx_vc_fast_finish"
+    "LDY #$38"
+    "LDA ($54),Y"
+    "STA $5B"
+    "JMP gfx_vc_events_sort"
+    "gfx_vc_fast_finish:"
     "JMP gfx_vc_finish"
 ]]
 ; Auto-commit trampoline for the frame-sync hook
