@@ -3721,6 +3721,8 @@ function foreachEmitter(): X86Emitter {
                 "\tadd rdx, rax",
                 `\tmov QWORD PTR [rbp - ${slots.end}], rdx\t; foreach end`,
                 `\tmov QWORD PTR [rbp - ${slots.index}], 0`,
+                // Loop-head alignment: see the while emitter.
+                "\t.p2align 4",
                 ".Lforeach_start_@:",
                 `\tmov rcx, QWORD PTR [rbp - ${slots.cursor}]`,
                 `\tcmp rcx, QWORD PTR [rbp - ${slots.end}]`,
@@ -4362,7 +4364,22 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
             const label = branchLabel(token, "while");
             if (childIndex === 0) {
                 registerBranch(token, `${label}_end`, false);
-                return [`${label}_start:`];
+                // Loop-head alignment, as gcc -falign-loops:
+                // an unaligned hot loop can lose 20-30% to
+                // fetch/decode boundary effects, and which
+                // loops land badly shifts with every code
+                // change before them (sort/matmul regressed
+                // exactly this way when heap init shrank).
+                // Aligning every while/foreach head to 16
+                // measured net -8% on the x86 bench panel
+                // (sort 149.6->119.1 ms, matmul 42.2->36.4,
+                // calls flat) at the declared cost of sieve
+                // and crc16, whose inner loops were luckily
+                // placed before (+16%/+5%): alignment is a
+                // lottery per loop, 16 is the standard
+                // ticket, padding is at most 15 bytes a loop
+                // and never on the hot path.
+                return ["\t.p2align 4", `${label}_start:`];
             }
             const fused = !pendingBranches.some(
                 entry => entry.cond === unwrapSingle(token.childs[0]))
