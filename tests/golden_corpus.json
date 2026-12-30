@@ -776,7 +776,7 @@
       "mode": "c64-zp",
       "status": "ok",
       "asmLength": 96444,
-      "asmSha256": "ebe2b93f07af7bc2de20f3bc16b134677ac6afe224c770efd53fa29164c5c1ea"
+      "asmSha256": "12653153c37a26daf415840cd0972b60034647fe542c8df024ce10e85e614b0d"
     },
     {
       "id": "example:c64/214_C64_breakout.cazz:c64-zp",
@@ -784,7 +784,7 @@
       "mode": "c64-zp",
       "status": "ok",
       "asmLength": 148965,
-      "asmSha256": "a53d2908ee4641ce0262cb6fafe4d82e3a0e64d8624318553bc482432b4b7fef"
+      "asmSha256": "77802a3b86fd15171eba5bf1736b604d870320114ed91ad2473b0b11a1c554ec"
     },
     {
       "id": "example:c64/215_C64_lores_ships.cazz:c64-zp",
@@ -794,7 +794,7 @@
       "diagnostics": [
         {
           "filename": "/main.cazz",
-          "row": 52,
+          "row": 53,
           "col": 1,
           "message": "lib/c64-lores-smc.cazz requires self-modifying code (generated loops in an executable RAM buffer), which is off by default so programs stay ROM-safe; compile with --allow-selfmod to allow it",
           "warning": false
@@ -815,7 +815,7 @@
       "mode": "c64-zp",
       "status": "ok",
       "asmLength": 277915,
-      "asmSha256": "e2230a1ff3e34cc8822e92d098fd286e96e4eb4089b8acdc893c8fd52b66c3ba"
+      "asmSha256": "b48722de4afe7a13a8ca8ac231745eff3b048f78129697dc37d36dfac7612964"
     },
     {
       "id": "example:c64/22_C64_preprocess.cazz:c64-zp",
