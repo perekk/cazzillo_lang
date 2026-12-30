@@ -4111,8 +4111,12 @@ export function zpMultPlan(k: number): ZpMultPlan | undefined {
             rest >>= 1;
         }
     }
+    // Horner emission cost: copy the operand once, one
+    // accumulator shift per bit below the top digit, one
+    // 16-bit add/subtract per further digit, final shift.
     const estimate = (terms: ZpMultTerm[]) =>
-        24 + 10 * terms[terms.length - 1].shift + 22 * terms.length + 10 * finalShift;
+        24 + 7 * terms[terms.length - 1].shift
+        + 20 * (terms.length - 1) + 7 * finalShift;
     const binaryCost = estimate(binaryTerms);
     const nafCost = estimate(nafTerms);
     const terms = nafCost < binaryCost ? nafTerms : binaryTerms;
@@ -10546,35 +10550,70 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 `zp_mult01_done_${id}:`,
             ];
         }
-        // Shifted copy of the operand in R<reg+1>, accumulator in
-        // R<reg>: each signed digit adds or subtracts the copy,
-        // shifted progressively between digits, then the final
-        // power-of-two factor shifts the accumulator.
+        // Horner chain from the most significant signed digit:
+        // the accumulator starts as the operand itself (the top
+        // digit is always +1), each step shifts it left once
+        // and adds or subtracts the unshifted operand copy in
+        // R<reg+1> when a digit is present, then the final
+        // power-of-two factor shifts the accumulator. This
+        // replaces the older zero-plus-shifted-terms chain,
+        // which paid a 16-bit add per term plus progressive
+        // shifts of the copy (R0*40 estimated 118 cycles; the
+        // Horner form is five shifts and one add, ~63). The
+        // low byte rides in the accumulator across shifts.
+        // When only the low byte is needed the whole chain is
+        // 8-bit: (x*k) mod 256 depends only on x mod 256.
+        if (!needHigh) {
+            const kb = plan.k & 255;
+            if (kb === 0) {
+                return [...head,
+                    `; zp: R${reg} * ${plan.k} low byte only is 0`,
+                    "LDA #0", `STA R${reg}`];
+            }
+            const top = 31 - Math.clz32(kb);
+            const asm: Assembly = [
+                ...head,
+                `; zp: R${reg} * ${plan.k} low byte only by 8-bit Horner chain, wrap modulo 256`,
+                `LDA R${reg}`,
+                `STA R${reg + 1}`,
+            ];
+            for (let shift = top - 1; shift >= 0; shift--) {
+                asm.push("ASL");
+                if ((kb >> shift) & 1) asm.push("CLC", `ADC R${reg + 1}`);
+            }
+            asm.push(`STA R${reg}`);
+            return asm;
+        }
+        const digits = new Map(plan.terms.map(term => [term.shift, term.sign]));
+        const topShift = plan.terms[plan.terms.length - 1].shift;
         const asm: Assembly = [
             ...head,
-            `; zp: R${reg} * ${plan.k} by shift/add/subtract chain, estimated ${plan.estimatedCycles} cycles, wrap modulo 65536`,
+            `; zp: R${reg} * ${plan.k} by Horner shift/add/subtract chain, wrap modulo 65536`,
             `LDA R${reg}`,
             `STA R${reg + 1}`,
             `LDA R${reg}+1`,
             `STA R${reg + 1}+1`,
-            "LDA #0",
-            `STA R${reg}`,
-            `STA R${reg}+1`,
+            `LDA R${reg}`,
         ];
-        let currentShift = 0;
-        for (const term of plan.terms) {
-            asm.push(...zpShiftLeftAsm(reg + 1, term.shift - currentShift));
-            currentShift = term.shift;
-            asm.push(
-                term.sign === 1 ? "CLC" : "SEC",
-                `LDA R${reg}`,
-                `${term.sign === 1 ? "ADC" : "SBC"} R${reg + 1}`,
-                `STA R${reg}`,
-                `LDA R${reg}+1`,
-                `${term.sign === 1 ? "ADC" : "SBC"} R${reg + 1}+1`,
-                `STA R${reg}+1`,
-            );
+        let aHoldsLow = true;
+        for (let shift = topShift - 1; shift >= 0; shift--) {
+            asm.push("ASL", `ROL R${reg}+1`);
+            aHoldsLow = true;
+            const sign = digits.get(shift);
+            if (sign !== undefined) {
+                asm.push(
+                    sign === 1 ? "CLC" : "SEC",
+                    `${sign === 1 ? "ADC" : "SBC"} R${reg + 1}`,
+                    `STA R${reg}`,
+                    `LDA R${reg}+1`,
+                    `${sign === 1 ? "ADC" : "SBC"} R${reg + 1}+1`,
+                    `STA R${reg}+1`,
+                    ...(shift > 0 ? [`LDA R${reg}`] : []),
+                );
+                aHoldsLow = shift > 0;
+            }
         }
+        if (aHoldsLow) asm.push(`STA R${reg}`);
         asm.push(...zpShiftLeftAsm(reg, plan.finalShift));
         return asm;
     }
@@ -20844,6 +20883,160 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
     return ret;
 }
 
+// Derived-induction poke: while i < limit [poke base + i*k
+// value inc i] with i Byte, base/k/limit/value literals.
+// The natural form recomputes i*k and the 16-bit address
+// every iteration (167 cycles/element in the core audit);
+// here a ZPC pointer starts at base + i*k (computed once,
+// so a nonzero entry i is exact) and advances by k, the
+// classic strength reduction. Covered form is deliberately
+// narrow and declared: single poke of a literal byte, inc
+// last, no other statement, address range inside RAM above
+// zero page with no 16-bit wrap, so the poke cannot write
+// the index slot or the pointer slot. Anything else keeps
+// the general path (mul-by-constant Horner included). The
+// index slot is exact at exit, including never-entered.
+export function compileDerivedInductionWhileZpRegister(ast: Token): Assembly | undefined {
+    // An outer X-index loop is safe: this form never touches X.
+    // Sequential/foreach contexts keep Y or cursors live, and
+    // this form loads Y, so those still refuse.
+    if (S.zpSeqCopyOffset !== undefined || S.zpSeqPageY || S.zpSeqAbsoluteY
+        || S.zpForeachValue !== undefined
+        || S.zpStridedAccesses !== undefined || S.zpScanAccesses !== undefined) {
+        return undefined;
+    }
+    if (S.zpBaseCacheSlotsUsed >= ZP_BASE_CACHE_SLOTS) return undefined;
+    if (ast.type !== "while" || ast.childs.length !== 2) return undefined;
+    const condition = ast.childs[0];
+    if (condition.type !== "lt" || condition.childs.length !== 2) return undefined;
+    const indexToken = zpUnwrapExpr(condition.childs[0]);
+    if (indexToken.type !== "word" || indexToken.childs.length !== 0
+        || indexToken.out !== "byte") return undefined;
+    const index = zpScalarVariable(indexToken);
+    if (index === undefined || index.size !== 1) return undefined;
+    const limit = zpConstantLiteral(condition.childs[1]);
+    if (limit === undefined || limit < 1 || limit > 255) return undefined;
+    const body = ast.childs[1];
+    if (body.type !== "block" || body.childs.length !== 2) return undefined;
+    const poke = zpUnwrapExpr(body.childs[0]);
+    const advance = zpUnwrapExpr(body.childs[1]);
+    if (poke.type !== "poke" || poke.childs.length !== 2) return undefined;
+    const isInc = advance.type === "inc" && advance.childs.length === 1
+        && zpUnwrapExpr(advance.childs[0]).txt === indexToken.txt;
+    let isPlusOne = false;
+    if (advance.type === "set_word" && advance.txt === indexToken.txt
+        && advance.childs.length === 1) {
+        const expr = zpUnwrapExpr(advance.childs[0]);
+        if (expr.type === "plus" && expr.childs.length === 2) {
+            for (const side of [0, 1]) {
+                const baseSide = zpUnwrapExpr(expr.childs[side]);
+                if (baseSide.type === "word" && baseSide.txt === indexToken.txt
+                    && zpConstantLiteral(expr.childs[1 - side]) === 1) {
+                    isPlusOne = true;
+                }
+            }
+        }
+    }
+    if (!isInc && !isPlusOne) return undefined;
+    const value = zpConstantLiteral(poke.childs[1]);
+    if (value === undefined) return undefined;
+    const address = zpUnwrapExpr(poke.childs[0]);
+    if (address.type !== "plus" || address.childs.length !== 2) return undefined;
+    let base: number | undefined;
+    let step: number | undefined;
+    for (const side of [0, 1]) {
+        const maybeBase = zpConstantLiteral(address.childs[side]);
+        const mult = zpUnwrapExpr(address.childs[1 - side]);
+        if (maybeBase === undefined || mult.type !== "mult"
+            || mult.childs.length !== 2) continue;
+        for (const mSide of [0, 1]) {
+            const k = zpConstantLiteral(mult.childs[mSide]);
+            let operand = zpUnwrapExpr(mult.childs[1 - mSide]);
+            if (operand.type === "cast_number" && operand.childs.length === 1) {
+                operand = zpUnwrapExpr(operand.childs[0]);
+            }
+            if (k !== undefined && k >= 1 && k <= 255
+                && operand.type === "word" && operand.txt === indexToken.txt
+                && zpScalarVariable(operand)?.address === index.address) {
+                base = maybeBase;
+                step = k;
+            }
+        }
+    }
+    if (base === undefined || step === undefined) return undefined;
+    if (base < 256 || base + (limit - 1) * step > 65535) return undefined;
+    const pointer = `ZPC${S.zpBaseCacheSlotsUsed}`;
+    const id = S.zpLabelIndex++;
+    const loop = `zp_derived_loop_${id}`;
+    const done = `zp_derived_done_${id}`;
+    // Entry pointer base + i*step, computed once by the same
+    // Horner chain as mul-by-constant, in R0/R1.
+    const asm: Assembly = [
+        `; zp derived induction: poke ${base} + ${indexToken.txt}*${step} strength-reduced to ${pointer} += ${step}`,
+        `LDA ${index.address}`,
+        "STA R0",
+        "LDA #0",
+        "STA R0+1",
+    ];
+    if (step === 1) {
+        // R0 already holds i*1.
+    } else if ((step & (step - 1)) === 0) {
+        asm.push(...zpShiftLeftAsm(0, Math.log2(step)));
+    } else {
+        const plan = zpMultPlan(step)!;
+        const digits = new Map(plan.terms.map(term => [term.shift, term.sign]));
+        const topShift = plan.terms[plan.terms.length - 1].shift;
+        asm.push("LDA R0", "STA R1", "LDA R0+1", "STA R1+1", "LDA R0");
+        let aHoldsLow = true;
+        for (let shift = topShift - 1; shift >= 0; shift--) {
+            asm.push("ASL", "ROL R0+1");
+            aHoldsLow = true;
+            const sign = digits.get(shift);
+            if (sign !== undefined) {
+                asm.push(
+                    sign === 1 ? "CLC" : "SEC",
+                    `${sign === 1 ? "ADC" : "SBC"} R1`,
+                    "STA R0",
+                    "LDA R0+1",
+                    `${sign === 1 ? "ADC" : "SBC"} R1+1`,
+                    "STA R0+1",
+                    ...(shift > 0 ? ["LDA R0"] : []),
+                );
+                aHoldsLow = shift > 0;
+            }
+        }
+        if (aHoldsLow) asm.push("STA R0");
+        asm.push(...zpShiftLeftAsm(0, plan.finalShift));
+    }
+    asm.push(
+        "CLC",
+        "LDA R0",
+        `ADC #${base & 255}`,
+        `STA ${pointer}`,
+        "LDA R0+1",
+        `ADC #${(base >> 8) & 255}`,
+        `STA ${pointer}+1`,
+        `${loop}:`,
+        `LDA ${index.address}`,
+        `CMP #${limit}`,
+        `BCS ${done}`,
+        `LDA #${value & 255}`,
+        "LDY #0",
+        `STA (${pointer}),Y`,
+        "CLC",
+        `LDA ${pointer}`,
+        `ADC #${step}`,
+        `STA ${pointer}`,
+        "BCC " + `zp_derived_nc_${id}`,
+        `INC ${pointer}+1`,
+        `zp_derived_nc_${id}:`,
+        `INC ${index.address}`,
+        `JMP ${loop}`,
+        `${done}:`,
+    );
+    return asm;
+}
+
 // While loop with array-base LICM and derived pointers: hoist
 // the data pointers of qualifying arrays into ZPC slots
 // before the loop, compile the loop with the caches active,
@@ -20862,6 +21055,8 @@ function compileIfWhileZpRegisterBase(vocabulary: Vocabulary, ast: Token, target
     }
     const pokeFill = compilePokeInductionWhileZpRegister(ast);
     if (pokeFill !== undefined) return pokeFill;
+    const derived = compileDerivedInductionWhileZpRegister(ast);
+    if (derived !== undefined) return derived;
     const strided = compileStridedWhileZpRegister(vocabulary, ast, target);
     if (strided !== undefined) return strided;
     const body = ast.childs[1];

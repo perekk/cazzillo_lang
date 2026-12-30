@@ -1,0 +1,49 @@
+include "lib/c64.cazz"
+'tab array 4 Number 'x 0 'y 0 'b 0 !< 'acc 0 !<
+change tab 2 200
+'n 2 !<
+x: tab at n
+change tab 1 37
+b: [tab at 1] !<
+y: x * 40
+poke 0xc800 y !< poke 0xc801 [y shr 8] !<
+y: x * 10
+poke 0xc802 y !< poke 0xc803 [y shr 8] !<
+y: 40 * x
+poke 0xc804 y !< poke 0xc805 [y shr 8] !<
+y: x * 320
+poke 0xc806 y !< poke 0xc807 [y shr 8] !<
+y: x * 7
+poke 0xc808 y !< poke 0xc809 [y shr 8] !<
+y: x * 100
+poke 0xc80a y !< poke 0xc80b [y shr 8] !<
+acc: [b * 10 !<] !<
+poke 0xc80c acc
+acc: [b * 40 !<] !<
+poke 0xc80d acc
+y: x * 65535
+poke 0xc80e y !< poke 0xc80f [y shr 8] !<
+poke 0x4000 + 320 0 !<
+'i 3 !<
+while i < 8 !< [
+  poke 0x4000 + i !n * 40 65 !<
+  i: i + 1 !<]
+poke 0xc810 i
+poke 0xc811 peek 0x4000 + 3 * 40
+poke 0xc812 peek 0x4000 + 7 * 40
+poke 0xc813 peek 0x4000 + 8 * 40
+poke 0x5000 0 !<
+'j 250 !<
+while j < 250 !< [
+  poke 0x5000 + j !n * 40 66 !<
+  inc j]
+poke 0xc814 j
+poke 0xc815 peek 0x5000
+poke 0x6000 + 35 0 !<
+'k 0 !<
+while k < 5 !< [
+  poke 0x6000 + k !n * 7 67 !<
+  k: k + 1 !<]
+poke 0xc816 peek 0x6000
+poke 0xc817 peek 0x6000 + 28
+poke 0xc818 peek 0x6000 + 35

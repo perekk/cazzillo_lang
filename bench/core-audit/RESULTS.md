@@ -110,3 +110,29 @@ Non intercettati:
 Già ottimizzati dichiarati: fill/copy/scan/map/search Byte,
 peek/poke indicizzati, aritmetica Byte, confronti Byte,
 call 1-param inline, foreach cursor (pari al while, non sopra).
+
+## Paolo: mul-costante Horner + induzione derivata
+
+Root cause mul: la catena shift/add esisteva già, ma ingenua
+(zero + add per termine + shift progressivi della copia,
+stima 98-118 cicli). Ora Horner dal digit più significativo
+(acc = operando, shift + add/sub operando), byte basso in A;
+se serve solo il byte basso catena 8-bit intera. Stessi slot:
+Byte*10 114.8 -> 36.5 netti, Number*40/i*40 136.2 -> 99.8,
+nested row/col 216.7 -> 179.1. Nadia stimava ~20 per *40:
+ottimistico, 16 bit veri pagano 5 shift ROL + add + load/store.
+
+Induzione derivata stretta dichiarata: while i<limit Byte,
+corpo [poke base+i*k valore-letterale, inc i | i:i+1], base/k/
+limit letterali, range sopra zp senza wrap 16-bit, puntatore
+ZPC += k, entry base+i*k calcolato una volta (i iniziale
+esatto). Derived poke base+i*40 167.3 -> 20.4 netti/elem.
+Fuori forma (peek, valore variabile, base variabile, corpo
+più lungo, aliasing zp) resta percorso generale con Horner.
+
+Programmi: 207 23.916 -> 23.874 B, 213 5.430 invariato,
+214 8.623, plasma 3.317 invariato, CRC16 1.235 invariato.
+Probe tests/mul_const_probe.ts 25/25 VICE (wrap *320/*65535,
+byte-only, derived entry i=3, mai entrato, step 7).
+Oracolo grafica verde. Golden: conteggio diff senza
+rigenerare, integrazione decide.
