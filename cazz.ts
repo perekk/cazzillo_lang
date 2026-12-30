@@ -53,6 +53,9 @@ import {
 } from "./src/lh5801.ts";
 import { assemble as assembleLh5801 } from "./src/lh5801asm.ts";
 import { sharpRomRevision } from "./src/sharprom.ts";
+import {
+    caxxExportSnapshots, caxxSeedSnapshots, caxxSetCompilerHashOverride,
+} from "./src/caxx.ts";
 import { setCompileNode as setBackendCompileNode } from "./src/backend6502.ts";
 import { setTypeCheck as setVocabularyTypeCheck } from "./src/vocabulary.ts";
 
@@ -1690,6 +1693,28 @@ export interface CompileCazzilloOptions {
     // it opts in; CAZZ_CAXX_DISK forces either way).
     caxx?: boolean;
     caxxDisk?: boolean;
+    // Prebuilt .caxx snapshot texts to seed the
+    // in-process cache with before compiling (the
+    // Studio ships the library snapshots its build
+    // precompiled, so a fresh worker's first Run is a
+    // hit). Never trusted: each snapshot's header is
+    // validated against this compiler, target, options
+    // and the dependency sources in `files`, exactly
+    // like a disk cache entry; anything stale or
+    // malformed is a miss and the library is parsed.
+    caxxSeed?: string[];
+    // Hash of the compiler sources this host was built
+    // from, for hosts that bundle the compiler and
+    // cannot read its sources back (the Studio build
+    // stamps it into the worker bundle). Snapshots
+    // built or seeded under a different hash miss.
+    // Unset: the compiler hashes its own sources when
+    // it can read them (Deno), else in-process only.
+    caxxCompilerHash?: string;
+    // Return every snapshot text in the in-process
+    // store in the result (caxxSnapshots), for a host
+    // harvesting prebuilt snapshots to ship or persist.
+    caxxExport?: boolean;
     // Compiler tracing level (default "normal"): at "verbose" the
     // engine's AST dumps, macro-expansion tracing and simulator
     // step tracing are emitted; below that they are not even
@@ -1724,6 +1749,10 @@ export interface CompileCazzilloResult {
     // prefix and stored one, "fallback" abandoned the cache
     // and parsed whole, "off" did not apply.
     caxx?: "hit" | "build" | "fallback" | "off";
+    // Present only when the caxxExport option was set:
+    // the snapshot texts in the in-process store after
+    // this compilation (seeded plus built).
+    caxxSnapshots?: string[];
 }
 
 export async function compileCazzillo(options: CompileCazzilloOptions): Promise<CompileCazzilloResult> {
@@ -1764,6 +1793,10 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
     S.zpNoInline = options.noInline ?? false;
     S.caxxEnabled = options.caxx ?? true;
     S.caxxDisk = options.caxxDisk;
+    caxxSetCompilerHashOverride(options.caxxCompilerHash);
+    if (options.caxxSeed !== undefined && S.caxxEnabled) {
+        caxxSeedSnapshots(options.caxxSeed);
+    }
     S.allocReportEnabled = options.allocReport ?? false;
     S.zpFallbackReportEnabled = options.zpFallbackReport ?? false;
     configureZpPool(options.zpPool ?? [], options.zpPoolParam ?? []);
@@ -1851,6 +1884,8 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
             zpFallbackReport: S.zpFallbackReportEnabled
                 ? zpFallbackReportText() : undefined,
             caxx: S.caxxOutcome,
+            caxxSnapshots: options.caxxExport
+                ? caxxExportSnapshots() : undefined,
         };
     } catch (e) {
         if (e instanceof MacroCompileError) {

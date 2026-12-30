@@ -168,8 +168,25 @@ export function sha256Hex(text: string): string {
 // sources are not readable (studio bundle), in which
 // case only the in-process cache is used and the
 // version + format carry the invalidation.
+//
+// A host that bundles the compiler (the Studio) cannot
+// read the sources back, so its build stamps the bundle
+// with a hash of the compiler sources it was built
+// from and passes it per compilation
+// (compileCazzillo caxxCompilerHash): seeded snapshots
+// prebuilt by that same build then validate against
+// exactly the compiler that produced them, and a stale
+// snapshot file served next to a newer bundle is a
+// miss, never a hit. The override is set on every
+// compileCazzillo call, so it cannot leak from one
+// host compilation into the next.
 let compilerHashCache: string | undefined | null = null;
+let compilerHashOverride: string | undefined;
+export function caxxSetCompilerHashOverride(hash: string | undefined) {
+    compilerHashOverride = hash;
+}
 export function caxxCompilerHash(): string | undefined {
+    if (compilerHashOverride !== undefined) return compilerHashOverride;
     if (compilerHashCache !== null) return compilerHashCache ?? undefined;
     try {
         if (typeof Deno === "undefined") {
@@ -397,6 +414,38 @@ export function caxxInProcessSet(key: string, text: string) {
         inProcessBytes -= inProcess.get(oldest)!.length;
         inProcess.delete(oldest);
     }
+}
+
+// Seed the in-process store with snapshot texts built
+// elsewhere (the Studio build precompiles the library
+// snapshots and ships them next to the page, so a fresh
+// worker's first compilation is a hit instead of a
+// library parse + serialize). Seeding trusts nothing:
+// the store key is recomputed from the snapshot's own
+// header, a malformed text is skipped, and the usual
+// header validation (compiler version + hash, target,
+// options, dependency source hashes) still decides hit
+// or miss at load time. Returns how many were stored.
+export function caxxSeedSnapshots(texts: string[]): number {
+    let seeded = 0;
+    for (const text of texts) {
+        if (typeof text !== "string") continue;
+        const parsed = caxxParseHeader(text);
+        if (parsed === undefined) continue;
+        caxxInProcessSet(caxxStoreKey(parsed.header), text);
+        seeded++;
+    }
+    return seeded;
+}
+
+// Every snapshot text currently in the in-process
+// store, for a host that wants to persist or ship them
+// (the Studio build harvesting what its catalog
+// compilations built). Order is LRU order, oldest
+// first; callers dedupe by header if they merge
+// exports from several processes.
+export function caxxExportSnapshots(): string[] {
+    return [...inProcess.values()];
 }
 
 export function caxxDiskEnabled(option: boolean | undefined): boolean {

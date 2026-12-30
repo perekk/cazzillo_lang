@@ -21,7 +21,10 @@
 //    library.
 // 3. Invalidation: a changed library source rebuilds, a
 //    corrupted .caxx file on disk rebuilds, and neither
-//    ever fails the compilation.
+//    ever fails the compilation. The same holds for
+//    snapshots seeded by a bundling host (the Studio
+//    prebuild): a touched library or a different
+//    compiler-source hash makes them miss.
 //
 // Run: deno run --allow-all tests/caxx_probe.ts
 // Exit code is non-zero when a case stops behaving.
@@ -408,6 +411,100 @@ await equivalence("vcs pong",
         + `hits delta=${caxxStats.fileHits - hits1}`);
     check("chain middle edit changes the program",
         prog3.asm !== prog1.asm);
+}
+
+// --- Seeded snapshots (Studio prebuild) -----------------
+// A host that bundles the compiler (the Studio) ships
+// snapshot texts prebuilt by its build and seeds them
+// into a fresh process, stamping the compiler-source
+// hash its bundle was built from. Seeding must install
+// exactly those texts (proved by corrupting the store
+// through the seed, then restoring it through the
+// seed), and validation must reject them when a
+// library changed or the compiler hash differs: a
+// stale snapshot is a miss, never a hit.
+{
+    const hash = "probe-seed-hash";
+    const files = {
+        ...libFiles,
+        "seeded.cazz": 'include "lib/std.cazz"\nprint 42\n',
+        "seeded2.cazz": 'include "lib/std.cazz"\nprint 43\n',
+        "seeded3.cazz": 'include "lib/std.cazz"\nprint 44\n',
+    };
+    const compileSeeded = (entry: string,
+        extra: Record<string, unknown> = {},
+        useFiles: Record<string, string> = files) =>
+        compileCazzillo({
+            files: useFiles, entry, logLevel: "quiet",
+            caxxCompilerHash: hash, ...extra,
+        });
+    const built = await compileSeeded("seeded.cazz", { caxxExport: true });
+    const snapshots = (built.caxxSnapshots ?? []).filter(text =>
+        text.slice(0, text.indexOf("\n")).includes(hash));
+    check("seed export carries the stamped compiler hash",
+        snapshots.length >= 2, `snapshots=${snapshots.length}`);
+
+    // Corrupt the store through the seed (valid headers,
+    // broken graphs): the next compilation must rebuild
+    // the chain links instead of hitting them.
+    const corrupted = snapshots.map(text =>
+        text.slice(0, text.indexOf("\n") + 1) + "{corrupt");
+    const builds0 = caxxStats.fileBuilds;
+    const afterCorrupt = await compileSeeded("seeded2.cazz",
+        { caxxSeed: corrupted });
+    check("corrupt seeded snapshots rebuild, asm intact",
+        afterCorrupt.asm.length > 0
+            && caxxStats.fileBuilds > builds0,
+        `fileBuilds delta=${caxxStats.fileBuilds - builds0}`);
+
+    // Corrupt again, then restore through the seed: the
+    // chain link hits and nothing rebuilds.
+    await compileSeeded("seeded2.cazz", { caxxSeed: corrupted });
+    const builds1 = caxxStats.fileBuilds;
+    const hits1 = caxxStats.fileHits;
+    const restored = await compileSeeded("seeded3.cazz",
+        { caxxSeed: snapshots });
+    check("seeded snapshots hit after restore",
+        restored.asm.length > 0
+            && caxxStats.fileHits > hits1
+            && caxxStats.fileBuilds === builds1,
+        `hits delta=${caxxStats.fileHits - hits1} `
+        + `builds delta=${caxxStats.fileBuilds - builds1}`);
+
+    // Touch a library under the seeded snapshots: the
+    // new definition must be visible, so the stale
+    // snapshot cannot have been served.
+    const touched = {
+        ...files,
+        "lib/std.cazz": libFiles["lib/std.cazz"]
+            + "\n'seed-probe-marker 123\n",
+        "seeded4.cazz":
+            'include "lib/std.cazz"\nprint seed-probe-marker\n',
+    };
+    const afterTouch = await compileSeeded("seeded4.cazz",
+        { caxxSeed: snapshots }, touched);
+    const afterTouchNoCache = await compileSeeded("seeded4.cazz",
+        { caxx: false }, touched);
+    check("touched library invalidates seeded snapshots",
+        afterTouch.caxx === "build"
+            && afterTouch.asm === afterTouchNoCache.asm,
+        `outcome=${afterTouch.caxx}`);
+
+    // A different compiler hash: seeded snapshots miss.
+    const otherHash = await compileCazzillo({
+        files, entry: "seeded.cazz", logLevel: "quiet",
+        caxxCompilerHash: "probe-other-hash",
+        caxxSeed: snapshots,
+    });
+    check("compiler hash mismatch misses seeded snapshots",
+        otherHash.caxx === "build" && otherHash.asm === built.asm,
+        `outcome=${otherHash.caxx}`);
+
+    // Malformed seed texts are skipped, never an error.
+    const garbage = await compileSeeded("seeded.cazz",
+        { caxxSeed: ["garbage", "", "{}\n{}"] });
+    check("malformed seed texts are skipped",
+        garbage.asm === built.asm, `outcome=${garbage.caxx}`);
 }
 
 // --- Corrupt disk cache rebuilds ------------------------

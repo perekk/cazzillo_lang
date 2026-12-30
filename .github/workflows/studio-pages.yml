@@ -6,6 +6,12 @@ on:
     paths:
       - "studio/**"
       - "cazz.ts"
+      # The compiler proper: a src/-only push must still
+      # rebuild the bundle and its prebuilt .caxx
+      # snapshots, or the page keeps serving the old
+      # compiler (snapshots stay consistent with it, but
+      # the fix never reaches the Studio).
+      - "src/**"
       - "lib/**"
       - "examples/**"
       - "editors/vscode/**"

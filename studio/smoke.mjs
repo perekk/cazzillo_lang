@@ -36,6 +36,15 @@
 //    iframe) and back to a C64 Run, proving the two emulator paths
 //    do not leak into each other.
 //
+// 1b. Prebuilt .caxx snapshots: the startup demo seeded
+//    with the dist/caxx files its catalog entry lists is
+//    a cache hit with byte-identical asm; a comment-only
+//    edit misses the program snapshot but still compiles
+//    identically through the seeded library link; and a
+//    touched library invalidates the seeded snapshots
+//    (the new definition is visible, so no stale
+//    snapshot was served).
+//
 // 4. CodeMirror editor in jsdom: dist/editor.js mounts, shows line
 //    numbers, accepts setValue and renders lint gutter markers for
 //    error/warning diagnostics. jsdom has no layout engine, so this
@@ -92,7 +101,7 @@ function fail(message) {
 // Compile one catalog entry in a fresh vm context running the shipped
 // compiler-worker bundle (mirroring the page's fresh worker per Run),
 // then assemble with browser dasm. Returns a plain result object.
-async function compileCatalogEntry(entry) {
+async function compileCatalogEntry(entry, extraData = {}, returnAsm = false) {
     const started = Date.now();
     let reply = null;
     const progressPhases = [];
@@ -125,6 +134,7 @@ async function compileCatalogEntry(entry) {
             amigaDos: entry.amigaMode === "dos",
             dosCommand: entry.id.replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 30),
             dosArgs: entry.dosArgs || "",
+            ...extraData,
         },
     });
     if (!reply || !reply.ok) {
@@ -223,6 +233,7 @@ async function compileCatalogEntry(entry) {
         id: entry.id, ok: true, ms: Date.now() - started,
         asmBytes: reply.asm.length, programBytes: assembled.data.length,
         progressPhases,
+        ...(returnAsm ? { asm: reply.asm, caxx: reply.caxx } : {}),
     };
 }
 
@@ -330,6 +341,63 @@ if (loadAddress !== 0x0801 || result.data.length < 1024) {
 const prgMd5 = createHash("md5").update(result.data).digest("hex");
 console.log(`smoke: dasm -> prg ok (${result.data.length} bytes, load address $0801, md5 ${prgMd5})`);
 console.log(`smoke: compiler ${vfs.branch} @ ${vfs.commit}`);
+
+// ---- Layer 1b: prebuilt .caxx snapshots seed the worker ----
+
+{
+    const startup = catalog.find((e) => e.id === vfs.startupId);
+    if (!startup || !Array.isArray(startup.caxx) || startup.caxx.length === 0) {
+        fail(`startup entry ${vfs.startupId} lists no prebuilt .caxx snapshots`);
+    }
+    for (const entry of catalog) {
+        for (const path of entry.caxx || []) {
+            try {
+                readFileSync(join(distDir, path), "utf8");
+            } catch {
+                fail(`catalog entry ${entry.id} lists missing snapshot ${path}`);
+            }
+        }
+        if (entry.kind === "demo" && (!entry.caxx || entry.caxx.length === 0)) {
+            fail(`demo ${entry.id} has no prebuilt .caxx snapshot`);
+        }
+    }
+    const seed = startup.caxx.map(
+        (path) => readFileSync(join(distDir, path), "utf8"));
+    const seeded = await compileCatalogEntry(
+        startup, { caxxSeed: seed }, true);
+    if (!seeded.ok || seeded.caxx !== "hit" || seeded.asm !== reply.asm) {
+        fail(`seeded startup compile not a byte-identical hit: `
+            + `ok=${seeded.ok} caxx=${seeded.caxx} `
+            + `asmSame=${seeded.asm === reply.asm} ${seeded.error || ""}`);
+    }
+    const edited = await compileCatalogEntry(
+        { ...startup, source: startup.source + "\n; smoke edit\n" },
+        { caxxSeed: seed }, true);
+    if (!edited.ok || edited.caxx === "hit" || edited.asm !== reply.asm) {
+        fail(`edited seeded compile wrong: ok=${edited.ok} `
+            + `caxx=${edited.caxx} asmSame=${edited.asm === reply.asm} `
+            + `${edited.error || ""}`);
+    }
+    // Touch a library the seeded snapshots were built
+    // from: the new definition must resolve, proving the
+    // stale snapshots missed instead of being served.
+    const touchedFiles = {
+        ...vfs.files,
+        "/lib/std.cazz": vfs.files["/lib/std.cazz"]
+            + "\n'smoke-seed-marker 123\n",
+        "/main.cazz": 'include "lib/std.cazz"\nprint smoke-seed-marker\n',
+    };
+    const touched = await compileCatalogEntry(
+        { ...startup, source: touchedFiles["/main.cazz"] },
+        { caxxSeed: seed, files: touchedFiles }, true);
+    if (!touched.ok || touched.caxx === "hit") {
+        fail(`touched library did not invalidate seeded snapshots: `
+            + `ok=${touched.ok} caxx=${touched.caxx} ${touched.error || ""}`);
+    }
+    console.log(`smoke: prebuilt .caxx ok (startup hit ${seeded.ms} ms `
+        + `vs cold ${reply.ms.toFixed(0)} ms, edited ${edited.ms} ms, `
+        + `touched library rebuilt)`);
+}
 
 // ---- Layer 2: dist/main.js init + Run without Node globals ----
 
@@ -450,6 +518,12 @@ const pageSandbox = {
     fetch: async (url) => {
         if (url === "vfs.json") return { json: async () => vfs };
         if (url === "examples.json") return { json: async () => ({ entries: catalog }) };
+        if (url.startsWith("caxx/")) {
+            return {
+                ok: true,
+                text: async () => readFileSync(join(distDir, url), "utf8"),
+            };
+        }
         throw new Error("unexpected fetch " + url);
     },
     Worker: FakeWorker,
@@ -607,7 +681,7 @@ els.emulator.contentWindow.__cazzillo = {
 };
 await els.run.listeners.click();
 for (const expected of [
-    "compiled in ", "bytes of assembly",
+    "compiled in ", "bytes of assembly", "prebuilt library snapshot hit",
     "assembled in ", "bytes .prg",
     "program running (loaded in ", "direct RAM injection",
 ]) {

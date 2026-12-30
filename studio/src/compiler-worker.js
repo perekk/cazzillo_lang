@@ -14,7 +14,15 @@
 //                amigaDos: boolean (amiga target only: emit an
 //                AmigaDOS HUNK command instead of the bare-metal
 //                ADF), dosCommand/dosArgs: the command name and
-//                argument line the DOS ADF startup-sequence runs }
+//                argument line the DOS ADF startup-sequence runs,
+//                caxxSeed: prebuilt .caxx snapshot texts the
+//                page fetched from the build's caxx/ files
+//                (see build.mjs), seeding the compiler's
+//                library cache so this fresh worker's first
+//                compilation hits instead of re-parsing the
+//                libraries; exportCaxx: build-time only,
+//                return the snapshot texts this compilation
+//                built or used so the build can ship them }
 //                (target defaults to "c64"; zp registers are
 //                not a caller choice any more: C64, VIC-20
 //                and VCS always compile with zp here,
@@ -41,6 +49,19 @@
 // the phase/progress stream below plus diagnostics as data.
 
 import { compileCazzillo, CazzilloCompileError } from "../../cazz.ts";
+
+// Hash of the compiler sources this bundle was built
+// from, stamped in by build.mjs (esbuild define). The
+// prebuilt .caxx snapshots shipped next to the page
+// carry the same hash in their headers; the compiler
+// validates it on every load, so a stale snapshot file
+// served beside a newer bundle misses and the library
+// is parsed instead of a stale snapshot being served.
+// Unbundled (no define) it is undefined and the cache
+// is in-process only, as before.
+/* global __CAZZ_COMPILER_HASH__ */
+const compilerHash = typeof __CAZZ_COMPILER_HASH__ !== "undefined"
+    ? __CAZZ_COMPILER_HASH__ : undefined;
 import { parseAmigaHunk, wrapAmigaAdf, wrapAmigaDosAdf } from "../../src/m68k.ts";
 import { assembleM68k, assembleM68kHunk } from "./m68k-assembler.js";
 
@@ -99,6 +120,10 @@ self.onmessage = async (event) => {
             sharpRom: target === "sharp" ? event.data.sharpRom : undefined,
             compact: target === "sharp" && event.data.compact === true,
             amigaDos: target === "amiga" && event.data.amigaDos === true,
+            caxxSeed: Array.isArray(event.data.caxxSeed)
+                ? event.data.caxxSeed : undefined,
+            caxxCompilerHash: compilerHash,
+            caxxExport: event.data.exportCaxx === true,
             logLevel: "quiet",
             onProgress,
         });
@@ -171,6 +196,12 @@ self.onmessage = async (event) => {
             sharpFree: result.sharpFree,
             assembleMs,
             diagnostics: result.diagnostics,
+            // How the .caxx library cache served this
+            // compilation ("hit" = a prebuilt snapshot
+            // was used), plus the snapshot texts when
+            // the build asked to harvest them.
+            caxx: result.caxx,
+            caxxSnapshots: result.caxxSnapshots,
             ms: performance.now() - started,
         });
     } catch (e) {

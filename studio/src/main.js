@@ -144,6 +144,29 @@ let vfs = null; // { files: {"/lib/core.cazz": "..."}, example, startupId, commi
 let catalog = []; // curated demos/examples from examples.json, sources embedded
 let editor = null; // CodeMirror adapter from editor.js, or null for textarea fallback
 let currentEntry = null; // catalog entry currently loaded, if any
+// Prebuilt .caxx library snapshots shipped by the build
+// (dist/caxx/, listed per catalog entry in examples.json):
+// fetched once per file, cached as text, and seeded into
+// each fresh compiler worker so the first Run of a demo
+// hits the parsed-library snapshot instead of re-parsing
+// the libraries. A failed fetch seeds nothing and the
+// compilation parses as before; the compiler validates
+// every snapshot header (compiler hash, target, options,
+// library contents) before using it, so a stale file can
+// only ever be a miss.
+const caxxSeedCache = new Map(); // path -> Promise<string|null>
+function fetchCaxxSeed(entry) {
+    const paths = (entry && entry.caxx) || [];
+    return Promise.all(paths.map((path) => {
+        if (!caxxSeedCache.has(path)) {
+            caxxSeedCache.set(path, Promise.resolve()
+                .then(() => fetch(path))
+                .then((r) => (r.ok ? r.text() : null))
+                .catch(() => null));
+        }
+        return caxxSeedCache.get(path);
+    })).then((texts) => texts.filter((t) => t !== null));
+}
 let loadedSource = ""; // source as loaded, for unsaved-changes detection
 let lastProgramUrl = null;
 let lastAsmUrl = null;
@@ -402,7 +425,7 @@ function showDiagnostics(diagnostics) {
     editor.setDiagnostics(own);
 }
 
-function compileInWorker(files, allowSelfmod, compileTarget, onProgress, dos = null) {
+function compileInWorker(files, allowSelfmod, compileTarget, onProgress, dos = null, caxxSeed = []) {
     return new Promise((resolve, reject) => {
         const worker = new Worker("compiler-worker.js", { type: "module" });
         const timer = setTimeout(() => {
@@ -431,6 +454,7 @@ function compileInWorker(files, allowSelfmod, compileTarget, onProgress, dos = n
             amigaDos: !!(dos && dos.amigaDos),
             dosCommand: dos ? dos.command : undefined,
             dosArgs: dos ? dos.args : undefined,
+            caxxSeed,
         });
     });
 }
@@ -995,6 +1019,7 @@ async function run() {
     try {
         logStatus("compiling...");
         const files = { ...vfs.files, "/main.cazz": getSource() };
+        const caxxSeed = await fetchCaxxSeed(currentEntry);
         const dosCommand = (currentEntry ? currentEntry.id : "cazzillo")
             .replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 30);
         const compiled = await compileInWorker(files, allowSelfmod, runTarget, (progress) => {
@@ -1007,7 +1032,7 @@ async function run() {
             command: dosCommand,
             args: currentEntry && currentEntry.dosArgs
                 ? currentEntry.dosArgs : "",
-        } : null);
+        } : null, caxxSeed);
         for (const d of compiled.diagnostics) {
             log(`${d.filename}:${d.row}:${d.col}: ${d.warning ? "warning" : "error"}: ${d.message}`);
         }
@@ -1028,7 +1053,9 @@ async function run() {
             }
             return;
         }
-        log(`compiled in ${compiled.ms.toFixed(0)} ms (${compiled.asm.length} bytes of assembly)`);
+        log(`compiled in ${compiled.ms.toFixed(0)} ms (${compiled.asm.length} bytes of assembly)`
+            + (compiled.caxx === "hit"
+                ? ", prebuilt library snapshot hit" : ""));
         if (DEBUG && compiled.phaseMs) {
             const parts = Object.entries(compiled.phaseMs)
                 .map(([phase, ms]) => `${phase} ${ms.toFixed(0)} ms`);
@@ -1234,6 +1261,9 @@ async function run() {
 
 function loadEntry(entry, { announce = true } = {}) {
     currentEntry = entry;
+    // Prefetch the entry's prebuilt library snapshots so
+    // the first Run does not wait on the network for them.
+    fetchCaxxSeed(entry);
     loadedSource = entry.source;
     setSource(entry.source);
     if (entry.vic20Ram) els.vic20Ram.value = entry.vic20Ram;
