@@ -147,13 +147,13 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
 // 414. A union-free library is untouched either way.
 {
     const tokens = tokenize(`include "lib/c64-graphics.cazz"\n'x 1`);
-    check("graphics: border definition on written row 230",
-        rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [230]);
+    check("graphics: border definition on written row 236",
+        rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [236]);
     check("graphics: color-box definitions on written rows",
         rowsOf(tokens, "color-box", "lib/c64-graphics.cazz"),
-        [1875, 1877]);
-    check("graphics: plot on written rows 1879/1886",
-        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [1879, 1886]);
+        [1890, 1892]);
+    check("graphics: plot on written rows 1894/1901",
+        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [1894, 1901]);
 }
 {
     const tokens = tokenize(`include "lib/core.cazz"\n'x 1`);

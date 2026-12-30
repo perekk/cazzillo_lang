@@ -4,8 +4,8 @@
 // shl/shr/bnot/not and inc/dec of a variable all stay
 // on the zp register path -- zero classic fallback --
 // with the simulator's semantics: signed promotion,
-// literal non-adaptation in comparisons (b = -5 is
-// false, the Number literal zero-extends), shift count
+// literal adaptation in comparisons (b = -5 is
+// true, the literal takes the declared S2Long type), shift count
 // at/past 64 or negative is 0, arithmetic shr for
 // S2Long, inc/dec wrap modulo 2^64. A second program
 // covers quad composites: sized/literal quad arrays
@@ -129,7 +129,7 @@ function check(name: string, condition: boolean, detail = "") {
 
 const sim = await runCli(["sim", sourcePath, "--quiet"]);
 check("sim succeeds", sim.success, sim.stderr);
-check("sim output", sim.stdout.trim() === "Y Y Y N Y N Y N Y N Y Y Y Y Y Y N Y Y N E1 E0 I1 5 111 222 255 65535 -1 0 0 -5 Y N 18446744073709551615 -9223372036854775808 2 20 65535 Y 1 18446744073709551614 -1 -2 40 0 0 0 0 0 80 18446744073709551610 4 1 18446744073709551612 6 80 Y 0 Y 9223372036854775807 DONE",
+check("sim output", sim.stdout.trim() === "Y Y Y Y Y N Y N Y N Y Y Y Y Y Y N Y Y N E1 E0 I1 5 111 222 255 65535 -1 0 0 -5 Y N 18446744073709551615 -9223372036854775808 2 20 65535 Y 1 18446744073709551614 -1 -2 40 0 0 0 0 0 80 18446744073709551610 4 1 18446744073709551612 6 80 Y 0 Y 9223372036854775807 DONE",
     JSON.stringify(sim.stdout.trim()));
 
 const zp = await runCli(["c64", "compile", sourcePath,
