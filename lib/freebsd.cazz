@@ -72,6 +72,54 @@ include "lib/core.cazz"
   drop syscall3 SYS_nanosleep delay !addr 0
 ]
 
+; OS FILE ABSTRACTION (Rosa, 2026-12-30): the low words
+; lib/file.cazz is written against, same names and
+; signatures in lib/linux.cazz and lib/freebsd.cazz, so
+; the portable file library above them is one identical
+; text for both systems. Only the numbers in this block
+; differ per OS: syscall numbers and open flag values.
+; Results are the raw kernel return as Number: a value
+; whose SNumber reading is negative is -errno (the
+; FreeBSD carry-flag shim already normalises to that
+; shape). Paths arrive as the address of a NUL-terminated
+; byte string built by lib/file.cazz.
+'syscall5 :['n Number 'a Number 'b Number 'c Number 'd Number
+  '[ asm Number [
+    "mov rax, rdi"
+    "mov rdi, rsi"
+    "mov rsi, rdx"
+    "mov rdx, rcx"
+    "mov r10, r8"
+    "syscall"
+    "jnc syscall_ok_@"
+    "neg rax"
+    "syscall_ok_@:"
+  ]]]
+'SYS_lseek :[ '[478] ]
+'OS_O_RDONLY :[ '[0] ]
+'OS_O_WRONLY :[ '[1] ]
+'OS_O_CREAT :[ '[512] ]
+'OS_O_TRUNC :[ '[1024] ]
+'OS_O_APPEND :[ '[8] ]
+'os-open :['path Number 'flags Number 'mode Number
+  syscall5 SYS_openat [0 - 100] path flags mode
+]
+'os-read :['fd Number 'buf Number 'len Number
+  syscall4 SYS_read fd buf len
+]
+'os-write :['fd Number 'buf Number 'len Number
+  syscall4 SYS_write fd buf len
+]
+'os-close :['fd Number
+  syscall3 SYS_close fd 0
+]
+'os-seek :['fd Number 'offset Number 'whence Number
+  syscall4 SYS_lseek fd offset whence
+]
+'OS_SEEK_SET :[ '[0] ]
+'OS_SEEK_CUR :[ '[1] ]
+'OS_SEEK_END :[ '[2] ]
+
 ; TIME and PROFILE (stage 4, twin of lib/linux.cazz):
 ; clock_gettime with CLOCK_MONOTONIC, which is 4 on
 ; FreeBSD (1 on Linux -- the clock ids differ, like the
