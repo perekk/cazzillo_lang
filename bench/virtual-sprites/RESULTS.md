@@ -315,3 +315,52 @@ Screenshot `demo217_autocommit.png` counts 32.
 `check_virtual_sprites` (probe migrated to the
 auto-commit convention), `check_graphics` and
 `check_machine` green. Full gate not run.
+
+## Pause investigation (Dario, base 854f47c)
+
+Perekk route: `./cazz c64 run
+examples/c64/217_C64_virtual_sprites_32.cazz
+--allow-selfmod`. The flag is irrelevant for
+217: prg byte-identical with and without
+(md5 51a73f59d71e66d1dead445eed604243,
+25,881 bytes). The route itself was the
+suspect: `cazz run` launched `x64 -silent
+file.prg`, the non-cycle-exact emulator with
+whatever model the local VICE config defaults
+to (NTSC on a fresh config), while every
+library timing (wait-blank raster 251, reuse
+triggers) is PAL. Run now launches
+`x64sc -pal -model c64 -autostartprgmode 1
+-autostart file.prg`.
+
+Watchdog (`watchdog217.py`, GUI capture 25 fps,
+20 s, x64sc PAL): component counts 8 in
+341/500 captured frames, 32 in only 68, frozen
+identical runs up to 1.6 s. That is capture
+tearing plus host frame drops, not the
+emulated frame: x11grab samples the window
+mid-render, rows below the beam are not yet
+drawn in the presented buffer, and demo 217
+only changes x every 16 frames so identical
+captures are expected. Frame-complete proof
+is the instrumented probe: `probe217long.cazz`
+2000 iterations warp PAL, event bytes 48/48
+every iteration, commit done raster 270-290
+in 1991/2000, 9 outliers to raster 0-20
+(cold-ish commit, period 2 frames that step).
+Phase border variant: main loop keeps running
+(red wait-blank / green moves), no deadlock
+in x64sc PAL. The trampoline indirect jump
+was audited: after banking $36 it reads the
+KERNAL ROM vector, correct as written.
+
+Demo 216: orbit precomputed into 256-entry
+tables (trig/division per ball per frame
+removed). Moves-done raster still varies
+6..305 over 120 probe frames: the cold commit
+(Y changes every frame, flicker age reorder)
+dominates and occasionally pushes the step to
+2 frames. Declared limit, next lever is a
+cheaper cold commit / incremental plan, not
+demo arithmetic. `check_virtual_sprites`
+green. Full gate not run.

@@ -1445,8 +1445,17 @@ async function main() {
                 await executeShellCommand("xvic",
                     ["-memory", memory, "-autostart", basename + ".prg"]);
             } else {
-                await executeShellCommand(target === "vcs" ? "stella" : "x64",
-                    target === "vcs" ? [basename + ".bin"] : ["-silent", basename + ".prg"]);
+                // x64sc PAL, not x64: the cycle-exact
+                // emulator at the frame rate the C64
+                // libraries time against (wait-blank,
+                // raster sprite multiplexing). The old
+                // x64 with a default NTSC config shows
+                // multiplexed sprites collapsing to one
+                // row with multi-second pauses.
+                await executeShellCommand(target === "vcs" ? "stella" : "x64sc",
+                    target === "vcs" ? [basename + ".bin"]
+                        : ["-pal", "-model", "c64", "-autostartprgmode", "1",
+                           "-autostart", basename + ".prg"]);
             }
         }
         if (verboseLogging()) console.log("Done");

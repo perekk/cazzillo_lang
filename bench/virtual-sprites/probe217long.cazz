@@ -1,0 +1,49 @@
+; Zeno probe: demo 217 loop instrumented.
+; Log per frame at $7000, 8 bytes:
+; raster@blank-lo/hi, zp $52 events processed
+; last frame, zp $53 event bytes, raster@commit
+; done lo/hi, raster@moves done lo/hi.
+include "lib/c64-graphics.cazz"
+spr ball [
+  ".........######........."  "......############......"
+  ".....##############....."  "....################...."
+  "...##################..."  "..####################.."
+  "..####################.."  ".######################."
+  ".######################."  ".######################."
+  ".######################."  ".######################."
+  ".######################."  ".######################."
+  "..####################.."  "..####################.."
+  "...##################..."  "....################...."
+  ".....##############....."  "......############......"
+  ".........######........."
+]
+graphics hires
+color-box WHITE BLACK 0 0 320 200
+loop i 32 [
+  spr-use i ball
+  spr-color i 1 + i - i / 15 * 15
+  spr-on i
+  spr-move i 6 + [i band 7] * 38 [i / 8] * 59
+]
+spr-commit
+'t 0
+'log 0x7000
+loop f 2000 [
+  wait-blank
+  poke log + f * 8 raster-line !<
+  poke log + f * 8 + 1 [raster-line shr 8] !<
+  poke log + f * 8 + 2 [peek 82] !<
+  poke log + f * 8 + 3 [peek 83] !<
+  poke log + f * 8 + 4 raster-line !<
+  poke log + f * 8 + 5 [raster-line shr 8] !<
+  'ph [t / 16] band 15
+  'dx [either [ph < 8] [ph] [16 - ph]] - 4
+  'row t band 3
+  loop c 8 [
+    spr-move row * 8 + c 6 + dx + c * 38 row * 59
+  ]
+  poke log + f * 8 + 6 raster-line !<
+  poke log + f * 8 + 7 [raster-line shr 8] !<
+  t: t + 1
+]
+print "DONE217"

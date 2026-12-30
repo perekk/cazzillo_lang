@@ -4,7 +4,12 @@
 ; then wait-blank auto-commits the dirty shadow
 ; at the start of the blank, so the loop only
 ; moves balls. Explicit spr-commit remains for
-; control when a program wants it.
+; control when a program wants it. The orbit is
+; precomputed once into 256-entry tables: trig
+; and divisions per ball per frame made the
+; loop overrun the frame irregularly (steps of
+; two frames, visible pauses), a table lookup
+; keeps every step inside one frame.
 include "lib/c64-graphics.cazz"
 include "lib/trig.cazz"
 spr ball [
@@ -14,6 +19,12 @@ spr ball [
   "..##########.."  "....######...."
 ]
 'n 16
+'ox array 256 Number
+'oy array 256 Number
+loop a 256 [
+  change ox a [148 + 132 * [cos a !<] !sn / 127] !n
+  change oy a [88 + 82 * [sin a !<] / 127] !n
+]
 graphics hires
 color-box WHITE BLACK 0 0 320 200
 loop i n [spr-use i ball spr-color i i + 1 - i / 15 * 15 spr-on i]
@@ -22,8 +33,8 @@ spr-commit
 while true [
   wait-blank
   loop i n [
-    'a [t + i * 256 / n] !<
-    spr-move i 148 + 132 * [cos a] !sn / 127 88 + 82 * [sin a] / 127
+    'a [t + i * 256 / n] band 255
+    spr-move i ox at a oy at a
   ]
   inc t
 ]
