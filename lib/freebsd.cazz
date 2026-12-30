@@ -198,6 +198,79 @@ include "lib/core.cazz"
   syscall4 SYS_clock_gettime 0 buf 0
 ]
 
+; OS SOCKET ABSTRACTION (Valentina, 2026-12-30):
+; TCP sockets and poll for lib/os.cazz, same names
+; in both OS libraries. Only the numbers differ:
+; syscall numbers, SOL_SOCKET/SO_REUSEADDR, and the
+; sockaddr_in header (FreeBSD: length byte 16 at 0,
+; family byte at 1; Linux: family as u16 at 0; port
+; big-endian at 2 and the IPv4 bytes at 4 on both).
+; AF_INET, SOCK_STREAM and POLLIN agree. os-sockaddr
+; packs a 16-byte sockaddr_in at buf from port and
+; the packed IPv4 number a*16777216+b*65536+c*256+d.
+; pollfd is fd i32, events i16, revents i16 on both.
+'syscall6 :['n Number 'a Number 'b Number 'c Number 'd Number 'e Number
+  '[ asm Number [
+    "mov rax, rdi"
+    "mov rdi, rsi"
+    "mov rsi, rdx"
+    "mov rdx, rcx"
+    "mov r10, r8"
+    "mov r8, r9"
+    "syscall"
+    "jnc syscall_ok_@"
+    "neg rax"
+    "syscall_ok_@:"
+  ]]]
+'SYS_accept :[ '[30] ]
+'SYS_getsockname :[ '[32] ]
+'SYS_socket :[ '[97] ]
+'SYS_connect :[ '[98] ]
+'SYS_bind :[ '[104] ]
+'SYS_setsockopt :[ '[105] ]
+'SYS_listen :[ '[106] ]
+'SYS_poll :[ '[209] ]
+'OS_AF_INET :[ '[2] ]
+'OS_SOCK_STREAM :[ '[1] ]
+'OS_SOL_SOCKET :[ '[65535] ]
+'OS_SO_REUSEADDR :[ '[4] ]
+'OS_POLLIN :[ '[1] ]
+'os-socket :[
+  syscall4 SYS_socket OS_AF_INET OS_SOCK_STREAM 0
+]
+'os-bind :['fd Number 'addr Number 'len Number
+  syscall4 SYS_bind fd addr len
+]
+'os-listen :['fd Number 'backlog Number
+  syscall3 SYS_listen fd backlog
+]
+'os-accept :['fd Number
+  syscall4 SYS_accept fd 0 0
+]
+'os-connect :['fd Number 'addr Number 'len Number
+  syscall4 SYS_connect fd addr len
+]
+'os-setsockopt-reuse :['fd Number 'value-addr Number
+  syscall6 SYS_setsockopt fd OS_SOL_SOCKET
+    OS_SO_REUSEADDR value-addr 4
+]
+'os-getsockname :['fd Number 'addr Number 'len-addr Number
+  syscall4 SYS_getsockname fd addr len-addr
+]
+'os-poll :['fds Number 'nfds Number 'timeout Number
+  syscall4 SYS_poll fds nfds timeout
+]
+'os-sockaddr :['buf Number 'port Number 'ip Number
+  poke buf 16 !<
+  poke buf + 1 2 !<
+  poke buf + 2 [port / 256] !<
+  poke buf + 3 [port % 256] !<
+  poke buf + 4 [ip / 16777216] !<
+  poke buf + 5 [ip / 65536 % 256] !<
+  poke buf + 6 [ip / 256 % 256] !<
+  poke buf + 7 [ip % 256] !<
+]
+
 ; OS VECTOR (Teresa, 2026-12-30): the argc/argv/envp
 ; vector address the backend prelude stored in
 ; __cazz_os_vector at _start (Linux: rsp at entry;

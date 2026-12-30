@@ -1233,6 +1233,28 @@ print read-key
         exitAsm.includes("# NUMBER 1"));
 }
 
+// OS base group 5: TCP sockets and poll, loopback
+// client/server in one process on an ephemeral
+// port. FreeBSD is compile-only, asm inspected for
+// the socket syscall numbers and SOL_SOCKET.
+{
+    const probe = read("tests/os_socket_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "OS SOCKET PROBE ALL OK\n";
+    await checkExpected("os socket probe", probe, expected);
+}
+{
+    const { asm } = await compileFreeBsd(
+        read("bench/os-lib/os_socket_probe_freebsd.cazz"));
+    const numbers = [30, 32, 97, 98, 104, 105, 106, 209, 65535];
+    check("freebsd os socket syscall numbers",
+        numbers.every(n => asm.includes(`# NUMBER ${n}`))
+        && asm.includes("neg rax"),
+        `(${numbers.join(" ")})`);
+}
+
 console.log(failures === 0
     ? `check_x86: all ${checks} checks passed`
     : `check_x86: ${failures} of ${checks} checks FAILED`);

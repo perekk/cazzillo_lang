@@ -168,3 +168,28 @@ between 100 ms and 5 s) and ends with
 `OS TIME PROBE ALL OK`, exit status 0. The exit
 probe prints only `before exit` and the status is
 7.
+
+## Group 5: TCP sockets and poll
+
+Asm inspected: accept 30, getsockname 32, socket
+97, connect 98, bind 104, setsockopt 105, listen
+106, poll 209, SOL_SOCKET 65535, SO_REUSEADDR 4,
+sockaddr_in length byte 16 then family byte 2,
+port big-endian at offset 2; carry-flag shim
+present, including the new syscall6 word. IPv4
+dotted-quad only, no DNS: declared in lib/os.cazz.
+
+```fish
+~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_socket_probe_freebsd.cazz
+~/mio_linguaggio_cazzillo/bench/os-lib/os_socket_probe_freebsd
+echo $status
+```
+
+Expected: one `ok` line per comparison (listen on
+an ephemeral port, connect, accept, send/recv both
+ways, poll readable and poll timeout, localhost,
+end-of-stream, refused connect, malformed host)
+ending with `OS SOCKET PROBE ALL OK`, exit
+status 0. The probe is one process talking to
+itself over loopback; it needs no network and no
+fixed port.

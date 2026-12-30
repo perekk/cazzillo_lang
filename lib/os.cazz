@@ -390,3 +390,278 @@ struct DateTime [
   [d -> year] !str . "-" . mo . "-" . dy . " "
     . hh . ":" . mi . ":" . ss
 ]
+
+; ----------------------------------------------------------------
+; TCP sockets and poll (Valentina, 2026-12-30).
+; The foundation an X11 client stands on: a stream
+; socket plus a timed wait for readability. IPv4
+; only in this step, dotted-quad hosts (and
+; "localhost"); no DNS, no IPv6, no Unix-domain
+; socket yet -- all declared, the X11 Unix socket
+; is the natural next step on this same surface.
+;
+;   'server tcp-listen 0        ; 0 = ephemeral port
+;   'port socket-port server
+;   'client tcp-connect "127.0.0.1" port
+;   'peer tcp-accept server
+;   drop socket-send client "ciao"
+;   if socket-readable? peer 1000 [
+;     print socket-recv peer 4096 ]
+;   drop socket-close peer
+;
+; Socket is derived from SNumber like File: a failed
+; word returns a Socket socket-open? refuses, with
+; os-error holding the errno. tcp-accept and
+; socket-recv block; socket-readable? with a
+; timeout is the non-blocking wait (a negative
+; timeout waits forever, poll semantics), and it
+; also reports a hung-up peer as readable so the
+; following recv sees the end. socket-recv returns
+; one read, up to max bytes: "" with os-error 0 is
+; the peer closing, "" with os-error set is an
+; error. socket-send writes the whole string or
+; fails. Declared: sending to a peer that already
+; closed can raise SIGPIPE, whose default action
+; ends the process; ignoring it needs a signal word
+; this step does not invent.
+; ----------------------------------------------------------------
+derive Socket SNumber
+
+'socket-open? :['s Socket [s !SNumber] >= 0 !sn ]
+'print :[ priority 10 's array Word Socket
+  '[ print [s !SNumber] !str ] ]
+'prin :[ priority 10 's array Word Socket
+  '[ prin [s !SNumber] !str ] ]
+
+; Internal: dotted quad (or "localhost") as the
+; packed number a*16777216+b*65536+c*256+d.
+; os-errno 22 (EINVAL, both systems) when malformed.
+'os-parse-ipv4 :['host String
+  either host = "localhost" [
+    2130706433
+  ] [
+    'parts 0
+    'value 0
+    'part 0
+    'digits 0
+    'bad false
+    'i 0
+    while i <= host # [
+      'c either i < host # [
+        [peek [host !addr + i]] !n
+      ] [
+        46
+      ]
+      either c = 46 [
+        if [digits = 0] or [part > 255] [ bad: true ]
+        value: value * 256 + part
+        inc parts
+        part: 0
+        digits: 0
+      ] [
+        either [c >= 48] and [c <= 57] [
+          part: part * 10 + c - 48
+          inc digits
+          if part > 255 [ bad: true ]
+        ] [
+          bad: true
+        ]
+      ]
+      inc i
+    ]
+    either bad or [[parts = 4] !] [
+      os-errno: 22 !sn
+      0
+    ] [
+      value
+    ]
+  ]
+]
+
+; Internal: a fresh stream socket as raw fd, or the
+; -errno shape with os-errno set.
+'os-new-socket :[
+  'raw os-socket
+  drop os-failed raw
+  raw
+]
+
+'tcp-listen :['port Number
+  os-errno: 0 !sn
+  'fd os-new-socket
+  either fd !sn < 0 !sn [
+    -1 !sn !Socket
+  ] [
+    'one os-buffer 4
+    os-put one 0 1 4
+    drop os-setsockopt-reuse fd one !addr
+    'addr os-buffer 16
+    os-sockaddr addr !addr port 0
+    'raw os-bind fd addr !addr 16
+    either os-failed raw [
+      'saved os-errno
+      drop os-close fd
+      os-errno: saved
+      -1 !sn !Socket
+    ] [
+      'raw2 os-listen fd 16
+      either os-failed raw2 [
+        'saved2 os-errno
+        drop os-close fd
+        os-errno: saved2
+        -1 !sn !Socket
+      ] [
+        fd !sn !Socket
+      ]
+    ]
+  ]
+]
+
+'tcp-connect :['host String 'port Number
+  os-errno: 0 !sn
+  'ip os-parse-ipv4 host
+  either os-errno > 0 !sn [
+    -1 !sn !Socket
+  ] [
+    'fd os-new-socket
+    either fd !sn < 0 !sn [
+      -1 !sn !Socket
+    ] [
+      'addr os-buffer 16
+      os-sockaddr addr !addr port ip
+      'raw os-connect fd addr !addr 16
+      either os-failed raw [
+        'saved os-errno
+        drop os-close fd
+        os-errno: saved
+        -1 !sn !Socket
+      ] [
+        fd !sn !Socket
+      ]
+    ]
+  ]
+]
+
+'tcp-accept :['server Socket
+  os-errno: 0 !sn
+  either socket-open? server [
+    'raw os-accept [server !SNumber] !n
+    either os-failed raw [
+      -1 !sn !Socket
+    ] [
+      raw !sn !Socket
+    ]
+  ] [
+    os-errno: 9 !sn
+    -1 !sn !Socket
+  ]
+]
+
+; The local port of a socket: how a tcp-listen 0
+; program learns its ephemeral port. 0 on error.
+'socket-port :['s Socket
+  os-errno: 0 !sn
+  either socket-open? s [
+    'addr os-buffer 16
+    'len os-buffer 4
+    os-put len 0 16 4
+    'raw os-getsockname [s !SNumber] !n addr !addr len !addr
+    either os-failed raw [
+      0
+    ] [
+      [peek [addr !addr + 2]] !n * 256
+        + [peek [addr !addr + 3]] !n
+    ]
+  ] [
+    os-errno: 9 !sn
+    0
+  ]
+]
+
+'socket-send :['s Socket 'data String
+  os-errno: 0 !sn
+  either socket-open? s [
+    'sent 0
+    'ok true
+    while ok and [sent < data #] [
+      'raw os-write [s !SNumber] !n
+        data !addr + sent data # - sent
+      either os-failed raw [
+        either os-errno = 4 !sn [
+          os-errno: 0 !sn
+        ] [
+          ok: false
+        ]
+      ] [
+        sent: sent + raw
+      ]
+    ]
+    ok
+  ] [
+    os-errno: 9 !sn
+    false
+  ]
+]
+
+'socket-recv :['s Socket 'limit Number
+  os-errno: 0 !sn
+  either socket-open? s [
+    'buf os-buffer limit
+    'raw 0 - 4
+    while raw = 0 - 4 [
+      raw: os-read [s !SNumber] !n buf !addr limit
+      if os-failed raw [
+        if os-errno = 4 !sn [
+          os-errno: 0 !sn
+          raw: 0 - 4
+        ]
+      ]
+    ]
+    either raw !sn < 0 !sn [
+      ""
+    ] [
+      os-copy-bytes buf !addr raw
+    ]
+  ] [
+    os-errno: 9 !sn
+    ""
+  ]
+]
+
+'socket-close :['s Socket
+  os-errno: 0 !sn
+  either socket-open? s [
+    'raw os-close [s !SNumber] !n
+    [os-failed raw] !
+  ] [
+    os-errno: 9 !sn
+    false
+  ]
+]
+
+; Wait up to timeout milliseconds for the socket to
+; become readable (or hang up). False on timeout
+; with os-error 0, false on error with os-error set.
+'socket-readable? :['s Socket 'timeout-ms Number
+  os-errno: 0 !sn
+  either socket-open? s [
+    'fds os-buffer 8
+    os-put fds 0 [s !SNumber] !n 4
+    os-put fds 4 OS_POLLIN 2
+    os-put fds 6 0 2
+    'raw os-poll fds !addr 1 timeout-ms
+    either os-failed raw [
+      false
+    ] [
+      either raw = 0 [
+        false
+      ] [
+        'revents os-get fds 6 2
+        [revents band 17] > 0
+      ]
+    ]
+  ] [
+    os-errno: 9 !sn
+    false
+  ]
+]
