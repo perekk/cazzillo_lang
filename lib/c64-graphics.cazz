@@ -2219,7 +2219,8 @@ def map-ram [poke 1 0x30 !<]
 ; are all zero; it lets a quiet frame skip the
 ; snapshot and age loops entirely. Bit3: the
 ; cached plan (order, assignment, events, first
-; occupants at events+48..55, their count at
+; occupants (record offsets) at events+48..55,
+; their count at
 ; events+56, event-sort flag at events+57)
 ; shows every instance; bit4: a structural
 ; setter (on/off, expand-y, count, adoption)
@@ -2483,7 +2484,12 @@ def GFX_VS_XMSB 16
   gfx_vs_move_core
   gfx-vs-count: [peek 98] !<
 ]
-'spr-move :['hw Number 'x Number 'y Number
+; Inline: the wrapper is a condition, a ceiling
+; check and staging for the naked core; inlining
+; measured about 200 cycles/step cheaper in the
+; demo 216 orbit loop (16 calls), at the cost of
+; the wrapper body at each call site.
+'spr-move :[inline 'hw Number 'x Number 'y Number
   'vx [x + 24] band 511
   either hw < 8 and gfx-vs-on = 0 !< [
     poke 0xd000 + hw * 2 vx !<
@@ -3230,9 +3236,6 @@ def GFX_VS_XMSB 16
     "ADC #$30"
     "TAY"
     "LDA ($54),Y"
-    "ASL"
-    "ASL"
-    "ASL"
     "TAY"
     "INY"
     "LDA ($50),Y"
@@ -3759,6 +3762,9 @@ def GFX_VS_XMSB 16
     "ADC #$30"
     "TAY"
     "LDA $5D"
+    "ASL"
+    "ASL"
+    "ASL"
     "STA ($54),Y"
     "LDA $61"
     "ASL"
@@ -3994,9 +4000,6 @@ def GFX_VS_XMSB 16
     "ADC #$30"
     "TAY"
     "LDA ($54),Y"
-    "ASL"
-    "ASL"
-    "ASL"
     "STA $60"
     "LDY $61"
     "STA ($6C),Y"
