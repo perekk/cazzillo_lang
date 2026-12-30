@@ -151,9 +151,9 @@ function rowsOf(tokens: Tok[], txt: string, suffix = "probe.cazz"): number[] {
         rowsOf(tokens, "border", "lib/c64-graphics.cazz"), [230]);
     check("graphics: color-box definitions on written rows",
         rowsOf(tokens, "color-box", "lib/c64-graphics.cazz"),
-        [1653, 1655]);
-    check("graphics: plot on written rows 1657/1664",
-        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [1657, 1664]);
+        [1875, 1877]);
+    check("graphics: plot on written rows 1879/1886",
+        rowsOf(tokens, "plot", "lib/c64-graphics.cazz"), [1879, 1886]);
 }
 {
     const tokens = tokenize(`include "lib/core.cazz"\n'x 1`);
