@@ -1,0 +1,7 @@
+; BUG probe (Jacopo audit): loop binder k reused as foreach index -> dasm Unknown Mnemonic, garbage V_[...] label. Not fixed in audit.
+include "lib/c64.cazz"
+'bytes array 256 Byte
+'accB 0 !< 'sum 0
+loop 'k' 10 '[sum: sum + k]
+foreach bytes 'k' 'v' [accB: accB + v + [k !<]]
+print sum print accB

@@ -1,0 +1,114 @@
+; Jacopo loop/expression audit probe. CIA totals Long at $C800+4*n.
+; Natural forms vs hand-written equivalents: delta = lever value.
+include "lib/c64.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+struct Ent ['pos Number 'life Byte]
+'ent new Ent ['pos 1234 'life 7 !<]
+struct Mob ['pos Number 'life Number]
+'mobs array 256 Mob
+loop 'k' 256 '[
+  change mobs k new Mob [
+    'pos 1024 + k 'life 100]]
+'bytes array 256 Byte 'nums array 256 Number 'nums2 array 256 Number
+'vB 37 !< 'accB 0 !< 'shB 2 !< 'hits 0 !<
+'vN 1234 'wN 2345 'accN 0 'baseN 16384 'addr 1024 'inv40 0
+'accL 0 !l
+'f2 :['a Number 'b Number a + b]
+'f2b :['a Byte 'b Byte a + b]
+'f3 :['a Number 'b Number 'c Number a + b + c]
+'f4 :['a Number 'b Number 'c Byte 'd Byte a + b + c !n + d !n]
+'f6 :['a Number 'b Number 'c Number 'd Number 'e Number 'f Number a + b + c + d + e + f]
+'i 0 !<
+
+wN: [peek 0xd012] !n + 2000
+vN: [peek 0xd012] !n + 1000
+inv40: wN * 40
+
+
+; 0: empty
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    i: i + 1 !<]]
+store-long 51200 cia-elapsed
+
+; 1: either-and4
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: either [i !n > 3] and [i !n < 200] and [wN > 1000] and [vN < 3000] [1 !<] [2 !<]
+    i: i + 1 !<]]
+store-long 51204 cia-elapsed
+
+; 2: if-and4
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    if [i !n > 3] and [i !n < 200] and [wN > 1000] and [vN < 3000] [inc hits]
+    i: i + 1 !<]]
+store-long 51208 cia-elapsed
+
+; 3: either-simple
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: either i !n < 200 [1 !<] [2 !<]
+    i: i + 1 !<]]
+store-long 51212 cia-elapsed
+
+; 4: either-and2B
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: either [i > 3 !<] and [i < 200 !<] [1 !<] [2 !<]
+    i: i + 1 !<]]
+store-long 51216 cia-elapsed
+
+; 5: if-and2B
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    if [i > 3 !<] and [i < 200 !<] [inc hits]
+    i: i + 1 !<]]
+store-long 51220 cia-elapsed
+
+; 6: or-chain
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    if [i !n < 3] or [i !n > 200] or [wN < 1000] [inc hits]
+    i: i + 1 !<]]
+store-long 51224 cia-elapsed
+
+; 7: either-or
+cia-start
+loop 'r' 100 [
+  i: 0 !<
+  while i < 250 !< [
+    accB: either [i !n < 3] or [i !n > 200] [1 !<] [2 !<]
+    i: i + 1 !<]]
+store-long 51228 cia-elapsed
+
+poke 0xcf00 accB
