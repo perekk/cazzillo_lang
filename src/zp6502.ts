@@ -570,6 +570,17 @@ export function zpInlineRedirectFor(ast: Token): ZpInlineRedirect | undefined {
 }
 
 export function zpScalarVariable(ast: Token): { address: number, size: number } | undefined {
+    // A substituted read (single-use element load, inline
+    // argument forwarding) has no slot: its value is the
+    // substituted expression, and the parameter/local slot
+    // was never written. Resolving it to that slot here
+    // made direct-operand forms read stale shared memory
+    // (the accumulator plus chain over forwarded inline
+    // arguments: a + b + c read b's and c's unwritten
+    // parameter slots). Every caller must fall back to
+    // evaluating the expression, which the substitution
+    // entry points in the register/accumulator emitters do.
+    if (S.zpSingleUseSubstitutions.get(ast) !== undefined) return undefined;
     if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.type === "word" && ast.childs.length !== 0) return undefined;
     const varDef = getWordDefinition(ast.context, ast.txt);
@@ -793,6 +804,7 @@ export function zpByteIndexedTosCopy(
 // to the classic stack path instead of reading a Long slot
 // as a narrow scalar.
 export function zpLongVariable(ast: Token): { address: number, size: number } | undefined {
+    if (S.zpSingleUseSubstitutions.get(ast) !== undefined) return undefined;
     if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.type === "word" && ast.childs.length !== 0) return undefined;
     const varDef = getWordDefinition(ast.context, ast.txt);
@@ -1086,6 +1098,7 @@ export function zpIsPairType(t: ValueType | undefined): boolean {
 }
 
 export function zpPairVariable(ast: Token): { address: number } | undefined {
+    if (S.zpSingleUseSubstitutions.get(ast) !== undefined) return undefined;
     if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.type === "word" && ast.childs.length !== 0) return undefined;
     const varDef = getWordDefinition(ast.context, ast.txt);
@@ -1106,6 +1119,7 @@ export function zpIsStructType(t: ValueType | undefined): boolean {
 }
 
 export function zpStructVariable(ast: Token): { address: number } | undefined {
+    if (S.zpSingleUseSubstitutions.get(ast) !== undefined) return undefined;
     if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.type === "word" && ast.childs.length !== 0) return undefined;
     const varDef = getWordDefinition(ast.context, ast.txt);
@@ -6461,35 +6475,57 @@ export function zpFunctionCall(ast: Token): ZpFunctionCall | undefined {
 // Registers needed to evaluate a zp call whose result lands at
 // the destination register: arguments are staged before any
 // parameter slot is written, in consecutive registers when the
-// total argument width (1 per scalar, 2 per pair) fits, else in
-// static slots with each argument evaluated at the destination
-// register. The result itself needs 1 register, 2 for a pair.
-// Live caller temporaries below the destination are spilled
-// around the call itself, not counted here.
-export function zpCallRegistersNeeded(ast: Token, call: ZpFunctionCall): number | undefined {
+// whole staging evaluation fits, else in static slots with
+// each argument evaluated at the destination register. The
+// result itself needs 1 register, 2 for a pair. Live caller
+// temporaries below the destination are spilled around the
+// call itself, not counted here.
+//
+// Two bounds, and the emitter must not confuse them:
+// zpCallRegistersNeeded is the proof bound a caller checks
+// against the destination register (the static bound when
+// register staging does not fit from a zero base, since the
+// emitter can always fall back to static staging), while
+// zpCallStagedRegistersNeeded is what evaluating every
+// argument at its staging offset actually touches. Choosing
+// register staging from the proof bound alone evaluated a
+// fifth argument needing four registers (a generic div/mod)
+// at R4 and emitted the undefined R7.
+function zpCallArgRegistersNeeded(
+    ast: Token, call: ZpFunctionCall, i: number,
+): number | undefined {
+    return call.params[i].kind === "quad"
+        ? zp64RegistersNeeded(ast.childs[i])
+        : call.params[i].kind === "pair"
+        ? zpPairExprRegistersNeeded(ast.childs[i])
+        : call.params[i].kind === "struct"
+            ? zpStructExprRegistersNeeded(ast.childs[i])
+            : zpExprRegistersNeeded(ast.childs[i]);
+}
+export function zpCallStagedRegistersNeeded(
+    ast: Token, call: ZpFunctionCall,
+): number | undefined {
     const widths = call.params.map(p => p.size === 8 ? 4 : p.size === 4 ? 2 : 1);
-    const totalWidth = widths.reduce((a, b) => a + b, 0);
     let offset = 0;
     let stagedNeeded = call.resultIsQuad ? 4 : call.resultIsPair || call.resultIsLong ? 2 : 1;
-    let staticNeeded = call.resultIsQuad ? 4 : call.resultIsPair || call.resultIsLong ? 2 : 1;
     for (let i = 0; i < ast.childs.length; i++) {
-        const childNeeded = call.params[i].kind === "quad"
-            ? zp64RegistersNeeded(ast.childs[i])
-            : call.params[i].kind === "pair"
-            ? zpPairExprRegistersNeeded(ast.childs[i])
-            : call.params[i].kind === "struct"
-                ? zpStructExprRegistersNeeded(ast.childs[i])
-                : zpExprRegistersNeeded(ast.childs[i]);
+        const childNeeded = zpCallArgRegistersNeeded(ast, call, i);
         if (childNeeded === undefined) return undefined;
         stagedNeeded = Math.max(stagedNeeded, offset + childNeeded);
-        staticNeeded = Math.max(staticNeeded, childNeeded);
         offset += widths[i];
     }
-    // Register staging is used when it fits within R0..R6 from a
-    // zero base; at a nonzero destination the emitter may still
-    // choose static staging, whose need is the smaller bound
-    // already accounted by the caller's register arithmetic.
-    return stagedNeeded <= ZP_REGISTER_COUNT ? stagedNeeded : staticNeeded;
+    return stagedNeeded;
+}
+export function zpCallRegistersNeeded(ast: Token, call: ZpFunctionCall): number | undefined {
+    const stagedNeeded = zpCallStagedRegistersNeeded(ast, call);
+    if (stagedNeeded === undefined) return undefined;
+    if (stagedNeeded <= ZP_REGISTER_COUNT) return stagedNeeded;
+    let staticNeeded = call.resultIsQuad ? 4 : call.resultIsPair || call.resultIsLong ? 2 : 1;
+    for (let i = 0; i < ast.childs.length; i++) {
+        const childNeeded = zpCallArgRegistersNeeded(ast, call, i)!;
+        staticNeeded = Math.max(staticNeeded, childNeeded);
+    }
+    return staticNeeded;
 }
 
 // Naked asm call staging: the body expects its arguments
@@ -7628,9 +7664,14 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
     const offsets: number[] = [];
     let totalWidth = 0;
     for (const w of widths) { offsets.push(totalWidth); totalWidth += w; }
-    const needed = zpCallRegistersNeeded(ast, call)!;
+    // Register staging only when evaluating every argument
+    // at its staging offset stays within R0..R6: the proof
+    // bound zpCallRegistersNeeded is the static bound when
+    // staging does not fit, and deciding from it emitted
+    // R7 for a fifth argument needing four registers.
+    const stagedNeeded = zpCallStagedRegistersNeeded(ast, call)!;
     const stageInRegisters = ast.childs.length > 1
-        && reg + needed <= ZP_REGISTER_COUNT
+        && reg + stagedNeeded <= ZP_REGISTER_COUNT
         && reg + totalWidth <= ZP_REGISTER_COUNT;
     const inlinePlan = S.zpInlineSites.get(ast);
     const recursiveFrame = S.zpRecursiveSelfCalls.get(ast);
@@ -7641,11 +7682,12 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
             ? `; zp: inline call ${ast.txt}, arguments into parameter slots or redirected, ${call.resultIsVoid ? "void result" : call.resultIsPair ? `pair result into R${reg}/R${reg + 1}` : `result into R${reg}`}`
             : `; zp: call ${ast.txt}, arguments into parameter slots, ${call.resultIsVoid ? "void result" : call.resultIsPair ? `pair result into R${reg}/R${reg + 1}` : `result into R${reg}`}`,
     ];
+    // Allocated only if the static staging form below is
+    // actually chosen: the direct interleaved form needs no
+    // staging slots even when register staging does not fit,
+    // because each computed argument is copied into its
+    // parameter slot as soon as it is evaluated.
     let argsLabel = "";
-    if (ast.childs.length > 1 && !stageInRegisters && recursiveFrame === undefined) {
-        argsLabel = `ZP_ARGS_${S.zpLabelIndex++}`;
-        S.zpSpillSlotDefinitions.push(`${argsLabel} DS ${2 * totalWidth}`);
-    }
     // Direct argument copies: a plain variable, a literal, a
     // pair/struct variable or a string literal copies straight
     // into the parameter slot, with no staging register round
@@ -8046,7 +8088,7 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
         }
         for (const child of token.childs) readRanges(child, out);
     };
-    const directSafe = recursiveFrame === undefined && argsLabel === "" && ast.childs.every((child, j) => {
+    const directSafe = recursiveFrame === undefined && ast.childs.every((child, j) => {
         if (directArgs[j] !== undefined) return true;
         if (!zpIsPureExpr(child)) return false;
         const reads: Array<{ address: number, size: number }> = [];
@@ -8071,7 +8113,7 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
     const impureIndices = ast.childs
         .map((child, j) => directArgs[j] === undefined && !zpIsPureExpr(child) ? j : -1)
         .filter(j => j >= 0);
-    const forwardIndex = recursiveFrame === undefined && argsLabel === "" && ast.childs.length > 1
+    const forwardIndex = recursiveFrame === undefined && ast.childs.length > 1
         && impureIndices.length === 1
         && call.params[impureIndices[0]].kind === "scalar"
         && ast.childs.every((child, j) => j === impureIndices[0]
@@ -8094,11 +8136,15 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
         }
     } else if (directSafe && directArgs.some(a => a !== undefined)) {
         // Interleaved in argument order: direct copies at their
-        // position, pure expressions evaluated into their
-        // staging register and copied out at theirs. Evaluation
-        // order is the original one; no parameter slot is
-        // written before an argument that reads it, by the
-        // checks above.
+        // position, pure expressions evaluated and copied out
+        // at theirs -- at their staging register when register
+        // staging fits whole, else at the destination register,
+        // which is safe because nothing is held in a staging
+        // register across an argument here and the proof bound
+        // keeps each evaluation within R0..R6 from there.
+        // Evaluation order is the original one; no parameter
+        // slot is written before an argument that reads it, by
+        // the checks above.
         for (let i = 0; i < ast.childs.length; i++) {
             if (directArgs[i] !== undefined) {
                 asm.push(...directArgs[i]!);
@@ -8125,6 +8171,11 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
         }
     } else {
         S.stringTable.length = stringTableBefore;
+        if (ast.childs.length > 1 && !stageInRegisters
+            && recursiveFrame === undefined) {
+            argsLabel = `ZP_ARGS_${S.zpLabelIndex++}`;
+            S.zpSpillSlotDefinitions.push(`${argsLabel} DS ${2 * totalWidth}`);
+        }
         for (let i = 0; i < ast.childs.length; i++) {
             if (inlinePlan?.redirects[i] !== undefined) continue;
             const stageReg = stageInRegisters ? reg + offsets[i] : reg;
@@ -12526,6 +12577,7 @@ export function zpIsWide64Type(type: ValueType | undefined): boolean {
     return type === "2long" || type === "s2long";
 }
 export function zp64Variable(ast: Token): { address: number, size: number } | undefined {
+    if (S.zpSingleUseSubstitutions.get(ast) !== undefined) return undefined;
     if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     if (ast.type === "word" && ast.childs.length !== 0) return undefined;
     const varDef = getWordDefinition(ast.context, ast.txt);

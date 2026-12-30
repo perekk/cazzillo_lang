@@ -1,0 +1,66 @@
+include "lib/c64.cazz"
+; Call-argument staging probe. Result bytes at $C800.
+; Regression: a computed argument in fifth position or
+; later whose evaluation needs more registers than remain
+; above its staging offset (generic div/mod needs four)
+; was evaluated at R<offset> anyway, emitting references
+; to the undefined R7 and failing in dasm. The reported
+; shape is [10 + [i % 10]] !< as the fifth Byte argument;
+; the neighbours below pin the general form: no cast,
+; div, mul, mod alone, boundary position, power-of-two
+; mod, no mod, impure arguments forcing the staging path,
+; six and seven arguments, an inlined callee, assignment
+; first, signed bytes, and the call nested in a sum so
+; the destination register is nonzero.
+'f5b :[noinline 'a Byte 'b Byte 'c Byte 'd Byte 'e Byte
+  a + b + c + d + e]
+'f5n :[noinline 'a Number 'b Number 'c Number 'd Number 'e Number
+  a + b + c + d + e]
+'f6b :[noinline 'a Byte 'b Byte 'c Byte 'd Byte 'e Byte 'f Byte
+  a + b + c + d + e + f]
+'f7b :[noinline 'a Byte 'b Byte 'c Byte 'd Byte 'e Byte 'f Byte
+  'g Byte a + b + c + d + e + f + g]
+'f5i :['a Byte 'b Byte 'c Byte 'd Byte 'e Byte
+  a + b + c + d + e]
+'f5sb :[noinline 'a SByte 'b SByte 'c SByte 'd SByte 'e SByte
+  a + b + c + d + e]
+'inc1 :[noinline 'x Number x + 1]
+'i 0
+while i < 37 [inc i]
+poke 0xc800 f5b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [10 + [i % 10]] !<
+poke 0xc801 [f5n [i + 0] [i + 1] [i + 2] [i + 3]
+  [10 + [i % 10]]] !<
+poke 0xc802 f5b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [10 + [i / 10]] !<
+poke 0xc803 f5b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [3 * [i % 10]] !<
+poke 0xc804 f5b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [i % 10] !<
+poke 0xc805 f5b [i + 0] !< [i + 1] !< [i + 2] !<
+  [10 + [i % 10]] !< [i + 4] !<
+poke 0xc806 f5b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [10 + [i % 8]] !<
+poke 0xc807 f5b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [10 + i] !<
+poke 0xc808 f5b [inc1 i] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [10 + [i % 10]] !<
+poke 0xc809 f5b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [inc1 [i % 10]] !<
+poke 0xc80a f6b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [i + 4] !< [10 + [i % 10]] !<
+poke 0xc80b f7b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [i + 4] !< [i + 5] !< [10 + [i % 10]] !<
+poke 0xc80c f5i [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [10 + [i % 10]] !<
+'b [10 + [i % 10]] !<
+poke 0xc80d f5b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !< b
+poke 0xc80e [f5sb [i + 0] !sb [i + 1] !sb [i + 2] !sb [i + 3] !sb
+  [10 + [i % 10]] !sb] !<
+poke 0xc80f [f5b [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [10 + [i % 10]] !<] + [f5b [i + 0] !< [i + 1] !< [i + 2] !<
+  [i + 3] !< [10 + [i % 10]] !<] !<
+poke 0xc810 f5i [i + 0] !< [i + 1] !< [i + 2] !< [i + 3] !<
+  [i + 4] !<
+'fx :['a Byte 'b Byte 'c Byte a bxor b bxor c]
+poke 0xc811 fx [i + 0] !< [i + 1] !< [10 + [i % 10]] !<
