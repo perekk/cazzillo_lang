@@ -293,15 +293,21 @@ def scroll_up [asm "JSR SCROLL_UP"]
     nl
 ]
 ; --- machine: raster, joystick, SID --------------------
-; wait-raster line: spin until VIC raster low byte
-; ($D012) equals line (Byte, so lines 256+ alias
-; their low byte; PAL frame is 312 lines). Returns
-; at once if already there: the multiplexing form,
-; call it for a line still ahead this frame.
+; wait-raster line: spin until the VIC raster low
+; byte ($D012) reaches or passes line, the same
+; threshold meaning as the Amiga word. If the line
+; is already past in the current frame it returns
+; at once: it never waits for the next frame. That
+; is the multiplexing and beam-chasing form: "not
+; before this line", and being late costs nothing
+; extra. Byte line, so PAL lines 256+ alias their
+; low byte (the frame is 312 lines): called at
+; raster 280, wait-raster 20 returns at once,
+; because 280 in a Byte is 24, already past 20.
 ; wait-frame: next frame start (raster 0), leaving
 ; line 0 first so a game loop gets one step/frame.
 'wait-raster :['line Byte
-  while [peek 0xd012] < line or [peek 0xd012] > line []]
+  while [peek 0xd012] < line []]
 'wait-frame :[
   while [peek 0xd012] = 0 !< []
   while [peek 0xd012] > 0 !< []]

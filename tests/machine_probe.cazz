@@ -15,6 +15,10 @@ wait-raster 100 !<
 poke 0xc803 peek 0xd012
 wait-raster 200 !<
 poke 0xc804 peek 0xd012
+; threshold: line 100 is already past, returns at
+; once still near raster 200, not next frame
+wait-raster 100 !<
+poke 0xc80c peek 0xd012
 
 ; predicates on synthetic masks: each bit alone
 poke 0xc805 [joy-up? JOY_UP !<] !<
