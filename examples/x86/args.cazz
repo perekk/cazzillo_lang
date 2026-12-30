@@ -1,0 +1,18 @@
+; Arguments and environment example. For FreeBSD
+; change the first include to lib/freebsd.cazz;
+; nothing else changes, lib/os.cazz is identical
+; for both systems.
+; Run: deno run --allow-all cazz.ts linux compile examples/x86/args.cazz
+; then: examples/x86/args uno "due tre"
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+
+prin "programma: " print program-name
+'a args
+prin "argomenti: " print a #
+foreach a 'i' 'arg' [
+  prin "  " prin i prin ": " print arg
+]
+prin "HOME: " print get-env "HOME"
+prin "variabili: " print env #

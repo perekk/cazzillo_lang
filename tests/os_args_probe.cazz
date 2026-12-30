@@ -1,0 +1,34 @@
+; Arguments/environment probe (Teresa, 2026-12-30).
+; Run it with two arguments and one declared variable:
+;   CAZZILLO_PROBE=valore ./os_args_probe uno "due tre"
+; Linux here; for FreeBSD change the include to
+; lib/freebsd.cazz (see bench/os-lib/AZUCENA.md) --
+; everything else, and lib/os.cazz, is identical.
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+
+'a args
+check "args count" a # = 2
+check "args first" [a at 0] = "uno"
+check "args second with space" [a at 1] = "due tre"
+check "program-name nonempty" program-name # > 0
+check "get-env declared" [get-env "CAZZILLO_PROBE"] = "valore"
+check "get-env absent empty" [get-env "CAZZILLO_PROBE_ABSENT_XYZ"] = ""
+check "env nonempty" env # > 0
+
+either fails = 0 [
+  print "OS ARGS PROBE ALL OK"
+] [
+  prin "OS ARGS PROBE FAILS " print fails
+]

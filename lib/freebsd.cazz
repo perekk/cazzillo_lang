@@ -120,6 +120,29 @@ include "lib/core.cazz"
 'OS_SEEK_CUR :[ '[1] ]
 'OS_SEEK_END :[ '[2] ]
 
+; OS VECTOR (Teresa, 2026-12-30): the argc/argv/envp
+; vector address the backend prelude stored in
+; __cazz_os_vector at _start (Linux: rsp at entry;
+; FreeBSD: rdi at entry -- the one entry difference,
+; declared in src/x86.ts; the vector layout, argc then
+; argv pointers, NULL, envp pointers, NULL, is the
+; same). os-vector reads it back; os-peek64 reads one
+; qword (a pointer or argc) at an address. These two
+; words are the whole abstraction lib/os.cazz needs
+; for args/env, and their text is identical in both
+; OS libraries.
+'os_vector :[ naked
+  asm Number [
+    "mov rax, QWORD PTR [rip + __cazz_os_vector]"
+    "ret"
+  ]
+  sim '[ 0 ] ]
+'os-vector :[ '[os_vector] ]
+'os-peek64 :['addr Number
+  '[ asm Number [
+    "mov rax, QWORD PTR [rdi]"
+  ]]]
+
 ; TIME and PROFILE (stage 4, twin of lib/linux.cazz):
 ; clock_gettime with CLOCK_MONOTONIC, which is 4 on
 ; FreeBSD (1 on Linux -- the clock ids differ, like the

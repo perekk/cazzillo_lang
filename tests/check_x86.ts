@@ -53,10 +53,22 @@ const decoder = new TextDecoder();
 const dir = Deno.makeTempDirSync();
 let caseIndex = 0;
 
-async function runCommand(cmd: string, args: string[], cwd?: string) {
-    const out = await new Deno.Command(cmd, {
+async function runCommand(cmd: string, args: string[], cwd?: string,
+    opts?: { env?: Record<string, string>; stdin?: string }) {
+    const command = new Deno.Command(cmd, {
         args, cwd, stdout: "piped", stderr: "piped",
-    }).output();
+        env: opts?.env, stdin: opts?.stdin === undefined ? undefined : "piped",
+    });
+    let out;
+    if (opts?.stdin === undefined) {
+        out = await command.output();
+    } else {
+        const child = command.spawn();
+        const writer = child.stdin.getWriter();
+        await writer.write(new TextEncoder().encode(opts.stdin));
+        await writer.close();
+        out = await child.output();
+    }
     return {
         success: out.success,
         code: out.code,
@@ -68,7 +80,8 @@ async function runCommand(cmd: string, args: string[], cwd?: string) {
 // Compile one program for linux, assemble, link, run.
 // Returns stdout bytes, exit code, asm text and binary
 // size; throws with the failing step named.
-async function compileAndRun(source: string) {
+async function compileAndRun(source: string,
+    opts?: { args?: string[]; env?: Record<string, string>; stdin?: string }) {
     const id = caseIndex++;
     const files = { ...libFiles, "/main.cazz": source };
     const { asm } = await compileCazzillo({
@@ -82,7 +95,8 @@ async function compileAndRun(source: string) {
     if (!assembled.success) throw new Error(`as failed: ${assembled.stderr}`);
     const linked = await runCommand("ld", ["-o", binPath, objPath]);
     if (!linked.success) throw new Error(`ld failed: ${linked.stderr}`);
-    const ran = await runCommand(binPath, []);
+    const ran = await runCommand(binPath, opts?.args ?? [], undefined,
+        { env: opts?.env, stdin: opts?.stdin });
     return {
         asm,
         stdout: ran.stdout,
@@ -123,9 +137,10 @@ async function checkAgainstSimulator(name: string, source: string) {
     }
 }
 
-async function checkExpected(name: string, source: string, expected: string) {
+async function checkExpected(name: string, source: string, expected: string,
+    opts?: { args?: string[]; env?: Record<string, string>; stdin?: string }) {
     try {
-        const native = await compileAndRun(source);
+        const native = await compileAndRun(source, opts);
         // Expected is compared as latin-1 bytes, so a raw
         // emit byte like 147 can be written as \x93.
         const expectedBytes = new Uint8Array(
@@ -1098,6 +1113,38 @@ if (hello !== undefined && heap193 !== undefined) {
         && heap193.asm.includes("mov eax, 11")
         && heap193.asm.includes("mov r10d, 0x22")
         && heap193.asm.includes("mov eax, 60"));
+}
+
+
+// OS base library (Teresa, 2026-12-30), group 1:
+// args/env over the _start vector. Linux runs with
+// real argv/env; FreeBSD is compile-only, asm
+// inspected for the rdi vector store.
+await checkExpected("os args and env", `
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+'a args
+print a #
+print a at 0
+print a at 1
+print program-name # > 0
+print get-env "CAZZILLO_PROBE"
+print [get-env "CAZZILLO_PROBE_ABSENT_XYZ"] = ""
+print env # > 0
+`, "2\nuno\ndue tre\nY\nvalore\nY\nY\n",
+    { args: ["uno", "due tre"], env: { CAZZILLO_PROBE: "valore" } });
+{
+    const { asm } = await compileFreeBsd(`
+include "lib/std.cazz"
+include "lib/freebsd.cazz"
+include "lib/os.cazz"
+print args #
+print get-env "HOME"
+`);
+    check("freebsd os vector from rdi",
+        asm.includes("mov QWORD PTR [rip + __cazz_os_vector], rdi")
+        && asm.includes("__cazz_os_vector:"));
 }
 
 console.log(failures === 0
