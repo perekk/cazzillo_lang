@@ -1147,6 +1147,31 @@ print get-env "HOME"
         && asm.includes("__cazz_os_vector:"));
 }
 
+
+// OS base group 2: stdin line/key, declared EOF.
+await checkExpected("os stdin line and key", `
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+print read-line
+print read-line
+print [stdin-eof?] !
+print read-key
+drop read-key
+print stdin-eof?
+`, "prima\n\nY\n88\nY\n", { stdin: "prima\n\nX" });
+{
+    const { asm } = await compileFreeBsd(`
+include "lib/std.cazz"
+include "lib/freebsd.cazz"
+include "lib/os.cazz"
+print read-line
+print read-key
+`);
+    check("freebsd os stdin read number and shim",
+        asm.includes("# NUMBER 3") && asm.includes("neg rax"));
+}
+
 console.log(failures === 0
     ? `check_x86: all ${checks} checks passed`
     : `check_x86: ${failures} of ${checks} checks FAILED`);

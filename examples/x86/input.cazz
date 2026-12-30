@@ -1,0 +1,24 @@
+; Standard input example: echo lines until an empty
+; line or the end of input. For FreeBSD change the
+; first include to lib/freebsd.cazz; nothing else
+; changes. Declared: no raw terminal mode, the
+; terminal stays canonical with echo, so input is
+; line by line (see lib/os.cazz).
+; Run: deno run --allow-all cazz.ts linux compile examples/x86/input.cazz
+; then: examples/x86/input
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+
+print "scrivi righe, riga vuota per finire"
+'done false
+while done ! [
+  prin "> "
+  'line read-line
+  either [line = ""] or stdin-eof? [
+    done: true
+  ] [
+    prin "hai scritto: " print line
+  ]
+]
+print "fine"

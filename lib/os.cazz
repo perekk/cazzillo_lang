@@ -194,3 +194,83 @@
   ]
   found
 ]
+
+; ----------------------------------------------------------------
+; Standard input. read-line returns one line without
+; its newline (a trailing carriage return is also
+; stripped, so CRLF input reads clean); read-key
+; returns one byte as a Number 0..255. End of input
+; is declared, not hidden: stdin-eof? is true after
+; a call that hit the end, so an empty line ("",
+; eof false) tells apart from no more input ("",
+; eof true), and a last line without newline comes
+; back whole with eof true. On error os-error holds
+; the errno and eof is true. Reads are one byte per
+; syscall: no buffering state, so read-line and
+; read-key mix freely in any order, at the declared
+; cost of a syscall per byte (line input, not bulk
+; transfer; read-bytes on a File is the bulk path).
+;
+; No termios raw mode, declared: the terminal stays
+; in its canonical mode with echo, so on a terminal
+; read-key delivers bytes only after Enter, exactly
+; like read-line; on a pipe or a redirected file
+; both deliver immediately. A raw-mode word (single
+; keypress, no echo, for editors and games) needs
+; the termios layout, which differs per OS, and is
+; a declared future step, not invented here.
+; ----------------------------------------------------------------
+'os-stdin-eof false
+'stdin-eof? :[ os-stdin-eof ]
+
+'read-key :[
+  os-errno: 0 !sn
+  'buf os-buffer 1
+  'raw os-read 0 buf !addr 1
+  either os-failed raw [
+    os-stdin-eof: true
+    0
+  ] [
+    either raw = 0 [
+      os-stdin-eof: true
+      0
+    ] [
+      os-stdin-eof: false
+      [peek buf !addr] !n
+    ]
+  ]
+]
+
+'read-line :[
+  'cap 64
+  'buf os-buffer cap
+  'len 0
+  'done false
+  while done ! [
+    'k read-key
+    either stdin-eof? [
+      done: true
+    ] [
+      either k = 10 [
+        done: true
+      ] [
+        if len = cap [
+          'bigger os-buffer cap * 2
+          'i 0
+          while i < len [
+            poke [bigger !addr + i] peek [buf !addr + i]
+            inc i
+          ]
+          buf: bigger
+          cap: cap * 2
+        ]
+        poke [buf !addr + len] k !<
+        inc len
+      ]
+    ]
+  ]
+  if [len > 0] and [[peek [buf !addr + len - 1]] !n = 13] [
+    dec len
+  ]
+  os-copy-bytes buf !addr len
+]
