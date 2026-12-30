@@ -16,7 +16,13 @@
 ; 16 stamp slots of 640 bytes plus 16 grab/restore
 ; slots of 256, keyed on op/mode/parity/dw/dh,
 ; a moving sprite reuses its slots like
-; hires blit-smc; glyph-smc-prebuild builds every
+; hires blit-smc. Wrapper levers (Sergio): inline
+; last-geometry ensure fast path with noinline hash
+; miss, last-plan stamp cache (same sprite/parity/
+; mode grouped, generation-checked against slot
+; rebuilds), Y continuous across generated rows
+; when cells <= 255 (screen pointers jump the gap,
+; source pointers stay). glyph-smc-prebuild builds every
 ; slot a sprite needs at load, so no build hitch
 ; lands in a frame. Including this file without
 ; --allow-selfmod is a compile error; the pure
@@ -50,6 +56,16 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
 'gfx-gsmc-lastdw 0 !<
 'gfx-gsmc-lastdh 0 !<
 'gfx-gsmc-lastslot 0
+'gfx-gsmc-lastbuf 0
+'gfx-gsmc-planarr 0
+'gfx-gsmc-planparity 255 !<
+'gfx-gsmc-planmode 255 !<
+'gfx-gsmc-plansrc 0
+'gfx-gsmc-plancol 0
+'gfx-gsmc-planbuf 0
+'gfx-gsmc-plandw 0 !<
+'gfx-gsmc-plandh 0 !<
+'gfx-gsmc-planbuilds 0
 
 'gfx_gsmc_call :[ naked asm [
     "LDA #>(gfx_gsmc_done-1)"
@@ -84,6 +100,17 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
   gfx-gsmc-adv 4 !< dw
   gfx-gsmc-adv 6 !< 40 !<
   gfx-gsmc-adv 8 !< 40 !<]
+; Y continuous across rows (cells <= 255): source
+; pointers stay, screen pointers jump the gap.
+'gfx-gsmc-cont 0 !<
+'gfx-gsmc-adv-next :['dw Byte
+  either gfx-gsmc-cont = 1 !< [
+    if dw < 40 !< [
+      gfx-gsmc-adv 6 !< 40 !< - dw
+      gfx-gsmc-adv 8 !< 40 !< - dw]
+  ] [
+    gfx-gsmc-adv-row dw
+  ]]
 'gfx-gsmc-colour :[
   gfx-gsmc-e2 0xb1 !< 4 !<
   gfx-gsmc-e2 0x91 !< 8 !<]
@@ -165,6 +192,7 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
     gfx-gsmc-buffer !addr + slot * 640] [
     gfx-gsmc-buffer !addr + 10240 + slot * 256]
   gfx-gsmc-ip: 0
+  gfx-gsmc-cont: either dw !n * dh !n <= 255 [1 !<] [0 !<]
   inc glyph-smc-builds
   'oy [parity shr 1] band 1 !< 'bp [parity shr 3] band 1 !<
   either op = 0 !< and mode = 0 !< [
@@ -201,45 +229,46 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
     gfx-gsmc-row op mode parity dw
       either oy = 1 !< [12 !<] [15 !<]
     if dh > 1 !< [
-      gfx-gsmc-adv-row dw
+      gfx-gsmc-adv-next dw
       if dh > 2 !< [
         gfx-gsmc-e2 0xa2 !< dh - 2 !<
         'mid gfx-gsmc-ip
         gfx-gsmc-e1 0x8a !<
         gfx-gsmc-e1 0x48 !<
-        gfx-gsmc-e2 0xa0 !< 0 !<
+        if gfx-gsmc-cont = 0 !< [gfx-gsmc-e2 0xa0 !< 0 !<]
         gfx-gsmc-row op mode parity dw 15 !<
         gfx-gsmc-e1 0x68 !<
         gfx-gsmc-e1 0xaa !<
         gfx-gsmc-e1 0xca !<
         gfx-gsmc-e2 0xf0 !< 0 !<
         'p-done gfx-gsmc-ip - 2
-        gfx-gsmc-adv-row dw
+        gfx-gsmc-adv-next dw
         gfx-gsmc-e1 0x4c !<
         gfx-gsmc-e1 [gfx-gsmc-buf + mid] !<
         gfx-gsmc-e1 [[gfx-gsmc-buf + mid] shr 8] !<
         poke gfx-gsmc-buf + p-done + 1
           [gfx-gsmc-ip - p-done - 2] !<
-        gfx-gsmc-adv-row dw
+        gfx-gsmc-adv-next dw
       ]
-      gfx-gsmc-e2 0xa0 !< 0 !<
+      if gfx-gsmc-cont = 0 !< [gfx-gsmc-e2 0xa0 !< 0 !<]
       gfx-gsmc-row op mode parity dw
         either bp = 1 !< [3 !<] [15 !<]
     ]
     gfx-gsmc-e1 0x60 !<
   ] [
+    if gfx-gsmc-cont = 1 !< [gfx-gsmc-e2 0xa0 !< 0 !<]
     gfx-gsmc-e2 0xa2 !< dh
     'row gfx-gsmc-ip
     gfx-gsmc-e1 0x8a !<
     gfx-gsmc-e1 0x48 !<
-    gfx-gsmc-e2 0xa0 !< 0 !<
+    if gfx-gsmc-cont = 0 !< [gfx-gsmc-e2 0xa0 !< 0 !<]
     gfx-gsmc-row op mode parity dw 15 !<
     gfx-gsmc-e1 0x68 !<
     gfx-gsmc-e1 0xaa !<
     gfx-gsmc-e1 0xca !<
     gfx-gsmc-e2 0xf0 !< 0 !<
     'p-done gfx-gsmc-ip - 2
-    gfx-gsmc-adv-row dw
+    gfx-gsmc-adv-next dw
     gfx-gsmc-e1 0x4c !<
     gfx-gsmc-e1 [gfx-gsmc-buf + row] !<
     gfx-gsmc-e1 [[gfx-gsmc-buf + row] shr 8] !<
@@ -249,21 +278,19 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
   ]
 ]
 
-'gfx-gsmc-ensure :['op Byte 'mode Byte 'parity Byte
-    'dw Byte 'dh Byte
+; Ensure: inline last-geometry fast path (grouped
+; calls hit it), hash slot on miss in a noinline
+; slow word, rebuild only on hash collision.
+'gfx-gsmc-ensure-slow :[noinline 'op Byte 'mode Byte
+    'parity Byte 'dw Byte 'dh Byte 'key Byte
   'slot either op = 0 !< [
     [dw !n + dh !n * 5 + parity !n * 7 + mode !n] band 15] [
     [dw !n + dh !n * 9 + op !n * 4] band 15]
   'idx slot + either op = 0 !< [0] [16]
-  'key [op shl 6] bor [parity shl 2] bor [mode band 3 !<]
-  if key = gfx-gsmc-lastkey and dw = gfx-gsmc-lastdw
-      and dh = gfx-gsmc-lastdh [slot: gfx-gsmc-lastslot]
-  if [key = gfx-gsmc-lastkey and dw = gfx-gsmc-lastdw
-      and dh = gfx-gsmc-lastdh] ! and
-      [[gfx-gsmc-valid at idx] = 0 !<
+  if [gfx-gsmc-valid at idx] = 0 !<
       or [[gfx-gsmc-key at idx] = key] !
       or [[gfx-gsmc-kdw at idx] = dw] !
-      or [[gfx-gsmc-kdh at idx] = dh] !] [
+      or [[gfx-gsmc-kdh at idx] = dh] ! [
     gfx-gsmc-build slot op mode parity dw dh
     change gfx-gsmc-valid idx 1 !<
     change gfx-gsmc-key idx key
@@ -274,10 +301,23 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
   gfx-gsmc-lastdw: dw
   gfx-gsmc-lastdh: dh
   gfx-gsmc-lastslot: slot
-  slot
+  gfx-gsmc-lastbuf: either op = 0 !< [
+    gfx-gsmc-buffer !addr + [slot shl 9] + [slot shl 7]] [
+    gfx-gsmc-buffer !addr + 10240 + [slot shl 8]]
+  gfx-gsmc-lastbuf
+]
+'gfx-gsmc-ensure :[inline 'op Byte 'mode Byte 'parity Byte
+    'dw Byte 'dh Byte
+  'key [op shl 6] bor [parity shl 2] bor [mode band 3 !<]
+  either key = gfx-gsmc-lastkey and dw = gfx-gsmc-lastdw
+      and dh = gfx-gsmc-lastdh [
+    gfx-gsmc-lastbuf
+  ] [
+    gfx-gsmc-ensure-slow op mode parity dw dh key
+  ]
 ]
 
-'gfx-gsmc-call :['op Byte 'slot Number 'src Number 'col Number
+'gfx-gsmc-call :[inline 'buf Number 'src Number 'col Number
     'scr Number
   poke 2 src !<
   poke 3 [src shr 8] !<
@@ -287,9 +327,6 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
   poke 7 [scr shr 8] !<
   poke 8 [scr + 54272] !<
   poke 9 [[scr + 54272] shr 8] !<
-  'buf either op = 0 !< [
-    gfx-gsmc-buffer !addr + slot * 640] [
-    gfx-gsmc-buffer !addr + 10240 + slot * 256]
   poke 12 buf !<
   poke 13 [buf shr 8] !<
   gfx_gsmc_call
@@ -316,32 +353,56 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
   ]
 ]
 
+; Stamp with last-plan cache: same sprite, parity
+; and mode as the previous stamp (grouped ships)
+; skips geometry, offset and ensure entirely.
 'stamp-glyphs-smc :['arr array Byte 'x Byte 'y Byte
-  'w [arr at 0] !< 'h [arr at 1] !<
   'mode gfx-blit-mode-value
   'ox x band 1 !< 'oy y band 1 !<
-  'dw [[ox + w - 1 !<] shr 1] + 1 !<
-  'dh [[oy + h - 1 !<] shr 1] + 1 !<
   'cx x shr 1 'cy y shr 1
-  either [mode = 0 !< or mode = 3 !<] and dw <= 13 !<
-      and dh <= 16 !< and cx + dw <= 40 !<
-      and cy + dh <= 25 !< [
-    'parity ox bor [oy shl 1] bor [[[ox + w] band 1 !<] shl 2]
-      bor [[[oy + h] band 1 !<] shl 3]
-    'slot gfx-gsmc-ensure 0 !< mode parity dw dh
-    'dw00 [w + 1 !<] shr 1 'dh00 [h + 1 !<] shr 1
-    'off 0
-    if ox = 1 !< or oy = 1 !< [
-      off: off + 2 * dw00 !n * dh00 !n]
-    if oy = 1 !< [
-      off: off + 2 * [[[1 !< + w - 1 !<] shr 1] + 1 !<] !n * dh00 !n]
-    if ox = 1 !< and oy = 1 !< [
-      off: off + 2 * dw00 !n * [[[1 !< + h - 1 !<] shr 1] + 1 !<] !n]
-    'src arr !addr + 4 + off
-    gfx-gsmc-call 0 !< slot src src + dw !n * dh !n
-      1024 + cy !n * 40 + cx !n
+  'parity ox bor [oy shl 1]
+  either arr !addr = gfx-gsmc-planarr
+      and parity = gfx-gsmc-planparity
+      and mode = gfx-gsmc-planmode
+      and glyph-smc-builds = gfx-gsmc-planbuilds
+      and cx + gfx-gsmc-plandw <= 40 !<
+      and cy + gfx-gsmc-plandh <= 25 !< [
+    gfx-gsmc-call gfx-gsmc-planbuf gfx-gsmc-plansrc
+      gfx-gsmc-plancol
+      1024 + [cy !n shl 5] + [cy !n shl 3] + cx !n
   ] [
-    stamp-glyphs-pre arr x y
+    'w [arr at 0] !< 'h [arr at 1] !<
+    'dw [[ox + w - 1 !<] shr 1] + 1 !<
+    'dh [[oy + h - 1 !<] shr 1] + 1 !<
+    either [mode = 0 !< or mode = 3 !<] and dw <= 13 !<
+        and dh <= 16 !< and cx + dw <= 40 !<
+        and cy + dh <= 25 !< [
+      'pk parity bor [[[ox + w] band 1 !<] shl 2]
+        bor [[[oy + h] band 1 !<] shl 3]
+      'buf gfx-gsmc-ensure 0 !< mode pk dw dh
+      'dw00 [w + 1 !<] shr 1 'dh00 [h + 1 !<] shr 1
+      'off 0
+      if ox = 1 !< or oy = 1 !< [
+        off: off + 2 * dw00 !n * dh00 !n]
+      if oy = 1 !< [
+        off: off + 2 * [[[1 !< + w - 1 !<] shr 1] + 1 !<] !n * dh00 !n]
+      if ox = 1 !< and oy = 1 !< [
+        off: off + 2 * dw00 !n * [[[1 !< + h - 1 !<] shr 1] + 1 !<] !n]
+      'src arr !addr + 4 + off
+      gfx-gsmc-planarr: arr !addr
+      gfx-gsmc-planparity: parity
+      gfx-gsmc-planmode: mode
+      gfx-gsmc-plansrc: src
+      gfx-gsmc-plancol: src + dw !n * dh !n
+      gfx-gsmc-planbuf: buf
+      gfx-gsmc-plandw: dw
+      gfx-gsmc-plandh: dh
+      gfx-gsmc-planbuilds: glyph-smc-builds
+      gfx-gsmc-call buf src gfx-gsmc-plancol
+        1024 + [cy !n shl 5] + [cy !n shl 3] + cx !n
+    ] [
+      stamp-glyphs-pre arr x y
+    ]
   ]
 ]
 
@@ -349,10 +410,10 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
     'dw Byte 'dh Byte
   either dw <= 40 !< and cx + dw <= 40 !<
       and cy + dh <= 25 !< [
-    'slot gfx-gsmc-ensure 2 !< 0 !< 0 !< dw dh
-    gfx-gsmc-call 2 !< slot arr !addr
+    'buf gfx-gsmc-ensure 2 !< 0 !< 0 !< dw dh
+    gfx-gsmc-call buf arr !addr
       arr !addr + dw !n * dh !n
-      1024 + cy !n * 40 + cx !n
+      1024 + [cy !n shl 5] + [cy !n shl 3] + cx !n
   ] [
     grab-cells-idx arr cx cy dw dh
   ]
@@ -362,10 +423,10 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
     'dw Byte 'dh Byte
   either dw <= 40 !< and cx + dw <= 40 !<
       and cy + dh <= 25 !< [
-    'slot gfx-gsmc-ensure 3 !< 0 !< 0 !< dw dh
-    gfx-gsmc-call 3 !< slot arr !addr
+    'buf gfx-gsmc-ensure 3 !< 0 !< 0 !< dw dh
+    gfx-gsmc-call buf arr !addr
       arr !addr + dw !n * dh !n
-      1024 + cy !n * 40 + cx !n
+      1024 + [cy !n shl 5] + [cy !n shl 3] + cx !n
   ] [
     stamp-cells-idx arr cx cy dw dh
   ]
@@ -384,10 +445,10 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
     change arr 1 cy
     change arr 2 dw
     change arr 3 dh
-    'slot gfx-gsmc-ensure 2 !< 0 !< 0 !< dw dh
-    gfx-gsmc-call 2 !< slot arr !addr + 4
+    'buf gfx-gsmc-ensure 2 !< 0 !< 0 !< dw dh
+    gfx-gsmc-call buf arr !addr + 4
       arr !addr + 4 + dw !n * dh !n
-      1024 + cy !n * 40 + cx !n
+      1024 + [cy !n shl 5] + [cy !n shl 3] + cx !n
   ] [
     grab-cells-q arr x y w h
   ]
@@ -397,10 +458,10 @@ include "bench/glyph-sprite/glyph_preshift.cazz"
   'dw [arr at 2] !< 'dh [arr at 3] !<
   either dw <= 40 !< and cx + dw <= 40 !<
       and cy + dh <= 25 !< [
-    'slot gfx-gsmc-ensure 3 !< 0 !< 0 !< dw dh
-    gfx-gsmc-call 3 !< slot arr !addr + 4
+    'buf gfx-gsmc-ensure 3 !< 0 !< 0 !< dw dh
+    gfx-gsmc-call buf arr !addr + 4
       arr !addr + 4 + dw !n * dh !n
-      1024 + cy !n * 40 + cx !n
+      1024 + [cy !n shl 5] + [cy !n shl 3] + cx !n
   ] [
     restore-cells-q arr
   ]
