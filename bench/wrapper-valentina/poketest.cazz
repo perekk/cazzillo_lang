@@ -1,0 +1,8 @@
+include "lib/c64-lores-smc.cazz"
+'arr array 16 Byte
+'f :['a array Byte 'x Byte
+  poke 16 a !addr !<
+  poke 17 [a !addr shr 8] !<
+  poke 18 x
+  poke 20 gfx-blit-mode-value]
+f arr 3 !<

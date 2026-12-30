@@ -1,0 +1,145 @@
+; A/D frame probe for demo 215 (separate program:
+; probe_frame heap+SMC buffer is near $A000):
+; CIA cycles for one frame iteration (logic keys+
+; bullet, then ONE saucer restore/grab/stamp, the
+; wait for the beam excluded: it is idle, not
+; work), alternating saucer A/B like the demo so
+; the stamp plan cache misses as in the demo.
+; Player frame, explosion ship update, components,
+; The 12x6 four-saucer question is probe_small:
+; its geometries would evict demo SMC slots here.
+; 100 iterations each, results as longs at $C800.
+; Background is a scribble pattern; after the
+; benches every background is restored, so the
+; checker can oracle screen+colour 1000/1000.
+include "lib/c64-lores-smc.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'slot 51200
+'builds-at 51472
+'record :[store-long slot cia-elapsed slot: slot + 4
+  poke builds-at glyph-smc-builds !<
+  builds-at: builds-at + 1]
+
+'shape-ship "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
+'col-a "666663366666666333333666663331133366633111111336631777777136777777777777"
+'col-b "444442244444444222222444442228822444422111111224421888888124888888888888"
+'shape-player ".......##..............##.............####........#...####...#...###..####..###..##############.##################..##....##..##"
+'col-p "33377333337777733711117355555555"
+'spr-a array 654 Byte
+'spr-b array 654 Byte
+'spr-p array 310 Byte
+'shape-x1 "..................................................................................................................................####...................######.................########................########................########................########.................######...................####.................................................................................................................................."
+'shape-x2 ".................................................................................######................##########..............##########.............############............############............############............############............############............############.............##########..............##########................######................................................................................."
+'shape-x3 "................................########...............##########.............############...........##############.........################........################........################........################........################........################........################........################.........##############...........############.............##########...............########................................"
+'col-x "222222222222222228822222222887788222222877778222222871178222222877778222222887788222222228822222222222222222"
+'spr-x1 array 954 Byte
+'spr-x2 array 954 Byte
+'spr-x3 array 954 Byte
+'bg-a array 240 Byte
+'bg-b array 240 Byte
+'bg-p array 80 Byte
+'quad rom-array Byte [32 126 124 226 123 97 255
+  236 108 127 225 251 98 252 254 160]
+
+'keys :[if key-down? KEY_A [] if key-down? KEY_D []
+  if key-down? KEY_SPACE []]
+'pattern :[loop 'i' 1000 [
+  poke 1024 + i quad at [i band 15] !<
+  poke 55296 + i [[i % 13] + 1] !<]]
+'mx 0 !< 'bdrawn 0 !<
+; Bullet mirrors the demo: it walks up one
+; quadrant per iteration at x 76 (clear of every
+; sprite here), alternating parity, so an odd
+; buly straddles two cells and both are saved,
+; coloured and restored with
+; stamp-domino / restore-domino, the demo words.
+'buly 30 !< 'bg-bullet array 8 Byte
+'bullet :[
+  stamp-domino bg-bullet 76 !< buly YELLOW !<
+  bdrawn: 1 !<]
+'unbullet :[if bdrawn > 0 !< [
+  restore-domino bg-bullet
+  bdrawn: 0 !<
+  buly: buly - 1 !<
+  if buly < 10 !< [buly: 38 !<]]]
+'one :['bg array Byte 'spr array Byte
+    'x Byte 'y Byte 'w Byte 'h Byte
+  update-glyphs-smc bg spr x y]
+'prime-ships :['ax Byte 'ay Byte 'bx Byte 'by Byte
+  grab-cells-q-smc bg-a ax ay 24 !< 12 !<
+  grab-cells-q-smc bg-b bx by 24 !< 12 !<
+  grab-cells-q-smc bg-p 32 !< 40 !< 16 !< 8 !<
+  stamp-glyphs-smc spr-a ax ay
+  stamp-glyphs-smc spr-b bx by
+  stamp-glyphs-smc spr-p 32 !< 40 !<
+  bullet]
+'restore-ships :[
+  restore-cells-q-smc bg-a
+  restore-cells-q-smc bg-b
+  restore-cells-q-smc bg-p unbullet]
+
+build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<
+build-glyph-sprite4 spr-b shape-ship col-b 24 !< 12 !<
+build-glyph-sprite4 spr-p shape-player col-p 16 !< 8 !<
+build-glyph-sprite4 spr-x1 shape-x1 col-x 24 !< 18 !<
+build-glyph-sprite4 spr-x2 shape-x2 col-x 24 !< 18 !<
+build-glyph-sprite4 spr-x3 shape-x3 col-x 24 !< 18 !<
+graphics lores border BLACK background BLACK
+color WHITE clear-graphics
+blit-mode OR
+stamp-glyphs-smc spr-a 0 !< 0 !<
+stamp-glyphs-smc spr-a 1 !< 0 !<
+stamp-glyphs-smc spr-p 0 !< 0 !<
+stamp-glyphs-smc spr-x3 0 !< 0 !<
+stamp-glyphs-smc spr-x3 1 !< 0 !<
+grab-cells-q-smc bg-a 3 !< 0 !< 18 !< 18 !<
+restore-cells-q-smc bg-a
+grab-cells-q-smc bg-a 4 !< 0 !< 18 !< 18 !<
+restore-cells-q-smc bg-a
+grab-cells-q-smc bg-p 0 !< 0 !< 16 !< 8 !<
+restore-cells-q-smc bg-p
+grab-cells-q-smc bg-a 0 !< 0 !< 24 !< 12 !<
+restore-cells-q-smc bg-a
+grab-cells-q-smc bg-a 1 !< 0 !< 24 !< 12 !<
+restore-cells-q-smc bg-a
+poke 51490 glyph-smc-builds !<
+pattern
+; A/D frame even-X start: keys+bullet+one saucer
+; +player, all moving (saucer x toggles 1 quadrant
+; per its update, player 2 per frame, as demo)
+prime-ships 42 !< 22 !< 14 !< 6 !<
+cia-start
+loop 'i' 100 [unbullet keys
+  either [i band 1 !<] = 0 !< [
+    mx: [42 !< + [[[i band 2 !<] shr 1] !<]] one bg-a spr-a mx 22 !< 24 !< 12 !<] [
+    mx: [14 !< + [[[i band 2 !<] shr 1] !<]] one bg-b spr-b mx 6 !< 24 !< 12 !<]
+  mx: [32 !< + [[i band 1 !<] * 2 !<] !<] one bg-p spr-p mx 40 !< 16 !< 8 !<
+  bullet]
+record
+restore-ships
+; A/D frame odd-X
+prime-ships 39 !< 22 !< 17 !< 6 !<
+cia-start
+loop 'i' 100 [unbullet keys
+  either [i band 1 !<] = 0 !< [
+    mx: [39 !< + [[[i band 2 !<] shr 1] !<]] one bg-a spr-a mx 22 !< 24 !< 12 !<] [
+    mx: [17 !< + [[[i band 2 !<] shr 1] !<]] one bg-b spr-b mx 6 !< 24 !< 12 !<]
+  mx: [32 !< + [[i band 1 !<] * 2 !<] !<] one bg-p spr-p mx 40 !< 16 !< 8 !<
+  bullet]
+record
+restore-ships

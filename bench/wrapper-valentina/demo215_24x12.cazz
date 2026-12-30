@@ -1,0 +1,259 @@
+; Lores software sprites demo (declared demo, over
+; the 25-line example size like breakout 214): two
+; big 24x12-quadrant saucers on circular orbits in
+; counterphase, player ship 16x8 below, A/D move,
+; SPACE fires, a hit explodes in warm filled
+; circles (pre-shifted boom sprites, same stamp
+; path: pure fill-circle measured 129k cycles for
+; the four discs, declared in bench/lores-demo)
+; with SID noise, then the saucer respawns
+; on its orbit. Coloured starfield behind: every
+; sprite saves and restores its background exactly,
+; bits and colours, so stars survive the passage.
+; Sprites are Marco's form: build-glyph-sprite4
+; pre-shifts the four parity variants at definition
+; time, stamp/grab/restore are the generated SMC
+; words, so compile with --allow-selfmod:
+;   cazz c64 compile 215_C64_lores_ships.cazz
+;     --allow-selfmod
+; Without the flag the include is a compile error
+; (declared); outside the SMC domain the library
+; falls back to the pure aligned stamp, same result.
+; This demo stays on screen, OR mode, Y even (orbit
+; and player quantized).
+;
+; Beam chasing, no flicker: one saucer is updated
+; per frame, alternating, and its restore/grab/
+; stamp run in a row only after the raster beam
+; has passed below the saucer (wait-raster is a
+; threshold: already past returns at once). The
+; old saucer stays whole on screen for its whole
+; frame and the new one is whole before the beam
+; reaches it next frame: no erased interval. Each
+; saucer still steps once every two frames, 25/s,
+; as when both were updated in one 1.64-frame step
+; and flickered. Saucer and player updates use
+; update-glyphs-smc (restore+grab+stamp in one
+; call). The player redraws in the same iteration
+; as the saucer while A/D is held, behind the beam
+; below the player, so the saucers no longer pause
+; while the player moves: saucer plus player plus
+; keys and bullet measures 20,002 cycles of work,
+; just over one PAL frame (19,656), so that
+; iteration spans two frames when the saucer is
+; high and one when it is low enough for the beam
+; anchor to absorb it (bench/lores-demo). Boom
+; update is bigger than the beam window and can tear briefly; the
+; other saucer stays intact. Measured in
+; bench/lores-demo.
+; Border meter: red while working, green while
+; waiting for the beam or free: the red bands are
+; the real load, the wait is not work.
+include "lib/c64-lores-smc.cazz"
+
+; Saucer 24x12, one shape, two colour schemes.
+'shape-ship "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
+'col-a "666663366666666333333666663331133366633111111336631777777136777777777777"
+'col-b "444442244444444222222444442228822444422111111224421888888124888888888888"
+'shape-player ".......##..............##.............####........#...####...#...###..####..###..##############.##################..##....##..##"
+'col-p "33377333337777733711117355555555"
+'spr-a array 654 Byte
+'spr-b array 654 Byte
+'spr-p array 310 Byte
+'shape-x1 "..................................................................................................................................####...................######.................########................########................########................########.................######...................####.................................................................................................................................."
+'shape-x2 ".................................................................................######................##########..............##########.............############............############............############............############............############............############.............##########..............##########................######................................................................................."
+'shape-x3 "................................########...............##########.............############...........##############.........################........################........################........################........################........################........################........################.........##############...........############.............##########...............########................................"
+'col-x "222222222222222228822222222887788222222877778222222871178222222877778222222887788222222228822222222222222222"
+'spr-x1 array 954 Byte
+'spr-x2 array 954 Byte
+'spr-x3 array 954 Byte
+'bg-a array 240 Byte
+'bg-b array 240 Byte
+'bg-p array 80 Byte
+
+; Orbit of the saucer top-left, 64 steps, centre
+; 28,14 radius 20x10 quadrants, Y even by design.
+'orbit-x rom-array Byte [48 48 48 47 46 46 45 43
+  42 41 39 37 36 34 32 30 28 26 24 22 20 19 17 15
+  13 11 10 10 9 8 8 8 8 8 8 9 10 10 11 13 14 15 17
+  19 20 22 24 26 28 30 32 34 36 37 39 41 42 43 45
+  46 46 47 48 48]
+'orbit-y rom-array Byte [14 14 16 16 18 18 20 20
+  22 22 22 22 24 24 24 24 24 24 24 24 22 22 22 22
+  20 20 18 18 16 16 14 14 14 14 12 12 10 10 8 8 6 6
+  6 6 4 4 4 4 4 4 4 4 6 6 6 6 8 8 10 10 12 12 14 14]
+'star-col rom-array Byte [1 3 7 12 14 15]
+
+'st array [0 !< 0 !<] 'tm array [0 !< 0 !<]
+'sx array 2 Byte 'sy array 2 Byte
+'ex array 2 Byte 'ey array 2 Byte
+'ang 0 !< 'px 32 !< 'oldpx 32 !< 'drawn 0 !< 'pdrawn 0 !<
+ 'turn 0 !< 'ny 0 !< 'bot 0 !<
+'bullet 0 !< 'bx 0 !< 'by 0 !< 'bdrawn 0 !<
+'shot 0 !<
+; The bullet's saved background (stamp-domino).
+'bg-bullet array 8 Byte
+'place :['id Byte 'a Byte
+  change sx id orbit-x at a
+  change sy id orbit-y at a]
+'hit? :['id Byte
+  [st at id] = 0 !< and bx >= [sx at id]
+    and bx < [sx at id] + 24 !<
+    and by >= [sy at id]
+    and by < [sy at id] + 12 !<]
+'explode :['id Byte
+  change st id 1 !< change tm id 0 !<
+  change ex id [sx at id]
+  change ey id [sy at id] - 2 !<
+  bullet: 0 !< sid-noise 0 3000]
+'restore-ship :['bg array Byte
+  if drawn > 0 !< [restore-cells-q-smc bg]]
+'grab-ship :['bg array Byte 'id Byte
+  either [st at id] = 0 !< [
+    grab-cells-q-smc bg [sx at id] [sy at id]
+      24 !< 12 !<] [
+    grab-cells-q-smc bg [ex at id] + 3 !< [ey at id]
+      18 !< 18 !<]]
+'draw-ship :['spr array Byte 'id Byte
+  either [st at id] = 0 !< [
+    stamp-glyphs-smc spr [sx at id] [sy at id]] [
+    either [tm at id] = 0 !< or [tm at id] = 5 !< [
+      stamp-glyphs-smc spr-x1 [ex at id] [ey at id]] [
+      either [tm at id] = 1 !< or [tm at id] = 4 !< [
+        stamp-glyphs-smc spr-x2 [ex at id] [ey at id]] [
+        stamp-glyphs-smc spr-x3 [ex at id] [ey at id]]]]]
+'advance-boom :['id Byte
+  if [st at id] = 1 !< [
+    change tm id [tm at id] + 1 !<
+    if [tm at id] >= 6 !< [
+      change st id 0 !< sid-off 0 !<]]]
+
+; Raster line just below a sprite whose bottom is
+; quadrant row b: first text row is raster 51 PAL,
+; a quadrant is 4 raster lines, +2 lines margin.
+'below :['b Byte [53 + b * 4] !<]
+; One saucer, behind the beam: wait until the beam
+; is below old and new position, then restore,
+; grab and stamp in a row. Angle: ship 0 at ang,
+; ship 1 at ang+32; ang advances after ship 1, so
+; each saucer steps once every two frames.
+'update-ship :['bg array Byte 'spr array Byte 'id Byte
+  'a either id = 0 !< [ang] [[ang + 32 !<] band 63 !<]
+  ny: orbit-y at a
+  either [st at id] = 0 !< [
+    bot: [sy at id] + 12 !<
+    if ny + 12 !< > bot [bot: ny + 12 !<]
+    border GREEN wait-raster below bot
+    border RED
+    place id a
+    update-glyphs-smc bg spr [sx at id] [sy at id]] [
+    border GREEN
+    wait-raster below [ey at id] + 18 !<
+    border RED
+    restore-ship bg grab-ship bg id
+    draw-ship spr id advance-boom id
+    if [st at id] = 0 !< [place id a]]
+  if id = 1 !< [ang: [ang + 1 !<] band 63 !<]]
+'update-player :[
+  border GREEN wait-raster below 48 !<
+  border RED
+  update-glyphs-smc bg-p spr-p px 40 !<
+  oldpx: px pdrawn: 1 !<]
+
+build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<
+build-glyph-sprite4 spr-b shape-ship col-b 24 !< 12 !<
+build-glyph-sprite4 spr-p shape-player col-p 16 !< 8 !<
+build-glyph-sprite4 spr-x1 shape-x1 col-x 24 !< 18 !<
+build-glyph-sprite4 spr-x2 shape-x2 col-x 24 !< 18 !<
+build-glyph-sprite4 spr-x3 shape-x3 col-x 24 !< 18 !<
+graphics lores border BLACK background BLACK
+color WHITE clear-graphics
+; Warm the exact slots this demo uses, no generic
+; glyph-smc-prebuild: prebuild also builds set-mode
+; and Y-odd slots this demo never touches and can
+; leave a needed slot evicted by cache collisions
+; (Marco's bench), so exact warm alone, measured
+; builds constant through every scene including
+; the explosion. Stamp/grab/restore
+; every geometry once on the cleared screen, then
+; clear again and lay the starfield. The explosion
+; background grab is the 18-wide centre of the
+; 24-wide boom sprite (the disc never lights the
+; outer columns): a full 24x18 grab/restore hash
+; collides with the saucer grab slot and would
+; rebuild generated code at the explosion
+; transition, measured in bench/lores-demo.
+blit-mode OR
+screen-off
+stamp-glyphs-smc spr-a 0 !< 0 !<
+stamp-glyphs-smc spr-a 1 !< 0 !<
+stamp-glyphs-smc spr-p 0 !< 0 !<
+stamp-glyphs-smc spr-x3 0 !< 0 !<
+stamp-glyphs-smc spr-x3 1 !< 0 !<
+grab-cells-q-smc bg-a 3 !< 0 !< 18 !< 18 !<
+restore-cells-q-smc bg-a
+grab-cells-q-smc bg-a 4 !< 0 !< 18 !< 18 !<
+restore-cells-q-smc bg-a
+grab-cells-q-smc bg-p 0 !< 0 !< 16 !< 8 !<
+restore-cells-q-smc bg-p
+grab-cells-q-smc bg-a 0 !< 0 !< 24 !< 12 !<
+restore-cells-q-smc bg-a
+grab-cells-q-smc bg-a 1 !< 0 !< 24 !< 12 !<
+restore-cells-q-smc bg-a
+color WHITE clear-graphics
+screen-on
+color CYAN prin "A/D MOVE  SPACE FIRE"
+loop 'i' 110 [
+  color star-col at [i % 6] !<
+  plot [i * 37 + 11] % 80 2 + [i * 23] % 48]
+sid-volume 15 !<
+; Prime both saucers and the player whole, then
+; chase the beam one update per frame.
+place 0 !< ang place 1 !< 32 !<
+grab-ship bg-a 0 !< grab-ship bg-b 1 !<
+drawn: 1 !<
+draw-ship spr-a 0 !< draw-ship spr-b 1 !<
+grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<
+stamp-glyphs-smc spr-p px 40 !< pdrawn: 1 !<
+wait-frame
+while true [
+  border RED
+  if shot > 0 !< [shot: shot - 1 !<
+    if shot = 0 !< [sid-off 1 !<]]
+  ; key-down? asks each key on its own, so A/D and
+  ; SPACE can be down together; it restores the
+  ; CIA column select itself, nothing to clean up.
+  if [key-down? KEY_A] and px >= 2 !< [px: px - 2 !<]
+  if [key-down? KEY_D] and px <= 62 !< [px: px + 2 !<]
+  if bullet > 0 !< [
+    by: by - 1 !<
+    if by < 2 !< [bullet: 0 !<]
+    if bullet > 0 !< and hit? 0 !< [explode 0 !<]
+    if bullet > 0 !< and hit? 1 !< [explode 1 !<]]
+  if bullet = 0 !< and [key-down? KEY_SPACE] [
+    bx: px + 8 !< by: 38 !< bullet: 1 !<
+    sid-tone 1 9000 SID_PULSE shot: 2 !<]
+  ; One saucer every frame, alternating, and the
+  ; player too when it moved: both behind the beam.
+  either turn = 0 !< [
+    update-ship bg-a spr-a 0 !<] [
+    update-ship bg-b spr-b 1 !<]
+  turn: [turn + 1 !<] band 1 !<
+  if [px = oldpx] ! [update-player]
+  ; Erase the old bullet and draw the new one in
+  ; the same behind-the-beam section as the ships:
+  ; erasing at the loop top, right after the draw
+  ; and before any wait, took it off screen before
+  ; the beam ever reached its row. The bullet is a
+  ; vertical domino: stamp-domino saves the cell
+  ; or two it touches, straddle included, and
+  ; restore-domino puts them back exact, so no
+  ; quadrant stays behind as a trail.
+  if bdrawn > 0 !< [
+    restore-domino bg-bullet
+    bdrawn: 0 !<]
+  if bullet > 0 !< [
+    stamp-domino bg-bullet bx by YELLOW !<
+    bdrawn: 1 !<]
+  border GREEN
+]

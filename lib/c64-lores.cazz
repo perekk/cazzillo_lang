@@ -209,32 +209,34 @@ def LIGHT_GREY 15
 'stamp-domino :['arr array Byte 'x Byte 'y Byte
     'col Byte
   'addr 1024 + [[y shr 1] !n * 40] + [x shr 1] !n
+  'caddr addr + 54272
   'base arr !addr
   poke base addr !< poke base + 1 [addr shr 8] !<
   poke base + 2 peek addr
-  poke base + 3 peek addr + 54272
+  poke base + 3 peek caddr
   either [y band 1] = 0 [
     poke base + 6 0 !<
     'mask either [x band 1] = 0 [5 !<] [10 !<]
     poke addr gfx-lores-quad at mask
-    poke addr + 54272 col] [
+    poke caddr col] [
     poke base + 6 1 !<
     poke base + 4 peek addr + 40
-    poke base + 5 peek addr + 54312
+    poke base + 5 peek caddr + 40
     'top either [x band 1] = 0 [4 !<] [8 !<]
     poke addr gfx-lores-quad at top
-    poke addr + 54272 col
+    poke caddr col
     'bot either [x band 1] = 0 [1 !<] [2 !<]
     poke addr + 40 gfx-lores-quad at bot
-    poke addr + 54312 col]]
+    poke caddr + 40 col]]
 'restore-domino :['arr array Byte
   'base arr !addr
   'addr [peek base] !n + [[peek base + 1] !n shl 8]
+  'caddr addr + 54272
   poke addr peek base + 2
-  poke addr + 54272 peek base + 3
+  poke caddr peek base + 3
   if [peek base + 6] > 0 !< [
     poke addr + 40 peek base + 4
-    poke addr + 54312 peek base + 5]]
+    poke caddr + 40 peek base + 5]]
 
 ; Signed entry for the walks: clip, then Byte core.
 'gfx-lores-plot-sn :['x SNumber 'y SNumber

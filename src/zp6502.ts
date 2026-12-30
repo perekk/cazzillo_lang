@@ -11938,6 +11938,29 @@ export function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         if (shifted !== undefined && shifted.size >= 2) {
             return [`LDA ${shifted.address}+1`];
         }
+        // [arr !addr shr 8]!< : high byte of the data
+        // address stored in the pair slot, one LDA.
+        const shiftedAddr = zpAddrPlan(zpUnwrapExpr(token.childs[0]));
+        if (shiftedAddr?.form === "load") {
+            return [`LDA ${shiftedAddr.address}+1`];
+        }
+        if (shiftedAddr?.form === "slot") {
+            return [`LDA #${(shiftedAddr.address >> 8) & 255}`];
+        }
+    }
+    // arr !addr cast to byte: low byte of the data
+    // address in the pair slot (load form), or of the
+    // slot address itself (slot form, an immediate).
+    // The naked-wrapper staging shape: poke 16 arr
+    // !addr !< / poke 17 [arr !addr shr 8] !<.
+    if (ast.type === "cast_byte") {
+        const addrPlan = zpAddrPlan(token);
+        if (addrPlan?.form === "load") {
+            return [`LDA ${addrPlan.address}`];
+        }
+        if (addrPlan?.form === "slot") {
+            return [`LDA #${addrPlan.address & 255}`];
+        }
     }
     const variable = zpScalarVariable(token);
     if (variable !== undefined && variable.size === 1) {

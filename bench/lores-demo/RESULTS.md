@@ -421,3 +421,33 @@ Declared: explosion update builds one extra
 SMC slot in probe_frame (16 vs 15) with the
 new geometry; demo cadence claim is the A/D
 frame measure, final flicker eye is Perekk's.
+
+Wrapper optimisation (Valentina, Perekk: can the
+wrapper be optimised?): profile showed staging
+zp in update-glyphs-smc dominated by poke forms
+the compiler did not lower: poke 16 arr !addr !<
+and poke 17 [arr !addr shr 8] !< went through
+the TOS pointer (~180 cycles each) because
+compileByteExprToAccumulator had no !addr form.
+Generic compiler lever: !addr low/high byte into
+accumulator (pair slot load, scalar slot
+immediate), so known-address poke is LDA/STA.
+Measured A/D 18x10 17,728 -> 17,008, demo
+26,166 -> 25,487 B before the domino lever.
+Bullet domino: colour address computed once
+(caddr) in stamp/restore-domino instead of
+addr+54272 per access: keys+bullet 1,698 ->
+1,570, A/D 18x10 16,880/16,889 (0.86 frame).
+Rejected measured: inline key-down? +173
+cycles keys+bullet, inline update-glyphs-smc
+-10 cycles +310 B, domino change/at +153,
+staged-init at load (compile did not close).
+Large 24x12 variant (bench/wrapper-valentina,
+demo+probe_ad from 3340f2f + screen-off/on
+warm): A/D 19,702 with lever 1 alone, 19,282/
+19,289 with domino caddr, under one PAL frame
+19,656 with ~370 margin, oracle 1000/1000,
+screenshot demo215_24x12.png both saucers
+whole. Returning to large saucers is now a
+visual choice, not a frame necessity; 18x10
+keeps ~2,770 margin. Demo zero peek/poke stays.
