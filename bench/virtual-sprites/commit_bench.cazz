@@ -1,0 +1,56 @@
+; spr-commit cycle bench, one n per compile: the
+; runner substitutes NVAL. Instances spread over
+; bands so every channel is reused (n=32 arms 24
+; reuse events). Timing is the CIA2 chained timer
+; of bench/oscar-gfx; SEI during the timed loop
+; excludes the raster handler itself, whose cost
+; is counted separately in RESULTS.md. Result:
+; total cycles for 200 commits, Long at $C800.
+include "lib/c64-graphics.cazz"
+spr ball [
+  "....######...."
+  "..##########.."
+  ".############."
+  "##############"
+  "##############"
+  ".############."
+  "..##########.."
+  "....######...."
+]
+'sei :[ '[ asm [ "SEI" ] ] ]
+'cli :[ '[ asm [ "CLI" ] ] ]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<
+]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]
+]
+'n NVAL
+graphics hires
+loop i n [
+  spr-use i ball
+  spr-color i i + 1
+  spr-on i
+  spr-move i 16 + [i band 3] * 72 4 + i * 5
+]
+wait-blank
+spr-commit
+wait-blank
+sei
+cia-start
+loop r 200 [spr-commit]
+'elapsed cia-elapsed
+poke 0xd01a 0 !<
+poke 0xd019 1 !<
+cli
+poke 0xc800 elapsed !<
+poke 0xc801 [elapsed shr 8] !<
+poke 0xc802 [elapsed shr 16] !<
+poke 0xc803 [elapsed shr 24] !<

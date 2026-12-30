@@ -1,0 +1,4 @@
+; DCE baseline: graphics, no sprite words at all.
+include "lib/c64-graphics.cazz"
+graphics hires
+line 0 0 319 199

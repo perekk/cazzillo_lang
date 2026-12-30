@@ -306,11 +306,32 @@ def scroll_up [asm "JSR SCROLL_UP"]
 ; because 280 in a Byte is 24, already past 20.
 ; wait-frame: next frame start (raster 0), leaving
 ; line 0 first so a game loop gets one step/frame.
+; raster-line is the full 9-bit PAL line 0..311
+; (bit 8 lives in $D011 bit 7). wait-blank waits
+; for the start of the vertical blank: the visible
+; bitmap ends at raster 250 (sprite Y 50 + 200
+; rows), so blank starts at 251. Called during the
+; visible frame it waits for this frame's blank,
+; called inside the blank it waits for the next
+; one, so a loop calling it once per frame runs at
+; 50 Hz and never twice in one blank: the same
+; semantics as the Amiga wait-vblank (line 300
+; there), under the C64 name wait-blank for now.
+; From 251 to the first sprite line 50 of the next
+; frame there are 111 lines, about 7000 cycles PAL
+; (63 cycles/line): the game-loop convention is
+; wait-blank first, then commit/logic in that
+; budget. wait-frame keeps its raster-0 meaning.
 'wait-raster :['line Byte
   while [peek 0xd012] < line []]
 'wait-frame :[
   while [peek 0xd012] = 0 !< []
   while [peek 0xd012] > 0 !< []]
+'raster-line :[
+  [[peek 0xd011] band 128] * 2 + [peek 0xd012] !n]
+'wait-blank :[
+  while raster-line >= 251 []
+  while raster-line < 251 []]
 
 ; Joystick port 2 ($DC00, active low): joy2 reads
 ; once and returns pressed mask, bit set = pressed.

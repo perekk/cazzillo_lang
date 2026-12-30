@@ -1,0 +1,74 @@
+; Virtual sprite oracle probe: 12 instances over
+; 8 channels, reuse bands, per-instance collision
+; accumulation, flicker rotation, virtual-off.
+; Results poked to cell RAM $C400 for the checker
+; (the RAM dump cannot see VIC registers):
+;   $C400 register copy at raster 240 ($D000+)
+;   $C430 sprite pointers, $C438 $D015 at copy
+;   $C440 flicker assigned masks, frame A/B
+;   $C444 $D015 after virtual-off + spr-on 3
+;   $C445 raster-line after wait-blank (lo/hi)
+;   $C450 collision? 0..11, $C460 bg-collision?
+;   $C470 assigned channel 0..11, $C480 order
+include "lib/c64-graphics.cazz"
+spr ball [
+  "....######...."
+  "..##########.."
+  ".############."
+  "##############"
+  "##############"
+  ".############."
+  "..##########.."
+  "....######...."
+]
+graphics hires
+color-box WHITE BLACK 0 0 320 200
+; Background block under virtual 2 only.
+fill-rect 160 38 24 21
+loop i 12 [
+  spr-use i ball
+  spr-color i i + 1
+  spr-on i
+  spr-move i 16 + [i band 3] * 72 8 + i * 15
+]
+; Virtual 0 and 1 overlap each other, nothing else.
+spr-move 0 250 20
+spr-move 1 254 24
+loop f 3 [wait-blank spr-commit]
+; Register copy first: the query loop below is
+; slow enough to miss raster 240 (wait-raster is
+; a threshold, it would return next frame).
+wait-raster 240 !<
+loop i 48 [poke 0xc400 + i peek 0xd000 + i]
+loop i 8 [poke 0xc430 + i peek GFX_SCREEN + 0x3f8 + i]
+poke 0xc438 peek 0xd015
+loop i 12 [
+  poke 0xc450 + i [either spr-collision? i [1] [0]] !<
+  poke 0xc460 + i [either spr-bg-collision? i [1] [0]] !<
+  poke 0xc470 + i [gfx-vs at [GFX_VS_ASSIGNED + i]]
+  poke 0xc480 + i [gfx-vs at [GFX_VS_ORDER + i]]
+]
+; Flicker: 12 instances, one band. Frame A shows
+; 0..7, frame B rotates the starved 8..11 in.
+loop i 12 [spr-move i 8 + i * 25 60]
+wait-blank
+spr-commit
+'ma 0
+loop i 12 [
+  if [gfx-vs at [GFX_VS_ASSIGNED + i]] < 8 !< [
+    ma: ma bor [1 shl i]]]
+poke 0xc440 ma !<
+poke 0xc441 [ma shr 8] !<
+wait-blank
+poke 0xc445 [raster-line] !<
+poke 0xc446 [raster-line shr 8] !<
+spr-commit
+'mb 0
+loop i 12 [
+  if [gfx-vs at [GFX_VS_ASSIGNED + i]] < 8 !< [
+    mb: mb bor [1 shl i]]]
+poke 0xc442 mb !<
+poke 0xc443 [mb shr 8] !<
+spr-virtual-off
+spr-on 3
+poke 0xc444 peek 0xd015
