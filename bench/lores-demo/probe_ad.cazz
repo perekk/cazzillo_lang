@@ -35,9 +35,9 @@ include "lib/c64-lores-smc.cazz"
   poke builds-at glyph-smc-builds !<
   builds-at: builds-at + 1]
 
-'shape-ship "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
-'col-a "666663366666666333333666663331133366633111111336631777777136777777777777"
-'col-b "444442244444444222222444442228822444422111111224421888888124888888888888"
+'shape-ship ".......####............########........############....################.####################################.################...##############......####..####.........#......#....."
+'col-a "666336666663333666633111336777777777777777777"
+'col-b "444224444442222444422111224888888888888888888"
 'shape-player ".......##..............##.............####........#...####...#...###..####..###..##############.##################..##....##..##"
 'col-p "33377333337777733711117355555555"
 'spr-a array 654 Byte
@@ -81,8 +81,8 @@ include "lib/c64-lores-smc.cazz"
     'x Byte 'y Byte 'w Byte 'h Byte
   update-glyphs-smc bg spr x y]
 'prime-ships :['ax Byte 'ay Byte 'bx Byte 'by Byte
-  grab-cells-q-smc bg-a ax ay 24 !< 12 !<
-  grab-cells-q-smc bg-b bx by 24 !< 12 !<
+  grab-cells-q-smc bg-a ax ay 18 !< 10 !<
+  grab-cells-q-smc bg-b bx by 18 !< 10 !<
   grab-cells-q-smc bg-p 32 !< 40 !< 16 !< 8 !<
   stamp-glyphs-smc spr-a ax ay
   stamp-glyphs-smc spr-b bx by
@@ -93,8 +93,8 @@ include "lib/c64-lores-smc.cazz"
   restore-cells-q-smc bg-b
   restore-cells-q-smc bg-p unbullet]
 
-build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<
-build-glyph-sprite4 spr-b shape-ship col-b 24 !< 12 !<
+build-glyph-sprite4 spr-a shape-ship col-a 18 !< 10 !<
+build-glyph-sprite4 spr-b shape-ship col-b 18 !< 10 !<
 build-glyph-sprite4 spr-p shape-player col-p 16 !< 8 !<
 build-glyph-sprite4 spr-x1 shape-x1 col-x 24 !< 18 !<
 build-glyph-sprite4 spr-x2 shape-x2 col-x 24 !< 18 !<
@@ -113,9 +113,9 @@ grab-cells-q-smc bg-a 4 !< 0 !< 18 !< 18 !<
 restore-cells-q-smc bg-a
 grab-cells-q-smc bg-p 0 !< 0 !< 16 !< 8 !<
 restore-cells-q-smc bg-p
-grab-cells-q-smc bg-a 0 !< 0 !< 24 !< 12 !<
+grab-cells-q-smc bg-a 0 !< 0 !< 18 !< 10 !<
 restore-cells-q-smc bg-a
-grab-cells-q-smc bg-a 1 !< 0 !< 24 !< 12 !<
+grab-cells-q-smc bg-a 1 !< 0 !< 18 !< 10 !<
 restore-cells-q-smc bg-a
 poke 51490 glyph-smc-builds !<
 pattern
@@ -126,8 +126,8 @@ prime-ships 42 !< 22 !< 14 !< 6 !<
 cia-start
 loop 'i' 100 [unbullet keys
   either [i band 1 !<] = 0 !< [
-    mx: [42 !< + [[[i band 2 !<] shr 1] !<]] one bg-a spr-a mx 22 !< 24 !< 12 !<] [
-    mx: [14 !< + [[[i band 2 !<] shr 1] !<]] one bg-b spr-b mx 6 !< 24 !< 12 !<]
+    mx: [42 !< + [[[i band 2 !<] shr 1] !<]] one bg-a spr-a mx 22 !< 18 !< 10 !<] [
+    mx: [14 !< + [[[i band 2 !<] shr 1] !<]] one bg-b spr-b mx 6 !< 18 !< 10 !<]
   mx: [32 !< + [[i band 1 !<] * 2 !<] !<] one bg-p spr-p mx 40 !< 16 !< 8 !<
   bullet]
 record
@@ -137,8 +137,8 @@ prime-ships 39 !< 22 !< 17 !< 6 !<
 cia-start
 loop 'i' 100 [unbullet keys
   either [i band 1 !<] = 0 !< [
-    mx: [39 !< + [[[i band 2 !<] shr 1] !<]] one bg-a spr-a mx 22 !< 24 !< 12 !<] [
-    mx: [17 !< + [[[i band 2 !<] shr 1] !<]] one bg-b spr-b mx 6 !< 24 !< 12 !<]
+    mx: [39 !< + [[[i band 2 !<] shr 1] !<]] one bg-a spr-a mx 22 !< 18 !< 10 !<] [
+    mx: [17 !< + [[[i band 2 !<] shr 1] !<]] one bg-b spr-b mx 6 !< 18 !< 10 !<]
   mx: [32 !< + [[i band 1 !<] * 2 !<] !<] one bg-p spr-p mx 40 !< 16 !< 8 !<
   bullet]
 record

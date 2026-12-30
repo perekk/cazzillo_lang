@@ -394,3 +394,30 @@ probe_ad and probe_small, builds constant 15/15/9.
 Demo prg 26,054 -> 26,432 B. DCE: example 213
 (lores, no new words) 5,430 B and 53 (KEY_* from
 the library now) 566 B, both unchanged.
+
+Reduced saucers 18x10 (Ugo, Perekk redirect:
+try smaller ships before wrapper work) +
+invisible warm-up. Saucer shape/colours redrawn
+18x10, orbit/hit/explosion centre adjusted;
+probes probe_frame/probe_ad mirror the geometry.
+New library words screen-off/screen-on in
+lib/c64.cazz (DEN bit of $D011): demo hides the
+display before the SMC warm stamps/grabs and
+shows it once the scene is primed, so startup
+generation is not visible; zero peek/poke in
+demo stays. Measured check_demo.ts, 24x12
+before -> 18x10 after: A/D saucer+player+keys+
+bullet 20,095/20,102 -> 17,728/17,731 cycles
+(0.90 PAL frame, under the 19,000 target);
+one saucer+keys+bullet 12,491/13,284 ->
+10,261/10,778; player frame 8,769 -> 8,818
+(noise); keys+bullet 1,693 -> 1,701 (library
+keyboard cost unchanged, not attacked here).
+Oracle screen+colour 1000/1000 probe_frame,
+probe_ad, probe_small. Demo prg 26,309 ->
+26,166 B. Screenshot demo215_18x10.png (VICE
+GUI): both saucers whole, border meter split.
+Declared: explosion update builds one extra
+SMC slot in probe_frame (16 vs 15) with the
+new geometry; demo cadence claim is the A/D
+frame measure, final flicker eye is Perekk's.

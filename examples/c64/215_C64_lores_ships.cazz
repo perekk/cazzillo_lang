@@ -1,6 +1,8 @@
 ; Lores software sprites demo (declared demo, over
 ; the 25-line example size like breakout 214): two
-; big 24x12-quadrant saucers on circular orbits in
+; 18x10-quadrant saucers (reduced variant:
+; the 24x12 form measured saucer+player at
+; 20,095 cycles, over one PAL frame) on circular orbits in
 ; counterphase, player ship 16x8 below, A/D move,
 ; SPACE fires, a hit explodes in warm filled
 ; circles (pre-shifted boom sprites, same stamp
@@ -38,11 +40,10 @@
 ; as the saucer while A/D is held, behind the beam
 ; below the player, so the saucers no longer pause
 ; while the player moves: saucer plus player plus
-; keys and bullet measures 20,002 cycles of work,
-; just over one PAL frame (19,656), so that
-; iteration spans two frames when the saucer is
-; high and one when it is low enough for the beam
-; anchor to absorb it (bench/lores-demo). Boom
+; keys and bullet measures 17,728 cycles of work,
+; under one PAL frame (19,656) with margin, so
+; the saucers keep their cadence while the
+; player moves (bench/lores-demo). Boom
 ; update is bigger than the beam window and can tear briefly; the
 ; other saucer stays intact. Measured in
 ; bench/lores-demo.
@@ -51,10 +52,10 @@
 ; the real load, the wait is not work.
 include "lib/c64-lores-smc.cazz"
 
-; Saucer 24x12, one shape, two colour schemes.
-'shape-ship "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
-'col-a "666663366666666333333666663331133366633111111336631777777136777777777777"
-'col-b "444442244444444222222444442228822444422111111224421888888124888888888888"
+; Saucer 18x10, one shape, two colour schemes.
+'shape-ship ".......####............########........############....################.####################################.################...##############......####..####.........#......#....."
+'col-a "666336666663333666633111336777777777777777777"
+'col-b "444224444442222444422111224888888888888888888"
 'shape-player ".......##..............##.............####........#...####...#...###..####..###..##############.##################..##....##..##"
 'col-p "33377333337777733711117355555555"
 'spr-a array 654 Byte
@@ -98,12 +99,12 @@ include "lib/c64-lores-smc.cazz"
   change sy id orbit-y at a]
 'hit? :['id Byte
   [st at id] = 0 !< and bx >= [sx at id]
-    and bx < [sx at id] + 24 !<
+    and bx < [sx at id] + 18 !<
     and by >= [sy at id]
-    and by < [sy at id] + 12 !<]
+    and by < [sy at id] + 10 !<]
 'explode :['id Byte
   change st id 1 !< change tm id 0 !<
-  change ex id [sx at id]
+  change ex id [sx at id] - 3 !<
   change ey id [sy at id] - 2 !<
   bullet: 0 !< sid-noise 0 3000]
 'restore-ship :['bg array Byte
@@ -111,7 +112,7 @@ include "lib/c64-lores-smc.cazz"
 'grab-ship :['bg array Byte 'id Byte
   either [st at id] = 0 !< [
     grab-cells-q-smc bg [sx at id] [sy at id]
-      24 !< 12 !<] [
+      18 !< 10 !<] [
     grab-cells-q-smc bg [ex at id] + 3 !< [ey at id]
       18 !< 18 !<]]
 'draw-ship :['spr array Byte 'id Byte
@@ -141,8 +142,8 @@ include "lib/c64-lores-smc.cazz"
   'a either id = 0 !< [ang] [[ang + 32 !<] band 63 !<]
   ny: orbit-y at a
   either [st at id] = 0 !< [
-    bot: [sy at id] + 12 !<
-    if ny + 12 !< > bot [bot: ny + 12 !<]
+    bot: [sy at id] + 10 !<
+    if ny + 10 !< > bot [bot: ny + 10 !<]
     border GREEN wait-raster below bot
     border RED
     place id a
@@ -160,13 +161,17 @@ include "lib/c64-lores-smc.cazz"
   update-glyphs-smc bg-p spr-p px 40 !<
   oldpx: px pdrawn: 1 !<]
 
-build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<
-build-glyph-sprite4 spr-b shape-ship col-b 24 !< 12 !<
+build-glyph-sprite4 spr-a shape-ship col-a 18 !< 10 !<
+build-glyph-sprite4 spr-b shape-ship col-b 18 !< 10 !<
 build-glyph-sprite4 spr-p shape-player col-p 16 !< 8 !<
 build-glyph-sprite4 spr-x1 shape-x1 col-x 24 !< 18 !<
 build-glyph-sprite4 spr-x2 shape-x2 col-x 24 !< 18 !<
 build-glyph-sprite4 spr-x3 shape-x3 col-x 24 !< 18 !<
 graphics lores border BLACK background BLACK
+; Warm-up below stamps/grabs on the screen:
+; hide the display (border colour only) until
+; the scene is primed, so no generation shows.
+screen-off
 color WHITE clear-graphics
 ; Warm the exact slots this demo uses, no generic
 ; glyph-smc-prebuild: prebuild also builds set-mode
@@ -195,9 +200,9 @@ grab-cells-q-smc bg-a 4 !< 0 !< 18 !< 18 !<
 restore-cells-q-smc bg-a
 grab-cells-q-smc bg-p 0 !< 0 !< 16 !< 8 !<
 restore-cells-q-smc bg-p
-grab-cells-q-smc bg-a 0 !< 0 !< 24 !< 12 !<
+grab-cells-q-smc bg-a 0 !< 0 !< 18 !< 10 !<
 restore-cells-q-smc bg-a
-grab-cells-q-smc bg-a 1 !< 0 !< 24 !< 12 !<
+grab-cells-q-smc bg-a 1 !< 0 !< 18 !< 10 !<
 restore-cells-q-smc bg-a
 color WHITE clear-graphics
 color CYAN prin "A/D MOVE  SPACE FIRE"
@@ -213,6 +218,7 @@ drawn: 1 !<
 draw-ship spr-a 0 !< draw-ship spr-b 1 !<
 grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<
 stamp-glyphs-smc spr-p px 40 !< pdrawn: 1 !<
+screen-on
 wait-frame
 while true [
   border RED

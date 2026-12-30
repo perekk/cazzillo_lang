@@ -329,6 +329,12 @@ def scroll_up [asm "JSR SCROLL_UP"]
   while [peek 0xd012] > 0 !< []]
 'raster-line :[
   [[peek 0xd011] band 128] * 2 + [peek 0xd012] !n]
+; Hide/show the display: clearing DEN (bit 4
+; of $D011) blanks the picture to the border
+; colour while screen memory keeps working,
+; for invisible warm-up/scene building.
+'screen-off :[poke 0xd011 [[peek 0xd011] band 239] !<]
+'screen-on :[poke 0xd011 [[peek 0xd011] bor 16] !<]
 'wait-blank :[
   while raster-line >= 251 []
   while raster-line < 251 []]
