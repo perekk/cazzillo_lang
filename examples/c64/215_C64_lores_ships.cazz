@@ -1,0 +1,210 @@
+; Lores software sprites demo (declared demo, over
+; the 25-line example size like breakout 214): two
+; big 24x12-quadrant saucers on circular orbits in
+; counterphase, player ship 16x8 below, A/D move,
+; SPACE fires, a hit explodes in warm filled
+; circles (pre-shifted boom sprites, same stamp
+; path: pure fill-circle measured 129k cycles for
+; the four discs, declared in bench/lores-demo)
+; with SID noise, then the saucer respawns
+; on its orbit. Coloured starfield behind: every
+; sprite saves and restores its background exactly,
+; bits and colours, so stars survive the passage.
+; Sprites are Marco's form: build-glyph-sprite4
+; pre-shifts the four parity variants at definition
+; time, stamp/grab/restore are the generated SMC
+; words with Sergio's wrapper levers (inline
+; last-geometry ensure, last-plan stamp cache,
+; Y-continuous generated rows), so compile with
+; --allow-selfmod:
+;   cazz c64 compile 215_C64_lores_ships.cazz
+;     --allow-selfmod
+; Without the flag the include is a compile error
+; (declared); outside the SMC domain the library
+; falls back to the pure aligned stamp, same result.
+; This demo stays on screen, OR mode, Y even (orbit
+; and player quantized): measured frame work is
+; 1.64-1.70 PAL frames with the player still (a
+; static player is not redrawn: saucers and
+; explosions never reach its rows, declared), so
+; the loop runs one step every two frames; holding
+; A/D pays the player redraw on top, 2.35 frames.
+; Restore/grab/stamp are grouped by operation so
+; the second saucer hits Sergio's last-geometry
+; ensure fast path; the last-plan stamp cache
+; cannot hit here, the two saucers are different
+; sprites alternating, declared in bench/lores-demo.
+; Border meter: red at frame start,
+; green when the loop work is done, then wait-frame:
+; the red/green split in the border is the load.
+include "lib/c64-lores-smc.cazz"
+
+; Saucer 24x12, one shape, two colour schemes.
+'shape-ship "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
+'col-a "666663366666666333333666663331133366633111111336631777777136777777777777"
+'col-b "444442244444444222222444442228822444422111111224421888888124888888888888"
+'shape-player ".......##..............##.............####........#...####...#...###..####..###..##############.##################..##....##..##"
+'col-p "33377333337777733711117355555555"
+'spr-a array 654 Byte
+'spr-b array 654 Byte
+'spr-p array 310 Byte
+'shape-x1 "..................................................................................................................................####...................######.................########................########................########................########.................######...................####.................................................................................................................................."
+'shape-x2 ".................................................................................######................##########..............##########.............############............############............############............############............############............############.............##########..............##########................######................................................................................."
+'shape-x3 "................................########...............##########.............############...........##############.........################........################........################........################........################........################........################........################.........##############...........############.............##########...............########................................"
+'col-x "222222222222222228822222222887788222222877778222222871178222222877778222222887788222222228822222222222222222"
+'spr-x1 array 954 Byte
+'spr-x2 array 954 Byte
+'spr-x3 array 954 Byte
+'bg-a array 240 Byte
+'bg-b array 240 Byte
+'bg-p array 80 Byte
+
+; Orbit of the saucer top-left, 64 steps, centre
+; 28,14 radius 20x10 quadrants, Y even by design.
+'orbit-x rom-array Byte [48 48 48 47 46 46 45 43
+  42 41 39 37 36 34 32 30 28 26 24 22 20 19 17 15
+  13 11 10 10 9 8 8 8 8 8 8 9 10 10 11 13 14 15 17
+  19 20 22 24 26 28 30 32 34 36 37 39 41 42 43 45
+  46 46 47 48 48]
+'orbit-y rom-array Byte [14 14 16 16 18 18 20 20
+  22 22 22 22 24 24 24 24 24 24 24 24 22 22 22 22
+  20 20 18 18 16 16 14 14 14 12 12 10 10 8 8 6 6
+  6 6 4 4 4 4 4 4 4 4 6 6 6 6 8 8 10 10 12 12 14]
+'star-col rom-array Byte [1 3 7 12 14 15]
+
+'st array [0 !< 0 !<] 'tm array [0 !< 0 !<]
+'sx array 2 Byte 'sy array 2 Byte
+'ex array 2 Byte 'ey array 2 Byte
+'ang 0 !< 'px 32 !< 'oldpx 32 !< 'drawn 0 !< 'pdrawn 0 !<
+'bullet 0 !< 'bx 0 !< 'by 0 !< 'bdrawn 0 !<
+'baddr 0 'bcode 0 !< 'bcol 0 !< 'shot 0 !<
+
+'key-a :[poke 0xdc00 0xfd !<
+  [[peek 0xdc01] band 4] = 0]
+'key-d :[poke 0xdc00 0xfb !<
+  [[peek 0xdc01] band 4] = 0]
+'key-space :[poke 0xdc00 0x7f !<
+  [[peek 0xdc01] band 16] = 0]
+'place :['id Byte 'a Byte
+  change sx id orbit-x at a
+  change sy id orbit-y at a]
+'hit? :['id Byte
+  [st at id] = 0 !< and bx >= [sx at id]
+    and bx < [sx at id] + 24 !<
+    and by >= [sy at id]
+    and by < [sy at id] + 12 !<]
+'explode :['id Byte
+  change st id 1 !< change tm id 0 !<
+  change ex id [sx at id]
+  change ey id [sy at id] - 2 !<
+  bullet: 0 !< sid-noise 0 3000]
+'restore-ship :['bg array Byte
+  if drawn > 0 !< [restore-cells-q-smc bg]]
+'grab-ship :['bg array Byte 'id Byte
+  either [st at id] = 0 !< [
+    grab-cells-q-smc bg [sx at id] [sy at id]
+      24 !< 12 !<] [
+    grab-cells-q-smc bg [ex at id] + 3 !< [ey at id]
+      18 !< 18 !<]]
+'draw-ship :['spr array Byte 'id Byte
+  either [st at id] = 0 !< [
+    stamp-glyphs-smc spr [sx at id] [sy at id]] [
+    either [tm at id] = 0 !< or [tm at id] = 5 !< [
+      stamp-glyphs-smc spr-x1 [ex at id] [ey at id]] [
+      either [tm at id] = 1 !< or [tm at id] = 4 !< [
+        stamp-glyphs-smc spr-x2 [ex at id] [ey at id]] [
+        stamp-glyphs-smc spr-x3 [ex at id] [ey at id]]]]]
+'advance-boom :['id Byte
+  if [st at id] = 1 !< [
+    change tm id [tm at id] + 1 !<
+    if [tm at id] >= 6 !< [
+      change st id 0 !< sid-off 0 !<]]]
+
+build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<
+build-glyph-sprite4 spr-b shape-ship col-b 24 !< 12 !<
+build-glyph-sprite4 spr-p shape-player col-p 16 !< 8 !<
+build-glyph-sprite4 spr-x1 shape-x1 col-x 24 !< 18 !<
+build-glyph-sprite4 spr-x2 shape-x2 col-x 24 !< 18 !<
+build-glyph-sprite4 spr-x3 shape-x3 col-x 24 !< 18 !<
+graphics lores border BLACK background BLACK
+color WHITE clear-graphics
+; Warm the exact slots this demo uses, no generic
+; glyph-smc-prebuild: prebuild also builds set-mode
+; and Y-odd slots this demo never touches and can
+; leave a needed slot evicted by cache collisions
+; (Marco's bench), so exact warm alone, measured
+; builds constant through every scene including
+; the explosion. Stamp/grab/restore
+; every geometry once on the cleared screen, then
+; clear again and lay the starfield. The explosion
+; background grab is the 18-wide centre of the
+; 24-wide boom sprite (the disc never lights the
+; outer columns): a full 24x18 grab/restore hash
+; collides with the saucer grab slot and would
+; rebuild generated code at the explosion
+; transition, measured in bench/lores-demo.
+blit-mode OR
+stamp-glyphs-smc spr-a 0 !< 0 !<
+stamp-glyphs-smc spr-a 1 !< 0 !<
+stamp-glyphs-smc spr-p 0 !< 0 !<
+stamp-glyphs-smc spr-x3 0 !< 0 !<
+stamp-glyphs-smc spr-x3 1 !< 0 !<
+grab-cells-q-smc bg-a 3 !< 0 !< 18 !< 18 !<
+restore-cells-q-smc bg-a
+grab-cells-q-smc bg-a 4 !< 0 !< 18 !< 18 !<
+restore-cells-q-smc bg-a
+grab-cells-q-smc bg-p 0 !< 0 !< 16 !< 8 !<
+restore-cells-q-smc bg-p
+grab-cells-q-smc bg-a 0 !< 0 !< 24 !< 12 !<
+restore-cells-q-smc bg-a
+grab-cells-q-smc bg-a 1 !< 0 !< 24 !< 12 !<
+restore-cells-q-smc bg-a
+color WHITE clear-graphics
+color CYAN prin "A/D MOVE  SPACE FIRE"
+loop 'i' 110 [
+  color star-col at [i % 6] !<
+  plot [i * 37 + 11] % 80 2 + [i * 23] % 48]
+sid-volume 15 !<
+while true [
+  wait-frame
+  poke 0xd020 2 !<
+  if shot > 0 !< [shot: shot - 1 !<
+    if shot = 0 !< [sid-off 1 !<]]
+  if bdrawn > 0 !< [
+    poke baddr bcode poke baddr + 54272 bcol
+    bdrawn: 0 !<]
+  restore-ship bg-a
+  restore-ship bg-b
+  ang: [ang + 1 !<] band 63 !<
+  place 0 !< ang
+  place 1 !< [ang + 32 !<] band 63 !<
+  if key-a and px >= 2 !< [px: px - 2 !<]
+  if key-d and px <= 62 !< [px: px + 2 !<]
+  if bullet > 0 !< [
+    by: by - 2 !<
+    if by < 2 !< [bullet: 0 !<]
+    if bullet > 0 !< and hit? 0 !< [explode 0 !<]
+    if bullet > 0 !< and hit? 1 !< [explode 1 !<]]
+  if bullet = 0 !< and key-space [
+    bx: px + 8 !< by: 38 !< bullet: 1 !<
+    sid-tone 1 9000 SID_PULSE shot: 2 !<]
+  poke 0xdc00 255 !<
+  grab-ship bg-a 0 !<
+  grab-ship bg-b 1 !<
+  drawn: 1 !<
+  draw-ship spr-a 0 !<
+  draw-ship spr-b 1 !<
+  if pdrawn = 0 !< or [px = oldpx] ! [
+    if pdrawn > 0 !< [restore-cells-q-smc bg-p]
+    grab-cells-q-smc bg-p px 40 !< 16 !< 8 !<
+    stamp-glyphs-smc spr-p px 40 !<
+    oldpx: px pdrawn: 1 !<]
+  if bullet > 0 !< [
+    baddr: 1024 + [by shr 1] !n * 40 + [bx shr 1] !n
+    bcode: peek baddr bcol: peek baddr + 54272
+    color YELLOW plot bx by plot bx by + 1 !<
+    bdrawn: 1 !<]
+  advance-boom 0 !<
+  advance-boom 1 !<
+  poke 0xd020 5 !<
+]
