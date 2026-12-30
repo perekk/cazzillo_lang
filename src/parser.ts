@@ -6695,6 +6695,47 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean, bind
         block.syntaxElements = undefined;
         recapture = true;
     }
+    // A quoted capture '[ ... ] has no block scope of its
+    // own: its tokens carry the caller context, unlike an
+    // unquoted [ ... ], whose tokens carry the block's
+    // child context. Grouping the quoted form in the
+    // caller context registers the binder placeholder
+    // (and any definition the body writes) there, where
+    // it outlives the capture: a later foreach reusing
+    // the binder name then keeps the placeholder alive
+    // as a caller variable, and a reference after the
+    // macro call resolves to it instead of being unknown.
+    // Give the quoted form the same capture-owned child
+    // context the unquoted form already has, so the two
+    // forms differ only in spelling. A block whose
+    // context already belongs to it (unquoted, or a
+    // capture prepared before) keeps that context.
+    const callerContext = block.context;
+    const ownsContext = callerContext !== undefined
+        && (callerContext.element === block
+            || callerContext.element?.childs === block.childs);
+    if (callerContext !== undefined && !ownsContext) {
+        const captureContext = createNewContext(callerContext);
+        captureContext.element = block;
+        const reparent = (token: Token) => {
+            // A spliced subtree resolves where it was
+            // written, not in this capture.
+            if (token.syntaxSplice || token.flatSplice) return;
+            if (token.context === callerContext) {
+                token.context = captureContext;
+            } else if (token.context?.parent === callerContext
+                && token.context.element === token) {
+                token.context.parent = captureContext;
+            }
+            if (token.metadata?.scope === callerContext) {
+                token.metadata = { ...token.metadata, scope: captureContext };
+            }
+            token.childs.forEach(reparent);
+            token.syntaxElements?.forEach(reparent);
+        };
+        block.childs.forEach(reparent);
+        block.context = captureContext;
+    }
     const grouped = !recapture && block.childs.every(element =>
         element.out !== undefined
         && element.type !== "open_brackets"
@@ -6709,11 +6750,27 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean, bind
         // Shadowing an outer variable of the same name
         // is the point: the body reads the binder.
         for (const name of binderNames) {
-            const ctx = block.childs[0]?.context ?? block.context;
+            const ctx = block.context ?? block.childs[0]?.context;
             if (ctx !== undefined && ctx.varsDefinition[name] === undefined) {
                 ctx.varsDefinition[name] = {
                     type: "value",
-                    token: block,
+                    // The placeholder's own name token, not
+                    // the capture block: the block's txt is
+                    // the whole body text, which must never
+                    // become a variable name (an asm label
+                    // built from it is garbage).
+                    token: {
+                        type: "lit_word",
+                        txt: name,
+                        sourceTxt: "'" + name,
+                        loc: block.loc,
+                        context: ctx,
+                        childs: [],
+                        ins: [],
+                        out: "number",
+                        position: "prefix",
+                        priority: 1000,
+                    } as Token,
                     internalType: "number",
                     out: "number",
                     address: 0,
@@ -11528,7 +11585,14 @@ function groupSequence(filename: string, program: AST, vocabulary: Vocabulary, s
                 internalValueType: undefined,
                 isUserFunction: undefined
             };
-            currentContext.element = blockToken;
+            // A word_block shares the enclosing context, so
+            // it does not own it: recording it as the
+            // context's element would replace the enclosing
+            // block/prog identity every later token in that
+            // context is attributed to.
+            if (matchingType !== "open_lit_brackets") {
+                currentContext.element = blockToken;
+            }
             ast.push(blockToken);
             currentContext = state.context;
         } else if (token.type === "group" && inLitBlock === "NO") {
@@ -12653,10 +12717,21 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
             // registry; only the initializer execution goes.
             const captureSignature = token.type === "word"
                 ? token.functionSignature : undefined;
-            const isWordCapture = captureSignature !== undefined
-                && captureSignature.ins[i] instanceof Array
-                && captureSignature.ins[i][0] === "word";
-            if (!isWordCapture && (child.type === "word"
+            const captureType = captureSignature?.ins[i];
+            const isWordCapture = captureType instanceof Array
+                && (captureType[0] === "word"
+                    || (captureType[0] === "syntax"
+                        && captureType[1] instanceof Array
+                        && captureType[1][0] === "word"));
+            // A foreach binder is a declaration by position,
+            // not a reference to an outer variable of the
+            // same name: counting it kept that outer
+            // definition (and its initializer) alive.
+            const isForeachBinder = (token.type === "foreach"
+                    && (i === 1 || i === 2))
+                || (token.type === "foreach_field"
+                    && (i === 1 || i === 2 || i === 3));
+            if (!isWordCapture && !isForeachBinder && (child.type === "word"
                 || child.type === "set_word"
                 || (child.type === "literal" && child.out?.[0] === "word" && token.type !== "struct")
             )) {

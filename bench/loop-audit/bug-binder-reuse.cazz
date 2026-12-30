@@ -1,4 +1,5 @@
-; BUG probe (Jacopo audit): loop binder k reused as foreach index -> dasm Unknown Mnemonic, garbage V_[...] label. Not fixed in audit.
+; Regression probe (Jacopo audit, fixed by Marco): loop binder k reused as foreach index
+; used to emit a garbage V_[...] BSS label and fail dasm. See tests/binder_reuse_probe.ts.
 include "lib/c64.cazz"
 'bytes array 256 Byte
 'accB 0 !< 'sum 0

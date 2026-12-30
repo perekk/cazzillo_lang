@@ -14,14 +14,21 @@ LICM sottostimati, rimisurati). Corpus: `corpus.py`, 248 file
 examples+lib, regex senza commenti; limiti: stringhe asm contano,
 macro espanse no, frequenza statica non dinamica.
 
-## Bug inatteso trovato (segnalato, NON fixato in audit)
+## Bug inatteso trovato (segnalato in audit, fixato da Marco)
 
 `bug-binder-reuse.cazz`: riusare lo stesso nome binder in
 `loop 'k' 10 '[...]` e poi `foreach bytes 'k' 'v' [...]` genera asm
 con label spazzatura `V_[change mobs k new Mob [...]]` e dasm fallisce
 "Unknown Mnemonic". Riproduce anche in forma minima senza struct.
-Nel probe rinominato il secondo binder. Da indagare come bug generale
-(hygiene/capture tra binder loop e foreach), fuori perimetro audit.
+Nel probe rinominato il secondo binder. Causa radice (Marco): il body
+quotato `'[ ... ]` non ha scope proprio, quindi il placeholder del
+binder Syntax Word veniva registrato nel contesto caller e sopravviveva
+alla capture; il binder literal del foreach lo teneva vivo come
+variabile caller con token = testo del body. Fix: contesto di cattura
+proprio per la forma quotata, identita' element del contesto enclosing
+non piu' sovrascritta dai word_block, binder foreach contato come
+dichiarazione e non come riferimento. Regressione permanente:
+`tests/binder_reuse_probe.ts`.
 
 ## Confronto con Nadia / leve gia' fatte (residuo misurato)
 
