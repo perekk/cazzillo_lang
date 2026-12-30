@@ -2347,6 +2347,10 @@ export function analyzeZpByteRanges(ast: Token) {
                     } else if (child.type === "array" && child.childs.length === 1
                         && child.childs[0].type === "array_block") {
                         length = child.childs[0].childs.length;
+                    } else if (child.type === "array" && child.childs.length === 2) {
+                        // Sized allocation array 7 Byte: the
+                        // literal count is the length.
+                        length = zpConstantLiteral(child.childs[0]);
                     } else if (child.type === "literal" && child.out === "string") {
                         length = child.txt.length;
                     }
@@ -7399,6 +7403,8 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
         return Math.max(left, 1 + right, ast.out === "snumber" || ast.out === "sbyte" ? 5 : 4);
     }
     if (ast.type === "lenght" && ast.childs.length === 1 && ast.out === "number") {
+        // A proven length is a literal load, one register.
+        if (zpKnownLengthOf(ast) !== undefined) return 1;
         // Length of a pair expression: the pair lands in the
         // destination and the next register, length is the second.
         return zpPairExprRegistersNeeded(ast.childs[0]);
@@ -10139,6 +10145,23 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         ];
     }
     if (ast.type === "lenght") {
+        // Proven length (string/array literal, or every
+        // assignment to the variable the same literal
+        // length, the zpKnownLengths proof the loop bounds
+        // already trust): a literal load instead of loading
+        // the whole address+length pair to read its second
+        // half. Unproven lengths keep the pair path.
+        const knownLength = zpKnownLengthOf(ast);
+        if (knownLength !== undefined) {
+            return [
+                `; zp: known length ${knownLength} into R${reg}`,
+                `LDA #${knownLength & 255}`,
+                `STA R${reg}`,
+                ...(needHigh
+                    ? [`LDA #${(knownLength >> 8) & 255}`, `STA R${reg}+1`]
+                    : []),
+            ];
+        }
         return [
             ...compilePairExprToZpRegisters(ast.childs[0], reg),
             `; zp: length is the second half of the pair in R${reg + 1}`,

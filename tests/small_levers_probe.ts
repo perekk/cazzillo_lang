@@ -25,7 +25,7 @@ await run([
   "tests/small_levers_probe.cazz",
 ]);
 const asm = await Deno.readTextFile(`${root}tests/small_levers_probe.asm`);
-for (const needle of ["multiple of 256"]) {
+for (const needle of ["multiple of 256", "known length"]) {
   if (!asm.includes(needle)) {
     throw new Error(`mul-const lowering missing in asm: ${needle}`);
   }
@@ -68,6 +68,7 @@ const expected = [
   cmp512(65535), cmp512(256),
   bool768(767), bool768(768), bool768(769), bool768(0),
   1, 0, 1, 0, 0, 0, 1,
+  14, 3, 14, 4, 4, 7, 5, 14,
 ];
 for (let n = 0; n < expected.length; n++) {
   const got = mem[51200 + n];

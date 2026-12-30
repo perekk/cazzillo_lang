@@ -59,3 +59,20 @@ poke 0xc80f r
 x: 510
 r: either x < 511 [1 !<] [0 !<]
 poke 0xc810 r
+; Lever 2: known string/array length
+'s "hello cazzillo"
+poke 0xc811 s # !<
+poke 0xc812 "abc" # !<
+'t s
+poke 0xc813 t # !<
+'u "xy"
+u: "abcd"
+poke 0xc814 u # !<
+'w "same"
+w: "size"
+poke 0xc815 w # !<
+'arr array 7 Byte
+poke 0xc816 arr # !<
+'len-of :['v String v #]
+poke 0xc817 [len-of "12345"] !<
+poke 0xc818 [len-of s] !<
