@@ -1,0 +1,62 @@
+; Unix-domain socket probe (Renato, 2026-12-31):
+; loopback client and server in one process over a
+; filesystem socket in the current directory,
+; real comparisons both ways, refused connect,
+; overlong path refused before any syscall.
+; Linux here; for FreeBSD change the include to
+; lib/freebsd.cazz (see bench/os-lib/AZUCENA.md).
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+include "lib/file.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+
+'path "os-unix-probe.sock"
+drop delete-file path
+'server unix-listen path
+check "listen open" socket-open? server
+'client unix-connect path
+check "connect open" socket-open? client
+'peer unix-accept server
+check "accept open" socket-open? peer
+
+check "send client" socket-send client "ciao unix"
+check "poll readable" socket-readable? peer 1000
+'got socket-recv peer 4096
+check "recv server side" got = "ciao unix"
+check "recv no error" os-error = 0 !sn
+check "send reply" socket-send peer "risposta"
+'back socket-recv client 4096
+check "recv client side" back = "risposta"
+
+check "close client" socket-close client
+'end socket-recv peer 4096
+check "recv end empty" end = ""
+check "recv end no error" os-error = 0 !sn
+check "close peer" socket-close peer
+check "close server" socket-close server
+check "delete socket file" delete-file path
+
+'refused unix-connect path
+check "connect refused closed" [socket-open? refused] !
+check "connect refused errno" os-error > 0 !sn
+
+'long os-buffer 200
+'toolong unix-connect long
+check "connect long closed" [socket-open? toolong] !
+check "connect long errno" os-error = 36 !sn
+
+either fails = 0 [
+  print "OS UNIX PROBE ALL OK"
+] [
+  prin "OS UNIX PROBE FAILS " print fails
+]

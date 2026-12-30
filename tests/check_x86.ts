@@ -1255,6 +1255,33 @@ print read-key
         `(${numbers.join(" ")})`);
 }
 
+// OS base group 6: Unix-domain sockets, loopback
+// client/server in one process over a filesystem
+// socket in a temp directory (Renato, 2026-12-31,
+// the X11 foundation). FreeBSD is compile-only, asm
+// inspected for AF_UNIX and the path capacity.
+{
+    const unixDir = `${dir}/unixprobe`;
+    Deno.mkdirSync(unixDir);
+    const probe = read("tests/os_unix_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "OS UNIX PROBE ALL OK\n";
+    await checkExpected("os unix socket probe", probe, expected,
+        { cwd: unixDir });
+    check("os unix socket probe cleans up",
+        [...Deno.readDirSync(unixDir)].length === 0);
+}
+{
+    const { asm } = await compileFreeBsd(
+        read("bench/os-lib/os_unix_probe_freebsd.cazz"));
+    check("freebsd os unix socket numbers",
+        asm.includes("# NUMBER 97") && asm.includes("# NUMBER 103")
+        && asm.includes("neg rax"),
+        "(socket 97, sun_path capacity 103)");
+}
+
 console.log(failures === 0
     ? `check_x86: all ${checks} checks passed`
     : `check_x86: ${failures} of ${checks} checks FAILED`);

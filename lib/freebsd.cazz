@@ -271,6 +271,37 @@ include "lib/core.cazz"
   poke buf + 7 ip !<
 ]
 
+; OS UNIX SOCKET ABSTRACTION (Renato, 2026-12-31):
+; the stream socket an X11 client connects through,
+; same names in both OS libraries. AF_UNIX is 1 on
+; both. sockaddr_un is header then the path bytes
+; at offset 2 on both systems (FreeBSD length byte
+; then family byte, the same header shape as
+; sockaddr_in; Linux family u16); only the path
+; capacity differs, 104 bytes on FreeBSD and 108
+; on Linux, declared as OS_SUN_PATH_MAX so the
+; portable word refuses longer paths itself.
+; os-sockaddr-un packs header and path at buf and
+; returns the address length for bind/connect,
+; counting the terminating NUL the caller zeroed.
+; The length byte holds the whole address length.
+'OS_AF_UNIX :[ '[1] ]
+'OS_SUN_PATH_MAX :[ '[103] ]
+'os-socket-unix :[
+  syscall4 SYS_socket OS_AF_UNIX OS_SOCK_STREAM 0
+]
+'os-sockaddr-un :['buf Number 'path Number 'len Number
+  poke buf [len + 3] !<
+  poke buf + 1 1 !<
+  'i 0
+  while i < len [
+    poke [buf + 2 + i] peek [path + i]
+    inc i
+  ]
+  poke [buf + 2 + len] 0 !<
+  len + 3
+]
+
 ; OS VECTOR (Teresa, 2026-12-30): the argc/argv/envp
 ; vector address the backend prelude stored in
 ; __cazz_os_vector at _start (Linux: rsp at entry;

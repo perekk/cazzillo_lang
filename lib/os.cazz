@@ -665,3 +665,110 @@ derive Socket SNumber
     false
   ]
 ]
+
+; ----------------------------------------------------------------
+; Unix-domain stream sockets (Renato, 2026-12-31):
+; the local socket an X11 client connects through
+; (/tmp/.X11-unix/X0), on the same Socket surface
+; as TCP: socket-send/recv/readable?/close all
+; apply unchanged. Filesystem paths only; the
+; Linux abstract namespace (a leading NUL) is
+; declared out, it has no FreeBSD twin.
+;
+;   'server unix-listen "/tmp/prova.sock"
+;   'client unix-connect "/tmp/prova.sock"
+;   'peer unix-accept server
+;
+; unix-listen binds and listens; a stale socket
+; file at the path makes bind fail with EADDRINUSE,
+; removing it first is the caller's declared job
+; (delete-file in lib/file.cazz), exactly as in C.
+; A path longer than the OS capacity fails with
+; os-error 36 (ENAMETOOLONG, both systems) before
+; any syscall. Failed words return a closed
+; Socket with os-error set, as everywhere here.
+; ----------------------------------------------------------------
+
+; Internal: path packed as sockaddr_un in a fresh
+; zeroed buffer; the address length, or 0 with
+; os-errno set when the path is too long. The
+; buffer comes back through the global because a
+; word returns one value and the caller needs both.
+'os-unix-addr-buf ""
+'os-unix-addr :['path String
+  either path # > OS_SUN_PATH_MAX [
+    os-errno: 36 !sn
+    0
+  ] [
+    os-unix-addr-buf: os-buffer 128
+    os-sockaddr-un os-unix-addr-buf !addr path !addr path #
+  ]
+]
+
+; Internal: a fresh Unix stream socket as raw fd.
+'os-new-unix-socket :[
+  'raw os-socket-unix
+  drop os-failed raw
+  raw
+]
+
+'unix-connect :['path String
+  os-errno: 0 !sn
+  'addrlen os-unix-addr path
+  either addrlen = 0 [
+    -1 !sn !Socket
+  ] [
+    'fd os-new-unix-socket
+    either fd !sn < 0 !sn [
+      -1 !sn !Socket
+    ] [
+      'raw os-connect fd os-unix-addr-buf !addr addrlen
+      either os-failed raw [
+        'saved os-errno
+        drop os-close fd
+        os-errno: saved
+        -1 !sn !Socket
+      ] [
+        fd !sn !Socket
+      ]
+    ]
+  ]
+]
+
+'unix-listen :['path String
+  os-errno: 0 !sn
+  'addrlen os-unix-addr path
+  either addrlen = 0 [
+    -1 !sn !Socket
+  ] [
+    'fd os-new-unix-socket
+    either fd !sn < 0 !sn [
+      -1 !sn !Socket
+    ] [
+      'raw os-bind fd os-unix-addr-buf !addr addrlen
+      either os-failed raw [
+        'saved os-errno
+        drop os-close fd
+        os-errno: saved
+        -1 !sn !Socket
+      ] [
+        'raw2 os-listen fd 16
+        either os-failed raw2 [
+          'saved2 os-errno
+          drop os-close fd
+          os-errno: saved2
+          -1 !sn !Socket
+        ] [
+          fd !sn !Socket
+        ]
+      ]
+    ]
+  ]
+]
+
+; Accept is the same syscall for TCP and Unix; the
+; twin name keeps call sites honest about which
+; listener they hold.
+'unix-accept :['server Socket
+  tcp-accept server
+]

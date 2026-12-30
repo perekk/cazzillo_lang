@@ -193,3 +193,25 @@ ending with `OS SOCKET PROBE ALL OK`, exit
 status 0. The probe is one process talking to
 itself over loopback; it needs no network and no
 fixed port.
+
+## Group 6: Unix-domain sockets
+
+Asm inspected: socket 97 with AF_UNIX 1,
+sockaddr_un length byte then family byte, path at
+offset 2, capacity 103; carry-flag shim present.
+Filesystem paths only, no abstract namespace.
+
+```fish
+cd ~/src/mio_linguaggio_cazzillo
+./cazz freebsd compile bench/os-lib/os_unix_probe_freebsd.cazz
+cd /tmp/os-probe
+~/src/mio_linguaggio_cazzillo/bench/os-lib/os_unix_probe_freebsd
+echo $status
+ls
+```
+
+Expected: one `ok` line per comparison (listen,
+connect, accept, send/recv both ways, close,
+delete, refused connect, overlong path) ending
+with `OS UNIX PROBE ALL OK`, exit status 0, and
+the temporary directory empty afterwards.
