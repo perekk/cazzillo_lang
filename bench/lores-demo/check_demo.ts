@@ -4,10 +4,37 @@
 // behind the beam, player frame, explosion update;
 // probe_small: 12x6 saucers), oracle screen and
 // colour 1000/1000 against the scribble pattern
-// after every background is restored.
+// after every background is restored (the probes
+// no longer redraw the pattern at the end, so a
+// bullet trail or any other residue fails it).
 // Run: source ~/workspace/cazzillo-test-env/setup.sh
 //      deno run --allow-all bench/lores-demo/check_demo.ts
 const root = new URL("../..", import.meta.url).pathname;
+// Orbit tables must hold all 64 steps: a short
+// orbit-y once read the next table (Y 1 and 3) and
+// the right saucer jumped to the top when the two
+// were aligned at mid-screen. Pairs stay equal and
+// opposite steps sum to twice the centre Y, 28.
+{
+  const demo = await Deno.readTextFile(
+    `${root}examples/c64/215_C64_lores_ships.cazz`);
+  const table = (name: string) => {
+    const m = demo.match(new RegExp(
+      `'${name} rom-array Byte \\[([\\s\\S]*?)\\]`));
+    if (!m) throw new Error(`${name} table not found`);
+    return m[1].trim().split(/\s+/).map(Number);
+  };
+  const ox = table("orbit-x"), oy = table("orbit-y");
+  if (ox.length !== 64 || oy.length !== 64)
+    throw new Error(`orbit lengths ${ox.length}/${oy.length}, want 64/64`);
+  for (let i = 0; i < 64; i += 2)
+    if (oy[i] !== oy[i + 1] || oy[i] % 2 !== 0)
+      throw new Error(`orbit-y pair at ${i}: ${oy[i]},${oy[i + 1]}`);
+  for (let i = 0; i < 32; i++)
+    if (oy[i] + oy[i + 32] !== 28)
+      throw new Error(`orbit-y opposite at ${i}: ${oy[i]}+${oy[i + 32]}`);
+  console.log("orbit tables 64/64, pairs even, opposite sums 28");
+}
 const tmp = await Deno.makeTempDir({ prefix: "cazz-demo215-" });
 async function run(cmd: string[]): Promise<string> {
   const p = new Deno.Command(cmd[0], {

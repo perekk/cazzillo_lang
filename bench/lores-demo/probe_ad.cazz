@@ -68,11 +68,36 @@ include "lib/c64-lores-smc.cazz"
   poke 1024 + i quad at [i band 15] !<
   poke 55296 + i [[i % 13] + 1] !<]]
 'mx 0 !< 'bcode 0 !< 'bcol 0 !< 'bdrawn 0 !<
-'bullet :[bcode: peek 1644 bcol: peek 55940
-  color YELLOW plot 40 !< 30 !< plot 40 !< 31 !<
+; Bullet mirrors the demo: it walks up one
+; quadrant per iteration at x 76 (clear of every
+; sprite here), alternating parity, so an odd
+; buly straddles two cells and both are saved,
+; coloured and restored. baddr is the top cell,
+; stepped up exactly when buly turns odd; the
+; walk resets to buly 38 like a fresh shot.
+'buly 30 !< 'baddr 1662 'bcode2 0 !< 'bcol2 0 !<
+'bullet :[
+  either [buly band 1 !<] = 1 !< [
+    baddr: baddr - 40
+    bcode2: peek baddr + 40
+    bcol2: peek baddr + 54312
+    poke baddr + 54312 YELLOW !<
+    poke baddr + 40 126 !<
+    bcode: peek baddr bcol: peek baddr + 54272
+    poke baddr + 54272 YELLOW !<
+    poke baddr 123 !<] [
+    bcode: peek baddr bcol: peek baddr + 54272
+    poke baddr + 54272 YELLOW !<
+    poke baddr 97 !<]
   bdrawn: 1 !<]
 'unbullet :[if bdrawn > 0 !< [
-  poke 1644 bcode poke 55940 bcol bdrawn: 0 !<]]
+  poke baddr bcode poke baddr + 54272 bcol
+  if [buly band 1 !<] = 1 !< [
+    poke baddr + 40 bcode2
+    poke baddr + 54312 bcol2]
+  bdrawn: 0 !<
+  buly: buly - 1 !<
+  if buly < 10 !< [buly: 38 !< baddr: 1822]]]
 'one :['bg array Byte 'spr array Byte
     'x Byte 'y Byte 'w Byte 'h Byte
   update-glyphs-smc bg spr x y]
@@ -139,4 +164,3 @@ loop 'i' 100 [unbullet keys
   bullet]
 record
 restore-ships
-pattern

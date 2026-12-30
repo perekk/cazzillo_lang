@@ -298,3 +298,68 @@ both moving, keys+bullet included: even-X
 frames, over 19,656, so the A/D saucer pause
 stays, declared. Oracle probe_ad/frame/small
 screen+colour 1000/1000, builds constant 15.
+
+## Demo anomalies: bullet trail, saucer jump (Olivia, 2026-12-30)
+
+Two anomalies Perekk saw, both clear causes, both
+fixed in the demo (no compiler or library change).
+
+Saucer jump: `orbit-y` held 62 entries, not 64
+(one 14 missing at index 33, one at the end; with
+both restored every pair is equal and opposite
+steps sum to 28). Steps 62 and 63 read past the
+table into `star-col`, Y 1 and 3, so the right
+saucer jumped to the top exactly when the two
+were aligned at mid-screen (Y 14). Deterministic
+repro: the old table in a probe reads
+`orbit-y at 62` = 1, `at 63` = 3 in VICE; after
+the fix a breakpoint sequence over 72 demo frames
+shows `sy` [14, 14] through the aligned passage,
+no jump. `check_demo.ts` now asserts both orbit
+tables hold 64 entries, Y pairs even, opposite
+sums 28.
+
+Bullet trail: the bullet is two quadrants tall
+and saved one cell. With odd `by` the quadrants
+straddle two cells, so the lower quadrant (and
+its yellow colour) was never restored: a trail
+cell every other row. Repro probe with the old
+logic over a star column: 4 leftover cells after
+8 steps and a final erase. Fix: both cells are
+saved, coloured and restored when `by` is odd
+(erase runs before `by` moves, so its parity is
+the drawn one). `baddr` is now incremental, set
+at spawn (row 19) and stepped up one cell exactly
+when `by` turns odd, instead of recomputing
+`1024 + by/2*40 + bx/2` per frame, and the bullet
+is poked as a solid left-half quadrant glyph
+(97/123/126; `bx` is even by construction)
+instead of two `plot` calls: the right half of
+its cell is occluded for the frame and restored
+exact with the rest, declared. The probes mirror
+this bullet walking up at x 76, alternating
+parity, and no longer redraw the scribble pattern
+at the end, so the oracle sees the restored
+pattern and a trail would fail it.
+
+Measured (`check_demo.ts`, before = base e979487
+probe with the old even-X constant-cell bullet,
+after = walking bullet, both parities):
+
+| frame | before | after |
+|---|---:|---:|
+| even-X saucer+keys+bullet | 11,907 | 11,496 |
+| odd-X saucer+keys+bullet | 12,694 | 12,263 |
+| player frame | 8,210 | 7,749 |
+| explosion update | 13,518 | 13,125 |
+| keys+bullet | 1,127 | 681 |
+| A/D saucer+player even-X | 19,619 | 19,078 |
+| A/D saucer+player odd-X | 19,627 | 19,084 |
+
+Oracle screen+colour 1000/1000 in probe_frame,
+probe_ad and probe_small, builds constant 15/15/9.
+Demo prg 25,828 -> 26,054 B. A/D saucer+player
+now measures under one PAL frame (19,084 <
+19,656): the saucer pause while A/D is held could
+be revisited, but the beam window, not just the
+cycle count, decides that; not changed here.

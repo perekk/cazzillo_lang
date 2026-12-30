@@ -76,8 +76,8 @@ include "lib/c64-lores-smc.cazz"
   46 46 47 48 48]
 'orbit-y rom-array Byte [14 14 16 16 18 18 20 20
   22 22 22 22 24 24 24 24 24 24 24 24 22 22 22 22
-  20 20 18 18 16 16 14 14 14 12 12 10 10 8 8 6 6
-  6 6 4 4 4 4 4 4 4 4 6 6 6 6 8 8 10 10 12 12 14]
+  20 20 18 18 16 16 14 14 14 14 12 12 10 10 8 8 6 6
+  6 6 4 4 4 4 4 4 4 4 6 6 6 6 8 8 10 10 12 12 14 14]
 'star-col rom-array Byte [1 3 7 12 14 15]
 
 'st array [0 !< 0 !<] 'tm array [0 !< 0 !<]
@@ -86,7 +86,8 @@ include "lib/c64-lores-smc.cazz"
 'ang 0 !< 'px 32 !< 'oldpx 32 !< 'drawn 0 !< 'pdrawn 0 !<
  'turn 0 !< 'ny 0 !< 'bot 0 !<
 'bullet 0 !< 'bx 0 !< 'by 0 !< 'bdrawn 0 !<
-'baddr 0 'bcode 0 !< 'bcol 0 !< 'shot 0 !<
+'baddr 0 'bcode 0 !< 'bcol 0 !< 'bcode2 0 !< 'bcol2 0 !<
+ 'shot 0 !<
 
 'key-a :[poke 0xdc00 0xfd !<
   [[peek 0xdc01] band 4] = 0]
@@ -219,8 +220,14 @@ while true [
   poke 0xd020 2 !<
   if shot > 0 !< [shot: shot - 1 !<
     if shot = 0 !< [sid-off 1 !<]]
+  ; Erase the bullet before it moves: by is still
+  ; the drawn value, and an odd by means the two
+  ; quadrants straddle two cells, both saved.
   if bdrawn > 0 !< [
     poke baddr bcode poke baddr + 54272 bcol
+    if [by band 1 !<] = 1 !< [
+      poke baddr + 40 bcode2
+      poke baddr + 54312 bcol2]
     bdrawn: 0 !<]
   if key-a and px >= 2 !< [px: px - 2 !<]
   if key-d and px <= 62 !< [px: px + 2 !<]
@@ -231,6 +238,7 @@ while true [
     if bullet > 0 !< and hit? 1 !< [explode 1 !<]]
   if bullet = 0 !< and key-space [
     bx: px + 8 !< by: 38 !< bullet: 1 !<
+    baddr: 1784 + [bx shr 1] !n
     sid-tone 1 9000 SID_PULSE shot: 2 !<]
   poke 0xdc00 255 !<
   either px = oldpx [
@@ -239,10 +247,30 @@ while true [
       update-ship bg-b spr-b 1 !<]
     turn: [turn + 1 !<] band 1 !<] [
     update-player]
+  ; Draw the bullet: bx is even, so it is the left
+  ; half of its cell, poked as a solid quadrant
+  ; glyph (97 = top+bottom left, 123 = bottom
+  ; left, 126 = top left): the right half of the
+  ; cell is occluded for the frame and restored
+  ; exact with the rest. baddr is the top cell,
+  ; set at spawn (row 19) and stepped up one cell
+  ; exactly when by turns odd, the step that
+  ; crosses into the cell above. An odd by
+  ; straddles two cells: save and colour both, or
+  ; the lower quadrant stays behind as a trail.
   if bullet > 0 !< [
-    baddr: 1024 + [by shr 1] !n * 40 + [bx shr 1] !n
-    bcode: peek baddr bcol: peek baddr + 54272
-    color YELLOW plot bx by plot bx by + 1 !<
+    either [by band 1 !<] = 1 !< [
+      baddr: baddr - 40
+      bcode2: peek baddr + 40
+      bcol2: peek baddr + 54312
+      poke baddr + 54312 YELLOW !<
+      poke baddr + 40 126 !<
+      bcode: peek baddr bcol: peek baddr + 54272
+      poke baddr + 54272 YELLOW !<
+      poke baddr 123 !<] [
+      bcode: peek baddr bcol: peek baddr + 54272
+      poke baddr + 54272 YELLOW !<
+      poke baddr 97 !<]
     bdrawn: 1 !<]
   poke 0xd020 5 !<
 ]
