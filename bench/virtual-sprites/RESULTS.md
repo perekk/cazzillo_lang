@@ -518,3 +518,61 @@ check_graphics green; demos 215 (with
 screenshot demo216_mario.png counts 16
 components. Full gate and golden refresh not
 run: targeted verification only, declared.
+
+## Incremental angle in demo 216 (Pietro, base f7ec6a9)
+
+On 2026-12-31 Perekk accepted Mario's whole step:
+plan validation with suffix-swap repair, the
+declared naked spr-move core, inline spr-move,
+the +1,094 demo bytes, stable channel assignment
+while the validated plan holds, and the
+incremental angle in demo 216.
+
+The demo loop no longer computes t + i * step
+per ball. The angle is a Byte starting at t and
+advancing by the Byte step each ball, wrapping
+mod 256, and t itself is a Byte incremented per
+step: a_i = (t + i * step) mod 256 exactly, so
+the orbit sequence is identical, no rounding
+change. No new library word; the change is
+demo-only. A Number version with explicit
+band 255 measured logic+move 9,842 cycles/step
+at n=16; the Byte wrap version measures 9,139,
+so the Byte form is what shipped.
+
+Same CIA harness as Mario (200 steps, period
+distribution over 199 diffs), before/after:
+
+| n  | avg before | avg after | median before | median after | 1-frame before | 1-frame after |
+|----|-----------|-----------|---------------|--------------|----------------|---------------|
+| 8  | 19,643    | 19,653    | 19,658        | 19,656       | 199/199        | 199/199       |
+| 9  | 19,614    | 19,614    | 19,665        | 19,663       | 197/199        | 199/199       |
+| 16 | 26,672    | 20,055    | 20,272        | 19,671       | 132/199        | 195/199       |
+| 32 | 66,110    | 58,507    | 62,628        | 58,929       | 0/199          | 0/199         |
+
+At n=16 the remaining distribution is 4 steps
+in two frames and none in three (before: 63 in
+two, 4 in three): the shipped demo now steps at
+50 Hz on 98% of steps. At n=32 the distribution
+is 53 steps in two frames, 98 in three, 38 in
+four, 10 in five; 50 Hz there still needs
+cheaper logic and handler invocations, as
+declared by Mario. Baseline rerun before the
+change reproduced Mario's numbers within one
+step of phase jitter (n=16: 131/64/4).
+
+Profile slots at n=16, cycles/step: logic+move
+11,654 -> 9,139, logic alone 5,705 -> 3,228
+(the angle multiply and Number reads were the
+largest single block; Mario's probe estimate
+was 2,244 saved, measured 2,477 on logic).
+Demo 216 prg 11,648 -> 11,524 bytes (-124).
+
+Verification: demo 216 compiles, screenshot
+demo216_pietro.png counts 16 components;
+check_virtual_sprites green; demos 217 and 218
+compile. Full gate and golden refresh not run:
+targeted verification only, declared.
+Integration with the parallel trampoline/x86
+work and the push decision come after this
+report.

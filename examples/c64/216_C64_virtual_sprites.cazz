@@ -7,9 +7,9 @@
 ; after wait-blank instead put logic in the
 ; same budget as the reuse interrupts and the
 ; commit, slipped past the blank, and paused
-; for whole frames. Explicit spr-commit
-; remains for
-; control when a program wants it. The orbit is
+; for whole frames. The Byte angle advances by
+; step per ball and wraps: same orbit as
+; t + i * step, no multiply in the loop. The orbit is
 ; precomputed once into 256-entry tables: trig
 ; and divisions per ball per frame made the
 ; loop overrun the frame irregularly (steps of
@@ -35,12 +35,13 @@ color-box WHITE BLACK 0 0 320 200
 loop i n [spr-use i ball spr-color i i + 1 - i / 15 * 15 spr-on i]
 spr-commit
 keyboard-irq-off
-'step 256 / n
-'t 0
+'step [256 / n] !<
+'t 0 !<
 while true [
+  'a t
   loop i n [
-    'a [t + i * step] band 255
     spr-move i ox at a oy at a
+    a: a + step
   ]
   inc t
   wait-blank
