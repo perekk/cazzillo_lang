@@ -144,3 +144,27 @@ ok remove-dir
 ok dir gone
 OS FS PROBE ALL OK
 ```
+
+## Group 4: exit code, sleep, date and time
+
+Asm inspected: exit 1, clock_gettime 232 with
+CLOCK_REALTIME 0, nanosleep 240; carry-flag shim
+present. Date/time is UTC, declared: no timezone
+database, no local time.
+
+```fish
+~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_time_probe_freebsd.cazz
+~/mio_linguaggio_cazzillo/bench/os-lib/os_time_probe_freebsd
+echo $status
+~/mio_linguaggio_cazzillo/cazz freebsd compile ~/mio_linguaggio_cazzillo/bench/os-lib/os_exit_probe_freebsd.cazz
+~/mio_linguaggio_cazzillo/bench/os-lib/os_exit_probe_freebsd
+echo $status
+```
+
+Expected: the time probe prints one `ok` line per
+comparison (epoch, leap day 2000-02-29, 2025-12-31,
+2100 not leap, live clock in range, sleep measured
+between 100 ms and 5 s) and ends with
+`OS TIME PROBE ALL OK`, exit status 0. The exit
+probe prints only `before exit` and the status is
+7.

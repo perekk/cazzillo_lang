@@ -1,0 +1,17 @@
+; Date, time and sleep example. For FreeBSD change
+; the first include to lib/freebsd.cazz; nothing
+; else changes, lib/os.cazz is identical for both
+; systems. Times are UTC, declared (no timezone
+; database in the library).
+; Run: deno run --allow-all cazz.ts linux compile examples/x86/clock.cazz
+; then: examples/x86/clock
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+
+prin "ora UTC: " print date-time-string
+prin "epoch: " print now
+print "dormo un secondo..."
+sleep-ms 1000
+prin "ora UTC: " print date-time-string
+exit-with 0

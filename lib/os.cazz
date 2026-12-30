@@ -274,3 +274,119 @@
   ]
   os-copy-bytes buf !addr len
 ]
+
+; ----------------------------------------------------------------
+; Exit, sleep, date and time (Valentina,
+; 2026-12-30).
+;
+;   exit-with 7        ; end the process, code 7
+;   exit               ; end the process, code 0
+;   sleep-ms 250       ; sleep 250 milliseconds
+;   't now             ; epoch seconds, Number
+;   'd date-time       ; DateTime, UTC
+;   print date-time-string
+;
+; exit-with never returns; the code reaches the
+; shell as its low byte, as everywhere. sleep-ms
+; restarts after a signal interruption (EINTR, 4 on
+; both systems) with the kernel's remainder, so it
+; sleeps at least the asked time. now is seconds
+; since 1970-01-01 00:00:00 UTC from the realtime
+; clock. date-time converts in UTC, declared: no
+; timezone database, no local time, no DST -- a
+; program that wants local time adds its offset to
+; now and calls civil-from-epoch itself. Weekday is
+; 0 Sunday .. 6 Saturday. civil-from-epoch is the
+; pure conversion, exact for any epoch second from
+; 1970 on (the Gregorian leap rule, century years
+; included); before 1970 is out of the declared
+; range.
+; ----------------------------------------------------------------
+'exit-with :['code Number
+  drop os-exit code
+]
+'exit :[ exit-with 0 ]
+
+'sleep-ms :['ms Number
+  os-errno: 0 !sn
+  'buf os-buffer 16
+  'rem os-buffer 16
+  os-put buf 0 ms / 1000 8
+  os-put buf 8 [ms % 1000] * 1000000 8
+  'done false
+  while done ! [
+    'raw os-nanosleep buf !addr rem !addr
+    either os-failed raw [
+      either os-errno = 4 !sn [
+        os-errno: 0 !sn
+        os-put buf 0 os-get rem 0 8 8
+        os-put buf 8 os-get rem 8 8 8
+      ] [
+        done: true
+      ]
+    ] [
+      done: true
+    ]
+  ]
+]
+
+'now :[
+  os-errno: 0 !sn
+  'buf os-buffer 16
+  'raw os-clock-realtime buf !addr
+  either os-failed raw [
+    0
+  ] [
+    os-get buf 0 8
+  ]
+]
+
+struct DateTime [
+  'year Number 'month Number 'day Number
+  'hour Number 'minute Number 'second Number
+  'weekday Number
+]
+
+; Pure civil conversion (the days-from-civil inverse
+; of the Gregorian calendar, era arithmetic so the
+; 100/400-year leap rules come out exact).
+'civil-from-epoch :['secs Number
+  'days secs / 86400
+  'day-secs secs % 86400
+  'z days + 719468
+  'era z / 146097
+  'doe z - era * 146097
+  'yoe [doe - doe / 1460 + doe / 36524 - doe / 146096] / 365
+  'y yoe + era * 400
+  'doy doe - [365 * yoe + yoe / 4 - yoe / 100]
+  'mp [5 * doy + 2] / 153
+  'd doy - [153 * mp + 2] / 5 + 1
+  'm mp + either mp < 10 [3] [0 - 9]
+  if m <= 2 [ inc y ]
+  new DateTime [
+    'year y 'month m 'day d
+    'hour day-secs / 3600
+    'minute [day-secs % 3600] / 60
+    'second day-secs % 60
+    'weekday [days + 4] % 7
+  ]
+]
+
+'date-time :[ civil-from-epoch now ]
+
+; Internal: two digits, zero padded.
+'os-pad2 :['n Number
+  either n < 10 [ "0" . n !str ] [ n !str ]
+]
+
+; "YYYY-MM-DD HH:MM:SS" in UTC.
+'date-time-string :[
+  'd date-time
+  'mo os-pad2 [d -> month]
+  'dy os-pad2 [d -> day]
+  'hh os-pad2 [d -> hour]
+  'mi os-pad2 [d -> minute]
+  'ss os-pad2 [d -> second]
+  [d -> year] !str . "-" . mo . "-" . dy . " "
+    . hh . ":" . mi . ":" . ss
+]

@@ -1203,6 +1203,36 @@ print read-key
         && asm.includes("neg rax"));
 }
 
+// OS base group 4: exit code, sleep, civil
+// date/time (UTC declared). Linux runs both probes;
+// the exit probe must stop at code 7. FreeBSD is
+// compile-only, asm inspected for exit 1,
+// clock_gettime 232, nanosleep 240.
+{
+    const probe = read("tests/os_time_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "OS TIME PROBE ALL OK\n";
+    await checkExpected("os time probe", probe, expected);
+    const exitRun = await compileAndRun(read("tests/os_exit_probe.cazz"));
+    check("os exit code 7",
+        exitRun.code === 7
+        && decoder.decode(exitRun.stdout) === "before exit\n",
+        `(exit ${exitRun.code})`);
+}
+{
+    const { asm } = await compileFreeBsd(
+        read("bench/os-lib/os_time_probe_freebsd.cazz"));
+    check("freebsd os time syscall numbers",
+        asm.includes("# NUMBER 232") && asm.includes("# NUMBER 240")
+        && asm.includes("neg rax"));
+    const exitAsm = (await compileFreeBsd(
+        read("bench/os-lib/os_exit_probe_freebsd.cazz"))).asm;
+    check("freebsd os exit syscall number",
+        exitAsm.includes("# NUMBER 1"));
+}
+
 console.log(failures === 0
     ? `check_x86: all ${checks} checks passed`
     : `check_x86: ${failures} of ${checks} checks FAILED`);

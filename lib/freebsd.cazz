@@ -181,6 +181,23 @@ include "lib/core.cazz"
   syscall3 SYS_chdir path 0
 ]
 
+; OS PROCESS/TIME ABSTRACTION (Valentina,
+; 2026-12-30): exit, nanosleep and the realtime
+; clock for lib/os.cazz, same names in both OS
+; libraries. CLOCK_REALTIME is 0 on both systems;
+; the timespec is two qwords (seconds, nanoseconds)
+; on both. FreeBSD exit (1) ends the whole process;
+; Linux uses exit_group for the same shape.
+'os-exit :['code Number
+  syscall3 SYS_exit code 0
+]
+'os-nanosleep :['buf Number 'rem Number
+  syscall3 SYS_nanosleep buf rem
+]
+'os-clock-realtime :['buf Number
+  syscall4 SYS_clock_gettime 0 buf 0
+]
+
 ; OS VECTOR (Teresa, 2026-12-30): the argc/argv/envp
 ; vector address the backend prelude stored in
 ; __cazz_os_vector at _start (Linux: rsp at entry;
