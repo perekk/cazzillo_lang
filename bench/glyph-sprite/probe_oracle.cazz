@@ -1,0 +1,49 @@
+; Oracle scene only, separate small program.
+include "lib/c64-lores-smc.cazz"
+'shape-a "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
+'colors-a "222222222222277777777772733333333337344444444443455555555554666666666666"
+'spr-a array 654 Byte
+'base-a array 144 Byte
+'spr-c array 388 Byte
+'shape-c "......###...........#####.........#######.......#########.....###########...#############...###########.....#########.......#######.........#####...........###......"
+'colors-c "222222222777777733333333444444445555555566666666"
+'bg array 186 Byte
+build-glyph-sprite4 spr-a shape-a colors-a 24 !< 12 !<
+build-glyph-sprite base-a shape-a colors-a 12 !< 6 !<
+build-glyph-sprite4 spr-c shape-c colors-c 15 !< 11 !<
+graphics lores
+glyph-smc-prebuild spr-a
+'idx 0
+while idx < 1000 [
+  poke 1024 + idx gfx-lores-quad at [idx band 15] !<
+  poke 0xd800 + idx [idx % 13 + 1] !<
+  inc idx]
+blit-mode OR
+stamp-glyphs-smc spr-a 5 !< 5 !<
+stamp-glyphs-idx base-a 45 !< 5 !< 12 !< 6 !<
+blit-mode set
+stamp-glyphs-smc spr-a 4 !< 22 !<
+stamp-glyphs-idx base-a 44 !< 22 !< 12 !< 6 !<
+blit-mode OR
+stamp-glyphs-smc spr-a 5 !< 36 !<
+stamp-glyphs-smc spr-a 44 !< 37 !<
+grab-cells-smc bg 2 !< 2 !< 13 !< 7 !<
+color BLUE
+fill-rect 4 4 26 14
+stamp-cells-smc bg 2 !< 2 !< 13 !< 7 !<
+stamp-glyphs-smc spr-a 71 !< 43 !<
+blit-mode set
+stamp-glyphs-smc spr-a 71 !< 36 !<
+blit-mode OR
+stamp-glyphs-smc spr-c 61 !< 5 !<
+stamp-glyphs-smc spr-c 62 !< 5 !<
+stamp-glyphs-smc spr-c 61 !< 18 !<
+stamp-glyphs-smc spr-c 62 !< 19 !<
+blit-mode set
+stamp-glyphs-smc spr-c 61 !< 32 !<
+grab-cells-q-smc bg 63 !< 33 !< 15 !< 11 !<
+color RED
+fill-rect 62 32 18 14
+restore-cells-q-smc bg
+'ci 0
+while ci < 1000 [poke 51968 + ci peek 0xd800 + ci inc ci]

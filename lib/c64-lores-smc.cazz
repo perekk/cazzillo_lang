@@ -1,0 +1,407 @@
+; targets: [c64]
+; requires: [selfmod]
+; reserved: [$02-$0f]
+; Generated-code lores glyph sprites (Marco, Perekk
+; 2026-12-30): the sprite is pre-shifted into the
+; four parity variants at definition time
+; (build-glyph-sprite4, bench/glyph-sprite/
+; glyph_preshift.cazz, prototype dependency declared:
+; final library home is Perekk's design decision),
+; so the hot stamp is always an aligned cell copy.
+; This file generates that copy at runtime into an
+; executable RAM buffer, specialised on geometry
+; (dw/dh touched cells), parity (edge cover only,
+; no neighbour merging in the hot loop) and mode
+; set/OR, columns unrolled, rows looped. Cache:
+; 16 stamp slots of 640 bytes plus 16 grab/restore
+; slots of 256, keyed on op/mode/parity/dw/dh,
+; a moving sprite reuses its slots like
+; hires blit-smc; glyph-smc-prebuild builds every
+; slot a sprite needs at load, so no build hitch
+; lands in a frame. Including this file without
+; --allow-selfmod is a compile error; the pure
+; aligned stamp stays ROM-clean without it.
+; Domain, declared: stamp dw <= 13, dh <= 16, fully
+; on screen, mode set/OR; grab/restore dw <= 40,
+; fully on screen. Anything else takes the pure
+; aligned/indexed path, identical result, clipped
+; right/bottom (Byte coordinates: no left/top clip
+; exists to take). The 14K heap buffer plus program
+; heap must stay below $A000 (BASIC ROM): a program
+; whose heap crosses it executes ROM, declared. zp $02-$0d pointers/tmp/call (hires SMC zone),
+; not reentrant: an IRQ handler must not stamp.
+; Words carry the -smc suffix like hires line-smc /
+; blit-smc, declared choice coherent with hires.
+include "lib/c64-lores.cazz"
+include "bench/glyph-sprite/glyph_indexed.cazz"
+include "bench/glyph-sprite/glyph_preshift.cazz"
+
+'gfx-gsmc-buffer array 14336 Byte
+'gfx-gsmc-suboff array 16 Number
+'gfx-gsmc-covers rom-array Byte [1 2 3 4 5 8 10 12 15]
+'gfx-gsmc-valid array 32 Byte
+'gfx-gsmc-key array 32 Byte
+'gfx-gsmc-kdw array 32 Byte
+'gfx-gsmc-kdh array 32 Byte
+'gfx-gsmc-buf 0
+'gfx-gsmc-ip 0
+'glyph-smc-builds 0
+'gfx-gsmc-lastkey 255 !<
+'gfx-gsmc-lastdw 0 !<
+'gfx-gsmc-lastdh 0 !<
+'gfx-gsmc-lastslot 0
+
+'gfx_gsmc_call :[ naked asm [
+    "LDA #>(gfx_gsmc_done-1)"
+    "PHA"
+    "LDA #<(gfx_gsmc_done-1)"
+    "PHA"
+    "JMP ($000C)"
+    "gfx_gsmc_done:"
+    "RTS"
+]]
+
+'gfx-gsmc-e1 :['b Byte
+  poke gfx-gsmc-buf + gfx-gsmc-ip b
+  inc gfx-gsmc-ip]
+'gfx-gsmc-e2 :['a Byte 'b Byte
+  gfx-gsmc-e1 a
+  gfx-gsmc-e1 b]
+'gfx-gsmc-eabs :['op Byte 'addr Number
+  gfx-gsmc-e1 op
+  gfx-gsmc-e1 addr !<
+  gfx-gsmc-e1 [addr shr 8] !<]
+; zp pointer += k
+'gfx-gsmc-adv :['zp Byte 'k Byte
+  gfx-gsmc-e1 0x18 !<
+  gfx-gsmc-e2 0xa5 !< zp
+  gfx-gsmc-e2 0x69 !< k
+  gfx-gsmc-e2 0x85 !< zp
+  gfx-gsmc-e2 0x90 !< 2 !<
+  gfx-gsmc-e2 0xe6 !< zp + 1 !<]
+'gfx-gsmc-adv-row :['dw Byte
+  gfx-gsmc-adv 2 !< dw
+  gfx-gsmc-adv 4 !< dw
+  gfx-gsmc-adv 6 !< 40 !<
+  gfx-gsmc-adv 8 !< 40 !<]
+'gfx-gsmc-colour :[
+  gfx-gsmc-e2 0xb1 !< 4 !<
+  gfx-gsmc-e2 0x91 !< 8 !<]
+
+; One stamp column, Y = column throughout.
+'gfx-gsmc-stamp-col :['mode Byte 'cover Byte
+  either mode = 3 !< [
+    ; OR: mask, skip transparent, full-cell fast
+    ; path, else merge with screen mask.
+    gfx-gsmc-e2 0xb1 !< 2 !<
+    gfx-gsmc-e2 0xf0 !< 0 !<
+    'p-skip gfx-gsmc-ip - 2
+    gfx-gsmc-e2 0xc9 !< 15 !<
+    gfx-gsmc-e2 0xf0 !< 0 !<
+    'p-full gfx-gsmc-ip - 2
+    gfx-gsmc-e2 0x85 !< 10 !<
+    gfx-gsmc-e2 0xb1 !< 6 !<
+    gfx-gsmc-e1 0xaa !<
+    gfx-gsmc-eabs 0xbd !< gfx-lores-rev !addr
+    gfx-gsmc-e2 0x05 !< 10 !<
+    gfx-gsmc-e1 0xaa !<
+    gfx-gsmc-eabs 0xbd !< gfx-lores-quad !addr
+    gfx-gsmc-e2 0x91 !< 6 !<
+    gfx-gsmc-colour
+    gfx-gsmc-e1 0x4c !<
+    'p-next gfx-gsmc-ip
+    gfx-gsmc-e1 0 !<
+    gfx-gsmc-e1 0 !<
+    poke gfx-gsmc-buf + p-full + 1
+      [gfx-gsmc-ip - p-full - 2] !<
+    gfx-gsmc-e2 0xa9 !< 160 !<
+    gfx-gsmc-e2 0x91 !< 6 !<
+    gfx-gsmc-colour
+    poke gfx-gsmc-buf + p-next [gfx-gsmc-buf + gfx-gsmc-ip] !<
+    poke gfx-gsmc-buf + p-next + 1
+      [[gfx-gsmc-buf + gfx-gsmc-ip] shr 8] !<
+    gfx-gsmc-e1 0xc8 !<
+    poke gfx-gsmc-buf + p-skip + 1
+      [gfx-gsmc-ip - 1 - p-skip - 2] !<
+  ] [
+    gfx-gsmc-e1 0x20 !<
+    gfx-gsmc-e1 [gfx-gsmc-buf + [gfx-gsmc-suboff at cover]] !<
+    gfx-gsmc-e1 [[gfx-gsmc-buf + [gfx-gsmc-suboff at cover]] shr 8] !<
+  ]
+]
+
+'gfx-gsmc-row :['op Byte 'mode Byte 'parity Byte
+    'dw Byte 'covery Byte
+  'ox parity band 1 !< 'rp [parity shr 2] band 1 !<
+  'i 0 !<
+  while i < dw [
+    either op = 0 !< [
+      'coverx either i = 0 !< and ox = 1 !< [10 !<]
+        [either i = dw - 1 !< and rp = 1 !< [5 !<] [15 !<]]
+      gfx-gsmc-stamp-col mode coverx band covery
+    ] [
+      either op = 2 !< [
+        gfx-gsmc-e2 0xb1 !< 6 !<
+        gfx-gsmc-e2 0x91 !< 2 !<
+        gfx-gsmc-e2 0xb1 !< 8 !<
+        gfx-gsmc-e2 0x91 !< 4 !<
+        gfx-gsmc-e1 0xc8 !<
+      ] [
+        gfx-gsmc-e2 0xb1 !< 2 !<
+        gfx-gsmc-e2 0x91 !< 6 !<
+        gfx-gsmc-e2 0xb1 !< 4 !<
+        gfx-gsmc-e2 0x91 !< 8 !<
+        gfx-gsmc-e1 0xc8 !<
+      ]
+    ]
+    inc i
+  ]
+]
+
+; op: 0 stamp, 2 grab, 3 restore.
+'gfx-gsmc-build :['slot Number 'op Byte 'mode Byte
+    'parity Byte 'dw Byte 'dh Byte
+  gfx-gsmc-buf: either op = 0 !< [
+    gfx-gsmc-buffer !addr + slot * 640] [
+    gfx-gsmc-buffer !addr + 10240 + slot * 256]
+  gfx-gsmc-ip: 0
+  inc glyph-smc-builds
+  'oy [parity shr 1] band 1 !< 'bp [parity shr 3] band 1 !<
+  either op = 0 !< and mode = 0 !< [
+    ; set: edge columns/rows carry partial cover;
+    ; one subroutine per cover value keeps the slot
+    ; in 640 bytes, interior columns stay inline.
+    gfx-gsmc-e1 0x4c !<
+    'p-main gfx-gsmc-ip
+    gfx-gsmc-e1 0 !<
+    gfx-gsmc-e1 0 !<
+    'ci 0
+    while ci < 9 [
+      'cover [gfx-gsmc-covers at ci] !<
+      change gfx-gsmc-suboff cover gfx-gsmc-ip
+      gfx-gsmc-e2 0xb1 !< 2 !<
+      gfx-gsmc-e2 0x85 !< 10 !<
+      gfx-gsmc-e2 0xb1 !< 6 !<
+      gfx-gsmc-e1 0xaa !<
+      gfx-gsmc-eabs 0xbd !< gfx-lores-rev !addr
+      gfx-gsmc-e2 0x29 !< [cover bxor 15] !<
+      gfx-gsmc-e2 0x05 !< 10 !<
+      gfx-gsmc-e1 0xaa !<
+      gfx-gsmc-eabs 0xbd !< gfx-lores-quad !addr
+      gfx-gsmc-e2 0x91 !< 6 !<
+      gfx-gsmc-colour
+      gfx-gsmc-e1 0xc8 !<
+      gfx-gsmc-e1 0x60 !<
+      inc ci
+    ]
+    poke gfx-gsmc-buf + p-main [gfx-gsmc-buf + gfx-gsmc-ip] !<
+    poke gfx-gsmc-buf + p-main + 1
+      [[gfx-gsmc-buf + gfx-gsmc-ip] shr 8] !<
+    gfx-gsmc-e2 0xa0 !< 0 !<
+    gfx-gsmc-row op mode parity dw
+      either oy = 1 !< [12 !<] [15 !<]
+    if dh > 1 !< [
+      gfx-gsmc-adv-row dw
+      if dh > 2 !< [
+        gfx-gsmc-e2 0xa2 !< dh - 2 !<
+        'mid gfx-gsmc-ip
+        gfx-gsmc-e1 0x8a !<
+        gfx-gsmc-e1 0x48 !<
+        gfx-gsmc-e2 0xa0 !< 0 !<
+        gfx-gsmc-row op mode parity dw 15 !<
+        gfx-gsmc-e1 0x68 !<
+        gfx-gsmc-e1 0xaa !<
+        gfx-gsmc-e1 0xca !<
+        gfx-gsmc-e2 0xf0 !< 0 !<
+        'p-done gfx-gsmc-ip - 2
+        gfx-gsmc-adv-row dw
+        gfx-gsmc-e1 0x4c !<
+        gfx-gsmc-e1 [gfx-gsmc-buf + mid] !<
+        gfx-gsmc-e1 [[gfx-gsmc-buf + mid] shr 8] !<
+        poke gfx-gsmc-buf + p-done + 1
+          [gfx-gsmc-ip - p-done - 2] !<
+        gfx-gsmc-adv-row dw
+      ]
+      gfx-gsmc-e2 0xa0 !< 0 !<
+      gfx-gsmc-row op mode parity dw
+        either bp = 1 !< [3 !<] [15 !<]
+    ]
+    gfx-gsmc-e1 0x60 !<
+  ] [
+    gfx-gsmc-e2 0xa2 !< dh
+    'row gfx-gsmc-ip
+    gfx-gsmc-e1 0x8a !<
+    gfx-gsmc-e1 0x48 !<
+    gfx-gsmc-e2 0xa0 !< 0 !<
+    gfx-gsmc-row op mode parity dw 15 !<
+    gfx-gsmc-e1 0x68 !<
+    gfx-gsmc-e1 0xaa !<
+    gfx-gsmc-e1 0xca !<
+    gfx-gsmc-e2 0xf0 !< 0 !<
+    'p-done gfx-gsmc-ip - 2
+    gfx-gsmc-adv-row dw
+    gfx-gsmc-e1 0x4c !<
+    gfx-gsmc-e1 [gfx-gsmc-buf + row] !<
+    gfx-gsmc-e1 [[gfx-gsmc-buf + row] shr 8] !<
+    poke gfx-gsmc-buf + p-done + 1
+      [gfx-gsmc-ip - p-done - 2] !<
+    gfx-gsmc-e1 0x60 !<
+  ]
+]
+
+'gfx-gsmc-ensure :['op Byte 'mode Byte 'parity Byte
+    'dw Byte 'dh Byte
+  'slot either op = 0 !< [
+    [dw !n + dh !n * 5 + parity !n * 7 + mode !n] band 15] [
+    [dw !n + dh !n * 9 + op !n * 4] band 15]
+  'idx slot + either op = 0 !< [0] [16]
+  'key [op shl 6] bor [parity shl 2] bor [mode band 3 !<]
+  if key = gfx-gsmc-lastkey and dw = gfx-gsmc-lastdw
+      and dh = gfx-gsmc-lastdh [slot: gfx-gsmc-lastslot]
+  if [key = gfx-gsmc-lastkey and dw = gfx-gsmc-lastdw
+      and dh = gfx-gsmc-lastdh] ! and
+      [[gfx-gsmc-valid at idx] = 0 !<
+      or [[gfx-gsmc-key at idx] = key] !
+      or [[gfx-gsmc-kdw at idx] = dw] !
+      or [[gfx-gsmc-kdh at idx] = dh] !] [
+    gfx-gsmc-build slot op mode parity dw dh
+    change gfx-gsmc-valid idx 1 !<
+    change gfx-gsmc-key idx key
+    change gfx-gsmc-kdw idx dw
+    change gfx-gsmc-kdh idx dh
+  ]
+  gfx-gsmc-lastkey: key
+  gfx-gsmc-lastdw: dw
+  gfx-gsmc-lastdh: dh
+  gfx-gsmc-lastslot: slot
+  slot
+]
+
+'gfx-gsmc-call :['op Byte 'slot Number 'src Number 'col Number
+    'scr Number
+  poke 2 src !<
+  poke 3 [src shr 8] !<
+  poke 4 col !<
+  poke 5 [col shr 8] !<
+  poke 6 scr !<
+  poke 7 [scr shr 8] !<
+  poke 8 [scr + 54272] !<
+  poke 9 [[scr + 54272] shr 8] !<
+  'buf either op = 0 !< [
+    gfx-gsmc-buffer !addr + slot * 640] [
+    gfx-gsmc-buffer !addr + 10240 + slot * 256]
+  poke 12 buf !<
+  poke 13 [buf shr 8] !<
+  gfx_gsmc_call
+]
+
+; Build every slot a cw x ch sprite can need, at
+; load: stamp set/OR four parities, grab/restore
+; four touched geometries.
+'glyph-smc-prebuild :['arr array Byte
+  'w [arr at 0] !< 'h [arr at 1] !<
+  'parity 0 !<
+  's 0
+  while parity < 4 !< [
+    'ox parity band 1 !< 'oy parity shr 1
+    'dw glyph-variant-dw w ox
+    'dh glyph-variant-dw h oy
+    'pk ox bor [oy shl 1] bor [[[ox + w] band 1 !<] shl 2]
+      bor [[[oy + h] band 1 !<] shl 3]
+    s: gfx-gsmc-ensure 0 !< 0 !< pk dw dh
+    s: gfx-gsmc-ensure 0 !< 3 !< pk dw dh
+    s: gfx-gsmc-ensure 2 !< 0 !< 0 !< dw dh
+    s: gfx-gsmc-ensure 3 !< 0 !< 0 !< dw dh
+    inc parity
+  ]
+]
+
+'stamp-glyphs-smc :['arr array Byte 'x Byte 'y Byte
+  'w [arr at 0] !< 'h [arr at 1] !<
+  'mode gfx-blit-mode-value
+  'ox x band 1 !< 'oy y band 1 !<
+  'dw [[ox + w - 1 !<] shr 1] + 1 !<
+  'dh [[oy + h - 1 !<] shr 1] + 1 !<
+  'cx x shr 1 'cy y shr 1
+  either [mode = 0 !< or mode = 3 !<] and dw <= 13 !<
+      and dh <= 16 !< and cx + dw <= 40 !<
+      and cy + dh <= 25 !< [
+    'parity ox bor [oy shl 1] bor [[[ox + w] band 1 !<] shl 2]
+      bor [[[oy + h] band 1 !<] shl 3]
+    'slot gfx-gsmc-ensure 0 !< mode parity dw dh
+    'dw00 [w + 1 !<] shr 1 'dh00 [h + 1 !<] shr 1
+    'off 0
+    if ox = 1 !< or oy = 1 !< [
+      off: off + 2 * dw00 !n * dh00 !n]
+    if oy = 1 !< [
+      off: off + 2 * [[[1 !< + w - 1 !<] shr 1] + 1 !<] !n * dh00 !n]
+    if ox = 1 !< and oy = 1 !< [
+      off: off + 2 * dw00 !n * [[[1 !< + h - 1 !<] shr 1] + 1 !<] !n]
+    'src arr !addr + 4 + off
+    gfx-gsmc-call 0 !< slot src src + dw !n * dh !n
+      1024 + cy !n * 40 + cx !n
+  ] [
+    stamp-glyphs-pre arr x y
+  ]
+]
+
+'grab-cells-smc :['arr array Byte 'cx Byte 'cy Byte
+    'dw Byte 'dh Byte
+  either dw <= 40 !< and cx + dw <= 40 !<
+      and cy + dh <= 25 !< [
+    'slot gfx-gsmc-ensure 2 !< 0 !< 0 !< dw dh
+    gfx-gsmc-call 2 !< slot arr !addr
+      arr !addr + dw !n * dh !n
+      1024 + cy !n * 40 + cx !n
+  ] [
+    grab-cells-idx arr cx cy dw dh
+  ]
+]
+
+'stamp-cells-smc :['arr array Byte 'cx Byte 'cy Byte
+    'dw Byte 'dh Byte
+  either dw <= 40 !< and cx + dw <= 40 !<
+      and cy + dh <= 25 !< [
+    'slot gfx-gsmc-ensure 3 !< 0 !< 0 !< dw dh
+    gfx-gsmc-call 3 !< slot arr !addr
+      arr !addr + dw !n * dh !n
+      1024 + cy !n * 40 + cx !n
+  ] [
+    stamp-cells-idx arr cx cy dw dh
+  ]
+]
+
+; Arbitrary quadrant rectangle grab/restore with
+; header, generated copy inside the domain.
+'grab-cells-q-smc :['arr array Byte 'x Byte 'y Byte
+    'w Byte 'h Byte
+  'cx x shr 1 'cy y shr 1
+  'dw [[x band 1 !<] + w + 1 !<] shr 1
+  'dh [[y band 1 !<] + h + 1 !<] shr 1
+  either dw <= 40 !< and cx + dw <= 40 !<
+      and cy + dh <= 25 !< [
+    change arr 0 cx
+    change arr 1 cy
+    change arr 2 dw
+    change arr 3 dh
+    'slot gfx-gsmc-ensure 2 !< 0 !< 0 !< dw dh
+    gfx-gsmc-call 2 !< slot arr !addr + 4
+      arr !addr + 4 + dw !n * dh !n
+      1024 + cy !n * 40 + cx !n
+  ] [
+    grab-cells-q arr x y w h
+  ]
+]
+'restore-cells-q-smc :['arr array Byte
+  'cx [arr at 0] !< 'cy [arr at 1] !<
+  'dw [arr at 2] !< 'dh [arr at 3] !<
+  either dw <= 40 !< and cx + dw <= 40 !<
+      and cy + dh <= 25 !< [
+    'slot gfx-gsmc-ensure 3 !< 0 !< 0 !< dw dh
+    gfx-gsmc-call 3 !< slot arr !addr + 4
+      arr !addr + 4 + dw !n * dh !n
+      1024 + cy !n * 40 + cx !n
+  ] [
+    restore-cells-q arr
+  ]
+]

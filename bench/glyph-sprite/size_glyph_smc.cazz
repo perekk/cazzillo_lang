@@ -1,0 +1,16 @@
+; Size probe: pre-shifted glyph SMC (compile
+; with --allow-selfmod).
+include "lib/c64-lores-smc.cazz"
+'spr array 654 Byte
+'bg array 182 Byte
+'shape "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
+'colors "222222222222277777777772733333333337344444444443455555555554666666666666"
+build-glyph-sprite4 spr shape colors 24 !< 12 !<
+glyph-smc-prebuild spr
+graphics lores
+blit-mode set
+stamp-glyphs-smc spr 21 !< 15 !<
+blit-mode OR
+stamp-glyphs-smc spr 21 !< 15 !<
+grab-cells-smc bg 10 !< 7 !< 13 !< 7 !<
+stamp-cells-smc bg 10 !< 7 !< 13 !< 7 !<

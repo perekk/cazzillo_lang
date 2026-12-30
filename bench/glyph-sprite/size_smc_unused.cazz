@@ -1,0 +1,3 @@
+include "lib/c64-lores-smc.cazz"
+graphics lores
+clear-graphics

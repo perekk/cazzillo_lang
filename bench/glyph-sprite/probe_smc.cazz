@@ -1,0 +1,97 @@
+; Pre-shifted glyph + SMC probe: bench first (CIA
+; cycles at $C800), then oracle scene. Per size
+; A 12x6 / B 8x8 cells, parities 00 10 01 11:
+; preshift pure set, pure OR, smc set, smc OR,
+; smc grab, smc restore. 100 iterations each.
+; Then build-glyph-sprite4 cost A/B (100 builds),
+; glyph-smc-prebuild cost A/B (single, cold-ish).
+include "lib/c64-lores-smc.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'slot 51200
+'record :[store-long slot cia-elapsed slot: slot + 4]
+
+'shape-a "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
+'colors-a "222222222222277777777772733333333337344444444443455555555554666666666666"
+'shape-b ".......##.............####...........######.........########.......##########.....############...##############.#####################.####.#########..####..#######...####...#####....####....###.....####.....#......#..#...........#....#.........#......#...."
+'colors-b "2222222227777772733333373444444345555554666666661111111133333333"
+
+'spr-a array 654 Byte
+'spr-b array 582 Byte
+'bg array 186 Byte
+'base-a array 144 Byte
+'spr-c array 388 Byte
+'shape-c "......###...........#####.........#######.......#########.....###########...#############...###########.....#########.......#######.........#####...........###......"
+'colors-c "222222222777777733333333444444445555555566666666"
+
+'bench-a :['ox Byte 'oy Byte
+  'x 20 !< + ox 'y 14 !< + oy
+  'dw 12 !< + ox 'dh 6 !< + oy
+  'cx x shr 1 'cy y shr 1
+  blit-mode set
+  cia-start loop 'i' 20 [stamp-glyphs-pre spr-a x y] record
+  blit-mode OR
+  cia-start loop 'i' 20 [stamp-glyphs-pre spr-a x y] record
+  blit-mode set
+  cia-start loop 'i' 100 [stamp-glyphs-smc spr-a x y] record
+  blit-mode OR
+  cia-start loop 'i' 100 [stamp-glyphs-smc spr-a x y] record
+  cia-start loop 'i' 100 [grab-cells-smc bg cx cy dw dh] record
+  cia-start loop 'i' 100 [stamp-cells-smc bg cx cy dw dh] record
+  blit-mode set]
+'bench-b :['ox Byte 'oy Byte
+  'x 20 !< + ox 'y 14 !< + oy
+  'dw 8 !< + ox 'dh 8 !< + oy
+  'cx x shr 1 'cy y shr 1
+  blit-mode set
+  cia-start loop 'i' 20 [stamp-glyphs-pre spr-b x y] record
+  blit-mode OR
+  cia-start loop 'i' 20 [stamp-glyphs-pre spr-b x y] record
+  blit-mode set
+  cia-start loop 'i' 100 [stamp-glyphs-smc spr-b x y] record
+  blit-mode OR
+  cia-start loop 'i' 100 [stamp-glyphs-smc spr-b x y] record
+  cia-start loop 'i' 100 [grab-cells-smc bg cx cy dw dh] record
+  cia-start loop 'i' 100 [stamp-cells-smc bg cx cy dw dh] record
+  blit-mode set]
+
+build-glyph-sprite4 spr-a shape-a colors-a 24 !< 12 !<
+build-glyph-sprite4 spr-b shape-b colors-b 16 !< 16 !<
+build-glyph-sprite base-a shape-a colors-a 12 !< 6 !<
+build-glyph-sprite4 spr-c shape-c colors-c 15 !< 11 !<
+graphics lores
+color WHITE
+clear-graphics
+color GREEN
+fill-rect 16 10 32 24
+glyph-smc-prebuild spr-a
+glyph-smc-prebuild spr-b
+poke 51456 glyph-smc-builds !<
+bench-a 0 !< 0 !<
+bench-a 1 !< 0 !<
+bench-a 0 !< 1 !<
+bench-a 1 !< 1 !<
+bench-b 0 !< 0 !<
+bench-b 1 !< 0 !<
+bench-b 0 !< 1 !<
+bench-b 1 !< 1 !<
+poke 51457 glyph-smc-builds !<
+cia-start loop 'i' 10 [
+  build-glyph-sprite4 spr-a shape-a colors-a 24 !< 12 !<] record
+cia-start loop 'i' 10 [
+  build-glyph-sprite4 spr-b shape-b colors-b 16 !< 16 !<] record
+
