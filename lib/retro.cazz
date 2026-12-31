@@ -52,8 +52,9 @@
 ; bit format; border is the letterbox
 ; colour; wait-blank presents and paces a frame;
 ; key-down? takes an X keycode until the C64
-; keymap phase maps KEY_* codes. Sprites (spr*),
-; gtext/font, patterns, sound: later phases,
+; keymap phase maps KEY_* codes. Sprites are software
+; with the C64 spr* vocabulary, 256 instances;
+; patterns and sound are later phases,
 ; seams declared in the report.
 ;
 ; Declared later: bitmap text/font, full keymap,
@@ -104,6 +105,15 @@ struct Retro [
 'retro-current-color 1 !<
 'retro-border-color 0 !<
 'retro-background-color 0 !<
+; Sprite compositing state (Ilaria): compose is
+; background plus committed sprites, the buffer
+; present and retro-checksum read while the
+; committed flag stands. Any background draw
+; clears the flag until the next spr-commit,
+; and wait-blank auto-commits like the C64.
+'retro-compose x11-zeros 64000
+'retro-spr-committed 0
+'retro-spr-any-on 0
 'retro-frame-start 0
 'retro-palette-gen 0
 'retro-keys x11-zeros 256
@@ -212,6 +222,7 @@ struct Retro [
 ; never wrapped onto the next row.
 ; ----------------------------------------------------------------
 'retro-clear :['r Retro 'color Byte
+  retro-spr-committed: 0
   'chunk os-buffer 1
   poke chunk !addr color
   's ""
@@ -225,6 +236,7 @@ struct Retro [
 ]
 
 'retro-plot :['r Retro 'x Number 'y Number 'color Byte
+  retro-spr-committed: 0
   if [x < [r -> logical-w]] and [y < [r -> logical-h]] [
     poke [[r -> fb] !addr + y * [r -> logical-w] + x] color
   ]
@@ -241,6 +253,7 @@ struct Retro [
 'retro-hline :['r Retro 'x Number 'y Number
     'w Number 'color Byte
   if y < [r -> logical-h] [
+    retro-spr-committed: 0
     'x2 either x + w < [r -> logical-w] [ x + w ] [ [r -> logical-w] ]
     'i x
     while i < x2 [
@@ -432,7 +445,7 @@ struct Retro [
             inc off
           ]
         ] [
-          'fb-row [r -> fb] !addr + sy * [r -> logical-w]
+          'fb-row [either retro-spr-committed > 0 [retro-compose] [r -> fb]] !addr + sy * [r -> logical-w]
           'acc 0
           'sx 0
           'dx 0
@@ -758,7 +771,7 @@ struct Retro [
   'i 0
   while i < [retro-screen -> logical-w] * [retro-screen -> logical-h] [
     hash: [hash bxor
-      [peek [[retro-screen -> fb] !addr + i]] !n]
+      [peek [[either retro-spr-committed > 0 [retro-compose] [retro-screen -> fb]] !addr + i]] !n]
       * 16777619 % 4294967296
     inc i
   ]
@@ -794,6 +807,364 @@ struct Retro [
   ]
 ]
 
+; ----------------------------------------------------------------
+; Sprites, C64 vocabulary, software underneath
+; (Ilaria, Perekk direction: on x86 the virtual
+; sprites become normal sprites, many more than
+; 32). Same words and signatures as
+; lib/c64-graphics.cazz: spr defines a frame
+; from ASCII rows, spr-bytes/spr-longs from
+; numeric data, spr-use puts a frame on an
+; instance, spr-move takes bitmap coordinates
+; with the C64 wrap (x+24 modulo 512, y+50
+; modulo 256, never clamp), spr-color,
+; spr-on/off, spr-expand-x/y, spr-priority
+; (true: behind background), spr-commit
+; composites, wait-blank auto-commits like the
+; C64, collisions latch per instance.
+; Declared differences: 256 instances and 256
+; frames (slot index is a Byte), no 8-per-band
+; limit and no flicker, collisions are
+; pixel-perfect per instance (the VIC gives one
+; bit per channel), lower index in front among
+; sprites, behind-background sprites show only
+; where the background pixel is the background
+; colour. spr-collisions/spr-bg-collisions are
+; the mask of instances 0..7 as on the C64;
+; spr-collision? is the primary word past 8.
+; Multicolour sprites: not here, as on the C64.
+; ----------------------------------------------------------------
+'retro-spr-frames x11-zeros 16384
+'retro-spr-next-frame 0
+'retro-spr-frame array 256 Number
+'retro-spr-x array 256 Number
+'retro-spr-y array 256 Number
+'retro-spr-color array 256 Number
+'retro-spr-flags array 256 Number
+'retro-spr-coll array 256 Number
+'retro-spr-bgcoll array 256 Number
+'retro-spr-occupancy x11-zeros 64000
+def RETRO_SPR_ON 1
+def RETRO_SPR_EXPX 2
+def RETRO_SPR_EXPY 4
+def RETRO_SPR_PRIO 8
+
+'gfx-spr-alloc-slot :[
+  if retro-spr-next-frame >= 256 [
+    print "SPRITE FRAMES FULL"
+    while true []
+  ]
+  'slot retro-spr-next-frame
+  retro-spr-next-frame: retro-spr-next-frame + 1
+  'i 0
+  while i < 64 [
+    poke [retro-spr-frames !addr + slot * 64 + i] 0 !<
+    inc i
+  ]
+  slot
+]
+'gfx-spr-alloc :['bytes array Byte
+  'slot gfx-spr-alloc-slot
+  'n bytes #
+  if n > 63 [n: 63]
+  'i 0
+  while i < n [
+    poke [retro-spr-frames !addr + slot * 64 + i]
+      bytes at i
+    inc i
+  ]
+  slot
+]
+'gfx-spr-alloc-longs :['rows array Long
+  'slot gfx-spr-alloc-slot
+  'n rows #
+  if n > 21 [n: 21]
+  'r 0
+  while r < n [
+    'v rows at r
+    poke [retro-spr-frames !addr + slot * 64 + r * 3]
+      [v shr 16] !<
+    poke [retro-spr-frames !addr + slot * 64 + r * 3 + 1]
+      [v shr 8] !<
+    poke [retro-spr-frames !addr + slot * 64 + r * 3 + 2]
+      v !<
+    inc r
+  ]
+  slot
+]
+; ASCII definition, same validation and same
+; generated code shape as the C64 macro: rows
+; of #/. become a Byte array literal, allocated
+; when the definition executes, name bound to
+; the frame slot.
+'gfx-spr-char :['s String [peek s !addr] !n]
+'gfx-spr-text :['name String 'rows array Word any
+  'h rows #
+  if h = 0 [error 'spr' "spr: at least one row"]
+  if h > 21 [error 'spr' "spr: height over 21 rows"]
+  'bytes array 63 Number
+  'i 0
+  while i < 63 [change bytes i 0 inc i]
+  'r 0
+  while r < h [
+    'row [rows at r] !str
+    'off either [gfx-spr-char [row at 0]] = 34 [1] [0]
+    'width row # - off - off
+    if width > 24 [error 'spr' "spr: row wider than 24 pixels"]
+    'x 0
+    while x < width [
+      'c gfx-spr-char [row at [x + off]]
+      either c = 35 [
+        'idx r * 3 + [x shr 3]
+        change bytes idx [bytes at idx] bor [128 shr [x band 7]]
+      ] [
+        either c = 46 or c = 32 [] [
+          error 'spr' "spr: rows use # . and space only"
+        ]
+      ]
+      inc x
+    ]
+    inc r
+  ]
+  'text "'" . name . "-spr-data array ["
+  'j 0
+  while j < 63 [
+    text: text . [bytes at j !str] . " !< "
+    inc j
+  ]
+  text . "] '" . name . " gfx-spr-alloc " . name . "-spr-data "
+]
+'spr :['name Word any 'rows array Word any
+  [gfx-spr-text [name !str] rows] !word]
+'spr-bytes :['w Word any 'data Word any
+  '[ '{w} gfx-spr-alloc {data} ] !syntax]
+'spr-longs :['w Word any 'data Word any
+  '[ '{w} gfx-spr-alloc-longs {data} ] !syntax]
+
+'retro-spr-touch :['hw Number
+  if hw >= 256 [
+    print "SPRITE OVER 255"
+    while true []
+  ]
+]
+'spr-use :['hw Number 'slot Number
+  retro-spr-touch hw
+  change retro-spr-frame hw slot band 255
+]
+'spr-move :['hw Number 'x Number 'y Number
+  retro-spr-touch hw
+  change retro-spr-x hw [x + 24] band 511
+  change retro-spr-y hw [y + 50] band 255
+]
+'spr-move :['hw Number 'x SNumber 'y SNumber
+  spr-move hw x !n y !n
+]
+'retro-spr-set-color :['hw Number 'c Number
+  retro-spr-touch hw
+  change retro-spr-color hw c band 255
+]
+'spr-color :['hw Number 'c GfxColor
+  retro-spr-set-color hw c !n
+]
+'retro-spr-flag :['hw Number 'bit Number 'on Bool
+  retro-spr-touch hw
+  'v retro-spr-flags at hw
+  either on [
+    change retro-spr-flags hw v bor bit
+  ] [
+    change retro-spr-flags hw v band [bit bxor 255]
+  ]
+  retro-spr-any-on: 0
+  'i 0
+  while i < 256 [
+    if [[retro-spr-flags at i] band RETRO_SPR_ON] > 0 [
+      retro-spr-any-on: 1
+    ]
+    inc i
+  ]
+]
+'spr-on :['hw Number
+  retro-spr-flag hw RETRO_SPR_ON true
+]
+'spr-off :['hw Number
+  retro-spr-flag hw RETRO_SPR_ON false
+]
+'spr-expand-x :['hw Number 'on Bool
+  retro-spr-flag hw RETRO_SPR_EXPX on
+]
+'spr-expand-y :['hw Number 'on Bool
+  retro-spr-flag hw RETRO_SPR_EXPY on
+]
+'spr-priority :['hw Number 'behind Bool
+  retro-spr-flag hw RETRO_SPR_PRIO behind
+]
+; Every sprite off, C64 word: the shadow state
+; stays for a later spr-commit.
+'spr-virtual-off :[
+  'i 0
+  while i < 256 [
+    change retro-spr-flags i
+      [retro-spr-flags at i] band [RETRO_SPR_ON bxor 255]
+    inc i
+  ]
+  retro-spr-any-on: 0
+  retro-spr-committed: 0
+]
+
+; One set pixel of an instance at logical
+; coordinates, honouring expand: returns the
+; frame bit at sprite pixel col,row.
+'retro-spr-bit :['hw Number 'col Number 'row Number
+  'slot retro-spr-frame at hw
+  'byte [peek [retro-spr-frames !addr
+    + slot * 64 + row * 3 + col / 8]] !n
+  [byte band [128 / [1 shl [col % 8]]]] > 0
+]
+; Walk the set pixels of one instance in logical
+; coordinates and apply a mode: 0 draw front,
+; 1 draw behind background, 2 count occupancy,
+; 3 test collisions. One walker so draw and
+; collision geometry can never drift apart.
+'retro-spr-walk :['hw Number 'mode Number
+  'flags retro-spr-flags at hw
+  'step-x either [flags band RETRO_SPR_EXPX] > 0 [2] [1]
+  'step-y either [flags band RETRO_SPR_EXPY] > 0 [2] [1]
+  'base-x [retro-spr-x at hw] - 24
+  'base-y [retro-spr-y at hw] - 50
+  'lw retro-screen -> logical-w
+  'lh retro-screen -> logical-h
+  'row 0
+  while row < 21 [
+    'col 0
+    while col < 24 [
+      if retro-spr-bit hw col row [
+        'ry 0
+        while ry < step-y [
+          'rx 0
+          while rx < step-x [
+            'px base-x + col * step-x + rx
+            'py base-y + row * step-y + ry
+            if [px >= 0] and [px < lw] and
+               [py >= 0] and [py < lh] [
+              'off py * lw + px
+              either mode = 0 [
+                poke [retro-compose !addr + off]
+                  [retro-spr-color at hw] !<
+              ] [
+                either mode = 1 [
+                  if [peek [[retro-screen -> fb] !addr + off]] =
+                      retro-background-color [
+                    poke [retro-compose !addr + off]
+                      [retro-spr-color at hw] !<
+                  ]
+                ] [
+                  either mode = 2 [
+                    'count [peek [retro-spr-occupancy !addr + off]] !n
+                    if count < 2 [
+                      poke [retro-spr-occupancy !addr + off]
+                        [count + 1] !<
+                    ]
+                  ] [
+                    if [peek [retro-spr-occupancy !addr + off]] >= 2 !< [
+                      change retro-spr-coll hw 1
+                    ]
+                    if [[peek [[retro-screen -> fb] !addr + off]] =
+                        retro-background-color] ! [
+                      change retro-spr-bgcoll hw 1
+                    ]
+                  ]
+                ]
+              ]
+            ]
+            inc rx
+          ]
+          inc ry
+        ]
+      ]
+      inc col
+    ]
+    inc row
+  ]
+]
+'retro-spr-on? :['hw Number
+  [[retro-spr-flags at hw] band RETRO_SPR_ON] > 0
+]
+; Composite background plus sprites into the
+; compose buffer and latch collisions: behind
+; sprites first, then front in reverse index
+; order so instance 0 is frontmost, as the VIC
+; channel order reads to a game. Collision
+; geometry is the same walker: occupancy counts
+; capped at 2 make sprite-sprite exact per
+; instance without a pair loop.
+'spr-commit :[
+  'lw retro-screen -> logical-w
+  'lh retro-screen -> logical-h
+  'i 0
+  while i < lw * lh [
+    poke [retro-compose !addr + i]
+      peek [[retro-screen -> fb] !addr + i]
+    poke [retro-spr-occupancy !addr + i] 0 !<
+    inc i
+  ]
+  ; Reverse index order, counted up: Number is
+  ; unsigned, a descending while would wrap.
+  'rev 0
+  while rev < 256 [
+    'hw 255 - rev
+    if [retro-spr-on? hw] and
+       [[retro-spr-flags at hw] band RETRO_SPR_PRIO] > 0 [
+      retro-spr-walk hw 1
+    ]
+    inc rev
+  ]
+  'rev2 0
+  while rev2 < 256 [
+    'hw2 255 - rev2
+    if [retro-spr-on? hw2] and
+       [[retro-spr-flags at hw2] band RETRO_SPR_PRIO] = 0 [
+      retro-spr-walk hw2 0
+    ]
+    inc rev2
+  ]
+  'hw3 0
+  while hw3 < 256 [
+    change retro-spr-coll hw3 0
+    change retro-spr-bgcoll hw3 0
+    if retro-spr-on? hw3 [ retro-spr-walk hw3 2 ]
+    inc hw3
+  ]
+  'hw4 0
+  while hw4 < 256 [
+    if retro-spr-on? hw4 [ retro-spr-walk hw4 3 ]
+    inc hw4
+  ]
+  retro-spr-committed: 1
+]
+'read-collisions :[ spr-commit ]
+'retro-spr-mask :['which Number
+  'mask 0
+  'hw 0
+  while hw < 8 [
+    'hit either which = 0 [
+      retro-spr-coll at hw
+    ] [
+      retro-spr-bgcoll at hw
+    ]
+    if hit > 0 [ mask: mask bor [1 shl hw] ]
+    inc hw
+  ]
+  mask
+]
+'spr-collisions :[ retro-spr-mask 0 ]
+'spr-bg-collisions :[ retro-spr-mask 1 ]
+'spr-collision? :['hw Number
+  either hw < 256 [ [retro-spr-coll at hw] > 0 ] [ false ]
+]
+'spr-bg-collision? :['hw Number
+  either hw < 256 [ [retro-spr-bgcoll at hw] > 0 ] [ false ]
+]
+
 ; Frame timing, C64 words, window semantics:
 ; wait-blank and wait-frame pace to a monotonic
 ; deadline at 50 Hz by default (PAL parity, so
@@ -812,6 +1183,7 @@ struct Retro [
   if hz > 0 [ retro-frame-hz: hz ]
 ]
 'frame-sync :[
+  if retro-spr-any-on > 0 [ spr-commit ]
   drop retro-present retro-screen
 ]
 'retro-pace :[

@@ -264,14 +264,18 @@ echo $status
 ./bench/os-lib/retro_probe_freebsd timing
 ./cazz freebsd compile examples/x86/220_retro_balls.cazz
 ./examples/x86/220_retro_balls
+./cazz freebsd compile examples/x86/221_retro_sprites.cazz
+./examples/x86/221_retro_sprites
 ```
 
 Expected: the probe ends with
 `RETRO PROBE ALL OK`, exit status 0; timing
 prints present ms/frame at 1280x800, 1000x700
-and 777x555. The demo shows bouncing balls in
-the retro framebuffer, survives i3 tiling
+and 777x555. The probe also covers software sprites (wrap,
+priority, collisions, instance 255). The demos
+show bouncing balls and 64 orbiting sprites in
+the retro framebuffer, survive i3 tiling
 resizes, and closes on any key, click or
-window-manager close. Note: the demo includes
+window-manager close. Note: the demos include
 lib/linux.cazz; change that one include to
 lib/freebsd.cazz before compiling on azucena.

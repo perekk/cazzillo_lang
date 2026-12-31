@@ -13,6 +13,16 @@ include "lib/file.cazz"
 include "lib/x11.cazz"
 include "lib/retro.cazz"
 
+spr block [
+  "########################" "########################"
+  "########################" "########################"
+  "########################" "########################"
+  "########################" "########################"
+]
+'raw array [255 !< 0 !< 255 !<]
+spr-bytes 'box' raw
+'rows array [0x800001 !l 0x400002 !l]
+spr-longs 'diag' rows
 'fails 0
 'check :['name String 'ok Bool
   either ok [
@@ -84,6 +94,67 @@ check "blit grab packed"
 'sum1 retro-checksum
 color WHITE plot 11 11
 check "checksum moves" [retro-checksum = sum1] !
+
+; Sprites (Ilaria): software, C64 vocabulary,
+; 256 instances, wrap, priority, collisions.
+background BLACK clear-graphics
+color BLUE fill-rect 0 96 320 8
+spr-use 0 block spr-color 0 YELLOW
+spr-move 0 100 50 spr-on 0
+spr-use 1 block spr-color 1 RED
+spr-move 1 104 50 spr-on 1
+spr-use 2 block spr-color 2 GREEN
+spr-move 2 100 92 spr-priority 2 true spr-on 2
+spr-use 3 box spr-color 3 CYAN
+spr-move 3 200 20 spr-on 3
+spr-use 4 diag spr-color 4 WHITE
+spr-move 4 240 20 spr-on 4
+spr-commit
+check "spr collision pair" [spr-collision? 0] and [spr-collision? 1]
+check "spr collision mask" spr-collisions = 3
+check "spr bg collision" [spr-bg-collision? 2] and [[spr-bg-collision? 0] !]
+check "spr present" retro-present r
+check "spr sync" x11-sync d
+check "spr front pixel"
+  [x11-read-pixel d [r -> win]
+    [r -> dest-x] + 105 * [r -> dest-w] / 320
+    [r -> dest-y] + 53 * [r -> dest-h] / 200] =
+    x11-color d 238 238 119
+check "spr priority pixel"
+  [x11-read-pixel d [r -> win]
+    [r -> dest-x] + 105 * [r -> dest-w] / 320
+    [r -> dest-y] + 100 * [r -> dest-h] / 200] =
+    x11-color d 0 0 170
+check "spr behind visible"
+  [x11-read-pixel d [r -> win]
+    [r -> dest-x] + 105 * [r -> dest-w] / 320
+    [r -> dest-y] + 94 * [r -> dest-h] / 200] =
+    x11-color d 0 204 85
+'sum-spr retro-checksum
+spr-move 0 492 50
+spr-off 1
+spr-expand-x 3 true
+spr-move 3 200 150
+spr-use 255 block spr-color 255 WHITE
+spr-move 255 280 170 spr-on 255
+spr-commit
+check "spr checksum moves" [retro-checksum = sum-spr] !
+check "spr off no collision" [spr-collision? 0] !
+check "spr wrap present" retro-present r
+check "spr wrap sync" x11-sync d
+check "spr wrap pixel"
+  [x11-read-pixel d [r -> win]
+    [r -> dest-x] + 2 * [r -> dest-w] / 320
+    [r -> dest-y] + 53 * [r -> dest-h] / 200] =
+    x11-color d 238 238 119
+check "spr 255 pixel"
+  [x11-read-pixel d [r -> win]
+    [r -> dest-x] + 285 * [r -> dest-w] / 320
+    [r -> dest-y] + 173 * [r -> dest-h] / 200] =
+    x11-color d 255 255 255
+spr-virtual-off
+check "spr virtual off present" retro-present r
+
 
 'a args
 if [a # > 0] and [[a at 0] = "timing"] [

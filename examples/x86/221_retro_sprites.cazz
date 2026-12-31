@@ -1,0 +1,60 @@
+; Retro sprites demo (Ilaria, 2026-12-31): 64
+; software sprites on orbits, written with the
+; C64 spr* vocabulary unchanged: spr, spr-use,
+; spr-move, spr-color, spr-on, spr-commit,
+; wait-blank auto-commit. The same loop text
+; runs on C64 virtual sprites up to 32; here
+; the declared limit is 256 instances.
+; Resize freely; key, click or close exits.
+; Run: cazz linux compile examples/x86/221_retro_sprites.cazz
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+include "lib/file.cazz"
+include "lib/x11.cazz"
+include "lib/retro.cazz"
+include "lib/trig.cazz"
+spr ball [
+  "....######...."  "..##########.."
+  ".############."  "##############"
+  "##############"  ".############."
+  "..##########.."  "....######...."
+]
+'r retro-open "cazzillo sprites" 960 600
+either retro-connected? r [
+  border BLACK
+  background BLACK
+  'n 64
+  'ox array 256 Number
+  'oy array 256 Number
+  loop a 256 [
+    change ox a [148 + 132 * [cos a !<] !sn / 127] !n
+    change oy a [88 + 82 * [sin a !<] / 127] !n
+  ]
+  loop i n [
+    spr-use i ball
+    spr-color i [i % 15] + 1
+    spr-on i
+  ]
+  spr-commit
+  'step 256 / n
+  't 0
+  'open true
+  while open [
+    background BLACK clear-graphics
+    color BLUE fill-rect 0 96 320 8
+    loop i n [
+      'a [t + i * step] band 255
+      spr-move i ox at a oy at a
+    ]
+    inc t
+    wait-blank
+    'ev retro-next-event r 0
+    if [[ev -> type] = 2] or [[ev -> type] = 4] or
+       [retro-close-event? r ev] [ open: false ]
+  ]
+  drop retro-close r
+  print "chiusa"
+] [
+  prin "X11 non disponibile: " print retro-error r
+]
