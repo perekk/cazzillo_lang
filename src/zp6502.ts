@@ -2886,6 +2886,37 @@ export function analyzeZpByteRanges(ast: Token) {
         walk(expr);
         return keys;
     };
+    // Tracked names a change target can write
+    // through: a plain array word, an array struct
+    // field, or an either of those (the write lands
+    // in one branch, joining it under every branch
+    // name widens soundly). Undefined when any part
+    // is untracked (a call, an at element, a sized
+    // expression): which array it reaches is not
+    // tracked, so every array widens.
+    const changeTargetKeys = (expr: Token):
+        Array<{ key: Token, field: boolean }> | undefined => {
+        const token = zpUnwrapExpr(expr);
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            return def !== undefined
+                && isArrayLikeType(def.internalType)
+                ? [{ key: def.token, field: false }] : undefined;
+        }
+        if (token.type === "arrow") {
+            const field = zpStructField(token);
+            return field !== undefined
+                && isArrayLikeType(field.type)
+                ? [{ key: field.key, field: true }] : undefined;
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            const then = changeTargetKeys(token.childs[1]);
+            const otherwise = changeTargetKeys(token.childs[2]);
+            return then === undefined || otherwise === undefined
+                ? undefined : [...then, ...otherwise];
+        }
+        return undefined;
+    };
     const writeCounts = new Map<Token, number>();
     const exactCandidates = new Map<Token, Token>();
     const noteWrite = (key: Token) =>
@@ -3639,19 +3670,36 @@ export function analyzeZpByteRanges(ast: Token) {
         if (token.type === "change" && token.childs.length === 3) {
             const target = token.childs[0];
             const def = target.type === "word" ? zpValueDef(target) : undefined;
-            if (def !== undefined && isArrayLikeType(def.internalType)) {
-                arrayDefs.set(def.token, def);
-                noteArrayElemWrite(def.token,
-                    { expr: token.childs[2], enclosing: current,
-                        index: zpConstantLiteral(token.childs[1]) });
-                if (paramDefTokens.has(def.token)) {
-                    paramMutatedDirect.add(def.token);
+            const targetKeys = changeTargetKeys(target);
+            if (targetKeys !== undefined) {
+                // A change through a tracked name (a
+                // plain array word, an array struct
+                // field, an either of those) records
+                // its element write under that name:
+                // the alias group propagation below
+                // joins it for every name the array
+                // is reachable under, so a binder or
+                // at read over the source array and
+                // over the field both see it.
+                for (const { key, field } of targetKeys) {
+                    if (field) fieldKeys.add(key);
+                    noteArrayElemWrite(key,
+                        { expr: token.childs[2], enclosing: current,
+                            index: zpConstantLiteral(token.childs[1]) });
+                    if (paramDefTokens.has(key)) {
+                        paramMutatedDirect.add(key);
+                    }
+                }
+                if (def !== undefined
+                    && isArrayLikeType(def.internalType)) {
+                    arrayDefs.set(def.token, def);
                 }
             } else if (Array.isArray(target.out)
                 && target.out[0] === "array") {
-                // Change through an alias or element
-                // expression: which array it reaches is
-                // not tracked, so every array widens.
+                // Change through an untracked element
+                // expression: which array it reaches
+                // is not tracked, so every array
+                // widens.
                 arrayPoisonEvents.push({ enclosing: current });
             }
             if (def !== undefined && zpIsByteArrayDef(def)) {
@@ -4380,6 +4428,96 @@ export function analyzeZpByteRanges(ast: Token) {
         if (poison.key !== undefined) poisonedArrays.add(poison.key);
         else poisonAllArrays = true;
     }
+    // Element writes and poison propagate over the
+    // alias group before any consumer reads them: a
+    // change through a struct field writes the same
+    // elements a binder over the source array reads,
+    // and an escape or mutating pass under one name
+    // reaches the elements under every name. The
+    // group graph itself is built here, ahead of the
+    // element-expression and interval consumers;
+    // aliasGroupJoin below still decides, per group,
+    // whether the joined writes prove anything.
+    const groupNodesOf = (expr: Token): Token[] => {
+        const token = zpUnwrapExpr(expr);
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            return def !== undefined
+                && isArrayLikeType(def.internalType)
+                ? [def.token] : [];
+        }
+        if (token.type === "arrow") {
+            const field = zpStructField(token);
+            return field !== undefined
+                && isArrayLikeType(field.type)
+                ? [field.key] : [];
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            return [...groupNodesOf(token.childs[1]),
+                ...groupNodesOf(token.childs[2])];
+        }
+        return [];
+    };
+    const groupLinks = new Map<Token, Set<Token>>();
+    const linkGroup = (a: Token, b: Token) => {
+        if (a === b) return;
+        for (const [from, to] of [[a, b], [b, a]] as const) {
+            const set = groupLinks.get(from) ?? new Set();
+            set.add(to);
+            groupLinks.set(from, set);
+        }
+    };
+    for (const [key, assigns] of arrayAssigns) {
+        for (const assign of assigns) {
+            if (assign.kind !== "alias") continue;
+            for (const node of groupNodesOf(assign.expr)) {
+                linkGroup(key, node);
+            }
+        }
+    }
+    for (const [key, writes] of fieldArrayWrites) {
+        for (const write of writes) {
+            for (const node of groupNodesOf(write.expr)) {
+                linkGroup(key, node);
+            }
+        }
+    }
+    {
+        const seen = new Set<Token>();
+        for (const start of groupLinks.keys()) {
+            if (seen.has(start)) continue;
+            const group = new Set<Token>([start]);
+            for (let changed = true; changed;) {
+                changed = false;
+                for (const key of [...group]) {
+                    seen.add(key);
+                    for (const node of groupLinks.get(key) ?? []) {
+                        if (!group.has(node)) {
+                            group.add(node);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            const writes: Array<{
+                expr?: Token, constantInterval?: ZpInterval,
+                enclosing?: FunctionSignature, index?: number,
+            }> = [];
+            for (const key of group) {
+                for (const write of arrayElemWrites.get(key) ?? []) {
+                    if (!writes.includes(write)) writes.push(write);
+                }
+            }
+            const poisoned = [...group].some(key =>
+                poisonedArrays.has(key));
+            for (const key of group) {
+                if (writes.length > 0) {
+                    arrayElemWrites.set(key, writes);
+                }
+                if (poisoned) poisonedArrays.add(key);
+            }
+        }
+    }
     type ElemWrite = {
         expr?: Token, constantInterval?: ZpInterval,
         enclosing?: FunctionSignature,
@@ -4894,6 +5032,13 @@ export function analyzeZpByteRanges(ast: Token) {
                 if (part === undefined) return undefined;
                 joined.push(...part);
             }
+            // Element writes through the field itself
+            // (change [e -> arr] i v) join on top of
+            // the construction values, the same writes
+            // a change through a plain array name
+            // records under that name.
+            joined.push(...(arrayElemWrites.get(field.key) ?? [])
+                .filter(write => liveEvent(write)));
             return joined;
         }
         if (token.type === "word" && token.childs.length === 0) {
@@ -5255,50 +5400,6 @@ export function analyzeZpByteRanges(ast: Token) {
     // returned, address taken, passed to a mutating
     // or unknown callee, an uninitialised field
     // construction) proves nothing.
-    const groupNodesOf = (expr: Token): Token[] => {
-        const token = zpUnwrapExpr(expr);
-        if (token.type === "word" && token.childs.length === 0) {
-            const def = zpValueDef(token);
-            return def !== undefined
-                && isArrayLikeType(def.internalType)
-                ? [def.token] : [];
-        }
-        if (token.type === "arrow") {
-            const field = zpStructField(token);
-            return field !== undefined
-                && isArrayLikeType(field.type)
-                ? [field.key] : [];
-        }
-        if (token.type === "either" && token.childs.length === 3) {
-            return [...groupNodesOf(token.childs[1]),
-                ...groupNodesOf(token.childs[2])];
-        }
-        return [];
-    };
-    const groupLinks = new Map<Token, Set<Token>>();
-    const linkGroup = (a: Token, b: Token) => {
-        if (a === b) return;
-        for (const [from, to] of [[a, b], [b, a]] as const) {
-            const set = groupLinks.get(from) ?? new Set();
-            set.add(to);
-            groupLinks.set(from, set);
-        }
-    };
-    for (const [key, assigns] of arrayAssigns) {
-        for (const assign of assigns) {
-            if (assign.kind !== "alias") continue;
-            for (const node of groupNodesOf(assign.expr)) {
-                linkGroup(key, node);
-            }
-        }
-    }
-    for (const [key, writes] of fieldArrayWrites) {
-        for (const write of writes) {
-            for (const node of groupNodesOf(write.expr)) {
-                linkGroup(key, node);
-            }
-        }
-    }
     const aliasGroupJoin = (start: Token):
         { writes: ElemWrite[], length: number } | undefined => {
         if (poisonAllArrays) return undefined;
