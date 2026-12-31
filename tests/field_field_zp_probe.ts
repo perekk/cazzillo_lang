@@ -48,8 +48,11 @@ check("zp zero classic fallback", (zp.stdout + zp.stderr).includes("zp fallback 
 const asm = Deno.readTextFileSync(sourcePath.replace(/\.cazz$/, ".asm"));
 check("branch eq field against field",
     /three-way compare \(\d+\),Y against \(\d+\),Y, branch on eq/.test(asm));
-check("branch byte eq field against field",
-    /three-way compare \(\d+\),Y against \(\d+\),Y \(byte operands\), branch on eq/.test(asm));
+// The life field interval is [7, 7] from both
+// constructions and no write, so the byte equality is
+// proven and pruned instead of compared.
+check("branch byte eq field against field proven by field interval",
+    !/\(byte operands\), branch on eq/.test(asm));
 check("branch lt field against field",
     /subtraction compare \(\d+\),Y against \(\d+\),Y, branch on lt/.test(asm));
 check("branch lteq swapped field against field",
