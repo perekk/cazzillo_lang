@@ -1044,6 +1044,40 @@ print crc
         && branchless.asm.includes("cmovb")
         && branchless.asm.includes("cmova"));
 }
+{
+    // Derived pointer with a variable step: the sieve
+    // inner shape k: k + prime, nested inside a loop
+    // whose own derived pointer holds r11, so the inner
+    // pointer takes r10 once every change is covered.
+    const stepped = await compileAndRun(`
+include "lib/core.cazz"
+'flags array 50000 Byte
+'count 0
+'i 0
+'k 0
+'prime 0
+while i < 50000 [change flags i 1 !< inc i]
+count: 1
+i: 0
+while i < 50000 [
+  if [flags at i] = 1 !< [
+    prime: [i + i] + 3
+    k: i + prime
+    while k < 50000 [
+      change flags k 0 !<
+      k: k + prime
+    ]
+    inc count
+  ]
+  inc i
+]
+print count
+`);
+    check("derived pointer variable step keeps values",
+        stepped.code === 0
+        && decoder.decode(stepped.stdout) === "9592\n"
+        && stepped.asm.includes("derived pointer advance by step"));
+}
 await checkTrap("bounds guard invalidated by nested loop traps", `
 include "lib/core.cazz"
 'arr array 100 Byte

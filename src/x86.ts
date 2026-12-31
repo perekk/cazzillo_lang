@@ -3692,10 +3692,13 @@ function isPureExpr(token: Token): boolean {
 // Derived-pointer strength reduction for while loops,
 // the x86 form of the zp derived induction: an access
 // arr at [A + v * B] inside a while whose body steps v
-// with inc (A a pure invariant reading no variable the
+// by inc/dec or v: v + step / v - step, step a literal
+// or an invariant variable (the sieve inner loop
+// k: k + prime is the shape; A a pure invariant reading
+// no variable the
 // body assigns, B a literal) becomes a pointer register
 // initialised in the preheader to base + (A + v*B)*elem
-// and advanced by B*elem at each inc of v, so the access
+// and advanced by B*elem*step at each step of v, so the access
 // is one lea+load instead of recomputing the invariant
 // product, the index sum and the base reload every
 // iteration (matmul's a[i*96+k] and b[k*96+j] are the
@@ -3708,14 +3711,21 @@ function isPureExpr(token: Token): boolean {
 // allocation, print, poke or inline asm in condition or
 // body refuses the transform, as does assigning the
 // array variable or the induction variable by anything
-// but inc. Nested loops allocate registers the
+// but its one step form. Nested loops allocate registers the
 // enclosing plans do not hold. Wrap arithmetic is
 // modulo 2^64 throughout, exactly as the plain index
 // computation, so the pointer is bit-identical.
+type DerivedStep = {
+    sign: 1 | -1,
+    literal?: number,
+    def?: VarDefinitionValue,
+    token?: Token,
+};
 type DerivedPtrPlan = {
     access: Token,
     reg: string,
     stepBytes: number,
+    step: DerivedStep,
     invariant: InvariantPart | undefined,
     coeff: number,
     induction: VarDefinitionValue,
@@ -3729,11 +3739,47 @@ const derivedIncPlans = new Map<Token, DerivedPtrPlan[]>();
 const derivedActiveRegs: string[] = [];
 const derivedWhilePlans = new Map<Token, DerivedPtrPlan[]>();
 
-function derivedAdvanceAsm(incToken: Token): Assembly {
-    const plans = derivedIncPlans.get(incToken);
+function derivedAdvanceAsm(stepToken: Token): Assembly {
+    const plans = derivedIncPlans.get(stepToken);
     if (plans === undefined) return [];
-    return plans.map(plan =>
-        `\tadd ${plan.reg}, ${plan.stepBytes}\t; derived pointer advance`);
+    const lines: Assembly = [];
+    for (const plan of plans) {
+        const { sign, literal, def, token } = plan.step;
+        if (literal !== undefined) {
+            const bytes = plan.stepBytes * literal;
+            lines.push(sign > 0
+                ? `\tadd ${plan.reg}, ${bytes}\t; derived pointer advance`
+                : `\tsub ${plan.reg}, ${bytes}\t; derived pointer advance`);
+            continue;
+        }
+        const scale = plan.stepBytes;
+        const promoted = def !== undefined
+            ? promotedRegs.get(def) : undefined;
+        if (promoted !== undefined && sign > 0 && scale === 1) {
+            lines.push(
+                `\tadd ${plan.reg}, ${promoted}\t; derived pointer advance by step`);
+        } else if (promoted !== undefined && sign < 0 && scale === 1) {
+            lines.push(
+                `\tsub ${plan.reg}, ${promoted}\t; derived pointer advance by step`);
+        } else if (promoted !== undefined && sign > 0
+            && [2, 4, 8].includes(scale)) {
+            lines.push(
+                `\tlea ${plan.reg}, [${plan.reg} + ${promoted} * ${scale}]\t; derived pointer advance by step`);
+        } else {
+            if (promoted !== undefined) {
+                lines.push(`\tmov rcx, ${promoted}\t; derived pointer step`);
+            } else {
+                const slot = slotOperand(token!, def!, 0);
+                lines.push(...slot.lines,
+                    `\tmov rcx, ${slot.operand}\t; derived pointer step`);
+            }
+            if (scale !== 1) lines.push(`\timul rcx, rcx, ${scale}`);
+            lines.push(sign > 0
+                ? `\tadd ${plan.reg}, rcx\t; derived pointer advance by step`
+                : `\tsub ${plan.reg}, rcx\t; derived pointer advance by step`);
+        }
+    }
+    return lines;
 }
 let compileSubtreeX86: ((token: Token, target: Target) => Assembly) | undefined;
 
@@ -3843,27 +3889,77 @@ function derivedPtrPlansForWhile(token: Token): DerivedPtrPlan[] {
     if (clobberAll) return [];
 
     const assigned = new Set<VarDefinitionValue>();
-    const incs = new Map<VarDefinitionValue, Token[]>();
+    const steps = new Map<VarDefinitionValue,
+        { toks: Token[], step: DerivedStep }>();
+    const invalidStep = new Set<VarDefinitionValue>();
+    const sameStep = (a: DerivedStep, b: DerivedStep): boolean =>
+        a.sign === b.sign && a.literal === b.literal && a.def === b.def;
+    const addStep = (def: VarDefinitionValue, tok: Token,
+        step: DerivedStep) => {
+        const existing = steps.get(def);
+        if (existing === undefined) {
+            steps.set(def, { toks: [tok], step });
+        } else if (sameStep(existing.step, step)) {
+            existing.toks.push(tok);
+        } else {
+            invalidStep.add(def);
+        }
+    };
+    const wordDefOf = (t: Token): VarDefinitionValue | undefined => {
+        const w = unwrapSingle(t);
+        if (w.type !== "word" || w.childs.length !== 0) return undefined;
+        const def = getWordDefinition(w.context, w.txt);
+        return def?.type === "value" ? def : undefined;
+    };
     for (const t of bodyToks) {
-        if (t.type === "set_word" || t.type === "lit_word") {
-            const def = getWordDefinition(t.context, t.txt);
-            if (def?.type === "value") assigned.add(def);
-        } else if (t.type === "inc" || t.type === "dec") {
-            const child = unwrapSingle(t.childs[0]);
-            const def = child.type === "word"
-                ? getWordDefinition(child.context, child.txt) : undefined;
-            if (def?.type === "value") {
-                if (t.type === "inc") {
-                    const list = incs.get(def) ?? [];
-                    list.push(t);
-                    incs.set(def, list);
-                } else {
-                    assigned.add(def);
+        if (t.type === "inc" || t.type === "dec") {
+            const def = wordDefOf(t.childs[0]);
+            if (def !== undefined) {
+                addStep(def, t, {
+                    sign: t.type === "inc" ? 1 : -1, literal: 1,
+                });
+            }
+            continue;
+        }
+        if (t.type !== "set_word" && t.type !== "lit_word") continue;
+        const def = getWordDefinition(t.context, t.txt);
+        if (def?.type !== "value") continue;
+        // v: v + step, v: step + v, v: v - step, with
+        // step a literal or a plain variable; any other
+        // assignment makes v assigned, not an induction.
+        let stepped = false;
+        const child = t.childs.length === 1
+            ? unwrapSingle(t.childs[0]) : undefined;
+        if (t.type === "set_word" && child !== undefined
+            && (child.type === "plus" || child.type === "minus")
+            && child.childs.length === 2) {
+            for (const [vSide, sSide] of [[0, 1], [1, 0]] as const) {
+                if (child.type === "minus" && vSide !== 0) continue;
+                if (wordDefOf(child.childs[vSide]) !== def) continue;
+                const stepTok = unwrapSingle(child.childs[sSide]);
+                const literal = x86LiteralValue(stepTok);
+                const stepDef = wordDefOf(stepTok);
+                if (literal !== undefined && literal <= 0xffffff) {
+                    addStep(def, t, {
+                        sign: child.type === "plus" ? 1 : -1, literal,
+                    });
+                    stepped = true;
+                } else if (stepDef !== undefined && stepDef !== def
+                    && !isPairType(stepDef.out)
+                    && !isNewIntType(stepDef.out)) {
+                    addStep(def, t, {
+                        sign: child.type === "plus" ? 1 : -1,
+                        def: stepDef, token: stepTok,
+                    });
+                    stepped = true;
                 }
+                break;
             }
         }
+        if (!stepped) assigned.add(def);
     }
-    if (incs.size === 0) return [];
+    for (const def of invalidStep) steps.delete(def);
+    if (steps.size === 0) return [];
 
     const hasChange = all.some(t => t.type === "change");
     const hasDivMod = all.some(t => t.type === "div" || t.type === "mod");
@@ -3872,17 +3968,38 @@ function derivedPtrPlansForWhile(token: Token): DerivedPtrPlan[] {
         ...(!hasChange ? ["r9"] : []),
         ...(!hasChange && !hasDivMod ? ["r8"] : []),
     ].filter(reg => !derivedActiveRegs.includes(reg));
-    if (freeRegs.length === 0) return [];
+    // Nested loops: the enclosing plan may hold r11 and a
+    // change body excludes r10/r9/r8 above, yet when every
+    // change in this loop becomes a derived store none of
+    // them is touched by the plain change path (index in
+    // r10, value in r8, pair length in r9), so those
+    // registers are free for this loop's pointers. The
+    // coverage check after plan selection enforces it;
+    // r8 still refuses div/mod in the loop.
+    const extendedRegs = ["r11", "r10", "r9",
+        ...(!hasDivMod ? ["r8"] : []),
+    ].filter(reg => !derivedActiveRegs.includes(reg));
+    if (extendedRegs.length === 0) return [];
 
     // The induction variable with the most affine
-    // accesses wins; other inc variables count as
-    // assigned for invariance.
+    // accesses wins; other stepped variables count as
+    // assigned for invariance, and a variable step must
+    // itself be invariant in this loop.
     let best: DerivedPtrPlan[] = [];
-    for (const [induction, incToks] of incs) {
-        if (assigned.has(induction)) continue;
+    for (const [induction, { toks: stepToks, step }] of steps) {
+        // Only a full-width Number induction: a narrower
+        // type wraps in its register while the pointer
+        // would keep advancing past the wrap.
+        if (assigned.has(induction) || induction.out !== "number") {
+            continue;
+        }
         const assignedHere = new Set(assigned);
-        for (const other of incs.keys()) {
+        for (const other of steps.keys()) {
             if (other !== induction) assignedHere.add(other);
+        }
+        if (step.def !== undefined
+            && (assignedHere.has(step.def) || steps.has(step.def))) {
+            continue;
         }
         const plans: DerivedPtrPlan[] = [];
         for (const t of bodyToks) {
@@ -3909,10 +4026,13 @@ function derivedPtrPlansForWhile(token: Token): DerivedPtrPlan[] {
                 access: t,
                 reg: "",
                 stepBytes,
+                step,
                 invariant: affine.invariant,
                 coeff: affine.coeff,
                 induction,
-                inductionToken: unwrapSingle(incToks[0].childs[0]),
+                inductionToken: stepToks[0].type === "inc"
+                    || stepToks[0].type === "dec"
+                    ? unwrapSingle(stepToks[0].childs[0]) : stepToks[0],
                 pairChild: pair.child,
                 pairDef: pair.def,
                 elem,
@@ -3920,15 +4040,20 @@ function derivedPtrPlansForWhile(token: Token): DerivedPtrPlan[] {
         }
         if (plans.length > best.length) best = plans;
     }
-    const chosen = best.slice(0, freeRegs.length);
+    let chosen = best.slice(0, extendedRegs.length);
+    const changeToks = bodyToks.filter(t => t.type === "change");
+    const allChangesCovered = changeToks.every(t =>
+        chosen.some(plan => plan.access === t));
+    if (!allChangesCovered) chosen = best.slice(0, freeRegs.length);
+    const regs = allChangesCovered ? extendedRegs : freeRegs;
     chosen.forEach((plan, index) => {
-        plan.reg = freeRegs[index];
+        plan.reg = regs[index];
         derivedAccessPlans.set(plan.access, plan);
     });
     if (chosen.length > 0) {
         const induction = chosen[0].induction;
-        for (const incTok of incs.get(induction) ?? []) {
-            derivedIncPlans.set(incTok, chosen);
+        for (const stepTok of steps.get(induction)?.toks ?? []) {
+            derivedIncPlans.set(stepTok, chosen);
         }
     }
     return chosen;
@@ -5197,8 +5322,11 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
             }
             const fused = promotedSelfOp(token)
                 ?? branchlessEitherXor(token);
-            if (fused !== undefined) return fused;
-            return storeVarAsm(token, def);
+            if (fused !== undefined) {
+                return [...fused, ...derivedAdvanceAsm(token)];
+            }
+            return [...storeVarAsm(token, def),
+                ...derivedAdvanceAsm(token)];
         },
     },
     "word": wordEmitter(),
@@ -5264,7 +5392,8 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
                     : def.out === "long" || def.out === "slong"
                         ? [`\tmov ${promoted === "rbx" ? "ebx" : promoted + "d"}, ${promoted === "rbx" ? "ebx" : promoted + "d"}`]
                         : [];
-                return [`\tdec ${promoted}\t; promoted global`, ...mask];
+                return [`\tdec ${promoted}\t; promoted global`, ...mask,
+                    ...derivedAdvanceAsm(token)];
             }
             const { lines, operand } = slotOperand(child, def, 0);
             lines.push(
@@ -5272,6 +5401,7 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
                 "\tdec rax",
                 ...maskResultAsm(def.out),
                 `\tmov ${operand}, rax`,
+                ...derivedAdvanceAsm(token),
             );
             return lines;
         },
