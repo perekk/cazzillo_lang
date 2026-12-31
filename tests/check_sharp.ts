@@ -342,8 +342,8 @@ while i <= 100 [
 prin sum
 `, 10000, undefined, true);
 
-// Byte arrays: unpacked words normally, packed bytes
-// in compact; same display either way.
+// Byte/SByte/Bool arrays: packed bytes in both modes;
+// same display either way, SByte sign-extends on load.
 for (const compact of [false, true]) {
     await runCheck(`byte array${compact ? " compact" : ""}`,
         `include "lib/std.cazz"
@@ -354,6 +354,30 @@ prin " "
 'sum 0
 foreach arr 'i' 'v' [sum: sum + v !n]
 prin sum
+`, 10000, undefined, compact);
+}
+
+for (const compact of [false, true]) {
+    await runCheck(`sbyte/bool packed${compact ? " compact" : ""}`,
+        `include "lib/std.cazz"
+'sb array [5 !sb [0 - 5] !sb 127 !sb [0 - 128] !sb]
+change sb 0 [0 - 1] !sb
+prin sb at 0
+prin " "
+'sum 0 !sn
+foreach sb 'i' 'v' [sum: sum + v !sn]
+prin sum
+prin " "
+'bools array [true false true]
+change bools 1 true
+'count 0
+foreach bools 'i' 'v' [if v [inc count]]
+prin count
+prin " "
+'sized array 4 Byte
+zero-array sized
+change sized 3 200 !<
+prin sized at 3
 `, 10000, undefined, compact);
 }
 

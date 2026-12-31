@@ -32,9 +32,8 @@
 //     the program RTNs to the caller.
 //   - Heap: bump allocation after the slots, never
 //     freed (the language arena semantics), zero-filled.
-//     Arrays and records live there; Byte/Bool array
-//     elements are unpacked words in this stage (rom-
-//     array tables stay packed bytes in the image).
+//     Arrays and records live there; Byte/SByte/Bool
+//     array elements are packed bytes in both modes.
 //   - Runtime routines are emitted only when used
 //     (arithmetic, print, LCD, allocation), each a
 //     labelled block after the user code. Print writes
@@ -119,10 +118,15 @@ function isPair(type: ValueType | undefined): boolean {
                 || type[0] === "word"));
 }
 
-// Element size in an array: compact packs Byte/Bool
-// elements to one byte (rom-array tables always are).
+// Element size in an array: Byte/SByte/Bool elements
+// are packed to one byte in both modes (the x86 packed
+// layout; rom-array tables always are). SByte sign-
+// extends on load, its stored byte is the low byte.
 function elemSize(type: ValueType | undefined): number {
-    if (compact && (type === "byte" || type === "bool")) return 1;
+    if (Array.isArray(type) && type[0] === "derived") {
+        return elemSize(type[2]);
+    }
+    if (type === "byte" || type === "sbyte" || type === "bool") return 1;
     return wordsOf(type) * 2;
 }
 
@@ -1179,11 +1183,35 @@ function compileNode(token: Token): Assembly {
             const type = childType[1];
             const packed = childType[0] === "romarray"
                 || elemSize(type) === 1;
+            if (!compact && packed) {
+                // Direct packed access in speed mode: the
+                // base+index address is formed at the site,
+                // no size word, no runtime call. Compact
+                // keeps the shared AT_BYTE routine.
+                const neg = newLabel("at_sneg");
+                const done = newLabel("at_sdone");
+                return [
+                    ...compileNode(token.childs[0]),
+                    ...compileNode(token.childs[1]),
+                    ...popTo("RT_TMP"), ...discardWords(1),
+                    ...popTo("RT_PTR"),
+                    "REC", "LDA RT_PTR+1", "ADC RT_TMP+1", "STA YL",
+                    "LDA RT_PTR", "ADC RT_TMP", "STA YH",
+                    "LDA (Y)", "STA YL",
+                    ...(type === "sbyte"
+                        ? ["CPA #$80", `BC ${neg}`, "LDA #$00",
+                            `BRA ${done}`, `${neg}:`, "LDA #$FF",
+                            `${done}:`]
+                        : ["LDA #$00"]),
+                    "STA YH", ...PUSH_Y,
+                ];
+            }
             return [
                 ...compileNode(token.childs[0]),
                 ...compileNode(token.childs[1]),
                 ...pushImm(elemSize(type)),
-                ...runtimeCall(packed ? "AT_BYTE"
+                ...runtimeCall(packed
+                    ? type === "sbyte" ? "AT_SBYTE" : "AT_BYTE"
                     : wordsOf(type) > 2 ? `AT_WIDE${wordsOf(type) * 2}`
                     : isPair(type) ? "AT_PAIR" : "AT_WORD"),
             ];
@@ -1195,6 +1223,27 @@ function compileNode(token: Token): Assembly {
                     `'change' of ${humanReadableType(childType)}`);
             }
             const type = childType[1];
+            if (!compact && elemSize(type) === 1) {
+                // Direct packed store in speed mode, bounds
+                // trap identical to CHANGE_BYTE.
+                const ok = newLabel("change_byte_ok");
+                const trap = newLabel("change_byte_trap");
+                return [
+                    ...compileNode(token.childs[0]),
+                    ...compileNode(token.childs[1]),
+                    ...compileNode(token.childs[2]),
+                    ...popTo("RT_RES"), ...popTo("RT_TMP"),
+                    ...popTo("RT_LEN"), ...popTo("RT_PTR"),
+                    "LDA RT_TMP", "CPA RT_LEN", `BNC ${ok}`,
+                    `BNZ ${trap}`,
+                    "LDA RT_TMP+1", "CPA RT_LEN+1", `BNC ${ok}`,
+                    `${trap}:`, "HLT",
+                    `${ok}:`,
+                    "REC", "LDA RT_PTR+1", "ADC RT_TMP+1", "STA YL",
+                    "LDA RT_PTR", "ADC RT_TMP", "STA YH",
+                    "LDA RT_RES+1", "STA (Y)",
+                ];
+            }
             return [
                 ...compileNode(token.childs[0]),
                 ...compileNode(token.childs[1]),
@@ -1391,7 +1440,14 @@ function compileForeach(token: Token): Assembly {
         lines.push(
             `LDA ${cursor}`, "STA YH", `LDA ${cursor}+1`, "STA YL",
             ...(packed
-                ? ["LDA (Y)", `STA ${slot}+1`, "LDA #$00", `STA ${slot}`]
+                ? info.elementType === "sbyte"
+                    ? ["LDA (Y)", `STA ${slot}+1`, "CPA #$80",
+                        `BC ${start}_sneg`, "LDA #$00",
+                        `BRA ${start}_sdone`, `${start}_sneg:`,
+                        "LDA #$FF", `${start}_sdone:`,
+                        `STA ${slot}`]
+                    : ["LDA (Y)", `STA ${slot}+1`, "LDA #$00",
+                        `STA ${slot}`]
                 : ["LDA (Y)+", `STA ${slot}`, "LDA (Y)", `STA ${slot}+1`]),
         );
     } else if (valueDef !== undefined) {
@@ -1404,6 +1460,8 @@ function compileForeach(token: Token): Assembly {
             lines.push(
                 `LDA ${cursor}`, "STA YH", `LDA ${cursor}+1`, "STA YL",
                 ...PUSH_Y, ...runtimeCall("PEEK"),
+                ...(info.elementType === "sbyte"
+                    ? runtimeCall("SEXT8") : []),
             );
         } else {
             lines.push(
@@ -1477,6 +1535,7 @@ function compilePrintValue(token: Token, type: ValueType,
             lines.push(
                 `LDA ${state}`, "STA YH", `LDA ${state}+1`, "STA YL",
                 ...PUSH_Y, ...runtimeCall("PEEK"),
+                ...(elem === "sbyte" ? runtimeCall("SEXT8") : []),
             );
         } else {
             lines.push(
@@ -2130,6 +2189,18 @@ function runtimeAsm(): Assembly {
         "REC", "LDA RT_PTR+1", "ADC RT_TMP+1", "STA YL",
         "LDA RT_PTR", "ADC RT_TMP", "STA YH",
         "LDA (Y)", "STA YL", "LDA #$00", "STA YH", ...PUSH_Y,
+    ]);
+    def("AT_SBYTE", [], [
+        // addr,len,index,size=1: signed byte at addr+index,
+        // sign-extended into the stack word.
+        ...discardWords(1),
+        ...popTo("RT_TMP"), ...discardWords(1), ...popTo("RT_PTR"),
+        "REC", "LDA RT_PTR+1", "ADC RT_TMP+1", "STA YL",
+        "LDA RT_PTR", "ADC RT_TMP", "STA YH",
+        "LDA (Y)", "STA YL", "CPA #$80", "BC RT_ATSB_neg",
+        "LDA #$00", "BRA RT_ATSB_done",
+        "RT_ATSB_neg:", "LDA #$FF",
+        "RT_ATSB_done:", "STA YH", ...PUSH_Y,
     ]);
     def("CHANGE_WORD", ["ADD16"], [
         // addr,len,index,value,size=2. The value waits
