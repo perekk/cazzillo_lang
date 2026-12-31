@@ -2407,6 +2407,37 @@ export function analyzeZpByteRanges(ast: Token) {
     const fieldPoisonEvents: Array<{
         enclosing?: FunctionSignature, key?: Token,
     }> = [];
+    // Array element writes for foreach binder intervals:
+    // every element value an array definition can hold
+    // (literal elements, change values) joins into the
+    // binder of a foreach over that array, the same
+    // whole-program join scalar assignments get. A sized
+    // allocation (uninitialised elements), an alias, a
+    // call result, the array passed to a callee that may
+    // change it, its address taken, or a computed poke
+    // poisons the array back to the full element range.
+    // Poison events carry their enclosing signature, like
+    // field poison: a poke in a dead library word does
+    // not poison.
+    const arrayElemWrites = new Map<Token, Array<{
+        expr?: Token, constantInterval?: ZpInterval,
+        enclosing?: FunctionSignature,
+    }>>();
+    const arrayPoisonEvents: Array<{
+        enclosing?: FunctionSignature, key?: Token,
+    }> = [];
+    const foreachBinders: Array<{
+        valueDef: VarDefinitionValue, iterable: Token,
+        enclosing?: FunctionSignature,
+    }> = [];
+    const noteArrayElemWrite = (key: Token, write: {
+        expr?: Token, constantInterval?: ZpInterval,
+        enclosing?: FunctionSignature,
+    }) => {
+        const writes = arrayElemWrites.get(key) ?? [];
+        writes.push(write);
+        arrayElemWrites.set(key, writes);
+    };
     const writeCounts = new Map<Token, number>();
     const exactCandidates = new Map<Token, Token>();
     const noteWrite = (key: Token) =>
@@ -2526,6 +2557,17 @@ export function analyzeZpByteRanges(ast: Token) {
                     : findSuitableSignature(token.childs, def.signatures);
                 if (signature !== undefined && !isMacroSignature(signature)) {
                     callSites.push({ signature, args: token.childs, enclosing: current });
+                    // An array passed to a callee may be
+                    // changed through the parameter.
+                    for (const arg of token.childs) {
+                        const argDef = zpUnwrapExpr(arg).type === "word"
+                            ? zpValueDef(zpUnwrapExpr(arg)) : undefined;
+                        if (argDef !== undefined
+                            && isArrayLikeType(argDef.internalType)) {
+                            arrayPoisonEvents.push({
+                                enclosing: current, key: argDef.token });
+                        }
+                    }
                 } else if (signature === undefined) {
                     for (const sig of def.signatures) {
                         unknownRefs.push({ signature: sig, enclosing: current });
@@ -2564,6 +2606,10 @@ export function analyzeZpByteRanges(ast: Token) {
             if (def !== undefined && token.parent?.type === "addr") {
                 S.zpRangeUnknownDefs.add(def.token);
                 if (zpIsByteArrayDef(def)) S.zpByteArraysPoisoned = true;
+                if (isArrayLikeType(def.internalType)) {
+                    arrayPoisonEvents.push({
+                        enclosing: current, key: def.token });
+                }
             }
         }
         if ((token.type === "set_word" || token.type === "lit_word") && token.childs.length === 1) {
@@ -2598,6 +2644,47 @@ export function analyzeZpByteRanges(ast: Token) {
                         S.zpKnownLengths.delete(def.token);
                     } else if (!S.zpUnknownLengths.has(def.token)) {
                         S.zpKnownLengths.set(def.token, length);
+                    }
+                }
+                if (isArrayLikeType(def.internalType)) {
+                    if (child.grabFromStack || child.type.endsWith("_type")) {
+                        // Parameter array: the caller's
+                        // elements are not tracked here.
+                        arrayPoisonEvents.push({
+                            enclosing: current, key: def.token });
+                    } else if (child.type === "array"
+                        && child.childs.length === 1
+                        && child.childs[0].type === "array_block") {
+                        for (const element of child.childs[0].childs) {
+                            noteArrayElemWrite(def.token,
+                                { expr: element, enclosing: current });
+                        }
+                    } else if (child.type === "rom_array") {
+                        const bytes = romArrayBytes(child);
+                        if (bytes.length > 0) {
+                            noteArrayElemWrite(def.token, {
+                                constantInterval: {
+                                    lo: Math.min(...bytes),
+                                    hi: Math.max(...bytes),
+                                },
+                                enclosing: current,
+                            });
+                        }
+                    } else {
+                        // Sized allocation, alias, call
+                        // result: elements nobody proved.
+                        // An alias source is poisoned too,
+                        // writes through either name reach
+                        // both.
+                        arrayPoisonEvents.push({
+                            enclosing: current, key: def.token });
+                        const source = child.type === "word"
+                            ? zpValueDef(child) : undefined;
+                        if (source !== undefined
+                            && isArrayLikeType(source.internalType)) {
+                            arrayPoisonEvents.push({
+                                enclosing: current, key: source.token });
+                        }
                     }
                 }
                 if (child.grabFromStack || child.type.endsWith("_type")) {
@@ -2728,6 +2815,16 @@ export function analyzeZpByteRanges(ast: Token) {
         if (token.type === "change" && token.childs.length === 3) {
             const target = token.childs[0];
             const def = target.type === "word" ? zpValueDef(target) : undefined;
+            if (def !== undefined && isArrayLikeType(def.internalType)) {
+                noteArrayElemWrite(def.token,
+                    { expr: token.childs[2], enclosing: current });
+            } else if (Array.isArray(target.out)
+                && target.out[0] === "array") {
+                // Change through an alias or element
+                // expression: which array it reaches is
+                // not tracked, so every array widens.
+                arrayPoisonEvents.push({ enclosing: current });
+            }
             if (def !== undefined && zpIsByteArrayDef(def)) {
                 if (def.global) {
                     seed(S.zpByteArrayElemMax, def.token);
@@ -2862,7 +2959,11 @@ export function analyzeZpByteRanges(ast: Token) {
             if (address === undefined
                 || (address >= arenaLo && address < arenaHi)) {
                 fieldPoisonEvents.push({ enclosing: current });
+                arrayPoisonEvents.push({ enclosing: current });
             }
+        }
+        if (token.type === "asm") {
+            arrayPoisonEvents.push({ enclosing: current });
         }
         if (token.type === "foreach" && token.foreachInfo !== undefined) {
             const valueDef = foreachBinderDef(token, token.foreachInfo.valueName);
@@ -2883,10 +2984,15 @@ export function analyzeZpByteRanges(ast: Token) {
                 } else {
                     S.zpRangeUnknownDefs.add(valueDef.token);
                 }
-            } else if (valueDef !== undefined && valueDef.internalType === "number") {
-                // Number elements are not tracked; the binder
-                // reads as the full range.
-                S.zpRangeUnknownDefs.add(valueDef.token);
+            } else if (valueDef !== undefined
+                && scalarRange(valueDef.internalType) !== undefined
+                && iterable !== undefined) {
+                // Wider scalar binders (Number through
+                // 2Long) join the array's element writes;
+                // resolved after the scan, when every
+                // write and poison is known.
+                foreachBinders.push({
+                    valueDef, iterable, enclosing: current });
             }
             if (valueDef !== undefined) noteWrite(valueDef.token);
             const indexDef = foreachBinderDef(token, token.foreachInfo.indexName);
@@ -3022,6 +3128,55 @@ export function analyzeZpByteRanges(ast: Token) {
     }
     for (let i = intervalEvents.length - 1; i >= 0; i--) {
         if (!liveEvent(intervalEvents[i])) intervalEvents.splice(i, 1);
+    }
+    // Foreach binder intervals from array element writes.
+    // A poisoned or never-written array, or an iterable
+    // that is not a tracked array definition or literal,
+    // leaves the binder unknown at the full element
+    // range, exactly as before this join existed.
+    const poisonedArrays = new Set<Token>();
+    let poisonAllArrays = false;
+    for (const poison of arrayPoisonEvents) {
+        if (!liveEvent(poison)) continue;
+        if (poison.key !== undefined) poisonedArrays.add(poison.key);
+        else poisonAllArrays = true;
+    }
+    for (const binder of foreachBinders) {
+        const range = scalarRange(binder.valueDef.internalType)!;
+        const iterable = zpUnwrapExpr(binder.iterable);
+        const writes: Array<{
+            expr?: Token, constantInterval?: ZpInterval,
+            enclosing?: FunctionSignature,
+        }> = [];
+        if (iterable.type === "array" && iterable.childs.length === 1
+            && iterable.childs[0].type === "array_block"
+            && !poisonAllArrays) {
+            for (const element of iterable.childs[0].childs) {
+                writes.push({ expr: element, enclosing: binder.enclosing });
+            }
+        } else if (iterable.type === "word") {
+            const def = zpValueDef(iterable);
+            if (def !== undefined && isArrayLikeType(def.internalType)
+                && !poisonAllArrays && !poisonedArrays.has(def.token)) {
+                for (const write of arrayElemWrites.get(def.token) ?? []) {
+                    if (liveEvent(write)) writes.push(write);
+                }
+            }
+        }
+        if (writes.length === 0) {
+            S.zpRangeUnknownDefs.add(binder.valueDef.token);
+            continue;
+        }
+        seedInterval(binder.valueDef.token);
+        for (const write of writes) {
+            intervalEvents.push({
+                enclosing: write.enclosing,
+                key: binder.valueDef.token,
+                cap: range.hi, floor: range.lo,
+                expr: write.expr,
+                constantInterval: write.constantInterval,
+            });
+        }
     }
     // Guard refinement: stamp reads under a while/if/either
     // condition that proves the variable below a bound. The
