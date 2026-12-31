@@ -16,3 +16,13 @@ letture descriptor assolute fuori loop; globale calda
 entra nella riserva pool quando libera.
 Verifica: tests/pair_slot_zp_probe.ts verde, deno check.
 Golden/gate all'integrazione.
+
+Taratura peso pool (Paolo, base 033d91c): campione 20
+esempi c64 con array compilati a peso pair 1/2/4/8.
+Peso 2, 4 e 8 danno allocazioni identiche sul campione
+(.prg totale 59602 B, 34 pair piazzati in zp); peso 1
+perde un pair e costa +26 B totali. Il peso 4 resta:
+dentro il plateau, densita' score/byte pari a uno
+scalare, senza scalzare scalari caldi nel campione.
+Misura di dimensione/allocazione, non tick: i tick
+restano quelli Nadia sopra.
