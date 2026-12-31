@@ -113,6 +113,14 @@ include "lib/core.cazz"
 'os-close :['fd Number
   syscall3 SYS_close fd 0
 ]
+; os-ioctl (Valentina, 2026-12-31): one
+; request, one argument (usually a pointer the
+; kernel reads and writes back); the OSS audio
+; words in lib/retro-sound.cazz are its user.
+'os-ioctl :['fd Number 'request Number
+    'arg Number
+  syscall4 SYS_ioctl fd request arg
+]
 'os-seek :['fd Number 'offset Number 'whence Number
   syscall4 SYS_lseek fd offset whence
 ]

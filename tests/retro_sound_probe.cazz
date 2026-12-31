@@ -49,6 +49,57 @@ drop sid-render pcm 44100
 check "sid release silence"
   [[pcm at 8818] = 0 !<] and
   [[pcm at 8819] = 0 !<]
+; OSS route without a real device (Valentina):
+; /dev/null opens but refuses the DSP ioctls,
+; so the open must fail declared and leave no
+; sink; the frame then renders to silence and
+; returns false while state still advances.
+check "sid audio null device refused"
+  [retro-sid-audio-open-path "/dev/null"
+    44100] !
+check "sid audio no sink" [sid-audio?] !
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+check "sid audio silence frame"
+  [sid-audio-frame 4410] !
+; Write path through the declared attach seam:
+; a plain file receives exactly the PCM that
+; sid-render produces from the same state.
+'pcm-file os-open
+  [os-cstr "/tmp/retro-sid-probe.pcm"] !addr
+  OS_O_WRONLY bor OS_O_CREAT bor OS_O_TRUNC 420
+check "sid audio probe file opens"
+  [pcm-file !sn > 0 !sn]
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+drop retro-sid-audio-attach pcm-file 44100
+check "sid audio frame writes"
+  sid-audio-frame 4410
+drop sid-audio-close
+; Packed read-back buffer: raw bytes land in a
+; String, not a Byte array whose slots are not
+; promised packed on this branch.
+'pcm-back os-buffer 8820
+'pcm-read os-open
+  [os-cstr "/tmp/retro-sid-probe.pcm"] !addr 0 0
+'pcm-got os-read pcm-read pcm-back !addr 8820
+drop os-close pcm-read
+check "sid audio file size" pcm-got = 8820
+'back-sum 0
+'bi 0
+while bi < 8820 [
+  back-sum: back-sum
+    + [peek [pcm-back !addr + bi]] !n
+  inc bi
+]
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+drop sid-render pcm 44100
+check "sid audio file matches render"
+  back-sum = pcm-checksum
 either fails = 0 [
   print "RETRO SOUND PROBE ALL OK"
 ] [

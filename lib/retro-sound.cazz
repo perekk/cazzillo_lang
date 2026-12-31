@@ -23,11 +23,13 @@
 ; sid-render (x86 extension) mixes signed
 ; 16-bit little-endian mono PCM into a Byte
 ; array at a given sample rate and advances
-; the state. No audio device is opened here:
-; the output route (OSS /dev/dsp, ALSA, a sound
-; server) is a declared open decision, and
-; until it lands a game calling sid-tone gets
-; state, not sound -- never pretend otherwise.
+; the state. Output is OSS /dev/dsp below
+; (sid-audio-open/frame/close): native on
+; FreeBSD, often absent on modern Linux, and
+; where it is absent the frame renders to
+; declared silence and says so in its return
+; value -- never pretend otherwise. ALSA and
+; sound servers stay open decisions.
 ; ----------------------------------------------------------------
 def SID_TRIANGLE 16
 def SID_SAW 32
@@ -157,9 +159,10 @@ def SID_NOISE 128
       * retro-sid-volume !sn / 45 !sn
   ]
 ]
-; x86 extension: render buf # / 2 mono samples.
-'sid-render :['buf array Byte 'rate Number
-  'samples buf # / 2
+; Internal: render exactly samples mono samples
+; into buf (at least samples * 2 bytes).
+'retro-sid-render-n :['buf array Byte
+    'rate Number 'samples Number
   'i 0
   while i < samples [
     'mix 0 !sn
@@ -179,6 +182,144 @@ def SID_NOISE 128
     inc i
   ]
   samples
+]
+; x86 extension: render buf # / 2 mono samples.
+'sid-render :['buf array Byte 'rate Number
+  retro-sid-render-n buf rate buf # / 2
+]
+
+; ----------------------------------------------------------------
+; Audio output: OSS /dev/dsp (Valentina,
+; 2026-12-31), the twin-shaped route: native on
+; FreeBSD, present on Linux where snd-pcm-oss
+; provides it, absent on much modern Linux --
+; declared, never pretended. One open, three
+; ioctls (format S16_LE, one channel, speed;
+; the SNDCTL_DSP_* request numbers encode the
+; same on Linux and FreeBSD because both pack
+; direction, int size, 'P' and the command the
+; same way), then sid-audio-frame renders one
+; frame of PCM and writes it; the blocking
+; write is the pacing, one frame per
+; wait-blank. When no device opened,
+; sid-audio-frame still renders and discards
+; (voice state advances exactly as if heard)
+; and returns false: silence fallback,
+; declared in the return value, os-error says
+; why the open failed. ALSA and sound servers
+; stay open decisions for Perekk; nothing here
+; reaches for them.
+; ----------------------------------------------------------------
+'retro-sid-audio-fd [0 !sn - 1 !sn]
+'retro-sid-audio-rate 44100
+'retro-sid-pcm array 8192 Byte
+; Packed twin of the render buffer: a Byte
+; array's raw memory is not promised to be
+; packed bytes (slots are qwords until the
+; packed-layout branch integrates), so the
+; frame packs explicitly before writing --
+; correct on both layouts, declared.
+'retro-sid-packed os-buffer 8192
+'sid-audio? :[ retro-sid-audio-fd >= 0 !sn ]
+'sid-audio-rate :[ retro-sid-audio-rate ]
+'sid-audio-close :[
+  if sid-audio? [
+    drop os-close retro-sid-audio-fd !n
+    retro-sid-audio-fd: 0 !sn - 1 !sn
+  ]
+  false
+]
+; Internal: one OSS ioctl with an int argument
+; the kernel reads and writes back; returns
+; the value the device settled on, -1 on
+; failure with os-error set.
+'retro-sid-ioctl-int :['fd Number
+    'request Number 'value Number
+  'arg array [value]
+  either os-failed [os-ioctl fd request
+      arg !addr] [
+    0 !sn - 1 !sn
+  ] [
+    [arg at 0] band 4294967295 !sn
+  ]
+]
+; Internal seam, declared: adopt an already
+; open fd as the audio sink at rate. The probe
+; attaches a plain file to verify the write
+; path without a real device; programs use
+; sid-audio-open.
+'retro-sid-audio-attach :['fd Number
+    'rate Number
+  drop sid-audio-close
+  retro-sid-audio-fd: fd !sn
+  retro-sid-audio-rate: rate
+  true
+]
+'retro-sid-audio-open-path :['path String
+    'rate Number
+  drop sid-audio-close
+  'raw os-open [os-cstr path] !addr
+    OS_O_WRONLY 0
+  either os-failed raw [
+    false
+  ] [
+    'fd raw
+    'fmt retro-sid-ioctl-int fd 0xc0045005 16
+    'chan retro-sid-ioctl-int fd 0xc0045006 1
+    'speed retro-sid-ioctl-int fd 0xc0045002
+      rate
+    either [fmt = 16 !sn] and [chan = 1 !sn]
+        and [speed > 0 !sn] [
+      ; Best effort fragment sizing, two 1 KB
+      ; fragments; a device refusing it still
+      ; plays with its own buffering, declared.
+      drop retro-sid-ioctl-int fd 0xc004500a
+        131082
+      retro-sid-audio-attach fd speed !n
+    ] [
+      drop os-close fd
+      false
+    ]
+  ]
+]
+'sid-audio-open :['rate Number
+  retro-sid-audio-open-path "/dev/dsp" rate
+]
+; Render samples of PCM and write them to the
+; device in chunks; partial writes loop until
+; the frame is out or the device fails, which
+; closes the sink and returns false. No device:
+; render and discard, return false.
+'sid-audio-frame :['samples Number
+  'left samples
+  'wrote sid-audio?
+  while left > 0 [
+    'chunk either left > 4096 [4096] [left]
+    drop retro-sid-render-n retro-sid-pcm
+      retro-sid-audio-rate chunk
+    if sid-audio? [
+      'pi 0
+      while pi < chunk * 2 [
+        poke [retro-sid-packed !addr + pi]
+          [retro-sid-pcm at pi]
+        inc pi
+      ]
+      'off 0
+      while [off < chunk * 2] and [wrote] [
+        'raw os-write retro-sid-audio-fd !n
+          retro-sid-packed !addr + off
+          chunk * 2 - off
+        either [os-failed raw] or [raw = 0] [
+          wrote: false
+          drop sid-audio-close
+        ] [
+          off: off + raw
+        ]
+      ]
+    ]
+    left: left - chunk
+  ]
+  wrote
 ]
 
 retro-sid-reset

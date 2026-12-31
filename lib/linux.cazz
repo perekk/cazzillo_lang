@@ -43,6 +43,7 @@ include "lib/core.cazz"
 'SYS_read :[ '[0] ]
 'SYS_write :[ '[1] ]
 'SYS_close :[ '[3] ]
+'SYS_ioctl :[ '[16] ]
 'SYS_mmap :[ '[9] ]
 'SYS_brk :[ '[12] ]
 'SYS_exit :[ '[60] ]
@@ -87,6 +88,14 @@ include "lib/core.cazz"
 ]
 'os-close :['fd Number
   syscall3 SYS_close fd 0
+]
+; os-ioctl (Valentina, 2026-12-31): one
+; request, one argument (usually a pointer the
+; kernel reads and writes back); the OSS audio
+; words in lib/retro-sound.cazz are its user.
+'os-ioctl :['fd Number 'request Number
+    'arg Number
+  syscall4 SYS_ioctl fd request arg
 ]
 'os-seek :['fd Number 'offset Number 'whence Number
   syscall4 SYS_lseek fd offset whence

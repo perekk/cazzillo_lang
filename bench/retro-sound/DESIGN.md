@@ -40,11 +40,24 @@ advances state. `retro-sid-reset` restores power-on state.
 Probe checks: render count, audible (nonzero), deterministic
 across reset, silence after release.
 
-## Open decision for Perekk: the output route
+## Output route: OSS landed, rest still open
 
-No audio device is opened yet, and that is declared in the
-library header: a game calling sid-tone gets state, not sound,
-until a route lands. Candidates, zero-library syscall style:
+Valentina (2026-12-31) implemented candidate 1, OSS
+`/dev/dsp`, in lib/retro-sound.cazz: `sid-audio-open rate`
+(open, SNDCTL_DSP_SETFMT S16_LE, CHANNELS 1, SPEED, best
+effort SETFRAGMENT; request numbers encode identically on
+Linux and FreeBSD), `sid-audio-frame samples` (render +
+write loop over partial writes, blocking write is the
+pacing), `sid-audio-close`, `sid-audio?`, `sid-audio-rate`
+(the rate the device settled on). No device: the frame
+renders and discards, state advances as if heard, return
+false -- declared silence, os-error says why. Probe without
+a real device: /dev/null refuses the ioctls and the open
+fails declared; the write path is verified through the
+declared internal attach seam onto a plain file, byte-sum
+equal to sid-render from the same state. Not verified on
+azucena yet: that is the real-device check. Remaining
+candidates, zero-library syscall style:
 
 1. OSS `/dev/dsp` — native on FreeBSD (azucena), often absent on
    modern Linux (snd-pcm-oss). One open + ioctls, then write PCM
@@ -54,6 +67,6 @@ until a route lands. Candidates, zero-library syscall style:
 3. PulseAudio/PipeWire socket protocol — portable on Linux
    desktops, a real protocol implementation, no FreeBSD twin.
 
-Recommendation: OSS first (twin-shaped, azucena verifies it),
-ALSA only if a Linux desktop without /dev/dsp matters; pacing
-from the device write blocking, one frame of PCM per wait-blank.
+Decision left for Perekk: is OSS-only enough (azucena yes,
+modern Linux desktop often no /dev/dsp), or does ALSA /
+a sound server earn its protocol cost next?
