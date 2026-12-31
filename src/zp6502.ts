@@ -8211,8 +8211,85 @@ export function analyzeZpStaticArrays(ast: Token) {
         def !== undefined && isArrayLikeType(def.internalType)
         && (def.internalType[1] === "byte" || def.internalType[1] === "number"
             || def.internalType[1] === "snumber");
-    const scan = (token: Token, ancestors: Token[] = []) => {
-        if (token.type === "word_block" || token.simBody) return;
+    // A fixed buffer conflates successive array objects
+    // assigned to one variable: reinitialising it is
+    // visible through every other live view of a previous
+    // object. The word-read check below refuses explicit
+    // views (alias, return, call argument, store). Two
+    // implicit views remain, and both refuse the buffer:
+    //   - a local of a function that can re-enter itself
+    //     (call-graph cycle, or address taken): the inner
+    //     activation reinitialises the buffer and the
+    //     outer activation reads it after the call;
+    //   - a snapshot of the pair taken before a possible
+    //     reassignment of the same variable: a foreach
+    //     cursor over the array whose body may assign it,
+    //     and an at/change base whose index/value
+    //     expression may assign it, directly or through
+    //     a transitive call.
+    // A rom-array table is immutable and shared by
+    // design, so neither view can observe a change.
+    const signatureByRefBlock = new Map<Token, FunctionSignature>();
+    const collectSignatures = (token: Token) => {
+        if (token.simBody || token.type === "word_block") return;
+        if ((token.type === "lit_word" || token.type === "set_word")
+            && token.childs[0]?.type === "ref_block") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function") {
+                for (const signature of def.signatures) {
+                    if (signature.token.childs[0] === token.childs[0]) {
+                        signatureByRefBlock.set(token.childs[0], signature);
+                    }
+                }
+            }
+        }
+        for (const child of token.childs) collectSignatures(child);
+    };
+    collectSignatures(ast);
+    const calleesOf = (token: Token): FunctionSignature[] => {
+        if (token.type !== "word") return [];
+        const def = getWordDefinition(token.context, token.txt);
+        if (def?.type !== "function") return [];
+        const signature = token.functionSignature !== undefined
+            && def.signatures.includes(token.functionSignature)
+            ? token.functionSignature
+            : findSuitableSignature(token.childs, def.signatures);
+        if (signature !== undefined) {
+            return isMacroSignature(signature) ? [] : [signature];
+        }
+        return def.signatures.filter(sig => !isMacroSignature(sig));
+    };
+    const callEdges = new Map<FunctionSignature, Set<FunctionSignature>>();
+    const directAssigns = new Map<FunctionSignature, Set<Token>>();
+    const reentrantUnknown = new Set<FunctionSignature>();
+    const snapshotSites: { defToken: Token, exprs: Token[] }[] = [];
+    const markReentrant = (context: Context | undefined, name: string) => {
+        const def = getWordDefinition(context, name);
+        if (def?.type === "function") {
+            for (const signature of def.signatures) reentrantUnknown.add(signature);
+        }
+    };
+    const scan = (token: Token, ancestors: Token[] = [],
+            enclosing: FunctionSignature | undefined = undefined) => {
+        if (token.simBody) return;
+        if (token.type === "word_block") {
+            for (const child of token.childs) markReentrant(token.context, child.txt);
+            return;
+        }
+        let current = enclosing;
+        if (token.type === "ref_block") {
+            current = signatureByRefBlock.get(token) ?? current;
+        }
+        if (token.type === "addr" && token.childs[0]?.type === "word") {
+            markReentrant(token.childs[0].context, token.childs[0].txt);
+        }
+        if (token.type === "set_word") markReentrant(token.context, token.txt);
+        if (current !== undefined && token.type === "word") {
+            for (const callee of calleesOf(token)) {
+                if (!callEdges.has(current)) callEdges.set(current, new Set());
+                callEdges.get(current)!.add(callee);
+            }
+        }
         if ((token.type === "set_word" || token.type === "lit_word")
             && token.childs.length === 1) {
             const def = zpValueDef(token);
@@ -8230,6 +8307,12 @@ export function analyzeZpStaticArrays(ast: Token) {
             const fieldName = token.type === "lit_word"
                 && ancestors.at(-1)?.type === "record"
                 && zpUnwrapExpr(token.childs[0]).type !== "rom_array";
+            if (current !== undefined && def !== undefined && !fieldName
+                && !isParameter(token)
+                && token.childs[0]?.type !== "ref_block") {
+                if (!directAssigns.has(current)) directAssigns.set(current, new Set());
+                directAssigns.get(current)!.add(def.token);
+            }
             if (isArrayDef(def) && !fieldName) {
                 const candidate = candidateFor(def, token.txt);
                 candidate.assignments.push(token);
@@ -8288,6 +8371,20 @@ export function analyzeZpStaticArrays(ast: Token) {
                 }
             }
         }
+        if (token.type === "foreach" || token.type === "at"
+                || token.type === "change") {
+            const base = token.childs[0] !== undefined
+                ? zpUnwrapExpr(token.childs[0]) : undefined;
+            const def = base?.type === "word" ? zpValueDef(base) : undefined;
+            if (isArrayDef(def)) {
+                const exprs = token.type === "foreach"
+                    ? (token.childs[3] !== undefined ? [token.childs[3]] : [])
+                    : token.childs.slice(1);
+                if (exprs.length > 0) {
+                    snapshotSites.push({ defToken: def.token, exprs });
+                }
+            }
+        }
         if (token.type === "word" && token.childs.length === 0) {
             const def = zpValueDef(token);
             if (isArrayDef(def)) {
@@ -8301,10 +8398,91 @@ export function analyzeZpStaticArrays(ast: Token) {
             }
         }
         for (const child of token.childs) {
-            scan(child, [...ancestors, token]);
+            scan(child, [...ancestors, token], current);
         }
     };
     scan(ast);
+    {
+        const cyclic = new Set<FunctionSignature>();
+        for (const start of callEdges.keys()) {
+            const seen = new Set<FunctionSignature>();
+            const stack = [...(callEdges.get(start) ?? [])];
+            while (stack.length > 0) {
+                const node = stack.pop()!;
+                if (node === start) { cyclic.add(start); break; }
+                if (seen.has(node)) continue;
+                seen.add(node);
+                for (const next of callEdges.get(node) ?? []) stack.push(next);
+            }
+        }
+        const ownerOf = (def: VarDefinitionValue): FunctionSignature | undefined => {
+            for (let parent = def.token.parent; parent !== undefined;
+                    parent = parent.parent) {
+                if (parent.type === "ref_block") {
+                    return signatureByRefBlock.get(parent);
+                }
+            }
+            return undefined;
+        };
+        const reverseEdges = new Map<FunctionSignature, Set<FunctionSignature>>();
+        for (const [caller, callees] of callEdges) {
+            for (const callee of callees) {
+                if (!reverseEdges.has(callee)) reverseEdges.set(callee, new Set());
+                reverseEdges.get(callee)!.add(caller);
+            }
+        }
+        const mayAssignCache = new Map<Token, Set<FunctionSignature>>();
+        const mayAssignSignatures = (defToken: Token): Set<FunctionSignature> => {
+            let result = mayAssignCache.get(defToken);
+            if (result !== undefined) return result;
+            result = new Set();
+            const stack: FunctionSignature[] = [];
+            for (const [signature, assigned] of directAssigns) {
+                if (assigned.has(defToken)) stack.push(signature);
+            }
+            while (stack.length > 0) {
+                const signature = stack.pop()!;
+                if (result.has(signature)) continue;
+                result.add(signature);
+                for (const caller of reverseEdges.get(signature) ?? []) {
+                    stack.push(caller);
+                }
+            }
+            mayAssignCache.set(defToken, result);
+            return result;
+        };
+        const mayAssignExpr = (token: Token, defToken: Token): boolean => {
+            if (token.simBody || token.type === "word_block") return false;
+            if ((token.type === "set_word" || token.type === "lit_word")
+                && token.childs.length === 1
+                && zpValueDef(token)?.token === defToken
+                && !isParameter(token)
+                && token.childs[0]?.type !== "ref_block") return true;
+            if (token.type === "word"
+                && calleesOf(token).some(callee =>
+                    mayAssignSignatures(defToken).has(callee))) return true;
+            // A nested definition body does not run where it
+            // is written; a call to it is a word call above.
+            if (token.type === "ref_block") return false;
+            return token.childs.some(child => mayAssignExpr(child, defToken));
+        };
+        for (const candidate of candidates.values()) {
+            if (!candidate.ok || candidate.romLabel !== undefined) continue;
+            const owner = candidate.def.global ? undefined : ownerOf(candidate.def);
+            if (owner !== undefined
+                && (cyclic.has(owner) || reentrantUnknown.has(owner))) {
+                candidate.ok = false;
+                continue;
+            }
+            for (const site of snapshotSites) {
+                if (site.defToken !== candidate.def.token) continue;
+                if (site.exprs.some(expr => mayAssignExpr(expr, candidate.def.token))) {
+                    candidate.ok = false;
+                    break;
+                }
+            }
+        }
+    }
     let total = 0;
     for (const candidate of candidates.values()) {
         if (!candidate.ok || candidate.length === undefined
