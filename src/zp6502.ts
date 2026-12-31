@@ -4117,6 +4117,453 @@ export function zpIsByteExpr(ast: Token): boolean {
     return ast.out === "byte";
 }
 
+
+// --- Division and modulo by a general constant ---
+// The restoring loop specialised to a compile-time divisor:
+// the divisor is an immediate, so there is no divisor register
+// and no trial-subtraction register, and the loop runs only
+// for the bits the quotient can actually have. The dividend
+// register is pre-shifted so its top bit is the first quotient
+// bit, and the remainder starts as the dividend bits above
+// the quotient, which the quotient-bit count proves below the
+// divisor. For a divisor that fits a byte the remainder rides
+// in the accumulator (ROL A brings in the next dividend bit,
+// the carry out is the ninth remainder bit, and SBC #d is
+// exact in both the carry and the compare path), so the form
+// needs no register past the dividend itself. A wider divisor
+// keeps a 16-bit remainder in the next register and compares
+// against immediates. Signed forms divide the magnitude and
+// fix signs after, truncation toward zero, remainder taking
+// the dividend's sign, exactly like the generic signed loop.
+// Divisor zero and powers of two keep their existing paths
+// (generic RISC-V result, shift/mask); this plan is only for
+// the remaining constants. The Long form takes a byte divisor
+// the same way over the register pair.
+export type ZpDivConstPlan = {
+    d: number,
+    negative: boolean,
+    qbits: number,
+    byteRemainder: boolean,
+    estimatedCycles: number,
+};
+
+export function zpDivConstDivisor(ast: Token):
+    { d: number, negative: boolean } | undefined {
+    if ((ast.type !== "div" && ast.type !== "mod")
+        || ast.childs.length !== 2) return undefined;
+    let d: number;
+    let negative = false;
+    if (zpIsWide32Type(ast.out)) {
+        const value = zpLongConstant(ast.childs[1]);
+        if (value === undefined) return undefined;
+        if (ast.out === "slong") {
+            const signed = value >= 2147483648 ? value - 4294967296 : value;
+            d = Math.abs(signed);
+            negative = signed < 0;
+        } else {
+            d = value;
+        }
+        // The Long form is the byte-remainder loop; a wider
+        // constant divisor keeps the generic compare loop.
+        if (d > 255) return undefined;
+    } else {
+        const bits = zpConstantLiteral(ast.childs[1]);
+        if (bits === undefined) return undefined;
+        if (ast.out === "snumber" || ast.out === "sbyte") {
+            const signed = bits >= 32768 ? bits - 65536 : bits;
+            d = Math.abs(signed);
+            negative = signed < 0;
+        } else {
+            d = bits;
+        }
+    }
+    if (d < 3 || (d & (d - 1)) === 0) return undefined;
+    return { d, negative };
+}
+
+export function zpDivConstPlan(ast: Token, maxDividend: number):
+    ZpDivConstPlan | undefined {
+    const divisor = zpDivConstDivisor(ast);
+    if (divisor === undefined) return undefined;
+    const maxQuotient = Math.floor(maxDividend / divisor.d);
+    if (maxQuotient < 1) return undefined;
+    const qbits = 32 - Math.clz32(maxQuotient);
+    const byteRemainder = divisor.d <= 255;
+    return {
+        ...divisor,
+        qbits,
+        byteRemainder,
+        // Setup shifts plus the loop body: about 30 cycles an
+        // iteration with the remainder in A, about 55 with a
+        // 16-bit remainder compared against immediates.
+        estimatedCycles: 40 + qbits * (byteRemainder ? 30 : 55),
+    };
+}
+
+// Dividend width for the narrow constant form: a Byte result,
+// an SByte result, or a Number dividend provably in byte
+// range divides in eight bits; everything else in sixteen.
+export function zpDivConstWidth(ast: Token): 8 | 16 {
+    const divisor = zpDivConstDivisor(ast);
+    if (divisor === undefined || divisor.d > 255) return 16;
+    if (ast.out === "byte" || ast.out === "sbyte") return 8;
+    if (ast.out === "number" && zpExprProvablyByteRange(ast.childs[0])) {
+        return 8;
+    }
+    return 16;
+}
+
+export function zpDivConstMaxDividend(ast: Token): number {
+    if (zpDivConstWidth(ast) === 8) {
+        return ast.out === "sbyte" ? 128 : 255;
+    }
+    return ast.out === "snumber" ? 32768 : 65535;
+}
+
+// Registers past the dividend the constant form touches: the
+// remainder register for a wide divisor or a signed form
+// (the remainder parks there while the sign is recovered),
+// none for an unsigned byte divisor.
+export function zpDivConstExtraRegisters(ast: Token): number {
+    const divisor = zpDivConstDivisor(ast);
+    if (divisor === undefined) return 4;
+    if (divisor.d > 255) return 3;
+    if (ast.out === "snumber" || ast.out === "sbyte") return 3;
+    return 1;
+}
+
+// The restoring loop itself, dividend magnitude already in
+// R<reg> (low byte only for width 8). Quotient ends in R<reg>;
+// the remainder ends in A for a byte divisor, in R<reg+2> for
+// a wide one. Y is the iteration counter, as in the generic
+// loop; X is preserved.
+export function zpDivConstLoopAsm(reg: number, plan: ZpDivConstPlan,
+    width: 8 | 16): Assembly {
+    const id = S.zpLabelIndex++;
+    const loop = `zp_divc_loop_${id}`;
+    const skip = `zp_divc_skip_${id}`;
+    const subtract = `zp_divc_sub_${id}`;
+    const asm: Assembly = [];
+    if (width === 8) {
+        // Remainder starts as the dividend bits above the
+        // quotient, quotient register pre-shifted to the top.
+        asm.push(`LDA R${reg}`);
+        for (let i = 0; i < plan.qbits; i++) asm.push("LSR");
+        for (let i = 0; i < 8 - plan.qbits; i++) asm.push(`ASL R${reg}`);
+        asm.push(`LDY #${plan.qbits}`, `${loop}:`,
+            `ASL R${reg}`, "ROL",
+            `BCS ${subtract}`,
+            `CMP #${plan.d}`,
+            `BCC ${skip}`,
+            `${subtract}:`,
+            `SBC #${plan.d}`,
+            `INC R${reg}`,
+            `${skip}:`,
+            "DEY", `BNE ${loop}`);
+        return asm;
+    }
+    if (plan.byteRemainder) {
+        asm.push(`LDA R${reg}+1`);
+        for (let i = 8; i < plan.qbits; i++) asm.push("LSR");
+        for (let i = 0; i < 16 - plan.qbits; i++) {
+            asm.push(`ASL R${reg}`, `ROL R${reg}+1`);
+        }
+        asm.push(`LDY #${plan.qbits}`, `${loop}:`,
+            `ASL R${reg}`, `ROL R${reg}+1`, "ROL",
+            `BCS ${subtract}`,
+            `CMP #${plan.d}`,
+            `BCC ${skip}`,
+            `${subtract}:`,
+            `SBC #${plan.d}`,
+            `INC R${reg}`,
+            `${skip}:`,
+            "DEY", `BNE ${loop}`);
+        return asm;
+    }
+    // Wide divisor: 16-bit remainder in R<reg+2>, compared
+    // against immediates high byte first.
+    asm.push(`LDA R${reg}`, `STA R${reg + 2}`,
+        `LDA R${reg}+1`, `STA R${reg + 2}+1`);
+    for (let i = 0; i < plan.qbits; i++) {
+        asm.push(`LSR R${reg + 2}+1`, `ROR R${reg + 2}`);
+    }
+    asm.push(`LDA R${reg}`);
+    for (let i = 8; i < 16 - plan.qbits; i++) asm.push("ASL");
+    asm.push(`STA R${reg}+1`, "LDA #0", `STA R${reg}`,
+        `LDY #${plan.qbits}`, `${loop}:`,
+        `ASL R${reg}`, `ROL R${reg}+1`,
+        `ROL R${reg + 2}`, `ROL R${reg + 2}+1`,
+        `LDA R${reg + 2}+1`, `CMP #${(plan.d >> 8) & 255}`,
+        `BCC ${skip}`,
+        `BNE ${subtract}`,
+        `LDA R${reg + 2}`, `CMP #${plan.d & 255}`,
+        `BCC ${skip}`,
+        `${subtract}:`,
+        "SEC",
+        `LDA R${reg + 2}`, `SBC #${plan.d & 255}`, `STA R${reg + 2}`,
+        `LDA R${reg + 2}+1`, `SBC #${(plan.d >> 8) & 255}`,
+        `STA R${reg + 2}+1`,
+        `INC R${reg}`,
+        `${skip}:`,
+        "DEY", `BNE ${loop}`);
+    return asm;
+}
+
+function zpNegateByteAsm(slot: string): Assembly {
+    return [`LDA ${slot}`, "EOR #$FF", "CLC", "ADC #1", `STA ${slot}`];
+}
+
+function zpSignExtendByteAsm(reg: number): Assembly {
+    return [`LDA R${reg}`, "ASL", "LDA #0", "SBC #0", "EOR #$FF",
+        `STA R${reg}+1`];
+}
+
+// Narrow div/mod by a general constant, or undefined when the
+// divisor is not one. Handles the divmod CSE store of the
+// other result exactly like the generic loop.
+export function zpDivConstAsm(ast: Token, reg: number,
+    needHigh: boolean): Assembly | undefined {
+    const width = zpDivConstWidth(ast);
+    const plan = zpDivConstPlan(ast, zpDivConstMaxDividend(ast));
+    if (plan === undefined) return undefined;
+    const signed = ast.out === "snumber" || ast.out === "sbyte";
+    const cseSlot = S.zpDivModCseStores.get(ast);
+    if (cseSlot !== undefined) S.zpDivModCseEmitted.add(ast);
+    const id = S.zpLabelIndex++;
+    const divisorText = plan.negative ? `-${plan.d}` : `${plan.d}`;
+    const asm: Assembly = [
+        ...compileExprToZpRegister(ast.childs[0], reg, width === 16),
+        `; zp: R${reg} ${ast.type === "div" ? "/" : "%"} ${divisorText} by constant restoring loop, ${plan.qbits} quotient bits, no DIV16/MOD16`,
+    ];
+    if (signed) {
+        const positive = `zp_divc_pos_${id}`;
+        if (width === 8) {
+            asm.push(`LDA R${reg}`, "AND #$80", "PHA",
+                `BPL ${positive}`,
+                ...zpNegateByteAsm(`R${reg}`),
+                `${positive}:`);
+        } else {
+            asm.push(`LDA R${reg}+1`, "AND #$80", "PHA",
+                `BPL ${positive}`,
+                ...zpNegate16Asm(reg),
+                `${positive}:`);
+        }
+    }
+    asm.push(...zpDivConstLoopAsm(reg, plan, width));
+    if (!signed) {
+        if (ast.type === "div") {
+            if (cseSlot !== undefined) {
+                asm.push(`; zp: divmod CSE store of the remainder into ${cseSlot}`);
+                if (plan.byteRemainder) {
+                    asm.push(`STA ${cseSlot}`, "LDA #0", `STA ${cseSlot}+1`);
+                } else {
+                    asm.push(`LDA R${reg + 2}`, `STA ${cseSlot}`,
+                        `LDA R${reg + 2}+1`, `STA ${cseSlot}+1`);
+                }
+            }
+            if (width === 8 && needHigh) {
+                asm.push("LDA #0", `STA R${reg}+1`);
+            }
+        } else {
+            if (cseSlot !== undefined) {
+                asm.push(`; zp: divmod CSE store of the quotient into ${cseSlot}`);
+                if (plan.byteRemainder) asm.push("PHA");
+                asm.push(`LDA R${reg}`, `STA ${cseSlot}`);
+                if (width === 8) {
+                    asm.push("LDA #0", `STA ${cseSlot}+1`);
+                } else {
+                    asm.push(`LDA R${reg}+1`, `STA ${cseSlot}+1`);
+                }
+                if (plan.byteRemainder) asm.push("PLA");
+            }
+            if (plan.byteRemainder) {
+                asm.push(`STA R${reg}`);
+            } else {
+                asm.push(`LDA R${reg + 2}`, `STA R${reg}`);
+            }
+            if (needHigh) {
+                if (plan.byteRemainder || width === 8) {
+                    asm.push("LDA #0", `STA R${reg}+1`);
+                } else {
+                    asm.push(`LDA R${reg + 2}+1`, `STA R${reg}+1`);
+                }
+            }
+        }
+        return asm;
+    }
+    // Signed: park the remainder magnitude in R<reg+2>, then
+    // fix quotient and remainder signs (quotient flips when
+    // signs differ, remainder takes the dividend's sign). The
+    // sign byte rides the hardware stack, never TOS, which an
+    // outer expression may hold a live pointer in.
+    if (plan.byteRemainder) {
+        asm.push(`STA R${reg + 2}`, "LDA #0", `STA R${reg + 2}+1`);
+    }
+    asm.push("PLA", "PHA");
+    const quotientDone = `zp_divc_qdone_${id}`;
+    const quotientNegate = `zp_divc_qneg_${id}`;
+    asm.push(
+        plan.negative ? `BPL ${quotientNegate}` : `BPL ${quotientDone}`,
+        ...(plan.negative ? [`JMP ${quotientDone}`] : []),
+        `${quotientNegate}:`,
+        ...(width === 8
+            ? zpNegateByteAsm(`R${reg}`)
+            : zpNegate16Asm(reg, needHigh || cseSlot !== undefined)),
+        `${quotientDone}:`);
+    if (ast.type === "mod" && cseSlot !== undefined) {
+        asm.push(`; zp: divmod CSE store of the quotient into ${cseSlot}`,
+            `LDA R${reg}`, `STA ${cseSlot}`);
+        if (width === 8) {
+            asm.push(...zpSignExtendByteAsm(reg),
+                `LDA R${reg}+1`, `STA ${cseSlot}+1`);
+        } else {
+            asm.push(`LDA R${reg}+1`, `STA ${cseSlot}+1`);
+        }
+    }
+    const remainderDone = `zp_divc_rdone_${id}`;
+    asm.push("PLA", `BPL ${remainderDone}`,
+        ...(width === 8
+            ? zpNegateByteAsm(`R${reg + 2}`)
+            : zpNegate16Asm(reg + 2)),
+        `${remainderDone}:`);
+    if (ast.type === "div") {
+        if (cseSlot !== undefined) {
+            asm.push(`; zp: divmod CSE store of the remainder into ${cseSlot}`,
+                `LDA R${reg + 2}`, `STA ${cseSlot}`);
+            if (width === 8) {
+                asm.push(`LDA R${reg + 2}`, "ASL", "LDA #0", "SBC #0",
+                    "EOR #$FF", `STA ${cseSlot}+1`);
+            } else {
+                asm.push(`LDA R${reg + 2}+1`, `STA ${cseSlot}+1`);
+            }
+        }
+        if (width === 8 && needHigh) asm.push(...zpSignExtendByteAsm(reg));
+    } else {
+        asm.push(`LDA R${reg + 2}`, `STA R${reg}`);
+        if (needHigh) {
+            if (width === 8) {
+                asm.push(...zpSignExtendByteAsm(reg));
+            } else {
+                asm.push(`LDA R${reg + 2}+1`, `STA R${reg}+1`);
+            }
+        }
+    }
+    return asm;
+}
+
+// Long div/mod by a byte constant: the same restoring loop
+// over the register pair, remainder in A, no register past
+// the pair. Signed through magnitude and sign fix, division
+// by zero never reaches here (zero is not a plan).
+export function zpLongDivConstAsm(ast: Token, reg: number):
+    Assembly | undefined {
+    const signed = ast.out === "slong";
+    const plan = zpDivConstPlan(ast, signed ? 2147483648 : 4294967295);
+    if (plan === undefined) return undefined;
+    const bytes = zpLongRegBytes(reg);
+    const cseSlot = S.zpDivModCseStores.get(ast);
+    if (cseSlot !== undefined) S.zpDivModCseEmitted.add(ast);
+    const id = S.zpLabelIndex++;
+    const loop = `zp_ldivc_loop_${id}`;
+    const skip = `zp_ldivc_skip_${id}`;
+    const subtract = `zp_ldivc_sub_${id}`;
+    const divisorText = plan.negative ? `-${plan.d}` : `${plan.d}`;
+    const asm: Assembly = [
+        ...compileLongOperand(ast.childs[0], reg),
+        `; zp: Long R${reg}/R${reg + 1} ${ast.type === "div" ? "/" : "%"} ${divisorText} by constant restoring loop, ${plan.qbits} quotient bits, no DIV32`,
+    ];
+    if (signed) {
+        const positive = `zp_ldivc_pos_${id}`;
+        asm.push(`LDA ${bytes[3]}`, "AND #$80", "PHA",
+            `BPL ${positive}`,
+            ...zpNegate32Asm(bytes),
+            `${positive}:`);
+    }
+    asm.push(`LDA ${bytes[3]}`);
+    for (let i = 24; i < plan.qbits; i++) asm.push("LSR");
+    for (let i = 0; i < 32 - plan.qbits; i++) {
+        asm.push(`ASL ${bytes[0]}`, `ROL ${bytes[1]}`,
+            `ROL ${bytes[2]}`, `ROL ${bytes[3]}`);
+    }
+    asm.push(`LDY #${plan.qbits}`, `${loop}:`,
+        `ASL ${bytes[0]}`, `ROL ${bytes[1]}`,
+        `ROL ${bytes[2]}`, `ROL ${bytes[3]}`, "ROL",
+        `BCS ${subtract}`,
+        `CMP #${plan.d}`,
+        `BCC ${skip}`,
+        `${subtract}:`,
+        `SBC #${plan.d}`,
+        `INC ${bytes[0]}`,
+        `${skip}:`,
+        "DEY", `BNE ${loop}`);
+    if (!signed) {
+        if (ast.type === "div") {
+            if (cseSlot !== undefined) {
+                asm.push(`; zp: Long divmod CSE store of the remainder into ${cseSlot}`,
+                    `STA ${cseSlot}`, "LDA #0",
+                    `STA ${cseSlot} + 1`, `STA ${cseSlot} + 2`,
+                    `STA ${cseSlot} + 3`);
+            }
+        } else {
+            if (cseSlot !== undefined) {
+                asm.push(`; zp: Long divmod CSE store of the quotient into ${cseSlot}`,
+                    "PHA",
+                    ...bytes.flatMap((byte, k) => [
+                        `LDA ${byte}`, `STA ${cseSlot} + ${k}`,
+                    ]),
+                    "PLA");
+            }
+            asm.push(`STA ${bytes[0]}`, "LDA #0",
+                `STA ${bytes[1]}`, `STA ${bytes[2]}`, `STA ${bytes[3]}`);
+        }
+        return asm;
+    }
+    asm.push("STA TOS", "PLA", "PHA");
+    const quotientDone = `zp_ldivc_qdone_${id}`;
+    const quotientNegate = `zp_ldivc_qneg_${id}`;
+    asm.push(plan.negative ? `BPL ${quotientNegate}` : `BPL ${quotientDone}`,
+        ...(plan.negative ? [`JMP ${quotientDone}`] : []),
+        `${quotientNegate}:`,
+        ...zpNegate32Asm(bytes),
+        `${quotientDone}:`);
+    if (ast.type === "mod" && cseSlot !== undefined) {
+        asm.push(`; zp: Long divmod CSE store of the quotient into ${cseSlot}`,
+            ...bytes.flatMap((byte, k) => [
+                `LDA ${byte}`, `STA ${cseSlot} + ${k}`,
+            ]));
+    }
+    // Remainder sign: the magnitude can pass 127, so the high
+    // bytes are the dividend sign itself (all ones when the
+    // dividend was negative and the remainder nonzero), never
+    // a sign extension of the negated low byte.
+    const remainderDone = `zp_ldivc_rdone_${id}`;
+    const remainderNegate = `zp_ldivc_rneg_${id}`;
+    asm.push("PLA", `BPL ${remainderDone}`,
+        "LDA TOS", `BEQ ${remainderDone}`,
+        "EOR #$FF", "CLC", "ADC #1", "STA TOS",
+        "LDA #$FF", `JMP ${remainderNegate}`,
+        `${remainderDone}:`,
+        "LDA #0",
+        `${remainderNegate}:`,
+        "PHA");
+    if (ast.type === "div") {
+        if (cseSlot !== undefined) {
+            asm.push(`; zp: Long divmod CSE store of the remainder into ${cseSlot}`,
+                "LDA TOS", `STA ${cseSlot}`,
+                "PLA",
+                `STA ${cseSlot} + 1`, `STA ${cseSlot} + 2`,
+                `STA ${cseSlot} + 3`);
+        } else {
+            asm.push("PLA");
+        }
+    } else {
+        asm.push("LDA TOS", `STA ${bytes[0]}`,
+            "PLA",
+            `STA ${bytes[1]}`, `STA ${bytes[2]}`, `STA ${bytes[3]}`);
+    }
+    return asm;
+}
+
 // --- Multiplication by a constant ---
 // The other constant specialisation, next to div/mod by a power
 // of two: expr * K with K a literal is a shift/add/subtract
@@ -4393,8 +4840,24 @@ export function zpMultCseMayInvalidate(ast: Token, ranges: ZpMultCseRange[], pur
 export function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
     store: Token, reuses: Token[], state: { valid: boolean },
     keyOf: (ast: Token) => { key: string } | undefined = zpMultCseKey,
-    pureCall: (ast: Token) => boolean = () => false): void {
-    if (!state.valid) return;
+    pureCall: (ast: Token) => boolean = () => false,
+    activateAt?: Token): void {
+    if (!state.valid) {
+        // Same-statement scan: nothing is available until the
+        // store itself has been evaluated, so walk in
+        // evaluation order looking for it and collect nothing
+        // on the way.
+        if (activateAt === undefined) return;
+        if (ast === activateAt) {
+            state.valid = true;
+            return;
+        }
+        for (const child of ast.childs) {
+            zpMultCseScan(child, key, ranges, store, reuses, state,
+                keyOf, pureCall, activateAt);
+        }
+        return;
+    }
     if (ast !== store && keyOf(ast)?.key === key) {
         reuses.push(ast);
         return;
@@ -4404,12 +4867,12 @@ export function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
         return;
     }
     if (ast.type === "if" || ast.type === "either") {
-        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall);
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall, activateAt);
         if (zpMultCseMayInvalidate(ast, ranges, pureCall)) state.valid = false;
         return;
     }
     if (ast.type === "set_word" || ast.type === "lit_word") {
-        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall);
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall, activateAt);
         const target = zpWideScalarVariable(ast);
         if (target === undefined || zpMultCseOverlaps(ranges, target)) state.valid = false;
         return;
@@ -4422,18 +4885,18 @@ export function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
     }
     if (ast.type === "poke" || ast.type === "asm"
         || ast.type === "return") {
-        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall);
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall, activateAt);
         state.valid = false;
         return;
     }
     if (ast.type === "word" && ast.childs.length > 0) {
         // A call: arguments are evaluated first and may reuse,
         // the call itself may write anything.
-        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall);
+        for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall, activateAt);
         if (!pureCall(ast)) state.valid = false;
         return;
     }
-    for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall);
+    for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall, activateAt);
 }
 
 export function zpMultCseFindMults(ast: Token, out: Token[]): void {
@@ -4769,16 +5232,28 @@ export function zpDivModCseKey(ast: Token): { key: string, ranges: ZpMultCseRang
             ? zpSignedPow2Divisor(ast.childs[1]) !== undefined
             : zpPow2DivisorShift(ast.childs[1]) !== undefined) return undefined;
     const dividend = zpUnwrapExpr(ast.childs[0]);
-    if (dividend.type !== "word" || zpIsXIndex(dividend)) return undefined;
-    const dividendVar = zpWideScalarVariable(dividend);
-    if (dividendVar === undefined) return undefined;
-    const ranges = [dividendVar];
+    const ranges: ZpMultCseRange[] = [];
+    let dividendKey: string;
+    const dividendVar = dividend.type === "word" && !zpIsXIndex(dividend)
+        ? zpWideScalarVariable(dividend) : undefined;
+    if (dividendVar !== undefined) {
+        ranges.push(dividendVar);
+        dividendKey = `${dividendVar.address}:${dividendVar.size}`;
+    } else {
+        // A pure arithmetic dividend, the [x + 1000] / 10 and
+        // [x + 1000] % 10 pair shape: structural key, scalar
+        // reads recorded for invalidation, exactly like a pure
+        // divisor. The reuse site never re-evaluates it.
+        const pureDividend = zpDivModCsePureKey(dividend, ranges);
+        if (pureDividend === undefined) return undefined;
+        dividendKey = `(${pureDividend})`;
+    }
     const literal = zpIsWide32Type(ast.out)
         ? zpLongConstant(ast.childs[1])
         : zpConstantLiteral(ast.childs[1]);
     if (literal !== undefined) {
         return {
-            key: `${ast.out}:${dividendVar.address}:${dividendVar.size}/#${literal}`,
+            key: `${ast.out}:${dividendKey}/#${literal}`,
             ranges,
         };
     }
@@ -4788,14 +5263,14 @@ export function zpDivModCseKey(ast: Token): { key: string, ranges: ZpMultCseRang
         if (divisorVar === undefined) return undefined;
         ranges.push(divisorVar);
         return {
-            key: `${ast.out}:${dividendVar.address}:${dividendVar.size}/${divisorVar.address}:${divisorVar.size}`,
+            key: `${ast.out}:${dividendKey}/${divisorVar.address}:${divisorVar.size}`,
             ranges,
         };
     }
     const pure = zpDivModCsePureKey(divisor, ranges);
     if (pure === undefined) return undefined;
     return {
-        key: `${ast.out}:${dividendVar.address}:${dividendVar.size}/(${pure})`,
+        key: `${ast.out}:${dividendKey}/(${pure})`,
         ranges,
     };
 }
@@ -4809,7 +5284,11 @@ export function zpDivModCsePureKey(ast: Token, ranges: ZpMultCseRange[]): string
     const node = zpUnwrapExpr(ast);
     if (node.type === "literal") return `#${node.txt}:${node.out}`;
     if (node.type === "word") {
-        if (node.childs.length > 0 || zpIsXIndex(node)) return undefined;
+        if (node.childs.length > 0) return undefined;
+        // The X loop index is a pure read here: its slot range
+        // is recorded, and the scan invalidates on inc, on an
+        // overlapping assignment and on any call, which are
+        // the ways the index can change between the pair.
         const variable = zpWideScalarVariable(node);
         if (variable === undefined) return undefined;
         ranges.push(variable);
@@ -4823,7 +5302,8 @@ export function zpDivModCsePureKey(ast: Token, ranges: ZpMultCseRange[]): string
         if (left === undefined || right === undefined) return undefined;
         return `${node.type}:${node.out}(${left},${right})`;
     }
-    if ((node.type === "bnot" || node.type === "not")
+    if ((node.type === "bnot" || node.type === "not"
+        || node.type.startsWith("cast_"))
         && node.childs.length === 1) {
         const child = zpDivModCsePureKey(node.childs[0], ranges);
         return child === undefined ? undefined
@@ -4856,9 +5336,15 @@ export function zpDivModCseAnalyseBlock(statements: Token[]): ZpDivModCsePlan[] 
                 || S.zpDivModCseStores.has(store) || S.zpDivModCseReuses.has(store)) continue;
             const found = zpDivModCseKey(store)!;
             const reuses: Token[] = [];
-            const state = { valid: true };
+            const state = { valid: false };
             const keyOf = (ast: Token) =>
                 ast.type !== store.type ? zpDivModCseKey(ast) : undefined;
+            // The matching operation may sit in the same
+            // statement, after the store in evaluation order:
+            // the scan activates at the store and collects
+            // only what follows it.
+            zpMultCseScan(statements[i], found.key, found.ranges,
+                store, reuses, state, keyOf, () => false, store);
             for (let j = i + 1; j < statements.length && state.valid; j++) {
                 zpMultCseScan(statements[j], found.key, found.ranges,
                     store, reuses, state, keyOf);
@@ -4868,7 +5354,7 @@ export function zpDivModCseAnalyseBlock(statements: Token[]): ZpDivModCsePlan[] 
             if (fresh.length === 0) continue;
             const slot = `ZP_DIVMOD_${S.zpLabelIndex++}`;
             S.zpSpillSlotDefinitions.push(
-                `${slot} DS ${store.out === "long" ? 4 : 2}`);
+                `${slot} DS ${zpIsWide32Type(store.out) ? 4 : 2}`);
             plans.push({ store, reuses: fresh, slot });
             claimed.add(store);
             for (const reuse of fresh) claimed.add(reuse);
@@ -7154,7 +7640,11 @@ export function zpLongRegistersNeeded(ast: Token): number | undefined {
     }
     if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2) {
         if (S.zpDivModCseReuses.has(ast)) return 2;
-        if (zpLongPow2DivisorShift(ast.childs[1]) !== undefined) {
+        if (zpLongPow2DivisorShift(ast.childs[1]) !== undefined
+            || zpDivConstDivisor(ast) !== undefined) {
+            // Shift/mask in place, or the constant restoring
+            // loop with the remainder in A: only the dividend
+            // pair needs registers.
             const dividend = zpLongOperandNeeded(ast.childs[0]);
             return dividend === undefined ? undefined : Math.max(2, dividend);
         }
@@ -7309,6 +7799,15 @@ export function zpExprRegistersNeeded(ast: Token): number | undefined {
         // The divisor is a compile-time constant: only the
         // dividend needs registers, the shift/mask is in place.
         return zpExprRegistersNeeded(ast.childs[0]);
+    }
+    if ((ast.type === "div" || ast.type === "mod") && ast.childs.length === 2
+        && zpDivConstDivisor(ast) !== undefined) {
+        // General constant divisor: the restoring loop needs
+        // the dividend plus, for a wide divisor or a signed
+        // form, the remainder register.
+        const dividend = zpExprRegistersNeeded(ast.childs[0]);
+        return dividend === undefined ? undefined
+            : Math.max(dividend, zpDivConstExtraRegisters(ast));
     }
     if ((ast.type === "plus" || ast.type === "minus") && ast.childs.length === 2 && (ast.out === "number" || ast.out === "byte" || ast.out === "sbyte" || ast.out === "snumber")) {
         // A literal operand is an immediate ADC/SBC in place:
@@ -9897,6 +10396,8 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
             }
             return asm;
         }
+        const divConst = zpLongDivConstAsm(ast, reg);
+        if (divConst !== undefined) return divConst;
         // Generic unsigned division, compare-then-subtract:
         // the dividend pair becomes the quotient, the
         // divisor pair sits at +2 (a Byte/Number divisor
@@ -11061,6 +11562,8 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                     ...(pow2.negative
                         ? zpNegate16Asm(reg, needHigh) : [])];
             }
+            const divConst = zpDivConstAsm(ast, reg, needHigh);
+            if (divConst !== undefined) return divConst;
             // Generic signed division: absolute values
             // through the unsigned shift/subtract loop,
             // then the quotient negates when the operand
@@ -11152,6 +11655,8 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         }
         const shift = zpPow2DivisorShift(ast.childs[1]);
         if (shift === undefined) {
+            const divConst = zpDivConstAsm(ast, reg, needHigh);
+            if (divConst !== undefined) return divConst;
             // Generic unsigned division, the same shift/subtract
             // algorithm as DIV16WITHMOD, in registers: dividend
             // in R<reg> becomes the quotient, divisor in

@@ -663,8 +663,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 50576,
-      "asmSha256": "39a8e8b9b8e149ec236e49de8175fa279c1100785aeec94edf80cd882bdfe5a2"
+      "asmLength": 50711,
+      "asmSha256": "8e8baaa85c5e06fb850c0e4fbb2a1fdb2f6cbc2bb0e0a61c9c81e67149856764"
     },
     {
       "id": "example:c64/175_C64_zp_bitwise_bytes.cazz:c64-zp",
@@ -1211,8 +1211,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 19860,
-      "asmSha256": "c1a3f5cc4caff1296acb5da20babc67668c691c6eecf6abcd24174ead2e658f3"
+      "asmLength": 19636,
+      "asmSha256": "6058a05aea5fb976021205c8882156e131ed067084abe09442c93addf26f6f52"
     },
     {
       "id": "example:c64/89_C64_zp_unroll.cazz:c64-zp",

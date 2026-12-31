@@ -1,0 +1,59 @@
+include "lib/c64.cazz"
+; Div/mod by a general constant probe. Result bytes at $C800.
+; The nested loop divides every 16-bit value by 10 and takes
+; the remainder (the divmod CSE pair), folding quotient and
+; remainder into a checksum the oracle in div_const_probe.ts
+; recomputes. The pokes after it pin representative shapes:
+; wide divisors, a byte dividend, signed operands and
+; divisors, Long by a byte constant, and division by zero
+; keeping its defined result through the generic path.
+'acc 0
+'i 0
+'j 0
+'w 0
+'q 0
+'r 0
+while i < 256 [
+  j: 0
+  while j < 256 [
+    w: i * 256 + j
+    q: w / 10
+    r: w % 10
+    acc: [acc shl 1] + [acc shr 15] + q + r * 257
+    inc j
+  ]
+  inc i
+]
+poke 0xc800 acc !<
+poke 0xc801 [acc shr 8] !<
+w: 54321
+poke 0xc802 [w / 3] !<
+poke 0xc803 [w % 3] !<
+poke 0xc804 [w / 40] !<
+poke 0xc805 [w % 40] !<
+poke 0xc806 [w / 320] !<
+poke 0xc807 [w % 320] !<
+poke 0xc808 [w / 1000] !<
+poke 0xc809 [w % 1000] !<
+poke 0xc80a [w / 65535] !<
+poke 0xc80b [w % 65535] !<
+'b 237 !<
+poke 0xc80c [b / 10] !<
+poke 0xc80d [b % 10] !<
+'s -12345 !sn
+poke 0xc80e [s / 10] !<
+poke 0xc80f [s % 10] !<
+poke 0xc810 [s / -7] !<
+poke 0xc811 [s % -7] !<
+'sb -100 !sb
+poke 0xc812 [sb / 7] !<
+poke 0xc813 [sb % 7] !<
+'x 4000000000 !l
+poke 0xc814 [x / 7] !<
+poke 0xc815 [x % 7] !<
+'y -2000000000 !sl
+poke 0xc816 [y / 7] !<
+poke 0xc817 [y % 7] !<
+poke 0xc818 [w / 0] !<
+poke 0xc819 [w % 0] !<
+print acc
