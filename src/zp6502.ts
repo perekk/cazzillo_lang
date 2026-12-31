@@ -1809,7 +1809,10 @@ export function zpByteMaxOf(ast: Token): number {
         return zpExprProvablyByteRange(token.childs[0])
             ? zpByteMaxOf(token.childs[0]) >> count : 255;
     }
-    if (token.out === "bool") return 1;
+    if (token.out === "bool") {
+        const interval = zpIntervalOf(token);
+        return interval.hi < 1 ? interval.hi : 1;
+    }
     // A number expression with a proven interval below the
     // byte cap bounds tighter than the structural forms above
     // (a tracked loop counter, a guarded read, a product of
@@ -1851,7 +1854,17 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         : token.out === "long" ? { lo: 0, hi: 4294967295 }
         : token.out === "2long" ? { lo: 0, hi: Infinity }
         : { lo: 0, hi: token.out === "byte" || token.out === "bool" ? 255 : 65535 };
-    if (token.out === "bool") return { lo: 0, hi: 1 };
+    if (token.out === "bool") {
+        // An exact Bool (either with a proven
+        // condition, an exact scalar or field) is
+        // [0, 0] or [1, 1], not just [0, 1]: the
+        // byte maximum and cast consumers read the
+        // interval, and the exact join has already
+        // proven the value.
+        const bits = zpIntegerConstantBits(token)?.bits;
+        return bits === undefined ? { lo: 0, hi: 1 }
+            : { lo: bits === 0n ? 0 : 1, hi: bits === 0n ? 0 : 1 };
+    }
     if (token.type === "literal") {
         if (token.out === "2long" || token.out === "s2long") {
             const bits = zpIntegerConstantBits(token)?.bits;
