@@ -191,6 +191,11 @@ let heapLimit = SHARP_DEFAULT_ORIGIN + SHARP_DEFAULT_RAM;
 let compact = false;
 let romRevision: SharpRomRevision | undefined;
 let arrayBlockCount = 0;
+// Counted-loop counter resident in X (see
+// compileCountedWhile): loadVar of this definition
+// reads X instead of its slot while the loop body
+// compiles. Null outside such a loop.
+let registerVar: VarDefinitionValue | null = null;
 
 function newLabel(prefix: string): string {
     return `${prefix}_${labelIndex++}`;
@@ -469,6 +474,12 @@ function literalShiftCount(token: Token): bigint | null {
 // --- variables ----------------------------------------------
 
 function loadVar(def: VarDefinitionValue): Assembly {
+    if (def === registerVar) {
+        // Push X register-direct, no runtime call:
+        // stack word is hi below lo, U at the top byte.
+        return ["DEC U", "LDA XL", "STA (U)",
+            "DEC U", "LDA XH", "STA (U)"];
+    }
     const label = slotLabel(def);
     if (wordsOf(def.out) > 2) {
         // One threaded helper call instead of four word
@@ -800,6 +811,8 @@ function testTopJumpFalse(label: string): Assembly {
 }
 
 function compileCondJumpFalse(token: Token, label: string): Assembly {
+    const inline = inlineCondJumpFalse(token, label);
+    if (inline !== null) return inline;
     return [
         ...compileNode(token),
         ...testTopJumpFalse(label),
@@ -892,6 +905,424 @@ function loadIndirect(type: ValueType, offset: number): Assembly {
     return [...pushImm(offset), "SJP RT_LOADW"];
 }
 
+// Counted loop with the counter resident in X.
+//
+// The counted forms the language actually writes --
+// `loop i n [...]` (the std macro expands to a while
+// with a hygienic limit slot) and the hand-written
+// `while i < 76 [... i: i + 1]` -- share one shape:
+// an unsigned Byte/Number variable compared against
+// a literal or a same-type variable, incremented by
+// one as the body's last statement, never assigned
+// elsewhere in the body. That shape compiles to a
+// register loop instead of the stack-machine test
+// (load slot, push limit, SJP RT_LT16, test top):
+//
+//   - X holds the counter for the whole loop; reads
+//     of the variable push X register-direct, the
+//     increment is INC X, the test is an inline
+//     unsigned compare of X against the limit (the
+//     limit slot is re-read every test, so a body
+//     that moves the limit variable keeps the plain
+//     while semantics; the macro's hygienic limit
+//     simply never moves).
+//   - X is scratch for every runtime routine (the
+//     threaded calls POP X for their inline operand),
+//     so each SJP in the body is wrapped in PSH X /
+//     POP X. A user-function call additionally syncs
+//     the slot before and reloads X after: the callee
+//     may read or assign the variable through its
+//     slot, exactly as in the plain form.
+//   - The slot is synced once at loop exit, so the
+//     variable's value after the loop is the plain
+//     form's (the first value failing the test).
+//
+// Refused (plain while instead): nested while/foreach
+// in the body (the inner loop would want X too),
+// assignment of the counter elsewhere, address-taking
+// of the counter, asm, return, function definitions,
+// tail calls, signed or wide counters. Semantics are
+// identical to the plain form in both modes; when
+// this is the only comparison, RT_LT16 leaves the
+// image through the usual runtime DCE.
+function unwrapGroup(token: Token): Token {
+    let inner = token;
+    while ((inner.type === "group" || inner.type === "block")
+        && inner.childs.length === 1) inner = inner.childs[0];
+    return inner;
+}
+
+function countedShape(token: Token): {
+    def: VarDefinitionValue,
+    limitImm: number | null,
+    limitDef: VarDefinitionValue | null,
+    body: Token[],
+} | null {
+    const cond = unwrapGroup(token.childs[0]);
+    if (cond.type !== "lt" || cond.childs.length !== 2) return null;
+    const left = unwrapGroup(cond.childs[0]);
+    if (left.type !== "word" || left.childs.length !== 0) return null;
+    const def = getWordDefinition(left.context, left.txt);
+    if (def?.type !== "value") return null;
+    const counter = def as VarDefinitionValue;
+    if (counter.out !== "byte" && counter.out !== "number") return null;
+    let limitImm: number | null = null;
+    let limitDef: VarDefinitionValue | null = null;
+    const right = unwrapGroup(cond.childs[1]);
+    if (right.type === "literal" && right.out !== "string"
+        && right.out !== "bool") {
+        const value = parseLiteralBigInt(right.txt);
+        if (value < 0n || value > 65535n) return null;
+        limitImm = Number(value);
+    } else if (right.type === "word" && right.childs.length === 0) {
+        const rdef = getWordDefinition(right.context, right.txt);
+        if (rdef?.type !== "value") return null;
+        if ((rdef as VarDefinitionValue).out !== counter.out) return null;
+        limitDef = rdef as VarDefinitionValue;
+    } else return null;
+    const bodyToken = token.childs[1];
+    const statements = (bodyToken.type === "block"
+        || bodyToken.type === "group")
+        ? bodyToken.childs : [bodyToken];
+    if (statements.length === 0) return null;
+    // Last statement increments the counter by one:
+    // `inc i`, or `i: i + 1` with optional casts.
+    const last = unwrapGroup(statements[statements.length - 1]);
+    let increments = false;
+    if (last.type === "inc" && last.childs.length === 1) {
+        const target = unwrapGroup(last.childs[0]);
+        increments = target.type === "word"
+            && getWordDefinition(target.context, target.txt) === counter;
+    } else if (last.type === "set_word"
+        && getWordDefinition(last.context, last.txt) === counter) {
+        let rhs = unwrapGroup(last.childs[0]);
+        while (rhs.type.startsWith("cast_")) rhs = unwrapGroup(rhs.childs[0]);
+        if (rhs.type === "plus" && rhs.childs.length === 2) {
+            const [a, b] = rhs.childs.map(unwrapGroup);
+            const isSelf = (t: Token) => t.type === "word"
+                && t.childs.length === 0
+                && getWordDefinition(t.context, t.txt) === counter;
+            const isOne = (t: Token) => t.type === "literal"
+                && parseLiteralBigInt(t.txt) === 1n;
+            increments = (isSelf(a) && isOne(b))
+                || (isOne(a) && isSelf(b));
+        }
+    }
+    if (!increments) return null;
+    // The rest of the body must not assign the counter,
+    // take its address, or contain a form that would
+    // want X for itself or leave the loop sideways.
+    let ok = true;
+    const scan = (t: Token) => {
+        if (!ok || t.simBody) return;
+        if (t.type === "while" || t.type === "foreach"
+            || t.type === "asm" || t.type === "return"
+            || t.type === "ref_block") ok = false;
+        if (t.type === "set_word" || t.type === "inc"
+            || t.type === "dec") {
+            const target = t.type === "set_word" ? t
+                : unwrapGroup(t.childs[0]);
+            if (getWordDefinition(target.context, target.txt)
+                === counter) ok = false;
+        }
+        if (t.type === "lit_word"
+            && getWordDefinition(t.context, t.txt) === counter) {
+            ok = false;
+        }
+        if (t.type === "addr") {
+            const inner = unwrapGroup(t.childs[0]);
+            if (inner.type === "word"
+                && getWordDefinition(inner.context, inner.txt)
+                    === counter) ok = false;
+        }
+        if (t.type === "word" && t.tailCall === true) ok = false;
+        for (const child of t.childs) scan(child);
+    };
+    for (const statement of statements.slice(0, -1)) scan(statement);
+    if (!ok) return null;
+    return { def: counter, limitImm, limitDef,
+        body: statements.slice(0, -1) };
+}
+
+function compileCountedWhile(token: Token): Assembly | null {
+    const shape = countedShape(token);
+    if (shape === null) return null;
+    const { def, limitImm, limitDef, body } = shape;
+    const slot = slotLabel(def);
+    const start = newLabel("counted_start");
+    const bodyLabel = newLabel("counted_body");
+    const end = newLabel("counted_end");
+    const imm = (b: number) =>
+        `#$${b.toString(16).toUpperCase().padStart(2, "0")}`;
+    const test: Assembly = limitImm !== null
+        ? ["LDA XH", `CPA ${imm(limitImm >> 8)}`, `BNC ${bodyLabel}`,
+            `BNZ ${end}`, "LDA XL", `CPA ${imm(limitImm & 0xff)}`,
+            `BNC ${bodyLabel}`, `JMP ${end}`]
+        : ["LDA XH", `CPA ${slotLabel(limitDef!)}`,
+            `BNC ${bodyLabel}`, `BNZ ${end}`,
+            "LDA XL", `CPA ${slotLabel(limitDef!)}+1`,
+            `BNC ${bodyLabel}`, `JMP ${end}`];
+    const previous = registerVar;
+    registerVar = def;
+    const bodyLines: Assembly = [];
+    for (const statement of body) {
+        bodyLines.push(...compileNode(statement));
+        bodyLines.push(...discardWords(valueWords(statement)));
+    }
+    registerVar = previous;
+    // Spill X around every call in the body. Threaded
+    // calls carry inline DB/DW data after the SJP; the
+    // POP X belongs after that data. User calls sync
+    // the slot first and reload X after, so a callee
+    // reading or assigning the counter sees and leaves
+    // the plain-form value.
+    // Runtime routines that provably never touch X
+    // (audited bodies: A/U/Y only), plus the constant
+    // shift bodies, need no spill. Consecutive
+    // clobbering calls share one spill until X is read
+    // again or a label could be jumped to.
+    const xPreserving = (line: string) =>
+        /^SJP RT_(PUSHY|POPY|PUSHIMM8|MASK8|BOOL16|NOT16|BNOT16|SEXT8)([ ;]|$)/.test(line) || /^SJP RT_C(SHL|SHR)/.test(line);
+    const spilled: Assembly = [];
+    let spilledX = false;
+    const unspill = () => {
+        if (spilledX) { spilled.push("POP X"); spilledX = false; }
+    };
+    for (let i = 0; i < bodyLines.length; i++) {
+        const line = bodyLines[i];
+        // A branch or label ends the spill run: a taken
+        // branch must not skip the POP X, and a jump
+        // target must not land inside a spilled region.
+        if (line.endsWith(":")
+            || /^(B[A-Z]+|JMP) /.test(line)) unspill();
+        if (!line.startsWith("SJP ") || xPreserving(line)) {
+            if (/^(LDA X[HL]|INC X|DEC X)/.test(line)) unspill();
+            spilled.push(line);
+            continue;
+        }
+        const userCall = line.startsWith("SJP fn_");
+        if (userCall) {
+            unspill();
+            spilled.push("LDA XH", `STA ${slot}`,
+                "LDA XL", `STA ${slot}+1`, "PSH X", line);
+            while (i + 1 < bodyLines.length
+                && /^(DB|DW) /.test(bodyLines[i + 1])) {
+                spilled.push(bodyLines[++i]);
+            }
+            spilled.push("POP X",
+                `LDA ${slot}`, "STA XH",
+                `LDA ${slot}+1`, "STA XL");
+            continue;
+        }
+        if (!spilledX) { spilled.push("PSH X"); spilledX = true; }
+        spilled.push(line);
+        while (i + 1 < bodyLines.length
+            && /^(DB|DW) /.test(bodyLines[i + 1])) {
+            spilled.push(bodyLines[++i]);
+        }
+    }
+    unspill();
+    return [
+        `LDA ${slot}`, "STA XH", `LDA ${slot}+1`, "STA XL",
+        `${start}:`,
+        ...test,
+        `${bodyLabel}:`,
+        ...spilled,
+        "INC X",
+        `JMP ${start}`,
+        `${end}:`,
+        "LDA XH", `STA ${slot}`, "LDA XL", `STA ${slot}+1`,
+    ];
+}
+
+// Hot local in place: `crc: crc shl 1`,
+// `crc: [crc shl 1] bxor 4129` (the inner form is
+// the same shape after one step), `x: x band 255`
+// and friends compile to byte operations directly
+// on the slot instead of load/push/runtime/store.
+// This is the memory half of register allocation on
+// a machine whose only free registers are scratch:
+// the value never leaves its home, no stack traffic,
+// no SJP, and when the runtime routine loses its
+// last caller it leaves the image through DCE.
+// Unsigned Byte/Number only; signed and wide types
+// keep the generic path. The counted-loop counter
+// is excluded: its home is X, not the slot.
+function selfLiteralOp(
+    def: VarDefinitionValue, rhs: Token,
+): Assembly | null {
+    if (def === registerVar) return null;
+    if (def.out !== "byte" && def.out !== "number") return null;
+    let inner = rhs;
+    while (inner.type.startsWith("cast_")) {
+        inner = unwrapGroup(inner.childs[0]);
+    }
+    inner = unwrapGroup(inner);
+    if (!["band", "bor", "bxor", "shl", "shr"].includes(inner.type)) {
+        return null;
+    }
+    const left = unwrapGroup(inner.childs[0]);
+    const isSelf = left.type === "word" && left.childs.length === 0
+        && getWordDefinition(left.context, left.txt) === def;
+    if (!isSelf) {
+        // `x: [x shl 1] bxor 4129`: do the inner
+        // self-op in place first, then this one.
+        if (inner.type === "bxor" || inner.type === "bor"
+            || inner.type === "band") {
+            const first = selfLiteralOp(def, inner.childs[0]);
+            if (first === null) return null;
+            const rest = selfLiteralOp(def, {
+                ...inner,
+                childs: [{ type: "word", txt: def.token.txt,
+                    childs: [], context: def.token.context,
+                    loc: inner.loc } as unknown as Token, inner.childs[1]],
+            } as Token);
+            return rest === null ? null : [...first, ...rest];
+        }
+        return null;
+    }
+    const count = literalShiftCount(inner.childs[1]);
+    if (count === null) return null;
+    const slot = slotLabel(def);
+    const imm = (b: number) =>
+        `#$${b.toString(16).toUpperCase().padStart(2, "0")}`;
+    const bytes = def.out === "byte" ? [1] : [0, 1];
+    if (inner.type === "shl" || inner.type === "shr") {
+        const width = def.out === "byte" ? 8 : 16;
+        if (count < 0n || count >= BigInt(width)) {
+            return bytes.flatMap(i => ["LDA #$00", `STA ${slot}+${i}`]);
+        }
+        const lines: Assembly = [];
+        for (let n = 0; n < Number(count); n++) {
+            if (inner.type === "shl") {
+                lines.push("REC",
+                    `LDA ${slot}+1`, `ADC ${slot}+1`, `STA ${slot}+1`);
+                if (def.out === "number") {
+                    lines.push(`LDA ${slot}`, `ADC ${slot}`,
+                        `STA ${slot}`);
+                }
+            } else {
+                lines.push("REC");
+                if (def.out === "number") {
+                    lines.push(`LDA ${slot}`, "ROR", `STA ${slot}`);
+                }
+                lines.push(`LDA ${slot}+1`, "ROR", `STA ${slot}+1`);
+            }
+        }
+        return lines;
+    }
+    const value = Number(count & 0xffffn);
+    const op = ({ band: "AND", bor: "ORA", bxor: "EOR" } as Record<string, string>)[inner.type];
+    const lines: Assembly = [];
+    for (const i of bytes) {
+        const byte = i === 0 ? value >> 8 : value & 0xff;
+        if (inner.type === "band" && byte === 0xff) continue;
+        if ((inner.type === "bor" || inner.type === "bxor")
+            && byte === 0) continue;
+        if (inner.type === "band" && byte === 0) {
+            lines.push("LDA #$00", `STA ${slot}+${i}`);
+            continue;
+        }
+        lines.push(`LDA ${slot}+${i}`, `${op} ${imm(byte)}`,
+            `STA ${slot}+${i}`);
+    }
+    return lines;
+}
+
+// Inline condition test for the shapes hot loops
+// write: `var < literal`, `var = literal` and the
+// bit test `[var band <power of two>] = 0`, jumping
+// to label when false, with no stack traffic and no
+// comparison runtime. The counted counter compares
+// in X; other unsigned Byte/Number variables compare
+// in their slot. Returns null for every other shape.
+function inlineCondJumpFalse(
+    token: Token, label: string,
+): Assembly | null {
+    const cond = unwrapGroup(token);
+    const imm = (b: number) =>
+        `#$${b.toString(16).toUpperCase().padStart(2, "0")}`;
+    // Bit test: [var band 2^k] = 0 is false when the
+    // bit is set.
+    if (cond.type === "eq" && cond.childs.length === 2) {
+        const [a, b] = cond.childs.map(unwrapGroup);
+        const band = a.type === "band" ? a : b.type === "band" ? b : null;
+        const zero = band === a ? b : a;
+        if (band !== null && zero.type === "literal"
+            && parseLiteralBigInt(zero.txt) === 0n) {
+            const target = unwrapGroup(band.childs[0]);
+            const mask = literalShiftCount(band.childs[1]);
+            if (target.type === "word" && target.childs.length === 0
+                && mask !== null && mask > 0n
+                && (mask & (mask - 1n)) === 0n && mask < 65536n) {
+                const def = getWordDefinition(target.context, target.txt);
+                if (def?.type === "value"
+                    && ((def as VarDefinitionValue).out === "byte"
+                        || (def as VarDefinitionValue).out === "number")) {
+                    const bit = Number(mask);
+                    const byteIndex = bit < 256 ? 1 : 0;
+                    const byteMask = bit < 256 ? bit : bit >> 8;
+                    if (def === registerVar) {
+                        return [`LDA ${byteIndex === 0 ? "XH" : "XL"}`,
+                            `AND ${imm(byteMask)}`, `BNZ ${label}`];
+                    }
+                    const slot = slotLabel(def as VarDefinitionValue);
+                    return [`LDA ${slot}+${byteIndex}`,
+                        `AND ${imm(byteMask)}`, `BNZ ${label}`];
+                }
+            }
+        }
+    }
+    if (!["lt", "lteq", "gt", "gteq", "eq"].includes(cond.type)
+        || cond.childs.length !== 2) return null;
+    const left = unwrapGroup(cond.childs[0]);
+    if (left.type !== "word" || left.childs.length !== 0) return null;
+    const def = getWordDefinition(left.context, left.txt);
+    if (def?.type !== "value") return null;
+    const variable = def as VarDefinitionValue;
+    if (variable.out !== "byte" && variable.out !== "number") return null;
+    const right = unwrapGroup(cond.childs[1]);
+    if (right.type !== "literal" || right.out === "string"
+        || right.out === "bool") return null;
+    const value = parseLiteralBigInt(right.txt);
+    if (value < 0n || value > 65535n) return null;
+    const limit = Number(value);
+    const hi = variable === registerVar ? "XH"
+        : `${slotLabel(variable)}`;
+    const lo = variable === registerVar ? "XL"
+        : `${slotLabel(variable)}+1`;
+    const body = newLabel("cond_true");
+    // Jump to label when the comparison is false.
+    // CPA sets carry when A >= operand.
+    switch (cond.type) {
+        case "lt":
+            return [`LDA ${hi}`, `CPA ${imm(limit >> 8)}`,
+                `BNC ${body}`, `BNZ ${label}`,
+                `LDA ${lo}`, `CPA ${imm(limit & 0xff)}`,
+                `BC ${label}`, `${body}:`];
+        case "lteq":
+            return [`LDA ${hi}`, `CPA ${imm(limit >> 8)}`,
+                `BNC ${body}`, `BNZ ${label}`,
+                `LDA ${lo}`, `CPA ${imm(limit & 0xff)}`,
+                `BNC ${body}`, `BNZ ${label}`, `${body}:`];
+        case "gt":
+            return [`LDA ${hi}`, `CPA ${imm(limit >> 8)}`,
+                `BNC ${label}`, `BNZ ${body}`,
+                `LDA ${lo}`, `CPA ${imm(limit & 0xff)}`,
+                `BNC ${label}`, `BZ ${label}`, `${body}:`];
+        case "gteq":
+            return [`LDA ${hi}`, `CPA ${imm(limit >> 8)}`,
+                `BNC ${label}`, `BNZ ${body}`,
+                `LDA ${lo}`, `CPA ${imm(limit & 0xff)}`,
+                `BNC ${label}`, `${body}:`];
+        case "eq":
+            return [`LDA ${hi}`, `CPA ${imm(limit >> 8)}`,
+                `BNZ ${label}`, `LDA ${lo}`,
+                `CPA ${imm(limit & 0xff)}`, `BNZ ${label}`];
+    }
+    return null;
+}
+
 function compileNode(token: Token): Assembly {
     if (token.simBody) return [];
     checkType(token, getReturnTypeOfAWord(token));
@@ -972,6 +1403,8 @@ function compileNode(token: Token): Assembly {
             const def = valueDef(token, token.txt);
             const fused = fusedSelfAdd(def, token.childs[0]);
             if (fused !== null) return fused;
+            const inPlace = selfLiteralOp(def, token.childs[0]);
+            if (inPlace !== null) return inPlace;
             return [...(def.out === undefined
                 ? compileNode(token.childs[0])
                 : compileAs(token.childs[0], def.out)),
@@ -1071,6 +1504,8 @@ function compileNode(token: Token): Assembly {
             ];
         }
         case "while": {
+            const counted = compileCountedWhile(token);
+            if (counted !== null) return counted;
             const start = newLabel("while_start");
             const end = newLabel("while_end");
             return [
@@ -3892,6 +4327,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     heapLimit = options.origin + options.ramBytes;
     compact = options.compact;
     arrayBlockCount = 0;
+    registerVar = null;
     romRevision = sharpRomRevision(options.romRevision);
 
     markReachable(prog);
