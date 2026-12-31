@@ -1771,7 +1771,6 @@ export type CompilerState = {
     // cast of the stored value would.
     zpExact64Constants: Map<Token, bigint>;
     zpScalarReads: Map<Token, Token[]>;
-    zpByteArraysPoisoned: boolean;
     zpRangeUnknownDefs: Set<Token>;
     zpKnownLengths: Map<Token, number>;
     zpUnknownLengths: Set<Token>;
@@ -2188,7 +2187,6 @@ export const S: CompilerState = {
     zpExactConstants: new Map<Token, number>(),
     zpExact64Constants: new Map<Token, bigint>(),
     zpScalarReads: new Map<Token, Token[]>(),
-    zpByteArraysPoisoned: false,
     zpRangeUnknownDefs: new Set<Token>(),
     // Compile-time known length of an array/string variable, when
     // every assignment in the program gives it the same literal
@@ -2353,7 +2351,6 @@ export function resetCompilerState() {
     S.zpExactConstants = new Map();
     S.zpExact64Constants = new Map();
     S.zpScalarReads = new Map();
-    S.zpByteArraysPoisoned = false;
     S.zpRangeUnknownDefs = new Set();
     S.zpDerivedCache = new Map();
     S.zpFusedAssignments = new Set();

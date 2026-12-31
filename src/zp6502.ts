@@ -2567,7 +2567,6 @@ export function analyzeZpByteRanges(ast: Token) {
     S.zpExactConstants = new Map();
     S.zpExact64Constants = new Map();
     S.zpScalarReads = new Map();
-    S.zpByteArraysPoisoned = false;
     S.zpRangeUnknownDefs = new Set();
     S.zpKnownLengths = new Map();
     S.zpUnknownLengths = new Set();
