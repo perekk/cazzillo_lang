@@ -65,6 +65,7 @@ export class CompilePool {
         ready: Promise<void>;
         pending: ((outcome: CompileOutcome) => void) | null;
         timer: ReturnType<typeof setTimeout> | null;
+        compiles: number;
     }[] = [];
     private waiters: ((slot: CompilePool["slots"][number]) => void)[] = [];
     private nextId = 1;
@@ -76,6 +77,7 @@ export class CompilePool {
                 ready: Promise.resolve(),
                 pending: null,
                 timer: null,
+                compiles: 0,
             };
             this.wire(slot);
             this.slots.push(slot);
@@ -104,6 +106,15 @@ export class CompilePool {
             slot.pending = null;
             if (slot.timer !== null) clearTimeout(slot.timer);
             slot.timer = null;
+            // The worker heap grows across compilations
+            // (retained snapshots and compiler state);
+            // after a bounded run it is replaced so a
+            // long corpus does not slow to a timeout
+            // under memory pressure.
+            if (++slot.compiles >= 40) {
+                slot.compiles = 0;
+                this.replace(slot);
+            }
             settle({
                 ok: msg.ok,
                 timedOut: false,

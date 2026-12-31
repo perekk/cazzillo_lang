@@ -287,6 +287,17 @@ async function mapPool<T, R>(items: T[], jobs: number, fn: (item: T) => Promise<
 }
 
 const EXAMPLE_CLASSES = ["core", "c64", "vic20", "vcs", "amiga", "sharp", "x86"];
+// GUI demos whose OS include is written for Linux
+// (the header says to swap it for lib/freebsd.cazz on
+// FreeBSD): golden-compiled for Linux only, the
+// FreeBSD form is the AZUCENA manual check.
+const LINUX_ONLY_EXAMPLES = new Set([
+    "x86/219_X11_window.cazz",
+    "x86/220_retro_balls.cazz",
+    "x86/221_retro_sprites.cazz",
+    "x86/222_retro_patterns.cazz",
+    "x86/223_native_interface.cazz",
+]);
 const CLASS_MODES: Record<string, string[]> = {
     core: ["c64-zp", "vic20-16k", "linux", "freebsd", "amiga", "amiga-dos"],
     c64: ["c64-zp"],
@@ -345,7 +356,9 @@ export async function buildCorpus(
     for (const name of exampleNames) {
         const cls = name.split("/")[0];
         for (const { mode, options } of modes.filter(
-            (m) => CLASS_MODES[cls].includes(m.mode))) {
+            (m) => CLASS_MODES[cls].includes(m.mode)
+                && !(m.mode === "freebsd"
+                    && LINUX_ONLY_EXAMPLES.has(name)))) {
             tasks.push({
                 id: `example:${name}:${mode}`,
                 kind: "example",
