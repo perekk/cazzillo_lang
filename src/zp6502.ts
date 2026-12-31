@@ -14337,7 +14337,8 @@ export function zp64CompareRegistersNeeded(ast: Token): number | undefined {
 }
 function zp64CompareAsm(ast: Token, reg: number,
     outcomes: { less: Assembly, equal: Assembly, greater: Assembly },
-    fallthrough?: "less" | "equal" | "greater"): Assembly {
+    fallthrough?: "less" | "equal" | "greater",
+    select?: { truth: { less: boolean, equal: boolean, greater: boolean }, done: string }): Assembly {
     const signed = zp64CompareSigned(ast)!;
     const promoted: ValueType = signed ? "s2long" : "2long";
     const bytes = zp64RegBytes(reg);
@@ -14405,6 +14406,15 @@ function zp64CompareAsm(ast: Token, reg: number,
             ...(signed ? ["LDA TOS", `BMI ${less}`] : [`BCC ${less}`]),
             `JMP ${greater}`);
     }
+    if (select !== undefined) {
+        // Outcomes grouped by value through the compact
+        // select: the core branches to less/greater and
+        // jumps to equal, each label lands in its value
+        // group, one load per value. Six bytes against
+        // three LDA/JMP trampolines.
+        return [...core,
+            ...zpBoolSelectAsm(select.truth, less, equal, greater, select.done)];
+    }
     const trampolines: Assembly = [];
     const order = (["equal", "less", "greater"] as const)
         .filter(outcome => outcome !== fallthrough);
@@ -14420,14 +14430,10 @@ export function compile64CompareToBool(ast: Token, reg: number,
     const truth = zpComparisonTruth(ast.type)!;
     const id = S.zpLabelIndex++;
     const done = `zp64_cmp_done_${id}`;
-    const outcome = (value: boolean): Assembly => [
-        `LDA #${value ? 1 : 0}`, `JMP ${done}`];
     return [
-        ...zp64CompareAsm(ast, reg, {
-            less: outcome(truth.less),
-            equal: outcome(truth.equal),
-            greater: outcome(truth.greater),
-        }),
+        ...zp64CompareAsm(ast, reg,
+            { less: [], equal: [], greater: [] },
+            undefined, { truth, done }),
         `${done}:`, `STA R${reg}`,
         ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
     ];
@@ -14444,12 +14450,26 @@ export function compile64CompareBranch(ast: Token, reg: number,
     };
     const fall = (["less", "equal", "greater"] as const)
         .find(outcome => outcomes[outcome] === fallthroughLabel);
-    const jump = (outcome: "less" | "equal" | "greater"): Assembly =>
-        outcome === fall ? [] : [`JMP ${outcomes[outcome]}`];
-    return zp64CompareAsm(ast, reg, {
-        less: jump("less"), equal: jump("equal"),
-        greater: jump("greater"),
-    }, fall);
+    // Outcomes grouped by target in trampoline order
+    // (equal, less, greater, fallthrough outcome last):
+    // an outcome whose target is where the following
+    // trampoline already goes needs no JMP of its own,
+    // it falls into it. Equality's less/greater share
+    // one JMP, and every fallthrough-target outcome
+    // falls through, not only the designated one.
+    const order = (["equal", "less", "greater"] as const)
+        .filter(outcome => outcome !== fall);
+    if (fall !== undefined) order.push(fall);
+    const jumps: { less: Assembly, equal: Assembly, greater: Assembly } =
+        { less: [], equal: [], greater: [] };
+    let nextTarget = fallthroughLabel;
+    for (const outcome of [...order].reverse()) {
+        if (outcomes[outcome] !== nextTarget) {
+            jumps[outcome] = [`JMP ${outcomes[outcome]}`];
+            nextTarget = outcomes[outcome];
+        }
+    }
+    return zp64CompareAsm(ast, reg, jumps, fall);
 }
 
 export function compileEmitZpRegister(ast: Token): Assembly | undefined {
