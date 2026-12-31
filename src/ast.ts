@@ -1468,9 +1468,9 @@ export type ZpForeachValue = {
 // whole-program fixpoint in analyzeZpByteRanges joins every
 // assignment; a definition with no tracked assignment (a
 // parameter, an address-taken variable, a struct field) is
-// absent here and reads as the full type range. Long stays
-// out: its consumers are the 32-bit forms, and a narrow proof
-// for a Long value comes from its cast, not its interval.
+// absent here and reads as the full type range. 64-bit
+// intervals are unbounded at full range (Infinity), with
+// proven joins capped at the safe-integer range.
 export type ZpInterval = { lo: number, hi: number };
 
 // Static array storage (register path, c64 only): an array

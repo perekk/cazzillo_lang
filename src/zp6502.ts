@@ -1802,12 +1802,26 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     const full: ZpInterval = token.out === "snumber" ? { lo: -32768, hi: 32767 }
         : token.out === "sbyte" ? { lo: -128, hi: 127 }
         : token.out === "slong" ? { lo: -2147483648, hi: 2147483647 }
-        : token.out === "s2long" ? { lo: -9007199254740991, hi: 9007199254740991 }
+        // 64-bit full range is unbounded in double
+        // intervals: proven joins cap at the safe-integer
+        // range, anything wider reads as infinity, never
+        // as a finite bound nobody proved (a 2Long can
+        // hold 1.8e19, past every finite double cap).
+        : token.out === "s2long" ? { lo: -Infinity, hi: Infinity }
         : token.out === "long" ? { lo: 0, hi: 4294967295 }
-        : token.out === "2long" ? { lo: 0, hi: 9007199254740991 }
+        : token.out === "2long" ? { lo: 0, hi: Infinity }
         : { lo: 0, hi: token.out === "byte" || token.out === "bool" ? 255 : 65535 };
     if (token.out === "bool") return { lo: 0, hi: 1 };
     if (token.type === "literal") {
+        if (token.out === "2long" || token.out === "s2long") {
+            const bits = zpIntegerConstantBits(token)?.bits;
+            if (bits === undefined) return full;
+            const value = bits >= (1n << 63n) && token.out === "s2long"
+                ? bits - (1n << 64n) : bits;
+            return value >= -9007199254740991n
+                && value <= 9007199254740991n
+                ? { lo: Number(value), hi: Number(value) } : full;
+        }
         if (token.out === "long" || token.out === "slong") {
             let wide = getLongFromLiteral(token.txt);
             if (token.out === "slong" && wide > 2147483647) wide -= 4294967296;
@@ -1881,6 +1895,7 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     if ((token.type === "cast_byte" || token.type === "cast_number"
         || token.type === "cast_snumber" || token.type === "cast_sbyte"
         || token.type === "cast_long" || token.type === "cast_slong"
+        || token.type === "cast_2long" || token.type === "cast_s2long"
         || token.type === "cast_bool") && token.childs.length === 1) {
         const inner = zpIntervalOf(token.childs[0]);
         if (token.type === "cast_bool") return { lo: 0, hi: 1 };
@@ -1900,6 +1915,17 @@ export function zpIntervalOf(ast: Token): ZpInterval {
             return inner.lo >= -2147483648 && inner.hi <= 2147483647
                 ? inner : full;
         }
+        if (token.type === "cast_2long") {
+            // A negative inner wraps to the top of u64,
+            // past every safe bound: only a proven
+            // non-negative safe interval carries over.
+            return inner.lo >= 0 && inner.hi <= 9007199254740991
+                ? inner : full;
+        }
+        if (token.type === "cast_s2long") {
+            return inner.lo >= -9007199254740991
+                && inner.hi <= 9007199254740991 ? inner : full;
+        }
         return inner.lo >= 0 && inner.hi <= 65535 ? inner : full;
     }
     if (token.type === "either" && token.childs.length === 3) {
@@ -1917,17 +1943,23 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         switch (token.type) {
             case "plus": {
                 const lo = left.lo + right.lo, hi = left.hi + right.hi;
-                return lo >= full.lo && hi <= full.hi ? { lo, hi } : full;
+                return lo >= full.lo && hi <= full.hi
+                    && lo >= -9007199254740991 && hi <= 9007199254740991
+                    ? { lo, hi } : full;
             }
             case "minus": {
                 const lo = left.lo - right.hi, hi = left.hi - right.lo;
-                return lo >= full.lo && hi <= full.hi ? { lo, hi } : full;
+                return lo >= full.lo && hi <= full.hi
+                    && lo >= -9007199254740991 && hi <= 9007199254740991
+                    ? { lo, hi } : full;
             }
             case "mult": {
                 const products = [left.lo * right.lo, left.lo * right.hi,
                     left.hi * right.lo, left.hi * right.hi];
                 const lo = Math.min(...products), hi = Math.max(...products);
-                return lo >= full.lo && hi <= full.hi ? { lo, hi } : full;
+                return lo >= full.lo && hi <= full.hi
+                    && lo >= -9007199254740991 && hi <= 9007199254740991
+                    ? { lo, hi } : full;
             }
             case "div":
                 // Signed division truncates toward zero:
@@ -1935,7 +1967,7 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                 // claim a small quotient for a negative
                 // dividend whose bits are large.
                 if (token.out === "snumber" || token.out === "sbyte"
-                    || token.out === "slong") return full;
+                    || token.out === "slong" || token.out === "s2long") return full;
                 if (rightLiteral !== undefined && rightLiteral > 0) {
                     return {
                         lo: Math.floor(left.lo / rightLiteral),
@@ -1947,7 +1979,7 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                     : full;
             case "mod":
                 if (token.out === "snumber" || token.out === "sbyte"
-                    || token.out === "slong") return full;
+                    || token.out === "slong" || token.out === "s2long") return full;
                 if (rightLiteral !== undefined && rightLiteral > 0) {
                     return { lo: 0, hi: Math.min(left.hi, rightLiteral - 1) };
                 }
@@ -1962,6 +1994,7 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                 // bit stay zero in the result.
                 if (left.lo < 0 || right.lo < 0) return full;
                 const widest = Math.max(left.hi, right.hi);
+                if (!Number.isFinite(widest)) return full;
                 // Multiply, never shift: <<= is a 32-bit
                 // operation, so a Long-width widest cycled
                 // hi through negative and zero forever and
@@ -1974,9 +2007,10 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                 // Arithmetic shift: a negative operand
                 // keeps its high bits set.
                 if (token.out === "snumber" || token.out === "sbyte"
-                    || token.out === "slong") return full;
+                    || token.out === "slong" || token.out === "s2long") return full;
                 if (rightLiteral === undefined) return full;
-                const width = token.out === "long" ? 32 : 16;
+                const width = token.out === "long" ? 32
+                    : token.out === "2long" ? 64 : 16;
                 if (rightLiteral >= width) return { lo: 0, hi: 0 };
                 const divisor = 2 ** rightLiteral;
                 return { lo: Math.floor(left.lo / divisor),
@@ -1984,7 +2018,8 @@ export function zpIntervalOf(ast: Token): ZpInterval {
             }
             case "shl": {
                 const width = token.out === "long" || token.out === "slong"
-                    ? 32 : 16;
+                    ? 32 : token.out === "2long" || token.out === "s2long"
+                    ? 64 : 16;
                 if (rightLiteral === undefined || rightLiteral >= width) {
                     return rightLiteral !== undefined && rightLiteral >= width
                         ? { lo: 0, hi: 0 } : full;
@@ -1994,7 +2029,9 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                 // negative instead of widening to full.
                 const factor = 2 ** rightLiteral;
                 const lo = left.lo * factor, hi = left.hi * factor;
-                return lo >= full.lo && hi <= full.hi ? { lo, hi } : full;
+                return lo >= full.lo && hi <= full.hi
+                    && lo >= -9007199254740991 && hi <= 9007199254740991
+                    ? { lo, hi } : full;
             }
             case "bnot":
                 return full;
@@ -2258,6 +2295,11 @@ export function analyzeZpByteRanges(ast: Token) {
         : type === "sbyte" ? { lo: -128, hi: 127 }
         : type === "long" ? { lo: 0, hi: 4294967295 }
         : type === "slong" ? { lo: -2147483648, hi: 2147483647 }
+        // 64-bit scalars and fields join the same fixpoint;
+        // the cap is unbounded (see zpIntervalOf), proven
+        // joins stay inside the safe-integer range.
+        : type === "2long" ? { lo: 0, hi: Infinity }
+        : type === "s2long" ? { lo: -Infinity, hi: Infinity }
         : undefined;
     // Interprocedural parameter intervals: a parameter's
     // interval is the join of its argument intervals over
