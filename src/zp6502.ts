@@ -1806,6 +1806,12 @@ export function zpByteMaxOf(ast: Token): number {
 // sum or product past 65535, or a subtraction that can borrow,
 // widens to the full range instead of claiming the unwrapped
 // interval.
+// At reads joining element writes through a call or
+// nested at base (S.zpAtElementJoins) can contain
+// themselves in a write expression; the active set
+// keeps that join from recursing forever and reads
+// the cyclic write at the full range.
+const zpAtJoinActive = new Set<Token>();
 export function zpIntervalOf(ast: Token): ZpInterval {
     let token = ast;
     while ((token.type === "block" || token.type === "group") && token.childs.length === 1) {
@@ -1969,6 +1975,29 @@ export function zpIntervalOf(ast: Token): ZpInterval {
             if (index.lo >= 0 && index.hi < proven.length) {
                 const lo = Math.max(full.lo, proven.interval.lo);
                 const hi = Math.min(full.hi, proven.interval.hi);
+                if (hi >= lo) return { lo, hi };
+            }
+        }
+        // Call and nested-at bases join their element
+        // writes in the analysis (the same iterable join
+        // foreach binders use, recursion included); the
+        // write intervals join here at query time.
+        const joined = S.zpAtElementJoins.get(token);
+        if (joined !== undefined && !zpAtJoinActive.has(token)) {
+            const index = zpIntervalOf(token.childs[1]);
+            if (index.lo >= 0 && index.hi < joined.length) {
+                zpAtJoinActive.add(token);
+                let lo = Infinity, hi = -Infinity;
+                for (const write of joined.writes) {
+                    const part = write.constantInterval
+                        ?? (write.expr === undefined ? full
+                            : zpIntervalOf(write.expr));
+                    lo = Math.min(lo, part.lo);
+                    hi = Math.max(hi, part.hi);
+                }
+                zpAtJoinActive.delete(token);
+                lo = Math.max(full.lo, lo);
+                hi = Math.min(full.hi, hi);
                 if (hi >= lo) return { lo, hi };
             }
         }
@@ -2350,6 +2379,7 @@ export function analyzeZpByteRanges(ast: Token) {
     S.zpByteScalarMax = new Map();
     S.zpByteArrayElemMax = new Map();
     S.zpScalarInterval = new Map();
+    S.zpAtElementJoins = new Map();
     S.zpExactConstants = new Map();
     S.zpExact64Constants = new Map();
     S.zpScalarReads = new Map();
@@ -2544,6 +2574,12 @@ export function analyzeZpByteRanges(ast: Token) {
     const foreachBinders: Array<{
         valueDef: VarDefinitionValue, iterable: Token,
         enclosing?: FunctionSignature,
+    }> = [];
+    // At reads whose base is a call or nested at join
+    // element writes after the scan, like foreach
+    // binders over the same iterable shapes.
+    const atReads: Array<{
+        token: Token, enclosing?: FunctionSignature,
     }> = [];
     const arrayDefs = new Map<Token, VarDefinitionValue>();
     const noteArrayElemWrite = (key: Token, write: {
@@ -3225,6 +3261,9 @@ export function analyzeZpByteRanges(ast: Token) {
                 S.zpRangeUnknownDefs.add(indexDef.token);
             }
         }
+        if (token.type === "at" && token.childs.length === 2) {
+            atReads.push({ token, enclosing: current });
+        }
         if (token.type === "while" && token.childs.length === 2) {
             scan(token.childs[0], guards, current, [...ancestors, token]);
             const found = guardOf(token.childs[0]);
@@ -3624,6 +3663,25 @@ export function analyzeZpByteRanges(ast: Token) {
             return S.zpUnknownLengths.has(def.token)
                 ? undefined : S.zpKnownLengths.get(def.token);
         }
+        if (token.type === "at" && token.childs.length === 2) {
+            const index = zpConstantLiteral(token.childs[1]);
+            const outerLength = knownLengthOfExpr(token.childs[0],
+                env, visiting);
+            if (index === undefined || outerLength === undefined
+                || index < 0 || index >= outerLength) return undefined;
+            const inners = elementExprsOf(token.childs[0], undefined,
+                env, visiting, 0);
+            if (inners === undefined || inners.length === 0) {
+                return undefined;
+            }
+            let length = Infinity;
+            for (const inner of inners) {
+                const part = knownLengthOfExpr(inner.expr, env, visiting);
+                if (part === undefined) return undefined;
+                length = Math.min(length, part);
+            }
+            return length === Infinity ? undefined : length;
+        }
         const entered = enterCall(token, env, visiting);
         if (entered === "cycle") return Infinity;
         if (entered !== undefined) {
@@ -3815,6 +3873,31 @@ export function analyzeZpByteRanges(ast: Token) {
                 });
             }
         }
+    }
+    for (const read of atReads) {
+        if (!liveEvent(read)) continue;
+        const base = zpUnwrapExpr(read.token.childs[0]);
+        // Plain word and literal bases already prove in
+        // zpIntervalOf; call, nested at and either bases
+        // join here through the iterable machinery.
+        if ((base.type === "word" && base.childs.length === 0)
+            || base.type === "array" || base.type === "rom_array") {
+            continue;
+        }
+        const writes = iterableWritesOf(base, read.enclosing,
+            new Map(), [], 0);
+        const length = knownLengthOfExpr(base, new Map());
+        if (writes === undefined || writes.length === 0
+            || length === undefined || !Number.isFinite(length)) {
+            continue;
+        }
+        S.zpAtElementJoins.set(read.token, {
+            writes: writes.map(write => ({
+                expr: write.expr,
+                constantInterval: write.constantInterval,
+            })),
+            length,
+        });
     }
     for (const binder of foreachBinders) {
         const range = scalarRange(binder.valueDef.internalType)!;

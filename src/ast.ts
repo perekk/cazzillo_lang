@@ -1744,6 +1744,16 @@ export type CompilerState = {
     zpByteScalarMax: Map<Token, number>;
     zpByteArrayElemMax: Map<Token, number>;
     zpScalarInterval: Map<Token, ZpInterval>;
+    // Element writes joined for an at read whose base
+    // is a call or a nested at (see analyzeZpByteRanges):
+    // zpIntervalOf proves the read when the index sits
+    // inside the joined known length, joining the write
+    // expression intervals at query time so the scalar
+    // fixpoint feeds them.
+    zpAtElementJoins: Map<Token, {
+        writes: Array<{ expr?: Token, constantInterval?: ZpInterval }>,
+        length: number,
+    }>;
     zpExactConstants: Map<Token, number>;
     // The same exact scalars at 64-bit width, for wide
     // consumers (zp64Constant and friends): a 2Long
@@ -2157,6 +2167,7 @@ export const S: CompilerState = {
     zpByteScalarMax: new Map<Token, number>(),
     zpByteArrayElemMax: new Map<Token, number>(),
     zpScalarInterval: new Map<Token, ZpInterval>(),
+    zpAtElementJoins: new Map(),
     // Scalars proven to hold one exact value at every read: a
     // single top-level declaration assignment with an exact
     // interval and no other write anywhere. A merely exact joined
@@ -2324,6 +2335,7 @@ export function resetCompilerState() {
     S.zpByteScalarMax = new Map();
     S.zpByteArrayElemMax = new Map();
     S.zpScalarInterval = new Map();
+    S.zpAtElementJoins = new Map();
     S.zpExactConstants = new Map();
     S.zpExact64Constants = new Map();
     S.zpScalarReads = new Map();
