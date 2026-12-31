@@ -66,8 +66,11 @@ const atArg = await program("at-arg",
     scan(`'rows array [array [1000000000 !2l 2000000000 !2l] array [3000000000 !2l]]
 'pick :['x array array 2Long 'n Number if n = 0 [return x at 1] pick [either n = 1 [rows] [x]] n - 1]`,
         "pick rows 2"), "11 DONE", true);
+// The inner array at 1 holds only 3000000000, so
+// both compares prune once the interval seed stops
+// dragging the lo down to 65536.
 check("complex argument over rows parameter prunes",
-    wide(atArg) === 1, `wide compares: ${wide(atArg)}`);
+    wide(atArg) === 0, `wide compares: ${wide(atArg)}`);
 // A complex argument over a sized allocation proves
 // nothing, substitution or not.
 const sized = await program("sized",

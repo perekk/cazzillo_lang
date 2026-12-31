@@ -82,8 +82,10 @@ const at = await program("at",
     scan(`'rows array [array [1000000000 !2l 2000000000 !2l] array [3000000000 !2l]]
 'pickrows :['n Number if n = 0 [return rows] pickrows n - 1]`,
         "[pickrows 2] at 1"), "11 DONE", true);
+// Same rows at 1: only 3000000000, both compares
+// prune with the true interval lo.
 check("at over recursive call binder interval prunes",
-    wide(at) === 1, `wide compares: ${wide(at)}`);
+    wide(at) === 0, `wide compares: ${wide(at)}`);
 // A recursion whose only base is a sized allocation
 // proves nothing.
 const sized = await program("sized",

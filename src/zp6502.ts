@@ -2405,6 +2405,14 @@ export function analyzeZpByteRanges(ast: Token) {
         lowerBoundExpr?: Token, addLo?: number,
         arrayKey?: Token, constantInterval?: ZpInterval,
         enclosing?: FunctionSignature,
+        // A call-site argument joining into a parameter:
+        // its interval is the least fixpoint over call
+        // sites, so a complex argument built from the
+        // callee's own parameters (either n = 1 [big]
+        // [x] passed for x) joins what the other call
+        // sites prove instead of widening on the
+        // self-reference the way an assignment does.
+        paramArg?: boolean,
     };
     const scalarRange = (type: ValueType): ZpInterval | undefined =>
         type === "byte" || type === "bool" ? { lo: 0, hi: 255 }
@@ -2610,7 +2618,7 @@ export function analyzeZpByteRanges(ast: Token) {
     };
     const seedInterval = (key: Token) => {
         if (!S.zpScalarInterval.has(key)) {
-            S.zpScalarInterval.set(key, { lo: 65536, hi: -1 });
+            S.zpScalarInterval.set(key, { lo: Infinity, hi: -Infinity });
         }
     };
     const seed = (map: Map<Token, number>, key: Token) => {
@@ -3486,7 +3494,7 @@ export function analyzeZpByteRanges(ast: Token) {
             seedInterval(param.token);
             intervalEvents.push({
                 key: param.token, cap: range.hi, floor: range.lo,
-                expr: site.args[index],
+                expr: site.args[index], paramArg: true,
             });
         });
     }
@@ -4382,10 +4390,56 @@ export function analyzeZpByteRanges(ast: Token) {
     // Literal bounds are known already; variable bounds
     // get their stamp from the second pass below.
     stamp(ast, new Map(), true);
+    // Parameters in a dependency cycle through call-site
+    // arguments (direct recursion, mutual wrappers): a
+    // growing complex argument (x + 1 passed for x)
+    // climbs one step per fixpoint round and must widen
+    // to the full range instead of stopping at a finite
+    // bound nobody proved. Acyclic parameter chains
+    // converge by propagation and never widen.
+    const cyclicParams = new Set<Token>();
+    {
+        const depends = new Map<Token, Set<Token>>();
+        const referencedParams = (expr: Token, into: Set<Token>) => {
+            const token = zpUnwrapExpr(expr);
+            if (token.type === "word" && token.childs.length === 0) {
+                const def = zpValueDef(token);
+                if (def !== undefined && paramDefTokens.has(def.token)) {
+                    into.add(def.token);
+                }
+            }
+            for (const child of token.childs) {
+                referencedParams(child, into);
+            }
+        };
+        for (const event of intervalEvents) {
+            if (!event.paramArg || event.expr === undefined) continue;
+            const into = depends.get(event.key) ?? new Set<Token>();
+            referencedParams(event.expr, into);
+            depends.set(event.key, into);
+        }
+        for (const key of depends.keys()) {
+            const seen = new Set<Token>();
+            const stack = [...(depends.get(key) ?? [])];
+            while (stack.length > 0) {
+                const next = stack.pop()!;
+                if (next === key) {
+                    cyclicParams.add(key);
+                    break;
+                }
+                if (seen.has(next)) continue;
+                seen.add(next);
+                for (const dep of depends.get(next) ?? []) {
+                    stack.push(dep);
+                }
+            }
+        }
+    }
     // Least fixpoint: bounds only grow, capped at 255. A
     // self-referential assignment not capped by mod/div would
     // climb one step per round, so it jumps straight to 255.
     const runFixpoint = () => {
+    const lastParamArg = new Map<IntervalEvent, ZpInterval>();
     for (let round = 0; round < 300; round++) {
         let changed = false;
         for (const event of events) {
@@ -4416,7 +4470,7 @@ export function analyzeZpByteRanges(ast: Token) {
         const nextIntervals = new Map<Token, ZpInterval>();
         for (const event of intervalEvents) {
             if (!nextIntervals.has(event.key)) {
-                nextIntervals.set(event.key, { lo: 65536, hi: -1 });
+                nextIntervals.set(event.key, { lo: Infinity, hi: -Infinity });
             }
         }
         for (const event of intervalEvents) {
@@ -4465,10 +4519,209 @@ export function analyzeZpByteRanges(ast: Token) {
                 const inner = zpUnwrapExpr(event.expr);
                 const cappedSelf = inner.type === "mod" || inner.type === "div"
                     || inner.type === "band" || inner.type === "shr";
-                interval = (zpExprReferencesDef(event.expr, event.key)
-                    || zpExprReferencesField(event.expr, event.key)) && !cappedSelf
-                    ? { lo: floor, hi: event.cap }
-                    : zpIntervalOf(event.expr);
+                if (event.paramArg) {
+                    // Least-fixpoint reading against the
+                    // previous round: a parameter nobody
+                    // has proven a value for yet
+                    // contributes the empty interval, so
+                    // either c [y] [big] joins big alone
+                    // in round one and n - 1 over an
+                    // unproven n joins nothing, instead
+                    // of the full range an unproven read
+                    // gives outside the fixpoint. The
+                    // transfer mirrors zpIntervalOf over
+                    // the sub-intervals; shapes it does
+                    // not recurse into keep the plain
+                    // reading, which is sound.
+                    const empty: ZpInterval =
+                        { lo: Infinity, hi: -Infinity };
+                    const fullOf = (token: Token): ZpInterval =>
+                        token.out === "snumber"
+                            ? { lo: -32768, hi: 32767 }
+                        : token.out === "sbyte"
+                            ? { lo: -128, hi: 127 }
+                        : token.out === "slong"
+                            ? { lo: -2147483648, hi: 2147483647 }
+                        : token.out === "s2long"
+                            ? { lo: -Infinity, hi: Infinity }
+                        : token.out === "long"
+                            ? { lo: 0, hi: 4294967295 }
+                        : token.out === "2long"
+                            ? { lo: 0, hi: Infinity }
+                        : { lo: 0, hi: token.out === "byte"
+                            || token.out === "bool" ? 255 : 65535 };
+                    const argInterval = (expr: Token): ZpInterval => {
+                        const token = zpUnwrapExpr(expr);
+                        if (token.type === "either"
+                            && token.childs.length === 3) {
+                            const then = argInterval(token.childs[1]);
+                            const otherwise =
+                                argInterval(token.childs[2]);
+                            if (then.hi < then.lo) return otherwise;
+                            if (otherwise.hi < otherwise.lo) {
+                                return then;
+                            }
+                            return {
+                                lo: Math.min(then.lo, otherwise.lo),
+                                hi: Math.max(then.hi, otherwise.hi),
+                            };
+                        }
+                        if (token.type === "word"
+                            && token.childs.length === 0) {
+                            const def = zpValueDef(token);
+                            const previous = def === undefined
+                                ? undefined
+                                : previousIntervals.get(def.token);
+                            if (def !== undefined
+                                && paramDefTokens.has(def.token)
+                                && previous !== undefined
+                                && previous.hi < previous.lo
+                                && !S.zpRangeUnknownDefs
+                                    .has(def.token)) {
+                                return empty;
+                            }
+                            return zpIntervalOf(expr);
+                        }
+                        if (token.childs.length === 1
+                            && token.type.startsWith("cast_")) {
+                            const child = argInterval(token.childs[0]);
+                            if (child.hi < child.lo) return empty;
+                            if (token.type === "cast_bool") {
+                                return { lo: 0, hi: 1 };
+                            }
+                            const full = fullOf(token);
+                            return child.lo >= full.lo
+                                && child.hi <= full.hi
+                                ? child : full;
+                        }
+                        if (token.childs.length === 2
+                            && ["plus", "minus", "mult", "div",
+                                "mod", "band", "bor", "bxor",
+                                "shl", "shr"].includes(token.type)) {
+                            const left = argInterval(token.childs[0]);
+                            const right = argInterval(token.childs[1]);
+                            if (left.hi < left.lo
+                                || right.hi < right.lo) return empty;
+                            const full = fullOf(token);
+                            const signed = token.out === "snumber"
+                                || token.out === "sbyte"
+                                || token.out === "slong"
+                                || token.out === "s2long";
+                            const within = (lo: number, hi: number) =>
+                                lo >= full.lo && hi <= full.hi
+                                && lo >= -9007199254740991
+                                && hi <= 9007199254740991
+                                ? { lo, hi } : full;
+                            switch (token.type) {
+                                case "plus":
+                                    return within(left.lo + right.lo,
+                                        left.hi + right.hi);
+                                case "minus":
+                                    return within(left.lo - right.hi,
+                                        left.hi - right.lo);
+                                case "mult": {
+                                    const products = [
+                                        left.lo * right.lo,
+                                        left.lo * right.hi,
+                                        left.hi * right.lo,
+                                        left.hi * right.hi];
+                                    return within(Math.min(...products),
+                                        Math.max(...products));
+                                }
+                                case "div":
+                                    if (signed) return full;
+                                    return right.lo > 0
+                                        ? { lo: Math.floor(
+                                                left.lo / right.hi),
+                                            hi: Math.floor(
+                                                left.hi / right.lo) }
+                                        : full;
+                                case "mod":
+                                    if (signed) return full;
+                                    return right.hi > 0
+                                        ? { lo: 0, hi: Math.min(
+                                                left.hi, right.hi - 1) }
+                                        : full;
+                                case "band":
+                                    return left.lo >= 0 && right.lo >= 0
+                                        ? { lo: 0, hi: Math.min(
+                                                left.hi, right.hi) }
+                                        : full;
+                                case "bor":
+                                case "bxor": {
+                                    if (left.lo < 0 || right.lo < 0) {
+                                        return full;
+                                    }
+                                    const widest = Math.max(
+                                        left.hi, right.hi);
+                                    if (!Number.isFinite(widest)) {
+                                        return full;
+                                    }
+                                    let hi = 1;
+                                    while (hi <= widest) hi *= 2;
+                                    return { lo: 0, hi: Math.min(
+                                        hi - 1, full.hi) };
+                                }
+                                case "shr": {
+                                    if (signed || right.lo !== right.hi) {
+                                        return full;
+                                    }
+                                    const width = token.out === "long"
+                                        ? 32 : token.out === "2long"
+                                        ? 64 : 16;
+                                    if (right.lo >= width) {
+                                        return { lo: 0, hi: 0 };
+                                    }
+                                    const divisor = 2 ** right.lo;
+                                    return {
+                                        lo: Math.floor(left.lo / divisor),
+                                        hi: Math.floor(left.hi / divisor),
+                                    };
+                                }
+                                default: {
+                                    if (right.lo !== right.hi) {
+                                        return full;
+                                    }
+                                    const width = token.out === "long"
+                                        || token.out === "slong" ? 32
+                                        : token.out === "2long"
+                                        || token.out === "s2long" ? 64 : 16;
+                                    if (right.lo >= width) {
+                                        return { lo: 0, hi: 0 };
+                                    }
+                                    const factor = 2 ** right.lo;
+                                    return within(left.lo * factor,
+                                        left.hi * factor);
+                                }
+                            }
+                        }
+                        return zpIntervalOf(expr);
+                    };
+                    interval = argInterval(event.expr);
+                    // Widening for a growing recursive
+                    // argument: a cyclic parameter whose
+                    // contribution still changes after
+                    // 32 rounds (x + 1 passed for x)
+                    // proves no finite bound and widens
+                    // to the full range; a converged
+                    // identity or bounded argument keeps
+                    // its proven interval.
+                    const last = lastParamArg.get(event);
+                    lastParamArg.set(event, interval);
+                    if (round >= 32 && cyclicParams.has(event.key)
+                        && last !== undefined
+                        && (last.lo !== interval.lo
+                            || last.hi !== interval.hi)) {
+                        interval = { lo: floor, hi: event.cap };
+                        lastParamArg.set(event, interval);
+                    }
+                } else {
+                    interval = (zpExprReferencesDef(event.expr, event.key)
+                        || zpExprReferencesField(event.expr, event.key))
+                        && !cappedSelf
+                        ? { lo: floor, hi: event.cap }
+                        : zpIntervalOf(event.expr);
+                }
                 if (interval.lo < floor || interval.hi > event.cap) {
                     interval = { lo: floor, hi: event.cap };
                 }
