@@ -283,3 +283,38 @@ resizes, and closes on any key, click or
 window-manager close. Note: the demos include
 lib/linux.cazz; change that one include to
 lib/freebsd.cazz before compiling on azucena.
+
+## Group 9: native graphics and sound
+
+Native mode (lib/native.cazz, Zeno): system
+resolution RGB24 immediate drawing over X11,
+core-font text, resize through ConfigureNotify.
+Sound (lib/retro-sound.cazz): sid-audio-open
+tries OSS /dev/dsp first (native here), then
+ALSA hw ioctls (Linux-only, absent path here
+fails declared). The sound probe checks the
+declared refusals and the write seam; hearing
+it needs a program that opens the device --
+demo 223 is silent, the retro demos carry the
+SID words. Not verified on FreeBSD until this
+runs natively in the i3 session on azucena.
+
+```fish
+cd ~/src/mio_linguaggio_cazzillo
+./cazz freebsd compile bench/os-lib/native_probe_freebsd.cazz
+./bench/os-lib/native_probe_freebsd
+echo $status
+./cazz freebsd compile bench/os-lib/retro_sound_probe_freebsd.cazz
+./bench/os-lib/retro_sound_probe_freebsd
+./cazz freebsd compile examples/x86/223_native_interface.cazz
+./examples/x86/223_native_interface
+```
+
+Expected: `NATIVE PROBE ALL OK` and
+`RETRO SOUND PROBE ALL OK`, exit status 0.
+The demo shows a panel and button at the real
+window size, redraws on resize, counts button
+clicks, closes on key or window-manager close.
+Note: the demo includes lib/linux.cazz; change
+that one include to lib/freebsd.cazz before
+compiling on azucena.

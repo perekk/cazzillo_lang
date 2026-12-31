@@ -1,0 +1,137 @@
+; Retro sound probe (Umberto, 2026-12-31):
+; SID words over the software synthesiser,
+; deterministic PCM, no audio device. Separate
+; from retro_probe so the graphics probe keeps
+; its warm .caxx snapshot; run by hand.
+include "lib/std.cazz"
+include "lib/freebsd.cazz"
+include "lib/os.cazz"
+include "lib/retro-sound.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+'pcm array 8820 Byte
+'pcm-checksum :[
+  'sum 0
+  'i 0
+  while i < pcm # [
+    sum: sum + [pcm at i] !n
+    inc i
+  ]
+  sum
+]
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+check "sid render count"
+  [sid-render pcm 44100] = 4410
+'sum1 pcm-checksum
+check "sid render audible" sum1 > 0
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+drop sid-render pcm 44100
+check "sid render deterministic"
+  pcm-checksum = sum1
+sid-noise 1 4000
+drop sid-render pcm 44100
+check "sid noise audible" pcm-checksum > 0
+sid-off 0 !<
+sid-off 1 !<
+drop sid-render pcm 44100
+check "sid release silence"
+  [[pcm at 8818] = 0 !<] and
+  [[pcm at 8819] = 0 !<]
+; OSS route without a real device (Valentina):
+; /dev/null opens but refuses the DSP ioctls,
+; so the open must fail declared and leave no
+; sink; the frame then renders to silence and
+; returns false while state still advances.
+check "sid audio null device refused"
+  [retro-sid-audio-open-path "/dev/null"
+    44100] !
+check "sid audio no sink" [sid-audio?] !
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+check "sid audio silence frame"
+  [sid-audio-frame 4410] !
+; Write path through the declared attach seam:
+; a plain file receives exactly the PCM that
+; sid-render produces from the same state.
+'pcm-file os-open
+  [os-cstr "/tmp/retro-sid-probe.pcm"] !addr
+  OS_O_WRONLY bor OS_O_CREAT bor OS_O_TRUNC 420
+check "sid audio probe file opens"
+  [pcm-file !sn > 0 !sn]
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+drop retro-sid-audio-attach pcm-file 44100
+check "sid audio frame writes"
+  sid-audio-frame 4410
+drop sid-audio-close
+; Packed read-back buffer: raw bytes land in a
+; String, not a Byte array whose slots are not
+; promised packed on this branch.
+'pcm-back os-buffer 8820
+'pcm-read os-open
+  [os-cstr "/tmp/retro-sid-probe.pcm"] !addr 0 0
+'pcm-got os-read pcm-read pcm-back !addr 8820
+drop os-close pcm-read
+check "sid audio file size" pcm-got = 8820
+'back-sum 0
+'bi 0
+while bi < 8820 [
+  back-sum: back-sum
+    + [peek [pcm-back !addr + bi]] !n
+  inc bi
+]
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+drop sid-render pcm 44100
+check "sid audio file matches render"
+  back-sum = pcm-checksum
+; ALSA fallback without a real device (Zeno):
+; the hw_params encoding is checked byte for
+; byte at the UAPI offsets, and /dev/null
+; refuses the PCM ioctls declared, no sink.
+drop retro-sid-alsa-build 44100 true
+check "alsa access mask rw interleaved"
+  [os-get retro-sid-alsa-hw 4 4] = 8
+check "alsa format mask s16 le"
+  [os-get retro-sid-alsa-hw 36 4] = 4
+check "alsa channels interval"
+  [retro-sid-alsa-interval-min 2] = 1
+check "alsa rate interval exact"
+  [retro-sid-alsa-interval-min 3] = 44100
+check "alsa rmask"
+  [os-get retro-sid-alsa-hw 512 4] = 44039
+drop retro-sid-alsa-build-sw 1024 4096
+check "alsa sw avail min"
+  [os-get retro-sid-alsa-sw 16 8] = 1024
+check "alsa sw boundary"
+  [os-get retro-sid-alsa-sw 64 8]
+    = 4096 shl 20
+check "alsa null device refused"
+  [retro-sid-alsa-open-path "/dev/null"
+    44100] !
+check "alsa no sink" [sid-audio?] !
+check "alsa kind none"
+  retro-sid-audio-kind = 0
+check "alsa missing device refused"
+  [retro-sid-alsa-open-path
+    "/dev/snd/pcmC9D0p" 44100] !
+either fails = 0 [
+  print "RETRO SOUND PROBE ALL OK"
+] [
+  prin "RETRO SOUND PROBE FAILS " print fails
+]

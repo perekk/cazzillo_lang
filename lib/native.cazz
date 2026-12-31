@@ -1,0 +1,328 @@
+; targets: [linux freebsd]
+; Native graphics (Zeno, 2026-12-31): the second
+; of Perekk's two graphics modes, system
+; resolution for interfaces, standing on
+; lib/x11.cazz beside lib/retro.cazz. Include:
+;   include "lib/linux.cazz"   ; or freebsd
+;   include "lib/os.cazz"
+;   include "lib/file.cazz"
+;   include "lib/x11.cazz"
+;   include "lib/native.cazz"
+; Separate file: retro programs pay no expansion
+; or snapshot cost for it, and the reverse.
+;
+; Declared shape, phase 1: immediate mode. The
+; window is the canvas at its real pixel size,
+; colour is direct RGB24 (0xRRGGBB) converted
+; through the server masks by x11-color, and
+; each word is one server request in the current
+; colour -- no framebuffer, no scaling, no
+; present step. The price is declared too:
+; redraw on Expose is the program's job, and a
+; resize arrives as ConfigureNotify through
+; native-next-event, which keeps native-width /
+; native-height current. Text is the server core
+; font through PolyText8 with QueryTextExtents
+; widths: a real interface font story (Xft /
+; fontconfig shapes) is a later phase, declared.
+; Double buffering (pixmap + copy) likewise.
+;
+;   'n native-open "titolo" 800 600
+;   if native-connected? n [
+;     native-background n 0x202830
+;     native-clear n
+;     native-color n 0xff8040
+;     native-fill-rect n 40 40 200 80
+;     native-color n 0xffffff
+;     native-text n 56 88 "ciao"
+;     'ev native-next-event n 1000
+;     drop native-close n
+;   ]
+
+struct Native [
+  'display XDisplay
+  'win Number
+  'gc Number
+  'delete Number
+  'w Number
+  'h Number
+  'fg Number
+  'bg Number
+]
+
+'native-open :['title String 'width Number
+    'height Number
+  'd x11-open
+  'n new Native [
+    'display d 'win 0 'gc 0 'delete 0
+    'w width 'h height
+    'fg 0xffffff 'bg 0
+  ]
+  if x11-connected? d [
+    n -> win: x11-create-window d width height
+    n -> gc: x11-create-gc d [n -> win]
+    drop x11-set-title d [n -> win] title
+    n -> delete: x11-set-wm-delete d [n -> win]
+    drop x11-map-window d [n -> win]
+  ]
+  n
+]
+'native-connected? :['n Native
+  x11-connected? [n -> display]
+]
+'native-close :['n Native
+  x11-close [n -> display]
+]
+'native-width :['n Native n -> w ]
+'native-height :['n Native n -> h ]
+'native-screen-width :['n Native
+  [n -> display] -> screen-w
+]
+'native-screen-height :['n Native
+  [n -> display] -> screen-h
+]
+'native-sync :['n Native
+  x11-sync [n -> display]
+]
+'native-resize :['n Native 'w Number 'h Number
+  x11-resize-window [n -> display] [n -> win] w h
+]
+'native-set-title :['n Native 'title String
+  x11-set-title [n -> display] [n -> win] title
+]
+
+; Internal: RGB24 to the server pixel.
+'native-pixel :['n Native 'rgb Number
+  x11-color [n -> display]
+    [rgb shr 16] band 255
+    [rgb shr 8] band 255
+    rgb band 255
+]
+; Current colour, RGB24. Sets the GC foreground
+; at once; every drawing word below uses it.
+'native-color :['n Native 'rgb Number
+  n -> fg: rgb
+  drop x11-set-foreground [n -> display]
+    [n -> gc] native-pixel n rgb
+  rgb
+]
+; Background colour, RGB24: what native-clear
+; fills with and the cell behind native-text
+; glyphs (GC background, mask 8).
+'native-background :['n Native 'rgb Number
+  n -> bg: rgb
+  'req x11-zeros 16
+  poke req !addr 56 !<
+  x11-put req 2 4 2
+  x11-put req 4 [n -> gc] 4
+  x11-put req 8 8 4
+  x11-put req 12 native-pixel n rgb 4
+  drop x11-send [n -> display] req
+  rgb
+]
+'native-clear :['n Native
+  drop x11-set-foreground [n -> display]
+    [n -> gc] native-pixel n [n -> bg]
+  drop x11-fill-rect [n -> display] [n -> win]
+    [n -> gc] 0 0 [n -> w] [n -> h]
+  drop x11-set-foreground [n -> display]
+    [n -> gc] native-pixel n [n -> fg]
+  true
+]
+'native-fill-rect :['n Native 'x Number
+    'y Number 'w Number 'h Number
+  x11-fill-rect [n -> display] [n -> win]
+    [n -> gc] x y w h
+]
+; Internal: one-shape Poly* request, 12-byte
+; header plus one 8-byte shape at offset 12.
+'native-shape :['n Native 'opcode Number
+    'x Number 'y Number 'w Number 'h Number
+  'req x11-zeros 20
+  poke req !addr opcode !<
+  x11-put req 2 5 2
+  x11-put req 4 [n -> win] 4
+  x11-put req 8 [n -> gc] 4
+  x11-put req 12 x % 65536 2
+  x11-put req 14 y % 65536 2
+  x11-put req 16 w % 65536 2
+  x11-put req 18 h % 65536 2
+  x11-send [n -> display] req
+]
+; Outline rectangle (PolyRectangle): the server
+; draws the border inside w x h, declared.
+'native-rect :['n Native 'x Number 'y Number
+    'w Number 'h Number
+  native-shape n 67 x y w h
+]
+'native-plot :['n Native 'x Number 'y Number
+  'req x11-zeros 16
+  poke req !addr 64 !<
+  x11-put req 2 4 2
+  x11-put req 4 [n -> win] 4
+  x11-put req 8 [n -> gc] 4
+  x11-put req 12 x % 65536 2
+  x11-put req 14 y % 65536 2
+  x11-send [n -> display] req
+]
+'native-line :['n Native 'x1 Number 'y1 Number
+    'x2 Number 'y2 Number
+  'req x11-zeros 20
+  poke req !addr 65 !<
+  poke [req !addr + 1] 0 !<
+  x11-put req 2 5 2
+  x11-put req 4 [n -> win] 4
+  x11-put req 8 [n -> gc] 4
+  x11-put req 12 x1 % 65536 2
+  x11-put req 14 y1 % 65536 2
+  x11-put req 16 x2 % 65536 2
+  x11-put req 18 y2 % 65536 2
+  x11-send [n -> display] req
+]
+; Internal: one arc, angles in 64ths of a
+; degree from 3 o'clock, counter-clockwise.
+'native-arc :['n Native 'opcode Number
+    'cx Number 'cy Number 'r Number
+  'req x11-zeros 24
+  poke req !addr opcode !<
+  x11-put req 2 6 2
+  x11-put req 4 [n -> win] 4
+  x11-put req 8 [n -> gc] 4
+  x11-put req 12 [cx - r] % 65536 2
+  x11-put req 14 [cy - r] % 65536 2
+  x11-put req 16 r * 2 2
+  x11-put req 18 r * 2 2
+  x11-put req 20 0 2
+  x11-put req 22 23040 2
+  x11-send [n -> display] req
+]
+'native-circle :['n Native 'cx Number
+    'cy Number 'r Number
+  native-arc n 68 cx cy r
+]
+'native-fill-circle :['n Native 'cx Number
+    'cy Number 'r Number
+  native-arc n 71 cx cy r
+]
+
+; Measured width of s in the GC font
+; (QueryTextExtents, fontable is the GC).
+; 0 when the reply never lands, declared.
+'native-text-width :['n Native 's String
+  'body x11-zeros s # * 2
+  'i 0
+  while i < s # [
+    poke [body !addr + i * 2] 0 !<
+    poke [body !addr + i * 2 + 1]
+      peek [s !addr + i]
+    inc i
+  ]
+  'padded x11-pad4 body
+  'req x11-zeros 8
+  poke req !addr 48 !<
+  poke [req !addr + 1] [s # % 2] !<
+  x11-put req 2 2 + padded # / 4 2
+  x11-put req 4 [n -> gc] 4
+  drop x11-send [n -> display] req . padded
+  'reply x11-wait-reply [n -> display] 5000
+  either reply # >= 32 [
+    x11-get reply 16 4
+  ] [
+    0
+  ]
+]
+
+; Text in the GC core font, baseline at y.
+; Strings over 254 bytes draw in chunks, x
+; advancing by each chunk's measured width.
+'native-text :['n Native 'x Number 'y Number
+    's String
+  'done 0
+  'cx x
+  'ok true
+  while [done < s #] and ok [
+    'chunk either s # - done > 254 [
+      254
+    ] [
+      s # - done
+    ]
+    'body x11-zeros chunk + 2
+    poke body !addr chunk !<
+    poke [body !addr + 1] 0 !<
+    drop os-copy-block [body !addr + 2]
+      [s !addr + done] chunk
+    'padded x11-pad4 body
+    'req x11-zeros 16
+    poke req !addr 74 !<
+    x11-put req 2 4 + padded # / 4 2
+    x11-put req 4 [n -> win] 4
+    x11-put req 8 [n -> gc] 4
+    x11-put req 12 cx % 65536 2
+    x11-put req 14 y % 65536 2
+    ok: x11-send [n -> display] req . padded
+    if chunk = 254 [
+      cx: cx + native-text-width n
+        x11-sub s done chunk
+    ]
+    done: done + chunk
+  ]
+  ok
+]
+; Internal: one channel of a server pixel back
+; to 0..255 through its mask.
+'native-channel-back :['mask Number
+    'pixel Number
+  either mask = 0 [
+    0
+  ] [
+    'shift 0
+    'm mask
+    while m % 2 = 0 [
+      m: m / 2
+      inc shift
+    ]
+    'bits 0
+    while m > 0 [
+      if m % 2 = 1 [ inc bits ]
+      m: m / 2
+    ]
+    'max 1
+    'i 0
+    while i < bits [ max: max * 2 inc i ]
+    'v pixel band mask
+    'j 0
+    while j < shift [ v: v / 2 inc j ]
+    v * 255 / [max - 1]
+  ]
+]
+; Read one pixel back as RGB24 (GetImage).
+'native-read-rgb :['n Native 'x Number
+    'y Number
+  'pixel x11-read-pixel [n -> display]
+    [n -> win] x y
+  'd n -> display
+  [[native-channel-back [d -> red-mask]
+      pixel] shl 16]
+    bor [[native-channel-back
+      [d -> green-mask] pixel] shl 8]
+    bor [native-channel-back [d -> blue-mask]
+      pixel]
+]
+
+; Events: ConfigureNotify keeps the size
+; current; everything else passes through as
+; the XEvent x11 decoded (Expose 12 redraw,
+; KeyPress 2, ButtonPress 4, close below).
+'native-next-event :['n Native
+    'timeout Number
+  'ev x11-next-event [n -> display] timeout
+  if [ev -> type] = 22 [
+    n -> w: ev -> width
+    n -> h: ev -> height
+  ]
+  ev
+]
+'native-close-event? :['n Native 'ev XEvent
+  [[ev -> type] = 33]
+    and [[ev -> data] = [n -> delete]]
+]

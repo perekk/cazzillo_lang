@@ -1,0 +1,118 @@
+; Native graphics probe (Zeno, 2026-12-31):
+; system-resolution RGB24 immediate mode against
+; a real server (Xvfb own display by hand, i3 on
+; azucena). Pixels read back as RGB24 and
+; compared with what was asked; resize truth
+; arrives as ConfigureNotify.
+include "lib/std.cazz"
+include "lib/freebsd.cazz"
+include "lib/os.cazz"
+include "lib/file.cazz"
+include "lib/x11.cazz"
+include "lib/native.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+'n native-open "native probe" 640 400
+check "native connected" native-connected? n
+check "native screen size"
+  [[native-screen-width n] > 0]
+    and [[native-screen-height n] > 0]
+; Drain map/expose, drawing after each expose
+; is the immediate-mode contract.
+'seen 0
+'guard 0
+while [seen = 0] and [guard < 50] [
+  'ev native-next-event n 200
+  if [ev -> type] = 12 [ seen: 1 ]
+  inc guard
+]
+check "native expose seen" seen = 1
+; Drain to quiet: a late Expose repaints the
+; window background over immediate drawing.
+'quiet 0
+'guardq 0
+while [quiet = 0] and [guardq < 50] [
+  'evq native-next-event n 300
+  if [evq -> type] = 0 [ quiet: 1 ]
+  inc guardq
+]
+drop native-background n 0x202830
+drop native-clear n
+drop native-sync n
+check "native clear background"
+  [native-read-rgb n 5 5] = 0x202830
+drop native-color n 0xff8040
+drop native-fill-rect n 40 40 200 80
+drop native-sync n
+check "native fill rect rgb"
+  [native-read-rgb n 100 80] = 0xff8040
+check "native outside rect"
+  [native-read-rgb n 300 80] = 0x202830
+drop native-color n 0x00ff00
+drop native-rect n 40 160 100 50
+drop native-line n 300 40 500 40
+drop native-plot n 320 200
+drop native-fill-circle n 450 250 30
+drop native-circle n 120 300 25
+drop native-sync n
+check "native rect border"
+  [native-read-rgb n 40 160] = 0x00ff00
+check "native line"
+  [native-read-rgb n 400 40] = 0x00ff00
+check "native plot"
+  [native-read-rgb n 320 200] = 0x00ff00
+check "native fill circle centre"
+  [native-read-rgb n 450 250] = 0x00ff00
+check "native circle top"
+  [native-read-rgb n 120 275] = 0x00ff00
+'w1 native-text-width n "ciao"
+'w2 native-text-width n "ciao ciao"
+check "native text width grows"
+  [w1 > 0] and [w2 > w1]
+drop native-color n 0xffffff
+drop native-background n 0x202830
+drop native-text n 40 380 "ciao Perekk"
+drop native-sync n
+'ink 0
+'ty 362
+while ty < 382 [
+  'tx 40
+  while tx < 200 [
+    if [native-read-rgb n tx ty] = 0xffffff [
+      inc ink
+    ]
+    inc tx
+  ]
+  inc ty
+]
+check "native text ink" ink > 20
+check "native no x error"
+  [x11-last-error-code [n -> display]] = 0
+; Resize: the manager may override, truth is
+; ConfigureNotify; under Xvfb it lands exact.
+drop native-resize n 800 500
+'resized 0
+'guard2 0
+while [resized = 0] and [guard2 < 50] [
+  'ev2 native-next-event n 200
+  if [ev2 -> type] = 22 [ resized: 1 ]
+  inc guard2
+]
+check "native configure notify" resized = 1
+check "native size current"
+  [native-width n] = 800
+    and [[native-height n] = 500]
+drop native-close n
+either fails = 0 [
+  print "NATIVE PROBE ALL OK"
+] [
+  prin "NATIVE PROBE FAILS " print fails
+]
