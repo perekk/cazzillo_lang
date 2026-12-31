@@ -5,7 +5,11 @@
 ; where Real is the pure Cazzillo definition in
 ; lib/sharp-real.cazz (derive Real 2Long).
 ; Compact this fits the base machine's 1792 bytes
-; (tests/check_sharp.ts measures it).
+; (tests/check_sharp.ts measures it). This is the
+; Sharp fractional type: Decimal (lib/decimal.cazz,
+; exact S2Long) is not offered on this target and
+; including it is a compile-time error, never a
+; silent mapping onto this rounding BCD float.
 include "lib/sharp-real.cazz"
 
 'a "3" !r

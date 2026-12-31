@@ -46,6 +46,8 @@ const malformed = await Deno.makeTempFile({ suffix: ".cazz" });
 await Deno.writeTextFile(malformed, "; targets: sharp\n'x 1\n");
 const unknown = await Deno.makeTempFile({ suffix: ".cazz" });
 await Deno.writeTextFile(unknown, "; targets: [c128]\n'x 1\n");
+const mixed = await Deno.makeTempFile({ suffix: ".cazz" });
+await Deno.writeTextFile(mixed, "; targets: [c64 !sharp]\n'x 1\n");
 
 const cases: Case[] = [
     { name: "sharp-real on c64 refused", target: "c64", source: `include "lib/sharp-real.cazz"`, error: "lib/sharp-real.cazz is for target sharp, but the current target is c64" },
@@ -56,11 +58,15 @@ const cases: Case[] = [
     { name: "core and std on c64", target: "c64", source: `include "lib/std.cazz"` },
     { name: "core on linux", target: "linux", source: `include "lib/core.cazz"` },
     { name: "sharp library in simulator", target: "sim", source: `include "lib/sharp-real.cazz"` },
+    { name: "decimal on sharp refused", target: "sharp", source: `include "lib/decimal.cazz"`, error: "lib/decimal.cazz is not for target sharp" },
+    { name: "decimal on linux", target: "linux", source: `include "lib/decimal.cazz"` },
+    { name: "decimal in simulator", target: "sim", source: `include "lib/decimal.cazz"` },
     { name: "amiga-dos library on bare amiga refused", target: "amiga", source: `include "lib/amiga-dos.cazz"`, error: "lib/amiga-dos.cazz is for target amiga-dos, but the current target is amiga" },
     { name: "amiga library in amiga-dos refused", target: "amiga", amigaDos: true, source: `include "lib/amiga.cazz"`, error: "lib/amiga.cazz is for target amiga, but the current target is amiga-dos" },
     { name: "amiga-dos library in amiga-dos", target: "amiga", amigaDos: true, source: `include "lib/amiga-dos.cazz"` },
     { name: "malformed header", target: "c64", source: `include "${malformed}"`, error: "malformed targets header" },
     { name: "unknown target in header", target: "c64", source: `include "${unknown}"`, error: "unknown target c128 in targets header" },
+    { name: "mixed plain and negated refused", target: "c64", source: `include "${mixed}"`, error: "do not mix plain and negated" },
 ];
 
 let failures = 0;

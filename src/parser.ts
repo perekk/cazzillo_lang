@@ -1262,13 +1262,20 @@ function checkSignatureCollision(
 // leading comment block,
 //   ; targets: [sharp]
 //   ; targets: [c64 vic20]
+//   ; targets: [!sharp]
 // and including it for another target is a clear
 // error at the include, instead of a backend complaint
 // deep inside a naked body written for that platform
 // (lib/sharp-real.cazz on c64 used to die with "naked
 // function real_bin must end with its own RTS"). No
 // header means every target, so user files and generic
-// libraries (core, std, decimal, ansi) need none. The
+// libraries (core, std, ansi) need none. A negated
+// entry [!sharp] declares every target except that
+// one: a library whose cost or semantics do not fit a
+// platform refuses it by name, without enumerating the
+// targets it does fit (a future target is then allowed
+// by default, never silently excluded). Mixing plain
+// and negated entries is malformed. The
 // simulator is exempt: it is the semantic reference,
 // and platform libraries carry sim bodies for it.
 // amiga-dos is its own header name, distinct from the
@@ -1379,7 +1386,15 @@ function checkTargetsHeader(source: string, includedName: string, loc: Location)
             logError(loc, `${includedName}: malformed targets header '${trimmed}', write ; targets: [${KNOWN_TARGETS.join(" ")}] with the targets this file is for`);
             exit();
         }
-        const targets = list[1].trim().split(/\s+/).filter(name => name !== "");
+        const entries = list[1].trim().split(/\s+/).filter(name => name !== "");
+        const negated = entries.filter(name => name.startsWith("!"));
+        const plain = entries.filter(name => !name.startsWith("!"));
+        if (negated.length > 0 && plain.length > 0) {
+            logError(loc, `${includedName}: malformed targets header '${trimmed}', do not mix plain and negated (!name) targets`);
+            exit();
+        }
+        const targets = negated.length > 0
+            ? negated.map(name => name.slice(1)) : plain;
         const unknown = targets.filter(name => !KNOWN_TARGETS.includes(name));
         if (targets.length === 0 || unknown.length > 0) {
             logError(loc, `${includedName}: unknown target${unknown.length === 1 ? "" : "s"} ${unknown.join(" ")} in targets header, known targets are ${KNOWN_TARGETS.join(" ")}`);
@@ -1388,8 +1403,12 @@ function checkTargetsHeader(source: string, includedName: string, loc: Location)
         const current = S.compileTarget === "amiga" && S.amigaDos
             ? "amiga-dos" : S.compileTarget;
         if (current !== "sim" && current !== "simdebug"
-            && !targets.includes(current)) {
-            logError(loc, `${includedName} is for target${targets.length === 1 ? "" : "s"} ${targets.join(" ")}, but the current target is ${current}`);
+            && (negated.length > 0
+                ? targets.includes(current)
+                : !targets.includes(current))) {
+            logError(loc, negated.length > 0
+                ? `${includedName} is not for target ${current} (declared targets: [!${targets.join(" !")}])`
+                : `${includedName} is for target${targets.length === 1 ? "" : "s"} ${targets.join(" ")}, but the current target is ${current}`);
             exit();
         }
         return;

@@ -550,15 +550,12 @@ struct Rec [ 'v S2Long 'n Number ]
 change arr 1 70000 !2l
 prin r -> v prin " " prin arr at 1
 `, 10000, undefined, compact);
-    await runCheck(`decimal${tag}`, `include "lib/decimal.cazz"
-'a 3 !d / 2 !d
-prin a
-`, 10000, undefined, compact);
-    await runCheck(`decimal inc/div${tag}`, `include "lib/decimal.cazz"
-'a 3 !d / 2 !d
-inc a
-prin a prin " " prin 10 !d / 3 !d
-`, 10000, undefined, compact);
+    // Decimal is not offered on the Sharp (exact S2Long
+    // arithmetic does not fit the budget; Real ROM BCD
+    // is the fractional type here). Including it is a
+    // clear compile-time error, probed in
+    // tests/targets_header_probe.ts; the real checks
+    // below are the Sharp fractional path.
     // String equality past the ROM one-byte length:
     // compact compares in chunks, no language limit.
     const longA = "a".repeat(300);

@@ -1,3 +1,12 @@
+; targets: [!sharp]
+; Decimal is not offered on the Sharp PC-1500: exact
+; S2Long arithmetic does not fit its 1792-byte budget,
+; and silently mapping it onto the ROM BCD float
+; would change its semantics (Real rounds to ten
+; digits, Decimal is exact). On the Sharp the
+; fractional type is Real, lib/sharp-real.cazz, the
+; ROM BCD calculator float. Including this file for
+; the sharp target is a clear compile-time error.
 ; Decimal: library type over S2Long scaled by 10^6
 ; (six fractional digits, range about +/-9.2e12).
 ; Operators are stage-3 overloads; mixed Integer
@@ -87,8 +96,8 @@ derive Decimal S2Long
   either neg ["-" . whole !str . "." . pad . frac-str]
              [whole !str . "." . pad . frac-str] ]
 
-; Direct print without building a string: on the
-; Sharp this avoids the string join/alloc runtime.
+; Direct print without building a string: avoids
+; the string join/alloc runtime where that matters.
 ; prin/print still go through as-string above.
 'dec-prin :[ 'd Decimal
   'raw d !S2Long
