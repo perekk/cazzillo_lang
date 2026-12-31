@@ -11300,9 +11300,9 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
     // boolDest: a materialised comparison (or byte form)
     // stores its 0/1 straight into that slot instead of
     // R<reg>; the caller is a bool slot assignment, so no
-    // high byte is owed. Only the comparison, accumulator
-    // and CSE paths below honour it; the assignment only
-    // passes it for a comparison token.
+    // high byte is owed. The comparison, cast-to-bool,
+    // accumulator and CSE paths below honour it; the
+    // assignment only passes it for those tokens.
     const genericReuse = S.zpGenericCseReuses.get(ast);
     if (genericReuse !== undefined && macTarget === undefined
         && S.zpGenericCseEmitted.has(genericReuse.store)) {
@@ -12346,8 +12346,9 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             `BEQ zp_bool_zero_${id}`,
             "LDA #1",
             `zp_bool_zero_${id}:`,
-            `STA R${reg}`,
-            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            `STA ${boolDest ?? `R${reg}`}`,
+            ...(needHigh && boolDest === undefined
+                ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
     if (ast.type === "cast_bool" && zpIsWide32Type(ast.childs[0].out)) {
@@ -12364,8 +12365,9 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             `BEQ zp_long_bool_zero_${id}`,
             "LDA #1",
             `zp_long_bool_zero_${id}:`,
-            `STA R${reg}`,
-            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            `STA ${boolDest ?? `R${reg}`}`,
+            ...(needHigh && boolDest === undefined
+                ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
     if (ast.type === "cast_number") {
@@ -16545,16 +16547,16 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
                 `STA ${variable.address}`,
             ];
         }
-        // Bool slot from a general comparison: the 0/1
-        // select stores straight into the slot, no R0
-        // round trip (STA R0 / LDA R0 / STA slot). The
-        // select is the last store, after both operands
-        // are read, so the slot may itself be an operand.
+        // Bool slot from a general comparison or a
+        // cast-to-bool at any width: the 0/1 select stores
+        // straight into the slot, no R0 round trip
+        // (STA R0 / LDA R0 / STA slot). The select is the
+        // last store, after the operand is read, so the
+        // slot may itself be an operand.
         const compareExpr = zpUnwrapExpr(ast.childs[0]);
         if (zpComparisonTruth(compareExpr.type) !== undefined
             || (compareExpr.type === "cast_bool"
-                && compareExpr.childs.length === 1
-                && zpIsWide64Type(compareExpr.childs[0].out))) {
+                && compareExpr.childs.length === 1)) {
             return [
                 `; zp-registers: assignment to ${ast.txt} from a comparison select straight into its slot at ${variable.address}, no R0 round trip, no 16-bit stack`,
                 ...compileExprToZpRegister(compareExpr, 0, false,
