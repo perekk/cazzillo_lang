@@ -33,7 +33,12 @@ const zp = await runCli(["c64", "compile", sourcePath, "--quiet", "--zp-fallback
 check("zp compile succeeds", zp.success, zp.stderr);
 check("zp zero classic fallback", (zp.stdout + zp.stderr).includes("zp fallback report: 0 emitted"), zp.stdout + zp.stderr);
 const asm = Deno.readTextFileSync(sourcePath.replace(/\.cazz$/, ".asm"));
-check("sbyte literal compare not pruned as always true",
-    /branch on lteq/.test(asm));
+// sb and the field both join to exactly 10 now, so both
+// <= -120 tests prune as always false and >= -120 as
+// always true: no lteq branch remains, and the sim
+// result above (32, never 8 or 16) is the semantic
+// guard against the old always-true pruning.
+check("sbyte literal compare pruned by exact interval, not always true",
+    !/branch on lteq/.test(asm));
 console.log(failures === 0 ? "SBYTE LITERAL INTERVAL ZP PROBE ALL OK" : `${failures} FAILURES`);
 if (failures) Deno.exit(1);
