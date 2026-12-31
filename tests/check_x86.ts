@@ -920,6 +920,42 @@ include "lib/core.cazz"
 change arr 3 99
 `, "change index out of range");
 
+// Bounds-check elimination, proof only: a guarded index
+// into a known-length array emits no check; assignment
+// between guard and change, or in a nested loop body,
+// keeps the check and the trap.
+{
+    const proven = await compileAndRun(`
+include "lib/core.cazz"
+'arr array 100 Byte
+'i 0
+while i < 100 [change arr i 7 !< inc i]
+print arr at 99
+`);
+    check("bounds proven change emits no check",
+        proven.code === 0
+        && decoder.decode(proven.stdout) === "7\n"
+        && proven.asm.includes("bounds proven")
+        && !proven.asm.includes("index against length"));
+}
+await checkTrap("bounds guard invalidated by assignment traps", `
+include "lib/core.cazz"
+'arr array 100 Byte
+'i 0
+while i < 100 [i: 500 change arr i 7 !<]
+`, "change index out of range");
+await checkTrap("bounds guard invalidated by nested loop traps", `
+include "lib/core.cazz"
+'arr array 100 Byte
+'i 0
+'j 0
+while i < 100 [
+  j: 0
+  while j < 2 [i: 500 inc j]
+  change arr i 7 !<
+]
+`, "change index out of range");
+
 await checkTrap("poke below 64 KiB traps", `
 include "lib/core.cazz"
 poke 1024 65 !<

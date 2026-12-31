@@ -3664,9 +3664,329 @@ function atEmitter(): X86Emitter {
     };
 }
 
+// Bounds-check elimination for change, proof only. A
+// change site drops its check when three facts are all
+// proven at compile time: the array variable has one
+// known length for the whole program (every assignment
+// to it is the same sized allocation, block, rom table
+// or string literal, and its address is never taken),
+// the index expression has a sound unsigned upper bound
+// (literal, Byte/Bool typing, mod/band by a constant, or
+// a read guarded by an enclosing while/if/either
+// comparison against a literal), and that bound is below
+// the length. Guards are invalidated by assignment,
+// inc/dec, any function call (a callee can assign a
+// captured variable) and inline asm. This is the x86
+// analogue of the zp guard stamps in analyzeZpByteRanges,
+// kept literal-bound only: the zp intervals cap Number
+// at 16 bits, which is not this backend's width, so they
+// are not reused here. Anything unproven keeps the
+// check, and the trap semantics are unchanged there.
+const boundsProvenChanges = new WeakSet<Token>();
+const boundsAnalyzedRoots = new WeakSet<Token>();
+
+function x86ValueDef(token: Token): VarDefinitionValue | undefined {
+    if (token.type !== "word" && token.type !== "set_word"
+        && token.type !== "lit_word") return undefined;
+    const def = getWordDefinition(token.context, token.txt);
+    return def?.type === "value" ? def : undefined;
+}
+
+function x86LiteralValue(token: Token): number | undefined {
+    const child = unwrapSingle(token);
+    if (child.type !== "literal") return undefined;
+    if (child.out === "bool") return child.txt === "true" ? 1 : 0;
+    if (child.out !== "number" && child.out !== "long"
+        && child.out !== "byte") return undefined;
+    const value = parseLiteralBigInt(child.txt);
+    return value >= 0n && value < (1n << 53n) ? Number(value) : undefined;
+}
+
+function analyzeX86BoundsProofs(root: Token) {
+    if (boundsAnalyzedRoots.has(root)) return;
+    boundsAnalyzedRoots.add(root);
+    const knownLengths = new Map<Token, number>();
+    const unknownLengths = new Set<Token>();
+    const scanLengths = (token: Token) => {
+        if (token.simBody || token.type === "word_block") return;
+        if (token.type === "addr" && token.childs.length === 1) {
+            const def = x86ValueDef(unwrapSingle(token.childs[0]));
+            if (def !== undefined) {
+                unknownLengths.add(def.token);
+                knownLengths.delete(def.token);
+            }
+        }
+        if ((token.type === "set_word" || token.type === "lit_word")
+            && token.childs.length === 1) {
+            const def = x86ValueDef(token);
+            if (def !== undefined && isPairType(def.internalType)) {
+                const child = unwrapSingle(token.childs[0]);
+                let length: number | undefined;
+                if (child.type === "rom_array") {
+                    length = romArrayBytes(child).length;
+                } else if (child.type === "array"
+                    && child.childs.length === 1
+                    && child.childs[0].type === "array_block") {
+                    length = child.childs[0].childs.length;
+                } else if (child.type === "array"
+                    && child.childs.length === 2) {
+                    length = x86LiteralValue(child.childs[0]);
+                } else if (child.type === "literal"
+                    && child.out === "string") {
+                    length = child.txt.length;
+                }
+                if (length === undefined
+                    || (knownLengths.has(def.token)
+                        && knownLengths.get(def.token) !== length)) {
+                    unknownLengths.add(def.token);
+                    knownLengths.delete(def.token);
+                } else if (!unknownLengths.has(def.token)) {
+                    knownLengths.set(def.token, length);
+                }
+            }
+        }
+        for (const child of token.childs) scanLengths(child);
+    };
+    scanLengths(root);
+
+    const indexHi = (token: Token,
+        guards: Map<Token, number>): number | undefined => {
+        const child = unwrapSingle(token);
+        const literal = x86LiteralValue(child);
+        if (literal !== undefined) return literal;
+        if (child.type === "word" && child.childs.length === 0) {
+            const def = x86ValueDef(child);
+            if (def === undefined) return undefined;
+            const guarded = guards.get(def.token);
+            if (guarded !== undefined) return guarded;
+            if (def.internalType === "byte") return 255;
+            if (def.internalType === "bool") return 1;
+            return undefined;
+        }
+        if (child.type === "cast_byte" && child.childs.length === 1) {
+            return 255;
+        }
+        if (child.childs.length === 2) {
+            const right = x86LiteralValue(child.childs[1]);
+            if (child.type === "mod" && right !== undefined && right > 0) {
+                return right - 1;
+            }
+            if (child.type === "band" && right !== undefined) return right;
+            const leftHi = indexHi(child.childs[0], guards);
+            const rightHi = indexHi(child.childs[1], guards);
+            if (leftHi === undefined || rightHi === undefined) {
+                return undefined;
+            }
+            if (child.type === "plus" && leftHi + rightHi < 2 ** 53) {
+                return leftHi + rightHi;
+            }
+            if (child.type === "mult" && leftHi * rightHi < 2 ** 53) {
+                return leftHi * rightHi;
+            }
+            if (child.type === "minus" && right === 0) return leftHi;
+        }
+        return undefined;
+    };
+
+    const guardOf = (cond: Token):
+        { def: VarDefinitionValue, hi: number } | undefined => {
+        const token = unwrapSingle(cond);
+        if (token.childs.length !== 2) return undefined;
+        const wordSide = (side: Token) => {
+            const inner = unwrapSingle(side);
+            if (inner.type !== "word" || inner.childs.length !== 0) {
+                return undefined;
+            }
+            const def = x86ValueDef(inner);
+            // Unsigned index types only: a signed variable
+            // below the bound can still be negative, and
+            // the check being removed is unsigned.
+            return def !== undefined
+                && (def.internalType === "number"
+                    || def.internalType === "long"
+                    || def.internalType === "byte"
+                    || def.internalType === "bool")
+                ? def : undefined;
+        };
+        if (token.type === "lt" || token.type === "lteq") {
+            const def = wordSide(token.childs[0]);
+            const bound = x86LiteralValue(token.childs[1]);
+            if (def !== undefined && bound !== undefined) {
+                return { def, hi: bound - (token.type === "lt" ? 1 : 0) };
+            }
+        }
+        if (token.type === "gt" || token.type === "gteq") {
+            const def = wordSide(token.childs[1]);
+            const bound = x86LiteralValue(token.childs[0]);
+            if (def !== undefined && bound !== undefined) {
+                return { def, hi: bound - (token.type === "gt" ? 1 : 0) };
+            }
+        }
+        return undefined;
+    };
+
+    type Invalidated = { assigned: Set<Token>, cleared: boolean };
+    // Syntactic invalidation scan of a loop body, for the
+    // repetition problem: a guard from outside the loop
+    // does not hold at a statement early in the body if a
+    // later statement in the same body assigns the guarded
+    // variable or calls out, because the next iteration
+    // reaches the statement after that assignment. The
+    // loop condition's own guard is exempt: it is
+    // rechecked before every iteration, and sequence
+    // stamping still deletes it after an assignment or
+    // call between the check and the change.
+    const collectInvalidated = (token: Token): Invalidated => {
+        const result: Invalidated = { assigned: new Set(), cleared: false };
+        const scan = (t: Token) => {
+            if (t.simBody || t.type === "word_block"
+                || t.type === "ref_block") return;
+            const assigned = (t.type === "set_word"
+                || t.type === "lit_word")
+                ? x86ValueDef(t)
+                : (t.type === "inc" || t.type === "dec")
+                    && t.childs.length === 1
+                    ? x86ValueDef(unwrapSingle(t.childs[0]))
+                    : undefined;
+            if (assigned !== undefined) result.assigned.add(assigned.token);
+            if ((t.type === "word"
+                && getWordDefinition(t.context, t.txt)?.type
+                    === "function")
+                || t.type === "asm") {
+                result.cleared = true;
+            }
+            for (const child of t.childs) scan(child);
+        };
+        scan(token);
+        return result;
+    };
+    // Stamp returns what the subtree may have invalidated
+    // (assigned definitions, or a call/asm clearing every
+    // guard), so a guarded body that assigns the guarded
+    // variable also invalidates the outer guard after the
+    // loop or branch: the body may have run.
+    const stamp = (token: Token, guards: Map<Token, number>): Invalidated => {
+        const none: Invalidated = { assigned: new Set(), cleared: false };
+        if (token.simBody || token.type === "word_block") return none;
+        if (token.type === "change" && token.childs.length === 3) {
+            const pair = plainPairVar(token.childs[0]);
+            const length = pair === undefined
+                ? undefined : knownLengths.get(pair.def.token);
+            const hi = length === undefined
+                ? undefined : indexHi(token.childs[1], guards);
+            if (length !== undefined && hi !== undefined && hi < length) {
+                boundsProvenChanges.add(token);
+            }
+        }
+        const withGuard = (cond: Token): Map<Token, number> => {
+            const found = guardOf(cond);
+            if (found === undefined || found.hi < 0) return new Map(guards);
+            const inner = new Map(guards);
+            const existing = inner.get(found.def.token);
+            inner.set(found.def.token,
+                existing === undefined
+                    ? found.hi : Math.min(existing, found.hi));
+            return inner;
+        };
+        const apply = (invalidated: Invalidated) => {
+            if (invalidated.cleared) guards.clear();
+            for (const def of invalidated.assigned) guards.delete(def);
+        };
+        const merge = (a: Invalidated, b: Invalidated): Invalidated => ({
+            assigned: new Set([...a.assigned, ...b.assigned]),
+            cleared: a.cleared || b.cleared,
+        });
+        if ((token.type === "while" || token.type === "if")
+            && token.childs.length === 2) {
+            const condInvalidated = stamp(token.childs[0], guards);
+            apply(condInvalidated);
+            const bodyGuards = withGuard(token.childs[0]);
+            if (token.type === "while") {
+                const repeated = collectInvalidated(token.childs[1]);
+                const condDef = guardOf(token.childs[0])?.def.token;
+                if (repeated.cleared) {
+                    for (const def of [...bodyGuards.keys()]) {
+                        if (def !== condDef) bodyGuards.delete(def);
+                    }
+                }
+                for (const def of repeated.assigned) {
+                    if (def !== condDef) bodyGuards.delete(def);
+                }
+            }
+            const bodyInvalidated = stamp(token.childs[1], bodyGuards);
+            apply(bodyInvalidated);
+            return merge(condInvalidated, bodyInvalidated);
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            const condInvalidated = stamp(token.childs[0], guards);
+            apply(condInvalidated);
+            const thenInvalidated = stamp(
+                token.childs[1], withGuard(token.childs[0]));
+            const elseInvalidated = stamp(
+                token.childs[2], new Map(guards));
+            apply(thenInvalidated);
+            apply(elseInvalidated);
+            return merge(condInvalidated,
+                merge(thenInvalidated, elseInvalidated));
+        }
+        if (token.type === "foreach") {
+            const repeated = collectInvalidated(token);
+            const bodyGuards = new Map(guards);
+            if (repeated.cleared) bodyGuards.clear();
+            for (const def of repeated.assigned) bodyGuards.delete(def);
+            let invalidated = none;
+            for (const child of token.childs) {
+                invalidated = merge(invalidated,
+                    stamp(child, bodyGuards));
+            }
+            apply(invalidated);
+            return invalidated;
+        }
+        if (token.type === "ref_block") {
+            for (const child of token.childs) stamp(child, new Map());
+            return none;
+        }
+        let invalidated = none;
+        for (const child of token.childs) {
+            const childInvalidated = stamp(child, guards);
+            apply(childInvalidated);
+            invalidated = merge(invalidated, childInvalidated);
+        }
+        const assigned = (token.type === "set_word"
+            || token.type === "lit_word")
+            ? x86ValueDef(token)
+            : (token.type === "inc" || token.type === "dec")
+                && token.childs.length === 1
+                ? x86ValueDef(unwrapSingle(token.childs[0]))
+                : undefined;
+        if (assigned !== undefined) {
+            guards.delete(assigned.token);
+            invalidated.assigned.add(assigned.token);
+        }
+        const isCall = token.type === "word"
+            && getWordDefinition(token.context, token.txt)?.type
+                === "function";
+        if (isCall || token.type === "asm") {
+            guards.clear();
+            invalidated.cleared = true;
+        }
+        return invalidated;
+    };
+    stamp(root, new Map());
+}
+
+function changeBoundsProven(token: Token): boolean {
+    let root = token;
+    while (root.parent !== undefined) root = root.parent;
+    analyzeX86BoundsProofs(root);
+    return boundsProvenChanges.has(token);
+}
+
 // change arr i value: the index is checked against the
 // length before the value evaluates (the simulator's
-// order), trapping clearly out of range.
+// order), trapping clearly out of range, unless the
+// bounds proof above shows the index inside a known
+// length, in which case the check is not emitted.
 function changeEmitter(): X86Emitter {
     const direct = (token: Token) => {
         const pair = plainPairVar(token.childs[0]);
@@ -3681,6 +4001,9 @@ function changeEmitter(): X86Emitter {
             }
             if (childIndex !== 2) return [];
             spillDepth++;
+            if (changeBoundsProven(token)) {
+                return ["\tpush rax\t; spill index, bounds proven"];
+            }
             const pair = direct(token);
             if (pair !== undefined) {
                 const { lines, operand } = slotOperand(pair.child, pair.def, 1);
