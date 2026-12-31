@@ -1723,9 +1723,12 @@ export function zpByteMaxOf(ast: Token): number {
         if (def !== undefined && (def.internalType === "byte" || def.internalType === "bool")) {
             if (S.zpRangeUnknownDefs.has(def.token)) return 255;
             // The guard stamp on this read can bound tighter
-            // than the whole-program byte maximum.
+            // than the whole-program byte maximum, and so
+            // can the proven interval: a guarded dec keeps
+            // the interval hi with the other writes even
+            // where the byte-maximum event widened.
             return Math.min(S.zpByteScalarMax.get(def.token) ?? 255,
-                token.zpRangeHi ?? 255);
+                token.zpRangeHi ?? 255, zpIntervalOf(token).hi);
         }
         // A number read with a proven interval (a guarded
         // loop counter above all) bounds by that interval,
@@ -2967,10 +2970,6 @@ export function analyzeZpByteRanges(ast: Token) {
                 } else if (scalarRange(def.internalType) !== undefined) {
                     const range = scalarRange(def.internalType)!;
                     const cap = range.hi;
-                    if (def.internalType === "byte" || def.internalType === "bool") {
-                        seed(S.zpByteScalarMax, def.token);
-                        events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, expr: child });
-                    }
                     seedInterval(def.token);
                     // A guarded self-step i: i + k under while
                     // i < bound proves i <= bound - 1 + k, the
@@ -2998,6 +2997,25 @@ export function analyzeZpByteRanges(ast: Token) {
                         && isSelf(inner.childs[0])
                         ? zpConstantLiteral(inner.childs[1]) : undefined;
                     const lowerGuard = lowerGuards.get(def.token)?.[0];
+                    if (def.internalType === "byte"
+                        || def.internalType === "bool") {
+                        seed(S.zpByteScalarMax, def.token);
+                        // A guarded self-minus that cannot
+                        // wrap keeps the byte maximum with
+                        // the other writes, like dec; the
+                        // self-referential expression would
+                        // otherwise widen it to 255.
+                        const minusNoWrap = minusStep !== undefined
+                            && lowerGuard !== undefined
+                            && !zpExprReferencesDef(
+                                lowerGuard.boundExpr, def.token)
+                            && zpIntervalOf(lowerGuard.boundExpr).lo
+                                + (lowerGuard.strict ? 1 : 0)
+                                - minusStep >= 0;
+                        if (!minusNoWrap) {
+                            events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, expr: child });
+                        }
+                    }
                     if (step !== undefined && guard !== undefined
                         && zpExprReferencesDef(inner, def.token)) {
                         intervalEvents.push({ enclosing: current,
@@ -3111,15 +3129,17 @@ export function analyzeZpByteRanges(ast: Token) {
                 }
                 if (def.internalType === "byte") {
                     seed(S.zpByteScalarMax, def.token);
-                    // A strict guard over an unsigned bound
-                    // cannot wrap the byte, so its maximum
-                    // stays with the other writes.
-                    const boundOut = guarded
-                        ? zpUnwrapExpr(lowerGuard.boundExpr).out
-                        : undefined;
-                    const noWrap = guarded && lowerGuard.strict
-                        && (boundOut === "byte" || boundOut === "number"
-                            || boundOut === "long" || boundOut === "bool");
+                    // A guard whose bound interval proves
+                    // the dec cannot wrap (b > 0, b >= 10,
+                    // a signed bound above zero) keeps the
+                    // maximum with the other writes, the
+                    // mirror of the guarded inc maximum.
+                    // An unproven bound reads its type
+                    // floor, so b >= bound over a Number
+                    // bound still widens.
+                    const noWrap = guarded
+                        && zpIntervalOf(lowerGuard.boundExpr).lo
+                            + (lowerGuard.strict ? 0 : -1) >= 0;
                     if (!noWrap) {
                         events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, constant: 255 });
                     }
