@@ -100,6 +100,36 @@ sid-tone 0 8000 SID_PULSE
 drop sid-render pcm 44100
 check "sid audio file matches render"
   back-sum = pcm-checksum
+; ALSA fallback without a real device (Zeno):
+; the hw_params encoding is checked byte for
+; byte at the UAPI offsets, and /dev/null
+; refuses the PCM ioctls declared, no sink.
+drop retro-sid-alsa-build 44100 true
+check "alsa access mask rw interleaved"
+  [os-get retro-sid-alsa-hw 4 4] = 8
+check "alsa format mask s16 le"
+  [os-get retro-sid-alsa-hw 36 4] = 4
+check "alsa channels interval"
+  [retro-sid-alsa-interval-min 2] = 1
+check "alsa rate interval exact"
+  [retro-sid-alsa-interval-min 3] = 44100
+check "alsa rmask"
+  [os-get retro-sid-alsa-hw 512 4] = 44039
+drop retro-sid-alsa-build-sw 1024 4096
+check "alsa sw avail min"
+  [os-get retro-sid-alsa-sw 16 8] = 1024
+check "alsa sw boundary"
+  [os-get retro-sid-alsa-sw 64 8]
+    = 4096 shl 20
+check "alsa null device refused"
+  [retro-sid-alsa-open-path "/dev/null"
+    44100] !
+check "alsa no sink" [sid-audio?] !
+check "alsa kind none"
+  retro-sid-audio-kind = 0
+check "alsa missing device refused"
+  [retro-sid-alsa-open-path
+    "/dev/snd/pcmC9D0p" 44100] !
 either fails = 0 [
   print "RETRO SOUND PROBE ALL OK"
 ] [

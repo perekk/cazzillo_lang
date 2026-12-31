@@ -28,8 +28,10 @@
 ; FreeBSD, often absent on modern Linux, and
 ; where it is absent the frame renders to
 ; declared silence and says so in its return
-; value -- never pretend otherwise. ALSA and
-; sound servers stay open decisions.
+; value -- never pretend otherwise. Where OSS
+; is absent, sid-audio-open falls back to ALSA
+; hw PCM ioctls (Zeno, below); sound servers
+; stay an open decision.
 ; ----------------------------------------------------------------
 def SID_TRIANGLE 16
 def SID_SAW 32
@@ -206,11 +208,15 @@ def SID_NOISE 128
 ; (voice state advances exactly as if heard)
 ; and returns false: silence fallback,
 ; declared in the return value, os-error says
-; why the open failed. ALSA and sound servers
-; stay open decisions for Perekk; nothing here
-; reaches for them.
+; why the open failed. The ALSA fallback is
+; below; sound servers stay an open decision
+; for Perekk, nothing here reaches for them.
 ; ----------------------------------------------------------------
 'retro-sid-audio-fd [0 !sn - 1 !sn]
+; Sink kind: 0 none, 1 byte-count write
+; (OSS, plain file seam), 2 ALSA frame-count
+; write. The frame loop and close branch on it.
+'retro-sid-audio-kind 0
 'retro-sid-audio-rate 44100
 'retro-sid-pcm array 8192 Byte
 ; Packed twin of the render buffer: a Byte
@@ -224,8 +230,15 @@ def SID_NOISE 128
 'sid-audio-rate :[ retro-sid-audio-rate ]
 'sid-audio-close :[
   if sid-audio? [
+    ; ALSA: drain plays out what is queued
+    ; before the close, like a clean stop.
+    if retro-sid-audio-kind = 2 [
+      drop os-ioctl retro-sid-audio-fd !n
+        0x4144 0
+    ]
     drop os-close retro-sid-audio-fd !n
     retro-sid-audio-fd: 0 !sn - 1 !sn
+    retro-sid-audio-kind: 0
   ]
   false
 ]
@@ -253,6 +266,7 @@ def SID_NOISE 128
   drop sid-audio-close
   retro-sid-audio-fd: fd !sn
   retro-sid-audio-rate: rate
+  retro-sid-audio-kind: 1
   true
 ]
 'retro-sid-audio-open-path :['path String
@@ -282,8 +296,208 @@ def SID_NOISE 128
     ]
   ]
 ]
+
+; ----------------------------------------------------------------
+; Audio output fallback: ALSA hw PCM (Zeno,
+; 2026-12-31), direct kernel ioctls, no library.
+; Linux-only by nature: /dev/snd/pcmC<n>D0p is
+; the hardware playback device, no dmix, no
+; resampling, no sound server -- declared. On
+; FreeBSD the path simply does not exist and
+; the open fails declared, OSS above having
+; already had its turn (native there). The
+; snd_pcm_hw_params / sw_params layouts and
+; ioctl numbers are the kernel UAPI from
+; sound/asound.h, measured on the host headers:
+; hw_params 608 bytes (flags, 8 masks of 32 at
+; 4, 21 intervals of 12 at 260, rmask at 512),
+; sw_params 136 bytes. Access RW_INTERLEAVED
+; means plain write() carries interleaved PCM
+; and returns frames written, not bytes --
+; kind 2 above; an xrun answers -EPIPE and the
+; frame loop recovers with PREPARE, bounded.
+; Exact rate first; a device refusing it gets
+; one retry at any rate and sid-audio-rate
+; reports what it settled on, so rendering
+; (and pitch) follow the device. Cards 0..3,
+; device 0: a declared bound, not discovery.
+; ----------------------------------------------------------------
+'retro-sid-alsa-hw os-buffer 608
+'retro-sid-alsa-sw os-buffer 136
+; Internal: one hw_params mask holding exactly
+; value; mask indexes are param numbers 0..2
+; (access, format, subformat).
+'retro-sid-alsa-mask :['idx Number
+    'value Number
+  'off 4 + idx * 32
+  drop os-fill-block
+    [retro-sid-alsa-hw !addr + off] 0 32
+  os-put retro-sid-alsa-hw
+    [off + [value / 32] * 4]
+    [1 shl [value % 32]] 4
+  value
+]
+; Internal: one hw_params interval; idx is the
+; param number minus 8 (sample_bits), so
+; channels 2, rate 3, period_size 5, periods
+; 7, buffer_size 9. Exact lo = hi is integer.
+'retro-sid-alsa-interval :['idx Number
+    'lo Number 'hi Number
+  'off 260 + idx * 12
+  os-put retro-sid-alsa-hw off lo 4
+  os-put retro-sid-alsa-hw [off + 4] hi 4
+  os-put retro-sid-alsa-hw [off + 8]
+    [either lo = hi [4] [0]] 4
+  lo
+]
+'retro-sid-alsa-interval-min :['idx Number
+  os-get retro-sid-alsa-hw 260 + idx * 12 4
+]
+; Internal: build hw_params for mono S16_LE,
+; period 256..8192 frames, 2..8 periods; the
+; kernel refines the rest. exact false leaves
+; the rate open (the retry shape). Declared
+; seam: the probe checks the encoded layout
+; without a device.
+'retro-sid-alsa-build :['rate Number
+    'exact Bool
+  drop os-fill-block retro-sid-alsa-hw !addr
+    0 608
+  drop os-fill-block
+    [retro-sid-alsa-hw !addr + 4] 255 256
+  'i 0
+  while i < 21 [
+    drop retro-sid-alsa-interval i 0 4294967295
+    inc i
+  ]
+  drop retro-sid-alsa-mask 0 3
+  drop retro-sid-alsa-mask 1 2
+  drop retro-sid-alsa-mask 2 0
+  drop retro-sid-alsa-interval 2 1 1
+  either exact [
+    drop retro-sid-alsa-interval 3 rate rate
+  ] [
+    drop retro-sid-alsa-interval 3 0 4294967295
+  ]
+  drop retro-sid-alsa-interval 5 256 8192
+  drop retro-sid-alsa-interval 7 2 8
+  ; rmask: params 0,1,2,10,11,13,15 requested.
+  os-put retro-sid-alsa-hw 512 44039 4
+  true
+]
+; Internal: build sw_params for the refined
+; period/buffer: wake per period, start on the
+; first period, stop at a full buffer of
+; underrun, boundary a large buffer multiple.
+'retro-sid-alsa-build-sw :['period Number
+    'buffer Number
+  drop os-fill-block retro-sid-alsa-sw !addr
+    0 136
+  os-put retro-sid-alsa-sw 4 1 4
+  os-put retro-sid-alsa-sw 16 period 8
+  os-put retro-sid-alsa-sw 24 1 8
+  os-put retro-sid-alsa-sw 32 period 8
+  os-put retro-sid-alsa-sw 40 buffer 8
+  os-put retro-sid-alsa-sw 64
+    [buffer shl 20] 8
+  ; proto: SNDRV_PCM_VERSION 2.0.17.
+  os-put retro-sid-alsa-sw 72 131089 4
+  true
+]
+; Internal seam like the OSS open-path: one
+; device path, declared failure, no sink left
+; behind. The probe points it at /dev/null.
+'retro-sid-alsa-open-path :['path String
+    'rate Number
+  drop sid-audio-close
+  'fd 0
+  'ok false
+  'raw os-open [os-cstr path] !addr
+    OS_O_WRONLY 0
+  if [os-failed raw] ! [
+    fd: raw
+    'ver array [0]
+    ok: either os-failed
+        [os-ioctl fd 0x80044100 ver !addr] [
+      false
+    ] [
+      [ver at 0] shr 16 = 2
+    ]
+    if ok [
+      drop retro-sid-alsa-build rate true
+      ok: either os-failed
+          [os-ioctl fd 0xc2604111
+            retro-sid-alsa-hw !addr] [
+        false
+      ] [
+        true
+      ]
+      if ok ! [
+        drop retro-sid-alsa-build rate false
+        ok: either os-failed
+            [os-ioctl fd 0xc2604111
+              retro-sid-alsa-hw !addr] [
+          false
+        ] [
+          true
+        ]
+      ]
+    ]
+    if ok [
+      'actual retro-sid-alsa-interval-min 3
+      'period retro-sid-alsa-interval-min 5
+      'buffer retro-sid-alsa-interval-min 9
+      ok: [actual > 0] and [period > 0]
+        and [buffer > period]
+      if ok [
+        drop retro-sid-alsa-build-sw period
+          buffer
+        ok: either os-failed
+            [os-ioctl fd 0xc0884113
+              retro-sid-alsa-sw !addr] [
+          false
+        ] [
+          either os-failed
+              [os-ioctl fd 0x4140 0] [
+            false
+          ] [
+            true
+          ]
+        ]
+        if ok [
+          drop retro-sid-audio-attach fd actual
+          retro-sid-audio-kind: 2
+        ]
+      ]
+    ]
+    if ok ! [
+      drop os-close fd
+    ]
+  ]
+  ok
+]
+'retro-sid-alsa-open :['rate Number
+  'card 0
+  'done false
+  while [card < 4] and [done !] [
+    'path os-cstr "/dev/snd/pcmC0D0p"
+    poke [path !addr + 13] [card + 48] !<
+    done: retro-sid-alsa-open-path path rate
+    inc card
+  ]
+  done
+]
+
+; OSS first (native FreeBSD, snd-pcm-oss
+; Linux), ALSA hw second (modern Linux);
+; os-error holds the last route's failure.
 'sid-audio-open :['rate Number
-  retro-sid-audio-open-path "/dev/dsp" rate
+  either retro-sid-audio-open-path "/dev/dsp"
+      rate [
+    true
+  ] [
+    retro-sid-alsa-open rate
+  ]
 ]
 ; Render samples of PCM and write them to the
 ; device in chunks; partial writes loop until
@@ -305,15 +519,38 @@ def SID_NOISE 128
         inc pi
       ]
       'off 0
+      'xruns 0
       while [off < chunk * 2] and [wrote] [
         'raw os-write retro-sid-audio-fd !n
           retro-sid-packed !addr + off
           chunk * 2 - off
         either [os-failed raw] or [raw = 0] [
-          wrote: false
-          drop sid-audio-close
+          ; ALSA xrun (-EPIPE): PREPARE and
+          ; retry the same offset, bounded;
+          ; anything else closes the sink.
+          either [retro-sid-audio-kind = 2]
+              and [os-error = 32 !sn]
+              and [xruns < 3] [
+            inc xruns
+            if os-failed
+                [os-ioctl retro-sid-audio-fd !n
+                  0x4140 0] [
+              wrote: false
+              drop sid-audio-close
+            ]
+          ] [
+            wrote: false
+            drop sid-audio-close
+          ]
         ] [
-          off: off + raw
+          ; ALSA write returns frames, OSS and
+          ; files return bytes (kind above).
+          off: off + either
+              retro-sid-audio-kind = 2 [
+            raw * 2
+          ] [
+            raw
+          ]
         ]
       ]
     ]

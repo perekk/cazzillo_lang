@@ -40,7 +40,7 @@ advances state. `retro-sid-reset` restores power-on state.
 Probe checks: render count, audible (nonzero), deterministic
 across reset, silence after release.
 
-## Output route: OSS landed, rest still open
+## Output route: OSS + ALSA landed, server still open
 
 Valentina (2026-12-31) implemented candidate 1, OSS
 `/dev/dsp`, in lib/retro-sound.cazz: `sid-audio-open rate`
@@ -62,11 +62,26 @@ candidates, zero-library syscall style:
 1. OSS `/dev/dsp` — native on FreeBSD (azucena), often absent on
    modern Linux (snd-pcm-oss). One open + ioctls, then write PCM
    per frame from sid-render. Smallest code, best FreeBSD story.
-2. ALSA hw PCM ioctls on Linux — no library, but the ioctl
-   structs are large and Linux-only; FreeBSD still needs OSS.
+2. ALSA hw PCM ioctls on Linux — landed (Zeno, 2026-12-31)
+   as the fallback inside sid-audio-open: OSS first, then
+   /dev/snd/pcmC0..3D0p direct kernel ioctls, no library.
+   hw_params (608 B) / sw_params (136 B) built byte-wise at
+   the UAPI offsets measured from sound/asound.h; mono
+   S16_LE RW_INTERLEAVED, exact rate with one any-rate
+   retry reporting the settled rate, xrun -EPIPE recovered
+   with PREPARE (bounded), drain on close. Declared limits:
+   hardware device only (no dmix/resample/server, busy
+   device refuses), cards 0..3 device 0, Linux-only (on
+   FreeBSD the path is absent and fails declared after OSS
+   had its turn). Probe without a device: hw/sw encoding
+   checked at the UAPI offsets, /dev/null and a missing
+   device refused declared, no sink -- 23 checks ALL OK.
+   Not yet heard on real hardware: no /dev/snd on this
+   host, that check is Perekk's desktop/azucena-adjacent.
 3. PulseAudio/PipeWire socket protocol — portable on Linux
    desktops, a real protocol implementation, no FreeBSD twin.
 
-Decision left for Perekk: is OSS-only enough (azucena yes,
-modern Linux desktop often no /dev/dsp), or does ALSA /
-a sound server earn its protocol cost next?
+Decision left for Perekk: OSS+ALSA-hw covers azucena and
+a Linux desktop with a free hw device; does a sound
+server (shared device, resampling) earn its protocol
+cost next, or is hw-direct the declared shape?
