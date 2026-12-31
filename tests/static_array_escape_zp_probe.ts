@@ -271,6 +271,29 @@ await program("local-called-from-recursive", H + `
 ]
 prin walk 2 prin " DONE"
 `, "3 DONE", 1);
+
+// Conservative pins: a local of a recursive owner stays
+// heap even when this activation reads it only before
+// the recursive call, or recurses in tail position.
+// Liveness across the reentering call is not proven.
+await program("recursive-read-before", H + `
+'walk :['n Number
+  'vals array [10 !< 20 !<]
+  change vals 0 [n !<]
+  'mine vals at 0
+  'r either n = 0 [0] [walk n - 1]
+  mine + r
+]
+prin walk 2 prin " DONE"
+`, "3 DONE", 0);
+await program("tail-recursive-local", H + `
+'walk :['n Number 'acc Number
+  'vals array [10 !< 20 !<]
+  change vals 0 [n !<]
+  either n = 0 [acc] [walk n - 1 [acc + [vals at 0]]]
+]
+prin walk 2 0 prin " DONE"
+`, "3 DONE", 0);
 console.log(failures === 0
     ? "STATIC ARRAY ESCAPE ZP PROBE ALL OK"
     : `${failures} FAILURES`);
