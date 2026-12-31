@@ -1089,6 +1089,37 @@ function flushUnionPendingDefinitions(
 ): { parent: Token, token: Token }[] {
     const inserted: { parent: Token, token: Token }[] = [];
     const remaining: { token: Token, after: Token }[] = [];
+    if (unionPendingDefinitions.length === 0) return inserted;
+    // Identity index: one targeted search for the pending
+    // anchors instead of a recursive program scan per
+    // combination (belongsHere + insertAfter were each
+    // O(program) per entry). Parent links on tokens are
+    // not usable here -- buildLinks runs only at the end
+    // of an expansion, so during grouping they are absent
+    // or stale. The search walks in the same DFS order the
+    // scans used, keeps the first parent of a shared
+    // subtree and stops once every anchor is found, so
+    // insertion points do not change and no whole-program
+    // map is allocated.
+    const parentOf = new Map<Token, Token>();
+    const findParents = (root: Token, needed: Set<Token>) => {
+        const visit = (token: Token): boolean => {
+            for (const child of token.childs) {
+                if (needed.has(child)) {
+                    parentOf.set(child, token);
+                    needed.delete(child);
+                    if (needed.size === 0) return true;
+                }
+            }
+            for (const child of token.childs) {
+                if (visit(child)) return true;
+            }
+            return false;
+        };
+        visit(root);
+    };
+    findParents(astProgram,
+        new Set(unionPendingDefinitions.map(entry => entry.after)));
     for (const entry of unionPendingDefinitions) {
         // An instantiation belongs to the program holding
         // its template definition: the main program, or
@@ -1096,10 +1127,8 @@ function flushUnionPendingDefinitions(
         // program stay queued for that program's flush --
         // inserting them here would execute a definition
         // in a context it does not belong to.
-        const belongsHere = (token: Token): boolean =>
-            token.childs.includes(entry.after)
-            || token.childs.some(belongsHere);
-        if (!belongsHere(astProgram)) {
+        const parent = parentOf.get(entry.after);
+        if (parent === undefined) {
             remaining.push(entry);
             continue;
         }
@@ -1119,18 +1148,22 @@ function flushUnionPendingDefinitions(
         // their signature slots, so an instantiated
         // combination must execute before any call below
         // the template, not at the end of the program.
-        const insertAfter = (token: Token): boolean => {
-            const index = token.childs.indexOf(entry.after);
-            if (index >= 0) {
-                if (!token.childs.includes(entry.token)) {
-                    token.childs.splice(index + 1, 0, entry.token);
-                    inserted.push({ parent: token, token: entry.token });
-                }
-                return true;
+        const index = parent.childs.indexOf(entry.after);
+        if (index >= 0 && !parent.childs.includes(entry.token)) {
+            parent.childs.splice(index + 1, 0, entry.token);
+            inserted.push({ parent, token: entry.token });
+            // A later entry may anchor inside the inserted
+            // definition; search it for anchors not found
+            // in the program yet.
+            if (!parentOf.has(entry.token)) {
+                parentOf.set(entry.token, parent);
             }
-            return token.childs.some(insertAfter);
-        };
-        insertAfter(astProgram);
+            const stillNeeded = new Set<Token>();
+            for (const later of unionPendingDefinitions) {
+                if (!parentOf.has(later.after)) stillNeeded.add(later.after);
+            }
+            if (stillNeeded.size > 0) findParents(entry.token, stillNeeded);
+        }
     }
     unionPendingDefinitions.length = 0;
     unionPendingDefinitions.push(...remaining);
@@ -3517,23 +3550,39 @@ function cloneSyntaxToken(
     collect(token);
 
     const contextClones = new Map<Context, Context>();
+    // The defines-a-tree-token decision depends only on
+    // (context, treeRoot) and the source contexts do not
+    // mutate during the clone, so memoise it per context:
+    // every token sharing a context used to rescan that
+    // context's whole definition dictionary.
+    const definesTreeTokenCache = new Map<Context, boolean>();
     const cloneContext = (context: Context | undefined): Context | undefined => {
         if (context === undefined) return undefined;
         if (replaceContext !== undefined && context === replaceContext.from) {
             return replaceContext.to;
         }
+        const alreadyCloned = contextClones.get(context);
+        if (alreadyCloned !== undefined) return alreadyCloned;
         // An element extracted from a built sequence (one
         // record field pair out of result -> figli) carries
         // the sequence context, whose element is the whole
         // sequence node outside this tree: the definition
         // token itself being in the tree is enough to need
         // a fresh context for the copy.
-        const definesTreeToken = Object.values(context.varsDefinition)
-            .some(def => {
+        let definesTreeToken = definesTreeTokenCache.get(context);
+        if (definesTreeToken === undefined) {
+            definesTreeToken = false;
+            for (const name in context.varsDefinition) {
+                const def = context.varsDefinition[name];
                 const defToken = def.type === "function"
                     ? def.signatures[0]?.token : def.token;
-                return defToken !== undefined && treeTokens.has(defToken);
-            });
+                if (defToken !== undefined && treeTokens.has(defToken)) {
+                    definesTreeToken = true;
+                    break;
+                }
+            }
+            definesTreeTokenCache.set(context, definesTreeToken);
+        }
         if (!definesTreeToken
             && (context.element === undefined
                 || !treeTokens.has(context.element))) {
@@ -3661,17 +3710,60 @@ function assignExpansionContexts(token: Token, parent: Context) {
 // definition) and again on each expansion's clone, so
 // aliases created after the template was built are present
 // too.
+// Level contexts of an expansion template, cached by
+// template identity: registerDefinitionAliasPlaceholders
+// runs at every macro expansion on the same restored
+// template, and rescanning the whole program to find the
+// first context of each level was O(program) per
+// expansion. The cache is demand-driven (only levels an
+// alias owner actually needs are searched, with early
+// exit) and invalidated whenever buildExpansionScopeTemplate
+// appends a definition to the template, the one place a
+// template grows; expansions restore the template before
+// the next register, so a cached map stays exact.
+const aliasLevelContextCache = new WeakMap<Token, {
+    levels: Map<number, Context>,
+    absent: Set<number>,
+}>();
+
 function registerDefinitionAliasPlaceholders(astProgram: Token) {
     if (S.definitionAliasRegistry.size === 0) return;
     const rootContext = astProgram.context!;
-    const levelContexts = new Map<number, Context>([[0, rootContext]]);
-    const collectLevels = (token: Token) => {
-        if (token.context !== undefined && !levelContexts.has(token.context.level)) {
-            levelContexts.set(token.context.level, token.context);
+    let cache = aliasLevelContextCache.get(astProgram);
+    if (cache === undefined) {
+        cache = { levels: new Map([[0, rootContext]]), absent: new Set() };
+        aliasLevelContextCache.set(astProgram, cache);
+    }
+    const levelContexts = cache.levels;
+    const needed = new Set<number>();
+    for (const info of S.definitionAliasRegistry.values()) {
+        const level = info.ownerContext.level;
+        if (!levelContexts.has(level) && !cache.absent.has(level)) {
+            needed.add(level);
         }
-        token.childs.forEach(collectLevels);
-    };
-    astProgram.childs.forEach(collectLevels);
+    }
+    if (needed.size > 0) {
+        // First context per needed level, in the same DFS
+        // order the full scan used; stop as soon as every
+        // needed level is found. Levels a completed scan
+        // did not find are remembered as absent.
+        const collectLevels = (token: Token): boolean => {
+            if (token.context !== undefined
+                && needed.has(token.context.level)) {
+                levelContexts.set(token.context.level, token.context);
+                needed.delete(token.context.level);
+                if (needed.size === 0) return true;
+            }
+            for (const child of token.childs) {
+                if (collectLevels(child)) return true;
+            }
+            return false;
+        };
+        for (const child of astProgram.childs) {
+            if (collectLevels(child)) break;
+        }
+        for (const level of needed) cache.absent.add(level);
+    }
     for (const [alias, info] of S.definitionAliasRegistry) {
         const ctx = levelContexts.get(info.ownerContext.level) ?? rootContext;
         // When the expansion program already carries the
@@ -4096,6 +4188,9 @@ function buildExpansionScopeTemplate(
             ? container.childs.length - 1
             : container.childs.length;
         container.childs.splice(insertAt, 0, ...flattened);
+        // The template grew: cached alias level contexts
+        // may no longer be the first of their level.
+        aliasLevelContextCache.delete(astProgram);
     }
     // Deepest container first: a container's type is its
     // last child's, and the nested level block is that child.
