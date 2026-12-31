@@ -1755,7 +1755,9 @@ export function zpByteMaxOf(ast: Token): number {
     }
     if (token.type === "lenght") {
         const length = zpKnownLengthOf(token);
-        return length === undefined ? 255 : Math.min(length, 255);
+        if (length !== undefined) return Math.min(length, 255);
+        const interval = zpIntervalOf(token);
+        return interval.hi < 255 ? interval.hi : 255;
     }
     if (token.type === "at" && token.childs.length === 2) {
         const def = token.childs[0].type === "word" ? zpValueDef(token.childs[0]) : undefined;
@@ -1938,7 +1940,19 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     }
     if (token.type === "lenght") {
         const length = zpKnownLengthOf(token);
-        return length === undefined ? full : { lo: length, hi: length };
+        if (length !== undefined) return { lo: length, hi: length };
+        // An array parameter's length interval, joined
+        // over its call sites, bounds a body # read
+        // even when no exact length is known.
+        const base = token.childs.length === 1
+            ? zpUnwrapExpr(token.childs[0]) : undefined;
+        const def = base?.type === "word" && base.childs.length === 0
+            ? zpValueDef(base) : undefined;
+        const interval = def === undefined ? undefined
+            : S.zpLengthIntervals.get(def.token);
+        return interval === undefined ? full
+            : { lo: Math.max(full.lo, interval.lo),
+                hi: Math.min(full.hi, interval.hi) };
     }
     if (token.type === "at" && token.childs.length === 2) {
         // Element interval of a tracked array: every
@@ -2441,6 +2455,7 @@ export function analyzeZpByteRanges(ast: Token) {
     S.zpRangeUnknownDefs = new Set();
     S.zpKnownLengths = new Map();
     S.zpUnknownLengths = new Set();
+    S.zpLengthIntervals = new Map();
     // A step under a branch condition whose guard the
     // scan could not resolve yet: a compound guard
     // with an exact or interval-proven side ([x > 10]
@@ -2656,6 +2671,13 @@ export function analyzeZpByteRanges(ast: Token) {
         call: Token, ancestors: Token[],
     }> = [];
     const paramMutatedDirect = new Set<Token>();
+    // Parameters reassigned in some body: a length
+    // join over call-site arguments no longer bounds
+    // a # read after the reassignment.
+    const reassignedParams = new Set<Token>();
+    // Parameters whose descriptor address is taken:
+    // a poke through it could rewrite the length.
+    const addrTakenParams = new Set<Token>();
     const paramPassEdges: Array<{
         from: Token, signature: FunctionSignature, argIndex: number,
     }> = [];
@@ -3007,12 +3029,17 @@ export function analyzeZpByteRanges(ast: Token) {
                         enclosing: current, key: def.token });
                     if (paramDefTokens.has(def.token)) {
                         paramMutatedDirect.add(def.token);
+                        addrTakenParams.add(def.token);
                     }
                 }
             }
         }
         if ((token.type === "set_word" || token.type === "lit_word") && token.childs.length === 1) {
             const def = zpValueDef(token);
+            if (token.type === "set_word" && def !== undefined
+                && paramDefTokens.has(def.token)) {
+                reassignedParams.add(def.token);
+            }
             const child = token.childs[0];
             if (def !== undefined && child.type !== "ref_block") {
                 if (scalarRange(def.internalType) !== undefined) {
@@ -4238,8 +4265,13 @@ export function analyzeZpByteRanges(ast: Token) {
                 return resolved === undefined ? undefined
                     : knownLengthOfExpr(resolved, env, visiting);
             }
-            return S.zpUnknownLengths.has(def.token)
+            const exact = S.zpUnknownLengths.has(def.token)
                 ? undefined : S.zpKnownLengths.get(def.token);
+            if (exact !== undefined) return exact;
+            // A parameter length interval's lo is a
+            // proven minimum length, the bound an
+            // index proof needs.
+            return S.zpLengthIntervals.get(def.token)?.lo;
         }
         if (token.type === "at" && token.childs.length === 2) {
             const index = zpConstantLiteral(token.childs[1]);
@@ -4560,6 +4592,137 @@ export function analyzeZpByteRanges(ast: Token) {
     for (const [signature, params] of paramDefsOf) {
         params.forEach((param, index) =>
             paramOwner.set(param.token, { signature, index }));
+    }
+    // Length interval per array parameter: the join
+    // of its live call sites' argument lengths, so a
+    // # read in the body (not only as an argument,
+    // where the transfer already joins) proves
+    // [lo, hi]. The parameter passed back for itself
+    // contributes nothing, its lengths already join
+    // through the other call sites; a reassigned,
+    // address-taken or unknown-referenced parameter,
+    // or one with no live call site, proves nothing.
+    // Element mutation does not change a length.
+    {
+        const lengthIntervalOf = (expr: Token,
+            env: Map<Token, Token>,
+            seenParams: Set<Token>,
+            seenSigs: Set<FunctionSignature>): ZpInterval => {
+            const full: ZpInterval = { lo: 0, hi: 65535 };
+            const empty: ZpInterval = { lo: 1, hi: 0 };
+            const token = zpUnwrapExpr(expr);
+            if (token.type === "array" && token.childs.length === 1
+                && token.childs[0].type === "array_block") {
+                const length = token.childs[0].childs.length;
+                return { lo: length, hi: length };
+            }
+            if (token.type === "array" && token.childs.length === 2) {
+                const length = zpConstantLiteral(token.childs[0]);
+                return length === undefined ? full
+                    : { lo: length, hi: length };
+            }
+            if (token.type === "rom_array") {
+                const length = romArrayBytes(token).length;
+                return { lo: length, hi: length };
+            }
+            if (token.type === "literal" && token.out === "string") {
+                return { lo: token.txt.length, hi: token.txt.length };
+            }
+            if (token.type === "either" && token.childs.length === 3) {
+                const then = lengthIntervalOf(token.childs[1],
+                    env, seenParams, seenSigs);
+                const otherwise = lengthIntervalOf(token.childs[2],
+                    env, seenParams, seenSigs);
+                if (then.hi < then.lo) return otherwise;
+                if (otherwise.hi < otherwise.lo) return then;
+                return { lo: Math.min(then.lo, otherwise.lo),
+                    hi: Math.max(then.hi, otherwise.hi) };
+            }
+            if (token.type === "word" && token.childs.length === 0) {
+                const def = zpValueDef(token);
+                if (def === undefined) return full;
+                const substituted = env.get(def.token);
+                if (substituted !== undefined) {
+                    return lengthIntervalOf(substituted, env,
+                        seenParams, seenSigs);
+                }
+                const exact = S.zpUnknownLengths.has(def.token)
+                    ? undefined : S.zpKnownLengths.get(def.token);
+                if (exact !== undefined) {
+                    return { lo: exact, hi: exact };
+                }
+                const owner = paramOwner.get(def.token);
+                if (owner === undefined
+                    || !isArrayLikeType(def.internalType)
+                    || reassignedParams.has(def.token)
+                    || addrTakenParams.has(def.token)
+                    || unknownSignatures.has(owner.signature)) {
+                    return full;
+                }
+                if (seenParams.has(def.token)) return empty;
+                const innerSeen = new Set(seenParams);
+                innerSeen.add(def.token);
+                let lo = Infinity, hi = -Infinity, sites = 0;
+                for (const site of liveCallSites) {
+                    if (site.signature !== owner.signature
+                        || site.args.length <= owner.index) continue;
+                    sites++;
+                    const part = lengthIntervalOf(
+                        site.args[owner.index], new Map(),
+                        innerSeen, seenSigs);
+                    lo = Math.min(lo, part.lo);
+                    hi = Math.max(hi, part.hi);
+                }
+                return sites > 0 && hi >= lo ? { lo, hi } : full;
+            }
+            if (token.type === "word") {
+                const signature = callSignatureOf(token);
+                if (signature === undefined
+                    || unknownSignatures.has(signature)) return full;
+                if (seenSigs.has(signature)) return empty;
+                const params = paramDefsOf.get(signature) ?? [];
+                const innerEnv = new Map<Token, Token>();
+                params.forEach((param, index) => {
+                    if (token.childs[index] !== undefined) {
+                        innerEnv.set(param.token, token.childs[index]);
+                    }
+                });
+                const innerSeen = new Set(seenSigs);
+                innerSeen.add(signature);
+                let lo = Infinity, hi = -Infinity;
+                for (const exit of returnExprsOf(signature)) {
+                    const part = lengthIntervalOf(exit, innerEnv,
+                        seenParams, innerSeen);
+                    lo = Math.min(lo, part.lo);
+                    hi = Math.max(hi, part.hi);
+                }
+                return hi >= lo ? { lo, hi } : full;
+            }
+            return full;
+        };
+        for (const [signature, params] of paramDefsOf) {
+            if (unknownSignatures.has(signature)) continue;
+            params.forEach((param, index) => {
+                if (!isArrayLikeType(param.internalType)
+                    || reassignedParams.has(param.token)
+                    || addrTakenParams.has(param.token)) return;
+                let lo = Infinity, hi = -Infinity, sites = 0;
+                for (const site of liveCallSites) {
+                    if (site.signature !== signature
+                        || site.args.length <= index) continue;
+                    sites++;
+                    const part = lengthIntervalOf(
+                        site.args[index], new Map(),
+                        new Set([param.token]), new Set());
+                    lo = Math.min(lo, part.lo);
+                    hi = Math.max(hi, part.hi);
+                }
+                if (sites > 0 && hi >= lo
+                    && (lo > 0 || hi < 65535)) {
+                    S.zpLengthIntervals.set(param.token, { lo, hi });
+                }
+            });
+        }
     }
     for (const read of atReads) {
         if (!liveEvent(read)) continue;

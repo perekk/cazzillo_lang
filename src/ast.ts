@@ -1769,6 +1769,11 @@ export type CompilerState = {
     zpRangeUnknownDefs: Set<Token>;
     zpKnownLengths: Map<Token, number>;
     zpUnknownLengths: Set<Token>;
+    // Length interval of an array parameter, joined
+    // over its live call sites' argument lengths:
+    // a # read in the body proves [lo, hi] even when
+    // no single exact length does.
+    zpLengthIntervals: Map<Token, ZpInterval>;
     zpStaticArrays: ZpStaticArray[];
     zpStaticByAssignment: Map<Token, ZpStaticArray>;
     zpStaticByDef: Map<Token, ZpStaticArray>;
@@ -2186,6 +2191,7 @@ export const S: CompilerState = {
     // bound) and the byte range of a lenght expression.
     zpKnownLengths: new Map<Token, number>(),
     zpUnknownLengths: new Set<Token>(),
+    zpLengthIntervals: new Map<Token, ZpInterval>(),
     zpStaticArrays: [],
     zpStaticByAssignment: new Map<Token, ZpStaticArray>(),
     zpStaticByDef: new Map<Token, ZpStaticArray>(),
