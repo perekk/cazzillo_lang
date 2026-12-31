@@ -11399,6 +11399,22 @@ export function zpGenericLicmAnalyse(ast: Token): ZpGenericCsePlan[] {
     let unknownScalarWrite = false;
     const scanWrites = (token: Token) => {
         if (token.simBody || token.type === "ref_block") return;
+        if (token.type === "foreach" && token.foreachInfo !== undefined) {
+            // Binders and scan state are written implicitly
+            // every iteration: an expression reading the
+            // element or index binder is not loop-invariant,
+            // however pure it looks in the body.
+            const info = token.foreachInfo;
+            for (const def of [foreachBinderDef(token, info.indexName),
+                foreachBinderDef(token, info.valueName),
+                foreachHiddenDef(token, info.cursorName),
+                foreachHiddenDef(token, info.endName),
+                foreachHiddenDef(token, info.hiddenIndexName)]) {
+                if (def !== undefined && def.address >= 0) {
+                    written.push({ address: def.address, size: 4 });
+                }
+            }
+        }
         if (token.type === "poke" || token.type === "change"
             || token.type === "set_arrow" || token.type === "asm") memoryWrite = true;
         if (token.type === "word" && token.childs.length > 0
@@ -11423,6 +11439,7 @@ export function zpGenericLicmAnalyse(ast: Token): ZpGenericCsePlan[] {
         for (const child of token.childs) scanWrites(child);
     };
     if (ast.type === "while") scanWrites(ast.childs[0]);
+    if (ast.type === "foreach") scanWrites(ast);
     scanWrites(body);
     if (unknownScalarWrite) return [];
     const invariant = (token: Token) => {

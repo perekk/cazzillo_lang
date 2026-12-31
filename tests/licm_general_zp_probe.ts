@@ -86,5 +86,14 @@ await probe("nested", `include "lib/c64.cazz"
 prin run 9
 `, "558", true);
 
+// Foreach binder is written implicitly every iteration:
+// a pure expression reading it must never hoist.
+await probe("foreach-binder", `include "lib/c64.cazz"
+'xs array [10 20 30]
+'acc 0
+foreach xs '_' 'v' [ acc: acc + v * 7 + 3 ]
+prin acc
+`, "429", false);
+
 console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);
 if (failures > 0) Deno.exit(1);

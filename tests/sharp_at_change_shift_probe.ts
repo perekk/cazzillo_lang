@@ -2,8 +2,9 @@
 // two known at compile time (word 2, pair 4, wide 8),
 // so the runtime helpers must shift the index, never
 // call the 16-iteration generic MUL16. Regression:
-// non-compact Byte arrays (2-byte elements) ran sieve
-// 2.7x slower than compact packed bytes for this alone.
+// Non-compact Byte arrays once ran sieve 2.7x slower
+// than compact for this alone; Byte elements are now
+// packed in both modes, word/pair/wide still shift.
 import { compileCazzillo } from "../cazz.ts";
 
 const root = new URL("..", import.meta.url).pathname;
@@ -26,7 +27,7 @@ const cases: [string, string, string[]][] = [
 change a 257 1234
 prin [a at 257]`,
         ["RT_AT_WORD:", "RT_CHANGE_WORD:"]],
-    ["byte-noncompact", `include "lib/sharp.cazz"
+    ["byte-packed", `include "lib/sharp.cazz"
 'a array 300 Byte
 change a 257 7 !<
 prin [a at 257]`,
@@ -51,10 +52,14 @@ for (const compact of [false, true]) {
         check(tag + " compiles", built.binary !== undefined);
         for (const label of labels) {
             const start = asm.indexOf(label);
-            if (compact && name === "byte-noncompact") {
-                // Packed byte elements use AT_BYTE instead.
+            if (name === "byte-packed") {
+                // Packed byte elements in both modes use
+                // AT_BYTE/CHANGE_BYTE instead of word helpers.
                 check(tag + " packed byte path",
-                    asm.includes("RT_AT_BYTE:"), label);
+                    compact
+                        ? asm.includes(label === "RT_AT_WORD:"
+                            ? "RT_AT_BYTE:" : "RT_CHANGE_BYTE:")
+                        : !asm.includes(label), label);
                 continue;
             }
             check(tag + " has " + label, start >= 0);
