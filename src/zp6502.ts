@@ -17831,6 +17831,82 @@ export function zpBandBitTestPlan(condition: Token):
     return undefined;
 }
 
+// [x band MASK] compared against zero: the AND itself
+// sets Z, so no band result materialises and no compare
+// follows. Mask bytes that are zero are skipped; a mask
+// spanning bytes tests low first and falls to high only
+// when low is clear. Scalar slot and direct struct field
+// forms. Returns trueIfNonzero for the comparison.
+export function zpBandZeroTestPlan(condition: Token):
+    { bytes: Array<{ load: Assembly, mask: number }>, trueIfNonzero: boolean } | undefined {
+    const truth = zpComparisonTruth(condition.type);
+    if (truth === undefined || condition.childs.length !== 2) return undefined;
+    if (zpIsSignedCompare(condition)) return undefined;
+    const compare = (a: number, b: number): boolean =>
+        a < b ? truth.less : a === b ? truth.equal : truth.greater;
+    for (const side of [0, 1]) {
+        if (zpLongConstant(condition.childs[1 - side]) !== 0) continue;
+        const band = zpUnwrapExpr(condition.childs[side]);
+        if (band.type !== "band" || band.childs.length !== 2) continue;
+        for (const maskSide of [0, 1]) {
+            const mask = zpLongConstant(band.childs[maskSide]);
+            if (mask === undefined || mask === 0) continue;
+            const varToken = zpUnwrapExpr(band.childs[1 - maskSide]);
+            const bytes: Array<{ load: Assembly, mask: number }> = [];
+            const variable = zpLongVariable(varToken) ?? zpScalarVariable(varToken);
+            const field = variable === undefined ? zpDirectField(varToken) : undefined;
+            if (variable !== undefined && !zpIsXIndex(varToken)) {
+                if (mask >= 2 ** (variable.size * 8)) continue;
+                for (let k = 0; k < variable.size; k++) {
+                    const m = Math.floor(mask / 2 ** (8 * k)) % 256;
+                    if (m !== 0) bytes.push({ load: [`LDA ${variable.address + k}`], mask: m });
+                }
+            } else if (field !== undefined) {
+                if (mask >= 2 ** (field.size * 8)) continue;
+                for (let k = 0; k < field.size; k++) {
+                    const m = Math.floor(mask / 2 ** (8 * k)) % 256;
+                    if (m !== 0) bytes.push({
+                        load: [`LDY #${field.offset + k}`, `LDA (${field.pointer}),Y`],
+                        mask: m,
+                    });
+                }
+            } else continue;
+            if (bytes.length === 0) continue;
+            const trueIfZero = side === 0 ? compare(0, 0) : compare(0, 0);
+            const trueIfNonzero = side === 0 ? compare(1, 0) : compare(0, 1);
+            if (trueIfZero === trueIfNonzero) continue;
+            return { bytes, trueIfNonzero };
+        }
+    }
+    return undefined;
+}
+
+export function zpBandZeroBranchAsm(
+    plan: { bytes: Array<{ load: Assembly, mask: number }>, trueIfNonzero: boolean },
+    body: string, end: string, fallthrough: "body" | "end",
+): Assembly {
+    const id = S.zpLabelIndex++;
+    const skip = `zp_bandzero_skip_${id}`;
+    const nonzero = `zp_bandzero_nz_${id}`;
+    const asm: Assembly = [
+        `; zp: band test-zero fusion, AND sets Z, no result materialised`,
+    ];
+    plan.bytes.forEach((byte, i) => {
+        asm.push(...byte.load, `AND #${byte.mask}`);
+        if (i < plan.bytes.length - 1) asm.push(`BNE ${nonzero}`);
+    });
+    const branchIfTrue = plan.trueIfNonzero ? "BNE" : "BEQ";
+    const branchIfFalse = plan.trueIfNonzero ? "BEQ" : "BNE";
+    asm.push(...(fallthrough === "body"
+        ? [`${branchIfTrue} ${skip}`, `JMP ${end}`, `${skip}:`]
+        : [`${branchIfFalse} ${skip}`, `JMP ${body}`, `${skip}:`]));
+    if (plan.bytes.length > 1) {
+        asm.push(`${nonzero}:`,
+            `JMP ${plan.trueIfNonzero ? body : end}`);
+    }
+    return asm;
+}
+
 export function zpBandBitBranchAsm(
     plan: { address: number, bit: number, trueIfBit: boolean },
     body: string, end: string, fallthrough: "body" | "end",
@@ -17893,6 +17969,10 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
             const bitTest = zpBandBitTestPlan(condition);
             if (bitTest !== undefined) {
                 return zpBandBitBranchAsm(bitTest, body, end, fallthrough);
+            }
+            const bandZero = zpBandZeroTestPlan(condition);
+            if (bandZero !== undefined) {
+                return zpBandZeroBranchAsm(bandZero, body, end, fallthrough);
             }
             if (zpIsWide64Type(condition.childs[0].out)
                 || zpIsWide64Type(condition.childs[1].out)) {
