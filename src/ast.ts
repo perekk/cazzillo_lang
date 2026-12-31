@@ -1740,6 +1740,15 @@ export type CompilerState = {
     zpByteArrayElemMax: Map<Token, number>;
     zpScalarInterval: Map<Token, ZpInterval>;
     zpExactConstants: Map<Token, number>;
+    // The same exact scalars at 64-bit width, for wide
+    // consumers (zp64Constant and friends): a 2Long
+    // declared once with a literal past 2^32 is a
+    // compile-time constant there, and one declared
+    // with a small literal also feeds the narrow map
+    // above. Bits are sign-extended from the declared
+    // type, so a signed exact value converts the way a
+    // cast of the stored value would.
+    zpExact64Constants: Map<Token, bigint>;
     zpScalarReads: Map<Token, Token[]>;
     zpByteArraysPoisoned: boolean;
     zpRangeUnknownDefs: Set<Token>;
@@ -2149,6 +2158,7 @@ export const S: CompilerState = {
     // interval is not enough, because a read could precede the
     // assignment or skip it on a branch.
     zpExactConstants: new Map<Token, number>(),
+    zpExact64Constants: new Map<Token, bigint>(),
     zpScalarReads: new Map<Token, Token[]>(),
     zpByteArraysPoisoned: false,
     zpRangeUnknownDefs: new Set<Token>(),
@@ -2310,6 +2320,7 @@ export function resetCompilerState() {
     S.zpByteArrayElemMax = new Map();
     S.zpScalarInterval = new Map();
     S.zpExactConstants = new Map();
+    S.zpExact64Constants = new Map();
     S.zpScalarReads = new Map();
     S.zpByteArraysPoisoned = false;
     S.zpRangeUnknownDefs = new Set();

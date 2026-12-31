@@ -2265,6 +2265,7 @@ export function analyzeZpByteRanges(ast: Token) {
     S.zpByteArrayElemMax = new Map();
     S.zpScalarInterval = new Map();
     S.zpExactConstants = new Map();
+    S.zpExact64Constants = new Map();
     S.zpScalarReads = new Map();
     S.zpByteArraysPoisoned = false;
     S.zpRangeUnknownDefs = new Set();
@@ -3398,6 +3399,27 @@ export function analyzeZpByteRanges(ast: Token) {
         const value = zpConstantLiteral(expr);
         if (value !== undefined && value <= 65535) {
             S.zpExactConstants.set(key, value);
+        }
+        // The same single-write scalar at 64-bit width: a
+        // 2Long declared with a literal past 2^32 is exact
+        // for wide consumers, and one declared with a
+        // small literal (7 !2l) is exact for narrow
+        // consumers too, which the narrow literal reader
+        // above cannot see through the cast. Bits extend
+        // from the declared type the way a cast of the
+        // stored value would.
+        const constant = zpIntegerConstantBits(expr);
+        if (constant !== undefined) {
+            let bits = constant.bits;
+            if (constant.signed && constant.width < 64
+                && (bits >> BigInt(constant.width - 1)) !== 0n) {
+                bits |= ((1n << 64n) - 1n)
+                    ^ ((1n << BigInt(constant.width)) - 1n);
+            }
+            S.zpExact64Constants.set(key, bits);
+            if (bits <= 65535n && !S.zpExactConstants.has(key)) {
+                S.zpExactConstants.set(key, Number(bits));
+            }
         }
     }
 }
@@ -14309,6 +14331,23 @@ export function zpIntegerConstantBits(ast: Token):
             return { bits: value & ((1n << BigInt(width)) - 1n),
                 width, signed: signedOf(token.out) };
         } catch { return undefined; }
+    }
+    if (token.type === "word" && token.childs.length === 0) {
+        // A scalar proven exact at every read (single
+        // top-level literal declaration, no other write)
+        // is a constant at its own type width, masked
+        // from the 64-bit exact bits.
+        const def = zpValueDef(token);
+        const width = widthOf(token.out);
+        if (def !== undefined && width !== undefined
+            && !S.zpRangeUnknownDefs.has(def.token)) {
+            const bits = S.zpExact64Constants.get(def.token);
+            if (bits !== undefined) {
+                return { bits: bits & ((1n << BigInt(width)) - 1n),
+                    width, signed: signedOf(token.out) };
+            }
+        }
+        return undefined;
     }
     const castOut: Record<string, ValueType> = {
         cast_byte: "byte", cast_sbyte: "sbyte",
