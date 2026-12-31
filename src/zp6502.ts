@@ -1163,7 +1163,7 @@ export function zpStructVariable(ast: Token): { address: number } | undefined {
 // arrow layout (sizeOfValueType with struct-as-address). Fields
 // past the 6502 indirect-index range add the offset to the
 // record address in TOS instead (zpFieldPointerAsm).
-export function zpStructField(ast: Token): { offset: number, type: ValueType } | undefined {
+export function zpStructField(ast: Token): { offset: number, type: ValueType, key: Token } | undefined {
     if (ast.type !== "arrow" && ast.type !== "set_arrow") return undefined;
     const structChild = ast.childs[0];
     if (!zpIsStructType(structChild.out)) return undefined;
@@ -1175,7 +1175,7 @@ export function zpStructField(ast: Token): { offset: number, type: ValueType } |
     for (const element of structDef.elements) {
         if (element.name === componentName) {
             const type = element.def.internalType;
-            return { offset, type };
+            return { offset, type, key: element.def.token };
         }
         offset += sizeOfValueType(ast.context!, element.type, "c64", true, 1);
     }
@@ -1837,6 +1837,25 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         }
         return full;
     }
+    if (token.type === "arrow") {
+        // A scalar struct field's interval joins every
+        // construction initializer and set_arrow value for
+        // that field declaration, whole program, the same
+        // fixpoint as scalar variables. A computed poke or
+        // an uninitialised construction poisons it back to
+        // the full type range (see analyzeZpByteRanges).
+        const field = zpStructField(token);
+        if (field !== undefined && !S.zpRangeUnknownDefs.has(field.key)) {
+            const interval = S.zpScalarInterval.get(field.key);
+            if (interval !== undefined && interval.hi >= interval.lo) {
+                return {
+                    lo: Math.max(full.lo, interval.lo),
+                    hi: Math.min(full.hi, interval.hi),
+                };
+            }
+        }
+        return full;
+    }
     if (token.type === "lenght") {
         const length = zpKnownLengthOf(token);
         return length === undefined ? full : { lo: length, hi: length };
@@ -2166,6 +2185,11 @@ export function zpExprReferencesDef(ast: Token, defToken: Token): boolean {
     return ast.childs.some(child => zpExprReferencesDef(child, defToken));
 }
 
+export function zpExprReferencesField(ast: Token, fieldKey: Token): boolean {
+    if (ast.type === "arrow" && zpStructField(ast)?.key === fieldKey) return true;
+    return ast.childs.some(child => zpExprReferencesField(child, fieldKey));
+}
+
 export function analyzeZpByteRanges(ast: Token) {
     S.zpByteScalarMax = new Map();
     S.zpByteArrayElemMax = new Map();
@@ -2290,6 +2314,21 @@ export function analyzeZpByteRanges(ast: Token) {
         for (const child of token.childs) scanRecurrence(child);
     };
     const intervalEvents: IntervalEvent[] = [];
+    // Scalar struct field intervals, keyed by the field
+    // declaration token: construction initializers and
+    // set_arrow values join like scalar assignments. A
+    // poke at a computed or arena-range address, an
+    // uninitialised construction, or inc/dec on a field
+    // poisons every field interval back to full range:
+    // record memory is not tracked per instance, so the
+    // join is over the field declaration, whole program.
+    const fieldKeys = new Set<Token>();
+    // Poison events carry their enclosing signature: a
+    // computed poke in a library word nothing calls does
+    // not poison, the same reachability write events use.
+    const fieldPoisonEvents: Array<{
+        enclosing?: FunctionSignature, key?: Token,
+    }> = [];
     const writeCounts = new Map<Token, number>();
     const exactCandidates = new Map<Token, Token>();
     const noteWrite = (key: Token) =>
@@ -2619,6 +2658,74 @@ export function analyzeZpByteRanges(ast: Token) {
                 S.zpByteArraysPoisoned = true;
             }
         }
+        if (token.type === "set_arrow" && token.childs.length === 3) {
+            const field = zpStructField(token);
+            const range = field === undefined
+                ? undefined : scalarRange(field.type);
+            if (field !== undefined && range !== undefined) {
+                fieldKeys.add(field.key);
+                seedInterval(field.key);
+                intervalEvents.push({ enclosing: current,
+                    key: field.key, cap: range.hi, floor: range.lo,
+                    expr: token.childs[2],
+                });
+            }
+        }
+        if (token.type === "new") {
+            const record = zpRecordDefinition(token);
+            if (record === undefined) {
+                fieldPoisonEvents.push({ enclosing: current });
+            } else {
+                for (const element of record.structDef.elements) {
+                    const range = scalarRange(element.def.internalType);
+                    if (range === undefined) continue;
+                    fieldKeys.add(element.def.token);
+                    const init = record.record.childs.find(child =>
+                        child.type === "lit_word"
+                        && child.txt === element.name
+                        && child.childs.length === 1);
+                    if (init === undefined) {
+                        // Uninitialised field: arena garbage
+                        // is not an interval anyone proved.
+                        fieldPoisonEvents.push({
+                            enclosing: current, key: element.def.token,
+                        });
+                    } else {
+                        seedInterval(element.def.token);
+                        intervalEvents.push({ enclosing: current,
+                            key: element.def.token,
+                            cap: range.hi, floor: range.lo,
+                            expr: init.childs[0],
+                        });
+                    }
+                }
+            }
+        }
+        if ((token.type === "inc" || token.type === "dec")
+            && token.childs.length === 1
+            && zpUnwrapExpr(token.childs[0]).type === "arrow") {
+            const field = zpStructField(zpUnwrapExpr(token.childs[0]));
+            const range = field === undefined
+                ? undefined : scalarRange(field.type);
+            if (field !== undefined && range !== undefined) {
+                fieldKeys.add(field.key);
+                seedInterval(field.key);
+                intervalEvents.push({ enclosing: current,
+                    key: field.key, cap: range.hi, floor: range.lo,
+                });
+            }
+        }
+        if (token.type === "poke" && token.childs.length >= 1) {
+            // A literal poke into zero page, screen or IO
+            // cannot reach a record; a computed address or
+            // one in the arena range can, and poisons every
+            // field interval.
+            const address = zpConstantLiteral(token.childs[0]);
+            if (address === undefined
+                || (address >= 0x800 && address < 0xd000)) {
+                fieldPoisonEvents.push({ enclosing: current });
+            }
+        }
         if (token.type === "foreach" && token.foreachInfo !== undefined) {
             const valueDef = foreachBinderDef(token, token.foreachInfo.valueName);
             const iterable = token.childs[0];
@@ -2764,6 +2871,14 @@ export function analyzeZpByteRanges(ast: Token) {
     }
     const liveEvent = (e: { enclosing?: FunctionSignature }) =>
         e.enclosing === undefined || writeReachable.has(e.enclosing);
+    for (const poison of fieldPoisonEvents) {
+        if (!liveEvent(poison)) continue;
+        if (poison.key !== undefined) {
+            S.zpRangeUnknownDefs.add(poison.key);
+        } else {
+            for (const key of fieldKeys) S.zpRangeUnknownDefs.add(key);
+        }
+    }
     for (let i = events.length - 1; i >= 0; i--) {
         if (!liveEvent(events[i])) events.splice(i, 1);
     }
@@ -2905,7 +3020,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 const inner = zpUnwrapExpr(event.expr);
                 const cappedSelf = inner.type === "mod" || inner.type === "div"
                     || inner.type === "band" || inner.type === "shr";
-                interval = zpExprReferencesDef(event.expr, event.key) && !cappedSelf
+                interval = (zpExprReferencesDef(event.expr, event.key)
+                    || zpExprReferencesField(event.expr, event.key)) && !cappedSelf
                     ? { lo: floor, hi: event.cap }
                     : zpIntervalOf(event.expr);
                 if (interval.lo < floor || interval.hi > event.cap) {
