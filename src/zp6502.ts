@@ -2805,10 +2805,20 @@ export function analyzeZpByteRanges(ast: Token) {
             // A literal poke into zero page, screen or IO
             // cannot reach a record; a computed address or
             // one in the arena range can, and poisons every
-            // field interval.
+            // field interval. On the C64 the heap lives
+            // between the program image (ORG $0810, so the
+            // BASIC stub page below it is safe too) and
+            // $C000, where the data-stack page, the hires
+            // screen at $C400 and the static slots sit:
+            // a literal poke at or past $C000 writes those,
+            // never a record, the same heap bound the
+            // layout guard already assumes. Other targets
+            // keep the wider arena range.
             const address = zpConstantLiteral(token.childs[0]);
+            const arenaLo = S.compileTarget === "c64" ? 0x810 : 0x800;
+            const arenaHi = S.compileTarget === "c64" ? 0xc000 : 0xd000;
             if (address === undefined
-                || (address >= 0x800 && address < 0xd000)) {
+                || (address >= arenaLo && address < arenaHi)) {
                 fieldPoisonEvents.push({ enclosing: current });
             }
         }
