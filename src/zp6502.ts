@@ -3065,9 +3065,14 @@ export function analyzeZpByteRanges(ast: Token) {
                 return guards;
             }
             const bound = zpIntervalOf(found.guard.boundExpr);
-            // A bound at the full 32-bit cap stamps nothing
-            // narrower than the type range itself.
-            if (bound.hi > 4294967294) return guards;
+            // A bound past the 32-bit cap still stamps a
+            // 2Long field or scalar, whose full range is
+            // unbounded in double intervals (while
+            // e -> huge < lim64 proves huge below lim64);
+            // only an unbounded bound stamps nothing.
+            // Narrower reads min the stamp against their
+            // own type range in zpIntervalOf.
+            if (!Number.isFinite(bound.hi)) return guards;
             const hi = bound.hi - (found.guard.strict ? 1 : 0);
             if (hi < 0) return guards;
             const inner = new Map(guards);
