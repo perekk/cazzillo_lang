@@ -537,6 +537,11 @@ const signatureLabels = new Map<FunctionSignature, string>();
 // global scope forever.
 const soleOwnerDefs = new Set<VarDefinitionValue>();
 const soleOwnerFields = new Map<object, Set<string>>();
+// Sole-owner array elements: container definitions whose
+// every element slot is the only reference to its block,
+// and the change sites that may release the old element.
+const soleOwnerElemDefs = new Set<VarDefinitionValue>();
+const soleOwnerElemChanges = new Set<Token>();
 const soleOwnerZeroOffsets = new Map<FrameInfo, number[]>();
 // Validated move stores: store token -> source slot to
 // zero after the store, transferring sole ownership.
@@ -860,13 +865,13 @@ function heapEscapeAsm(type: ValueType, reg = "rax"): Assembly {
 // string, a rom-array, null or the new value itself
 // (self-assignment) release nothing. Preserves rax,
 // rcx and rdx.
-function heapReleaseOldAsm(operand: string): Assembly {
+function heapReleaseOldAsm(operand: string, newReg = "rax"): Assembly {
     if (!programAllocates) return [];
     usedRuntime.add("alloc");
     const label = `.Lrelease_${branchCounter++}`;
     return [
         `\tmov rdi, ${operand}\t; sole-owner old block`,
-        "\tcmp rdi, rax",
+        `\tcmp rdi, ${newReg}`,
         `\tje ${label}\t; self-assignment keeps it`,
         ...runtimeCallAsm("__cazz_heap_release"),
         `${label}:`,
@@ -890,7 +895,11 @@ function isFreshValueExpr(token: Token, selfDef?: VarDefinitionValue): boolean {
     const expr = unwrapSingle(token);
     switch (expr.type) {
         case "array":
-            return expr.childs.length >= 2;
+            // Sized form (size + element type) or literal
+            // form (one array_block of elements): both are
+            // a fresh allocation no other slot references.
+            return expr.childs.length >= 2
+                || expr.childs.some(child => child.type === "array_block");
         case "array_block":
         case "rom_array":
         case "new":
@@ -960,6 +969,8 @@ function isSoleOwnerField(
 function analyzeSoleOwners(prog: Token): void {
     soleOwnerDefs.clear();
     soleOwnerFields.clear();
+    soleOwnerElemDefs.clear();
+    soleOwnerElemChanges.clear();
     soleOwnerZeroOffsets.clear();
     moveSourceByStore.clear();
     if (!programAllocates) return;
@@ -971,6 +982,7 @@ function analyzeSoleOwners(prog: Token): void {
         destDef?: VarDefinitionValue,
         structDef?: object,
         fieldName?: string,
+        destElemDef?: VarDefinitionValue,
         valid: boolean,
     };
     type DefInfo = {
@@ -978,7 +990,7 @@ function analyzeSoleOwners(prog: Token): void {
         writeBad: boolean,
         defToken?: Token,
         readBad: boolean,
-        reads: { token: Token, retaining: boolean }[],
+        reads: { token: Token, retaining: boolean, parent?: Token, index: number }[],
         writeTokens: Token[],
     };
     type FieldInfo = {
@@ -987,8 +999,35 @@ function analyzeSoleOwners(prog: Token): void {
         readBad: boolean,
         moves: MoveSite[],
         writeTokens: Token[],
-        readTokens: Token[],
+        readTokens: { token: Token, parent?: Token, index: number, selfAssign: boolean }[],
     };
+    type ElemInfo = {
+        writes: number,
+        writeBad: boolean,
+        containerBad: boolean,
+        foreachBad: boolean,
+        moves: MoveSite[],
+        changeTokens: Token[],
+        reads: { token: Token, parent?: Token, index: number }[],
+    };
+    const elemInfoMap = new Map<VarDefinitionValue, ElemInfo>();
+    const elemOf = (def: VarDefinitionValue): ElemInfo => {
+        let info = elemInfoMap.get(def);
+        if (info === undefined) {
+            info = { writes: 0, writeBad: false, containerBad: false,
+                foreachBad: false, moves: [], changeTokens: [], reads: [] };
+            elemInfoMap.set(def, info);
+        }
+        return info;
+    };
+    // Interprocedural summaries, filled after the walk:
+    // per signature, which parameters retain their value
+    // (store/return/pass onward retaining) and which may
+    // write an untracked alias into an element.
+    const paramDefsOf = new Map<object, (VarDefinitionValue | undefined)[]>();
+    const paramRetains = new Map<object, boolean[]>();
+    const paramElemWriteBad = new Map<object, boolean[]>();
+    const callSites: { token: Token }[] = [];
     const defInfo = new Map<VarDefinitionValue, DefInfo>();
     const fieldInfoMap = new Map<object, Map<string, FieldInfo>>();
     const moveSites: MoveSite[] = [];
@@ -1025,6 +1064,7 @@ function analyzeSoleOwners(prog: Token): void {
         store: Token, rhs: Token,
         destDef?: VarDefinitionValue,
         structDef?: object, fieldName?: string,
+        destElemDef?: VarDefinitionValue,
     ): MoveSite | undefined => {
         const expr = unwrapSingle(rhs);
         if (expr.type !== "word" || expr.childs.length !== 0) return undefined;
@@ -1032,7 +1072,7 @@ function analyzeSoleOwners(prog: Token): void {
         if (source?.type !== "value" || !isHeapValueType(source.out)
             || source === destDef) return undefined;
         const site: MoveSite = {
-            store, rhs: expr, source, destDef, structDef, fieldName,
+            store, rhs: expr, source, destDef, structDef, fieldName, destElemDef,
             valid: false,
         };
         moveSites.push(site);
@@ -1070,6 +1110,43 @@ function analyzeSoleOwners(prog: Token): void {
         return true;
     };
 
+    // A fresh container whose element slots are known:
+    // a sized array (payloads are zero-filled), an array
+    // literal whose heap elements are all fresh/static,
+    // or either of those. Anything else may hold an
+    // alias in an element slot, so releasing the old
+    // element on change would be unsound.
+    const isKnownElemContainer = (token: Token): boolean => {
+        const expr = unwrapSingle(token);
+        if (expr.type === "array") {
+            const block = expr.childs.find(child => child.type === "array_block");
+            if (block === undefined) return expr.childs.length >= 2;
+            return block.childs.every(child => isFreshValueExpr(child));
+        }
+        if (expr.type === "array_block") {
+            return expr.childs.every(child => isFreshValueExpr(child));
+        }
+        if (expr.type === "either") {
+            return expr.childs.length === 3
+                && isKnownElemContainer(expr.childs[1])
+                && isKnownElemContainer(expr.childs[2]);
+        }
+        if (expr.type === "cast_derived") {
+            return isKnownElemContainer(expr.childs[0]);
+        }
+        return false;
+    };
+    const heapElemContainerDef = (token: Token): VarDefinitionValue | undefined => {
+        const expr = unwrapSingle(token);
+        if (expr.type !== "word" || expr.childs.length !== 0) return undefined;
+        const def = getWordDefinition(expr.context, expr.txt);
+        if (def?.type !== "value" || !(def.out instanceof Array)
+            || def.out[0] !== "array" || !isHeapValueType(def.out[1])) {
+            return undefined;
+        }
+        return def;
+    };
+
     const walk = (token: Token, parent: Token | undefined, index: number): void => {
         if (token.simBody) return;
         if (parent !== undefined) parentOf.set(token, parent);
@@ -1084,6 +1161,20 @@ function analyzeSoleOwners(prog: Token): void {
         }
         if (token.type === "lit_word") {
             const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function" && token.functionSignature !== undefined
+                && !isMacroSignature(token.functionSignature) && !def.naked) {
+                const signature = token.functionSignature;
+                const body = token.childs[0];
+                if (body?.type === "ref_block" && body.context !== undefined
+                    && !paramDefsOf.has(signature)) {
+                    const decls = body.childs.slice(0, signature.ins.length);
+                    const names = decls.map(decl => decl.txt).reverse();
+                    paramDefsOf.set(signature, names.map(name => {
+                        const paramDef = body.context!.varsDefinition[name];
+                        return paramDef?.type === "value" ? paramDef : undefined;
+                    }));
+                }
+            }
             if (def?.type === "function"
                 && (isMacroSignature(token.functionSignature)
                     || (token.functionSignature === undefined
@@ -1115,6 +1206,12 @@ function analyzeSoleOwners(prog: Token): void {
                         && !isFreshValueExpr(token.childs[0], def)) {
                         info.writeBad = true;
                     }
+                    if (def.out instanceof Array && def.out[0] === "array"
+                        && isHeapValueType(def.out[1])
+                        && move === undefined
+                        && !isKnownElemContainer(token.childs[0])) {
+                        elemOf(def).containerBad = true;
+                    }
                 }
             }
         } else if (token.type === "set_word") {
@@ -1130,6 +1227,12 @@ function analyzeSoleOwners(prog: Token): void {
                     if (move === undefined
                         && !isFreshValueExpr(token.childs[0], def)) {
                         info.writeBad = true;
+                    }
+                    if (def.out instanceof Array && def.out[0] === "array"
+                        && isHeapValueType(def.out[1])
+                        && move === undefined
+                        && !isKnownElemContainer(token.childs[0])) {
+                        elemOf(def).containerBad = true;
                     }
                 }
             }
@@ -1163,7 +1266,7 @@ function analyzeSoleOwners(prog: Token): void {
                     && getWordDefinition(parent.context, parent.txt) === def;
                 const retaining = !selfAssign && readRetains(parent, index);
                 const info = infoOf(def);
-                info.reads.push({ token, retaining });
+                info.reads.push({ token, retaining, parent, index });
                 if (retaining) info.readBad = true;
             }
         } else if (token.type === "arrow" && token.childs.length >= 2) {
@@ -1173,21 +1276,181 @@ function analyzeSoleOwners(prog: Token): void {
             if (structDef !== undefined) {
                 const fieldType = fieldInfo(token, structType, fieldName).type;
                 if (isHeapValueType(fieldType)) {
-                    fieldOf(structDef, fieldName).readTokens.push(token);
+                    fieldOf(structDef, fieldName).readTokens.push({ token, parent, index, selfAssign: false });
                     const selfAssign = parent?.type === "set_arrow"
                         && parent.childs[1]?.txt === fieldName
                         && structDefOf(parent,
                             getReturnTypeOfAWord(parent.childs[0])) === structDef;
+                    const reads = fieldOf(structDef, fieldName).readTokens;
+                    reads[reads.length - 1].selfAssign = selfAssign;
                     if (!selfAssign && readRetains(parent, index)) {
                         fieldOf(structDef, fieldName).readBad = true;
                     }
                 }
             }
         }
+        if (token.type === "word" && token.functionSignature !== undefined) {
+            callSites.push({ token });
+        }
+        if (token.type === "change" && token.childs.length === 3) {
+            const container = heapElemContainerDef(token.childs[0]);
+            if (container !== undefined) {
+                const info = elemOf(container);
+                info.writes++;
+                info.changeTokens.push(token);
+                const rhs = unwrapSingle(token.childs[2]);
+                const selfElem = rhs.type === "at"
+                    && heapElemContainerDef(rhs.childs[0]) === container;
+                if (!selfElem) {
+                    const move = noteMove(token, token.childs[2],
+                        undefined, undefined, undefined, container);
+                    if (move !== undefined) info.moves.push(move);
+                    else if (!isFreshValueExpr(token.childs[2])) {
+                        info.writeBad = true;
+                    }
+                }
+            }
+        }
+        if (token.type === "at" && token.childs.length >= 2) {
+            const container = heapElemContainerDef(token.childs[0]);
+            if (container !== undefined) {
+                elemOf(container).reads.push({ token, parent, index });
+            }
+        }
+        if (token.type === "foreach" && token.childs.length >= 1) {
+            const container = heapElemContainerDef(token.childs[0]);
+            if (container !== undefined) elemOf(container).foreachBad = true;
+        }
         token.childs.forEach((child, childIndex) => walk(child, token, childIndex));
     };
     prog.childs.forEach((child, index) => walk(child, prog, index));
     if (userAsm) return;
+
+    // Interprocedural summaries (fixpoint): a parameter
+    // retains when any read of it retains, where passing
+    // it onward retains only if the callee parameter
+    // retains. Naked/macro/unknown callees retain, as
+    // does a function whose value escapes (indirect call
+    // could pass anything anywhere). A parameter may
+    // write an untracked alias into an element when its
+    // body changes an element to a non-fresh value or
+    // passes it to such a parameter.
+    const escapedFunctions = new Set<object>();
+    const scanEscaped = (token: Token): void => {
+        if (token.type === "word" && token.childs.length === 0
+            && token.functionSignature === undefined) {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function") escapedFunctions.add(def);
+        }
+        token.childs.forEach(scanEscaped);
+    };
+    prog.childs.forEach(scanEscaped);
+    for (const [signature, params] of paramDefsOf) {
+        paramRetains.set(signature, params.map(() => false));
+        paramElemWriteBad.set(signature, params.map(() => false));
+    }
+    const callArgRetains = (call: Token, argIndex: number): boolean => {
+        const signature = call.functionSignature;
+        const def = getWordDefinition(call.context, call.txt);
+        if (signature === undefined || def?.type !== "function"
+            || def.naked || isMacroSignature(signature)
+            || escapedFunctions.has(def)) return true;
+        return paramRetains.get(signature)?.[argIndex] ?? true;
+    };
+    const callArgElemWriteBad = (call: Token, argIndex: number): boolean => {
+        const signature = call.functionSignature;
+        const def = getWordDefinition(call.context, call.txt);
+        if (signature === undefined || def?.type !== "function"
+            || def.naked || isMacroSignature(signature)
+            || escapedFunctions.has(def)) return true;
+        return paramElemWriteBad.get(signature)?.[argIndex] ?? true;
+    };
+    const readRetainsSummary = (
+        parent: Token | undefined, index: number,
+    ): boolean => {
+        let node = parent;
+        let childIndex = index;
+        while (node !== undefined
+            && ((node.type === "group" || node.type === "block")
+                && node.childs.length === 1)) {
+            childIndex = node.parent?.childs.indexOf(node) ?? -1;
+            node = node.parent;
+        }
+        if (node?.type === "word" && node.functionSignature !== undefined) {
+            return callArgRetains(node, childIndex);
+        }
+        return readRetains(parent, index);
+    };
+    const passEdges = new Map<VarDefinitionValue,
+        { call: Token, argIndex: number }[]>();
+    for (const { token: call } of callSites) {
+        call.childs.forEach((arg, argIndex) => {
+            const expr = unwrapSingle(arg);
+            if (expr.type !== "word" || expr.childs.length !== 0) return;
+            const def = getWordDefinition(expr.context, expr.txt);
+            if (def?.type !== "value") return;
+            const edges = passEdges.get(def) ?? [];
+            edges.push({ call, argIndex });
+            passEdges.set(def, edges);
+        });
+    }
+    let summaryChanged = true;
+    while (summaryChanged) {
+        summaryChanged = false;
+        for (const [signature, params] of paramDefsOf) {
+            params.forEach((paramDef, i) => {
+                if (paramDef === undefined) return;
+                const retains = paramRetains.get(signature)!;
+                if (!retains[i]) {
+                    const info = defInfo.get(paramDef);
+                    if (info?.reads.some(read => read.retaining
+                        && readRetainsSummary(read.parent, read.index))) {
+                        retains[i] = true;
+                        summaryChanged = true;
+                    }
+                }
+                const elemBad = paramElemWriteBad.get(signature)!;
+                if (!elemBad[i]) {
+                    const elem = elemInfoMap.get(paramDef);
+                    const directBad = elem !== undefined
+                        && (elem.writeBad || elem.moves.length > 0);
+                    const passBad = (passEdges.get(paramDef) ?? [])
+                        .some(edge => callArgElemWriteBad(
+                            edge.call, edge.argIndex));
+                    if (directBad || passBad) {
+                        elemBad[i] = true;
+                        summaryChanged = true;
+                    }
+                }
+            });
+        }
+    }
+    // Recompute retaining with summaries: a read passed
+    // to a non-retaining parameter no longer disqualifies.
+    for (const info of defInfo.values()) {
+        for (const read of info.reads) {
+            read.retaining = read.retaining
+                && readRetainsSummary(read.parent, read.index);
+        }
+        info.readBad = info.reads.some(read => read.retaining);
+    }
+    for (const fields of fieldInfoMap.values()) {
+        for (const info of fields.values()) {
+            info.readBad = info.readTokens.some(read => !read.selfAssign
+                && readRetainsSummary(read.parent, read.index));
+        }
+    }
+    for (const { token: call } of callSites) {
+        call.childs.forEach((arg, argIndex) => {
+            const expr = unwrapSingle(arg);
+            if (expr.type !== "word" || expr.childs.length !== 0) return;
+            const def = getWordDefinition(expr.context, expr.txt);
+            if (def?.type === "value" && callArgElemWriteBad(call, argIndex)) {
+                const elem = elemInfoMap.get(def);
+                if (elem !== undefined) elem.containerBad = true;
+            }
+        });
+    }
 
     // Expression hazards: a reassignment must not run
     // while an outer expression holds a pointer into
@@ -1239,11 +1502,20 @@ function analyzeSoleOwners(prog: Token): void {
             info.readBad = true;
         }
     }
+    for (const [container, info] of elemInfoMap) {
+        if (info.changeTokens.some(writeInHazard)) info.writeBad = true;
+        const containerWrites = defInfo.get(container)?.writeTokens ?? [];
+        if ((writeInFunction(info.changeTokens)
+                || writeInFunction(containerWrites))
+            && info.reads.some(read => readCallHazard(read.token))) {
+            info.writeBad = true;
+        }
+    }
     for (const fields of fieldInfoMap.values()) {
         for (const info of fields.values()) {
             if (info.writeTokens.some(writeInHazard)) info.writeBad = true;
             if (writeInFunction(info.writeTokens)
-                && info.readTokens.some(readCallHazard)) {
+                && info.readTokens.some(read => readCallHazard(read.token))) {
                 info.readBad = true;
             }
         }
@@ -1339,6 +1611,29 @@ function analyzeSoleOwners(prog: Token): void {
         }
         if (sole.size > 0) soleOwnerFields.set(structDef, sole);
     }
+    // Sole-owner elements: the container itself is sole,
+    // every container write held known elements, every
+    // change stores fresh or a validated move, and no
+    // element read retains (reach-through and passing to
+    // a non-retaining parameter are fine; foreach binder
+    // copies disqualify for now).
+    for (const [container, info] of elemInfoMap) {
+        if (!soleOwnerDefs.has(container) || info.writes === 0
+            || info.writeBad || info.containerBad || info.foreachBad
+            || !moveWriteOk(info.moves)) continue;
+        const readBad = info.reads.some(read => {
+            const selfChange = read.parent?.type === "change"
+                && read.index === 2
+                && heapElemContainerDef(read.parent.childs[0]) === container;
+            return !selfChange
+                && readRetainsSummary(read.parent, read.index);
+        });
+        if (readBad) continue;
+        soleOwnerElemDefs.add(container);
+        for (const change of info.changeTokens) {
+            soleOwnerElemChanges.add(change);
+        }
+    }
     // A move only zeroes its source when the destination
     // really is sole-owner; otherwise the store is an
     // ordinary aliasing copy and must keep the source.
@@ -1346,6 +1641,8 @@ function analyzeSoleOwners(prog: Token): void {
         if (!site.valid) continue;
         const destSole = site.destDef !== undefined
             ? soleOwnerDefs.has(site.destDef)
+            : site.destElemDef !== undefined
+            ? soleOwnerElemDefs.has(site.destElemDef)
             : site.structDef !== undefined && site.fieldName !== undefined
                 && soleOwnerFields.get(site.structDef)?.has(site.fieldName) === true;
         if (!destSole) {
@@ -5262,9 +5559,12 @@ function changeEmitter(): X86Emitter {
                         ...lines,
                         `\tmov rax, ${operand}\t; array base`,
                         ...heapEscapeAsm(type, "r8"),
+                        ...(soleOwnerElemChanges.has(token)
+                            ? heapReleaseOldAsm("[rax + r10 * 8]", "r8") : []),
                         elemSize(type) === 4
                             ? "\tmov DWORD PTR [rax + r10 * 4], r8d"
                             : "\tmov QWORD PTR [rax + r10 * 8], r8",
+                        ...moveZeroSourceAsm(token),
                     ];
                 }
                 return [
@@ -5276,8 +5576,11 @@ function changeEmitter(): X86Emitter {
                     "\tlea rax, [rax + r10 * 8]",
                     "\tlea rax, [rax + r10 * 8]\t; element slot, 16-byte elements",
                     ...heapEscapeAsm(type, "r8"),
+                    ...(soleOwnerElemChanges.has(token)
+                        ? heapReleaseOldAsm("[rax]", "r8") : []),
                     "\tmov QWORD PTR [rax], r8",
                     "\tmov QWORD PTR [rax + 8], r9",
+                    ...moveZeroSourceAsm(token),
                 ];
             }
             spillDepth -= 3;
@@ -5297,9 +5600,12 @@ function changeEmitter(): X86Emitter {
                     "\tpop rdx\t; length, checked already",
                     "\tpop rax\t; array address",
                     ...heapEscapeAsm(type, "r8"),
+                    ...(soleOwnerElemChanges.has(token)
+                        ? heapReleaseOldAsm("[rax + rcx * 8]", "r8") : []),
                     elemSize(type) === 4
                         ? "\tmov DWORD PTR [rax + rcx * 4], r8d"
                         : "\tmov QWORD PTR [rax + rcx * 8], r8",
+                    ...moveZeroSourceAsm(token),
                 ];
             }
             return [
@@ -5318,8 +5624,11 @@ function changeEmitter(): X86Emitter {
                 // at the allocating scope's exit while the
                 // array still pointed at it.
                 ...heapEscapeAsm(type, "r8"),
+                ...(soleOwnerElemChanges.has(token)
+                    ? heapReleaseOldAsm("[rcx]", "r8") : []),
                 "\tmov QWORD PTR [rcx], r8",
                 "\tmov QWORD PTR [rcx + 8], r9",
+                ...moveZeroSourceAsm(token),
             ];
         },
     };

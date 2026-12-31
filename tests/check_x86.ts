@@ -550,6 +550,106 @@ print a at 0
 print a at 1
 `);
 
+// Sole-owner array elements + interprocedural summaries
+// (Nadia heap2): an element slot of a sole container
+// releases its old block on change; an element copied
+// out disqualifies; passing a sole slot to a parameter
+// that only reaches through it keeps sole ownership,
+// while a parameter that stores it retains; a container
+// passed to a function that writes an untracked alias
+// into an element loses element sole ownership.
+const soleElem = await checkAgainstSimulator("sole-owner element release", `
+include "lib/std.cazz"
+'rows array [array [0] array [0]]
+'i 0
+while i < 50 [
+    change rows 0 array 1000 Number
+    change [rows at 0] 0 i
+    inc i
+]
+print rows at 0 at 0
+print i
+`);
+check("sole-owner element release emitted",
+    soleElem !== undefined
+    && soleElem.asm.includes("call __cazz_heap_release"));
+await checkAgainstSimulator("sole-owner element alias kept intact", `
+include "lib/std.cazz"
+'rows array [array [77] array [0]]
+'keep rows at 0
+'i 0
+while i < 50 [
+    change rows 0 array 1000 Number
+    change [rows at 0] 0 i
+    inc i
+]
+print keep at 0
+print rows at 0 at 0
+`);
+const soleSummary = await checkAgainstSimulator(
+    "sole-owner summary non-retaining parameter", `
+include "lib/std.cazz"
+'show :['a array Number print a at 0]
+'buf array [0]
+'i 0
+while i < 5 [
+    buf: array 1000 Number
+    change buf 0 i
+    show buf
+    inc i
+]
+`);
+check("sole-owner summary release emitted",
+    soleSummary !== undefined
+    && soleSummary.asm.includes("call __cazz_heap_release"));
+await checkAgainstSimulator("sole-owner summary retaining parameter", `
+include "lib/std.cazz"
+'saved array [0]
+'stash :['a array Number saved: a]
+'buf array [77]
+stash buf
+'i 0
+while i < 50 [
+    buf: array 1000 Number
+    change buf 0 i
+    inc i
+]
+print saved at 0
+print buf at 0
+`);
+const soleElemMove = await checkAgainstSimulator(
+    "sole-owner element move release", `
+include "lib/std.cazz"
+'rows array 2 array Number
+'i 0
+while i < 50 [
+    'a array 1000 Number
+    change a 0 i
+    change rows 0 a
+    inc i
+]
+print rows at 0 at 0
+`);
+check("sole-owner element move emitted",
+    soleElemMove !== undefined
+    && soleElemMove.asm.includes("call __cazz_heap_release")
+    && soleElemMove.asm.includes("moved-from slot emptied"));
+await checkAgainstSimulator("sole-owner element poisoned by callee", `
+include "lib/std.cazz"
+'saved array [77]
+'poison :['c array array Number change c 0 saved]
+'rows array [array [0] array [0]]
+poison rows
+'i 0
+while i < 50 [
+    change rows 0 array 1000 Number
+    change [rows at 0] 0 i
+    inc i
+]
+print saved at 0
+print rows at 0 at 0
+`);
+
 // Heap segments (example 198): growth past the first
 // 1 MiB segment, reuse on the second peak. Values match
 // the simulator; the operating-system requests are
