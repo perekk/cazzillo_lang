@@ -10611,9 +10611,16 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
         }
         // Variable count, Byte/Number/Long: high bytes prove
         // it below 32 or the result is the defined 0, then a
-        // carry-chain shift loop counted in Y.
+        // carry-chain shift loop counted in Y. A struct
+        // field count reads through (pointer),Y in the check
+        // itself, read once before the loop, no register
+        // materialisation; a signed field's high bytes take
+        // the same defined-zero path as a signed slot.
         const directLong = zpDirectLong(ast.childs[1]);
         const direct = zpDirectScalar(ast.childs[1]);
+        const countFieldRaw = zpDirectField(ast.childs[1], false, true);
+        const countField = directLong === undefined && direct === undefined
+            ? countFieldRaw : undefined;
         let evalAsm: Assembly = [];
         let countBytes: string[];
         if (directLong !== undefined) {
@@ -10621,6 +10628,9 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
         } else if (direct !== undefined) {
             countBytes = [`${direct.address}`,
                 direct.size === 2 ? `${direct.address + 1}` : "#0", "#0", "#0"];
+        } else if (countField !== undefined) {
+            countBytes = [0, 1, 2, 3].map(k => k < countField.size
+                ? `(${countField.pointer}),Y` : "#0");
         } else if (zpIsWide32Type(ast.childs[1].out)) {
             evalAsm = compileLongExpr(ast.childs[1], reg + 2);
             countBytes = zpLongRegBytes(reg + 2);
@@ -10637,18 +10647,24 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
             : ast.out === "slong"
             ? [`LDA ${bytes[3]}`, "CMP #$80", `ROR ${bytes[3]}`, `ROR ${bytes[2]}`, `ROR ${bytes[1]}`, `ROR ${bytes[0]}`]
             : [`LSR ${bytes[3]}`, `ROR ${bytes[2]}`, `ROR ${bytes[1]}`, `ROR ${bytes[0]}`];
+        const countLoadY = (k: number): Assembly => countField === undefined
+            ? [] : [`LDY #${countField.offset + k}`];
         const highCheck: Assembly = [];
-        const highBytes = countBytes.slice(1).filter(b => b !== "#0");
-        if (highBytes.length > 0) {
-            highCheck.push(`LDA ${highBytes[0]}`);
-            for (const byte of highBytes.slice(1)) highCheck.push(`ORA ${byte}`);
+        const highIndexes = [1, 2, 3].filter(k => countBytes[k] !== "#0");
+        if (highIndexes.length > 0) {
+            highCheck.push(...countLoadY(highIndexes[0]),
+                `LDA ${countBytes[highIndexes[0]]}`);
+            for (const k of highIndexes.slice(1)) {
+                highCheck.push(...countLoadY(k), `ORA ${countBytes[k]}`);
+            }
             highCheck.push(`BNE ${zero}`);
         }
         return [
             ...head,
             ...evalAsm,
-            `; zp: Long R${reg}/R${reg + 1} ${ast.txt} by variable count, count >= 32 yields 0`,
+            `; zp: Long R${reg}/R${reg + 1} ${ast.txt} by variable count${countField === undefined ? "" : ` from struct field at offset ${countField.offset} through zp slot ${countField.pointer}`}, count >= 32 yields 0`,
             ...highCheck,
+            ...countLoadY(0),
             `LDA ${countBytes[0]}`,
             "CMP #32",
             `BCS ${zero}`,
@@ -15512,6 +15528,13 @@ export function zpSlotDirectLongSelfAssign(
         }
         const directLong = zpDirectLong(count);
         const direct = zpDirectScalar(count);
+        // A struct field count reads through (pointer),Y in
+        // the check itself, fully consumed into Y before
+        // the slot shifts, so even a pointer slot sharing
+        // the target bytes is exact.
+        const countFieldRaw = zpDirectField(count, false, true);
+        const countField = directLong === undefined && direct === undefined
+            ? countFieldRaw : undefined;
         let evalAsm: Assembly = [];
         let countBytes: string[];
         if (directLong !== undefined
@@ -15521,6 +15544,9 @@ export function zpSlotDirectLongSelfAssign(
             && !(direct.address < target + 4 && target < direct.address + direct.size)) {
             countBytes = [`${direct.address}`,
                 direct.size === 2 ? `${direct.address + 1}` : "#0", "#0", "#0"];
+        } else if (countField !== undefined) {
+            countBytes = [0, 1, 2, 3].map(k => k < countField.size
+                ? `(${countField.pointer}),Y` : "#0");
         } else if (zpIsPureExpr(count)) {
             const needed = zpLongOperandNeeded(count);
             if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
@@ -15536,15 +15562,21 @@ export function zpSlotDirectLongSelfAssign(
         const oneShift = expr.type === "shl"
             ? [`ASL ${bytes[0]}`, `ROL ${bytes[1]}`, `ROL ${bytes[2]}`, `ROL ${bytes[3]}`]
             : [`LSR ${bytes[3]}`, `ROR ${bytes[2]}`, `ROR ${bytes[1]}`, `ROR ${bytes[0]}`];
-        const highBytes = countBytes.slice(1).filter(b => b !== "#0");
+        const countLoadY = (k: number): Assembly => countField === undefined
+            ? [] : [`LDY #${countField.offset + k}`];
+        const highIndexes = [1, 2, 3].filter(k => countBytes[k] !== "#0");
         return [
             comment,
             ...evalAsm,
-            ...(highBytes.length > 0 ? [
-                `LDA ${highBytes[0]}`,
-                ...highBytes.slice(1).map(b => `ORA ${b}`),
+            ...(highIndexes.length > 0 ? [
+                ...countLoadY(highIndexes[0]),
+                `LDA ${countBytes[highIndexes[0]]}`,
+                ...highIndexes.slice(1).flatMap(k => [
+                    ...countLoadY(k), `ORA ${countBytes[k]}`,
+                ]),
                 `BNE ${zero}`,
             ] : []),
+            ...countLoadY(0),
             `LDA ${countBytes[0]}`,
             "CMP #32",
             `BCS ${zero}`,
