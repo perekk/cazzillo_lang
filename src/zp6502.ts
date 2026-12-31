@@ -4935,23 +4935,45 @@ export function analyzeZpByteRanges(ast: Token) {
             }
             return hi >= lo ? { lo, hi } : empty;
         };
-        for (const key of arrayAssigns.keys()) {
-            if (S.zpLengthIntervals.has(key)
-                || addrTakenParams.has(key)) continue;
-            const interval = aliasLengthOf(key, new Set());
-            if (interval.hi >= interval.lo
-                && (interval.lo > 0 || interval.hi < 65535)) {
-                S.zpLengthIntervals.set(key, interval);
-            }
-        }
         // Array field length: every live construction
         // initializer and set_arrow value joins, the
         // same whole-program join scalar fields get. A
         // poisoned field key (uninitialised
         // construction, computed poke) proves nothing.
-        // Two passes so a field initialised from
-        // another array field sees its interval.
-        for (let pass = 0; pass < 2; pass++) {
+        // Alias and field lengths feed each other (an
+        // alias of e -> arr, a field initialised from
+        // an alias or another field), so both joins
+        // run in shared passes until neither tightens:
+        // a stored interval is only ever replaced by
+        // a strictly tighter one, and a parameter key
+        // keeps its call-site interval (aliasLengthOf
+        // reads full for it, never tighter).
+        const storeLength = (key: Token,
+            interval: ZpInterval): boolean => {
+            if (interval.hi < interval.lo
+                || (interval.lo <= 0
+                    && interval.hi >= 65535)) return false;
+            const held = S.zpLengthIntervals.get(key);
+            // Intersecting two proven intervals is
+            // proven, and keeps the join monotone even
+            // if a later pass recomputes one bound
+            // wider than an earlier pass proved.
+            const next = held === undefined ? interval
+                : { lo: Math.max(held.lo, interval.lo),
+                    hi: Math.min(held.hi, interval.hi) };
+            if (next.hi < next.lo || (held !== undefined
+                && held.lo === next.lo
+                && held.hi === next.hi)) return false;
+            S.zpLengthIntervals.set(key, next);
+            return true;
+        };
+        for (let pass = 0; pass < 4; pass++) {
+            let changed = false;
+            for (const key of arrayAssigns.keys()) {
+                if (addrTakenParams.has(key)) continue;
+                changed = storeLength(key,
+                    aliasLengthOf(key, new Set())) || changed;
+            }
             for (const [key, writes] of fieldArrayWrites) {
                 if (S.zpRangeUnknownDefs.has(key)) continue;
                 const live = writes.filter(write => liveEvent(write));
@@ -4963,10 +4985,10 @@ export function analyzeZpByteRanges(ast: Token) {
                     lo = Math.min(lo, part.lo);
                     hi = Math.max(hi, part.hi);
                 }
-                if (hi >= lo && (lo > 0 || hi < 65535)) {
-                    S.zpLengthIntervals.set(key, { lo, hi });
-                }
+                changed = storeLength(key, { lo, hi })
+                    || changed;
             }
+            if (!changed) break;
         }
     }
     // Array definitions returned from some signature:
