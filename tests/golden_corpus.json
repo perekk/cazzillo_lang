@@ -4810,7 +4810,7 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 1000171,
-      "asmSha256": "dbb21e5473e63af44948f80110c124775c0b57033604983baaf3112cfea1c170"
+      "asmSha256": "e33d91853d9d25795831f8b3e6b9798d7c6cb3127b4b6753c12ee024cee12658"
     },
     {
       "id": "example:x86/222_retro_patterns.cazz:linux",
