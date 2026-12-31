@@ -15826,6 +15826,37 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
                 `${variable.address + 1}`, variable.size === 2),
         ];
     }
+    if (variable.size === 1 && ast.childs[0].out === "bool") {
+        // Bool slot from a band test against zero (or a
+        // single bit): the AND zero flag branches straight
+        // to the 0/1 select stored into the slot, no R0
+        // round trip. The bool slot cannot alias the band
+        // source, a differently typed variable or field.
+        const bandZero = zpBandZeroTestPlan(ast.childs[0]);
+        const bitTest = bandZero === undefined
+            ? zpBandBitTestPlan(ast.childs[0]) : undefined;
+        if (bandZero !== undefined || bitTest !== undefined) {
+            const id = S.zpLabelIndex++;
+            const trueLabel = `zp_bandbool_true_${id}`;
+            const falseLabel = `zp_bandbool_false_${id}`;
+            const doneLabel = `zp_bandbool_done_${id}`;
+            return [
+                `; zp-registers: assignment to ${ast.txt} from a band test straight into its slot at ${variable.address}, no R0 round trip, no 16-bit stack`,
+                ...(bandZero !== undefined
+                    ? zpBandZeroBranchAsm(bandZero, trueLabel, falseLabel, "end")
+                    : zpBandBitBranchAsm(bitTest!, trueLabel, falseLabel, "end")),
+                `${falseLabel}:`,
+                "LDA #0",
+                // LDA #0 sets Z: the branch over the true
+                // load always takes, two bytes for a JMP.
+                `BEQ ${doneLabel}`,
+                `${trueLabel}:`,
+                "LDA #1",
+                `${doneLabel}:`,
+                `STA ${variable.address}`,
+            ];
+        }
+    }
     if (variable.size === 1) {
         const accumulator = compileByteExprToAccumulator(ast.childs[0]);
         if (accumulator !== undefined) {

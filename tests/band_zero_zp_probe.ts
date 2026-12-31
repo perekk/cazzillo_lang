@@ -38,5 +38,11 @@ check("zp compile succeeds", zp.success, zp.stderr);
 check("zp zero classic fallback", (zp.stdout + zp.stderr).includes("zp fallback report: 0 emitted"), zp.stdout + zp.stderr);
 const asm = Deno.readTextFileSync(sourcePath.replace(/\.cazz$/, ".asm"));
 check("band test-zero fusion present", (asm.match(/band test-zero fusion/g) ?? []).length >= 5, asm);
+// Bool assignment from a band test selects straight into
+// the slot: LDA #0 / BEQ over LDA #1 / STA slot, no R0.
+check("band bool assignment direct into slot",
+    (asm.match(/assignment to b from a band test straight into its slot/g) ?? []).length === 2, asm);
+check("band bool select shape",
+    /LDA #0\n\tBEQ zp_bandbool_done_\d+\nzp_bandbool_true_\d+:\n\tLDA #1\nzp_bandbool_done_\d+:\n\tSTA \d+/.test(asm), asm);
 console.log(failures === 0 ? "BAND ZERO ZP PROBE ALL OK" : `${failures} FAILURES`);
 if (failures) Deno.exit(1);
