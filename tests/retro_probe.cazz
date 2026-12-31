@@ -95,6 +95,16 @@ check "blit grab packed"
 color WHITE plot 11 11
 check "checksum moves" [retro-checksum = sum1] !
 
+copy-charset default-charset
+background BLACK clear-graphics
+color WHITE gtext 1 1 "A"
+check "gtext default font"
+  [[point 9 10] = WHITE !<] and [[point 8 10] = BLACK !<]
+'custom-charset byte-array '[0 0 0 0 0 0 0 0 255 255 255 255 255 255 255 255]
+copy-charset custom-charset
+gtext 3 1 "A"
+check "gtext redefinable font" [point 24 8] = WHITE !<
+
 ; Sprites (Ilaria): software, C64 vocabulary,
 ; 256 instances, wrap, priority, collisions.
 background BLACK clear-graphics
