@@ -3978,6 +3978,24 @@ function litWordEmitter(): M68kEmitter {
             isSkippedBody(token) || isParamDecl(token) ? undefined : [],
 
         emit: (token) => {
+            // A record field definition in a construction:
+            // the record address is on top of the stack
+            // (the record prelude pushed it), the value in
+            // d0/d1. Field names are not variables, so
+            // there is no definition to look up (see the
+            // x86 emitter): the store is decided by
+            // position, never by an outer word of the
+            // same name.
+            if (token.parent?.type === "record"
+                && token.parent.parent?.txt === "new") {
+                const field = fieldInfo(token,
+                    token.parent.parent?.out, token.txt);
+                return [
+                    "\tmovea.l (sp),a0\t; record being built",
+                    ...heapEscapeAsm(field.type),
+                    ...storeToSlotAsm(field.type, field.offset),
+                ];
+            }
             const def = getWordDefinition(token.context, token.txt);
             if (def === undefined) {
                 logError(token.loc,
@@ -3991,19 +4009,6 @@ function litWordEmitter(): M68kEmitter {
                 return [`; struct declaration '${token.txt}'`];
             }
             if (isParamDecl(token)) return [];
-
-            // A record field definition: the record
-            // address is on top of the stack (the record
-            // prelude pushed it), the value in d0/d1.
-            if (token.parent?.type === "record") {
-                const field = fieldInfo(token,
-                    token.parent.parent?.out, token.txt);
-                return [
-                    "\tmovea.l (sp),a0\t; record being built",
-                    ...heapEscapeAsm(field.type),
-                    ...storeToSlotAsm(field.type, field.offset),
-                ];
-            }
             return storeVarAsm(token, def);
         },
     };

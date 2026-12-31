@@ -680,6 +680,21 @@ function compileNode(token: Token): Assembly {
         case "cast_derived":
             return compileNode(token.childs[0]);
         case "lit_word": {
+            // A record field in a construction stores by
+            // position: field names are not variables and
+            // have no definition to look up (see x86).
+            if (token.parent?.type === "record"
+                && token.parent.parent?.txt === "new") {
+                const field = fieldInfo(token,
+                    token.parent.parent?.out, token.txt);
+                return [
+                    ...compileNode(token.childs[0]),
+                    ...pushImm(field.offset),
+                    ...runtimeCall(wordsOf(field.type) > 2
+                        ? `STOREF_WIDE${wordsOf(field.type) * 2}`
+                        : isPair(field.type) ? "STOREF2" : "STOREF"),
+                ];
+            }
             const def = getWordDefinition(token.context, token.txt);
             if (def?.type === "function" || def?.type === "struct" || def?.type === "derived") {
                 return [`; definition of '${token.txt}'`];
@@ -701,18 +716,6 @@ function compileNode(token: Token): Assembly {
                     || child.type === "word_type"
                     || child.grabFromStack)) {
                 return [];
-            }
-            if (token.parent?.type === "record") {
-                // Field value: record address below on stack.
-                const field = fieldInfo(token, token.parent.parent?.out,
-                    token.txt);
-                return [
-                    ...compileNode(child),
-                    ...pushImm(field.offset),
-                    ...runtimeCall(wordsOf(field.type) > 2
-                        ? `STOREF_WIDE${wordsOf(field.type) * 2}`
-                        : isPair(field.type) ? "STOREF2" : "STOREF"),
-                ];
             }
             if (token.deadInit) return [`; dead initializer of '${token.txt}'`];
             return [...(def.out === undefined ? compileNode(child)

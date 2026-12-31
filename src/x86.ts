@@ -3055,6 +3055,24 @@ function litWordEmitter(): X86Emitter {
             isSkippedBody(token) || isParamDecl(token) ? undefined : [],
 
         emit: (token) => {
+            // A record field definition in a construction:
+            // the record address is on top of the stack
+            // (the record prelude pushed it), the value in
+            // rax/rdx. Field names are not variables, so
+            // there is no definition to look up -- resolving
+            // one found a phantom slot before Bruno's fix
+            // and finds nothing (or an unrelated outer word)
+            // after it. The store is decided by position.
+            if (token.parent?.type === "record"
+                && token.parent.parent?.txt === "new") {
+                const field = fieldInfo(token,
+                    token.parent.parent?.out, token.txt);
+                return [
+                    "\tmov rcx, QWORD PTR [rsp]\t; record being built",
+                    ...heapEscapeAsm(field.type),
+                    ...storeToSlotAsm(field.type, field.offset),
+                ];
+            }
             const def = getWordDefinition(token.context, token.txt);
             if (def === undefined) {
                 logError(token.loc,
@@ -3068,19 +3086,6 @@ function litWordEmitter(): X86Emitter {
                 return [`\t; struct declaration '${token.txt}'`];
             }
             if (isParamDecl(token)) return [];
-
-            // A record field definition: the record
-            // address is on top of the stack (the record
-            // prelude pushed it), the value in rax/rdx.
-            if (token.parent?.type === "record") {
-                const field = fieldInfo(token,
-                    token.parent.parent?.out, token.txt);
-                return [
-                    "\tmov rcx, QWORD PTR [rsp]\t; record being built",
-                    ...heapEscapeAsm(field.type),
-                    ...storeToSlotAsm(field.type, field.offset),
-                ];
-            }
             return storeVarAsm(token, def);
         },
     };
