@@ -2558,7 +2558,8 @@ export function zpExprReferencesField(ast: Token, fieldKey: Token): boolean {
     return ast.childs.some(child => zpExprReferencesField(child, fieldKey));
 }
 
-export function analyzeZpByteRanges(ast: Token) {
+export function analyzeZpByteRanges(ast: Token,
+    pokeAddressesProvenDisjoint = false) {
     S.zpByteScalarMax = new Map();
     S.zpByteArrayElemMax = new Map();
     S.zpByteArrayElemMaxProven = new Set();
@@ -2736,6 +2737,21 @@ export function analyzeZpByteRanges(ast: Token) {
     // not poison, the same reachability write events use.
     const fieldPoisonEvents: Array<{
         enclosing?: FunctionSignature, key?: Token,
+    }> = [];
+    // Computed pokes that would poison: kept with their
+    // ancestor path so the end of the analysis can try
+    // to prove every live poke address disjoint from
+    // the arena (interval, or a sequential pointer
+    // reset to a literal outside the arena and advanced
+    // only inside literal-bound loops). When every live
+    // poke proves disjoint, the analysis reruns once
+    // with poke poison off: the first run's intervals
+    // are conservative, so the proof they feed is
+    // sound, and the rerun recovers the element
+    // maxima and field intervals the poke blocked.
+    const pokeCandidates: Array<{
+        enclosing?: FunctionSignature, token: Token,
+        ancestors: Token[],
     }> = [];
     // Exact field constants: every live construction
     // initialiser for the field, and every live
@@ -4078,8 +4094,12 @@ export function analyzeZpByteRanges(ast: Token) {
             const arenaHi = S.compileTarget === "c64" ? 0xc000 : 0xd000;
             if (address === undefined
                 || (address >= arenaLo && address < arenaHi)) {
-                fieldPoisonEvents.push({ enclosing: current });
-                arrayPoisonEvents.push({ enclosing: current });
+                pokeCandidates.push({ enclosing: current,
+                    token, ancestors: [...ancestors] });
+                if (!pokeAddressesProvenDisjoint) {
+                    fieldPoisonEvents.push({ enclosing: current });
+                    arrayPoisonEvents.push({ enclosing: current });
+                }
             }
         }
         if ((token.type === "change" && token.childs.length === 3)
@@ -8222,6 +8242,153 @@ export function analyzeZpByteRanges(ast: Token) {
     }
     seedArrayConsumers();
     runScalarPhase(false);
+    if (!pokeAddressesProvenDisjoint) {
+        const livePokes = pokeCandidates.filter(c => liveEvent(c));
+        const arenaLo = S.compileTarget === "c64" ? 0x810 : 0x800;
+        const arenaHi = S.compileTarget === "c64" ? 0xc000 : 0xd000;
+        const disjoint = (lo: number, hi: number) =>
+            hi < arenaLo || lo >= arenaHi;
+        // A literal assignment to the definition among
+        // the statements preceding the path child in an
+        // ancestor block, innermost block first. The
+        // returned index is the ancestor block's, so
+        // the loops between the reset and the poke are
+        // the while ancestors after it.
+        const precedingLiteralAssign = (
+            ancestors: Token[], token: Token, key: Token,
+        ): { value: number, blockIndex: number } | undefined => {
+            for (let i = ancestors.length - 1; i >= 0; i--) {
+                const node = ancestors[i];
+                if (node.type !== "block" && node.type !== "prog"
+                    && node.type !== "group") continue;
+                const next = ancestors[i + 1] ?? token;
+                const at = node.childs.indexOf(next);
+                if (at < 0) continue;
+                for (let j = at - 1; j >= 0; j--) {
+                    const stmt = zpUnwrapExpr(node.childs[j]);
+                    if ((stmt.type === "set_word"
+                            || stmt.type === "lit_word")
+                        && stmt.childs.length === 1
+                        && zpValueDef(stmt)?.token === key) {
+                        const value = zpConstantLiteral(
+                            stmt.childs[0]);
+                        // A nearer non-literal assignment
+                        // overwrites any older literal
+                        // reset on the path.
+                        if (value === undefined) return undefined;
+                        return { value, blockIndex: i };
+                    }
+                }
+            }
+            return undefined;
+        };
+        const pokeDisjoint = (candidate: typeof livePokes[number]):
+            boolean => {
+            const address = candidate.token.childs[0];
+            const interval = zpIntervalOf(address);
+            if (disjoint(interval.lo, interval.hi)) return true;
+            // Sequential pointer: the address is a word
+            // reset to a literal outside the arena on
+            // the path to the poke, advanced by a single
+            // inc inside literal-bound counter loops and
+            // written nowhere else in those loops, with
+            // no call or asm that could move it. The
+            // product of the loop trip bounds caps the
+            // advance between resets.
+            const word = zpUnwrapExpr(address);
+            if (word.type !== "word" || word.childs.length !== 0) {
+                return false;
+            }
+            const def = zpValueDef(word);
+            if (def === undefined
+                || S.zpRangeUnknownDefs.has(def.token)) return false;
+            const reset = precedingLiteralAssign(
+                candidate.ancestors, candidate.token, def.token);
+            if (reset === undefined
+                || !disjoint(reset.value, reset.value)) return false;
+            // A definition boundary between reset and
+            // poke breaks the bound: the body can run
+            // again per call without the reset.
+            if (candidate.ancestors.slice(reset.blockIndex + 1)
+                .some(node => node.type === "ref_block")) {
+                return false;
+            }
+            const loops = candidate.ancestors
+                .slice(reset.blockIndex + 1)
+                .filter(node => node.type === "while"
+                    && node.childs.length === 2);
+            if (loops.length === 0) return false;
+            let trips = 1;
+            for (const loop of loops) {
+                const guard = branchGuards(loop.childs[0])
+                    .find(found => !found.lower && !found.field
+                        && zpConstantLiteral(
+                            found.guard.boundExpr) !== undefined);
+                if (guard === undefined) return false;
+                const bound = zpConstantLiteral(
+                    guard.guard.boundExpr)!;
+                const counterReset = precedingLiteralAssign(
+                    candidate.ancestors, loop, guard.key);
+                if (counterReset === undefined) return false;
+                const trip = (guard.guard.strict
+                    ? bound : bound + 1) - counterReset.value;
+                if (trip < 0) return false;
+                trips *= Math.max(trip, 1);
+                if (trips > 65536) return false;
+                let counterIncs = 0;
+                let counterWrites = 0;
+                const scanCounter = (node: Token) => {
+                    if ((node.type === "inc" || node.type === "dec")
+                        && node.childs.length === 1
+                        && zpValueDef(node.childs[0])?.token
+                            === guard.key) {
+                        counterWrites++;
+                        if (node.type === "inc") counterIncs++;
+                    }
+                    if ((node.type === "set_word"
+                            || node.type === "lit_word")
+                        && zpValueDef(node)?.token === guard.key) {
+                        counterWrites++;
+                    }
+                    node.childs.forEach(scanCounter);
+                };
+                scanCounter(loop.childs[1]);
+                if (counterIncs !== 1 || counterWrites !== 1) {
+                    return false;
+                }
+            }
+            let incs = 0;
+            let writes = 0;
+            let calls = 0;
+            const scanBody = (node: Token) => {
+                if (node.type === "asm" || zpIsFunctionCall(node)) {
+                    calls++;
+                }
+                if ((node.type === "inc" || node.type === "dec")
+                    && node.childs.length === 1
+                    && zpValueDef(node.childs[0])?.token
+                        === def.token) {
+                    writes++;
+                    if (node.type === "inc") incs++;
+                }
+                if ((node.type === "set_word"
+                        || node.type === "lit_word")
+                    && zpValueDef(node)?.token === def.token) {
+                    writes++;
+                }
+                node.childs.forEach(scanBody);
+            };
+            scanBody(loops[0].childs[1]);
+            if (incs !== 1 || writes !== 1 || calls !== 0) {
+                return false;
+            }
+            const hi = reset.value + trips;
+            return hi <= 65535 && disjoint(reset.value, hi);
+        };
+        if (livePokes.length > 0 && livePokes.every(pokeDisjoint)) {
+            analyzeZpByteRanges(ast, true);
+        }
+    }
 }
 
 export const ZP_STATIC_MAX_BYTES = 4096;
