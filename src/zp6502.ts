@@ -1770,17 +1770,28 @@ export function zpByteMaxOf(ast: Token): number {
     }
     if (token.type === "at" && token.childs.length === 2) {
         const def = token.childs[0].type === "word" ? zpValueDef(token.childs[0]) : undefined;
-        if (def !== undefined && zpIsByteArrayDef(def) && !S.zpByteArraysPoisoned
+        if (def !== undefined && zpIsByteArrayDef(def)
+            && S.zpByteArrayElemMaxProven.has(def.token)
             && !S.zpRangeUnknownDefs.has(def.token)) {
             return S.zpByteArrayElemMax.get(def.token) ?? 255;
         }
-        // An alias of a byte array poisons the global
-        // element-maximum map, but the alias group
-        // join still proves the element interval
+        const baseField = zpUnwrapExpr(token.childs[0]).type === "arrow"
+            ? zpStructField(zpUnwrapExpr(token.childs[0])) : undefined;
+        if (baseField !== undefined
+            && Array.isArray(baseField.type)
+            && baseField.type[0] === "array"
+            && baseField.type[1] === "byte"
+            && S.zpByteArrayElemMaxProven.has(baseField.key)
+            && !S.zpRangeUnknownDefs.has(baseField.key)) {
+            return S.zpByteArrayElemMax.get(baseField.key) ?? 255;
+        }
+        // An unproven element maximum still bounds
+        // through the proven element interval when
+        // the index sits inside the known length
         // (the same join the compare and the binder
-        // read): bound by it instead of giving up,
-        // so an index read through the alias keeps
-        // the no-page-carry form the source gets.
+        // read), so an index read through an alias
+        // keeps the no-page-carry form the source
+        // gets there.
         if (zpByteMaxActive.has(token)) return 255;
         zpByteMaxActive.add(token);
         const interval = zpIntervalOf(token);
@@ -2550,6 +2561,7 @@ export function zpExprReferencesField(ast: Token, fieldKey: Token): boolean {
 export function analyzeZpByteRanges(ast: Token) {
     S.zpByteScalarMax = new Map();
     S.zpByteArrayElemMax = new Map();
+    S.zpByteArrayElemMaxProven = new Set();
     S.zpScalarInterval = new Map();
     S.zpAtElementJoins = new Map();
     S.zpExactConstants = new Map();
@@ -3275,15 +3287,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 reads.push(token);
                 S.zpScalarReads.set(def.token, reads);
             }
-            if (def !== undefined && zpIsByteArrayDef(def)
-                && token.parent?.type === "word" && token.parent.childs.includes(token)) {
-                // Byte array passed to a function: the callee may
-                // change its elements through the parameter.
-                S.zpByteArraysPoisoned = true;
-            }
             if (def !== undefined && token.parent?.type === "addr") {
                 S.zpRangeUnknownDefs.add(def.token);
-                if (zpIsByteArrayDef(def)) S.zpByteArraysPoisoned = true;
                 if (isArrayLikeType(def.internalType)) {
                     arrayPoisonEvents.push({
                         enclosing: current, key: def.token });
@@ -3547,16 +3552,13 @@ export function analyzeZpByteRanges(ast: Token) {
                         for (const element of child.childs[0].childs) {
                             events.push({ enclosing: current, map: S.zpByteArrayElemMax, key: def.token, expr: element });
                         }
-                    } else if (child.type === "word" && zpValueDef(child) !== undefined
-                        && zpIsByteArrayDef(zpValueDef(child)!)) {
-                        // Alias: writes through either name must
-                        // bound both, which this analysis does not
-                        // track. Poison rather than guess.
-                        S.zpByteArraysPoisoned = true;
-                        events.push({ enclosing: current, map: S.zpByteArrayElemMax, key: def.token, constant: 255 });
-                    } else {
-                        events.push({ enclosing: current, map: S.zpByteArrayElemMax, key: def.token, constant: 255 });
                     }
+                    // Alias, either, call and sized
+                    // assignments prove through the
+                    // post-scan alias group join below,
+                    // or not at all: no scan-time event
+                    // here, a constant 255 would poison
+                    // a maximum the group can prove.
                 }
             }
         }
@@ -3702,23 +3704,16 @@ export function analyzeZpByteRanges(ast: Token) {
                 // widens.
                 arrayPoisonEvents.push({ enclosing: current });
             }
-            if (def !== undefined && zpIsByteArrayDef(def)) {
-                if (def.global) {
-                    seed(S.zpByteArrayElemMax, def.token);
-                    events.push({ enclosing: current, map: S.zpByteArrayElemMax, key: def.token, expr: token.childs[2] });
-                } else {
-                    S.zpByteArraysPoisoned = true;
-                }
-            } else if (target.type === "arrow" || target.type === "set_arrow") {
-                const field = zpStructField(target);
-                if (field !== undefined && Array.isArray(field.type)
-                    && field.type[0] === "array" && field.type[1] === "byte") {
-                    S.zpByteArraysPoisoned = true;
-                }
-            } else if (Array.isArray(target.out) && target.out[0] === "array"
-                && target.out[1] === "byte") {
-                S.zpByteArraysPoisoned = true;
+            if (def !== undefined && zpIsByteArrayDef(def)
+                && def.global) {
+                seed(S.zpByteArrayElemMax, def.token);
+                events.push({ enclosing: current, map: S.zpByteArrayElemMax, key: def.token, expr: token.childs[2] });
             }
+            // A change through a local, a field or an
+            // either of names records its element
+            // write under that name above; the group
+            // element-maximum join below bounds it
+            // for every name in the group.
         }
         if (token.type === "set_arrow" && token.childs.length === 3) {
             const field = zpStructField(token);
@@ -5675,6 +5670,62 @@ export function analyzeZpByteRanges(ast: Token) {
         return writes.length > 0 && Number.isFinite(length)
             ? { writes, length } : undefined;
     };
+    // Byte element maximum per alias group: every
+    // byte array name (a definition or a struct
+    // field) whose element writes the group join
+    // proves gets the joined maximum under its own
+    // key, so an at read through an alias or a
+    // field bounds like a read over the source
+    // however the index sits, instead of one alias
+    // poisoning every byte array in the program.
+    // A name the join cannot prove (sized, escaped,
+    // passed to a mutating callee, an untracked
+    // change anywhere) stays unproven and reads
+    // 255 at the consumer.
+    {
+        const candidates = new Set<Token>();
+        for (const [key, def] of arrayDefs) {
+            if (zpIsByteArrayDef(def)) candidates.add(key);
+        }
+        for (const [key, writes] of fieldArrayWrites) {
+            if (writes.some(write =>
+                Array.isArray(write.expr.out)
+                && write.expr.out[0] === "array"
+                && write.expr.out[1] === "byte")) {
+                candidates.add(key);
+            }
+        }
+        for (const [key, writes] of arrayElemWrites) {
+            if (writes.some(write => write.expr?.out === "byte"
+                || write.constantInterval !== undefined)) {
+                candidates.add(key);
+            }
+        }
+        for (const key of candidates) {
+            if (S.zpRangeUnknownDefs.has(key)) continue;
+            const joined = aliasGroupJoin(key);
+            const writes = joined?.writes
+                ?? (!poisonAllArrays && !poisonedArrays.has(key)
+                    ? (arrayElemWrites.get(key) ?? [])
+                        .filter(write => liveEvent(write))
+                    : undefined);
+            if (writes === undefined || writes.length === 0) {
+                continue;
+            }
+            seed(S.zpByteArrayElemMax, key);
+            S.zpByteArrayElemMaxProven.add(key);
+            for (const write of writes) {
+                events.push(write.constantInterval !== undefined
+                    ? { enclosing: write.enclosing,
+                        map: S.zpByteArrayElemMax, key,
+                        constant: Math.min(255,
+                            write.constantInterval.hi) }
+                    : { enclosing: write.enclosing,
+                        map: S.zpByteArrayElemMax, key,
+                        expr: write.expr });
+            }
+        }
+    }
     for (const read of atReads) {
         if (!liveEvent(read)) continue;
         const base = zpUnwrapExpr(read.token.childs[0]);
@@ -6072,8 +6123,9 @@ export function analyzeZpByteRanges(ast: Token) {
                 }
             } else if (event.constant !== undefined) value = event.constant;
             else if (event.arrayKey !== undefined) {
-                value = S.zpByteArraysPoisoned ? 255
-                    : S.zpByteArrayElemMax.get(event.arrayKey) ?? 255;
+                value = S.zpByteArrayElemMaxProven.has(event.arrayKey)
+                    ? S.zpByteArrayElemMax.get(event.arrayKey) ?? 255
+                    : 255;
             } else if (event.expr !== undefined
                 && zpExprReferencesDef(event.expr, event.key)
                 && event.expr.type !== "mod" && event.expr.type !== "div") {
@@ -6172,8 +6224,9 @@ export function analyzeZpByteRanges(ast: Token) {
             } else if (event.arrayKey !== undefined) {
                 interval = {
                     lo: 0,
-                    hi: S.zpByteArraysPoisoned ? 255
-                        : S.zpByteArrayElemMax.get(event.arrayKey) ?? 255,
+                    hi: S.zpByteArrayElemMaxProven.has(event.arrayKey)
+                        ? S.zpByteArrayElemMax.get(event.arrayKey) ?? 255
+                        : 255,
                 };
             } else if (event.expr !== undefined) {
                 const inner = zpUnwrapExpr(event.expr);

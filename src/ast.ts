@@ -1743,6 +1743,12 @@ export type CompilerState = {
     } | undefined;
     zpByteScalarMax: Map<Token, number>;
     zpByteArrayElemMax: Map<Token, number>;
+    // Array names (definitions and struct fields)
+    // whose element maximum the alias group join
+    // proved: an unproven name reads 255, a proven
+    // one reads the joined maximum however the read
+    // index sits.
+    zpByteArrayElemMaxProven: Set<Token>;
     zpScalarInterval: Map<Token, ZpInterval>;
     // Element writes joined for an at read whose base
     // is a call or a nested at (see analyzeZpByteRanges):
@@ -2171,6 +2177,7 @@ export const S: CompilerState = {
     // proof that expr + invariant cannot wrap modulo 256.
     zpByteScalarMax: new Map<Token, number>(),
     zpByteArrayElemMax: new Map<Token, number>(),
+    zpByteArrayElemMaxProven: new Set<Token>(),
     zpScalarInterval: new Map<Token, ZpInterval>(),
     zpAtElementJoins: new Map(),
     // Scalars proven to hold one exact value at every read: a
@@ -2340,6 +2347,7 @@ export function resetCompilerState() {
     S.zpSeqCopyOffset = undefined;
     S.zpByteScalarMax = new Map();
     S.zpByteArrayElemMax = new Map();
+    S.zpByteArrayElemMaxProven = new Set();
     S.zpScalarInterval = new Map();
     S.zpAtElementJoins = new Map();
     S.zpExactConstants = new Map();
