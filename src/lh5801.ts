@@ -208,6 +208,12 @@ type CursorSite = {
     elemSize: number,
     elemType: ValueType,
     remaining: string | null,
+    // Stride loops test the register counter against
+    // the length slot at the change site instead of a
+    // remaining count: a variable step can jump the
+    // remaining count past zero into wrap territory,
+    // while X < len is the plain trap exactly.
+    lenSlot: string | null,
     yOffset: number,
 };
 let cursorSites = new Map<Token, CursorSite>();
@@ -1245,14 +1251,27 @@ function loadIndirect(type: ValueType, offset: number): Assembly {
 //     variable's value after the loop is the plain
 //     form's (the first value failing the test).
 //
-// Refused (plain while instead): nested while/foreach
-// in the body (the inner loop would want X too),
-// assignment of the counter elsewhere, address-taking
-// of the counter, asm, return, function definitions,
-// tail calls, signed or wide counters. Semantics are
-// identical to the plain form in both modes; when
-// this is the only comparison, RT_LT16 leaves the
-// image through the usual runtime DCE.
+// Nested loops are welcome: an inner counted loop
+// syncs the outer counter to its slot, saves X on
+// the hardware stack, runs with its own counter in
+// X (outer reads inside go through the synced slot),
+// then reloads X from the slot, so even a callee
+// assigning the outer counter is honoured. Plain
+// while/foreach bodies keep the outer counter in X
+// with the usual spill around calls. The increment
+// may also stride: `j: j + step` or `j: j + 3` on a
+// Number counter compiles to an add of the step
+// slot/immediate to X, which is what lets the sieve
+// inner loop carry a derived cursor (below).
+//
+// Refused (plain while instead): assignment of the
+// counter elsewhere, address-taking of the counter,
+// asm, return, function definitions, tail calls,
+// signed or wide counters, a Byte counter striding
+// by more than one (its wrap is not X's wrap).
+// Semantics are identical to the plain form in both
+// modes; when this is the only comparison, RT_LT16
+// leaves the image through the usual runtime DCE.
 function unwrapGroup(token: Token): Token {
     let inner = token;
     while ((inner.type === "group" || inner.type === "block")
@@ -1264,6 +1283,8 @@ function countedShape(token: Token): {
     def: VarDefinitionValue,
     limitImm: number | null,
     limitDef: VarDefinitionValue | null,
+    stepImm: number | null,
+    stepDef: VarDefinitionValue | null,
     body: Token[],
 } | null {
     const cond = unwrapGroup(token.childs[0]);
@@ -1286,6 +1307,7 @@ function countedShape(token: Token): {
         const rdef = getWordDefinition(right.context, right.txt);
         if (rdef?.type !== "value") return null;
         if ((rdef as VarDefinitionValue).out !== counter.out) return null;
+        if (rdef === counter) return null;
         limitDef = rdef as VarDefinitionValue;
     } else return null;
     const bodyToken = token.childs[1];
@@ -1293,14 +1315,21 @@ function countedShape(token: Token): {
         || bodyToken.type === "group")
         ? bodyToken.childs : [bodyToken];
     if (statements.length === 0) return null;
-    // Last statement increments the counter by one:
-    // `inc i`, or `i: i + 1` with optional casts.
+    // Last statement advances the counter: `inc i`,
+    // `i: i + 1`, or a stride `i: i + step` /
+    // `i: i + 3` with optional casts. A stride other
+    // than one needs a Number counter: a Byte counter
+    // wraps at 256, X does not, and the exit test
+    // would diverge from the plain form.
     const last = unwrapGroup(statements[statements.length - 1]);
-    let increments = false;
+    let stepImm: number | null = null;
+    let stepDef: VarDefinitionValue | null = null;
     if (last.type === "inc" && last.childs.length === 1) {
         const target = unwrapGroup(last.childs[0]);
-        increments = target.type === "word"
-            && getWordDefinition(target.context, target.txt) === counter;
+        if (target.type === "word"
+            && getWordDefinition(target.context, target.txt) === counter) {
+            stepImm = 1;
+        }
     } else if (last.type === "set_word"
         && getWordDefinition(last.context, last.txt) === counter) {
         let rhs = unwrapGroup(last.childs[0]);
@@ -1310,22 +1339,41 @@ function countedShape(token: Token): {
             const isSelf = (t: Token) => t.type === "word"
                 && t.childs.length === 0
                 && getWordDefinition(t.context, t.txt) === counter;
-            const isOne = (t: Token) => t.type === "literal"
-                && parseLiteralBigInt(t.txt) === 1n;
-            increments = (isSelf(a) && isOne(b))
-                || (isOne(a) && isSelf(b));
+            const other = isSelf(a) ? b : isSelf(b) ? a : null;
+            if (other !== null && other.type === "literal"
+                && other.out !== "string" && other.out !== "bool") {
+                const value = parseLiteralBigInt(other.txt);
+                if (value >= 0n && value <= 65535n) {
+                    stepImm = Number(value);
+                }
+            } else if (other !== null && other.type === "word"
+                && other.childs.length === 0) {
+                const sdef = getWordDefinition(other.context, other.txt);
+                if (sdef?.type === "value" && sdef !== counter
+                    && (sdef as VarDefinitionValue).out === counter.out) {
+                    stepDef = sdef as VarDefinitionValue;
+                }
+            }
         }
     }
-    if (!increments) return null;
+    if (stepImm === null && stepDef === null) return null;
+    if (counter.out === "byte" && stepImm !== 1) return null;
     // The rest of the body must not assign the counter,
-    // take its address, or contain a form that would
-    // want X for itself or leave the loop sideways.
+    // take its address, or leave the loop sideways.
+    // Nested loops are fine (see the header comment);
+    // a foreach binder shadowing the counter's name
+    // would overwrite it implicitly, so that one
+    // shape stays plain.
     let ok = true;
     const scan = (t: Token) => {
         if (!ok || t.simBody) return;
-        if (t.type === "while" || t.type === "foreach"
-            || t.type === "asm" || t.type === "return"
+        if (t.type === "asm" || t.type === "return"
             || t.type === "ref_block") ok = false;
+        if (t.type === "foreach" && t.foreachInfo !== undefined
+            && (t.foreachInfo.valueName === counter.token.txt
+                || t.foreachInfo.indexName === counter.token.txt)) {
+            ok = false;
+        }
         if (t.type === "set_word" || t.type === "inc"
             || t.type === "dec") {
             const target = t.type === "set_word" ? t
@@ -1348,36 +1396,52 @@ function countedShape(token: Token): {
     };
     for (const statement of statements.slice(0, -1)) scan(statement);
     if (!ok) return null;
-    return { def: counter, limitImm, limitDef,
+    return { def: counter, limitImm, limitDef, stepImm, stepDef,
         body: statements.slice(0, -1) };
 }
 
-// Derived cursor: an access whose address moves by
-// a fixed step every counted iteration --
+// Derived cursor: an access whose address moves
+// with the counter every counted iteration --
 // `poke 28749 - i peek 28748 - i` (the display
-// scroll), `change flags i 1`, `data at i` --
-// keeps a cursor cell initialised once from the
-// counter's starting value and advanced by ADM at
-// the iteration end. The site itself is a direct
-// Y-indirect load/store: no SUB16/ADD16 address
-// arithmetic, no PEEK/POKE/AT/CHANGE runtime call,
-// and when those lose their last caller they leave
-// the image through DCE. The cursor lives in
-// memory, not Y, so runtime calls in the body
-// cannot clobber it; Y is loaded per access.
+// scroll), `change flags i 1`, `data at i`, and the
+// strided sieve inner loop `change flags j 0` with
+// `j: j + step` -- keeps a cursor cell initialised
+// once from the counter's starting value and
+// advanced at the iteration end by the loop step
+// (immediate ADM, or the step slot added in memory
+// for a variable stride). The site itself is a
+// direct Y-indirect load/store: no SUB16/ADD16
+// address arithmetic, no PEEK/POKE/AT/CHANGE
+// runtime call, and when those lose their last
+// caller they leave the image through DCE. The
+// cursor lives in memory, not Y, so runtime calls
+// in the body cannot clobber it; Y is loaded per
+// access. Only sites at the loop's own depth are
+// cursor sites; a nested loop's accesses are its
+// own business (its counted form plans its own
+// cursors), and its element writes cannot disturb
+// this cursor: the heap sits after every slot and
+// cursor cell, so a bounds-trapped element store
+// never reaches them.
 //
 // Conservative refusals (plain form instead): a
-// user-function call in the body (the callee could
-// reassign the array variable the cursor snapshots),
-// a non-cursor poke/change/set_arrow (unknown
+// user-function call anywhere in the body (the
+// callee could reassign the array variable the
+// cursor snapshots, or the counter itself), a
+// non-cursor poke or set_arrow anywhere (unknown
 // aliasing could write the base slot or the cursor
-// cell), assignment of the array variable. Change
-// bounds keep the plain trap: a remaining count
-// (len - i) is maintained beside the cursor and
-// tested at the store, so an out-of-range index
-// traps at the same iteration, after the same
-// earlier stores, as the plain form. At has no
-// bounds check in the plain form and none here.
+// cell), a non-cursor change at this depth,
+// assignment of the array variable anywhere.
+// Change bounds keep the plain trap: step-one loops
+// maintain a remaining count (len - i) beside the
+// cursor and test it at the store; stride loops
+// compare the register counter against the length
+// slot at the store, since a variable step can jump
+// a remaining count past zero into wrap territory.
+// Either way an out-of-range index traps at the
+// same iteration, after the same earlier stores, as
+// the plain form. At has no bounds check in the
+// plain form and none here.
 function affineAddress(
     token: Token, counter: VarDefinitionValue,
 ): { base: number, step: number } | null {
@@ -1414,6 +1478,7 @@ function affineAddress(
 
 function planCursors(
     body: Token[], counter: VarDefinitionValue,
+    stepImm: number | null, stepDef: VarDefinitionValue | null,
 ): { sites: Map<Token, CursorSite>, init: Assembly,
     advance: Assembly } | null {
     const sites = new Map<Token, CursorSite>();
@@ -1439,27 +1504,67 @@ function planCursors(
                 `STA ${cell}`);
         }
     };
-    const advanceCell = (cell: string, step: number,
+    // Advance a 16-bit cell by coeff * loop-step:
+    // coeff is the element size (array cursor), -1
+    // (remaining count) or the affine sign
+    // (peek/poke cursor). An immediate step folds to
+    // one ADM/ADC add; a variable step adds or
+    // subtracts its slot |coeff| times in memory.
+    // The step slot is read here, at the iteration
+    // end, exactly where the counter increment reads
+    // it, so a body that moves the step variable
+    // moves cursor and counter together.
+    const advanceBy = (cell: string, coeff: number,
         offset = 0) => {
-        const done = newLabel("cursor_adv");
         const hi = offset === 0 ? cell : `${cell}+${offset}`;
         const lo = `${cell}+${offset + 1}`;
-        if (step > 0) {
-            advance.push(
-                `ADM ${lo},#$${step.toString(16).toUpperCase().padStart(2, "0")}`,
-                `BNC ${done}`, `ADM ${hi},#$01`, `${done}:`);
-        } else {
-            advance.push(
-                `ADM ${lo},#$${(256 + step).toString(16).toUpperCase()}`,
-                `BC ${done}`, `ADM ${hi},#$FF`, `${done}:`);
+        if (stepImm !== null) {
+            const total = (coeff * stepImm) & 0xffff;
+            if (total === 0) return;
+            if (total < 256 || total > 0xff00) {
+                const done = newLabel("cursor_adv");
+                if (total < 256) {
+                    advance.push(
+                        `ADM ${lo},${imm(total)}`,
+                        `BNC ${done}`, `ADM ${hi},#$01`,
+                        `${done}:`);
+                } else {
+                    advance.push(
+                        `ADM ${lo},${imm(total)}`,
+                        `BC ${done}`, `ADM ${hi},#$FF`,
+                        `${done}:`);
+                }
+            } else {
+                advance.push("REC", `LDA ${lo}`,
+                    `ADC ${imm(total)}`, `STA ${lo}`,
+                    `LDA ${hi}`, `ADC ${imm(total >> 8)}`,
+                    `STA ${hi}`);
+            }
+            return;
+        }
+        const stepSlot = slotLabel(stepDef!);
+        for (let n = 0; n < Math.abs(coeff); n++) {
+            if (coeff > 0) {
+                advance.push("REC", `LDA ${lo}`,
+                    `ADC ${stepSlot}+1`, `STA ${lo}`,
+                    `LDA ${hi}`, `ADC ${stepSlot}`,
+                    `STA ${hi}`);
+            } else {
+                advance.push("SEC", `LDA ${lo}`,
+                    `SBC ${stepSlot}+1`, `STA ${lo}`,
+                    `LDA ${hi}`, `SBC ${stepSlot}`,
+                    `STA ${hi}`);
+            }
         }
     };
     let ok = true;
-    const scan = (t: Token) => {
+    const assigned = new Set<string>();
+    const scan = (t: Token, depth: number) => {
         if (!ok || t.simBody) return;
         if (t.type === "word" && t.functionSignature) ok = false;
         if (t.type === "set_arrow") ok = false;
-        if (t.type === "poke" || t.type === "peek") {
+        if ((t.type === "poke" || t.type === "peek")
+            && depth === 0) {
             const addr = affineAddress(t.childs[0], counter);
             if (addr === null) {
                 if (t.type === "poke") ok = false;
@@ -1484,17 +1589,19 @@ function planCursors(
                     const fresh = { cell: extraSlot(2),
                         step: addr.step, kind: "peekpoke" as const,
                         elemSize: 1, elemType: "byte" as ValueType,
-                        remaining: null, yOffset: 0,
-                        base: addr.base };
+                        remaining: null, lenSlot: null,
+                        yOffset: 0, base: addr.base };
                     byKey.set(`pp:${addr.base}:${addr.step}`, fresh);
                     initAffine(fresh.cell, addr.base, addr.step);
-                    advanceCell(fresh.cell, addr.step);
+                    advanceBy(fresh.cell, addr.step);
                     site = fresh;
                 }
                 sites.set(t, site);
             }
         }
-        if (t.type === "at" || t.type === "change") {
+        if (t.type === "poke" && depth > 0) ok = false;
+        if ((t.type === "at" || t.type === "change")
+            && depth === 0) {
             const childType = getReturnTypeOfAWord(t.childs[0]);
             const index = unwrapGroup(t.childs[1]);
             const isCounterIndex = index.type === "word"
@@ -1521,9 +1628,13 @@ function planCursors(
                 if (site === undefined) {
                     const base = slotLabel(
                         baseDef as VarDefinitionValue);
-                    site = { cell: extraSlot(4), step: size,
-                        kind: "array", elemSize: size,
-                        elemType, remaining: null, yOffset: 0 };
+                    const unit = stepImm === 1;
+                    site = { cell: extraSlot(unit ? 4 : 2),
+                        step: size, kind: "array",
+                        elemSize: size, elemType,
+                        remaining: null,
+                        lenSlot: unit ? null : `${base}+2`,
+                        yOffset: 0 };
                     byKey.set(key, site);
                     // cell = addr + counter*size;
                     // cell+2 = remaining = len - counter.
@@ -1544,14 +1655,17 @@ function planCursors(
                                 `STA ${site.cell}`);
                         }
                     }
-                    init.push("SEC", `LDA ${base}+3`,
-                        `SBC ${slot}+1`, `STA ${site.cell}+3`,
-                        `LDA ${base}+2`, `SBC ${slot}`,
-                        `STA ${site.cell}+2`);
-                    advanceCell(site.cell, size);
-                    advanceCell(site.cell, -1, 2);
+                    if (stepImm === 1) {
+                        init.push("SEC", `LDA ${base}+3`,
+                            `SBC ${slot}+1`,
+                            `STA ${site.cell}+3`,
+                            `LDA ${base}+2`, `SBC ${slot}`,
+                            `STA ${site.cell}+2`);
+                        advanceBy(site.cell, -1, 2);
+                    }
+                    advanceBy(site.cell, size);
                 }
-                if (t.type === "change") {
+                if (t.type === "change" && stepImm === 1) {
                     site.remaining = `${site.cell}+2`;
                 }
                 sites.set(t, site);
@@ -1559,19 +1673,29 @@ function planCursors(
                 ok = false;
             }
         }
-        if (t.type === "set_word") {
+        if (t.type === "set_word" || t.type === "lit_word") {
             // Assigning an array variable a cursor
-            // snapshots would diverge; checked after
-            // the scan against the planned bases.
+            // snapshots would diverge, wherever in the
+            // body (nested loops included) and whether
+            // before or after the site: collect every
+            // assigned slot, check against the planned
+            // bases after the scan.
             const def = getWordDefinition(t.context, t.txt);
-            if (def?.type === "value"
-                && byKey.has(`arr:${slotLabel(def as VarDefinitionValue)}`)) {
-                ok = false;
+            if (def?.type === "value") {
+                assigned.add(
+                    slotLabel(def as VarDefinitionValue));
             }
         }
-        for (const child of t.childs) scan(child);
+        const childDepth = depth
+            + (t.type === "while" || t.type === "foreach"
+                ? 1 : 0);
+        for (const child of t.childs) scan(child, childDepth);
     };
-    for (const statement of body) scan(statement);
+    for (const statement of body) scan(statement, 0);
+    for (const key of byKey.keys()) {
+        if (key.startsWith("arr:")
+            && assigned.has(key.slice(4))) ok = false;
+    }
     if (!ok || sites.size === 0) return null;
     return { sites, init, advance };
 }
@@ -1586,13 +1710,13 @@ function cursorLoadY(site: CursorSite): Assembly {
 function compileCountedWhile(token: Token): Assembly | null {
     const shape = countedShape(token);
     if (shape === null) return null;
-    const { def, limitImm, limitDef, body } = shape;
+    const { def, limitImm, limitDef, stepImm, stepDef, body } = shape;
     const slot = slotLabel(def);
     const start = newLabel("counted_start");
     const bodyLabel = newLabel("counted_body");
     const end = newLabel("counted_end");
     const imm = (b: number) =>
-        `#$${b.toString(16).toUpperCase().padStart(2, "0")}`;
+        `#$${(b & 0xff).toString(16).toUpperCase().padStart(2, "0")}`;
     const test: Assembly = limitImm !== null
         ? ["LDA XH", `CPA ${imm(limitImm >> 8)}`, `BNC ${bodyLabel}`,
             `BNZ ${end}`, "LDA XL", `CPA ${imm(limitImm & 0xff)}`,
@@ -1601,7 +1725,7 @@ function compileCountedWhile(token: Token): Assembly | null {
             `BNC ${bodyLabel}`, `BNZ ${end}`,
             "LDA XL", `CPA ${slotLabel(limitDef!)}+1`,
             `BNC ${bodyLabel}`, `JMP ${end}`];
-    const cursors = planCursors(body, def);
+    const cursors = planCursors(body, def, stepImm, stepDef);
     const previous = registerVar;
     const previousSites = cursorSites;
     registerVar = def;
@@ -1628,11 +1752,31 @@ function compileCountedWhile(token: Token): Assembly | null {
         /^SJP RT_(PUSHY|POPY|PUSHIMM8|MASK8|BOOL16|NOT16|BNOT16|SEXT8)([ ;]|$)/.test(line) || /^SJP RT_C(SHL|SHR)/.test(line);
     const spilled: Assembly = [];
     let spilledX = false;
+    let nestedDepth = 0;
     const unspill = () => {
         if (spilledX) { spilled.push("POP X"); spilledX = false; }
     };
     for (let i = 0; i < bodyLines.length; i++) {
         const line = bodyLines[i];
+        // A nested counted loop saves and restores X
+        // itself (markers below): spilling around its
+        // calls again would only pay PSH/POP twice for
+        // the inner counter.
+        if (line === "; nested-counted-begin") {
+            unspill();
+            nestedDepth++;
+            spilled.push(line);
+            continue;
+        }
+        if (line === "; nested-counted-end") {
+            nestedDepth--;
+            spilled.push(line);
+            continue;
+        }
+        if (nestedDepth > 0) {
+            spilled.push(line);
+            continue;
+        }
         // A branch or label ends the spill run: a taken
         // branch must not skip the POP X, and a jump
         // target must not land inside a spilled region.
@@ -1665,7 +1809,28 @@ function compileCountedWhile(token: Token): Assembly | null {
         }
     }
     unspill();
+    const increment: Assembly = stepImm === 1 ? ["INC X"]
+        : stepImm !== null
+        ? ["REC", "LDA XL", `ADC ${imm(stepImm)}`, "STA XL",
+            "LDA XH", `ADC ${imm(stepImm >> 8)}`, "STA XH"]
+        : ["REC", "LDA XL", `ADC ${slotLabel(stepDef!)}+1`,
+            "STA XL", "LDA XH", `ADC ${slotLabel(stepDef!)}`,
+            "STA XH"];
+    // Nested inside another counted loop: X holds the
+    // outer counter. Sync it to its slot (outer reads
+    // in here go through the slot), save X, and after
+    // the loop reload X from the slot so a callee
+    // that assigned the outer counter is honoured.
+    // The markers tell the outer spill pass this
+    // region already disciplines X itself.
+    const outerSlot = previous !== null ? slotLabel(previous)
+        : null;
     return [
+        ...(outerSlot !== null
+            ? ["; nested-counted-begin",
+                "LDA XH", `STA ${outerSlot}`,
+                "LDA XL", `STA ${outerSlot}+1`, "PSH X"]
+            : []),
         ...(cursors?.init ?? []),
         `LDA ${slot}`, "STA XH", `LDA ${slot}+1`, "STA XL",
         `${start}:`,
@@ -1673,10 +1838,15 @@ function compileCountedWhile(token: Token): Assembly | null {
         `${bodyLabel}:`,
         ...spilled,
         ...(cursors?.advance ?? []),
-        "INC X",
+        ...increment,
         `JMP ${start}`,
         `${end}:`,
         "LDA XH", `STA ${slot}`, "LDA XL", `STA ${slot}+1`,
+        ...(outerSlot !== null
+            ? ["POP X", `LDA ${outerSlot}`, "STA XH",
+                `LDA ${outerSlot}+1`, "STA XL",
+                "; nested-counted-end"]
+            : []),
     ];
 }
 
@@ -2621,15 +2791,25 @@ function compileNode(token: Token): Assembly {
                 return [
                     ...compileNode(token.childs[2]),
                     ...popTo("RT_RES"),
-                    // Bounds: remaining = len - i, tested
-                    // as a signed-positive count. Zero or
-                    // negative (i >= len) traps, exactly
-                    // where the plain CHANGE_BYTE would.
-                    `LDA ${site.cell}+2`, "CPA #$80",
-                    `BC ${ok}_trap`,
-                    `ORA ${site.cell}+3`, `BNZ ${ok}`,
-                    `${ok}_trap:`, "HLT",
-                    `${ok}:`,
+                    // Bounds, exactly where the plain
+                    // CHANGE_BYTE would trap. Step-one
+                    // loops test the remaining count
+                    // (len - i) as a signed-positive
+                    // value; stride loops compare the
+                    // register counter against the length
+                    // slot, since a variable step can
+                    // jump a remaining count past zero
+                    // into wrap territory.
+                    ...(site.lenSlot !== null
+                        ? ["LDA XH", `CPA ${site.lenSlot}`,
+                            `BNC ${ok}`, `BNZ ${ok}_trap`,
+                            "LDA XL", `CPA ${site.lenSlot}+1`,
+                            `BNC ${ok}`,
+                            `${ok}_trap:`, "HLT", `${ok}:`]
+                        : [`LDA ${site.cell}+2`, "CPA #$80",
+                            `BC ${ok}_trap`,
+                            `ORA ${site.cell}+3`, `BNZ ${ok}`,
+                            `${ok}_trap:`, "HLT", `${ok}:`]),
                     ...cursorLoadY(site),
                     ...(site.elemSize === 1
                         ? ["LDA RT_RES+1", "STA (Y)"]

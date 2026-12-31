@@ -235,9 +235,13 @@ poke 16384 [[x shl 4] bor [x shr 4]] !<
 while i < 76 [ i: i + 1 ]
 prin i
 `, compact);
+    // The counted-loop form increments in X; the
+    // fused ADM slot form covers non-loop self-adds.
+    // Either way RT_ADD16 must leave the image.
     check(`a: a + 1 fuses, RT_ADD16 DCE'd${tag}`,
-        !/RT_ADD16/.test(selfAdd.asm) && /ADM slot_\d+\+1,#\$01/
-            .test(selfAdd.asm));
+        !/RT_ADD16/.test(selfAdd.asm)
+            && (/ADM slot_\d+\+1,#\$01/.test(selfAdd.asm)
+                || /INC X/.test(selfAdd.asm)));
 }
 
 console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);
