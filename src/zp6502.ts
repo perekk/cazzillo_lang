@@ -4589,6 +4589,11 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
+    // Alias groups currently being joined: the group
+    // join itself calls back into iterableWritesOf for
+    // either/call assignments, and a word naming a
+    // group member must not re-enter the same join.
+    const aliasJoinActive = new Set<Token>();
     const iterableWritesOf = (expr: Token,
         enclosing: FunctionSignature | undefined,
         env: JoinEnv, visiting: JoinFrame[],
@@ -4644,7 +4649,20 @@ export function analyzeZpByteRanges(ast: Token) {
                 return iterableWritesOf(substituted, enclosing,
                     env, visiting, depth + 1);
             }
-            if (poisonedArrays.has(def.token)) return undefined;
+            if (poisonedArrays.has(def.token)) {
+                // A local alias is poisoned under its own
+                // name (writes through either name reach
+                // both), but the alias group join tracks
+                // every name's writes: a foreach binder
+                // over the alias proves what a binder
+                // over the source proves, the same join
+                // an at read through the alias gets.
+                if (aliasJoinActive.has(def.token)) return undefined;
+                aliasJoinActive.add(def.token);
+                const joined = aliasGroupJoin(def.token);
+                aliasJoinActive.delete(def.token);
+                return joined?.writes;
+            }
             const writes = (arrayElemWrites.get(def.token) ?? [])
                 .filter(write => liveEvent(write));
             return writes.length === 0 ? undefined : writes;
