@@ -77,14 +77,16 @@ const callParam = await program("call-param",
 'id :['x array 2Long x]`, "id a"), "12 DONE", true);
 check("call parameter substitution joins argument writes",
     wide(callParam) === 1, `wide compares: ${wide(callParam)}`);
-// At selecting an inner array joins every inner array
-// the outer can hold, literal index inside the known
-// outer length.
+// At selecting an inner array joins the inner array
+// at the literal index inside the known outer
+// length: only [3000000000] joins, so both compares
+// prune (the index-precise element join landed
+// after this expectation was written at wide 1).
 const at = await program("at",
     scan(`'rows array [array [1000000000 !2l 2000000000 !2l] array [3000000000 !2l]]`,
         "rows at 1"), "11 DONE");
 check("at iterable binder interval prunes",
-    wide(at) === 1, `wide compares: ${wide(at)}`);
+    wide(at) === 0, `wide compares: ${wide(at)}`);
 // An at index past the known outer length proves
 // nothing: the pair read there is not an inner array
 // anyone tracked. The simulator still runs it (the
