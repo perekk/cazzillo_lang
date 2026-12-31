@@ -5653,6 +5653,171 @@ export function compileLiteral(ast: Token, target: Target): Assembly {
 }
 
 export function optimizeAsm(asm: Assembly, target: Target) {
+    // Test-zero peephole: LD? #0 / CMP? operand / BCC|BCS
+    // is LD? operand / BNE|BEQ (the byte > 0 and byte = 0
+    // branch shapes), and LD? operand / CMP? #0 / BNE|BEQ
+    // drops the compare. Z and V agree either way; the
+    // register value, N and carry do not, so the rewrite
+    // needs them proven dead on both branch paths: explore
+    // the CFG from the fall-through and the target until
+    // every needed bit is redefined, refusing on any
+    // consumer, call, return or unknown instruction first.
+    if (target === "c64" || target === "vcs") {
+        const VALUE = 1, NEG = 2, CARRY = 4;
+        const labelAt = new Map<string, number>();
+        asm.forEach((line, i) => {
+            const m = line.trim().match(/^([A-Za-z_][\w]*):$/);
+            if (m) labelAt.set(m[1], i);
+        });
+        const deadAfter = (starts: number[], reg: string,
+            needed0: number): boolean => {
+            const seen = new Set<string>();
+            const stack = starts.map(i => ({ i, needed: needed0 }));
+            let steps = 0;
+            while (stack.length > 0) {
+                const { i, needed } = stack.pop()!;
+                if (needed === 0) continue;
+                if (i < 0 || i >= asm.length || ++steps > 5000) return false;
+                const key = `${i}:${needed}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                const line = asm[i].trim();
+                if (line === "" || line.startsWith(";")) {
+                    stack.push({ i: i + 1, needed });
+                    continue;
+                }
+                if (/^[A-Za-z_][\w]*:$/.test(line)) {
+                    stack.push({ i: i + 1, needed });
+                    continue;
+                }
+                const m = line.match(/^([A-Z]{3})\b\s*(.*)$/);
+                if (!m) return false;
+                const op = m[1], operand = m[2].trim();
+                if (op === "JMP") {
+                    const at = labelAt.get(operand);
+                    if (at === undefined) return false;
+                    stack.push({ i: at, needed });
+                    continue;
+                }
+                if (["BCC", "BCS", "BEQ", "BNE", "BMI", "BPL", "BVC", "BVS"]
+                    .includes(op)) {
+                    if ((op === "BCC" || op === "BCS") && needed & CARRY) return false;
+                    if ((op === "BMI" || op === "BPL") && needed & NEG) return false;
+                    const at = labelAt.get(operand);
+                    if (at === undefined) return false;
+                    stack.push({ i: i + 1, needed }, { i: at, needed });
+                    continue;
+                }
+                if (["JSR", "RTS", "RTI", "BRK"].includes(op)) return false;
+                const acc = operand === "" || operand === "A";
+                const indexed = reg === "X" ? /,X\b/.test(operand)
+                    : reg === "Y" ? /,Y\b/.test(operand) : false;
+                let consumes = 0, defines = 0;
+                if (indexed) consumes |= VALUE;
+                if (op === "ADC" || op === "SBC") {
+                    consumes |= CARRY | (reg === "A" ? VALUE : 0);
+                    defines |= NEG | CARRY | (reg === "A" ? VALUE : 0);
+                } else if (op === "ROL" || op === "ROR") {
+                    consumes |= CARRY | (acc && reg === "A" ? VALUE : 0);
+                    defines |= NEG | CARRY | (acc && reg === "A" ? VALUE : 0);
+                } else if (op === "ASL" || op === "LSR") {
+                    consumes |= acc && reg === "A" ? VALUE : 0;
+                    defines |= NEG | CARRY | (acc && reg === "A" ? VALUE : 0);
+                } else if (op === "CMP" || op === "CPX" || op === "CPY") {
+                    consumes |= (op === "CMP" && reg === "A")
+                        || (op === "CPX" && reg === "X")
+                        || (op === "CPY" && reg === "Y") ? VALUE : 0;
+                    defines |= NEG | CARRY;
+                } else if (op === "LDA" || op === "LDX" || op === "LDY"
+                    || op === "PLA" || op === "TXA" || op === "TYA"
+                    || op === "TAX" || op === "TAY" || op === "TSX") {
+                    defines |= NEG;
+                    if ((op === "LDA" || op === "PLA" || op === "TXA"
+                        || op === "TYA") && reg === "A") defines |= VALUE;
+                    if ((op === "LDX" || op === "TAX" || op === "TSX")
+                        && reg === "X") defines |= VALUE;
+                    if ((op === "LDY" || op === "TAY") && reg === "Y") {
+                        defines |= VALUE;
+                    }
+                    if (op === "TAX" || op === "TAY") {
+                        consumes |= reg === "A" ? VALUE : 0;
+                    }
+                } else if (op === "AND" || op === "ORA" || op === "EOR") {
+                    consumes |= reg === "A" ? VALUE : 0;
+                    defines |= NEG | (reg === "A" ? VALUE : 0);
+                } else if (op === "BIT") {
+                    consumes |= reg === "A" ? VALUE : 0;
+                    defines |= NEG;
+                } else if (op === "STA" || op === "STX" || op === "STY"
+                    || op === "PHA") {
+                    consumes |= (op === "STA" || op === "PHA") && reg === "A"
+                        || op === "STX" && reg === "X"
+                        || op === "STY" && reg === "Y" ? VALUE : 0;
+                } else if (op === "INC" || op === "DEC" || op === "INX"
+                    || op === "DEX" || op === "INY" || op === "DEY") {
+                    consumes |= (op === "INX" || op === "DEX") && reg === "X"
+                        || (op === "INY" || op === "DEY") && reg === "Y"
+                        ? VALUE : 0;
+                    defines |= NEG
+                        | ((op === "INX" || op === "DEX") && reg === "X"
+                            || (op === "INY" || op === "DEY") && reg === "Y"
+                            ? VALUE : 0);
+                } else if (op === "CLC" || op === "SEC") {
+                    defines |= CARRY;
+                } else if (op === "PHP") {
+                    consumes |= NEG | CARRY;
+                } else if (op === "PLP") {
+                    defines |= NEG | CARRY;
+                } else if (["NOP", "CLV", "CLI", "SEI", "CLD", "SED"]
+                    .includes(op)) {
+                    // Defines and consumes nothing tracked.
+                } else {
+                    return false;
+                }
+                if (needed & consumes) return false;
+                stack.push({ i: i + 1, needed: needed & ~defines });
+            }
+            return true;
+        };
+        const nextCode = (from: number): number => {
+            let i = from;
+            while (i < asm.length && (asm[i].trim() === ""
+                || (asm[i].trim().startsWith(";")
+                    && asm[i] !== NO_PEEPHOLE_OPT_DIRECTIVE))) i++;
+            return i;
+        };
+        for (let i = 0; i < asm.length; i++) {
+            const first = asm[i].trim().match(/^LD([AXY])\s+(.+)$/);
+            if (!first) continue;
+            const reg = first[1];
+            const cmpOp = reg === "A" ? "CMP" : reg === "X" ? "CPX" : "CPY";
+            const j = nextCode(i + 1);
+            const second = asm[j]?.trim().match(
+                new RegExp(`^${cmpOp}\\s+(.+)$`));
+            if (!second) continue;
+            const k = nextCode(j + 1);
+            const branch = asm[k]?.trim().match(
+                /^(BCC|BCS|BEQ|BNE)\s+([A-Za-z_][\w]*)$/);
+            if (!branch) continue;
+            const targetAt = labelAt.get(branch[2]);
+            if (targetAt === undefined) continue;
+            const firstOperand = first[2].trim();
+            const secondOperand = second[1].trim();
+            if (firstOperand === "#0" && !secondOperand.startsWith("#")
+                && secondOperand !== "A"
+                && (branch[1] === "BCC" || branch[1] === "BCS")
+                && deadAfter([k + 1, targetAt], reg, VALUE | NEG | CARRY)) {
+                asm[i] = `LD${reg} ${secondOperand} ; peephole: test-zero, register/N/carry dead proven`;
+                asm[j] = `; ${asm[j]} ; peephole: test-zero`;
+                asm[k] = `${branch[1] === "BCC" ? "BNE" : "BEQ"} ${branch[2]}`;
+            } else if (!firstOperand.startsWith("#")
+                && secondOperand === "#0"
+                && (branch[1] === "BEQ" || branch[1] === "BNE")
+                && deadAfter([k + 1, targetAt], reg, CARRY)) {
+                asm[j] = `; ${asm[j]} ; peephole: test-zero, carry dead proven`;
+            }
+        }
+    }
     // simple peephole optimization
     let lastInstruction = "";
     let lastInstructionIndex = -1;
