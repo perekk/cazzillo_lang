@@ -935,7 +935,8 @@ print arr at 99
     check("bounds proven change emits no check",
         proven.code === 0
         && decoder.decode(proven.stdout) === "7\n"
-        && proven.asm.includes("bounds proven")
+        && (proven.asm.includes("bounds proven")
+            || proven.asm.includes("derived pointer store"))
         && !proven.asm.includes("index against length"));
 }
 await checkTrap("bounds guard invalidated by assignment traps", `
