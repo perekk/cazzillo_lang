@@ -206,7 +206,7 @@ check("composites zp zero classic fallback",
     compZp.stdout + compZp.stderr);
 const compAsm = Deno.readTextFileSync(`${dir}/quadcomp.asm`);
 check("composites asm forms",
-    compAsm.includes("2Long field raw at offset 0")
+    compAsm.includes("struct field raw at offset 0")
         && compAsm.includes("change arr 2Long element")
         && compAsm.includes("pair-expression base at index")
         && compAsm.includes("foreach a _ v: zp cursor")
