@@ -214,6 +214,33 @@ check "native blit rect buffer presented"
 check "native blit rect buffer empty false"
   [native-surface-blit-rect-buffer n surf
     100 0 10 10 0 0] !
+; Blit-buffer while drawing into that same
+; surface: the copy is surface to buffer at
+; that moment, hidden until present, and the
+; drawing target stays the surface after it.
+check "native draw surface for blit buffer"
+  native-draw-surface n surf
+check "native blit buffer while drawing surface"
+  native-surface-blit-buffer n surf 300 150
+drop native-sync n
+check "native blit buffer target hidden"
+  [native-read-rgb n 320 170] = 0x202830
+check "native present blit buffer target"
+  native-present n
+drop native-sync n
+check "native blit buffer target presented"
+  [native-read-rgb n 320 170] = 0xff0000
+drop native-color n 0xffff00
+drop native-fill-rect n 0 0 20 20
+drop native-draw-window n
+check "native blit buffer after target draw"
+  native-surface-blit-buffer n surf 300 150
+drop native-present n
+drop native-sync n
+check "native drawing stayed on surface"
+  [native-read-rgb n 310 160] = 0xffff00
+check "native surface rest after target draw"
+  [native-read-rgb n 330 200] = 0xff0000
 ; Dirty list in one word: two rectangles
 ; cross over, an empty one and a trailing
 ; partial quad are skipped, count says so.

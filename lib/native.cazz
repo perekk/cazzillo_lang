@@ -82,7 +82,13 @@
 ; show them only at native-present; false,
 ; sending nothing, when not buffered, declared
 ; like native-present. The plain forms always
-; land on the window, buffered or not.
+; land on the window, buffered or not. The
+; -buffer forms ignore and do not change the
+; current drawing target, pinned Jacopo
+; 2026-12-31: blitting a surface while drawing
+; into that same surface copies its content at
+; that moment onto the buffer, and following
+; drawing still lands on the surface.
 ; Surfaces are the program's to free with
 ; native-surface-free; native-close does not.
 ;
