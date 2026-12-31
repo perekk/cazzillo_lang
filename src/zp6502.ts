@@ -16195,12 +16195,15 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
                     undefined, true, `${variable.address}`),
             ];
         }
-        // Bool slot from and/or/either: the condition
+        // Bool slot from and/or/not/either: the condition
         // branches short-circuiting (either recurses into
-        // its bool branches) and the 0/1 select stores
-        // straight into the slot, no R0 materialisation
-        // and no store R0 / reload / store slot tail.
+        // its bool branches, not swaps the branch labels)
+        // and the 0/1 select stores straight into the slot,
+        // no R0 materialisation and no store R0 / reload /
+        // store slot tail.
         if (compareExpr.type === "and" || compareExpr.type === "or"
+            || (compareExpr.type === "not"
+                && compareExpr.childs.length === 1)
             || (compareExpr.type === "either"
                 && compareExpr.childs.length === 3)) {
             return [
