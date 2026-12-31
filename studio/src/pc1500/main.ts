@@ -48,6 +48,18 @@ function setStatus(text: string): void {
   lastStatus = text;
   status.textContent = text;
 }
+// Last-resort surfacing: a browser-specific failure must
+// never present as a blank LCD with no message.
+addEventListener("error", (e) => {
+  setStatus(`Emulator error: ${e.message} (details in the browser console).`);
+});
+addEventListener("unhandledrejection", (e) => {
+  const r = e.reason as unknown;
+  setStatus(
+    `Emulator error: ${r instanceof Error ? r.message : r} ` +
+      "(details in the browser console).",
+  );
+});
 let running = false;
 let hasRom = false;
 let programRunning = false;
@@ -135,6 +147,27 @@ function refreshDebug(): void {
 }
 
 function frame(now: number): void {
+  try {
+    frameBody(now);
+  } catch (err) {
+    // An exception here used to kill the rAF chain silently:
+    // blank/frozen LCD, no message. Stop and say so.
+    console.error("Sharp emulator frame failed:", err);
+    running = false;
+    programRunning = false;
+    setStatus(
+      `Emulator error: ${err instanceof Error ? err.message : err} ` +
+        "(details in the browser console).",
+    );
+    parent.postMessage(
+      { type: "cazzillo-sharp-finished", system: "sharp",
+        stop: "emulator error" }, "*");
+  }
+  last = now;
+  requestAnimationFrame(frame);
+}
+
+function frameBody(now: number): void {
   if (running && (hasRom || programRunning)) {
     // Cap dilated frames at 250 ms (was 100): below that the
     // machine ran permanently slower than realtime whenever the
@@ -184,8 +217,6 @@ function frame(now: number): void {
       refreshDebug();
     }
   }
-  last = now;
-  requestAnimationFrame(frame);
 }
 
 // Studio Run: inject the compiled binary at its origin and
@@ -251,28 +282,46 @@ async function startWithRom(
 }
 
 async function handleRomFile(file: File): Promise<void> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const info = await inspectRom(bytes);
-  if (bytes.length !== ROM_SIZE) {
-    setStatus(`${file.name}: ${info.verdict} SHA1 ${info.sha1}, CRC32 ${info.crc32}.`);
-    return;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const info = await inspectRom(bytes);
+    if (bytes.length !== ROM_SIZE) {
+      setStatus(`${file.name}: ${info.verdict} SHA1 ${info.sha1}, CRC32 ${info.crc32}.`);
+      return;
+    }
+    // Persistence is best-effort: a browser that refuses
+    // IndexedDB (private window, storage policy) must not
+    // stop the machine from starting with the loaded ROM.
+    let saved = true;
+    try {
+      await saveRom({
+        name: file.name,
+        bytes: bytes.buffer.slice(0) as ArrayBuffer,
+        sha1: info.sha1,
+        crc32: info.crc32,
+        savedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      saved = false;
+      console.error("Sharp ROM not saved to IndexedDB:", err);
+    }
+    parent.postMessage(
+      { type: "cazzillo-sharp-rom", system: "sharp",
+        sha1: info.sha1, crc32: info.crc32 }, "*");
+    await startWithRom(
+      bytes,
+      file.name,
+      `${info.verdict} (SHA1 ${info.sha1.slice(0, 12)}…, CRC32 ${info.crc32}; ` +
+        (saved
+          ? "saved in IndexedDB)"
+          : "NOT saved: browser storage refused it, reload it next visit)"),
+    );
+  } catch (err) {
+    // Never a blank LCD with no message: surface the failure.
+    console.error("Sharp ROM load failed:", err);
+    $("norom").hidden = false;
+    setStatus(`ROM load failed: ${err instanceof Error ? err.message : err}`);
   }
-  await saveRom({
-    name: file.name,
-    bytes: bytes.buffer.slice(0) as ArrayBuffer,
-    sha1: info.sha1,
-    crc32: info.crc32,
-    savedAt: new Date().toISOString(),
-  });
-  parent.postMessage(
-    { type: "cazzillo-sharp-rom", system: "sharp",
-      sha1: info.sha1, crc32: info.crc32 }, "*");
-  await startWithRom(
-    bytes,
-    file.name,
-    `${info.verdict} (SHA1 ${info.sha1.slice(0, 12)}…, CRC32 ${info.crc32}; ` +
-      `saved in IndexedDB)`,
-  );
 }
 
 // On startup: ROM from IndexedDB if present, else the no-ROM screen.
@@ -294,9 +343,15 @@ loadStoredRom().then(async (stored) => {
     draw();
     refreshDebug();
   }
-}).catch(() => {
+}).catch((err) => {
+  console.error("Sharp ROM restore failed:", err);
   $("norom").hidden = false;
-  setStatus("Browser storage unavailable: load the ROM manually.");
+  setStatus(
+    `Browser storage unavailable (${err instanceof Error ? err.message : err}): ` +
+      "load the ROM manually.",
+  );
+  draw();
+  refreshDebug();
 });
 
 $("romfile").addEventListener("change", async (e) => {

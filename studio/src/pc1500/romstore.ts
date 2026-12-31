@@ -22,6 +22,11 @@ function openDb(): Promise<IDBDatabase> {
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
+    // Without this, a blocked open (another tab holding the
+    // database, some private-browsing modes) never settles:
+    // the page sat on a blank LCD with no message at all.
+    req.onblocked = () =>
+      reject(new Error("IndexedDB open blocked by another tab/window"));
   });
 }
 
@@ -31,9 +36,13 @@ function tx<T>(
 ): Promise<T> {
   return openDb().then((db) =>
     new Promise<T>((resolve, reject) => {
-      const request = run(db.transaction(STORE, mode).objectStore(STORE));
+      const transaction = db.transaction(STORE, mode);
+      const request = run(transaction.objectStore(STORE));
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () =>
+        reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
     })
   );
 }

@@ -24,6 +24,10 @@ export function crc32(bytes: Uint8Array): string {
 }
 
 export async function sha1Hex(bytes: Uint8Array): Promise<string> {
+  // crypto.subtle exists only in secure contexts; on a plain
+  // http or file:// page it is undefined and must not block
+  // loading the ROM (the CRC32 still identifies it).
+  if (!globalThis.crypto?.subtle) return "";
   const digest = await crypto.subtle.digest(
     "SHA-1",
     bytes.buffer.slice(
@@ -53,7 +57,8 @@ export interface RomInfo {
 export async function inspectRom(bytes: Uint8Array): Promise<RomInfo> {
   const crc = crc32(bytes);
   const sha1 = await sha1Hex(bytes);
-  const knownA03 = sha1 === KNOWN_ROM_SHA1 && crc === KNOWN_ROM_CRC32;
+  const knownA03 = crc === KNOWN_ROM_CRC32 &&
+    (sha1 === "" || sha1 === KNOWN_ROM_SHA1);
   let verdict: string;
   if (bytes.length !== ROM_SIZE) {
     verdict =
