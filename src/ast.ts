@@ -691,6 +691,59 @@ export type Context = {
     //size: number,
 }
 
+// Clone-on-write definition dictionaries (macro step 3):
+// a cloned expansion template shares each ancestor
+// context's varsDefinition object instead of spreading
+// it; the first write through cowVarsDefinition copies
+// the dictionary for that context alone, so registrations
+// in the descendant scope never leak into the ancestor
+// template (where those definitions are not in scope
+// yet). Every write site must go through the helper:
+// a direct varsDefinition[name] = on a shared dictionary
+// would mutate every template sharing it.
+const sharedVarsDefinitions = new WeakSet<object>();
+
+export function shareVarsDefinition(
+    vars: Record<string, VarDefinitionSpec>,
+): Record<string, VarDefinitionSpec> {
+    sharedVarsDefinitions.add(vars);
+    return vars;
+}
+
+export function cowVarsDefinition(
+    context: Context,
+): Record<string, VarDefinitionSpec> {
+    if (sharedVarsDefinitions.has(context.varsDefinition)) {
+        context.varsDefinition = { ...context.varsDefinition };
+    }
+    return context.varsDefinition;
+}
+
+// Same clone-on-write for a function spec's signature
+// list: a cloned template's spec shell shares the
+// ancestor's signatures array; appending an overload
+// copies the array first, so the new signature never
+// leaks into the ancestor scope. Union specs are the
+// exception at clone time (their signatures are remapped
+// to the cloned definition tokens, a fresh array).
+const sharedSignatureLists = new WeakSet<object>();
+
+export function shareSignatures(
+    signatures: Array<FunctionSignature>,
+): Array<FunctionSignature> {
+    sharedSignatureLists.add(signatures);
+    return signatures;
+}
+
+export function cowSignatures(
+    spec: VarDefinitionFunction,
+): Array<FunctionSignature> {
+    if (sharedSignatureLists.has(spec.signatures)) {
+        spec.signatures = [...spec.signatures];
+    }
+    return spec.signatures;
+}
+
 export type Instruction = {
     txt: string,
     position: InstructionPosition,

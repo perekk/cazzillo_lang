@@ -9,7 +9,7 @@
 // docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptArrayLiteralElements, adaptLiteralToByte, adaptLiteralToType, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType,
+    S, adaptArrayLiteralElements, cowVarsDefinition, adaptLiteralToByte, adaptLiteralToType, areTypesEqual, assertChildNumber, bitwiseOperandTypes, bitwiseOutType,
     bnotOperandType, containsDerivedType, containsSyntaxType, DERIVED_BASES, dumpAst, exit, findSuitableSignature, getAsmSignature,
     getAsmVarName, getFunctionIndex, getReturnTypeOfAWord, getVarNamesInText, getWordDefinition,
     getWordOffsetAndLevel, givenTypeOfAWord, humanReadableToken, humanReadableType, isArrayLikeType,
@@ -282,7 +282,7 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
         && iterable.type === "word" && iterable.childs.length === 0;
     const hiddenDef = (name: string, type: ValueType, simOnly = false) => {
         const defToken: Token = { ...token, txt: name, sourceTxt: name, childs: [] };
-        outerContext.varsDefinition[name] = syntheticDef(type, defToken, outerGlobal, simOnly);
+        cowVarsDefinition(outerContext)[name] = syntheticDef(type, defToken, outerGlobal, simOnly);
     };
     hiddenDef(info.cursorName, "addr", leanRom);
     hiddenDef(info.endName, "addr", leanRom);
@@ -311,7 +311,7 @@ function preprocessForeach(ast: AST, vocabulary: Vocabulary) {
             expectedArity: 1,
             expectedArityOut: 0,
         };
-        bodyContext.varsDefinition[name] = syntheticDef(type, defToken, false);
+        cowVarsDefinition(bodyContext)[name] = syntheticDef(type, defToken, false);
     };
     if (indexName !== undefined && !indexDefined) {
         binderDef(indexBinder, indexName, "number");
@@ -499,7 +499,7 @@ function preprocessForeachField(ast: AST, vocabulary: Vocabulary) {
         [info.addressName, "addr"], [info.lengthName, "number"],
     ] as [string, ValueType][]) {
         const defToken: Token = { ...token, txt: name, sourceTxt: name, childs: [] };
-        outerContext.varsDefinition[name] = syntheticDef(type, defToken, outerGlobal);
+        cowVarsDefinition(outerContext)[name] = syntheticDef(type, defToken, outerGlobal);
     }
     const binderDef = (binder: Token, name: string, type: ValueType) => {
         const defToken: Token = {
@@ -514,7 +514,7 @@ function preprocessForeachField(ast: AST, vocabulary: Vocabulary) {
             expectedArity: 1,
             expectedArityOut: 0,
         };
-        bodyContext.varsDefinition[name] = syntheticDef(type, defToken, false);
+        cowVarsDefinition(bodyContext)[name] = syntheticDef(type, defToken, false);
     };
     binderDef(ast[2], nomeName, "string");
     binderDef(ast[3], tipoName, "string");

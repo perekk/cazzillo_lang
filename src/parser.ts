@@ -7,7 +7,7 @@
 // facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptArrayLiteralElements, areTypesEqual, assertChildNumber, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
+    S, adaptArrayLiteralElements, cowSignatures, cowVarsDefinition, shareSignatures, shareVarsDefinition, areTypesEqual, assertChildNumber, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord, givenTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
@@ -246,7 +246,7 @@ function removeWordsDefinition(token: Token, flattened?: Set<Token>) {
             const ownRegistration = flattened === undefined
                 || existingTokens.some(existingToken => flattened.has(existingToken));
             if (existing.type !== "function" || !existing.naked || ownRegistration) {
-                delete token.context.varsDefinition[variableName];
+                delete cowVarsDefinition(token.context)[variableName];
             }
         }
     }
@@ -264,7 +264,7 @@ function refreshDefinitionAliases(context: Context, name: string) {
     for (const alias of aliases) {
         if (S.definitionAliasRegistry.get(alias)?.originalName === name
             && context.varsDefinition[name] !== undefined) {
-            context.varsDefinition[alias] = context.varsDefinition[name];
+            cowVarsDefinition(context)[alias] = context.varsDefinition[name];
         }
     }
 }
@@ -1099,7 +1099,7 @@ function instantiateUnionSignature(
         instantiatedFrom: template,
         unionPlaceholder: true,
     };
-    definition.signatures.push(placeholder);
+    cowSignatures(definition).push(placeholder);
     nameToken.functionSignature = placeholder;
 
     groupByExpectedArityOutZero(
@@ -2353,7 +2353,7 @@ function caxxTemplateRequest(node: ExpansionScopeNode) {
         const spec = addition.ownerContext
             .varsDefinition[addition.originalName];
         if (spec !== undefined) {
-            addition.ownerContext.varsDefinition[addition.alias] = spec;
+            cowVarsDefinition(addition.ownerContext)[addition.alias] = spec;
         }
         let aliases = S.contextAliasNames.get(addition.ownerContext);
         if (aliases === undefined) {
@@ -3514,6 +3514,85 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
     exit();
 }
 
+// Shared empty child list for cloned leaf tokens (macro
+// step 3): a leaf's childs are never pushed to (grouping
+// builds new group tokens instead), so every cloned leaf
+// can share one array instead of allocating its own.
+// Container types (prog/block/ref_block/record/
+// array_block) always get a fresh array at clone time:
+// definitions are spliced into them.
+const EMPTY_CHILDS: Token[] = [];
+
+function isContainerToken(token: Token): boolean {
+    return token.type === "prog" || token.type === "block"
+        || token.type === "ref_block" || token.type === "record"
+        || token.type === "array_block";
+}
+
+// Token shell clone (macro step 3): the field list mirrors
+// the Token type in ast.ts exactly -- a new Token field
+// must be added here too, or clones silently lose it.
+// An explicit literal beats spread measurably at template
+// clone scale (1.7M shells on the x11-only compile) and
+// gives every clone the same shape. Substructures
+// (metadata, ins/out, syntaxElements) stay shared until a
+// caller replaces them: copy-on-write at the shell level.
+function cloneTokenShell(token: Token): Token {
+    return {
+        type: token.type,
+        txt: token.txt,
+        sourceTxt: token.sourceTxt,
+        loc: token.loc,
+        internalValueType: token.internalValueType,
+        context: token.context,
+        expectedArity: token.expectedArity,
+        expectedArityOut: token.expectedArityOut,
+        grabFromStack: token.grabFromStack,
+        ins: token.ins,
+        out: token.out,
+        originalOutType: token.originalOutType,
+        position: token.position,
+        priority: token.priority,
+        isUserFunction: token.isUserFunction,
+        functionIndex: token.functionIndex,
+        childs: EMPTY_CHILDS,
+        index: undefined,
+        parent: undefined,
+        sibling: undefined,
+        auxSimValue: undefined,
+        parameterReversed: token.parameterReversed,
+        functionSignature: token.functionSignature,
+        foreachInfo: token.foreachInfo,
+        foreachFieldInfo: token.foreachFieldInfo,
+        zpRangeHi: token.zpRangeHi,
+        zpRangeLo: token.zpRangeLo,
+        metadata: token.metadata,
+        expansionLevelBlock: token.expansionLevelBlock,
+        nakedBody: token.nakedBody,
+        structName: token.structName,
+        asmIns: token.asmIns,
+        asmOut: token.asmOut,
+        simBody: token.simBody,
+        preGrouped: token.preGrouped,
+        deadInit: token.deadInit,
+        deadStore: token.deadStore,
+        tailCall: token.tailCall,
+        syntaxElements: token.syntaxElements,
+        syntaxSingle: token.syntaxSingle,
+        syntaxMarker: token.syntaxMarker,
+        bareWordType: token.bareWordType,
+        syntaxBinder: token.syntaxBinder,
+        syntaxBinderReference: token.syntaxBinderReference,
+        syntaxDeferredCapture: token.syntaxDeferredCapture,
+        syntaxSplice: token.syntaxSplice,
+        flatSplice: token.flatSplice,
+        deferredMacro: token.deferredMacro,
+        syntaxExpansion: token.syntaxExpansion,
+        groupDeferred: token.groupDeferred,
+        captureFold: token.captureFold,
+    };
+}
+
 // Deep clone of a token tree for macro expansion input: loc,
 // txt, type and metadata are preserved (this is what lets
 // macro body tokens keep the true location of the macro
@@ -3525,15 +3604,12 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
 // program's definitions. Captured tokens keep their scope
 // identity in their metadata instead.
 function cloneTokenTree(token: Token): Token {
-    return {
-        ...token,
-        context: undefined,
-        childs: token.childs.map(child => cloneTokenTree(child)),
-        parent: undefined,
-        sibling: undefined,
-        index: undefined,
-        functionSignature: undefined,
-        auxSimValue: undefined,
+    const cloned = cloneTokenShell(token);
+    cloned.context = undefined;
+    cloned.childs = token.childs.length > 0
+        ? token.childs.map(child => cloneTokenTree(child))
+        : isContainerToken(token) ? [] : EMPTY_CHILDS;
+    cloned.functionSignature = undefined;
         // A cloned foreach token is regrouped in fresh
         // contexts: keeping the original foreachInfo made
         // preprocessForeach return early, so the binder
@@ -3541,11 +3617,12 @@ function cloneTokenTree(token: Token): Token {
         // the clone's body context and the body regroup
         // reported the binder unknown (findcopy carried
         // into a prin expansion).
-        foreachInfo: undefined,
-        foreachFieldInfo: undefined,
-        preGrouped: undefined,
-        syntaxElements: token.syntaxElements?.map(element => cloneSyntaxToken(element)),
-    };
+    cloned.foreachInfo = undefined;
+    cloned.foreachFieldInfo = undefined;
+    cloned.preGrouped = undefined;
+    cloned.syntaxElements = token.syntaxElements
+        ?.map(element => cloneSyntaxToken(element));
+    return cloned;
 }
 
 // Clone one Syntax snapshot subtree. Unlike cloneTokenTree
@@ -3634,7 +3711,7 @@ function cloneSyntaxToken(
             const defToken = def.type === "function"
                 ? def.signatures[0]?.token : def.token;
             if (defToken !== undefined && treeTokens.has(defToken)) continue;
-            cloned.varsDefinition[name] = def;
+            cowVarsDefinition(cloned)[name] = def;
             if (aliases?.has(name)) {
                 let clonedAliases = S.contextAliasNames.get(cloned);
                 if (clonedAliases === undefined) {
@@ -3648,20 +3725,17 @@ function cloneSyntaxToken(
     };
 
     const clone = (node: Token): Token => {
-        const cloned: Token = {
-            ...node,
-            context: cloneContext(node.context),
-            childs: node.childs.map(child => clone(child)),
-            parent: undefined,
-            sibling: undefined,
-            index: undefined,
-            functionSignature: undefined,
-            auxSimValue: undefined,
-            foreachInfo: undefined,
-            foreachFieldInfo: undefined,
-            preGrouped: undefined,
-            syntaxElements: node.syntaxElements?.map(element => clone(element)),
-        };
+        const cloned = cloneTokenShell(node);
+        cloned.context = cloneContext(node.context);
+        cloned.childs = node.childs.length > 0
+            ? node.childs.map(child => clone(child))
+            : isContainerToken(node) ? [] : EMPTY_CHILDS;
+        cloned.functionSignature = undefined;
+        cloned.foreachInfo = undefined;
+        cloned.foreachFieldInfo = undefined;
+        cloned.preGrouped = undefined;
+        cloned.syntaxElements = node.syntaxElements
+            ?.map(element => clone(element));
         if (cloned.context !== undefined && cloned.context !== node.context
             && node.context?.element === node) {
             cloned.context.element = cloned;
@@ -3815,9 +3889,9 @@ function registerDefinitionAliasPlaceholders(astProgram: Token) {
         // definition registers.
         const local = ctx.varsDefinition[info.originalName];
         if (local !== undefined) {
-            ctx.varsDefinition[alias] = local;
+            cowVarsDefinition(ctx)[alias] = local;
         } else if (ctx.varsDefinition[alias] === undefined) {
-            ctx.varsDefinition[alias] = info.ownerContext.varsDefinition[info.originalName];
+            cowVarsDefinition(ctx)[alias] = info.ownerContext.varsDefinition[info.originalName];
         }
         let aliases = S.contextAliasNames.get(ctx);
         if (aliases === undefined) {
@@ -3877,7 +3951,7 @@ function cloneExpansionProgram(
     const contexts: Context[] = plan.contexts.map(context => ({
         parent: undefined,
         element: undefined,
-        varsDefinition: { ...context.varsDefinition },
+        varsDefinition: shareVarsDefinition(context.varsDefinition),
         level: context.level,
     }));
     for (let i = 0; i < contexts.length; i++) {
@@ -3886,16 +3960,14 @@ function cloneExpansionProgram(
         const aliases = S.contextAliasNames.get(plan.contexts[i]);
         if (aliases !== undefined) S.contextAliasNames.set(contexts[i], new Set(aliases));
     }
-    const tokens: Token[] = plan.tokens.map(token => ({
-        ...token,
-        childs: [],
-        parent: undefined,
-        sibling: undefined,
-        index: undefined,
-        auxSimValue: undefined,
-    }));
+    const tokens: Token[] = plan.tokens.map(cloneTokenShell);
     for (let i = 0; i < tokens.length; i++) {
-        tokens[i].childs = plan.childIndices[i].map(j => tokens[j]);
+        const childIndices = plan.childIndices[i];
+        if (childIndices.length > 0) {
+            tokens[i].childs = childIndices.map(j => tokens[j]);
+        } else if (isContainerToken(tokens[i])) {
+            tokens[i].childs = [];
+        }
         const contextIndex = plan.tokenContextIndex[i];
         tokens[i].context = contextIndex >= 0 ? contexts[contextIndex] : undefined;
         if (tokens[i].expansionLevelBlock) tokens[i].loc = loc;
@@ -4074,13 +4146,30 @@ function buildExpansionScopeTemplate(
             }
             return copy;
         };
+        // One pass over the shared dictionaries (macro
+        // step 3): Object.values/Object.entries allocated
+        // an array per context per clone, most of them
+        // empty. Writing the spec copy goes through the
+        // copy-on-write dictionary, so iterating the
+        // shared original here is safe.
         for (const context of cloned.contexts) {
-            for (const spec of Object.values(context.varsDefinition)) {
-                if (spec.type !== "function" || specMap.has(spec)) continue;
-                specMap.set(spec, {
+            const vars = context.varsDefinition;
+            for (const name in vars) {
+                const spec = vars[name];
+                if (spec.type !== "function") continue;
+                let copy = specMap.get(spec);
+                if (copy === undefined) {
+                    copy = {
                     ...spec,
-                    signatures: spec.signatures.map(cloneSignature),
-                });
+                        signatures: spec.signatures.some(signature =>
+                            signature.insSets !== undefined
+                            || signature.instantiatedFrom !== undefined)
+                            ? spec.signatures.map(cloneSignature)
+                            : shareSignatures(spec.signatures),
+                    };
+                    specMap.set(spec, copy);
+                }
+                cowVarsDefinition(context)[name] = copy;
             }
         }
         for (const [signature, copy] of signatureMap) {
@@ -4088,13 +4177,6 @@ function buildExpansionScopeTemplate(
                 copy.instantiatedFrom =
                     signatureMap.get(signature.instantiatedFrom)
                     ?? signature.instantiatedFrom;
-            }
-        }
-        for (const context of cloned.contexts) {
-            const vars = context.varsDefinition;
-            for (const [name, spec] of Object.entries(vars)) {
-                const copy = specMap.get(spec);
-                if (copy !== undefined) vars[name] = copy;
             }
         }
         for (const token of cloned.tokens) {
@@ -4148,7 +4230,7 @@ function buildExpansionScopeTemplate(
                         && !declaredHere.has(name)
                         && !inScope.has(spec.token)
                         && rootVars[name] === undefined) {
-                        rootVars[name] = spec;
+                        cowVarsDefinition(astProgram.context!)[name] = spec;
                     }
                 }
             }
@@ -4231,7 +4313,7 @@ function buildExpansionScopeTemplate(
                     && entry[1].token === definition);
             if (entry !== undefined) {
                 const [name, def] = entry;
-                astProgram.context!.varsDefinition[name] = def;
+                cowVarsDefinition(astProgram.context!)[name] = def;
                 flattened.length = 0;
             }
         }
@@ -4799,7 +4881,7 @@ function rebindBinderReferences(token: Token, context: Context): boolean {
             if (t.syntaxBinderReference) {
                 const def = context.varsDefinition[t.txt];
                 if (def !== undefined) {
-                    childContext.varsDefinition[t.txt] = def;
+                    cowVarsDefinition(childContext)[t.txt] = def;
                 }
                 t.context = childContext;
                 if (t.metadata !== undefined) {
@@ -5237,7 +5319,7 @@ function buildSyntaxTemplate(
             if (token.type === "lit_word" && token.syntaxBinder
                 && flat[i + 1]?.type !== "open_ref_brackets"
                 && templateContext.varsDefinition[token.txt] === undefined) {
-                templateContext.varsDefinition[token.txt] = {
+                cowVarsDefinition(templateContext)[token.txt] = {
                     type: "value",
                     token,
                     internalType: "number",
@@ -6307,7 +6389,7 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
             }
             const alias = definitionAliasName(ownerContext, name);
             if (ownerContext.varsDefinition[alias] === undefined) {
-                ownerContext.varsDefinition[alias] = ownerContext.varsDefinition[name];
+                cowVarsDefinition(ownerContext)[alias] = ownerContext.varsDefinition[name];
                 S.definitionAliasRegistry.set(alias, { originalName: name, ownerContext });
                 let aliases = S.contextAliasNames.get(ownerContext);
                 if (aliases === undefined) {
@@ -7094,7 +7176,7 @@ function prepareSyntaxCapture(child: Token, sequence: AST, single: boolean, bind
         for (const name of binderNames) {
             const ctx = block.context ?? block.childs[0]?.context;
             if (ctx !== undefined && ctx.varsDefinition[name] === undefined) {
-                ctx.varsDefinition[name] = {
+                cowVarsDefinition(ctx)[name] = {
                     type: "value",
                     // The placeholder's own name token, not
                     // the capture block: the block's txt is
@@ -9581,10 +9663,10 @@ function maybePreRegisterRecursiveDefinition(
             && present.signatures.includes(existingPlaceholder)) return;
         if (present?.type === "function") {
             existingPlaceholder.index = present.signatures.length;
-            present.signatures.push(existingPlaceholder);
+            cowSignatures(present).push(existingPlaceholder);
         } else if (present === undefined) {
             existingPlaceholder.index = 0;
-            nameToken.context.varsDefinition[nameToken.txt] = {
+            cowVarsDefinition(nameToken.context)[nameToken.txt] = {
                 type: "function",
                 global: nameToken.context.parent === undefined,
                 arity: existingPlaceholder.ins.length,
@@ -9694,9 +9776,9 @@ function maybePreRegisterRecursiveDefinition(
         recursivePlaceholder: true,
     };
     if (present?.type === "function") {
-        present.signatures.push(signature);
+        cowSignatures(present).push(signature);
     } else {
-        nameToken.context.varsDefinition[functionName] = {
+        cowVarsDefinition(nameToken.context)[functionName] = {
             type: "function",
             global: nameToken.context.parent === undefined,
             arity: ins.length,
@@ -10159,9 +10241,9 @@ function setFunctionDefinition(token: Token) {
         // Already in the definition's signature list.
     } else if (presentDefinition !== undefined) {
         signatureToStore.index = presentDefinition.signatures.length;
-        presentDefinition.signatures.push(signatureToStore);
+        cowSignatures(presentDefinition).push(signatureToStore);
     } else {
-        token.context.varsDefinition[functionName] = {
+        cowVarsDefinition(token.context)[functionName] = {
             type: "function",
             global: token.context.parent === undefined,
             arity: ins.length,
@@ -10250,7 +10332,7 @@ function setWordDefinition(token: Token) {
             }
         }
 
-        token.context.varsDefinition[token.txt] = {
+        cowVarsDefinition(token.context)[token.txt] = {
             type: "value",
             global: token.context.parent === undefined,
             out: child.out,
@@ -10336,7 +10418,7 @@ function setStructDefinition(token: Token) {
         elements,
         reference: []
     };
-    token.context.varsDefinition[name] = structDef;
+    cowVarsDefinition(token.context)[name] = structDef;
     refreshDefinitionAliases(token.context, name);
     if (verboseLogging()) console.log("created struct word " + name);
 }
@@ -10378,7 +10460,7 @@ function registerDeriveType(token: Token, name: string, baseName: string,
         file: token.loc.filename,
         reference: []
     };
-    context.varsDefinition[name] = derivedDef;
+    cowVarsDefinition(context)[name] = derivedDef;
     refreshDefinitionAliases(context, name);
     if (verboseLogging()) console.log("created derived type " + name);
 }
