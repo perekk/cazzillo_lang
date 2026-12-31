@@ -3584,11 +3584,26 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
             `${done}:`,
         ]);
     }
+    // Signed high byte with a direct field on either
+    // side: neither field nor slot is written. An
+    // immediate right high byte biases at compile time
+    // and the left high byte biases in the accumulator;
+    // otherwise the biased right high byte stages in
+    // R<reg+1>, free because a field side never occupies
+    // the register pair, and the biased left compares
+    // against it in the plain less/greater direction.
     const signedHigh: Assembly = !signed || type === "eq" ? [] :
         rightHighRef !== undefined && rightHighRef.startsWith("#")
-            ? [`LDA R${reg}+1`, "EOR #$80",
+            ? [...loadLeft(true), "EOR #$80",
                 `CMP #${Number(rightHighRef.slice(1)) ^ 128}`,
                 `BCC ${less}`, `BNE ${greater}`]
+            : leftField !== undefined || rightField !== undefined
+            ? [...(rightField !== undefined && rightField.size === 2
+                    ? [`LDY #${rightField.offset + 1}`] : []),
+                `LDA ${rightHighRef ?? `R${reg + 1}+1`}`, "EOR #$80",
+                `STA R${reg + 1}`,
+                ...loadLeft(true), "EOR #$80",
+                `CMP R${reg + 1}`, `BCC ${less}`, `BNE ${greater}`]
             : [`LDA R${reg}+1`, "EOR #$80", `STA R${reg}+1`,
                 `LDA ${rightHighRef ?? `R${reg + 1}+1`}`, "EOR #$80",
                 `CMP R${reg}+1`, `BCC ${greater}`, `BNE ${less}`];
@@ -11043,9 +11058,11 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         const signed = zpIsSignedCompare(ast);
         // Materialised boolean from a comparison against a
         // direct struct field, either side: the field reads
-        // through (pointer),Y in the compare itself. Signed
-        // relational keeps the register form (its biasing
-        // writes the left high byte); equality is bit-equal.
+        // through (pointer),Y in the compare itself, signed
+        // relations included (the biasing stages in the
+        // accumulator and a scratch byte, never the field).
+        // Signed byte relations keep the register form:
+        // their three-way form has no field sequencing.
         const rightField = zpDirectField(ast.childs[1]);
         const leftField = zpDirectField(ast.childs[0]);
         // Field against field: Y holds one offset at a
@@ -11054,13 +11071,13 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         // materialises. Both reads are pure, order is
         // unobservable even when the records alias.
         if (rightField !== undefined && leftField !== undefined
-            && (!signed || ast.type === "eq")) {
+            && !(signed && byteOperands && ast.type !== "eq")) {
             const ref = `(${rightField.pointer}),Y`;
             return zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
                 ref, rightField.size === 2 ? ref : "#0",
                 signed, rightField, leftField);
         }
-        if (rightField !== undefined && (!signed || ast.type === "eq")) {
+        if (rightField !== undefined && !(signed && byteOperands && ast.type !== "eq")) {
             const ref = `(${rightField.pointer}),Y`;
             return [
                 ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
@@ -11069,7 +11086,7 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                     signed, rightField),
             ];
         }
-        if (leftField !== undefined && (!signed || ast.type === "eq")) {
+        if (leftField !== undefined && !(signed && byteOperands && ast.type !== "eq")) {
             const directRight = zpDirectScalar(ast.childs[1]);
             const literalRight = directRight === undefined
                 ? zpConstantLiteral(ast.childs[1]) : undefined;
