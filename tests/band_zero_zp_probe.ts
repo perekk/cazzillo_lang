@@ -7,6 +7,7 @@ const dir = Deno.makeTempDirSync({ prefix: "cazzillo-band-zero-" });
 const sourcePath = `${dir}/bandprobe.cazz`;
 Deno.writeTextFileSync(sourcePath, `include "lib/c64.cazz"
 struct Ent ['flags Number 'life Byte]
+'bit :['v Number [v band 2] > 0]
 'check :['e Ent 'acc 0 'flags 0x1200 'b false
   loop 'i' 100 '[ flags: flags + 17
     if [flags band 0x30] = 0 [ acc: acc + 1 ]
@@ -16,6 +17,7 @@ struct Ent ['flags Number 'life Byte]
     if b [ acc: acc + 8 ]
     b: [flags band 0xff00] > 0
     if b [ acc: acc + 16 ]
+    if bit flags [ acc: acc + 32 ]
     e -> flags: e -> flags + 256 ]
   acc]
 'ent new Ent ['flags 0x1200 'life 7 !<]
@@ -44,5 +46,9 @@ check("band bool assignment direct into slot",
     (asm.match(/assignment to b from a band test straight into its slot/g) ?? []).length === 2, asm);
 check("band bool select shape",
     /LDA #0\n\tBEQ zp_bandbool_done_\d+\nzp_bandbool_true_\d+:\n\tLDA #1\nzp_bandbool_done_\d+:\n\tSTA \d+/.test(asm), asm);
+// The materialised register form uses the same compact
+// select into R0.
+check("band bool materialised select shape",
+    /LDA #0\n\tBEQ zp_bandbool_done_\d+\nzp_bandbool_true_\d+:\n\tLDA #1\nzp_bandbool_done_\d+:\n\tSTA R0/.test(asm), asm);
 console.log(failures === 0 ? "BAND ZERO ZP PROBE ALL OK" : `${failures} FAILURES`);
 if (failures) Deno.exit(1);

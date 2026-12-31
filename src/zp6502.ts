@@ -11027,13 +11027,14 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             const doneLabel = `zp_bandbool_done_${id}`;
             return [
                 ...(bandZero !== undefined
-                    ? zpBandZeroBranchAsm(bandZero, trueLabel, falseLabel, "body")
-                    : zpBandBitBranchAsm(bitTest!, trueLabel, falseLabel, "body")),
-                `${trueLabel}:`,
-                "LDA #1",
-                `JMP ${doneLabel}`,
+                    ? zpBandZeroBranchAsm(bandZero, trueLabel, falseLabel, "end")
+                    : zpBandBitBranchAsm(bitTest!, trueLabel, falseLabel, "end")),
                 `${falseLabel}:`,
                 "LDA #0",
+                // LDA #0 sets Z: branch over the true load.
+                `BEQ ${doneLabel}`,
+                `${trueLabel}:`,
+                "LDA #1",
                 `${doneLabel}:`,
                 `STA R${reg}`,
                 ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
