@@ -990,14 +990,19 @@ sum: 0
 k: 0
 while k < 10 [inc k sum: sum + [a at k]]
 print sum
+sum: 0
+k: 0
+while k < 100 [change b k 7 !< inc k]
+print b at 99
 `);
     check("derived pointer accesses keep values",
         derived.code === 0
-        && decoder.decode(derived.stdout) === "2835\n5127\n55\n"
+        && decoder.decode(derived.stdout) === "2835\n5127\n55\n7\n"
         && derived.asm.includes("derived pointer advance")
         && derived.asm.includes("add r10, 768")
         && derived.asm.includes("add r11, 8")
-        && derived.asm.includes("derived combine, no spill"));
+        && derived.asm.includes("derived combine, no spill")
+        && derived.asm.includes("derived pointer store"));
 }
 await checkTrap("bounds guard invalidated by nested loop traps", `
 include "lib/core.cazz"

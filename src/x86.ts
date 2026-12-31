@@ -3886,7 +3886,14 @@ function derivedPtrPlansForWhile(token: Token): DerivedPtrPlan[] {
         }
         const plans: DerivedPtrPlan[] = [];
         for (const t of bodyToks) {
-            if (t.type !== "at" || t.childs.length !== 2) continue;
+            // at, or change with proven bounds and a pure
+            // value (the trap semantics stay with the
+            // plain form wherever the proof is absent).
+            const isChange = t.type === "change" && t.childs.length === 3
+                && isPureExpr(t.childs[2]) && changeBoundsProven(t);
+            if (!((t.type === "at" && t.childs.length === 2) || isChange)) {
+                continue;
+            }
             const pair = plainPairVar(t.childs[0]);
             if (pair === undefined || assignedHere.has(pair.def)) continue;
             const childType = getReturnTypeOfAWord(t.childs[0]);
@@ -4420,6 +4427,9 @@ function changeEmitter(): X86Emitter {
 
     return {
         childPrelude: (token, childIndex) => {
+            if (derivedAccessPlans.has(token)) {
+                return childIndex === 2 ? [] : undefined;
+            }
             if (childIndex === 0) {
                 return direct(token) !== undefined ? undefined : [];
             }
@@ -4446,6 +4456,7 @@ function changeEmitter(): X86Emitter {
         },
 
         childEpilogue: (token, childIndex) => {
+            if (derivedAccessPlans.has(token)) return [];
             if (childIndex !== 0 || direct(token) !== undefined) return [];
             spillDepth += 2;
             return [
@@ -4462,6 +4473,14 @@ function changeEmitter(): X86Emitter {
                 exit();
             }
             const type = childType[1];
+            const derived = derivedAccessPlans.get(token);
+            if (derived !== undefined) {
+                return [derived.elem === 1
+                    ? `\tmov BYTE PTR [${derived.reg}], al\t; derived pointer store`
+                    : derived.elem === 4
+                    ? `\tmov DWORD PTR [${derived.reg}], eax\t; derived pointer store`
+                    : `\tmov QWORD PTR [${derived.reg}], rax\t; derived pointer store`];
+            }
             const pair = direct(token);
             if (pair !== undefined) {
                 spillDepth -= 1;
