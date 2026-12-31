@@ -12,7 +12,7 @@ import {
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
     isArrayLikeType, isDerivedType, isMacroSignature, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
-    macroTraceFilterMatches, nakedDefinitionOf, runtimePureDefinitionOf, numberMask, parseLiteralBigInt, setUnionInstantiator, signatureDisplayIns, sizeOfContextMetadata, sizeOfValueType,
+    macroTraceFilterMatches, nakedDefinitionOf, runtimePureDefinitionOf, numberMask, parseLiteralBigInt, setUnionInstantiator, signatureDisplayIns,
     resetCompilerState, tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
 import type {
@@ -224,73 +224,6 @@ function getInstructionPosition(token: Token): InstructionPosition {
     }
     return token.position;
 }
-
-function getWordOffset(context: Context | undefined, varName: string, target: Target): number {
-
-    if (context === undefined) {
-        console.log(`cannot find offset for word '${varName}' the context is undefined`);
-        exit();
-    }
-
-    let offset = 0;
-    let currentContext: Context | undefined = context;
-    while (currentContext !== undefined) {
-        for (const [key, varDef] of Object.entries(currentContext.varsDefinition)) {
-            if (isDefinitionAlias(currentContext, key)) {
-                if (key === varName) {
-                    return getWordOffset(currentContext, S.definitionAliasRegistry.get(key)!.originalName, target);
-                }
-                continue;
-            }
-            if (key === varName) return offset;
-            offset += sizeOfValueType(currentContext, varDef.internalType, target);
-        }
-        // no need to check for "prog", we don't have a context beyond that
-        if (currentContext.element?.type === "block" ||
-            currentContext.element?.type === "ref_block"
-        ) {
-            offset += sizeOfContextMetadata(currentContext, target);
-        }
-        currentContext = currentContext.parent;
-
-    }
-
-    logError(context.element!.loc, `cannot find offset for word '${varName}'`);
-    exit();
-}
-
-function getWordDefinition_noparentcontext(context: Context | undefined, variableName: string, passedThruRefBlock: boolean = false): ({ isGlobalContext: boolean } & VarDefinitionSpec) | undefined {
-    if (context === undefined) return undefined;
-    const debug = false;
-    const tryDef = context.varsDefinition[variableName];
-    if (tryDef !== undefined) {
-        const isGlobalContext = context.parent === undefined;
-        // function cannot refer to a local words in parent context
-        if (!isGlobalContext && passedThruRefBlock && tryDef.type !== "struct") return undefined;
-        return { isGlobalContext, ...tryDef };
-    }
-    if (context.parent !== undefined) {
-        const isThisARefBlock = context.element?.type === "ref_block";
-        return getWordDefinition_noparentcontext(context.parent, variableName, isThisARefBlock ? true : passedThruRefBlock);
-    }
-    return undefined;
-}
-
-// function getWordDefinition(context: Context | undefined, variableName: string): ({ isGlobalContext: boolean } & VarDefinitionSpec) | undefined {
-//     if (context === undefined) return undefined;
-//     const tryDef = context.varsDefinition[variableName];
-//     if (tryDef !== undefined) {
-//         const isGlobalContext = context.parent === undefined;
-//         // function cannot refer to a local words in parent context
-//         return { isGlobalContext, ...tryDef };
-//     }
-//     if (context.parent !== undefined) {
-//         const isThisARefBlock = context.element?.type === "ref_block";
-//         return getWordDefinition(context.parent, variableName);
-//     }
-//     return undefined;
-// }
-
 
 function removeWordsDefinition(token: Token, flattened?: Set<Token>) {
     if (token.context === undefined) return;

@@ -674,8 +674,6 @@ function incDecInstruction(delta: 1 | -1): Instruction {
                 } else storeNumberOnHeap(simEnv, wrapForType(varDef.internalType, readNumberFromHeap(simEnv, addr) + delta), addr);
             } else {
                 // LOCAL CONTEXT
-                // const offset = getWordOffset(token.context, varName, "sim");
-                // const indexOnCtxStack = simEnv.ctxStack.length - 1 - offset;
 
                 const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
                 const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
@@ -1682,7 +1680,6 @@ export function createVocabulary(): Vocabulary {
                 traceMacroAssignment(simEnv, token, varName);
                 if (varDef.global) return simSetWordGlobal(simEnv, varDef.internalType, getAsmVarName(token));
 
-                //const offset = getWordOffset(token.context, varName, "sim");
                 const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, "sim");
                 const addressInStack = simGetIndexFromOffsetAndLevel(simEnv, token.context!, offset, levelToSkip);
                 return simSetWordLocal(simEnv, varDef.internalType, addressInStack);

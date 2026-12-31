@@ -3592,7 +3592,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
 
             if (varDef.global) return getAsmForGetWordGlobal(token, valueType, asmVarName, varDef.type === "function", target);
 
-            //const offset = getWordOffset(token.context, varName, target);
             const { offset, levelToSkip } = getWordOffsetAndLevel(token, varName, target);
             const callee = varDef.type === "function" ? token.functionSignature?.token : varDef.token;
             if (callee === undefined) {
@@ -5072,7 +5071,6 @@ export const emitters6502: Record<TokenType, Emitter> = {
                     logError(token.loc, `the word '${varName}' inside ASM instruction '${code}' refers to a '${varDef.type}', compiler error`);
                     exit();
                 }
-                //const offset = getWordOffset(token.context, varName, target);
                 if (is6502Target(target)) {
                     const instruction = code.trim().substring(0, 3).toUpperCase();
                     if (WORD_ADDRESSING_SCHEME === "FIXED") {
