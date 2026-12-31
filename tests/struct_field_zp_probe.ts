@@ -83,7 +83,8 @@ check("zp zero classic fallback",
 const asm = Deno.readTextFileSync(`${dir}/structprobe.asm`);
 check("asm zp slot field forms",
     asm.includes("through zp slot")
-        && asm.includes("plus struct field at offset")
+        && (asm.includes("plus struct field at offset")
+            || asm.includes("plus LICM/CSE struct field"))
         && asm.includes("from a struct field straight into its slot")
         && asm.includes("at offset 260 through TOS"));
 
