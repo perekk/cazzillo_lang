@@ -1,0 +1,184 @@
+; targets: [linux freebsd]
+; Retro sound (Umberto, 2026-12-31): optional
+; companion to lib/retro.cazz, include after it
+; (or alone after the OS libraries):
+;   include "lib/retro.cazz"
+;   include "lib/retro-sound.cazz"
+; Separate file so programs without sound pay
+; no macro-expansion or snapshot cost for it.
+;
+; ----------------------------------------------------------------
+; Sound: the C64 SID words, same names and
+; signatures as lib/c64.cazz (sid-volume,
+; sid-envelope, sid-tone, sid-noise, sid-off,
+; SID_* wave constants, freq is the SID register
+; value, Hz * 16777216 / 985248 PAL), over a
+; software synthesiser written here in Cazzillo.
+; Declared approximation, not SID emulation:
+; triangle/saw/pulse-half/noise oscillators,
+; linear ADSR with the SID rate table, no
+; filter, no ring/sync, no combined-waveform
+; AND, noise LFSR clocked per sample. The words
+; only set voice state, like registers;
+; sid-render (x86 extension) mixes signed
+; 16-bit little-endian mono PCM into a Byte
+; array at a given sample rate and advances
+; the state. No audio device is opened here:
+; the output route (OSS /dev/dsp, ALSA, a sound
+; server) is a declared open decision, and
+; until it lands a game calling sid-tone gets
+; state, not sound -- never pretend otherwise.
+; ----------------------------------------------------------------
+def SID_TRIANGLE 16
+def SID_SAW 32
+def SID_PULSE 64
+def SID_NOISE 128
+'retro-sid-volume 0
+'retro-sid-freq array 3 Number
+'retro-sid-wave array 3 Number
+'retro-sid-phase array 3 Number
+'retro-sid-level array 3 Number
+'retro-sid-state array 3 Number
+'retro-sid-ad array 3 Number
+'retro-sid-sr array 3 Number
+'retro-sid-lfsr array 3 Number
+'retro-sid-attack-ms array [
+  2 8 16 24 38 56 68 80
+  100 250 500 800 1000 3000 5000 8000]
+'retro-sid-decay-ms array [
+  6 24 48 72 114 168 204 240
+  300 750 1500 2400 3000 9000 15000 24000]
+'retro-sid-reset :[
+  retro-sid-volume: 0
+  'v 0
+  while v < 3 [
+    change retro-sid-freq v 0
+    change retro-sid-wave v 0
+    change retro-sid-phase v 0
+    change retro-sid-level v 0
+    change retro-sid-state v 0
+    change retro-sid-ad v 0
+    change retro-sid-sr v 0
+    change retro-sid-lfsr v 8388607
+    inc v
+  ]
+]
+'sid-volume :['v Byte
+  retro-sid-volume: [v band 15] !n]
+'sid-envelope :['voice Byte 'ad Byte 'sr Byte
+  if voice < 3 !< [
+    change retro-sid-ad voice !n ad !n
+    change retro-sid-sr voice !n sr !n]]
+'sid-tone :['voice Byte 'freq Number 'wave Byte
+  if voice < 3 !< [
+    change retro-sid-freq voice !n freq
+    change retro-sid-wave voice !n wave !n
+    sid-envelope voice 0x09 !< 0xf0 !<
+    change retro-sid-state voice !n 1]]
+'sid-noise :['voice Byte 'freq Number
+  sid-tone voice freq SID_NOISE]
+'sid-off :['voice Byte
+  if voice < 3 !< [
+    change retro-sid-state voice !n 0]]
+; Internal: one voice sample, centred -128..127,
+; envelope and phase advanced by one sample.
+'retro-sid-voice-sample :['v Number 'rate Number
+  'level retro-sid-level at v
+  'state retro-sid-state at v
+  either state = 1 [
+    'ms retro-sid-attack-ms at
+      [[retro-sid-ad at v] shr 4]
+    level: level + 65280000 / [ms * rate]
+    if level >= 65280 [
+      level: 65280
+      change retro-sid-state v 2
+    ]
+  ] [
+    either state = 2 [
+      'target [[retro-sid-sr at v] shr 4]
+        * 17 * 256
+      if level > target [
+        'ms2 retro-sid-decay-ms at
+          [[retro-sid-ad at v] band 15]
+        'step2 65280000 / [ms2 * rate]
+        either level > target + step2 [
+          level: level - step2
+        ] [
+          level: target
+        ]
+      ]
+    ] [
+      if level > 0 [
+        'ms3 retro-sid-decay-ms at
+          [[retro-sid-sr at v] band 15]
+        'step3 65280000 / [ms3 * rate]
+        either level > step3 [
+          level: level - step3
+        ] [
+          level: 0
+        ]
+      ]
+    ]
+  ]
+  change retro-sid-level v level
+  either level = 0 [
+    0 !sn
+  ] [
+    'pstep [retro-sid-freq at v] * 985248 * 256
+      / rate
+    'phase [[retro-sid-phase at v] + pstep]
+      band 4294967295
+    change retro-sid-phase v phase
+    'top phase shr 24
+    'wave retro-sid-wave at v
+    'out either [wave band SID_NOISE] > 0 [
+      'lfsr retro-sid-lfsr at v
+      'fb [[lfsr shr 22] bxor [lfsr shr 17]]
+        band 1
+      lfsr: [[lfsr shl 1] bor fb] band 8388607
+      change retro-sid-lfsr v lfsr
+      lfsr shr 15 band 255
+    ] [
+      either [wave band SID_PULSE] > 0 [
+        either top < 128 [255] [0]
+      ] [
+        either [wave band SID_SAW] > 0 [
+          top
+        ] [
+          either top < 128 [
+            top * 2
+          ] [
+            510 - top * 2
+          ]
+        ]
+      ]
+    ]
+    [out !sn - 128 !sn] * [level / 256] !sn
+      * retro-sid-volume !sn / 45 !sn
+  ]
+]
+; x86 extension: render buf # / 2 mono samples.
+'sid-render :['buf array Byte 'rate Number
+  'samples buf # / 2
+  'i 0
+  while i < samples [
+    'mix 0 !sn
+    'v 0
+    while v < 3 [
+      mix: mix + retro-sid-voice-sample v rate
+      inc v
+    ]
+    if mix > 32767 !sn [ mix: 32767 !sn ]
+    if mix < [0 !sn - 32768 !sn] [
+      mix: 0 !sn - 32768 !sn
+    ]
+    'bits mix !n
+    change buf i * 2 [bits band 255] !<
+    change buf i * 2 + 1
+      [[bits shr 8] band 255] !<
+    inc i
+  ]
+  samples
+]
+
+retro-sid-reset

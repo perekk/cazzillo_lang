@@ -1,0 +1,56 @@
+; Retro sound probe (Umberto, 2026-12-31):
+; SID words over the software synthesiser,
+; deterministic PCM, no audio device. Separate
+; from retro_probe so the graphics probe keeps
+; its warm .caxx snapshot; run by hand.
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+include "lib/retro-sound.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+'pcm array 8820 Byte
+'pcm-checksum :[
+  'sum 0
+  'i 0
+  while i < pcm # [
+    sum: sum + [pcm at i] !n
+    inc i
+  ]
+  sum
+]
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+check "sid render count"
+  [sid-render pcm 44100] = 4410
+'sum1 pcm-checksum
+check "sid render audible" sum1 > 0
+retro-sid-reset
+sid-volume 15 !<
+sid-tone 0 8000 SID_PULSE
+drop sid-render pcm 44100
+check "sid render deterministic"
+  pcm-checksum = sum1
+sid-noise 1 4000
+drop sid-render pcm 44100
+check "sid noise audible" pcm-checksum > 0
+sid-off 0 !<
+sid-off 1 !<
+drop sid-render pcm 44100
+check "sid release silence"
+  [[pcm at 8818] = 0 !<] and
+  [[pcm at 8819] = 0 !<]
+either fails = 0 [
+  print "RETRO SOUND PROBE ALL OK"
+] [
+  prin "RETRO SOUND PROBE FAILS " print fails
+]
