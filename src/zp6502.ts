@@ -3509,7 +3509,7 @@ export function zpDerivedIndex(atToken: Token, array: { address: number, element
 // in the accumulator against it, swapping the less and
 // greater branches -- a direct slot on the right is read,
 // never written. Equality is the same bits either way.
-export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, needHigh = true, rightRef?: string, rightHighRef?: string, signed = false, rightField?: { pointer: number, offset: number, size: number }, leftField?: { pointer: number, offset: number, size: number }): Assembly {
+export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, needHigh = true, rightRef?: string, rightHighRef?: string, signed = false, rightField?: { pointer: number, offset: number, size: number }, leftField?: { pointer: number, offset: number, size: number }, destRef?: string): Assembly {
     const truth = zpComparisonTruth(type)!;
     // A direct struct field on either side reads through
     // (pointer),Y at its offset: LDY before each byte, no
@@ -3554,8 +3554,8 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
         ];
         const finish = (valueAsm: Assembly): Assembly => [
             ...valueAsm,
-            `STA R${reg}`,
-            ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            `STA ${destRef ?? `R${reg}`}`,
+            ...(needHigh && destRef === undefined ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
         if (type === "lt" || type === "gteq") {
             const trueBranch = type === "lt" ? "BCC" : "BCS";
@@ -3626,8 +3626,8 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
         `${greater}:`,
         `LDA #${truth.greater ? 1 : 0}`,
         `${done}:`,
-        `STA R${reg}`,
-        ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        `STA ${destRef ?? `R${reg}`}`,
+        ...(needHigh && destRef === undefined ? ["LDA #0", `STA R${reg}+1`] : []),
     ];
 }
 
@@ -3987,7 +3987,7 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
 // R<reg>/R<reg+1>; the right operand is four byte references
 // (a direct zero-page Long slot, immediates, or the pair at
 // R<reg+2>/R<reg+3>), compared most significant byte first.
-export function zpLongCompareToBoolAsm(reg: number, type: TokenType, rightRefs: string[], signed = false): Assembly {
+export function zpLongCompareToBoolAsm(reg: number, type: TokenType, rightRefs: string[], signed = false, destRef?: string): Assembly {
     const truth = zpComparisonTruth(type)!;
     const id = S.zpLabelIndex++;
     const less = `zp_lcmp_less_${id}`;
@@ -4026,9 +4026,8 @@ export function zpLongCompareToBoolAsm(reg: number, type: TokenType, rightRefs: 
         `${greater}:`,
         `LDA #${truth.greater ? 1 : 0}`,
         `${done}:`,
-        `STA R${reg}`,
-        "LDA #0",
-        `STA R${reg}+1`,
+        `STA ${destRef ?? `R${reg}`}`,
+        ...(destRef === undefined ? ["LDA #0", `STA R${reg}+1`] : []),
     ];
 }
 
@@ -10759,14 +10758,20 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
 }
 
 export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true,
-    macTarget?: ZpMacDest, normalizeSByte = true): Assembly {
+    macTarget?: ZpMacDest, normalizeSByte = true, boolDest?: string): Assembly {
+    // boolDest: a materialised comparison (or byte form)
+    // stores its 0/1 straight into that slot instead of
+    // R<reg>; the caller is a bool slot assignment, so no
+    // high byte is owed. Only the comparison, accumulator
+    // and CSE paths below honour it; the assignment only
+    // passes it for a comparison token.
     const genericReuse = S.zpGenericCseReuses.get(ast);
     if (genericReuse !== undefined && macTarget === undefined
         && S.zpGenericCseEmitted.has(genericReuse.store)) {
         return [
-            `; zp: generic CSE reuse from ${genericReuse.slot} into R${reg}`,
-            `LDA ${genericReuse.slot}`, `STA R${reg}`,
-            ...(needHigh ? [`LDA ${genericReuse.slot}+1`, `STA R${reg}+1`] : []),
+            `; zp: generic CSE reuse from ${genericReuse.slot} into ${boolDest ?? `R${reg}`}`,
+            `LDA ${genericReuse.slot}`, `STA ${boolDest ?? `R${reg}`}`,
+            ...(needHigh && boolDest === undefined ? [`LDA ${genericReuse.slot}+1`, `STA R${reg}+1`] : []),
         ];
     }
     const genericStore = S.zpGenericCseStores.get(ast);
@@ -10779,13 +10784,15 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             return [...inner,
                 `; zp: generic CSE store into ${genericStore}`,
                 `LDA R${reg}`, `STA ${genericStore}`,
-                `LDA R${reg}+1`, `STA ${genericStore}+1`];
+                `LDA R${reg}+1`, `STA ${genericStore}+1`,
+                ...(boolDest !== undefined
+                    ? [`LDA R${reg}`, `STA ${boolDest}`] : [])];
         } finally {
             S.zpGenericCseCompiling.delete(ast);
         }
     }
     if ((ast.type === "block" || ast.type === "group") && ast.childs.length === 1) {
-        return compileExprToZpRegister(ast.childs[0], reg, needHigh, macTarget);
+        return compileExprToZpRegister(ast.childs[0], reg, needHigh, macTarget, normalizeSByte, boolDest);
     }
     const scalarBlock = zpBlockValueParts(ast);
     if (scalarBlock !== undefined) {
@@ -11006,10 +11013,10 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         const accumulator = compileByteExprToAccumulator(ast);
         if (accumulator !== undefined) {
             return [
-                `; zp: byte expression through the accumulator into R0`,
+                `; zp: byte expression through the accumulator into ${boolDest ?? "R0"}`,
                 ...accumulator,
-                "STA R0",
-                ...(needHigh ? ["LDA #0", "STA R0+1"] : []),
+                `STA ${boolDest ?? "R0"}`,
+                ...(needHigh && boolDest === undefined ? ["LDA #0", "STA R0+1"] : []),
             ];
         }
     }
@@ -11036,8 +11043,8 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 `${trueLabel}:`,
                 "LDA #1",
                 `${doneLabel}:`,
-                `STA R${reg}`,
-                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+                `STA ${boolDest ?? `R${reg}`}`,
+                ...(needHigh && boolDest === undefined ? ["LDA #0", `STA R${reg}+1`] : []),
             ];
         }
         if (zpIsWide32Type(ast.childs[0].out) || zpIsWide32Type(ast.childs[1].out)) {
@@ -11046,13 +11053,13 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             if (rightRefs !== undefined) {
                 return [
                     ...compileLongOperand(ast.childs[0], reg),
-                    ...zpLongCompareToBoolAsm(reg, ast.type, rightRefs, signed),
+                    ...zpLongCompareToBoolAsm(reg, ast.type, rightRefs, signed, boolDest),
                 ];
             }
             return [
                 ...compileLongOperand(ast.childs[0], reg),
                 ...compileLongOperand(ast.childs[1], reg + 2),
-                ...zpLongCompareToBoolAsm(reg, ast.type, zpLongRegBytes(reg + 2), signed),
+                ...zpLongCompareToBoolAsm(reg, ast.type, zpLongRegBytes(reg + 2), signed, boolDest),
             ];
         }
         const byteOperands = zpByteCompareOperands(ast.childs[0], ast.childs[1]);
@@ -11076,7 +11083,7 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             const ref = `(${rightField.pointer}),Y`;
             return zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
                 ref, rightField.size === 2 ? ref : "#0",
-                signed, rightField, leftField);
+                signed, rightField, leftField, boolDest);
         }
         if (rightField !== undefined && !(signed && byteOperands && ast.type !== "eq")) {
             const ref = `(${rightField.pointer}),Y`;
@@ -11084,7 +11091,7 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
                 ...zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
                     ref, rightField.size === 2 ? ref : "#0",
-                    signed, rightField),
+                    signed, rightField, undefined, boolDest),
             ];
         }
         if (leftField !== undefined && !(signed && byteOperands && ast.type !== "eq")) {
@@ -11098,7 +11105,7 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                     directRight !== undefined
                         ? directRight.size === 2 ? `${directRight.address + 1}` : "#0"
                         : `#${(literalRight! >> 8) & 255}`,
-                    signed, undefined, leftField);
+                    signed, undefined, leftField, boolDest);
             }
         }
         const direct = zpDirectScalar(ast.childs[1]);
@@ -11107,7 +11114,7 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
                 ...zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
                     `${direct.address}`, direct.size === 2 ? `${direct.address + 1}` : "#0",
-                    signed),
+                    signed, undefined, undefined, boolDest),
             ];
         }
         const literal = zpConstantLiteral(ast.childs[1]);
@@ -11115,14 +11122,15 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             return [
                 ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
                 ...zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
-                    `#${literal & 255}`, `#${(literal >> 8) & 255}`, signed),
+                    `#${literal & 255}`, `#${(literal >> 8) & 255}`, signed,
+                    undefined, undefined, boolDest),
             ];
         }
         return [
             ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
             ...compileExprToZpRegister(ast.childs[1], reg + 1, !byteOperands),
             ...zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
-                undefined, undefined, signed),
+                undefined, undefined, signed, undefined, undefined, boolDest),
         ];
     }
     if (ast.type === "not") {
@@ -15855,6 +15863,19 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
                 "LDA #1",
                 `${doneLabel}:`,
                 `STA ${variable.address}`,
+            ];
+        }
+        // Bool slot from a general comparison: the 0/1
+        // select stores straight into the slot, no R0
+        // round trip (STA R0 / LDA R0 / STA slot). The
+        // select is the last store, after both operands
+        // are read, so the slot may itself be an operand.
+        const compareExpr = zpUnwrapExpr(ast.childs[0]);
+        if (zpComparisonTruth(compareExpr.type) !== undefined) {
+            return [
+                `; zp-registers: assignment to ${ast.txt} from a comparison select straight into its slot at ${variable.address}, no R0 round trip, no 16-bit stack`,
+                ...compileExprToZpRegister(compareExpr, 0, false,
+                    undefined, true, `${variable.address}`),
             ];
         }
     }
