@@ -2692,6 +2692,30 @@ export function analyzeZpByteRanges(ast: Token) {
         token: Token, enclosing?: FunctionSignature,
     }> = [];
     const arrayDefs = new Map<Token, VarDefinitionValue>();
+    // Every assignment to an array definition, by
+    // shape, so an at read through a local alias can
+    // join the element writes of the whole alias
+    // group (the source, the alias and every other
+    // plain-word alias of either) instead of proving
+    // nothing: writes through any name in the group
+    // are tracked under that name. A sized
+    // assignment (uninitialised elements), an escape
+    // (stored away, returned, address taken, passed
+    // to a mutating callee) or an unproven assignment
+    // expression still proves nothing.
+    const arrayAssigns = new Map<Token, Array<{
+        kind: "literal" | "rom" | "sized" | "string"
+            | "alias" | "param",
+        expr: Token, enclosing?: FunctionSignature,
+    }>>();
+    const storedAwayDefs = new Set<Token>();
+    const noteArrayAssign = (key: Token, kind:
+        "literal" | "rom" | "sized" | "string" | "alias" | "param",
+        expr: Token, enclosing?: FunctionSignature) => {
+        const assigns = arrayAssigns.get(key) ?? [];
+        assigns.push({ kind, expr, enclosing });
+        arrayAssigns.set(key, assigns);
+    };
     const noteArrayElemWrite = (key: Token, write: {
         expr?: Token, constantInterval?: ZpInterval,
         enclosing?: FunctionSignature, index?: number,
@@ -3027,9 +3051,9 @@ export function analyzeZpByteRanges(ast: Token) {
                 if (isArrayLikeType(def.internalType)) {
                     arrayPoisonEvents.push({
                         enclosing: current, key: def.token });
+                    addrTakenParams.add(def.token);
                     if (paramDefTokens.has(def.token)) {
                         paramMutatedDirect.add(def.token);
-                        addrTakenParams.add(def.token);
                     }
                 }
             }
@@ -3074,6 +3098,19 @@ export function analyzeZpByteRanges(ast: Token) {
                 }
                 if (isArrayLikeType(def.internalType)) {
                     arrayDefs.set(def.token, def);
+                    noteArrayAssign(def.token,
+                        child.grabFromStack
+                            || child.type.endsWith("_type") ? "param"
+                        : child.type === "array"
+                            && child.childs.length === 1
+                            && child.childs[0].type === "array_block"
+                            ? "literal"
+                        : child.type === "rom_array" ? "rom"
+                        : child.type === "array"
+                            && child.childs.length === 2 ? "sized"
+                        : child.type === "literal"
+                            && child.out === "string" ? "string"
+                        : "alias", child, current);
                     if (child.grabFromStack || child.type.endsWith("_type")) {
                         // Parameter array: the caller's
                         // elements are not tracked here.
@@ -3675,9 +3712,11 @@ export function analyzeZpByteRanges(ast: Token) {
             const storedDef = stored.type === "word"
                 ? zpValueDef(stored) : undefined;
             if (storedDef !== undefined
-                && paramDefTokens.has(storedDef.token)
                 && isArrayLikeType(storedDef.internalType)) {
-                paramMutatedDirect.add(storedDef.token);
+                storedAwayDefs.add(storedDef.token);
+                if (paramDefTokens.has(storedDef.token)) {
+                    paramMutatedDirect.add(storedDef.token);
+                }
             }
         }
         if (token.type === "array" && token.childs.length === 1
@@ -3687,9 +3726,11 @@ export function analyzeZpByteRanges(ast: Token) {
                 const innerDef = inner.type === "word"
                     ? zpValueDef(inner) : undefined;
                 if (innerDef !== undefined
-                    && paramDefTokens.has(innerDef.token)
                     && isArrayLikeType(innerDef.internalType)) {
-                    paramMutatedDirect.add(innerDef.token);
+                    storedAwayDefs.add(innerDef.token);
+                    if (paramDefTokens.has(innerDef.token)) {
+                        paramMutatedDirect.add(innerDef.token);
+                    }
                 }
             }
         }
@@ -4724,6 +4765,119 @@ export function analyzeZpByteRanges(ast: Token) {
             });
         }
     }
+    // Array definitions returned from some signature:
+    // the caller holds an alias nobody here tracks
+    // writes through, so the group join below fails.
+    const returnedArrayDefs = new Set<Token>();
+    for (const signature of paramDefsOf.keys()) {
+        for (const exit of returnExprsOf(signature)) {
+            const collect = (token: Token) => {
+                if (token.type === "word" && token.childs.length === 0) {
+                    const def = zpValueDef(token);
+                    if (def !== undefined
+                        && isArrayLikeType(def.internalType)) {
+                        returnedArrayDefs.add(def.token);
+                    }
+                }
+                token.childs.forEach(collect);
+            };
+            if (isArrayLikeType(exit.out)) collect(exit);
+        }
+    }
+    // Element writes and proven minimum length for
+    // the alias group of an array definition: plain
+    // word assignments link names into one group and
+    // every name's element writes join, either/call
+    // assignments join their expression's writes.
+    const aliasGroupJoin = (start: Token):
+        { writes: ElemWrite[], length: number } | undefined => {
+        if (poisonAllArrays) return undefined;
+        const group = new Set<Token>([start]);
+        for (let changed = true; changed;) {
+            changed = false;
+            for (const [key, assigns] of arrayAssigns) {
+                for (const assign of assigns) {
+                    if (assign.kind !== "alias") continue;
+                    const inner = zpUnwrapExpr(assign.expr);
+                    if (inner.type !== "word"
+                        || inner.childs.length !== 0) continue;
+                    const source = zpValueDef(inner)?.token;
+                    if (source === undefined) continue;
+                    if (group.has(key) && !group.has(source)) {
+                        group.add(source); changed = true;
+                    }
+                    if (group.has(source) && !group.has(key)) {
+                        group.add(key); changed = true;
+                    }
+                }
+            }
+        }
+        // Only a group with an alias assignment gains
+        // anything over the tracked-definition path.
+        const hasAlias = [...group].some(key =>
+            (arrayAssigns.get(key) ?? [])
+                .some(assign => assign.kind === "alias"));
+        if (!hasAlias) return undefined;
+        const writes: ElemWrite[] = [];
+        let length = Infinity;
+        for (const key of group) {
+            if (addrTakenParams.has(key)
+                || storedAwayDefs.has(key)
+                || returnedArrayDefs.has(key)) return undefined;
+            const assigns = arrayAssigns.get(key) ?? [];
+            if (assigns.length === 0) return undefined;
+            for (const pass of arrayPassEvents) {
+                if (pass.key !== key || !liveEvent(pass)) continue;
+                const calleeParam =
+                    (paramDefsOf.get(pass.signature) ?? [])
+                        [pass.argIndex];
+                if (calleeParam === undefined
+                    || paramMutated.has(calleeParam.token)
+                    || unknownSignatures.has(pass.signature)) {
+                    return undefined;
+                }
+            }
+            for (const assign of assigns) {
+                if (!liveEvent(assign)) continue;
+                if (assign.kind === "sized"
+                    || assign.kind === "param") return undefined;
+                if (assign.kind === "literal") {
+                    length = Math.min(length,
+                        assign.expr.childs[0].childs.length);
+                } else if (assign.kind === "rom") {
+                    length = Math.min(length,
+                        romArrayBytes(assign.expr).length);
+                } else if (assign.kind === "string") {
+                    length = Math.min(length,
+                        assign.expr.txt.length);
+                } else {
+                    const inner = zpUnwrapExpr(assign.expr);
+                    const source = inner.type === "word"
+                        && inner.childs.length === 0
+                        ? zpValueDef(inner)?.token : undefined;
+                    if (source !== undefined && group.has(source)) {
+                        continue;
+                    }
+                    const partWrites = iterableWritesOf(
+                        assign.expr, assign.enclosing,
+                        new Map(), [], 0);
+                    const partLength = knownLengthOfExpr(
+                        assign.expr, new Map());
+                    if (partWrites === undefined
+                        || partLength === undefined
+                        || !Number.isFinite(partLength)) {
+                        return undefined;
+                    }
+                    writes.push(...partWrites);
+                    length = Math.min(length, partLength);
+                }
+            }
+            writes.push(...(arrayElemWrites.get(key) ?? [])
+                .filter(write => liveEvent(write)));
+        }
+        return writes.length > 0 && Number.isFinite(length)
+            ? { writes, length } : undefined;
+    };
     for (const read of atReads) {
         if (!liveEvent(read)) continue;
         const base = zpUnwrapExpr(read.token.childs[0]);
@@ -4737,6 +4891,22 @@ export function analyzeZpByteRanges(ast: Token) {
         // proves nothing.
         if (base.type === "word" && base.childs.length === 0) {
             const def = zpValueDef(base);
+            // A local alias base joins its alias
+            // group's element writes.
+            if (def !== undefined
+                && isArrayLikeType(def.internalType)) {
+                const joined = aliasGroupJoin(def.token);
+                if (joined !== undefined) {
+                    S.zpAtElementJoins.set(read.token, {
+                        writes: joined.writes.map(write => ({
+                            expr: write.expr,
+                            constantInterval: write.constantInterval,
+                        })),
+                        length: joined.length,
+                    });
+                    continue;
+                }
+            }
             const owner = def === undefined
                 ? undefined : paramOwner.get(def.token);
             if (def !== undefined && owner !== undefined
