@@ -4911,6 +4911,7 @@ export function zpMultCseMayInvalidate(ast: Token, ranges: ZpMultCseRange[], pur
     }
     if (ast.type === "poke" || ast.type === "asm"
         || ast.type === "while" || ast.type === "foreach"
+        || ast.type === "set_arrow" || ast.type === "change"
         || ast.type === "return") {
         return true;
     }
@@ -4967,6 +4968,7 @@ export function zpMultCseScan(ast: Token, key: string, ranges: ZpMultCseRange[],
         return;
     }
     if (ast.type === "poke" || ast.type === "asm"
+        || ast.type === "set_arrow" || ast.type === "change"
         || ast.type === "return") {
         for (const child of ast.childs) zpMultCseScan(child, key, ranges, store, reuses, state, keyOf, pureCall, activateAt);
         state.valid = false;
@@ -5106,6 +5108,21 @@ export function zpGenericCseKey(ast: Token):
                 args.push(arg.key); cost += arg.cost;
             }
             return { key: `call:${expr.txt}:${expr.functionSignature.index}(${args.join(",")})`, cost };
+        }
+        // Struct field read through a record-pointer
+        // variable: pure while the pointer slot is unchanged
+        // and no field/array write intervenes (the scan and
+        // the LICM unknown-write rule enforce both). This
+        // is the invariant-field LICM shape.
+        if (expr.type === "arrow" && expr.childs.length === 2) {
+            const base = zpStructVariable(expr.childs[0]);
+            const field = zpStructField(expr);
+            if (base === undefined || field === undefined) return undefined;
+            ranges.push({ address: base.address, size: 2 });
+            return {
+                key: `arrow:@${base.address}:${field.offset}:${expr.out}`,
+                cost: 8,
+            };
         }
         const binary = ["plus", "minus", "mult", "div", "mod", "band", "bor",
             "bxor", "shl", "shr", "and", "or"];
@@ -12161,6 +12178,29 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
             ];
         }
         const directField = zpDirectField(ast.childs[1]);
+        const fieldReuse = S.zpGenericCseReuses.get(ast.childs[1])
+            ?? S.zpGenericCseReuses.get(zpUnwrapExpr(ast.childs[1]));
+        if (directField !== undefined && fieldReuse !== undefined
+            && S.zpGenericCseEmitted.has(fieldReuse.store)) {
+            const done = `zp_sub_field_${S.zpLabelIndex++}`;
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg,
+                    ast.out === "byte" ? false : needHigh),
+                `; zp subtract LICM/CSE struct field from ${fieldReuse.slot} from R${reg} into R${reg}`,
+                "SEC",
+                `LDA R${reg}`,
+                `SBC ${fieldReuse.slot}`,
+                `STA R${reg}`,
+                ...(ast.out === "byte"
+                    ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
+                    : directField.size === 1 && needHigh
+                        ? [`BCS ${done}`, `DEC R${reg}+1`, `${done}:`]
+                        : needHigh
+                            ? [`LDA R${reg}+1`,
+                                `SBC ${fieldReuse.slot}+1`, `STA R${reg}+1`]
+                            : []),
+            ];
+        }
         if (directField !== undefined) {
             const done = `zp_sub_field_${S.zpLabelIndex++}`;
             return [
@@ -12419,6 +12459,29 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         }
     }
     const directFieldPlus = zpDirectField(ast.childs[1]);
+    const fieldReusePlus = S.zpGenericCseReuses.get(ast.childs[1])
+        ?? S.zpGenericCseReuses.get(zpUnwrapExpr(ast.childs[1]));
+    if (directFieldPlus !== undefined && fieldReusePlus !== undefined
+        && S.zpGenericCseEmitted.has(fieldReusePlus.store)) {
+        const done = `zp_add_field_${S.zpLabelIndex++}`;
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg,
+                ast.out === "byte" ? false : needHigh),
+            `; zp add R${reg} plus LICM/CSE struct field from ${fieldReusePlus.slot} into R${reg}`,
+            "CLC",
+            `LDA R${reg}`,
+            `ADC ${fieldReusePlus.slot}`,
+            `STA R${reg}`,
+            ...(ast.out === "byte"
+                ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
+                : directFieldPlus.size === 1 && needHigh
+                    ? [`BCC ${done}`, `INC R${reg}+1`, `${done}:`]
+                    : needHigh
+                        ? [`LDA R${reg}+1`,
+                            `ADC ${fieldReusePlus.slot}+1`, `STA R${reg}+1`]
+                        : []),
+        ];
+    }
     if (directFieldPlus !== undefined) {
         const done = `zp_add_field_${S.zpLabelIndex++}`;
         return [
