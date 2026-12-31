@@ -3028,23 +3028,26 @@ export function analyzeZpByteRanges(ast: Token) {
     // stamp holds in traversal order until the variable is
     // assigned or incremented; a nested definition body runs
     // at call time, outside the guard, and gets no stamp.
+    let stampTightened = 0;
     const stamp = (token: Token, guards: Map<Token, number>, literalBoundsOnly = false) => {
         if (token.type === "word_block" || token.simBody) return;
         if (token.type === "word" && token.childs.length === 0) {
             const def = zpValueDef(token);
             const hi = def === undefined ? undefined : guards.get(def.token);
-            if (hi !== undefined) {
-                token.zpRangeHi = token.zpRangeHi === undefined
-                    ? hi : Math.min(token.zpRangeHi, hi);
+            if (hi !== undefined
+                && (token.zpRangeHi === undefined || hi < token.zpRangeHi)) {
+                token.zpRangeHi = hi;
+                stampTightened++;
             }
         }
         if (token.type === "arrow") {
             const field = zpStructField(token);
             const hi = field === undefined
                 ? undefined : guards.get(field.key);
-            if (hi !== undefined) {
-                token.zpRangeHi = token.zpRangeHi === undefined
-                    ? hi : Math.min(token.zpRangeHi, hi);
+            if (hi !== undefined
+                && (token.zpRangeHi === undefined || hi < token.zpRangeHi)) {
+                token.zpRangeHi = hi;
+                stampTightened++;
             }
         }
         const withGuard = (cond: Token): Map<Token, number> => {
@@ -3129,6 +3132,7 @@ export function analyzeZpByteRanges(ast: Token) {
     // Least fixpoint: bounds only grow, capped at 255. A
     // self-referential assignment not capped by mod/div would
     // climb one step per round, so it jumps straight to 255.
+    const runFixpoint = () => {
     for (let round = 0; round < 300; round++) {
         let changed = false;
         for (const event of events) {
@@ -3212,6 +3216,23 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         if (!changed) break;
     }
+    };
+    runFixpoint();
+    // Variable-bound guards stamp only now that the bound
+    // interval is proven, but a stamped read passed to a
+    // callee must carry its bound into the parameter join,
+    // which the fixpoint above already ran unguarded. When
+    // the late stamp tightened any read, run the fixpoint
+    // once more so parameter (and byte-maximum) joins see
+    // the stamped reads, then stamp again with the
+    // narrower bound intervals. Programs without a
+    // variable-bound guard pay nothing.
+    stampTightened = 0;
+    stamp(ast, new Map());
+    if (stampTightened > 0) {
+        runFixpoint();
+        stamp(ast, new Map());
+    }
     for (const [key, expr] of exactCandidates) {
         if (writeCounts.get(key) !== 1 || S.zpRangeUnknownDefs.has(key)) continue;
         const value = zpConstantLiteral(expr);
@@ -3219,7 +3240,6 @@ export function analyzeZpByteRanges(ast: Token) {
             S.zpExactConstants.set(key, value);
         }
     }
-    stamp(ast, new Map());
 }
 
 export const ZP_STATIC_MAX_BYTES = 4096;
