@@ -10,8 +10,8 @@
 ; installs virtual mode; then wait-blank
 ; auto-commits every frame, including the frame
 ; where the ninth sprite appears. Coordinates
-; are computed live with coord128, the declared
-; approximate shift form, and the moves run
+; are computed live with orbit-x/orbit-y, the
+; declared approximate orbit form, and the moves run
 ; before wait-blank: exact trig and divisions
 ; per sprite after the blank overran the frame
 ; and froze the multiplexing. No
@@ -154,7 +154,7 @@ while true [
     loop i n [change phase i i * 256 / n]]
   loop i n [
     'a [t + phase at i] band 255
-    spr-move i coord128 148 120 [a + 64] !< coord128 88 74 a !<
+    spr-move i orbit-x 148 120 a orbit-y 88 74 a
   ]
   inc t
   wait-blank

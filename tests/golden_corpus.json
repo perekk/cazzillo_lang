@@ -822,8 +822,8 @@
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 302466,
-      "asmSha256": "b8d0230a408b043369b8d99a48e3a34e9f73130bdf176097c54bfe879ef9e4d2"
+      "asmLength": 300991,
+      "asmSha256": "d3256dcf877aa7bdc232f2cdc4a73452b5d20f4a672d45fee72adecd98abed38"
     },
     {
       "id": "example:c64/22_C64_preprocess.cazz:c64-zp",

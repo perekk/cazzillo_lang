@@ -14,20 +14,24 @@
 ; measured in tests/graphics_bench.cazz against a
 ; full table defined there.
 ;
-; coord128 is the declared approximate graphics
-; form: centre + radius * sin(angle), computed
-; live from a full-turn unsigned table scaled by
-; 128 with a +128 bias, so the division is a
-; shift. The table peaks at 255 and troughs at 0:
-; the positive peak reaches 127/128 of the radius,
-; the negative trough the full radius. Error is
-; about radius/128 + 1 pixels (measured max 1.31
-; at radius 120, mean 0.53). Radius 0..257 keeps
-; radius * table inside Number; larger radii wrap
-; with Number arithmetic. For x use angle + 64.
-; The 256-byte table is emitted only when coord128
-; is used; sin/cos above keep the exact symmetric
-; scale-127 API.
+; orbit-x and orbit-y are the declared approximate
+; graphics form: orbit-y centre radius angle is
+; centre + radius * sin(angle), orbit-x the same
+; with cos, the quarter-turn shift kept inside the
+; library. Both compute live from a full-turn
+; unsigned table scaled by 128 with a +128 bias,
+; so the division is a shift. The table peaks at
+; 255 and troughs at 0: the positive peak reaches
+; 127/128 of the radius, the negative trough the
+; full radius. Error is about radius/128 + 1
+; pixels (measured max 1.31 at radius 120, mean
+; 0.53). Radius 0..257 keeps radius * table inside
+; Number; larger radii wrap with Number
+; arithmetic. Angle is Byte or Number taken modulo
+; 256, so a loop counter needs no cast. The
+; 256-byte table is emitted only when an orbit
+; word is used; sin/cos above keep
+; the exact symmetric scale-127 API.
 ;
 ; This file is includible on its own and is not part
 ; of the compiler core. On the Sharp, lib/sharp-real
@@ -80,6 +84,10 @@ include "lib/std.cazz"
   79 82 85 88 91 94 97 100 103 106 109 112 115 119 122 125
 ]
 
-'coord128 :['centre Number 'radius Number 'angle Byte
-  centre - radius + [radius * [trig-full128 at angle] !n shr 7]
+'orbit-y :['centre Number 'radius Number 'angle [Byte Number]
+  centre - radius + [radius * [trig-full128 at [angle band 255] !<] !n shr 7]
+]
+
+'orbit-x :['centre Number 'radius Number 'angle [Byte Number]
+  orbit-y centre radius angle + 64
 ]

@@ -1,11 +1,13 @@
-// coord128: full-turn unsigned scale-128 table,
-// declared approximate coordinate word. Exhaustive
+// orbit-x/orbit-y: full-turn unsigned scale-128 table,
+// declared approximate orbit words; orbit-x is
+// cos (quarter-turn shift inside), orbit-y sin.
+// Exhaustive
 // table/error check against Math.sin, simulator
 // values, C64 asm DCE when unused and table present
 // when used; sin/cos scale-127 values unchanged.
-// Run: deno run --allow-all tests/trig_coord128_probe.ts
+// Run: deno run --allow-all tests/trig_orbit_probe.ts
 const root = new URL("..", import.meta.url).pathname;
-const dir = Deno.makeTempDirSync({ prefix: "cazzillo-coord128-" });
+const dir = Deno.makeTempDirSync({ prefix: "cazzillo-orbit-" });
 let failures = 0;
 function check(name: string, ok: boolean, detail = "") {
     console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok ? "" : ` -- ${detail}`}`);
@@ -32,9 +34,9 @@ for (const r of [74, 120]) {
         const err = Math.abs(got - r * Math.sin(a * 2 * Math.PI / 256));
         max = Math.max(max, err); sum += err;
     }
-    console.log(`coord128 r=${r}: max err ${max.toFixed(3)} px, ` +
+    console.log(`orbit-y r=${r}: max err ${max.toFixed(3)} px, ` +
         `mean ${(sum / 256).toFixed(3)} px`);
-    check(`coord128 r=${r} max error about 1px`, max < 1.4,
+    check(`orbit-y r=${r} max error about 1px`, max < 1.4,
         `max ${max}`);
 }
 async function runCli(args: string[]) {
@@ -51,17 +53,20 @@ async function runCli(args: string[]) {
 }
 const usedPath = `${dir}/used.cazz`;
 Deno.writeTextFileSync(usedPath, `include "lib/trig.cazz"
-prin coord128 148 120 0 !< prin " "
-prin coord128 148 120 64 !< prin " "
-prin coord128 148 120 192 !< prin " "
-prin coord128 88 74 64 !< prin " "
+prin orbit-y 148 120 0 prin " "
+prin orbit-y 148 120 64 prin " "
+prin orbit-y 148 120 192 prin " "
+prin orbit-x 148 120 0 prin " "
+prin orbit-x 148 120 64 prin " "
+prin orbit-y 88 74 64 prin \" \"
+prin orbit-y 148 120 320 prin \" \"
 prin [sin 64 !<] !n prin " "
 prin [cos 0 !<] !n prin " DONE"
 `);
 const sim = await runCli(["sim", usedPath, "--quiet"]);
 check("sim succeeds", sim.success, sim.stderr);
-check("sim coord128 + sin/cos127 values",
-    sim.stdout.includes("148 267 28 161 127 127 DONE"), sim.stdout);
+check("sim orbit + sin/cos127 values",
+    sim.stdout.includes("148 267 28 267 148 161 267 127 127 DONE"), sim.stdout);
 const zp = await runCli(["c64", "compile", usedPath, "--quiet",
     "--zp-fallback-report"]);
 check("c64 compile succeeds", zp.success, zp.stderr);
@@ -69,7 +74,7 @@ check("c64 zero classic fallback",
     (zp.stdout + zp.stderr).includes("zp fallback report: 0 emitted"),
     zp.stdout + zp.stderr);
 const usedAsm = Deno.readTextFileSync(usedPath.replace(/\.cazz$/, ".asm"));
-check("used coord128 emits full128 table",
+check("used orbit emits full128 table",
     usedAsm.includes("trig-full128") || usedAsm.includes("trig_full128"));
 const unusedPath = `${dir}/unused.cazz`;
 Deno.writeTextFileSync(unusedPath,
@@ -82,5 +87,5 @@ check("unused trig emits no full128 table (DCE)",
     !unusedAsm.includes("trig-full128") &&
     !unusedAsm.includes("trig_full128"));
 console.log(failures === 0
-    ? "TRIG COORD128 PROBE ALL OK" : `${failures} FAILURES`);
+    ? "TRIG ORBIT PROBE ALL OK" : `${failures} FAILURES`);
 if (failures) Deno.exit(1);
