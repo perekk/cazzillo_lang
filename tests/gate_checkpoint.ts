@@ -26,6 +26,31 @@
 // The checkpoint file itself and PROGRESS.md (worker
 // progress log) are excluded from the tree hash: writing
 // either must not invalidate the run they describe.
+//
+// Per-entry checkpoint (2026-12-31): inside the heavy
+// sections, every single entry that finishes GREEN is
+// recorded immediately, not just the whole section, so
+// dying near the end of the unified pass (667 entries)
+// does not re-pay the entries already verified. Unified
+// entries carry their full Entry payload (asm/report
+// hashes, diagnostics, sim output: exactly what register
+// mode writes to the golden file) plus the execution
+// cases verified from that compilation, so a resumed
+// register run can write the golden file from resumed +
+// fresh entries without recompiling the resumed ones,
+// and registration still happens once, atomically, only
+// when every entry is present. Probe entries are one
+// per probe file. An entry is recorded only when green
+// (execution passed and, in check mode, no golden
+// difference; in update mode, no registration blocker):
+// red or interrupted entries are absent and re-run.
+//
+// Writes are write-then-rename per entry, no fsync: the
+// failure mode is the gate process dying (OOM kill,
+// timeout), not the machine, and rename is atomic
+// against process death. Measured cost of rewriting the
+// whole file per entry is in the Fabio report; the file
+// stays a few hundred KB at corpus scale.
 
 export interface GateOptionsKey {
     level: string;
@@ -41,12 +66,24 @@ export interface CheckpointSection {
     finishedAt: string;
 }
 
+export interface CheckpointEntry {
+    section: string;
+    id: string;
+    seconds: number;
+    finishedAt: string;
+    // Section-specific result needed to resume without
+    // re-running: unified entries store their Entry plus
+    // verified execution cases; probes store nothing.
+    payload?: unknown;
+}
+
 export interface GateCheckpoint {
-    version: 1;
+    version: 2;
     key: string;
     head: string;
     options: GateOptionsKey;
     sections: CheckpointSection[];
+    entries: CheckpointEntry[];
 }
 
 export const CHECKPOINT_FILE = ".gate-checkpoint.json";
@@ -100,8 +137,13 @@ export async function checkpointKey(
 export async function loadCheckpoint(repoRoot: string): Promise<GateCheckpoint | null> {
     try {
         const parsed = JSON.parse(await Deno.readTextFile(`${repoRoot}/${CHECKPOINT_FILE}`));
-        if (parsed?.version !== 1 || typeof parsed.key !== "string" ||
+        if ((parsed?.version !== 1 && parsed?.version !== 2) ||
+            typeof parsed.key !== "string" ||
             !Array.isArray(parsed.sections)) return null;
+        // v1 checkpoints (section-level only) migrate in
+        // memory; the next save writes v2.
+        if (!Array.isArray(parsed.entries)) parsed.entries = [];
+        parsed.version = 2;
         return parsed as GateCheckpoint;
     } catch {
         return null;
@@ -112,7 +154,9 @@ export async function saveCheckpoint(repoRoot: string, cp: GateCheckpoint): Prom
     // Write-then-rename: an OOM kill mid-write must not
     // leave a torn checkpoint behind.
     const tmp = `${repoRoot}/${CHECKPOINT_FILE}.tmp`;
-    await Deno.writeTextFile(tmp, JSON.stringify(cp, null, 2) + "\n");
+    // Compact: this file is rewritten per entry and can
+    // hold the whole corpus payload; nobody diffs it.
+    await Deno.writeTextFile(tmp, JSON.stringify(cp) + "\n");
     await Deno.rename(tmp, `${repoRoot}/${CHECKPOINT_FILE}`);
 }
 
@@ -120,4 +164,104 @@ export async function clearCheckpoint(repoRoot: string): Promise<void> {
     try {
         await Deno.remove(`${repoRoot}/${CHECKPOINT_FILE}`);
     } catch { /* absent is fine */ }
+}
+
+// Serialized checkpoint writer shared by the gate (in
+// process) and, through the file, the probes subprocess.
+// Every record merges what is on disk first: the probes
+// subprocess records its own entries while the gate holds
+// an in-memory copy, and neither may clobber the other.
+// Saves are chained so parallel compile/exec completions
+// never interleave a write-rename pair.
+export class CheckpointStore {
+    private chain: Promise<void> = Promise.resolve();
+    saveSeconds = 0;
+    saves = 0;
+
+    constructor(
+        private repoRoot: string,
+        readonly checkpoint: GateCheckpoint,
+        readonly resumeSkip: boolean,
+    ) {}
+
+    entry(section: string, id: string): CheckpointEntry | undefined {
+        if (!this.resumeSkip) return undefined;
+        return this.checkpoint.entries.find((e) => e.section === section && e.id === id);
+    }
+
+    entriesFor(section: string): CheckpointEntry[] {
+        return this.resumeSkip
+            ? this.checkpoint.entries.filter((e) => e.section === section)
+            : [];
+    }
+
+    sectionRecorded(name: string): CheckpointSection | undefined {
+        return this.resumeSkip
+            ? this.checkpoint.sections.find((s) => s.name === name)
+            : undefined;
+    }
+
+    private enqueue(fn: () => Promise<void>): Promise<void> {
+        this.chain = this.chain.then(fn, fn);
+        return this.chain;
+    }
+
+    private async persist(): Promise<void> {
+        const started = performance.now();
+        await saveCheckpoint(this.repoRoot, this.checkpoint);
+        this.saveSeconds += (performance.now() - started) / 1000;
+        this.saves++;
+    }
+
+    // Merge records a subprocess (probes) wrote to the
+    // file while this process held its in-memory copy.
+    // The gate calls this after a subprocess section, so
+    // its next save cannot clobber the subprocess entries.
+    reloadFromDisk(): Promise<void> {
+        return this.enqueue(async () => {
+            const disk = await loadCheckpoint(this.repoRoot);
+            if (!disk || disk.key !== this.checkpoint.key) return;
+            for (const s of disk.sections) {
+                if (!this.checkpoint.sections.some((x) => x.name === s.name)) {
+                    this.checkpoint.sections.push(s);
+                }
+            }
+            for (const e of disk.entries) {
+                if (!this.checkpoint.entries.some(
+                    (x) => x.section === e.section && x.id === e.id)) {
+                    this.checkpoint.entries.push(e);
+                }
+            }
+        });
+    }
+
+    recordSection(name: string, seconds: number): Promise<void> {
+        return this.enqueue(async () => {
+            if (!this.checkpoint.sections.some((s) => s.name === name)) {
+                this.checkpoint.sections.push(
+                    { name, seconds, finishedAt: new Date().toISOString() });
+            }
+            await this.persist();
+        });
+    }
+
+    recordEntry(
+        section: string, id: string, seconds: number, payload?: unknown,
+    ): Promise<void> {
+        return this.enqueue(async () => {
+            if (!this.checkpoint.entries.some(
+                (e) => e.section === section && e.id === id)) {
+                this.checkpoint.entries.push({
+                    section, id, seconds,
+                    finishedAt: new Date().toISOString(), payload,
+                });
+            }
+            await this.persist();
+        });
+    }
+
+    /** Wait for every queued record to hit disk. */
+    flush(): Promise<void> {
+        return this.chain;
+    }
 }

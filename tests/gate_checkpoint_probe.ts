@@ -4,7 +4,8 @@
 // Runs in a throwaway git repo; no gate sections run.
 
 import {
-    checkpointKey, clearCheckpoint, type GateOptionsKey, loadCheckpoint, saveCheckpoint,
+    checkpointKey, CheckpointStore, clearCheckpoint, type GateOptionsKey,
+    loadCheckpoint, saveCheckpoint,
 } from "./gate_checkpoint.ts";
 
 let failures = 0;
@@ -67,14 +68,66 @@ check("level option invalidates",
 
 // Save/load round-trip and clear.
 await saveCheckpoint(root, {
-    version: 1, key: k1.key, head: k1.head, options: opts,
+    version: 2, key: k1.key, head: k1.head, options: opts,
     sections: [{ name: "probes", seconds: 12.5, finishedAt: "2026-12-31T00:00:00Z" }],
+    entries: [{
+        section: "unified golden+VICE", id: "example:x:c64-zp", seconds: 1.5,
+        finishedAt: "2026-12-31T00:00:00Z",
+        payload: { entry: { id: "example:x:c64-zp", status: "ok" }, executedCases: ["x"] },
+    }],
 });
 const loaded = await loadCheckpoint(root);
 check("save/load round-trip",
     loaded?.key === k1.key && loaded.sections[0]?.name === "probes");
+check("entry payload round-trip",
+    (loaded?.entries[0]?.payload as { executedCases: string[] })?.executedCases[0] === "x");
 await clearCheckpoint(root);
 check("clear removes checkpoint", await loadCheckpoint(root) === null);
+
+// v1 section-only checkpoint migrates to v2 with no entries.
+await Deno.writeTextFile(`${root}/.gate-checkpoint.json`, JSON.stringify({
+    version: 1, key: k1.key, head: k1.head, options: opts,
+    sections: [{ name: "x86", seconds: 3, finishedAt: "2026-12-31T00:00:00Z" }],
+}));
+const migrated = await loadCheckpoint(root);
+check("v1 checkpoint migrates",
+    migrated?.version === 2 && migrated.entries.length === 0 &&
+    migrated.sections[0]?.name === "x86");
+await clearCheckpoint(root);
+
+// Store: parallel entry records serialize, resume lookup
+// only under resumeSkip, subprocess records merge on reload.
+{
+    const cp = {
+        version: 2 as const, key: k1.key, head: k1.head, options: opts,
+        sections: [], entries: [],
+    };
+    const store = new CheckpointStore(root, cp, true);
+    await Promise.all(Array.from({ length: 20 }, (_, i) =>
+        store.recordEntry("unified golden+VICE", `example:e${i}:c64-zp`, 0.1,
+            { entry: { id: `example:e${i}:c64-zp` }, executedCases: [] })));
+    await store.flush();
+    const onDisk = await loadCheckpoint(root);
+    check("parallel entry records all persist", onDisk?.entries.length === 20);
+    check("resume lookup finds entry",
+        store.entry("unified golden+VICE", "example:e7:c64-zp") !== undefined);
+    const noResume = new CheckpointStore(root, cp, false);
+    check("no lookup without resume",
+        noResume.entry("unified golden+VICE", "example:e7:c64-zp") === undefined);
+    // A second store (the probes subprocess) records, the
+    // first merges on reload instead of clobbering.
+    const sub = new CheckpointStore(root,
+        (await loadCheckpoint(root))!, true);
+    await sub.recordEntry("probes", "some_probe.ts", 2);
+    await store.reloadFromDisk();
+    check("subprocess entry merges on reload",
+        store.entry("probes", "some_probe.ts") !== undefined &&
+        store.checkpoint.entries.length === 21);
+    await store.recordSection("probes", 5);
+    check("merged entries survive next save",
+        (await loadCheckpoint(root))?.entries.length === 21);
+    await clearCheckpoint(root);
+}
 
 // Torn/corrupt checkpoint reads as absent, never throws.
 await Deno.writeTextFile(`${root}/.gate-checkpoint.json`, "{torn");

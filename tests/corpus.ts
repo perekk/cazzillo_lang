@@ -320,6 +320,16 @@ export type BuildCorpusOptions = {
     // variant alloc-report entries record it) and asking
     // for it does not change the generated asm.
     allocReportExamples?: Set<string>;
+    // Entries verified green in an earlier gate run with
+    // the same tree+options (per-entry checkpoint resume):
+    // their tasks are not recompiled, the recorded Entry
+    // takes their place in build order.
+    resumedEntries?: Map<string, Entry>;
+    // Called for every freshly built entry (compile or
+    // sim) with its wall seconds, so the caller can
+    // checkpoint it once its own checks pass. Resumed
+    // entries are not reported.
+    onEntry?: (entry: Entry, seconds: number) => void;
 };
 
 export async function buildCorpus(
@@ -436,6 +446,8 @@ export async function buildCorpus(
     let compileEntries: Entry[];
     try {
         compileEntries = await mapPool(selected, jobs, async (task) => {
+            const resumed = buildOptions.resumedEntries?.get(task.id);
+            if (resumed) return resumed;
             const started = performance.now();
             const entry = await runCompileTask(pool, task, onCompile);
             const elapsed = performance.now() - started;
@@ -444,6 +456,7 @@ export async function buildCorpus(
                 slowestCompile = `${task.id} ${(elapsed / 1000).toFixed(2)}s`;
             }
             slowestByMode[task.mode] = Math.max(slowestByMode[task.mode] ?? 0, elapsed / 1000);
+            buildOptions.onEntry?.(entry, elapsed / 1000);
             return entry;
         });
     } finally {
@@ -465,7 +478,14 @@ export async function buildCorpus(
         const selectedSim = only === undefined
             ? simJobs
             : simJobs.filter((job) => job.id.includes(only));
-        const simEntries = await mapPool(selectedSim, jobs, (job) => runSim(job.id, job.path, tempDir));
+        const simEntries = await mapPool(selectedSim, jobs, async (job) => {
+            const resumed = buildOptions.resumedEntries?.get(job.id);
+            if (resumed) return resumed;
+            const started = performance.now();
+            const entry = await runSim(job.id, job.path, tempDir);
+            buildOptions.onEntry?.(entry, (performance.now() - started) / 1000);
+            return entry;
+        });
         return { entries: [...compileEntries, ...simEntries], slowestCompile, slowestByMode };
     } finally {
         await Deno.remove(tempDir, { recursive: true }).catch(() => {});

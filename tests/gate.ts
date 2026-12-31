@@ -26,11 +26,18 @@
 // local checkpoint (.gate-checkpoint.json, uncommitted)
 // when HEAD, the working tree and the semantic options
 // are unchanged; skipped sections are declared as
-// skipped-resume in the summary, never as re-run. Green
-// sections are recorded on every run, so a plain run
-// that dies (OOM, contention) can be relaunched with
-// --resume, typically with fewer --jobs (jobs is not in
-// the checkpoint key: it changes memory, not semantics).
+// skipped-resume in the summary, never as re-run. Inside
+// the heavy sections the checkpoint is per entry: every
+// unified golden/VICE entry and every probe file that
+// finishes green is recorded immediately (unified with
+// its full Entry payload, so register mode can write the
+// golden file from resumed + fresh entries without
+// recompiling), and a resumed run skips those entries,
+// declared by count. Green sections/entries are recorded
+// on every run, so a plain run that dies (OOM,
+// contention) can be relaunched with --resume, typically
+// with fewer --jobs (jobs is not in the checkpoint key:
+// it changes memory, not semantics).
 // Any tree/option change invalidates the whole
 // checkpoint. --resume=reset clears it and runs fresh.
 // See tests/gate_checkpoint.ts.
@@ -50,7 +57,7 @@
 
 import { runUnifiedCorpus } from "./unified_corpus.ts";
 import {
-    checkpointKey, clearCheckpoint, type GateCheckpoint, loadCheckpoint, saveCheckpoint,
+    checkpointKey, CheckpointStore, clearCheckpoint, loadCheckpoint,
 } from "./gate_checkpoint.ts";
 
 const repoRoot = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
@@ -60,18 +67,17 @@ type Section = {
 };
 
 // Checkpoint state for this run, set in main() before
-// any section runs. recordSection persists each green
-// section immediately, so a kill mid-section loses only
-// that section.
-let checkpoint: GateCheckpoint | null = null;
-let resumeSkip = false;
+// any section runs. Green sections and, inside the heavy
+// sections, green entries are persisted immediately, so
+// a kill loses only the work in flight.
+let store: CheckpointStore | null = null;
 
 async function runSection(
     name: string,
     fn: () => Promise<{ ok: boolean; detail: string }>,
 ): Promise<Section> {
-    const recorded = checkpoint?.sections.find((s) => s.name === name);
-    if (resumeSkip && recorded) {
+    const recorded = store?.sectionRecorded(name);
+    if (recorded) {
         console.log(`\n== ${name} ==`);
         console.log(`-- ${name}: skipped-resume (green at ${recorded.finishedAt}, ` +
             `${recorded.seconds.toFixed(1)}s in the earlier run, not re-run)`);
@@ -85,19 +91,19 @@ async function runSection(
     const { ok, detail } = await fn();
     const seconds = (performance.now() - started) / 1000;
     console.log(`-- ${name}: ${ok ? "ok" : "FAIL"} in ${seconds.toFixed(1)}s (${detail})`);
-    if (ok && checkpoint && !checkpoint.sections.some((s) => s.name === name)) {
-        checkpoint.sections.push({ name, seconds, finishedAt: new Date().toISOString() });
-        await saveCheckpoint(repoRoot, checkpoint);
-    }
+    if (ok && store) await store.recordSection(name, seconds);
     return { name, seconds, ok, detail };
 }
 
-async function subprocess(args: string[]): Promise<{ ok: boolean; detail: string }> {
+async function subprocess(
+    args: string[], env?: Record<string, string>,
+): Promise<{ ok: boolean; detail: string }> {
     const out = await new Deno.Command(Deno.execPath(), {
         args: ["run", "--allow-all", ...args],
         cwd: repoRoot,
         stdout: "inherit",
         stderr: "inherit",
+        env,
     }).output();
     return { ok: out.success, detail: `exit ${out.code}` };
 }
@@ -149,12 +155,11 @@ async function main() {
     const { key, head } = await checkpointKey(repoRoot, options);
     const existing = resumeReset ? null : await loadCheckpoint(repoRoot);
     if (existing && existing.key === key) {
-        checkpoint = existing;
-        resumeSkip = resume;
-        if (resume && existing.sections.length > 0) {
+        store = new CheckpointStore(repoRoot, existing, resume);
+        if (resume && (existing.sections.length > 0 || existing.entries.length > 0)) {
             console.log(`gate resume: checkpoint matches HEAD ${head.slice(0, 7)} and ` +
-                `working tree; ${existing.sections.length} green section(s) will be ` +
-                `skipped: ${existing.sections.map((s) => s.name).join(", ")}`);
+                `working tree; ${existing.sections.length} green section(s) and ` +
+                `${existing.entries.length} green entr(ies) will be skipped-resume`);
         }
     } else {
         if (existing && resume) {
@@ -163,19 +168,22 @@ async function main() {
         } else if (resume) {
             console.log("gate resume: no checkpoint found; running every section");
         }
-        checkpoint = { version: 1, key, head, options, sections: [] };
-        resumeSkip = false;
+        store = new CheckpointStore(repoRoot,
+            { version: 2, key, head, options, sections: [], entries: [] }, false);
     }
 
     const sections: Section[] = [];
     const started = performance.now();
-    const unified = () => runSection(
-        update ? "unified golden+VICE (register)" : "unified golden+VICE",
-        async () => {
-            const result = await runUnifiedCorpus({ jobs, only, update, allowResultChange });
+    const unified = () => {
+        const name = update ? "unified golden+VICE (register)" : "unified golden+VICE";
+        return runSection(name, async () => {
+            const result = await runUnifiedCorpus({
+                jobs, only, update, allowResultChange,
+                checkpoint: store ? { store, section: name } : undefined,
+            });
             return { ok: result.ok, detail: result.detail };
-        },
-    );
+        });
+    };
     const exotic = async () => {
         sections.push(await runSection("exotic sharp", () =>
             subprocess([`${repoRoot}/tests/check_sharp.ts`])));
@@ -187,8 +195,20 @@ async function main() {
 
     if (level === "frequent" || level === "all") {
         if (only === undefined && !skipProbes) {
-            sections.push(await runSection("probes", () =>
-                subprocess([`${repoRoot}/tests/run_probes.ts`, `--jobs=${jobs}`])));
+            sections.push(await runSection("probes", async () => {
+                // Per-probe checkpoint: the subprocess
+                // records each green probe file under the
+                // same key; merge its records afterwards so
+                // this process cannot clobber them.
+                const result = await subprocess(
+                    [`${repoRoot}/tests/run_probes.ts`, `--jobs=${jobs}`],
+                    store ? {
+                        GATE_CHECKPOINT_KEY: store.checkpoint.key,
+                        GATE_RESUME: store.resumeSkip ? "1" : "0",
+                    } : undefined);
+                if (store) await store.reloadFromDisk();
+                return result;
+            }));
         }
         // Check mode keeps the historical order. Update
         // mode registers last: probes, x86 and exotic

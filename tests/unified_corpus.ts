@@ -47,6 +47,28 @@ import {
 } from "./corpus.ts";
 import { findViceTools, runCaseAsm, type TestCase } from "./run_tests.ts";
 import type { CompileOutcome } from "./compile_pool.ts";
+import type { Entry } from "./corpus.ts";
+import type { CheckpointStore } from "./gate_checkpoint.ts";
+
+// Per-entry checkpoint payload: the built Entry (exactly
+// what register mode writes) plus the execution cases
+// verified green from that compilation. A resumed entry
+// is neither recompiled nor re-executed; its payload
+// joins the fresh entries for the diff/blocker/register
+// decisions, so register mode still writes the golden
+// file once, only when every entry is present.
+type EntryPayload = { entry: Entry; executedCases: string[] };
+
+function validPayload(payload: unknown): EntryPayload | null {
+    const p = payload as EntryPayload | null;
+    if (!p || typeof p !== "object" || !p.entry ||
+        typeof p.entry.id !== "string" ||
+        typeof p.entry.kind !== "string" ||
+        typeof p.entry.mode !== "string" ||
+        !["ok", "error", "timeout"].includes(p.entry.status) ||
+        !Array.isArray(p.executedCases)) return null;
+    return p;
+}
 
 const repoRoot = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 
@@ -55,6 +77,10 @@ export type UnifiedOptions = {
     only?: string;
     update?: boolean;
     allowResultChange?: boolean;
+    // Per-entry gate checkpoint: green entries recorded
+    // as they finish; under --resume, recorded entries
+    // are skipped (declared in the detail line).
+    checkpoint?: { store: CheckpointStore; section: string };
 };
 
 export type UnifiedResult = {
@@ -111,6 +137,21 @@ export async function runUnifiedCorpus(options: UnifiedOptions): Promise<Unified
 
     let executed = 0;
     const execFailures: string[] = [];
+    // Per-entry execution state for the checkpoint: an
+    // entry is recorded only after every case mapped to
+    // it finished green. Cases are tracked per golden id;
+    // failures keep the case name so the entry verdict is
+    // exact, not inferred from the global list.
+    const entryCases = new Map<string, string[]>();
+    const entryFailures = new Map<string, string[]>();
+    const entryExecDone = new Map<string, Promise<void>[]>();
+    const noteCase = (id: string, name: string) => {
+        entryCases.set(id, [...(entryCases.get(id) ?? []), name]);
+    };
+    const noteFailure = (id: string, failure: string) => {
+        entryFailures.set(id, [...(entryFailures.get(id) ?? []), failure]);
+        execFailures.push(failure);
+    };
     // Execution runs on its own bounded queue, not inside
     // the compile hook: awaiting VICE in the hook would
     // idle a compile-pool slot (jobs is the RAM-bound
@@ -141,36 +182,101 @@ export async function runUnifiedCorpus(options: UnifiedOptions): Promise<Unified
         if (!mapped) return;
         for (const testCase of mapped) {
             executed++;
+            noteCase(task.id, testCase.name);
             if (!outcome.ok || outcome.asm === undefined) {
-                execFailures.push(`${testCase.name}: compilation failed in unified pass`);
+                noteFailure(task.id, `${testCase.name}: compilation failed in unified pass`);
                 continue;
             }
             if (testCase.allocReport) {
                 const report = outcome.allocReport ?? "";
                 const missing = testCase.allocReport.filter((s) => !report.includes(s));
                 if (missing.length > 0) {
-                    execFailures.push(
+                    noteFailure(task.id,
                         `${testCase.name}: alloc report missing expected lines: ` +
-                            missing.map((s) => JSON.stringify(s)).join(", "),
-                    );
+                            missing.map((s) => JSON.stringify(s)).join(", "));
                 }
                 continue;
             }
             const asm = outcome.asm;
+            const before = execQueue.length;
             enqueueExec(async () => {
                 const result = await runCaseAsm(testCase, asm, tools);
                 if (!result.ok) {
-                    execFailures.push(`${testCase.name}: ${result.detail.split("\n")[0]}`);
+                    noteFailure(task.id, `${testCase.name}: ${result.detail.split("\n")[0]}`);
                 }
             });
+            entryExecDone.set(task.id,
+                [...(entryExecDone.get(task.id) ?? []), execQueue[before]]);
         }
+    };
+
+    // Resumed entries from the checkpoint (same tree and
+    // options key, enforced by the gate). Payloads that
+    // do not validate are ignored and re-run, declared.
+    const resumedEntries = new Map<string, Entry>();
+    let resumedCases = 0;
+    if (options.checkpoint) {
+        for (const rec of options.checkpoint.store.entriesFor(options.checkpoint.section)) {
+            const payload = validPayload(rec.payload);
+            if (!payload || payload.entry.id !== rec.id) {
+                console.log(`  checkpoint entry ${rec.id}: payload invalid, re-running`);
+                continue;
+            }
+            resumedEntries.set(rec.id, payload.entry);
+            resumedCases += payload.executedCases.length;
+        }
+        if (resumedEntries.size > 0) {
+            console.log(`unified resume: ${resumedEntries.size} entr(ies) skipped-resume ` +
+                `(green in an earlier run, not recompiled or re-executed), ` +
+                `${resumedCases} execution case(s) already verified`);
+        }
+    }
+    executed += resumedCases;
+
+    // Golden loaded once up front: the per-entry green
+    // verdict (check: identical to golden; update: no
+    // blocker) is decided as each entry finishes, while
+    // the final diff/blocker lists are still computed on
+    // the merged set below, exactly as a whole run does.
+    const goldenEarly = await loadCorpus();
+    const goldenById = new Map(goldenEarly.entries.map((e) => [e.id, e]));
+    const recordTrackers: Promise<void>[] = [];
+    const onEntry = (entry: Entry, seconds: number) => {
+        if (!options.checkpoint) return;
+        const { store, section } = options.checkpoint;
+        // Fire-and-forget: awaiting VICE here would idle a
+        // compile-pool slot; the tracker records the entry
+        // the moment its execution cases finish.
+        recordTrackers.push((async () => {
+            await Promise.all(entryExecDone.get(entry.id) ?? []);
+            if ((entryFailures.get(entry.id) ?? []).length > 0) return;
+            const old = goldenById.get(entry.id);
+            if (!update) {
+                if (!old || JSON.stringify(old) !== JSON.stringify(entry)) return;
+            } else if (!allowResultChange) {
+                if (!old && entry.status !== "ok") return;
+                if (old && old.status !== entry.status) return;
+                if (old && entry.kind === "sim" &&
+                    (old.stdoutSha256 !== entry.stdoutSha256 ||
+                        old.stderr !== entry.stderr ||
+                        old.exitCode !== entry.exitCode)) return;
+            }
+            const payload: EntryPayload = {
+                entry, executedCases: entryCases.get(entry.id) ?? [],
+            };
+            await store.recordEntry(section, entry.id, seconds, payload);
+        })());
     };
 
     const { entries, slowestCompile, slowestByMode } = await buildCorpus(jobs, only, {
         onCompile: hook,
         allocReportExamples,
+        resumedEntries,
+        onEntry,
     });
     await Promise.all(execQueue);
+    await Promise.all(recordTrackers);
+    if (options.checkpoint) await options.checkpoint.store.flush();
     const differences = await checkCorpus(entries, only);
     const golden = await loadCorpus();
     const blockers = update ? updateBlockers(golden, entries, only, allowResultChange) : [];
@@ -210,7 +316,11 @@ export async function runUnifiedCorpus(options: UnifiedOptions): Promise<Unified
     const ok = verified && blockers.length === 0 && (update || differences.length === 0);
     return {
         ok,
-        detail: `${entries.length} golden entries, ${executed} VICE/alloc cases executed ` +
+        detail: `${entries.length} golden entries` +
+            (resumedEntries.size > 0
+                ? ` (${resumedEntries.size} skipped-resume, ${entries.length - resumedEntries.size} fresh)`
+                : "") +
+            `, ${executed} VICE/alloc cases executed ` +
             `from the same compilations, ${execFailures.length} exec failures, ` +
             `${unmapped.length} unmapped cases, ${differences.length} golden difference(s)` +
             (update ? `, ${blockers.length} blocker(s)${registered}` : ""),
