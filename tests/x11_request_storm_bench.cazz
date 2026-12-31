@@ -1,0 +1,41 @@
+; Request storm bench (Lorenzo, 2026-12-31):
+; unmerged present-rect copies, one CopyArea
+; request each, sync closing each batch, the
+; shape Jacopo measured degrading. Queue length
+; printed per batch: events the reply wait met
+; and queued. Not in check_x86, run by hand
+; against Xvfb with DISPLAY set.
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+include "lib/file.cazz"
+include "lib/x11.cazz"
+include "lib/native.cazz"
+
+'n native-open "request storm bench" 1024 768
+drop native-background n 0x202830
+drop native-double-buffer n true
+drop native-color n 0xff8040
+drop native-fill-rect n 0 0 256 256
+drop native-sync n
+
+'round 0
+while round < 6 [
+  't0 now-ms
+  'k 0
+  'seen 0
+  while k < 1024 [
+    if native-present-rect n [k % 32] * 8
+        [k / 32] * 8 8 8 [
+      inc seen
+    ]
+    inc k
+  ]
+  drop native-sync n
+  prin "storm1024 ms " prin now-ms - t0
+  prin " count " prin seen
+  prin " queue " print [n -> display -> queue] #
+  inc round
+]
+drop native-close n
+print "STORM DONE"

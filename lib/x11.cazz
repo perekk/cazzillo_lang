@@ -669,20 +669,44 @@ struct XEvent [
   x11-send d req
 ]
 
+; Graphics exposures off by default (Lorenzo,
+; 2026-12-31): the server default is on, and
+; then every CopyArea answers with a NoExpose
+; or GraphicsExpose event nobody asked for.
+; A present loop syncing without pumping events
+; queued one 32-byte packet per copy, without
+; bound. Nothing in this library needs those
+; events; x11-set-graphics-exposures turns
+; them back on for a program that does.
 'x11-create-gc :['d XDisplay 'drawable Number
   either x11-connected? d [
     'gc x11-new-id d
-    'req x11-zeros 16
+    'req x11-zeros 20
     poke req !addr 55 !<
-    x11-put req 2 4 2
+    x11-put req 2 5 2
     x11-put req 4 gc 4
     x11-put req 8 drawable 4
-    x11-put req 12 0 4
+    x11-put req 12 65536 4
+    x11-put req 16 0 4
     drop x11-send d req
     gc
   ] [
     0
   ]
+]
+
+; Turn GraphicsExpose/NoExpose generation for
+; copies with this GC on or off (ChangeGC mask
+; bit 16). Off is the x11-create-gc default.
+'x11-set-graphics-exposures :['d XDisplay
+    'gc Number 'on Bool
+  'req x11-zeros 16
+  poke req !addr 56 !<
+  x11-put req 2 4 2
+  x11-put req 4 gc 4
+  x11-put req 8 65536 4
+  x11-put req 12 either on [1] [0] 4
+  x11-send d req
 ]
 
 'x11-set-foreground :['d XDisplay 'gc Number 'pixel Number

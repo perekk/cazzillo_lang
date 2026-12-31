@@ -51,6 +51,22 @@ while [exposed !] and [tries < 20] [
   inc tries
 ]
 check "expose event" exposed
+; Graphics exposures off by default: a copy
+; answers with no NoExpose event (Lorenzo).
+check "copy area" x11-copy-area d win win gc
+  10 10 50 25 150 100
+check "sync after copy" x11-sync d
+'ev2 x11-next-event d 200
+check "copy no expose event" [ev2 -> type] = 0
+check "exposures on"
+  x11-set-graphics-exposures d gc true
+check "copy area exposures" x11-copy-area d
+  win win gc 10 10 50 25 220 100
+check "sync exposures" x11-sync d
+'ev3 x11-next-event d 1000
+check "copy expose event"
+  either [ev3 -> type] = 14 [true]
+    [[ev3 -> type] = 13]
 check "close" x11-close d
 
 either fails = 0 [
