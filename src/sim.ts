@@ -1954,16 +1954,29 @@ export function sim(vocabulary: Vocabulary, ast: Token, returnOutput: boolean, s
                     console.log(`    ${i})`, block.join(", "), ":" + block.map(code => String.fromCharCode(code)).join(" "));
                 }
             }
-            if (simEnv.pc === ast) {
+            if (jumpInstruction) {
+                const [tokenToJump, theNextOne] = jumpInstruction;
+                // A recursive sim (a record component
+                // expression) can start on a bare call:
+                // 'a closed, no brackets. That call token
+                // is the root ast and its sim returns the
+                // jump into the function body, so the
+                // root-executed check must not break
+                // before following it -- breaking there
+                // left the argument (or nothing, for a
+                // zero-argument call) as the field value.
+                // Symmetrically, the callee's return jump
+                // lands back on the root call token with
+                // theNextOne set: that is this sim done,
+                // not a step to the root's sibling or
+                // parent, which belong to the outer walk.
+                if (theNextOne && tokenToJump === ast) break;
+                simEnv.pc = tokenToJump;
+                returnedFromChilds = theNextOne ? nextToken() : false;
+            } else if (simEnv.pc === ast) {
                 // the program just executed the token passed as a start
                 // we are done here
                 break;
-            }
-
-            if (jumpInstruction) {
-                const [tokenToJump, theNextOne] = jumpInstruction;
-                simEnv.pc = tokenToJump;
-                returnedFromChilds = theNextOne ? nextToken() : false;
             } else {
                 returnedFromChilds = nextToken();
             }
