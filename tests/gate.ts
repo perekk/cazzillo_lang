@@ -20,8 +20,20 @@
 //
 // Usage:
 //   deno run --allow-all tests/gate.ts [frequent|exotic|all]
-//       [--jobs=N] [--only=TEXT] [--update]
-//       [--allow-result-change]
+//       [--jobs=N] [--only=TEXT] [--update] [--no-probes]
+//       [--allow-result-change] [--resume|--resume=reset]
+// --resume skips sections already recorded green in the
+// local checkpoint (.gate-checkpoint.json, uncommitted)
+// when HEAD, the working tree and the semantic options
+// are unchanged; skipped sections are declared as
+// skipped-resume in the summary, never as re-run. Green
+// sections are recorded on every run, so a plain run
+// that dies (OOM, contention) can be relaunched with
+// --resume, typically with fewer --jobs (jobs is not in
+// the checkpoint key: it changes memory, not semantics).
+// Any tree/option change invalidates the whole
+// checkpoint. --resume=reset clears it and runs fresh.
+// See tests/gate_checkpoint.ts.
 // --only restricts the unified pass to golden ids / case
 // names containing TEXT and probes to matching names;
 // x86/exotic sections are skipped under --only.
@@ -37,20 +49,46 @@
 // every run.
 
 import { runUnifiedCorpus } from "./unified_corpus.ts";
+import {
+    checkpointKey, clearCheckpoint, type GateCheckpoint, loadCheckpoint, saveCheckpoint,
+} from "./gate_checkpoint.ts";
 
 const repoRoot = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 
-type Section = { name: string; seconds: number; ok: boolean; detail: string };
+type Section = {
+    name: string; seconds: number; ok: boolean; detail: string; resumed?: boolean;
+};
+
+// Checkpoint state for this run, set in main() before
+// any section runs. recordSection persists each green
+// section immediately, so a kill mid-section loses only
+// that section.
+let checkpoint: GateCheckpoint | null = null;
+let resumeSkip = false;
 
 async function runSection(
     name: string,
     fn: () => Promise<{ ok: boolean; detail: string }>,
 ): Promise<Section> {
+    const recorded = checkpoint?.sections.find((s) => s.name === name);
+    if (resumeSkip && recorded) {
+        console.log(`\n== ${name} ==`);
+        console.log(`-- ${name}: skipped-resume (green at ${recorded.finishedAt}, ` +
+            `${recorded.seconds.toFixed(1)}s in the earlier run, not re-run)`);
+        return {
+            name, seconds: recorded.seconds, ok: true,
+            detail: "skipped-resume", resumed: true,
+        };
+    }
     const started = performance.now();
     console.log(`\n== ${name} ==`);
     const { ok, detail } = await fn();
     const seconds = (performance.now() - started) / 1000;
     console.log(`-- ${name}: ${ok ? "ok" : "FAIL"} in ${seconds.toFixed(1)}s (${detail})`);
+    if (ok && checkpoint && !checkpoint.sections.some((s) => s.name === name)) {
+        checkpoint.sections.push({ name, seconds, finishedAt: new Date().toISOString() });
+        await saveCheckpoint(repoRoot, checkpoint);
+    }
     return { name, seconds, ok, detail };
 }
 
@@ -71,6 +109,8 @@ async function main() {
     let skipProbes = false;
     let update = false;
     let allowResultChange = false;
+    let resume = false;
+    let resumeReset = false;
     for (const arg of Deno.args) {
         if (arg === "frequent" || arg === "exotic" || arg === "all") level = arg;
         else if (arg.startsWith("--jobs=")) jobs = Math.max(1, Number(arg.slice(7)) || 1);
@@ -78,9 +118,12 @@ async function main() {
         else if (arg === "--no-probes") skipProbes = true;
         else if (arg === "--update") update = true;
         else if (arg === "--allow-result-change") allowResultChange = true;
+        else if (arg === "--resume") resume = true;
+        else if (arg === "--resume=reset") resumeReset = true;
         else {
             console.error(`unknown argument "${arg}": expected frequent|exotic|all, ` +
-                `--jobs=N, --only=TEXT, --update, --allow-result-change`);
+                `--jobs=N, --only=TEXT, --update, --no-probes, --allow-result-change, ` +
+                `--resume, --resume=reset`);
             Deno.exit(2);
         }
     }
@@ -93,6 +136,37 @@ async function main() {
             "use frequent or all");
         Deno.exit(2);
     }
+    // Checkpoint: record green sections on every run;
+    // skip recorded ones only under --resume with an
+    // unchanged tree+options key.
+    const options = {
+        level, only: only ?? null, skipProbes, update, allowResultChange,
+    };
+    if (resumeReset) {
+        await clearCheckpoint(repoRoot);
+        console.log("gate checkpoint cleared (--resume=reset), running fresh");
+    }
+    const { key, head } = await checkpointKey(repoRoot, options);
+    const existing = resumeReset ? null : await loadCheckpoint(repoRoot);
+    if (existing && existing.key === key) {
+        checkpoint = existing;
+        resumeSkip = resume;
+        if (resume && existing.sections.length > 0) {
+            console.log(`gate resume: checkpoint matches HEAD ${head.slice(0, 7)} and ` +
+                `working tree; ${existing.sections.length} green section(s) will be ` +
+                `skipped: ${existing.sections.map((s) => s.name).join(", ")}`);
+        }
+    } else {
+        if (existing && resume) {
+            console.log("gate resume: checkpoint invalidated (HEAD, working tree or " +
+                "options changed since it was recorded); running every section");
+        } else if (resume) {
+            console.log("gate resume: no checkpoint found; running every section");
+        }
+        checkpoint = { version: 1, key, head, options, sections: [] };
+        resumeSkip = false;
+    }
+
     const sections: Section[] = [];
     const started = performance.now();
     const unified = () => runSection(
@@ -147,7 +221,8 @@ async function main() {
     const total = (performance.now() - started) / 1000;
     console.log(`\n== gate ${level} summary ==`);
     for (const s of sections) {
-        console.log(`  ${s.ok ? "ok  " : "FAIL"} ${s.name}: ${s.seconds.toFixed(1)}s`);
+        console.log(`  ${s.ok ? "ok  " : "FAIL"} ${s.name}: ${s.seconds.toFixed(1)}s` +
+            (s.resumed ? " (skipped-resume, green in an earlier run)" : ""));
     }
     console.log(`  total: ${total.toFixed(1)}s (${(total / 60).toFixed(1)} min), jobs=${jobs}` +
         (level === "frequent" ? `, target 600s: ${total <= 600 ? "reached" : "not reached"}` : ""));

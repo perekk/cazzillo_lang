@@ -18,3 +18,7 @@ foo
 .vscode/target_unknown.code-snippets
 examples/x86/24_freebsd_gol
 examples/my_examples/entities_in _progress.cazz
+
+# Gate resume checkpoint (tests/gate.ts --resume), local only.
+.gate-checkpoint.json
+.gate-checkpoint.json.tmp
