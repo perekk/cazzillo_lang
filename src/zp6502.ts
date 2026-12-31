@@ -1736,6 +1736,23 @@ export function zpByteMaxOf(ast: Token): number {
         const interval = zpIntervalOf(token);
         return interval.hi < 255 ? interval.hi : 255;
     }
+    if (token.type === "arrow") {
+        // A Byte/Bool field's byte maximum joins its
+        // construction initializers and guarded steps
+        // under the field declaration key, the same map
+        // scalar bytes use; stamp and interval can
+        // bound tighter still.
+        const field = zpStructField(token);
+        if (field !== undefined
+            && (field.type === "byte" || field.type === "bool")) {
+            if (S.zpRangeUnknownDefs.has(field.key)) return 255;
+            return Math.min(
+                S.zpByteScalarMax.get(field.key) ?? 255,
+                token.zpRangeHi ?? 255, zpIntervalOf(token).hi);
+        }
+        const interval = zpIntervalOf(token);
+        return interval.hi < 255 ? interval.hi : 255;
+    }
     if (token.type === "lenght") {
         const length = zpKnownLengthOf(token);
         return length === undefined ? 255 : Math.min(length, 255);
@@ -1911,6 +1928,10 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                 const lo = Math.max(full.lo,
                     token.zpRangeLo ?? full.lo);
                 return { lo: Math.min(lo, hi), hi };
+            }
+            if (field.type === "byte" || field.type === "bool") {
+                return { lo: 0,
+                    hi: S.zpByteScalarMax.get(field.key) ?? 255 };
             }
         }
         return full;
@@ -3401,6 +3422,49 @@ export function analyzeZpByteRanges(ast: Token) {
                     && isSelfField(inner.childs[0])
                     ? zpConstantLiteral(inner.childs[1]) : undefined;
                 const lowerGuard = lowerGuards.get(field.key)?.[0];
+                if (field.type === "byte" || field.type === "bool") {
+                    // Byte maximum for the field, mirror
+                    // of the scalar self-step events: a
+                    // guarded self-plus bounds it by the
+                    // guard, a guarded self-minus that
+                    // cannot wrap keeps it, an unresolved
+                    // branch guard defers, anything else
+                    // joins the assigned expression.
+                    seed(S.zpByteScalarMax, field.key);
+                    const conds = branchCondsOf(ancestors, token);
+                    const minusNoWrap = minusStep !== undefined
+                        && lowerGuard !== undefined
+                        && !zpExprReferencesField(
+                            lowerGuard.boundExpr, field.key)
+                        && zpIntervalOf(lowerGuard.boundExpr).lo
+                            + (lowerGuard.strict ? 1 : 0)
+                            - minusStep >= 0;
+                    if (step !== undefined && step > 0
+                        && guard !== undefined
+                        && !zpExprReferencesField(
+                            guard.boundExpr, field.key)) {
+                        events.push({ enclosing: current,
+                            map: S.zpByteScalarMax, key: field.key,
+                            expr: guard.boundExpr,
+                            add: step - (guard.strict ? 1 : 0) });
+                    } else if (step !== undefined && step > 0
+                        && conds.length > 0) {
+                        events.push({ enclosing: current,
+                            map: S.zpByteScalarMax, key: field.key,
+                            deferred: { conds, kind: "plus",
+                                step } });
+                    } else if (minusStep !== undefined
+                        && conds.length > 0) {
+                        events.push({ enclosing: current,
+                            map: S.zpByteScalarMax, key: field.key,
+                            deferred: { conds, kind: "minus",
+                                step: minusStep } });
+                    } else if (!minusNoWrap) {
+                        events.push({ enclosing: current,
+                            map: S.zpByteScalarMax, key: field.key,
+                            expr: token.childs[2] });
+                    }
+                }
                 if (step !== undefined && guard !== undefined
                     && zpExprReferencesField(inner, field.key)) {
                     intervalEvents.push({ enclosing: current,
@@ -3460,6 +3524,15 @@ export function analyzeZpByteRanges(ast: Token) {
                         });
                     } else {
                         seedInterval(element.def.token);
+                        if (element.def.internalType === "byte"
+                            || element.def.internalType === "bool") {
+                            seed(S.zpByteScalarMax,
+                                element.def.token);
+                            events.push({ enclosing: current,
+                                map: S.zpByteScalarMax,
+                                key: element.def.token,
+                                expr: init.childs[0] });
+                        }
                         intervalEvents.push({ enclosing: current,
                             key: element.def.token,
                             cap: range.hi, floor: range.lo,
@@ -3489,6 +3562,33 @@ export function analyzeZpByteRanges(ast: Token) {
                     ? guards.get(field.key)?.[0] : undefined;
                 const lowerGuard = token.type === "dec"
                     ? lowerGuards.get(field.key)?.[0] : undefined;
+                if (field.type === "byte") {
+                    seed(S.zpByteScalarMax, field.key);
+                    const conds = branchCondsOf(ancestors, token);
+                    const noWrap = lowerGuard !== undefined
+                        && !zpExprReferencesField(
+                            lowerGuard.boundExpr, field.key)
+                        && zpIntervalOf(lowerGuard.boundExpr).lo
+                            + (lowerGuard.strict ? 0 : -1) >= 0;
+                    if (guard !== undefined) {
+                        events.push({ enclosing: current,
+                            map: S.zpByteScalarMax, key: field.key,
+                            expr: guard.boundExpr,
+                            add: guard.strict ? 0 : 1 });
+                    } else if (noWrap) {
+                        // Guarded dec keeps the maximum.
+                    } else if (conds.length > 0
+                        && lowerGuard === undefined) {
+                        events.push({ enclosing: current,
+                            map: S.zpByteScalarMax, key: field.key,
+                            deferred: { conds,
+                                kind: token.type } });
+                    } else {
+                        events.push({ enclosing: current,
+                            map: S.zpByteScalarMax, key: field.key,
+                            constant: 255 });
+                    }
+                }
                 if (guard !== undefined) {
                     // while e -> pos < bound, inc e -> pos:
                     // afterwards the field is at most bound,
