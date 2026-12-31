@@ -2703,6 +2703,48 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
+    // Every guard a branch condition proves, compound
+    // conditions included: the true branch of an and
+    // proves both sides, the false branch of an or
+    // proves both inverses, not flips, and the dual
+    // shapes (or true, and false) prove neither side.
+    // lower marks a lower-bound guard in the branch;
+    // strictness flips under inversion, as the single
+    // guard forms already did.
+    const branchGuards = (cond: Token, invert = false):
+        Array<{ key: Token, guard: Guard, lower: boolean }> => {
+        const token = zpUnwrapExpr(cond);
+        if (token.childs.length === 2
+            && ((token.type === "and" && !invert)
+                || (token.type === "or" && invert))) {
+            return [
+                ...branchGuards(token.childs[0], invert),
+                ...branchGuards(token.childs[1], invert),
+            ];
+        }
+        if (token.type === "not" && token.childs.length === 1) {
+            return branchGuards(token.childs[0], !invert);
+        }
+        const found: Array<{ key: Token, guard: Guard,
+            lower: boolean }> = [];
+        const upper = guardOf(cond);
+        if (upper !== undefined) {
+            found.push({ key: upper.key, lower: invert,
+                guard: invert
+                    ? { boundExpr: upper.guard.boundExpr,
+                        strict: !upper.guard.strict }
+                    : upper.guard });
+        }
+        const lower = lowerGuardOf(cond);
+        if (lower !== undefined) {
+            found.push({ key: lower.key, lower: !invert,
+                guard: invert
+                    ? { boundExpr: lower.guard.boundExpr,
+                        strict: !lower.guard.strict }
+                    : lower.guard });
+        }
+        return found;
+    };
     const scan = (token: Token, guards: Map<Token, Guard[]> = new Map(),
         lowerGuards: Map<Token, Guard[]> = new Map(),
         enclosing: FunctionSignature | undefined = undefined,
@@ -3370,26 +3412,11 @@ export function analyzeZpByteRanges(ast: Token) {
             [Map<Token, Guard[]>, Map<Token, Guard[]>] => {
             const inner = new Map(guards);
             const innerLower = new Map(lowerGuards);
-            const upper = guardOf(cond);
-            const lower = lowerGuardOf(cond);
-            const add = (map: Map<Token, Guard[]>,
-                found: { key: Token, guard: Guard } | undefined,
-                flipped: boolean) => {
-                if (found === undefined) return;
-                const guard = flipped
-                    ? { boundExpr: found.guard.boundExpr,
-                        strict: !found.guard.strict }
-                    : found.guard;
+            for (const found of branchGuards(cond, invert)) {
+                const map = found.lower ? innerLower : inner;
                 map.set(found.key, [
-                    guard, ...(map.get(found.key) ?? []),
+                    found.guard, ...(map.get(found.key) ?? []),
                 ]);
-            };
-            if (!invert) {
-                add(inner, upper, false);
-                add(innerLower, lower, false);
-            } else {
-                add(innerLower, upper, true);
-                add(inner, lower, true);
             }
             return [inner, innerLower];
         };
@@ -3418,21 +3445,8 @@ export function analyzeZpByteRanges(ast: Token) {
         if (token.type === "while" && token.childs.length === 2) {
             scan(token.childs[0], guards, lowerGuards, current,
                 [...ancestors, token]);
-            const found = guardOf(token.childs[0]);
-            const foundLower = lowerGuardOf(token.childs[0]);
-            const inner = new Map(guards);
-            if (found !== undefined) {
-                inner.set(found.key, [
-                    found.guard, ...(guards.get(found.key) ?? []),
-                ]);
-            }
-            const innerLower = new Map(lowerGuards);
-            if (foundLower !== undefined) {
-                innerLower.set(foundLower.key, [
-                    foundLower.guard,
-                    ...(lowerGuards.get(foundLower.key) ?? []),
-                ]);
-            }
+            const [inner, innerLower] =
+                withBranchGuards(token.childs[0]);
             scan(token.childs[1], inner, innerLower, current,
                 [...ancestors, token]);
             return;
@@ -4294,53 +4308,48 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         const withGuard = (cond: Token, invert = false):
             Map<Token, Stamp> => {
-            const upper = guardOf(cond);
-            const lower = lowerGuardOf(cond);
-            const found = upper ?? lower;
-            if (found === undefined) return guards;
-            // Before the fixpoint a variable bound's
-            // interval is still its seed (a Byte bound
-            // reads hi 0 from the unfilled byte maximum),
-            // which would stamp reads with a bound nobody
-            // proved. Only literal bounds stamp early;
-            // variable bounds stamp in the second pass.
-            if (literalBoundsOnly
-                && zpConstantLiteral(found.guard.boundExpr) === undefined
-                && zpUnwrapExpr(found.guard.boundExpr).type !== "literal") {
-                return guards;
-            }
-            const bound = zpIntervalOf(found.guard.boundExpr);
-            // A bound past the 32-bit cap still stamps a
-            // 2Long field or scalar, whose full range is
-            // unbounded in double intervals (while
-            // e -> huge < lim64 proves huge below lim64);
-            // only an unbounded bound stamps nothing.
-            // Narrower reads clamp the stamp against
-            // their own type range in zpIntervalOf. The
-            // lower stamp reads the bound interval's lo
-            // (x > bound >= bound.lo), the upper its hi.
-            // Inverted (either else): x < bound false
-            // proves x >= bound, x > bound false proves
-            // x <= bound, strictness flipped.
-            const stampHi = upper !== undefined && !invert
-                || lower !== undefined && invert;
             const inner = new Map(guards);
-            const existing = inner.get(found.key) ?? {};
-            if (stampHi) {
-                if (!Number.isFinite(bound.hi)) return guards;
-                const hi = bound.hi
-                    - (found.guard.strict !== invert ? 1 : 0);
-                if (hi < 0) return guards;
-                inner.set(found.key, { ...existing,
-                    hi: existing.hi === undefined
-                        ? hi : Math.min(existing.hi, hi) });
-            } else {
-                if (!Number.isFinite(bound.lo)) return guards;
-                const lo = bound.lo
-                    + (found.guard.strict !== invert ? 1 : 0);
-                inner.set(found.key, { ...existing,
-                    lo: existing.lo === undefined
-                        ? lo : Math.max(existing.lo, lo) });
+            for (const found of branchGuards(cond, invert)) {
+                // Before the fixpoint a variable bound's
+                // interval is still its seed (a Byte bound
+                // reads hi 0 from the unfilled byte maximum),
+                // which would stamp reads with a bound nobody
+                // proved. Only literal bounds stamp early;
+                // variable bounds stamp in the second pass.
+                if (literalBoundsOnly
+                    && zpConstantLiteral(found.guard.boundExpr)
+                        === undefined
+                    && zpUnwrapExpr(found.guard.boundExpr).type
+                        !== "literal") {
+                    continue;
+                }
+                const bound = zpIntervalOf(found.guard.boundExpr);
+                // A bound past the 32-bit cap still stamps a
+                // 2Long field or scalar, whose full range is
+                // unbounded in double intervals (while
+                // e -> huge < lim64 proves huge below lim64);
+                // only an unbounded bound stamps nothing.
+                // Narrower reads clamp the stamp against
+                // their own type range in zpIntervalOf. The
+                // lower stamp reads the bound interval's lo
+                // (x > bound >= bound.lo), the upper its hi.
+                const existing = inner.get(found.key) ?? {};
+                if (!found.lower) {
+                    if (!Number.isFinite(bound.hi)) continue;
+                    const hi = bound.hi
+                        - (found.guard.strict ? 1 : 0);
+                    if (hi < 0) continue;
+                    inner.set(found.key, { ...existing,
+                        hi: existing.hi === undefined
+                            ? hi : Math.min(existing.hi, hi) });
+                } else {
+                    if (!Number.isFinite(bound.lo)) continue;
+                    const lo = bound.lo
+                        + (found.guard.strict ? 1 : 0);
+                    inner.set(found.key, { ...existing,
+                        lo: existing.lo === undefined
+                            ? lo : Math.max(existing.lo, lo) });
+                }
             }
             return inner;
         };
