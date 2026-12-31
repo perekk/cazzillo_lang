@@ -70,8 +70,8 @@ const threaded = `include "lib/sharp.cazz"
 prin a + b + c + d
 `;
 const threadedBuilt = await compileSharp(threaded, true);
-const outlineBodies = threadedBuilt.asm.split("RT_OUTLINE_")
-    .slice(1).map(part => part.split("\nRTN")[0]);
+const outlineBodies = [...threadedBuilt.asm.matchAll(
+    /^RT_OUTLINE_\d+:\n((?:.*\n)*?)RTN$/gm)].map(m => m[1]);
 check("threaded helper never outlined",
     outlineBodies.every(body =>
         !/SJP RT_(PUSHIMM8I|POPTOI|LOADSLOTI|PUSHADDRI)/.test(body)));

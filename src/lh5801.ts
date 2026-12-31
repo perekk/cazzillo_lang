@@ -312,12 +312,11 @@ function loadSlotAt(label: string, offset = 0): Assembly {
             offset === 0 ? `DW ${label}` : `DW ${label}+${offset}`];
     }
     usedRuntime.add("LOADSLOT");
-    const lines: Assembly = [
-        `LD YH,#${label}>>8`, `LD YL,#${label}&255`,
+    const at = offset === 0 ? label : `${label}+${offset}`;
+    return [
+        `LD YH,#${at}>>8`, `LD YL,#${at}&255`,
+        "SJP RT_LOADSLOT",
     ];
-    for (let i = 0; i < offset; i++) lines.push("INC Y");
-    lines.push("SJP RT_LOADSLOT");
-    return lines;
 }
 
 function storeSlotAt(label: string, offset = 0): Assembly {
@@ -327,12 +326,11 @@ function storeSlotAt(label: string, offset = 0): Assembly {
             offset === 0 ? `DW ${label}` : `DW ${label}+${offset}`];
     }
     usedRuntime.add("STORESLOT");
-    const lines: Assembly = [
-        `LD YH,#${label}>>8`, `LD YL,#${label}&255`,
+    const at = offset === 0 ? label : `${label}+${offset}`;
+    return [
+        `LD YH,#${at}>>8`, `LD YL,#${at}&255`,
+        "SJP RT_STORESLOT",
     ];
-    for (let i = 0; i < offset; i++) lines.push("INC Y");
-    lines.push("SJP RT_STORESLOT");
-    return lines;
 }
 
 function discardWords(words: number): Assembly {
@@ -2120,6 +2118,63 @@ function inlineCondJumpFalse(
     const lo = variable === registerVar ? "XL"
         : `${slotLabel(variable)}+1`;
     const body = newLabel("cond_true");
+    // Byte-limit forms, fallthrough into the body the
+    // way the counted test does: a nonzero high byte
+    // decides alone against a limit under 256, and a
+    // Byte variable's high byte is invariantly zero
+    // (masked on every store), so its test is the low
+    // byte alone -- and against a limit past 255 the
+    // answer is constant. Jump to label when false.
+    if (variable.out === "byte") {
+        if (limit > 255) {
+            return cond.type === "lt" || cond.type === "lteq"
+                ? [] : [`JMP ${label}`];
+        }
+        switch (cond.type) {
+            case "lt":
+                return [`LDA ${lo}`, `CPA ${imm(limit)}`,
+                    `BC ${label}`];
+            case "lteq":
+                return limit === 255 ? []
+                    : [`LDA ${lo}`, `CPA ${imm(limit + 1)}`,
+                        `BC ${label}`];
+            case "gt":
+                return [`LDA ${lo}`, `CPA ${imm(limit)}`,
+                    `BNC ${label}`, `BZ ${label}`];
+            case "gteq":
+                return [`LDA ${lo}`, `CPA ${imm(limit)}`,
+                    `BNC ${label}`];
+            case "eq":
+                return [`LDA ${lo}`, `CPA ${imm(limit)}`,
+                    `BNZ ${label}`];
+        }
+    }
+    if (limit <= 255) {
+        switch (cond.type) {
+            case "lt":
+                return [`LDA ${hi}`, `BNZ ${label}`,
+                    `LDA ${lo}`, `CPA ${imm(limit)}`,
+                    `BC ${label}`];
+            case "lteq":
+                return limit === 255
+                    ? [`LDA ${hi}`, `BNZ ${label}`]
+                    : [`LDA ${hi}`, `BNZ ${label}`,
+                        `LDA ${lo}`, `CPA ${imm(limit + 1)}`,
+                        `BC ${label}`];
+            case "gt":
+                return [`LDA ${hi}`, `BNZ ${body}`,
+                    `LDA ${lo}`, `CPA ${imm(limit)}`,
+                    `BNC ${label}`, `BZ ${label}`, `${body}:`];
+            case "gteq":
+                return [`LDA ${hi}`, `BNZ ${body}`,
+                    `LDA ${lo}`, `CPA ${imm(limit)}`,
+                    `BNC ${label}`, `${body}:`];
+            case "eq":
+                return [`LDA ${hi}`, `BNZ ${label}`,
+                    `LDA ${lo}`, `CPA ${imm(limit)}`,
+                    `BNZ ${label}`];
+        }
+    }
     // Jump to label when the comparison is false.
     // CPA sets carry when A >= operand.
     switch (cond.type) {
@@ -2750,6 +2805,45 @@ function compileNode(token: Token): Assembly {
                     "LDA RT_RES+1", "STA (Y)",
                 ];
             }
+            // Literal address: store direct, no stack
+            // round trip through RT_POKE. A literal
+            // value or a literal peek fuses to two
+            // instructions; any other value parks in
+            // RT_RES as the cursor form does.
+            const addr = unwrapGroup(token.childs[0]);
+            if (addr.type === "literal" && addr.out !== "string"
+                && addr.out !== "bool") {
+                const at = `$${(Number(parseLiteralBigInt(addr.txt))
+                    & 0xffff).toString(16).toUpperCase()
+                    .padStart(4, "0")}`;
+                const value = unwrapGroup(token.childs[1]);
+                const lit = value.type === "literal"
+                    && value.out !== "string" && value.out !== "bool"
+                    ? parseLiteralBigInt(value.txt) : null;
+                if (lit !== null) {
+                    return [
+                        `LDA #$${Number(lit & 0xffn).toString(16)
+                            .toUpperCase().padStart(2, "0")}`,
+                        `STA ${at}`,
+                    ];
+                }
+                const src = value.type === "peek"
+                    ? unwrapGroup(value.childs[0]) : null;
+                if (src !== null && src.type === "literal"
+                    && src.out !== "string" && src.out !== "bool") {
+                    return [
+                        `LDA $${(Number(parseLiteralBigInt(src.txt))
+                            & 0xffff).toString(16).toUpperCase()
+                            .padStart(4, "0")}`,
+                        `STA ${at}`,
+                    ];
+                }
+                return [
+                    ...compileNode(token.childs[1]),
+                    ...popTo("RT_RES"),
+                    "LDA RT_RES+1", `STA ${at}`,
+                ];
+            }
             return [
                 ...compileNode(token.childs[0]),
                 ...compileNode(token.childs[1]),
@@ -2764,6 +2858,23 @@ function compileNode(token: Token): Assembly {
                     "LDA (Y)", "STA YL", "LDA #$00", "STA YH",
                     ...PUSH_Y,
                 ];
+            }
+            const addr = unwrapGroup(token.childs[0]);
+            if (addr.type === "literal" && addr.out !== "string"
+                && addr.out !== "bool") {
+                const at = `LDA $${(Number(
+                    parseLiteralBigInt(addr.txt)) & 0xffff)
+                    .toString(16).toUpperCase().padStart(4, "0")}`;
+                // Compact must not seed PUSHIMM8: it
+                // falls through into PUSHY, and the
+                // threaded PUSHIMM8I sits between them
+                // when both are emitted.
+                if (compact) {
+                    return [at, "STA YL", "LDA #$00",
+                        "STA YH", ...PUSH_Y];
+                }
+                usedRuntime.add("PUSHIMM8");
+                return [at, "SJP RT_PUSHIMM8"];
             }
             return [...compileNode(token.childs[0]),
                 ...runtimeCall("PEEK")];
@@ -3446,10 +3557,8 @@ function popTo(label: string): Assembly {
     usedRuntime.add("POPTO");
     const match = label.match(/^(.+)\+(\d+)$/);
     if (match) {
-        return [`LD YH,#${match[1]}>>8`,
-            `LD YL,#${match[1]}&255`,
-            ...Array.from({ length: Number(match[2]) },
-                () => "INC Y"),
+        return [`LD YH,#${match[1]}+${match[2]}>>8`,
+            `LD YL,#${match[1]}+${match[2]}&255`,
             "SJP RT_POPTO"];
     }
     return [`LD YH,#${label}>>8`, `LD YL,#${label}&255`, "SJP RT_POPTO"];
@@ -5525,6 +5634,84 @@ function outlineCompact(parts: Assembly[]): {
     return { parts: current, routines };
 }
 
+// Peephole over the emitted lines, semantics exact:
+// a call immediately followed by RTN is a tail jump
+// (threaded helpers excluded -- their inline operand
+// follows the SJP, so they never match RTN anyway,
+// and the guard keeps that true by construction); a
+// jump or branch to the very next label falls
+// through instead; a register-half load overwritten
+// by the next instruction, a repeated identical
+// load, and an adjacent push/pop pair are dead. A
+// literal byte stored to a word slot writes the slot
+// direct instead of round-tripping the data stack.
+// Adjacency is exact: a label or comment between
+// lines breaks every pattern, so nothing crosses a
+// control-flow join.
+const THREADED = /^SJP RT_(PUSHIMM8I|POPTOI|LOADSLOTI|PUSHADDRI|LOADSLOTWIDE|POPTOWIDE)/;
+function peepholeAsm(input: Assembly): Assembly {
+    let lines = [...input];
+    for (let round = 0; round < 8; round++) {
+        const out: Assembly = [];
+        let changed = false;
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const next = lines[i + 1] ?? "";
+            const next2 = lines[i + 2] ?? "";
+            const next3 = lines[i + 3] ?? "";
+            const next4 = lines[i + 4] ?? "";
+            // Literal byte -> word slot, speed form.
+            const imm = line.match(/^LDA #\$([0-9A-F]{2})$/);
+            const slot = next2.match(/^LD YH,#(slot_\d+)>>8$/);
+            if (imm && next === "SJP RT_PUSHIMM8" && slot
+                && next3 === `LD YL,#${slot[1]}&255`
+                && next4 === "SJP RT_STORESLOT") {
+                out.push(line, `STA ${slot[1]}+1`,
+                    "LDA #$00", `STA ${slot[1]}`);
+                i += 4;
+                changed = true;
+                continue;
+            }
+            // The compact threaded form of the same
+            // store is 9 bytes against the direct
+            // form's 10: compact is size-first, so it
+            // stays threaded.
+            const call = line.match(/^SJP (\S+)$/);
+            if (call && next === "RTN" && !THREADED.test(line)) {
+                out.push(`JMP ${call[1]}`);
+                i += 1;
+                changed = true;
+                continue;
+            }
+            const jump = line.match(/^(?:JMP|B[A-Z]+) (\S+)$/);
+            if (jump && next === `${jump[1]}:`) {
+                changed = true;
+                continue;
+            }
+            const half = line.match(/^LD ([XYU][HL]),/);
+            if (half && next.startsWith(`LD ${half[1]},`)) {
+                changed = true;
+                continue;
+            }
+            if ((line.startsWith("LDA ") || half !== null)
+                && line === next) {
+                changed = true;
+                continue;
+            }
+            const psh = line.match(/^PSH ([XYUA])$/);
+            if (psh && next === `POP ${psh[1]}`) {
+                i += 1;
+                changed = true;
+                continue;
+            }
+            out.push(line);
+        }
+        lines = out;
+        if (!changed) break;
+    }
+    return lines;
+}
+
 export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     labelIndex = 0;
     stringIndex = 0;
@@ -5546,31 +5733,37 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     romRevision = sharpRomRevision(options.romRevision);
 
     markReachable(prog);
-    let body = compileBlock(prog);
+    let body = peepholeAsm(compileBlock(prog));
     let functions: Assembly = [];
     for (const signature of reachable) {
         functions.push(...compileFunction(signature));
     }
+    functions = peepholeAsm(functions);
     let outlined: Assembly = [];
     if (compact) {
         const result = outlineCompact([body, functions]);
         [body, functions] = result.parts;
-        outlined = result.routines;
+        outlined = peepholeAsm(result.routines);
     }
     // Library naked asm may call generic runtime
     // routines by their RT_ label (RT_ALLOC, RT_TRAP),
     // and the PUSH_Y/POP_Y expansions do not mark
     // themselves: scan the emitted body and functions
-    // so those routines are pulled in. Unknown RT_
-    // names (user labels, scratch cells) are ignored
-    // by the closure.
+    // so those routines are pulled in. The scan also
+    // reseeds usedRuntime from the peepholed lines, so
+    // a routine whose last call site the peephole
+    // removed (a literal slot store, say) is DCE'd
+    // instead of emitted dead. Unknown RT_ names
+    // (user labels, scratch cells) are ignored by the
+    // closure.
+    usedRuntime = new Set();
     for (const line of [...body, ...functions, ...outlined]) {
         for (const m of line.matchAll(/\bRT_([A-Z][A-Z0-9_]*)\b/g)) {
             usedRuntime.add(m[1]);
         }
     }
     // Runtime after functions: usedRuntime is complete now.
-    const runtime = runtimeAsm();
+    const runtime = peepholeAsm(runtimeAsm());
 
     const prints = usedRuntime.has("EMIT")
         || usedRuntime.has("PRINT_STR") || usedRuntime.has("PRINT_CORE");
@@ -5596,8 +5789,8 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         "PSH X",
         "LD UH,#$40", "LD UL,#$FE ; data stack top, below the origin",
         ...(usesHeap ? [
-            "LD YH,#SHARP_HEAP>>8", "LD YL,#SHARP_HEAP&255",
-            "LDA YH", "STA RT_HEAP", "LDA YL", "STA RT_HEAP+1",
+            "LDA #SHARP_HEAP>>8", "STA RT_HEAP",
+            "LDA #SHARP_HEAP&255", "STA RT_HEAP+1",
         ] : []),
         ...(usesCursor && !prints
             ? ["LDA #$00", "STA RT_CURSOR+1"] : []),

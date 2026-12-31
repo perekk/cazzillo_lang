@@ -80,6 +80,18 @@ function evalExpr(
 ): number {
   const s = expr.trim();
   if (!s) throw new AsmError(line, "espressione vuota");
+  // label+offset>>8 / label+offset&255: the offset is
+  // part of the shifted term, not a separate addend,
+  // so it must be recognised before the +/- split.
+  const shiftedOffset = s.match(
+    /^([A-Za-z_][A-Za-z0-9_]*|\$)\+([0-9]+)(>>|&)([0-9]+)$/);
+  if (shiftedOffset) {
+    const base = evalTerm(shiftedOffset[1], symbols, pc, line, pass)
+      + Number(shiftedOffset[2]);
+    return shiftedOffset[3] === ">>"
+      ? base >> Number(shiftedOffset[4])
+      : base & Number(shiftedOffset[4]);
+  }
   // Split on + and - that are not the first character.
   let total = 0;
   let sign = 1;
@@ -118,12 +130,14 @@ function evalTerm(
   if (/^\d+$/.test(term)) return parseInt(term, 10);
   // Compiler-backend forms: label>>8 (high byte) and
   // label&255 (low byte) of a label or $ (current address).
-  const shifted = term.match(/^([A-Za-z_][A-Za-z0-9_]*|\$)(>>|&)([0-9]+)$/);
+  const shifted = term.match(
+    /^([A-Za-z_][A-Za-z0-9_]*|\$)(?:\+([0-9]+))?(>>|&)([0-9]+)$/);
   if (shifted) {
-    const base = evalTerm(shifted[1], symbols, pc, line, pass);
-    return shifted[2] === ">>"
-      ? base >> Number(shifted[3])
-      : base & Number(shifted[3]);
+    const base = evalTerm(shifted[1], symbols, pc, line, pass)
+      + Number(shifted[2] ?? 0);
+    return shifted[3] === ">>"
+      ? base >> Number(shifted[4])
+      : base & Number(shifted[4]);
   }
   if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(term)) {
     const v = symbols.get(term);
