@@ -1865,6 +1865,34 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         return bits === undefined ? { lo: 0, hi: 1 }
             : { lo: bits === 0n ? 0 : 1, hi: bits === 0n ? 0 : 1 };
     }
+    if (token.out === "byte" || token.out === "sbyte"
+        || token.out === "number" || token.out === "snumber"
+        || token.out === "long" || token.out === "slong") {
+        // An exact narrow value (either with a proven
+        // condition, an exact scalar or field, exact
+        // arithmetic the interval transfer widens:
+        // signed div/mod/shr, bnot, a sign-extending
+        // cast of an exact SByte to Number) is its
+        // exact value, not just the type range:
+        // interval-only consumers (cast compares, byte
+        // maximum, guard bounds) read it here, the
+        // exact consumers already did.
+        const constant = zpIntegerConstantBits(token);
+        if (constant !== undefined) {
+            const width = token.out === "byte"
+                || token.out === "sbyte" ? 8
+                : token.out === "number"
+                    || token.out === "snumber" ? 16 : 32;
+            const mask = (1n << BigInt(width)) - 1n;
+            let value = Number(constant.bits & mask);
+            if ((token.out === "sbyte" || token.out === "snumber"
+                || token.out === "slong")
+                && value > Number(mask >> 1n)) {
+                value -= Number(mask) + 1;
+            }
+            return { lo: value, hi: value };
+        }
+    }
     if (token.type === "literal") {
         if (token.out === "2long" || token.out === "s2long") {
             const bits = zpIntegerConstantBits(token)?.bits;
