@@ -4807,7 +4807,8 @@ export function analyzeZpByteRanges(ast: Token) {
             return then === undefined || otherwise === undefined
                 ? undefined : Math.min(then, otherwise);
         }
-        if (token.type === "word" && token.childs.length === 0) {
+        if (token.type === "word" && token.childs.length === 0
+            && callSignatureOf(token) === undefined) {
             const def = zpValueDef(token);
             if (def === undefined) return undefined;
             const substituted = env.get(def.token);
@@ -4821,8 +4822,36 @@ export function analyzeZpByteRanges(ast: Token) {
             if (exact !== undefined) return exact;
             // A parameter length interval's lo is a
             // proven minimum length, the bound an
-            // index proof needs.
-            return S.zpLengthIntervals.get(def.token)?.lo;
+            // index proof needs. Before that interval
+            // is joined, the call sites' argument
+            // lengths join here the same way, so an
+            // exit selecting through a parameter
+            // (return x at 0) bounds its index in the
+            // caller's frame.
+            const intervalLo =
+                S.zpLengthIntervals.get(def.token)?.lo;
+            if (intervalLo !== undefined) return intervalLo;
+            if (!isArrayLikeType(def.internalType)
+                || paramJoinActive.has(def.token)) {
+                return undefined;
+            }
+            const args = callSiteArgExprs(def.token);
+            if (args === undefined || args.length === 0) {
+                return undefined;
+            }
+            paramJoinActive.add(def.token);
+            let length = Infinity;
+            for (const arg of args) {
+                const part = knownLengthOfExpr(arg.expr,
+                    new Map(), visiting);
+                if (part === undefined) {
+                    paramJoinActive.delete(def.token);
+                    return undefined;
+                }
+                length = Math.min(length, part);
+            }
+            paramJoinActive.delete(def.token);
+            return length === Infinity ? undefined : length;
         }
         if (token.type === "arrow") {
             const key = zpStructField(token)?.key;
@@ -4862,6 +4891,91 @@ export function analyzeZpByteRanges(ast: Token) {
     // either/call assignments, and a word naming a
     // group member must not re-enter the same join.
     const aliasJoinActive = new Set<Token>();
+    // Which signature and argument position each
+    // parameter belongs to, so an at or length read on
+    // an array parameter can join the array arguments
+    // its call sites pass (the parameter's own element
+    // writes are the caller's, untracked under its
+    // name and poisoned there).
+    const paramOwner = new Map<Token,
+        { signature: FunctionSignature, index: number }>();
+    for (const [signature, params] of paramDefsOf) {
+        params.forEach((param, index) =>
+            paramOwner.set(param.token, { signature, index }));
+    }
+    // The argument expressions a parameter can hold:
+    // every live call site's argument, either branches
+    // flattened, the parameter passed back for itself
+    // contributing nothing (its values already join
+    // through the other call sites). Undefined for an
+    // unknown-referenced signature or no live call
+    // site; empty when every site passes it back.
+    const paramJoinActive = new Set<Token>();
+    const callSiteArgExprs = (defToken: Token):
+        Array<{ expr: Token, enclosing?: FunctionSignature }>
+        | undefined => {
+        const owner = paramOwner.get(defToken);
+        if (owner === undefined
+            || unknownSignatures.has(owner.signature)) {
+            return undefined;
+        }
+        const joined: Array<{
+            expr: Token, enclosing?: FunctionSignature }> = [];
+        let sites = 0;
+        const collect = (expr: Token,
+            enclosing: FunctionSignature | undefined): void => {
+            const inner = zpUnwrapExpr(expr);
+            if (inner.type === "word" && inner.childs.length === 0
+                && zpValueDef(inner)?.token === defToken) return;
+            if (inner.type === "either"
+                && inner.childs.length === 3) {
+                collect(inner.childs[1], enclosing);
+                collect(inner.childs[2], enclosing);
+                return;
+            }
+            joined.push({ expr, enclosing });
+        };
+        for (const site of liveCallSites) {
+            if (site.signature !== owner.signature
+                || site.args.length <= owner.index) continue;
+            sites++;
+            collect(site.args[owner.index], site.enclosing);
+        }
+        return sites === 0 ? undefined : joined;
+    };
+    // Join a pick over every argument a parameter can
+    // hold, in the caller's frame: an exit selecting
+    // through the parameter (return x at 0, x an
+    // array of arrays) resolves its inner arrays
+    // from the call sites, not from the parameter's
+    // own untracked name. A parameter cycle through
+    // other parameters proves nothing.
+    const paramElementJoin = (defToken: Token,
+        pick: (expr: Token,
+            enclosing: FunctionSignature | undefined) =>
+            Array<{ expr: Token, enclosing?: FunctionSignature }>
+            | undefined):
+        Array<{ expr: Token, enclosing?: FunctionSignature }>
+        | undefined => {
+        if (paramJoinActive.has(defToken)) return undefined;
+        const args = callSiteArgExprs(defToken);
+        if (args === undefined || args.length === 0) {
+            return undefined;
+        }
+        paramJoinActive.add(defToken);
+        const joined: Array<{
+            expr: Token, enclosing?: FunctionSignature }> = [];
+        for (const arg of args) {
+            const part = pick(arg.expr, arg.enclosing);
+            if (part === undefined) {
+                paramJoinActive.delete(defToken);
+                return undefined;
+            }
+            joined.push(...part);
+        }
+        paramJoinActive.delete(defToken);
+        return joined.length === 0 ? undefined : joined;
+    };
     // Element expressions an array expression can hold,
     // for at selecting an inner array: literal elements,
     // a tracked definition's element writes, either
@@ -4937,7 +5051,10 @@ export function analyzeZpByteRanges(ast: Token) {
             }
             return joined;
         }
-        if (token.type === "word" && token.childs.length === 0) {
+        // A zero-argument call is a plain word too:
+        // it falls through to the call exits below.
+        if (token.type === "word" && token.childs.length === 0
+            && callSignatureOf(token) === undefined) {
             const def = zpValueDef(token);
             if (def === undefined || !isArrayLikeType(def.internalType)) {
                 return undefined;
@@ -4946,6 +5063,12 @@ export function analyzeZpByteRanges(ast: Token) {
             if (substituted !== undefined) {
                 return elementExprsOf(substituted, enclosing,
                     env, visiting, depth + 1);
+            }
+            if (paramOwner.has(def.token)) {
+                return paramElementJoin(def.token,
+                    (expr, argEnclosing) => elementExprsOf(
+                        expr, argEnclosing, new Map(),
+                        visiting, depth + 1));
             }
             if (poisonedArrays.has(def.token)) {
                 // An alias of a field (or of any tracked
@@ -5110,13 +5233,23 @@ export function analyzeZpByteRanges(ast: Token) {
             }
             return joined;
         }
-        if (token.type === "word" && token.childs.length === 0) {
+        // A zero-argument call is a plain word too:
+        // it falls through to the call exits below.
+        if (token.type === "word" && token.childs.length === 0
+            && callSignatureOf(token) === undefined) {
             const def = zpValueDef(token);
             const substituted = def === undefined
                 ? undefined : env.get(def.token);
             if (substituted !== undefined) {
                 return elementExprAt(substituted, index,
                     enclosing, env, visiting, depth + 1);
+            }
+            if (def !== undefined && isArrayLikeType(def.internalType)
+                && paramOwner.has(def.token)) {
+                return paramElementJoin(def.token,
+                    (expr, argEnclosing) => elementExprAt(
+                        expr, index, argEnclosing, new Map(),
+                        visiting, depth + 1));
             }
             if (def !== undefined && isArrayLikeType(def.internalType)
                 && poisonedArrays.has(def.token)) {
@@ -5290,7 +5423,10 @@ export function analyzeZpByteRanges(ast: Token) {
                 .filter(write => liveEvent(write)));
             return joined;
         }
-        if (token.type === "word" && token.childs.length === 0) {
+        // A zero-argument call is a plain word too:
+        // it falls through to the call exits below.
+        if (token.type === "word" && token.childs.length === 0
+            && callSignatureOf(token) === undefined) {
             const def = zpValueDef(token);
             if (def === undefined || !isArrayLikeType(def.internalType)) {
                 return undefined;
@@ -5536,18 +5672,6 @@ export function analyzeZpByteRanges(ast: Token) {
                 });
             }
         }
-    }
-    // Which signature and argument position each
-    // parameter belongs to, so an at or length read on
-    // an array parameter can join the array arguments
-    // its call sites pass (the parameter's own element
-    // writes are the caller's, untracked under its
-    // name and poisoned there).
-    const paramOwner = new Map<Token,
-        { signature: FunctionSignature, index: number }>();
-    for (const [signature, params] of paramDefsOf) {
-        params.forEach((param, index) =>
-            paramOwner.set(param.token, { signature, index }));
     }
     // Length interval per array parameter: the join
     // of its live call sites' argument lengths, so a
