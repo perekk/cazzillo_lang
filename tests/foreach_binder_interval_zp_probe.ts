@@ -59,15 +59,16 @@ if flag [ change nums 0 40000000000 !2l ]`),
     "32 DONE");
 check("wide change joins binder interval",
     wide(changed) === 2, `wide compares: ${wide(changed)}`);
-// Passing the array to a callee poisons the binder: the
-// callee may change elements through its parameter.
+// Passing the array to a reader callee keeps the
+// binder proven: the mutation summary shows touch
+// never changes through its parameter.
 const passed = await program("passed",
     scan(`'nums array [1000000000 !2l 2000000000 !2l 3000000000 !2l]
 'touch :['a array 2Long 'n a # n]
 'seen touch nums`),
     "23 DONE");
-check("array passed to callee poisons binder interval",
-    wide(passed) === 2, `wide compares: ${wide(passed)}`);
+check("array passed to reader callee keeps binder interval",
+    wide(passed) === 1, `wide compares: ${wide(passed)}`);
 // Sized allocation elements are uninitialised: nothing
 // is proven, both compares stay.
 const sized = await program("sized",

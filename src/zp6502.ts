@@ -1677,7 +1677,19 @@ export function zpKnownLengthOf(ast: Token): number | undefined {
 export function zpValueDef(ast: Token): VarDefinitionValue | undefined {
     if (ast.type !== "word" && ast.type !== "set_word" && ast.type !== "lit_word") return undefined;
     const def = getWordDefinition(ast.context, ast.txt);
-    return def?.type === "value" ? def : undefined;
+    if (def?.type === "value") return def;
+    // Tokens in a definition body carry the defining
+    // context, while parameters and locals live in the
+    // ref_block's own context: resolve through the
+    // nearest enclosing ref_block scopes, innermost
+    // first, the lexical scope the token sits in.
+    for (let parent = ast.parent; parent !== undefined;
+        parent = parent.parent) {
+        if (parent.type !== "ref_block") continue;
+        const scoped = parent.context?.varsDefinition[ast.txt];
+        if (scoped?.type === "value") return scoped;
+    }
+    return undefined;
 }
 
 export function zpIsByteArrayDef(def: VarDefinitionValue): boolean {
@@ -2427,6 +2439,23 @@ export function analyzeZpByteRanges(ast: Token) {
     const arrayPoisonEvents: Array<{
         enclosing?: FunctionSignature, key?: Token,
     }> = [];
+    // An array passed to a callee is poisoned only when
+    // the callee may change elements through that
+    // parameter: a per-parameter mutation summary
+    // (change on the parameter, its address taken, asm
+    // in the body, storing it away, or passing it on to
+    // a mutating callee), resolved after the scan.
+    // Passing an array to a reader (the identity/foreach
+    // shape) keeps its element writes proven.
+    const arrayPassEvents: Array<{
+        enclosing?: FunctionSignature, key: Token,
+        signature: FunctionSignature, argIndex: number,
+        call: Token, ancestors: Token[],
+    }> = [];
+    const paramMutatedDirect = new Set<Token>();
+    const paramPassEdges: Array<{
+        from: Token, signature: FunctionSignature, argIndex: number,
+    }> = [];
     const foreachBinders: Array<{
         valueDef: VarDefinitionValue, iterable: Token,
         enclosing?: FunctionSignature,
@@ -2497,7 +2526,8 @@ export function analyzeZpByteRanges(ast: Token) {
         return undefined;
     };
     const scan = (token: Token, guards: Map<Token, Guard[]> = new Map(),
-        enclosing: FunctionSignature | undefined = undefined) => {
+        enclosing: FunctionSignature | undefined = undefined,
+        ancestors: Token[] = []) => {
         let current = enclosing;
         // Macro definitions run at compile time; quoted code is
         // data. Neither writes runtime storage in a way this
@@ -2559,16 +2589,23 @@ export function analyzeZpByteRanges(ast: Token) {
                 if (signature !== undefined && !isMacroSignature(signature)) {
                     callSites.push({ signature, args: token.childs, enclosing: current });
                     // An array passed to a callee may be
-                    // changed through the parameter.
-                    for (const arg of token.childs) {
+                    // changed through the parameter; the
+                    // mutation summary below decides.
+                    token.childs.forEach((arg, argIndex) => {
                         const argDef = zpUnwrapExpr(arg).type === "word"
                             ? zpValueDef(zpUnwrapExpr(arg)) : undefined;
                         if (argDef !== undefined
                             && isArrayLikeType(argDef.internalType)) {
-                            arrayPoisonEvents.push({
-                                enclosing: current, key: argDef.token });
+                            arrayPassEvents.push({
+                                enclosing: current, key: argDef.token,
+                                signature, argIndex, call: token, ancestors });
+                            if (paramDefTokens.has(argDef.token)) {
+                                paramPassEdges.push({
+                                    from: argDef.token,
+                                    signature, argIndex });
+                            }
                         }
-                    }
+                    });
                 } else if (signature === undefined) {
                     for (const sig of def.signatures) {
                         unknownRefs.push({ signature: sig, enclosing: current });
@@ -2610,6 +2647,9 @@ export function analyzeZpByteRanges(ast: Token) {
                 if (isArrayLikeType(def.internalType)) {
                     arrayPoisonEvents.push({
                         enclosing: current, key: def.token });
+                    if (paramDefTokens.has(def.token)) {
+                        paramMutatedDirect.add(def.token);
+                    }
                 }
             }
         }
@@ -2685,6 +2725,13 @@ export function analyzeZpByteRanges(ast: Token) {
                             && isArrayLikeType(source.internalType)) {
                             arrayPoisonEvents.push({
                                 enclosing: current, key: source.token });
+                            // Storing a parameter array into
+                            // another variable lets later
+                            // writes reach the caller's
+                            // elements: the parameter escapes.
+                            if (paramDefTokens.has(source.token)) {
+                                paramMutatedDirect.add(source.token);
+                            }
                         }
                     }
                 }
@@ -2819,6 +2866,9 @@ export function analyzeZpByteRanges(ast: Token) {
             if (def !== undefined && isArrayLikeType(def.internalType)) {
                 noteArrayElemWrite(def.token,
                     { expr: token.childs[2], enclosing: current });
+                if (paramDefTokens.has(def.token)) {
+                    paramMutatedDirect.add(def.token);
+                }
             } else if (Array.isArray(target.out)
                 && target.out[0] === "array") {
                 // Change through an alias or element
@@ -2963,8 +3013,37 @@ export function analyzeZpByteRanges(ast: Token) {
                 arrayPoisonEvents.push({ enclosing: current });
             }
         }
+        if ((token.type === "change" && token.childs.length === 3)
+            || (token.type === "set_arrow" && token.childs.length === 3)) {
+            const stored = zpUnwrapExpr(token.childs[2]);
+            const storedDef = stored.type === "word"
+                ? zpValueDef(stored) : undefined;
+            if (storedDef !== undefined
+                && paramDefTokens.has(storedDef.token)
+                && isArrayLikeType(storedDef.internalType)) {
+                paramMutatedDirect.add(storedDef.token);
+            }
+        }
+        if (token.type === "array" && token.childs.length === 1
+            && token.childs[0].type === "array_block") {
+            for (const element of token.childs[0].childs) {
+                const inner = zpUnwrapExpr(element);
+                const innerDef = inner.type === "word"
+                    ? zpValueDef(inner) : undefined;
+                if (innerDef !== undefined
+                    && paramDefTokens.has(innerDef.token)
+                    && isArrayLikeType(innerDef.internalType)) {
+                    paramMutatedDirect.add(innerDef.token);
+                }
+            }
+        }
         if (token.type === "asm") {
             arrayPoisonEvents.push({ enclosing: current });
+            if (current !== undefined) {
+                for (const param of paramDefsOf.get(current) ?? []) {
+                    paramMutatedDirect.add(param.token);
+                }
+            }
         }
         if (token.type === "foreach" && token.foreachInfo !== undefined) {
             const valueDef = foreachBinderDef(token, token.foreachInfo.valueName);
@@ -2982,6 +3061,12 @@ export function analyzeZpByteRanges(ast: Token) {
                         key: valueDef.token, cap: 255,
                         arrayKey: iterableDef.token,
                     });
+                } else if (iterable !== undefined) {
+                    // Byte binders over an either/call/at
+                    // iterable join element writes like the
+                    // wider binders below.
+                    foreachBinders.push({
+                        valueDef, iterable, enclosing: current });
                 } else {
                     S.zpRangeUnknownDefs.add(valueDef.token);
                 }
@@ -3009,26 +3094,30 @@ export function analyzeZpByteRanges(ast: Token) {
             }
         }
         if (token.type === "while" && token.childs.length === 2) {
-            scan(token.childs[0], guards, current);
+            scan(token.childs[0], guards, current, [...ancestors, token]);
             const found = guardOf(token.childs[0]);
             if (found === undefined) {
-                scan(token.childs[1], guards, current);
+                scan(token.childs[1], guards, current, [...ancestors, token]);
             } else {
                 const inner = new Map(guards);
                 inner.set(found.key, [
                     found.guard, ...(guards.get(found.key) ?? []),
                 ]);
-                scan(token.childs[1], inner, current);
+                scan(token.childs[1], inner, current, [...ancestors, token]);
             }
             return;
         }
         if (token.type === "ref_block") {
             // A nested definition body runs when called, not
             // under the enclosing loop guard.
-            for (const child of token.childs) scan(child, new Map(), current);
+            for (const child of token.childs) {
+                scan(child, new Map(), current, [...ancestors, token]);
+            }
             return;
         }
-        for (const child of token.childs) scan(child, guards, current);
+        for (const child of token.childs) {
+            scan(child, guards, current, [...ancestors, token]);
+        }
     };
     scanRecurrence(ast);
     for (const event of recurrenceEvents) {
@@ -3131,10 +3220,113 @@ export function analyzeZpByteRanges(ast: Token) {
         if (!liveEvent(intervalEvents[i])) intervalEvents.splice(i, 1);
     }
     // Foreach binder intervals from array element writes.
-    // A poisoned or never-written array, or an iterable
-    // that is not a tracked array definition or literal,
-    // leaves the binder unknown at the full element
-    // range, exactly as before this join existed.
+    // The iterable may be a tracked array definition or
+    // literal, an either of iterables (the binder joins
+    // both branches), a call (the binder joins every
+    // exit expression of the callee, parameters replaced
+    // by the call arguments), or an at selecting an
+    // inner array (the binder joins the element arrays
+    // the outer array can hold, when a literal index is
+    // proven inside the outer known length: at has no
+    // bounds check, so an unproven index reads whatever
+    // pair sits past the end and proves nothing). A
+    // poisoned or never-written array, a recursive call
+    // cycle, or any other iterable shape leaves the
+    // binder unknown at the full element range.
+    const returnExprsOf = (signature: FunctionSignature): Token[] => {
+        const refBlock = signature.token.childs[0];
+        if (refBlock === undefined || refBlock.type !== "ref_block") return [];
+        const exits: Token[] = [];
+        const collect = (token: Token) => {
+            if (token.type === "word_block" || token.simBody
+                || (token.type === "ref_block" && token !== refBlock)) return;
+            if (token.type === "return" && token.childs.length === 1) {
+                exits.push(token.childs[0]);
+            }
+            token.childs.forEach(collect);
+        };
+        refBlock.childs.forEach(collect);
+        const last = refBlock.childs.filter(child =>
+            child.type !== "inline" && child.type !== "noinline"
+            && child.type !== "infix" && child.type !== "postfix"
+            && child.type !== "prefix" && child.type !== "priority"
+            && !isParameter(child)).at(-1);
+        if (last !== undefined && last.type !== "return") exits.push(last);
+        return exits;
+    };
+    // A callee returning its parameter hands the caller
+    // an alias: unless this call's result is consumed
+    // read-only on the spot (foreach iterable, either
+    // branch or at outer under one, length), the caller
+    // may store and change it, so the pass poisons.
+    const readOnlyUse = (pass: {
+        call: Token, ancestors: Token[] }): boolean => {
+        // Ancestors from the scan stack, not token.parent:
+        // the first analysis run happens before parent
+        // links are built, and a poison there would
+        // already have kept the wide form.
+        let child = pass.call;
+        for (let i = pass.ancestors.length - 1; i >= 0; i--) {
+            const parent = pass.ancestors[i];
+            if (parent.type === "foreach" && parent.childs[0] === child) {
+                return true;
+            }
+            if (parent.type === "lenght" && parent.childs[0] === child) {
+                return true;
+            }
+            if ((parent.type === "either" && parent.childs[0] !== child)
+                || (parent.type === "at" && parent.childs[0] === child)
+                || ((parent.type === "block" || parent.type === "group")
+                    && parent.childs.length === 1)) {
+                child = parent;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    };
+    const returnsParam = (signature: FunctionSignature,
+        paramToken: Token): boolean =>
+        returnExprsOf(signature).some(exit =>
+            zpExprReferencesDef(exit, paramToken));
+    for (const pass of arrayPassEvents) {
+        if (!liveEvent(pass)) continue;
+        const calleeParam = (paramDefsOf.get(pass.signature) ?? [])
+            [pass.argIndex];
+        if (calleeParam !== undefined
+            && returnsParam(pass.signature, calleeParam.token)
+            && !readOnlyUse(pass)) {
+            if (paramDefTokens.has(pass.key)) {
+                paramMutatedDirect.add(pass.key);
+            } else {
+                arrayPoisonEvents.push({
+                    enclosing: pass.enclosing, key: pass.key });
+            }
+        }
+    }
+    const paramMutated = new Set<Token>(paramMutatedDirect);
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const edge of paramPassEdges) {
+            if (paramMutated.has(edge.from)) continue;
+            const calleeParam = (paramDefsOf.get(edge.signature) ?? [])
+                [edge.argIndex];
+            if (calleeParam === undefined
+                || paramMutated.has(calleeParam.token)) {
+                paramMutated.add(edge.from);
+                changed = true;
+            }
+        }
+    }
+    for (const pass of arrayPassEvents) {
+        const calleeParam = (paramDefsOf.get(pass.signature) ?? [])
+            [pass.argIndex];
+        if (calleeParam === undefined
+            || paramMutated.has(calleeParam.token)) {
+            arrayPoisonEvents.push({
+                enclosing: pass.enclosing, key: pass.key });
+        }
+    }
     const poisonedArrays = new Set<Token>();
     let poisonAllArrays = false;
     for (const poison of arrayPoisonEvents) {
@@ -3142,29 +3334,201 @@ export function analyzeZpByteRanges(ast: Token) {
         if (poison.key !== undefined) poisonedArrays.add(poison.key);
         else poisonAllArrays = true;
     }
+    type ElemWrite = {
+        expr?: Token, constantInterval?: ZpInterval,
+        enclosing?: FunctionSignature,
+    };
+    const callSignatureOf = (token: Token):
+        FunctionSignature | undefined => {
+        if (token.type !== "word") return undefined;
+        const def = getWordDefinition(token.context, token.txt);
+        if (def?.type !== "function") return undefined;
+        const signature = token.functionSignature !== undefined
+            && def.signatures.includes(token.functionSignature)
+            ? token.functionSignature
+            : findSuitableSignature(token.childs, def.signatures);
+        return signature !== undefined && !isMacroSignature(signature)
+            ? signature : undefined;
+    };
+    type JoinEnv = Map<Token, Token>;
+    const knownLengthOfExpr = (expr: Token, env: JoinEnv): number | undefined => {
+        const token = zpUnwrapExpr(expr);
+        if (token.type === "array" && token.childs.length === 1
+            && token.childs[0].type === "array_block") {
+            return token.childs[0].childs.length;
+        }
+        if (token.type === "rom_array") return romArrayBytes(token).length;
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            if (def === undefined) return undefined;
+            const substituted = env.get(def.token);
+            if (substituted !== undefined) {
+                return knownLengthOfExpr(substituted, env);
+            }
+            return S.zpUnknownLengths.has(def.token)
+                ? undefined : S.zpKnownLengths.get(def.token);
+        }
+        return undefined;
+    };
+    // Element expressions an array expression can hold,
+    // for at selecting an inner array: literal elements,
+    // a tracked definition's element writes, either
+    // branches, call exits. Undefined when any source
+    // is unproven.
+    const elementExprsOf = (expr: Token,
+        enclosing: FunctionSignature | undefined,
+        env: JoinEnv, visiting: Set<FunctionSignature>,
+        depth: number): Array<{ expr: Token, enclosing?: FunctionSignature }>
+        | undefined => {
+        if (depth > 8 || poisonAllArrays) return undefined;
+        const token = zpUnwrapExpr(expr);
+        if (token.type === "array" && token.childs.length === 1
+            && token.childs[0].type === "array_block") {
+            return token.childs[0].childs.map(element =>
+                ({ expr: element, enclosing }));
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            const then = elementExprsOf(token.childs[1], enclosing,
+                env, visiting, depth + 1);
+            const otherwise = elementExprsOf(token.childs[2], enclosing,
+                env, visiting, depth + 1);
+            return then === undefined || otherwise === undefined
+                ? undefined : [...then, ...otherwise];
+        }
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            if (def === undefined || !isArrayLikeType(def.internalType)) {
+                return undefined;
+            }
+            const substituted = env.get(def.token);
+            if (substituted !== undefined) {
+                return elementExprsOf(substituted, enclosing,
+                    env, visiting, depth + 1);
+            }
+            if (poisonedArrays.has(def.token)) return undefined;
+            const writes = (arrayElemWrites.get(def.token) ?? [])
+                .filter(write => liveEvent(write));
+            if (writes.length === 0
+                || writes.some(write => write.expr === undefined)) {
+                return undefined;
+            }
+            return writes.map(write =>
+                ({ expr: write.expr!, enclosing: write.enclosing }));
+        }
+        const signature = callSignatureOf(token);
+        if (signature !== undefined && !visiting.has(signature)) {
+            const exits = returnExprsOf(signature);
+            if (exits.length === 0) return undefined;
+            const params = paramDefsOf.get(signature) ?? [];
+            const innerEnv: JoinEnv = new Map(env);
+            params.forEach((param, index) => {
+                if (token.childs[index] !== undefined) {
+                    innerEnv.set(param.token, token.childs[index]);
+                }
+            });
+            const innerVisiting = new Set(visiting);
+            innerVisiting.add(signature);
+            const joined: Array<{
+                expr: Token, enclosing?: FunctionSignature }> = [];
+            for (const exit of exits) {
+                const part = elementExprsOf(exit, signature,
+                    innerEnv, innerVisiting, depth + 1);
+                if (part === undefined) return undefined;
+                joined.push(...part);
+            }
+            return joined;
+        }
+        return undefined;
+    };
+    const iterableWritesOf = (expr: Token,
+        enclosing: FunctionSignature | undefined,
+        env: JoinEnv, visiting: Set<FunctionSignature>,
+        depth: number): ElemWrite[] | undefined => {
+        if (depth > 8 || poisonAllArrays) return undefined;
+        const token = zpUnwrapExpr(expr);
+        if (token.type === "array" && token.childs.length === 1
+            && token.childs[0].type === "array_block") {
+            return token.childs[0].childs.map(element =>
+                ({ expr: element, enclosing }));
+        }
+        if (token.type === "rom_array") {
+            const bytes = romArrayBytes(token);
+            return bytes.length === 0 ? []
+                : [{ constantInterval: {
+                    lo: Math.min(...bytes), hi: Math.max(...bytes) },
+                    enclosing }];
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            const then = iterableWritesOf(token.childs[1], enclosing,
+                env, visiting, depth + 1);
+            const otherwise = iterableWritesOf(token.childs[2], enclosing,
+                env, visiting, depth + 1);
+            return then === undefined || otherwise === undefined
+                ? undefined : [...then, ...otherwise];
+        }
+        if (token.type === "at" && token.childs.length === 2) {
+            const index = zpConstantLiteral(token.childs[1]);
+            const length = knownLengthOfExpr(token.childs[0], env);
+            if (index === undefined || length === undefined
+                || index < 0 || index >= length) return undefined;
+            const inners = elementExprsOf(token.childs[0], enclosing,
+                env, visiting, depth + 1);
+            if (inners === undefined || inners.length === 0) {
+                return undefined;
+            }
+            const joined: ElemWrite[] = [];
+            for (const inner of inners) {
+                const part = iterableWritesOf(inner.expr,
+                    inner.enclosing, env, visiting, depth + 1);
+                if (part === undefined) return undefined;
+                joined.push(...part);
+            }
+            return joined;
+        }
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            if (def === undefined || !isArrayLikeType(def.internalType)) {
+                return undefined;
+            }
+            const substituted = env.get(def.token);
+            if (substituted !== undefined) {
+                return iterableWritesOf(substituted, enclosing,
+                    env, visiting, depth + 1);
+            }
+            if (poisonedArrays.has(def.token)) return undefined;
+            const writes = (arrayElemWrites.get(def.token) ?? [])
+                .filter(write => liveEvent(write));
+            return writes.length === 0 ? undefined : writes;
+        }
+        const signature = callSignatureOf(token);
+        if (signature !== undefined && !visiting.has(signature)) {
+            const exits = returnExprsOf(signature);
+            if (exits.length === 0) return undefined;
+            const params = paramDefsOf.get(signature) ?? [];
+            const innerEnv: JoinEnv = new Map(env);
+            params.forEach((param, index) => {
+                if (token.childs[index] !== undefined) {
+                    innerEnv.set(param.token, token.childs[index]);
+                }
+            });
+            const innerVisiting = new Set(visiting);
+            innerVisiting.add(signature);
+            const joined: ElemWrite[] = [];
+            for (const exit of exits) {
+                const part = iterableWritesOf(exit, signature,
+                    innerEnv, innerVisiting, depth + 1);
+                if (part === undefined) return undefined;
+                joined.push(...part);
+            }
+            return joined;
+        }
+        return undefined;
+    };
     for (const binder of foreachBinders) {
         const range = scalarRange(binder.valueDef.internalType)!;
-        const iterable = zpUnwrapExpr(binder.iterable);
-        const writes: Array<{
-            expr?: Token, constantInterval?: ZpInterval,
-            enclosing?: FunctionSignature,
-        }> = [];
-        if (iterable.type === "array" && iterable.childs.length === 1
-            && iterable.childs[0].type === "array_block"
-            && !poisonAllArrays) {
-            for (const element of iterable.childs[0].childs) {
-                writes.push({ expr: element, enclosing: binder.enclosing });
-            }
-        } else if (iterable.type === "word") {
-            const def = zpValueDef(iterable);
-            if (def !== undefined && isArrayLikeType(def.internalType)
-                && !poisonAllArrays && !poisonedArrays.has(def.token)) {
-                for (const write of arrayElemWrites.get(def.token) ?? []) {
-                    if (liveEvent(write)) writes.push(write);
-                }
-            }
-        }
-        if (writes.length === 0) {
+        const writes = iterableWritesOf(binder.iterable,
+            binder.enclosing, new Map(), new Set(), 0);
+        if (writes === undefined || writes.length === 0) {
             S.zpRangeUnknownDefs.add(binder.valueDef.token);
             continue;
         }
@@ -3177,6 +3541,17 @@ export function analyzeZpByteRanges(ast: Token) {
                 expr: write.expr,
                 constantInterval: write.constantInterval,
             });
+            if (binder.valueDef.internalType === "byte") {
+                seed(S.zpByteScalarMax, binder.valueDef.token);
+                events.push(write.constantInterval !== undefined
+                    ? { enclosing: write.enclosing,
+                        map: S.zpByteScalarMax,
+                        key: binder.valueDef.token,
+                        constant: Math.min(255, write.constantInterval.hi) }
+                    : { enclosing: write.enclosing,
+                        map: S.zpByteScalarMax,
+                        key: binder.valueDef.token, expr: write.expr });
+            }
         }
     }
     // Guard refinement: stamp reads under a while/if/either
