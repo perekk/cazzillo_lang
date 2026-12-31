@@ -452,6 +452,74 @@ print [merged = first]
 print best = small-addr
 `, "Y\n0\nY\nY\n");
 
+// Sole-owner reassignment release (Nadia): a field or
+// slot the whole program proves is the only reference
+// releases its old block on reassignment, including a
+// local moved into the field (source zeroed). Values
+// match the simulator; the release call in the asm is
+// the native-only observable. An alias copied out
+// disqualifies the slot, so the kept block stays
+// intact under reassignment pressure.
+const soleField = await checkAgainstSimulator("sole-owner field move release", `
+include "lib/std.cazz"
+struct Holder ['buf array Number 'n Number]
+'h new Holder ['buf [array 2 Number] 'n 0]
+'i 0
+while i < 50 [
+    'a array 1000 Number
+    change a 0 i
+    h -> buf: a
+    inc i
+]
+print h -> buf at 0
+print i
+`);
+check("sole-owner release emitted",
+    soleField !== undefined
+    && soleField.asm.includes("__cazz_heap_release")
+    && soleField.asm.includes("moved-from slot emptied"));
+await checkAgainstSimulator("sole-owner alias kept intact", `
+include "lib/std.cazz"
+'buf array 4 Number
+change buf 0 77
+'keep buf
+'i 0
+while i < 50 [
+    buf: array 1000 Number
+    change buf 0 i
+    inc i
+]
+print keep at 0
+print buf at 0
+`);
+await checkAgainstSimulator("sole-owner string join loop", `
+include "lib/std.cazz"
+'qq ""
+'i 0
+while i < 30 [
+    qq: qq . "0123456789"
+    inc i
+]
+print qq #
+print qq at 299
+`);
+await checkAgainstSimulator("sole-owner local redefinition", `
+include "lib/std.cazz"
+'work :[
+    'sum 0
+    'i 0
+    while i < 50 [
+        'a array 1000 Number
+        change a 0 i
+        sum: sum + a at 0
+        inc i
+    ]
+    sum
+]
+print work
+print work
+`);
+
 // Heap segments (example 198): growth past the first
 // 1 MiB segment, reuse on the second peak. Values match
 // the simulator; the operating-system requests are

@@ -136,7 +136,10 @@
 // coalescing, freed at function exit except the returned
 // block, which moves to the caller scope (globals and
 // values stored into globals/heap escape to the global
-// scope and are never freed). The heap is a list of
+// scope and are never freed, except a sole-owner slot
+// or field -- whole-program proof in analyzeSoleOwners
+// -- whose reassignment releases the old block). The
+// heap is a list of
 // segments mapped from the operating system on demand
 // (no segment at startup; growth and return policy at
 // the HEAP_* constants below). Payloads are zero-filled,
@@ -526,6 +529,18 @@ const globalLabels = new Map<VarDefinitionValue, string>();
 const PROMOTED_REGS = ["rbx", "r12", "r13", "r14", "r15"];
 const promotedRegs = new Map<VarDefinitionValue, string>();
 const signatureLabels = new Map<FunctionSignature, string>();
+
+// Sole-owner heap slots (see analyzeSoleOwners): a
+// variable or struct field the whole program proves is
+// the only reference to its block, so reassignment can
+// release the old block instead of leaking it into the
+// global scope forever.
+const soleOwnerDefs = new Set<VarDefinitionValue>();
+const soleOwnerFields = new Map<object, Set<string>>();
+const soleOwnerZeroOffsets = new Map<FrameInfo, number[]>();
+// Validated move stores: store token -> source slot to
+// zero after the store, transferring sole ownership.
+const moveSourceByStore = new Map<Token, VarDefinitionValue>();
 let functionCounter = 0;
 let globalCounter = 0;
 
@@ -713,6 +728,7 @@ function prepareLayouts(prog: Token): void {
     };
 
     for (const child of prog.childs) walk(child, progFrame);
+    analyzeSoleOwners(prog);
 
     promotedRegs.clear();
     {
@@ -837,6 +853,527 @@ function heapEscapeAsm(type: ValueType, reg = "rax"): Assembly {
     ];
 }
 
+// Release the block a sole-owner slot held before this
+// store (new value in rax): the runtime validates the
+// old payload really is a heap block and unlinks it
+// from its owner scope before freeing, so a static
+// string, a rom-array, null or the new value itself
+// (self-assignment) release nothing. Preserves rax,
+// rcx and rdx.
+function heapReleaseOldAsm(operand: string): Assembly {
+    if (!programAllocates) return [];
+    usedRuntime.add("alloc");
+    const label = `.Lrelease_${branchCounter++}`;
+    return [
+        `\tmov rdi, ${operand}\t; sole-owner old block`,
+        "\tcmp rdi, rax",
+        `\tje ${label}\t; self-assignment keeps it`,
+        ...runtimeCallAsm("__cazz_heap_release"),
+        `${label}:`,
+    ];
+}
+
+function isHeapValueType(type: ValueType | undefined): boolean {
+    return type === "string"
+        || (type instanceof Array
+            && (type[0] === "array" || type[0] === "usertype"));
+}
+
+// A value no other slot can already reference: a fresh
+// allocation, a static table/literal (release ignores
+// non-heap payloads), or either of those. A call, an
+// element/field read or another variable may alias a
+// block somebody else still holds, so they never prove
+// sole ownership. Self-assignment is the one word read
+// allowed: the release guard keeps the block.
+function isFreshValueExpr(token: Token, selfDef?: VarDefinitionValue): boolean {
+    const expr = unwrapSingle(token);
+    switch (expr.type) {
+        case "array":
+            return expr.childs.length >= 2;
+        case "array_block":
+        case "rom_array":
+        case "new":
+        case "str_join":
+            return true;
+        case "literal":
+            return expr.out === "string";
+        case "either":
+            return expr.childs.length === 3
+                && isFreshValueExpr(expr.childs[1], selfDef)
+                && isFreshValueExpr(expr.childs[2], selfDef);
+        case "cast_string":
+        case "cast_word": {
+            const from = getReturnTypeOfAWord(expr.childs[0]);
+            return from !== "string"
+                && !(from instanceof Array && from[0] === "word");
+        }
+        case "cast_derived":
+            return isFreshValueExpr(expr.childs[0], selfDef);
+        case "at":
+            // A string element is a fresh one-char copy;
+            // an array element aliases the stored value.
+            return getReturnTypeOfAWord(expr.childs[0]) === "string";
+        case "word":
+            return selfDef !== undefined && expr.childs.length === 0
+                && getWordDefinition(expr.context, expr.txt) === selfDef;
+        default:
+            return false;
+    }
+}
+
+// The struct definition a usertype names, or undefined
+// for a derived/non-struct type (sole-owner fields are
+// tracked per struct definition, never by name alone).
+function structDefOf(token: Token, type: ValueType | undefined): object | undefined {
+    if (type === undefined || typeof type === "string"
+        || type[0] !== "usertype") return undefined;
+    const def = getWordDefinition(token.context, type[1]);
+    return def?.type === "struct" ? def : undefined;
+}
+
+function isSoleOwnerField(
+    token: Token, structType: ValueType | undefined, fieldName: string,
+): boolean {
+    const def = structDefOf(token, structType);
+    return def !== undefined
+        && soleOwnerFields.get(def)?.has(fieldName) === true;
+}
+
+// Whole-program sole-owner proof for heap variable
+// slots and struct fields. A slot qualifies when every
+// write stores a fresh/static value (isFreshValueExpr)
+// and no read copies the value out: reads may only
+// reach through it (at/change/length/foreach, arrow on
+// a record), join it into a fresh string, compare it
+// or print it. Passing it to a call, returning it,
+// storing it into another slot/element/field, taking
+// its address or casting it all disqualify, as does
+// any user inline/naked asm (it could name the slot
+// label directly; library asm is trusted runtime).
+// Parameters and foreach binders start as aliases, so
+// their declaration write never proves freshness.
+// The proof is deliberately narrow: it reclaims the
+// reassignment leak (queue/buffer replaced in a loop)
+// without a collector, and anything it cannot prove
+// keeps today's never-freed escape.
+function analyzeSoleOwners(prog: Token): void {
+    soleOwnerDefs.clear();
+    soleOwnerFields.clear();
+    soleOwnerZeroOffsets.clear();
+    moveSourceByStore.clear();
+    if (!programAllocates) return;
+
+    type MoveSite = {
+        store: Token,
+        rhs: Token,
+        source: VarDefinitionValue,
+        destDef?: VarDefinitionValue,
+        structDef?: object,
+        fieldName?: string,
+        valid: boolean,
+    };
+    type DefInfo = {
+        writes: number,
+        writeBad: boolean,
+        defToken?: Token,
+        readBad: boolean,
+        reads: { token: Token, retaining: boolean }[],
+        writeTokens: Token[],
+    };
+    type FieldInfo = {
+        writes: number,
+        writeBad: boolean,
+        readBad: boolean,
+        moves: MoveSite[],
+        writeTokens: Token[],
+        readTokens: Token[],
+    };
+    const defInfo = new Map<VarDefinitionValue, DefInfo>();
+    const fieldInfoMap = new Map<object, Map<string, FieldInfo>>();
+    const moveSites: MoveSite[] = [];
+    const parentOf = new WeakMap<Token, Token>();
+    let userAsm = false;
+    let tailCallSeen = false;
+
+    const infoOf = (def: VarDefinitionValue): DefInfo => {
+        let info = defInfo.get(def);
+        if (info === undefined) {
+            info = { writes: 0, writeBad: false, readBad: false, reads: [], writeTokens: [] };
+            defInfo.set(def, info);
+        }
+        return info;
+    };
+    const fieldOf = (structDef: object, fieldName: string): FieldInfo => {
+        let fields = fieldInfoMap.get(structDef);
+        if (fields === undefined) {
+            fields = new Map();
+            fieldInfoMap.set(structDef, fields);
+        }
+        let info = fields.get(fieldName);
+        if (info === undefined) {
+            info = { writes: 0, writeBad: false, readBad: false, moves: [], writeTokens: [], readTokens: [] };
+            fields.set(fieldName, info);
+        }
+        return info;
+    };
+    // A store whose right side is a plain heap variable
+    // is a potential move: ownership transfers if the
+    // source proves sole and this is its only retaining
+    // read (validated after the walk).
+    const noteMove = (
+        store: Token, rhs: Token,
+        destDef?: VarDefinitionValue,
+        structDef?: object, fieldName?: string,
+    ): MoveSite | undefined => {
+        const expr = unwrapSingle(rhs);
+        if (expr.type !== "word" || expr.childs.length !== 0) return undefined;
+        const source = getWordDefinition(expr.context, expr.txt);
+        if (source?.type !== "value" || !isHeapValueType(source.out)
+            || source === destDef) return undefined;
+        const site: MoveSite = {
+            store, rhs: expr, source, destDef, structDef, fieldName,
+            valid: false,
+        };
+        moveSites.push(site);
+        return site;
+    };
+
+    // A read that does not retain the value: the parent
+    // (groups climbed) only reaches through it.
+    const readRetains = (parent: Token | undefined, index: number): boolean => {
+        let node = parent;
+        let childIndex = index;
+        while (node !== undefined
+            && ((node.type === "group" || node.type === "block")
+                && node.childs.length === 1)) {
+            childIndex = node.parent?.childs.indexOf(node) ?? -1;
+            node = node.parent;
+        }
+        if (node === undefined) return true;
+        // A statement value nobody keeps: a non-last
+        // block child, a loop/if body, a top-level
+        // statement. A last block child flows to the
+        // block's own parent, so climb once more.
+        if (node.type === "block") {
+            if (childIndex < node.childs.length - 1) return false;
+            return readRetains(node.parent,
+                node.parent?.childs.indexOf(node) ?? -1);
+        }
+        if (node.type === "prog") return false;
+        if (node.type === "while" && childIndex === 1) return false;
+        if (node.type === "if" && childIndex >= 1) return false;
+        if (["at", "change", "lenght", "foreach", "arrow", "set_arrow"]
+            .includes(node.type)) return childIndex !== 0;
+        if (node.type === "str_join" || node.type === "__prin") return false;
+        if (COMPARISON_TYPES.has(node.type)) return false;
+        return true;
+    };
+
+    const walk = (token: Token, parent: Token | undefined, index: number): void => {
+        if (token.simBody) return;
+        if (parent !== undefined) parentOf.set(token, parent);
+        if (token.tailCall) tailCallSeen = true;
+        if (token.type === "struct") return;
+        if (token.type === "asm") {
+            const file = token.loc.filename.replaceAll("\\", "/");
+            if (!file.includes("/lib/") && !file.startsWith("lib/")) {
+                userAsm = true;
+            }
+            return;
+        }
+        if (token.type === "lit_word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function"
+                && (isMacroSignature(token.functionSignature)
+                    || (token.functionSignature === undefined
+                        && def.signatures.every(sig => isMacroSignature(sig)))
+                    || def.naked)) return;
+            if (parent?.type === "record" && parent.parent?.txt === "new") {
+                const structDef = structDefOf(token, parent.parent.out);
+                if (structDef !== undefined && token.childs.length > 0) {
+                    const info = fieldOf(structDef, token.txt);
+                    info.writes++;
+                    info.writeTokens.push(token);
+                    const move = noteMove(token, token.childs[0],
+                        undefined, structDef, token.txt);
+                    if (move !== undefined) info.moves.push(move);
+                    else if (!isFreshValueExpr(token.childs[0])) {
+                        info.writeBad = true;
+                    }
+                }
+            } else if (def?.type === "value" && isHeapValueType(def.out)) {
+                const info = infoOf(def);
+                info.writes++;
+                info.writeTokens.push(token);
+                if (info.defToken === undefined) info.defToken = token;
+                if (token.childs.length === 0) {
+                    info.writeBad = true;
+                } else {
+                    const move = noteMove(token, token.childs[0], def);
+                    if (move === undefined
+                        && !isFreshValueExpr(token.childs[0], def)) {
+                        info.writeBad = true;
+                    }
+                }
+            }
+        } else if (token.type === "set_word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "value" && isHeapValueType(def.out)) {
+                const info = infoOf(def);
+                info.writes++;
+                info.writeTokens.push(token);
+                if (token.childs.length === 0) {
+                    info.writeBad = true;
+                } else {
+                    const move = noteMove(token, token.childs[0], def);
+                    if (move === undefined
+                        && !isFreshValueExpr(token.childs[0], def)) {
+                        info.writeBad = true;
+                    }
+                }
+            }
+        } else if (token.type === "set_arrow" && token.childs.length >= 3) {
+            const structType = getReturnTypeOfAWord(token.childs[0]);
+            const structDef = structDefOf(token, structType);
+            if (structDef !== undefined) {
+                const fieldName = token.childs[1].txt;
+                const info = fieldOf(structDef, fieldName);
+                info.writes++;
+                info.writeTokens.push(token);
+                const rhs = unwrapSingle(token.childs[2]);
+                const selfField = rhs.type === "arrow"
+                    && rhs.childs[1]?.txt === fieldName
+                    && structDefOf(rhs, getReturnTypeOfAWord(rhs.childs[0]))
+                        === structDef;
+                if (!selfField) {
+                    const move = noteMove(token, token.childs[2],
+                        undefined, structDef, fieldName);
+                    if (move !== undefined) info.moves.push(move);
+                    else if (!isFreshValueExpr(token.childs[2])) {
+                        info.writeBad = true;
+                    }
+                }
+            }
+        } else if (token.type === "word" && token.childs.length === 0) {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "value" && isHeapValueType(def.out)) {
+                const selfAssign = (parent?.type === "set_word"
+                    || parent?.type === "lit_word")
+                    && getWordDefinition(parent.context, parent.txt) === def;
+                const retaining = !selfAssign && readRetains(parent, index);
+                const info = infoOf(def);
+                info.reads.push({ token, retaining });
+                if (retaining) info.readBad = true;
+            }
+        } else if (token.type === "arrow" && token.childs.length >= 2) {
+            const structType = getReturnTypeOfAWord(token.childs[0]);
+            const structDef = structDefOf(token, structType);
+            const fieldName = token.childs[1].txt;
+            if (structDef !== undefined) {
+                const fieldType = fieldInfo(token, structType, fieldName).type;
+                if (isHeapValueType(fieldType)) {
+                    fieldOf(structDef, fieldName).readTokens.push(token);
+                    const selfAssign = parent?.type === "set_arrow"
+                        && parent.childs[1]?.txt === fieldName
+                        && structDefOf(parent,
+                            getReturnTypeOfAWord(parent.childs[0])) === structDef;
+                    if (!selfAssign && readRetains(parent, index)) {
+                        fieldOf(structDef, fieldName).readBad = true;
+                    }
+                }
+            }
+        }
+        token.childs.forEach((child, childIndex) => walk(child, token, childIndex));
+    };
+    prog.childs.forEach((child, index) => walk(child, prog, index));
+    if (userAsm) return;
+
+    // Expression hazards: a reassignment must not run
+    // while an outer expression holds a pointer into
+    // the old block (foreach cursor, spilled change/at
+    // base, join operand). A write lexically inside
+    // such an expression disqualifies, and so does a
+    // call in a sibling subexpression when some write
+    // lives in a function the call could reach.
+    const hazardAncestors = new Set([
+        "at", "change", "foreach", "arrow", "set_arrow",
+        "str_join", "__prin",
+    ]);
+    const writeInHazard = (token: Token): boolean => {
+        let node = parentOf.get(token);
+        while (node !== undefined) {
+            if (hazardAncestors.has(node.type)
+                || COMPARISON_TYPES.has(node.type)) return true;
+            node = parentOf.get(node);
+        }
+        return false;
+    };
+    const writeInFunction = (tokens: Token[]): boolean =>
+        tokens.some(token => {
+            let node = parentOf.get(token);
+            while (node !== undefined) {
+                if (node.type === "ref_block") return true;
+                node = parentOf.get(node);
+            }
+            return false;
+        });
+    const subtreeHasCall = (token: Token): boolean =>
+        (token.type === "word" && token.functionSignature !== undefined)
+        || token.childs.some(subtreeHasCall);
+    const readCallHazard = (read: Token): boolean => {
+        let node = parentOf.get(read);
+        while (node !== undefined && (node.type === "group"
+            || (node.type === "block" && node.childs.length === 1))) {
+            node = parentOf.get(node);
+        }
+        if (node === undefined) return false;
+        if (!hazardAncestors.has(node.type)
+            && !COMPARISON_TYPES.has(node.type)) return false;
+        return subtreeHasCall(node);
+    };
+    for (const info of defInfo.values()) {
+        if (info.writeTokens.some(writeInHazard)) info.writeBad = true;
+        if (writeInFunction(info.writeTokens)
+            && info.reads.some(read => readCallHazard(read.token))) {
+            info.readBad = true;
+        }
+    }
+    for (const fields of fieldInfoMap.values()) {
+        for (const info of fields.values()) {
+            if (info.writeTokens.some(writeInHazard)) info.writeBad = true;
+            if (writeInFunction(info.writeTokens)
+                && info.readTokens.some(readCallHazard)) {
+                info.readBad = true;
+            }
+        }
+    }
+
+    // The statement a token sits in: climb to the child
+    // of the nearest block/prog/function body.
+    const statementOf = (token: Token):
+        { block: Token, index: number } | undefined => {
+        let node = token;
+        let parent = parentOf.get(node);
+        while (parent !== undefined
+            && parent.type !== "block" && parent.type !== "prog"
+            && parent.type !== "ref_block") {
+            node = parent;
+            parent = parentOf.get(node);
+        }
+        if (parent === undefined) return undefined;
+        return { block: parent, index: parent.childs.indexOf(node) };
+    };
+
+    // Validate moves: the source is a local defined
+    // fresh exactly once, in the same statement block
+    // before the move, every read of it sits between
+    // the definition and the move, and the move is its
+    // only retaining read. Then zeroing the source slot
+    // after the store transfers sole ownership and no
+    // later read can observe the zero.
+    for (const site of moveSites) {
+        const source = infoOf(site.source);
+        const defStatement = source.defToken === undefined
+            ? undefined : statementOf(source.defToken);
+        const moveStatement = statementOf(site.store);
+        const retaining = source.reads.filter(read => read.retaining);
+        site.valid = !source.writeBad
+            && source.writes === 1
+            && !globalLabels.has(site.source)
+            && retaining.length === 1
+            && retaining[0].token === site.rhs
+            && moveSites.filter(other => other.source === site.source).length === 1
+            && defStatement !== undefined && moveStatement !== undefined
+            && defStatement.block === moveStatement.block
+            && defStatement.index < moveStatement.index
+            && source.reads.every(read => {
+                const statement = statementOf(read.token);
+                return statement !== undefined
+                    && statement.block === defStatement.block
+                    && statement.index >= defStatement.index
+                    && statement.index <= moveStatement.index;
+            });
+        if (site.valid) {
+            source.readBad = false;
+            moveSourceByStore.set(site.store, site.source);
+        }
+    }
+    const moveWriteOk = (moves: MoveSite[]): boolean =>
+        moves.every(site => site.valid);
+
+    for (const [def, info] of defInfo) {
+        if (info.writes === 0 || info.writeBad || info.readBad) continue;
+        if (!moveWriteOk(moveSites.filter(site => site.destDef === def))) {
+            continue;
+        }
+        // Tail-recursion scope recycle frees a local
+        // block behind its slot's back; the stale slot
+        // could then release a reused block. Globals
+        // and fields live in the global scope, which
+        // recycle never touches, so only locals yield.
+        if (tailCallSeen && !globalLabels.has(def)) continue;
+        soleOwnerDefs.add(def);
+        if (globalLabels.has(def)) continue;
+        // A frame slot starts as stack garbage, so the
+        // first definition store would release whatever
+        // the slot happened to hold: zero sole-owner
+        // slots in the owning frame's prologue.
+        for (const frame of frameByContext.values()) {
+            const slot = frame.slots.get(def);
+            if (slot === undefined) continue;
+            const offsets = soleOwnerZeroOffsets.get(frame) ?? [];
+            offsets.push(slot.offset);
+            if (isPairType(def.out)) offsets.push(slot.offset + 8);
+            soleOwnerZeroOffsets.set(frame, offsets);
+            break;
+        }
+    }
+    for (const [structDef, fields] of fieldInfoMap) {
+        const sole = new Set<string>();
+        for (const [fieldName, info] of fields) {
+            if (info.writes > 0 && !info.writeBad && !info.readBad
+                && moveWriteOk(info.moves)) {
+                sole.add(fieldName);
+            }
+        }
+        if (sole.size > 0) soleOwnerFields.set(structDef, sole);
+    }
+    // A move only zeroes its source when the destination
+    // really is sole-owner; otherwise the store is an
+    // ordinary aliasing copy and must keep the source.
+    for (const site of moveSites) {
+        if (!site.valid) continue;
+        const destSole = site.destDef !== undefined
+            ? soleOwnerDefs.has(site.destDef)
+            : site.structDef !== undefined && site.fieldName !== undefined
+                && soleOwnerFields.get(site.structDef)?.has(site.fieldName) === true;
+        if (!destSole) {
+            // The copy aliases, so the source is not sole
+            // either: its redefinition must not release
+            // the block the destination still holds.
+            moveSourceByStore.delete(site.store);
+            soleOwnerDefs.delete(site.source);
+        }
+    }
+}
+
+// After a validated move store, zero the source slot:
+// ownership transferred, the source must not release
+// (or read) the block again.
+function moveZeroSourceAsm(store: Token): Assembly {
+    const source = moveSourceByStore.get(store);
+    if (source === undefined) return [];
+    const first = slotOperand(store, source, 0);
+    const lines = [...first.lines,
+        `\tmov ${first.operand}, 0\t; moved-from slot emptied`];
+    if (isPairType(source.out)) {
+        const second = slotOperand(store, source, 1);
+        lines.push(...second.lines, `\tmov ${second.operand}, 0`);
+    }
+    return lines;
+}
+
 function loadVarAsm(token: Token, def: VarDefinitionValue): Assembly {
     const promoted = promotedRegs.get(def);
     if (promoted !== undefined) {
@@ -859,11 +1396,16 @@ function storeVarAsm(token: Token, def: VarDefinitionValue): Assembly {
         return [`\tmov ${promoted}, rax\t; promoted global '${token.txt}'`];
     }
     const first = slotOperand(token, def, 0);
-    const lines = [...escape, ...first.lines, `\tmov ${first.operand}, rax`];
+    const release = soleOwnerDefs.has(def)
+        && (token.type === "set_word" || token.type === "lit_word")
+        ? heapReleaseOldAsm(first.operand) : [];
+    const lines = [...escape, ...first.lines, ...release,
+        `\tmov ${first.operand}, rax`];
     if (isPairType(def.out)) {
         const second = slotOperand(token, def, 1);
         lines.push(...second.lines, `\tmov ${second.operand}, rdx`);
     }
+    lines.push(...moveZeroSourceAsm(token));
     return lines;
 }
 
@@ -1508,6 +2050,8 @@ function progPreludeAsm(token: Token, target: Target): Assembly {
         "\tand rsp, -16",
         `\tsub rsp, ${progFrame.size}\t; program frame`,
         "\tmov QWORD PTR [rbp - 8], rbp\t; static link: itself",
+        ...(soleOwnerZeroOffsets.get(progFrame) ?? []).map(offset =>
+            `\tmov QWORD PTR [rbp - ${offset}], 0\t; sole-owner slot starts empty`),
         "",
         "\t; heap segments are mapped lazily by",
         "\t; __cazz_alloc; only the global scope is set up",
@@ -2130,6 +2674,80 @@ function runtimeAsm(): Assembly {
             "\tmov QWORD PTR [rax + 8], r9",
             "\tmov QWORD PTR [rdx + 8], rax",
             ".Lescape_done:",
+            "\tpop r10",
+            "\tpop r9",
+            "\tpop r8",
+            "\tpop rdi",
+            "\tpop rsi",
+            "\tpop rdx",
+            "\tpop rcx",
+            "\tpop rax",
+            "\tret",
+            "",
+            "\t; Release: rdi = payload a sole-owner slot",
+            "\t; no longer references. Same validation as",
+            "\t; escape (a real heap block, owned), then",
+            "\t; unlink from the owner scope and free it.",
+            "\t; Non-heap, static and already-free payloads",
+            "\t; are ignored. Preserves rax, rcx, rdx, rsi,",
+            "\t; rdi, r8-r10.",
+            "__cazz_heap_release:",
+            "\tpush rax",
+            "\tpush rcx",
+            "\tpush rdx",
+            "\tpush rsi",
+            "\tpush rdi",
+            "\tpush r8",
+            "\tpush r9",
+            "\tpush r10",
+            "\tcmp rdi, 32",
+            "\tjb .Lrelease_done\t; null or low pointer",
+            "\ttest rdi, 15",
+            "\tjne .Lrelease_done\t; payloads are 16-aligned",
+            "\tlea rax, [rdi - 32]\t; block",
+            "\tmov r8, QWORD PTR [rip + __cazz_heap_segments]",
+            ".Lrelease_seg_scan:",
+            "\ttest r8, r8",
+            "\tje .Lrelease_done\t; no segment owns it",
+            `\tlea rcx, [r8 + ${HEAP_SEGMENT_HEADER}]`,
+            "\tcmp rax, rcx",
+            "\tjb .Lrelease_seg_next",
+            "\tmov rcx, r8",
+            "\tadd rcx, QWORD PTR [r8 + 8]\t; segment end",
+            "\tcmp rdi, rcx",
+            "\tjae .Lrelease_seg_next",
+            "\tcmp QWORD PTR [rax + 24], r8",
+            "\tjne .Lrelease_done\t; inside, but not a block",
+            "\tjmp .Lrelease_found",
+            ".Lrelease_seg_next:",
+            "\tmov r8, QWORD PTR [r8]",
+            "\tjmp .Lrelease_seg_scan",
+            ".Lrelease_found:",
+            "\tmov rcx, QWORD PTR [rax + 16]\t; owner",
+            "\ttest rcx, rcx",
+            "\tje .Lrelease_done\t; already free",
+            "\txor esi, esi\t; previous in owner list",
+            "\tmov r8, QWORD PTR [rcx + 8]",
+            ".Lrelease_scan:",
+            "\ttest r8, r8",
+            "\tje .Lrelease_done",
+            "\tcmp r8, rax",
+            "\tje .Lrelease_unlink",
+            "\tmov rsi, r8",
+            "\tmov r8, QWORD PTR [r8 + 8]",
+            "\tjmp .Lrelease_scan",
+            ".Lrelease_unlink:",
+            "\tmov r9, QWORD PTR [rax + 8]",
+            "\ttest rsi, rsi",
+            "\tje .Lrelease_head",
+            "\tmov QWORD PTR [rsi + 8], r9",
+            "\tjmp .Lrelease_free",
+            ".Lrelease_head:",
+            "\tmov QWORD PTR [rcx + 8], r9",
+            ".Lrelease_free:",
+            "\tmov rdi, rax",
+            "\tcall __cazz_heap_free_block",
+            ".Lrelease_done:",
             "\tpop r10",
             "\tpop r9",
             "\tpop r8",
@@ -3071,6 +3689,7 @@ function litWordEmitter(): X86Emitter {
                     "\tmov rcx, QWORD PTR [rsp]\t; record being built",
                     ...heapEscapeAsm(field.type),
                     ...storeToSlotAsm(field.type, field.offset),
+                    ...moveZeroSourceAsm(token),
                 ];
             }
             const def = getWordDefinition(token.context, token.txt);
@@ -3149,6 +3768,15 @@ function refBlockEmitter(): X86Emitter {
                     qword++;
                 }
             });
+
+            // Sole-owner slots start empty, so the first
+            // definition store releases nothing. (A tail
+            // call anywhere disqualifies local sole
+            // owners, so no recycle can stale these.)
+            for (const offset of soleOwnerZeroOffsets.get(frame) ?? []) {
+                lines.push(
+                    `\tmov QWORD PTR [rbp - ${offset}], 0\t; sole-owner slot starts empty`);
+            }
 
             // A tail self call jumps here, reusing the
             // frame, the static link and the heap scope:
@@ -4851,10 +5479,17 @@ function setArrowEmitter(): X86Emitter {
             spillDepth--;
             const structType = getReturnTypeOfAWord(token.childs[0]);
             const field = fieldInfo(token, structType, token.childs[1].txt);
+            const release = isSoleOwnerField(
+                token, structType, token.childs[1].txt)
+                ? heapReleaseOldAsm(
+                    `QWORD PTR [rcx${field.offset === 0 ? "" : ` + ${field.offset}`}]`)
+                : [];
             return [
                 "\tpop rcx\t; record address",
                 ...heapEscapeAsm(field.type),
+                ...release,
                 ...storeToSlotAsm(field.type, field.offset),
+                ...moveZeroSourceAsm(token),
             ];
         },
     };
