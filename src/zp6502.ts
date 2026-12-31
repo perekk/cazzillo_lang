@@ -2551,6 +2551,11 @@ export function analyzeZpByteRanges(ast: Token) {
     const arrayElemWrites = new Map<Token, Array<{
         expr?: Token, constantInterval?: ZpInterval,
         enclosing?: FunctionSignature,
+        // Literal-init position, or a change at a
+        // literal index: an at read at a proven index
+        // joins only writes that can land there.
+        // Undefined index can land anywhere.
+        index?: number,
     }>>();
     const arrayPoisonEvents: Array<{
         enclosing?: FunctionSignature, key?: Token,
@@ -2585,7 +2590,7 @@ export function analyzeZpByteRanges(ast: Token) {
     const arrayDefs = new Map<Token, VarDefinitionValue>();
     const noteArrayElemWrite = (key: Token, write: {
         expr?: Token, constantInterval?: ZpInterval,
-        enclosing?: FunctionSignature,
+        enclosing?: FunctionSignature, index?: number,
     }) => {
         const writes = arrayElemWrites.get(key) ?? [];
         writes.push(write);
@@ -2855,10 +2860,10 @@ export function analyzeZpByteRanges(ast: Token) {
                     } else if (child.type === "array"
                         && child.childs.length === 1
                         && child.childs[0].type === "array_block") {
-                        for (const element of child.childs[0].childs) {
+                        child.childs[0].childs.forEach((element, index) => {
                             noteArrayElemWrite(def.token,
-                                { expr: element, enclosing: current });
-                        }
+                                { expr: element, enclosing: current, index });
+                        });
                     } else if (child.type === "rom_array") {
                         const bytes = romArrayBytes(child);
                         if (bytes.length > 0) {
@@ -3069,7 +3074,8 @@ export function analyzeZpByteRanges(ast: Token) {
             if (def !== undefined && isArrayLikeType(def.internalType)) {
                 arrayDefs.set(def.token, def);
                 noteArrayElemWrite(def.token,
-                    { expr: token.childs[2], enclosing: current });
+                    { expr: token.childs[2], enclosing: current,
+                        index: zpConstantLiteral(token.childs[1]) });
                 if (paramDefTokens.has(def.token)) {
                     paramMutatedDirect.add(def.token);
                 }
@@ -3823,8 +3829,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 env, visiting);
             if (index === undefined || outerLength === undefined
                 || index < 0 || index >= outerLength) return undefined;
-            const inners = elementExprsOf(token.childs[0], undefined,
-                env, visiting, 0);
+            const inners = elementExprAt(token.childs[0], index,
+                undefined, env, visiting, 0);
             if (inners === undefined || inners.length === 0) {
                 return undefined;
             }
@@ -3920,6 +3926,103 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
+    // The element expressions at one proven index of an
+    // array expression, for at selecting an inner
+    // array: a literal contributes only that element,
+    // an either or call exit contributes its own
+    // element at the index, and a branch shorter than
+    // the index proves nothing (at has no bounds
+    // check, so that branch reads past its end). This
+    // is what lets either branches of different
+    // lengths join precisely at an index inside the
+    // shorter one, instead of every inner array
+    // either branch holds. A tracked definition joins
+    // the writes that can land at the index: literal
+    // positions and literal-index changes select,
+    // an unknown-index change joins everywhere.
+    const elementExprAt = (expr: Token, index: number,
+        enclosing: FunctionSignature | undefined,
+        env: JoinEnv, visiting: JoinFrame[],
+        depth: number): Array<{ expr: Token, enclosing?: FunctionSignature }>
+        | undefined => {
+        if (depth > 8 || poisonAllArrays) return undefined;
+        const token = zpUnwrapExpr(expr);
+        if (token.type === "array" && token.childs.length === 1
+            && token.childs[0].type === "array_block") {
+            const elements = token.childs[0].childs;
+            return index < elements.length
+                ? [{ expr: elements[index], enclosing }]
+                : undefined;
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            const then = elementExprAt(token.childs[1], index,
+                enclosing, env, visiting, depth + 1);
+            const otherwise = elementExprAt(token.childs[2], index,
+                enclosing, env, visiting, depth + 1);
+            return then === undefined || otherwise === undefined
+                ? undefined : [...then, ...otherwise];
+        }
+        if (token.type === "at" && token.childs.length === 2) {
+            const innerIndex = zpConstantLiteral(token.childs[1]);
+            if (innerIndex === undefined) return undefined;
+            const inners = elementExprAt(token.childs[0],
+                innerIndex, enclosing, env, visiting, depth + 1);
+            if (inners === undefined || inners.length === 0) {
+                return undefined;
+            }
+            const joined: Array<{
+                expr: Token, enclosing?: FunctionSignature }> = [];
+            for (const inner of inners) {
+                const part = elementExprAt(inner.expr, index,
+                    inner.enclosing, env, visiting, depth + 1);
+                if (part === undefined) return undefined;
+                joined.push(...part);
+            }
+            return joined;
+        }
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            const substituted = def === undefined
+                ? undefined : env.get(def.token);
+            if (substituted !== undefined) {
+                return elementExprAt(substituted, index,
+                    enclosing, env, visiting, depth + 1);
+            }
+            if (def === undefined || !isArrayLikeType(def.internalType)
+                || poisonedArrays.has(def.token)) return undefined;
+            const writes = (arrayElemWrites.get(def.token) ?? [])
+                .filter(write => liveEvent(write)
+                    && (write.index === undefined
+                        || write.index === index));
+            if (writes.length === 0
+                || writes.some(write => write.expr === undefined)) {
+                return undefined;
+            }
+            return writes.map(write =>
+                ({ expr: write.expr!, enclosing: write.enclosing }));
+        }
+        const entered = enterCall(token, env, visiting);
+        if (entered === "cycle") return [];
+        if (entered !== undefined) {
+            const joined: Array<{
+                expr: Token, enclosing?: FunctionSignature }> = [];
+            for (const exit of entered.exits) {
+                const part = elementExprAt(exit, index,
+                    entered.signature, entered.innerEnv,
+                    entered.innerVisiting, depth + 1);
+                if (part === undefined) return undefined;
+                for (const element of part) {
+                    const resolved = resolvePlainWord(element.expr,
+                        entered.innerEnv);
+                    if (resolved === undefined) return undefined;
+                    joined.push({ expr: resolved,
+                        enclosing: element.enclosing });
+                }
+            }
+            return joined;
+        }
+        return undefined;
+    };
     const iterableWritesOf = (expr: Token,
         enclosing: FunctionSignature | undefined,
         env: JoinEnv, visiting: JoinFrame[],
@@ -3951,8 +4054,8 @@ export function analyzeZpByteRanges(ast: Token) {
             const length = knownLengthOfExpr(token.childs[0], env);
             if (index === undefined || length === undefined
                 || index < 0 || index >= length) return undefined;
-            const inners = elementExprsOf(token.childs[0], enclosing,
-                env, visiting, depth + 1);
+            const inners = elementExprAt(token.childs[0], index,
+                enclosing, env, visiting, depth + 1);
             if (inners === undefined || inners.length === 0) {
                 return undefined;
             }
