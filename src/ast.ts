@@ -2565,6 +2565,24 @@ export function sizeOfValueType(context: Context, t: ValueType, target: Target, 
     exit();
 }
 
+// Storage size: the bytes a value occupies inside an
+// aggregate (array element, struct field), as opposed
+// to the slot size sizeOfValueType measures for a
+// variable, parameter or context offset. The two
+// coincide on the 6502 targets and in the simulator;
+// on x86 a scalar travels in a qword slot whatever its
+// storage width. Print descriptors describe aggregate
+// layout, so they read storage sizes. A struct value
+// in an aggregate is its record address, an array or
+// string value the address+length pair.
+export function storageSizeOfValueType(context: Context, t: ValueType, target: Target): number {
+    const rep = representationType(t);
+    if (rep instanceof Array && rep[0] === "usertype") {
+        return sizeOfValueType(context, rep, target, true, 1);
+    }
+    return sizeOfValueType(context, rep, target, true, 1);
+}
+
 export function humanReadableType(t: ValueType | undefined): string {
     if (t === undefined) return "undefined";
     switch (t) {
@@ -3356,7 +3374,7 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
     if (isArrayLikeType(type)) {
         const elemType = type[1];
         const elemDesc = printDescriptorFor(context, elemType, target);
-        const elemSize = sizeOfValueType(context, elemType, target, true, 1);
+        const elemSize = storageSizeOfValueType(context, elemType, target);
         const flags = (printIsComposite(elemType) ? 1 : 0)
             + (elemType instanceof Array && elemType[0] === "usertype" ? 2 : 0);
         // Amiga layout: kind/elemSize/flags/pad bytes,
@@ -3398,7 +3416,7 @@ export function printDescriptorFor(context: Context, type: ValueType, target: Ta
                 lines.push(`    .quad ${label}`, `    .quad ${element.name.length}`,
                     `    .quad ${offset}`, `    .quad ${fieldDesc}`);
             }
-            offset += sizeOfValueType(context, element.type, target, true, 1);
+            offset += storageSizeOfValueType(context, element.type, target);
         }
         entry.lines = lines;
     } else {
