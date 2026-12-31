@@ -2489,6 +2489,17 @@ export function analyzeZpByteRanges(ast: Token) {
     const fieldPoisonEvents: Array<{
         enclosing?: FunctionSignature, key?: Token,
     }> = [];
+    // Exact field constants: every live construction
+    // initialiser for the field, and every live
+    // mutation (set_arrow, inc/dec). All initialisers
+    // the same constant and no mutation makes the
+    // field exact at every read.
+    const fieldConstructions = new Map<Token, Array<{
+        expr: Token, enclosing?: FunctionSignature,
+    }>>();
+    const fieldMutations: Array<{
+        key: Token, enclosing?: FunctionSignature,
+    }> = [];
     // Array element writes for foreach binder intervals:
     // every element value an array definition can hold
     // (literal elements, change values) joins into the
@@ -2968,6 +2979,9 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         if (token.type === "set_arrow" && token.childs.length === 3) {
             const field = zpStructField(token);
+            if (field !== undefined) {
+                fieldMutations.push({ key: field.key, enclosing: current });
+            }
             const range = field === undefined
                 ? undefined : scalarRange(field.type);
             if (field !== undefined && range !== undefined) {
@@ -3031,6 +3045,12 @@ export function analyzeZpByteRanges(ast: Token) {
                             cap: range.hi, floor: range.lo,
                             expr: init.childs[0],
                         });
+                        const constructions =
+                            fieldConstructions.get(element.def.token) ?? [];
+                        constructions.push({
+                            expr: init.childs[0], enclosing: current });
+                        fieldConstructions.set(element.def.token,
+                            constructions);
                     }
                 }
             }
@@ -3043,6 +3063,7 @@ export function analyzeZpByteRanges(ast: Token) {
                 ? undefined : scalarRange(field.type);
             if (field !== undefined && range !== undefined) {
                 fieldKeys.add(field.key);
+                fieldMutations.push({ key: field.key, enclosing: current });
                 seedInterval(field.key);
                 const guard = token.type === "inc"
                     ? guards.get(field.key)?.[0] : undefined;
@@ -3903,6 +3924,40 @@ export function analyzeZpByteRanges(ast: Token) {
             if (bits <= 65535n && !S.zpExactConstants.has(key)) {
                 S.zpExactConstants.set(key, Number(bits));
             }
+        }
+    }
+    const mutatedFields = new Set(fieldMutations
+        .filter(mutation => liveEvent(mutation))
+        .map(mutation => mutation.key));
+    for (const [key, constructions] of fieldConstructions) {
+        if (mutatedFields.has(key)
+            || S.zpRangeUnknownDefs.has(key)) continue;
+        const live = constructions.filter(c => liveEvent(c));
+        if (live.length === 0) continue;
+        let exact: { bits: bigint, width: number, signed: boolean }
+            | undefined;
+        let agree = true;
+        for (const construction of live) {
+            const constant = zpIntegerConstantBits(construction.expr);
+            if (constant === undefined) { agree = false; break; }
+            let bits = constant.bits;
+            if (constant.signed && constant.width < 64
+                && (bits >> BigInt(constant.width - 1)) !== 0n) {
+                bits |= ((1n << 64n) - 1n)
+                    ^ ((1n << BigInt(constant.width)) - 1n);
+            }
+            if (exact === undefined) {
+                exact = { bits, width: constant.width,
+                    signed: constant.signed };
+            } else if (exact.bits !== bits) {
+                agree = false;
+                break;
+            }
+        }
+        if (!agree || exact === undefined) continue;
+        S.zpExact64Constants.set(key, exact.bits);
+        if (exact.bits <= 65535n && !S.zpExactConstants.has(key)) {
+            S.zpExactConstants.set(key, Number(exact.bits));
         }
     }
 }
@@ -5939,6 +5994,15 @@ export function zpConstantLiteral(ast: Token): number | undefined {
         const def = zpValueDef(word);
         if (def !== undefined && !S.zpRangeUnknownDefs.has(def.token)) {
             return S.zpExactConstants.get(def.token);
+        }
+    }
+    if (word.type === "arrow") {
+        // A struct field every construction initialises
+        // to the same constant and nothing mutates is
+        // exact at every read, like a single-write scalar.
+        const field = zpStructField(word);
+        if (field !== undefined && !S.zpRangeUnknownDefs.has(field.key)) {
+            return S.zpExactConstants.get(field.key);
         }
     }
     if (ast.type !== "literal" || (ast.out !== "number" && ast.out !== "byte"
@@ -14815,16 +14879,20 @@ export function zpIntegerConstantBits(ast: Token):
                 width, signed: signedOf(token.out) };
         } catch { return undefined; }
     }
-    if (token.type === "word" && token.childs.length === 0) {
+    if ((token.type === "word" && token.childs.length === 0)
+        || token.type === "arrow") {
         // A scalar proven exact at every read (single
-        // top-level literal declaration, no other write)
-        // is a constant at its own type width, masked
-        // from the 64-bit exact bits.
-        const def = zpValueDef(token);
+        // top-level literal declaration, no other write,
+        // or a struct field every construction sets to
+        // the same constant and nothing mutates) is a
+        // constant at its own type width, masked from
+        // the 64-bit exact bits.
+        const key = token.type === "arrow"
+            ? zpStructField(token)?.key : zpValueDef(token)?.token;
         const width = widthOf(token.out);
-        if (def !== undefined && width !== undefined
-            && !S.zpRangeUnknownDefs.has(def.token)) {
-            const bits = S.zpExact64Constants.get(def.token);
+        if (key !== undefined && width !== undefined
+            && !S.zpRangeUnknownDefs.has(key)) {
+            const bits = S.zpExact64Constants.get(key);
             if (bits !== undefined) {
                 return { bits: bits & ((1n << BigInt(width)) - 1n),
                     width, signed: signedOf(token.out) };
