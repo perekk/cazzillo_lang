@@ -34,7 +34,7 @@ import {
     checkVcsSubset, compileLiteral, emitters6502, optimizeAsm, pruneProgInit6502,
     scanCalledLabels,
 } from "./src/backend6502.ts";
-import { compileLiteralX86, emittersX86, gasComments } from "./src/x86.ts";
+import { compileLiteralX86, emittersX86, gasComments, setX86CompileSubtree } from "./src/x86.ts";
 import { compileLiteralM68k, emittersM68k, parseAmigaHunk, wrapAmigaAdf, wrapAmigaDosAdf } from "./src/m68k.ts";
 import {
     allocateHotVariables, analyzeAllocation, analyzeZpByteRanges, analyzeZpStaticArrays,
@@ -128,6 +128,10 @@ function checkSyntaxRuntime(ast: Token, target: Target) {
 }
 
 const wrappingRuntimePure = new Set<Token>();
+
+// The x86 derived-pointer preheader compiles an invariant
+// subtree once through this dispatch (see src/x86.ts).
+setX86CompileSubtree((token, target) => compile(S.vocabulary, token, target));
 
 function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (S.hostOnProgress) {

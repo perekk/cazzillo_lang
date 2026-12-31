@@ -958,6 +958,46 @@ print sum
         && decoder.decode(accumulated.stdout) === "50\n"
         && accumulated.asm.includes("promoted accumulator"));
 }
+{
+    // Derived-pointer strength reduction: affine at
+    // accesses in an inc loop become pointer registers
+    // advanced at the inc; values identical to the plain
+    // index computation, including access after the inc
+    // and a packed Byte array.
+    const derived = await compileAndRun(`
+include "lib/core.cazz"
+'a array 1000 Number
+'b array 100 Byte
+'i 0
+'j 0
+'k 0
+'sum 0
+while i < 1000 [change a i i % 97 inc i]
+i: 0
+while i < 100 [change b i [[[i * 3] % 251] !<] inc i]
+j: 5
+k: 0
+while k < 10 [
+  sum: sum + [[a at [[3 * 96] + k]] * [a at [[k * 96] + j]]]
+  inc k
+]
+print sum
+sum: 0
+k: 0
+while k < 40 [sum: sum + [b at [[k * 2] + 10]] inc k]
+print sum
+sum: 0
+k: 0
+while k < 10 [inc k sum: sum + [a at k]]
+print sum
+`);
+    check("derived pointer accesses keep values",
+        derived.code === 0
+        && decoder.decode(derived.stdout) === "2835\n5127\n55\n"
+        && derived.asm.includes("derived pointer advance")
+        && derived.asm.includes("add r10, 768")
+        && derived.asm.includes("add r11, 8"));
+}
 await checkTrap("bounds guard invalidated by nested loop traps", `
 include "lib/core.cazz"
 'arr array 100 Byte

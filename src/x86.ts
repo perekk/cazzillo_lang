@@ -3634,6 +3634,314 @@ function isPureExpr(token: Token): boolean {
     return token.childs.every(isPureExpr);
 }
 
+// Derived-pointer strength reduction for while loops,
+// the x86 form of the zp derived induction: an access
+// arr at [A + v * B] inside a while whose body steps v
+// with inc (A a pure invariant reading no variable the
+// body assigns, B a literal) becomes a pointer register
+// initialised in the preheader to base + (A + v*B)*elem
+// and advanced by B*elem at each inc of v, so the access
+// is one lea+load instead of recomputing the invariant
+// product, the index sum and the base reload every
+// iteration (matmul's a[i*96+k] and b[k*96+j] are the
+// shape). Pointer registers are caller-saved registers
+// the generated code otherwise leaves alone in this
+// loop: r11 always, r10 when the body has no change
+// (its index register) and no call (static link), r9
+// when it has no change of a pair element, r8 when it
+// has no change and no div/mod. Any call, runtime
+// allocation, print, poke or inline asm in condition or
+// body refuses the transform, as does assigning the
+// array variable or the induction variable by anything
+// but inc. Nested loops allocate registers the
+// enclosing plans do not hold. Wrap arithmetic is
+// modulo 2^64 throughout, exactly as the plain index
+// computation, so the pointer is bit-identical.
+type DerivedPtrPlan = {
+    access: Token,
+    reg: string,
+    stepBytes: number,
+    invariant: InvariantPart | undefined,
+    coeff: number,
+    induction: VarDefinitionValue,
+    inductionToken: Token,
+    pairChild: Token,
+    pairDef: VarDefinitionValue,
+    elem: number,
+};
+const derivedAccessPlans = new Map<Token, DerivedPtrPlan>();
+const derivedIncPlans = new Map<Token, DerivedPtrPlan[]>();
+const derivedActiveRegs: string[] = [];
+const derivedWhilePlans = new Map<Token, DerivedPtrPlan[]>();
+
+function derivedAdvanceAsm(incToken: Token): Assembly {
+    const plans = derivedIncPlans.get(incToken);
+    if (plans === undefined) return [];
+    return plans.map(plan =>
+        `\tadd ${plan.reg}, ${plan.stepBytes}\t; derived pointer advance`);
+}
+let compileSubtreeX86: ((token: Token, target: Target) => Assembly) | undefined;
+
+// The facade registers its compile dispatch here so the
+// while preheader can compile an invariant subtree once,
+// out of its body position. Without it (a harness that
+// drives the emitter table alone) no plan is formed.
+export function setX86CompileSubtree(
+    fn: (token: Token, target: Target) => Assembly,
+): void {
+    compileSubtreeX86 = fn;
+}
+
+function scanLoopTokens(root: Token, out: Token[]): void {
+    if (root.simBody || root.type === "ref_block"
+        || root.type === "word_block" || root.type === "sim") return;
+    out.push(root);
+    for (const child of root.childs) scanLoopTokens(child, out);
+}
+
+function affineIndex(token: Token, induction: VarDefinitionValue,
+    assigned: Set<VarDefinitionValue>,
+): { invariant: InvariantPart | undefined, coeff: number } | undefined {
+    const node = unwrapSingle(token);
+    const isInduction = (t: Token): boolean => {
+        const w = unwrapSingle(t);
+        return w.type === "word" && w.childs.length === 0
+            && getWordDefinition(w.context, w.txt) === induction;
+    };
+    const invariantOk = (t: Token): boolean => {
+        if (!isPureExpr(t)) return false;
+        const toks: Token[] = [];
+        scanLoopTokens(t, toks);
+        return toks.every(x => x.type !== "at" && x.type !== "arrow"
+            && x.type !== "div" && x.type !== "mod"
+            && !(x.type === "word" && x.childs.length === 0
+                && assigned.has(
+                    getWordDefinition(x.context, x.txt) as never)));
+    };
+    if (isInduction(node)) return { invariant: undefined, coeff: 1 };
+    if (node.type === "mult" && node.childs.length === 2) {
+        for (const [a, b] of [[0, 1], [1, 0]] as const) {
+            if (isInduction(node.childs[a])) {
+                const lit = unwrapSingle(node.childs[b]);
+                if (lit.type === "literal") {
+                    const value = x86LiteralValue(lit);
+                    if (value !== undefined && value <= 0xffffff) {
+                        return { invariant: undefined, coeff: value };
+                    }
+                }
+            }
+        }
+        return undefined;
+    }
+    if ((node.type === "plus" || node.type === "minus")
+        && node.childs.length === 2) {
+        const left = affineIndex(node.childs[0], induction, assigned);
+        if (left !== undefined && invariantOk(node.childs[1])) {
+            return node.type === "plus"
+                ? { invariant: mergeInvariant(left.invariant, node.childs[1], "plus"),
+                    coeff: left.coeff }
+                : { invariant: mergeInvariant(left.invariant, node.childs[1], "minus"),
+                    coeff: left.coeff };
+        }
+        if (node.type === "plus") {
+            const right = affineIndex(node.childs[1], induction, assigned);
+            if (right !== undefined && invariantOk(node.childs[0])) {
+                return { invariant: mergeInvariant(node.childs[0], right.invariant, "plus"),
+                    coeff: right.coeff };
+            }
+        }
+        return undefined;
+    }
+    return undefined;
+}
+
+// Two invariant parts combine by compiling both and
+// adding in the preheader; represented as a synthetic
+// pair the preheader emitter walks. A single part is
+// compiled as written.
+type InvariantPart = Token | { plus: [InvariantPart, InvariantPart] }
+    | { minus: [InvariantPart, InvariantPart] }
+    | { neg: InvariantPart };
+function mergeInvariant(a: InvariantPart | undefined,
+    b: InvariantPart | undefined, op: "plus" | "minus",
+): InvariantPart | undefined {
+    if (a === undefined) return op === "plus" ? b : { neg: b! };
+    if (b === undefined) return a;
+    return op === "plus" ? { plus: [a, b] } : { minus: [a, b] };
+}
+
+function derivedPtrPlansForWhile(token: Token): DerivedPtrPlan[] {
+    if (compileSubtreeX86 === undefined || token.childs.length !== 2) {
+        return [];
+    }
+    const condToks: Token[] = [];
+    const bodyToks: Token[] = [];
+    scanLoopTokens(token.childs[0], condToks);
+    scanLoopTokens(token.childs[1], bodyToks);
+    const all = [...condToks, ...bodyToks];
+    const clobberAll = all.some(t =>
+        ["__prin", "emit", "cast_string", "str_join", "array",
+            "record", "new", "poke", "asm", "error", "foreach",
+            "foreach_field"].includes(t.type)
+        || (t.type === "word" && (t.childs.length > 0
+            || getWordDefinition(t.context, t.txt)?.type === "function")));
+    if (clobberAll) return [];
+
+    const assigned = new Set<VarDefinitionValue>();
+    const incs = new Map<VarDefinitionValue, Token[]>();
+    for (const t of bodyToks) {
+        if (t.type === "set_word" || t.type === "lit_word") {
+            const def = getWordDefinition(t.context, t.txt);
+            if (def?.type === "value") assigned.add(def);
+        } else if (t.type === "inc" || t.type === "dec") {
+            const child = unwrapSingle(t.childs[0]);
+            const def = child.type === "word"
+                ? getWordDefinition(child.context, child.txt) : undefined;
+            if (def?.type === "value") {
+                if (t.type === "inc") {
+                    const list = incs.get(def) ?? [];
+                    list.push(t);
+                    incs.set(def, list);
+                } else {
+                    assigned.add(def);
+                }
+            }
+        }
+    }
+    if (incs.size === 0) return [];
+
+    const hasChange = all.some(t => t.type === "change");
+    const hasDivMod = all.some(t => t.type === "div" || t.type === "mod");
+    const freeRegs = ["r11",
+        ...(!hasChange ? ["r10"] : []),
+        ...(!hasChange ? ["r9"] : []),
+        ...(!hasChange && !hasDivMod ? ["r8"] : []),
+    ].filter(reg => !derivedActiveRegs.includes(reg));
+    if (freeRegs.length === 0) return [];
+
+    // The induction variable with the most affine
+    // accesses wins; other inc variables count as
+    // assigned for invariance.
+    let best: DerivedPtrPlan[] = [];
+    for (const [induction, incToks] of incs) {
+        if (assigned.has(induction)) continue;
+        const assignedHere = new Set(assigned);
+        for (const other of incs.keys()) {
+            if (other !== induction) assignedHere.add(other);
+        }
+        const plans: DerivedPtrPlan[] = [];
+        for (const t of bodyToks) {
+            if (t.type !== "at" || t.childs.length !== 2) continue;
+            const pair = plainPairVar(t.childs[0]);
+            if (pair === undefined || assignedHere.has(pair.def)) continue;
+            const childType = getReturnTypeOfAWord(t.childs[0]);
+            if (!isArrayLikeType(childType)) continue;
+            const elem = elemSize(childType[1]);
+            if (elem !== 1 && elem !== 4 && elem !== 8) continue;
+            if (isPairType(childType[1])) continue;
+            const affine = affineIndex(t.childs[1], induction, assignedHere);
+            if (affine === undefined || affine.coeff === 0) continue;
+            const stepBytes = affine.coeff * elem;
+            if (stepBytes > 0x7fffffff) continue;
+            plans.push({
+                access: t,
+                reg: "",
+                stepBytes,
+                invariant: affine.invariant,
+                coeff: affine.coeff,
+                induction,
+                inductionToken: unwrapSingle(incToks[0].childs[0]),
+                pairChild: pair.child,
+                pairDef: pair.def,
+                elem,
+            });
+        }
+        if (plans.length > best.length) best = plans;
+    }
+    const chosen = best.slice(0, freeRegs.length);
+    chosen.forEach((plan, index) => {
+        plan.reg = freeRegs[index];
+        derivedAccessPlans.set(plan.access, plan);
+    });
+    if (chosen.length > 0) {
+        const induction = chosen[0].induction;
+        for (const incTok of incs.get(induction) ?? []) {
+            derivedIncPlans.set(incTok, chosen);
+        }
+    }
+    return chosen;
+}
+
+function invariantAsm(part: InvariantPart | undefined,
+    target: Target): Assembly {
+    if (part === undefined) return ["\txor eax, eax\t; derived pointer invariant 0"];
+    if (typeof part === "object" && "plus" in part) {
+        return [
+            ...invariantAsm(part.plus[0], target),
+            "\tpush rax\t; derived pointer invariant part",
+            ...invariantAsm(part.plus[1], target),
+            "\tpop rcx",
+            "\tadd rax, rcx",
+        ];
+    }
+    if (typeof part === "object" && "neg" in part) {
+        return [...invariantAsm(part.neg, target), "\tneg rax\t; derived pointer invariant"];
+    }
+    if (typeof part === "object" && "minus" in part) {
+        return [
+            ...invariantAsm(part.minus[1], target),
+            "\tpush rax\t; derived pointer invariant part",
+            ...invariantAsm(part.minus[0], target),
+            "\tpop rcx",
+            "\tsub rax, rcx",
+        ];
+    }
+    return compileSubtreeX86!(part as Token, target);
+}
+
+function derivedPreheaderAsm(plans: DerivedPtrPlan[],
+    target: Target): Assembly {
+    const lines: Assembly = [];
+    for (const plan of plans) {
+        lines.push(...invariantAsm(
+            plan.invariant, target));
+        // rax = invariant; add coeff * induction.
+        const promoted = promotedRegs.get(plan.induction);
+        if (promoted !== undefined) {
+            if (plan.coeff === 1) {
+                lines.push(`\tadd rax, ${promoted}\t; derived pointer index`);
+            } else if ([2, 4, 8].includes(plan.coeff)) {
+                lines.push(
+                    `\tlea rax, [rax + ${promoted} * ${plan.coeff}]\t; derived pointer index`);
+            } else {
+                lines.push(
+                    `\tmov rcx, ${promoted}\t; derived pointer induction`,
+                    `\timul rcx, rcx, ${plan.coeff}`,
+                    "\tadd rax, rcx",
+                );
+            }
+        } else {
+            const { lines: slotLines, operand } =
+                slotOperand(plan.inductionToken, plan.induction, 0);
+            lines.push(...slotLines, `\tmov rcx, ${operand}\t; derived pointer induction`);
+            if (plan.coeff !== 1) {
+                lines.push(`\timul rcx, rcx, ${plan.coeff}`);
+            }
+            lines.push("\tadd rax, rcx");
+        }
+        if (plan.elem === 4) lines.push("\tshl rax, 2\t; derived pointer scale");
+        if (plan.elem === 8) lines.push("\tshl rax, 3\t; derived pointer scale");
+        const { lines: baseLines, operand } =
+            slotOperand(plan.pairChild, plan.pairDef, 0);
+        lines.push(
+            ...baseLines,
+            `\tmov ${plan.reg}, ${operand}\t; derived pointer base`,
+            `\tadd ${plan.reg}, rax\t; derived pointer`,
+        );
+    }
+    return lines;
+}
+
 function atEmitter(): X86Emitter {
     const direct = (token: Token) => {
         const pair = plainPairVar(token.childs[0]);
@@ -3643,15 +3951,26 @@ function atEmitter(): X86Emitter {
 
     return {
         childPrelude: (token, childIndex) =>
-            childIndex === 0 && direct(token) !== undefined ? undefined : [],
+            derivedAccessPlans.has(token) ? undefined
+            : childIndex === 0 && direct(token) !== undefined ? undefined : [],
 
         childEpilogue: (token, childIndex) => {
+            if (derivedAccessPlans.has(token)) return [];
             if (childIndex !== 0 || direct(token) !== undefined) return [];
             spillDepth++;
             return ["\tpush rax\t; spill array/string address"];
         },
 
         emit: (token) => {
+            const derived = derivedAccessPlans.get(token);
+            if (derived !== undefined) {
+                const childType = getReturnTypeOfAWord(token.childs[0]);
+                const type = (childType as [string, ValueType])[1];
+                return [
+                    `\tlea rcx, [${derived.reg}]\t; derived pointer element`,
+                    ...loadFromSlotAsm(type),
+                ];
+            }
             const pair = direct(token);
             if (pair === undefined) spillDepth--;
             const baseLines: Assembly = pair !== undefined
@@ -4723,7 +5042,8 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
                     : def.out === "long" || def.out === "slong"
                         ? [`\tmov ${promoted === "rbx" ? "ebx" : promoted + "d"}, ${promoted === "rbx" ? "ebx" : promoted + "d"}`]
                         : [];
-                return [`\tinc ${promoted}\t; promoted global`, ...mask];
+                return [`\tinc ${promoted}\t; promoted global`, ...mask,
+                    ...derivedAdvanceAsm(token)];
             }
             const { lines, operand } = slotOperand(child, def, 0);
             lines.push(
@@ -4731,6 +5051,7 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
                 "\tinc rax",
                 ...maskResultAsm(def.out),
                 `\tmov ${operand}, rax`,
+                ...derivedAdvanceAsm(token),
             );
             return lines;
         },
@@ -4836,10 +5157,17 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
         emit: (token) => [`${branchLabel(token, "either")}_end:`],
     },
     "while": {
-        childPrelude: (token, childIndex) => {
+        childPrelude: (token, childIndex, target) => {
             const label = branchLabel(token, "while");
             if (childIndex === 0) {
                 registerBranch(token, `${label}_end`, false);
+                const plans = derivedPtrPlansForWhile(token);
+                if (plans.length > 0) {
+                    derivedActiveRegs.push(...plans.map(plan => plan.reg));
+                    derivedWhilePlans.set(token, plans);
+                    return [...derivedPreheaderAsm(plans, target),
+                        "\t.p2align 4", `${label}_start:`];
+                }
                 // Loop-head alignment, as gcc -falign-loops:
                 // an unaligned hot loop can lose 20-30% to
                 // fetch/decode boundary effects, and which
@@ -4864,6 +5192,18 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
         },
         emit: (token) => {
             const label = branchLabel(token, "while");
+            const plans = derivedWhilePlans.get(token);
+            if (plans !== undefined) {
+                derivedWhilePlans.delete(token);
+                for (const plan of plans) {
+                    derivedAccessPlans.delete(plan.access);
+                    const at = derivedActiveRegs.lastIndexOf(plan.reg);
+                    if (at >= 0) derivedActiveRegs.splice(at, 1);
+                }
+                for (const [incTok, incPlans] of derivedIncPlans) {
+                    if (incPlans === plans) derivedIncPlans.delete(incTok);
+                }
+            }
             return [`\tjmp ${label}_start`, `${label}_end:`];
         },
     },
