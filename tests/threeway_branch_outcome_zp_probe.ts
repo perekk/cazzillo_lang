@@ -46,8 +46,11 @@ const zp = await runCli(["c64", "compile", sourcePath, "--quiet", "--zp-fallback
 check("zp compile succeeds", zp.success, zp.stderr);
 check("zp zero classic fallback", (zp.stdout + zp.stderr).includes("zp fallback report: 0 emitted"), zp.stdout + zp.stderr);
 const asm = Deno.readTextFileSync(sourcePath.replace(/\.cazz$/, ".asm"));
+// The SByte field interval now routes both outcomes
+// through the signed subtraction compare; the branch
+// outcomes are still grouped with no equal trampoline.
 check("signed byte branch outcomes present",
-    (asm.match(/signed byte three-way compare .* branch on/g) ?? []).length === 2);
+    (asm.match(/signed subtraction compare .* branch on/g) ?? []).length === 2);
 check("no equal trampoline label left",
     !/zp_br_equal_\d+:/.test(asm));
 console.log(failures === 0 ? "THREEWAY BRANCH OUTCOME ZP PROBE ALL OK" : `${failures} FAILURES`);

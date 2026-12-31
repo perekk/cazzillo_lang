@@ -9,7 +9,7 @@ const sourcePath = `${dir}/fieldprobe.cazz`;
 Deno.writeTextFileSync(sourcePath, `include "lib/c64.cazz"
 struct Ent ['pos Number 'life Byte 'flags Number]
 'check :['e Ent 'acc 0
-  loop 'i' 100 '[ e -> pos: e -> pos + 1
+  loop 'i' 100 '[ e -> pos: e -> pos + 1 e -> flags: e -> flags + 1 e -> life: e -> life + 1 !<
     if i < e -> pos [ acc: acc + 1 ]
     if i >= e -> life !n [ acc: acc + 2 ] ]
   acc + [255 band e -> flags] + [256 bor e -> pos] + [255 bxor e -> life !n]]

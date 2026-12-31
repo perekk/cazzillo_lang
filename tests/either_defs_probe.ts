@@ -25,8 +25,10 @@ await run([
 ]);
 const asm = await Deno.readTextFile(`${root}tests/either_defs_probe.asm`);
 const eitherZp = asm.split("either statement, condition branches directly").length - 1;
-if (eitherZp < 4) {
-  throw new Error(`either zp form fired ${eitherZp} times, want >= 4`);
+// One either condition is exact from the x/y joins
+// and folds; the other three keep the zp branch form.
+if (eitherZp < 3) {
+  throw new Error(`either zp form fired ${eitherZp} times, want >= 3`);
 }
 if (/^\s*JSR PUSH16/m.test(asm)) throw new Error("PUSH16 still in probe asm");
 const sym = await Deno.readTextFile(`${root}tests/either_defs_probe.sym`);

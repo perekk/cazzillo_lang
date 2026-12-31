@@ -20,6 +20,7 @@ struct Ent ['pos Number 'life Byte 'flags Number 'alive Bool]
     if e -> pos < 120 [ acc: acc + 32 ]
     b: i < 50
     if b [ acc: acc + 64 ]
+    e -> alive: i < 50
     e -> pos: e -> pos + 1 ]
   acc]
 'ent new Ent ['pos 50 'life 7 !< 'flags 0x1234 'alive true]
@@ -37,7 +38,7 @@ function check(name: string, ok: boolean, detail = "") {
 }
 const sim = await runCli(["sim", sourcePath, "--quiet"]);
 check("sim succeeds", sim.success, sim.stderr);
-check("sim result", sim.stdout.includes("7249 DONE"), sim.stdout);
+check("sim result", sim.stdout.includes("6465 DONE"), sim.stdout);
 const zp = await runCli(["c64", "compile", sourcePath, "--quiet", "--zp-fallback-report"]);
 check("zp compile succeeds", zp.success, zp.stderr);
 check("zp zero classic fallback", (zp.stdout + zp.stderr).includes("zp fallback report: 0 emitted"), zp.stdout + zp.stderr);

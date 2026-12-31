@@ -53,9 +53,14 @@ check("signed byte scalar against field staged bias",
     /signed byte three-way compare against R1, select lt\n\tLDY #0\n\tLDA \(\d+\),Y\n\tEOR #\$80\n\tSTA R1/.test(asm));
 check("signed byte field against field staged bias",
     /signed byte three-way compare against R1, select gteq/.test(asm));
+// The field interval routes the branch form through
+// the signed subtraction compare now; three signed
+// byte three-way selects remain, and the SNumber
+// past 127 keeps the wider signed path.
 check("signed byte branch form",
-    /signed byte three-way compare against #8, branch on lteq/.test(asm));
+    /signed subtraction compare R0 against #136, branch on lteq/.test(asm));
 check("SNumber past 127 keeps wider path",
-    (asm.match(/signed byte three-way compare/g) ?? []).length === 4);
+    (asm.match(/signed byte three-way compare/g) ?? []).length === 3
+    && /signed three-way compare R0 against 154, select lt/.test(asm));
 console.log(failures === 0 ? "FIELD SBYTE ZP PROBE ALL OK" : `${failures} FAILURES`);
 if (failures) Deno.exit(1);
