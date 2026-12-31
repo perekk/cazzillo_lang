@@ -23461,8 +23461,27 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
                 `STA ${pointer0}+1`,
             ];
             const body0 = `foreach_body_${id0}`;
-            const segment: Assembly = [];
+            S.zpBaseCacheSlotsUsed++;
             if (indexDef0 !== undefined) {
+                S.zpXIndex = { address: indexDef0.address, name: info.indexName! };
+            }
+            const bodyAsm0 = compileNode(vocabulary, body, target);
+            S.zpXIndex = undefined;
+            S.zpBaseCacheSlotsUsed--;
+            // The index slot materialises only when the
+            // emitted body actually references it (a slot
+            // read the X form did not take) or calls out,
+            // where a callee could read a captured binder
+            // from its slot. Plain X reads need no slot.
+            const indexSlotUsed = indexDef0 !== undefined
+                && bodyAsm0.some(line => {
+                    const code = line.trim();
+                    return code.startsWith("JSR")
+                        || new RegExp(`\\b${indexDef0.address}\\b`).test(code)
+                        || new RegExp(`\\b${indexDef0.address + 1}\\b`).test(code);
+                });
+            const segment: Assembly = [];
+            if (indexDef0 !== undefined && indexSlotUsed) {
                 segment.push(
                     "TXA", `STA ${indexDef0.address}`,
                     "LDA #0", `STA ${indexDef0.address + 1}`);
@@ -23473,13 +23492,7 @@ export function compileForeachZpFast(vocabulary: Vocabulary, ast: Token, target:
                         `STA ${valueDef0.address + offset}`);
                 }
             }
-            S.zpBaseCacheSlotsUsed++;
-            if (indexDef0 !== undefined) {
-                S.zpXIndex = { address: indexDef0.address, name: info.indexName! };
-            }
-            segment.push(...compileNode(vocabulary, body, target));
-            S.zpXIndex = undefined;
-            S.zpBaseCacheSlotsUsed--;
+            segment.push(...bodyAsm0);
             const advanceDone0 = `foreach_advance_${id0}`;
             if (elementSize0 === 1) {
                 segment.push(`INC ${pointer0}`, `BNE ${advanceDone0}`,
