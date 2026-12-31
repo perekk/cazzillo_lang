@@ -10356,7 +10356,14 @@ export function zpLongDirectRefs(ast: Token): string[] | undefined {
 // carry/borrow branch into INC/DEC of the high bytes
 // instead of ADC/SBC #0 through them), band/bor/bxor per
 // byte with literal identity/annihilator bytes skipped.
-export function zpLongBinaryAsm(type: TokenType, bytes: string[], refs: string[]): Assembly {
+// A Long struct field as the right operand reads through
+// (pointer),Y in the operation itself: LDY reloads per
+// byte and touches neither carry nor the accumulator, so
+// the carry chain and the loaded byte survive it.
+export function zpLongBinaryAsm(type: TokenType, bytes: string[], refs: string[],
+    rightField?: { pointer: number, offset: number }): Assembly {
+    const loadY = (k: number): Assembly => rightField === undefined
+        ? [] : [`LDY #${rightField.offset + k}`];
     if (type === "band" || type === "bor" || type === "bxor") {
         const op = type === "band" ? "AND" : type === "bor" ? "ORA" : "EOR";
         const asm: Assembly = [];
@@ -10373,7 +10380,8 @@ export function zpLongBinaryAsm(type: TokenType, bytes: string[], refs: string[]
                     continue;
                 }
             }
-            asm.push(`LDA ${bytes[k]}`, `${op} ${refs[k]}`, `STA ${bytes[k]}`);
+            asm.push(`LDA ${bytes[k]}`, ...loadY(k),
+                `${op} ${refs[k]}`, `STA ${bytes[k]}`);
         }
         return asm;
     }
@@ -10385,7 +10393,8 @@ export function zpLongBinaryAsm(type: TokenType, bytes: string[], refs: string[]
     while (zeroFrom > 0 && refs[zeroFrom - 1] === "#0") zeroFrom--;
     const full = zeroFrom === 4 ? 4 : Math.max(zeroFrom, 1);
     for (let k = 0; k < full; k++) {
-        asm.push(`LDA ${bytes[k]}`, `${op} ${refs[k]}`, `STA ${bytes[k]}`);
+        asm.push(`LDA ${bytes[k]}`, ...loadY(k),
+            `${op} ${refs[k]}`, `STA ${bytes[k]}`);
     }
     if (full < 4) {
         const done = `zp_long_carry_${S.zpLabelIndex++}`;
@@ -10503,6 +10512,24 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
     if ((ast.type === "plus" || ast.type === "minus"
         || ast.txt.includes("band") || ast.type === "bor" || ast.type === "bxor")
         && ast.childs.length === 2) {
+        // A Long/SLong field on the right reads through
+        // (pointer),Y in the operation itself, no four-byte
+        // materialisation into the next register pair. The
+        // left side evaluates first, exactly as the general
+        // form, so a left side effect on the field is seen.
+        // A constant left side keeps its immediate form
+        // below, which is shorter than loading the literal
+        // into the pair and reading the field per byte.
+        const rightLongField = zpLongConstant(ast.childs[0]) === undefined
+            ? zpDirectField(ast.childs[1], false, true) : undefined;
+        if (rightLongField !== undefined && rightLongField.size === 4) {
+            const refs = [0, 1, 2, 3].map(() => `(${rightLongField.pointer}),Y`);
+            return [
+                ...compileLongOperand(ast.childs[0], reg),
+                `; zp: Long R${reg}/R${reg + 1} ${ast.txt} struct field at offset ${rightLongField.offset} through zp slot ${rightLongField.pointer} in place, wrap modulo 2^32`,
+                ...zpLongBinaryAsm(ast.type, bytes, refs, rightLongField),
+            ];
+        }
         const rightRefs = zpLongDirectRefs(ast.childs[1]);
         if (rightRefs !== undefined) {
             return [
@@ -10529,6 +10556,23 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
                 ...compileLongOperand(ast.childs[1], reg),
                 `; zp: Long immediate ${leftConstant} ${ast.txt} R${reg}/R${reg + 1} in place, wrap modulo 2^32`,
                 ...zpLongBinaryAsm(ast.type, bytes, refs),
+            ];
+        }
+        // Commutative op with the field on the left and a
+        // pure right side that has no direct form: evaluate
+        // the right side into the pair and read the field
+        // through (pointer),Y. Purity is what makes the
+        // swapped read order unobservable; minus and an
+        // impure right side keep the general form.
+        const leftLongField = ast.type !== "minus"
+            ? zpDirectField(ast.childs[0], false, true) : undefined;
+        if (leftLongField !== undefined && leftLongField.size === 4
+            && zpIsPureExpr(ast.childs[1])) {
+            const refs = [0, 1, 2, 3].map(() => `(${leftLongField.pointer}),Y`);
+            return [
+                ...compileLongOperand(ast.childs[1], reg),
+                `; zp: Long struct field at offset ${leftLongField.offset} through zp slot ${leftLongField.pointer} ${ast.txt} R${reg}/R${reg + 1} in place, wrap modulo 2^32`,
+                ...zpLongBinaryAsm(ast.type, bytes, refs, leftLongField),
             ];
         }
         return [
@@ -15597,13 +15641,20 @@ export function zpSlotDirectLongSelfAssign(
     }
     let evalAsm: Assembly = [];
     let refs: string[];
+    // A Long/SLong field as the other operand reads
+    // through (pointer),Y in the operation itself.
+    const otherFieldRaw = zpDirectField(other, false, true);
+    const otherField = otherFieldRaw !== undefined
+        && otherFieldRaw.size === 4 ? otherFieldRaw : undefined;
     const directRefs = zpLongDirectRefs(other);
     const otherWide = zpWideScalarVariable(zpUnwrapExpr(other));
     const shiftedOverlap = otherWide !== undefined
         && otherWide.address !== target
         && otherWide.address < target + 4
         && target < otherWide.address + otherWide.size;
-    if (directRefs !== undefined && !shiftedOverlap
+    if (otherField !== undefined) {
+        refs = [0, 1, 2, 3].map(() => `(${otherField.pointer}),Y`);
+    } else if (directRefs !== undefined && !shiftedOverlap
         && !(otherWide !== undefined && otherWide.address === target
             && otherWide.size !== 4)) {
         refs = directRefs;
@@ -15619,6 +15670,9 @@ export function zpSlotDirectLongSelfAssign(
         // x: other - x, byte by byte from the operand refs.
         const asm: Assembly = [comment, ...evalAsm, ...shiftFirst, "SEC"];
         for (let k = 0; k < 4; k++) {
+            if (otherField !== undefined) {
+                asm.push(`LDY #${otherField.offset + k}`);
+            }
             asm.push(`LDA ${refs[k]}`, `SBC ${bytes[k]}`, `STA ${bytes[k]}`);
         }
         return asm;
@@ -15665,6 +15719,8 @@ export function zpSlotDirectLongSelfAssign(
                 }
             }
             asm.push(`LDA ${bytes[k]}`, accShift,
+                ...(otherField !== undefined
+                    ? [`LDY #${otherField.offset + k}`] : []),
                 `${op} ${refs[k]}`, `STA ${bytes[k]}`);
         }
         return asm;
@@ -15673,7 +15729,7 @@ export function zpSlotDirectLongSelfAssign(
         comment,
         ...evalAsm,
         ...shiftFirst,
-        ...zpLongBinaryAsm(expr.type, bytes, refs),
+        ...zpLongBinaryAsm(expr.type, bytes, refs, otherField),
     ];
 }
 
