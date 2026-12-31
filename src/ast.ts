@@ -536,6 +536,12 @@ export type FunctionSignature = {
     // and every runtime callee pure. Undefined until the
     // analysis runs; false is the conservative answer.
     pure?: boolean,
+    // Pure plus reads of state proven immutable whole-program
+    // (rom-array tables, never-written globals/arrays): the
+    // result depends only on the arguments. CSE/LICM may
+    // reuse/hoist such a call; a memory write in the loop
+    // still invalidates the plan conservatively.
+    pureReadonly?: boolean,
     // Macro only: the type the expansion produces when it
     // can be proved statically from the returned template
     // (Bool for "=", void for print), or "any" when it

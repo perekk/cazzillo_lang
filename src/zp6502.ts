@@ -11231,11 +11231,14 @@ export function zpMultCseAnalyseBlock(statements: Token[]): ZpMultCsePlan | unde
 // element may alias a write the scan cannot bound.
 export type ZpGenericCsePlan = { store: Token, reuses: Token[], slot: string };
 export function zpGenericCseKey(ast: Token):
-    { key: string, ranges: ZpMultCseRange[], cost: number } | undefined {
+    { key: string, ranges: ZpMultCseRange[], cost: number,
+      globalRead: boolean, memoryRead: boolean } | undefined {
     const node = zpUnwrapExpr(ast);
     if (!(node.out === "number" || node.out === "byte" || node.out === "sbyte" || node.out === "bool"
         || node.out === "snumber")) return undefined;
     const ranges: ZpMultCseRange[] = [];
+    let globalRead = false;
+    let memoryRead = false;
     const keyOf = (token: Token): { key: string, cost: number } | undefined => {
         const expr = zpUnwrapExpr(token);
         if (expr.type === "literal") return { key: `#${expr.txt}:${expr.out}`, cost: 0 };
@@ -11244,10 +11247,13 @@ export function zpGenericCseKey(ast: Token):
                 if (zpIsXIndex(expr)) return undefined;
                 const variable = zpWideScalarVariable(expr);
                 if (variable === undefined) return undefined;
+                if (getWordDefinition(expr.context, expr.txt)?.global) globalRead = true;
                 ranges.push(variable);
                 return { key: `@${variable.address}:${variable.size}:${expr.out}`, cost: 1 };
             }
-            if (expr.functionSignature?.pure !== true) return undefined;
+            if (expr.functionSignature?.pure !== true
+                && expr.functionSignature?.pureReadonly !== true) return undefined;
+            if (expr.functionSignature.pure !== true) memoryRead = true;
             const args: string[] = [];
             let cost = 12;
             for (const child of expr.childs) {
@@ -11266,6 +11272,7 @@ export function zpGenericCseKey(ast: Token):
             const base = zpStructVariable(expr.childs[0]);
             const field = zpStructField(expr);
             if (base === undefined || field === undefined) return undefined;
+            memoryRead = true;
             ranges.push({ address: base.address, size: 2 });
             return {
                 key: `arrow:@${base.address}:${field.offset}:${expr.out}`,
@@ -11295,7 +11302,7 @@ export function zpGenericCseKey(ast: Token):
     if (found === undefined || found.cost < 6) return undefined;
     const needed = zpExprRegistersNeeded(node);
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
-    return { key: found.key, ranges, cost: found.cost };
+    return { key: found.key, ranges, cost: found.cost, globalRead, memoryRead };
 }
 function zpGenericCseFind(ast: Token, out: Token[]): void {
     if (zpGenericCseKey(ast) !== undefined) out.push(zpUnwrapExpr(ast));
@@ -11330,7 +11337,8 @@ export function zpGenericCseAnalyseBlock(statements: Token[]): ZpGenericCsePlan[
             for (let j = i; j < statements.length && state.valid; j++) {
                 zpMultCseScan(statements[j], found.key, found.ranges,
                     store, reuses, state, keyOf,
-                    token => token.functionSignature?.pure === true);
+                    token => token.functionSignature?.pure === true
+                        || token.functionSignature?.pureReadonly === true);
             }
             const fresh = reuses.filter(reuse => !claimed.has(reuse)
                 && !S.zpGenericCseStores.has(reuse)
@@ -11362,50 +11370,72 @@ export function zpGenericCseUnregister(plans: ZpGenericCsePlan[]): void {
 }
 
 // --- Generic LICM ---
-// Maximal pure subtrees in a while body whose scalar reads
-// are never written by condition/body and with no unknown
-// write anywhere in the loop: evaluate once before the loop
-// into a static slot, every occurrence loads it. Pure calls
-// qualify through the signature descriptor; peek/at do not.
+// Maximal pure subtrees in a loop body whose reads are
+// never written by the loop: evaluate once before the loop
+// into a static slot, every occurrence loads it. Pure and
+// pure-readonly calls qualify through the signature
+// descriptor (sin/cos over a rom-array table included).
+//
+// Invalidation is by read/write class, not all-or-nothing:
+// a consumer call such as spr-move is not part of the pure
+// expression, it only takes its result, so it must not kill
+// scalar invariants. It invalidates memory-reading plans
+// (struct field, readonly table) and plans reading globals
+// it could write; poke/change/set_arrow/asm invalidate
+// memory plans; a scalar write invalidates only plans
+// whose read ranges overlap it. An unresolvable scalar
+// write still kills everything. Counted loop is a while
+// after macro expansion; foreach bodies and nested loops
+// are analysed with the same write scan, hoisting to the
+// preheader of the loop being compiled.
 export function zpGenericLicmAnalyse(ast: Token): ZpGenericCsePlan[] {
-    if (ast.type !== "while" || ast.childs.length !== 2) return [];
+    const body = ast.type === "while" && ast.childs.length === 2 ? ast.childs[1]
+        : ast.type === "foreach" && ast.childs.length === 4 ? ast.childs[3]
+        : undefined;
+    if (body === undefined) return [];
     const written: ZpMultCseRange[] = [];
-    let unknownWrite = false;
-    const scanWrites = (token: Token, root = false) => {
-        if (token.simBody) return;
-        if (!root && (token.type === "while" || token.type === "foreach")) {
-            // Nested loop writes still count.
-        }
+    let memoryWrite = false;
+    let impureCall = false;
+    let unknownScalarWrite = false;
+    const scanWrites = (token: Token) => {
+        if (token.simBody || token.type === "ref_block") return;
         if (token.type === "poke" || token.type === "change"
-            || token.type === "set_arrow" || token.type === "asm") unknownWrite = true;
+            || token.type === "set_arrow" || token.type === "asm") memoryWrite = true;
         if (token.type === "word" && token.childs.length > 0
-            && token.functionSignature?.pure !== true) unknownWrite = true;
+            && token.functionSignature?.pure !== true
+            && token.functionSignature?.pureReadonly !== true) {
+            impureCall = true;
+            memoryWrite = true;
+        }
         if (token.type === "set_word" || token.type === "lit_word") {
             const target = zpWideScalarVariable(token);
             if (target === undefined) {
-                if (token.childs[0]?.type !== "ref_block" && !isParameter(token)) unknownWrite = true;
+                if (token.childs[0]?.type !== "ref_block" && !isParameter(token)) {
+                    unknownScalarWrite = true;
+                }
             } else written.push(target);
         }
         if ((token.type === "inc" || token.type === "dec") && token.childs[0] !== undefined) {
             const target = zpWideScalarVariable(zpUnwrapExpr(token.childs[0]));
-            if (target === undefined) unknownWrite = true;
+            if (target === undefined) unknownScalarWrite = true;
             else written.push(target);
         }
         for (const child of token.childs) scanWrites(child);
     };
-    scanWrites(ast.childs[0]);
-    scanWrites(ast.childs[1]);
-    if (unknownWrite) return [];
+    if (ast.type === "while") scanWrites(ast.childs[0]);
+    scanWrites(body);
+    if (unknownScalarWrite) return [];
     const invariant = (token: Token) => {
         const found = zpGenericCseKey(token);
         if (found === undefined) return undefined;
+        if (memoryWrite && found.memoryRead) return undefined;
+        if (impureCall && found.globalRead) return undefined;
         return found.ranges.some(range => zpMultCseOverlaps(written, range))
             ? undefined : found;
     };
     const candidates: Token[] = [];
     const collect = (token: Token, parentInvariant: boolean) => {
-        if (token.type === "while" || token.type === "foreach"
-            || token.type === "ref_block") return;
+        if (token.type === "ref_block") return;
         const node = zpUnwrapExpr(token);
         const found = invariant(node);
         if (found !== undefined && !parentInvariant
@@ -11413,7 +11443,7 @@ export function zpGenericLicmAnalyse(ast: Token): ZpGenericCsePlan[] {
             && !S.zpGenericCseStores.has(node)) candidates.push(node);
         for (const child of token.childs) collect(child, found !== undefined);
     };
-    collect(ast.childs[1], false);
+    collect(body, false);
     candidates.sort((a, b) =>
         (zpGenericCseKey(b)?.cost ?? 0) - (zpGenericCseKey(a)?.cost ?? 0));
     const plans: ZpGenericCsePlan[] = [];
@@ -11424,8 +11454,7 @@ export function zpGenericLicmAnalyse(ast: Token): ZpGenericCsePlan[] {
         if (claimedKeys.has(found.key)) continue;
         const reuses: Token[] = [];
         const findReuses = (token: Token) => {
-            if (token.type === "while" || token.type === "foreach"
-                || token.type === "ref_block") return;
+            if (token.type === "ref_block") return;
             if (token.type !== "block" && token.type !== "group"
                 && zpGenericCseKey(token)?.key === found.key) {
                 reuses.push(token);
@@ -11433,7 +11462,7 @@ export function zpGenericLicmAnalyse(ast: Token): ZpGenericCsePlan[] {
             }
             for (const child of token.childs) findReuses(child);
         };
-        findReuses(ast.childs[1]);
+        findReuses(body);
         if (reuses.length === 0) continue;
         const slot = `ZP_LICM_${S.zpLabelIndex++}`;
         S.zpSpillSlotDefinitions.push(`${slot} DS 2`);
@@ -12055,6 +12084,85 @@ export function prepareZpFunctionCalls(ast: Token): void {
             if ((def?.type === "function" && def.naked) || isMacroSignature(signature)
                 || body === undefined || bodyImpure(signature, body)) {
                 signature.pure = false;
+                changed = true;
+            }
+        }
+    }
+
+    // Pure-readonly: pure, plus reads of immutable state.
+    // A rom-array table is read-only by declaration (change
+    // refuses it); a global scalar/array qualifies only if
+    // no write, change or address-taking anywhere in the
+    // program can reach its definition. sin/cos over the
+    // trig-quarter rom-array are the motivating shape: the
+    // table has no change in any loop, so the call depends
+    // only on its angle argument.
+    const mutatedDefs = new Set<object>();
+    const scanMutated = (token: Token) => {
+        if (token.simBody) return;
+        const noteWord = (word: Token | undefined) => {
+            if (word?.type !== "word") return;
+            const def = getWordDefinition(word.context, word.txt);
+            if (def !== undefined) mutatedDefs.add(def);
+        };
+        if (token.type === "set_word" || token.type === "lit_word") noteWord(token);
+        if ((token.type === "inc" || token.type === "dec") && token.childs[0] !== undefined) {
+            noteWord(zpUnwrapExpr(token.childs[0]));
+        }
+        if (token.type === "change") noteWord(zpUnwrapExpr(token.childs[0]));
+        if (token.type === "addr") noteWord(token.childs[0]);
+        for (const child of token.childs) scanMutated(child);
+    };
+    scanMutated(ast);
+    const readonlyGlobal = (token: Token): boolean => {
+        const def = getWordDefinition(token.context, token.txt);
+        return def?.type === "value" && def.global && !mutatedDefs.has(def);
+    };
+    const bodyImpureReadonly = (signature: FunctionSignature, token: Token): boolean => {
+        if (token.simBody) return false;
+        if (token.type === "at" && token.childs.length === 2) {
+            const base = zpUnwrapExpr(token.childs[0]);
+            const def = base.type === "word"
+                ? getWordDefinition(base.context, base.txt) : undefined;
+            const romTable = def?.type === "value"
+                && Array.isArray(def.internalType) && def.internalType[0] === "romarray";
+            if (!romTable && !(base.type === "word" && readonlyGlobal(base))) return true;
+            return bodyImpureReadonly(signature, token.childs[1]);
+        }
+        if (["poke", "peek", "change", "set_arrow", "asm", "emit", "__prin",
+            "arrow", "record", "new", "word_block", "syntax_block"].includes(token.type)) return true;
+        if (token.type === "ref_block" && token !== signature.token.childs[0]) return true;
+        if (token.type === "set_word" || token.type === "lit_word") {
+            if (!isParameter(token) && token.childs[0]?.type !== "ref_block"
+                && !signatureLocal(signature, token)) return true;
+        }
+        if ((token.type === "inc" || token.type === "dec")
+            && (token.childs[0] === undefined
+                || !signatureLocal(signature, zpUnwrapExpr(token.childs[0])))) return true;
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            const callee = signatureOf(token);
+            if (callee !== undefined) {
+                if (def?.type === "function" && def.naked) return true;
+                if (callee.pure !== true && callee.pureReadonly !== true) return true;
+            } else if (def?.type === "value") {
+                if (!signatureLocal(signature, token) && !readonlyGlobal(token)) return true;
+            } else if (def?.type === "function") {
+                if (!def.signatures.every(sig => isMacroSignature(sig))) return true;
+            } else if (token.childs.length > 0) return true;
+        }
+        return token.childs.some(child => bodyImpureReadonly(signature, child));
+    };
+    for (const signature of allSignatures) signature.pureReadonly = true;
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const signature of allSignatures) {
+            if (signature.pureReadonly !== true) continue;
+            const def = getWordDefinition(signature.token.context, signature.token.txt);
+            const body = signature.token.childs[0];
+            if ((def?.type === "function" && def.naked) || isMacroSignature(signature)
+                || body === undefined || bodyImpureReadonly(signature, body)) {
+                signature.pureReadonly = false;
                 changed = true;
             }
         }
@@ -30956,6 +31064,29 @@ export function compileForeachRomStack(vocabulary: Vocabulary, ast: Token, targe
 }
 
 export function compileForeach(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
+    const plans = S.zpRegistersEnabled ? zpGenericLicmAnalyse(ast) : [];
+    if (plans.length === 0) return compileForeachBase(vocabulary, ast, target);
+    const hoist: Assembly = [];
+    for (const plan of plans) {
+        S.zpGenericCseStores.set(plan.store, plan.slot);
+        S.zpGenericCseEmitted.delete(plan.store);
+        hoist.push(`; zp LICM: invariant pure subtree hoisted into ${plan.slot}`,
+            ...compileExprToZpRegister(plan.store, 0, true));
+        S.zpGenericCseStores.delete(plan.store);
+        for (const reuse of plan.reuses) {
+            S.zpGenericCseReuses.set(reuse, { slot: plan.slot, store: plan.store });
+        }
+    }
+    try {
+        return [...hoist, ...compileForeachBase(vocabulary, ast, target)];
+    } finally {
+        for (const plan of plans) {
+            for (const reuse of plan.reuses) S.zpGenericCseReuses.delete(reuse);
+        }
+    }
+}
+
+function compileForeachBase(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     if (!is6502Target(target)) {
         logError(ast.loc, `foreach is not implemented for target '${target}' yet`);
         exit();
