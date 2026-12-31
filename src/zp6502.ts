@@ -4426,8 +4426,16 @@ export function analyzeZpByteRanges(ast: Token) {
             if (event.constantInterval !== undefined) {
                 interval = event.constantInterval;
             } else if (event.boundExpr !== undefined) {
+                // Guarded inc/self-plus: the write lands
+                // above the previous value and at or below
+                // bound + add, so it contributes only a hi
+                // to the join (lo stays with the other
+                // writes), the mirror of the guarded dec
+                // event below. Joining lo at the floor
+                // here would drag a proven init lo back
+                // down on every guarded loop.
                 const bound = zpIntervalOf(event.boundExpr);
-                interval = { lo: floor,
+                interval = { lo: event.cap + 1,
                     hi: Math.min(event.cap, bound.hi + (event.add ?? 0)) };
             } else if (event.lowerBoundExpr !== undefined) {
                 // Guarded dec/self-minus: the write lands
