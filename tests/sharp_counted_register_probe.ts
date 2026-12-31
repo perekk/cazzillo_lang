@@ -223,6 +223,27 @@ if x <= 999 [acc: acc + 128]
 prin acc
 `);
 
+await runCheck("byte counter limit 255", `include "lib/std.cazz"
+'sum 0
+loop i 255 !< [sum: sum + 1]
+prin sum
+`);
+await runCheck("number counter past byte limit", `include "lib/std.cazz"
+'i 300
+'sum 0
+while i < 76 [sum: sum + 1 i: i + 1]
+'j 70
+while j < 76 [sum: sum + 1 j: j + 1]
+prin sum prin " " prin j
+`);
+await runCheck("byte counter variable limit", `include "lib/std.cazz"
+'i 0 !<
+'n 200 !<
+'sum 0
+while i < n [sum: sum + 1 i: i + 1]
+prin sum prin " " prin i
+`);
+
 // Asm-level: a counted loop alone emits INC X and no
 // RT_LT16; the in-place crc form emits no shift/xor
 // runtime for its self operations.
@@ -236,6 +257,26 @@ prin sum
     const asm = counted.asm;
     check(`counted loop INC X${tag}`, asm.includes("INC X"));
     check(`counted loop no RT_LT16${tag}`, !asm.includes("RT_LT16:"));
+    // Byte-limit test: no high-byte compare, no jump
+    // over the body; fallthrough with BC to end.
+    const byteLimit = await compileSharp(`include "lib/std.cazz"
+'i 0
+'sum 0
+while i < 76 [sum: sum + i i: i + 1]
+prin sum
+`, compact);
+    check(`byte-limit test economical${tag}`,
+        byteLimit.asm.includes("LDA XH\nBNZ counted_end")
+        && byteLimit.asm.includes("CPA #$4C\nBC counted_end")
+        && !byteLimit.asm.includes("CPA #$00"));
+    const byteCounter = await compileSharp(`include "lib/std.cazz"
+'sum 0
+loop i 200 !< [sum: sum + i]
+prin sum
+`, compact);
+    check(`byte-counter test low byte only${tag}`,
+        /LDA XL\nCPA slot_\d+\+1\nBC counted_end/.test(byteCounter.asm)
+        && !byteCounter.asm.includes("LDA XH\nCPA"));
 }
 
 console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);

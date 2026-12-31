@@ -1362,6 +1362,11 @@ function countedShape(token: Token): {
     }
     if (stepImm === null && stepDef === null) return null;
     if (counter.out === "byte" && stepImm !== 1) return null;
+    // A Byte counter against a limit past 255 never
+    // exits in the plain form (the increment wraps);
+    // X would exit at the limit, so keep it plain.
+    if (counter.out === "byte" && limitImm !== null
+        && limitImm > 255) return null;
     // The rest of the body must not assign the counter,
     // take its address, or leave the loop sideways.
     // Nested loops are fine (see the header comment);
@@ -1735,14 +1740,33 @@ function compileCountedWhile(token: Token): Assembly | null {
     const end = newLabel("counted_end");
     const imm = (b: number) =>
         `#$${(b & 0xff).toString(16).toUpperCase().padStart(2, "0")}`;
-    const test: Assembly = limitImm !== null
+    // Economical test, fallthrough into the body:
+    // branch to end only, never jump over it. A byte
+    // limit needs no high-byte compare against zero
+    // (BNZ alone: XH nonzero means X >= 256 > limit),
+    // and a Byte counter's XH is invariantly zero
+    // (slot hi byte is masked on every store, reloads
+    // after user calls included; the limit is at most
+    // 255, so the increment exits before any wrap),
+    // so its test is the low byte alone: three
+    // instructions where the general form had eight.
+    const test: Assembly = def.out === "byte"
+        ? ["LDA XL",
+            limitImm !== null
+                ? `CPA ${imm(limitImm & 0xff)}`
+                : `CPA ${slotLabel(limitDef!)}+1`,
+            `BC ${end}`]
+        : limitImm !== null && limitImm <= 255
+        ? ["LDA XH", `BNZ ${end}`, "LDA XL",
+            `CPA ${imm(limitImm)}`, `BC ${end}`]
+        : limitImm !== null
         ? ["LDA XH", `CPA ${imm(limitImm >> 8)}`, `BNC ${bodyLabel}`,
             `BNZ ${end}`, "LDA XL", `CPA ${imm(limitImm & 0xff)}`,
-            `BNC ${bodyLabel}`, `JMP ${end}`]
+            `BC ${end}`]
         : ["LDA XH", `CPA ${slotLabel(limitDef!)}`,
             `BNC ${bodyLabel}`, `BNZ ${end}`,
             "LDA XL", `CPA ${slotLabel(limitDef!)}+1`,
-            `BNC ${bodyLabel}`, `JMP ${end}`];
+            `BC ${end}`];
     const cursors = planCursors(body, def, stepImm, stepDef);
     const previous = registerVar;
     const previousSites = cursorSites;
@@ -5391,6 +5415,116 @@ function lcdRuntime(
 
 // --- program -------------------------------------------------
 
+// Compact outlining: a straight-line sequence the
+// program repeats verbatim (slot syncs around nested
+// counted loops are the measured case) is emitted
+// once as a shared routine, each site a 3-byte SJP.
+// Size first, as compact declares: the SJP/RTN pair
+// costs cycles at every site, so a sequence is
+// outlined only when the byte saving is at least 4
+// after paying every call site and the RTN --
+// (count-1)*seqBytes - count*3 - 1 >= 4, measured
+// on the bench corpus (sieve slot syncs save 6+6,
+// crc push-imm 4, scroll/calls nothing qualifies).
+// Eligible lines are fallthrough only: no labels,
+// branches, data, hardware-stack pushes/pops (the
+// outline's own return address would sit under
+// them), and no threaded helper call, whose inline
+// operand after the SJP would be read from inside
+// the outline instead of the call site. SJP/RTN
+// preserve A/X/Y/U and flags, so an eligible
+// sequence behaves identically outlined.
+function outlineSize(line: string): number {
+    const m = line.match(/^([A-Z]+)\s*(.*)$/);
+    if (m === null) return 3;
+    const [, op, operand] = m;
+    if (operand === "") return 1;
+    if (op === "SJP" || op === "JMP") return 3;
+    if (/^(ADM|ANM|ORM|EORM)$/.test(op)) return 4;
+    if (operand.startsWith("#")) return 2;
+    if (/^[A-Z][HL]?$/.test(operand)) return op.length > 3 ? 2 : 1;
+    if (operand.startsWith("(")) return 1;
+    return 3; // absolute label/address operand
+}
+
+function outlineEligible(line: string): boolean {
+    if (!/^(LDA|STA|LD|LDX|LDY|INC|DEC|REC|SEC|ADC|SBC|CPA|ORA|AND|EOR|ADM|ANM|ORM|EORM|SJP) /.test(line)
+        && !/^(REC|SEC)$/.test(line)) return false;
+    // Threaded helpers read their inline operand
+    // through the return address: never outline one.
+    if (/^SJP RT_(PUSHIMM8I|POPTOI|LOADSLOTI|PUSHADDRI|LOADSLOTWIDE|POPTOWIDE|OUTLINE)/.test(line)) {
+        return false;
+    }
+    return true;
+}
+
+function outlineCompact(parts: Assembly[]): {
+    parts: Assembly[], routines: Assembly,
+} {
+    const routines: Assembly = [];
+    let current = parts.map(p => [...p]);
+    for (let round = 0; round < 16; round++) {
+        let best: {
+            seq: string[], bytes: number, saving: number,
+            sites: { part: number, at: number }[],
+        } | null = null;
+        for (let n = 3; n <= 8; n++) {
+            const seen = new Map<string,
+                { part: number, at: number }[]>();
+            current.forEach((part, pi) => {
+                for (let i = 0; i + n <= part.length; i++) {
+                    const seq = part.slice(i, i + n);
+                    if (!seq.every(outlineEligible)) continue;
+                    const key = seq.join("\n");
+                    if (!seen.has(key)) seen.set(key, []);
+                    seen.get(key)!.push({ part: pi, at: i });
+                }
+            });
+            for (const [key, positions] of seen) {
+                const sites: { part: number, at: number }[] = [];
+                const lastAt = new Map<number, number>();
+                for (const pos of positions) {
+                    if (pos.at >= (lastAt.get(pos.part) ?? -n) + n) {
+                        sites.push(pos);
+                        lastAt.set(pos.part, pos.at);
+                    }
+                }
+                if (sites.length < 2) continue;
+                const seq = key.split("\n");
+                const bytes = seq.reduce(
+                    (sum, line) => sum + outlineSize(line), 0);
+                const saving = (sites.length - 1) * bytes
+                    - sites.length * 3 - 1;
+                if (saving >= 4
+                    && (best === null || saving > best.saving)) {
+                    best = { seq, bytes, saving, sites };
+                }
+            }
+        }
+        if (best === null) break;
+        const label = `RT_OUTLINE_${round}`;
+        routines.push(`${label}:`, ...best.seq, "RTN");
+        const byPart = new Map<number, Set<number>>();
+        for (const site of best.sites) {
+            if (!byPart.has(site.part)) byPart.set(site.part, new Set());
+            byPart.get(site.part)!.add(site.at);
+        }
+        current = current.map((part, pi) => {
+            const starts = byPart.get(pi);
+            if (starts === undefined) return part;
+            const out: Assembly = [];
+            for (let i = 0; i < part.length; i++) {
+                if (starts.has(i)) {
+                    out.push(`SJP ${label}`);
+                    i += best!.seq.length - 1;
+                } else out.push(part[i]);
+            }
+            return out;
+        });
+    }
+    return { parts: current, routines };
+}
+
 export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     labelIndex = 0;
     stringIndex = 0;
@@ -5412,10 +5546,16 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     romRevision = sharpRomRevision(options.romRevision);
 
     markReachable(prog);
-    const body = compileBlock(prog);
-    const functions: Assembly = [];
+    let body = compileBlock(prog);
+    let functions: Assembly = [];
     for (const signature of reachable) {
         functions.push(...compileFunction(signature));
+    }
+    let outlined: Assembly = [];
+    if (compact) {
+        const result = outlineCompact([body, functions]);
+        [body, functions] = result.parts;
+        outlined = result.routines;
     }
     // Library naked asm may call generic runtime
     // routines by their RT_ label (RT_ALLOC, RT_TRAP),
@@ -5424,7 +5564,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     // so those routines are pulled in. Unknown RT_
     // names (user labels, scratch cells) are ignored
     // by the closure.
-    for (const line of [...body, ...functions]) {
+    for (const line of [...body, ...functions, ...outlined]) {
         for (const m of line.matchAll(/\bRT_([A-Z][A-Z0-9_]*)\b/g)) {
             usedRuntime.add(m[1]);
         }
@@ -5441,7 +5581,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     // DCE below keys off references, and the entry
     // itself must not be the only referrer); the
     // cursor is zeroed by LCD_CLEAR when printing.
-    const emittedCode = [...body, ...functions, ...runtime].join("\n");
+    const emittedCode = [...body, ...functions, ...outlined, ...runtime].join("\n");
     const usesHeap = /\bRT_HEAP\b/.test(emittedCode);
     const usesCursor = /\bRT_CURSOR\b/.test(emittedCode);
     const lines: Assembly = [
@@ -5474,6 +5614,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         "SIE",
         "RTN",
         ...functions,
+        ...outlined,
         ...runtime,
     ];
     for (const s of strings) {
