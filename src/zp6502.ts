@@ -3538,8 +3538,11 @@ export function zpBoolSelectAsm(
 // the three-way outcome, no sign-extension into a
 // register pair. The other side must be provably inside
 // -128..127 (a literal in range, an SByte field or slot,
-// a Byte field proven <= 127): a wider value promotes
-// past the byte and a biased byte compare would lie.
+// a Byte field proven <= 127, an SNumber slot or field
+// whose interval is proven inside the byte): a wider
+// value promotes past the byte and a biased byte compare
+// would lie. A proven SNumber reads its low byte only,
+// which is the whole value sign-extended.
 // Pure reads both sides, staging the biased right byte
 // in R<reg+1> when it is not an immediate.
 export type ZpSignedByteComparePlan = {
@@ -3577,6 +3580,28 @@ export function zpSignedByteFieldComparePlan(
             if (variable !== undefined && variable.size === 1) {
                 return { load: [`LDA ${variable.address}`],
                     sbyteField: false };
+            }
+        }
+        // An SNumber slot (or field) whose interval is
+        // proven inside -128..127: the low byte is the
+        // whole value, so the biased byte compare is
+        // exact. An unproven SNumber keeps the wide path.
+        if (unwrapped.out === "snumber") {
+            const interval = zpIntervalOf(token);
+            if (interval.lo >= -128 && interval.hi <= 127) {
+                if (field !== undefined && field.size === 2) {
+                    return {
+                        load: [`LDY #${field.offset}`,
+                            `LDA (${field.pointer}),Y`],
+                        sbyteField: false,
+                    };
+                }
+                const variable = zpScalarVariable(unwrapped);
+                if (variable !== undefined && variable.size === 2
+                    && !zpIsXIndex(unwrapped)) {
+                    return { load: [`LDA ${variable.address}`],
+                        sbyteField: false };
+                }
             }
         }
         return undefined;
