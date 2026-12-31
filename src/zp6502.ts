@@ -15493,6 +15493,53 @@ export function zpIntegerConstantBits(ast: Token):
             ? { bits: then, width, signed: signedOf(token.out) }
             : undefined;
     }
+    if (token.out === "bool" && token.childs.length === 2
+        && ["lt", "lteq", "gt", "gteq", "eq", "and", "or"]
+            .includes(token.type)) {
+        // Exact operands fold a comparison or boolean
+        // combination to an exact bool, so a scalar or
+        // field initialised from one stays exact for
+        // every consumer. Mixed signedness comparisons
+        // refuse: their promotion reading is not the
+        // plain value of each side. Both sides must be
+        // exact, no short-circuit claim over an unknown
+        // side with effects nobody folded.
+        const left = zpIntegerConstantBits(token.childs[0]);
+        const right = zpIntegerConstantBits(token.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        const valueOf = (constant: { bits: bigint, width: number,
+            signed: boolean }): bigint =>
+            constant.signed
+                && (constant.bits >> BigInt(constant.width - 1)) !== 0n
+                ? constant.bits - (1n << BigInt(constant.width))
+                : constant.bits;
+        let result: boolean;
+        if (token.type === "and" || token.type === "or") {
+            if (token.childs[0].out !== "bool"
+                || token.childs[1].out !== "bool") return undefined;
+            result = token.type === "and"
+                ? left.bits !== 0n && right.bits !== 0n
+                : left.bits !== 0n || right.bits !== 0n;
+        } else {
+            if (left.signed !== right.signed) return undefined;
+            const a = valueOf(left), b = valueOf(right);
+            result = token.type === "lt" ? a < b
+                : token.type === "lteq" ? a <= b
+                : token.type === "gt" ? a > b
+                : token.type === "gteq" ? a >= b
+                : a === b;
+        }
+        return { bits: result ? 1n : 0n, width: 8, signed: false };
+    }
+    if (token.type === "not" && token.out === "bool"
+        && token.childs.length === 1) {
+        const child = zpIntegerConstantBits(token.childs[0]);
+        if (child === undefined || token.childs[0].out !== "bool") {
+            return undefined;
+        }
+        return { bits: child.bits === 0n ? 1n : 0n,
+            width: 8, signed: false };
+    }
     if (token.childs.length === 2
         && ["plus", "minus", "mult", "div", "mod", "band", "bor",
             "bxor", "shl", "shr"].includes(token.type)) {
