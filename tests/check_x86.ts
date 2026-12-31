@@ -765,17 +765,18 @@ print empty #
 `);
 
 // Packed aggregates (Perekk 2026-12-31): Byte/SByte/
-// Bool one byte in arrays and struct fields, no
-// padding, strides observed through !addr. Native
-// only: the simulator layout is logical.
+// Bool one byte, Long/SLong four, in arrays and
+// struct fields, no padding, strides observed
+// through !addr. Native only: the simulator layout
+// is logical.
 await checkExpected("packed byte aggregates",
     read("tests/packed_probe.cazz"),
     "[200 100 50]\n1\n255\n[200 255 7]\n[5 -5 127]\n5,-5,127,\n" +
     "[Y N Y]\n2\n[0 0 0 44]\n[14 46 72]\n1\n" +
     "TAG: 3\nN: 70000\nSB: -9\nBIG: 3000000000\nOK: Y\nSL: -70000\nNAME: MIX\n" +
-    "1\n8\n1\n8\n1\n" +
+    "1\n8\n1\n4\n1\n" +
     "TAG: 250\nN: 70000\nSB: 12\nBIG: 5\nOK: Y\nSL: -70000\nNAME: MIX\n" +
-    "[70000 5 3000000000]\n8\n4294967295\n[5 -70000]\n8\n" +
+    "[70000 5 3000000000]\n4\n4294967295\n[5 -70000]\n4\n" +
     "PACKED PROBE ALL OK\n");
 
 // Structs: nested records, array fields, missing-field

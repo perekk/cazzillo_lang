@@ -2585,6 +2585,13 @@ export function storageSizeOfValueType(context: Context, t: ValueType, target: T
         && (rep === "byte" || rep === "sbyte" || rep === "bool")) {
         return 1;
     }
+    // Long/SLong likewise four bytes in an aggregate,
+    // the C64 layout (Perekk 2026-12-31, separate step
+    // from the Byte packing so numbers attribute).
+    if ((target === "linux" || target === "freebsd")
+        && (rep === "long" || rep === "slong")) {
+        return 4;
+    }
     return sizeOfValueType(context, rep, target, true, 1);
 }
 

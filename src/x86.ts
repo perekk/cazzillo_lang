@@ -119,7 +119,8 @@
 // Stage 3 representation, declared: aggregate layout
 // is packed, as on the C64 (Perekk 2026-12-31). A
 // Byte, SByte or Bool array element or struct field
-// occupies one byte, other scalars and struct
+// occupies one byte, Long/SLong four, other scalars
+// and struct
 // references (a struct value is the address of its
 // arena record) a qword, a pair (string, word, array:
 // address then length) 16 bytes, with no padding, so
@@ -2251,9 +2252,10 @@ function printRuntimeAsm(): Assembly {
 
     // Load the aggregate value at [rcx] into rsi at its
     // storage width: kinds 0/1/9 (Byte/Bool/SByte) are
-    // packed bytes, everything else a qword (pair
-    // length follows at [rcx + 8], read by the caller).
-    // Leaves eax holding the kind, rdx zeroed.
+    // packed bytes, 3/11 (Long/SLong) packed dwords,
+    // everything else a qword (pair length follows at
+    // [rcx + 8], read by the caller). Leaves eax
+    // holding the kind, rdx zeroed.
     const loadStoredValue = (suffix: string): Assembly => [
         "\tmovzx eax, BYTE PTR [rdi]\t; element/field kind",
         "\tcmp eax, 0\t; byte",
@@ -2262,10 +2264,17 @@ function printRuntimeAsm(): Assembly {
         `\tje .Lpv_load_byte_${suffix}`,
         "\tcmp eax, 9\t; sbyte",
         `\tje .Lpv_load_byte_${suffix}`,
+        "\tcmp eax, 3\t; long",
+        `\tje .Lpv_load_dword_${suffix}`,
+        "\tcmp eax, 11\t; slong",
+        `\tje .Lpv_load_dword_${suffix}`,
         "\tmov rsi, QWORD PTR [rcx]",
         `\tjmp .Lpv_load_done_${suffix}`,
         `.Lpv_load_byte_${suffix}:`,
         "\tmovzx esi, BYTE PTR [rcx]\t; packed byte",
+        `\tjmp .Lpv_load_done_${suffix}`,
+        `.Lpv_load_dword_${suffix}:`,
+        "\tmov esi, DWORD PTR [rcx]\t; packed Long",
         `.Lpv_load_done_${suffix}:`,
         "\txor edx, edx",
         "\tmovzx eax, BYTE PTR [rdi]",
@@ -3292,8 +3301,9 @@ function asmEmitter(): X86Emitter {
 //
 // Element and field layout: packed aggregates, as on
 // the C64 (Perekk 2026-12-31). Byte/SByte/Bool occupy
-// one byte in arrays and struct fields, other scalars
-// and struct references a qword, pairs 16 bytes, no
+// one byte in arrays and struct fields, Long/SLong
+// four, other scalars and struct references a qword,
+// pairs 16 bytes, no
 // padding: a Number field can sit at an odd offset,
 // which x86 tolerates. Variables, parameters and
 // returns keep qword slots; only aggregate memory is
@@ -3307,9 +3317,15 @@ function isByteStorageType(type: ValueType): boolean {
     return rep === "byte" || rep === "sbyte" || rep === "bool";
 }
 
+function isLongStorageType(type: ValueType): boolean {
+    const rep = representationType(type);
+    return rep === "long" || rep === "slong";
+}
+
 function elemSize(type: ValueType): number {
     if (isPairType(type)) return 16;
-    return isByteStorageType(type) ? 1 : 8;
+    if (isByteStorageType(type)) return 1;
+    return isLongStorageType(type) ? 4 : 8;
 }
 
 // Load the value at [rcx + offset] into rax (pair:
@@ -3322,6 +3338,8 @@ function loadFromSlotAsm(type: ValueType, offset = 0): Assembly {
     // signed interpretation sign-extends at use).
     const lines: Assembly = isByteStorageType(type)
         ? [`\tmovzx eax, BYTE PTR ${at}`]
+        : isLongStorageType(type)
+        ? [`\tmov eax, DWORD PTR ${at}\t; packed Long, zero-extended`]
         : [`\tmov rax, QWORD PTR ${at}`];
     if (isPairType(type)) {
         lines.push(`\tmov rdx, QWORD PTR [rcx + ${offset + 8}]`);
@@ -3336,6 +3354,8 @@ function storeToSlotAsm(type: ValueType, offset = 0): Assembly {
     const at = offset === 0 ? "[rcx]" : `[rcx + ${offset}]`;
     const lines: Assembly = isByteStorageType(type)
         ? [`\tmov BYTE PTR ${at}, al`]
+        : isLongStorageType(type)
+        ? [`\tmov DWORD PTR ${at}, eax`]
         : [`\tmov QWORD PTR ${at}, rax`];
     if (isPairType(type)) {
         lines.push(`\tmov QWORD PTR [rcx + ${offset + 8}], rdx`);
@@ -3449,6 +3469,8 @@ function arrayBlockEmitter(): X86Emitter {
                         ...heapEscapeAsm(type),
                         size === 1
                             ? `\tmov BYTE PTR [rcx + ${i}], al`
+                            : size === 4
+                            ? `\tmov DWORD PTR [rcx + ${i * size}], eax`
                             : `\tmov QWORD PTR [rcx + ${i * size}], rax`,
                     );
                 }
@@ -3614,13 +3636,14 @@ function atEmitter(): X86Emitter {
                     ...loadFromSlotAsm(type),
                 ];
             }
-            if (elemSize(type) === 8) {
-                // Scaled-index addressing folds index*8
-                // into the load; rcx is left at the
-                // element slot for the addr emitter.
+            if (elemSize(type) === 4 || elemSize(type) === 8) {
+                // Scaled-index addressing folds the
+                // index scaling into the load; rcx is
+                // left at the element slot for the addr
+                // emitter.
                 return [
                     ...baseLines,
-                    "\tlea rcx, [rcx + rax * 8]\t; element slot",
+                    `\tlea rcx, [rcx + rax * ${elemSize(type)}]\t; element slot`,
                     ...loadFromSlotAsm(type),
                 ];
             }
@@ -3701,14 +3724,16 @@ function changeEmitter(): X86Emitter {
                         "\tmov BYTE PTR [rax + r10], r8b",
                     ];
                 }
-                if (elemSize(type) === 8) {
+                if (elemSize(type) === 4 || elemSize(type) === 8) {
                     return [
                         "\tmov r8, rax\t; value",
                         "\tpop r10\t; index",
                         ...lines,
                         `\tmov rax, ${operand}\t; array base`,
                         ...heapEscapeAsm(type, "r8"),
-                        "\tmov QWORD PTR [rax + r10 * 8], r8",
+                        elemSize(type) === 4
+                            ? "\tmov DWORD PTR [rax + r10 * 4], r8d"
+                            : "\tmov QWORD PTR [rax + r10 * 8], r8",
                     ];
                 }
                 return [
@@ -3734,14 +3759,16 @@ function changeEmitter(): X86Emitter {
                     "\tmov BYTE PTR [rax + rcx], r8b",
                 ];
             }
-            if (elemSize(type) === 8) {
+            if (elemSize(type) === 4 || elemSize(type) === 8) {
                 return [
                     "\tmov r8, rax\t; value",
                     "\tpop rcx\t; index",
                     "\tpop rdx\t; length, checked already",
                     "\tpop rax\t; array address",
                     ...heapEscapeAsm(type, "r8"),
-                    "\tmov QWORD PTR [rax + rcx * 8], r8",
+                    elemSize(type) === 4
+                        ? "\tmov DWORD PTR [rax + rcx * 4], r8d"
+                        : "\tmov QWORD PTR [rax + rcx * 8], r8",
                 ];
             }
             return [
