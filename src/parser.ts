@@ -7,7 +7,7 @@
 // facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptArrayLiteralElements, cowSignatures, cowVarsDefinition, shareSignatures, shareVarsDefinition, areTypesEqual, assertChildNumber, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
+    S, adaptArrayLiteralElements, cowFunctionSpec, cowSignatures, cowVarsDefinition, shareSignatures, shareVarsDefinition, areTypesEqual, assertChildNumber, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord, givenTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
@@ -1099,7 +1099,8 @@ function instantiateUnionSignature(
         instantiatedFrom: template,
         unionPlaceholder: true,
     };
-    cowSignatures(definition).push(placeholder);
+    cowSignatures(cowFunctionSpec(definitionContext!, template.token.txt)
+        ?? definition).push(placeholder);
     nameToken.functionSignature = placeholder;
 
     groupByExpectedArityOutZero(
@@ -3959,12 +3960,34 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
     }
     const childListIndices: number[] = [];
     const levelBlockIndices: number[] = [];
+    const unionSignatureTokenIndices: number[] = [];
     for (let i = 0; i < tokens.length; i++) {
         if (childIndices[i].length > 0 || isContainerToken(tokens[i])) {
             childListIndices.push(i);
         }
         if (tokens[i].expansionLevelBlock) levelBlockIndices.push(i);
+        const signature = tokens[i].functionSignature;
+        if (signature !== undefined
+            && (signature.insSets !== undefined
+                || signature.instantiatedFrom !== undefined)) {
+            unionSignatureTokenIndices.push(i);
+        }
     }
+    const functionSpecEntries: ExpansionClonePlan["functionSpecEntries"] = [];
+    contexts.forEach((context, contextIndex) => {
+        for (const name in context.varsDefinition) {
+            const spec = context.varsDefinition[name];
+            if (spec.type !== "function") continue;
+            functionSpecEntries.push({
+                contextIndex,
+                name,
+                spec,
+                union: spec.signatures.some(signature =>
+                    signature.insSets !== undefined
+                    || signature.instantiatedFrom !== undefined),
+            });
+        }
+    });
     return {
         tokens,
         childIndices,
@@ -3975,6 +3998,8 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
             c.element === undefined ? -1 : tokenIndex.get(c.element) ?? -1),
         childListIndices,
         levelBlockIndices,
+        functionSpecEntries,
+        unionSignatureTokenIndices,
     };
 }
 
@@ -4138,17 +4163,15 @@ function buildExpansionScopeTemplate(
     const cloned = cloneExpansionProgram(ancestor, loc);
     const astProgram = cloned.prog;
 
-    // Appending an overload pushes a signature into the
-    // shared function spec it finds; clone the function
-    // specs first so new signatures do not leak into the
-    // ancestor scope's template, where the overloads are
-    // not in scope yet. (A macro expansion inside an
-    // appended definition could also define an overload;
-    // cloning every spec the cloned contexts reference
-    // covers that too, aliases included. Containers
-    // created during the batch start empty, and specs
-    // created during the batch belong to this template
-    // already.)
+    // Function specs are shared with the ancestor
+    // template (macro step 5): appending an overload
+    // copies the spec shell on first mutation through
+    // cowFunctionSpec, so new signatures and stamped
+    // position/priority/isMacro do not leak into the
+    // ancestor scope, where the overload is not in
+    // scope yet -- including an overload a macro
+    // expansion inside an appended definition defines.
+    // The clone only marks each signatures list shared.
     //
     // A union template signature and the combinations
     // instantiated from it are cloned with the spec, and
@@ -4165,8 +4188,7 @@ function buildExpansionScopeTemplate(
     // signatures stay shared: their definition tokens are
     // in the template and execute by index.
     {
-        const tokenMap = new Map(ancestor.clonePlan!.tokens
-            .map((token, i) => [token, cloned.tokens[i]] as const));
+        const plan = ancestor.clonePlan!;
         const signatureMap = new Map<FunctionSignature, FunctionSignature>();
         const specMap = new Map<VarDefinitionSpec, VarDefinitionSpec>();
         const cloneSignature = (signature: FunctionSignature) => {
@@ -4176,39 +4198,30 @@ function buildExpansionScopeTemplate(
             }
             let copy = signatureMap.get(signature);
             if (copy === undefined) {
+                const tokenIndex = plan.tokens.indexOf(signature.token);
                 copy = {
                     ...signature,
-                    token: tokenMap.get(signature.token) ?? signature.token,
+                    token: tokenIndex >= 0
+                        ? cloned.tokens[tokenIndex] : signature.token,
                 };
                 signatureMap.set(signature, copy);
             }
             return copy;
         };
-        // One pass over the shared dictionaries (macro
-        // step 3): Object.values/Object.entries allocated
-        // an array per context per clone, most of them
-        // empty. Writing the spec copy goes through the
-        // copy-on-write dictionary, so iterating the
-        // shared original here is safe.
-        for (const context of cloned.contexts) {
-            const vars = context.varsDefinition;
-            for (const name in vars) {
-                const spec = vars[name];
-                if (spec.type !== "function") continue;
-                let copy = specMap.get(spec);
-                if (copy === undefined) {
-                    copy = {
-                    ...spec,
-                        signatures: spec.signatures.some(signature =>
-                            signature.insSets !== undefined
-                            || signature.instantiatedFrom !== undefined)
-                            ? spec.signatures.map(cloneSignature)
-                            : shareSignatures(spec.signatures),
-                    };
-                    specMap.set(spec, copy);
-                }
-                cowVarsDefinition(context)[name] = copy;
+        for (const entry of plan.functionSpecEntries) {
+            if (!entry.union) {
+                shareSignatures(entry.spec.signatures);
+                continue;
             }
+            let copy = specMap.get(entry.spec);
+            if (copy === undefined) {
+                copy = {
+                    ...entry.spec,
+                    signatures: entry.spec.signatures.map(cloneSignature),
+                };
+                specMap.set(entry.spec, copy);
+            }
+            cowVarsDefinition(cloned.contexts[entry.contextIndex])[entry.name] = copy;
         }
         for (const [signature, copy] of signatureMap) {
             if (signature.instantiatedFrom !== undefined) {
@@ -4217,11 +4230,11 @@ function buildExpansionScopeTemplate(
                     ?? signature.instantiatedFrom;
             }
         }
-        for (const token of cloned.tokens) {
-            if (token.functionSignature !== undefined) {
-                const copy = signatureMap.get(token.functionSignature);
-                if (copy !== undefined) token.functionSignature = copy;
-            }
+        for (const i of plan.unionSignatureTokenIndices) {
+            const token = cloned.tokens[i];
+            const copy = token.functionSignature !== undefined
+                ? signatureMap.get(token.functionSignature) : undefined;
+            if (copy !== undefined) token.functionSignature = copy;
         }
     }
 
@@ -9701,7 +9714,8 @@ function maybePreRegisterRecursiveDefinition(
             && present.signatures.includes(existingPlaceholder)) return;
         if (present?.type === "function") {
             existingPlaceholder.index = present.signatures.length;
-            cowSignatures(present).push(existingPlaceholder);
+            cowSignatures(cowFunctionSpec(nameToken.context, nameToken.txt)
+                ?? present).push(existingPlaceholder);
         } else if (present === undefined) {
             existingPlaceholder.index = 0;
             cowVarsDefinition(nameToken.context)[nameToken.txt] = {
@@ -9814,7 +9828,8 @@ function maybePreRegisterRecursiveDefinition(
         recursivePlaceholder: true,
     };
     if (present?.type === "function") {
-        cowSignatures(present).push(signature);
+        cowSignatures(cowFunctionSpec(nameToken.context, functionName)
+            ?? present).push(signature);
     } else {
         cowVarsDefinition(nameToken.context)[functionName] = {
             type: "function",
@@ -10108,10 +10123,24 @@ function setFunctionDefinition(token: Token) {
     // overload to the outer definition. Only a top-level
     // definition overloads what an include already defined
     // in the global context.
-    const presentDefinition = placeholder !== undefined
+    let presentDefinition = placeholder !== undefined
         || token.context.parent !== undefined
         ? token.context.varsDefinition[functionName] as VarDefinitionFunction | undefined
         : getFunctionDefinition(token);
+    // Registration stamps the spec (arityOut, position,
+    // priority, isMacro) and appends the signature: copy
+    // a shared shell first (macro step 5), in the
+    // context that owns the entry.
+    if (presentDefinition !== undefined) {
+        for (let context: Context | undefined = token.context;
+            context !== undefined; context = context.parent) {
+            if (context.varsDefinition[functionName] === presentDefinition) {
+                presentDefinition = cowFunctionSpec(context, functionName)
+                    ?? presentDefinition;
+                break;
+            }
+        }
+    }
     // A placeholder that created the definition guessed
     // arityOut 1 (a recursive function returns a value);
     // a plain void function corrects it here.

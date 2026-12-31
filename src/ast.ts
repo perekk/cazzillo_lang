@@ -744,6 +744,42 @@ export function cowSignatures(
     return spec.signatures;
 }
 
+// Function spec shell clone-on-write (macro step 5,
+// first slice): a cloned expansion template shares the
+// ancestor's function spec shells instead of copying
+// every one (56,939 spec copies on the x11 compile),
+// marking each signatures list shared. The first
+// mutation that must not leak into the ancestor scope
+// -- registering an overload or a recursive/union
+// placeholder, stamping position/priority/isMacro --
+// goes through cowFunctionSpec on the owning context:
+// a shared signatures list is the mark that the shell
+// is shared, so the shell is copied for this context
+// alone (its signatures list stays shared until
+// cowSignatures copies it for the push). Transient
+// fields rewritten on every use (reference, simOnly)
+// are not COW-guarded: reference is recounted by the
+// pass that resets it, and simOnly on a function spec
+// only retains its registration, which no codegen
+// reads. Union specs are still copied at clone time:
+// their signatures remap to cloned definition tokens.
+export function cowFunctionSpec(
+    context: Context,
+    name: string,
+): VarDefinitionFunction | undefined {
+    const spec = context.varsDefinition[name];
+    if (spec?.type !== "function"
+        || !sharedSignatureLists.has(spec.signatures)) {
+        return spec?.type === "function" ? spec : undefined;
+    }
+    const copy: VarDefinitionFunction = {
+        ...spec,
+        signatures: shareSignatures(spec.signatures),
+    };
+    cowVarsDefinition(context)[name] = copy;
+    return copy;
+}
+
 export type Instruction = {
     txt: string,
     position: InstructionPosition,
@@ -1344,6 +1380,22 @@ export type ExpansionClonePlan = {
     // every token for the rare cases (macro step 4).
     childListIndices: number[],
     levelBlockIndices: number[],
+    // Function spec entries of the template contexts
+    // (macro step 5): the clone shares each spec shell
+    // (cowFunctionSpec copies on first mutation) except
+    // union specs, copied with signatures remapped to
+    // the cloned definition tokens. Precomputed here so
+    // a clone loops over function entries alone instead
+    // of scanning every context's definition table.
+    functionSpecEntries: Array<{
+        contextIndex: number,
+        name: string,
+        spec: VarDefinitionFunction,
+        union: boolean,
+    }>,
+    // Token indices carrying a union functionSignature
+    // the clone must remap to the copied signature.
+    unionSignatureTokenIndices: number[],
 };
 
 // Which child lists an expansion run can mutate is fixed by
