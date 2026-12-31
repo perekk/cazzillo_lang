@@ -1336,6 +1336,14 @@ export type ExpansionClonePlan = {
     contexts: Context[],
     contextParentIndex: number[],
     contextElementIndex: number[],
+    // Token indices whose child list the clone must
+    // materialise (non-empty childs, or an empty
+    // container that definitions splice into) and whose
+    // loc the clone restamps (expansion level blocks):
+    // the clone loops over these instead of rescanning
+    // every token for the rare cases (macro step 4).
+    childListIndices: number[],
+    levelBlockIndices: number[],
 };
 
 // Which child lists an expansion run can mutate is fixed by

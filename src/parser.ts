@@ -3529,68 +3529,88 @@ function isContainerToken(token: Token): boolean {
         || token.type === "array_block";
 }
 
-// Token shell clone (macro step 3): the field list mirrors
-// the Token type in ast.ts exactly -- a new Token field
-// must be added here too, or clones silently lose it.
-// An explicit literal beats spread measurably at template
-// clone scale (1.7M shells on the x11-only compile) and
-// gives every clone the same shape. Substructures
+// Token shell clone (macro steps 3-4): the field list
+// mirrors the Token type in ast.ts exactly -- a new Token
+// field must be added here too, or clones silently lose
+// it. An explicit literal beats spread measurably at
+// template clone scale (2.0M shells on the x11 compile,
+// cloneTokenShell 18% self time before step 4) and gives
+// every clone the same core shape. Substructures
 // (metadata, ins/out, syntaxElements) stay shared until a
 // caller replaces them: copy-on-write at the shell level.
+//
+// Step 4, towards the immutable AST with side state: the
+// shell materialises only the core fields every token
+// carries (measured defined on 68-99% of cloned shells,
+// metadata 33%). The cold mutable state -- signature,
+// foreach info, range stamps, syntax marks, analysis
+// flags -- is copied only when actually defined on the
+// source (functionSignature 7% of shells, foreachInfo
+// and the syntax/dead/range stamps ~0%), so a cloned
+// occurrence pays no slot for state it does not carry;
+// assigning it later materialises the field on that
+// occurrence alone. A missing field reads as undefined,
+// exactly as the .caxx round-trip already produces
+// (undefined fields are not serialised), and no code
+// tests token fields with `in` or Object.keys except
+// becomeOperand, which copies own fields and is
+// indifferent to absent-undefined ones. The link/sim
+// caches (parent, sibling, index, functionIndex,
+// auxSimValue) are cut, as before: relink rebuilds them
+// on the live tree. Sharing the whole shell between
+// ancestor and descendant templates stays blocked by the
+// mutable context/childs/link fields -- that is the
+// linked-occurrence step, not this one.
 function cloneTokenShell(token: Token): Token {
-    return {
+    const cloned: Token = {
         type: token.type,
         txt: token.txt,
         sourceTxt: token.sourceTxt,
         loc: token.loc,
-        internalValueType: token.internalValueType,
         context: token.context,
         expectedArity: token.expectedArity,
         expectedArityOut: token.expectedArityOut,
         grabFromStack: token.grabFromStack,
         ins: token.ins,
         out: token.out,
-        originalOutType: token.originalOutType,
         position: token.position,
         priority: token.priority,
         isUserFunction: token.isUserFunction,
-        functionIndex: token.functionIndex,
         childs: EMPTY_CHILDS,
-        index: undefined,
-        parent: undefined,
-        sibling: undefined,
-        auxSimValue: undefined,
-        parameterReversed: token.parameterReversed,
-        functionSignature: token.functionSignature,
-        foreachInfo: token.foreachInfo,
-        foreachFieldInfo: token.foreachFieldInfo,
-        zpRangeHi: token.zpRangeHi,
-        zpRangeLo: token.zpRangeLo,
         metadata: token.metadata,
-        expansionLevelBlock: token.expansionLevelBlock,
-        nakedBody: token.nakedBody,
-        structName: token.structName,
-        asmIns: token.asmIns,
-        asmOut: token.asmOut,
-        simBody: token.simBody,
-        preGrouped: token.preGrouped,
-        deadInit: token.deadInit,
-        deadStore: token.deadStore,
-        tailCall: token.tailCall,
-        syntaxElements: token.syntaxElements,
-        syntaxSingle: token.syntaxSingle,
-        syntaxMarker: token.syntaxMarker,
-        bareWordType: token.bareWordType,
-        syntaxBinder: token.syntaxBinder,
-        syntaxBinderReference: token.syntaxBinderReference,
-        syntaxDeferredCapture: token.syntaxDeferredCapture,
-        syntaxSplice: token.syntaxSplice,
-        flatSplice: token.flatSplice,
-        deferredMacro: token.deferredMacro,
-        syntaxExpansion: token.syntaxExpansion,
-        groupDeferred: token.groupDeferred,
-        captureFold: token.captureFold,
     };
+    if (token.internalValueType !== undefined) cloned.internalValueType = token.internalValueType;
+    if (token.originalOutType !== undefined) cloned.originalOutType = token.originalOutType;
+    if (token.parameterReversed !== undefined) cloned.parameterReversed = token.parameterReversed;
+    if (token.functionSignature !== undefined) cloned.functionSignature = token.functionSignature;
+    if (token.foreachInfo !== undefined) cloned.foreachInfo = token.foreachInfo;
+    if (token.foreachFieldInfo !== undefined) cloned.foreachFieldInfo = token.foreachFieldInfo;
+    if (token.zpRangeHi !== undefined) cloned.zpRangeHi = token.zpRangeHi;
+    if (token.zpRangeLo !== undefined) cloned.zpRangeLo = token.zpRangeLo;
+    if (token.expansionLevelBlock !== undefined) cloned.expansionLevelBlock = token.expansionLevelBlock;
+    if (token.nakedBody !== undefined) cloned.nakedBody = token.nakedBody;
+    if (token.structName !== undefined) cloned.structName = token.structName;
+    if (token.asmIns !== undefined) cloned.asmIns = token.asmIns;
+    if (token.asmOut !== undefined) cloned.asmOut = token.asmOut;
+    if (token.simBody !== undefined) cloned.simBody = token.simBody;
+    if (token.preGrouped !== undefined) cloned.preGrouped = token.preGrouped;
+    if (token.deadInit !== undefined) cloned.deadInit = token.deadInit;
+    if (token.deadStore !== undefined) cloned.deadStore = token.deadStore;
+    if (token.tailCall !== undefined) cloned.tailCall = token.tailCall;
+    if (token.syntaxElements !== undefined) cloned.syntaxElements = token.syntaxElements;
+    if (token.syntaxSingle !== undefined) cloned.syntaxSingle = token.syntaxSingle;
+    if (token.syntaxMarker !== undefined) cloned.syntaxMarker = token.syntaxMarker;
+    if (token.bareWordType !== undefined) cloned.bareWordType = token.bareWordType;
+    if (token.syntaxBinder !== undefined) cloned.syntaxBinder = token.syntaxBinder;
+    if (token.syntaxBinderReference !== undefined) cloned.syntaxBinderReference = token.syntaxBinderReference;
+    if (token.syntaxDeferredCapture !== undefined) cloned.syntaxDeferredCapture = token.syntaxDeferredCapture;
+    if (token.syntaxSplice !== undefined) cloned.syntaxSplice = token.syntaxSplice;
+    if (token.flatSplice !== undefined) cloned.flatSplice = token.flatSplice;
+    if (token.deferredMacro !== undefined) cloned.deferredMacro = token.deferredMacro;
+    if (token.syntaxExpansion !== undefined) cloned.syntaxExpansion = token.syntaxExpansion;
+    if (token.groupDeferred !== undefined) cloned.groupDeferred = token.groupDeferred;
+    if (token.captureFold !== undefined) cloned.captureFold = token.captureFold;
+    return cloned;
 }
 
 // Deep clone of a token tree for macro expansion input: loc,
@@ -3609,7 +3629,7 @@ function cloneTokenTree(token: Token): Token {
     cloned.childs = token.childs.length > 0
         ? token.childs.map(child => cloneTokenTree(child))
         : isContainerToken(token) ? [] : EMPTY_CHILDS;
-    cloned.functionSignature = undefined;
+    if (cloned.functionSignature !== undefined) cloned.functionSignature = undefined;
         // A cloned foreach token is regrouped in fresh
         // contexts: keeping the original foreachInfo made
         // preprocessForeach return early, so the binder
@@ -3617,11 +3637,13 @@ function cloneTokenTree(token: Token): Token {
         // the clone's body context and the body regroup
         // reported the binder unknown (findcopy carried
         // into a prin expansion).
-    cloned.foreachInfo = undefined;
-    cloned.foreachFieldInfo = undefined;
-    cloned.preGrouped = undefined;
-    cloned.syntaxElements = token.syntaxElements
-        ?.map(element => cloneSyntaxToken(element));
+    if (cloned.foreachInfo !== undefined) cloned.foreachInfo = undefined;
+    if (cloned.foreachFieldInfo !== undefined) cloned.foreachFieldInfo = undefined;
+    if (cloned.preGrouped !== undefined) cloned.preGrouped = undefined;
+    if (token.syntaxElements !== undefined) {
+        cloned.syntaxElements = token.syntaxElements
+            .map(element => cloneSyntaxToken(element));
+    }
     return cloned;
 }
 
@@ -3730,12 +3752,14 @@ function cloneSyntaxToken(
         cloned.childs = node.childs.length > 0
             ? node.childs.map(child => clone(child))
             : isContainerToken(node) ? [] : EMPTY_CHILDS;
-        cloned.functionSignature = undefined;
-        cloned.foreachInfo = undefined;
-        cloned.foreachFieldInfo = undefined;
-        cloned.preGrouped = undefined;
-        cloned.syntaxElements = node.syntaxElements
-            ?.map(element => clone(element));
+        if (cloned.functionSignature !== undefined) cloned.functionSignature = undefined;
+        if (cloned.foreachInfo !== undefined) cloned.foreachInfo = undefined;
+        if (cloned.foreachFieldInfo !== undefined) cloned.foreachFieldInfo = undefined;
+        if (cloned.preGrouped !== undefined) cloned.preGrouped = undefined;
+        if (node.syntaxElements !== undefined) {
+            cloned.syntaxElements = node.syntaxElements
+                .map(element => clone(element));
+        }
         if (cloned.context !== undefined && cloned.context !== node.context
             && node.context?.element === node) {
             cloned.context.element = cloned;
@@ -3933,6 +3957,14 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
     for (let i = 0; i < contexts.length; i++) {
         indexContext(contexts[i].parent);
     }
+    const childListIndices: number[] = [];
+    const levelBlockIndices: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+        if (childIndices[i].length > 0 || isContainerToken(tokens[i])) {
+            childListIndices.push(i);
+        }
+        if (tokens[i].expansionLevelBlock) levelBlockIndices.push(i);
+    }
     return {
         tokens,
         childIndices,
@@ -3941,6 +3973,8 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
         contextParentIndex: contexts.map(c => indexContext(c.parent)),
         contextElementIndex: contexts.map(c =>
             c.element === undefined ? -1 : tokenIndex.get(c.element) ?? -1),
+        childListIndices,
+        levelBlockIndices,
     };
 }
 
@@ -3960,17 +3994,21 @@ function cloneExpansionProgram(
         const aliases = S.contextAliasNames.get(plan.contexts[i]);
         if (aliases !== undefined) S.contextAliasNames.set(contexts[i], new Set(aliases));
     }
-    const tokens: Token[] = plan.tokens.map(cloneTokenShell);
+    const tokens: Token[] = new Array(plan.tokens.length);
     for (let i = 0; i < tokens.length; i++) {
-        const childIndices = plan.childIndices[i];
-        if (childIndices.length > 0) {
-            tokens[i].childs = childIndices.map(j => tokens[j]);
-        } else if (isContainerToken(tokens[i])) {
-            tokens[i].childs = [];
-        }
+        const cloned = cloneTokenShell(plan.tokens[i]);
         const contextIndex = plan.tokenContextIndex[i];
-        tokens[i].context = contextIndex >= 0 ? contexts[contextIndex] : undefined;
-        if (tokens[i].expansionLevelBlock) tokens[i].loc = loc;
+        cloned.context = contextIndex >= 0 ? contexts[contextIndex] : undefined;
+        tokens[i] = cloned;
+    }
+    for (const i of plan.childListIndices) {
+        const childIndices = plan.childIndices[i];
+        tokens[i].childs = childIndices.length > 0
+            ? childIndices.map(j => tokens[j])
+            : [];
+    }
+    for (const i of plan.levelBlockIndices) {
+        tokens[i].loc = loc;
     }
     for (let i = 0; i < contexts.length; i++) {
         const elementIndex = plan.contextElementIndex[i];
