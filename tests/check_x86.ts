@@ -303,6 +303,101 @@ async function checkExpected(name: string, source: string, expected: string,
     }
 }
 
+
+// Native step (Zeno/Aldo, 2026-12-31):
+// lib/native.cazz system-resolution RGB24,
+// immediate and explicit double buffering,
+// against Xvfb on its own display, same
+// declared-skip shape as the groups above.
+{
+    const probe = read("tests/native_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "NATIVE PROBE ALL OK\n";
+    const display = 210 + (Deno.pid % 30);
+    for (const stale of [`/tmp/.X${display}-lock`,
+        `/tmp/.X11-unix/X${display}`]) {
+        try { Deno.removeSync(stale); } catch { /* absent */ }
+    }
+    let xvfb: Deno.ChildProcess | undefined;
+    try {
+        xvfb = new Deno.Command("Xvfb", {
+            args: [`:${display}`, "-screen", "0", "1024x768x24"],
+            stdout: "null", stderr: "null",
+        }).spawn();
+    } catch {
+        xvfb = undefined;
+    }
+    if (xvfb === undefined) {
+        check("native probe against Xvfb", true,
+            "(skipped: no Xvfb on this host)");
+    } else {
+        for (let i = 0; i < 50; i++) {
+            try {
+                Deno.statSync(`/tmp/.X11-unix/X${display}`);
+                break;
+            } catch {
+                await new Promise(r => setTimeout(r, 100));
+            }
+        }
+        try {
+            const built = await runCommand(Deno.execPath(),
+                ["run", "--allow-all", root + "cazz.ts",
+                 "linux", "compile", "tests/native_probe.cazz"],
+                root);
+            if (!built.success) {
+                check("native probe against Xvfb", false,
+                    `(CLI compile failed: ${built.stderr})`);
+            } else {
+                const env: Record<string, string> = { ...Deno.env.toObject(), DISPLAY: `:${display}` };
+                delete env.XAUTHORITY;
+                const ran = await runCommand(
+                    root + "tests/native_probe", [], undefined, { env });
+                check("native probe against Xvfb",
+                    ran.code === 0
+                    && decoder.decode(ran.stdout) === expected,
+                    `(exit ${ran.code}, native ${JSON.stringify(decoder.decode(ran.stdout))})`);
+                try { Deno.removeSync(root + "tests/native_probe"); } catch { /* gone */ }
+                try { Deno.removeSync(root + "tests/native_probe.asm"); } catch { /* gone */ }
+            }
+        } finally {
+            try { xvfb.kill(); } catch { /* already gone */ }
+            await xvfb.status;
+        }
+    }
+}
+
+// Retro sound (Umberto/Valentina/Zeno,
+// 2026-12-31): SID words over the declared
+// synthesiser, OSS/ALSA refusal without a real
+// device. No server needed; CLI compile for the
+// same .caxx reason as the X11 groups.
+{
+    const probe = read("tests/retro_sound_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "RETRO SOUND PROBE ALL OK\n";
+    const built = await runCommand(Deno.execPath(),
+        ["run", "--allow-all", root + "cazz.ts",
+         "linux", "compile", "tests/retro_sound_probe.cazz"],
+        root);
+    if (!built.success) {
+        check("retro sound probe", false,
+            `(CLI compile failed: ${built.stderr})`);
+    } else {
+        const ran = await runCommand(
+            root + "tests/retro_sound_probe", []);
+        check("retro sound probe",
+            ran.code === 0
+            && decoder.decode(ran.stdout) === expected,
+            `(exit ${ran.code}, native ${JSON.stringify(decoder.decode(ran.stdout))})`);
+        try { Deno.removeSync(root + "tests/retro_sound_probe"); } catch { /* gone */ }
+        try { Deno.removeSync(root + "tests/retro_sound_probe.asm"); } catch { /* gone */ }
+    }
+}
+
 // Curated examples: straight-line (01, 05) and the
 // stage-2 set (variables, comparisons, if/either,
 // while, contexts, functions).
