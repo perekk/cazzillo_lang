@@ -130,6 +130,8 @@ struct Retro [
     'queue "" 'reply "" 'last-error-code 0
     'last-error-seq 0 'last-error-bad 0 'wm-delete 0
     'max-request 0 'format-bpp 0 'format-pad 0
+    'xkb-opcode 0 'shm-opcode 0 'shm-seg 0
+    'shm-id 0 'shm-addr 0 'shm-size 0
   ]]
   'win 0 'gc 0 'delete 0 'win-w 0 'win-h 0
   'fb [x11-zeros 64000] 'pal-rgb [x11-zeros 768]
@@ -1527,13 +1529,15 @@ def RETRO_SPR_PRIO 8
 ; lib/c64.cazz, PA*8+PB) mapped through X
 ; keysyms, so the layout is the server's, not
 ; evdev numbers baked in. The mapping table is
-; built lazily from GetKeyboardMapping on first
-; use; a key with no keysym on this layout reads
-; never down, declared. Servers whose core map
-; is empty (Xvfb without a loaded keymap: the
-; reply carries per=7 and length 0, measured)
-; fall back to the evdev keycode table below,
-; declared seam until an XKB GetMap phase.
+; built lazily on first use, in this order:
+; XKB GetMap (layout independent, groups
+; included), then core GetKeyboardMapping,
+; then the evdev keycode table below when both
+; maps are empty (Xvfb without a loaded keymap:
+; the core reply carries per=7 and length 0,
+; measured). retro-keymap-source says which:
+; 1 XKB, 2 core, 3 evdev. A key with no keysym
+; on this layout reads never down, declared.
 ; retro-key-code exposes
 ; the resolved X keycode for probes and tools.
 def KEY_DELETE 0 def KEY_RETURN 1
@@ -1588,6 +1592,7 @@ def KEY_Q 62 def KEY_STOP 63
 ]
 'retro-key-codes x11-zeros 64
 'retro-keymap-built 0
+'retro-keymap-source 0
 'retro-keymap-reply ""
 'retro-keymap-per 0
 'retro-keysym-keycode :['keysym Number
@@ -1611,45 +1616,107 @@ def KEY_Q 62 def KEY_STOP 63
   ]
   found
 ]
+; Internal: fill retro-key-codes from an XKB
+; GetMap reply; returns how many KEY_* codes
+; resolved. Descriptors at 40, keysyms after.
+; Internal: fill retro-key-codes from an XKB
+; GetMap reply in one pass over keycodes and
+; their keysyms; returns how many KEY_* codes
+; resolved. Descriptors at 40, keysyms after.
+; Internal: fill retro-key-codes from an XKB
+; GetMap reply in one pass: per keycode an
+; 8-byte descriptor then its keysyms,
+; interleaved. Returns how many KEY_* codes
+; resolved.
+'retro-keymap-from-xkb :['xkb-reply String
+  'xkb-found 0
+  if xkb-reply # >= 40 [
+    'xkb-first [peek [xkb-reply !addr + 17]] !n
+    'xkb-total x11-get xkb-reply 18 2
+    'xkb-nkeys [peek [xkb-reply !addr + 20]] !n
+    if 40 + xkb-nkeys * 8 + xkb-total * 4
+        <= xkb-reply # [
+      'xkb-k 0
+      while xkb-k < 64 [
+        poke [retro-key-codes !addr + xkb-k] 0 !<
+        inc xkb-k
+      ]
+      'xkb-off 40
+      'xkb-code 0
+      while xkb-code < xkb-nkeys [
+        'xkb-nsyms x11-get xkb-reply xkb-off + 6 2
+        xkb-off: xkb-off + 8
+        'xkb-g 0
+        while xkb-g < xkb-nsyms [
+          'xkb-sym x11-get xkb-reply
+            xkb-off + xkb-g * 4 4
+          'xkb-k 0
+          while xkb-k < 64 [
+            if [xkb-sym = [retro-key-keysyms at xkb-k]]
+                and [[peek [retro-key-codes !addr
+                  + xkb-k]] !n = 0] [
+              poke [retro-key-codes !addr + xkb-k]
+                [xkb-first + xkb-code] !<
+              inc xkb-found
+            ]
+            inc xkb-k
+          ]
+          inc xkb-g
+        ]
+        xkb-off: xkb-off + xkb-nsyms * 4
+        inc xkb-code
+      ]
+    ]
+  ]
+  xkb-found
+]
 'retro-build-keymap :[
   if [retro-keymap-built = 0] and
       [retro-connected? retro-screen] [
     'd retro-screen -> display
-    'reply x11-get-keyboard-mapping d
-    if reply # >= 32 [
-      'per [peek [reply !addr + 1]] !n
-      'count [d -> max-keycode] - [d -> min-keycode] + 1
-      'k 0
-      while k < 64 [
-        'want retro-key-keysyms at k
-        'found 0
-        'code 0
-        while code < count [
-          'g 0
-          while g < per [
-            'sym x11-get reply
-              32 + [code * per + g] * 4 4
-            if [sym = want] and [found = 0] [
-              found: [d -> min-keycode] + code
-            ]
-            inc g
-          ]
-          inc code
-        ]
-        poke [retro-key-codes !addr + k] found !<
-        inc k
-      ]
-      retro-keymap-reply: reply
-      retro-keymap-per: per
+    'xreply x11-xkb-get-map d
+    'xfound retro-keymap-from-xkb xreply
+    either xfound > 0 [
+      retro-keymap-source: 1
       retro-keymap-built: 1
-      if reply # <= 32 [
+    ] [
+      'reply x11-get-keyboard-mapping d
+      if reply # >= 32 [
+        'per [peek [reply !addr + 1]] !n
+        'count [d -> max-keycode] - [d -> min-keycode] + 1
         'k 0
         while k < 64 [
-          poke [retro-key-codes !addr + k]
-            [retro-key-fallback at k] !<
+          'want retro-key-keysyms at k
+          'found 0
+          'code 0
+          while code < count [
+            'g 0
+            while g < per [
+              'sym x11-get reply
+                32 + [code * per + g] * 4 4
+              if [sym = want] and [found = 0] [
+                found: [d -> min-keycode] + code
+              ]
+              inc g
+            ]
+            inc code
+          ]
+          poke [retro-key-codes !addr + k] found !<
           inc k
         ]
-        retro-keymap-built: 2
+        retro-keymap-reply: reply
+        retro-keymap-per: per
+        retro-keymap-source: 2
+        retro-keymap-built: 1
+        if reply # <= 32 [
+          'k 0
+          while k < 64 [
+            poke [retro-key-codes !addr + k]
+              [retro-key-fallback at k] !<
+            inc k
+          ]
+          retro-keymap-source: 3
+        ]
       ]
     ]
   ]

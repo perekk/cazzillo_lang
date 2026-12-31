@@ -110,6 +110,12 @@ struct XDisplay [
   'max-request Number
   'format-bpp Number
   'format-pad Number
+  'xkb-opcode Number
+  'shm-opcode Number
+  'shm-seg Number
+  'shm-id Number
+  'shm-addr Number
+  'shm-size Number
 ]
 
 ; One event, decoded from the 32-byte packet.
@@ -436,7 +442,9 @@ struct XEvent [
     'blue-mask 0 'min-keycode 0 'max-keycode 0
     'queue "" 'reply "" 'last-error-code 0 'last-error-seq 0
     'last-error-bad 0 'wm-delete 0 'max-request 0
-    'format-bpp 0 'format-pad 0
+    'format-bpp 0 'format-pad 0 'xkb-opcode 0
+    'shm-opcode 0 'shm-seg 0 'shm-id 0
+    'shm-addr 0 'shm-size 0
   ]
   'host x11-display-host
   'sock either [host = ""] or [host = "unix"] or
@@ -823,6 +831,78 @@ struct XEvent [
   reply # > 0
 ]
 
+
+; QueryExtension: major opcode of a named
+; extension, 0 when absent or on failure.
+; Reply: present at byte 8, major opcode at 9.
+'x11-query-extension :['d XDisplay 'name String
+  either x11-connected? d [
+    'req x11-zeros 8
+    poke req !addr 98 !<
+    'padded x11-pad4 name
+    x11-put req 2 2 + padded # / 4 2
+    x11-put req 4 name # 2
+    drop x11-send d req . padded
+    'reply x11-wait-reply d 5000
+    either [reply # >= 32] and
+        [[peek [reply !addr + 8]] !n > 0] [
+      [peek [reply !addr + 9]] !n
+    ] [
+      0
+    ]
+  ] [
+    0
+  ]
+]
+
+; XKB GetMap for the core keyboard, keysyms
+; only (full = XkbKeySymsMask): reply packet
+; or "" when the extension is absent, refuses
+; UseExtension, or the request fails. Reply
+; shape (XKBproto): 40-byte header, present at
+; 12, firstKeySym at 17, totalSyms at 18,
+; nKeySyms at 20; then per keycode an 8-byte
+; SymMap descriptor (width at +5, nSyms at +6)
+; followed by its nSyms CARD32 keysyms,
+; interleaved, totalSyms in all. This is
+; the layout-independent keymap: the server
+; reports what each keycode means on the
+; current layout, groups included.
+'x11-xkb-get-map :['d XDisplay
+  if [d -> xkb-opcode] = 0 [
+    d -> xkb-opcode:
+      x11-query-extension d "XKEYBOARD"
+    if [d -> xkb-opcode] > 0 [
+      'use x11-zeros 8
+      poke use !addr [d -> xkb-opcode] !<
+      poke [use !addr + 1] 0 !<
+      x11-put use 2 2 2
+      x11-put use 4 1 2
+      x11-put use 6 0 2
+      drop x11-send d use
+      'ureply x11-wait-reply d 5000
+      if [ureply # < 32] or
+          [[peek [ureply !addr + 1]] !n = 0] [
+        d -> xkb-opcode: 0
+      ]
+    ]
+  ]
+  either [d -> xkb-opcode] > 0 [
+    'req x11-zeros 28
+    poke req !addr [d -> xkb-opcode] !<
+    poke [req !addr + 1] 8 !<
+    x11-put req 2 7 2
+    x11-put req 4 256 2
+    x11-put req 6 2 2
+    poke [req !addr + 12] [d -> min-keycode] !<
+    poke [req !addr + 13]
+      [[d -> max-keycode] - [d -> min-keycode] + 1] !<
+    drop x11-send d req
+    x11-wait-reply d 5000
+  ] [
+    ""
+  ]
+]
 
 ; GetKeyboardMapping: reply packet or "" on
 ; failure. Byte 1 is keysyms per keycode, then

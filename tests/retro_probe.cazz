@@ -264,6 +264,7 @@ if [a2 # > 0] and [[a2 at 0] = "timing"] [
 graphics lores
 
 check "keymap KEY_A" [retro-key-code KEY_A !<] > 0
+check "keymap source xkb" retro-keymap-source = 1
 check "keymap KEY_SPACE" [retro-key-code KEY_SPACE !<] > 0
 check "keymap distinct"
   [[retro-key-code KEY_A !<] =
