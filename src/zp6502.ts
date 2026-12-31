@@ -2192,7 +2192,21 @@ export function zpProvablyBool(ast: Token,
     if (token.type === "literal" && token.out === "bool") return token.txt === "true";
     if (token.type === "word" && token.childs.length === 0) {
         const def = zpValueDef(token);
-        return def === undefined ? undefined : env.get(def.token);
+        const fromEnv = def === undefined
+            ? undefined : env.get(def.token);
+        if (fromEnv !== undefined) return fromEnv;
+        // An exact Bool scalar or field (single-write
+        // declaration proven by the exact join) is a
+        // constant condition wherever it is read.
+        if (token.out === "bool") {
+            const bits = zpIntegerConstantBits(token)?.bits;
+            if (bits !== undefined) return bits !== 0n;
+        }
+        return undefined;
+    }
+    if (token.type === "arrow" && token.out === "bool") {
+        const bits = zpIntegerConstantBits(token)?.bits;
+        if (bits !== undefined) return bits !== 0n;
     }
     if (token.type === "not" && token.childs.length === 1) {
         const inner = zpProvablyBool(token.childs[0], env);
@@ -2717,8 +2731,14 @@ export function analyzeZpByteRanges(ast: Token) {
     // Every guard a branch condition proves, compound
     // conditions included: the true branch of an and
     // proves both sides, the false branch of an or
-    // proves both inverses, not flips, and the dual
-    // shapes (or true, and false) prove neither side.
+    // proves both inverses, not flips. The dual
+    // shapes (or true, and false) prove a side when
+    // the other side is proven exact or by interval:
+    // [x > 10] or [9 < 1] runs only when x > 10, and
+    // the either else of [x < 10] and [3 < 5] only
+    // when x >= 10. At scan time only literal sides
+    // prove; the read stamp after the fixpoint also
+    // sees interval and exact-scalar sides.
     // lower marks a lower-bound guard in the branch;
     // strictness flips under inversion, as the single
     // guard forms already did.
@@ -2732,6 +2752,21 @@ export function analyzeZpByteRanges(ast: Token) {
                 ...branchGuards(token.childs[0], invert),
                 ...branchGuards(token.childs[1], invert),
             ];
+        }
+        if (token.childs.length === 2
+            && ((token.type === "or" && !invert)
+                || (token.type === "and" && invert))) {
+            // Or-true needs a proven-false side to force
+            // the other true; and-false a proven-true
+            // side to force the other false.
+            const forcing = token.type === "or" ? false : true;
+            if (zpProvablyBool(token.childs[0]) === forcing) {
+                return branchGuards(token.childs[1], invert);
+            }
+            if (zpProvablyBool(token.childs[1]) === forcing) {
+                return branchGuards(token.childs[0], invert);
+            }
+            return [];
         }
         if (token.type === "not" && token.childs.length === 1) {
             return branchGuards(token.childs[0], !invert);
@@ -4988,12 +5023,6 @@ export function analyzeZpByteRanges(ast: Token) {
     // tightens terminates; the round cap is a safeguard,
     // and programs whose first late stamp tightens
     // nothing pay nothing.
-    for (let round = 0; round < 8; round++) {
-        stampTightened = 0;
-        stamp(ast, new Map());
-        if (stampTightened === 0) break;
-        runFixpoint();
-    }
     // Exact scalars and exact fields feed each other:
     // a field initialised from an exact scalar (through
     // an either or arithmetic, folded in
@@ -5007,6 +5036,7 @@ export function analyzeZpByteRanges(ast: Token) {
     const mutatedFields = new Set(fieldMutations
         .filter(mutation => liveEvent(mutation))
         .map(mutation => mutation.key));
+    const runExactJoin = () => {
     for (let round = 0; round < 8; round++) {
         const before = S.zpExact64Constants.size;
         for (const [key, expr] of exactCandidates) {
@@ -5070,6 +5100,24 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         if (S.zpExact64Constants.size === before) break;
     }
+    };
+    // The exact join runs before the late stamp too:
+    // a compound guard whose side is an exact Bool
+    // scalar ([x > 10] or b, b exact false) stamps
+    // the branch reads only when the exact map is
+    // already populated. It runs again after the
+    // stamp loop, where narrower intervals can make
+    // an either condition provable and seed new
+    // exact values; both runs only add exact values
+    // the joins prove.
+    runExactJoin();
+    for (let round = 0; round < 8; round++) {
+        stampTightened = 0;
+        stamp(ast, new Map());
+        if (stampTightened === 0) break;
+        runFixpoint();
+    }
+    runExactJoin();
 }
 
 export const ZP_STATIC_MAX_BYTES = 4096;
