@@ -35,6 +35,9 @@ const clearAsm = asm.slice(clearAt, clearAt + 400);
 if (!clearAsm.includes("argument 0 redirected")) {
   throw new Error(`bounded change did not redirect:\n${clearAsm}`);
 }
+if (!asm.includes("masked low byte of scalar")) {
+  throw new Error("RMW other operand not in accumulator form");
+}
 const pokeAsm = asm.slice(pokeAt, pokeAt + 400);
 if (!pokeAsm.includes("copied directly into parameter")) {
   throw new Error(`unbounded poke must keep the slot copy:\n${pokeAsm}`);

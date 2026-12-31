@@ -13186,6 +13186,25 @@ export function compileByteExprToAccumulator(ast: Token): Assembly | undefined {
         }
         return undefined;
     }
+    // Masked low byte of a wider scalar: [idx band 7] is
+    // LDA idx / AND #7 whatever the band's own width, the
+    // table-index shape. The mask bounds the result to a
+    // byte, so the accumulator form is exact.
+    if (token.type === "band" && token.childs.length === 2) {
+        const maskSide = zpConstantLiteral(token.childs[0]) !== undefined
+            && zpConstantLiteral(token.childs[0])! <= 255 ? 0 : 1;
+        const mask = zpConstantLiteral(token.childs[maskSide]);
+        const variable = zpScalarVariable(token.childs[1 - maskSide]);
+        if (mask !== undefined && mask >= 0 && mask <= 255
+            && variable !== undefined
+            && !zpIsXIndex(zpUnwrapExpr(token.childs[1 - maskSide]))) {
+            return [
+                `; zp: masked low byte of scalar at ${variable.address} into accumulator, LDA/AND #${mask}`,
+                `LDA ${variable.address}`,
+                `AND #${mask}`,
+            ];
+        }
+    }
     if (token.type === "bnot" && token.out === "byte" && token.childs.length === 1) {
         const left = compileByteExprToAccumulator(token.childs[0]);
         if (left === undefined) return undefined;
@@ -16054,6 +16073,19 @@ export function compileChangeZpRegister(ast: Token): Assembly | undefined {
                 if (zpIsPureExpr(other)
                     && zpExprRegistersNeeded(other) !== undefined
                     && 1 + zpExprRegistersNeeded(other)! <= ZP_REGISTER_COUNT) {
+                    // The other operand in accumulator form
+                    // when it has one (a masked table lookup
+                    // above all): no R1 round trips inside it.
+                    // It must not write R0, which holds the
+                    // loaded element, nor TOS, the element
+                    // pointer, nor call out.
+                    const otherAcc = compileByteExprToAccumulator(other);
+                    const otherAsm = otherAcc !== undefined
+                        && !otherAcc.some(line =>
+                            /^(STA|STX|STY) (R0(\+1)?|TOS(\+1)?)\b/.test(line.trim())
+                            || line.trim().startsWith("JSR"))
+                        ? [...otherAcc, "STA R1"]
+                        : compileExprToZpRegister(other, 1, false);
                     return [
                         `; zp-registers: change ${ast.childs[0].txt} byte element read-modify-write ${value.type}, element address computed once into TOS, no 16-bit stack`,
                         ...compileExprToZpRegister(ast.childs[1], 0, true),
@@ -16061,7 +16093,7 @@ export function compileChangeZpRegister(ast: Token): Assembly | undefined {
                         "LDY #0",
                         "LDA (TOS),Y",
                         "STA R0",
-                        ...compileExprToZpRegister(other, 1, false),
+                        ...otherAsm,
                         "LDA R0",
                         ...(value.type === "plus" ? ["CLC"]
                             : value.type === "minus" ? ["SEC"] : []),
