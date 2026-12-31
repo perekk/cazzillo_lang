@@ -3513,8 +3513,8 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
     const truth = zpComparisonTruth(type)!;
     // A direct struct field on either side reads through
     // (pointer),Y at its offset: LDY before each byte, no
-    // field materialisation into a register pair. Callers
-    // pass at most one field side (Y can hold one offset).
+    // field materialisation into a register pair. Both
+    // sides may be fields: Y reloads per byte.
     const loadLeft = (high: boolean): Assembly => leftField === undefined
         ? [`LDA R${reg}${high ? "+1" : ""}`]
         : high && leftField.size === 1 ? ["LDA #0"]
@@ -3885,8 +3885,8 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         const skip = `zp_br_eq_skip_${id}`;
         const unequal = `zp_br_eq_unequal_${id}`;
         // A direct field side reads through (pointer),Y:
-        // LDY at the byte offset before its LDA/CMP. At
-        // most one field side, Y holds one offset.
+        // LDY at the byte offset before its LDA/CMP; both
+        // sides may be fields, Y reloads per byte.
         const ldyLeft = (high: boolean): Assembly => leftField !== undefined
             && (!high || leftField.size === 2)
             ? [`LDY #${leftField.offset + (high ? 1 : 0)}`] : [];
@@ -11047,6 +11047,19 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         // relational keeps the register form (its biasing
         // writes the left high byte); equality is bit-equal.
         const rightField = zpDirectField(ast.childs[1]);
+        const leftField = zpDirectField(ast.childs[0]);
+        // Field against field: Y holds one offset at a
+        // time, but each byte reloads it, so both sides
+        // read through their own (pointer),Y and neither
+        // materialises. Both reads are pure, order is
+        // unobservable even when the records alias.
+        if (rightField !== undefined && leftField !== undefined
+            && (!signed || ast.type === "eq")) {
+            const ref = `(${rightField.pointer}),Y`;
+            return zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
+                ref, rightField.size === 2 ? ref : "#0",
+                signed, rightField, leftField);
+        }
         if (rightField !== undefined && (!signed || ast.type === "eq")) {
             const ref = `(${rightField.pointer}),Y`;
             return [
@@ -11056,7 +11069,6 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                     signed, rightField),
             ];
         }
-        const leftField = zpDirectField(ast.childs[0]);
         if (leftField !== undefined && (!signed || ast.type === "eq")) {
             const directRight = zpDirectScalar(ast.childs[1]);
             const literalRight = directRight === undefined
@@ -18132,6 +18144,22 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
                 ? leftDirect.size === 2 ? `${leftDirect.address + 1}` : "#0" : undefined;
             const signed = zpIsSignedCompare(condition);
             const directField = zpDirectField(condition.childs[1]);
+            const leftField = zpDirectField(condition.childs[0]);
+            // Field against field: each byte reloads Y
+            // with its own side's offset, so neither side
+            // materialises. Pure reads, aliasing-safe.
+            // Signed byte relations keep the register path:
+            // their three-way form has no field sequencing.
+            if (directField !== undefined && leftField !== undefined
+                && !(signed && byteOperands && condition.type !== "eq")) {
+                const ref = `(${directField.pointer}),Y`;
+                const leftFieldRef = `(${leftField.pointer}),Y`;
+                return zpCompareBranchAsm(reg, condition.type, false, body, end,
+                    byteOperands,
+                    ref, directField.size === 2 ? ref : "#0",
+                    leftFieldRef, leftField.size === 2 ? leftFieldRef : "#0",
+                    fallthrough, signed, directField, leftField);
+            }
             if (directField !== undefined) {
                 const ref = `(${directField.pointer}),Y`;
                 return [
@@ -18145,7 +18173,6 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
             // literal on the right reads the field through
             // (pointer),Y, no materialisation, equality and
             // relations alike.
-            const leftField = zpDirectField(condition.childs[0]);
             if (leftField !== undefined) {
                 const ref = `(${leftField.pointer}),Y`;
                 const directRight = zpDirectScalar(condition.childs[1]);
