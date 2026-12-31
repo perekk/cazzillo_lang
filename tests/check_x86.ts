@@ -418,6 +418,9 @@ await checkAgainstSimulator(
 // Heap scope release (example 193): values match the
 // simulator; address reuse, coalescing and best-fit are
 // native-only observables with declared expected output.
+// Last line is N since sole-owner release: keep: sep
+// releases keep's old 16 block, and best-fit picks that
+// exact hole over the 32 hole, so best != small-addr.
 const heap193 = await checkAgainstSimulator(
     "heap scope 193", read("examples/core/193_heap_scope.cazz"));
 await checkExpected("heap reuse coalesce best-fit", `
@@ -450,7 +453,7 @@ print [merged = first]
 'small-addr holes
 'best alloc-addr 16
 print best = small-addr
-`, "Y\n0\nY\nY\n");
+`, "Y\n0\nY\nN\n");
 
 // Sole-owner reassignment release (Nadia): a field or
 // slot the whole program proves is the only reference
