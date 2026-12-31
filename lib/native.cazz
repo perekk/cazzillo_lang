@@ -21,10 +21,15 @@
 ; redraw on Expose is the program's job, and a
 ; resize arrives as ConfigureNotify through
 ; native-next-event, which keeps native-width /
-; native-height current. Text is the server core
+; native-height current. Text is a server core
 ; font through PolyText8 with QueryTextExtents
-; widths: a real interface font story (Xft /
-; fontconfig shapes) is a later phase, declared.
+; widths. native-set-font takes an XLFD pattern
+; (Jacopo, 2026-12-31), opens the first match
+; and reports its name and QueryFont
+; ascent/descent; a refused open is false and
+; the current font stays, declared. A scalable
+; interface font (Xft / fontconfig shapes) is
+; a later phase, declared.
 ;
 ; Double buffering (Aldo, 2026-12-31) is an
 ; explicit word, never the default: immediate
@@ -116,6 +121,10 @@ struct Native [
   'pix Number
   'buffered Number
   'target Number
+  'font Number
+  'font-name String
+  'font-ascent Number
+  'font-descent Number
 ]
 
 struct NativeSurface [
@@ -124,6 +133,22 @@ struct NativeSurface [
   'h Number
 ]
 
+; Internal: QueryFont metrics into the Native,
+; ascent/descent signed at reply 52/54. False
+; and metrics untouched when no reply lands.
+'native-font-metrics :['n Native
+    'fontable Number
+  'reply x11-query-font [n -> display] fontable
+  either reply # >= 60 [
+    n -> font-ascent:
+      x11-get-signed reply 52 2
+    n -> font-descent:
+      x11-get-signed reply 54 2
+    true
+  ] [
+    false
+  ]
+]
 'native-open :['title String 'width Number
     'height Number
   'd x11-open
@@ -131,11 +156,13 @@ struct NativeSurface [
     'display d 'win 0 'gc 0 'delete 0
     'w width 'h height
     'fg 0xffffff 'bg 0 'pix 0 'buffered 0
-    'target 0
+    'target 0 'font 0 'font-name ""
+    'font-ascent 0 'font-descent 0
   ]
   if x11-connected? d [
     n -> win: x11-create-window d width height
     n -> gc: x11-create-gc d [n -> win]
+    drop native-font-metrics n [n -> gc]
     drop x11-set-title d [n -> win] title
     n -> delete: x11-set-wm-delete d [n -> win]
     drop x11-map-window d [n -> win]
@@ -146,6 +173,11 @@ struct NativeSurface [
   x11-connected? [n -> display]
 ]
 'native-close :['n Native
+  if [n -> font] > 0 [
+    drop x11-close-font [n -> display]
+      [n -> font]
+    n -> font: 0
+  ]
   if [n -> buffered] = 1 [
     drop x11-free-pixmap [n -> display]
       [n -> pix]
@@ -622,6 +654,70 @@ struct NativeSurface [
 'native-fill-circle :['n Native 'cx Number
     'cy Number 'r Number
   native-arc n 71 cx cy r
+]
+
+; Exact name of the font native-set-font
+; opened, "" while the server default GC font
+; is in force, declared.
+'native-font-name :['n Native n -> font-name ]
+'native-font-ascent :['n Native
+  n -> font-ascent
+]
+'native-font-descent :['n Native
+  n -> font-descent
+]
+'native-font-height :['n Native
+  [n -> font-ascent] + [n -> font-descent]
+]
+; Open the first core font matching an XLFD
+; pattern ("fixed", "-*-fixed-*-*-*-*-20-*")
+; and put it in the GC. The exact listed name
+; is opened when the server lists one; a
+; font-path-less server lists nothing yet its
+; built-in aliases still open, measured on
+; Xvfb, so no list match falls back to opening
+; the pattern itself and native-font-name then
+; reports it as given, declared. False,
+; current font and metrics untouched, when
+; the server refuses the open, declared: the
+; refusal is checked with a sync, because
+; OpenFont itself has no reply, and a handled
+; refusal clears last-error-code.
+'native-set-font :['n Native 'pattern String
+  'matched x11-first-font [n -> display] pattern
+  'chosen either matched # = 0 [pattern] [matched]
+  'font x11-open-font [n -> display] chosen
+  either font = 0 [
+    false
+  ] [
+    [n -> display] -> last-error-code: 0
+    drop native-sync n
+    either [x11-last-error-code
+        [n -> display]] > 0 [
+      [n -> display] -> last-error-code: 0
+      false
+    ] [
+      drop x11-set-gc-font [n -> display]
+        [n -> gc] font
+      [n -> display] -> last-error-code: 0
+      drop native-sync n
+      either [x11-last-error-code
+          [n -> display]] > 0 [
+        drop x11-close-font [n -> display] font
+        [n -> display] -> last-error-code: 0
+        false
+      ] [
+        if [n -> font] > 0 [
+          drop x11-close-font [n -> display]
+            [n -> font]
+        ]
+        n -> font: font
+        n -> font-name: chosen
+        drop native-font-metrics n font
+        true
+      ]
+    ]
+  ]
 ]
 
 ; Measured width of s in the GC font

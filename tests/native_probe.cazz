@@ -96,6 +96,31 @@ while ty < 382 [
 check "native text ink" ink > 20
 check "native no x error"
   [x11-last-error-code [n -> display]] = 0
+; Core font by pattern: default metrics are
+; measured at open, "fixed" always exists on
+; an X server, a bogus pattern is false and
+; leaves name and metrics untouched, declared.
+check "native font default metrics"
+  [[native-font-ascent n] > 0]
+    and [[native-font-height n]
+      = [native-font-ascent n]
+        + [native-font-descent n]]
+check "native set font fixed"
+  native-set-font n "fixed"
+check "native font name exact"
+  [native-font-name n] # > 0
+'fa native-font-ascent n
+'fname native-font-name n
+check "native set font bogus false"
+  [native-set-font n
+    "jacopo-no-such-font-*"] !
+check "native font bogus keeps current"
+  [[native-font-name n] = fname]
+    and [[native-font-ascent n] = fa]
+check "native font width after set"
+  [native-text-width n "ciao"] > 0
+check "native no x error font"
+  [x11-last-error-code [n -> display]] = 0
 ; Double buffering, explicit: drawing lands on
 ; the pixmap and the window keeps the old frame
 ; until native-present copies it over.

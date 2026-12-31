@@ -884,6 +884,94 @@ struct XEvent [
   reply # > 0
 ]
 
+; Core fonts (Jacopo, 2026-12-31): the server
+; font list by XLFD pattern, OpenFont by exact
+; name, the GC font slot, QueryFont metrics.
+; This is the economical interface font story:
+; a real scalable font (Xft/fontconfig shapes)
+; remains a later phase, declared in native.
+; First font name matching pattern, "" when
+; none matches or the reply never lands.
+'x11-first-font :['d XDisplay 'pattern String
+  either x11-connected? d [
+    'padded x11-pad4 pattern
+    'req x11-zeros 8
+    poke req !addr 49 !<
+    x11-put req 2 2 + padded # / 4 2
+    x11-put req 4 1 2
+    x11-put req 6 pattern # 2
+    drop x11-send d req . padded
+    'reply x11-wait-reply d 5000
+    either [reply # > 32]
+        and [[peek [reply !addr + 1]] !n > 0] [
+      'len [peek [reply !addr + 32]] !n
+      either [len > 0]
+          and [33 + len <= reply #] [
+        x11-sub reply 33 len
+      ] [
+        ""
+      ]
+    ] [
+      ""
+    ]
+  ] [
+    ""
+  ]
+]
+; Open an exact core font name. The id is
+; allocated here; a bad name errors async on
+; the server, so callers sync and check
+; x11-last-error-code before trusting it.
+'x11-open-font :['d XDisplay 'name String
+  either x11-connected? d [
+    'font x11-new-id d
+    'padded x11-pad4 name
+    'req x11-zeros 12
+    poke req !addr 45 !<
+    x11-put req 2 3 + padded # / 4 2
+    x11-put req 4 font 4
+    x11-put req 8 name # 2
+    drop x11-send d req . padded
+    font
+  ] [
+    0
+  ]
+]
+'x11-close-font :['d XDisplay 'font Number
+  'req x11-zeros 8
+  poke req !addr 46 !<
+  x11-put req 2 2 2
+  x11-put req 4 font 4
+  x11-send d req
+]
+; ChangeGC font slot (mask 1 shl 14).
+'x11-set-gc-font :['d XDisplay 'gc Number
+    'font Number
+  'req x11-zeros 16
+  poke req !addr 56 !<
+  x11-put req 2 4 2
+  x11-put req 4 gc 4
+  x11-put req 8 16384 4
+  x11-put req 12 font 4
+  x11-send d req
+]
+; QueryFont reply packet for a font or GC, ""
+; when it never lands. Fixed part is 60 bytes:
+; font ascent INT16 at 52, descent at 54.
+'x11-query-font :['d XDisplay 'fontable Number
+  either x11-connected? d [
+    'req x11-zeros 8
+    poke req !addr 47 !<
+    x11-put req 2 2 2
+    x11-put req 4 fontable 4
+    drop x11-send d req
+    x11-wait-reply d 5000
+  ] [
+    ""
+  ]
+]
+
+
 
 ; QueryExtension: major opcode of a named
 ; extension, 0 when absent or on failure.
