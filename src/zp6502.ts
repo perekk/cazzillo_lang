@@ -8189,12 +8189,26 @@ export function analyzeZpStaticArrays(ast: Token) {
         def !== undefined && isArrayLikeType(def.internalType)
         && (def.internalType[1] === "byte" || def.internalType[1] === "number"
             || def.internalType[1] === "snumber");
-    const scan = (token: Token) => {
+    const scan = (token: Token, ancestors: Token[] = []) => {
         if (token.type === "word_block" || token.simBody) return;
         if ((token.type === "set_word" || token.type === "lit_word")
             && token.childs.length === 1) {
             const def = zpValueDef(token);
-            if (isArrayDef(def)) {
+            // A lit_word directly in a record is a field
+            // name, not a variable assignment: the array
+            // it initialises escapes into the record, so
+            // a mutable static buffer would be shared by
+            // every construction at that site (a make
+            // function called twice handed both records
+            // the same buffer, and a change through one
+            // was visible through the other). The word
+            // escape check below never sees it, fields
+            // are read through arrow. A rom-array field
+            // keeps its table: sharing ROM is the point.
+            const fieldName = token.type === "lit_word"
+                && ancestors.at(-1)?.type === "record"
+                && zpUnwrapExpr(token.childs[0]).type !== "rom_array";
+            if (isArrayDef(def) && !fieldName) {
                 const candidate = candidateFor(def, token.txt);
                 candidate.assignments.push(token);
                 const elementSize = def.internalType[1] === "byte" ? 1 : 2;
@@ -8264,7 +8278,9 @@ export function analyzeZpStaticArrays(ast: Token) {
                 if (!allowed) candidateFor(def, token.txt).ok = false;
             }
         }
-        for (const child of token.childs) scan(child);
+        for (const child of token.childs) {
+            scan(child, [...ancestors, token]);
+        }
     };
     scan(ast);
     let total = 0;
