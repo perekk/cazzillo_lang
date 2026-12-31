@@ -214,6 +214,37 @@ check "native blit rect buffer presented"
 check "native blit rect buffer empty false"
   [native-surface-blit-rect-buffer n surf
     100 0 10 10 0 0] !
+; Dirty list in one word: two rectangles
+; cross over, an empty one and a trailing
+; partial quad are skipped, count says so.
+drop native-color n 0x00ffff
+drop native-fill-rect n 40 320 60 40
+drop native-color n 0xffff00
+drop native-fill-rect n 200 320 60 40
+'dirty array 14 Number
+change dirty 0 40
+change dirty 1 320
+change dirty 2 60
+change dirty 3 40
+change dirty 4 200
+change dirty 5 320
+change dirty 6 60
+change dirty 7 40
+change dirty 8 640
+change dirty 9 0
+change dirty 10 10
+change dirty 11 10
+change dirty 12 1
+change dirty 13 2
+check "native present rects count"
+  [native-present-rects n dirty] = 2
+drop native-sync n
+check "native present rects first"
+  [native-read-rgb n 60 340] = 0x00ffff
+check "native present rects second"
+  [native-read-rgb n 220 340] = 0xffff00
+check "native present rects between kept"
+  [native-read-rgb n 140 340] = 0x202830
 check "native surface free"
   native-surface-free n surf
 check "native surface blit after free false"
@@ -237,6 +268,8 @@ check "native blit rect buffer unbuffered false"
   [native-surface-blit-rect-buffer n surf2
     0 0 10 10 0 0] !
 drop native-surface-free n surf2
+check "native present rects unbuffered zero"
+  [native-present-rects n dirty] = 0
 ; Buffered across the resize below: the pixmap
 ; is recreated at the new size on
 ; ConfigureNotify, content lost, declared.
