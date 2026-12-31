@@ -3388,11 +3388,22 @@ export function analyzeZpByteRanges(ast: Token) {
     // the stamped reads, then stamp again with the
     // narrower bound intervals. Programs without a
     // variable-bound guard pay nothing.
-    stampTightened = 0;
-    stamp(ast, new Map());
-    if (stampTightened > 0) {
-        runFixpoint();
+    // A parameter-of-parameter chain under variable
+    // guards can need more than one extra round: the
+    // first late stamp narrows a parameter join, that
+    // narrowing proves a second guard's bound variable,
+    // and only the stamp after it reaches the next
+    // callee's parameter. Stamps only tighten and each
+    // fixpoint recomputes the least intervals from the
+    // stamped reads, so iterating while a stamp still
+    // tightens terminates; the round cap is a safeguard,
+    // and programs whose first late stamp tightens
+    // nothing pay nothing.
+    for (let round = 0; round < 8; round++) {
+        stampTightened = 0;
         stamp(ast, new Map());
+        if (stampTightened === 0) break;
+        runFixpoint();
     }
     for (const [key, expr] of exactCandidates) {
         if (writeCounts.get(key) !== 1 || S.zpRangeUnknownDefs.has(key)) continue;
