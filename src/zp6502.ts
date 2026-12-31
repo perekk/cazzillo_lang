@@ -4733,16 +4733,23 @@ export function analyzeZpByteRanges(ast: Token) {
         return { signature, exits, innerEnv,
             innerVisiting: [...visiting, { signature, key }] };
     };
-    // A structural upper bound for an at index,
-    // proven without the interval fixpoint: this
-    // machinery runs before the guard stamp and the
-    // scalar fixpoint, where a seeded byte maximum
-    // still reads hi 0 and zpIntervalOf would claim
-    // a bound nobody proved. Exact constants, the
-    // type bound, band/mod against a literal, either
-    // branches and sums of bounded parts prove here;
-    // a bare variable, a guard-stamped read and a
-    // signed index prove nothing at this stage.
+    // An upper bound for an at index. The first
+    // deferred change resolution runs after the early
+    // guard stamp but before the scalar fixpoint,
+    // where a seeded byte maximum still reads hi 0
+    // and a plain zpIntervalOf would claim a bound
+    // nobody proved: only a guard stamp on the read,
+    // an exact constant, the type bound, band/mod
+    // against a literal, either branches and sums of
+    // bounded parts prove at that stage. A second
+    // resolution pass after the fixpoint (see the
+    // deferred change block) also reads the proven
+    // scalar interval entry of a word or field read:
+    // an entry still at its empty seed, or a Byte
+    // read whose interval is only the seeded maximum,
+    // proves nothing here. A signed index proves
+    // only when stamp and interval together put it
+    // at or above zero.
     const zpIndexBoundOf = (expr: Token,
         depth = 0): number | undefined => {
         if (depth > 8) return undefined;
@@ -4750,6 +4757,49 @@ export function analyzeZpByteRanges(ast: Token) {
         const constant = zpConstantLiteral(token);
         if (constant !== undefined) {
             return constant >= 0 ? constant : undefined;
+        }
+        const exact = zpIntegerConstantBits(token);
+        if (exact !== undefined) {
+            const width = token.out === "byte"
+                || token.out === "sbyte" || token.out === "bool" ? 8
+                : token.out === "number"
+                    || token.out === "snumber" ? 16
+                : token.out === "long"
+                    || token.out === "slong" ? 32 : 64;
+            const mask = (1n << BigInt(width)) - 1n;
+            let value = exact.bits & mask;
+            if ((token.out === "sbyte" || token.out === "snumber"
+                    || token.out === "slong"
+                    || token.out === "s2long")
+                && value > (mask >> 1n)) {
+                value -= mask + 1n;
+            }
+            return value >= 0n
+                && value <= 9007199254740991n
+                ? Number(value) : undefined;
+        }
+        if ((token.type === "word" && token.childs.length === 0)
+            || token.type === "arrow") {
+            const key = token.type === "word"
+                ? zpValueDef(token)?.token
+                : zpStructField(token)?.key;
+            const entry = key === undefined
+                || S.zpRangeUnknownDefs.has(key)
+                ? undefined : S.zpScalarInterval.get(key);
+            const proven = entry !== undefined
+                && entry.hi >= entry.lo ? entry : undefined;
+            const lo = Math.max(proven?.lo ?? -Infinity,
+                token.zpRangeLo ?? -Infinity,
+                token.out === "byte" || token.out === "bool"
+                    || token.out === "number"
+                    || token.out === "long"
+                    || token.out === "2long" ? 0 : -Infinity);
+            const hi = Math.min(proven?.hi ?? Infinity,
+                token.zpRangeHi ?? Infinity);
+            if (Number.isFinite(hi) && lo >= 0) return hi;
+            if (token.out === "bool") return 1;
+            if (token.out === "byte") return 255;
+            return undefined;
         }
         if (token.out === "bool") return 1;
         if (token.out === "byte") return 255;
@@ -5491,6 +5541,265 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
+    // Guard refinement: stamp reads under a while/if/either
+    // condition that proves the variable below or above
+    // a bound, and the inverse bound in an either else
+    // branch. The stamp holds in traversal order until
+    // the variable may be assigned: directly, inside a
+    // branch (the branch stamps through a copy of the
+    // guard map, so the assignment must also kill the
+    // enclosing stamp after the branch), or by a call
+    // whose callee assigns it (a global, a captured
+    // variable), transitively. A poke or asm can write
+    // anything and kills every stamp; a field stamp
+    // also dies at any call or change, the record may
+    // be aliased into the callee or the element write.
+    // A nested definition body runs at call time,
+    // outside the guard, and gets no stamp.
+    let stampTightened = 0;
+    type Stamp = { hi?: number, lo?: number, field?: boolean };
+    type Assigned = { keys: Set<Token>, all: boolean };
+    const calleeAssignedMemo =
+        new Map<FunctionSignature, Assigned>();
+    const collectAssigned = (token: Token, into: Assigned,
+        callees: Set<FunctionSignature> | undefined) => {
+        if (token.type === "word_block" || token.simBody
+            || token.type === "ref_block") return;
+        if (token.type === "poke" || token.type === "asm") {
+            into.all = true;
+        }
+        if (token.type === "set_word" || token.type === "lit_word") {
+            const def = zpValueDef(token);
+            if (def !== undefined) into.keys.add(def.token);
+        }
+        if ((token.type === "inc" || token.type === "dec")
+            && token.childs.length === 1) {
+            const inner = zpUnwrapExpr(token.childs[0]);
+            if (inner.type === "arrow") {
+                const field = zpStructField(inner);
+                if (field !== undefined) into.keys.add(field.key);
+            } else {
+                const def = zpValueDef(token.childs[0]);
+                if (def !== undefined) into.keys.add(def.token);
+            }
+        }
+        if (token.type === "set_arrow") {
+            const field = zpStructField(token);
+            if (field !== undefined) into.keys.add(field.key);
+        }
+        if (token.type === "word"
+            && getWordDefinition(token.context, token.txt)?.type
+                === "function") {
+            const signature = callSignatureOf(token);
+            if (signature === undefined) into.all = true;
+            else if (callees !== undefined) callees.add(signature);
+            else {
+                const assigned = calleeAssigned(signature);
+                if (assigned.all) into.all = true;
+                for (const key of assigned.keys) into.keys.add(key);
+            }
+        }
+        for (const child of token.childs) {
+            collectAssigned(child, into, callees);
+        }
+    };
+    const calleeAssigned = (signature: FunctionSignature):
+        Assigned => {
+        const memo = calleeAssignedMemo.get(signature);
+        if (memo !== undefined) return memo;
+        const into: Assigned = { keys: new Set(), all: false };
+        calleeAssignedMemo.set(signature, into);
+        const queue = [signature];
+        const seen = new Set<FunctionSignature>();
+        while (queue.length > 0) {
+            const current = queue.pop()!;
+            if (seen.has(current)) continue;
+            seen.add(current);
+            const refBlock = current.token.childs[0];
+            if (refBlock === undefined
+                || refBlock.type !== "ref_block") {
+                into.all = true;
+                continue;
+            }
+            const callees = new Set<FunctionSignature>();
+            for (const child of refBlock.childs) {
+                collectAssigned(child, into, callees);
+            }
+            for (const callee of callees) queue.push(callee);
+        }
+        return into;
+    };
+    const assignedInMemo = new WeakMap<Token, Assigned>();
+    const assignedIn = (token: Token): Assigned => {
+        const memo = assignedInMemo.get(token);
+        if (memo !== undefined) return memo;
+        const into: Assigned = { keys: new Set(), all: false };
+        assignedInMemo.set(token, into);
+        collectAssigned(token, into, undefined);
+        return into;
+    };
+    const invalidateAssigned = (token: Token,
+        guards: Map<Token, Stamp>) => {
+        const assigned = assignedIn(token);
+        if (assigned.all) {
+            guards.clear();
+            return;
+        }
+        for (const key of assigned.keys) guards.delete(key);
+    };
+    const stamp = (token: Token, guards: Map<Token, Stamp>, literalBoundsOnly = false) => {
+        if (token.type === "word_block" || token.simBody) return;
+        const applyStamp = (key: Token | undefined) => {
+            const found = key === undefined ? undefined : guards.get(key);
+            if (found === undefined) return;
+            if (found.hi !== undefined
+                && (token.zpRangeHi === undefined
+                    || found.hi < token.zpRangeHi)) {
+                token.zpRangeHi = found.hi;
+                stampTightened++;
+            }
+            if (found.lo !== undefined
+                && (token.zpRangeLo === undefined
+                    || found.lo > token.zpRangeLo)) {
+                token.zpRangeLo = found.lo;
+                stampTightened++;
+            }
+        };
+        if (token.type === "word" && token.childs.length === 0) {
+            applyStamp(zpValueDef(token)?.token);
+        }
+        if (token.type === "arrow") {
+            applyStamp(zpStructField(token)?.key);
+        }
+        const withGuard = (cond: Token, invert = false):
+            Map<Token, Stamp> => {
+            const inner = new Map(guards);
+            for (const found of branchGuards(cond, invert)) {
+                // Before the fixpoint a variable bound's
+                // interval is still its seed (a Byte bound
+                // reads hi 0 from the unfilled byte maximum),
+                // which would stamp reads with a bound nobody
+                // proved. Only literal bounds stamp early;
+                // variable bounds stamp in the second pass.
+                if (literalBoundsOnly
+                    && zpConstantLiteral(found.guard.boundExpr)
+                        === undefined
+                    && zpUnwrapExpr(found.guard.boundExpr).type
+                        !== "literal") {
+                    continue;
+                }
+                const bound = zpIntervalOf(found.guard.boundExpr);
+                // A bound past the 32-bit cap still stamps a
+                // 2Long field or scalar, whose full range is
+                // unbounded in double intervals (while
+                // e -> huge < lim64 proves huge below lim64);
+                // only an unbounded bound stamps nothing.
+                // Narrower reads clamp the stamp against
+                // their own type range in zpIntervalOf. The
+                // lower stamp reads the bound interval's lo
+                // (x > bound >= bound.lo), the upper its hi.
+                const existing = inner.get(found.key) ?? {};
+                if (!found.lower) {
+                    if (!Number.isFinite(bound.hi)) continue;
+                    const hi = bound.hi
+                        - (found.guard.strict ? 1 : 0);
+                    if (hi < 0) continue;
+                    inner.set(found.key, { ...existing,
+                        field: found.field,
+                        hi: existing.hi === undefined
+                            ? hi : Math.min(existing.hi, hi) });
+                } else {
+                    if (!Number.isFinite(bound.lo)) continue;
+                    const lo = bound.lo
+                        + (found.guard.strict ? 1 : 0);
+                    inner.set(found.key, { ...existing,
+                        field: found.field,
+                        lo: existing.lo === undefined
+                            ? lo : Math.max(existing.lo, lo) });
+                }
+            }
+            return inner;
+        };
+        if (token.type === "while" && token.childs.length === 2) {
+            stamp(token.childs[0], guards, literalBoundsOnly);
+            stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
+            invalidateAssigned(token.childs[1], guards);
+            return;
+        }
+        if (token.type === "if" && token.childs.length === 2) {
+            stamp(token.childs[0], guards, literalBoundsOnly);
+            stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
+            invalidateAssigned(token.childs[1], guards);
+            return;
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            stamp(token.childs[0], guards, literalBoundsOnly);
+            stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
+            stamp(token.childs[2], withGuard(token.childs[0], true),
+                literalBoundsOnly);
+            invalidateAssigned(token.childs[1], guards);
+            invalidateAssigned(token.childs[2], guards);
+            return;
+        }
+        if (token.type === "ref_block") {
+            for (const child of token.childs) stamp(child, new Map(), literalBoundsOnly);
+            return;
+        }
+        const assigned = (token.type === "set_word" || token.type === "lit_word")
+            ? zpValueDef(token)
+            : (token.type === "inc" || token.type === "dec") && token.childs.length === 1
+                ? zpValueDef(token.childs[0]) : undefined;
+        for (const child of token.childs) stamp(child, guards, literalBoundsOnly);
+        if (assigned !== undefined) guards.delete(assigned.token);
+        // A field guard dies at anything that can write the
+        // record through another name: a call (the record
+        // may be aliased into the callee), poke/change/asm,
+        // or a direct set_arrow/inc/dec on a field. A
+        // scalar guard dies at a call only when the callee
+        // may assign that variable, transitively.
+        const assignedField = token.type === "set_arrow"
+            ? zpStructField(token)
+            : (token.type === "inc" || token.type === "dec")
+                && token.childs.length === 1
+                && zpUnwrapExpr(token.childs[0]).type === "arrow"
+                ? zpStructField(zpUnwrapExpr(token.childs[0]))
+                : undefined;
+        if (assignedField !== undefined) guards.delete(assignedField.key);
+        const isCall = token.type === "word"
+            && getWordDefinition(token.context, token.txt)?.type === "function";
+        if (token.type === "poke" || token.type === "asm") {
+            guards.clear();
+        } else if (isCall) {
+            const signature = callSignatureOf(token);
+            if (signature === undefined) {
+                guards.clear();
+            } else {
+                const assigned = calleeAssigned(signature);
+                if (assigned.all) guards.clear();
+                else {
+                    for (const key of assigned.keys) {
+                        guards.delete(key);
+                    }
+                    for (const [key, found] of guards) {
+                        if (found.field) guards.delete(key);
+                    }
+                }
+            }
+        } else if (token.type === "change") {
+            for (const [key, found] of guards) {
+                if (found.field) guards.delete(key);
+            }
+        }
+    };
+    // Stamp before the deferred change resolution and
+    // the fixpoint: a guarded index read (while i < 2
+    // [change [rows at i] ...]) must carry its bound
+    // into that resolution, and a guarded read passed
+    // to a callee must carry it into the parameter
+    // join. Literal bounds are known already; variable
+    // bounds get their stamp from the second pass
+    // after the fixpoint below.
+    stamp(ast, new Map(), true);
     // Deferred change bases resolve here, ahead of
     // every element-write consumer: the tracked
     // names an array expression can reach, through
@@ -6378,263 +6687,6 @@ export function analyzeZpByteRanges(ast: Token) {
             }
         }
     }
-    // Guard refinement: stamp reads under a while/if/either
-    // condition that proves the variable below or above
-    // a bound, and the inverse bound in an either else
-    // branch. The stamp holds in traversal order until
-    // the variable may be assigned: directly, inside a
-    // branch (the branch stamps through a copy of the
-    // guard map, so the assignment must also kill the
-    // enclosing stamp after the branch), or by a call
-    // whose callee assigns it (a global, a captured
-    // variable), transitively. A poke or asm can write
-    // anything and kills every stamp; a field stamp
-    // also dies at any call or change, the record may
-    // be aliased into the callee or the element write.
-    // A nested definition body runs at call time,
-    // outside the guard, and gets no stamp.
-    let stampTightened = 0;
-    type Stamp = { hi?: number, lo?: number, field?: boolean };
-    type Assigned = { keys: Set<Token>, all: boolean };
-    const calleeAssignedMemo =
-        new Map<FunctionSignature, Assigned>();
-    const collectAssigned = (token: Token, into: Assigned,
-        callees: Set<FunctionSignature> | undefined) => {
-        if (token.type === "word_block" || token.simBody
-            || token.type === "ref_block") return;
-        if (token.type === "poke" || token.type === "asm") {
-            into.all = true;
-        }
-        if (token.type === "set_word" || token.type === "lit_word") {
-            const def = zpValueDef(token);
-            if (def !== undefined) into.keys.add(def.token);
-        }
-        if ((token.type === "inc" || token.type === "dec")
-            && token.childs.length === 1) {
-            const inner = zpUnwrapExpr(token.childs[0]);
-            if (inner.type === "arrow") {
-                const field = zpStructField(inner);
-                if (field !== undefined) into.keys.add(field.key);
-            } else {
-                const def = zpValueDef(token.childs[0]);
-                if (def !== undefined) into.keys.add(def.token);
-            }
-        }
-        if (token.type === "set_arrow") {
-            const field = zpStructField(token);
-            if (field !== undefined) into.keys.add(field.key);
-        }
-        if (token.type === "word"
-            && getWordDefinition(token.context, token.txt)?.type
-                === "function") {
-            const signature = callSignatureOf(token);
-            if (signature === undefined) into.all = true;
-            else if (callees !== undefined) callees.add(signature);
-            else {
-                const assigned = calleeAssigned(signature);
-                if (assigned.all) into.all = true;
-                for (const key of assigned.keys) into.keys.add(key);
-            }
-        }
-        for (const child of token.childs) {
-            collectAssigned(child, into, callees);
-        }
-    };
-    const calleeAssigned = (signature: FunctionSignature):
-        Assigned => {
-        const memo = calleeAssignedMemo.get(signature);
-        if (memo !== undefined) return memo;
-        const into: Assigned = { keys: new Set(), all: false };
-        calleeAssignedMemo.set(signature, into);
-        const queue = [signature];
-        const seen = new Set<FunctionSignature>();
-        while (queue.length > 0) {
-            const current = queue.pop()!;
-            if (seen.has(current)) continue;
-            seen.add(current);
-            const refBlock = current.token.childs[0];
-            if (refBlock === undefined
-                || refBlock.type !== "ref_block") {
-                into.all = true;
-                continue;
-            }
-            const callees = new Set<FunctionSignature>();
-            for (const child of refBlock.childs) {
-                collectAssigned(child, into, callees);
-            }
-            for (const callee of callees) queue.push(callee);
-        }
-        return into;
-    };
-    const assignedInMemo = new WeakMap<Token, Assigned>();
-    const assignedIn = (token: Token): Assigned => {
-        const memo = assignedInMemo.get(token);
-        if (memo !== undefined) return memo;
-        const into: Assigned = { keys: new Set(), all: false };
-        assignedInMemo.set(token, into);
-        collectAssigned(token, into, undefined);
-        return into;
-    };
-    const invalidateAssigned = (token: Token,
-        guards: Map<Token, Stamp>) => {
-        const assigned = assignedIn(token);
-        if (assigned.all) {
-            guards.clear();
-            return;
-        }
-        for (const key of assigned.keys) guards.delete(key);
-    };
-    const stamp = (token: Token, guards: Map<Token, Stamp>, literalBoundsOnly = false) => {
-        if (token.type === "word_block" || token.simBody) return;
-        const applyStamp = (key: Token | undefined) => {
-            const found = key === undefined ? undefined : guards.get(key);
-            if (found === undefined) return;
-            if (found.hi !== undefined
-                && (token.zpRangeHi === undefined
-                    || found.hi < token.zpRangeHi)) {
-                token.zpRangeHi = found.hi;
-                stampTightened++;
-            }
-            if (found.lo !== undefined
-                && (token.zpRangeLo === undefined
-                    || found.lo > token.zpRangeLo)) {
-                token.zpRangeLo = found.lo;
-                stampTightened++;
-            }
-        };
-        if (token.type === "word" && token.childs.length === 0) {
-            applyStamp(zpValueDef(token)?.token);
-        }
-        if (token.type === "arrow") {
-            applyStamp(zpStructField(token)?.key);
-        }
-        const withGuard = (cond: Token, invert = false):
-            Map<Token, Stamp> => {
-            const inner = new Map(guards);
-            for (const found of branchGuards(cond, invert)) {
-                // Before the fixpoint a variable bound's
-                // interval is still its seed (a Byte bound
-                // reads hi 0 from the unfilled byte maximum),
-                // which would stamp reads with a bound nobody
-                // proved. Only literal bounds stamp early;
-                // variable bounds stamp in the second pass.
-                if (literalBoundsOnly
-                    && zpConstantLiteral(found.guard.boundExpr)
-                        === undefined
-                    && zpUnwrapExpr(found.guard.boundExpr).type
-                        !== "literal") {
-                    continue;
-                }
-                const bound = zpIntervalOf(found.guard.boundExpr);
-                // A bound past the 32-bit cap still stamps a
-                // 2Long field or scalar, whose full range is
-                // unbounded in double intervals (while
-                // e -> huge < lim64 proves huge below lim64);
-                // only an unbounded bound stamps nothing.
-                // Narrower reads clamp the stamp against
-                // their own type range in zpIntervalOf. The
-                // lower stamp reads the bound interval's lo
-                // (x > bound >= bound.lo), the upper its hi.
-                const existing = inner.get(found.key) ?? {};
-                if (!found.lower) {
-                    if (!Number.isFinite(bound.hi)) continue;
-                    const hi = bound.hi
-                        - (found.guard.strict ? 1 : 0);
-                    if (hi < 0) continue;
-                    inner.set(found.key, { ...existing,
-                        field: found.field,
-                        hi: existing.hi === undefined
-                            ? hi : Math.min(existing.hi, hi) });
-                } else {
-                    if (!Number.isFinite(bound.lo)) continue;
-                    const lo = bound.lo
-                        + (found.guard.strict ? 1 : 0);
-                    inner.set(found.key, { ...existing,
-                        field: found.field,
-                        lo: existing.lo === undefined
-                            ? lo : Math.max(existing.lo, lo) });
-                }
-            }
-            return inner;
-        };
-        if (token.type === "while" && token.childs.length === 2) {
-            stamp(token.childs[0], guards, literalBoundsOnly);
-            stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
-            invalidateAssigned(token.childs[1], guards);
-            return;
-        }
-        if (token.type === "if" && token.childs.length === 2) {
-            stamp(token.childs[0], guards, literalBoundsOnly);
-            stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
-            invalidateAssigned(token.childs[1], guards);
-            return;
-        }
-        if (token.type === "either" && token.childs.length === 3) {
-            stamp(token.childs[0], guards, literalBoundsOnly);
-            stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
-            stamp(token.childs[2], withGuard(token.childs[0], true),
-                literalBoundsOnly);
-            invalidateAssigned(token.childs[1], guards);
-            invalidateAssigned(token.childs[2], guards);
-            return;
-        }
-        if (token.type === "ref_block") {
-            for (const child of token.childs) stamp(child, new Map(), literalBoundsOnly);
-            return;
-        }
-        const assigned = (token.type === "set_word" || token.type === "lit_word")
-            ? zpValueDef(token)
-            : (token.type === "inc" || token.type === "dec") && token.childs.length === 1
-                ? zpValueDef(token.childs[0]) : undefined;
-        for (const child of token.childs) stamp(child, guards, literalBoundsOnly);
-        if (assigned !== undefined) guards.delete(assigned.token);
-        // A field guard dies at anything that can write the
-        // record through another name: a call (the record
-        // may be aliased into the callee), poke/change/asm,
-        // or a direct set_arrow/inc/dec on a field. A
-        // scalar guard dies at a call only when the callee
-        // may assign that variable, transitively.
-        const assignedField = token.type === "set_arrow"
-            ? zpStructField(token)
-            : (token.type === "inc" || token.type === "dec")
-                && token.childs.length === 1
-                && zpUnwrapExpr(token.childs[0]).type === "arrow"
-                ? zpStructField(zpUnwrapExpr(token.childs[0]))
-                : undefined;
-        if (assignedField !== undefined) guards.delete(assignedField.key);
-        const isCall = token.type === "word"
-            && getWordDefinition(token.context, token.txt)?.type === "function";
-        if (token.type === "poke" || token.type === "asm") {
-            guards.clear();
-        } else if (isCall) {
-            const signature = callSignatureOf(token);
-            if (signature === undefined) {
-                guards.clear();
-            } else {
-                const assigned = calleeAssigned(signature);
-                if (assigned.all) guards.clear();
-                else {
-                    for (const key of assigned.keys) {
-                        guards.delete(key);
-                    }
-                    for (const [key, found] of guards) {
-                        if (found.field) guards.delete(key);
-                    }
-                }
-            }
-        } else if (token.type === "change") {
-            for (const [key, found] of guards) {
-                if (found.field) guards.delete(key);
-            }
-        }
-    };
-    // Stamp before the fixpoint too: parameter intervals
-    // join call-site argument intervals, and a guarded
-    // read (while x < 320) must carry its bound into that
-    // join or the callee keeps the unguarded interval.
-    // Literal bounds are known already; variable bounds
-    // get their stamp from the second pass below.
-    stamp(ast, new Map(), true);
     // Parameters in a dependency cycle through call-site
     // arguments (direct recursion, mutual wrappers): a
     // growing complex argument (x + 1 passed for x)
