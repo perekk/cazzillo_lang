@@ -1005,6 +1005,45 @@ print b at 99
         && derived.asm.includes("derived combine, no spill")
         && derived.asm.includes("derived pointer store"));
 }
+{
+    // Branchless conditional xor: if/either assigning
+    // x: x bxor K on a promoted global becomes cmov,
+    // values identical in both branch directions.
+    const branchless = await compileAndRun(`
+include "lib/core.cazz"
+'crc 0
+'mix 0
+'i 0
+'flag true
+while i < 16 [
+  mix: crc band 32768
+  crc: crc shl 1
+  crc: crc band 65535
+  if mix = 32768 [crc: crc bxor 4129]
+  crc: crc bxor [i * 257]
+  inc i
+]
+print crc
+crc: either flag [crc bxor 255] [crc]
+print crc
+flag: false
+crc: either flag [crc] [crc bxor 255]
+print crc
+if i < 100 [crc: crc bxor 1]
+print crc
+if i > 100 [crc: crc bxor 1]
+print crc
+`);
+    check("branchless conditional xor keeps values",
+        branchless.code === 0
+        && decoder.decode(branchless.stdout)
+            === "32511\n32256\n32511\n32510\n32510\n"
+        && branchless.asm.includes("branchless conditional xor")
+        && branchless.asm.includes("cmove")
+        && branchless.asm.includes("cmovne")
+        && branchless.asm.includes("cmovb")
+        && branchless.asm.includes("cmova"));
+}
 await checkTrap("bounds guard invalidated by nested loop traps", `
 include "lib/core.cazz"
 'arr array 100 Byte

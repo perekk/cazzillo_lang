@@ -4970,6 +4970,119 @@ function promotedSelfOp(token: Token): Assembly | undefined {
     return [...lines, instruction + "\t; promoted self-operation", ...mask];
 }
 
+// Branchless conditional xor on a promoted global:
+//   if cond [x: x bxor K]
+//   x: either cond [x bxor K] [x]   (and swapped)
+// The taken value is built in rcx before the condition
+// is tested, so the loop-carried register depends only
+// on the cmov, not on a data-dependent branch the
+// predictor cannot learn (the crc16 bit loop is the
+// shape: the branch is taken for half the bits at
+// random). The condition must be a comparison whose
+// left side is a promoted global and whose right side
+// is simple with no setup lines, or a promoted Bool;
+// anything richer keeps the plain branch form, whose
+// semantics this reproduces exactly for the shapes
+// accepted. Stage-1 signed/Long comparisons are refused
+// (their conversion/truncation is the plain path's).
+function branchlessCondXor(condToken: Token, bodyToken: Token,
+    whenTrue: boolean, targetDef?: VarDefinitionValue,
+): Assembly | undefined {
+    const body = unwrapSingle(bodyToken);
+    // if form: body assigns x; either form: branch is the
+    // xor expression itself and the assignment target is
+    // passed in.
+    const def = body.type === "set_word" && body.childs.length === 1
+        ? getWordDefinition(body.context, body.txt) : targetDef;
+    if (def?.type !== "value" || isNewIntType(def.out)) return undefined;
+    const reg = promotedRegs.get(def);
+    if (reg === undefined) return undefined;
+    const xorTok = body.type === "set_word"
+        ? unwrapSingle(body.childs[0]) : body;
+    if (xorTok.type !== "bxor" || xorTok.childs.length !== 2) {
+        return undefined;
+    }
+    const left = unwrapSingle(xorTok.childs[0]);
+    if (left.type !== "word" || left.childs.length !== 0
+        || getWordDefinition(left.context, left.txt) !== def) {
+        return undefined;
+    }
+    const simple = simpleRightOperand(xorTok);
+    if (simple?.kind !== "imm") return undefined;
+
+    const cond = unwrapSingle(condToken);
+    const cmovFor: Record<string, [string, string]> = {
+        lt: ["cmovb", "cmovae"], lteq: ["cmovbe", "cmova"],
+        eq: ["cmove", "cmovne"], gt: ["cmova", "cmovbe"],
+        gteq: ["cmovae", "cmovb"],
+    };
+    let testLines: Assembly;
+    let cmov: string;
+    if (COMPARISON_TYPES.has(cond.type) && cond.childs.length === 2) {
+        const condLeft = unwrapSingle(cond.childs[0]);
+        if (condLeft.type !== "word" || condLeft.childs.length !== 0) {
+            return undefined;
+        }
+        const condDef = getWordDefinition(condLeft.context, condLeft.txt);
+        if (condDef?.type !== "value" || isNewIntType(condDef.out)
+            || condDef.out === "long"
+            || isNewIntType(getReturnTypeOfAWord(cond.childs[1]))
+            || getReturnTypeOfAWord(cond.childs[1]) === "long") {
+            return undefined;
+        }
+        const condReg = promotedRegs.get(condDef);
+        if (condReg === undefined) return undefined;
+        const right = simpleRightOperand(cond);
+        if (right === undefined) return undefined;
+        const { lines, text } = simpleOperandAsm(right);
+        if (lines.length > 0) return undefined;
+        testLines = [`\tcmp ${condReg}, ${text}`];
+        cmov = cmovFor[cond.type][whenTrue ? 0 : 1];
+    } else if (cond.type === "word" && cond.childs.length === 0) {
+        const condDef = getWordDefinition(cond.context, cond.txt);
+        if (condDef?.type !== "value" || condDef.out !== "bool") {
+            return undefined;
+        }
+        const condReg = promotedRegs.get(condDef);
+        if (condReg === undefined) return undefined;
+        testLines = [`\ttest ${condReg}, ${condReg}`];
+        cmov = whenTrue ? "cmovne" : "cmove";
+    } else {
+        return undefined;
+    }
+
+    const reg32 = reg === "rbx" ? "ebx" : reg + "d";
+    const mask: Assembly = def.out === "byte" || def.out === "bool"
+        ? [`\tand ${reg32}, 255`]
+        : def.out === "long" ? [`\tmov ${reg32}, ${reg32}`] : [];
+    return [
+        `\tmov rcx, ${reg}\t; branchless conditional xor`,
+        `\txor rcx, ${simple.value}`,
+        ...testLines,
+        `\t${cmov} ${reg}, rcx`,
+        ...mask,
+    ];
+}
+
+// x: either cond [x bxor K] [x], either branch order.
+function branchlessEitherXor(token: Token): Assembly | undefined {
+    const child = unwrapSingle(token.childs[0]);
+    if (child.type !== "either" || child.childs.length !== 3) {
+        return undefined;
+    }
+    const def = getWordDefinition(token.context, token.txt);
+    if (def?.type !== "value") return undefined;
+    for (const [branch, whenTrue] of [[1, true], [2, false]] as const) {
+        const other = unwrapSingle(child.childs[branch === 1 ? 2 : 1]);
+        if (other.type === "word" && other.childs.length === 0
+            && getWordDefinition(other.context, other.txt) === def) {
+            return branchlessCondXor(child.childs[0],
+                child.childs[branch], whenTrue, def);
+        }
+    }
+    return undefined;
+}
+
 export const emittersX86: Record<TokenType, X86Emitter> = {
     // Covered since stage 1.
     "literal": {
@@ -5071,7 +5184,9 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
         // promoted global fuses into one register
         // operation; the child is not compiled at all.
         childPrelude: (token) =>
-            promotedSelfOp(token) !== undefined ? undefined : [],
+            promotedSelfOp(token) !== undefined
+                || branchlessEitherXor(token) !== undefined
+                ? undefined : [],
 
         emit: (token) => {
             const def = getWordDefinition(token.context, token.txt);
@@ -5080,7 +5195,8 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
                     `cannot assign to '${token.txt}' on x86, compiler error`);
                 exit();
             }
-            const fused = promotedSelfOp(token);
+            const fused = promotedSelfOp(token)
+                ?? branchlessEitherXor(token);
             if (fused !== undefined) return fused;
             return storeVarAsm(token, def);
         },
@@ -5195,6 +5311,11 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
     // arithmetic above.
     "if": {
         childPrelude: (token, childIndex) => {
+            if (token.childs.length === 2
+                && branchlessCondXor(token.childs[0],
+                    token.childs[1], true) !== undefined) {
+                return undefined;
+            }
             const end = branchLabel(token, "if_end");
             if (childIndex === 0) {
                 registerBranch(token, end, false);
@@ -5208,7 +5329,10 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
             }
             return [];
         },
-        emit: (token) => [`${branchLabel(token, "if_end")}:`],
+        emit: (token) => token.childs.length === 2
+            ? branchlessCondXor(token.childs[0], token.childs[1], true)
+                ?? [`${branchLabel(token, "if_end")}:`]
+            : [`${branchLabel(token, "if_end")}:`],
     },
     "either": {
         childPrelude: (token, childIndex) => {
