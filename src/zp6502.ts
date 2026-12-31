@@ -3347,7 +3347,18 @@ export function analyzeZpByteRanges(ast: Token) {
             if (def !== undefined && child.type !== "ref_block") {
                 if (scalarRange(def.internalType) !== undefined) {
                     noteWrite(def.token);
+                    // A lit_word directly in a record is a
+                    // field name, not a variable: the struct
+                    // declaration's type example ('pos 0) and
+                    // a construction initializer ('pos 90)
+                    // are not single-write scalars. Seeding
+                    // the declaration key exact from the
+                    // example made every field read the
+                    // example value, mutations unseen; field
+                    // exactness comes from the construction
+                    // join below, which checks mutations.
                     if (token.type === "lit_word" && isTopLevel(token)
+                        && ancestors.at(-1)?.type !== "record"
                         && !child.grabFromStack) {
                         exactCandidates.set(def.token, child);
                     }
