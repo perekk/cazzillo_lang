@@ -43,6 +43,9 @@ check("zp zero classic fallback", (zp.stdout + zp.stderr).includes("zp fallback 
 const asm = Deno.readTextFileSync(sourcePath.replace(/\.cazz$/, ".asm"));
 const direct = asm.match(/assignment to b from a comparison select straight into its slot/g) ?? [];
 check("four direct bool slot selects", direct.length === 4, `${direct.length}`);
+check("compact grouped select, no outcome JMP",
+    /zp_cmp_equal_\d+:\nzp_cmp_greater_\d+:\n\tLDA #0\n\tBEQ zp_cmp_done_\d+\nzp_cmp_less_\d+:\n\tLDA #1/.test(asm)
+    && !/JMP zp_cmp_done/.test(asm));
 check("no R0 store after select into slot",
     !/select (lt|gteq|gt)\n(?:.*\n)*?\tSTA R0\n\t; zp: store R0 into variable b/.test(asm));
 console.log(failures === 0 ? "BOOL SLOT COMPARE ZP PROBE ALL OK" : `${failures} FAILURES`);

@@ -3506,6 +3506,32 @@ export function zpDerivedIndex(atToken: Token, array: { address: number, element
     return pointer === undefined ? undefined : { pointer, expr: parts.expr };
 }
 
+// Compact 0/1 select for a three-way compare: the equal
+// outcome falls through into the select, so its value
+// group comes first; the two outcomes sharing a value
+// share one load, and LDA #0/#1 sets Z/N so a conditional
+// branch over the other load replaces the JMP. Six bytes
+// against twelve for three separate outcomes.
+export function zpBoolSelectAsm(
+    truth: { less: boolean, equal: boolean, greater: boolean },
+    less: string, equal: string, greater: string, done: string,
+): Assembly {
+    const first = truth.equal;
+    const labels = (value: boolean) => [
+        ...(truth.equal === value ? [`${equal}:`] : []),
+        ...(truth.less === value ? [`${less}:`] : []),
+        ...(truth.greater === value ? [`${greater}:`] : []),
+    ];
+    return [
+        ...labels(first),
+        `LDA #${first ? 1 : 0}`,
+        `${first ? "BNE" : "BEQ"} ${done}`,
+        ...labels(!first),
+        `LDA #${first ? 0 : 1}`,
+        `${done}:`,
+    ];
+}
+
 // Signed byte comparison with an SByte struct field on
 // one side: biasing both bytes by XOR $80 turns the
 // signed order into the unsigned one, so one CMP decides
@@ -3580,9 +3606,6 @@ export function zpSignedByteCompareToBoolAsm(
     const equal = `zp_sbcmp_equal_${id}`;
     const greater = `zp_sbcmp_greater_${id}`;
     const done = `zp_sbcmp_done_${id}`;
-    const outcome = (label: string, value: boolean) => [
-        `${label}:`, `LDA #${value ? 1 : 0}`, `JMP ${done}`,
-    ];
     return [
         `; zp: signed byte three-way compare against ${plan.rightRef}, select ${type}`,
         ...plan.rightStage,
@@ -3591,11 +3614,7 @@ export function zpSignedByteCompareToBoolAsm(
         `CMP ${plan.rightRef}`,
         `BCC ${less}`,
         `BNE ${greater}`,
-        ...outcome(equal, truth.equal),
-        ...outcome(less, truth.less),
-        `${greater}:`,
-        `LDA #${truth.greater ? 1 : 0}`,
-        `${done}:`,
+        ...zpBoolSelectAsm(truth, less, equal, greater, done),
         `STA ${destRef ?? `R${reg}`}`,
         ...(needHigh && destRef === undefined
             ? ["LDA #0", `STA R${reg}+1`] : []),
@@ -3665,11 +3684,6 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
     const equal = `zp_cmp_equal_${id}`;
     const greater = `zp_cmp_greater_${id}`;
     const done = `zp_cmp_done_${id}`;
-    const outcome = (label: string, value: boolean) => [
-        `${label}:`,
-        `LDA #${value ? 1 : 0}`,
-        `JMP ${done}`,
-    ];
     // Unsigned against a multiple of 256 (right low byte
     // immediate 0): the low byte cannot change the outcome
     // of < or >=, which are decided by the high byte alone
@@ -3698,7 +3712,8 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
                 ...head,
                 `${trueBranch} ${less}`,
                 "LDA #0",
-                `JMP ${done}`,
+                // LDA #0 sets Z: branch over the true load.
+                `BEQ ${done}`,
                 `${less}:`,
                 "LDA #1",
                 `${done}:`,
@@ -3712,11 +3727,7 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
             `BNE ${greater}`,
             ...loadLeft(false),
             `BNE ${greater}`,
-            ...outcome(equal, truth.equal),
-            ...outcome(less, truth.less),
-            `${greater}:`,
-            `LDA #${truth.greater ? 1 : 0}`,
-            `${done}:`,
+            ...zpBoolSelectAsm(truth, less, equal, greater, done),
         ]);
     }
     // Signed high byte with a direct field on either
@@ -3754,13 +3765,7 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
         ...cmpRight(false),
         `BCC ${less}`,
         `BNE ${greater}`,
-        ...outcome(equal, truth.equal),
-        ...outcome(less, truth.less),
-        // Greater outcome last: it falls through to done, so
-        // it needs no JMP.
-        `${greater}:`,
-        `LDA #${truth.greater ? 1 : 0}`,
-        `${done}:`,
+        ...zpBoolSelectAsm(truth, less, equal, greater, done),
         `STA ${destRef ?? `R${reg}`}`,
         ...(needHigh && destRef === undefined ? ["LDA #0", `STA R${reg}+1`] : []),
     ];
@@ -4135,11 +4140,6 @@ export function zpLongCompareToBoolAsm(reg: number, type: TokenType, rightRefs: 
         ? [`LDY #${leftField.offset + k}`] : [];
     const ldyRight = (k: number): Assembly => rightField !== undefined
         ? [`LDY #${rightField.offset + k}`] : [];
-    const outcome = (label: string, value: boolean) => [
-        `${label}:`,
-        `LDA #${value ? 1 : 0}`,
-        `JMP ${done}`,
-    ];
     const compare: Assembly = [];
     for (let k = 3; k >= 0; k--) {
         if (signed && k === 3 && type !== "eq") {
@@ -4162,11 +4162,7 @@ export function zpLongCompareToBoolAsm(reg: number, type: TokenType, rightRefs: 
     return [
         `; zp: ${signed ? "signed" : "unsigned"} 32-bit three-way compare ${left[0]}.. against ${rightRefs[0]}.., select ${type}`,
         ...compare,
-        ...outcome(equal, truth.equal),
-        ...outcome(less, truth.less),
-        `${greater}:`,
-        `LDA #${truth.greater ? 1 : 0}`,
-        `${done}:`,
+        ...zpBoolSelectAsm(truth, less, equal, greater, done),
         `STA ${destRef ?? `R${reg}`}`,
         ...(destRef === undefined ? ["LDA #0", `STA R${reg}+1`] : []),
     ];
