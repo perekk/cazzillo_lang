@@ -21207,8 +21207,8 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
                         `BCC ${done}`,
                         `EOR #${carry!.poly & 255}`,
                         `${done}:`,
-                        `; zp: inc loop index ${xPlan.name} in X`,
-                        "INX",
+                        `; zp: countdown loop index ${xPlan.name} in X, index dead in body`,
+                        "DEX",
                     );
                 } else {
                     S.zpXCountdown = false;
@@ -21227,9 +21227,9 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
                 // label) plus the writeback STA (2 when
                 // resident). Offset must stay <= 127.
                 const tailBytes = (directBack ? 4 : 7)
-                    + (accResident ? 2 : 0);
+                    + (accResident ? 4 : 0);
                 const directEntry = bodyBound !== undefined
-                    && (accResident ? 2 : 0) + bodyBound + tailBytes <= 127;
+                    && (accResident ? 11 : 0) + bodyBound + tailBytes <= 127;
                 const plain: Assembly = [
                     `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} small counted loop, index in X${accResident ? ", hot Byte resident in accumulator" : ""}, no group setup, ${directBack ? "direct branch back" : "trampoline back"} (body ${bodyBound === undefined ? "size unbounded" : `at most ${bodyBound} bytes`})`,
                     ...(unroll.varToken.out === "byte" ? [] : [
@@ -21247,18 +21247,30 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
                             `JMP zp_xindex_store_${id}`,
                             `zp_xindex_go_${id}:`,
                         ]),
-                    ...(accResident ? [`LDA ${carry!.address}`] : []),
+                    // Accumulator-resident form counts X down
+                    // from limit - start with DEX/BNE: the
+                    // index is dead in the body, and the slot
+                    // writeback below stores the limit, exactly
+                    // the value the counting-up form leaves.
+                    ...(accResident ? [
+                        `LDA #${unroll.limit}`,
+                        "SEC",
+                        `SBC ${xPlan.address}`,
+                        "TAX",
+                        `LDA ${carry!.address}`,
+                    ] : []),
                     `${start}:`,
                     ...bodyAsm,
-                    `CPX #${unroll.limit}`,
+                    ...(accResident ? [] : [`CPX #${unroll.limit}`]),
                     ...(directBack
-                        ? [`BCC ${start}`]
+                        ? [accResident ? `BNE ${start}` : `BCC ${start}`]
                         : [
-                            `BCS zp_xindex_done_${id}`,
+                            accResident ? `BEQ zp_xindex_done_${id}` : `BCS zp_xindex_done_${id}`,
                             `JMP ${start}`,
                             `zp_xindex_done_${id}:`,
                         ]),
-                    ...(accResident ? [`STA ${carry!.address}`] : []),
+                    ...(accResident ? [`STA ${carry!.address}`,
+                        `LDX #${unroll.limit}`] : []),
                     `zp_xindex_store_${id}:`,
                     `STX ${xPlan.address}`,
                     `zp_end_rem_${id}:`,
