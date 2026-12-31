@@ -1852,7 +1852,11 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     }
     if (token.type === "word" && token.childs.length === 0) {
         const def = zpValueDef(token);
-        if (def !== undefined && !S.zpRangeUnknownDefs.has(def.token)) {
+        // An array definition's interval entry is its
+        // element interval (see at below), never the
+        // pair value itself.
+        if (def !== undefined && typeof def.internalType === "string"
+            && !S.zpRangeUnknownDefs.has(def.token)) {
             const interval = S.zpScalarInterval.get(def.token);
             if (interval !== undefined && interval.hi >= interval.lo) {
                 const stepped = zpRecurrenceSteppedHi.get(token);
@@ -1876,7 +1880,8 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         // an uninitialised construction poisons it back to
         // the full type range (see analyzeZpByteRanges).
         const field = zpStructField(token);
-        if (field !== undefined && !S.zpRangeUnknownDefs.has(field.key)) {
+        if (field !== undefined && typeof field.type === "string"
+            && !S.zpRangeUnknownDefs.has(field.key)) {
             const interval = S.zpScalarInterval.get(field.key);
             if (interval !== undefined && interval.hi >= interval.lo) {
                 // The guard stamp on this read (while
@@ -1900,8 +1905,72 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         const length = zpKnownLengthOf(token);
         return length === undefined ? full : { lo: length, hi: length };
     }
-    if (token.type === "at" && token.childs.length === 2 && token.out === "byte") {
-        return { lo: 0, hi: zpByteMaxOf(token) };
+    if (token.type === "at" && token.childs.length === 2) {
+        // Element interval of a tracked array: every
+        // element write joins under the array definition
+        // token (analyzeZpByteRanges), for every scalar
+        // element type past Byte as well as Byte itself.
+        // At has no bounds check, so the read only
+        // proves the element interval when the index
+        // interval sits inside the known length; an
+        // unproven index reads past the end and keeps
+        // the full range. Either branches join, a
+        // literal array joins its elements.
+        const elementInterval = (expr: Token):
+            { interval: ZpInterval, length: number } | undefined => {
+            const inner = zpUnwrapExpr(expr);
+            if (inner.type === "array" && inner.childs.length === 1
+                && inner.childs[0].type === "array_block"
+                && inner.childs[0].childs.length > 0) {
+                let lo = Infinity, hi = -Infinity;
+                for (const element of inner.childs[0].childs) {
+                    const part = zpIntervalOf(element);
+                    lo = Math.min(lo, part.lo);
+                    hi = Math.max(hi, part.hi);
+                }
+                return { interval: { lo, hi },
+                    length: inner.childs[0].childs.length };
+            }
+            if (inner.type === "either" && inner.childs.length === 3) {
+                const then = elementInterval(inner.childs[1]);
+                const otherwise = elementInterval(inner.childs[2]);
+                if (then === undefined || otherwise === undefined) {
+                    return undefined;
+                }
+                return {
+                    interval: {
+                        lo: Math.min(then.interval.lo, otherwise.interval.lo),
+                        hi: Math.max(then.interval.hi, otherwise.interval.hi),
+                    },
+                    length: Math.min(then.length, otherwise.length),
+                };
+            }
+            if (inner.type === "word" && inner.childs.length === 0) {
+                const def = zpValueDef(inner);
+                if (def === undefined || !isArrayLikeType(def.internalType)
+                    || S.zpRangeUnknownDefs.has(def.token)
+                    || S.zpUnknownLengths.has(def.token)) return undefined;
+                const interval = S.zpScalarInterval.get(def.token);
+                const length = S.zpKnownLengths.get(def.token);
+                if (interval === undefined || length === undefined
+                    || interval.hi < interval.lo) return undefined;
+                return { interval, length };
+            }
+            return undefined;
+        };
+        const proven = elementInterval(token.childs[0]);
+        if (proven !== undefined) {
+            const index = zpIntervalOf(token.childs[1]);
+            if (index.lo >= 0 && index.hi < proven.length) {
+                const lo = Math.max(full.lo, proven.interval.lo);
+                const hi = Math.min(full.hi, proven.interval.hi);
+                if (hi >= lo) return { lo, hi };
+            }
+        }
+        if (token.out === "byte") {
+            return { lo: 0, hi: zpByteMaxOf(token) };
+        }
+        return full;
     }
     if (token.type === "peek") return { lo: 0, hi: 255 };
     if ((token.type === "cast_byte" || token.type === "cast_number"
@@ -2460,6 +2529,7 @@ export function analyzeZpByteRanges(ast: Token) {
         valueDef: VarDefinitionValue, iterable: Token,
         enclosing?: FunctionSignature,
     }> = [];
+    const arrayDefs = new Map<Token, VarDefinitionValue>();
     const noteArrayElemWrite = (key: Token, write: {
         expr?: Token, constantInterval?: ZpInterval,
         enclosing?: FunctionSignature,
@@ -2688,6 +2758,7 @@ export function analyzeZpByteRanges(ast: Token) {
                     }
                 }
                 if (isArrayLikeType(def.internalType)) {
+                    arrayDefs.set(def.token, def);
                     if (child.grabFromStack || child.type.endsWith("_type")) {
                         // Parameter array: the caller's
                         // elements are not tracked here.
@@ -2864,6 +2935,7 @@ export function analyzeZpByteRanges(ast: Token) {
             const target = token.childs[0];
             const def = target.type === "word" ? zpValueDef(target) : undefined;
             if (def !== undefined && isArrayLikeType(def.internalType)) {
+                arrayDefs.set(def.token, def);
                 noteArrayElemWrite(def.token,
                     { expr: token.childs[2], enclosing: current });
                 if (paramDefTokens.has(def.token)) {
@@ -3524,6 +3596,31 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
+    // Element intervals for at reads: the same element
+    // writes join under the array definition token, so
+    // zpIntervalOf can prove an at read whose index
+    // sits inside the known length. Poisoned arrays
+    // get no entry and read at the full range.
+    if (!poisonAllArrays) {
+        for (const [key, writes] of arrayElemWrites) {
+            if (poisonedArrays.has(key)) continue;
+            const def = arrayDefs.get(key);
+            const range = def === undefined || !isArrayLikeType(def.internalType)
+                ? undefined : scalarRange(def.internalType[1]);
+            if (range === undefined) continue;
+            const live = writes.filter(write => liveEvent(write));
+            if (live.length === 0) continue;
+            seedInterval(key);
+            for (const write of live) {
+                intervalEvents.push({
+                    enclosing: write.enclosing,
+                    key, cap: range.hi, floor: range.lo,
+                    expr: write.expr,
+                    constantInterval: write.constantInterval,
+                });
+            }
+        }
+    }
     for (const binder of foreachBinders) {
         const range = scalarRange(binder.valueDef.internalType)!;
         const writes = iterableWritesOf(binder.iterable,
