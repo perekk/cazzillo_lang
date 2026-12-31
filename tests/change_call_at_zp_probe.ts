@@ -89,8 +89,12 @@ const throughParam = await program("change-through-param",
     body(`${vals}\n'id :['x array 2Long x]\n'f :['y array 2Long change [id y] 0 1200000000 !2l]\nf vals`,
         "vals"),
     "12 DONE");
-check("change through a parameter via call mutates the caller array",
-    wide(throughParam) === 2, `wide compares: ${wide(throughParam)}`);
+// The resolved parameter key propagates the write
+// to the call-site argument (change_param_propagate
+// probe), so the small change joins the caller
+// binder instead of poisoning it.
+check("change through a parameter via call joins the caller array",
+    wide(throughParam) === 1, `wide compares: ${wide(throughParam)}`);
 const literalInner = await program("change-literal-inner",
     body(`'rows array [array [1000000000 !2l 2000000000 !2l]]\nchange [rows at 0] 0 1200000000 !2l`,
         "[rows at 0]"),

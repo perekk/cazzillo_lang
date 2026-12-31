@@ -110,8 +110,12 @@ const mutatingCalled = await program("mutating-called",
     scan(`${small}
 'fill :['x array 2Long change x 0 1000000000 !2l x #]
 'seen fill a`, "either flag [a] [b]"), "12 DONE");
-check("array passed to mutating callee poisons binder",
-    wide(mutatingCalled) === 2, `wide compares: ${wide(mutatingCalled)}`);
+// A direct change through the parameter propagates
+// its write to the call-site argument
+// (change_param_propagate probe): the small write
+// joins the binder instead of poisoning it.
+check("array passed to changing callee joins binder",
+    wide(mutatingCalled) === 1, `wide compares: ${wide(mutatingCalled)}`);
 // A returned parameter stored by the caller escapes:
 // later writes through the alias reach the argument.
 const escaped = await program("escaped",

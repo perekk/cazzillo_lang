@@ -2821,6 +2821,20 @@ export function analyzeZpByteRanges(ast: Token) {
         target: Token, value: Token, index?: number,
         enclosing?: FunctionSignature,
     }> = [];
+    // A change through an array parameter, direct or
+    // resolved through a call/at base: the write
+    // propagates to every live call site's argument
+    // after the scan (see the deferred resolution),
+    // instead of mutating the parameter and poisoning
+    // every caller's array. A reassigned or
+    // address-taken parameter, an unknown-referenced
+    // owner, or no live call site keeps the mutation
+    // summary; an argument nobody can resolve poisons
+    // every array, the deferred base rule.
+    const paramChangeWrites: Array<{
+        key: Token, value: Token, index?: number,
+        enclosing?: FunctionSignature,
+    }> = [];
     const paramMutatedDirect = new Set<Token>();
     // Parameters reassigned in some body: a length
     // join over call-site arguments no longer bounds
@@ -3713,7 +3727,11 @@ export function analyzeZpByteRanges(ast: Token) {
                         { expr: token.childs[2], enclosing: current,
                             index: zpConstantLiteral(token.childs[1]) });
                     if (paramDefTokens.has(key)) {
-                        paramMutatedDirect.add(key);
+                        paramChangeWrites.push({
+                            key, value: token.childs[2],
+                            index: zpConstantLiteral(
+                                token.childs[1]),
+                            enclosing: current });
                     }
                 }
                 if (def !== undefined
@@ -5916,6 +5934,12 @@ export function analyzeZpByteRanges(ast: Token) {
             return undefined;
         };
         let newMutated = false;
+        const fallbackMutated = (key: Token) => {
+            if (!paramMutated.has(key)) {
+                paramMutated.add(key);
+                newMutated = true;
+            }
+        };
         for (const event of deferredChangeEvents) {
             if (!liveEvent(event)) continue;
             const keys = resolveChangeTargets(event.target,
@@ -5933,10 +5957,71 @@ export function analyzeZpByteRanges(ast: Token) {
                     groupMembers.get(key) ?? [key]) {
                     noteArrayElemWrite(member, write);
                 }
-                if (paramDefTokens.has(key)
-                    && !paramMutated.has(key)) {
-                    paramMutated.add(key);
-                    newMutated = true;
+                if (paramDefTokens.has(key)) {
+                    paramChangeWrites.push({
+                        key, value: event.value,
+                        index: event.index,
+                        enclosing: event.enclosing });
+                }
+            }
+        }
+        // Propagate parameter changes to call-site
+        // arguments: the write joins every tracked
+        // name the argument can reach (a plain word, a
+        // field, an either, a call exit, an at-selected
+        // inner), and an argument that is itself a
+        // parameter queues the write for its own call
+        // sites, so a wrapper chain lands on the
+        // original caller's array. The visited set
+        // stops a recursive parameter passed back for
+        // itself. A fresh argument reaches no tracked
+        // name and resolves empty.
+        {
+            const queue = paramChangeWrites
+                .filter(event => liveEvent(event));
+            const visited = new Map<Token, Set<Token>>();
+            while (queue.length > 0) {
+                const event = queue.pop()!;
+                const seen = visited.get(event.key) ?? new Set();
+                if (seen.has(event.value)) continue;
+                seen.add(event.value);
+                visited.set(event.key, seen);
+                const owner = paramOwner.get(event.key);
+                if (owner === undefined
+                    || unknownSignatures.has(owner.signature)
+                    || reassignedParams.has(event.key)
+                    || addrTakenParams.has(event.key)) {
+                    fallbackMutated(event.key);
+                    continue;
+                }
+                const sites = liveCallSites.filter(site =>
+                    site.signature === owner.signature
+                    && site.args.length > owner.index);
+                if (sites.length === 0) {
+                    fallbackMutated(event.key);
+                    continue;
+                }
+                for (const site of sites) {
+                    const keys = resolveChangeTargets(
+                        site.args[owner.index],
+                        new Map(), [], 0, false);
+                    if (keys === undefined) {
+                        poisonAllArrays = true;
+                        continue;
+                    }
+                    const write = { expr: event.value,
+                        enclosing: event.enclosing,
+                        index: event.index };
+                    for (const { key, field } of keys) {
+                        if (field) fieldKeys.add(key);
+                        for (const member of
+                            groupMembers.get(key) ?? [key]) {
+                            noteArrayElemWrite(member, write);
+                        }
+                        if (paramDefTokens.has(key)) {
+                            queue.push({ ...event, key });
+                        }
+                    }
                 }
             }
         }
