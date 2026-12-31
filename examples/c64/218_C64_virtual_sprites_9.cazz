@@ -3,14 +3,20 @@
 ; SPACE adds the ninth (index 8, past the eight
 ; hardware channels) and the same loop carries
 ; on with n = 9: nothing in the loop changes,
-; the angles simply respread over nine. Each
+; the phases simply respread over nine. Each
 ; circle is its own shape, digit carved out of
 ; the filled disc so the black background shows
 ; through. One explicit spr-commit after setup
 ; installs virtual mode; then wait-blank
 ; auto-commits every frame, including the frame
-; where the ninth sprite appears. No peek/poke:
-; key-down? KEY_SPACE is the library keyboard.
+; where the ninth sprite appears. The orbit is
+; precomputed into tables and the moves run
+; before wait-blank, as in demo 216: trig and
+; divisions per sprite after the blank overran
+; the frame and froze the multiplexing. No
+; peek/poke: key-down? KEY_SPACE is the library
+; keyboard, keyboard-irq-off keeps its IRQ out
+; of the frame budget.
 include "lib/c64-graphics.cazz"
 include "lib/trig.cazz"
 spr one [
@@ -125,23 +131,37 @@ spr nine [
 ; wears digit i + 1, colour i + 1.
 'shapes array [one two three four five six seven eight nine]
 'n 8
+; Orbit tables: angle -> x, y, computed once.
+'ox array 256 Number
+'oy array 256 Number
+loop a 256 [
+  change ox a [148 + 120 * [cos a !<] !sn / 127] !n
+  change oy a [88 + 74 * [sin a !<] / 127] !n
+]
+; Phase of each sprite on the orbit; respread
+; whenever n changes, never inside the loop.
+'phase array 9 Number
+loop i n [change phase i i * 256 / n]
 graphics hires
 color-box WHITE BLACK 0 0 320 200
 loop i n [spr-use i shapes at i spr-color i i + 1 spr-on i]
 spr-commit
+keyboard-irq-off
 't 0
 while true [
-  wait-blank
   ; SPACE once: set up index 8 like any other
-  ; sprite and raise n. The guard makes a held
-  ; key harmless; auto-commit shows it next
-  ; blank, multiplexed onto a freed channel.
+  ; sprite, raise n and respread the phases.
+  ; The guard makes a held key harmless; the
+  ; auto-commit at the blank below shows it
+  ; multiplexed onto a freed channel.
   if n = 8 and key-down? KEY_SPACE [
     spr-use 8 shapes at 8 spr-color 8 9 spr-on 8
-    n: 9]
+    n: 9
+    loop i n [change phase i i * 256 / n]]
   loop i n [
-    'a [t + i * 256 / n] !<
-    spr-move i 148 + 120 * [cos a] !sn / 127 88 + 74 * [sin a] / 127
+    'a [t + phase at i] band 255
+    spr-move i ox at a oy at a
   ]
   inc t
+  wait-blank
 ]
