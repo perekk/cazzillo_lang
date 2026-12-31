@@ -219,7 +219,10 @@ struct Retro [
   r
 ]
 
-'retro-close :['r Retro x11-close [r -> display] ]
+'retro-close :['r Retro
+  drop x11-shm-detach [r -> display]
+  x11-close [r -> display]
+]
 
 ; ----------------------------------------------------------------
 ; Drawing into the logical framebuffer. Coordinates
@@ -469,8 +472,11 @@ struct Retro [
 ; inside the current window, centred, letterbox
 ; black; the scale is fractional nearest neighbour
 ; with fixed-point steps, deterministic for a
-; given window size. One PutImage of the whole
-; window buffer per present.
+; given window size. One presentation of the
+; whole window buffer per present: MIT-SHM when
+; the server accepts it (retro-present-shm says
+; which path the last present took), PutImage
+; otherwise, declared fallback.
 ; ----------------------------------------------------------------
 'retro-layout :['r Retro
   either [r -> win-w] * [r -> logical-h] <= [r -> win-h] * [r -> logical-w] [
@@ -502,6 +508,8 @@ struct Retro [
   retro-letterbox-border: retro-border-color !n
   retro-letterbox-gen: retro-palette-gen
 ]
+'retro-present-shm 0
+'retro-present-shm-prev 2
 'retro-present :['r Retro
   either retro-connected? r [
     retro-layout r
@@ -511,13 +519,26 @@ struct Retro [
     either [row = 0] or [bpp = 0] [
       false
     ] [
-      if [[r -> buf-w] = [r -> win-w]] ! or
-         [[r -> buf-h] = [r -> win-h]] ! [
+      'use-shm x11-shm-ensure d row * [r -> win-h]
+      retro-present-shm: either use-shm [1] [0]
+      if [retro-present-shm = retro-present-shm-prev] ! [
+        retro-letterbox-w: 0
+        retro-present-shm-prev: retro-present-shm
+      ]
+      if [use-shm !] and
+          [[[r -> buf-w] = [r -> win-w]] ! or
+           [[r -> buf-h] = [r -> win-h]] !] [
         r -> winbuf: x11-zeros row * [r -> win-h]
         r -> buf-w: r -> win-w
         r -> buf-h: r -> win-h
+        retro-letterbox-w: 0
       ]
       'buf r -> winbuf
+      'buf-addr either use-shm [
+        x11-shm-addr d
+      ] [
+        buf !addr
+      ]
       if [retro-letterbox-stale r] [
         'black os-get [r -> pal-pix]
           retro-border-color !n * 4 4
@@ -525,7 +546,7 @@ struct Retro [
         while py < [r -> win-h] [
           'px 0
           while px < [r -> win-w] [
-            os-put buf py * row + px * bpp black bpp
+            os-put-addr buf-addr py * row + px * bpp black bpp
             inc px
           ]
           inc py
@@ -544,8 +565,8 @@ struct Retro [
           'bytes [r -> dest-w] * bpp
           'off 0
           while off < bytes [
-            poke [buf !addr + out-row + off]
-              peek [buf !addr + prev-row + off]
+            poke [buf-addr + out-row + off]
+              peek [buf-addr + prev-row + off]
             inc off
           ]
         ] [
@@ -556,7 +577,7 @@ struct Retro [
           while dx < [r -> dest-w] [
             'index [peek [fb-row + sx]] !n
             'src [r -> pal-pix] !addr + index * 4
-            'dst buf !addr + out-row + dx * bpp
+            'dst buf-addr + out-row + dx * bpp
             poke dst peek src
             poke [dst + 1] peek [src + 1]
             poke [dst + 2] peek [src + 2]
@@ -573,8 +594,13 @@ struct Retro [
         ]
         inc dy
       ]
-      x11-put-image d [r -> win] [r -> gc] 0 0
-        [r -> win-w] [r -> win-h] buf
+      either use-shm [
+        x11-shm-put-image d [r -> win] [r -> gc]
+          [r -> win-w] [r -> win-h]
+      ] [
+        x11-put-image d [r -> win] [r -> gc] 0 0
+          [r -> win-w] [r -> win-h] buf
+      ]
     ]
   ] [
     false

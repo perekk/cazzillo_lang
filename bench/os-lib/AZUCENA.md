@@ -250,7 +250,11 @@ Asm inspected: the Unix socket foundation of
 group 6 under lib/x11.cazz PutImage and
 lib/retro.cazz (320x200 Byte framebuffer, 256
 entry RGB24 palette, fractional nearest scaling
-with letterbox). Not verified on FreeBSD until
+with letterbox), plus XKB GetMap keymap (core
+and evdev fallback) and MIT-SHM presentation
+over SysV shm (FreeBSD shmat 228, shmctl 229,
+shmdt 230, shmget 231; PutImage fallback when
+the server refuses). Not verified on FreeBSD until
 this runs natively in the i3 session on azucena.
 The probe opens a 777x555 window, no exact
 multiple of 320x200, presents, and reads pixels

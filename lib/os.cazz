@@ -790,3 +790,51 @@ derive Socket SNumber
 'unix-accept :['server Socket
   tcp-accept server
 ]
+
+; ----------------------------------------------------------------
+; SysV shared memory, portable words over the
+; os-shm* twin abstraction (Quinto, 2026-12-31):
+; the segment an MIT-SHM present writes into.
+; IPC_PRIVATE, IPC_CREAT and IPC_RMID values are
+; the same on Linux and FreeBSD. Errors set
+; os-error and return the declared failure value:
+; shm-create -1, shm-attach 0.
+; ----------------------------------------------------------------
+'shm-create :['size Number
+  os-errno: 0 !sn
+  'raw os-shmget 0 size 512 + 384
+  either os-failed raw [
+    -1 !sn
+  ] [
+    raw !sn
+  ]
+]
+'shm-attach :['id SNumber
+  os-errno: 0 !sn
+  'raw os-shmat id !n 0 0
+  either os-failed raw [
+    0
+  ] [
+    raw
+  ]
+]
+'shm-detach :['addr Number
+  os-errno: 0 !sn
+  'raw os-shmdt addr
+  [os-failed raw] !
+]
+'shm-remove :['id SNumber
+  os-errno: 0 !sn
+  'raw os-shmctl id !n 0 0
+  [os-failed raw] !
+]
+'os-put-addr :['addr Number 'off Number
+    'value Number 'n Number
+  'i 0
+  'v value
+  while i < n [
+    poke [addr + off + i] [v % 256] !<
+    v: v / 256
+    inc i
+  ]
+]

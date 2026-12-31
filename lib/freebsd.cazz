@@ -382,3 +382,25 @@ struct Termios [
   'c_cc3 Number
   'io_speeds Number
 ]
+
+; OS SHARED MEMORY ABSTRACTION (Quinto,
+; 2026-12-31): SysV shm for MIT-SHM presentation,
+; same names in both OS libraries; only the
+; syscall numbers differ. FreeBSD: shmat 228,
+; shmctl 229, shmdt 230, shmget 231.
+'SYS_shmat :[ '[228] ]
+'SYS_shmctl :[ '[229] ]
+'SYS_shmdt :[ '[230] ]
+'SYS_shmget :[ '[231] ]
+'os-shmget :['key Number 'size Number 'flags Number
+  syscall4 SYS_shmget key size flags
+]
+'os-shmat :['id Number 'addr Number 'flags Number
+  syscall4 SYS_shmat id addr flags
+]
+'os-shmdt :['addr Number
+  syscall3 SYS_shmdt addr 0
+]
+'os-shmctl :['id Number 'cmd Number 'buf Number
+  syscall4 SYS_shmctl id cmd buf
+]

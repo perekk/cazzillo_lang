@@ -47,6 +47,7 @@ retro-plot r 0 0 WHITE
 retro-plot r 319 199 YELLOW
 retro-fill-rect r 150 90 20 20 GREEN
 check "present" retro-present r
+check "present shm" retro-present-shm = 1
 check "sync" x11-sync [r -> display]
 check "no x error" [x11-last-error-code [r -> display]] = 0
 check "letterbox" [r -> dest-y] > 0
