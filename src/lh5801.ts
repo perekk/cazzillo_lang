@@ -486,6 +486,299 @@ function literalShiftCount(token: Token): bigint | null {
     return parseLiteralBigInt(inner.txt);
 }
 
+// --- constant multiply / divide ----------------------------
+//
+// A literal multiplier must not drag in the generic
+// 16/32/64-iteration software multiply, and a literal
+// divisor must not drag in restoring division over the
+// full width. Multiply by constant is Horner over the
+// non-adjacent form of the constant (shift/add/sub),
+// wrap modulo the type width, signed types included:
+// the bit pattern is the same. Divide/modulo by a
+// constant (unsigned Byte/Number) is unrolled
+// restoring over only the quotient bits that can be
+// set: for each k, if the remainder reaches d<<k,
+// subtract it and set quotient bit k. That is the
+// reciprocal family's cheap end on this machine: a
+// divisor like 10007 has a 3-bit quotient, so three
+// compare/subtract-constant steps replace sixteen
+// loop iterations, with no magic-number multiply to
+// pay for. Small divisors have many quotient bits and
+// the unrolled body grows past the generic routine:
+// compact mode (size first) takes it only up to 8
+// quotient bits, speed mode up to 15, both subject
+// to the body-size thresholds in constOp. Past that
+// the generic routine is smaller and not much
+// slower. Compact mode calls
+// one shared routine per (width, constant), speed
+// inlines the same body, exactly like constant
+// shifts. When the generic routine loses its last
+// caller it leaves the image through DCE.
+let usedConstOps = new Set<string>();
+
+function nafDigits(value: bigint): number[] {
+    const digits: number[] = [];
+    let a = value;
+    while (a > 0n) {
+        if ((a & 1n) === 1n) {
+            const digit = (a & 3n) === 1n ? 1 : -1;
+            digits.push(digit);
+            a = (a - BigInt(digit)) / 2n;
+        } else {
+            digits.push(0);
+            a /= 2n;
+        }
+    }
+    return digits;
+}
+
+// Byte b (0 = least significant) of an n-byte value
+// in a right-aligned 8-byte scratch array.
+function scratchByte(label: string, b: number): string {
+    return `${label}+${7 - b}`;
+}
+
+function shlScratch(label: string, n: number): Assembly {
+    const lines: Assembly = ["REC"];
+    for (let b = 0; b < n; b++) {
+        const at = scratchByte(label, b);
+        lines.push(`LDA ${at}`, `ADC ${at}`, `STA ${at}`);
+    }
+    return lines;
+}
+
+function addSubScratch(
+    dst: string, src: string, n: number, sub: boolean,
+): Assembly {
+    const lines: Assembly = [sub ? "SEC" : "REC"];
+    for (let b = 0; b < n; b++) {
+        lines.push(`LDA ${scratchByte(dst, b)}`,
+            `${sub ? "SBC" : "ADC"} ${scratchByte(src, b)}`,
+            `STA ${scratchByte(dst, b)}`);
+    }
+    return lines;
+}
+
+function copyScratch(dst: string, src: string, n: number): Assembly {
+    const lines: Assembly = [];
+    for (let b = 0; b < n; b++) {
+        lines.push(`LDA ${scratchByte(src, b)}`,
+            `STA ${scratchByte(dst, b)}`);
+    }
+    return lines;
+}
+
+function negScratch(label: string, n: number): Assembly {
+    const lines: Assembly = [];
+    for (let b = 0; b < n; b++) {
+        lines.push(`LDA ${scratchByte(label, b)}`, "EOR #$FF",
+            `STA ${scratchByte(label, b)}`);
+    }
+    lines.push("SEC");
+    for (let b = 0; b < n; b++) {
+        lines.push(`LDA ${scratchByte(label, b)}`, "ADC #$00",
+            `STA ${scratchByte(label, b)}`);
+    }
+    return lines;
+}
+
+// Stack-top n-byte value (n = 4 or 8) to/from a
+// right-aligned scratch array, through Y so U and
+// the stack layout stay put. Stack bytes are
+// word-reversed: byte b sits at offset
+// floor(b/2)*2 + (b even ? 1 : 0).
+function stackScratchMove(
+    label: string, n: number, toScratch: boolean,
+): Assembly {
+    // Through Y, never X: inside a counted loop X is
+    // the counter, and an inline speed body has no
+    // SJP for the loop's spill wrapping to catch.
+    // Y is scratch everywhere and cursor sites reload
+    // it per access.
+    const lines: Assembly = [
+        "LDA UH", "STA YH", "LDA UL", "STA YL"];
+    let at = 0;
+    for (let b = 0; b < n; b++) {
+        const offset = Math.floor(b / 2) * 2 + (b % 2 === 0 ? 1 : 0);
+        while (at < offset) { lines.push("INC Y"); at++; }
+        while (at > offset) { lines.push("DEC Y"); at--; }
+        if (toScratch) {
+            lines.push("LDA (Y)", `STA ${scratchByte(label, b)}`);
+        } else {
+            lines.push(`LDA ${scratchByte(label, b)}`, "STA (Y)");
+        }
+    }
+    return lines;
+}
+
+// Word-cell (hi at label, lo at label+1) helpers for
+// the n = 1 (lo byte only) and n = 2 bodies.
+function shlWord(label: string, n: number): Assembly {
+    if (n === 1) {
+        return ["REC", `LDA ${label}+1`, `ADC ${label}+1`,
+            `STA ${label}+1`];
+    }
+    return ["REC", `LDA ${label}+1`, `ADC ${label}+1`,
+        `STA ${label}+1`, `LDA ${label}`, `ADC ${label}`,
+        `STA ${label}`];
+}
+
+function addSubWord(
+    dst: string, src: string, n: number, sub: boolean,
+): Assembly {
+    const op = sub ? "SBC" : "ADC";
+    const lines: Assembly = [sub ? "SEC" : "REC",
+        `LDA ${dst}+1`, `${op} ${src}+1`, `STA ${dst}+1`];
+    if (n === 2) {
+        lines.push(`LDA ${dst}`, `${op} ${src}`, `STA ${dst}`);
+    }
+    return lines;
+}
+
+function constMulBody(
+    n: number, constant: bigint, prefix: string,
+): Assembly {
+    const width = BigInt(n * 8);
+    const c = constant & ((1n << width) - 1n);
+    const signedValue = c >= (1n << (width - 1n))
+        ? c - (1n << width) : c;
+    const digits = nafDigits(
+        signedValue < 0n ? -signedValue : signedValue);
+    const lines: Assembly = [];
+    if (n <= 2) {
+        lines.push(...popTo("RT_LFT"),
+            `LDA RT_LFT+1`, "STA RT_RES+1");
+        if (n === 2) lines.push("LDA RT_LFT", "STA RT_RES");
+        for (let bit = digits.length - 2; bit >= 0; bit--) {
+            lines.push(...shlWord("RT_RES", n));
+            if (digits[bit] !== 0) {
+                lines.push(...addSubWord(
+                    "RT_RES", "RT_LFT", n, digits[bit] < 0));
+            }
+        }
+        if (signedValue < 0n) {
+            // Negate the word/byte in RT_RES.
+            lines.push("LDA RT_RES+1", "EOR #$FF", "STA RT_RES+1");
+            if (n === 2) {
+                lines.push("LDA RT_RES", "EOR #$FF", "STA RT_RES");
+            }
+            lines.push("SEC", "LDA RT_RES+1", "ADC #$00",
+                "STA RT_RES+1");
+            if (n === 2) {
+                lines.push("LDA RT_RES", "ADC #$00", "STA RT_RES");
+            }
+        }
+        lines.push(...pushFrom("RT_RES"));
+        return lines;
+    }
+    lines.push(...stackScratchMove("RT_WL", n, true),
+        ...copyScratch("RT_WRES", "RT_WL", n));
+    for (let bit = digits.length - 2; bit >= 0; bit--) {
+        lines.push(...shlScratch("RT_WRES", n));
+        if (digits[bit] !== 0) {
+            lines.push(...addSubScratch(
+                "RT_WRES", "RT_WL", n, digits[bit] < 0));
+        }
+    }
+    if (signedValue < 0n) lines.push(...negScratch("RT_WRES", n));
+    lines.push(...stackScratchMove("RT_WRES", n, false));
+    return lines;
+}
+
+function constDivBody(
+    n: number, divisor: number, mod: boolean, prefix: string,
+): Assembly {
+    const imm = (b: number) =>
+        `#$${b.toString(16).toUpperCase().padStart(2, "0")}`;
+    const maxDividend = n === 1 ? 255 : 65535;
+    let quotientBits = 0;
+    while ((1 << quotientBits) <= Math.floor(maxDividend / divisor)) {
+        quotientBits++;
+    }
+    const lines: Assembly = [...popTo("RT_LFT"),
+        "LDA RT_LFT+1", "STA RT_TMP+1",
+        "LDA #$00", "STA RT_RES+1"];
+    if (n === 2) {
+        lines.push("LDA RT_LFT", "STA RT_TMP",
+            "LDA #$00", "STA RT_RES");
+    }
+    for (let k = quotientBits - 1; k >= 0; k--) {
+        const scaled = divisor << k;
+        const skip = `${prefix}_skip${k}`;
+        if (n === 1) {
+            lines.push("LDA RT_TMP+1", `CPA ${imm(scaled)}`,
+                `BNC ${skip}`,
+                "SEC", "LDA RT_TMP+1", `SBC ${imm(scaled)}`,
+                "STA RT_TMP+1",
+                "LDA RT_RES+1", `ORA ${imm(1 << k)}`,
+                "STA RT_RES+1", `${skip}:`);
+        } else {
+            const sub = `${prefix}_sub${k}`;
+            lines.push("LDA RT_TMP", `CPA ${imm(scaled >> 8)}`,
+                `BNC ${skip}`, `BNZ ${sub}`,
+                "LDA RT_TMP+1", `CPA ${imm(scaled & 0xff)}`,
+                `BNC ${skip}`, `${sub}:`,
+                "SEC", "LDA RT_TMP+1",
+                `SBC ${imm(scaled & 0xff)}`, "STA RT_TMP+1",
+                "LDA RT_TMP", `SBC ${imm(scaled >> 8)}`,
+                "STA RT_TMP",
+                k < 8
+                    ? `LDA RT_RES+1`
+                    : `LDA RT_RES`,
+                `ORA ${imm(1 << (k % 8))}`,
+                k < 8 ? "STA RT_RES+1" : "STA RT_RES",
+                `${skip}:`);
+        }
+    }
+    lines.push(...pushFrom(mod ? "RT_TMP" : "RT_RES"));
+    return lines;
+}
+
+function constOpBody(name: string): Assembly {
+    const mul = name.match(/^CMUL([1248])_([0-9A-F]+)$/);
+    if (mul) {
+        return constMulBody(Number(mul[1]),
+            BigInt("0x" + mul[2]), `RT_${name}`);
+    }
+    const div = name.match(/^C(DIV|MOD)([12])_(\d+)$/);
+    if (div) {
+        return constDivBody(Number(div[2]), Number(div[3]),
+            div[1] === "MOD", `RT_${name}`);
+    }
+    return [];
+}
+
+// Emit a constant-op body: shared routine in compact
+// mode, inline in speed mode. Returns null when the
+// body is past the size threshold for the mode and
+// the generic routine should run instead. Thresholds
+// measured on the bench probes: compact mul37 body
+// is 57 lines (~120-byte shared routine, partly paid
+// by MUL16 leaving through DCE) for a 3.4x cycle
+// cut; compact div/mod bodies run 17 lines per
+// quotient bit, so 96 lines is about 4 quotient
+// bits (divisor above ~4096) before the shared
+// routine outgrows DIVMOD by more than the cycles
+// are worth in size mode. Speed mode inlines up to
+// 320 lines: div3 at 15 quotient bits is ~270 lines
+// and still several times faster than the generic
+// loop.
+function constOp(
+    name: string, bodyLines: number,
+): Assembly | null {
+    const limit = compact
+        ? (name.startsWith("CMUL") ? 80 : 96) : 320;
+    if (bodyLines > limit) return null;
+    if (compact) {
+        usedConstOps.add(name);
+        return runtimeCall(name);
+    }
+    const prefix = newLabel(name.toLowerCase());
+    const body = constOpBody(name).map(line =>
+        line.replaceAll(`RT_${name}`, prefix));
+    return body;
+}
+
 // --- variables ----------------------------------------------
 
 function loadVar(def: VarDefinitionValue): Assembly {
@@ -1862,6 +2155,133 @@ function compileNode(token: Token): Assembly {
                     }
                     lines.push(...maskByteIf(token));
                     return lines;
+                }
+            }
+            // Constant multiply/divide: Horner shift-add
+            // and unrolled restoring (see constMulBody).
+            // Bool keeps the generic path.
+            if ((token.type === "mult" || token.type === "div"
+                || token.type === "mod") && promoted !== "bool") {
+                const n = promoted === "byte"
+                    || promoted === "sbyte" ? 1 : bytes;
+                const width = BigInt(n * 8);
+                const mask = (1n << width) - 1n;
+                if (token.type === "mult") {
+                    const rightConst = literalShiftCount(
+                        token.childs[1]);
+                    const leftConst = rightConst === null
+                        ? literalShiftCount(token.childs[0]) : null;
+                    const constant = rightConst ?? leftConst;
+                    if (constant !== null) {
+                        const value = constant & mask;
+                        const operand = rightConst !== null
+                            ? token.childs[0] : token.childs[1];
+                        const lines: Assembly = [
+                            ...compileAs(operand, promoted)];
+                        if (value === 0n) {
+                            lines.push(...zeroStackBody(n));
+                        } else if (value !== 1n) {
+                            const name = `CMUL${n}_${
+                                value.toString(16).toUpperCase()}`;
+                            const body = constOp(name,
+                                constMulBody(n, value, "x").length);
+                            if (body === null) {
+                                lines.push(...compileAs(
+                                    rightConst !== null
+                                        ? token.childs[1]
+                                        : token.childs[0], promoted),
+                                    ...runtimeCall(bytes === 2 && !signed
+                                        ? "MUL16" : `WMUL${bytes}`));
+                                lines.push(...maskByteIf(token));
+                                return lines;
+                            }
+                            lines.push(...body);
+                        }
+                        lines.push(...maskByteIf(token));
+                        return lines;
+                    }
+                } else if (!signed && n <= 2) {
+                    const constant = literalShiftCount(
+                        token.childs[1]);
+                    if (constant !== null) {
+                        const divisor = Number(constant & mask);
+                        const lines: Assembly = [
+                            ...compileAs(token.childs[0], promoted)];
+                        if (divisor === 0) {
+                            // RISC-V rule: quotient all
+                            // ones, remainder the dividend.
+                            if (token.type === "div") {
+                                lines.push(...zeroStackBody(n)
+                                    .map(line => line === "LDA #$00"
+                                        ? "LDA #$FF" : line));
+                            }
+                            lines.push(...maskByteIf(token));
+                            return lines;
+                        }
+                        if (divisor === 1) {
+                            if (token.type === "mod") {
+                                lines.push(...zeroStackBody(n));
+                            }
+                            lines.push(...maskByteIf(token));
+                            return lines;
+                        }
+                        if ((divisor & (divisor - 1)) === 0) {
+                            const k = Math.log2(divisor);
+                            if (token.type === "div") {
+                                lines.push(...(compact
+                                    ? runtimeCall(`CSHR${n}U_${k}`)
+                                    : shiftStackBody("shr", n, k,
+                                        false, newLabel("cdiv"))));
+                            } else if (n === 1) {
+                                lines.push("INC U", "LDA (U)",
+                                    `AND #$${(divisor - 1)
+                                        .toString(16).toUpperCase()
+                                        .padStart(2, "0")}`,
+                                    "STA (U)", "DEC U");
+                            } else {
+                                const m = divisor - 1;
+                                lines.push("LDA (U)",
+                                    `AND #$${(m >> 8).toString(16)
+                                        .toUpperCase().padStart(2, "0")}`,
+                                    "STA (U)", "INC U", "LDA (U)",
+                                    `AND #$${(m & 0xff).toString(16)
+                                        .toUpperCase().padStart(2, "0")}`,
+                                    "STA (U)", "DEC U");
+                            }
+                            lines.push(...maskByteIf(token));
+                            return lines;
+                        }
+                        const maxDividend = n === 1 ? 255 : 65535;
+                        let quotientBits = 0;
+                        while ((1 << quotientBits)
+                            <= Math.floor(maxDividend / divisor)) {
+                            quotientBits++;
+                        }
+                        if (compact ? quotientBits <= 8
+                            : quotientBits <= 15) {
+                            const name = `C${
+                                token.type === "div" ? "DIV" : "MOD"
+                            }${n}_${divisor}`;
+                            const body = constOp(name,
+                                constDivBody(n, divisor,
+                                    token.type === "mod", "x").length);
+                            if (body !== null) {
+                                lines.push(...body,
+                                    ...maskByteIf(token));
+                                return lines;
+                            }
+                        }
+                        // Past the threshold: generic path
+                        // below, operand already compiled.
+                        lines.push(...compileAs(token.childs[1],
+                            promoted),
+                            ...runtimeCall(bytes === 2 && !signed
+                                ? BINOPS[token.type]
+                                : `${token.type === "div"
+                                    ? "WDIV" : "WMOD"}${bytes}U`),
+                            ...maskByteIf(token));
+                        return lines;
+                    }
                 }
             }
             const lines: Assembly = [
@@ -4017,6 +4437,13 @@ function wideRuntime(
         }
     }
 
+    // Constant multiply/divide shared routines
+    // (compact mode): only the constants a program
+    // actually writes are emitted.
+    for (const name of usedConstOps) {
+        def(name, [], constOpBody(name));
+    }
+
     // Constant-count shifts, one small shared routine
     // per (kind, width, count) for compact mode; only
     // the counts a program actually writes are emitted.
@@ -4647,6 +5074,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     sigLabels = new Map();
     reachable = new Set();
     usedRuntime = new Set();
+    usedConstOps = new Set();
     functionStack = [];
     origin = options.origin;
     heapLimit = options.origin + options.ramBytes;
