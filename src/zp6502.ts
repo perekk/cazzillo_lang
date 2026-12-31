@@ -2402,6 +2402,7 @@ export function analyzeZpByteRanges(ast: Token) {
     type IntervalEvent = {
         key: Token, cap: number, floor?: number, expr?: Token,
         boundExpr?: Token, add?: number, lengthKey?: Token,
+        lowerBoundExpr?: Token, addLo?: number,
         arrayKey?: Token, constantInterval?: ZpInterval,
         enclosing?: FunctionSignature,
     };
@@ -2682,6 +2683,7 @@ export function analyzeZpByteRanges(ast: Token) {
         return undefined;
     };
     const scan = (token: Token, guards: Map<Token, Guard[]> = new Map(),
+        lowerGuards: Map<Token, Guard[]> = new Map(),
         enclosing: FunctionSignature | undefined = undefined,
         ancestors: Token[] = []) => {
         let current = enclosing;
@@ -2924,12 +2926,30 @@ export function analyzeZpByteRanges(ast: Token) {
                                 ? zpConstantLiteral(inner.childs[0]) : undefined
                         : undefined;
                     const guard = guards.get(def.token)?.[0];
+                    // The mirror step i: i - k under while
+                    // i > bound proves i >= bound + 1 - k
+                    // afterwards, whole program: the init
+                    // join no longer drags lo to the floor.
+                    const minusStep = inner.type === "minus"
+                        && inner.childs.length === 2
+                        && isSelf(inner.childs[0])
+                        ? zpConstantLiteral(inner.childs[1]) : undefined;
+                    const lowerGuard = lowerGuards.get(def.token)?.[0];
                     if (step !== undefined && guard !== undefined
                         && zpExprReferencesDef(inner, def.token)) {
                         intervalEvents.push({ enclosing: current,
                             key: def.token, cap, floor: range.lo,
                             boundExpr: guard.boundExpr,
                             add: step - (guard.strict ? 1 : 0),
+                        });
+                    } else if (minusStep !== undefined
+                        && lowerGuard !== undefined
+                        && !zpExprReferencesDef(lowerGuard.boundExpr,
+                            def.token)) {
+                        intervalEvents.push({ enclosing: current,
+                            key: def.token, cap, floor: range.lo,
+                            lowerBoundExpr: lowerGuard.boundExpr,
+                            addLo: (lowerGuard.strict ? 1 : 0) - minusStep,
                         });
                     } else {
                         intervalEvents.push({ enclosing: current,
@@ -3001,19 +3021,45 @@ export function analyzeZpByteRanges(ast: Token) {
             const def = zpValueDef(token.childs[0]);
             if (def !== undefined && scalarRange(def.internalType) !== undefined) {
                 noteWrite(def.token);
-                // Dec wraps from zero to the cap, and the
-                // tracked guards are upper bounds only, so
-                // nothing here proves the value stays small:
-                // the interval reaches the cap. A countdown
-                // loop keeps correctness, not the byte-range
-                // proof an inc loop gets from its guard.
+                // Unguarded dec wraps from the floor to
+                // the cap and reaches both. Under a lower
+                // guard (while x > bound, dec x) the value
+                // afterwards is at least bound and never
+                // wraps, so the whole-program interval
+                // keeps the init lo/hi instead of widening
+                // to the full range, the mirror of the
+                // guarded inc proof.
                 const range = scalarRange(def.internalType)!;
                 const cap = range.hi;
                 seedInterval(def.token);
-                intervalEvents.push({ enclosing: current, key: def.token, cap, floor: range.lo });
+                const lowerGuard = lowerGuards.get(def.token)?.[0];
+                const guarded = lowerGuard !== undefined
+                    && !zpExprReferencesDef(lowerGuard.boundExpr,
+                        def.token);
+                if (guarded) {
+                    intervalEvents.push({ enclosing: current,
+                        key: def.token, cap, floor: range.lo,
+                        lowerBoundExpr: lowerGuard.boundExpr,
+                        addLo: lowerGuard.strict ? 0 : -1,
+                    });
+                } else {
+                    intervalEvents.push({ enclosing: current,
+                        key: def.token, cap, floor: range.lo });
+                }
                 if (def.internalType === "byte") {
                     seed(S.zpByteScalarMax, def.token);
-                    events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, constant: 255 });
+                    // A strict guard over an unsigned bound
+                    // cannot wrap the byte, so its maximum
+                    // stays with the other writes.
+                    const boundOut = guarded
+                        ? zpUnwrapExpr(lowerGuard.boundExpr).out
+                        : undefined;
+                    const noWrap = guarded && lowerGuard.strict
+                        && (boundOut === "byte" || boundOut === "number"
+                            || boundOut === "long" || boundOut === "bool");
+                    if (!noWrap) {
+                        events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, constant: 255 });
+                    }
                 }
             }
         }
@@ -3079,12 +3125,26 @@ export function analyzeZpByteRanges(ast: Token) {
                             ? zpConstantLiteral(inner.childs[0]) : undefined
                     : undefined;
                 const guard = guards.get(field.key)?.[0];
+                const minusStep = inner.type === "minus"
+                    && inner.childs.length === 2
+                    && isSelfField(inner.childs[0])
+                    ? zpConstantLiteral(inner.childs[1]) : undefined;
+                const lowerGuard = lowerGuards.get(field.key)?.[0];
                 if (step !== undefined && guard !== undefined
                     && zpExprReferencesField(inner, field.key)) {
                     intervalEvents.push({ enclosing: current,
                         key: field.key, cap: range.hi, floor: range.lo,
                         boundExpr: guard.boundExpr,
                         add: step - (guard.strict ? 1 : 0),
+                    });
+                } else if (minusStep !== undefined
+                    && lowerGuard !== undefined
+                    && !zpExprReferencesField(lowerGuard.boundExpr,
+                        field.key)) {
+                    intervalEvents.push({ enclosing: current,
+                        key: field.key, cap: range.hi, floor: range.lo,
+                        lowerBoundExpr: lowerGuard.boundExpr,
+                        addLo: (lowerGuard.strict ? 1 : 0) - minusStep,
                     });
                 } else {
                     intervalEvents.push({ enclosing: current,
@@ -3142,6 +3202,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 seedInterval(field.key);
                 const guard = token.type === "inc"
                     ? guards.get(field.key)?.[0] : undefined;
+                const lowerGuard = token.type === "dec"
+                    ? lowerGuards.get(field.key)?.[0] : undefined;
                 if (guard !== undefined) {
                     // while e -> pos < bound, inc e -> pos:
                     // afterwards the field is at most bound,
@@ -3151,6 +3213,16 @@ export function analyzeZpByteRanges(ast: Token) {
                         key: field.key, cap: range.hi, floor: range.lo,
                         boundExpr: guard.boundExpr,
                         add: guard.strict ? 0 : 1,
+                    });
+                } else if (lowerGuard !== undefined
+                    && !zpExprReferencesField(lowerGuard.boundExpr,
+                        field.key)) {
+                    // while e -> pos > bound, dec e -> pos:
+                    // afterwards at least bound, no wrap.
+                    intervalEvents.push({ enclosing: current,
+                        key: field.key, cap: range.hi, floor: range.lo,
+                        lowerBoundExpr: lowerGuard.boundExpr,
+                        addLo: lowerGuard.strict ? 0 : -1,
                     });
                 } else {
                     intervalEvents.push({ enclosing: current,
@@ -3265,29 +3337,39 @@ export function analyzeZpByteRanges(ast: Token) {
             atReads.push({ token, enclosing: current });
         }
         if (token.type === "while" && token.childs.length === 2) {
-            scan(token.childs[0], guards, current, [...ancestors, token]);
+            scan(token.childs[0], guards, lowerGuards, current,
+                [...ancestors, token]);
             const found = guardOf(token.childs[0]);
-            if (found === undefined) {
-                scan(token.childs[1], guards, current, [...ancestors, token]);
-            } else {
-                const inner = new Map(guards);
+            const foundLower = lowerGuardOf(token.childs[0]);
+            const inner = new Map(guards);
+            if (found !== undefined) {
                 inner.set(found.key, [
                     found.guard, ...(guards.get(found.key) ?? []),
                 ]);
-                scan(token.childs[1], inner, current, [...ancestors, token]);
             }
+            const innerLower = new Map(lowerGuards);
+            if (foundLower !== undefined) {
+                innerLower.set(foundLower.key, [
+                    foundLower.guard,
+                    ...(lowerGuards.get(foundLower.key) ?? []),
+                ]);
+            }
+            scan(token.childs[1], inner, innerLower, current,
+                [...ancestors, token]);
             return;
         }
         if (token.type === "ref_block") {
             // A nested definition body runs when called, not
             // under the enclosing loop guard.
             for (const child of token.childs) {
-                scan(child, new Map(), current, [...ancestors, token]);
+                scan(child, new Map(), new Map(), current,
+                    [...ancestors, token]);
             }
             return;
         }
         for (const child of token.childs) {
-            scan(child, guards, current, [...ancestors, token]);
+            scan(child, guards, lowerGuards, current,
+                [...ancestors, token]);
         }
     };
     scanRecurrence(ast);
@@ -4115,6 +4197,18 @@ export function analyzeZpByteRanges(ast: Token) {
                 const bound = zpIntervalOf(event.boundExpr);
                 interval = { lo: floor,
                     hi: Math.min(event.cap, bound.hi + (event.add ?? 0)) };
+            } else if (event.lowerBoundExpr !== undefined) {
+                // Guarded dec/self-minus: the write lands
+                // at or above bound + addLo and below the
+                // previous value, so it contributes only
+                // a lo to the join (hi stays with the
+                // other writes) when that lo cannot wrap
+                // past the floor; otherwise the full range.
+                const bound = zpIntervalOf(event.lowerBoundExpr);
+                const lo = bound.lo + (event.addLo ?? 0);
+                interval = Number.isFinite(bound.lo) && lo >= floor
+                    ? { lo, hi: floor - 1 }
+                    : { lo: floor, hi: event.cap };
             } else if (event.lengthKey !== undefined) {
                 const length = S.zpUnknownLengths.has(event.lengthKey)
                     ? undefined : S.zpKnownLengths.get(event.lengthKey);
