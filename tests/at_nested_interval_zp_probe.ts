@@ -56,8 +56,11 @@ check("call base at element interval prunes",
 const nested = await program("nested",
     read(`'rows array [array [1000000000 !2l 2000000000 !2l] array [3000000000 !2l]]`,
         "[rows at 1] at 0"), "11 DONE");
+// Index 1 selects only the [3000000000] inner
+// array, so both compares prove and no wide
+// compare remains.
 check("nested at base element interval prunes",
-    wide(nested) === 1, `wide compares: ${wide(nested)}`);
+    wide(nested) === 0, `wide compares: ${wide(nested)}`);
 // Either mixing a call branch and a word branch.
 const either = await program("either",
     read(`${small}

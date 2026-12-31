@@ -4771,6 +4771,11 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
+    // Alias groups currently being joined: the group
+    // join itself calls back into iterableWritesOf for
+    // either/call assignments, and a word naming a
+    // group member must not re-enter the same join.
+    const aliasJoinActive = new Set<Token>();
     // Element expressions an array expression can hold,
     // for at selecting an inner array: literal elements,
     // a tracked definition's element writes, either
@@ -4796,6 +4801,56 @@ export function analyzeZpByteRanges(ast: Token) {
             return then === undefined || otherwise === undefined
                 ? undefined : [...then, ...otherwise];
         }
+        if (token.type === "arrow") {
+            // An inner array selected through a struct
+            // field: every construction and set_arrow
+            // value's elements join, plus element
+            // writes through the field itself; an
+            // escaped field joins through its alias
+            // group, the same joins a binder over the
+            // field gets.
+            const field = zpStructField(token);
+            if (field === undefined
+                || !isArrayLikeType(field.type)
+                || S.zpRangeUnknownDefs.has(field.key)) {
+                return undefined;
+            }
+            if (escapedFieldArrays.has(field.key)) {
+                if (aliasJoinActive.has(field.key)) {
+                    return undefined;
+                }
+                aliasJoinActive.add(field.key);
+                const joined = aliasGroupJoin(field.key);
+                aliasJoinActive.delete(field.key);
+                if (joined === undefined
+                    || joined.writes.length === 0
+                    || joined.writes.some(write =>
+                        write.expr === undefined)) {
+                    return undefined;
+                }
+                return joined.writes.map(write =>
+                    ({ expr: write.expr!,
+                        enclosing: write.enclosing }));
+            }
+            const writes = (fieldArrayWrites.get(field.key) ?? [])
+                .filter(write => liveEvent(write));
+            if (writes.length === 0) return undefined;
+            const joined: Array<{
+                expr: Token, enclosing?: FunctionSignature }> = [];
+            for (const write of writes) {
+                const part = elementExprsOf(write.expr,
+                    write.enclosing, env, visiting, depth + 1);
+                if (part === undefined) return undefined;
+                joined.push(...part);
+            }
+            for (const write of arrayElemWrites.get(field.key) ?? []) {
+                if (!liveEvent(write)) continue;
+                if (write.expr === undefined) return undefined;
+                joined.push({ expr: write.expr,
+                    enclosing: write.enclosing });
+            }
+            return joined;
+        }
         if (token.type === "word" && token.childs.length === 0) {
             const def = zpValueDef(token);
             if (def === undefined || !isArrayLikeType(def.internalType)) {
@@ -4806,7 +4861,27 @@ export function analyzeZpByteRanges(ast: Token) {
                 return elementExprsOf(substituted, enclosing,
                     env, visiting, depth + 1);
             }
-            if (poisonedArrays.has(def.token)) return undefined;
+            if (poisonedArrays.has(def.token)) {
+                // An alias of a field (or of any tracked
+                // array) is poisoned under its own name,
+                // but the alias group join tracks every
+                // member's element writes.
+                if (aliasJoinActive.has(def.token)) {
+                    return undefined;
+                }
+                aliasJoinActive.add(def.token);
+                const joined = aliasGroupJoin(def.token);
+                aliasJoinActive.delete(def.token);
+                if (joined === undefined
+                    || joined.writes.length === 0
+                    || joined.writes.some(write =>
+                        write.expr === undefined)) {
+                    return undefined;
+                }
+                return joined.writes.map(write =>
+                    ({ expr: write.expr!,
+                        enclosing: write.enclosing }));
+            }
             const writes = (arrayElemWrites.get(def.token) ?? [])
                 .filter(write => liveEvent(write));
             if (writes.length === 0
@@ -4895,6 +4970,61 @@ export function analyzeZpByteRanges(ast: Token) {
             }
             return joined;
         }
+        if (token.type === "arrow") {
+            // The element at one index through a struct
+            // field: construction and set_arrow values
+            // contribute their own element at the
+            // index, element writes through the field
+            // that can land there join, and an escaped
+            // field joins through its alias group with
+            // the same index filter.
+            const field = zpStructField(token);
+            if (field === undefined
+                || !isArrayLikeType(field.type)
+                || S.zpRangeUnknownDefs.has(field.key)) {
+                return undefined;
+            }
+            if (escapedFieldArrays.has(field.key)) {
+                if (aliasJoinActive.has(field.key)) {
+                    return undefined;
+                }
+                aliasJoinActive.add(field.key);
+                const joined = aliasGroupJoin(field.key);
+                aliasJoinActive.delete(field.key);
+                if (joined === undefined) return undefined;
+                const writes = joined.writes.filter(write =>
+                    (write as { index?: number }).index === undefined
+                    || (write as { index?: number }).index === index);
+                if (writes.length === 0
+                    || writes.some(write =>
+                        write.expr === undefined)) {
+                    return undefined;
+                }
+                return writes.map(write =>
+                    ({ expr: write.expr!,
+                        enclosing: write.enclosing }));
+            }
+            const writes = (fieldArrayWrites.get(field.key) ?? [])
+                .filter(write => liveEvent(write));
+            if (writes.length === 0) return undefined;
+            const joined: Array<{
+                expr: Token, enclosing?: FunctionSignature }> = [];
+            for (const write of writes) {
+                const part = elementExprAt(write.expr, index,
+                    write.enclosing, env, visiting, depth + 1);
+                if (part === undefined) return undefined;
+                joined.push(...part);
+            }
+            for (const write of arrayElemWrites.get(field.key) ?? []) {
+                if (!liveEvent(write)
+                    || (write.index !== undefined
+                        && write.index !== index)) continue;
+                if (write.expr === undefined) return undefined;
+                joined.push({ expr: write.expr,
+                    enclosing: write.enclosing });
+            }
+            return joined;
+        }
         if (token.type === "word" && token.childs.length === 0) {
             const def = zpValueDef(token);
             const substituted = def === undefined
@@ -4902,6 +5032,27 @@ export function analyzeZpByteRanges(ast: Token) {
             if (substituted !== undefined) {
                 return elementExprAt(substituted, index,
                     enclosing, env, visiting, depth + 1);
+            }
+            if (def !== undefined && isArrayLikeType(def.internalType)
+                && poisonedArrays.has(def.token)) {
+                if (aliasJoinActive.has(def.token)) {
+                    return undefined;
+                }
+                aliasJoinActive.add(def.token);
+                const joined = aliasGroupJoin(def.token);
+                aliasJoinActive.delete(def.token);
+                if (joined === undefined) return undefined;
+                const writes = joined.writes.filter(write =>
+                    (write as { index?: number }).index === undefined
+                    || (write as { index?: number }).index === index);
+                if (writes.length === 0
+                    || writes.some(write =>
+                        write.expr === undefined)) {
+                    return undefined;
+                }
+                return writes.map(write =>
+                    ({ expr: write.expr!,
+                        enclosing: write.enclosing }));
             }
             if (def === undefined || !isArrayLikeType(def.internalType)
                 || poisonedArrays.has(def.token)) return undefined;
@@ -4938,11 +5089,6 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
-    // Alias groups currently being joined: the group
-    // join itself calls back into iterableWritesOf for
-    // either/call assignments, and a word naming a
-    // group member must not re-enter the same join.
-    const aliasJoinActive = new Set<Token>();
     const iterableWritesOf = (expr: Token,
         enclosing: FunctionSignature | undefined,
         env: JoinEnv, visiting: JoinFrame[],
