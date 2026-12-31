@@ -1253,6 +1253,15 @@ export type ExpansionScopeNode = {
     template: Token | undefined,
     clonePlan: ExpansionClonePlan | undefined,
     children: WeakMap<Token, ExpansionScopeNode>,
+    // Scope facts (macro step 2): transported definitions
+    // and defined names for this exact scope prefix,
+    // computed once from the parent node's facts plus
+    // this node's definition delta, instead of rebuilt
+    // from the whole prefix at every macro expansion.
+    scopeFacts?: {
+        transportedEntries: Array<[string, { name: string }]>,
+        definedNames: string[],
+    },
 };
 
 // Precomputed clone plan for a template: flat token/context

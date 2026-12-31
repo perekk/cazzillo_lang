@@ -295,6 +295,36 @@ function expansionScopeNodeFor(completeCode: AST): ExpansionScopeNode {
     return node;
 }
 
+// Scope facts for a scope prefix, computed once per trie
+// node from the parent node's facts plus this node's
+// definition delta (macro step 2). The transported map
+// and defined-name set an expansion needs are copies of
+// these entries: the unknown guard deletes transported
+// keys as it runs, and substituteExpansionDefaults adds
+// parameter names to its defined set, so the cached
+// facts themselves are never handed out mutably.
+function expansionScopeFacts(node: ExpansionScopeNode): NonNullable<ExpansionScopeNode["scopeFacts"]> {
+    if (node.scopeFacts !== undefined) return node.scopeFacts;
+    const parentFacts = node.parent === undefined
+        ? { transportedEntries: [], definedNames: [] }
+        : expansionScopeFacts(node.parent);
+    const transportedEntries = [...parentFacts.transportedEntries];
+    const definedNames = [...parentFacts.definedNames];
+    const definition = node.definition;
+    if (definition !== undefined) {
+        if (definition.type === "lit_word" && !isParameter(definition)
+            && definition.childs[0]?.type !== "ref_block") {
+            transportedEntries.push(
+                [definitionKey(definition), { name: definition.txt }]);
+        }
+        if (!isParameter(definition) && definition.type !== "set_word") {
+            definedNames.push(definition.txt);
+        }
+    }
+    node.scopeFacts = { transportedEntries, definedNames };
+    return node.scopeFacts;
+}
+
 function getFunctionDefinition(token: Token): VarDefinitionFunction | undefined {
 
     const valueDef = getWordDefinition(token.context, token.txt);
@@ -1931,7 +1961,9 @@ function buildCaxxSnapshotGraph(
         captureCaxxOutput(output, () => {
             completeCode = expansionCompleteCode(prefixStatements);
             substituteExpansionDefaults(
-                completeCode, new Set(), new Map(), vocabulary);
+                completeCode, new Set(), new Map(), vocabulary,
+                expansionScopeFacts(expansionScopeNodeFor(completeCode))
+                    .definedNames);
         }));
 
     // Library-end state: what a compilation without the
@@ -4085,14 +4117,32 @@ function buildExpansionScopeTemplate(
     // declaration is in completeCode register by
     // appending it, as before.
     {
-        const inScope = new Set(completeCode);
-        const declaredHere = new Set(completeCode
+        // Scope facts, incremental (macro step 2): the
+        // cloned ancestor template already carries the
+        // seeds for every definition before ancestorDepth
+        // (a derive declared there seeded rootVars when it
+        // was appended, and rootVars only gains entries),
+        // so only the appended batch can introduce a
+        // derived type the ancestor did not know. Scanning
+        // the whole scope here was 16.5M context-entry
+        // visits on the x11-only compile. A context chain
+        // shared by several appended definitions is scanned
+        // once: rootVars entries are never removed during
+        // seeding, so a second scan of the same context
+        // could only re-find names already seeded or
+        // already present.
+        const batch = completeCode.slice(ancestorDepth);
+        const inScope = new Set(batch);
+        const declaredHere = new Set(batch
             .filter(token => token.type === "derive")
             .map(token => token.childs[0]?.txt));
         const rootVars = astProgram.context!.varsDefinition;
-        for (const definition of completeCode) {
+        const scannedContexts = new Set<Context>();
+        for (const definition of batch) {
             for (let ctx = definition.context; ctx !== undefined;
                 ctx = ctx.parent) {
+                if (scannedContexts.has(ctx)) continue;
+                scannedContexts.add(ctx);
                 for (const [name, spec] of Object.entries(ctx.varsDefinition)) {
                     if (spec.type === "derived"
                         && !declaredHere.has(name)
@@ -4105,6 +4155,19 @@ function buildExpansionScopeTemplate(
         }
     }
     let aliasRegistrySize = -1;
+    // Scope prefix shared across the batch (macro step 2):
+    // grouping definition i needs the definitions before
+    // it, which is this array grown by one push per
+    // appended definition, not a fresh slice(0, i) copy
+    // per definition (1.19M copied elements on x11-only).
+    // Grouping never mutates the definitions array it is
+    // handed (it concatenates its own currentDefinitions
+    // onto it), and a macro expansion inside the appended
+    // definition runs synchronously before the next push.
+    const scopePrefix = completeCode.slice(0, ancestorDepth);
+    const scopeSignatures = new Set(completeCode
+        .map(token => token.functionSignature)
+        .filter(signature => signature !== undefined));
     for (let i = ancestorDepth; i < completeCode.length; i++) {
         const definition = completeCode[i];
         const level = definition.context?.level ?? 0;
@@ -4139,8 +4202,8 @@ function buildExpansionScopeTemplate(
         // nothing -- the template alone covers it.
         const definitionSignature = definition.functionSignature;
         if (definitionSignature?.instantiatedFrom !== undefined
-            && completeCode.some(other =>
-                other.functionSignature === definitionSignature.instantiatedFrom)) {
+            && scopeSignatures.has(definitionSignature.instantiatedFrom)) {
+            scopePrefix.push(definition);
             continue;
         }
         const flattened = definitionSignature?.insSets !== undefined
@@ -4183,7 +4246,8 @@ function buildExpansionScopeTemplate(
         // scope the old whole-program regroup gave it
         // (definitions before it, plus statements accumulated
         // inside its own body).
-        groupByExpectedArityOutZero(flattened, vocabulary, completeCode.slice(0, i), true);
+        groupByExpectedArityOutZero(flattened, vocabulary, scopePrefix, true);
+        scopePrefix.push(definition);
         const insertAt = container.childs.at(-1)?.expansionLevelBlock
             ? container.childs.length - 1
             : container.childs.length;
@@ -5406,6 +5470,99 @@ function expansionCompleteCode(sequence: AST): Token[] {
             || token.childs[0]?.type === "ref_block"));
 }
 
+// Per-definition scope facts (macro step 2), cached by
+// definition token identity. A definition in scope is
+// fully grouped before a later macro expands against it,
+// so its subtree no longer grows; the one thing that can
+// still change under it is the overload set of a name its
+// initializer calls, so every cached fact that read a
+// function spec records that spec's signature count and
+// is recomputed when an overload was appended since.
+type SpecCounts = Map<VarDefinitionFunction, number>;
+function specCountsCurrent(counts: SpecCounts): boolean {
+    for (const [spec, count] of counts) {
+        if (spec.signatures.length !== count) return false;
+    }
+    return true;
+}
+
+// Assignment target keys in a completed statement or
+// definition subtree: the unknown guard's scan walked
+// every token in scope at every expansion (3.96M token
+// visits on x11-only), almost all of them re-walking
+// library definition bodies that cannot change.
+const assignmentKeysCache = new WeakMap<Token, string[]>();
+function assignmentKeysIn(token: Token): string[] {
+    let keys = assignmentKeysCache.get(token);
+    if (keys === undefined) {
+        keys = [];
+        const walk = (current: Token) => {
+            const key = assignmentTargetKey(current);
+            if (key !== undefined) keys!.push(key);
+            current.childs.forEach(walk);
+        };
+        walk(token);
+        assignmentKeysCache.set(token, keys);
+    }
+    return keys;
+}
+
+// Initializer classification for substituteExpansionDefaults:
+// asm-dependent / calls-a-user-function, walked once per
+// definition instead of once per expansion per definition.
+const initializerClassCache = new WeakMap<Token, {
+    asmDependent: boolean,
+    callsUserFunction: boolean,
+    specCounts: SpecCounts,
+}>();
+function initializerClass(definition: Token): {
+    asmDependent: boolean, callsUserFunction: boolean,
+} {
+    const cached = initializerClassCache.get(definition);
+    if (cached !== undefined && specCountsCurrent(cached.specCounts)) {
+        return cached;
+    }
+    const specCounts: SpecCounts = new Map();
+    let asmDependent = false;
+    let callsUserFunction = false;
+    const walk = (token: Token) => {
+        if (token.type === "asm") asmDependent = true;
+        if (token.type === "word") {
+            const def = getWordDefinition(token.context, token.txt);
+            if (def?.type === "function") {
+                specCounts.set(def, def.signatures.length);
+                // A mixed name may call its function
+                // signature here; only an all-macro name
+                // certainly does not.
+                if (def.signatures.some(sig => !isMacroSignature(sig))) {
+                    callsUserFunction = true;
+                }
+                if (def.naked || def.signatures.some(sig => sig.asmMacro)) {
+                    asmDependent = true;
+                }
+            }
+        }
+        token.childs.forEach(walk);
+    };
+    if (definition.childs[0] !== undefined) walk(definition.childs[0]);
+    const facts = { asmDependent, callsUserFunction, specCounts };
+    initializerClassCache.set(definition, facts);
+    return facts;
+}
+
+// Initializer facts for the unknown guard: every value
+// definition the initializer reads (directly or through
+// a called function body) and whether it touches a
+// runtime value intrinsically. Whether a read is
+// transported or already unknown is scope state, applied
+// by the caller per expansion; the walk itself is once
+// per definition, validated against overload growth.
+const initializerFactsCache = new WeakMap<Token, {
+    reads: Set<string>,
+    runtime: boolean,
+    specCounts: SpecCounts,
+}>();
+
 // Replace, in place, the completeCode definitions the
 // expansion program cannot execute as written with
 // default declarations carrying only name and type:
@@ -5421,6 +5578,7 @@ function substituteExpansionDefaults(
     capturedNames: Set<string>,
     unknown: Map<string, { name: string, reason: string }>,
     vocabulary: Vocabulary,
+    scopeDefinedNames: string[],
 ) {
     // A variable definition carried into the expansion
     // program is executed by the simulator there. That is
@@ -5442,26 +5600,6 @@ function substituteExpansionDefaults(
     // For exactly those definitions, when the initializer
     // calls a user function, name and type in scope are
     // enough, as with the asm-dependent case.
-    const callsUserFunction = (token: Token): boolean => {
-        if (token.type === "word") {
-            const def = getWordDefinition(token.context, token.txt);
-            // A mixed name may call its function
-            // signature here; only an all-macro name
-            // certainly does not.
-            if (def?.type === "function"
-                && def.signatures.some(sig => !isMacroSignature(sig))) return true;
-        }
-        return token.childs.some(callsUserFunction);
-    };
-    const asmDependent = (token: Token): boolean => {
-        if (token.type === "asm") return true;
-        if (token.type === "word") {
-            const def = getWordDefinition(token.context, token.txt);
-            if (def?.type === "function"
-                && (def.naked || def.signatures.some(sig => sig.asmMacro))) return true;
-        }
-        return token.childs.some(asmDependent);
-    };
     const defaultFor = (token: Token, declareCode: () => string): Token => {
         let defaultDefinition = S.parameterDefaultCache.get(token);
         if (defaultDefinition === undefined) {
@@ -5493,12 +5631,12 @@ function substituteExpansionDefaults(
         if (token.type !== "lit_word" || isParameter(token)
             || token.childs[0]?.type === "ref_block"
             || token.childs[0] === undefined
-            || !(asmDependent(token.childs[0])
+            || !(initializerClass(token).asmDependent
                 || (capturedNames.has(token.txt)
-                    && callsUserFunction(token.childs[0])))) continue;
+                    && initializerClass(token).callsUserFunction))) continue;
         unknown.set(definitionKey(token), {
             name: token.txt,
-            reason: asmDependent(token.childs[0])
+            reason: initializerClass(token).asmDependent
                 ? "depends on target assembler and has no compile-time value"
                 : "is only captured by name here, its value is not evaluated at compile time",
         });
@@ -5523,11 +5661,7 @@ function substituteExpansionDefaults(
     // assignment carried into the expansion program then
     // referenced a name that was never declared there (Life:
     // parameter assigned, then a comparison macro).
-    const definedNames = new Set(
-        completeCode
-            .filter(token => !isParameter(token) && token.type !== "set_word")
-            .map(token => token.txt)
-    );
+    const definedNames = new Set(scopeDefinedNames);
     for (let i = completeCode.length - 1; i >= 0; i--) {
         const token = completeCode[i];
         if (isParameter(token)) {
@@ -5575,28 +5709,26 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     // fabricated values below are marked unknown, and
     // reading one while this call evaluates is an error.
     const unknown = new Map<string, { name: string, reason: string }>();
-    const transported = new Map<string, { name: string }>();
-    for (const token of completeCode) {
-        if (token.type === "lit_word" && !isParameter(token)
-            && token.childs[0]?.type !== "ref_block") {
-            transported.set(definitionKey(token), { name: token.txt });
-        }
-    }
+    // Scope facts for this exact definition prefix,
+    // computed once per scope-trie node from the parent
+    // delta (macro step 2); the guard mutates its
+    // transported map, so it gets a copy of the entries.
+    const scopeFacts = expansionScopeFacts(expansionScopeNodeFor(completeCode));
+    const transported = new Map(scopeFacts.transportedEntries);
     // Assignments already parsed: a transported definition
     // assigned anywhere in scope (a function body defined
     // above, a statement before the call) carries only its
     // initializer into the expansion, not its runtime value.
-    const scanAssignments = (token: Token) => {
-        const key = assignmentTargetKey(token);
-        if (key !== undefined && transported.has(key) && !unknown.has(key)) {
-            unknown.set(key, {
-                name: transported.get(key)!.name,
-                reason: "is assigned at runtime, so its compile-time value is only its initializer",
-            });
+    for (const token of sequence) {
+        for (const key of assignmentKeysIn(token)) {
+            if (transported.has(key) && !unknown.has(key)) {
+                unknown.set(key, {
+                    name: transported.get(key)!.name,
+                    reason: "is assigned at runtime, so its compile-time value is only its initializer",
+                });
+            }
         }
-        token.childs.forEach(scanAssignments);
-    };
-    sequence.forEach(scanAssignments);
+    }
 
     // A transported definition whose initializer touches a
     // runtime value (peek/poke/asm, a naked or asm-macro
@@ -5608,7 +5740,7 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     const dependencies = new Map<string, Set<string>>();
     const analyzeInitializer = (
         token: Token, boundParams: Set<string>, visited: Set<Token>,
-        deps: Set<string>,
+        deps: Set<string>, specCounts: SpecCounts,
     ): boolean => {
         if (token.type === "syntax_block") return false;
         if (token.type === "cast_syntax") {
@@ -5620,8 +5752,7 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
                     const spec = getWordDefinition(child.context, name);
                     if (spec?.type === "value") {
                         const key = definitionKey(spec.token);
-                        if (transported.has(key)) deps.add(key);
-                        if (unknown.has(key)) runtime = true;
+                        deps.add(key);
                         if (isParameter(spec.token) && !boundParams.has(key)) runtime = true;
                     }
                 }
@@ -5640,10 +5771,10 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
             const spec = getWordDefinition(token.context, token.txt);
             if (spec?.type === "value") {
                 const key = definitionKey(spec.token);
-                if (transported.has(key)) deps.add(key);
-                if (unknown.has(key)) runtime = true;
+                deps.add(key);
                 if (isParameter(spec.token) && !boundParams.has(key)) runtime = true;
             } else if (spec?.type === "function") {
+                specCounts.set(spec, spec.signatures.length);
                 // Per signature: a mixed name's macro
                 // signature expands (nothing runtime to
                 // analyze), its function signature is a
@@ -5669,7 +5800,7 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
                             const bound = new Set(boundParams);
                             body.childs.filter(isParameter).forEach(param =>
                                 bound.add(definitionKey(param)));
-                            if (analyzeInitializer(body, bound, visited, deps)) {
+                            if (analyzeInitializer(body, bound, visited, deps, specCounts)) {
                                 runtime = true;
                             }
                             visited.delete(body);
@@ -5679,15 +5810,26 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
             }
         }
         for (const child of token.childs) {
-            if (analyzeInitializer(child, boundParams, visited, deps)) runtime = true;
+            if (analyzeInitializer(child, boundParams, visited, deps, specCounts)) runtime = true;
         }
         return runtime;
     };
     for (const token of completeCode) {
         if (!transported.has(definitionKey(token)) || token.childs[0] === undefined) continue;
-        const deps = new Set<string>();
-        const runtime = analyzeInitializer(token.childs[0], new Set(), new Set(), deps);
+        let facts = initializerFactsCache.get(token);
+        if (facts === undefined || !specCountsCurrent(facts.specCounts)) {
+            const reads = new Set<string>();
+            const specCounts: SpecCounts = new Map();
+            const runtime = analyzeInitializer(
+                token.childs[0], new Set(), new Set(), reads, specCounts);
+            facts = { reads, runtime, specCounts };
+            initializerFactsCache.set(token, facts);
+        }
+        const deps = new Set([...facts.reads]
+            .filter(key => transported.has(key)));
         deps.delete(definitionKey(token));
+        const runtime = facts.runtime
+            || [...deps].some(key => unknown.has(key));
         if (deps.size > 0) dependencies.set(definitionKey(token), deps);
         if (runtime && !unknown.has(definitionKey(token))) {
             unknown.set(definitionKey(token), {
@@ -5757,7 +5899,7 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
             }
         });
     }
-    substituteExpansionDefaults(completeCode, capturedNames, unknown, vocabulary);
+    substituteExpansionDefaults(completeCode, capturedNames, unknown, vocabulary, scopeFacts.definedNames);
 
     // --show-macro-expansion frame (see traceStep above).
     const traceParent = S.macroTraceStack.at(-1);
@@ -10643,6 +10785,18 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
     let lastPointer = 0;
     let startingNewSequence = true;
     const currentDefinitions: AST = [];
+    // Scope facts (macro step 2): with no definitions
+    // accumulated in this sequence yet, the scope prefix
+    // is handed down as-is instead of copied by concat
+    // at every nested block and macro call. Nothing
+    // mutates a definitions array in place (expansions
+    // filter it into completeCode first), and the
+    // snapshot semantics are kept: definitions added to
+    // currentDefinitions later are not in the array
+    // already handed down, exactly as with the copy.
+    const scopeDefinitions = (): AST => currentDefinitions.length === 0
+        ? definitions
+        : definitions.concat(currentDefinitions);
 
     // Macro-call coercion context (2026-12-25, Perekk): a
     // stack of parameter slots still to fill in this
@@ -10948,7 +11102,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             return;
         }
         groupByExpectedArityOutZero(span, vocabulary,
-            definitions.concat(currentDefinitions), doTypeCheck);
+            scopeDefinitions(), doTypeCheck);
         if (span.length !== 1) {
             logError(foreachToken.loc, `foreach iterable must be one expression producing an array or a string: put a statement sequence in brackets, as in foreach [ ... ] 'i' 'v' [ ... ]`);
             exit();
@@ -11313,7 +11467,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 const signature = arityZeroSignature;
                 const tokensExpanded = signature?.asmMacro
                     ? flattenTokens([expandAsmMacro(vocabulary, token, signature)])
-                    : doMacro(vocabulary, definitions.concat(currentDefinitions), token);
+                    : doMacro(vocabulary, scopeDefinitions(), token);
                 // groupByExpectedArityOutZero(tokensExpanded, vocabulary, sequence, true);
                 sequence.splice(j, 1, ...tokensExpanded);
                 token = sequence[j];
@@ -11356,7 +11510,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 && token.childs.some(referencesDeclared)) {
                 token.groupDeferred = true;
             } else {
-                groupByExpectedArityOutZero(token.childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+                groupByExpectedArityOutZero(token.childs, vocabulary, scopeDefinitions(), doTypeCheck);
                 typeCheckGroup(token);
                 currentDefinitions.push(...token.childs);
             }
@@ -11444,7 +11598,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 S.deferMacroExpansion++;
                 try {
                     groupByExpectedArityOutZero(token.childs, vocabulary,
-                        definitions.concat(currentDefinitions), doTypeCheck,
+                        scopeDefinitions(), doTypeCheck,
                         !token.syntaxSingle, true);
                 } finally {
                     S.deferMacroExpansion--;
@@ -11459,7 +11613,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             // body is grouped, so the body can call itself.
             if (token.type === "ref_block" && j > 0) {
                 prepareUnionDefinition(sequence[j - 1], token, vocabulary,
-                    definitions.concat(currentDefinitions));
+                    scopeDefinitions());
                 maybePreRegisterRecursiveDefinition(sequence[j - 1], token, vocabulary);
             }
             const childs = token.childs;
@@ -11473,18 +11627,18 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 && !token.syntaxExpansion) {
                 S.deferMacroExpansion++;
                 try {
-                    groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+                    groupByExpectedArityOutZero(childs, vocabulary, scopeDefinitions(), doTypeCheck);
                 } finally {
                     S.deferMacroExpansion--;
                 }
             } else {
-                groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+                groupByExpectedArityOutZero(childs, vocabulary, scopeDefinitions(), doTypeCheck);
             }
             typeCheckBlock(token);
         }
         if (token.type === "array_block" && !token.preGrouped) {
             const childs = token.childs;
-            groupByExpectedArityOutZero(childs, vocabulary, definitions.concat(currentDefinitions), doTypeCheck, false, true);
+            groupByExpectedArityOutZero(childs, vocabulary, scopeDefinitions(), doTypeCheck, false, true);
             typeCheckArrayBlock(token);
         }
         if (token.type === "either") out = (childLeft > 0 ? 1 : 0);
@@ -11683,7 +11837,7 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                     j = lastPointer + toParse.length - 1;
                     lastPointer = lastPointer + toParse.length;
                 } else {
-                    const parseResult = parseBlock(toParse, vocabulary, definitions.concat(currentDefinitions), doTypeCheck);
+                    const parseResult = parseBlock(toParse, vocabulary, scopeDefinitions(), doTypeCheck);
                     if (parseResult.macroExpansion) {
                         const flattenedTokens = flattenTokens(parseResult.result);
                         const flattenedSet = new Set<Token>();
