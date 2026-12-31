@@ -4587,13 +4587,18 @@ export function analyzeZpByteRanges(ast: Token) {
                             ? { lo: 0, hi: Infinity }
                         : { lo: 0, hi: token.out === "byte"
                             || token.out === "bool" ? 255 : 65535 };
-                    const argInterval = (expr: Token): ZpInterval => {
+                    const argInterval = (expr: Token,
+                        env?: Map<Token, ZpInterval>,
+                        visiting?: Set<FunctionSignature>):
+                        ZpInterval => {
                         const token = zpUnwrapExpr(expr);
                         if (token.type === "either"
                             && token.childs.length === 3) {
-                            const then = argInterval(token.childs[1]);
+                            const then = argInterval(token.childs[1],
+                                env, visiting);
                             const otherwise =
-                                argInterval(token.childs[2]);
+                                argInterval(token.childs[2],
+                                    env, visiting);
                             if (then.hi < then.lo) return otherwise;
                             if (otherwise.hi < otherwise.lo) {
                                 return then;
@@ -4606,22 +4611,41 @@ export function analyzeZpByteRanges(ast: Token) {
                         if (token.type === "word"
                             && token.childs.length === 0) {
                             const def = zpValueDef(token);
+                            if (def !== undefined
+                                && env?.has(def.token)) {
+                                return env.get(def.token)!;
+                            }
                             const previous = def === undefined
                                 ? undefined
                                 : previousIntervals.get(def.token);
                             if (def !== undefined
                                 && paramDefTokens.has(def.token)
-                                && previous !== undefined
-                                && previous.hi < previous.lo
                                 && !S.zpRangeUnknownDefs
                                     .has(def.token)) {
-                                return empty;
+                                // No proven value yet (absent
+                                // from the previous round, or
+                                // still the empty seed) joins
+                                // nothing; a proven parameter
+                                // reads its previous interval
+                                // directly, which keeps an
+                                // exact Bool parameter exact
+                                // where the plain reading
+                                // widens every Bool to [0, 1].
+                                if (previous === undefined
+                                    || previous.hi < previous.lo) {
+                                    return empty;
+                                }
+                                return token.out === "bool"
+                                    ? { lo: Math.max(0, previous.lo),
+                                        hi: Math.min(1, previous.hi) }
+                                    : previous;
                             }
                             return zpIntervalOf(expr);
                         }
                         if (token.childs.length === 1
                             && token.type.startsWith("cast_")) {
-                            const child = argInterval(token.childs[0]);
+                            const child = argInterval(token.childs[0],
+                                env, visiting);
                             if (child.hi < child.lo) return empty;
                             if (token.type === "cast_bool") {
                                 return { lo: 0, hi: 1 };
@@ -4635,8 +4659,10 @@ export function analyzeZpByteRanges(ast: Token) {
                             && ["plus", "minus", "mult", "div",
                                 "mod", "band", "bor", "bxor",
                                 "shl", "shr"].includes(token.type)) {
-                            const left = argInterval(token.childs[0]);
-                            const right = argInterval(token.childs[1]);
+                            const left = argInterval(token.childs[0],
+                                env, visiting);
+                            const right = argInterval(token.childs[1],
+                                env, visiting);
                             if (left.hi < left.lo
                                 || right.hi < right.lo) return empty;
                             const full = fullOf(token);
@@ -4729,6 +4755,143 @@ export function analyzeZpByteRanges(ast: Token) {
                                     const factor = 2 ** right.lo;
                                     return within(left.lo * factor,
                                         left.hi * factor);
+                                }
+                            }
+                        }
+                        // Comparisons and boolean combinations
+                        // over sub-intervals: an either inside
+                        // arithmetic inside a comparison
+                        // decides the Bool exactly when the
+                        // operand intervals decide it, and an
+                        // unproven operand joins nothing yet
+                        // instead of widening to [0, 1] in
+                        // round one.
+                        if (token.childs.length === 2
+                            && ["lt", "lteq", "gt", "gteq", "eq",
+                                "and", "or"].includes(token.type)) {
+                            const left = argInterval(token.childs[0],
+                                env, visiting);
+                            const right = argInterval(token.childs[1],
+                                env, visiting);
+                            if (left.hi < left.lo
+                                || right.hi < right.lo) return empty;
+                            const decided = token.type === "lt"
+                                ? left.hi < right.lo ? 1
+                                    : left.lo >= right.hi ? 0
+                                    : undefined
+                                : token.type === "lteq"
+                                ? left.hi <= right.lo ? 1
+                                    : left.lo > right.hi ? 0
+                                    : undefined
+                                : token.type === "gt"
+                                ? left.lo > right.hi ? 1
+                                    : left.hi <= right.lo ? 0
+                                    : undefined
+                                : token.type === "gteq"
+                                ? left.lo >= right.hi ? 1
+                                    : left.hi < right.lo ? 0
+                                    : undefined
+                                : token.type === "eq"
+                                ? left.lo === left.hi
+                                    && right.lo === right.hi
+                                    ? left.lo === right.lo ? 1 : 0
+                                    : left.hi < right.lo
+                                        || right.hi < left.lo ? 0
+                                        : undefined
+                                : token.type === "and"
+                                ? left.hi === 0 || right.hi === 0
+                                    ? 0
+                                    : left.lo === 1 && right.lo === 1
+                                        ? 1 : undefined
+                                : left.lo === 1 || right.lo === 1
+                                    ? 1
+                                    : left.hi === 0 && right.hi === 0
+                                        ? 0 : undefined;
+                            return decided === undefined
+                                ? { lo: 0, hi: 1 }
+                                : { lo: decided, hi: decided };
+                        }
+                        if (token.type === "not"
+                            && token.childs.length === 1) {
+                            const child = argInterval(token.childs[0],
+                                env, visiting);
+                            if (child.hi < child.lo) return empty;
+                            return child.lo === child.hi
+                                ? { lo: 1 - child.lo,
+                                    hi: 1 - child.lo }
+                                : { lo: 0, hi: 1 };
+                        }
+                        if (token.type === "bnot"
+                            && token.childs.length === 1) {
+                            const child = argInterval(token.childs[0],
+                                env, visiting);
+                            return child.hi < child.lo
+                                ? empty : fullOf(token);
+                        }
+                        // A call joins its callee exits with
+                        // the call arguments substituted for
+                        // the parameters, the same exit join
+                        // foreach binders use: g [either c
+                        // [y] [big]] + 1 passed for x proves
+                        // what g returns, not the full range
+                        // the plain reading of a call gives.
+                        // A recursive callee contributes its
+                        // base exits here; growth through the
+                        // recursive exit still widens through
+                        // the cyclic-parameter rule above,
+                        // because the event expression
+                        // references the parameter.
+                        if (token.type === "word") {
+                            const def = getWordDefinition(
+                                token.context, token.txt);
+                            const signature = def?.type === "function"
+                                ? token.functionSignature !== undefined
+                                    && def.signatures.includes(
+                                        token.functionSignature)
+                                    ? token.functionSignature
+                                    : findSuitableSignature(
+                                        token.childs, def.signatures)
+                                : undefined;
+                            if (signature !== undefined
+                                && !isMacroSignature(signature)
+                                && !(visiting?.has(signature))) {
+                                const params =
+                                    paramDefsOf.get(signature) ?? [];
+                                if (params.length
+                                    === token.childs.length) {
+                                    const innerEnv =
+                                        new Map<Token, ZpInterval>();
+                                    let unproven = false;
+                                    params.forEach((param, index) => {
+                                        const arg = argInterval(
+                                            token.childs[index],
+                                            env, visiting);
+                                        if (arg.hi < arg.lo) {
+                                            unproven = true;
+                                        }
+                                        innerEnv.set(param.token, arg);
+                                    });
+                                    if (unproven) return empty;
+                                    const exits =
+                                        returnExprsOf(signature);
+                                    if (exits.length > 0) {
+                                        const innerVisiting =
+                                            new Set(visiting);
+                                        innerVisiting.add(signature);
+                                        let lo = Infinity;
+                                        let hi = -Infinity;
+                                        for (const exit of exits) {
+                                            const part = argInterval(
+                                                exit, innerEnv,
+                                                innerVisiting);
+                                            lo = Math.min(lo, part.lo);
+                                            hi = Math.max(hi, part.hi);
+                                        }
+                                        if (hi >= lo) {
+                                            return { lo, hi };
+                                        }
+                                        return empty;
+                                    }
                                 }
                             }
                         }
