@@ -1,0 +1,51 @@
+; Pair slot (array/string pointer+length) zp cycle probe.
+include "lib/c64.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'data array 256 Byte
+'nums array 256 Number
+'text "abcdefghijklmnopqrstuvwxyz0123456789"
+'alias data
+'accB 0 !< 'accN 0 'i 0 !<
+loop 'k' 256 '[ change data k k !< change nums k k * 3 ]
+; 0 empty
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ i: i + 1 !< ] ]
+store-long 51200 cia-elapsed
+; 1 at-byte
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accB: data at i i: i + 1 !< ] ]
+store-long 51204 cia-elapsed
+; 2 change-byte
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ change data i accB i: i + 1 !< ] ]
+store-long 51208 cia-elapsed
+; 3 alias-at
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accB: alias at i i: i + 1 !< ] ]
+store-long 51212 cia-elapsed
+; 4 at-number
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: nums at i i: i + 1 !< ] ]
+store-long 51216 cia-elapsed
+; 5 length
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: data # i: i + 1 !< ] ]
+store-long 51220 cia-elapsed
+print accB print accN
+'sum-arr :['arr array Byte 'acc 0 loop 'j' 250 '[ acc: acc + [arr at j !<] ] acc]
+print sum-arr data

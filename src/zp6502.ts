@@ -22344,11 +22344,19 @@ function compileIfWhileZpRegisterBase(vocabulary: Vocabulary, ast: Token, target
     let slotsUsed = 0;
     if (baseFits) {
         let slot = S.zpBaseCacheSlotsUsed;
+        let directBases = 0;
         for (const [address, entry] of cachedPlan) {
-            const pointer = `ZPC${slot++}`;
+            // A pair slot already in zero page is itself the
+            // indirect pointer: cache it directly, no ZPC
+            // copy and no ZPC slot consumed. Derived reuse
+            // below must never write through this pointer,
+            // it is the variable slot, not a cache slot.
+            const direct = address < 256;
+            const pointer = direct ? `${address}` : `ZPC${slot++}`;
+            if (direct) directBases++;
             saved.set(address, S.zpBaseCache.get(address));
             S.zpBaseCache.set(address, pointer);
-            hoist.push(
+            if (!direct) hoist.push(
                 `; zp LICM: ${entry.name} base from slot ${address} into ${pointer}, hoisted out of the loop`,
                 `LDA ${address}`,
                 `STA ${pointer}`,
@@ -22370,7 +22378,7 @@ function compileIfWhileZpRegisterBase(vocabulary: Vocabulary, ast: Token, target
                 );
             }
         }
-        slotsUsed += cachedPlan.size + (pagesFit ? pageSlots : 0);
+        slotsUsed += cachedPlan.size - directBases + (pagesFit ? pageSlots : 0);
     }
     const savedDerived = new Map<string, string | undefined>();
     const addedFused: Token[] = [];
@@ -22384,7 +22392,7 @@ function compileIfWhileZpRegisterBase(vocabulary: Vocabulary, ast: Token, target
         const cachedBase = S.zpBaseCache.get(candidate.arrayAddress);
         let pointer: string | undefined;
         let reuse = false;
-        if (cachedBase !== undefined
+        if (cachedBase !== undefined && cachedBase.startsWith("ZPC")
             && !derivedPlan.plainArrayUses.has(candidate.arrayAddress)
             && !reusedArrays.has(candidate.arrayAddress)
             && !S.zpDerivedReusedArrays.has(candidate.arrayAddress)) {
@@ -24364,6 +24372,7 @@ export type AllocVar = {
     isGlobal: boolean,
     isParameter: boolean,
     isStructPointer: boolean,
+    isPairPointer: boolean,
     shareable: boolean,
     reason: string,
     hotScore: number,
@@ -24698,9 +24707,15 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
             // while a scalar in zp saves a cycle or two per
             // access. The candidate score weights it 8x.
             const structPointer = zpIsStructType(def.out) && size === 2;
+            // A pair slot (array/string) is pointer+length,
+            // 4 bytes: shareable and zp-eligible like a Long.
+            // In zp the slot itself is the indirect pointer
+            // for at/change (LDA (slot),Y, no ZPC copy) and
+            // the length half reads zp; worth 4x in the pool.
+            const pairPointer = zpIsPairType(def.out) && size === 4;
             let reason = "";
             if (isGlobal) reason = "global, always live";
-            else if (!scalar && !structPointer) reason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
+            else if (!scalar && !structPointer && !pairPointer) reason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
             else if (context.element?.type === "record") reason = "struct field";
             else if (escapedDefs.has(def)) reason = "address escapes (!addr, word block or asm)";
             else if (asmRoots.has(root)) reason = "context contains inline asm";
@@ -24711,7 +24726,7 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
             // global can still own a pool slot. Every other
             // exclusion from the sharing analysis stays excluded.
             let zpReason = "";
-            if ((!scalar && !structPointer) || size > 4) zpReason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
+            if ((!scalar && !structPointer && !pairPointer) || size > 4) zpReason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
             else if (context.element?.type === "record") zpReason = "struct field";
             else if (escapedDefs.has(def)) zpReason = "address escapes (!addr, word block or asm)";
             else if (asmRoots.has(root)) zpReason = "context contains inline asm";
@@ -24728,6 +24743,7 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
                 isGlobal,
                 isParameter: isParameter(def.token),
                 isStructPointer: structPointer,
+                isPairPointer: pairPointer,
                 shareable: reason === "",
                 reason,
                 // A parameter is written at every call, so its
@@ -24913,7 +24929,7 @@ export function allocateHotVariables(analysis: AllocAnalysis): void {
     const slotCandidates: Candidate[] = analysis.slots
         .map((slot, i) => ({
             size: slot.size,
-            score: Math.max(...slot.vars.map(v => v.hotScore * (v.isStructPointer ? 8 : 1))),
+            score: Math.max(...slot.vars.map(v => v.hotScore * (v.isStructPointer ? 8 : v.isPairPointer ? 4 : 1))),
             label: `shared slot ${i}`,
             vars: slot.vars,
             hasParameter: slot.vars.some(v => v.isParameter),
@@ -24927,7 +24943,7 @@ export function allocateHotVariables(analysis: AllocAnalysis): void {
             && v.hotScore >= ZP_HOT_SCORE_THRESHOLD)
         .map(v => ({
             size: v.size,
-            score: v.hotScore * (v.isStructPointer ? 8 : 1),
+            score: v.hotScore * (v.isStructPointer ? 8 : v.isPairPointer ? 4 : 1),
             label: "global",
             vars: [v],
             hasParameter: false,
