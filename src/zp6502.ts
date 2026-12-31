@@ -2243,6 +2243,21 @@ export function zpProvablyBool(ast: Token,
         const bits = zpIntegerConstantBits(token)?.bits;
         if (bits !== undefined) return bits !== 0n;
     }
+    if (token.type === "either" && token.childs.length === 3) {
+        // An either whose condition is proven (exact,
+        // interval, or a guard stamp on the enclosing
+        // branch: while v < 10 [ either v < 20 ... ])
+        // selects its branch; both branches proven the
+        // same way prove the either itself.
+        const cond = zpProvablyBool(token.childs[0], env);
+        if (cond !== undefined) {
+            return zpProvablyBool(token.childs[cond ? 1 : 2], env);
+        }
+        const then = zpProvablyBool(token.childs[1], env);
+        const otherwise = zpProvablyBool(token.childs[2], env);
+        return then !== undefined && then === otherwise
+            ? then : undefined;
+    }
     if (token.type === "not" && token.childs.length === 1) {
         const inner = zpProvablyBool(token.childs[0], env);
         return inner === undefined ? undefined : !inner;
