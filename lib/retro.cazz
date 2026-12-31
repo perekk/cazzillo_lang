@@ -119,6 +119,7 @@ struct Retro [
 'retro-palette-gen 0
 'retro-keys x11-zeros 256
 'retro-outline-pat 0
+'retro-mouse-buttons 0
 'retro-dummy-screen :[ new Retro [
   'display [new XDisplay [
     'sock [socket-closed] 'reason "closed" 'rid-base 0
@@ -599,7 +600,17 @@ struct Retro [
     r -> win-h: ev -> height
     retro-layout r
   ]
-  if [[ev -> type] = 4] or [[ev -> type] = 2] [
+  if [ev -> type] = 4 [
+    retro-mouse-buttons:
+      retro-mouse-buttons bor [1 shl [ev -> detail] - 1]
+  ]
+  if [ev -> type] = 5 [
+    retro-mouse-buttons:
+      retro-mouse-buttons band
+        [255 bxor [1 shl [ev -> detail] - 1]]
+  ]
+  if [[ev -> type] = 4] or [[ev -> type] = 5] or
+      [[ev -> type] = 6] or [[ev -> type] = 2] [
     retro-layout r
     either [[ev -> x] >= [r -> dest-x]] and
         [[ev -> x] < [r -> dest-x] + [r -> dest-w]] and
@@ -1512,11 +1523,159 @@ def RETRO_SPR_PRIO 8
   ]
 ]
 
-; Keyboard seam: state by X keycode, updated by
-; retro-next-event; the C64 KEY_* mapping phase
-; will translate codes above this table.
+; Keyboard, C64 KEY_* codes (same numbering as
+; lib/c64.cazz, PA*8+PB) mapped through X
+; keysyms, so the layout is the server's, not
+; evdev numbers baked in. The mapping table is
+; built lazily from GetKeyboardMapping on first
+; use; a key with no keysym on this layout reads
+; never down, declared. Servers whose core map
+; is empty (Xvfb without a loaded keymap: the
+; reply carries per=7 and length 0, measured)
+; fall back to the evdev keycode table below,
+; declared seam until an XKB GetMap phase.
+; retro-key-code exposes
+; the resolved X keycode for probes and tools.
+def KEY_DELETE 0 def KEY_RETURN 1
+def KEY_CRSR_RIGHT 2 def KEY_F7 3
+def KEY_F1 4 def KEY_F3 5 def KEY_F5 6
+def KEY_CRSR_DOWN 7
+def KEY_3 8 def KEY_W 9 def KEY_A 10 def KEY_4 11
+def KEY_Z 12 def KEY_S 13 def KEY_E 14
+def KEY_LSHIFT 15
+def KEY_5 16 def KEY_R 17 def KEY_D 18 def KEY_6 19
+def KEY_C 20 def KEY_F 21 def KEY_T 22 def KEY_X 23
+def KEY_7 24 def KEY_Y 25 def KEY_G 26 def KEY_8 27
+def KEY_B 28 def KEY_H 29 def KEY_U 30 def KEY_V 31
+def KEY_9 32 def KEY_I 33 def KEY_J 34 def KEY_0 35
+def KEY_M 36 def KEY_K 37 def KEY_O 38 def KEY_N 39
+def KEY_PLUS 40 def KEY_P 41 def KEY_L 42
+def KEY_MINUS 43 def KEY_DOT 44 def KEY_COLON 45
+def KEY_AT 46 def KEY_COMMA 47
+def KEY_POUND 48 def KEY_STAR 49 def KEY_SEMICOLON 50
+def KEY_HOME 51 def KEY_RSHIFT 52 def KEY_EQUALS 53
+def KEY_UP_ARROW 54 def KEY_SLASH 55
+def KEY_1 56 def KEY_LEFT_ARROW 57 def KEY_CTRL 58
+def KEY_2 59 def KEY_SPACE 60 def KEY_COMMODORE 61
+def KEY_Q 62 def KEY_STOP 63
+; Keysym per KEY_* code, same order: BackSpace,
+; Return, Right, F7 F1 F3 F5, Down, then the
+; matrix rows; pound is sterling, up-arrow is
+; caret, left-arrow underscore, Commodore the
+; left Super key, STOP is Escape.
+'retro-key-keysyms array [
+  65288 65293 65363 65476 65470 65472 65474 65364
+  51 119 97 52 122 115 101 65505
+  53 114 100 54 99 102 116 120
+  55 121 103 56 98 104 117 118
+  57 105 106 48 109 107 111 110
+  43 112 108 45 46 58 64 44
+  163 42 59 65360 65506 61 94 47
+  49 95 65507 50 32 65515 113 65307
+]
+
+; Evdev fallback keycodes per KEY_* code, same
+; order as retro-key-keysyms.
+'retro-key-fallback array [
+  22 36 114 73 67 69 71 116
+  12 25 38 13 52 39 26 50
+  14 27 40 15 54 41 28 53
+  16 29 43 17 56 30 55 31
+  18 31 44 19 58 45 32 57
+  21 33 46 20 60 47 11 59
+  12 49 47 110 62 21 13 61
+  10 20 37 11 65 133 24 9
+]
+'retro-key-codes x11-zeros 64
+'retro-keymap-built 0
+'retro-keymap-reply ""
+'retro-keymap-per 0
+'retro-keysym-keycode :['keysym Number
+  'found 0
+  if retro-keymap-built > 0 [
+    'd retro-screen -> display
+    'count [d -> max-keycode] - [d -> min-keycode] + 1
+    'code 0
+    while code < count [
+      'g 0
+      while g < retro-keymap-per [
+        'sym x11-get retro-keymap-reply
+          32 + [code * retro-keymap-per + g] * 4 4
+        if [sym = keysym] and [found = 0] [
+          found: [d -> min-keycode] + code
+        ]
+        inc g
+      ]
+      inc code
+    ]
+  ]
+  found
+]
+'retro-build-keymap :[
+  if [retro-keymap-built = 0] and
+      [retro-connected? retro-screen] [
+    'd retro-screen -> display
+    'reply x11-get-keyboard-mapping d
+    if reply # >= 32 [
+      'per [peek [reply !addr + 1]] !n
+      'count [d -> max-keycode] - [d -> min-keycode] + 1
+      'k 0
+      while k < 64 [
+        'want retro-key-keysyms at k
+        'found 0
+        'code 0
+        while code < count [
+          'g 0
+          while g < per [
+            'sym x11-get reply
+              32 + [code * per + g] * 4 4
+            if [sym = want] and [found = 0] [
+              found: [d -> min-keycode] + code
+            ]
+            inc g
+          ]
+          inc code
+        ]
+        poke [retro-key-codes !addr + k] found !<
+        inc k
+      ]
+      retro-keymap-reply: reply
+      retro-keymap-per: per
+      retro-keymap-built: 1
+      if reply # <= 32 [
+        'k 0
+        while k < 64 [
+          poke [retro-key-codes !addr + k]
+            [retro-key-fallback at k] !<
+          inc k
+        ]
+        retro-keymap-built: 2
+      ]
+    ]
+  ]
+]
+'retro-key-code :['key Byte
+  retro-build-keymap
+  either key < 64 !< [
+    [peek [retro-key-codes !addr + key !n]] !n
+  ] [
+    0
+  ]
+]
 'key-down? :['key Byte
-  [peek [retro-keys !addr + key !n]] !n > 0
+  'code retro-key-code key
+  [code > 0] and
+    [[peek [retro-keys !addr + code]] !n > 0]
+]
+; Mouse in logical coordinates, updated by
+; button and motion events; -1 outside the
+; presented image. Buttons are a bit mask,
+; bit 0 left. Declared extension: the C64 has
+; no mouse in this library.
+'retro-mouse-x :[ retro-screen -> mouse-x ]
+'retro-mouse-y :[ retro-screen -> mouse-y ]
+'retro-mouse-button? :['button Number
+  [retro-mouse-buttons band [1 shl button]] > 0
 ]
 
 ; ----------------------------------------------------------------
@@ -1674,9 +1833,8 @@ def default-charset 0
 ; joy1 player two on WASD plus F, read from the
 ; key state table retro-next-event maintains, so
 ; one frame sees one consistent mask. Declared
-; seam: X keycodes are the usual evdev numbers;
-; a keysym mapping phase will make this layout
-; independent, and a real gamepad is a future
+; seam: keys resolve through X keysyms, layout
+; independent; a real gamepad is a future
 ; extension, not this word.
 def JOY_UP 1
 def JOY_DOWN 2
@@ -1693,8 +1851,30 @@ def JOY_FIRE 16
   if key-down? fire [ mask: mask bor JOY_FIRE ]
   mask !<
 ]
-'joy2 :[ retro-joy-mask 111 !< 116 !< 113 !< 114 !< 65 !< ]
-'joy1 :[ retro-joy-mask 25 !< 39 !< 38 !< 40 !< 41 !< ]
+; Player one arrows are not C64 matrix keys:
+; Up and Left have no KEY_* code, so joy2 reads
+; them by keysym through the same table.
+'retro-keysym-down? :['keysym Number
+  retro-build-keymap
+  'code retro-keysym-keycode keysym
+  if [code = 0] and [retro-keymap-built = 2] [
+    if keysym = 65362 [ code: 111 ]
+    if keysym = 65361 [ code: 113 ]
+  ]
+  [code > 0] and
+    [[peek [retro-keys !addr + code]] !n > 0]
+]
+'joy2 :[
+  'mask 0
+  if retro-keysym-down? 65362 [ mask: mask bor JOY_UP ]
+  if key-down? KEY_CRSR_DOWN !< [ mask: mask bor JOY_DOWN ]
+  if retro-keysym-down? 65361 [ mask: mask bor JOY_LEFT ]
+  if key-down? KEY_CRSR_RIGHT !< [ mask: mask bor JOY_RIGHT ]
+  if key-down? KEY_SPACE !< [ mask: mask bor JOY_FIRE ]
+  mask !<
+]
+'joy1 :[ retro-joy-mask KEY_W !< KEY_S !< KEY_A !<
+  KEY_D !< KEY_F !< ]
 'joy-up? :['joy Byte [joy band JOY_UP] > 0 !<]
 'joy-down? :['joy Byte [joy band JOY_DOWN] > 0 !<]
 'joy-left? :['joy Byte [joy band JOY_LEFT] > 0 !<]

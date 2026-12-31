@@ -262,6 +262,15 @@ if [a2 # > 0] and [[a2 at 0] = "timing"] [
   prin "pacing 10 frames ms " print elapsed
 ]
 graphics lores
+
+check "keymap KEY_A" [retro-key-code KEY_A !<] > 0
+check "keymap KEY_SPACE" [retro-key-code KEY_SPACE !<] > 0
+check "keymap distinct"
+  [[retro-key-code KEY_A !<] =
+    [retro-key-code KEY_SPACE !<]] !
+check "key-down idle" [key-down? KEY_A !<] !
+check "mouse idle" [retro-mouse-x = 0 !sn - 1 !sn] and
+  [[retro-mouse-button? 0] !]
 check "joy masks idle" [joy1 = 0 !<] and [joy2 = 0 !<]
 check "lores 80x50" [retro-screen -> logical-w] = 80
 color GREEN plot 79 49

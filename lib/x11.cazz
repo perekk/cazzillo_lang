@@ -79,7 +79,7 @@
 ; the setup, ConfigureNotify decoding, WM_NAME
 ; title; the retro framebuffer stands in
 ; lib/retro.cazz above this file. Next steps:
-; full keymap, mouse detail, MIT-SHM, XRender,
+; MIT-SHM, XRender,
 ; fonts. Little-endian client only, declared:
 ; both targets are x86-64.
 
@@ -592,7 +592,7 @@ struct XEvent [
     x11-put req 24 [d -> root-visual] 4
     x11-put req 28 2050 4
     x11-put req 32 [d -> black] 4
-    x11-put req 36 163847 4
+    x11-put req 36 163919 4
     drop x11-send d req
     win
   ] [
@@ -821,6 +821,25 @@ struct XEvent [
   drop x11-send d req
   'reply x11-wait-reply d 5000
   reply # > 0
+]
+
+
+; GetKeyboardMapping: reply packet or "" on
+; failure. Byte 1 is keysyms per keycode, then
+; count*per CARD32 keysyms from offset 32.
+'x11-get-keyboard-mapping :['d XDisplay
+  either x11-connected? d [
+    'req x11-zeros 8
+    poke req !addr 101 !<
+    poke [req !addr + 1]
+      [[d -> max-keycode] - [d -> min-keycode] + 1] !<
+    x11-put req 2 2 2
+    poke [req !addr + 4] [d -> min-keycode] !<
+    drop x11-send d req
+    x11-wait-reply d 5000
+  ] [
+    ""
+  ]
 ]
 
 ; Intern an atom by name, creating it when
