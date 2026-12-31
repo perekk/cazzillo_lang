@@ -636,7 +636,7 @@ export function zpDirectScalar(ast: Token): { address: number, size: number } | 
 // widening cast around a Byte field unwraps; an SByte
 // field is excluded because its register value is
 // sign-extended and a direct operand would zero-extend.
-export function zpDirectField(ast: Token, allowSByte = false):
+export function zpDirectField(ast: Token, allowSByte = false, allowLong = false):
     { pointer: number, offset: number, size: number, sbyte?: boolean } | undefined {
     let token = zpUnwrapExpr(ast);
     if ((token.type === "cast_number" || token.type === "cast_snumber")
@@ -647,6 +647,7 @@ export function zpDirectField(ast: Token, allowSByte = false):
     const field = zpStructField(token);
     if (field === undefined) return undefined;
     const size = field.type === "number" || field.type === "snumber" ? 2
+        : allowLong && (field.type === "long" || field.type === "slong") ? 4
         : field.type === "byte" || field.type === "bool"
             || (allowSByte && field.type === "sbyte") ? 1 : undefined;
     if (size === undefined || field.offset + size > 256) return undefined;
@@ -4117,18 +4118,23 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
 }
 
 // Long comparison to a boolean: the three-way primitive at
-// four bytes. The left operand is the register pair at
-// R<reg>/R<reg+1>; the right operand is four byte references
-// (a direct zero-page Long slot, immediates, or the pair at
-// R<reg+2>/R<reg+3>), compared most significant byte first.
-export function zpLongCompareToBoolAsm(reg: number, type: TokenType, rightRefs: string[], signed = false, destRef?: string): Assembly {
+// four bytes. Each operand is four byte references (the
+// register pair at R<reg>/R<reg+1>, a direct zero-page Long
+// slot, immediates, or a Long struct field read through
+// (pointer),Y with LDY reloaded per byte), compared most
+// significant byte first.
+export function zpLongCompareToBoolAsm(reg: number, type: TokenType, rightRefs: string[], signed = false, destRef?: string, leftRefs?: string[], leftField?: { pointer: number, offset: number, size: number }, rightField?: { pointer: number, offset: number, size: number }): Assembly {
     const truth = zpComparisonTruth(type)!;
     const id = S.zpLabelIndex++;
     const less = `zp_lcmp_less_${id}`;
     const equal = `zp_lcmp_equal_${id}`;
     const greater = `zp_lcmp_greater_${id}`;
     const done = `zp_lcmp_done_${id}`;
-    const left = zpLongRegBytes(reg);
+    const left = leftRefs ?? zpLongRegBytes(reg);
+    const ldyLeft = (k: number): Assembly => leftField !== undefined
+        ? [`LDY #${leftField.offset + k}`] : [];
+    const ldyRight = (k: number): Assembly => rightField !== undefined
+        ? [`LDY #${rightField.offset + k}`] : [];
     const outcome = (label: string, value: boolean) => [
         `${label}:`,
         `LDA #${value ? 1 : 0}`,
@@ -4139,21 +4145,22 @@ export function zpLongCompareToBoolAsm(reg: number, type: TokenType, rightRefs: 
         if (signed && k === 3 && type !== "eq") {
             const right = rightRefs[k];
             if (right.startsWith("#")) {
-                compare.push(`LDA ${left[k]}`, "EOR #$80",
+                compare.push(...ldyLeft(k), `LDA ${left[k]}`, "EOR #$80",
                     `CMP #${Number(right.slice(1)) ^ 128}`,
                     `BCC ${less}`, `BNE ${greater}`);
             } else {
-                compare.push(`LDA ${right}`, "EOR #$80", "PHA",
-                    `LDA ${left[k]}`, "EOR #$80", "STA TOS",
+                compare.push(...ldyRight(k), `LDA ${right}`, "EOR #$80", "PHA",
+                    ...ldyLeft(k), `LDA ${left[k]}`, "EOR #$80", "STA TOS",
                     "PLA", "CMP TOS", `BCC ${greater}`, `BNE ${less}`);
             }
         } else {
-            compare.push(`LDA ${left[k]}`, `CMP ${rightRefs[k]}`,
+            compare.push(...ldyLeft(k), `LDA ${left[k]}`,
+                ...ldyRight(k), `CMP ${rightRefs[k]}`,
                 `BCC ${less}`, `BNE ${greater}`);
         }
     }
     return [
-        `; zp: ${signed ? "signed" : "unsigned"} 32-bit three-way compare R${reg}/R${reg + 1} against ${rightRefs[0]}.., select ${type}`,
+        `; zp: ${signed ? "signed" : "unsigned"} 32-bit three-way compare ${left[0]}.. against ${rightRefs[0]}.., select ${type}`,
         ...compare,
         ...outcome(equal, truth.equal),
         ...outcome(less, truth.less),
@@ -4171,8 +4178,12 @@ export function zpLongCompareToBoolAsm(reg: number, type: TokenType, rightRefs: 
 // right are four byte references each (register pair, direct
 // slot or immediates).
 export function zpLongCompareBranchAsm(type: TokenType, negate: boolean, body: string, end: string,
-    leftRefs: string[], rightRefs: string[], fallthrough: "body" | "end" = "body", signed = false): Assembly {
+    leftRefs: string[], rightRefs: string[], fallthrough: "body" | "end" = "body", signed = false, leftField?: { pointer: number, offset: number, size: number }, rightField?: { pointer: number, offset: number, size: number }): Assembly {
     const id = S.zpLabelIndex++;
+    const ldyLeft = (k: number): Assembly => leftField !== undefined
+        ? [`LDY #${leftField.offset + k}`] : [];
+    const ldyRight = (k: number): Assembly => rightField !== undefined
+        ? [`LDY #${rightField.offset + k}`] : [];
     if (type !== "eq") {
         const swap = type === "gt" || type === "lteq";
         const minuend = swap ? rightRefs : leftRefs;
@@ -4184,7 +4195,10 @@ export function zpLongCompareBranchAsm(type: TokenType, negate: boolean, body: s
             ? trueOnCarrySet : !trueOnCarrySet;
         const subtract: Assembly = ["SEC"];
         for (let k = 0; k < 4; k++) {
-            subtract.push(`LDA ${minuend[k]}`, `SBC ${subtrahend[k]}`);
+            subtract.push(...(swap ? ldyRight(k) : ldyLeft(k)),
+                `LDA ${minuend[k]}`,
+                ...(swap ? ldyLeft(k) : ldyRight(k)),
+                `SBC ${subtrahend[k]}`);
         }
         if (signed) {
             let trueOnSignedLess = type === "lt" || type === "gt";
@@ -4216,13 +4230,16 @@ export function zpLongCompareBranchAsm(type: TokenType, negate: boolean, body: s
     const compare: Assembly = [];
     if (fallthrough === (negate ? "end" : "body")) {
         for (let k = 3; k >= 1; k--) {
-            compare.push(`LDA ${leftRefs[k]}`, `CMP ${rightRefs[k]}`, `BNE ${unequal}`);
+            compare.push(...ldyLeft(k), `LDA ${leftRefs[k]}`,
+                ...ldyRight(k), `CMP ${rightRefs[k]}`, `BNE ${unequal}`);
         }
-        compare.push(`LDA ${leftRefs[0]}`, `CMP ${rightRefs[0]}`,
+        compare.push(...ldyLeft(0), `LDA ${leftRefs[0]}`,
+            ...ldyRight(0), `CMP ${rightRefs[0]}`,
             `BEQ ${skip}`, `${unequal}:`, `JMP ${falseLabel}`, `${skip}:`);
     } else {
         for (let k = 3; k >= 0; k--) {
-            compare.push(`LDA ${leftRefs[k]}`, `CMP ${rightRefs[k]}`, `BNE ${skip}`);
+            compare.push(...ldyLeft(k), `LDA ${leftRefs[k]}`,
+                ...ldyRight(k), `CMP ${rightRefs[k]}`, `BNE ${skip}`);
         }
         compare.push(`JMP ${trueLabel}`, `${skip}:`);
     }
@@ -11188,6 +11205,33 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         }
         if (zpIsWide32Type(ast.childs[0].out) || zpIsWide32Type(ast.childs[1].out)) {
             const signed = zpIsSignedCompare(ast);
+            // A Long/SLong struct field on either side reads
+            // through (pointer),Y in the compare itself, no
+            // four-byte materialisation into a register pair.
+            const leftLongField = zpDirectField(ast.childs[0], false, true);
+            const rightLongField = zpDirectField(ast.childs[1], false, true);
+            if ((leftLongField !== undefined && leftLongField.size === 4)
+                || (rightLongField !== undefined && rightLongField.size === 4)) {
+                const leftField = leftLongField?.size === 4 ? leftLongField : undefined;
+                const rightField = rightLongField?.size === 4 ? rightLongField : undefined;
+                const fieldRefs = (f: { pointer: number }) =>
+                    [0, 1, 2, 3].map(() => `(${f.pointer}),Y`);
+                const directRight = rightField === undefined
+                    ? zpLongDirectRefs(ast.childs[1]) : undefined;
+                return [
+                    ...(leftField === undefined
+                        ? compileLongOperand(ast.childs[0], reg) : []),
+                    ...(rightField === undefined && directRight === undefined
+                        ? compileLongOperand(ast.childs[1], reg + 2) : []),
+                    ...zpLongCompareToBoolAsm(reg, ast.type,
+                        rightField !== undefined ? fieldRefs(rightField)
+                            : directRight ?? zpLongRegBytes(reg + 2),
+                        signed, boolDest,
+                        leftField !== undefined ? fieldRefs(leftField)
+                            : zpLongRegBytes(reg),
+                        leftField, rightField),
+                ];
+            }
             const rightRefs = zpLongDirectRefs(ast.childs[1]);
             if (rightRefs !== undefined) {
                 return [
@@ -18316,6 +18360,28 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
                 const leftToken = zpUnwrapExpr(condition.childs[0]);
                 const leftLong = zpLongVariable(leftToken);
                 const rightRefs = zpLongDirectRefs(condition.childs[1]);
+                const leftLongField = zpDirectField(condition.childs[0], false, true);
+                const rightLongField = zpDirectField(condition.childs[1], false, true);
+                if ((leftLongField !== undefined && leftLongField.size === 4)
+                    || (rightLongField !== undefined && rightLongField.size === 4)) {
+                    const leftField = leftLongField?.size === 4 ? leftLongField : undefined;
+                    const rightField = rightLongField?.size === 4 ? rightLongField : undefined;
+                    const fieldRefs = (f: { pointer: number }) =>
+                        [0, 1, 2, 3].map(() => `(${f.pointer}),Y`);
+                    return [
+                        ...(leftField === undefined
+                            ? compileLongOperand(condition.childs[0], reg) : []),
+                        ...(rightField === undefined && rightRefs === undefined
+                            ? compileLongOperand(condition.childs[1], reg + 2) : []),
+                        ...zpLongCompareBranchAsm(condition.type, false, body, end,
+                            leftField !== undefined ? fieldRefs(leftField)
+                                : zpLongRegBytes(reg),
+                            rightField !== undefined ? fieldRefs(rightField)
+                                : rightRefs ?? zpLongRegBytes(reg + 2),
+                            fallthrough, zpIsSignedCompare(condition),
+                            leftField, rightField),
+                    ];
+                }
                 if (leftLong !== undefined && rightRefs !== undefined
                     && zpIsWide32Type(condition.childs[0].out)) {
                     return zpLongCompareBranchAsm(condition.type, false, body, end,
