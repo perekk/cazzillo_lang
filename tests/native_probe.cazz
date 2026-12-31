@@ -184,6 +184,36 @@ check "native surface blit rect clipped pixel"
 check "native surface blit rect empty false"
   [native-surface-blit-rect n surf
     100 0 10 10 0 0] !
+; Blit onto the double buffer: composed
+; off-screen, the window keeps the old frame
+; until native-present, unlike the plain blit
+; above which landed on the window at once.
+check "native surface blit buffer"
+  native-surface-blit-buffer n surf 400 250
+drop native-sync n
+check "native blit buffer hidden"
+  [native-read-rgb n 420 270] = 0x202830
+check "native present after blit buffer"
+  native-present n
+drop native-sync n
+check "native blit buffer presented"
+  [native-read-rgb n 420 270] = 0xff0000
+; Rect form onto the buffer, shown by a
+; partial present of just that rectangle.
+check "native surface blit rect buffer"
+  native-surface-blit-rect-buffer n surf
+    50 40 50 40 520 250
+drop native-sync n
+check "native blit rect buffer hidden"
+  [native-read-rgb n 540 270] = 0x202830
+check "native present rect blit buffer"
+  native-present-rect n 520 250 50 40
+drop native-sync n
+check "native blit rect buffer presented"
+  [native-read-rgb n 540 270] = 0x00ff00
+check "native blit rect buffer empty false"
+  [native-surface-blit-rect-buffer n surf
+    100 0 10 10 0 0] !
 check "native surface free"
   native-surface-free n surf
 check "native surface blit after free false"
@@ -198,6 +228,15 @@ drop native-fill-rect n 40 40 200 80
 drop native-sync n
 check "native immediate again"
   [native-read-rgb n 100 80] = 0x00ff00
+; Blit-buffer with no buffer is false, sending
+; nothing, declared like native-present.
+'surf2 native-surface-create n 10 10
+check "native blit buffer unbuffered false"
+  [native-surface-blit-buffer n surf2 0 0] !
+check "native blit rect buffer unbuffered false"
+  [native-surface-blit-rect-buffer n surf2
+    0 0 10 10 0 0] !
+drop native-surface-free n surf2
 ; Buffered across the resize below: the pixmap
 ; is recreated at the new size on
 ; ConfigureNotify, content lost, declared.

@@ -59,7 +59,13 @@
 ; native-surface-blit copies it onto the window,
 ; native-surface-blit-rect one source rectangle
 ; of it (a sprite-sheet cell), clipped to the
-; surface.
+; surface. The -buffer forms copy onto the
+; double buffer pixmap instead, so a buffered
+; frame can compose surfaces off-screen and
+; show them only at native-present; false,
+; sending nothing, when not buffered, declared
+; like native-present. The plain forms always
+; land on the window, buffered or not.
 ; Surfaces are the program's to free with
 ; native-surface-free; native-close does not.
 ;
@@ -173,27 +179,48 @@ struct NativeSurface [
   n -> target: 0
   true
 ]
-; Copy the whole surface onto the window at x y.
+; Internal: whole surface onto dest at x y.
 ; False when the surface has no pixmap.
-'native-surface-blit :['n Native
-    'surf NativeSurface 'x Number 'y Number
+'native-surface-blit-to :['n Native
+    'surf NativeSurface 'dest Number
+    'x Number 'y Number
   either [surf -> pix] = 0 [
     false
   ] [
     x11-copy-area [n -> display] [surf -> pix]
-      [n -> win] [n -> gc] 0 0
+      dest [n -> gc] 0 0
       [surf -> w] [surf -> h] x y
   ]
 ]
-; Copy the source rectangle sx sy w h of the
-; surface onto the window at x y, clipped to
-; the surface size; the server clips the
-; destination to the window. False, sending
-; nothing, when the surface has no pixmap or
-; the rectangle is empty after clipping,
-; declared like native-present-rect.
-'native-surface-blit-rect :['n Native
-    'surf NativeSurface 'sx Number 'sy Number
+; Copy the whole surface onto the window at x y,
+; buffered or not. False when no pixmap.
+'native-surface-blit :['n Native
+    'surf NativeSurface 'x Number 'y Number
+  native-surface-blit-to n surf [n -> win] x y
+]
+; Copy the whole surface onto the double buffer
+; pixmap at x y: composed off-screen, shown at
+; native-present. False, sending nothing, when
+; not buffered or the surface has no pixmap,
+; declared like native-present.
+'native-surface-blit-buffer :['n Native
+    'surf NativeSurface 'x Number 'y Number
+  either [n -> buffered] = 1 [
+    native-surface-blit-to n surf [n -> pix] x y
+  ] [
+    false
+  ]
+]
+; Internal: source rectangle sx sy w h of the
+; surface onto dest at x y, clipped to the
+; surface size; the server clips the
+; destination. False, sending nothing, when
+; the surface has no pixmap or the rectangle
+; is empty after clipping, declared like
+; native-present-rect.
+'native-surface-blit-rect-to :['n Native
+    'surf NativeSurface 'dest Number
+    'sx Number 'sy Number
     'w Number 'h Number 'x Number 'y Number
   either [[surf -> pix] = 0] !
       and [sx < [surf -> w]]
@@ -210,7 +237,29 @@ struct NativeSurface [
       h
     ]
     x11-copy-area [n -> display] [surf -> pix]
-      [n -> win] [n -> gc] sx sy cw ch x y
+      dest [n -> gc] sx sy cw ch x y
+  ] [
+    false
+  ]
+]
+; One source rectangle of the surface onto the
+; window at x y, buffered or not.
+'native-surface-blit-rect :['n Native
+    'surf NativeSurface 'sx Number 'sy Number
+    'w Number 'h Number 'x Number 'y Number
+  native-surface-blit-rect-to n surf [n -> win]
+    sx sy w h x y
+]
+; One source rectangle of the surface onto the
+; double buffer pixmap at x y, shown at
+; native-present. False, sending nothing, when
+; not buffered, declared like native-present.
+'native-surface-blit-rect-buffer :['n Native
+    'surf NativeSurface 'sx Number 'sy Number
+    'w Number 'h Number 'x Number 'y Number
+  either [n -> buffered] = 1 [
+    native-surface-blit-rect-to n surf [n -> pix]
+      sx sy w h x y
   ] [
     false
   ]
