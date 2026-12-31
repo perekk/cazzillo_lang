@@ -299,6 +299,11 @@ export type Token = {
     // condition proves the variable below a bound at this
     // program point (see analyzeZpByteRanges).
     zpRangeHi?: number,
+    // Guard-refined lower bound on this read, the
+    // mirror stamp for while/if/either conditions
+    // proving the variable above a bound (and the
+    // inverse bound in an either else branch).
+    zpRangeLo?: number,
     metadata?: WordMetadata,
     // Marks the synthetic nested block that holds one context
     // level of definitions in a macro expansion program (see

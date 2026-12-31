@@ -1864,7 +1864,9 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                     ? interval.hi : Math.max(interval.hi, stepped);
                 const hi = token.zpRangeHi === undefined
                     ? baseHi : Math.min(baseHi, token.zpRangeHi);
-                return { lo: Math.min(interval.lo, hi), hi };
+                const lo = token.zpRangeLo === undefined
+                    ? interval.lo : Math.max(interval.lo, token.zpRangeLo);
+                return { lo: Math.min(lo, hi), hi };
             }
             if (def.internalType === "byte" || def.internalType === "bool") {
                 return { lo: 0, hi: S.zpByteScalarMax.get(def.token) ?? 255 };
@@ -1889,14 +1891,17 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                 // the whole-program field join.
                 const hi = Math.min(full.hi, interval.hi,
                     token.zpRangeHi ?? full.hi);
-                return {
-                    lo: Math.min(Math.max(full.lo, interval.lo), hi),
-                    hi,
-                };
+                const lo = Math.max(full.lo, interval.lo,
+                    token.zpRangeLo ?? full.lo);
+                return { lo: Math.min(lo, hi), hi };
             }
-            if (token.zpRangeHi !== undefined) {
-                const hi = Math.min(full.hi, token.zpRangeHi);
-                return { lo: Math.min(full.lo, hi), hi };
+            if (token.zpRangeHi !== undefined
+                || token.zpRangeLo !== undefined) {
+                const hi = Math.min(full.hi,
+                    token.zpRangeHi ?? full.hi);
+                const lo = Math.max(full.lo,
+                    token.zpRangeLo ?? full.lo);
+                return { lo: Math.min(lo, hi), hi };
             }
         }
         return full;
@@ -2602,6 +2607,40 @@ export function analyzeZpByteRanges(ast: Token) {
             const key = keySide(token.childs[1]);
             if (key !== undefined) {
                 return { key, guard: { boundExpr: token.childs[0], strict: token.type === "gt" } };
+            }
+        }
+        return undefined;
+    };
+    // Mirror of guardOf for lower bounds: while x > 10
+    // and while 10 < x prove x above the bound in the
+    // body. Only the read stamp uses it; induction
+    // steps keep the upper guard.
+    const lowerGuardOf = (cond: Token):
+        { key: Token, guard: Guard } | undefined => {
+        const token = zpUnwrapExpr(cond);
+        if (token.childs.length !== 2) return undefined;
+        const keySide = (side: Token): Token | undefined => {
+            const inner = zpUnwrapExpr(side);
+            if (inner.type === "word" && inner.childs.length === 0) {
+                return zpValueDef(inner)?.token;
+            }
+            if (inner.type === "arrow") {
+                return zpStructField(inner)?.key;
+            }
+            return undefined;
+        };
+        if (token.type === "gt" || token.type === "gteq") {
+            const key = keySide(token.childs[0]);
+            if (key !== undefined) {
+                return { key, guard: { boundExpr: token.childs[1],
+                    strict: token.type === "gt" } };
+            }
+        }
+        if (token.type === "lt" || token.type === "lteq") {
+            const key = keySide(token.childs[1]);
+            if (key !== undefined) {
+                return { key, guard: { boundExpr: token.childs[0],
+                    strict: token.type === "lt" } };
             }
         }
         return undefined;
@@ -3673,34 +3712,43 @@ export function analyzeZpByteRanges(ast: Token) {
         }
     }
     // Guard refinement: stamp reads under a while/if/either
-    // condition that proves the variable below a bound. The
-    // stamp holds in traversal order until the variable is
-    // assigned or incremented; a nested definition body runs
-    // at call time, outside the guard, and gets no stamp.
+    // condition that proves the variable below or above
+    // a bound, and the inverse bound in an either else
+    // branch. The stamp holds in traversal order until
+    // the variable is assigned or incremented; a nested
+    // definition body runs at call time, outside the
+    // guard, and gets no stamp.
     let stampTightened = 0;
-    const stamp = (token: Token, guards: Map<Token, number>, literalBoundsOnly = false) => {
+    type Stamp = { hi?: number, lo?: number };
+    const stamp = (token: Token, guards: Map<Token, Stamp>, literalBoundsOnly = false) => {
         if (token.type === "word_block" || token.simBody) return;
-        if (token.type === "word" && token.childs.length === 0) {
-            const def = zpValueDef(token);
-            const hi = def === undefined ? undefined : guards.get(def.token);
-            if (hi !== undefined
-                && (token.zpRangeHi === undefined || hi < token.zpRangeHi)) {
-                token.zpRangeHi = hi;
+        const applyStamp = (key: Token | undefined) => {
+            const found = key === undefined ? undefined : guards.get(key);
+            if (found === undefined) return;
+            if (found.hi !== undefined
+                && (token.zpRangeHi === undefined
+                    || found.hi < token.zpRangeHi)) {
+                token.zpRangeHi = found.hi;
                 stampTightened++;
             }
+            if (found.lo !== undefined
+                && (token.zpRangeLo === undefined
+                    || found.lo > token.zpRangeLo)) {
+                token.zpRangeLo = found.lo;
+                stampTightened++;
+            }
+        };
+        if (token.type === "word" && token.childs.length === 0) {
+            applyStamp(zpValueDef(token)?.token);
         }
         if (token.type === "arrow") {
-            const field = zpStructField(token);
-            const hi = field === undefined
-                ? undefined : guards.get(field.key);
-            if (hi !== undefined
-                && (token.zpRangeHi === undefined || hi < token.zpRangeHi)) {
-                token.zpRangeHi = hi;
-                stampTightened++;
-            }
+            applyStamp(zpStructField(token)?.key);
         }
-        const withGuard = (cond: Token): Map<Token, number> => {
-            const found = guardOf(cond);
+        const withGuard = (cond: Token, invert = false):
+            Map<Token, Stamp> => {
+            const upper = guardOf(cond);
+            const lower = lowerGuardOf(cond);
+            const found = upper ?? lower;
             if (found === undefined) return guards;
             // Before the fixpoint a variable bound's
             // interval is still its seed (a Byte bound
@@ -3719,15 +3767,33 @@ export function analyzeZpByteRanges(ast: Token) {
             // unbounded in double intervals (while
             // e -> huge < lim64 proves huge below lim64);
             // only an unbounded bound stamps nothing.
-            // Narrower reads min the stamp against their
-            // own type range in zpIntervalOf.
-            if (!Number.isFinite(bound.hi)) return guards;
-            const hi = bound.hi - (found.guard.strict ? 1 : 0);
-            if (hi < 0) return guards;
+            // Narrower reads clamp the stamp against
+            // their own type range in zpIntervalOf. The
+            // lower stamp reads the bound interval's lo
+            // (x > bound >= bound.lo), the upper its hi.
+            // Inverted (either else): x < bound false
+            // proves x >= bound, x > bound false proves
+            // x <= bound, strictness flipped.
+            const stampHi = upper !== undefined && !invert
+                || lower !== undefined && invert;
             const inner = new Map(guards);
-            const existing = inner.get(found.key);
-            inner.set(found.key,
-                existing === undefined ? hi : Math.min(existing, hi));
+            const existing = inner.get(found.key) ?? {};
+            if (stampHi) {
+                if (!Number.isFinite(bound.hi)) return guards;
+                const hi = bound.hi
+                    - (found.guard.strict !== invert ? 1 : 0);
+                if (hi < 0) return guards;
+                inner.set(found.key, { ...existing,
+                    hi: existing.hi === undefined
+                        ? hi : Math.min(existing.hi, hi) });
+            } else {
+                if (!Number.isFinite(bound.lo)) return guards;
+                const lo = bound.lo
+                    + (found.guard.strict !== invert ? 1 : 0);
+                inner.set(found.key, { ...existing,
+                    lo: existing.lo === undefined
+                        ? lo : Math.max(existing.lo, lo) });
+            }
             return inner;
         };
         if (token.type === "while" && token.childs.length === 2) {
@@ -3743,7 +3809,8 @@ export function analyzeZpByteRanges(ast: Token) {
         if (token.type === "either" && token.childs.length === 3) {
             stamp(token.childs[0], guards, literalBoundsOnly);
             stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
-            stamp(token.childs[2], guards, literalBoundsOnly);
+            stamp(token.childs[2], withGuard(token.childs[0], true),
+                literalBoundsOnly);
             return;
         }
         if (token.type === "ref_block") {
