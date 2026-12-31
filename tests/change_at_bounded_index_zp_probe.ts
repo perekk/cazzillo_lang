@@ -74,16 +74,22 @@ check("small change at either index joins inner binder",
     wide(eitherSmall) === 1, `wide compares: ${wide(eitherSmall)}`);
 const unproven = await program("unproven-inner",
     body(fn("i", "1200000000 !2l"), "inner"), "12 DONE");
-check("change at unbounded index proves nothing",
-    wide(unproven) === 2, `wide compares: ${wide(unproven)}`);
+// The only call site passes 1, so the whole-program
+// parameter interval proves the index inside the
+// length in the second deferred pass
+// (change_at_interval_index probe).
+check("change at call-site-proven index joins inner binder",
+    wide(unproven) === 1, `wide compares: ${wide(unproven)}`);
 const byteParam = await program("byte-param-inner",
     body(fn("i", "1200000000 !2l", "Byte"), "inner"), "12 DONE");
-check("change at bare Byte parameter index proves nothing",
-    wide(byteParam) === 2, `wide compares: ${wide(byteParam)}`);
+check("change at call-site-proven Byte index joins inner binder",
+    wide(byteParam) === 1, `wide compares: ${wide(byteParam)}`);
 const wideMask = await program("wide-mask-inner",
     body(fn("[i band 3]", "1200000000 !2l"), "inner"), "12 DONE");
-check("change at mask wider than the length proves nothing",
-    wide(wideMask) === 2, `wide compares: ${wide(wideMask)}`);
+// The mask alone is wider than the length, but the
+// parameter interval [1,1] bounds the band result.
+check("change at mask over proven index joins inner binder",
+    wide(wideMask) === 1, `wide compares: ${wide(wideMask)}`);
 const readSide = await program("foreach-at-band",
     body(`${rows}\n'i 1`, "[rows at [i band 1]]"), "12 DONE");
 check("foreach over at band index joins both inners",

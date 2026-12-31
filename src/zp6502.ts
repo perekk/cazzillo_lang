@@ -4751,6 +4751,63 @@ export function analyzeZpByteRanges(ast: Token) {
         return { signature, exits, innerEnv,
             innerVisiting: [...visiting, { signature, key }] };
     };
+    // Second deferred resolution taint: keys whose
+    // scalar interval may still widen once the array
+    // consumers seed (a foreach binder, anything
+    // depending on a binder or an at read, and every
+    // array a held change can still reach) prove no
+    // index bound from their interval entry in that
+    // pass. A binder read itself, and an at read over
+    // an array no held change can reach, still prove
+    // from the tracked element writes directly.
+    let indexTaint: {
+        keys: Set<Token>, reachable: Set<Token>,
+        reachableAll: boolean,
+    } | undefined;
+    const exprReferencesKeys = (expr: Token,
+        keys: Set<Token>): boolean => {
+        let found = false;
+        const visit = (token: Token) => {
+            if (found) return;
+            if (token.type === "word" && token.childs.length === 0) {
+                const def = zpValueDef(token);
+                if (def !== undefined && keys.has(def.token)) {
+                    found = true;
+                    return;
+                }
+            }
+            if (token.type === "arrow") {
+                const field = zpStructField(token);
+                if (field !== undefined && keys.has(field.key)) {
+                    found = true;
+                    return;
+                }
+            }
+            for (const child of token.childs) visit(child);
+        };
+        visit(expr);
+        return found;
+    };
+    const exprHasAtOrCall = (expr: Token): boolean => {
+        let found = false;
+        const visit = (token: Token) => {
+            if (found) return;
+            if (token.type === "at"
+                || (token.type === "word"
+                    && token.childs.length > 0)) {
+                found = true;
+                return;
+            }
+            for (const child of token.childs) visit(child);
+        };
+        visit(expr);
+        return found;
+    };
+    const exprTainted = (expr: Token): boolean =>
+        indexTaint !== undefined
+        && (exprReferencesKeys(expr, indexTaint.keys)
+            || exprHasAtOrCall(expr));
+    const indexProverActive = new Set<Token>();
     // An upper bound for an at index. The first
     // deferred change resolution runs after the early
     // guard stamp but before the scalar fixpoint,
@@ -4776,7 +4833,8 @@ export function analyzeZpByteRanges(ast: Token) {
         if (constant !== undefined) {
             return constant >= 0 ? constant : undefined;
         }
-        const exact = zpIntegerConstantBits(token);
+        const exact = exprTainted(token) ? undefined
+            : zpIntegerConstantBits(token);
         if (exact !== undefined) {
             const width = token.out === "byte"
                 || token.out === "sbyte" || token.out === "bool" ? 8
@@ -4801,8 +4859,42 @@ export function analyzeZpByteRanges(ast: Token) {
             const key = token.type === "word"
                 ? zpValueDef(token)?.token
                 : zpStructField(token)?.key;
+            const binder = indexTaint !== undefined
+                && key !== undefined
+                ? foreachBinders.find(b =>
+                    b.valueDef.token === key)
+                : undefined;
+            if (binder !== undefined && key !== undefined
+                && !indexProverActive.has(key)
+                && !indexTaint!.reachableAll
+                && !exprReferencesKeys(binder.iterable,
+                    indexTaint!.reachable)
+                && !exprHasAtOrCall(binder.iterable)) {
+                indexProverActive.add(key);
+                const join = iterableWritesOf(binder.iterable,
+                    binder.enclosing, new Map(), [], 0);
+                let bound: number | undefined;
+                if (join !== undefined) {
+                    bound = 0;
+                    for (const write of join) {
+                        const writeBound = write.expr === undefined
+                            ? write.constantInterval?.hi
+                            : zpIndexBoundOf(write.expr,
+                                depth + 1);
+                        if (writeBound === undefined) {
+                            bound = undefined;
+                            break;
+                        }
+                        bound = Math.max(bound, writeBound);
+                    }
+                }
+                indexProverActive.delete(key);
+                if (bound !== undefined) return bound;
+            }
             const entry = key === undefined
                 || S.zpRangeUnknownDefs.has(key)
+                || (indexTaint !== undefined
+                    && indexTaint.keys.has(key))
                 ? undefined : S.zpScalarInterval.get(key);
             const proven = entry !== undefined
                 && entry.hi >= entry.lo ? entry : undefined;
@@ -4818,6 +4910,41 @@ export function analyzeZpByteRanges(ast: Token) {
             if (token.out === "bool") return 1;
             if (token.out === "byte") return 255;
             return undefined;
+        }
+        if (token.type === "at" && token.childs.length === 2
+            && indexTaint !== undefined
+            && !indexTaint.reachableAll
+            && !indexProverActive.has(token)
+            && !exprReferencesKeys(token.childs[0],
+                indexTaint.reachable)
+            && !exprHasAtOrCall(token.childs[0])) {
+            const length = knownLengthOfExpr(token.childs[0],
+                new Map(), []);
+            const indexBound = zpIndexBoundOf(token.childs[1],
+                depth + 1);
+            if (length !== undefined && indexBound !== undefined
+                && indexBound < length) {
+                indexProverActive.add(token);
+                const join = iterableWritesOf(token.childs[0],
+                    undefined, new Map(), [], 0);
+                let bound: number | undefined;
+                if (join !== undefined) {
+                    bound = 0;
+                    for (const write of join) {
+                        const writeBound = write.expr === undefined
+                            ? write.constantInterval?.hi
+                            : zpIndexBoundOf(write.expr,
+                                depth + 1);
+                        if (writeBound === undefined) {
+                            bound = undefined;
+                            break;
+                        }
+                        bound = Math.max(bound, writeBound);
+                    }
+                }
+                indexProverActive.delete(token);
+                if (bound !== undefined) return bound;
+            }
         }
         if (token.out === "bool") return 1;
         if (token.out === "byte") return 255;
@@ -5559,6 +5686,170 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
+    // Array definitions returned from some signature:
+    // the caller holds an alias nobody here tracks
+    // writes through, so the group join below fails.
+    const returnedArrayDefs = new Set<Token>();
+    for (const signature of paramDefsOf.keys()) {
+        for (const exit of returnExprsOf(signature)) {
+            const collect = (token: Token) => {
+                if (token.type === "word" && token.childs.length === 0) {
+                    const def = zpValueDef(token);
+                    if (def !== undefined
+                        && isArrayLikeType(def.internalType)) {
+                        returnedArrayDefs.add(def.token);
+                    }
+                }
+                token.childs.forEach(collect);
+            };
+            if (isArrayLikeType(exit.out)) collect(exit);
+        }
+    }
+    // Element writes and proven minimum length for
+    // the alias group of an array name: definitions
+    // and array struct fields are one graph, linked
+    // by every assignment or field write whose
+    // expression names another member (a plain word,
+    // an arrow, or an either of those), and every
+    // member's element writes join. A field built
+    // from another field, an alias of a field and
+    // an either of fields are the same group, so a
+    // binder over any name in it proves what a
+    // binder over the source proves, and a change
+    // through any name joins (or widens) for all.
+    // An escape out of the group (stored away,
+    // returned, address taken, passed to a mutating
+    // or unknown callee, an uninitialised field
+    // construction) proves nothing.
+    const aliasGroupJoin = (start: Token):
+        { writes: ElemWrite[], length: number } | undefined => {
+        if (poisonAllArrays) return undefined;
+        const group = new Set<Token>([start]);
+        for (let changed = true; changed;) {
+            changed = false;
+            for (const key of [...group]) {
+                for (const node of groupLinks.get(key) ?? []) {
+                    if (!group.has(node)) {
+                        group.add(node);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Only a group with an alias link (or an
+        // alias assignment joining a call/either
+        // expression) gains anything over the
+        // tracked-name paths.
+        if (group.size === 1
+            && !(arrayAssigns.get(start) ?? [])
+                .some(assign => assign.kind === "alias")
+            && !fieldKeys.has(start)) return undefined;
+        const groupExpr = (expr: Token): boolean => {
+            const token = zpUnwrapExpr(expr);
+            if (token.type === "either"
+                && token.childs.length === 3) {
+                return groupExpr(token.childs[1])
+                    && groupExpr(token.childs[2]);
+            }
+            const nodes = groupNodesOf(token);
+            return nodes.length === 1 && group.has(nodes[0]);
+        };
+        const writes: ElemWrite[] = [];
+        let length = Infinity;
+        const joinExpr = (expr: Token,
+            enclosing: FunctionSignature | undefined): boolean => {
+            if (groupExpr(expr)) return true;
+            const partWrites = iterableWritesOf(
+                expr, enclosing, new Map(), [], 0);
+            const partLength = knownLengthOfExpr(
+                expr, new Map());
+            if (partWrites === undefined
+                || partLength === undefined
+                || !Number.isFinite(partLength)) {
+                return false;
+            }
+            writes.push(...partWrites);
+            length = Math.min(length, partLength);
+            return true;
+        };
+        for (const key of group) {
+            if (addrTakenParams.has(key)
+                || returnedArrayDefs.has(key)) return undefined;
+            for (const holder of storedAwayDefs.get(key) ?? []) {
+                if (holder === undefined
+                    || !group.has(holder)) return undefined;
+            }
+            if (fieldKeys.has(key)) {
+                // An uninitialised construction or a
+                // computed poke poisons the field, and
+                // an escape to a name outside the
+                // group is a holder nobody tracks.
+                if (S.zpRangeUnknownDefs.has(key)) {
+                    return undefined;
+                }
+                for (const poison of arrayPoisonEvents) {
+                    if (!liveEvent(poison)
+                        || !poison.fieldEscape
+                        || poison.key !== key) continue;
+                    if (poison.trackedByGroup === undefined
+                        || !group.has(poison.trackedByGroup)) {
+                        return undefined;
+                    }
+                }
+            }
+            for (const pass of arrayPassEvents) {
+                if (pass.key !== key || !liveEvent(pass)) continue;
+                const calleeParam =
+                    (paramDefsOf.get(pass.signature) ?? [])
+                        [pass.argIndex];
+                if (calleeParam === undefined
+                    || paramMutated.has(calleeParam.token)
+                    || unknownSignatures.has(pass.signature)) {
+                    return undefined;
+                }
+            }
+            const assigns = arrayAssigns.get(key) ?? [];
+            const fieldWrites = fieldKeys.has(key)
+                ? (fieldArrayWrites.get(key) ?? [])
+                    .filter(write => liveEvent(write))
+                : [];
+            if (assigns.length === 0
+                && fieldWrites.length === 0) return undefined;
+            for (const assign of assigns) {
+                if (!liveEvent(assign)) continue;
+                // A field key's param assignment is
+                // its struct declaration, not a value
+                // the field can hold: the field writes
+                // below join those.
+                if (assign.kind === "param"
+                    && fieldKeys.has(key)) continue;
+                if (assign.kind === "sized"
+                    || assign.kind === "param") return undefined;
+                if (assign.kind === "literal") {
+                    length = Math.min(length,
+                        assign.expr.childs[0].childs.length);
+                } else if (assign.kind === "rom") {
+                    length = Math.min(length,
+                        romArrayBytes(assign.expr).length);
+                } else if (assign.kind === "string") {
+                    length = Math.min(length,
+                        assign.expr.txt.length);
+                } else if (!joinExpr(assign.expr,
+                    assign.enclosing)) {
+                    return undefined;
+                }
+            }
+            for (const write of fieldWrites) {
+                if (!joinExpr(write.expr, write.enclosing)) {
+                    return undefined;
+                }
+            }
+            writes.push(...(arrayElemWrites.get(key) ?? [])
+                .filter(write => liveEvent(write)));
+        }
+        return writes.length > 0 && Number.isFinite(length)
+            ? { writes, length } : undefined;
+    };
     // Guard refinement: stamp reads under a while/if/either
     // condition that proves the variable below or above
     // a bound, and the inverse bound in an either else
@@ -5706,6 +5997,13 @@ export function analyzeZpByteRanges(ast: Token) {
                         !== "literal") {
                     continue;
                 }
+                // In the early scalar phase ahead of the
+                // second deferred resolution, a bound
+                // depending on a binder, an at read or a
+                // held change may still widen once the
+                // array consumers seed: it stamps
+                // nothing yet, the final phase stamps it.
+                if (exprTainted(found.guard.boundExpr)) continue;
                 const bound = zpIntervalOf(found.guard.boundExpr);
                 // A bound past the 32-bit cap still stamps a
                 // 2Long field or scalar, whose full range is
@@ -5829,16 +6127,30 @@ export function analyzeZpByteRanges(ast: Token) {
     // resolves empty; the same shape selected out
     // of a tracked container is stored, not fresh,
     // and proves nothing, like any other unproven
-    // base. A resolved parameter key mutates the
-    // parameter, so caller arrays passed for it
-    // poison through the pass summary, the same
-    // widening a direct change on the parameter
-    // gets during the scan.
-    {
+    // base. A resolved parameter key propagates the
+    // write to the call-site arguments, the same
+    // route a direct change on the parameter gets.
+    // The first pass runs before the scalar fixpoint:
+    // a base whose index bound needs a proven scalar
+    // interval (assignments joining below the known
+    // length, a parameter whose call sites pass small
+    // indices) is held, not poisoned, and resolves in
+    // a second pass after an early scalar phase,
+    // before the array consumers seed, so a still
+    // unproven base poisons ahead of every consumer
+    // and no seeded interval needs invalidating. The
+    // arrays a held write can reach are recorded for
+    // the taint that keeps the early phase honest.
+    const heldDeferredChanges: typeof deferredChangeEvents = [];
+    const heldParamChanges: typeof paramChangeWrites = [];
+    const heldReachableKeys = new Set<Token>();
+    let heldReachableAll = false;
+    const resolveDeferredChanges = (final: boolean) => {
         type ChangeKey = { key: Token, field: boolean };
         const resolveChangeTargets = (expr: Token,
             env: JoinEnv, visiting: JoinFrame[],
-            depth: number, stored: boolean):
+            depth: number, stored: boolean,
+            ignoreIndex = false):
             ChangeKey[] | undefined => {
             if (depth > 8) return undefined;
             const token = zpUnwrapExpr(expr);
@@ -5854,10 +6166,10 @@ export function analyzeZpByteRanges(ast: Token) {
                 && token.childs.length === 3) {
                 const then = resolveChangeTargets(
                     token.childs[1], env, visiting,
-                    depth + 1, stored);
+                    depth + 1, stored, ignoreIndex);
                 const otherwise = resolveChangeTargets(
                     token.childs[2], env, visiting,
-                    depth + 1, stored);
+                    depth + 1, stored, ignoreIndex);
                 if (then === undefined
                     || otherwise === undefined) return undefined;
                 const keys = [...then];
@@ -5878,7 +6190,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 const substituted = env.get(def.token);
                 if (substituted !== undefined) {
                     return resolveChangeTargets(substituted,
-                        env, visiting, depth + 1, stored);
+                        env, visiting, depth + 1, stored,
+                        ignoreIndex);
                 }
                 return [{ key: def.token, field: false }];
             }
@@ -5897,16 +6210,19 @@ export function analyzeZpByteRanges(ast: Token) {
                 // write joins all of them; an index
                 // nobody bounds can read past the end
                 // and proves nothing.
-                const inners = elementExprsAtBounded(
-                    token.childs[0], token.childs[1],
-                    undefined, env, visiting, depth + 1);
+                const inners = ignoreIndex
+                    ? elementExprsOf(token.childs[0],
+                        undefined, env, visiting, depth + 1)
+                    : elementExprsAtBounded(
+                        token.childs[0], token.childs[1],
+                        undefined, env, visiting, depth + 1);
                 if (inners === undefined
                     || inners.length === 0) return undefined;
                 const keys: ChangeKey[] = [];
                 for (const inner of inners) {
                     const part = resolveChangeTargets(
                         inner.expr, env, visiting,
-                        depth + 1, true);
+                        depth + 1, true, ignoreIndex);
                     if (part === undefined) return undefined;
                     for (const key of part) {
                         if (!keys.some(other =>
@@ -5922,7 +6238,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 for (const exit of entered.exits) {
                     const part = resolveChangeTargets(exit,
                         entered.innerEnv,
-                        entered.innerVisiting, depth + 1, false);
+                        entered.innerVisiting, depth + 1, false,
+                        ignoreIndex);
                     if (part === undefined) return undefined;
                     for (const key of part) {
                         if (!keys.some(other =>
@@ -5940,12 +6257,35 @@ export function analyzeZpByteRanges(ast: Token) {
                 newMutated = true;
             }
         };
-        for (const event of deferredChangeEvents) {
+        const noteHeldReachable = (expr: Token) => {
+            const keys = resolveChangeTargets(expr,
+                new Map(), [], 0, false, true);
+            if (keys === undefined) {
+                heldReachableAll = true;
+                return;
+            }
+            for (const { key } of keys) {
+                heldReachableKeys.add(key);
+                for (const member of
+                    groupMembers.get(key) ?? [key]) {
+                    heldReachableKeys.add(member);
+                }
+            }
+        };
+        const deferredEvents = final
+            ? heldDeferredChanges.splice(0)
+            : deferredChangeEvents;
+        for (const event of deferredEvents) {
             if (!liveEvent(event)) continue;
             const keys = resolveChangeTargets(event.target,
                 new Map(), [], 0, false);
             if (keys === undefined) {
-                poisonAllArrays = true;
+                if (final) {
+                    poisonAllArrays = true;
+                } else {
+                    heldDeferredChanges.push(event);
+                    noteHeldReachable(event.target);
+                }
                 continue;
             }
             const write = { expr: event.value,
@@ -5977,7 +6317,10 @@ export function analyzeZpByteRanges(ast: Token) {
         // itself. A fresh argument reaches no tracked
         // name and resolves empty.
         {
-            const queue = paramChangeWrites
+            const queue = (final
+                ? [...heldParamChanges.splice(0),
+                    ...paramChangeWrites.splice(0)]
+                : paramChangeWrites.splice(0))
                 .filter(event => liveEvent(event));
             const visited = new Map<Token, Set<Token>>();
             while (queue.length > 0) {
@@ -6006,7 +6349,14 @@ export function analyzeZpByteRanges(ast: Token) {
                         site.args[owner.index],
                         new Map(), [], 0, false);
                     if (keys === undefined) {
-                        poisonAllArrays = true;
+                        if (final) {
+                            poisonAllArrays = true;
+                        } else if (!heldParamChanges
+                            .includes(event)) {
+                            heldParamChanges.push(event);
+                            noteHeldReachable(
+                                site.args[owner.index]);
+                        }
                         continue;
                     }
                     const write = { expr: event.value,
@@ -6055,32 +6405,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 }
             }
         }
-    }
-    // Element intervals for at reads: the same element
-    // writes join under the array definition token, so
-    // zpIntervalOf can prove an at read whose index
-    // sits inside the known length. Poisoned arrays
-    // get no entry and read at the full range.
-    if (!poisonAllArrays) {
-        for (const [key, writes] of arrayElemWrites) {
-            if (poisonedArrays.has(key)) continue;
-            const def = arrayDefs.get(key);
-            const range = def === undefined || !isArrayLikeType(def.internalType)
-                ? undefined : scalarRange(def.internalType[1]);
-            if (range === undefined) continue;
-            const live = writes.filter(write => liveEvent(write));
-            if (live.length === 0) continue;
-            seedInterval(key);
-            for (const write of live) {
-                intervalEvents.push({
-                    enclosing: write.enclosing,
-                    key, cap: range.hi, floor: range.lo,
-                    expr: write.expr,
-                    constantInterval: write.constantInterval,
-                });
-            }
-        }
-    }
+    };
+    resolveDeferredChanges(false);
     // Length interval per array parameter: the join
     // of its live call sites' argument lengths, so a
     // # read in the body (not only as an argument,
@@ -6317,170 +6643,37 @@ export function analyzeZpByteRanges(ast: Token) {
             if (!changed) break;
         }
     }
-    // Array definitions returned from some signature:
-    // the caller holds an alias nobody here tracks
-    // writes through, so the group join below fails.
-    const returnedArrayDefs = new Set<Token>();
-    for (const signature of paramDefsOf.keys()) {
-        for (const exit of returnExprsOf(signature)) {
-            const collect = (token: Token) => {
-                if (token.type === "word" && token.childs.length === 0) {
-                    const def = zpValueDef(token);
-                    if (def !== undefined
-                        && isArrayLikeType(def.internalType)) {
-                        returnedArrayDefs.add(def.token);
-                    }
-                }
-                token.childs.forEach(collect);
-            };
-            if (isArrayLikeType(exit.out)) collect(exit);
+    // Array consumers seed after the final deferred
+    // resolution: element intervals, byte element
+    // maxima, at-read joins and foreach binder
+    // intervals all read the complete element write
+    // set, held writes included.
+    const seedArrayConsumers = () => {
+    // Element intervals for at reads: the same element
+    // writes join under the array definition token, so
+    // zpIntervalOf can prove an at read whose index
+    // sits inside the known length. Poisoned arrays
+    // get no entry and read at the full range.
+    if (!poisonAllArrays) {
+        for (const [key, writes] of arrayElemWrites) {
+            if (poisonedArrays.has(key)) continue;
+            const def = arrayDefs.get(key);
+            const range = def === undefined || !isArrayLikeType(def.internalType)
+                ? undefined : scalarRange(def.internalType[1]);
+            if (range === undefined) continue;
+            const live = writes.filter(write => liveEvent(write));
+            if (live.length === 0) continue;
+            seedInterval(key);
+            for (const write of live) {
+                intervalEvents.push({
+                    enclosing: write.enclosing,
+                    key, cap: range.hi, floor: range.lo,
+                    expr: write.expr,
+                    constantInterval: write.constantInterval,
+                });
+            }
         }
     }
-    // Element writes and proven minimum length for
-    // the alias group of an array name: definitions
-    // and array struct fields are one graph, linked
-    // by every assignment or field write whose
-    // expression names another member (a plain word,
-    // an arrow, or an either of those), and every
-    // member's element writes join. A field built
-    // from another field, an alias of a field and
-    // an either of fields are the same group, so a
-    // binder over any name in it proves what a
-    // binder over the source proves, and a change
-    // through any name joins (or widens) for all.
-    // An escape out of the group (stored away,
-    // returned, address taken, passed to a mutating
-    // or unknown callee, an uninitialised field
-    // construction) proves nothing.
-    const aliasGroupJoin = (start: Token):
-        { writes: ElemWrite[], length: number } | undefined => {
-        if (poisonAllArrays) return undefined;
-        const group = new Set<Token>([start]);
-        for (let changed = true; changed;) {
-            changed = false;
-            for (const key of [...group]) {
-                for (const node of groupLinks.get(key) ?? []) {
-                    if (!group.has(node)) {
-                        group.add(node);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        // Only a group with an alias link (or an
-        // alias assignment joining a call/either
-        // expression) gains anything over the
-        // tracked-name paths.
-        if (group.size === 1
-            && !(arrayAssigns.get(start) ?? [])
-                .some(assign => assign.kind === "alias")
-            && !fieldKeys.has(start)) return undefined;
-        const groupExpr = (expr: Token): boolean => {
-            const token = zpUnwrapExpr(expr);
-            if (token.type === "either"
-                && token.childs.length === 3) {
-                return groupExpr(token.childs[1])
-                    && groupExpr(token.childs[2]);
-            }
-            const nodes = groupNodesOf(token);
-            return nodes.length === 1 && group.has(nodes[0]);
-        };
-        const writes: ElemWrite[] = [];
-        let length = Infinity;
-        const joinExpr = (expr: Token,
-            enclosing: FunctionSignature | undefined): boolean => {
-            if (groupExpr(expr)) return true;
-            const partWrites = iterableWritesOf(
-                expr, enclosing, new Map(), [], 0);
-            const partLength = knownLengthOfExpr(
-                expr, new Map());
-            if (partWrites === undefined
-                || partLength === undefined
-                || !Number.isFinite(partLength)) {
-                return false;
-            }
-            writes.push(...partWrites);
-            length = Math.min(length, partLength);
-            return true;
-        };
-        for (const key of group) {
-            if (addrTakenParams.has(key)
-                || returnedArrayDefs.has(key)) return undefined;
-            for (const holder of storedAwayDefs.get(key) ?? []) {
-                if (holder === undefined
-                    || !group.has(holder)) return undefined;
-            }
-            if (fieldKeys.has(key)) {
-                // An uninitialised construction or a
-                // computed poke poisons the field, and
-                // an escape to a name outside the
-                // group is a holder nobody tracks.
-                if (S.zpRangeUnknownDefs.has(key)) {
-                    return undefined;
-                }
-                for (const poison of arrayPoisonEvents) {
-                    if (!liveEvent(poison)
-                        || !poison.fieldEscape
-                        || poison.key !== key) continue;
-                    if (poison.trackedByGroup === undefined
-                        || !group.has(poison.trackedByGroup)) {
-                        return undefined;
-                    }
-                }
-            }
-            for (const pass of arrayPassEvents) {
-                if (pass.key !== key || !liveEvent(pass)) continue;
-                const calleeParam =
-                    (paramDefsOf.get(pass.signature) ?? [])
-                        [pass.argIndex];
-                if (calleeParam === undefined
-                    || paramMutated.has(calleeParam.token)
-                    || unknownSignatures.has(pass.signature)) {
-                    return undefined;
-                }
-            }
-            const assigns = arrayAssigns.get(key) ?? [];
-            const fieldWrites = fieldKeys.has(key)
-                ? (fieldArrayWrites.get(key) ?? [])
-                    .filter(write => liveEvent(write))
-                : [];
-            if (assigns.length === 0
-                && fieldWrites.length === 0) return undefined;
-            for (const assign of assigns) {
-                if (!liveEvent(assign)) continue;
-                // A field key's param assignment is
-                // its struct declaration, not a value
-                // the field can hold: the field writes
-                // below join those.
-                if (assign.kind === "param"
-                    && fieldKeys.has(key)) continue;
-                if (assign.kind === "sized"
-                    || assign.kind === "param") return undefined;
-                if (assign.kind === "literal") {
-                    length = Math.min(length,
-                        assign.expr.childs[0].childs.length);
-                } else if (assign.kind === "rom") {
-                    length = Math.min(length,
-                        romArrayBytes(assign.expr).length);
-                } else if (assign.kind === "string") {
-                    length = Math.min(length,
-                        assign.expr.txt.length);
-                } else if (!joinExpr(assign.expr,
-                    assign.enclosing)) {
-                    return undefined;
-                }
-            }
-            for (const write of fieldWrites) {
-                if (!joinExpr(write.expr, write.enclosing)) {
-                    return undefined;
-                }
-            }
-            writes.push(...(arrayElemWrites.get(key) ?? [])
-                .filter(write => liveEvent(write)));
-        }
-        return writes.length > 0 && Number.isFinite(length)
-            ? { writes, length } : undefined;
-    };
     // Byte element maximum per alias group: every
     // byte array name (a definition or a struct
     // field) whose element writes the group join
@@ -6772,6 +6965,17 @@ export function analyzeZpByteRanges(ast: Token) {
             }
         }
     }
+    };
+    // One scalar phase: fixpoint, exact join,
+    // deferred steps, late stamp loop. The early
+    // phase ahead of the second deferred resolution
+    // runs without the exact join (an exact value
+    // seeded from an interval the array consumers
+    // may still widen would persist) and without
+    // the final deferred widening; the final phase
+    // after the consumers runs whole. Programs with
+    // no held change pay one phase, as before.
+    const runScalarPhase = (early: boolean) => {
     // Parameters in a dependency cycle through call-site
     // arguments (direct recursion, mutual wrappers): a
     // growing complex argument (x + 1 passed for x)
@@ -7890,7 +8094,7 @@ export function analyzeZpByteRanges(ast: Token) {
     // an either condition provable and seed new
     // exact values; both runs only add exact values
     // the joins prove.
-    runExactJoin();
+    if (!early) runExactJoin();
     // Deferred step guards resolve against the exact
     // map only now; rerun the fixpoint so their bound
     // contributions land, then the stamp loop, then a
@@ -7906,8 +8110,47 @@ export function analyzeZpByteRanges(ast: Token) {
         if (stampTightened === 0) break;
         runFixpoint();
     }
-    runExactJoin();
-    if (hasDeferred) runFixpoint(true);
+    if (!early) runExactJoin();
+    if (hasDeferred && !early) runFixpoint(true);
+    };
+    if (heldDeferredChanges.length > 0
+            || heldParamChanges.length > 0) {
+        // Taint every key whose interval may widen
+        // when the array consumers seed: foreach
+        // binders, the arrays a held write can reach,
+        // and anything depending on those or on an
+        // at/call read through its interval events.
+        const taintKeys = new Set<Token>(heldReachableKeys);
+        for (const binder of foreachBinders) {
+            taintKeys.add(binder.valueDef.token);
+        }
+        for (let changed = true; changed;) {
+            changed = false;
+            for (const event of intervalEvents) {
+                if (taintKeys.has(event.key)) continue;
+                const exprs = [event.expr, event.boundExpr,
+                    event.lowerBoundExpr,
+                    ...(event.deferred?.conds.map(
+                        cond => cond.cond) ?? [])];
+                if ((event.arrayKey !== undefined
+                        && taintKeys.has(event.arrayKey))
+                    || exprs.some(expr => expr !== undefined
+                        && (exprReferencesKeys(expr, taintKeys)
+                            || exprHasAtOrCall(expr)))) {
+                    taintKeys.add(event.key);
+                    changed = true;
+                }
+            }
+        }
+        indexTaint = { keys: taintKeys,
+            reachable: heldReachableKeys,
+            reachableAll: heldReachableAll };
+        runScalarPhase(true);
+        resolveDeferredChanges(true);
+        indexTaint = undefined;
+    }
+    seedArrayConsumers();
+    runScalarPhase(false);
 }
 
 export const ZP_STATIC_MAX_BYTES = 4096;
