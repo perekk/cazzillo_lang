@@ -7,11 +7,15 @@ const dir = Deno.makeTempDirSync({ prefix: "cazzillo-band-zero-" });
 const sourcePath = `${dir}/bandprobe.cazz`;
 Deno.writeTextFileSync(sourcePath, `include "lib/c64.cazz"
 struct Ent ['flags Number 'life Byte]
-'check :['e Ent 'acc 0 'flags 0x1200
+'check :['e Ent 'acc 0 'flags 0x1200 'b false
   loop 'i' 100 '[ flags: flags + 17
     if [flags band 0x30] = 0 [ acc: acc + 1 ]
     if [flags band 0xff0f] > 0 [ acc: acc + 2 ]
     if [e -> flags band 0x0f00] = 0 [ acc: acc + 4 ]
+    b: [e -> flags band 0x30] = 0
+    if b [ acc: acc + 8 ]
+    b: [flags band 0xff00] > 0
+    if b [ acc: acc + 16 ]
     e -> flags: e -> flags + 256 ]
   acc]
 'ent new Ent ['flags 0x1200 'life 7 !<]
@@ -33,6 +37,6 @@ const zp = await runCli(["c64", "compile", sourcePath, "--quiet", "--zp-fallback
 check("zp compile succeeds", zp.success, zp.stderr);
 check("zp zero classic fallback", (zp.stdout + zp.stderr).includes("zp fallback report: 0 emitted"), zp.stdout + zp.stderr);
 const asm = Deno.readTextFileSync(sourcePath.replace(/\.cazz$/, ".asm"));
-check("band test-zero fusion present", (asm.match(/band test-zero fusion/g) ?? []).length >= 3, asm);
+check("band test-zero fusion present", (asm.match(/band test-zero fusion/g) ?? []).length >= 5, asm);
 console.log(failures === 0 ? "BAND ZERO ZP PROBE ALL OK" : `${failures} FAILURES`);
 if (failures) Deno.exit(1);

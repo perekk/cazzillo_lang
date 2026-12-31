@@ -10978,6 +10978,31 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         }
     }
     if (zpComparisonTruth(ast.type) !== undefined) {
+        // A materialised boolean from a band test against
+        // zero branches on the AND zero flag straight to
+        // the 0/1 select, no band result in a register.
+        const bandZero = zpBandZeroTestPlan(ast);
+        const bitTest = bandZero === undefined
+            ? zpBandBitTestPlan(ast) : undefined;
+        if (bandZero !== undefined || bitTest !== undefined) {
+            const id = S.zpLabelIndex++;
+            const trueLabel = `zp_bandbool_true_${id}`;
+            const falseLabel = `zp_bandbool_false_${id}`;
+            const doneLabel = `zp_bandbool_done_${id}`;
+            return [
+                ...(bandZero !== undefined
+                    ? zpBandZeroBranchAsm(bandZero, trueLabel, falseLabel, "body")
+                    : zpBandBitBranchAsm(bitTest!, trueLabel, falseLabel, "body")),
+                `${trueLabel}:`,
+                "LDA #1",
+                `JMP ${doneLabel}`,
+                `${falseLabel}:`,
+                "LDA #0",
+                `${doneLabel}:`,
+                `STA R${reg}`,
+                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+            ];
+        }
         if (zpIsWide32Type(ast.childs[0].out) || zpIsWide32Type(ast.childs[1].out)) {
             const signed = zpIsSignedCompare(ast);
             const rightRefs = zpLongDirectRefs(ast.childs[1]);
