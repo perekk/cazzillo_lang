@@ -1033,8 +1033,18 @@ def RETRO_SPR_PRIO 8
   'base-y [retro-spr-y at hw] - 50
   'lw retro-screen -> logical-w
   'lh retro-screen -> logical-h
+  'slot retro-spr-frame at hw
   'row 0
   while row < 21 [
+    ; Skip empty frame rows whole: most shapes
+    ; are sparse, the walker pays per set pixel.
+    'rowbits [peek [retro-spr-frames !addr
+      + slot * 64 + row * 3]] !n
+      + [peek [retro-spr-frames !addr
+        + slot * 64 + row * 3 + 1]] !n
+      + [peek [retro-spr-frames !addr
+        + slot * 64 + row * 3 + 2]] !n
+    if rowbits > 0 [
     'col 0
     while col < 24 [
       if retro-spr-bit hw col row [
@@ -1082,6 +1092,7 @@ def RETRO_SPR_PRIO 8
         ]
       ]
       inc col
+    ]
     ]
     inc row
   ]
