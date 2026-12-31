@@ -2756,6 +2756,15 @@ export function analyzeZpByteRanges(ast: Token) {
         // construction initialises it from a word,
         // which the field element join itself joins.
         fieldEscape?: boolean,
+        // The escape lands in a tracked name (an
+        // alias definition, or another array field
+        // through construction/set_arrow): the
+        // alias group join tracks writes through
+        // that name, so this escape alone does not
+        // poison the group. Untracked escapes
+        // (stored away, returned, address taken,
+        // mutating pass) leave it undefined.
+        trackedByGroup?: Token,
     }> = [];
     // An array passed to a callee is poisoned only when
     // the callee may change elements through that
@@ -2808,7 +2817,13 @@ export function analyzeZpByteRanges(ast: Token) {
             | "alias" | "param",
         expr: Token, enclosing?: FunctionSignature,
     }>>();
-    const storedAwayDefs = new Set<Token>();
+    // Array definitions stored into a holder, with
+    // the holder name when it is tracked (a field
+    // through set_arrow): the alias group join
+    // tracks writes through a holder in the group,
+    // an untracked holder (array element, change
+    // into an element) proves nothing.
+    const storedAwayDefs = new Map<Token, Array<Token | undefined>>();
     const noteArrayAssign = (key: Token, kind:
         "literal" | "rom" | "sized" | "string" | "alias" | "param",
         expr: Token, enclosing?: FunctionSignature) => {
@@ -3290,7 +3305,8 @@ export function analyzeZpByteRanges(ast: Token) {
                         if (key !== def.token) {
                             arrayPoisonEvents.push({
                                 enclosing: current, key,
-                                fieldEscape: true });
+                                fieldEscape: true,
+                                trackedByGroup: def.token });
                         }
                     }
                     if (child.grabFromStack || child.type.endsWith("_type")) {
@@ -3920,7 +3936,11 @@ export function analyzeZpByteRanges(ast: Token) {
                 ? zpValueDef(stored) : undefined;
             if (storedDef !== undefined
                 && isArrayLikeType(storedDef.internalType)) {
-                storedAwayDefs.add(storedDef.token);
+                const holder = token.type === "set_arrow"
+                    ? zpStructField(token)?.key : undefined;
+                const holders = storedAwayDefs.get(storedDef.token) ?? [];
+                holders.push(holder);
+                storedAwayDefs.set(storedDef.token, holders);
                 if (paramDefTokens.has(storedDef.token)) {
                     paramMutatedDirect.add(storedDef.token);
                 }
@@ -3929,11 +3949,19 @@ export function analyzeZpByteRanges(ast: Token) {
             // set_arrow from another field) escapes
             // it under the holder's name.
             if (isArrayLikeType(token.childs[2].out)) {
+                // set_arrow from another field lands in
+                // a tracked field name; a change into
+                // an array element does not.
+                const holder = token.type === "set_arrow"
+                    ? zpStructField(token)?.key : undefined;
                 for (const key of arrowArrayFieldsOf(
                     token.childs[2])) {
                     arrayPoisonEvents.push({
                         enclosing: current, key,
-                        fieldEscape: true });
+                        fieldEscape: true,
+                        ...(holder !== undefined
+                            ? { trackedByGroup: holder }
+                            : {}) });
                 }
             }
         }
@@ -3945,7 +3973,9 @@ export function analyzeZpByteRanges(ast: Token) {
                     ? zpValueDef(inner) : undefined;
                 if (innerDef !== undefined
                     && isArrayLikeType(innerDef.internalType)) {
-                    storedAwayDefs.add(innerDef.token);
+                    const holders = storedAwayDefs.get(innerDef.token) ?? [];
+                    holders.push(undefined);
+                    storedAwayDefs.set(innerDef.token, holders);
                     if (paramDefTokens.has(innerDef.token)) {
                         paramMutatedDirect.add(innerDef.token);
                     }
@@ -4815,9 +4845,24 @@ export function analyzeZpByteRanges(ast: Token) {
             const field = zpStructField(token);
             if (field === undefined
                 || !isArrayLikeType(field.type)
-                || S.zpRangeUnknownDefs.has(field.key)
-                || escapedFieldArrays.has(field.key)) {
+                || S.zpRangeUnknownDefs.has(field.key)) {
                 return undefined;
+            }
+            if (escapedFieldArrays.has(field.key)) {
+                // Escaped only into tracked names (an
+                // alias, another field): the alias
+                // group join tracks writes through
+                // every name in the group, so the
+                // binder proves what the source
+                // proves. An untracked escape fails
+                // the group join itself.
+                if (aliasJoinActive.has(field.key)) {
+                    return undefined;
+                }
+                aliasJoinActive.add(field.key);
+                const joined = aliasGroupJoin(field.key);
+                aliasJoinActive.delete(field.key);
+                return joined?.writes;
             }
             const writes = (fieldArrayWrites.get(field.key) ?? [])
                 .filter(write => liveEvent(write));
@@ -5175,47 +5220,141 @@ export function analyzeZpByteRanges(ast: Token) {
         }
     }
     // Element writes and proven minimum length for
-    // the alias group of an array definition: plain
-    // word assignments link names into one group and
-    // every name's element writes join, either/call
-    // assignments join their expression's writes.
+    // the alias group of an array name: definitions
+    // and array struct fields are one graph, linked
+    // by every assignment or field write whose
+    // expression names another member (a plain word,
+    // an arrow, or an either of those), and every
+    // member's element writes join. A field built
+    // from another field, an alias of a field and
+    // an either of fields are the same group, so a
+    // binder over any name in it proves what a
+    // binder over the source proves, and a change
+    // through any name joins (or widens) for all.
+    // An escape out of the group (stored away,
+    // returned, address taken, passed to a mutating
+    // or unknown callee, an uninitialised field
+    // construction) proves nothing.
+    const groupNodesOf = (expr: Token): Token[] => {
+        const token = zpUnwrapExpr(expr);
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            return def !== undefined
+                && isArrayLikeType(def.internalType)
+                ? [def.token] : [];
+        }
+        if (token.type === "arrow") {
+            const field = zpStructField(token);
+            return field !== undefined
+                && isArrayLikeType(field.type)
+                ? [field.key] : [];
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            return [...groupNodesOf(token.childs[1]),
+                ...groupNodesOf(token.childs[2])];
+        }
+        return [];
+    };
+    const groupLinks = new Map<Token, Set<Token>>();
+    const linkGroup = (a: Token, b: Token) => {
+        if (a === b) return;
+        for (const [from, to] of [[a, b], [b, a]] as const) {
+            const set = groupLinks.get(from) ?? new Set();
+            set.add(to);
+            groupLinks.set(from, set);
+        }
+    };
+    for (const [key, assigns] of arrayAssigns) {
+        for (const assign of assigns) {
+            if (assign.kind !== "alias") continue;
+            for (const node of groupNodesOf(assign.expr)) {
+                linkGroup(key, node);
+            }
+        }
+    }
+    for (const [key, writes] of fieldArrayWrites) {
+        for (const write of writes) {
+            for (const node of groupNodesOf(write.expr)) {
+                linkGroup(key, node);
+            }
+        }
+    }
     const aliasGroupJoin = (start: Token):
         { writes: ElemWrite[], length: number } | undefined => {
         if (poisonAllArrays) return undefined;
         const group = new Set<Token>([start]);
         for (let changed = true; changed;) {
             changed = false;
-            for (const [key, assigns] of arrayAssigns) {
-                for (const assign of assigns) {
-                    if (assign.kind !== "alias") continue;
-                    const inner = zpUnwrapExpr(assign.expr);
-                    if (inner.type !== "word"
-                        || inner.childs.length !== 0) continue;
-                    const source = zpValueDef(inner)?.token;
-                    if (source === undefined) continue;
-                    if (group.has(key) && !group.has(source)) {
-                        group.add(source); changed = true;
-                    }
-                    if (group.has(source) && !group.has(key)) {
-                        group.add(key); changed = true;
+            for (const key of [...group]) {
+                for (const node of groupLinks.get(key) ?? []) {
+                    if (!group.has(node)) {
+                        group.add(node);
+                        changed = true;
                     }
                 }
             }
         }
-        // Only a group with an alias assignment gains
-        // anything over the tracked-definition path.
-        const hasAlias = [...group].some(key =>
-            (arrayAssigns.get(key) ?? [])
-                .some(assign => assign.kind === "alias"));
-        if (!hasAlias) return undefined;
+        // Only a group with an alias link (or an
+        // alias assignment joining a call/either
+        // expression) gains anything over the
+        // tracked-name paths.
+        if (group.size === 1
+            && !(arrayAssigns.get(start) ?? [])
+                .some(assign => assign.kind === "alias")
+            && !fieldKeys.has(start)) return undefined;
+        const groupExpr = (expr: Token): boolean => {
+            const token = zpUnwrapExpr(expr);
+            if (token.type === "either"
+                && token.childs.length === 3) {
+                return groupExpr(token.childs[1])
+                    && groupExpr(token.childs[2]);
+            }
+            const nodes = groupNodesOf(token);
+            return nodes.length === 1 && group.has(nodes[0]);
+        };
         const writes: ElemWrite[] = [];
         let length = Infinity;
+        const joinExpr = (expr: Token,
+            enclosing: FunctionSignature | undefined): boolean => {
+            if (groupExpr(expr)) return true;
+            const partWrites = iterableWritesOf(
+                expr, enclosing, new Map(), [], 0);
+            const partLength = knownLengthOfExpr(
+                expr, new Map());
+            if (partWrites === undefined
+                || partLength === undefined
+                || !Number.isFinite(partLength)) {
+                return false;
+            }
+            writes.push(...partWrites);
+            length = Math.min(length, partLength);
+            return true;
+        };
         for (const key of group) {
             if (addrTakenParams.has(key)
-                || storedAwayDefs.has(key)
                 || returnedArrayDefs.has(key)) return undefined;
-            const assigns = arrayAssigns.get(key) ?? [];
-            if (assigns.length === 0) return undefined;
+            for (const holder of storedAwayDefs.get(key) ?? []) {
+                if (holder === undefined
+                    || !group.has(holder)) return undefined;
+            }
+            if (fieldKeys.has(key)) {
+                // An uninitialised construction or a
+                // computed poke poisons the field, and
+                // an escape to a name outside the
+                // group is a holder nobody tracks.
+                if (S.zpRangeUnknownDefs.has(key)) {
+                    return undefined;
+                }
+                for (const poison of arrayPoisonEvents) {
+                    if (!liveEvent(poison)
+                        || !poison.fieldEscape
+                        || poison.key !== key) continue;
+                    if (poison.trackedByGroup === undefined
+                        || !group.has(poison.trackedByGroup)) {
+                        return undefined;
+                    }
+                }
+            }
             for (const pass of arrayPassEvents) {
                 if (pass.key !== key || !liveEvent(pass)) continue;
                 const calleeParam =
@@ -5227,8 +5366,21 @@ export function analyzeZpByteRanges(ast: Token) {
                     return undefined;
                 }
             }
+            const assigns = arrayAssigns.get(key) ?? [];
+            const fieldWrites = fieldKeys.has(key)
+                ? (fieldArrayWrites.get(key) ?? [])
+                    .filter(write => liveEvent(write))
+                : [];
+            if (assigns.length === 0
+                && fieldWrites.length === 0) return undefined;
             for (const assign of assigns) {
                 if (!liveEvent(assign)) continue;
+                // A field key's param assignment is
+                // its struct declaration, not a value
+                // the field can hold: the field writes
+                // below join those.
+                if (assign.kind === "param"
+                    && fieldKeys.has(key)) continue;
                 if (assign.kind === "sized"
                     || assign.kind === "param") return undefined;
                 if (assign.kind === "literal") {
@@ -5240,26 +5392,14 @@ export function analyzeZpByteRanges(ast: Token) {
                 } else if (assign.kind === "string") {
                     length = Math.min(length,
                         assign.expr.txt.length);
-                } else {
-                    const inner = zpUnwrapExpr(assign.expr);
-                    const source = inner.type === "word"
-                        && inner.childs.length === 0
-                        ? zpValueDef(inner)?.token : undefined;
-                    if (source !== undefined && group.has(source)) {
-                        continue;
-                    }
-                    const partWrites = iterableWritesOf(
-                        assign.expr, assign.enclosing,
-                        new Map(), [], 0);
-                    const partLength = knownLengthOfExpr(
-                        assign.expr, new Map());
-                    if (partWrites === undefined
-                        || partLength === undefined
-                        || !Number.isFinite(partLength)) {
-                        return undefined;
-                    }
-                    writes.push(...partWrites);
-                    length = Math.min(length, partLength);
+                } else if (!joinExpr(assign.expr,
+                    assign.enclosing)) {
+                    return undefined;
+                }
+            }
+            for (const write of fieldWrites) {
+                if (!joinExpr(write.expr, write.enclosing)) {
+                    return undefined;
                 }
             }
             writes.push(...(arrayElemWrites.get(key) ?? [])
