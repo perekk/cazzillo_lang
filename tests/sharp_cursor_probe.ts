@@ -218,7 +218,14 @@ prin sum
         check(`scroll affine no RT_SUB16${tag}`,
             !built.asm.includes("RT_SUB16:"));
         check(`scroll affine cursor advance${tag}`,
-            built.asm.includes("cursor_adv"));
+            built.asm.includes("cursor_adv")
+            || built.asm.includes("DEC YH"));
+        // Resident Y + fused cursor copy: the scroll
+        // loop body carries no stack traffic at all.
+        const loopBody = built.asm.split("counted_body")[1] ?? "";
+        check(`scroll resident Y fused copy${tag}`,
+            !loopBody.split("counted_end")[0]
+                .includes("SJP"));
     }
 }
 

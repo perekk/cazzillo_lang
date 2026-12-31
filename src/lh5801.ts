@@ -215,6 +215,10 @@ type CursorSite = {
     // while X < len is the plain trap exactly.
     lenSlot: string | null,
     yOffset: number,
+    // Peek/poke sites a whole page apart (the two
+    // display areas) share one cursor cell; YH
+    // walks by this many pages at the site.
+    yHighOffset: number,
 };
 let cursorSites = new Map<Token, CursorSite>();
 
@@ -1480,11 +1484,14 @@ function planCursors(
     body: Token[], counter: VarDefinitionValue,
     stepImm: number | null, stepDef: VarDefinitionValue | null,
 ): { sites: Map<Token, CursorSite>, init: Assembly,
-    advance: Assembly } | null {
+    advance: Assembly, cursorAdvance: Assembly,
+    cursorCell: string | null,
+    cursorAmount: number | null } | null {
     const sites = new Map<Token, CursorSite>();
     const byKey = new Map<string, CursorSite>();
     const init: Assembly = [];
     const advance: Assembly = [];
+    const cursorAdvance: Assembly = [];
     const slot = slotLabel(counter);
     const imm = (b: number) =>
         `#$${(b & 0xff).toString(16).toUpperCase().padStart(2, "0")}`;
@@ -1515,7 +1522,7 @@ function planCursors(
     // it, so a body that moves the step variable
     // moves cursor and counter together.
     const advanceBy = (cell: string, coeff: number,
-        offset = 0) => {
+        offset = 0, dest: Assembly = advance) => {
         const hi = offset === 0 ? cell : `${cell}+${offset}`;
         const lo = `${cell}+${offset + 1}`;
         if (stepImm !== null) {
@@ -1524,18 +1531,18 @@ function planCursors(
             if (total < 256 || total > 0xff00) {
                 const done = newLabel("cursor_adv");
                 if (total < 256) {
-                    advance.push(
+                    dest.push(
                         `ADM ${lo},${imm(total)}`,
                         `BNC ${done}`, `ADM ${hi},#$01`,
                         `${done}:`);
                 } else {
-                    advance.push(
+                    dest.push(
                         `ADM ${lo},${imm(total)}`,
                         `BC ${done}`, `ADM ${hi},#$FF`,
                         `${done}:`);
                 }
             } else {
-                advance.push("REC", `LDA ${lo}`,
+                dest.push("REC", `LDA ${lo}`,
                     `ADC ${imm(total)}`, `STA ${lo}`,
                     `LDA ${hi}`, `ADC ${imm(total >> 8)}`,
                     `STA ${hi}`);
@@ -1545,12 +1552,12 @@ function planCursors(
         const stepSlot = slotLabel(stepDef!);
         for (let n = 0; n < Math.abs(coeff); n++) {
             if (coeff > 0) {
-                advance.push("REC", `LDA ${lo}`,
+                dest.push("REC", `LDA ${lo}`,
                     `ADC ${stepSlot}+1`, `STA ${lo}`,
                     `LDA ${hi}`, `ADC ${stepSlot}`,
                     `STA ${hi}`);
             } else {
-                advance.push("SEC", `LDA ${lo}`,
+                dest.push("SEC", `LDA ${lo}`,
                     `SBC ${stepSlot}+1`, `STA ${lo}`,
                     `LDA ${hi}`, `SBC ${stepSlot}`,
                     `STA ${hi}`);
@@ -1578,10 +1585,14 @@ function planCursors(
                 for (const candidate of byKey.values()) {
                     if (candidate.kind !== "peekpoke"
                         || candidate.step !== addr.step) continue;
-                    const offset = addr.base
+                    const diff = addr.base
                         - (candidate as CursorSite & { base: number }).base;
-                    if (Math.abs(offset) <= 4) {
-                        site = { ...candidate, yOffset: offset };
+                    const high = Math.round(diff / 256);
+                    const offset = diff - high * 256;
+                    if (Math.abs(offset) <= 4
+                        && Math.abs(high) <= 2) {
+                        site = { ...candidate, yOffset: offset,
+                            yHighOffset: high };
                         break;
                     }
                 }
@@ -1590,10 +1601,10 @@ function planCursors(
                         step: addr.step, kind: "peekpoke" as const,
                         elemSize: 1, elemType: "byte" as ValueType,
                         remaining: null, lenSlot: null,
-                        yOffset: 0, base: addr.base };
+                        yOffset: 0, yHighOffset: 0, base: addr.base };
                     byKey.set(`pp:${addr.base}:${addr.step}`, fresh);
                     initAffine(fresh.cell, addr.base, addr.step);
-                    advanceBy(fresh.cell, addr.step);
+                    advanceBy(fresh.cell, addr.step, 0, cursorAdvance);
                     site = fresh;
                 }
                 sites.set(t, site);
@@ -1634,7 +1645,7 @@ function planCursors(
                         elemSize: size, elemType,
                         remaining: null,
                         lenSlot: unit ? null : `${base}+2`,
-                        yOffset: 0 };
+                        yOffset: 0, yHighOffset: 0 };
                     byKey.set(key, site);
                     // cell = addr + counter*size;
                     // cell+2 = remaining = len - counter.
@@ -1663,7 +1674,7 @@ function planCursors(
                             `STA ${site.cell}+2`);
                         advanceBy(site.cell, -1, 2);
                     }
-                    advanceBy(site.cell, size);
+                    advanceBy(site.cell, size, 0, cursorAdvance);
                 }
                 if (t.type === "change" && stepImm === 1) {
                     site.remaining = `${site.cell}+2`;
@@ -1697,12 +1708,19 @@ function planCursors(
             && assigned.has(key.slice(4))) ok = false;
     }
     if (!ok || sites.size === 0) return null;
-    return { sites, init, advance };
+    const cells = new Set([...sites.values()].map((x) => x.cell));
+    const only = [...sites.values()][0];
+    return { sites, init, advance, cursorAdvance,
+        cursorCell: cells.size === 1 ? only.cell : null,
+        cursorAmount: cells.size === 1 && stepImm !== null
+            ? only.step * stepImm : null };
 }
 
 function cursorLoadY(site: CursorSite): Assembly {
     return [`LDA ${site.cell}`, "STA YH",
         `LDA ${site.cell}+1`, "STA YL",
+        ...Array.from({ length: Math.abs(site.yHighOffset) },
+            () => site.yHighOffset > 0 ? "INC YH" : "DEC YH"),
         ...Array.from({ length: Math.abs(site.yOffset) },
             () => site.yOffset > 0 ? "INC Y" : "DEC Y")];
 }
@@ -1737,6 +1755,74 @@ function compileCountedWhile(token: Token): Assembly | null {
     }
     registerVar = previous;
     cursorSites = previousSites;
+    // Resident Y: one cursor cell, immediate step and
+    // a straight-line body with no call, branch or
+    // other Y writer keeps the cursor in Y across
+    // iterations, the way the hand-written scroll
+    // keeps X/Y as pointers. Site reloads become
+    // INC/DEC walks from the tracked Y position; the
+    // cell advance becomes the walk back to the next
+    // iteration's origin. Any doubt keeps the cell
+    // form: Y is scratch everywhere else.
+    let resident: { init: Assembly, advance: Assembly } | null = null;
+    if (cursors !== null && cursors.cursorCell !== null
+        && cursors.cursorAmount !== null
+        && Math.abs(cursors.cursorAmount) <= 4) {
+        const cell = cursors.cursorCell;
+        const out: Assembly = [];
+        let high = 0, off = 0, okResident = true;
+        const walk = (toHigh: number, toOff: number) => {
+            while (high < toHigh) { out.push("INC YH"); high++; }
+            while (high > toHigh) { out.push("DEC YH"); high--; }
+            while (off < toOff) { out.push("INC Y"); off++; }
+            while (off > toOff) { out.push("DEC Y"); off--; }
+        };
+        for (let i = 0; i < bodyLines.length && okResident; i++) {
+            const line = bodyLines[i];
+            if (line === `LDA ${cell}`
+                && bodyLines[i + 1] === "STA YH"
+                && bodyLines[i + 2] === `LDA ${cell}+1`
+                && bodyLines[i + 3] === "STA YL") {
+                i += 3;
+                let toHigh = 0, toOff = 0;
+                while (bodyLines[i + 1] === "INC YH"
+                    || bodyLines[i + 1] === "DEC YH") {
+                    toHigh += bodyLines[++i] === "INC YH" ? 1 : -1;
+                }
+                while (bodyLines[i + 1] === "INC Y"
+                    || bodyLines[i + 1] === "DEC Y") {
+                    toOff += bodyLines[++i] === "INC Y" ? 1 : -1;
+                }
+                walk(toHigh, toOff);
+                continue;
+            }
+            if (/^(SJP|PSH|POP) /.test(line) || line.endsWith(":")
+                || /^(B[A-Z]+|JMP) /.test(line)
+                || /^(STA Y[HL]|LDA \(Y\)[+-]|STA \(Y\)[+-])/.test(line)
+                || line.startsWith("; nested")) {
+                okResident = false;
+                break;
+            }
+            if (line === "INC Y") off++;
+            else if (line === "DEC Y") off--;
+            else if (line === "INC YH") high++;
+            else if (line === "DEC YH") high--;
+            out.push(line);
+        }
+        if (okResident) {
+            const advanceOut: Assembly = [];
+            const saved = out.length;
+            walk(0, cursors.cursorAmount);
+            advanceOut.push(...out.splice(saved));
+            bodyLines.length = 0;
+            bodyLines.push(...out);
+            resident = {
+                init: [`LDA ${cell}`, "STA YH",
+                    `LDA ${cell}+1`, "STA YL"],
+                advance: advanceOut,
+            };
+        }
+    }
     // Spill X around every call in the body. Threaded
     // calls carry inline DB/DW data after the SJP; the
     // POP X belongs after that data. User calls sync
@@ -1832,11 +1918,14 @@ function compileCountedWhile(token: Token): Assembly | null {
                 "LDA XL", `STA ${outerSlot}+1`, "PSH X"]
             : []),
         ...(cursors?.init ?? []),
+        ...(resident?.init ?? []),
         `LDA ${slot}`, "STA XH", `LDA ${slot}+1`, "STA XL",
         `${start}:`,
         ...test,
         `${bodyLabel}:`,
         ...spilled,
+        ...(resident !== null ? resident.advance
+            : cursors?.cursorAdvance ?? []),
         ...(cursors?.advance ?? []),
         ...increment,
         `JMP ${start}`,
@@ -2585,6 +2674,51 @@ function compileNode(token: Token): Assembly {
         case "poke": {
             const site = cursorSites.get(token);
             if (site !== undefined) {
+                // Fused cursor copy: poke dst peek src,
+                // both affine in the counter (the display
+                // scroll), moves the byte through A with
+                // no stack, no runtime call and no X
+                // spill. Same cell: Y walks src -> dst by
+                // the offset difference; different cells:
+                // reload Y for the store.
+                const value = unwrapGroup(token.childs[1]);
+                const src = value.type === "peek"
+                    ? cursorSites.get(value) : undefined;
+                if (src !== undefined) {
+                    if (src.cell === site.cell) {
+                        const walk = site.yOffset - src.yOffset;
+                        const walkHigh = site.yHighOffset
+                            - src.yHighOffset;
+                        return [
+                            ...cursorLoadY(src), "LDA (Y)",
+                            ...Array.from(
+                                { length: Math.abs(walkHigh) },
+                                () => walkHigh > 0
+                                    ? "INC YH" : "DEC YH"),
+                            ...Array.from(
+                                { length: Math.abs(walk) },
+                                () => walk > 0 ? "INC Y" : "DEC Y"),
+                            "STA (Y)",
+                        ];
+                    }
+                    return [
+                        ...cursorLoadY(src), "LDA (Y)",
+                        "STA RT_RES+1",
+                        ...cursorLoadY(site),
+                        "LDA RT_RES+1", "STA (Y)",
+                    ];
+                }
+                const lit = value.type === "literal"
+                    && value.out !== "string" && value.out !== "bool"
+                    ? parseLiteralBigInt(value.txt) : null;
+                if (lit !== null) {
+                    const b = Number(lit & 0xffn);
+                    return [
+                        ...cursorLoadY(site),
+                        `LDA #$${b.toString(16).toUpperCase().padStart(2, "0")}`,
+                        "STA (Y)",
+                    ];
+                }
                 return [
                     ...compileNode(token.childs[1]),
                     ...popTo("RT_RES"),
@@ -2788,9 +2922,20 @@ function compileNode(token: Token): Assembly {
             const site = cursorSites.get(token);
             if (site !== undefined) {
                 const ok = newLabel("cursor_change_ok");
+                // Literal byte value (sieve `change flags
+                // j 0`): no stack round-trip, the byte
+                // loads immediate after the bounds test.
+                const value = unwrapGroup(token.childs[2]);
+                const lit = site.elemSize === 1
+                    && value.type === "literal"
+                    && value.out !== "string"
+                    && value.out !== "bool"
+                    ? parseLiteralBigInt(value.txt) : null;
                 return [
-                    ...compileNode(token.childs[2]),
-                    ...popTo("RT_RES"),
+                    ...(lit !== null ? [] : [
+                        ...compileNode(token.childs[2]),
+                        ...popTo("RT_RES"),
+                    ]),
                     // Bounds, exactly where the plain
                     // CHANGE_BYTE would trap. Step-one
                     // loops test the remaining count
@@ -2811,7 +2956,10 @@ function compileNode(token: Token): Assembly {
                             `ORA ${site.cell}+3`, `BNZ ${ok}`,
                             `${ok}_trap:`, "HLT", `${ok}:`]),
                     ...cursorLoadY(site),
-                    ...(site.elemSize === 1
+                    ...(lit !== null
+                        ? [`LDA #$${Number(lit & 0xffn).toString(16).toUpperCase().padStart(2, "0")}`,
+                            "STA (Y)"]
+                        : site.elemSize === 1
                         ? ["LDA RT_RES+1", "STA (Y)"]
                         : ["LDA RT_RES", "STA (Y)+",
                             "LDA RT_RES+1", "STA (Y)"]),
