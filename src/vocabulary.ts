@@ -372,25 +372,75 @@ function preprocessForeachField(ast: AST, vocabulary: Vocabulary) {
     // First argument: a struct value variable (or a function
     // returning one), or an array Word carrying a struct
     // field block (the valore of an outer foreach-field,
-    // resolved in the simulator).
+    // resolved in the simulator). A grouped struct
+    // expression ([pt], [make-persona]) is an ordinary
+    // value position like any other: its produced type
+    // names the struct, and the simulator snapshots the
+    // address it leaves on the stack.
     let structName: string | undefined;
     let argType: ValueType;
-    if (arg.type !== "word") {
-        logError(arg.loc, `foreach-field expects a struct value variable first, but '${arg.sourceTxt}' is not one: assign it to a variable first`);
-        exit();
+    let argExpr = arg;
+    while ((argExpr.type === "group" || argExpr.type === "block")
+        && argExpr.childs.length === 1) {
+        argExpr = argExpr.childs[0];
     }
-    const argDef = getWordDefinition(arg.context, arg.txt);
-    if (argDef === undefined) {
-        logError(arg.loc, `foreach-field argument '${arg.txt}' is not defined`);
-        exit();
-    }
-    if (argDef.type === "value") {
-        argType = argDef.internalType;
-    } else if (argDef.type === "function" && argDef.signatures.length === 1) {
-        argType = argDef.signatures[0].out;
+    if (argExpr.type !== "word") {
+        // A grouped arrow ([pt -> loc]) reaches
+        // preprocess as an ungrouped block sequence:
+        // derive the field type from the struct
+        // definition and stamp it on the block, the
+        // grouping later executes the arrow itself.
+        const arrowPattern = arg.type === "block"
+            && arg.childs.length === 3
+            && arg.childs[0].type === "word"
+            && arg.childs[1].type === "arrow"
+            && arg.childs[2].type === "word"
+            ? arg.childs : undefined;
+        argType = arrowPattern !== undefined
+            ? (() => {
+                const structType = getReturnTypeOfAWord(
+                    arrowPattern[0]);
+                if (!(structType instanceof Array
+                    && structType[0] === "usertype")) {
+                    return structType;
+                }
+                const structDef = getWordDefinition(
+                    arg.context, structType[1]);
+                const element = structDef?.type === "struct"
+                    ? structDef.elements.find(e =>
+                        e.name === arrowPattern[2].txt)
+                    : undefined;
+                return element?.def.internalType
+                    ?? getReturnTypeOfAWord(arg);
+            })()
+            : argExpr.type === "literal"
+                ? argExpr.out ?? argExpr.internalValueType
+                    ?? "number"
+                : getReturnTypeOfAWord(arg);
+        if (!(argType instanceof Array
+            && (argType[0] === "usertype"
+                || (isArrayLikeType(argType)
+                    && argType[1] instanceof Array
+                    && argType[1][0] === "word")))) {
+            logError(arg.loc, `foreach-field expects a struct value first, but '${arg.sourceTxt}' produces ${humanReadableType(argType)}: assign it to a variable first`);
+            exit();
+        }
+        if (arg.out === undefined) arg.out = argType;
+        if (argExpr.out === undefined) argExpr.out = argType;
     } else {
-        logError(arg.loc, `foreach-field argument '${arg.txt}' is not a struct value`);
-        exit();
+        const argDef = getWordDefinition(argExpr.context, argExpr.txt);
+        if (argDef === undefined) {
+            logError(argExpr.loc, `foreach-field argument '${argExpr.txt}' is not defined`);
+            exit();
+        }
+        if (argDef.type === "value") {
+            argType = argDef.internalType;
+        } else if (argDef.type === "function" && argDef.signatures.length === 1) {
+            argType = argDef.signatures[0].out;
+        } else {
+            logError(argExpr.loc, `foreach-field argument '${argExpr.txt}' is not a struct value`);
+            exit();
+        }
     }
     if (argType instanceof Array && argType[0] === "usertype") {
         structName = argType[1];
