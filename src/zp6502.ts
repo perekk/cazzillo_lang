@@ -15648,6 +15648,63 @@ export function zpSlotDirectLongSelfAssign(
     ];
 }
 
+// A boolean expression selected straight into a bool slot:
+// and/or/not/comparison branch through compileZpBoolBranch
+// (short-circuit and every condition fusion apply, nothing
+// materialises in R0), then the compact 0/1 select stores
+// into the slot. A value either with bool branches recurses
+// per branch, statements included, so either cond [x < 5]
+// [y > 3] never builds the branch value in a register
+// either. The select store is last, after every operand
+// read, so the slot may itself be an operand.
+export function zpBoolSelectToSlotAsm(expr: Token, dest: string): Assembly {
+    const unwrapped = zpUnwrapExpr(expr);
+    if (unwrapped.type === "either" && unwrapped.childs.length === 3
+        && unwrapped.out === "bool") {
+        const thenParts = zpEitherBranchParts(unwrapped.childs[1]);
+        const elseParts = zpEitherBranchParts(unwrapped.childs[2]);
+        if (thenParts !== undefined && elseParts !== undefined
+            && thenParts.expr.out === "bool"
+            && elseParts.expr.out === "bool") {
+            const id = S.zpLabelIndex++;
+            const thenLabel = `zp_boolsel_then_${id}`;
+            const elseLabel = `zp_boolsel_else_${id}`;
+            const doneLabel = `zp_boolsel_done_${id}`;
+            const branchAsm = (parts: { statements: Token[], expr: Token }): Assembly => [
+                ...parts.statements.flatMap(statement =>
+                    compileNode(S.vocabulary, statement, S.compileTarget as Target)),
+                ...zpBoolSelectToSlotAsm(parts.expr, dest),
+            ];
+            return [
+                `; zp: bool either selected straight into slot ${dest}, no R0 round trip`,
+                ...compileZpBoolBranch(unwrapped.childs[0], thenLabel,
+                    elseLabel, "body"),
+                `${thenLabel}:`,
+                ...branchAsm(thenParts),
+                `JMP ${doneLabel}`,
+                `${elseLabel}:`,
+                ...branchAsm(elseParts),
+                `${doneLabel}:`,
+            ];
+        }
+    }
+    const id = S.zpLabelIndex++;
+    const trueLabel = `zp_boolsel_true_${id}`;
+    const falseLabel = `zp_boolsel_false_${id}`;
+    const doneLabel = `zp_boolsel_done_${id}`;
+    return [
+        ...compileZpBoolBranch(expr, trueLabel, falseLabel, "end"),
+        `${falseLabel}:`,
+        "LDA #0",
+        // LDA #0 sets Z: branch over the true load.
+        `BEQ ${doneLabel}`,
+        `${trueLabel}:`,
+        "LDA #1",
+        `${doneLabel}:`,
+        `STA ${dest}`,
+    ];
+}
+
 // Assignment of a register expression to a fixed-address scalar
 // variable: c: a + b, and the declaration form 'c a + b. The
 // expression is evaluated into R0 and stored straight to the
@@ -16055,6 +16112,19 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
                 `; zp-registers: assignment to ${ast.txt} from a comparison select straight into its slot at ${variable.address}, no R0 round trip, no 16-bit stack`,
                 ...compileExprToZpRegister(compareExpr, 0, false,
                     undefined, true, `${variable.address}`),
+            ];
+        }
+        // Bool slot from and/or/either: the condition
+        // branches short-circuiting (either recurses into
+        // its bool branches) and the 0/1 select stores
+        // straight into the slot, no R0 materialisation
+        // and no store R0 / reload / store slot tail.
+        if (compareExpr.type === "and" || compareExpr.type === "or"
+            || (compareExpr.type === "either"
+                && compareExpr.childs.length === 3)) {
+            return [
+                `; zp-registers: assignment to ${ast.txt} from a ${compareExpr.type} select straight into its slot at ${variable.address}, no R0 round trip, no 16-bit stack`,
+                ...zpBoolSelectToSlotAsm(ast.childs[0], `${variable.address}`),
             ];
         }
     }
