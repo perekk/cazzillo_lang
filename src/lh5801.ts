@@ -1492,8 +1492,7 @@ function planCursors(
     stepImm: number | null, stepDef: VarDefinitionValue | null,
 ): { sites: Map<Token, CursorSite>, init: Assembly,
     advance: Assembly, cursorAdvance: Assembly,
-    cursorCell: string | null,
-    cursorAmount: number | null } | null {
+    cursorCells: { cell: string, amount: number }[] } | null {
     const sites = new Map<Token, CursorSite>();
     const byKey = new Map<string, CursorSite>();
     const init: Assembly = [];
@@ -1715,12 +1714,18 @@ function planCursors(
             && assigned.has(key.slice(4))) ok = false;
     }
     if (!ok || sites.size === 0) return null;
-    const cells = new Set([...sites.values()].map((x) => x.cell));
-    const only = [...sites.values()][0];
+    const byCell = new Map<string, number>();
+    for (const site of sites.values()) {
+        if (!byCell.has(site.cell)) {
+            byCell.set(site.cell,
+                stepImm !== null ? site.step * stepImm : 0);
+        }
+    }
     return { sites, init, advance, cursorAdvance,
-        cursorCell: cells.size === 1 ? only.cell : null,
-        cursorAmount: cells.size === 1 && stepImm !== null
-            ? only.step * stepImm : null };
+        cursorCells: stepImm !== null
+            ? [...byCell].map(([cell, amount]) =>
+                ({ cell, amount }))
+            : [] };
 }
 
 function cursorLoadY(site: CursorSite): Assembly {
@@ -1781,34 +1786,58 @@ function compileCountedWhile(token: Token): Assembly | null {
     }
     registerVar = previous;
     cursorSites = previousSites;
-    // Resident Y: one cursor cell, immediate step and
-    // a straight-line body with no call, branch or
-    // other Y writer keeps the cursor in Y across
-    // iterations, the way the hand-written scroll
-    // keeps X/Y as pointers. Site reloads become
-    // INC/DEC walks from the tracked Y position; the
-    // cell advance becomes the walk back to the next
-    // iteration's origin. Any doubt keeps the cell
-    // form: Y is scratch everywhere else.
-    let resident: { init: Assembly, advance: Assembly } | null = null;
-    if (cursors !== null && cursors.cursorCell !== null
-        && cursors.cursorAmount !== null
-        && Math.abs(cursors.cursorAmount) <= 4) {
-        const cell = cursors.cursorCell;
+    // Resident cursors: up to two cursor cells, an
+    // immediate step and a straight-line body with no
+    // call, branch or other Y/U writer keep the
+    // cursors in Y and U across iterations, the way
+    // the hand-written scroll keeps its pointers in
+    // registers. U is the data-stack pointer, so the
+    // two-cursor form saves it on the hardware stack
+    // before the loop and restores it after; the body
+    // must not touch the data stack at all (no call,
+    // no (U) access outside a cursor site), which
+    // the scan below enforces line by line. Site
+    // reloads become INC/DEC walks from the tracked
+    // register position; the cell advance becomes
+    // the walk to the next iteration's origin. Any
+    // doubt keeps the cell form: Y and U are scratch
+    // and stack everywhere else.
+    let resident: { init: Assembly, advance: Assembly,
+        restore: Assembly } | null = null;
+    if (cursors !== null
+        && cursors.cursorCells.length >= 1
+        && cursors.cursorCells.length <= 2
+        && cursors.cursorCells.every(
+            (c) => Math.abs(c.amount) <= 4)) {
+        const regs = ["Y", "U"];
+        const cells = cursors.cursorCells;
         const out: Assembly = [];
-        let high = 0, off = 0, okResident = true;
-        const walk = (toHigh: number, toOff: number) => {
-            while (high < toHigh) { out.push("INC YH"); high++; }
-            while (high > toHigh) { out.push("DEC YH"); high--; }
-            while (off < toOff) { out.push("INC Y"); off++; }
-            while (off > toOff) { out.push("DEC Y"); off--; }
+        const pos = cells.map(() => ({ high: 0, off: 0 }));
+        let current = -1, okResident = true;
+        const walk = (k: number, toHigh: number,
+            toOff: number) => {
+            const r = regs[k], p = pos[k];
+            while (p.high < toHigh) {
+                out.push(`INC ${r}H`); p.high++;
+            }
+            while (p.high > toHigh) {
+                out.push(`DEC ${r}H`); p.high--;
+            }
+            while (p.off < toOff) {
+                out.push(`INC ${r}`); p.off++;
+            }
+            while (p.off > toOff) {
+                out.push(`DEC ${r}`); p.off--;
+            }
         };
         for (let i = 0; i < bodyLines.length && okResident; i++) {
             const line = bodyLines[i];
-            if (line === `LDA ${cell}`
+            const k = cells.findIndex((c) =>
+                line === `LDA ${c.cell}`
                 && bodyLines[i + 1] === "STA YH"
-                && bodyLines[i + 2] === `LDA ${cell}+1`
-                && bodyLines[i + 3] === "STA YL") {
+                && bodyLines[i + 2] === `LDA ${c.cell}+1`
+                && bodyLines[i + 3] === "STA YL");
+            if (k >= 0) {
                 i += 3;
                 let toHigh = 0, toOff = 0;
                 while (bodyLines[i + 1] === "INC YH"
@@ -1819,33 +1848,55 @@ function compileCountedWhile(token: Token): Assembly | null {
                     || bodyLines[i + 1] === "DEC Y") {
                     toOff += bodyLines[++i] === "INC Y" ? 1 : -1;
                 }
-                walk(toHigh, toOff);
+                walk(k, toHigh, toOff);
+                current = k;
                 continue;
             }
             if (/^(SJP|PSH|POP) /.test(line) || line.endsWith(":")
                 || /^(B[A-Z]+|JMP) /.test(line)
-                || /^(STA Y[HL]|LDA \(Y\)[+-]|STA \(Y\)[+-])/.test(line)
                 || line.startsWith("; nested")) {
                 okResident = false;
                 break;
             }
-            if (line === "INC Y") off++;
-            else if (line === "DEC Y") off--;
-            else if (line === "INC YH") high++;
-            else if (line === "DEC YH") high--;
+            // Cursor-site traffic through the current
+            // register: INC/DEC and indirect load/store
+            // spelled with Y in the cell form.
+            if (current >= 0
+                && /^(INC Y|DEC Y|INC YH|DEC YH|LDA \(Y\)|STA \(Y\))$/
+                    .test(line)) {
+                const r = regs[current], p = pos[current];
+                if (line === "INC Y") p.off++;
+                else if (line === "DEC Y") p.off--;
+                else if (line === "INC YH") p.high++;
+                else if (line === "DEC YH") p.high--;
+                out.push(line.replace("Y", r));
+                continue;
+            }
+            // Any other Y/U touch is a writer we do not
+            // track: keep the cell form.
+            if (/(^| )(YH|YL|UH|UL)( |$|,)|\(Y\)|\(U\)|^(INC|DEC) [YU]$/
+                    .test(line)) {
+                okResident = false;
+                break;
+            }
             out.push(line);
         }
         if (okResident) {
             const advanceOut: Assembly = [];
             const saved = out.length;
-            walk(0, cursors.cursorAmount);
+            cells.forEach((c, k) => walk(k, 0, c.amount));
             advanceOut.push(...out.splice(saved));
             bodyLines.length = 0;
             bodyLines.push(...out);
             resident = {
-                init: [`LDA ${cell}`, "STA YH",
-                    `LDA ${cell}+1`, "STA YL"],
+                init: [
+                    ...(cells.length === 2 ? ["PSH U"] : []),
+                    ...cells.flatMap((c, k) => [
+                        `LDA ${c.cell}`, `STA ${regs[k]}H`,
+                        `LDA ${c.cell}+1`, `STA ${regs[k]}L`]),
+                ],
                 advance: advanceOut,
+                restore: cells.length === 2 ? ["POP U"] : [],
             };
         }
     }
@@ -1937,6 +1988,27 @@ function compileCountedWhile(token: Token): Assembly | null {
     // region already disciplines X itself.
     const outerSlot = previous !== null ? slotLabel(previous)
         : null;
+    // Down-count form: a resident-cursor loop whose
+    // body never reads the counter, stepping by one
+    // to a byte limit, counts trips down in X instead
+    // of testing up every iteration -- DEC XL / BNZ (DEC X itself sets no flags;
+    // DEC XL does, and XH is zero by the entry guard)
+    // body replaces the five-instruction test, the
+    // INC X and the JMP back, the way the hand scroll
+    // loops on its counter register. X starts at
+    // limit - start; a non-positive trip count (XH
+    // nonzero, or XL zero) skips to the exit with the
+    // slot untouched, exactly the plain zero-trip
+    // value. Completion stores the limit itself: the
+    // first value failing the plain test. The body
+    // must stay short enough for the backward branch
+    // range; anything else keeps the up-count form.
+    const downCount = resident !== null && stepImm === 1
+        && limitImm !== null && limitImm >= 1
+        && limitImm <= 255 && spilled.length <= 40
+        && !spilled.some((line) =>
+            line === "LDA XH" || line === "LDA XL");
+    const done = newLabel("counted_done");
     return [
         ...(outerSlot !== null
             ? ["; nested-counted-begin",
@@ -1945,18 +2017,32 @@ function compileCountedWhile(token: Token): Assembly | null {
             : []),
         ...(cursors?.init ?? []),
         ...(resident?.init ?? []),
-        `LDA ${slot}`, "STA XH", `LDA ${slot}+1`, "STA XL",
+        ...(downCount
+            ? ["SEC", `LDA ${imm(limitImm!)}`,
+                `SBC ${slot}+1`, "STA XL",
+                "LDA #$00", `SBC ${slot}`, "STA XH",
+                "LDA XH", `BNZ ${end}`,
+                "LDA XL", `BZ ${end}`]
+            : [`LDA ${slot}`, "STA XH",
+                `LDA ${slot}+1`, "STA XL"]),
         `${start}:`,
-        ...test,
+        ...(downCount ? [] : test),
         `${bodyLabel}:`,
         ...spilled,
         ...(resident !== null ? resident.advance
             : cursors?.cursorAdvance ?? []),
         ...(cursors?.advance ?? []),
-        ...increment,
-        `JMP ${start}`,
+        ...(downCount
+            ? ["DEC XL", `BNZ ${bodyLabel}`,
+                `LDA ${imm(limitImm!)}`, `STA ${slot}+1`,
+                "LDA #$00", `STA ${slot}`,
+                `JMP ${done}`]
+            : [...increment, `JMP ${start}`]),
         `${end}:`,
-        "LDA XH", `STA ${slot}`, "LDA XL", `STA ${slot}+1`,
+        ...(downCount ? [] : ["LDA XH", `STA ${slot}`,
+            "LDA XL", `STA ${slot}+1`]),
+        `${done}:`,
+        ...(resident?.restore ?? []),
         ...(outerSlot !== null
             ? ["POP X", `LDA ${outerSlot}`, "STA XH",
                 `LDA ${outerSlot}+1`, "STA XL",

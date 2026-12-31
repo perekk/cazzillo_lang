@@ -277,5 +277,53 @@ prin sum
         !each.asm.includes("RT_GE16:"));
 }
 
+// Two resident cursors (Y + U) and the down-count
+// form: two arrays written by the counter in one
+// straight-line loop, counter value after the loop,
+// and stack traffic after it (U restored).
+await runCheck("two arrays one loop resident YU", `include "lib/std.cazz"
+'a array 40 Byte
+'b array 40 Byte
+'i 0
+while i < 40 [change a i [i + 1] !< change b i [i + 2] !< i: i + 1]
+'sum 0
+loop i 40 [sum: sum + a at i + b at i]
+prin sum prin " " prin i
+`);
+await runCheck("down-count zero trip keeps counter", `include "lib/std.cazz"
+'a array 10 Byte
+'b array 10 Byte
+'i 80
+while i < 76 [change a i 1 !< change b i 2 !< i: i + 1]
+prin i prin " " prin a at 0
+`);
+await runCheck("down-count start nonzero", `include "lib/std.cazz"
+'a array 50 Byte
+'b array 50 Byte
+'i 40
+while i < 50 [change a i i !< change b i [i + 1] !< i: i + 1]
+prin i prin " " prin a at 49 prin " " prin b at 40
+`);
+for (const compact of [false, true]) {
+    const tag = compact ? " compact" : " speed";
+    const two = await compileSharp(`include "lib/sharp.cazz"
+'i 0
+while i < 76 [
+  poke 28749 - i peek 28748 - i
+  poke 28925 - i peek 28924 - i
+  i: i + 1
+]
+prin i
+`, compact);
+    check(`two-area scroll resident U${tag}`,
+        two.asm.includes("PSH U")
+        && two.asm.includes("LDA (U)")
+        && two.asm.includes("POP U"));
+    check(`two-area scroll down-count${tag}`,
+        two.asm.includes("DEC XL")
+        && !two.asm.split("counted_body")[1]
+            .split("counted_end")[0].includes("SJP"));
+}
+
 console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);
 if (failures > 0) Deno.exit(1);
