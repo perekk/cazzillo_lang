@@ -5725,6 +5725,13 @@ export function prepareZpFunctionCalls(ast: Token): void {
     // argument variable directly instead of a slot snapshot.
     const directWrites = new Map<FunctionSignature, Set<VarDefinitionValue>>();
     const poisonedWrites = new Set<FunctionSignature>();
+    // The poison tokens themselves, per signature: a change
+    // whose index interval proves it inside a known-length
+    // array writes element storage only, which is disjoint
+    // from every scalar slot, so it need not poison the
+    // parameter redirect proof below. Poke, field stores
+    // and asm stay unbounded.
+    const poisonSites = new Map<FunctionSignature, Token[]>();
     const noteWrite = (signature: FunctionSignature | undefined, token: Token) => {
         if (signature === undefined) return;
         const def = getWordDefinition(token.context, token.txt);
@@ -5795,6 +5802,8 @@ export function prepareZpFunctionCalls(ast: Token): void {
                 || token.type === "set_arrow" || token.type === "asm"
                 ) {
                 poisonedWrites.add(current);
+                if (!poisonSites.has(current)) poisonSites.set(current, []);
+                poisonSites.get(current)!.push(token);
             }
         }
         if (token.type === "foreach") {
@@ -6213,13 +6222,47 @@ export function prepareZpFunctionCalls(ast: Token): void {
             || def.internalType === "slong" ? 4
         : zpIsStructType(def.internalType) || def.internalType === "number"
             || def.internalType === "snumber" ? 2 : 1;
-    const writesOverlap = (signature: FunctionSignature,
+    // A change proven inside its array: known length and an
+    // index interval within it. The parameter interval joins
+    // call-site guards (while k < 16000 bounds idx, so
+    // idx shr 3 < 2000 < 2001), which is the sieve-bit clear
+    // shape. Element storage is compiler-managed and
+    // disjoint from scalar slots, the same assumption the
+    // byte range analysis makes for array elements.
+    const boundedChange = (token: Token): boolean => {
+        if (token.type !== "change" || token.childs.length !== 3) return false;
+        const array = zpArrayVariable(token.childs[0]);
+        if (array === undefined) return false;
+        if (S.zpUnknownLengths.has(array.defToken)) return false;
+        const length = S.zpKnownLengths.get(array.defToken);
+        if (length === undefined) return false;
+        const index = zpIntervalOf(token.childs[1]);
+        return index.lo >= 0 && index.hi < length;
+    };
+    // May this signature write the slot at address..+size?
+    // Direct writes overlap-test by address; poisoned writes
+    // count unless every poison site reachable from the
+    // signature is a bounded change and no reachable
+    // signature is unsafe.
+    const writesOverlapBounded = (signature: FunctionSignature,
         address: number, size: number): boolean => {
-        if (writePoisoned.has(signature)) return true;
         for (const def of writeSets.get(signature) ?? []) {
             if (def.address < address + size && address < def.address + defSize(def)) {
                 return true;
             }
+        }
+        if (!writePoisoned.has(signature)) return false;
+        const seen = new Set<FunctionSignature>();
+        const stack = [signature];
+        while (stack.length > 0) {
+            const current = stack.pop()!;
+            if (seen.has(current)) continue;
+            seen.add(current);
+            if (S.zpUnsafeSignatures.has(current)) return true;
+            for (const site of poisonSites.get(current) ?? []) {
+                if (!boundedChange(site)) return true;
+            }
+            for (const callee of edges.get(current) ?? []) stack.push(callee);
         }
         return false;
     };
@@ -6312,7 +6355,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
             const visit = (t: Token) => {
                 if (t.type === "word") {
                     const callee = signatureOf(t);
-                    if (callee !== undefined && !writesOverlap(callee, address, size)) {
+                    if (callee !== undefined && !writesOverlapBounded(callee, address, size)) {
                         overlap = false;
                         return;
                     }
@@ -6324,7 +6367,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
             // anything else impure is assumed to write.
             const unwrapped = zpUnwrapExpr(arg);
             if (unwrapped.type === "word" && signatureOf(unwrapped) !== undefined) {
-                overlap = writesOverlap(signatureOf(unwrapped)!, address, size);
+                overlap = writesOverlapBounded(signatureOf(unwrapped)!, address, size);
             } else {
                 visit(arg);
                 overlap = true;
@@ -6366,7 +6409,7 @@ export function prepareZpFunctionCalls(ast: Token): void {
             if (argDef?.type !== "value" || argDef.address < 0) return undefined;
             if (!areTypesEqual(argDef.internalType, paramType)) return undefined;
             const size = defSize(argDef);
-            if (writesOverlap(signature, argDef.address, size)) return undefined;
+            if (writesOverlapBounded(signature, argDef.address, size)) return undefined;
             for (let j = i + 1; j < site.token.childs.length; j++) {
                 if (argWritesOverlap(site.token.childs[j], argDef.address, size)) {
                     return undefined;

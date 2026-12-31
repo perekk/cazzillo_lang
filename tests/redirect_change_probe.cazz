@@ -1,0 +1,34 @@
+; Bounded-change parameter redirect probe: clear writes
+; flags[idx shr 3] and the call site guard k < 16000
+; bounds idx, so idx shr 3 < 2000 < 2001 = flags length:
+; the change is provably inside the array storage and
+; cannot touch k's slot, so the inlined parameter reads
+; k directly with no slot copy. poke-idx writes through
+; an unbounded poke, so its parameter keeps the copy.
+include "lib/c64.cazz"
+
+'flags array 2001 Byte
+'bitv byte-array '[1 2 4 8 16 32 64 128]
+'k 0
+'i 0
+'sum 0
+
+'clear :['idx Number
+  change flags [idx shr 3] [[flags at [idx shr 3]] band [bnot [bitv at [idx band 7]]]]
+]
+'poke-idx :['idx Number
+  poke 1024 + idx 1 !<
+  sum: sum + idx
+]
+
+while i < 4 [
+  k: 3
+  while k < 16000 [
+    clear k
+    k: k + 97
+  ]
+  inc i
+]
+poke-idx k
+print sum
+print flags at 0
