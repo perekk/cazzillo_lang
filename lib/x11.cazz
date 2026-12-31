@@ -102,6 +102,8 @@ struct XDisplay [
   'min-keycode Number
   'max-keycode Number
   'queue String
+  'queue-head Number
+  'queue-len Number
   'reply String
   'last-error-code Number
   'last-error-seq Number
@@ -186,22 +188,77 @@ struct XEvent [
   os-copy-bytes s !addr + off len
 ]
 
-; Internal: read exactly n bytes from the socket,
-; "" when the connection ends or fails first.
-; One socket-recv is one read; the protocol needs
-; exact lengths, so accumulate.
-'x11-read-exact :['d XDisplay 'n Number
-  'out ""
+; Internal: read exactly n bytes into buf at
+; off, false when the connection ends or fails
+; first. Reads land in place (Lorenzo): the old
+; concat accumulation copied the whole prefix
+; per chunk, quadratic on a large reply.
+'x11-read-exact-into :['d XDisplay 'buf String
+    'off Number 'n Number
+  'got 0
   'failed false
-  while [out # < n] and [failed !] [
-    'chunk socket-recv [d -> sock] n - out #
-    either chunk = "" [
+  while [got < n] and [failed !] [
+    'raw socket-recv-into [d -> sock] buf
+      off + got n - got
+    either raw = 0 [
       failed: true
     ] [
-      out: out . chunk
+      got: got + raw
     ]
   ]
-  either failed [ "" ] [ out ]
+  failed !
+]
+
+; Internal: read exactly n bytes from the socket,
+; "" when the connection ends or fails first.
+'x11-read-exact :['d XDisplay 'n Number
+  'out x11-zeros n
+  either x11-read-exact-into d out 0 n [
+    out
+  ] [
+    ""
+  ]
+]
+
+; Internal: queue one 32-byte event packet met
+; during a reply wait. The queue is a capacity
+; buffer with head/length, grown by doubling
+; and compacted in place (Lorenzo): appending
+; by string concat copied the whole queue per
+; event and popping copied the rest, quadratic
+; both ways on an event flood, and every old
+; queue string escaped and was never freed.
+'x11-queue-event :['d XDisplay 'pkt String
+  if [d -> queue-head] + [d -> queue-len] + 32
+      > [d -> queue] # [
+    either [d -> queue-len] + 32 <= [d -> queue] # [
+      drop os-copy-block [d -> queue] !addr
+        [d -> queue] !addr + [d -> queue-head]
+        [d -> queue-len]
+      d -> queue-head: 0
+    ] [
+      'cap either [d -> queue] # * 2 > 1024 [
+        [d -> queue] # * 2
+      ] [
+        1024
+      ]
+      if cap < [d -> queue-len] + 32 [
+        cap: [d -> queue-len] + 32
+      ]
+      'bigger x11-zeros cap
+      drop os-copy-block bigger !addr
+        [d -> queue] !addr + [d -> queue-head]
+        [d -> queue-len]
+      d -> queue: bigger
+      d -> queue-head: 0
+    ]
+  ]
+  drop os-copy-block
+    [d -> queue] !addr + [d -> queue-head]
+      + [d -> queue-len]
+    pkt !addr 32
+  d -> queue-len: [d -> queue-len] + 32
+  true
 ]
 
 ; Internal: send one request buffer whole.
@@ -440,7 +497,8 @@ struct XEvent [
     'depth 0 'white 0 'black 0 'screen-w 0
     'screen-h 0 'red-mask 0 'green-mask 0
     'blue-mask 0 'min-keycode 0 'max-keycode 0
-    'queue "" 'reply "" 'last-error-code 0 'last-error-seq 0
+    'queue "" 'queue-head 0 'queue-len 0
+    'reply "" 'last-error-code 0 'last-error-seq 0
     'last-error-bad 0 'wm-delete 0 'max-request 0
     'format-bpp 0 'format-pad 0 'xkb-opcode 0
     'shm-opcode 0 'shm-seg 0 'shm-id 0
@@ -841,7 +899,14 @@ struct XEvent [
         either extra = 0 [
           head
         ] [
-          head . [x11-read-exact d [extra * 4]]
+          'full x11-zeros 32 + extra * 4
+          drop os-copy-block full !addr head !addr 32
+          either x11-read-exact-into d full 32
+              extra * 4 [
+            full
+          ] [
+            ""
+          ]
         ]
       ] [
         head
@@ -859,7 +924,7 @@ struct XEvent [
   d -> last-error-code: [peek [pkt !addr + 1]] !n
   d -> last-error-seq: x11-get pkt 2 2
   d -> last-error-bad: x11-get pkt 4 4
-  d -> queue: [d -> queue] . pkt
+  drop x11-queue-event d pkt
 ]
 
 ; Internal: wait for a reply packet, queueing
@@ -887,7 +952,7 @@ struct XEvent [
           either kind = 0 [
             x11-note-error d pkt
           ] [
-            d -> queue: [d -> queue] . pkt
+            drop x11-queue-event d pkt
           ]
         ]
       ]
@@ -1332,10 +1397,11 @@ struct XEvent [
 ]
 
 'x11-next-event :['d XDisplay 'timeout Number
-  either [d -> queue] # >= 32 [
-    'pkt x11-sub [d -> queue] 0 32
-    d -> queue: x11-sub [d -> queue] 32
-      [d -> queue] # - 32
+  either [d -> queue-len] >= 32 [
+    'pkt x11-sub [d -> queue] [d -> queue-head] 32
+    d -> queue-head: [d -> queue-head] + 32
+    d -> queue-len: [d -> queue-len] - 32
+    if [d -> queue-len] = 0 [ d -> queue-head: 0 ]
     x11-decode-event pkt
   ] [
     'pkt x11-read-packet d timeout

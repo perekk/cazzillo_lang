@@ -67,6 +67,30 @@ check "sync exposures" x11-sync d
 check "copy expose event"
   either [ev3 -> type] = 14 [true]
     [[ev3 -> type] = 13]
+; Event flood through the queue (Lorenzo):
+; 2000 copies with exposures on queue 2000
+; packets during the sync; draining delivers
+; every one in order and empties the queue.
+'flood 0
+while flood < 2000 [
+  drop x11-copy-area d win win gc
+    10 10 8 8 150 100
+  inc flood
+]
+check "flood sync" x11-sync d
+check "flood queued" [d -> queue-len] = 64000
+'drained 0
+'tries2 0
+while [drained < 2000] and [tries2 < 2100] [
+  'ev4 x11-next-event d 1000
+  if either [ev4 -> type] = 14 [true]
+      [[ev4 -> type] = 13] [
+    inc drained
+  ]
+  inc tries2
+]
+check "flood drained" drained = 2000
+check "flood queue empty" [d -> queue-len] = 0
 check "close" x11-close d
 
 either fails = 0 [

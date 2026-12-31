@@ -34,7 +34,7 @@ while round < 6 [
   drop native-sync n
   prin "storm1024 ms " prin now-ms - t0
   prin " count " prin seen
-  prin " queue " print [n -> display -> queue] #
+  prin " queue " print [n -> display -> queue-len]
   inc round
 ]
 drop native-close n

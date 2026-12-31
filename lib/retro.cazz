@@ -127,7 +127,8 @@ struct Retro [
     'depth 0 'white 0 'black 0 'screen-w 0
     'screen-h 0 'red-mask 0 'green-mask 0
     'blue-mask 0 'min-keycode 0 'max-keycode 0
-    'queue "" 'reply "" 'last-error-code 0
+    'queue "" 'queue-head 0 'queue-len 0
+    'reply "" 'last-error-code 0
     'last-error-seq 0 'last-error-bad 0 'wm-delete 0
     'max-request 0 'format-bpp 0 'format-pad 0
     'xkb-opcode 0 'shm-opcode 0 'shm-seg 0

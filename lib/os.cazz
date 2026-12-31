@@ -646,6 +646,34 @@ derive Socket SNumber
   ]
 ]
 
+; Read up to limit bytes into buf at off, for
+; protocol readers that already hold the exact
+; buffer: no fresh String per chunk, no concat
+; accumulation. Returns the byte count, 0 when
+; the connection ends or fails (os-error set on
+; failure, 0 on a clean end).
+'socket-recv-into :['s Socket 'buf String
+    'off Number 'limit Number
+  os-errno: 0 !sn
+  either socket-open? s [
+    'raw 0 - 4
+    while raw = 0 - 4 [
+      raw: os-read [s !SNumber] !n
+        buf !addr + off limit
+      if os-failed raw [
+        if os-errno = 4 !sn [
+          os-errno: 0 !sn
+          raw: 0 - 4
+        ]
+      ]
+    ]
+    either raw !sn < 0 !sn [ 0 ] [ raw ]
+  ] [
+    os-errno: 9 !sn
+    0
+  ]
+]
+
 'socket-close :['s Socket
   os-errno: 0 !sn
   either socket-open? s [
