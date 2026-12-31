@@ -996,7 +996,8 @@ print sum
         && decoder.decode(derived.stdout) === "2835\n5127\n55\n"
         && derived.asm.includes("derived pointer advance")
         && derived.asm.includes("add r10, 768")
-        && derived.asm.includes("add r11, 8"));
+        && derived.asm.includes("add r11, 8")
+        && derived.asm.includes("derived combine, no spill"));
 }
 await checkTrap("bounds guard invalidated by nested loop traps", `
 include "lib/core.cazz"

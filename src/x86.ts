@@ -1098,19 +1098,74 @@ function promotedAccumulate(token: Token,
     return reg;
 }
 
+
+// Commutative op with one derived-pointer access and a
+// pure other operand: evaluate the pure side into rax,
+// load the derived element straight into rcx and combine,
+// with no left-operand spill. Both sides pure, so the
+// evaluation order swap is unobservable; the pure side
+// must not contain div/mod when the pointer lives in
+// r8/r9, which division uses.
+function derivedCombine(token: Token,
+    op: "add" | "sub" | "imul" | "and" | "or" | "xor",
+): { plan: DerivedPtrPlan, other: Token } | undefined {
+    if (op === "sub" || compileSubtreeX86 === undefined
+        || token.childs.length !== 2) return undefined;
+    const resultType = getReturnTypeOfAWord(token);
+    if (isNewIntType(resultType)
+        || getReturnTypeOfAWord(token.childs[0]) !== resultType
+        || getReturnTypeOfAWord(token.childs[1]) !== resultType) {
+        return undefined;
+    }
+    for (const [a, b] of [[0, 1], [1, 0]] as const) {
+        const access = unwrapSingle(token.childs[a]);
+        const plan = derivedAccessPlans.get(access);
+        if (plan === undefined) continue;
+        const other = token.childs[b];
+        if (!isPureExpr(other)) continue;
+        const toks: Token[] = [];
+        scanLoopTokens(other, toks);
+        if ((plan.reg === "r8" || plan.reg === "r9")
+            && toks.some(t => t.type === "div" || t.type === "mod")) {
+            continue;
+        }
+        return { plan, other };
+    }
+    return undefined;
+}
+
 // The operators that share one shape: combine, mask.
 function arithmeticEmitter(op: "add" | "sub" | "imul" | "and" | "or" | "xor"): X86Emitter {
     return {
         childPrelude: (token, childIndex) =>
-            childIndex === 0 && promotedAccumulate(token, op) !== undefined
+            derivedCombine(token, op) !== undefined
+                ? undefined
+                : childIndex === 0 && promotedAccumulate(token, op) !== undefined
                 ? undefined
                 : binaryShape(token).childPrelude(token, childIndex),
         childEpilogue: (token, childIndex) =>
-            childIndex === 0 && promotedAccumulate(token, op) !== undefined
+            derivedCombine(token, op) !== undefined
+                ? []
+                : childIndex === 0 && promotedAccumulate(token, op) !== undefined
                 ? []
                 : binaryShape(token).childEpilogue(token, childIndex),
 
-        emit: (token) => {
+        emit: (token, target) => {
+            const derived = derivedCombine(token, op);
+            if (derived !== undefined) {
+                const mask = maskResultAsm(getReturnTypeOfAWord(token));
+                const load = derived.plan.elem === 1
+                    ? `\tmovzx ecx, BYTE PTR [${derived.plan.reg}]\t; derived pointer element`
+                    : derived.plan.elem === 4
+                    ? `\tmov ecx, DWORD PTR [${derived.plan.reg}]\t; derived pointer element`
+                    : `\tmov rcx, QWORD PTR [${derived.plan.reg}]\t; derived pointer element`;
+                return [
+                    ...compileSubtreeX86!(derived.other, target),
+                    load,
+                    `\t${op} rax, rcx\t; derived combine, no spill`,
+                    ...mask,
+                ];
+            }
             const accumulateReg = promotedAccumulate(token, op);
             if (accumulateReg !== undefined) {
                 const mask = maskResultAsm(getReturnTypeOfAWord(token));
