@@ -944,6 +944,20 @@ include "lib/core.cazz"
 'i 0
 while i < 100 [i: 500 change arr i 7 !<]
 `, "change index out of range");
+{
+    const accumulated = await compileAndRun(`
+include "lib/core.cazz"
+'a array [3 4 5]
+'sum 0
+'i 0
+while i < 3 [sum: sum + [a at i] * [a at i] inc i]
+print sum
+`);
+    check("promoted accumulator emits no left spill",
+        accumulated.code === 0
+        && decoder.decode(accumulated.stdout) === "50\n"
+        && accumulated.asm.includes("promoted accumulator"));
+}
 await checkTrap("bounds guard invalidated by nested loop traps", `
 include "lib/core.cazz"
 'arr array 100 Byte

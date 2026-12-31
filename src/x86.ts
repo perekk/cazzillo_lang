@@ -1057,15 +1057,65 @@ function binaryShape(token: Token): {
     };
 }
 
+// x: x <commutative op> <pure complex right> on a
+// promoted global: the left read and its spill are
+// dead, because the register still holds x after the
+// pure right side evaluates (pure means no call and no
+// assignment, so nothing can rebind x in between; the
+// simple-right shape is already fused in set_word).
+// The operator then combines rax with the register
+// directly and set_word stores rax back. This is the
+// accumulator shape of every inner loop (sum: sum +
+// a[i] * b[j]) without its push/pop pair.
+function promotedAccumulate(token: Token,
+    op: "add" | "sub" | "imul" | "and" | "or" | "xor"): string | undefined {
+    if (op === "sub") return undefined;
+    let parent = token.parent;
+    while (parent !== undefined
+        && (parent.type === "group" || parent.type === "block")
+        && parent.childs.length === 1) {
+        parent = parent.parent;
+    }
+    if (parent?.type !== "set_word" || parent.childs.length !== 1) {
+        return undefined;
+    }
+    const def = getWordDefinition(parent.context, parent.txt);
+    if (def?.type !== "value") return undefined;
+    const reg = promotedRegs.get(def);
+    if (reg === undefined) return undefined;
+    const left = unwrapSingle(token.childs[0]);
+    if (left.type !== "word" || left.childs.length !== 0
+        || getWordDefinition(left.context, left.txt) !== def) {
+        return undefined;
+    }
+    if (isNewIntType(def.out)
+        || isNewIntType(getReturnTypeOfAWord(token.childs[1]))
+        || getReturnTypeOfAWord(token) !== def.out
+        || !isPureExpr(token.childs[1])
+        || simpleRightOperand(token) !== undefined) {
+        return undefined;
+    }
+    return reg;
+}
+
 // The operators that share one shape: combine, mask.
 function arithmeticEmitter(op: "add" | "sub" | "imul" | "and" | "or" | "xor"): X86Emitter {
     return {
         childPrelude: (token, childIndex) =>
-            binaryShape(token).childPrelude(token, childIndex),
+            childIndex === 0 && promotedAccumulate(token, op) !== undefined
+                ? undefined
+                : binaryShape(token).childPrelude(token, childIndex),
         childEpilogue: (token, childIndex) =>
-            binaryShape(token).childEpilogue(token, childIndex),
+            childIndex === 0 && promotedAccumulate(token, op) !== undefined
+                ? []
+                : binaryShape(token).childEpilogue(token, childIndex),
 
         emit: (token) => {
+            const accumulateReg = promotedAccumulate(token, op);
+            if (accumulateReg !== undefined) {
+                const mask = maskResultAsm(getReturnTypeOfAWord(token));
+                return [`\t${op} rax, ${accumulateReg}\t; promoted accumulator`, ...mask];
+            }
             const simple = simpleRightOperand(token);
             const mask = maskResultAsm(getReturnTypeOfAWord(token));
             if (simple !== undefined) {
