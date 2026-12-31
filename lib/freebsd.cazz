@@ -325,6 +325,51 @@ include "lib/core.cazz"
     "mov rax, QWORD PTR [rdi]"
   ]]]
 
+; BLOCK MEMORY (Umberto, 2026-12-31): generic
+; block copy/fill, identical text in both OS
+; libraries like os-peek64 above. Measured
+; exception to library-in-Cazzillo: a byte loop
+; in Cazzillo costs several instructions per
+; byte, rep movsb/stosb/q is the block operation
+; itself. Forward direction only (the ABI keeps
+; DF clear and nothing here sets it): copy
+; regions must not overlap with dst above src.
+; os-fill-block repeats the low byte of value,
+; os-fill64 repeats the whole qword count times,
+; os-poke32/64 store one wide value. Each word
+; returns its value/count argument.
+'os-copy-block :['dst Number 'src Number
+    'n Number
+  '[ asm Number [
+    "mov rax, rdx"
+    "mov rcx, rdx"
+    "rep movsb"
+  ]]]
+'os-fill-block :['dst Number 'value Number
+    'n Number
+  '[ asm Number [
+    "mov rax, rsi"
+    "mov rcx, rdx"
+    "rep stosb"
+  ]]]
+'os-fill64 :['dst Number 'value Number
+    'count Number
+  '[ asm Number [
+    "mov rax, rsi"
+    "mov rcx, rdx"
+    "rep stosq"
+  ]]]
+'os-poke32 :['addr Number 'value Number
+  '[ asm Number [
+    "mov DWORD PTR [rdi], esi"
+    "mov rax, rsi"
+  ]]]
+'os-poke64 :['addr Number 'value Number
+  '[ asm Number [
+    "mov QWORD PTR [rdi], rsi"
+    "mov rax, rsi"
+  ]]]
+
 ; TIME and PROFILE (stage 4, twin of lib/linux.cazz):
 ; clock_gettime with CLOCK_MONOTONIC, which is 4 on
 ; FreeBSD (1 on Linux -- the clock ids differ, like the

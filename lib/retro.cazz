@@ -576,8 +576,13 @@ struct Retro [
         * w01
       + [peek [[r -> pal-rgb] !addr + i11 * 3 + 2]] !n
         * w11] / 65536
-    os-put-addr buf-addr out-row + dx * bpp
-      [x11-color d red green blue] bpp
+    either bpp = 4 [
+      drop os-poke32 buf-addr + out-row + dx * 4
+        x11-color d red green blue
+    ] [
+      os-put-addr buf-addr out-row + dx * bpp
+        [x11-color d red green blue] bpp
+    ]
     inc dx
   ]
 ]
@@ -615,14 +620,26 @@ struct Retro [
       if [retro-letterbox-stale r] [
         'black os-get [r -> pal-pix]
           retro-border-color !n * 4 4
-        'py 0
-        while py < [r -> win-h] [
-          'px 0
-          while px < [r -> win-w] [
-            os-put-addr buf-addr py * row + px * bpp black bpp
-            inc px
+        either bpp = 4 [
+          'total row * [r -> win-h]
+          drop os-fill64 buf-addr
+            [black bor [black shl 32]] total / 8
+          if total % 8 > 0 [
+            drop os-copy-block
+              buf-addr + total / 8 * 8 buf-addr
+              total % 8
           ]
-          inc py
+        ] [
+          'py 0
+          while py < [r -> win-h] [
+            'px 0
+            while px < [r -> win-w] [
+              os-put-addr buf-addr
+                py * row + px * bpp black bpp
+              inc px
+            ]
+            inc py
+          ]
         ]
         retro-letterbox-done r
       ]
@@ -638,32 +655,78 @@ struct Retro [
           retro-smooth-row r buf-addr out-row dy bpp
         ] [
         either sy = prev-sy [
-          'bytes [r -> dest-w] * bpp
-          'off 0
-          while off < bytes [
-            poke [buf-addr + out-row + off]
-              peek [buf-addr + prev-row + off]
-            inc off
-          ]
+          drop os-copy-block buf-addr + out-row
+            buf-addr + prev-row [r -> dest-w] * bpp
         ] [
           'fb-row [either retro-spr-committed > 0 [retro-compose] [r -> fb]] !addr + sy * [r -> logical-w]
-          'acc 0
-          'sx 0
-          'dx 0
-          while dx < [r -> dest-w] [
-            'index [peek [fb-row + sx]] !n
-            'src [r -> pal-pix] !addr + index * 4
-            'dst buf-addr + out-row + dx * bpp
-            poke dst peek src
-            poke [dst + 1] peek [src + 1]
-            poke [dst + 2] peek [src + 2]
-            if bpp > 3 [ poke [dst + 3] peek [src + 3] ]
-            acc: acc + step-x
-            while acc >= 65536 [
-              acc: acc - 65536
-              inc sx
+          either [bpp = 4] and [step-x > 0] [
+            ; Run-length nearest, pixel-identical
+            ; to the per-pixel accumulator below:
+            ; acc = dx*step-x - sx*65536 stays in
+            ; [0,65536), so the dest pixels mapping
+            ; to sx are ceil((65536-acc)/step-x),
+            ; and consecutive source pixels of one
+            ; colour merge into one block fill of
+            ; the doubled 32-bit pixel value.
+            'pal [r -> pal-pix] !addr
+            'dst buf-addr + out-row
+            'acc 0
+            'sx 0
+            'dx 0
+            while dx < [r -> dest-w] [
+              'index [peek [fb-row + sx]] !n
+              'run 0
+              while [sx < [r -> logical-w]] and
+                  [[peek [fb-row + sx]] !n = index]
+                  and [dx + run < [r -> dest-w]] [
+                'cnt [65536 - acc + step-x - 1]
+                  / step-x
+                if dx + run + cnt > [r -> dest-w] [
+                  cnt: [r -> dest-w] - dx - run
+                ]
+                run: run + cnt
+                acc: acc + cnt * step-x
+                while acc >= 65536 [
+                  acc: acc - 65536
+                  inc sx
+                ]
+              ]
+              either run = 0 [
+                dx: [r -> dest-w]
+              ] [
+                'pix [os-peek64 pal + index * 4]
+                  band 4294967295
+                drop os-fill64 dst
+                  [pix bor [pix shl 32]] run / 2
+                if run % 2 = 1 [
+                  drop os-poke32
+                    dst + run / 2 * 8 pix
+                ]
+                dst: dst + run * 4
+                dx: dx + run
+              ]
             ]
-            inc dx
+          ] [
+            'acc2 0
+            'sx2 0
+            'dx2 0
+            while dx2 < [r -> dest-w] [
+              'index2 [peek [fb-row + sx2]] !n
+              'src [r -> pal-pix] !addr + index2 * 4
+              'dst2 buf-addr + out-row + dx2 * bpp
+              poke dst2 peek src
+              poke [dst2 + 1] peek [src + 1]
+              poke [dst2 + 2] peek [src + 2]
+              if bpp > 3 [
+                poke [dst2 + 3] peek [src + 3]
+              ]
+              acc2: acc2 + step-x
+              while acc2 >= 65536 [
+                acc2: acc2 - 65536
+                inc sx2
+              ]
+              inc dx2
+            ]
           ]
           prev-sy: sy
           prev-row: out-row
@@ -1514,13 +1577,10 @@ def RETRO_SPR_PRIO 8
 'spr-commit :[
   'lw retro-screen -> logical-w
   'lh retro-screen -> logical-h
-  'i 0
-  while i < lw * lh [
-    poke [retro-compose !addr + i]
-      peek [[retro-screen -> fb] !addr + i]
-    poke [retro-spr-occupancy !addr + i] 0 !<
-    inc i
-  ]
+  drop os-copy-block retro-compose !addr
+    [retro-screen -> fb] !addr lw * lh
+  drop os-fill-block retro-spr-occupancy !addr
+    0 lw * lh
   ; Reverse index order, counted up: Number is
   ; unsigned, a descending while would wrap.
   'rev 0
