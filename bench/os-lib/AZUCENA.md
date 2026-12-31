@@ -288,7 +288,12 @@ lib/freebsd.cazz before compiling on azucena.
 
 Native mode (lib/native.cazz, Zeno): system
 resolution RGB24 immediate drawing over X11,
-core-font text, resize through ConfigureNotify.
+core-font text, resize through ConfigureNotify,
+explicit double buffering with partial and
+dirty-list present, pixmap surfaces blitted to
+the window or composed into the buffer. The
+FreeBSD probe is the full native probe with
+only the twin include swapped.
 Sound (lib/retro-sound.cazz): sid-audio-open
 tries OSS /dev/dsp first (native here), then
 ALSA hw ioctls (Linux-only, absent path here
