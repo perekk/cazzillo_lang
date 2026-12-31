@@ -1961,8 +1961,15 @@ export function zpIntervalOf(ast: Token): ZpInterval {
             ? zpUnwrapExpr(token.childs[0]) : undefined;
         const def = base?.type === "word" && base.childs.length === 0
             ? zpValueDef(base) : undefined;
-        const interval = def === undefined ? undefined
-            : S.zpLengthIntervals.get(def.token);
+        // The length interval map is keyed by definition
+        // token for parameters and local aliases, and by
+        // field declaration token for an array field:
+        // e -> arr # joins every construction and
+        // set_arrow length for that field.
+        const key = def?.token ?? (base?.type === "arrow"
+            ? zpStructField(base)?.key : undefined);
+        const interval = key === undefined ? undefined
+            : S.zpLengthIntervals.get(key);
         return interval === undefined ? full
             : { lo: Math.max(full.lo, interval.lo),
                 hi: Math.min(full.hi, interval.hi) };
@@ -2661,6 +2668,16 @@ export function analyzeZpByteRanges(ast: Token) {
     const fieldMutations: Array<{
         key: Token, enclosing?: FunctionSignature,
     }> = [];
+    // Array field writes (construction initializers and
+    // set_arrow values) for the field length interval:
+    // e -> arr # joins their lengths whole program,
+    // the same join an array parameter gets over its
+    // call sites. An uninitialised construction or a
+    // computed poke poisons the field key through
+    // fieldPoisonEvents, like a scalar field.
+    const fieldArrayWrites = new Map<Token, Array<{
+        expr: Token, enclosing?: FunctionSignature,
+    }>>();
     // Array element writes for foreach binder intervals:
     // every element value an array definition can hold
     // (literal elements, change values) joins into the
@@ -3486,6 +3503,13 @@ export function analyzeZpByteRanges(ast: Token) {
             const field = zpStructField(token);
             if (field !== undefined) {
                 fieldMutations.push({ key: field.key, enclosing: current });
+                if (isArrayLikeType(field.type)) {
+                    fieldKeys.add(field.key);
+                    const writes = fieldArrayWrites.get(field.key) ?? [];
+                    writes.push({ expr: token.childs[2],
+                        enclosing: current });
+                    fieldArrayWrites.set(field.key, writes);
+                }
             }
             const range = field === undefined
                 ? undefined : scalarRange(field.type);
@@ -3602,12 +3626,30 @@ export function analyzeZpByteRanges(ast: Token) {
             } else {
                 for (const element of record.structDef.elements) {
                     const range = scalarRange(element.def.internalType);
-                    if (range === undefined) continue;
+                    const arrayField =
+                        isArrayLikeType(element.def.internalType);
+                    if (range === undefined && !arrayField) continue;
                     fieldKeys.add(element.def.token);
                     const init = record.record.childs.find(child =>
                         child.type === "lit_word"
                         && child.txt === element.name
                         && child.childs.length === 1);
+                    if (arrayField) {
+                        if (init === undefined) {
+                            fieldPoisonEvents.push({
+                                enclosing: current,
+                                key: element.def.token,
+                            });
+                        } else {
+                            const writes = fieldArrayWrites
+                                .get(element.def.token) ?? [];
+                            writes.push({ expr: init.childs[0],
+                                enclosing: current });
+                            fieldArrayWrites.set(element.def.token,
+                                writes);
+                        }
+                        continue;
+                    }
                     if (init === undefined) {
                         // Uninitialised field: arena garbage
                         // is not an interval anyone proved.
@@ -3627,7 +3669,7 @@ export function analyzeZpByteRanges(ast: Token) {
                         }
                         intervalEvents.push({ enclosing: current,
                             key: element.def.token,
-                            cap: range.hi, floor: range.lo,
+                            cap: range!.hi, floor: range!.lo,
                             expr: init.childs[0],
                         });
                         const constructions =
@@ -4342,6 +4384,11 @@ export function analyzeZpByteRanges(ast: Token) {
             // index proof needs.
             return S.zpLengthIntervals.get(def.token)?.lo;
         }
+        if (token.type === "arrow") {
+            const key = zpStructField(token)?.key;
+            return key === undefined ? undefined
+                : S.zpLengthIntervals.get(key)?.lo;
+        }
         if (token.type === "at" && token.childs.length === 2) {
             const index = zpConstantLiteral(token.childs[1]);
             const outerLength = knownLengthOfExpr(token.childs[0],
@@ -4720,6 +4767,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 if (exact !== undefined) {
                     return { lo: exact, hi: exact };
                 }
+                const joined = S.zpLengthIntervals.get(def.token);
+                if (joined !== undefined) return joined;
                 const owner = paramOwner.get(def.token);
                 if (owner === undefined
                     || !isArrayLikeType(def.internalType)
@@ -4743,6 +4792,12 @@ export function analyzeZpByteRanges(ast: Token) {
                     hi = Math.max(hi, part.hi);
                 }
                 return sites > 0 && hi >= lo ? { lo, hi } : full;
+            }
+            if (token.type === "arrow") {
+                const key = zpStructField(token)?.key;
+                const joined = key === undefined
+                    ? undefined : S.zpLengthIntervals.get(key);
+                return joined ?? full;
             }
             if (token.type === "word") {
                 const signature = callSignatureOf(token);
@@ -4791,6 +4846,81 @@ export function analyzeZpByteRanges(ast: Token) {
                     S.zpLengthIntervals.set(param.token, { lo, hi });
                 }
             });
+        }
+        // Local alias length: every live assignment to
+        // the definition joins its expression's length
+        // interval, a plain-word source recursing into
+        // its own assignments (a self or mutual alias
+        // cycle contributes nothing, the least fixpoint
+        // of the other assignments bounds it). A
+        // parameter assignment proves nothing here, the
+        // call-site join above owns parameters; an
+        // unproven assignment widens to the full range
+        // and no interval is stored. Reassignment is
+        // just another join entry, so a # read anywhere
+        // is bounded by every length the name can hold.
+        const aliasLengthOf = (key: Token,
+            seen: Set<Token>): ZpInterval => {
+            const empty: ZpInterval = { lo: 1, hi: 0 };
+            if (seen.has(key)) return empty;
+            const assigns = (arrayAssigns.get(key) ?? [])
+                .filter(assign => liveEvent(assign));
+            if (assigns.length === 0
+                || assigns.some(assign => assign.kind === "param")) {
+                return { lo: 0, hi: 65535 };
+            }
+            const innerSeen = new Set(seen);
+            innerSeen.add(key);
+            let lo = Infinity, hi = -Infinity;
+            for (const assign of assigns) {
+                const inner = zpUnwrapExpr(assign.expr);
+                const source = assign.kind === "alias"
+                    && inner.type === "word"
+                    && inner.childs.length === 0
+                    ? zpValueDef(inner)?.token : undefined;
+                const part = source !== undefined
+                    && arrayAssigns.has(source)
+                    ? aliasLengthOf(source, innerSeen)
+                    : lengthIntervalOf(assign.expr, new Map(),
+                        new Set(), new Set());
+                if (part.hi < part.lo) continue;
+                lo = Math.min(lo, part.lo);
+                hi = Math.max(hi, part.hi);
+            }
+            return hi >= lo ? { lo, hi } : empty;
+        };
+        for (const key of arrayAssigns.keys()) {
+            if (S.zpLengthIntervals.has(key)
+                || addrTakenParams.has(key)) continue;
+            const interval = aliasLengthOf(key, new Set());
+            if (interval.hi >= interval.lo
+                && (interval.lo > 0 || interval.hi < 65535)) {
+                S.zpLengthIntervals.set(key, interval);
+            }
+        }
+        // Array field length: every live construction
+        // initializer and set_arrow value joins, the
+        // same whole-program join scalar fields get. A
+        // poisoned field key (uninitialised
+        // construction, computed poke) proves nothing.
+        // Two passes so a field initialised from
+        // another array field sees its interval.
+        for (let pass = 0; pass < 2; pass++) {
+            for (const [key, writes] of fieldArrayWrites) {
+                if (S.zpRangeUnknownDefs.has(key)) continue;
+                const live = writes.filter(write => liveEvent(write));
+                if (live.length === 0) continue;
+                let lo = Infinity, hi = -Infinity;
+                for (const write of live) {
+                    const part = lengthIntervalOf(write.expr,
+                        new Map(), new Set(), new Set());
+                    lo = Math.min(lo, part.lo);
+                    hi = Math.max(hi, part.hi);
+                }
+                if (hi >= lo && (lo > 0 || hi < 65535)) {
+                    S.zpLengthIntervals.set(key, { lo, hi });
+                }
+            }
         }
     }
     // Array definitions returned from some signature:
