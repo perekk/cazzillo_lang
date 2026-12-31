@@ -3619,7 +3619,7 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
 // follows the emitted code (the body in an if/while, the mid
 // label in and/or), so that outcome falls through and only the
 // other pays a trampoline JMP.
-export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string, fallthrough: "body" | "end" = "body", signed = false): Assembly {
+export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string, fallthrough: "body" | "end" = "body", signed = false, rightField?: { pointer: number, offset: number, size: number }): Assembly {
     // Byte relational: one CMP decides on the carry.
     // lt/gteq compare left-right (carry clear/set);
     // gt/lteq swap the operands, which CMP allows in
@@ -3636,6 +3636,7 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         const trueIsFallthrough = fallthrough === "body";
         return [
             `; zp: unsigned byte carry compare ${left} against ${right}, branch on ${negate ? "not " : ""}${type}`,
+            ...(rightField !== undefined ? [`LDY #${rightField.offset}`] : []),
             `LDA ${swap ? right : left}`,
             `CMP ${swap ? left : right}`,
             ...(trueIsFallthrough
@@ -3798,9 +3799,11 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
             const noFlip = `zp_br_sflip_${id}`;
             return [
                 `; zp: signed subtraction compare ${left} against ${right}, branch on ${negate ? "not " : ""}${type}`,
+                ...(rightField !== undefined ? [`LDY #${rightField.offset}`] : []),
                 "SEC",
                 `LDA ${minuend}`,
                 `SBC ${subtrahend}`,
+                ...(rightField !== undefined && rightField.size === 2 ? ["INY"] : []),
                 `LDA ${minuendHigh}`,
                 `SBC ${subtrahendHigh}`,
                 `BVC ${noFlip}`,
@@ -3819,9 +3822,11 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
             ? trueOnCarrySet : !trueOnCarrySet;
         return [
             `; zp: unsigned subtraction compare ${left} against ${right}, branch on ${negate ? "not " : ""}${type}`,
+            ...(rightField !== undefined ? [`LDY #${rightField.offset}`] : []),
             "SEC",
             `LDA ${minuend}`,
             `SBC ${subtrahend}`,
+            ...(rightField !== undefined && rightField.size === 2 ? ["INY"] : []),
             `LDA ${minuendHigh}`,
             `SBC ${subtrahendHigh}`,
             `${branchCarrySet ? "BCS" : "BCC"} ${skip}`,
@@ -11117,6 +11122,31 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 ];
             }
         }
+        const directField = rightLiteral === undefined
+            ? zpDirectField(ast.childs[1]) : undefined;
+        if (directField !== undefined) {
+            // Right operand is a struct field through a zp
+            // record pointer: AND/ORA/EOR (pointer),Y at the
+            // field offset, no field materialisation. Byte
+            // field widened: high byte literal zero rules.
+            const fieldByte = (target: string, offset: number,
+                literalByte: number | undefined): Assembly => {
+                if (literalByte !== undefined) {
+                    return byteOpAsm(target, `#${literalByte}`, literalByte);
+                }
+                return [`LDY #${offset}`, `LDA ${target}`,
+                    `${op} (${directField.pointer}),Y`, `STA ${target}`];
+            };
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, needHigh && !byteOut),
+                `; zp: R${reg} ${ast.txt} struct field at offset ${directField.offset} through zp slot ${directField.pointer} into R${reg}`,
+                ...fieldByte(`R${reg}`, directField.offset, undefined),
+                ...(byteOut
+                    ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
+                    : needHigh ? fieldByte(`R${reg}+1`, directField.offset + 1,
+                        directField.size === 1 ? 0 : undefined) : []),
+            ];
+        }
         if (rightLiteral !== undefined || direct !== undefined) {
             const lo = rightLiteral !== undefined ? `#${rightLiteral & 255}` : `${direct!.address}`;
             const hi = rightLiteral !== undefined
@@ -17913,6 +17943,17 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
             const leftHighRef = leftDirect !== undefined
                 ? leftDirect.size === 2 ? `${leftDirect.address + 1}` : "#0" : undefined;
             const signed = zpIsSignedCompare(condition);
+            const directField = condition.type !== "eq"
+                ? zpDirectField(condition.childs[1]) : undefined;
+            if (directField !== undefined) {
+                const ref = `(${directField.pointer}),Y`;
+                return [
+                    ...leftAsm,
+                    ...zpCompareBranchAsm(reg, condition.type, false, body, end, byteOperands,
+                        ref, directField.size === 2 ? ref : "#0",
+                        leftRef, leftHighRef, fallthrough, signed, directField),
+                ];
+            }
             const direct = zpDirectScalar(condition.childs[1]);
             if (direct !== undefined) {
                 return [

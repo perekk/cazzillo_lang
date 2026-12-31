@@ -1,0 +1,9 @@
+include "lib/c64.cazz"
+struct Ent ['pos Number 'life Byte 'flags Number]
+'ent new Ent ['pos 1234 'life 7 !< 'flags 0x1234]
+'accN 0 'accB 0 !< 'i 0 !<
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: i band ent -> flags i: i + 1 !< ] ]
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: i bor ent -> pos i: i + 1 !< ] ]
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accB: i bxor ent -> life i: i + 1 !< ] ]
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ if i < ent -> pos [ accN: accN + 1 ] i: i + 1 !< ] ]
+print accN print accB
