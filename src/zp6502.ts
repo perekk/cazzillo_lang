@@ -5903,6 +5903,73 @@ export function analyzeZpByteRanges(ast: Token) {
                 candidates.add(key);
             }
         }
+        // A byte array parameter joins its call
+        // sites' argument element writes under its
+        // own key, the same join an at read over the
+        // parameter makes: the parameter passed back
+        // for itself (plain or as an either branch)
+        // contributes nothing, a wrapper parameter
+        // argument recurses into its own call sites,
+        // and a mutated, reassigned, address-taken
+        // or unknown-referenced parameter, or one
+        // with no live call site or an unproven
+        // argument, proves nothing.
+        const paramElemWrites = (key: Token,
+            seen: Set<Token>): ElemWrite[] | undefined => {
+            const owner = paramOwner.get(key);
+            if (owner === undefined || seen.has(key)
+                || paramMutated.has(key)
+                || reassignedParams.has(key)
+                || addrTakenParams.has(key)
+                || unknownSignatures.has(owner.signature)) {
+                return undefined;
+            }
+            const innerSeen = new Set(seen);
+            innerSeen.add(key);
+            const writesOfArg = (expr: Token,
+                enclosing: FunctionSignature | undefined):
+                ElemWrite[] | undefined => {
+                const inner = zpUnwrapExpr(expr);
+                if (inner.type === "word"
+                    && inner.childs.length === 0) {
+                    const argDef = zpValueDef(inner);
+                    if (argDef?.token === key) return [];
+                    if (argDef !== undefined
+                        && paramOwner.has(argDef.token)) {
+                        return paramElemWrites(
+                            argDef.token, innerSeen);
+                    }
+                }
+                if (inner.type === "either"
+                    && inner.childs.length === 3) {
+                    const then = writesOfArg(
+                        inner.childs[1], enclosing);
+                    const otherwise = writesOfArg(
+                        inner.childs[2], enclosing);
+                    return then === undefined
+                        || otherwise === undefined
+                        ? undefined
+                        : [...then, ...otherwise];
+                }
+                return iterableWritesOf(expr, enclosing,
+                    new Map(), [], 0);
+            };
+            const writes: ElemWrite[] = [];
+            let sites = 0;
+            for (const site of liveCallSites) {
+                if (site.signature !== owner.signature
+                    || site.args.length <= owner.index) {
+                    continue;
+                }
+                sites++;
+                const part = writesOfArg(
+                    site.args[owner.index], site.enclosing);
+                if (part === undefined) return undefined;
+                writes.push(...part);
+            }
+            return sites > 0 && writes.length > 0
+                ? writes : undefined;
+        };
         for (const key of candidates) {
             if (S.zpRangeUnknownDefs.has(key)) continue;
             const joined = aliasGroupJoin(key);
@@ -5910,7 +5977,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 ?? (!poisonAllArrays && !poisonedArrays.has(key)
                     ? (arrayElemWrites.get(key) ?? [])
                         .filter(write => liveEvent(write))
-                    : undefined);
+                    : undefined)
+                ?? paramElemWrites(key, new Set());
             if (writes === undefined || writes.length === 0) {
                 continue;
             }
