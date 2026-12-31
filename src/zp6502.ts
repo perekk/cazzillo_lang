@@ -3362,9 +3362,17 @@ export function analyzeZpByteRanges(ast: Token) {
                 && ancestors.at(-1)?.type === "record";
             const fieldDeclaration = inRecord
                 && ancestors.at(-2)?.type === "struct";
+            // A field name that collides with a variable
+            // resolves to that variable here; the
+            // construction initializer is not a write to
+            // it and must not seed its scalar/array
+            // analysis (exact single-write count included).
+            const fieldNameCollision = inRecord
+                && def !== undefined
+                && def.token.parent?.type !== "record";
             if (def !== undefined && child.type !== "ref_block") {
                 if (scalarRange(def.internalType) !== undefined
-                    && !fieldDeclaration) {
+                    && !fieldDeclaration && !fieldNameCollision) {
                     noteWrite(def.token);
                     // A lit_word directly in a record is a
                     // field name, not a variable: the struct
@@ -3406,7 +3414,7 @@ export function analyzeZpByteRanges(ast: Token) {
                     }
                 }
                 if (isArrayLikeType(def.internalType)
-                    && !fieldDeclaration) {
+                    && !fieldDeclaration && !fieldNameCollision) {
                     arrayDefs.set(def.token, def);
                     noteArrayAssign(def.token,
                         child.grabFromStack
@@ -3489,7 +3497,7 @@ export function analyzeZpByteRanges(ast: Token) {
                 } else if (recurrenceCovered.has(token)) {
                     // Covered by the bounded-recurrence event.
                 } else if (scalarRange(def.internalType) !== undefined
-                    && !fieldDeclaration) {
+                    && !fieldDeclaration && !fieldNameCollision) {
                     const range = scalarRange(def.internalType)!;
                     const cap = range.hi;
                     seedInterval(def.token);
