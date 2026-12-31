@@ -3972,21 +3972,18 @@ export function analyzeZpByteRanges(ast: Token) {
             const iterable = token.childs[0];
             const iterableDef = iterable?.type === "word" ? zpValueDef(iterable) : undefined;
             if (valueDef !== undefined && valueDef.internalType === "byte") {
-                if (iterableDef !== undefined && zpIsByteArrayDef(iterableDef)) {
-                    seed(S.zpByteScalarMax, valueDef.token);
-                    seed(S.zpByteArrayElemMax, iterableDef.token);
-                    events.push({
-                        map: S.zpByteScalarMax, key: valueDef.token, arrayKey: iterableDef.token,
-                    });
-                    seedInterval(valueDef.token);
-                    intervalEvents.push({ enclosing: current,
-                        key: valueDef.token, cap: 255,
-                        arrayKey: iterableDef.token,
-                    });
-                } else if (iterable !== undefined) {
-                    // Byte binders over an either/call/at
-                    // iterable join element writes like the
-                    // wider binders below.
+                if (iterable !== undefined) {
+                    // Byte binders join element writes
+                    // like the wider binders below, word
+                    // iterables included: an alias of a
+                    // byte array poisons the global
+                    // element-maximum map, but the alias
+                    // group join still tracks every
+                    // write through either name, so the
+                    // binder proves what a binder over
+                    // the source proves. A sized,
+                    // parameter or escaped iterable
+                    // joins nothing and stays unknown.
                     foreachBinders.push({
                         valueDef, iterable, enclosing: current });
                 } else {
