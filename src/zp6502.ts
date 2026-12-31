@@ -21173,12 +21173,15 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
             // every entry). A plain X loop -- LDX, body with
             // its INX, CPX/BCC, store back -- is cheaper and
             // exact for any starting index. When the whole
-            // body is the Byte carry-shift idiom plus the
-            // inc, the hot Byte also stays resident in the
-            // accumulator across iterations (ASL/BCC/EOR in
-            // A, one load and one store for the loop), which
-            // is the general accumulator-resident form for a
-            // single-writer Byte slot with no call or alias
+            // body is the carry-shift idiom plus the inc,
+            // the hot slot also stays resident across
+            // iterations: a Byte whole in the accumulator
+            // (ASL/BCC/EOR in A), a Number as a resident
+            // pair (low byte in A, high byte ROL in its zp
+            // slot), one load and one store of the low
+            // byte for the loop. The general
+            // accumulator-resident form for a single-writer
+            // slot with no call or alias
             // in the body; the mix capture must be dead, or
             // its per-iteration store would be observable.
             if (unroll.limit !== undefined && unroll.limit <= 16
@@ -21188,7 +21191,7 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
                 const carry = bodyStatements.length === 4
                     ? zpCarryShiftPlan(bodyStatements, 0) : undefined;
                 const accResident = carry !== undefined
-                    && carry.size === 1
+                    && (carry.size === 1 || carry.size === 2)
                     && bodyStatements[0].deadStore === true;
                 // Compile the body first so its size bound
                 // decides each branch form: a direct branch
@@ -21199,13 +21202,46 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
                 // trampoline cost +2 cycles on every
                 // iteration of short bodies.
                 const bodyAsm: Assembly = [];
-                if (accResident) {
+                if (accResident && carry!.size === 1) {
                     const done = `zp_carry_shift_${S.zpLabelIndex++}`;
                     bodyAsm.push(
                         `; zp-registers: shift-and-xor on carry in accumulator, slot ${carry!.address} written back after the loop`,
                         "ASL",
                         `BCC ${done}`,
                         `EOR #${carry!.poly & 255}`,
+                        `${done}:`,
+                        `; zp: countdown loop index ${xPlan.name} in X, index dead in body`,
+                        "DEX",
+                    );
+                } else if (accResident) {
+                    // Resident pair: the low byte stays in
+                    // the accumulator across iterations, the
+                    // high byte stays in its zp slot and
+                    // ROLs through the carry ASL leaves.
+                    // The conditional xor touches the low
+                    // byte in A directly; the high byte xor
+                    // parks the low byte in Y (dead here:
+                    // no sequential access in this form, and
+                    // an outer strided body scan sees TAY as
+                    // a Y write). One load and one store of
+                    // the low byte for the whole loop, and
+                    // the countdown replaces INX/CPX/BCC.
+                    const done = `zp_carry_shift_${S.zpLabelIndex++}`;
+                    const polyLo = carry!.poly & 255;
+                    const polyHi = (carry!.poly >> 8) & 255;
+                    bodyAsm.push(
+                        `; zp-registers: shift-and-xor on carry, low byte resident in accumulator, high byte at ${carry!.address + 1}, slot ${carry!.address} written back after the loop`,
+                        "ASL",
+                        `ROL ${carry!.address + 1}`,
+                        `BCC ${done}`,
+                        ...(polyLo !== 0 ? [`EOR #${polyLo}`] : []),
+                        ...(polyHi !== 0 ? [
+                            "TAY",
+                            `LDA ${carry!.address + 1}`,
+                            `EOR #${polyHi}`,
+                            `STA ${carry!.address + 1}`,
+                            "TYA",
+                        ] : []),
                         `${done}:`,
                         `; zp: countdown loop index ${xPlan.name} in X, index dead in body`,
                         "DEX",
@@ -21231,7 +21267,7 @@ export function compileIfWhileZpRegisterInner(vocabulary: Vocabulary, ast: Token
                 const directEntry = bodyBound !== undefined
                     && (accResident ? 11 : 0) + bodyBound + tailBytes <= 127;
                 const plain: Assembly = [
-                    `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} small counted loop, index in X${accResident ? ", hot Byte resident in accumulator" : ""}, no group setup, ${directBack ? "direct branch back" : "trampoline back"} (body ${bodyBound === undefined ? "size unbounded" : `at most ${bodyBound} bytes`})`,
+                    `; zp-registers: while ${unroll.varToken.txt} < ${unroll.limit} small counted loop, index in X${accResident ? ", hot slot resident in accumulator" : ""}, no group setup, ${directBack ? "direct branch back" : "trampoline back"} (body ${bodyBound === undefined ? "size unbounded" : `at most ${bodyBound} bytes`})`,
                     ...(unroll.varToken.out === "byte" ? [] : [
                         `LDA ${xPlan.address + 1}`,
                         `BEQ zp_xindex_ok_${id}`,

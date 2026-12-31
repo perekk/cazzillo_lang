@@ -1,0 +1,75 @@
+; Resident-pair carry-shift probe: Number crc in small
+; counted loops. Results (crc, j) words at $C800+4*n,
+; oracle in crc_pair_probe.ts.
+include "lib/c64.cazz"
+'crc 0
+'j 0 !<
+'m1 0 'm2 0 'm3 0 'm4 0 'm5 0 'm6 0 'm7 0
+'store :['addr Number
+  poke addr crc !< poke addr + 1 [crc shr 8] !<
+  poke addr + 2 j poke addr + 3 0 !<]
+
+crc: 4660 j: 0 !<
+while j < 8 !< [
+  m1: crc band 32768
+  crc: crc shl 1
+  if m1 = 32768 [crc: crc bxor 4129]
+  inc j
+]
+store 51200
+
+crc: 48879 j: 3 !<
+while j < 8 !< [
+  m2: crc band 32768
+  crc: crc shl 1
+  if m2 = 32768 [crc: crc bxor 32773]
+  inc j
+]
+store 51204
+
+crc: 65280 j: 0 !<
+while j < 8 !< [
+  m3: crc band 32768
+  crc: crc shl 1
+  if m3 = 32768 [crc: crc bxor 255]
+  inc j
+]
+store 51208
+
+crc: 65280 j: 0 !<
+while j < 8 !< [
+  m4: crc band 32768
+  crc: crc shl 1
+  if m4 = 32768 [crc: crc bxor 65280]
+  inc j
+]
+store 51212
+
+crc: 4660 j: 8 !<
+while j < 8 !< [
+  m5: crc band 32768
+  crc: crc shl 1
+  if m5 = 32768 [crc: crc bxor 4129]
+  inc j
+]
+store 51216
+
+crc: 4660 j: 12 !<
+while j < 8 !< [
+  m6: crc band 32768
+  crc: crc shl 1
+  if m6 = 32768 [crc: crc bxor 4129]
+  inc j
+]
+store 51220
+
+crc: 4660 j: 0 !<
+while j < 8 !< [
+  m7: crc band 32768
+  crc: crc shl 1
+  if m7 = 32768 [crc: crc bxor 4129]
+  inc j
+]
+store 51224
+poke 51228 [m7 band 255] !<
+poke 51229 [m7 shr 8] !<
