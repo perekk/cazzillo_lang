@@ -140,6 +140,30 @@ drop native-present n
 drop native-sync n
 check "native full present after rect"
   [native-read-rgb n 370 80] = 0xff00ff
+; Pixmap surface: draw once off-screen, blit
+; onto the window; hidden until the blit.
+'surf native-surface-create n 100 80
+check "native surface created"
+  native-surface? surf
+check "native draw surface"
+  native-draw-surface n surf
+drop native-background n 0x202830
+drop native-clear n
+drop native-color n 0xff0000
+drop native-fill-rect n 0 0 100 80
+drop native-draw-window n
+drop native-sync n
+check "native surface hidden before blit"
+  [native-read-rgb n 520 60] = 0x202830
+check "native surface blit"
+  native-surface-blit n surf 500 40
+drop native-sync n
+check "native surface blitted pixel"
+  [native-read-rgb n 520 60] = 0xff0000
+check "native surface free"
+  native-surface-free n surf
+check "native surface blit after free false"
+  [native-surface-blit n surf 500 40] !
 check "native double buffer off"
   [native-double-buffer n false] !
 drop native-color n 0x00ff00

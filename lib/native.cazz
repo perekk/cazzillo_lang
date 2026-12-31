@@ -50,6 +50,16 @@
 ; window keeps the previous frame, so a small
 ; update need not copy the whole window.
 ;
+; A pixmap surface (Carlo, 2026-12-31) is the
+; reusable form of the same idea: a program-owned
+; off-screen pixmap it can draw into once and blit
+; many times (a sprite sheet, a cached panel).
+; native-draw-surface redirects every drawing word
+; onto the surface until native-draw-window;
+; native-surface-blit copies it onto the window.
+; Surfaces are the program's to free with
+; native-surface-free; native-close does not.
+;
 ;   'n native-open "titolo" 800 600
 ;   if native-connected? n [
 ;     native-background n 0x202830
@@ -73,6 +83,13 @@ struct Native [
   'bg Number
   'pix Number
   'buffered Number
+  'target Number
+]
+
+struct NativeSurface [
+  'pix Number
+  'w Number
+  'h Number
 ]
 
 'native-open :['title String 'width Number
@@ -82,6 +99,7 @@ struct Native [
     'display d 'win 0 'gc 0 'delete 0
     'w width 'h height
     'fg 0xffffff 'bg 0 'pix 0 'buffered 0
+    'target 0
   ]
   if x11-connected? d [
     n -> win: x11-create-window d width height
@@ -107,10 +125,75 @@ struct Native [
 ; Internal: where drawing lands, the pixmap
 ; while buffered, the window otherwise.
 'native-target :['n Native
-  either [n -> buffered] = 1 [
-    n -> pix
+  either [n -> target] = 0 [
+    either [n -> buffered] = 1 [
+      n -> pix
+    ] [
+      n -> win
+    ]
   ] [
-    n -> win
+    n -> target
+  ]
+]
+; Create a program-owned pixmap surface at w x h.
+; Its pix is 0 when not connected or the server
+; refused, declared; drawing onto it then is a
+; no-op the words below report as false.
+'native-surface-create :['n Native 'w Number
+    'h Number
+  'surf new NativeSurface [
+    'pix 0 'w w 'h h
+  ]
+  if x11-connected? [n -> display] [
+    surf -> pix: x11-create-pixmap
+      [n -> display] [n -> win] w h
+  ]
+  surf
+]
+'native-surface? :['surf NativeSurface
+  [[surf -> pix] = 0] !
+]
+; Redirect drawing onto the surface. False when
+; the surface has no pixmap; target unchanged.
+'native-draw-surface :['n Native
+    'surf NativeSurface
+  either [surf -> pix] = 0 [
+    false
+  ] [
+    n -> target: surf -> pix
+    true
+  ]
+]
+; Drawing back to the window (or the double
+; buffer pixmap while buffered).
+'native-draw-window :['n Native
+  n -> target: 0
+  true
+]
+; Copy the whole surface onto the window at x y.
+; False when the surface has no pixmap.
+'native-surface-blit :['n Native
+    'surf NativeSurface 'x Number 'y Number
+  either [surf -> pix] = 0 [
+    false
+  ] [
+    x11-copy-area [n -> display] [surf -> pix]
+      [n -> win] [n -> gc] 0 0
+      [surf -> w] [surf -> h] x y
+  ]
+]
+'native-surface-free :['n Native
+    'surf NativeSurface
+  either [surf -> pix] = 0 [
+    false
+  ] [
+    if [n -> target] = [surf -> pix] [
+      n -> target: 0
+    ]
+    drop x11-free-pixmap [n -> display]
+      [surf -> pix]
+    surf -> pix: 0
+    true
   ]
 ]
 'native-buffered? :['n Native
