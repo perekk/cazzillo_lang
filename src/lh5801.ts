@@ -1599,6 +1599,17 @@ const RT_SCRATCH = [
     "RT_HEAP", "RT_CURSOR", "RT_COUNT", "RT_PTR", "RT_LEN",
 ];
 
+// Offset of element index for a power-of-two element
+// size known at compile time: shift the index word in
+// place, never a generic MUL16 (16-iteration software
+// multiply) for index*2/4/8.
+function shiftWord(label: string, times: number): Assembly {
+    return Array.from({ length: times }, () => [
+        "REC", `LDA ${label}+1`, `ADC ${label}+1`,
+        `STA ${label}+1`,
+        `LDA ${label}`, `ADC ${label}`, `STA ${label}`,
+    ]).flat();
+}
 function popTo(label: string): Assembly {
     if (compact) return storeSlotAt(label);
     usedRuntime.add("POPTO");
@@ -2099,16 +2110,16 @@ function runtimeAsm(): Assembly {
     def("DUP", [], [
         ...POP_Y, ...PUSH_Y, ...PUSH_Y,
     ]);
-    def("AT_WORD", ["MUL16", "ADD16", "LOADW"], [
-        ...popTo("RT_TMP2"), ...popTo("RT_TMP"), ...discardWords(1),
-        ...pushFrom("RT_TMP"), ...pushFrom("RT_TMP2"),
-        "SJP RT_MUL16", "SJP RT_ADD16",
+    def("AT_WORD", ["ADD16", "LOADW"], [
+        ...discardWords(1), ...popTo("RT_TMP"), ...discardWords(1),
+        ...shiftWord("RT_TMP", 1), ...pushFrom("RT_TMP"),
+        "SJP RT_ADD16",
         ...pushImm(0), "SJP RT_LOADW",
     ]);
-    def("AT_PAIR", ["MUL16", "ADD16", "LOADW", "LOADW2", "DUP"], [
-        ...popTo("RT_TMP2"), ...popTo("RT_TMP"), ...discardWords(1),
-        ...pushFrom("RT_TMP"), ...pushFrom("RT_TMP2"),
-        "SJP RT_MUL16", "SJP RT_ADD16", "SJP RT_DUP",
+    def("AT_PAIR", ["ADD16", "LOADW", "LOADW2", "DUP"], [
+        ...discardWords(1), ...popTo("RT_TMP"), ...discardWords(1),
+        ...shiftWord("RT_TMP", 2), ...pushFrom("RT_TMP"),
+        "SJP RT_ADD16", "SJP RT_DUP",
         ...pushImm(0), "SJP RT_LOADW",
         ...pushImm(2), "SJP RT_LOADW2",
     ]);
@@ -2120,10 +2131,10 @@ function runtimeAsm(): Assembly {
         "LDA RT_PTR", "ADC RT_TMP", "STA YH",
         "LDA (Y)", "STA YL", "LDA #$00", "STA YH", ...PUSH_Y,
     ]);
-    def("CHANGE_WORD", ["MUL16", "ADD16"], [
-        // addr,len,index,value,size. The value waits in
-        // RT_DIVIDEND: MUL16/ADD16 destroy RT_RES.
-        ...popTo("RT_TMP2"), ...popTo("RT_DIVIDEND"),
+    def("CHANGE_WORD", ["ADD16"], [
+        // addr,len,index,value,size=2. The value waits
+        // in RT_DIVIDEND: ADD16 destroys RT_RES.
+        ...discardWords(1), ...popTo("RT_DIVIDEND"),
         // bounds: index < len else trap
         ...POP_Y, "LDA YH", "STA RT_TMP", "LDA YL", "STA RT_TMP+1",
         ...POP_Y, "LDA YH", "STA RT_LEN", "LDA YL", "STA RT_LEN+1",
@@ -2132,16 +2143,16 @@ function runtimeAsm(): Assembly {
         "LDA RT_TMP+1", "CPA RT_LEN+1", "BNC RT_CW_ok",
         "RT_CW_trap:", "HLT",
         "RT_CW_ok:",
-        ...pushFrom("RT_TMP"), ...pushFrom("RT_TMP2"),
-        "SJP RT_MUL16", ...runtimeCall("ADD16"),
+        ...shiftWord("RT_TMP", 1), ...pushFrom("RT_TMP"),
+        ...runtimeCall("ADD16"),
         ...popTo("RT_PTR"),
         "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
         "LDA RT_DIVIDEND", "STA (Y)+", "LDA RT_DIVIDEND+1", "STA (Y)",
     ]);
-    def("CHANGE_PAIR", ["MUL16", "ADD16"], [
+    def("CHANGE_PAIR", ["ADD16"], [
         // Pair value waits in RT_DIVIDEND/RT_DIGCOUNT:
-        // MUL16/ADD16 destroy RT_RES and RT_LFT.
-        ...popTo("RT_TMP2"),
+        // ADD16 destroys RT_RES and RT_LFT. size=4.
+        ...discardWords(1),
         ...popTo("RT_DIGCOUNT"), ...popTo("RT_DIVIDEND"),
         ...POP_Y, "LDA YH", "STA RT_TMP", "LDA YL", "STA RT_TMP+1",
         ...POP_Y, "LDA YH", "STA RT_LEN", "LDA YL", "STA RT_LEN+1",
@@ -2150,8 +2161,8 @@ function runtimeAsm(): Assembly {
         "LDA RT_TMP+1", "CPA RT_LEN+1", "BNC RT_CP_ok",
         "RT_CP_trap:", "HLT",
         "RT_CP_ok:",
-        ...pushFrom("RT_TMP"), ...pushFrom("RT_TMP2"),
-        "SJP RT_MUL16", ...runtimeCall("ADD16"),
+        ...shiftWord("RT_TMP", 2), ...pushFrom("RT_TMP"),
+        ...runtimeCall("ADD16"),
         ...popTo("RT_PTR"),
         "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
         "LDA RT_DIVIDEND", "STA (Y)+", "LDA RT_DIVIDEND+1", "STA (Y)+",
@@ -3024,14 +3035,15 @@ function wideRuntime(
         "DEC U", "LDA RT_PTR+1", "STA (U)",
         "DEC U", "LDA RT_PTR", "STA (U)",
     ]);
-    def("AT_WIDE8", ["MUL16", "ADD16", "LOADWIDE8"], [
+    def("AT_WIDE8", ["ADD16", "LOADWIDE8"], [
         "INC U", "INC U",
         ...popToWide("RT_WTMP"), "INC U", "INC U",
-        ...pushFromWide("RT_WTMP"), ...pushImmWide(8),
-        "SJP RT_MUL16", "SJP RT_ADD16",
+        ...shiftWord("RT_WTMP", 3),
+        ...pushFromWide("RT_WTMP"),
+        "SJP RT_ADD16",
         ...pushImmWide(0), "SJP RT_LOADWIDE8",
     ]);
-    def("CHANGE_WIDE8", ["MUL16", "ADD16"], [
+    def("CHANGE_WIDE8", ["ADD16"], [
         "INC U", "INC U",
         ...popBytes("RT_WCAST", 8),
         ...popToWide("RT_WTMP"), ...popToWide("RT_LEN"),
@@ -3040,8 +3052,9 @@ function wideRuntime(
         "LDA RT_WTMP+1", "CPA RT_LEN+1", "BNC RT_CHANGE_WIDE8_ok",
         "RT_CHANGE_WIDE8_trap:", "HLT",
         "RT_CHANGE_WIDE8_ok:",
-        ...pushFromWide("RT_WTMP"), ...pushImmWide(8),
-        "SJP RT_MUL16", "SJP RT_ADD16",
+        ...shiftWord("RT_WTMP", 3),
+        ...pushFromWide("RT_WTMP"),
+        "SJP RT_ADD16",
         ...popToWide("RT_PTR"),
         "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
         ...Array.from({ length: 8 }, (_, i) => [

@@ -1,0 +1,69 @@
+// Sharp at/change offset: element size is a power of
+// two known at compile time (word 2, pair 4, wide 8),
+// so the runtime helpers must shift the index, never
+// call the 16-iteration generic MUL16. Regression:
+// non-compact Byte arrays (2-byte elements) ran sieve
+// 2.7x slower than compact packed bytes for this alone.
+import { compileCazzillo } from "../cazz.ts";
+
+const root = new URL("..", import.meta.url).pathname;
+const files: Record<string, string> = {};
+for (const name of ["core", "std", "runtime", "sharp", "decimal",
+    "sharp-real"]) {
+    files[`/lib/${name}.cazz`] =
+        Deno.readTextFileSync(root + `lib/${name}.cazz`);
+}
+
+let failures = 0;
+const check = (name: string, ok: boolean, detail = "") => {
+    console.log(`${ok ? "ok" : "FAIL"} ${name} ${detail}`);
+    if (!ok) failures++;
+};
+
+const cases: [string, string, string[]][] = [
+    ["word", `include "lib/sharp.cazz"
+'a array 300 Number
+change a 257 1234
+prin [a at 257]`,
+        ["RT_AT_WORD:", "RT_CHANGE_WORD:"]],
+    ["byte-noncompact", `include "lib/sharp.cazz"
+'a array 300 Byte
+change a 257 7 !<
+prin [a at 257]`,
+        ["RT_AT_WORD:", "RT_CHANGE_WORD:"]],
+    ["wide8", `include "lib/sharp.cazz"
+'a array 4 2Long
+change a 3 123456789 !2l
+prin [a at 3]`,
+        ["RT_AT_WIDE8:", "RT_CHANGE_WIDE8:"]],
+];
+
+for (const compact of [false, true]) {
+    for (const [name, source, labels] of cases) {
+        const built = await compileCazzillo({
+            files: { ...files, "/main.cazz": source },
+            entry: "/main.cazz", target: "sharp",
+            sharpRam: 8192, sharpRom: "A03", compact,
+            logLevel: "quiet",
+        });
+        const asm = built.asm ?? "";
+        const tag = `${name} compact=${compact}`;
+        check(tag + " compiles", built.binary !== undefined);
+        for (const label of labels) {
+            const start = asm.indexOf(label);
+            if (compact && name === "byte-noncompact") {
+                // Packed byte elements use AT_BYTE instead.
+                check(tag + " packed byte path",
+                    asm.includes("RT_AT_BYTE:"), label);
+                continue;
+            }
+            check(tag + " has " + label, start >= 0);
+            if (start < 0) continue;
+            const body = asm.slice(start, asm.indexOf("\nRTN", start));
+            check(tag + " " + label + " no MUL16",
+                !body.includes("RT_MUL16"), body.slice(0, 120));
+        }
+    }
+}
+console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);
+if (failures > 0) Deno.exit(1);
