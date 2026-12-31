@@ -51,11 +51,12 @@
 ; hires); blit/grab keep the C64 packed
 ; bit format; border is the letterbox
 ; colour; wait-blank presents and paces a frame;
-; key-down? takes an X keycode until the C64
-; keymap phase maps KEY_* codes. Sprites are software
-; with the C64 spr* vocabulary, 256 instances;
-; patterns and sound are later phases,
-; seams declared in the report.
+; key-down? takes the C64 KEY_* codes, mapped
+; through X keysyms (layout independent). Sprites
+; are software with the C64 spr* vocabulary, 256
+; instances; fill/line patterns and zonal
+; color-box follow the C64 semantics below;
+; sound is a later phase.
 ;
 ; Declared later: bitmap text/font, full keymap,
 ; MIT-SHM presentation, bilinear smoothing as an
@@ -117,6 +118,7 @@ struct Retro [
 'retro-frame-start 0
 'retro-palette-gen 0
 'retro-keys x11-zeros 256
+'retro-outline-pat 0
 'retro-dummy-screen :[ new Retro [
   'display [new XDisplay [
     'sock [socket-closed] 'reason "closed" 'rid-base 0
@@ -221,6 +223,105 @@ struct Retro [
 ; are logical 320x200; anything outside is clipped,
 ; never wrapped onto the next row.
 ; ----------------------------------------------------------------
+; Patterns (Lorenzo, C64 semantics): fill-pattern
+; is an 8x8 tile aligned to the screen, row y
+; band 7, bit x band 7; a 1 bit writes the
+; current colour, a 0 bit the background, inside
+; the shape. Fewer than 8 rows/bytes or 8 chars
+; tile by repeat. line-pattern is one byte
+; rotated along the walk, MSB first, phase
+; restarting at each primitive (rect keeps one
+; phase around its perimeter); clipped steps
+; still consume their bit. Default full (255):
+; primitives draw exactly as before, and setting
+; a full pattern turns it off again. Honoured
+; by plot, fill-rect, fill-circle, gtext and
+; blit (fill, source ANDed with the tile) and by
+; line, rect, circle, ellipse (line). grab,
+; clear-graphics and color-box ignore patterns;
+; rawplot/rawline are state-free by contract.
+'retro-fill-rows x11-zeros 8
+'retro-fill-pat-on 0 !<
+'retro-line-pat-byte 255 !<
+'retro-line-pat-phase 255 !<
+'retro-line-pat-on 0 !<
+'retro-fill-refresh :[
+  'on 0 !<
+  'i 0
+  while i < 8 [
+    if [peek [retro-fill-rows !addr + i]] < 255 !< [on: 1 !<]
+    inc i
+  ]
+  retro-fill-pat-on: on
+]
+'fill-pattern :['rows array String
+  if rows # > 0 [
+    'r 0
+    while r < 8 [
+      'row rows at [r % rows #]
+      'v 0 !<
+      if row # > 0 [
+        'c 0
+        while c < 8 [
+          v: v shl 1
+          if [peek [row !addr + c % row #]] = 35 !< [v: v bor 1 !<]
+          inc c
+        ]
+      ]
+      poke [retro-fill-rows !addr + r] v
+      inc r
+    ]
+    retro-fill-refresh
+  ]
+]
+'fill-pattern :['bytes array Byte
+  if bytes # > 0 [
+    'r 0
+    while r < 8 [
+      poke [retro-fill-rows !addr + r] bytes at [r % bytes #]
+      inc r
+    ]
+    retro-fill-refresh
+  ]
+]
+'line-pattern :['s String
+  if s # > 0 [
+    'v 0 !<
+    'c 0
+    while c < 8 [
+      v: v shl 1
+      if [peek [s !addr + c % s #]] = 35 !< [v: v bor 1 !<]
+      inc c
+    ]
+    retro-line-pat-byte: v
+    retro-line-pat-on: [either v < 255 !< [1] [0]] !<
+  ]
+]
+'line-pattern :['b Byte
+  retro-line-pat-byte: b
+  retro-line-pat-on: [either b < 255 !< [1] [0]] !<
+]
+'retro-fill-color :['x Number 'y Number
+  either [[peek [retro-fill-rows !addr + [y band 7]]] !n
+      band [128 / [1 shl [x band 7]]]] > 0 [
+    retro-current-color
+  ] [
+    retro-background-color
+  ]
+]
+'retro-linepat-reset :[
+  retro-line-pat-phase: retro-line-pat-byte
+]
+'retro-linepat-color :[
+  'ph retro-line-pat-phase
+  retro-line-pat-phase: [ph shl 1 bor [ph shr 7]] !<
+  either [ph band 128] > 0 !< [
+    retro-current-color
+  ] [
+    retro-background-color
+  ]
+]
+
 'retro-clear :['r Retro 'color Byte
   retro-spr-committed: 0
   'chunk os-buffer 1
@@ -323,14 +424,14 @@ struct Retro [
   'y 0 !sn
   'err 0 !sn - rad !sn
   while x >= y [
-    retro-plot r [cx !sn + x] !n [cy !sn + y] !n color
-    retro-plot r [cx !sn + y] !n [cy !sn + x] !n color
-    retro-plot r [cx !sn - y] !n [cy !sn + x] !n color
-    retro-plot r [cx !sn - x] !n [cy !sn + y] !n color
-    retro-plot r [cx !sn - x] !n [cy !sn - y] !n color
-    retro-plot r [cx !sn - y] !n [cy !sn - x] !n color
-    retro-plot r [cx !sn + y] !n [cy !sn - x] !n color
-    retro-plot r [cx !sn + x] !n [cy !sn - y] !n color
+    retro-plot r [cx !sn + x] !n [cy !sn + y] !n either retro-outline-pat > 0 [ retro-linepat-color ] [ color ]
+    retro-plot r [cx !sn + y] !n [cy !sn + x] !n either retro-outline-pat > 0 [ retro-linepat-color ] [ color ]
+    retro-plot r [cx !sn - y] !n [cy !sn + x] !n either retro-outline-pat > 0 [ retro-linepat-color ] [ color ]
+    retro-plot r [cx !sn - x] !n [cy !sn + y] !n either retro-outline-pat > 0 [ retro-linepat-color ] [ color ]
+    retro-plot r [cx !sn - x] !n [cy !sn - y] !n either retro-outline-pat > 0 [ retro-linepat-color ] [ color ]
+    retro-plot r [cx !sn - y] !n [cy !sn - x] !n either retro-outline-pat > 0 [ retro-linepat-color ] [ color ]
+    retro-plot r [cx !sn + y] !n [cy !sn - x] !n either retro-outline-pat > 0 [ retro-linepat-color ] [ color ]
+    retro-plot r [cx !sn + x] !n [cy !sn - y] !n either retro-outline-pat > 0 [ retro-linepat-color ] [ color ]
     y: y + 1 !sn
     either err <= 0 !sn [
       err: err + y * 2 !sn + 1 !sn
@@ -540,6 +641,56 @@ struct Retro [
 ; keep the explicit screen for probes and tools.
 ; ----------------------------------------------------------------
 
+
+; Patterned Bresenham walk, phase owned by the
+; dispatching primitive.
+'retro-line-pat :['x1 Number 'y1 Number
+    'x2 Number 'y2 Number
+  'dx either x2 >= x1 [ x2 - x1 ] [ x1 - x2 ]
+  'dy either y2 >= y1 [ y2 - y1 ] [ y1 - y2 ]
+  'sx either x2 >= x1 [ 1 !sn ] [ 0 !sn - 1 !sn ]
+  'sy either y2 >= y1 [ 1 !sn ] [ 0 !sn - 1 !sn ]
+  'x x1 !sn
+  'y y1 !sn
+  'err dx !sn - dy !sn
+  'done false
+  while done ! [
+    retro-plot retro-screen x !n y !n retro-linepat-color
+    either [x = x2 !sn] and [y = y2 !sn] [
+      done: true
+    ] [
+      'e2 err * 2 !sn
+      if e2 > [0 !sn - dy !sn] [
+        err: err - dy !sn
+        x: x + sx
+      ]
+      if e2 < dx !sn [
+        err: err + dx !sn
+        y: y + sy
+      ]
+    ]
+  ]
+]
+'retro-fill-rect-pat :['x Number 'y Number
+    'w Number 'h Number
+  'j y
+  while j < y + h [
+    'i x
+    while i < x + w [
+      retro-plot retro-screen i j retro-fill-color i j
+      inc i
+    ]
+    inc j
+  ]
+]
+'retro-hline-pat :['x Number 'y Number 'w Number
+  'i x
+  while i < x + w [
+    retro-plot retro-screen i y retro-fill-color i y
+    inc i
+  ]
+]
+
 'color :['c GfxColor retro-current-color: c !< ]
 'border :['c GfxColor retro-border-color: c !< ]
 'background :['c GfxColor
@@ -549,10 +700,35 @@ struct Retro [
   retro-clear retro-screen retro-background-color
 ]
 'plot :['x Number 'y Number
-  retro-plot retro-screen x y retro-current-color
+  retro-plot retro-screen x y
+    either retro-fill-pat-on > 0 !< [
+      retro-fill-color x y
+    ] [
+      retro-current-color
+    ]
 ]
 'plot :['x SNumber 'y SNumber
-  retro-plot retro-screen x !n y !n retro-current-color
+  plot x !n y !n
+]
+; rawplot/rawline: state-free by contract, no
+; clip, no pattern, always the current colour;
+; endpoints assumed on screen, undefined
+; outside, exactly the C64 contract.
+'rawplot :['x Number 'y Number
+  retro-spr-committed: 0
+  poke [[retro-screen -> fb] !addr
+    + y * [retro-screen -> logical-w] + x]
+    retro-current-color
+]
+'rawplot :['x SNumber 'y SNumber
+  rawplot x !n y !n
+]
+'rawline :['x1 Number 'y1 Number 'x2 Number 'y2 Number
+  retro-line retro-screen x1 y1 x2 y2
+    retro-current-color
+]
+'rawline :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  rawline x1 !n y1 !n x2 !n y2 !n
 ]
 'unplot :['x Number 'y Number
   retro-plot retro-screen x y retro-background-color
@@ -567,44 +743,137 @@ struct Retro [
   retro-point retro-screen x !n y !n
 ]
 'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number
-  retro-line retro-screen x1 y1 x2 y2
-    retro-current-color
+  either retro-line-pat-on > 0 !< [
+    retro-linepat-reset
+    retro-line-pat x1 y1 x2 y2
+  ] [
+    retro-line retro-screen x1 y1 x2 y2
+      retro-current-color
+  ]
 ]
 'line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  retro-line retro-screen x1 !n y1 !n x2 !n y2 !n
-    retro-current-color
+  line x1 !n y1 !n x2 !n y2 !n
 ]
 'rect :['x Number 'y Number 'w Number 'h Number
-  retro-rect retro-screen x y w h retro-current-color
+  either [w > 0] and [h > 0] and
+      [retro-line-pat-on > 0 !<] [
+    retro-linepat-reset
+    retro-line-pat x y [x + w - 1] y
+    retro-line-pat [x + w - 1] y [x + w - 1] [y + h - 1]
+    retro-line-pat [x + w - 1] [y + h - 1] x [y + h - 1]
+    retro-line-pat x [y + h - 1] x y
+  ] [
+    retro-rect retro-screen x y w h retro-current-color
+  ]
 ]
 'rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
-  retro-rect retro-screen x !n y !n w !n h !n
-    retro-current-color
+  rect x !n y !n w !n h !n
 ]
 'fill-rect :['x Number 'y Number 'w Number 'h Number
-  retro-fill-rect retro-screen x y w h
-    retro-current-color
+  either retro-fill-pat-on > 0 !< [
+    retro-fill-rect-pat x y w h
+  ] [
+    retro-fill-rect retro-screen x y w h
+      retro-current-color
+  ]
 ]
 'fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
-  retro-fill-rect retro-screen x !n y !n w !n h !n
-    retro-current-color
+  fill-rect x !n y !n w !n h !n
 ]
 'circle :['cx Number 'cy Number 'r Number
-  retro-circle retro-screen cx cy r retro-current-color
+  either retro-line-pat-on > 0 !< [
+    retro-linepat-reset
+    retro-outline-pat: 1
+    retro-circle retro-screen cx cy r retro-current-color
+    retro-outline-pat: 0
+  ] [
+    retro-circle retro-screen cx cy r retro-current-color
+  ]
 ]
 'circle :['cx SNumber 'cy SNumber 'r SNumber
-  retro-circle retro-screen cx !n cy !n r !n
-    retro-current-color
+  circle cx !n cy !n r !n
 ]
 'fill-circle :['cx Number 'cy Number 'r Number
-  retro-fill-circle retro-screen cx cy r
-    retro-current-color
+  either retro-fill-pat-on > 0 !< [
+    'dy 0
+    while dy <= r [
+      'dx r
+      while [dx * dx + dy * dy] > [r * r] [
+        dec dx
+      ]
+      retro-hline-pat [cx !sn - dx !sn] !n
+        [cy !sn - dy !sn] !n dx * 2 + 1
+      if dy > 0 [
+        retro-hline-pat [cx !sn - dx !sn] !n
+          [cy !sn + dy !sn] !n dx * 2 + 1
+      ]
+      inc dy
+    ]
+  ] [
+    retro-fill-circle retro-screen cx cy r
+      retro-current-color
+  ]
 ]
 'fill-circle :['cx SNumber 'cy SNumber 'r SNumber
-  retro-fill-circle retro-screen cx !n cy !n r !n
-    retro-current-color
+  fill-circle cx !n cy !n r !n
 ]
 ; Integer square root, Newton from above.
+
+; color-box fg bg x y w h (C64 zonal colour):
+; every 8x8 cell the pixel rectangle touches,
+; rounded outward and clipped, takes fg where
+; the pixel is not the background colour and bg
+; where it is, the canonical form of the C64
+; bit-plus-cell-colours: colour a zone once,
+; then draw into it, or recolour a drawn zone.
+; Ignores patterns, as on the C64.
+'color-box :['fg GfxColor 'bg GfxColor
+    'x Number 'y Number 'w Number 'h Number
+  if [w > 0] and [h > 0] [
+    'x1 [x / 8] * 8
+    'y1 [y / 8] * 8
+    'x2 either [x + w] % 8 = 0 [ x + w ] [
+      [[x + w] / 8 + 1] * 8
+    ]
+    'y2 either [y + h] % 8 = 0 [ y + h ] [
+      [[y + h] / 8 + 1] * 8
+    ]
+    if x2 > [retro-screen -> logical-w] [
+      x2: retro-screen -> logical-w
+    ]
+    if y2 > [retro-screen -> logical-h] [
+      y2: retro-screen -> logical-h
+    ]
+    retro-spr-committed: 0
+    'j y1
+    while j < y2 [
+      'i x1
+      while i < x2 [
+        poke [[retro-screen -> fb] !addr
+          + j * [retro-screen -> logical-w] + i]
+          either [peek [[retro-screen -> fb] !addr
+              + j * [retro-screen -> logical-w] + i]] =
+              retro-background-color [
+            bg !<
+          ] [
+            fg !<
+          ]
+        inc i
+      ]
+      inc j
+    ]
+  ]
+]
+'color-box :['fg GfxColor 'bg GfxColor
+    'x SNumber 'y SNumber 'w SNumber 'h SNumber
+  'cx x 'cy y 'cw w 'ch h
+  if cx < 0 [ cw: cw + cx cx: 0 ]
+  if cy < 0 [ ch: ch + cy cy: 0 ]
+  if [cw > 0] and [ch > 0] [
+    color-box fg bg cx !n cy !n cw !n ch !n
+  ]
+]
+
 'retro-isqrt :['n Number
   either n = 0 [
     0
@@ -619,19 +888,20 @@ struct Retro [
   ]
 ]
 'ellipse :['cx Number 'cy Number 'rx Number 'ry Number
+  if retro-line-pat-on > 0 !< [ retro-linepat-reset retro-outline-pat: 1 ]
   'dx 0
   while dx <= rx [
     'dy either rx = 0 [ ry ] [
       ry * [retro-isqrt [rx * rx - dx * dx]] / rx
     ]
     retro-plot retro-screen cx + dx cy + dy
-      retro-current-color
+      either retro-outline-pat > 0 [ retro-linepat-color ] [ retro-current-color ]
     retro-plot retro-screen cx - dx cy + dy
-      retro-current-color
+      either retro-outline-pat > 0 [ retro-linepat-color ] [ retro-current-color ]
     retro-plot retro-screen cx + dx cy - dy
-      retro-current-color
+      either retro-outline-pat > 0 [ retro-linepat-color ] [ retro-current-color ]
     retro-plot retro-screen cx - dx cy - dy
-      retro-current-color
+      either retro-outline-pat > 0 [ retro-linepat-color ] [ retro-current-color ]
     inc dx
   ]
   'dy 0
@@ -640,15 +910,16 @@ struct Retro [
       rx * [retro-isqrt [ry * ry - dy * dy]] / ry
     ]
     retro-plot retro-screen cx + dx cy + dy
-      retro-current-color
+      either retro-outline-pat > 0 [ retro-linepat-color ] [ retro-current-color ]
     retro-plot retro-screen cx - dx cy + dy
-      retro-current-color
+      either retro-outline-pat > 0 [ retro-linepat-color ] [ retro-current-color ]
     retro-plot retro-screen cx + dx cy - dy
-      retro-current-color
+      either retro-outline-pat > 0 [ retro-linepat-color ] [ retro-current-color ]
     retro-plot retro-screen cx - dx cy - dy
-      retro-current-color
+      either retro-outline-pat > 0 [ retro-linepat-color ] [ retro-current-color ]
     inc dy
   ]
+  retro-outline-pat: 0
 ]
 'ellipse :['cx SNumber 'cy SNumber 'rx SNumber 'ry SNumber
   ellipse cx !n cy !n rx !n ry !n
@@ -695,7 +966,13 @@ struct Retro [
     'i 0
     while i < w [
       'src [arr at j * stride + i / 8] !n
-      'bit src band [128 / [1 shl [i % 8]]] > 0
+      'bit [src band [128 / [1 shl [i % 8]]] > 0] and
+        [either retro-fill-pat-on > 0 !< [
+          [retro-fill-color x + i y + j] =
+            retro-current-color
+        ] [
+          true
+        ]]
       'dst [retro-point retro-screen x + i y + j] =
         retro-background-color
       'on either gfx-blit-mode-value = 0 !< [
@@ -1368,6 +1645,10 @@ def default-charset 0
     'gy 0
     while gy < 8 [
       'bits [peek [retro-charset !addr + glyph * 8 + gy]] !n
+      if retro-fill-pat-on > 0 !< [
+        bits: bits band
+          [peek [retro-fill-rows !addr + [[row * 8 + gy] band 7]]] !n
+      ]
       'gx 0
       while gx < 8 [
         retro-plot retro-screen

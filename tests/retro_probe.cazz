@@ -105,6 +105,68 @@ copy-charset custom-charset
 gtext 3 1 "A"
 check "gtext redefinable font" [point 24 8] = WHITE !<
 
+
+; Patterns, color-box, raw (Lorenzo): C64
+; semantics, canonical checksum repeatable.
+background BLACK clear-graphics
+color WHITE
+'pat-checker array ["#.#.#.#." ".#.#.#.#"]
+fill-pattern pat-checker
+fill-rect 0 0 4 4
+check "fill pattern checker"
+  [[point 0 0] = WHITE !<] and
+  [[point 1 0] = BLACK !<] and
+  [[point 1 1] = WHITE !<] and
+  [[point 2 1] = BLACK !<]
+plot 5 0
+check "fill pattern plot" [point 5 0] = BLACK !<
+'sum-pat retro-checksum
+background BLACK clear-graphics
+color WHITE fill-rect 0 0 4 4 plot 5 0
+check "pattern checksum canonical"
+  retro-checksum = sum-pat
+'pat-full array [255 !<]
+fill-pattern pat-full
+color WHITE fill-rect 0 0 2 1
+check "fill pattern off" [point 1 0] = WHITE !<
+background BLACK clear-graphics
+color WHITE
+line-pattern "#."
+line 10 10 13 10
+check "line pattern dash"
+  [[point 10 10] = WHITE !<] and
+  [[point 11 10] = BLACK !<] and
+  [[point 12 10] = WHITE !<]
+rect 20 20 4 4
+; Corner 20,20 is overwritten by the last
+; perimeter step, phase bit 15, as on the C64.
+check "line pattern rect phase"
+  [[point 22 20] = WHITE !<] and
+  [[point 21 20] = BLACK !<] and
+  [[point 20 20] = BLACK !<]
+rawplot 11 10
+rawline 30 10 32 10
+check "raw ignores pattern"
+  [[point 11 10] = WHITE !<] and
+  [[point 31 10] = WHITE !<]
+line-pattern 255 !<
+background BLACK clear-graphics
+color WHITE fill-rect 9 9 2 2
+color-box RED BLUE 8 8 8 8
+check "color-box zonal"
+  [[point 9 9] = RED !<] and
+  [[point 8 8] = BLUE !<] and
+  [[point 15 15] = BLUE !<] and
+  [[point 16 16] = BLACK !<]
+check "color-box present" retro-present r
+check "color-box sync" x11-sync d
+check "color-box pixel"
+  [x11-read-pixel d [r -> win]
+    [r -> dest-x] + 10 * [r -> dest-w] / 320
+    [r -> dest-y] + 10 * [r -> dest-h] / 200] =
+    x11-color d 136 0 0
+background BLACK clear-graphics
+
 ; Sprites (Ilaria): software, C64 vocabulary,
 ; 256 instances, wrap, priority, collisions.
 background BLACK clear-graphics

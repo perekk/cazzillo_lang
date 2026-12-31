@@ -1,0 +1,43 @@
+; Retro patterns demo (Lorenzo): fill/line
+; patterns and zonal color-box with the C64
+; vocabulary unchanged. Resize freely; key,
+; click or close exits.
+; Run: cazz linux compile examples/x86/222_retro_patterns.cazz
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+include "lib/file.cazz"
+include "lib/x11.cazz"
+include "lib/retro.cazz"
+'pat-diag array ["#...#..." ".#...#.." "..#...#." "...#...#"]
+'pat-full array [255 !<]
+'r retro-open "cazzillo patterns" 960 600
+either retro-connected? r [
+  border BLACK background BLACK
+  copy-charset default-charset
+  'open true
+  't 0
+  while open [
+    background BLACK clear-graphics
+    color-box WHITE BLUE 0 0 320 200
+    color WHITE
+    fill-pattern pat-diag
+    fill-circle 80 100 56
+    fill-pattern pat-full
+    color YELLOW
+    line-pattern "##.."
+    circle 240 100 56
+    rect 24 24 272 152
+    line-pattern 255 !<
+    color WHITE gtext 11 2 "PATTERN"
+    inc t
+    wait-blank
+    'ev retro-next-event r 0
+    if [[ev -> type] = 2] or [[ev -> type] = 4] or
+       [retro-close-event? r ev] [ open: false ]
+  ]
+  drop retro-close r
+  print "chiusa"
+] [
+  prin "X11 non disponibile: " print retro-error r
+]
