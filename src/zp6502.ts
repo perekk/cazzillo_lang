@@ -2423,6 +2423,10 @@ export function analyzeZpByteRanges(ast: Token) {
     type RangeEvent = {
         map: Map<Token, number>, key: Token,
         expr?: Token, constant?: number, arrayKey?: Token,
+        // Added to the expression byte maximum: a
+        // guarded self-plus b: b + k under b < bound
+        // lands at most at bound - 1 + k.
+        add?: number,
         enclosing?: FunctionSignature,
     };
     const events: RangeEvent[] = [];
@@ -3055,7 +3059,29 @@ export function analyzeZpByteRanges(ast: Token) {
                             && zpIntervalOf(lowerGuard.boundExpr).lo
                                 + (lowerGuard.strict ? 1 : 0)
                                 - minusStep >= 0;
-                        if (!minusNoWrap) {
+                        // The guarded self-plus mirror of
+                        // the guarded inc maximum: b: b + k
+                        // under b < bound lands at most at
+                        // bound - 1 + k (bound + k under
+                        // b <= bound), instead of the
+                        // self-referential expression
+                        // widening the maximum to 255. The
+                        // interval hi already bounded the
+                        // consumers; the byte-maximum map
+                        // now agrees with it.
+                        const plusGuarded = step !== undefined
+                            && step > 0 && guard !== undefined
+                            && !zpExprReferencesDef(
+                                guard.boundExpr, def.token);
+                        if (plusGuarded) {
+                            events.push({
+                                enclosing: current,
+                                map: S.zpByteScalarMax,
+                                key: def.token,
+                                expr: guard.boundExpr,
+                                add: step - (guard.strict ? 1 : 0),
+                            });
+                        } else if (!minusNoWrap) {
                             events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, expr: child });
                         }
                     }
@@ -3124,12 +3150,11 @@ export function analyzeZpByteRanges(ast: Token) {
                     });
                     if (def.internalType === "byte") {
                         seed(S.zpByteScalarMax, def.token);
-                        events.push(guard.strict
-                            ? {
-                                enclosing: current, map: S.zpByteScalarMax, key: def.token,
-                                expr: guard.boundExpr,
-                            }
-                            : { enclosing: current, map: S.zpByteScalarMax, key: def.token, constant: 255 });
+                        events.push({
+                            enclosing: current, map: S.zpByteScalarMax, key: def.token,
+                            expr: guard.boundExpr,
+                            add: guard.strict ? 0 : 1,
+                        });
                     }
                 } else {
                     // Unguarded repeated inc reaches the cap.
@@ -4534,7 +4559,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 && event.expr.type !== "mod" && event.expr.type !== "div") {
                 value = 255;
             } else {
-                value = zpByteMaxOf(event.expr!);
+                value = Math.min(255,
+                    zpByteMaxOf(event.expr!) + (event.add ?? 0));
             }
             if (value > (event.map.get(event.key) ?? 0)) {
                 event.map.set(event.key, value);
