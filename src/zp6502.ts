@@ -2969,29 +2969,35 @@ export function analyzeZpByteRanges(ast: Token) {
     // field read (while e -> pos < 100): both join into
     // zpScalarInterval under that key, so one guard shape
     // serves the induction-step events and the read stamp.
-    const guardOf = (cond: Token): { key: Token, guard: Guard } | undefined => {
+    const guardOf = (cond: Token):
+        { key: Token, guard: Guard, field: boolean } | undefined => {
         const token = zpUnwrapExpr(cond);
         if (token.childs.length !== 2) return undefined;
-        const keySide = (side: Token): Token | undefined => {
+        const keySide = (side: Token):
+            { key: Token, field: boolean } | undefined => {
             const inner = zpUnwrapExpr(side);
             if (inner.type === "word" && inner.childs.length === 0) {
-                return zpValueDef(inner)?.token;
+                const key = zpValueDef(inner)?.token;
+                return key === undefined ? undefined
+                    : { key, field: false };
             }
             if (inner.type === "arrow") {
-                return zpStructField(inner)?.key;
+                const key = zpStructField(inner)?.key;
+                return key === undefined ? undefined
+                    : { key, field: true };
             }
             return undefined;
         };
         if (token.type === "lt" || token.type === "lteq") {
-            const key = keySide(token.childs[0]);
-            if (key !== undefined) {
-                return { key, guard: { boundExpr: token.childs[1], strict: token.type === "lt" } };
+            const found = keySide(token.childs[0]);
+            if (found !== undefined) {
+                return { ...found, guard: { boundExpr: token.childs[1], strict: token.type === "lt" } };
             }
         }
         if (token.type === "gt" || token.type === "gteq") {
-            const key = keySide(token.childs[1]);
-            if (key !== undefined) {
-                return { key, guard: { boundExpr: token.childs[0], strict: token.type === "gt" } };
+            const found = keySide(token.childs[1]);
+            if (found !== undefined) {
+                return { ...found, guard: { boundExpr: token.childs[0], strict: token.type === "gt" } };
             }
         }
         return undefined;
@@ -3001,30 +3007,35 @@ export function analyzeZpByteRanges(ast: Token) {
     // body. Only the read stamp uses it; induction
     // steps keep the upper guard.
     const lowerGuardOf = (cond: Token):
-        { key: Token, guard: Guard } | undefined => {
+        { key: Token, guard: Guard, field: boolean } | undefined => {
         const token = zpUnwrapExpr(cond);
         if (token.childs.length !== 2) return undefined;
-        const keySide = (side: Token): Token | undefined => {
+        const keySide = (side: Token):
+            { key: Token, field: boolean } | undefined => {
             const inner = zpUnwrapExpr(side);
             if (inner.type === "word" && inner.childs.length === 0) {
-                return zpValueDef(inner)?.token;
+                const key = zpValueDef(inner)?.token;
+                return key === undefined ? undefined
+                    : { key, field: false };
             }
             if (inner.type === "arrow") {
-                return zpStructField(inner)?.key;
+                const key = zpStructField(inner)?.key;
+                return key === undefined ? undefined
+                    : { key, field: true };
             }
             return undefined;
         };
         if (token.type === "gt" || token.type === "gteq") {
-            const key = keySide(token.childs[0]);
-            if (key !== undefined) {
-                return { key, guard: { boundExpr: token.childs[1],
+            const found = keySide(token.childs[0]);
+            if (found !== undefined) {
+                return { ...found, guard: { boundExpr: token.childs[1],
                     strict: token.type === "gt" } };
             }
         }
         if (token.type === "lt" || token.type === "lteq") {
-            const key = keySide(token.childs[1]);
-            if (key !== undefined) {
-                return { key, guard: { boundExpr: token.childs[0],
+            const found = keySide(token.childs[1]);
+            if (found !== undefined) {
+                return { ...found, guard: { boundExpr: token.childs[0],
                     strict: token.type === "lt" } };
             }
         }
@@ -3045,7 +3056,8 @@ export function analyzeZpByteRanges(ast: Token) {
     // strictness flips under inversion, as the single
     // guard forms already did.
     const branchGuards = (cond: Token, invert = false):
-        Array<{ key: Token, guard: Guard, lower: boolean }> => {
+        Array<{ key: Token, guard: Guard, lower: boolean,
+            field: boolean }> => {
         const token = zpUnwrapExpr(cond);
         if (token.childs.length === 2
             && ((token.type === "and" && !invert)
@@ -3074,10 +3086,11 @@ export function analyzeZpByteRanges(ast: Token) {
             return branchGuards(token.childs[0], !invert);
         }
         const found: Array<{ key: Token, guard: Guard,
-            lower: boolean }> = [];
+            lower: boolean, field: boolean }> = [];
         const upper = guardOf(cond);
         if (upper !== undefined) {
-            found.push({ key: upper.key, lower: invert,
+            found.push({ key: upper.key, field: upper.field,
+                lower: invert,
                 guard: invert
                     ? { boundExpr: upper.guard.boundExpr,
                         strict: !upper.guard.strict }
@@ -3085,7 +3098,8 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         const lower = lowerGuardOf(cond);
         if (lower !== undefined) {
-            found.push({ key: lower.key, lower: !invert,
+            found.push({ key: lower.key, field: lower.field,
+                lower: !invert,
                 guard: invert
                     ? { boundExpr: lower.guard.boundExpr,
                         strict: !lower.guard.strict }
@@ -6368,11 +6382,108 @@ export function analyzeZpByteRanges(ast: Token) {
     // condition that proves the variable below or above
     // a bound, and the inverse bound in an either else
     // branch. The stamp holds in traversal order until
-    // the variable is assigned or incremented; a nested
-    // definition body runs at call time, outside the
-    // guard, and gets no stamp.
+    // the variable may be assigned: directly, inside a
+    // branch (the branch stamps through a copy of the
+    // guard map, so the assignment must also kill the
+    // enclosing stamp after the branch), or by a call
+    // whose callee assigns it (a global, a captured
+    // variable), transitively. A poke or asm can write
+    // anything and kills every stamp; a field stamp
+    // also dies at any call or change, the record may
+    // be aliased into the callee or the element write.
+    // A nested definition body runs at call time,
+    // outside the guard, and gets no stamp.
     let stampTightened = 0;
-    type Stamp = { hi?: number, lo?: number };
+    type Stamp = { hi?: number, lo?: number, field?: boolean };
+    type Assigned = { keys: Set<Token>, all: boolean };
+    const calleeAssignedMemo =
+        new Map<FunctionSignature, Assigned>();
+    const collectAssigned = (token: Token, into: Assigned,
+        callees: Set<FunctionSignature> | undefined) => {
+        if (token.type === "word_block" || token.simBody
+            || token.type === "ref_block") return;
+        if (token.type === "poke" || token.type === "asm") {
+            into.all = true;
+        }
+        if (token.type === "set_word" || token.type === "lit_word") {
+            const def = zpValueDef(token);
+            if (def !== undefined) into.keys.add(def.token);
+        }
+        if ((token.type === "inc" || token.type === "dec")
+            && token.childs.length === 1) {
+            const inner = zpUnwrapExpr(token.childs[0]);
+            if (inner.type === "arrow") {
+                const field = zpStructField(inner);
+                if (field !== undefined) into.keys.add(field.key);
+            } else {
+                const def = zpValueDef(token.childs[0]);
+                if (def !== undefined) into.keys.add(def.token);
+            }
+        }
+        if (token.type === "set_arrow") {
+            const field = zpStructField(token);
+            if (field !== undefined) into.keys.add(field.key);
+        }
+        if (token.type === "word"
+            && getWordDefinition(token.context, token.txt)?.type
+                === "function") {
+            const signature = callSignatureOf(token);
+            if (signature === undefined) into.all = true;
+            else if (callees !== undefined) callees.add(signature);
+            else {
+                const assigned = calleeAssigned(signature);
+                if (assigned.all) into.all = true;
+                for (const key of assigned.keys) into.keys.add(key);
+            }
+        }
+        for (const child of token.childs) {
+            collectAssigned(child, into, callees);
+        }
+    };
+    const calleeAssigned = (signature: FunctionSignature):
+        Assigned => {
+        const memo = calleeAssignedMemo.get(signature);
+        if (memo !== undefined) return memo;
+        const into: Assigned = { keys: new Set(), all: false };
+        calleeAssignedMemo.set(signature, into);
+        const queue = [signature];
+        const seen = new Set<FunctionSignature>();
+        while (queue.length > 0) {
+            const current = queue.pop()!;
+            if (seen.has(current)) continue;
+            seen.add(current);
+            const refBlock = current.token.childs[0];
+            if (refBlock === undefined
+                || refBlock.type !== "ref_block") {
+                into.all = true;
+                continue;
+            }
+            const callees = new Set<FunctionSignature>();
+            for (const child of refBlock.childs) {
+                collectAssigned(child, into, callees);
+            }
+            for (const callee of callees) queue.push(callee);
+        }
+        return into;
+    };
+    const assignedInMemo = new WeakMap<Token, Assigned>();
+    const assignedIn = (token: Token): Assigned => {
+        const memo = assignedInMemo.get(token);
+        if (memo !== undefined) return memo;
+        const into: Assigned = { keys: new Set(), all: false };
+        assignedInMemo.set(token, into);
+        collectAssigned(token, into, undefined);
+        return into;
+    };
+    const invalidateAssigned = (token: Token,
+        guards: Map<Token, Stamp>) => {
+        const assigned = assignedIn(token);
+        if (assigned.all) {
+            guards.clear();
+            return;
+        }
+        for (const key of assigned.keys) guards.delete(key);
+    };
     const stamp = (token: Token, guards: Map<Token, Stamp>, literalBoundsOnly = false) => {
         if (token.type === "word_block" || token.simBody) return;
         const applyStamp = (key: Token | undefined) => {
@@ -6431,6 +6542,7 @@ export function analyzeZpByteRanges(ast: Token) {
                         - (found.guard.strict ? 1 : 0);
                     if (hi < 0) continue;
                     inner.set(found.key, { ...existing,
+                        field: found.field,
                         hi: existing.hi === undefined
                             ? hi : Math.min(existing.hi, hi) });
                 } else {
@@ -6438,6 +6550,7 @@ export function analyzeZpByteRanges(ast: Token) {
                     const lo = bound.lo
                         + (found.guard.strict ? 1 : 0);
                     inner.set(found.key, { ...existing,
+                        field: found.field,
                         lo: existing.lo === undefined
                             ? lo : Math.max(existing.lo, lo) });
                 }
@@ -6447,11 +6560,13 @@ export function analyzeZpByteRanges(ast: Token) {
         if (token.type === "while" && token.childs.length === 2) {
             stamp(token.childs[0], guards, literalBoundsOnly);
             stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
+            invalidateAssigned(token.childs[1], guards);
             return;
         }
         if (token.type === "if" && token.childs.length === 2) {
             stamp(token.childs[0], guards, literalBoundsOnly);
             stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
+            invalidateAssigned(token.childs[1], guards);
             return;
         }
         if (token.type === "either" && token.childs.length === 3) {
@@ -6459,6 +6574,8 @@ export function analyzeZpByteRanges(ast: Token) {
             stamp(token.childs[1], withGuard(token.childs[0]), literalBoundsOnly);
             stamp(token.childs[2], withGuard(token.childs[0], true),
                 literalBoundsOnly);
+            invalidateAssigned(token.childs[1], guards);
+            invalidateAssigned(token.childs[2], guards);
             return;
         }
         if (token.type === "ref_block") {
@@ -6474,8 +6591,9 @@ export function analyzeZpByteRanges(ast: Token) {
         // A field guard dies at anything that can write the
         // record through another name: a call (the record
         // may be aliased into the callee), poke/change/asm,
-        // or a direct set_arrow/inc/dec on a field. Scalar
-        // guards keep their existing invalidation only.
+        // or a direct set_arrow/inc/dec on a field. A
+        // scalar guard dies at a call only when the callee
+        // may assign that variable, transitively.
         const assignedField = token.type === "set_arrow"
             ? zpStructField(token)
             : (token.type === "inc" || token.type === "dec")
@@ -6486,9 +6604,28 @@ export function analyzeZpByteRanges(ast: Token) {
         if (assignedField !== undefined) guards.delete(assignedField.key);
         const isCall = token.type === "word"
             && getWordDefinition(token.context, token.txt)?.type === "function";
-        if (isCall || token.type === "poke" || token.type === "change"
-            || token.type === "asm") {
-            for (const key of fieldKeys) guards.delete(key);
+        if (token.type === "poke" || token.type === "asm") {
+            guards.clear();
+        } else if (isCall) {
+            const signature = callSignatureOf(token);
+            if (signature === undefined) {
+                guards.clear();
+            } else {
+                const assigned = calleeAssigned(signature);
+                if (assigned.all) guards.clear();
+                else {
+                    for (const key of assigned.keys) {
+                        guards.delete(key);
+                    }
+                    for (const [key, found] of guards) {
+                        if (found.field) guards.delete(key);
+                    }
+                }
+            }
+        } else if (token.type === "change") {
+            for (const [key, found] of guards) {
+                if (found.field) guards.delete(key);
+            }
         }
     };
     // Stamp before the fixpoint too: parameter intervals
