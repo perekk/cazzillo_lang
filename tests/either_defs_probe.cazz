@@ -1,0 +1,46 @@
+; Either statement with scalar definitions in branches:
+; zp branch form, results at $C800. Oracle in the .ts.
+include "lib/c64.cazz"
+'x 0
+'y 0
+'out 0
+'store :['addr Number
+  poke addr out !< poke addr + 1 [out shr 8] !<]
+
+x: 10 y: 20
+either x < y and y < 100 and x >= 0 [
+  'a x + y
+  'b a * 3
+  out: b
+] [
+  'c x - y
+  out: c
+]
+store 51200
+
+x: 200 y: 20
+either x < y and y < 100 and x >= 0 [
+  'd x + y
+  out: d
+] [
+  'e x - y
+  'f e + 5
+  out: f
+]
+store 51202
+
+; Nested either with definitions.
+'sx x + y + 160
+either sx >= 0 and sx < 320 [
+  'g sx + 1
+  out: g
+] [
+  either sx < 320 [
+    'h 320 - sx
+    out: h
+  ] [
+    'i sx - 320
+    out: i
+  ]
+]
+store 51204

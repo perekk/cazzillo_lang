@@ -21053,8 +21053,13 @@ export function compileStridedWhileZpRegister(vocabulary: Vocabulary, ast: Token
 // construct. Found by the C-Bench-64 CRC ports, where an either
 // on the carry bit inside the inner loop cost several times the
 // if/mix form. Value-producing either keeps the classic path.
-// Branches containing definitions fall back too: their slots
-// are allocated by the classic machinery.
+// Scalar lit_word definitions in a branch are plain
+// assignments to slots the allocation pass already placed,
+// so they compile through compileNode like any statement;
+// that is the graphics shape (either on-screen, then local
+// definitions) whose classic fallback cost 84 real
+// PUSH16/POP16 in demo 207. Function and struct definitions
+// still fall back: their emission is the classic machinery's.
 export function compileEitherZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
     if (ast.type !== "either" || ast.childs.length !== 3 || ast.out !== "void") return undefined;
     if (ast.childs[0].out !== "bool") return undefined;
@@ -21062,7 +21067,7 @@ export function compileEitherZpRegister(vocabulary: Vocabulary, ast: Token, targ
     if (needed === undefined || needed > ZP_REGISTER_COUNT) return undefined;
     let hasDefinition = false;
     const scan = (token: Token) => {
-        if (token.type === "lit_word" || token.type === "ref_block" || token.type === "struct") {
+        if (token.type === "ref_block" || token.type === "struct") {
             hasDefinition = true;
         }
         for (const child of token.childs) scan(child);
