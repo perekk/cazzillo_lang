@@ -4106,6 +4106,12 @@ export const emitters6502: Record<TokenType, Emitter> = {
                 const lib = [
                     "END_PRG:",
                     "JMP END_PRG",
+                    // Shared reciprocal-division helpers, one
+                    // body per divisor a site actually used
+                    // (zpRecipRegisterHelper); empty when no
+                    // site took the helper, so unused divisors
+                    // cost nothing.
+                    ...S.zpRecipHelperAsm,
                     // The runtime routines themselves are
                     // naked definitions in lib/runtime.cazz,
                     // prepended to every C64 program and

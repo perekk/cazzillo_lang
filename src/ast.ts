@@ -1562,6 +1562,14 @@ export type CompilerState = {
     zpDivModCseStores: Map<Token, string>;
     zpDivModCseReuses: Map<Token, { slot: string, store: Token }>;
     zpDivModCseEmitted: Set<Token>;
+    // Reciprocal-division shared helpers (zp6502 zpRecipPlan):
+    // site counts per divisor and hot (in-loop) sites from
+    // prepareZpFunctionCalls, plus the helper bodies emitted
+    // once after END_PRG for divisors a site actually used.
+    zpRecipSiteCounts: Map<number, number>;
+    zpRecipHotSites: Set<Token>;
+    zpRecipHelperAsm: string[];
+    zpRecipHelpersEmitted: Set<string>;
     zpGenericCseStores: Map<Token, string>;
     zpGenericCseReuses: Map<Token, { slot: string, store: Token }>;
     zpGenericCseEmitted: Set<Token>;
@@ -1886,6 +1894,10 @@ export const S: CompilerState = {
     zpDivModCseStores: new Map<Token, string>(),
     zpDivModCseReuses: new Map<Token, { slot: string, store: Token }>(),
     zpDivModCseEmitted: new Set<Token>(),
+    zpRecipSiteCounts: new Map<number, number>(),
+    zpRecipHotSites: new Set<Token>(),
+    zpRecipHelperAsm: [],
+    zpRecipHelpersEmitted: new Set<string>(),
     zpGenericCseStores: new Map<Token, string>(),
     zpGenericCseReuses: new Map<Token, { slot: string, store: Token }>(),
     zpGenericCseEmitted: new Set<Token>(),
@@ -2281,6 +2293,10 @@ export function resetCompilerState() {
     S.zpDivModCseStores = new Map<Token, string>();
     S.zpDivModCseReuses = new Map<Token, { slot: string, store: Token }>();
     S.zpDivModCseEmitted = new Set<Token>();
+    S.zpRecipSiteCounts = new Map<number, number>();
+    S.zpRecipHotSites = new Set<Token>();
+    S.zpRecipHelperAsm = [];
+    S.zpRecipHelpersEmitted = new Set<string>();
     S.zpGenericCseStores = new Map<Token, string>();
     S.zpGenericCseReuses = new Map<Token, { slot: string, store: Token }>();
     S.zpGenericCseEmitted = new Set<Token>();

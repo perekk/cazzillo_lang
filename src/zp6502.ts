@@ -10126,6 +10126,201 @@ function zpSignExtendByteAsm(reg: number): Assembly {
         `STA R${reg}+1`];
 }
 
+// --- Reciprocal division by a constant, shared helper ---
+// For a 16-bit dividend and a byte divisor, the quotient is
+// q = (x * M) >> s with M/s chosen exact for every x in
+// 0..65535 (verified exhaustively when the plan is built, so
+// no rounding argument is trusted). M is decomposed as
+// A * 257 + B with B in {0, 1}, so x * M is
+// (x * A) shifted by a byte plus (x * A) plus maybe x: one
+// Horner shift/add chain for the byte-sized A instead of a
+// 16x17 multiply, and only the top two bytes of the product
+// are ever formed. Divisors with no such exact plan, or
+// whose estimate does not beat the restoring loop, keep the
+// restoring form. The body is a shared helper
+// per divisor, emitted once after END_PRG only when a site
+// uses it (DCE by construction), paid once however many
+// sites divide by that divisor; each site is staging plus
+// JSR. Contract: dividend magnitude staged in R5, quotient
+// out in R6, remainder out in AUX (the DIVMOD entry, which
+// calls the quotient body and subtracts q * d); clobbers A,
+// Y, R5, R6, AUX, SAVE_X and SAVE_Y, preserves X and every
+// register below R5. Sites therefore only take the helper
+// at reg <= 4, where R5/R6 are above the dividend register
+// and no outer live value sits in them; deeper sites keep
+// the inline restoring loop. The helper is not reentrant
+// (fixed scratch), the same discipline as the runtime
+// helpers: an IRQ handler that divides must save R5/R6/AUX
+// like any other zp state it touches. Activation is
+// measured, not blanket: the estimated helper cost must
+// beat the restoring estimate, and the divisor must be
+// used at four or more sites or inside a loop, so a single
+// cold division keeps the small inline loop instead of
+// paying ~160 bytes of helper to save cycles once. Byte
+// dividends (the 8-bit restoring loop is already ~160
+// cycles), Long, 2Long and divisors past a byte keep the
+// restoring forms; signed forms divide the magnitude
+// through the same helper and fix signs at the site.
+export type ZpRecipPlan = {
+    d: number, s: number, m: number, base: 257 | 255,
+    a: number, b: number, estQ: number, estQR: number,
+};
+
+function zpRecipNaf(n: number): { shift: number, sign: 1 | -1 }[] {
+    const digits: { shift: number, sign: 1 | -1 }[] = [];
+    let shift = 0;
+    while (n > 0) {
+        if (n & 1) {
+            const digit = 2 - (n & 3);
+            digits.push({ shift, sign: digit as 1 | -1 });
+            n -= digit;
+        }
+        n >>= 1;
+        shift++;
+    }
+    return digits;
+}
+
+const zpRecipPlanCache = new Map<number, ZpRecipPlan | undefined>();
+
+export function zpRecipPlan(d: number): ZpRecipPlan | undefined {
+    if (zpRecipPlanCache.has(d)) return zpRecipPlanCache.get(d);
+    let best: ZpRecipPlan | undefined;
+    for (let s = 16; s <= 25; s++) {
+        const m0 = Math.floor((1 << s) / d);
+        for (let m = m0 - 3; m <= m0 + 4; m++) {
+            if (m <= 0) continue;
+            for (const base of [257] as const) {
+                const a = Math.round(m / base);
+                const b = m - a * base;
+                if (a <= 0 || a > 1023 || (b !== 0 && b !== 1)) continue;
+                let exact = true;
+                for (let x = 0; x < 65536; x++) {
+                    if (Math.floor((x * m) / (1 << s)) !== Math.floor(x / d)) {
+                        exact = false;
+                        break;
+                    }
+                }
+                if (!exact) continue;
+                const digits = zpRecipNaf(a);
+                const horner = 18 + digits[digits.length - 1].shift * 15
+                    + (digits.length - 1) * 24;
+                const k = s - 16;
+                const estQ = horner + 45 + k * 10 + 36;
+                const dDigits = zpRecipNaf(d);
+                const estQR = estQ + 6
+                    + dDigits[dDigits.length - 1].shift * 5
+                    + (dDigits.length - 1) * 11 + 25;
+                if (best === undefined || estQ < best.estQ) {
+                    best = { d, s, m, base, a, b, estQ, estQR };
+                }
+            }
+        }
+    }
+    zpRecipPlanCache.set(d, best);
+    return best;
+}
+
+function zpRecipShift24Asm(): Assembly {
+    return ["ASL R6", "ROL R6+1", "ROL AUX"];
+}
+
+function zpRecipAddX24Asm(sign: 1 | -1): Assembly {
+    const op = sign === 1 ? "ADC" : "SBC";
+    const skip = `zp_divc_hi_${S.zpLabelIndex++}`;
+    return [sign === 1 ? "CLC" : "SEC",
+        "LDA R6", `${op} R5`, "STA R6",
+        "LDA R6+1", `${op} R5+1`, "STA R6+1",
+        sign === 1 ? `BCC ${skip}` : `BCS ${skip}`,
+        sign === 1 ? "INC AUX" : "DEC AUX",
+        `${skip}:`];
+}
+
+export function zpRecipHelperBody(plan: ZpRecipPlan): Assembly {
+    const asm: Assembly = [
+        `; zp reciprocal helper: R6 = R5 / ${plan.d} exact, `
+        + `(${plan.m} >> ${plan.s}), M = ${plan.a} * ${plan.base}`
+        + `${plan.b === 0 ? "" : plan.b > 0 ? " + 1" : " - 1"}; `
+        + "clobbers A, Y, R5, R6, AUX, SAVE_X, SAVE_Y",
+        `ZP_DIVC_${plan.d}:`,
+        // t = x * A by Horner over the signed digits of A,
+        // 24-bit accumulator in R6/R6+1/AUX, x preserved in R5.
+        "LDA R5", "STA R6", "LDA R5+1", "STA R6+1",
+        "LDA #0", "STA AUX",
+    ];
+    const digits = zpRecipNaf(plan.a);
+    const byShift = new Map(digits.map(digit => [digit.shift, digit.sign]));
+    for (let bit = digits[digits.length - 1].shift - 1; bit >= 0; bit--) {
+        asm.push(...zpRecipShift24Asm());
+        const sign = byShift.get(bit);
+        if (sign !== undefined) asm.push(...zpRecipAddX24Asm(sign));
+    }
+    // q = P >> s with P = t * 257 + x * B: only P >> 16
+    // matters, bytes b2/b3 of P, and the carry into b2 from
+    // the low bytes b0 = t0 + B * x0, b1 = t1 + t0 + B * x1
+    // plus that carry. Computed directly, no 32-bit P.
+    if (plan.b === 1) {
+        const skip = `zp_divc_hi_${S.zpLabelIndex++}`;
+        asm.push("LDA AUX", "STA SAVE_X",
+            "LDA R6", "CLC", "ADC R5",
+            "LDA R6+1", "ADC R5+1", "STA SAVE_Y",
+            `BCC ${skip}`, "INC AUX", `${skip}:`,
+            "LDA SAVE_Y", "CLC", "ADC R6",
+            "LDA AUX", "ADC R6+1", "STA R6",
+            "LDA SAVE_X", "ADC #0", "STA R6+1");
+    } else {
+        asm.push("LDA R6", "CLC", "ADC R6+1",
+            "LDA AUX", "ADC R6+1", "STA R6",
+            "LDA AUX", "ADC #0", "STA R6+1");
+    }
+    for (let i = 0; i < plan.s - 16; i++) {
+        asm.push("LSR R6+1", "ROR R6");
+    }
+    asm.push("RTS");
+    return asm;
+}
+
+export function zpRecipHelperRemainderBody(plan: ZpRecipPlan): Assembly {
+    const asm: Assembly = [
+        `; zp reciprocal helper: quotient in R6, remainder in AUX, `
+        + `x in R5 preserved, divisor ${plan.d}`,
+        `ZP_DIVMODC_${plan.d}:`,
+        `JSR ZP_DIVC_${plan.d}`,
+        // r = x - q * d, and r < d <= 255, so only the low
+        // byte of q * d matters: Horner over the signed
+        // digits of d on the low byte of q, accumulator in
+        // SAVE_X, q preserved in R6.
+        "LDA R6", "STA SAVE_X",
+    ];
+    const digits = zpRecipNaf(plan.d);
+    const byShift = new Map(digits.map(digit => [digit.shift, digit.sign]));
+    for (let bit = digits[digits.length - 1].shift - 1; bit >= 0; bit--) {
+        asm.push("ASL SAVE_X");
+        const sign = byShift.get(bit);
+        if (sign !== undefined) {
+            const op = sign === 1 ? "ADC" : "SBC";
+            asm.push(sign === 1 ? "CLC" : "SEC",
+                "LDA SAVE_X", `${op} R6`, "STA SAVE_X");
+        }
+    }
+    asm.push("SEC", "LDA R5", "SBC SAVE_X", "STA AUX", "RTS");
+    return asm;
+}
+
+export function zpRecipRegisterHelper(plan: ZpRecipPlan,
+    needRemainder: boolean): void {
+    const key = `${plan.d}`;
+    if (!S.zpRecipHelpersEmitted.has(key)) {
+        S.zpRecipHelpersEmitted.add(key);
+        S.zpRecipHelperAsm.push(...zpRecipHelperBody(plan));
+    }
+    const rkey = `${plan.d}r`;
+    if (needRemainder && !S.zpRecipHelpersEmitted.has(rkey)) {
+        S.zpRecipHelpersEmitted.add(rkey);
+        S.zpRecipHelperAsm.push(...zpRecipHelperRemainderBody(plan));
+    }
+}
+
 // Narrow div/mod by a general constant, or undefined when the
 // divisor is not one. Handles the divmod CSE store of the
 // other result exactly like the generic loop.
@@ -10139,9 +10334,28 @@ export function zpDivConstAsm(ast: Token, reg: number,
     if (cseSlot !== undefined) S.zpDivModCseEmitted.add(ast);
     const id = S.zpLabelIndex++;
     const divisorText = plan.negative ? `-${plan.d}` : `${plan.d}`;
+    // Shared reciprocal helper when it measurably wins and
+    // the site is hot or the divisor is reused at least
+    // four times: the body is ~160 bytes, a site saves
+    // ~22 bytes against the restoring loop, so two cold
+    // sites would pay ~116 bytes for speed nobody feels
+    // (see zpRecipPlan); otherwise the inline restoring
+    // loop.
+    const recip = width === 16 && reg <= 4 && plan.byteRemainder
+        && (S.compileTarget === "c64" || S.compileTarget === "vic20")
+        ? zpRecipPlan(plan.d) : undefined;
+    const needRemainder = ast.type === "mod" || cseSlot !== undefined;
+    const useRecip = recip !== undefined
+        && (needRemainder ? recip.estQR : recip.estQ)
+            < plan.estimatedCycles - 20
+        && ((S.zpRecipSiteCounts.get(plan.d) ?? 0) >= 4
+            || S.zpRecipHotSites.has(ast));
+    if (useRecip) zpRecipRegisterHelper(recip, needRemainder);
     const asm: Assembly = [
         ...compileExprToZpRegister(ast.childs[0], reg, width === 16),
-        `; zp: R${reg} ${ast.type === "div" ? "/" : "%"} ${divisorText} by constant restoring loop, ${plan.qbits} quotient bits, no DIV16/MOD16`,
+        useRecip
+            ? `; zp: R${reg} ${ast.type === "div" ? "/" : "%"} ${divisorText} by shared reciprocal helper ZP_DIV${needRemainder ? "MOD" : ""}C_${plan.d}, clobbers R5/R6/AUX/SAVE_X/SAVE_Y`
+            : `; zp: R${reg} ${ast.type === "div" ? "/" : "%"} ${divisorText} by constant restoring loop, ${plan.qbits} quotient bits, no DIV16/MOD16`,
     ];
     if (signed) {
         const positive = `zp_divc_pos_${id}`;
@@ -10157,7 +10371,29 @@ export function zpDivConstAsm(ast: Token, reg: number,
                 `${positive}:`);
         }
     }
-    asm.push(...zpDivConstLoopAsm(reg, plan, width));
+    let recipParked = false;
+    if (useRecip) {
+        // Stage the magnitude in R5, call the shared helper,
+        // quotient back into R<reg>; the remainder magnitude
+        // ends in A (unsigned tail) or parked in R<reg+2>
+        // (signed tail), exactly where the restoring loop
+        // leaves it. Quotient copy first: at reg 4 the park
+        // slot R<reg+2> is R6, the helper's quotient register.
+        asm.push(`LDA R${reg}`, "STA R5",
+            `LDA R${reg}+1`, "STA R5+1",
+            `JSR ZP_DIV${needRemainder ? "MOD" : ""}C_${plan.d}`,
+            "LDA R6", `STA R${reg}`,
+            "LDA R6+1", `STA R${reg}+1`);
+        if (signed) {
+            asm.push("LDA AUX", `STA R${reg + 2}`,
+                "LDA #0", `STA R${reg + 2}+1`);
+            recipParked = true;
+        } else if (needRemainder) {
+            asm.push("LDA AUX");
+        }
+    } else {
+        asm.push(...zpDivConstLoopAsm(reg, plan, width));
+    }
     if (!signed) {
         if (ast.type === "div") {
             if (cseSlot !== undefined) {
@@ -10204,7 +10440,7 @@ export function zpDivConstAsm(ast: Token, reg: number,
     // signs differ, remainder takes the dividend's sign). The
     // sign byte rides the hardware stack, never TOS, which an
     // outer expression may hold a live pointer in.
-    if (plan.byteRemainder) {
+    if (plan.byteRemainder && !recipParked) {
         asm.push(`STA R${reg + 2}`, "LDA #0", `STA R${reg + 2}+1`);
     }
     asm.push("PLA", "PHA");
@@ -11434,6 +11670,8 @@ export function prepareZpFunctionCalls(ast: Token): void {
     S.zpClassicEntryDeadSignatures = new Set();
     S.zpInlineStack = [];
     S.zpReturnStack = [];
+    S.zpRecipSiteCounts = new Map();
+    S.zpRecipHotSites = new Set();
     // Preassign function indices so a call site compiled before
     // the callee definition (a function calling a later-defined
     // one) already knows its ZPCALL label.
@@ -11540,6 +11778,15 @@ export function prepareZpFunctionCalls(ast: Token): void {
             }
         }
         if (token.type === "set_word") markUnsafeByName(token.context, token.txt);
+        if ((token.type === "div" || token.type === "mod")
+            && (token.out === "number" || token.out === "snumber")) {
+            const divisor = zpDivConstDivisor(token);
+            if (divisor !== undefined && divisor.d <= 255) {
+                S.zpRecipSiteCounts.set(divisor.d,
+                    (S.zpRecipSiteCounts.get(divisor.d) ?? 0) + 1);
+                if (loopDepth > 0) S.zpRecipHotSites.add(token);
+            }
+        }
         if (token.type === "addr" && token.childs[0]?.type === "word") {
             markUnsafeByName(token.childs[0].context, token.childs[0].txt);
         }

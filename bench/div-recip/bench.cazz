@@ -1,0 +1,32 @@
+include "lib/c64.cazz"
+'acc 0
+'i 0
+'t profile '[
+  i: 0
+  while i < 20000 [
+    acc: acc + [i * 37] / 10
+    inc i
+  ]
+]
+print acc
+print t
+'acc2 0
+'t2 profile '[
+  i: 0
+  while i < 20000 [
+    acc2: acc2 + [i * 37] % 10
+    inc i
+  ]
+]
+print acc2
+print t2
+'acc3 0
+'t3 profile '[
+  i: 0
+  while i < 20000 [
+    acc3: acc3 + [i * 37] / 10 + [i * 37] % 10
+    inc i
+  ]
+]
+print acc3
+print t3

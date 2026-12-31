@@ -1,0 +1,41 @@
+include "lib/c64.cazz"
+; Reciprocal shared-helper probe. Result bytes at $C800.
+; Exhaustive mod-only /6 checksum, signed shapes through the
+; helper, a single cold /15 site that must stay restoring,
+; and a deep-register /10 site that must stay restoring.
+'acc 0
+'i 0
+'j 0
+'w 0
+while i < 256 [
+  j: 0
+  while j < 256 [
+    w: i * 256 + j
+    acc: [acc shl 1] + [acc shr 15] + w % 6
+    inc j
+  ]
+  inc i
+]
+poke 0xc800 acc !<
+poke 0xc801 [acc shr 8] !<
+'s [acc - 20000] !sn
+poke 0xc802 [s / 10] !<
+poke 0xc803 [s % 10] !<
+poke 0xc804 [s / -10] !<
+poke 0xc805 [s % -10] !<
+'t [acc + 1000] !sn
+poke 0xc806 [t / -3] !<
+poke 0xc807 [t % -3] !<
+poke 0xc808 [t / 3] !<
+poke 0xc809 [t % 3] !<
+w: 54321
+poke 0xc80a [w / 15] !<
+'a acc + 100
+'b acc + 200
+'c acc + 300
+'d acc + 400
+'e acc + 500
+poke 0xc80b [a + [b + [c + [d + [e + w / 10]]]]] !<
+poke 0xc80c [w / 10] !<
+poke 0xc80d [w % 10] !<
+print acc
