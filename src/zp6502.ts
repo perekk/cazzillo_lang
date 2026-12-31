@@ -3634,6 +3634,9 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
 // label in and/or), so that outcome falls through and only the
 // other pays a trampoline JMP.
 export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string, fallthrough: "body" | "end" = "body", signed = false, rightField?: { pointer: number, offset: number, size: number }, leftField?: { pointer: number, offset: number, size: number }): Assembly {
+    const ldyLeft = (high: boolean): Assembly => leftField !== undefined
+        && (!high || leftField.size === 2)
+        ? [`LDY #${leftField.offset + (high ? 1 : 0)}`] : [];
     // Byte relational: one CMP decides on the carry.
     // lt/gteq compare left-right (carry clear/set);
     // gt/lteq swap the operands, which CMP allows in
@@ -3650,8 +3653,11 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         const trueIsFallthrough = fallthrough === "body";
         return [
             `; zp: unsigned byte carry compare ${left} against ${right}, branch on ${negate ? "not " : ""}${type}`,
-            ...(rightField !== undefined ? [`LDY #${rightField.offset}`] : []),
+            ...(swap ? (rightField !== undefined ? [`LDY #${rightField.offset}`] : [])
+                : ldyLeft(false)),
             `LDA ${swap ? right : left}`,
+            ...(swap ? ldyLeft(false)
+                : (rightField !== undefined ? [`LDY #${rightField.offset}`] : [])),
             `CMP ${swap ? left : right}`,
             ...(trueIsFallthrough
                 ? [`${branch} ${skip}`, `JMP ${end}`, `${skip}:`]
@@ -3680,7 +3686,9 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         if (negate) branch = branch === "BNE" ? "BEQ" : "BNE";
         return [
             `; zp: unsigned zero compare ${leftRef} against #0, branch on ${negate ? "not " : ""}${type}`,
+            ...ldyLeft(true),
             `LDA ${leftHighRef ?? `R${reg}+1`}`,
+            ...ldyLeft(false),
             `ORA ${leftRef}`,
             ...(trueIsFallthrough
                 ? [`${branch} ${skip}`, `JMP ${end}`, `${skip}:`]
@@ -3715,6 +3723,7 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
             const trueIsFallthrough = fallthrough === "body";
             return [
                 comment,
+                ...ldyLeft(true),
                 `LDA ${leftHigh}`,
                 `CMP #${k}`,
                 ...(trueIsFallthrough
@@ -3730,10 +3739,12 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         ];
         return [
             comment,
+            ...ldyLeft(true),
             `LDA ${leftHigh}`,
             `CMP #${k}`,
             `BCC ${less}`,
             `BNE ${greater}`,
+            ...ldyLeft(false),
             `LDA ${left}`,
             `BNE ${greater}`,
             `JMP ${target(truth.equal)}`,
@@ -3764,11 +3775,13 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         ];
         return [
             `; zp: ${signed ? "signed" : "unsigned"} high-first compare ${leftRef} against ${rightRef}, branch on ${negate ? "not " : ""}${type}`,
+            ...ldyLeft(true),
             `LDA ${leftHighRef ?? `R${reg}+1`}`,
             ...(signed ? ["EOR #$80"] : []),
             `CMP ${signed ? `#${Number(rightHighRef.slice(1)) ^ 128}` : rightHighRef}`,
             `BCC ${less}`,
             `BNE ${greater}`,
+            ...ldyLeft(false),
             `LDA ${leftRef}`,
             `CMP ${rightRef}`,
             `BCC ${less}`,
@@ -3813,12 +3826,16 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
             const noFlip = `zp_br_sflip_${id}`;
             return [
                 `; zp: signed subtraction compare ${left} against ${right}, branch on ${negate ? "not " : ""}${type}`,
-                ...(rightField !== undefined ? [`LDY #${rightField.offset}`] : []),
                 "SEC",
+                ...(swap ? (rightField !== undefined ? [`LDY #${rightField.offset}`] : []) : ldyLeft(false)),
                 `LDA ${minuend}`,
+                ...(swap ? ldyLeft(false) : (rightField !== undefined ? [`LDY #${rightField.offset}`] : [])),
                 `SBC ${subtrahend}`,
-                ...(rightField !== undefined && rightField.size === 2 ? ["INY"] : []),
+                ...(swap ? (rightField !== undefined && rightField.size === 2 ? [`LDY #${rightField.offset + 1}`] : [])
+                    : ldyLeft(true)),
                 `LDA ${minuendHigh}`,
+                ...(swap ? ldyLeft(true)
+                    : (rightField !== undefined && rightField.size === 2 ? [`LDY #${rightField.offset + 1}`] : [])),
                 `SBC ${subtrahendHigh}`,
                 `BVC ${noFlip}`,
                 "EOR #$80",
@@ -3836,12 +3853,16 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
             ? trueOnCarrySet : !trueOnCarrySet;
         return [
             `; zp: unsigned subtraction compare ${left} against ${right}, branch on ${negate ? "not " : ""}${type}`,
-            ...(rightField !== undefined ? [`LDY #${rightField.offset}`] : []),
             "SEC",
+            ...(swap ? (rightField !== undefined ? [`LDY #${rightField.offset}`] : []) : ldyLeft(false)),
             `LDA ${minuend}`,
+            ...(swap ? ldyLeft(false) : (rightField !== undefined ? [`LDY #${rightField.offset}`] : [])),
             `SBC ${subtrahend}`,
-            ...(rightField !== undefined && rightField.size === 2 ? ["INY"] : []),
+            ...(swap ? (rightField !== undefined && rightField.size === 2 ? [`LDY #${rightField.offset + 1}`] : [])
+                : ldyLeft(true)),
             `LDA ${minuendHigh}`,
+            ...(swap ? ldyLeft(true)
+                : (rightField !== undefined && rightField.size === 2 ? [`LDY #${rightField.offset + 1}`] : [])),
             `SBC ${subtrahendHigh}`,
             `${branchCarrySet ? "BCS" : "BCC"} ${skip}`,
             `JMP ${fallthrough === "body" ? end : body}`,
@@ -18120,13 +18141,11 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
                         leftRef, leftHighRef, fallthrough, signed, directField),
                 ];
             }
-            // Equality with the field on the left and a direct
-            // scalar or literal on the right reads the field
-            // through (pointer),Y, no materialisation. Other
-            // relations keep the register form for now: their
-            // subtraction sequencing owns Y differently.
-            const leftField = condition.type === "eq"
-                ? zpDirectField(condition.childs[0]) : undefined;
+            // A field on the left and a direct scalar or
+            // literal on the right reads the field through
+            // (pointer),Y, no materialisation, equality and
+            // relations alike.
+            const leftField = zpDirectField(condition.childs[0]);
             if (leftField !== undefined) {
                 const ref = `(${leftField.pointer}),Y`;
                 const directRight = zpDirectScalar(condition.childs[1]);
@@ -18174,6 +18193,18 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
     // A naked boolean struct field branches straight on
     // the field byte through (pointer),Y, no register
     // materialisation.
+    const boolSlot = condition.out === "bool"
+        ? zpScalarVariable(zpUnwrapExpr(condition)) : undefined;
+    if (boolSlot !== undefined && boolSlot.size === 1
+        && boolSlot.address < 256 && !zpIsXIndex(zpUnwrapExpr(condition))) {
+        return [
+            `; zp: naked bool slot ${boolSlot.address}, branch on it`,
+            `LDA ${boolSlot.address}`,
+            ...(fallthrough === "body"
+                ? [`BNE ${skip}`, `JMP ${end}`, `${skip}:`]
+                : [`BEQ ${skip}`, `JMP ${body}`, `${skip}:`]),
+        ];
+    }
     const boolField = condition.out === "bool"
         ? zpDirectField(condition) : undefined;
     if (boolField !== undefined && boolField.size === 1) {

@@ -17,6 +17,9 @@ struct Ent ['pos Number 'life Byte 'flags Number 'alive Bool]
     b: e -> pos = 50
     if b [ acc: acc + 8 ]
     if e -> alive [ acc: acc + 16 ]
+    if e -> pos < 120 [ acc: acc + 32 ]
+    b: i < 50
+    if b [ acc: acc + 64 ]
     e -> pos: e -> pos + 1 ]
   acc]
 'ent new Ent ['pos 50 'life 7 !< 'flags 0x1234 'alive true]
@@ -34,7 +37,7 @@ function check(name: string, ok: boolean, detail = "") {
 }
 const sim = await runCli(["sim", sourcePath, "--quiet"]);
 check("sim succeeds", sim.success, sim.stderr);
-check("sim result", sim.stdout.includes("1809 DONE"), sim.stdout);
+check("sim result", sim.stdout.includes("7249 DONE"), sim.stdout);
 const zp = await runCli(["c64", "compile", sourcePath, "--quiet", "--zp-fallback-report"]);
 check("zp compile succeeds", zp.success, zp.stderr);
 check("zp zero classic fallback", (zp.stdout + zp.stderr).includes("zp fallback report: 0 emitted"), zp.stdout + zp.stderr);
@@ -42,6 +45,8 @@ const asm = Deno.readTextFileSync(sourcePath.replace(/\.cazz$/, ".asm"));
 check("eq field left direct", /three-way compare \(\d+\),Y against #50, branch on eq/.test(asm));
 check("eq field right direct", /against \(\d+\),Y, branch on eq/.test(asm));
 check("naked bool field direct", /naked bool struct field/.test(asm));
+check("relational field left direct", /high-first compare \(\d+\),Y/.test(asm));
+check("naked bool slot direct", /naked bool slot/.test(asm));
 check("materialised field compare direct",
     /select eq\n\tLDY #1\n\tLDA \(\d+\),Y/.test(asm));
 console.log(failures === 0 ? "FIELD EQ BOOL ZP PROBE ALL OK" : `${failures} FAILURES`);
