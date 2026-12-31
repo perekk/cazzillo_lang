@@ -3342,6 +3342,63 @@ export function analyzeZpByteRanges(ast: Token) {
         if (token.type === "at" && token.childs.length === 2) {
             atReads.push({ token, enclosing: current });
         }
+        // Guarded steps under if/either prove the same
+        // whole-program bound as under while: a dec
+        // under if x > 10 lands at or above 10 however
+        // often the branch runs, and the either else
+        // branch carries the inverse guard (x < 10
+        // false proves x >= 10 before the dec there).
+        // The read stamp already refined these branches;
+        // the induction-step events now see them too.
+        const withBranchGuards = (cond: Token, invert = false):
+            [Map<Token, Guard[]>, Map<Token, Guard[]>] => {
+            const inner = new Map(guards);
+            const innerLower = new Map(lowerGuards);
+            const upper = guardOf(cond);
+            const lower = lowerGuardOf(cond);
+            const add = (map: Map<Token, Guard[]>,
+                found: { key: Token, guard: Guard } | undefined,
+                flipped: boolean) => {
+                if (found === undefined) return;
+                const guard = flipped
+                    ? { boundExpr: found.guard.boundExpr,
+                        strict: !found.guard.strict }
+                    : found.guard;
+                map.set(found.key, [
+                    guard, ...(map.get(found.key) ?? []),
+                ]);
+            };
+            if (!invert) {
+                add(inner, upper, false);
+                add(innerLower, lower, false);
+            } else {
+                add(innerLower, upper, true);
+                add(inner, lower, true);
+            }
+            return [inner, innerLower];
+        };
+        if (token.type === "if" && token.childs.length === 2) {
+            scan(token.childs[0], guards, lowerGuards, current,
+                [...ancestors, token]);
+            const [inner, innerLower] =
+                withBranchGuards(token.childs[0]);
+            scan(token.childs[1], inner, innerLower, current,
+                [...ancestors, token]);
+            return;
+        }
+        if (token.type === "either" && token.childs.length === 3) {
+            scan(token.childs[0], guards, lowerGuards, current,
+                [...ancestors, token]);
+            const [thenGuards, thenLower] =
+                withBranchGuards(token.childs[0]);
+            scan(token.childs[1], thenGuards, thenLower, current,
+                [...ancestors, token]);
+            const [elseGuards, elseLower] =
+                withBranchGuards(token.childs[0], true);
+            scan(token.childs[2], elseGuards, elseLower, current,
+                [...ancestors, token]);
+            return;
+        }
         if (token.type === "while" && token.childs.length === 2) {
             scan(token.childs[0], guards, lowerGuards, current,
                 [...ancestors, token]);
