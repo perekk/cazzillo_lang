@@ -1,0 +1,966 @@
+; targets: [linux freebsd]
+; Retro graphics (Tommaso, 2026-12-31, design by
+; Perekk): the game mode above lib/x11.cazz. A
+; logical 320x200 framebuffer of Byte palette
+; indices, square pixels, aspect kept, presented
+; to whatever window the tiling manager gave us
+; by deterministic fractional nearest-neighbour
+; scaling written here in Cazzillo, letterboxed,
+; one PutImage, no XRender, no blur by default.
+; Exact integer multiples are not required: i3
+; and kin make them impractical. The palette has
+; 256 RGB24 entries; the first 16 are the named
+; C64 colours, every entry is redefinable by the
+; program with its own RGB24, and a palette change
+; shows at the next present without redrawing.
+; The native system-resolution mode is the other
+; graphics mode and does not live here.
+; Include order: std, linux/freebsd, os, file,
+; x11, then this file.
+;
+;   'r retro-open "gioco" 960 600
+;   if retro-connected? r [
+;     color BLUE clear-graphics
+;     color YELLOW fill-circle 160 100 40
+;     drop retro-present r
+;     'ev retro-next-event r -1
+;     drop retro-close r
+;   ]
+;
+; API parity with the C64 graphics libraries
+; (Perekk: identical API, scenes and tests run
+; on both). Primitive names and signatures are
+; the C64 ones: color, border, background,
+; clear-graphics, plot, unplot, point, line,
+; rect, fill-rect, circle, fill-circle, ellipse,
+; blit, grab, graphics, wait-blank, and the
+; BLACK..LIGHT_GREY constants. Colour model
+; reconciled explicitly: C64 hires lights a bit
+; whose colour is zonal (color-box), lores uses
+; the current colour per cell; here the current
+; colour is a palette index written per pixel,
+; so x86 is richer (colour per pixel, 256
+; entries, RGB24 redefinition) without breaking
+; any signature: a scene written for C64 draws
+; the same shapes in the same colours, and
+; retro-checksum over the framebuffer lets a
+; shared scene compare results. Declared
+; differences: clear-graphics fills with the
+; background colour, current colour untouched,
+; both modes (declared difference from C64
+; hires); blit/grab keep the C64 packed
+; bit format; border is the letterbox
+; colour; wait-blank presents and paces a frame;
+; key-down? takes an X keycode until the C64
+; keymap phase maps KEY_* codes. Sprites (spr*),
+; gtext/font, patterns, sound: later phases,
+; seams declared in the report.
+;
+; Declared later: bitmap text/font, full keymap,
+; MIT-SHM presentation, bilinear smoothing as an
+; explicit optional word (retro-present-smooth).
+
+def BLACK 0
+def WHITE 1
+def RED 2
+def CYAN 3
+def PURPLE 4
+def GREEN 5
+def BLUE 6
+def YELLOW 7
+def ORANGE 8
+def BROWN 9
+def LIGHT_RED 10
+def DARK_GREY 11
+def GREY 12
+def LIGHT_GREEN 13
+def LIGHT_BLUE 14
+def LIGHT_GREY 15
+'GfxColor [Byte Number]
+
+struct Retro [
+  'display XDisplay
+  'win Number
+  'gc Number
+  'delete Number
+  'win-w Number
+  'win-h Number
+  'fb String
+  'pal-rgb String
+  'pal-pix String
+  'winbuf String
+  'buf-w Number
+  'buf-h Number
+  'dest-x Number
+  'dest-y Number
+  'dest-w Number
+  'dest-h Number
+  'mouse-x SNumber
+  'mouse-y SNumber
+  'logical-w Number
+  'logical-h Number
+]
+
+'retro-current-color 1 !<
+'retro-border-color 0 !<
+'retro-background-color 0 !<
+'retro-frame-start 0
+'retro-palette-gen 0
+'retro-keys x11-zeros 256
+'retro-dummy-screen :[ new Retro [
+  'display [new XDisplay [
+    'sock [socket-closed] 'reason "closed" 'rid-base 0
+    'rid-mask 0 'rid-next 0 'root 0 'root-visual 0
+    'depth 0 'white 0 'black 0 'screen-w 0
+    'screen-h 0 'red-mask 0 'green-mask 0
+    'blue-mask 0 'min-keycode 0 'max-keycode 0
+    'queue "" 'reply "" 'last-error-code 0
+    'last-error-seq 0 'last-error-bad 0 'wm-delete 0
+    'max-request 0 'format-bpp 0 'format-pad 0
+  ]]
+  'win 0 'gc 0 'delete 0 'win-w 0 'win-h 0
+  'fb [x11-zeros 64000] 'pal-rgb [x11-zeros 768]
+  'pal-pix [x11-zeros 1024] 'winbuf "" 'buf-w 0
+  'buf-h 0 'dest-x 0 'dest-y 0 'dest-w 0 'dest-h 0
+  'mouse-x [0 !sn - 1 !sn] 'mouse-y [0 !sn - 1 !sn]
+  'logical-w 320 'logical-h 200
+]
+]
+'retro-screen retro-dummy-screen
+'retro-connected? :['r Retro
+  [[r -> win] > 0] and [x11-connected? [r -> display]]
+]
+'retro-error :['r Retro x11-error [r -> display] ]
+
+; One palette entry: RGB24 in, server pixel
+; cached beside it so present only copies bytes.
+'retro-palette-set :['r Retro 'index Byte
+    'red Number 'green Number 'blue Number
+  'i index !n
+  poke [[r -> pal-rgb] !addr + i * 3] red !<
+  poke [[r -> pal-rgb] !addr + i * 3 + 1] green !<
+  poke [[r -> pal-rgb] !addr + i * 3 + 2] blue !<
+  os-put [r -> pal-pix] i * 4
+    [x11-color [r -> display] red green blue] 4
+  inc retro-palette-gen
+]
+
+; The packed RGB24 of one entry, red high.
+'retro-palette-rgb :['r Retro 'index Byte
+  'i index !n
+  [peek [[r -> pal-rgb] !addr + i * 3]] !n * 65536
+    + [peek [[r -> pal-rgb] !addr + i * 3 + 1]] !n * 256
+    + [peek [[r -> pal-rgb] !addr + i * 3 + 2]] !n
+]
+
+; Internal: the C64 sixteen (Pepto palette), the
+; rest a grey ramp the program may redefine.
+'retro-palette-init :['r Retro
+  retro-palette-set r BLACK 0 0 0
+  retro-palette-set r WHITE 255 255 255
+  retro-palette-set r RED 136 0 0
+  retro-palette-set r CYAN 170 255 238
+  retro-palette-set r PURPLE 204 68 204
+  retro-palette-set r GREEN 0 204 85
+  retro-palette-set r BLUE 0 0 170
+  retro-palette-set r YELLOW 238 238 119
+  retro-palette-set r ORANGE 221 136 85
+  retro-palette-set r BROWN 102 68 0
+  retro-palette-set r LIGHT_RED 255 119 119
+  retro-palette-set r DARK_GREY 51 51 51
+  retro-palette-set r GREY 119 119 119
+  retro-palette-set r LIGHT_GREEN 170 255 102
+  retro-palette-set r LIGHT_BLUE 0 136 255
+  retro-palette-set r LIGHT_GREY 187 187 187
+  'i 16
+  while i < 256 [
+    retro-palette-set r i !< i i i
+    inc i
+  ]
+]
+
+; Open a retro window of the given initial size
+; (the window manager may resize it at once; the
+; framebuffer stays 320x200 and present adapts).
+'retro-open :['title String 'w Number 'h Number
+  'd x11-open
+  'r new Retro [
+    'display d 'win 0 'gc 0 'delete 0 'win-w w 'win-h h
+    'fb [x11-zeros 64000] 'pal-rgb [x11-zeros 768]
+    'pal-pix [x11-zeros 1024] 'winbuf "" 'buf-w 0
+    'buf-h 0 'dest-x 0 'dest-y 0 'dest-w 0 'dest-h 0
+    'mouse-x [0 !sn - 1 !sn] 'mouse-y [0 !sn - 1 !sn]
+    'logical-w 320 'logical-h 200
+  ]
+  if x11-connected? d [
+    r -> win: x11-create-window d w h
+    r -> gc: x11-create-gc d [r -> win]
+    drop x11-set-title d [r -> win] title
+    r -> delete: x11-set-wm-delete d [r -> win]
+    retro-palette-init r
+    drop x11-map-window d [r -> win]
+  ]
+  retro-screen: r
+  r
+]
+
+'retro-close :['r Retro x11-close [r -> display] ]
+
+; ----------------------------------------------------------------
+; Drawing into the logical framebuffer. Coordinates
+; are logical 320x200; anything outside is clipped,
+; never wrapped onto the next row.
+; ----------------------------------------------------------------
+'retro-clear :['r Retro 'color Byte
+  'chunk os-buffer 1
+  poke chunk !addr color
+  's ""
+  'n [r -> logical-w] * [r -> logical-h]
+  while n > 0 [
+    if n % 2 = 1 [ s: s . chunk ]
+    n: n / 2
+    chunk: chunk . chunk
+  ]
+  r -> fb: s
+]
+
+'retro-plot :['r Retro 'x Number 'y Number 'color Byte
+  if [x < [r -> logical-w]] and [y < [r -> logical-h]] [
+    poke [[r -> fb] !addr + y * [r -> logical-w] + x] color
+  ]
+]
+
+'retro-point :['r Retro 'x Number 'y Number
+  either [x < [r -> logical-w]] and [y < [r -> logical-h]] [
+    peek [[r -> fb] !addr + y * [r -> logical-w] + x]
+  ] [
+    0 !<
+  ]
+]
+
+'retro-hline :['r Retro 'x Number 'y Number
+    'w Number 'color Byte
+  if y < [r -> logical-h] [
+    'x2 either x + w < [r -> logical-w] [ x + w ] [ [r -> logical-w] ]
+    'i x
+    while i < x2 [
+      poke [[r -> fb] !addr + y * [r -> logical-w] + i] color
+      inc i
+    ]
+  ]
+]
+
+'retro-fill-rect :['r Retro 'x Number 'y Number
+    'w Number 'h Number 'color Byte
+  'y2 either y + h < [r -> logical-h] [ y + h ] [ [r -> logical-h] ]
+  'j y
+  while j < y2 [
+    retro-hline r x j w color
+    inc j
+  ]
+]
+
+'retro-rect :['r Retro 'x Number 'y Number
+    'w Number 'h Number 'color Byte
+  if [w > 0] and [h > 0] [
+    retro-hline r x y w color
+    retro-hline r x y + h - 1 w color
+    'j y
+    while j < y + h [
+      retro-plot r x j color
+      retro-plot r x + w - 1 j color
+      inc j
+    ]
+  ]
+]
+
+; Bresenham, endpoints included, clipped by plot.
+'retro-line :['r Retro 'x1 Number 'y1 Number
+    'x2 Number 'y2 Number 'color Byte
+  'dx either x2 >= x1 [ x2 - x1 ] [ x1 - x2 ]
+  'dy either y2 >= y1 [ y2 - y1 ] [ y1 - y2 ]
+  'sx either x2 >= x1 [ 1 !sn ] [ 0 !sn - 1 !sn ]
+  'sy either y2 >= y1 [ 1 !sn ] [ 0 !sn - 1 !sn ]
+  'x x1 !sn
+  'y y1 !sn
+  'err dx !sn - dy !sn
+  'done false
+  while done ! [
+    retro-plot r x !n y !n color
+    either [x = x2 !sn] and [y = y2 !sn] [
+      done: true
+    ] [
+      'e2 err * 2 !sn
+      if e2 > [0 !sn - dy !sn] [
+        err: err - dy !sn
+        x: x + sx
+      ]
+      if e2 < dx !sn [
+        err: err + dx !sn
+        y: y + sy
+      ]
+    ]
+  ]
+]
+
+; Midpoint circle outline, clipped by plot.
+'retro-circle :['r Retro 'cx Number 'cy Number
+    'rad Number 'color Byte
+  'x rad !sn
+  'y 0 !sn
+  'err 0 !sn - rad !sn
+  while x >= y [
+    retro-plot r [cx !sn + x] !n [cy !sn + y] !n color
+    retro-plot r [cx !sn + y] !n [cy !sn + x] !n color
+    retro-plot r [cx !sn - y] !n [cy !sn + x] !n color
+    retro-plot r [cx !sn - x] !n [cy !sn + y] !n color
+    retro-plot r [cx !sn - x] !n [cy !sn - y] !n color
+    retro-plot r [cx !sn - y] !n [cy !sn - x] !n color
+    retro-plot r [cx !sn + y] !n [cy !sn - x] !n color
+    retro-plot r [cx !sn + x] !n [cy !sn - y] !n color
+    y: y + 1 !sn
+    either err <= 0 !sn [
+      err: err + y * 2 !sn + 1 !sn
+    ] [
+      x: x - 1 !sn
+      err: err + [y - x] * 2 !sn + 1 !sn
+    ]
+  ]
+]
+
+; Filled circle by scan rows.
+'retro-fill-circle :['r Retro 'cx Number 'cy Number
+    'rad Number 'color Byte
+  'dy 0
+  while dy <= rad [
+    'dx rad
+    while [dx * dx + dy * dy] > [rad * rad] [
+      dec dx
+    ]
+    retro-hline r [cx !sn - dx !sn] !n
+      [cy !sn - dy !sn] !n dx * 2 + 1 color
+    if dy > 0 [
+      retro-hline r [cx !sn - dx !sn] !n
+        [cy !sn + dy !sn] !n dx * 2 + 1 color
+    ]
+    inc dy
+  ]
+]
+
+; ----------------------------------------------------------------
+; Presentation. Layout keeps the 320x200 aspect
+; inside the current window, centred, letterbox
+; black; the scale is fractional nearest neighbour
+; with fixed-point steps, deterministic for a
+; given window size. One PutImage of the whole
+; window buffer per present.
+; ----------------------------------------------------------------
+'retro-layout :['r Retro
+  either [r -> win-w] * [r -> logical-h] <= [r -> win-h] * [r -> logical-w] [
+    r -> dest-w: r -> win-w
+    r -> dest-h: [r -> win-w] * [r -> logical-h] / [r -> logical-w]
+  ] [
+    r -> dest-h: r -> win-h
+    r -> dest-w: [r -> win-h] * [r -> logical-w] / [r -> logical-h]
+  ]
+  if [r -> dest-w] = 0 [ r -> dest-w: 1 ]
+  if [r -> dest-h] = 0 [ r -> dest-h: 1 ]
+  r -> dest-x: [[r -> win-w] - [r -> dest-w]] / 2
+  r -> dest-y: [[r -> win-h] - [r -> dest-h]] / 2
+]
+
+'retro-letterbox-w 0
+'retro-letterbox-h 0
+'retro-letterbox-border 256
+'retro-letterbox-gen 4294967295
+'retro-letterbox-stale :['r Retro
+  [[retro-letterbox-w = [r -> win-w]] !] or
+  [[retro-letterbox-h = [r -> win-h]] !] or
+  [retro-letterbox-border = retro-border-color !n] ! or
+  [retro-letterbox-gen = retro-palette-gen] !
+]
+'retro-letterbox-done :['r Retro
+  retro-letterbox-w: r -> win-w
+  retro-letterbox-h: r -> win-h
+  retro-letterbox-border: retro-border-color !n
+  retro-letterbox-gen: retro-palette-gen
+]
+'retro-present :['r Retro
+  either retro-connected? r [
+    retro-layout r
+    'd r -> display
+    'row x11-image-row-bytes d [r -> win-w]
+    'bpp [d -> format-bpp] / 8
+    either [row = 0] or [bpp = 0] [
+      false
+    ] [
+      if [[r -> buf-w] = [r -> win-w]] ! or
+         [[r -> buf-h] = [r -> win-h]] ! [
+        r -> winbuf: x11-zeros row * [r -> win-h]
+        r -> buf-w: r -> win-w
+        r -> buf-h: r -> win-h
+      ]
+      'buf r -> winbuf
+      if [retro-letterbox-stale r] [
+        'black os-get [r -> pal-pix]
+          retro-border-color !n * 4 4
+        'py 0
+        while py < [r -> win-h] [
+          'px 0
+          while px < [r -> win-w] [
+            os-put buf py * row + px * bpp black bpp
+            inc px
+          ]
+          inc py
+        ]
+        retro-letterbox-done r
+      ]
+      'step-x [r -> logical-w] * 65536 / [r -> dest-w]
+      'dy 0
+      'prev-sy 4294967295
+      'prev-row 0
+      while dy < [r -> dest-h] [
+        'sy dy * [r -> logical-h] / [r -> dest-h]
+        'out-row [[r -> dest-y] + dy] * row
+          + [r -> dest-x] * bpp
+        either sy = prev-sy [
+          'bytes [r -> dest-w] * bpp
+          'off 0
+          while off < bytes [
+            poke [buf !addr + out-row + off]
+              peek [buf !addr + prev-row + off]
+            inc off
+          ]
+        ] [
+          'fb-row [r -> fb] !addr + sy * [r -> logical-w]
+          'acc 0
+          'sx 0
+          'dx 0
+          while dx < [r -> dest-w] [
+            'index [peek [fb-row + sx]] !n
+            'src [r -> pal-pix] !addr + index * 4
+            'dst buf !addr + out-row + dx * bpp
+            poke dst peek src
+            poke [dst + 1] peek [src + 1]
+            poke [dst + 2] peek [src + 2]
+            if bpp > 3 [ poke [dst + 3] peek [src + 3] ]
+            acc: acc + step-x
+            while acc >= 65536 [
+              acc: acc - 65536
+              inc sx
+            ]
+            inc dx
+          ]
+          prev-sy: sy
+          prev-row: out-row
+        ]
+        inc dy
+      ]
+      x11-put-image d [r -> win] [r -> gc] 0 0
+        [r -> win-w] [r -> win-h] buf
+    ]
+  ] [
+    false
+  ]
+]
+
+; ----------------------------------------------------------------
+; Events and pacing. retro-next-event keeps the
+; window size current on ConfigureNotify (22) and
+; the mouse in logical 320x200 coordinates on
+; button and key events; -1 outside the picture.
+; Expose (12) means present again. A close event
+; is ClientMessage (33) carrying the delete atom.
+; ----------------------------------------------------------------
+'retro-next-event :['r Retro 'timeout Number
+  'ev x11-next-event [r -> display] timeout
+  if [ev -> type] = 2 [
+    poke [retro-keys !addr + [ev -> detail] % 256] 1 !<
+  ]
+  if [ev -> type] = 3 [
+    poke [retro-keys !addr + [ev -> detail] % 256] 0 !<
+  ]
+  if [ev -> type] = 22 [
+    r -> win-w: ev -> width
+    r -> win-h: ev -> height
+    retro-layout r
+  ]
+  if [[ev -> type] = 4] or [[ev -> type] = 2] [
+    retro-layout r
+    either [[ev -> x] >= [r -> dest-x]] and
+        [[ev -> x] < [r -> dest-x] + [r -> dest-w]] and
+        [[ev -> y] >= [r -> dest-y]] and
+        [[ev -> y] < [r -> dest-y] + [r -> dest-h]] [
+      r -> mouse-x:
+        [[ev -> x] - [r -> dest-x]] * [r -> logical-w] /
+          [r -> dest-w] !sn
+      r -> mouse-y:
+        [[ev -> y] - [r -> dest-y]] * [r -> logical-h] /
+          [r -> dest-h] !sn
+    ] [
+      r -> mouse-x: 0 !sn - 1 !sn
+      r -> mouse-y: 0 !sn - 1 !sn
+    ]
+  ]
+  ev
+]
+
+'retro-close-event? :['r Retro 'ev XEvent
+  [[ev -> type] = 33] and [[ev -> data] = [r -> delete]]
+]
+
+; Sleep the rest of a frame budget: pass the
+; now-ms reading taken at frame start and the
+; frame length in milliseconds.
+'retro-wait-frame :['start Number 'frame-ms Number
+  'elapsed now-ms - start
+  if elapsed < frame-ms [
+    sleep-ms frame-ms - elapsed
+  ]
+]
+
+; ----------------------------------------------------------------
+; C64-identical API layer. retro-open makes its
+; screen current; the primitives below then take
+; exactly the C64 arguments and draw in the
+; current colour. Internal retro-* words above
+; keep the explicit screen for probes and tools.
+; ----------------------------------------------------------------
+
+'color :['c GfxColor retro-current-color: c !< ]
+'border :['c GfxColor retro-border-color: c !< ]
+'background :['c GfxColor
+  retro-background-color: c !<
+]
+'clear-graphics :[
+  retro-clear retro-screen retro-background-color
+]
+'plot :['x Number 'y Number
+  retro-plot retro-screen x y retro-current-color
+]
+'plot :['x SNumber 'y SNumber
+  retro-plot retro-screen x !n y !n retro-current-color
+]
+'unplot :['x Number 'y Number
+  retro-plot retro-screen x y retro-background-color
+]
+'unplot :['x SNumber 'y SNumber
+  retro-plot retro-screen x !n y !n retro-background-color
+]
+'point :['x Number 'y Number
+  retro-point retro-screen x y
+]
+'point :['x SNumber 'y SNumber
+  retro-point retro-screen x !n y !n
+]
+'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number
+  retro-line retro-screen x1 y1 x2 y2
+    retro-current-color
+]
+'line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
+  retro-line retro-screen x1 !n y1 !n x2 !n y2 !n
+    retro-current-color
+]
+'rect :['x Number 'y Number 'w Number 'h Number
+  retro-rect retro-screen x y w h retro-current-color
+]
+'rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  retro-rect retro-screen x !n y !n w !n h !n
+    retro-current-color
+]
+'fill-rect :['x Number 'y Number 'w Number 'h Number
+  retro-fill-rect retro-screen x y w h
+    retro-current-color
+]
+'fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+  retro-fill-rect retro-screen x !n y !n w !n h !n
+    retro-current-color
+]
+'circle :['cx Number 'cy Number 'r Number
+  retro-circle retro-screen cx cy r retro-current-color
+]
+'circle :['cx SNumber 'cy SNumber 'r SNumber
+  retro-circle retro-screen cx !n cy !n r !n
+    retro-current-color
+]
+'fill-circle :['cx Number 'cy Number 'r Number
+  retro-fill-circle retro-screen cx cy r
+    retro-current-color
+]
+'fill-circle :['cx SNumber 'cy SNumber 'r SNumber
+  retro-fill-circle retro-screen cx !n cy !n r !n
+    retro-current-color
+]
+; Integer square root, Newton from above.
+'retro-isqrt :['n Number
+  either n = 0 [
+    0
+  ] [
+    'x n
+    'y [x + 1] / 2
+    while y < x [
+      x: y
+      y: [x + n / x] / 2
+    ]
+    x
+  ]
+]
+'ellipse :['cx Number 'cy Number 'rx Number 'ry Number
+  'dx 0
+  while dx <= rx [
+    'dy either rx = 0 [ ry ] [
+      ry * [retro-isqrt [rx * rx - dx * dx]] / rx
+    ]
+    retro-plot retro-screen cx + dx cy + dy
+      retro-current-color
+    retro-plot retro-screen cx - dx cy + dy
+      retro-current-color
+    retro-plot retro-screen cx + dx cy - dy
+      retro-current-color
+    retro-plot retro-screen cx - dx cy - dy
+      retro-current-color
+    inc dx
+  ]
+  'dy 0
+  while dy <= ry [
+    'dx either ry = 0 [ rx ] [
+      rx * [retro-isqrt [ry * ry - dy * dy]] / ry
+    ]
+    retro-plot retro-screen cx + dx cy + dy
+      retro-current-color
+    retro-plot retro-screen cx - dx cy + dy
+      retro-current-color
+    retro-plot retro-screen cx + dx cy - dy
+      retro-current-color
+    retro-plot retro-screen cx - dx cy - dy
+      retro-current-color
+    inc dy
+  ]
+]
+'ellipse :['cx SNumber 'cy SNumber 'rx SNumber 'ry SNumber
+  ellipse cx !n cy !n rx !n ry !n
+]
+
+; blit/grab: C64 packed format also on x86
+; (Perekk): row-major packed bits, ceil(w/8)
+; bytes per row, most significant bit leftmost,
+; blit-mode set/clear/xor/OR/AND as hires. A set
+; bit draws the current colour, a clear bit the
+; background, under the mode; grab packs pixel
+; != background. Palette-index arrays would be a
+; differently named extension, not this word.
+'gfx-blit-mode-value 0 !<
+'blit-mode :['mode Syntax Word
+  'name mode -> parola !str
+  either name = "set" or name = "'set'" or name = "SET" or name = "'SET'" [
+    '[gfx-blit-mode-value: 0 !<]
+  ] [
+    either name = "clear" or name = "'clear'" or name = "CLEAR" or name = "'CLEAR'" [
+      '[gfx-blit-mode-value: 1 !<]
+    ] [
+      either name = "xor" or name = "'xor'" or name = "XOR" or name = "'XOR'" [
+        '[gfx-blit-mode-value: 2 !<]
+      ] [
+        either name = "OR" or name = "'OR'" [
+          '[gfx-blit-mode-value: 3 !<]
+        ] [
+          either name = "AND" or name = "'AND'" [
+            '[gfx-blit-mode-value: 4 !<]
+          ] [
+            error mode "blit-mode: write blit-mode set, clear, xor, OR or AND"
+          ]
+        ]
+      ]
+    ]
+  ]
+]
+'blit :['arr array Byte 'x Number 'y Number
+    'w Number 'h Number
+  'stride [w + 7] / 8
+  'j 0
+  while j < h [
+    'i 0
+    while i < w [
+      'src [arr at j * stride + i / 8] !n
+      'bit src band [128 / [1 shl [i % 8]]] > 0
+      'dst [retro-point retro-screen x + i y + j] =
+        retro-background-color
+      'on either gfx-blit-mode-value = 0 !< [
+        bit
+      ] [
+        either gfx-blit-mode-value = 1 !< [
+          dst and [bit !]
+        ] [
+          either gfx-blit-mode-value = 2 !< [
+            [[dst !] = bit] !
+          ] [
+            either gfx-blit-mode-value = 3 !< [
+              [dst !] or bit
+            ] [
+              [dst !] and bit
+            ]
+          ]
+        ]
+      ]
+      retro-plot retro-screen x + i y + j
+        either on [
+          retro-current-color
+        ] [
+          retro-background-color
+        ]
+      inc i
+    ]
+    inc j
+  ]
+]
+'blit :['arr array Byte 'x SNumber 'y SNumber
+    'w SNumber 'h SNumber
+  blit arr x !n y !n w !n h !n
+]
+'grab :['arr array Byte 'x Number 'y Number
+    'w Number 'h Number
+  'stride [w + 7] / 8
+  'j 0
+  while j < h [
+    'byte 0
+    'i 0
+    while i < w [
+      if [[retro-point retro-screen x + i y + j] =
+          retro-background-color] ! [
+        byte: byte bor [128 / [1 shl [i % 8]]]
+      ]
+      if [i % 8 = 7] or [i = w - 1] [
+        change arr j * stride + i / 8 byte !<
+        byte: 0
+      ]
+      inc i
+    ]
+    inc j
+  ]
+]
+'grab :['arr array Byte 'x SNumber 'y SNumber
+    'w SNumber 'h SNumber
+  grab arr x !n y !n w !n h !n
+]
+
+; Canonical derived representation (Umberto
+; proposal, Perekk approved): the sequence of
+; effective colour indices pixel by pixel,
+; row-major over the logical framebuffer
+; (320x200 hires, 80x50 lores). retro-checksum
+; is FNV-1a over exactly that sequence; the C64
+; word of the same name derives the same
+; sequence from bitmap+cells in the parity
+; phase, so shared deterministic scenes compare
+; equal across machines.
+'retro-checksum :[
+  'hash 2166136261
+  'i 0
+  while i < [retro-screen -> logical-w] * [retro-screen -> logical-h] [
+    hash: [hash bxor
+      [peek [[retro-screen -> fb] !addr + i]] !n]
+      * 16777619 % 4294967296
+    inc i
+  ]
+  hash
+]
+
+; graphics hires/lores opens the retro window,
+; graphics text closes it: the C64 mode words
+; with window semantics declared.
+; graphics hires opens 320x200, graphics lores
+; the true 80x50 logical framebuffer (Perekk:
+; dedicated indexed framebuffer, C64 coordinates
+; and semantics, same nearest scaling; not
+; quadrants simulated on 320x200), graphics text
+; closes. Mode words with window semantics.
+'graphics :['mode Syntax Word
+  'name mode -> parola !str
+  either name = "'hires'" or name = "hires" [
+    '[retro-screen: retro-open "cazzillo" 960 600]
+  ] [
+    either name = "'lores'" or name = "lores" [
+      '[retro-screen: retro-open "cazzillo" 960 600
+        retro-screen -> logical-w: 80
+        retro-screen -> logical-h: 50
+        retro-screen -> fb: x11-zeros 4000]
+    ] [
+      either name = "'text'" or name = "text" [
+        '[drop retro-close retro-screen]
+      ] [
+        error mode "graphics: write graphics hires, graphics lores or graphics text"
+      ]
+    ]
+  ]
+]
+
+; Frame timing, C64 words, window semantics:
+; wait-blank and wait-frame pace to a monotonic
+; deadline at 50 Hz by default (PAL parity, so
+; demos do not run away on x86), present hooked
+; at the frame boundary. retro-set-frame-rate is
+; the declared extension (60, display rate).
+; A late frame resets the deadline instead of
+; spiralling to catch up. wait-raster maps its
+; line to that fraction of the frame, a declared
+; approximation: no tearing promise without true
+; vsync, which would need the X Present extension
+; and stays a future step. frame-sync presents.
+'retro-frame-hz 50
+'retro-deadline 0
+'retro-set-frame-rate :['hz Number
+  if hz > 0 [ retro-frame-hz: hz ]
+]
+'frame-sync :[
+  drop retro-present retro-screen
+]
+'retro-pace :[
+  'frame-ms 1000 / retro-frame-hz
+  'now now-ms
+  if retro-deadline = 0 [ retro-deadline: now ]
+  retro-deadline: retro-deadline + frame-ms
+  either retro-deadline > now [
+    sleep-ms retro-deadline - now
+  ] [
+    if now - retro-deadline > frame-ms [
+      retro-deadline: now
+    ]
+  ]
+]
+'wait-frame :[
+  frame-sync
+  retro-pace
+]
+'wait-blank :[
+  frame-sync
+  retro-pace
+]
+'wait-raster :['raster Byte
+  'frame-ms 1000 / retro-frame-hz
+  'target retro-deadline - frame-ms
+    + raster !n * frame-ms / 256
+  'now now-ms
+  if target > now [ sleep-ms target - now ]
+]
+'raster-line :[
+  'frame-ms 1000 / retro-frame-hz
+  'phase now-ms - [retro-deadline - frame-ms]
+  either phase >= frame-ms [
+    255
+  ] [
+    phase * 256 / frame-ms
+  ]
+]
+
+; Keyboard seam: state by X keycode, updated by
+; retro-next-event; the C64 KEY_* mapping phase
+; will translate codes above this table.
+'key-down? :['key Byte
+  [peek [retro-keys !addr + key !n]] !n > 0
+]
+
+; ----------------------------------------------------------------
+; Text seam, C64 family: gtext col row s in 40x25
+; cells of 8x8, glyph mapping identical to
+; gfx-glyph, colour is the current colour and
+; unset bits take the background colour. The
+; charset is 1024 bytes, 128 glyphs, installed by
+; copy-charset: from a Byte array (the programmer's
+; redefinable font, same bytes a C64 program would
+; copy) or from an address. default-charset is 0
+; here and installs the library font when that
+; phase lands; until then it clears the charset,
+; declared, so gtext before copy-charset draws
+; background cells instead of garbage.
+; ----------------------------------------------------------------
+def default-charset 0
+'retro-charset x11-zeros 1024
+'copy-charset :['src array Byte
+  'i 0
+  while i < 1024 [
+    poke [retro-charset !addr + i]
+      either i < src # [ [src at i] !< ] [ 0 !< ]
+    inc i
+  ]
+]
+'copy-charset :['src Number
+  'i 0
+  while i < 1024 [
+    poke [retro-charset !addr + i]
+      either src = default-charset [
+        0 !<
+      ] [
+        peek [src + i]
+      ]
+    inc i
+  ]
+]
+'retro-glyph :['code Byte
+  either code >= 65 !< and code <= 90 !< [
+    code !n - 64
+  ] [
+    either code >= 97 !< and code <= 122 !< [
+      code !n - 96
+    ] [
+      either code < 64 !< [ code !n ] [ 32 ]
+    ]
+  ]
+]
+'gtext :['col Number 'row Number 's String
+  'i 0
+  while i < s # [
+    'glyph retro-glyph peek [s !addr + i]
+    'gy 0
+    while gy < 8 [
+      'bits [peek [retro-charset !addr + glyph * 8 + gy]] !n
+      'gx 0
+      while gx < 8 [
+        retro-plot retro-screen
+          [col + i] * 8 + gx row * 8 + gy
+          either bits band [128 / [1 shl gx]] > 0 [
+            retro-current-color
+          ] [
+            retro-background-color
+          ]
+        inc gx
+      ]
+      inc gy
+    ]
+    inc i
+  ]
+]
+'gtext :['col SNumber 'row SNumber 's String
+  gtext col !n row !n s
+]
+
+; Joystick, C64 words and masks (Perekk): joy2
+; is player one on the arrow keys plus space,
+; joy1 player two on WASD plus F, read from the
+; key state table retro-next-event maintains, so
+; one frame sees one consistent mask. Declared
+; seam: X keycodes are the usual evdev numbers;
+; a keysym mapping phase will make this layout
+; independent, and a real gamepad is a future
+; extension, not this word.
+def JOY_UP 1
+def JOY_DOWN 2
+def JOY_LEFT 4
+def JOY_RIGHT 8
+def JOY_FIRE 16
+'retro-joy-mask :['up Byte 'down Byte 'left Byte
+    'right Byte 'fire Byte
+  'mask 0
+  if key-down? up [ mask: mask bor JOY_UP ]
+  if key-down? down [ mask: mask bor JOY_DOWN ]
+  if key-down? left [ mask: mask bor JOY_LEFT ]
+  if key-down? right [ mask: mask bor JOY_RIGHT ]
+  if key-down? fire [ mask: mask bor JOY_FIRE ]
+  mask !<
+]
+'joy2 :[ retro-joy-mask 111 !< 116 !< 113 !< 114 !< 65 !< ]
+'joy1 :[ retro-joy-mask 25 !< 39 !< 38 !< 40 !< 41 !< ]
+'joy-up? :['joy Byte [joy band JOY_UP] > 0 !<]
+'joy-down? :['joy Byte [joy band JOY_DOWN] > 0 !<]
+'joy-left? :['joy Byte [joy band JOY_LEFT] > 0 !<]
+'joy-right? :['joy Byte [joy band JOY_RIGHT] > 0 !<]
+'joy-fire? :['joy Byte [joy band JOY_FIRE] > 0 !<]

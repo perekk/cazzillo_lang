@@ -241,6 +241,68 @@ async function checkExpected(name: string, source: string, expected: string,
         "(socket 97, sun_path capacity 103)");
 }
 
+// Retro step (Tommaso, 2026-12-31): lib/retro.cazz
+// framebuffer/palette/present against Xvfb, same
+// declared-skip shape as the X11 group above.
+{
+    const probe = read("tests/retro_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "RETRO PROBE ALL OK\n";
+    const display = 150 + (Deno.pid % 50);
+    for (const stale of [`/tmp/.X${display}-lock`,
+        `/tmp/.X11-unix/X${display}`]) {
+        try { Deno.removeSync(stale); } catch { /* absent */ }
+    }
+    let xvfb: Deno.ChildProcess | undefined;
+    try {
+        xvfb = new Deno.Command("Xvfb", {
+            args: [`:${display}`, "-screen", "0", "1400x900x24"],
+            stdout: "null", stderr: "null",
+        }).spawn();
+    } catch {
+        xvfb = undefined;
+    }
+    if (xvfb === undefined) {
+        check("retro probe against Xvfb", true,
+            "(skipped: no Xvfb on this host)");
+    } else {
+        for (let i = 0; i < 50; i++) {
+            try {
+                Deno.statSync(`/tmp/.X11-unix/X${display}`);
+                break;
+            } catch {
+                await new Promise(r => setTimeout(r, 100));
+            }
+        }
+        try {
+            const built = await runCommand(Deno.execPath(),
+                ["run", "--allow-all", root + "cazz.ts",
+                 "linux", "compile", "tests/retro_probe.cazz"],
+                root);
+            if (!built.success) {
+                check("retro probe against Xvfb", false,
+                    `(CLI compile failed: ${built.stderr})`);
+            } else {
+                const env: Record<string, string> = { ...Deno.env.toObject(), DISPLAY: `:${display}` };
+                delete env.XAUTHORITY;
+                const ran = await runCommand(
+                    root + "tests/retro_probe", [], undefined, { env });
+                check("retro probe against Xvfb",
+                    ran.code === 0
+                    && decoder.decode(ran.stdout) === expected,
+                    `(exit ${ran.code}, native ${JSON.stringify(decoder.decode(ran.stdout))})`);
+                try { Deno.removeSync(root + "tests/retro_probe"); } catch { /* gone */ }
+                try { Deno.removeSync(root + "tests/retro_probe.asm"); } catch { /* gone */ }
+            }
+        } finally {
+            try { xvfb.kill(); } catch { /* already gone */ }
+            await xvfb.status;
+        }
+    }
+}
+
 // Curated examples: straight-line (01, 05) and the
 // stage-2 set (variables, comparisons, if/either,
 // while, contexts, functions).

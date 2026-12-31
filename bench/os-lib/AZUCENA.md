@@ -243,3 +243,35 @@ exit status 0. The demo opens a window with
 coloured rectangles and closes on any key,
 click or window-manager close, printing
 `finestra aperta...` then `chiusa`.
+
+## Group 8: retro graphics
+
+Asm inspected: the Unix socket foundation of
+group 6 under lib/x11.cazz PutImage and
+lib/retro.cazz (320x200 Byte framebuffer, 256
+entry RGB24 palette, fractional nearest scaling
+with letterbox). Not verified on FreeBSD until
+this runs natively in the i3 session on azucena.
+The probe opens a 777x555 window, no exact
+multiple of 320x200, presents, and reads pixels
+back with GetImage.
+
+```fish
+cd ~/src/mio_linguaggio_cazzillo
+./cazz freebsd compile bench/os-lib/retro_probe_freebsd.cazz
+./bench/os-lib/retro_probe_freebsd
+echo $status
+./bench/os-lib/retro_probe_freebsd timing
+./cazz freebsd compile examples/x86/220_retro_balls.cazz
+./examples/x86/220_retro_balls
+```
+
+Expected: the probe ends with
+`RETRO PROBE ALL OK`, exit status 0; timing
+prints present ms/frame at 1280x800, 1000x700
+and 777x555. The demo shows bouncing balls in
+the retro framebuffer, survives i3 tiling
+resizes, and closes on any key, click or
+window-manager close. Note: the demo includes
+lib/linux.cazz; change that one include to
+lib/freebsd.cazz before compiling on azucena.

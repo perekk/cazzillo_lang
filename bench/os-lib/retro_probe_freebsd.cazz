@@ -1,0 +1,134 @@
+; Retro probe (Tommaso, 2026-12-31): framebuffer,
+; palette and fractional nearest present against
+; a real server (Xvfb in check_x86, i3 on
+; azucena). Window 777x555 is no exact multiple
+; of 320x200; pixels are read back with GetImage
+; and compared with the palette RGB asked for.
+; With argument "timing" also measures present
+; cost at 1280x800 and a tiling-like 1000x700.
+include "lib/std.cazz"
+include "lib/freebsd.cazz"
+include "lib/os.cazz"
+include "lib/file.cazz"
+include "lib/x11.cazz"
+include "lib/retro.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+'drain :['r Retro
+  'ev retro-next-event r 300
+  while [[ev -> type] = 0] ! [
+    ev: retro-next-event r 100
+  ]
+]
+
+'r retro-open "retro probe" 777 555
+check "connect" retro-connected? r
+drain r
+retro-clear r BLUE
+retro-plot r 0 0 WHITE
+retro-plot r 319 199 YELLOW
+retro-fill-rect r 150 90 20 20 GREEN
+check "present" retro-present r
+check "sync" x11-sync [r -> display]
+check "no x error" [x11-last-error-code [r -> display]] = 0
+check "letterbox" [r -> dest-y] > 0
+'d r -> display
+check "pixel white"
+  [x11-read-pixel d [r -> win] [r -> dest-x]
+    [r -> dest-y]] = x11-color d 255 255 255
+check "pixel yellow"
+  [x11-read-pixel d [r -> win]
+    [r -> dest-x] + [r -> dest-w] - 1
+    [r -> dest-y] + [r -> dest-h] - 1] =
+    x11-color d 238 238 119
+check "pixel letterbox black"
+  [x11-read-pixel d [r -> win] 0 0] =
+    x11-color d 0 0 0
+check "pixel green"
+  [x11-read-pixel d [r -> win]
+    [r -> dest-x] + 160 * [r -> dest-w] / 320
+    [r -> dest-y] + 100 * [r -> dest-h] / 200] =
+    x11-color d 0 204 85
+retro-palette-set r 42 !< 12 34 56
+check "palette rgb" [retro-palette-rgb r 42 !<] =
+  12 * 65536 + 34 * 256 + 56
+retro-fill-rect r 150 90 20 20 42 !<
+check "present after palette" retro-present r
+check "sync after palette" x11-sync d
+check "pixel redefined"
+  [x11-read-pixel d [r -> win]
+    [r -> dest-x] + 160 * [r -> dest-w] / 320
+    [r -> dest-y] + 100 * [r -> dest-h] / 200] =
+    x11-color d 12 34 56
+
+color RED plot 10 10
+check "c64 api plot point" [point 10 10] = RED !<
+background BLACK
+color RED
+'patch byte-array '[160]
+blit patch 20 20 3 1
+'back byte-array '[0]
+grab back 20 20 3 1
+check "blit grab packed"
+  [[point 20 20] = RED !<] and
+  [[point 21 20] = BLACK !<] and
+  [[back at 0] = 160 !<]
+'sum1 retro-checksum
+color WHITE plot 11 11
+check "checksum moves" [retro-checksum = sum1] !
+
+'a args
+if [a # > 0] and [[a at 0] = "timing"] [
+  'si 0
+  while si < 3 [
+    'w either si = 0 [1280] [either si = 1 [1000] [777]]
+    'h either si = 0 [800] [either si = 1 [700] [555]]
+    drop x11-resize-window d [r -> win] w h
+    drain r
+    't0 now-ms
+    'i 0
+    while i < 20 [
+      drop retro-present r
+      inc i
+    ]
+    drop x11-sync d
+    prin "present " prin w
+    prin "x" prin h
+    prin " ms/frame " print [now-ms - t0] / 20
+    inc si
+  ]
+]
+'t0 now-ms
+'i 0
+while i < 10 [
+  wait-frame
+  inc i
+]
+'elapsed now-ms - t0
+check "pacing 50hz" [elapsed >= 180] and [elapsed < 600]
+'a2 args
+if [a2 # > 0] and [[a2 at 0] = "timing"] [
+  prin "pacing 10 frames ms " print elapsed
+]
+graphics lores
+check "joy masks idle" [joy1 = 0 !<] and [joy2 = 0 !<]
+check "lores 80x50" [retro-screen -> logical-w] = 80
+color GREEN plot 79 49
+check "lores plot point" [point 79 49] = GREEN !<
+check "lores present" retro-present retro-screen
+graphics text
+check "close" retro-close r
+
+either fails = 0 [
+  print "RETRO PROBE ALL OK"
+] [
+  prin "RETRO PROBE FAILS " print fails
+]
