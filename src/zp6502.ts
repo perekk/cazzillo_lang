@@ -1765,7 +1765,15 @@ export function zpByteMaxOf(ast: Token): number {
             && !S.zpRangeUnknownDefs.has(def.token)) {
             return S.zpByteArrayElemMax.get(def.token) ?? 255;
         }
-        return 255;
+        // An alias of a byte array poisons the global
+        // element-maximum map, but the alias group
+        // join still proves the element interval
+        // (the same join the compare and the binder
+        // read): bound by it instead of giving up,
+        // so an index read through the alias keeps
+        // the no-page-carry form the source gets.
+        const interval = zpIntervalOf(token);
+        return interval.hi < 255 ? interval.hi : 255;
     }
     if (token.childs.length === 2
         && (token.type === "plus" || token.type === "minus" || token.type === "mult"
