@@ -3509,8 +3509,22 @@ export function zpDerivedIndex(atToken: Token, array: { address: number, element
 // in the accumulator against it, swapping the less and
 // greater branches -- a direct slot on the right is read,
 // never written. Equality is the same bits either way.
-export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, needHigh = true, rightRef?: string, rightHighRef?: string, signed = false): Assembly {
+export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = false, needHigh = true, rightRef?: string, rightHighRef?: string, signed = false, rightField?: { pointer: number, offset: number, size: number }, leftField?: { pointer: number, offset: number, size: number }): Assembly {
     const truth = zpComparisonTruth(type)!;
+    // A direct struct field on either side reads through
+    // (pointer),Y at its offset: LDY before each byte, no
+    // field materialisation into a register pair. Callers
+    // pass at most one field side (Y can hold one offset).
+    const loadLeft = (high: boolean): Assembly => leftField === undefined
+        ? [`LDA R${reg}${high ? "+1" : ""}`]
+        : high && leftField.size === 1 ? ["LDA #0"]
+        : [`LDY #${leftField.offset + (high ? 1 : 0)}`,
+            `LDA (${leftField.pointer}),Y`];
+    const cmpRight = (high: boolean): Assembly => [
+        ...(rightField !== undefined && (!high || rightField.size === 2)
+            ? [`LDY #${rightField.offset + (high ? 1 : 0)}`] : []),
+        `CMP ${high ? rightHighRef ?? `R${reg + 1}+1` : rightRef ?? `R${reg + 1}`}`,
+    ];
     const id = S.zpLabelIndex++;
     const less = `zp_cmp_less_${id}`;
     const equal = `zp_cmp_equal_${id}`;
@@ -3535,7 +3549,7 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
         const k = Number(rightHighRef.slice(1));
         const head = [
             `; zp: unsigned compare R${reg} against #${k * 256}, multiple of 256, high byte decides${type === "lt" || type === "gteq" ? "" : ", low byte only on equal high bytes"}, select ${type}`,
-            `LDA R${reg}+1`,
+            ...loadLeft(true),
             `CMP #${k}`,
         ];
         const finish = (valueAsm: Assembly): Assembly => [
@@ -3561,7 +3575,7 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
             ...head,
             `BCC ${less}`,
             `BNE ${greater}`,
-            `LDA R${reg}`,
+            ...loadLeft(false),
             `BNE ${greater}`,
             ...outcome(equal, truth.equal),
             ...outcome(less, truth.less),
@@ -3581,13 +3595,13 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
     return [
         `; zp: ${signed ? "signed" : "unsigned"} three-way compare R${reg} against ${rightRef ?? `R${reg + 1}`}${byteOperands ? " (byte operands)" : ""}, select ${type}`,
         ...(byteOperands ? [] : signedHigh.length > 0 ? signedHigh : [
-            `LDA R${reg}+1`,
-            `CMP ${rightHighRef ?? `R${reg + 1}+1`}`,
+            ...loadLeft(true),
+            ...cmpRight(true),
             `BCC ${less}`,
             `BNE ${greater}`,
         ]),
-        `LDA R${reg}`,
-        `CMP ${rightRef ?? `R${reg + 1}`}`,
+        ...loadLeft(false),
+        ...cmpRight(false),
         `BCC ${less}`,
         `BNE ${greater}`,
         ...outcome(equal, truth.equal),
@@ -3619,7 +3633,7 @@ export function zpCompareToBoolAsm(reg: number, type: TokenType, byteOperands = 
 // follows the emitted code (the body in an if/while, the mid
 // label in and/or), so that outcome falls through and only the
 // other pays a trampoline JMP.
-export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string, fallthrough: "body" | "end" = "body", signed = false, rightField?: { pointer: number, offset: number, size: number }): Assembly {
+export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean, body: string, end: string, byteOperands = false, rightRef?: string, rightHighRef?: string, leftRef?: string, leftHighRef?: string, fallthrough: "body" | "end" = "body", signed = false, rightField?: { pointer: number, offset: number, size: number }, leftField?: { pointer: number, offset: number, size: number }): Assembly {
     // Byte relational: one CMP decides on the carry.
     // lt/gteq compare left-right (carry clear/set);
     // gt/lteq swap the operands, which CMP allows in
@@ -3849,15 +3863,28 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         const falseLabel = negate ? body : end;
         const skip = `zp_br_eq_skip_${id}`;
         const unequal = `zp_br_eq_unequal_${id}`;
+        // A direct field side reads through (pointer),Y:
+        // LDY at the byte offset before its LDA/CMP. At
+        // most one field side, Y holds one offset.
+        const ldyLeft = (high: boolean): Assembly => leftField !== undefined
+            && (!high || leftField.size === 2)
+            ? [`LDY #${leftField.offset + (high ? 1 : 0)}`] : [];
+        const ldyRight = (high: boolean): Assembly => rightField !== undefined
+            && (!high || rightField.size === 2)
+            ? [`LDY #${rightField.offset + (high ? 1 : 0)}`] : [];
         if (fallthrough === (negate ? "end" : "body")) {
             return [
                 comment,
                 ...(byteOperands ? [] : [
+                    ...ldyLeft(true),
                     `LDA ${leftHighRef ?? `R${reg}+1`}`,
+                    ...ldyRight(true),
                     `CMP ${rightHighRef ?? `R${reg + 1}+1`}`,
                     `BNE ${unequal}`,
                 ]),
+                ...ldyLeft(false),
                 `LDA ${left}`,
+                ...ldyRight(false),
                 `CMP ${right}`,
                 `BEQ ${skip}`,
                 `${unequal}:`,
@@ -3868,11 +3895,15 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         return [
             comment,
             ...(byteOperands ? [] : [
+                ...ldyLeft(true),
                 `LDA ${leftHighRef ?? `R${reg}+1`}`,
+                ...ldyRight(true),
                 `CMP ${rightHighRef ?? `R${reg + 1}+1`}`,
                 `BNE ${skip}`,
             ]),
+            ...ldyLeft(false),
             `LDA ${left}`,
+            ...ldyRight(false),
             `CMP ${right}`,
             `BNE ${skip}`,
             `JMP ${trueLabel}`,
@@ -10964,6 +10995,36 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         }
         const byteOperands = zpByteCompareOperands(ast.childs[0], ast.childs[1]);
         const signed = zpIsSignedCompare(ast);
+        // Materialised boolean from a comparison against a
+        // direct struct field, either side: the field reads
+        // through (pointer),Y in the compare itself. Signed
+        // relational keeps the register form (its biasing
+        // writes the left high byte); equality is bit-equal.
+        const rightField = zpDirectField(ast.childs[1]);
+        if (rightField !== undefined && (!signed || ast.type === "eq")) {
+            const ref = `(${rightField.pointer}),Y`;
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg, !byteOperands),
+                ...zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
+                    ref, rightField.size === 2 ? ref : "#0",
+                    signed, rightField),
+            ];
+        }
+        const leftField = zpDirectField(ast.childs[0]);
+        if (leftField !== undefined && (!signed || ast.type === "eq")) {
+            const directRight = zpDirectScalar(ast.childs[1]);
+            const literalRight = directRight === undefined
+                ? zpConstantLiteral(ast.childs[1]) : undefined;
+            if (directRight !== undefined || literalRight !== undefined) {
+                return zpCompareToBoolAsm(reg, ast.type, byteOperands, needHigh,
+                    directRight !== undefined ? `${directRight.address}`
+                        : `#${literalRight! & 255}`,
+                    directRight !== undefined
+                        ? directRight.size === 2 ? `${directRight.address + 1}` : "#0"
+                        : `#${(literalRight! >> 8) & 255}`,
+                    signed, undefined, leftField);
+            }
+        }
         const direct = zpDirectScalar(ast.childs[1]);
         if (direct !== undefined) {
             return [
@@ -18017,27 +18078,51 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
             const leftScalar = zpScalarVariable(leftToken);
             const leftDirect = leftScalar !== undefined && !zpIsXIndex(leftToken)
                 && leftToken.out !== "sbyte" ? leftScalar : undefined;
-            const leftAsm = leftDirect !== undefined
+            let leftAsmCache: Assembly | undefined;
+            const leftAsm = (): Assembly => leftAsmCache ??= leftDirect !== undefined
                 ? [] : compileExprToZpRegister(condition.childs[0], reg, !byteOperands);
             const leftRef = leftDirect !== undefined ? `${leftDirect.address}` : undefined;
             const leftHighRef = leftDirect !== undefined
                 ? leftDirect.size === 2 ? `${leftDirect.address + 1}` : "#0" : undefined;
             const signed = zpIsSignedCompare(condition);
-            const directField = condition.type !== "eq"
-                ? zpDirectField(condition.childs[1]) : undefined;
+            const directField = zpDirectField(condition.childs[1]);
             if (directField !== undefined) {
                 const ref = `(${directField.pointer}),Y`;
                 return [
-                    ...leftAsm,
+                    ...leftAsm(),
                     ...zpCompareBranchAsm(reg, condition.type, false, body, end, byteOperands,
                         ref, directField.size === 2 ? ref : "#0",
                         leftRef, leftHighRef, fallthrough, signed, directField),
                 ];
             }
+            // Equality with the field on the left and a direct
+            // scalar or literal on the right reads the field
+            // through (pointer),Y, no materialisation. Other
+            // relations keep the register form for now: their
+            // subtraction sequencing owns Y differently.
+            const leftField = condition.type === "eq"
+                ? zpDirectField(condition.childs[0]) : undefined;
+            if (leftField !== undefined) {
+                const ref = `(${leftField.pointer}),Y`;
+                const directRight = zpDirectScalar(condition.childs[1]);
+                const literalRight = directRight === undefined
+                    ? zpConstantLiteral(condition.childs[1]) : undefined;
+                if (directRight !== undefined || literalRight !== undefined) {
+                    return zpCompareBranchAsm(reg, condition.type, false, body, end,
+                        byteOperands,
+                        directRight !== undefined ? `${directRight.address}`
+                            : `#${literalRight! & 255}`,
+                        directRight !== undefined
+                            ? directRight.size === 2 ? `${directRight.address + 1}` : "#0"
+                            : `#${(literalRight! >> 8) & 255}`,
+                        ref, leftField.size === 2 ? ref : "#0",
+                        fallthrough, signed, undefined, leftField);
+                }
+            }
             const direct = zpDirectScalar(condition.childs[1]);
             if (direct !== undefined) {
                 return [
-                    ...leftAsm,
+                    ...leftAsm(),
                     ...zpCompareBranchAsm(reg, condition.type, false, body, end, byteOperands,
                         `${direct.address}`, direct.size === 2 ? `${direct.address + 1}` : "#0",
                         leftRef, leftHighRef, fallthrough, signed),
@@ -18046,7 +18131,7 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
             const literal = zpConstantLiteral(condition.childs[1]);
             if (literal !== undefined) {
                 return [
-                    ...leftAsm,
+                    ...leftAsm(),
                     ...zpCompareBranchAsm(reg, condition.type, false, body, end, byteOperands,
                         `#${literal & 255}`, `#${(literal >> 8) & 255}`,
                         leftRef, leftHighRef, fallthrough, signed),
@@ -18061,6 +18146,21 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
         }
     }
     const skip = `zp_logic_skip_${S.zpLabelIndex++}`;
+    // A naked boolean struct field branches straight on
+    // the field byte through (pointer),Y, no register
+    // materialisation.
+    const boolField = condition.out === "bool"
+        ? zpDirectField(condition) : undefined;
+    if (boolField !== undefined && boolField.size === 1) {
+        return [
+            `; zp: naked bool struct field at offset ${boolField.offset} through zp slot ${boolField.pointer}, branch on it`,
+            `LDY #${boolField.offset}`,
+            `LDA (${boolField.pointer}),Y`,
+            ...(fallthrough === "body"
+                ? [`BNE ${skip}`, `JMP ${end}`, `${skip}:`]
+                : [`BEQ ${skip}`, `JMP ${body}`, `${skip}:`]),
+        ];
+    }
     return [
         ...compileExprToZpRegister(condition, reg, false),
         `LDA R${reg}`,
