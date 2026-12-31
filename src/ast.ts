@@ -3002,7 +3002,20 @@ export function sizeOfRecord(context: Context, target: Target): number {
 
 export function getWordDefinition(context: Context | undefined, variableName: string): VarDefinitionSpec | undefined {
     if (context === undefined) return undefined;
-    const tryDef = context.varsDefinition[variableName];
+    // A record context holds field names, not variables:
+    // struct declaration reads its elements straight from
+    // the table, and a construction's field values are
+    // ordinary code in the enclosing scope. Resolving a
+    // name to a field definition made 'w w read a phantom
+    // slot (the record frame has size zero, see
+    // sizeOfContext) instead of the outer w, with later
+    // fields shifted by one; the hygiene pass already
+    // treats field names as non-binders. Skip the record
+    // table so every reference resolves where it was
+    // written, outside the record.
+    const tryDef = context.element?.type === "record"
+        ? undefined
+        : context.varsDefinition[variableName];
     if (tryDef !== undefined) {
         //const isGlobalContext = context.parent === undefined;
         // function cannot refer to a local words in parent context
@@ -3565,7 +3578,14 @@ export function getWordOffsetAndLevel(token: Token, varName: string, target: Tar
     let currentContext: Context | undefined = token.context;
     while (currentContext !== undefined) {
         const aliases = S.contextAliasNames.get(currentContext);
-        for (const key in currentContext.varsDefinition) {
+        // Field names in a record context are not variables
+        // and own no slot (see getWordDefinition): never
+        // match a name there, but still count the level so
+        // the static-link walk stays aligned.
+        const varsDefinition = currentContext.element?.type === "record"
+            ? {}
+            : currentContext.varsDefinition;
+        for (const key in varsDefinition) {
             const varDef = currentContext.varsDefinition[key];
             if (varDef.type === "struct") continue;
             if (aliases?.has(key) && key !== varName) continue;

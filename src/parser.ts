@@ -10048,13 +10048,22 @@ function setWordDefinition(token: Token) {
         //     logError(child.loc, `the internal type of '${child.txt}' is undefined`);
         //     exit();
         // }
-        const varDef = getWordDefinition(token.context, token.txt);
+        // A value in a local context shadows an outer
+        // function of the same name (a loop binder named
+        // like a known function: position decides, the
+        // block shadows locally, Perekk 2026-12-25).
+        // Redefining in the same context stays an error.
+        // The check reads this context's own table directly:
+        // getWordDefinition skips record contexts (field
+        // names are not variables), which would hide a
+        // duplicate field from it.
+        const varDef = token.context.varsDefinition[token.txt];
         if (varDef !== undefined) {
-            // A value in a local context shadows an outer
-            // function of the same name (a loop binder named
-            // like a known function: position decides, the
-            // block shadows locally, Perekk 2026-12-25).
-            // Redefining in the same context stays an error.
+            // A spec transported into this context by capture
+            // or alias machinery keeps its home context and
+            // does not block a definition here; only a
+            // definition actually written in this context
+            // (a duplicate field included) does.
             const varDefContext = varDef.type === "value"
                 ? varDef.token.context
                 : varDef.type === "function"
@@ -10062,16 +10071,13 @@ function setWordDefinition(token: Token) {
                     : undefined;
             if (varDefContext === token.context) {
                 const structName = enclosingStructName(token);
-                if (structName !== undefined && varDef.type === "value" && varDef.token.context === token.context) {
+                if (structName !== undefined && varDef.type === "value") {
                     logError(token.loc, `duplicate field '${token.txt}' in struct '${structName}'`);
                 } else {
                     logError(token.loc, `Can't redefine the word '${token.txt}'`);
                 }
                 exit();
             }
-            // else {
-            //     logError(token.loc, `Can't overshadow the word '${token.txt}'`);
-            // }
         }
 
         token.context.varsDefinition[token.txt] = {
