@@ -3636,10 +3636,13 @@ export function analyzeZpByteRanges(ast: Token) {
     // so a recursive call passing its own array
     // parameter on keeps the caller's array, and one
     // passing a different array explores that frame.
-    // An array argument built from the callee's own
-    // parameters in a complex expression cannot be
-    // resolved frame-safely and stays unknown, as does
-    // a parameter passed on with no caller binding.
+    // A complex array argument built from the callee's
+    // own parameters (either c [x] [b], x at 0) resolves
+    // frame-safely by substituting each parameter
+    // reference with the caller's binding of that
+    // parameter, cloned so the shared argument token
+    // keeps its own frame's reading; a parameter with
+    // no caller binding stays unknown.
     // Scalar arguments only widen through whole-program
     // parameter intervals, so their token identity is
     // frame identity enough.
@@ -3670,6 +3673,76 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return token;
     };
+    // Substitute callee-parameter references inside a
+    // complex argument with the caller's bindings,
+    // cloned node by node: the argument token is shared
+    // with the caller's frame, where the same parameter
+    // word reads the caller's value, so it must not be
+    // rewritten in place. Undefined when a referenced
+    // parameter has no caller binding.
+    const substituteParams = (expr: Token,
+        params: VarDefinitionValue[], env: JoinEnv,
+        depth = 0): Token | undefined => {
+        if (depth > 16) return undefined;
+        const token = zpUnwrapExpr(expr);
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            if (def !== undefined
+                && params.some(p => p.token === def.token)) {
+                const bound = env.get(def.token);
+                return bound === undefined ? undefined
+                    : resolvePlainWord(bound, env);
+            }
+            return token;
+        }
+        if (!params.some(p => zpExprReferencesDef(token, p.token))) {
+            return token;
+        }
+        const childs: Token[] = [];
+        for (const child of token.childs) {
+            const substituted = substituteParams(child, params,
+                env, depth + 1);
+            if (substituted === undefined) return undefined;
+            childs.push(substituted);
+        }
+        return { ...token, childs };
+    };
+    // Frame identity for a resolved argument: plain
+    // tokens by identity, a substituted complex
+    // expression structurally, with either branches
+    // flattened, sorted and deduplicated so the frame
+    // either c [b] [either c [b] [a]] is the frame
+    // either c [b] [a] and the fixpoint terminates
+    // instead of nesting one either per recursion.
+    const joinKeyOf = (expr: Token, depth = 0): string => {
+        const token = zpUnwrapExpr(expr);
+        if (depth > 16) return "?";
+        if (token.type === "either" && token.childs.length === 3) {
+            const parts = new Set<string>();
+            const collect = (branch: Token) => {
+                const inner = zpUnwrapExpr(branch);
+                if (inner.type === "either"
+                    && inner.childs.length === 3) {
+                    collect(inner.childs[1]);
+                    collect(inner.childs[2]);
+                } else {
+                    parts.add(joinKeyOf(inner, depth + 1));
+                }
+            };
+            collect(token.childs[1]);
+            collect(token.childs[2]);
+            return `either(${[...parts].sort().join("|")})`;
+        }
+        if (token.type === "word" && token.childs.length === 0) {
+            const def = zpValueDef(token);
+            return `w${joinTokenId(def?.token ?? token)}`;
+        }
+        if (token.childs.length === 0) {
+            return `${token.type}:${token.txt}`;
+        }
+        return `${token.type}(${token.childs.map(child =>
+            joinKeyOf(child, depth + 1)).join(",")})`;
+    };
     const enterCall = (token: Token, env: JoinEnv,
         visiting: JoinFrame[]):
         { signature: FunctionSignature, exits: Token[],
@@ -3696,15 +3769,14 @@ export function analyzeZpByteRanges(ast: Token) {
                 && !env.has(zpValueDef(argWord)!.token)) {
                 return undefined;
             }
-            if (isArrayLikeType(param.internalType)
+            const resolved = isArrayLikeType(param.internalType)
                 && argWord.type !== "word"
-                && params.some(p => zpExprReferencesDef(arg, p.token))) {
-                return undefined;
-            }
-            const resolved = resolvePlainWord(arg, env);
+                && params.some(p => zpExprReferencesDef(arg, p.token))
+                ? substituteParams(arg, params, env)
+                : resolvePlainWord(arg, env);
             if (resolved === undefined) return undefined;
             innerEnv.set(param.token, resolved);
-            keyParts.push(String(joinTokenId(resolved)));
+            keyParts.push(joinKeyOf(resolved));
         }
         const key = `${joinTokenId(signature)}:${keyParts.join(",")}`;
         if (visiting.some(frame => frame.key === key)) return "cycle";
