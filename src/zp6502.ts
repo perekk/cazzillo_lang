@@ -1697,6 +1697,15 @@ export function zpIsByteArrayDef(def: VarDefinitionValue): boolean {
         && def.internalType[1] === "byte";
 }
 
+// At reads whose element interval is unproven bound
+// through zpIntervalOf, which for a Byte at read
+// bounds back through zpByteMaxOf: the active set
+// breaks that cycle at the full byte range instead
+// of recursing until the stack gives out. It takes
+// an unproven byte at read (a poisoned array, an
+// index past the proven length) for the cycle to
+// close; a proven element interval returns first.
+const zpByteMaxActive = new Set<Token>();
 // Sound upper bound (0..255) on a byte expression's value. For a
 // plus whose operands may sum past 255 this returns 255, which
 // is a valid bound on the wrapped result and, used as
@@ -1772,7 +1781,10 @@ export function zpByteMaxOf(ast: Token): number {
         // read): bound by it instead of giving up,
         // so an index read through the alias keeps
         // the no-page-carry form the source gets.
+        if (zpByteMaxActive.has(token)) return 255;
+        zpByteMaxActive.add(token);
         const interval = zpIntervalOf(token);
+        zpByteMaxActive.delete(token);
         return interval.hi < 255 ? interval.hi : 255;
     }
     if (token.childs.length === 2
