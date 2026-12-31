@@ -3344,8 +3344,27 @@ export function analyzeZpByteRanges(ast: Token) {
                 reassignedParams.add(def.token);
             }
             const child = token.childs[0];
+            // A lit_word directly in a record is a field
+            // name, not a variable. In a struct
+            // declaration its child is the type example
+            // ('pos 1000, 'arr array Byte), never a write
+            // the field can hold: seeding the interval,
+            // byte maximum, known length or array poison
+            // from it only widened every field proof
+            // toward the example. A construction
+            // initializer is a real write and stays,
+            // except for the known-length map, whose
+            // word consumers never see a field and whose
+            // exact length a set_arrow would silently
+            // outdate; field lengths join through
+            // fieldArrayWrites instead.
+            const inRecord = token.type === "lit_word"
+                && ancestors.at(-1)?.type === "record";
+            const fieldDeclaration = inRecord
+                && ancestors.at(-2)?.type === "struct";
             if (def !== undefined && child.type !== "ref_block") {
-                if (scalarRange(def.internalType) !== undefined) {
+                if (scalarRange(def.internalType) !== undefined
+                    && !fieldDeclaration) {
                     noteWrite(def.token);
                     // A lit_word directly in a record is a
                     // field name, not a variable: the struct
@@ -3363,7 +3382,7 @@ export function analyzeZpByteRanges(ast: Token) {
                         exactCandidates.set(def.token, child);
                     }
                 }
-                if (zpIsPairType(def.internalType)) {
+                if (zpIsPairType(def.internalType) && !inRecord) {
                     let length: number | undefined;
                     if (child.type === "rom_array") {
                         length = romArrayBytes(child).length;
@@ -3386,7 +3405,8 @@ export function analyzeZpByteRanges(ast: Token) {
                         S.zpKnownLengths.set(def.token, length);
                     }
                 }
-                if (isArrayLikeType(def.internalType)) {
+                if (isArrayLikeType(def.internalType)
+                    && !fieldDeclaration) {
                     arrayDefs.set(def.token, def);
                     noteArrayAssign(def.token,
                         child.grabFromStack
@@ -3468,7 +3488,8 @@ export function analyzeZpByteRanges(ast: Token) {
                     seedInterval(def.token);
                 } else if (recurrenceCovered.has(token)) {
                     // Covered by the bounded-recurrence event.
-                } else if (scalarRange(def.internalType) !== undefined) {
+                } else if (scalarRange(def.internalType) !== undefined
+                    && !fieldDeclaration) {
                     const range = scalarRange(def.internalType)!;
                     const cap = range.hi;
                     seedInterval(def.token);
@@ -3589,7 +3610,8 @@ export function analyzeZpByteRanges(ast: Token) {
                             key: def.token, cap, floor: range.lo, expr: child,
                         });
                     }
-                } else if (zpIsByteArrayDef(def)) {
+                } else if (zpIsByteArrayDef(def)
+                    && !fieldDeclaration) {
                     seed(S.zpByteArrayElemMax, def.token);
                     if (child.type === "rom_array") {
                         events.push({
