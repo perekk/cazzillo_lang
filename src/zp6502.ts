@@ -2729,6 +2729,12 @@ export function analyzeZpByteRanges(ast: Token) {
     }>>();
     const arrayPoisonEvents: Array<{
         enclosing?: FunctionSignature, key?: Token,
+        // An array field escaping to an untracked
+        // holder: distinct from the plain assign
+        // poison a field key also collects when a
+        // construction initialises it from a word,
+        // which the field element join itself joins.
+        fieldEscape?: boolean,
     }> = [];
     // An array passed to a callee is poisoned only when
     // the callee may change elements through that
@@ -2796,6 +2802,33 @@ export function analyzeZpByteRanges(ast: Token) {
         const writes = arrayElemWrites.get(key) ?? [];
         writes.push(write);
         arrayElemWrites.set(key, writes);
+    };
+    // Array struct fields an expression reads: an
+    // escape of one (alias assignment, stored away,
+    // returned, address taken, construction or
+    // set_arrow from another field) lets writes
+    // reach its elements under a name the field
+    // join does not track, so the field's element
+    // proof poisons (its length proof is separate
+    // and stays). Read-only uses (foreach, at,
+    // lenght, print) never call this.
+    const arrowArrayFieldsOf = (expr: Token): Token[] => {
+        const keys: Token[] = [];
+        const walk = (token: Token) => {
+            if (token.simBody || token.type === "word_block"
+                || token.type === "ref_block") return;
+            if (token.type === "arrow") {
+                const field = zpStructField(token);
+                if (field !== undefined
+                    && isArrayLikeType(field.type)
+                    && !keys.includes(field.key)) {
+                    keys.push(field.key);
+                }
+            }
+            token.childs.forEach(walk);
+        };
+        walk(expr);
+        return keys;
     };
     const writeCounts = new Map<Token, number>();
     const exactCandidates = new Map<Token, Token>();
@@ -3053,6 +3086,26 @@ export function analyzeZpByteRanges(ast: Token) {
                     }
                     paramDefsOf.set(signature, params);
                     current = signature;
+                    // An array field as the last
+                    // expression escapes to the caller
+                    // like an explicit return.
+                    const last = token.childs.filter(child =>
+                        child.type !== "inline"
+                        && child.type !== "noinline"
+                        && child.type !== "infix"
+                        && child.type !== "postfix"
+                        && child.type !== "prefix"
+                        && child.type !== "priority"
+                        && !isParameter(child)).at(-1);
+                    if (last !== undefined
+                        && last.type !== "return"
+                        && isArrayLikeType(last.out)) {
+                        for (const key of arrowArrayFieldsOf(last)) {
+                            arrayPoisonEvents.push({
+                                enclosing: signature, key,
+                                fieldEscape: true });
+                        }
+                    }
                 }
             }
         }
@@ -3082,6 +3135,18 @@ export function analyzeZpByteRanges(ast: Token) {
                                     signature, argIndex });
                             }
                         }
+                        // An array field passed (plain or
+                        // in an either) may be changed
+                        // through the parameter: the same
+                        // pass event, keyed by the field,
+                        // so a mutating or unknown callee
+                        // poisons the field element join.
+                        for (const key of isArrayLikeType(arg.out)
+                            ? arrowArrayFieldsOf(arg) : []) {
+                            arrayPassEvents.push({
+                                enclosing: current, key,
+                                signature, argIndex, call: token, ancestors });
+                        }
                     });
                 } else if (signature === undefined) {
                     for (const sig of def.signatures) {
@@ -3096,6 +3161,17 @@ export function analyzeZpByteRanges(ast: Token) {
                 for (const signature of def.signatures) {
                     unknownRefs.push({ signature, enclosing: current });
                 }
+            }
+        }
+        if ((token.type === "return" || token.type === "addr")
+            && token.childs.length === 1
+            && isArrayLikeType(token.childs[0].out)) {
+            // Returning an array field, or taking its
+            // address, escapes it to a holder whose
+            // element writes are not tracked here.
+            for (const key of arrowArrayFieldsOf(token.childs[0])) {
+                arrayPoisonEvents.push({ enclosing: current, key,
+                    fieldEscape: true });
             }
         }
         if (token.type === "lit_word") {
@@ -3184,6 +3260,18 @@ export function analyzeZpByteRanges(ast: Token) {
                         : child.type === "literal"
                             && child.out === "string" ? "string"
                         : "alias", child, current);
+                    // Aliasing an array field (or building
+                    // a field from another field) lets
+                    // element writes reach it under the
+                    // new name: poison the field element
+                    // join, not its length join.
+                    for (const key of arrowArrayFieldsOf(child)) {
+                        if (key !== def.token) {
+                            arrayPoisonEvents.push({
+                                enclosing: current, key,
+                                fieldEscape: true });
+                        }
+                    }
                     if (child.grabFromStack || child.type.endsWith("_type")) {
                         // Parameter array: the caller's
                         // elements are not tracked here.
@@ -3816,6 +3904,17 @@ export function analyzeZpByteRanges(ast: Token) {
                     paramMutatedDirect.add(storedDef.token);
                 }
             }
+            // Storing an array field away (change,
+            // set_arrow from another field) escapes
+            // it under the holder's name.
+            if (isArrayLikeType(token.childs[2].out)) {
+                for (const key of arrowArrayFieldsOf(
+                    token.childs[2])) {
+                    arrayPoisonEvents.push({
+                        enclosing: current, key,
+                        fieldEscape: true });
+                }
+            }
         }
         if (token.type === "array" && token.childs.length === 1
             && token.childs[0].type === "array_block") {
@@ -3828,6 +3927,13 @@ export function analyzeZpByteRanges(ast: Token) {
                     storedAwayDefs.add(innerDef.token);
                     if (paramDefTokens.has(innerDef.token)) {
                         paramMutatedDirect.add(innerDef.token);
+                    }
+                }
+                if (isArrayLikeType(element.out)) {
+                    for (const key of arrowArrayFieldsOf(element)) {
+                        arrayPoisonEvents.push({
+                            enclosing: current, key,
+                            fieldEscape: true });
                     }
                 }
             }
@@ -4163,7 +4269,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 paramMutatedDirect.add(pass.key);
             } else {
                 arrayPoisonEvents.push({
-                    enclosing: pass.enclosing, key: pass.key });
+                    enclosing: pass.enclosing, key: pass.key,
+                    fieldEscape: fieldKeys.has(pass.key) });
             }
         }
     }
@@ -4187,7 +4294,15 @@ export function analyzeZpByteRanges(ast: Token) {
         if (calleeParam === undefined
             || paramMutated.has(calleeParam.token)) {
             arrayPoisonEvents.push({
-                enclosing: pass.enclosing, key: pass.key });
+                enclosing: pass.enclosing, key: pass.key,
+                fieldEscape: fieldKeys.has(pass.key) });
+        }
+    }
+    const escapedFieldArrays = new Set<Token>();
+    for (const poison of arrayPoisonEvents) {
+        if (liveEvent(poison) && poison.fieldEscape
+            && poison.key !== undefined) {
+            escapedFieldArrays.add(poison.key);
         }
     }
     const poisonedArrays = new Set<Token>();
@@ -4662,6 +4777,37 @@ export function analyzeZpByteRanges(ast: Token) {
             for (const inner of inners) {
                 const part = iterableWritesOf(inner.expr,
                     inner.enclosing, env, visiting, depth + 1);
+                if (part === undefined) return undefined;
+                joined.push(...part);
+            }
+            return joined;
+        }
+        if (token.type === "arrow") {
+            // Foreach over an array struct field (or an
+            // at read through it): the binder joins
+            // every construction and set_arrow value's
+            // element writes, the same whole-program
+            // join the field length gets. A poisoned
+            // field (uninitialised construction,
+            // computed poke) or an escaped field
+            // (alias, mutating pass, stored away,
+            // returned) proves nothing; a sized or
+            // parameter value proves nothing through
+            // its own shape below.
+            const field = zpStructField(token);
+            if (field === undefined
+                || !isArrayLikeType(field.type)
+                || S.zpRangeUnknownDefs.has(field.key)
+                || escapedFieldArrays.has(field.key)) {
+                return undefined;
+            }
+            const writes = (fieldArrayWrites.get(field.key) ?? [])
+                .filter(write => liveEvent(write));
+            if (writes.length === 0) return undefined;
+            const joined: ElemWrite[] = [];
+            for (const write of writes) {
+                const part = iterableWritesOf(write.expr,
+                    write.enclosing, env, visiting, depth + 1);
                 if (part === undefined) return undefined;
                 joined.push(...part);
             }
