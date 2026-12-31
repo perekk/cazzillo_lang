@@ -160,10 +160,37 @@ check "native surface blit"
 drop native-sync n
 check "native surface blitted pixel"
   [native-read-rgb n 520 60] = 0xff0000
+; Partial blit: one source rectangle of the
+; surface (a sprite-sheet cell) crosses over,
+; clipped to the surface; empty is false.
+drop native-draw-surface n surf
+drop native-color n 0x00ff00
+drop native-fill-rect n 50 40 50 40
+drop native-draw-window n
+check "native surface blit rect"
+  native-surface-blit-rect n surf
+    50 40 50 40 100 250
+drop native-sync n
+check "native surface blit rect pixel"
+  [native-read-rgb n 120 270] = 0x00ff00
+check "native surface blit rect outside kept"
+  [native-read-rgb n 90 270] = 0x202830
+check "native surface blit rect clipped"
+  native-surface-blit-rect n surf
+    90 70 50 50 200 250
+drop native-sync n
+check "native surface blit rect clipped pixel"
+  [native-read-rgb n 205 255] = 0x00ff00
+check "native surface blit rect empty false"
+  [native-surface-blit-rect n surf
+    100 0 10 10 0 0] !
 check "native surface free"
   native-surface-free n surf
 check "native surface blit after free false"
   [native-surface-blit n surf 500 40] !
+check "native surface blit rect after free false"
+  [native-surface-blit-rect n surf
+    0 0 10 10 500 40] !
 check "native double buffer off"
   [native-double-buffer n false] !
 drop native-color n 0x00ff00

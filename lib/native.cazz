@@ -56,7 +56,10 @@
 ; many times (a sprite sheet, a cached panel).
 ; native-draw-surface redirects every drawing word
 ; onto the surface until native-draw-window;
-; native-surface-blit copies it onto the window.
+; native-surface-blit copies it onto the window,
+; native-surface-blit-rect one source rectangle
+; of it (a sprite-sheet cell), clipped to the
+; surface.
 ; Surfaces are the program's to free with
 ; native-surface-free; native-close does not.
 ;
@@ -180,6 +183,36 @@ struct NativeSurface [
     x11-copy-area [n -> display] [surf -> pix]
       [n -> win] [n -> gc] 0 0
       [surf -> w] [surf -> h] x y
+  ]
+]
+; Copy the source rectangle sx sy w h of the
+; surface onto the window at x y, clipped to
+; the surface size; the server clips the
+; destination to the window. False, sending
+; nothing, when the surface has no pixmap or
+; the rectangle is empty after clipping,
+; declared like native-present-rect.
+'native-surface-blit-rect :['n Native
+    'surf NativeSurface 'sx Number 'sy Number
+    'w Number 'h Number 'x Number 'y Number
+  either [[surf -> pix] = 0] !
+      and [sx < [surf -> w]]
+      and [sy < [surf -> h]]
+      and [w > 0] and [h > 0] [
+    'cw either sx + w > [surf -> w] [
+      [surf -> w] - sx
+    ] [
+      w
+    ]
+    'ch either sy + h > [surf -> h] [
+      [surf -> h] - sy
+    ] [
+      h
+    ]
+    x11-copy-area [n -> display] [surf -> pix]
+      [n -> win] [n -> gc] sx sy cw ch x y
+  ] [
+    false
   ]
 ]
 'native-surface-free :['n Native
