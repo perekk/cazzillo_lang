@@ -3741,8 +3741,14 @@ export function analyzeZpByteRanges(ast: Token) {
     };
     const returnsParam = (signature: FunctionSignature,
         paramToken: Token): boolean =>
+        // Only an array-typed exit can hand the array
+        // itself back: a scalar exit that merely reads
+        // the parameter (f [a at 0] as the last
+        // expression) escapes a number, not the array,
+        // and must not poison the caller's elements.
         returnExprsOf(signature).some(exit =>
-            zpExprReferencesDef(exit, paramToken));
+            isArrayLikeType(exit.out)
+            && zpExprReferencesDef(exit, paramToken));
     for (const pass of arrayPassEvents) {
         if (!liveEvent(pass)) continue;
         const calleeParam = (paramDefsOf.get(pass.signature) ?? [])
@@ -4306,14 +4312,122 @@ export function analyzeZpByteRanges(ast: Token) {
             }
         }
     }
+    // Which signature and argument position each
+    // parameter belongs to, so an at or length read on
+    // an array parameter can join the array arguments
+    // its call sites pass (the parameter's own element
+    // writes are the caller's, untracked under its
+    // name and poisoned there).
+    const paramOwner = new Map<Token,
+        { signature: FunctionSignature, index: number }>();
+    for (const [signature, params] of paramDefsOf) {
+        params.forEach((param, index) =>
+            paramOwner.set(param.token, { signature, index }));
+    }
     for (const read of atReads) {
         if (!liveEvent(read)) continue;
         const base = zpUnwrapExpr(read.token.childs[0]);
-        // Plain word and literal bases already prove in
-        // zpIntervalOf; call, nested at and either bases
-        // join here through the iterable machinery.
-        if ((base.type === "word" && base.childs.length === 0)
-            || base.type === "array" || base.type === "rom_array") {
+        // An array parameter base joins its call sites'
+        // argument element writes, the same join the
+        // argument transfer makes: the parameter passed
+        // back for itself (plain or as an either
+        // branch) contributes nothing, its elements
+        // already join through the other call sites.
+        // A mutated or unknown-referenced parameter
+        // proves nothing.
+        if (base.type === "word" && base.childs.length === 0) {
+            const def = zpValueDef(base);
+            const owner = def === undefined
+                ? undefined : paramOwner.get(def.token);
+            if (def !== undefined && owner !== undefined
+                && isArrayLikeType(def.internalType)
+                && !paramMutated.has(def.token)
+                && !unknownSignatures.has(owner.signature)) {
+                const writesOfArg = (expr: Token,
+                    enclosing: FunctionSignature | undefined):
+                    ElemWrite[] | undefined => {
+                    const inner = zpUnwrapExpr(expr);
+                    if (inner.type === "word"
+                        && inner.childs.length === 0
+                        && zpValueDef(inner)?.token
+                            === def.token) {
+                        return [];
+                    }
+                    if (inner.type === "either"
+                        && inner.childs.length === 3) {
+                        const then = writesOfArg(
+                            inner.childs[1], enclosing);
+                        const otherwise = writesOfArg(
+                            inner.childs[2], enclosing);
+                        return then === undefined
+                            || otherwise === undefined
+                            ? undefined
+                            : [...then, ...otherwise];
+                    }
+                    return iterableWritesOf(expr, enclosing,
+                        new Map(), [], 0);
+                };
+                const lengthOfArg = (expr: Token):
+                    number | undefined => {
+                    const inner = zpUnwrapExpr(expr);
+                    if (inner.type === "word"
+                        && inner.childs.length === 0
+                        && zpValueDef(inner)?.token
+                            === def.token) {
+                        return Infinity;
+                    }
+                    if (inner.type === "either"
+                        && inner.childs.length === 3) {
+                        const then = lengthOfArg(inner.childs[1]);
+                        const otherwise =
+                            lengthOfArg(inner.childs[2]);
+                        return then === undefined
+                            || otherwise === undefined
+                            ? undefined
+                            : Math.min(then, otherwise);
+                    }
+                    return knownLengthOfExpr(expr, new Map());
+                };
+                const writes: ElemWrite[] = [];
+                let length = Infinity;
+                let proven = true;
+                let sites = 0;
+                for (const site of liveCallSites) {
+                    if (site.signature !== owner.signature
+                        || site.args.length <= owner.index) {
+                        continue;
+                    }
+                    sites++;
+                    const part = writesOfArg(
+                        site.args[owner.index], site.enclosing);
+                    const partLength =
+                        lengthOfArg(site.args[owner.index]);
+                    if (part === undefined
+                        || partLength === undefined) {
+                        proven = false;
+                        break;
+                    }
+                    writes.push(...part);
+                    length = Math.min(length, partLength);
+                }
+                if (proven && sites > 0 && writes.length > 0
+                    && Number.isFinite(length)) {
+                    S.zpAtElementJoins.set(read.token, {
+                        writes: writes.map(write => ({
+                            expr: write.expr,
+                            constantInterval:
+                                write.constantInterval,
+                        })),
+                        length,
+                    });
+                }
+            }
+            continue;
+        }
+        // Literal bases already prove in zpIntervalOf;
+        // call, nested at and either bases join here
+        // through the iterable machinery.
+        if (base.type === "array" || base.type === "rom_array") {
             continue;
         }
         const writes = iterableWritesOf(base, read.enclosing,
@@ -4509,16 +4623,24 @@ export function analyzeZpByteRanges(ast: Token) {
             const token = zpUnwrapExpr(expr);
             if (token.type === "word" && token.childs.length === 0) {
                 const def = zpValueDef(token);
-                if (def !== undefined && paramDefTokens.has(def.token)) {
-                    into.add(def.token);
-                }
+                if (def !== undefined) into.add(def.token);
+            }
+            if (token.type === "arrow") {
+                const field = zpStructField(token);
+                if (field !== undefined) into.add(field.key);
             }
             for (const child of token.childs) {
                 referencedParams(child, into);
             }
         };
+        // Every expression event, not only call-site
+        // arguments: growth can cycle through a local
+        // alias (y: x + 1, f y) or a struct field
+        // (new Box ['big x + 1], f [e -> big]) just as
+        // it cycles through a parameter directly, and
+        // the widening below must see those keys too.
         for (const event of intervalEvents) {
-            if (!event.paramArg || event.expr === undefined) continue;
+            if (event.expr === undefined) continue;
             const into = depends.get(event.key) ?? new Set<Token>();
             referencedParams(event.expr, into);
             depends.set(event.key, into);
@@ -4625,19 +4747,21 @@ export function analyzeZpByteRanges(ast: Token) {
                 const inner = zpUnwrapExpr(event.expr);
                 const cappedSelf = inner.type === "mod" || inner.type === "div"
                     || inner.type === "band" || inner.type === "shr";
-                if (event.paramArg) {
+                {
                     // Least-fixpoint reading against the
-                    // previous round: a parameter nobody
-                    // has proven a value for yet
-                    // contributes the empty interval, so
-                    // either c [y] [big] joins big alone
-                    // in round one and n - 1 over an
-                    // unproven n joins nothing, instead
-                    // of the full range an unproven read
-                    // gives outside the fixpoint. The
-                    // transfer mirrors zpIntervalOf over
-                    // the sub-intervals; shapes it does
-                    // not recurse into keep the plain
+                    // previous round, for call-site
+                    // arguments and plain assignments
+                    // alike: a definition nobody has
+                    // proven a value for yet contributes
+                    // the empty interval, so either c
+                    // [y] [big] joins big alone in round
+                    // one and n - 1 over an unproven n
+                    // joins nothing, instead of the full
+                    // range an unproven read gives
+                    // outside the fixpoint. The transfer
+                    // mirrors zpIntervalOf over the
+                    // sub-intervals; shapes it does not
+                    // recurse into keep the plain
                     // reading, which is sound.
                     const empty: ZpInterval =
                         { lo: Infinity, hi: -Infinity };
@@ -4704,26 +4828,40 @@ export function analyzeZpByteRanges(ast: Token) {
                                 ? undefined
                                 : previousIntervals.get(def.token);
                             if (def !== undefined
-                                && paramDefTokens.has(def.token)
+                                && scalarRange(def.internalType)
+                                    !== undefined
+                                && previous !== undefined
                                 && !S.zpRangeUnknownDefs
                                     .has(def.token)) {
-                                // No proven value yet (absent
-                                // from the previous round, or
-                                // still the empty seed) joins
-                                // nothing; a proven parameter
+                                // No proven value yet (still
+                                // the empty seed) joins
+                                // nothing, for a local alias
+                                // or field-fed scalar as much
+                                // as for a parameter: the
+                                // plain reading of an empty
+                                // seed is the full range,
+                                // which poisons every cycle
+                                // through that definition in
+                                // round one (y: x, f y never
+                                // narrowed). A proven value
                                 // reads its previous interval
-                                // directly, which keeps an
-                                // exact Bool parameter exact
-                                // where the plain reading
-                                // widens every Bool to [0, 1].
-                                if (previous === undefined
-                                    || previous.hi < previous.lo) {
+                                // directly, guard stamp
+                                // applied, which also keeps
+                                // an exact Bool exact where
+                                // the plain reading widens
+                                // every Bool to [0, 1].
+                                if (previous.hi < previous.lo) {
                                     return empty;
                                 }
-                                return token.out === "bool"
-                                    ? { lo: Math.max(0, previous.lo),
-                                        hi: Math.min(1, previous.hi) }
-                                    : previous;
+                                const hi = Math.min(previous.hi,
+                                    token.zpRangeHi ?? previous.hi,
+                                    token.out === "bool" ? 1
+                                        : previous.hi);
+                                const lo = Math.max(previous.lo,
+                                    token.zpRangeLo ?? previous.lo,
+                                    token.out === "bool" ? 0
+                                        : previous.lo);
+                                return { lo: Math.min(lo, hi), hi };
                             }
                             return zpIntervalOf(expr);
                         }
@@ -4913,6 +5051,381 @@ export function analyzeZpByteRanges(ast: Token) {
                             return child.hi < child.lo
                                 ? empty : fullOf(token);
                         }
+                        // A struct field read joins the
+                        // field interval the fixpoint is
+                        // proving: an empty seed joins
+                        // nothing yet instead of the full
+                        // range the plain reading gives,
+                        // so a field initialised from a
+                        // parameter and passed back for
+                        // that parameter (new Box ['big
+                        // x], f [e -> big]) converges
+                        // instead of poisoning the cycle.
+                        if (token.type === "arrow"
+                            && token.childs.length === 2) {
+                            const field = zpStructField(token);
+                            if (field !== undefined
+                                && scalarRange(field.type)
+                                    !== undefined
+                                && !S.zpRangeUnknownDefs
+                                    .has(field.key)) {
+                                const previous =
+                                    previousIntervals.get(field.key);
+                                if (previous !== undefined
+                                    && previous.hi < previous.lo) {
+                                    return empty;
+                                }
+                            }
+                            return zpIntervalOf(expr);
+                        }
+                        // An element read recurses on the
+                        // index and on either branches of
+                        // the base: an index built from
+                        // an unproven parameter joins
+                        // nothing yet, and an either base
+                        // joins each branch's element at
+                        // the proven index range instead
+                        // of the full range. A tracked
+                        // definition reads its element
+                        // interval from the previous
+                        // round (empty seed joins
+                        // nothing); call and nested-at
+                        // bases keep the joined writes
+                        // the analysis collected.
+                        if (token.type === "at"
+                            && token.childs.length === 2) {
+                            const index = argInterval(
+                                token.childs[1], env, visiting);
+                            if (index.hi < index.lo) return empty;
+                            const atBase = (base: Token,
+                                seen: Set<Token> = new Set()):
+                                ZpInterval => {
+                                const inner = zpUnwrapExpr(base);
+                                if (inner.type === "either"
+                                    && inner.childs.length === 3) {
+                                    const proven =
+                                        inner.childs[0].out === "bool"
+                                        ? zpProvablyBool(
+                                            inner.childs[0])
+                                        : undefined;
+                                    if (proven !== undefined) {
+                                        return atBase(inner.childs[
+                                            proven ? 1 : 2], seen);
+                                    }
+                                    const then = atBase(
+                                        inner.childs[1], seen);
+                                    const otherwise = atBase(
+                                        inner.childs[2], seen);
+                                    if (then.hi < then.lo) {
+                                        return otherwise;
+                                    }
+                                    if (otherwise.hi
+                                        < otherwise.lo) return then;
+                                    return {
+                                        lo: Math.min(then.lo,
+                                            otherwise.lo),
+                                        hi: Math.max(then.hi,
+                                            otherwise.hi),
+                                    };
+                                }
+                                if (inner.type === "array"
+                                    && inner.childs.length === 1
+                                    && inner.childs[0].type
+                                        === "array_block") {
+                                    const elements =
+                                        inner.childs[0].childs;
+                                    if (index.lo < 0
+                                        || index.hi
+                                            >= elements.length) {
+                                        return fullOf(token);
+                                    }
+                                    let lo = Infinity;
+                                    let hi = -Infinity;
+                                    for (let i = index.lo;
+                                        i <= index.hi; i++) {
+                                        const part = argInterval(
+                                            elements[i], env,
+                                            visiting);
+                                        lo = Math.min(lo, part.lo);
+                                        hi = Math.max(hi, part.hi);
+                                    }
+                                    return hi >= lo
+                                        ? { lo, hi } : empty;
+                                }
+                                if (inner.type === "word"
+                                    && inner.childs.length === 0) {
+                                    const def = zpValueDef(inner);
+                                    // An array parameter's
+                                    // elements are its call
+                                    // sites' arguments: join
+                                    // each argument's element
+                                    // at the index. The
+                                    // parameter passed back
+                                    // for itself contributes
+                                    // nothing (its elements
+                                    // are already in the join
+                                    // through the other call
+                                    // sites); a mutated or
+                                    // unknown-referenced
+                                    // parameter proves
+                                    // nothing.
+                                    const owner = def === undefined
+                                        ? undefined
+                                        : paramOwner.get(def.token);
+                                    if (def !== undefined
+                                        && owner !== undefined
+                                        && isArrayLikeType(
+                                            def.internalType)
+                                        && !paramMutated
+                                            .has(def.token)
+                                        && !unknownSignatures
+                                            .has(owner.signature)) {
+                                        if (seen.has(def.token)) {
+                                            return empty;
+                                        }
+                                        const innerSeen =
+                                            new Set(seen);
+                                        innerSeen.add(def.token);
+                                        let lo = Infinity;
+                                        let hi = -Infinity;
+                                        let sites = 0;
+                                        for (const site
+                                            of liveCallSites) {
+                                            if (site.signature
+                                                !== owner.signature
+                                                || site.args.length
+                                                    <= owner.index) {
+                                                continue;
+                                            }
+                                            sites++;
+                                            const part = atBase(
+                                                site.args[
+                                                    owner.index],
+                                                innerSeen);
+                                            lo = Math.min(lo,
+                                                part.lo);
+                                            hi = Math.max(hi,
+                                                part.hi);
+                                        }
+                                        if (sites > 0) {
+                                            return hi >= lo
+                                                ? { lo, hi } : empty;
+                                        }
+                                    }
+                                    if (def !== undefined
+                                        && isArrayLikeType(
+                                            def.internalType)
+                                        && !S.zpRangeUnknownDefs
+                                            .has(def.token)
+                                        && !S.zpUnknownLengths
+                                            .has(def.token)) {
+                                        const length =
+                                            S.zpKnownLengths
+                                                .get(def.token);
+                                        const previous =
+                                            previousIntervals
+                                                .get(def.token);
+                                        if (length !== undefined
+                                            && previous !== undefined
+                                            && index.lo >= 0
+                                            && index.hi < length) {
+                                            if (previous.hi
+                                                < previous.lo) {
+                                                return empty;
+                                            }
+                                            const full =
+                                                fullOf(token);
+                                            return {
+                                                lo: Math.max(full.lo,
+                                                    previous.lo),
+                                                hi: Math.min(full.hi,
+                                                    previous.hi),
+                                            };
+                                        }
+                                    }
+                                }
+                                return zpIntervalOf(expr);
+                            };
+                            return atBase(token.childs[0]);
+                        }
+                        // A length read joins the lengths
+                        // of either branches and call
+                        // exits: [either c [a] [b]] #
+                        // over arrays of 2 and 3 is [2, 3],
+                        // not the full number range the
+                        // plain reading gives a base that
+                        // is not a tracked word. An
+                        // unproven branch length joins
+                        // nothing yet only when it is
+                        // empty through an unproven
+                        // operand; an unknown length is
+                        // the full range, soundly.
+                        if (token.type === "lenght"
+                            && token.childs.length === 1) {
+                            const lengthOf = (base: Token,
+                                seen: Set<FunctionSignature>,
+                                seenParams: Set<Token> = new Set()):
+                                ZpInterval => {
+                                const inner = zpUnwrapExpr(base);
+                                if (inner.type === "either"
+                                    && inner.childs.length === 3) {
+                                    const proven =
+                                        inner.childs[0].out === "bool"
+                                        ? zpProvablyBool(
+                                            inner.childs[0])
+                                        : undefined;
+                                    if (proven !== undefined) {
+                                        return lengthOf(inner.childs[
+                                            proven ? 1 : 2], seen,
+                                            seenParams);
+                                    }
+                                    const then = lengthOf(
+                                        inner.childs[1], seen,
+                                        seenParams);
+                                    const otherwise = lengthOf(
+                                        inner.childs[2], seen,
+                                        seenParams);
+                                    if (then.hi < then.lo) {
+                                        return otherwise;
+                                    }
+                                    if (otherwise.hi
+                                        < otherwise.lo) return then;
+                                    return {
+                                        lo: Math.min(then.lo,
+                                            otherwise.lo),
+                                        hi: Math.max(then.hi,
+                                            otherwise.hi),
+                                    };
+                                }
+                                if (inner.type === "array"
+                                    && inner.childs.length === 1
+                                    && inner.childs[0].type
+                                        === "array_block") {
+                                    const length =
+                                        inner.childs[0].childs.length;
+                                    return { lo: length, hi: length };
+                                }
+                                if (inner.type === "rom_array") {
+                                    const length =
+                                        romArrayBytes(inner).length;
+                                    return { lo: length, hi: length };
+                                }
+                                if (inner.type === "literal"
+                                    && inner.out === "string") {
+                                    return { lo: inner.txt.length,
+                                        hi: inner.txt.length };
+                                }
+                                if (inner.type === "word"
+                                    && inner.childs.length === 0) {
+                                    const def = zpValueDef(inner);
+                                    const length = def === undefined
+                                        || S.zpUnknownLengths
+                                            .has(def.token)
+                                        ? undefined
+                                        : S.zpKnownLengths
+                                            .get(def.token);
+                                    if (length !== undefined) {
+                                        return { lo: length,
+                                            hi: length };
+                                    }
+                                    // An array parameter's
+                                    // length joins its call
+                                    // sites' argument
+                                    // lengths, the same join
+                                    // as the element read;
+                                    // itself passed back
+                                    // contributes nothing.
+                                    const owner = def === undefined
+                                        ? undefined
+                                        : paramOwner.get(def.token);
+                                    if (def !== undefined
+                                        && owner !== undefined
+                                        && isArrayLikeType(
+                                            def.internalType)
+                                        && !unknownSignatures
+                                            .has(owner.signature)) {
+                                        if (seenParams
+                                            .has(def.token)) {
+                                            return empty;
+                                        }
+                                        const innerSeen =
+                                            new Set(seenParams);
+                                        innerSeen.add(def.token);
+                                        let lo = Infinity;
+                                        let hi = -Infinity;
+                                        let sites = 0;
+                                        for (const site
+                                            of liveCallSites) {
+                                            if (site.signature
+                                                !== owner.signature
+                                                || site.args.length
+                                                    <= owner.index) {
+                                                continue;
+                                            }
+                                            sites++;
+                                            const part = lengthOf(
+                                                site.args[
+                                                    owner.index],
+                                                seen, innerSeen);
+                                            lo = Math.min(lo,
+                                                part.lo);
+                                            hi = Math.max(hi,
+                                                part.hi);
+                                        }
+                                        if (sites > 0) {
+                                            return hi >= lo
+                                                ? { lo, hi } : empty;
+                                        }
+                                    }
+                                    return fullOf(token);
+                                }
+                                if (inner.type === "word") {
+                                    const def = getWordDefinition(
+                                        inner.context, inner.txt);
+                                    const signature =
+                                        def?.type === "function"
+                                        ? inner.functionSignature
+                                                !== undefined
+                                            && def.signatures.includes(
+                                                inner
+                                                    .functionSignature)
+                                            ? inner.functionSignature
+                                            : findSuitableSignature(
+                                                inner.childs,
+                                                def.signatures)
+                                        : undefined;
+                                    if (signature !== undefined
+                                        && !isMacroSignature(signature)
+                                        && !seen.has(signature)) {
+                                        const exits =
+                                            returnExprsOf(signature);
+                                        if (exits.length > 0) {
+                                            const innerSeen =
+                                                new Set(seen);
+                                            innerSeen.add(signature);
+                                            let lo = Infinity;
+                                            let hi = -Infinity;
+                                            for (const exit of exits) {
+                                                const part = lengthOf(
+                                                    exit, innerSeen,
+                                                    seenParams);
+                                                lo = Math.min(lo,
+                                                    part.lo);
+                                                hi = Math.max(hi,
+                                                    part.hi);
+                                            }
+                                            if (hi >= lo) {
+                                                return { lo, hi };
+                                            }
+                                            return empty;
+                                        }
+                                    }
+                                }
+                                return fullOf(token);
+                            };
+                            return lengthOf(token.childs[0],
+                                new Set());
+                        }
                         // A call joins its callee exits with
                         // the call arguments substituted for
                         // the parameters, the same exit join
@@ -4982,15 +5495,32 @@ export function analyzeZpByteRanges(ast: Token) {
                         }
                         return zpIntervalOf(expr);
                     };
-                    interval = argInterval(event.expr);
-                    // Widening for a growing recursive
-                    // argument: a cyclic parameter whose
-                    // contribution still changes after
-                    // 32 rounds (x + 1 passed for x)
-                    // proves no finite bound and widens
-                    // to the full range; a converged
-                    // identity or bounded argument keeps
-                    // its proven interval.
+                    // A plain self-referential assignment
+                    // not capped by mod/div/band/shr
+                    // still jumps to the full range: it
+                    // climbs one step per round and no
+                    // finite bound is proven. A call-site
+                    // argument referencing its own
+                    // parameter is the least-fixpoint
+                    // case instead (either c [big] [x]
+                    // joins big), guarded by the
+                    // widening below.
+                    interval = !event.paramArg
+                        && (zpExprReferencesDef(event.expr, event.key)
+                            || zpExprReferencesField(
+                                event.expr, event.key))
+                        && !cappedSelf
+                        ? { lo: floor, hi: event.cap }
+                        : argInterval(event.expr);
+                    // Widening for a growing cycle: a
+                    // cyclic key whose contribution
+                    // still changes after 32 rounds
+                    // (x + 1 passed for x, directly or
+                    // through a local alias or a struct
+                    // field) proves no finite bound and
+                    // widens to the full range; a
+                    // converged identity or bounded
+                    // cycle keeps its proven interval.
                     const last = lastParamArg.get(event);
                     lastParamArg.set(event, interval);
                     if (round >= 32 && cyclicParams.has(event.key)
@@ -5000,12 +5530,6 @@ export function analyzeZpByteRanges(ast: Token) {
                         interval = { lo: floor, hi: event.cap };
                         lastParamArg.set(event, interval);
                     }
-                } else {
-                    interval = (zpExprReferencesDef(event.expr, event.key)
-                        || zpExprReferencesField(event.expr, event.key))
-                        && !cappedSelf
-                        ? { lo: floor, hi: event.cap }
-                        : zpIntervalOf(event.expr);
                 }
                 if (interval.lo < floor || interval.hi > event.cap) {
                     interval = { lo: floor, hi: event.cap };
