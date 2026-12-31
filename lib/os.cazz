@@ -341,6 +341,20 @@
   ]
 ]
 
+; Milliseconds since the epoch, monotonic enough
+; for frame pacing and measuring a present; 0 on
+; failure like now.
+'now-ms :[
+  os-errno: 0 !sn
+  'buf os-buffer 16
+  'raw os-clock-realtime buf !addr
+  either os-failed raw [
+    0
+  ] [
+    [os-get buf 0 8] * 1000 + [os-get buf 8 8] / 1000000
+  ]
+]
+
 struct DateTime [
   'year Number 'month Number 'day Number
   'hour Number 'minute Number 'second Number

@@ -73,8 +73,12 @@
 ; filled rectangles, Expose/KeyPress/ButtonPress/
 ; ClientMessage events, WM_DELETE_WINDOW through
 ; InternAtom and WM_PROTOCOLS, GetImage single
-; pixel read-back for verification. Next steps:
-; PutImage framebuffer presentation and scaling,
+; pixel read-back for verification. Step 2
+; (Tommaso): PutImage ZPixmap in row blocks under
+; maximum-request-length, pixmap format read from
+; the setup, ConfigureNotify decoding, WM_NAME
+; title; the retro framebuffer stands in
+; lib/retro.cazz above this file. Next steps:
 ; full keymap, mouse detail, MIT-SHM, XRender,
 ; fonts. Little-endian client only, declared:
 ; both targets are x86-64.
@@ -103,6 +107,9 @@ struct XDisplay [
   'last-error-seq Number
   'last-error-bad Number
   'wm-delete Number
+  'max-request Number
+  'format-bpp Number
+  'format-pad Number
 ]
 
 ; One event, decoded from the 32-byte packet.
@@ -356,12 +363,14 @@ struct XEvent [
   d -> rid-mask: x11-get body 8 4
   d -> rid-next: 0
   'vendor-len x11-get body 16 2
+  d -> max-request: x11-get body 18 2
   'num-screens [peek [body !addr + 20]] !n
   'num-formats [peek [body !addr + 21]] !n
   d -> min-keycode: [peek [body !addr + 26]] !n
   d -> max-keycode: [peek [body !addr + 27]] !n
   'off 32
   off: off + [vendor-len + 3] / 4 * 4
+  'fmt-off off
   off: off + num-formats * 8
   'want either screen < num-screens [ screen ] [ 0 ]
   's 0
@@ -404,6 +413,17 @@ struct XEvent [
     ]
     inc s
   ]
+  'fi 0
+  while fi < num-formats [
+    if [peek [body !addr + fmt-off + fi * 8]] !n =
+        [d -> depth] [
+      d -> format-bpp:
+        [peek [body !addr + fmt-off + fi * 8 + 1]] !n
+      d -> format-pad:
+        [peek [body !addr + fmt-off + fi * 8 + 2]] !n
+    ]
+    inc fi
+  ]
 ]
 
 'x11-open-display :['name String
@@ -415,7 +435,8 @@ struct XEvent [
     'screen-h 0 'red-mask 0 'green-mask 0
     'blue-mask 0 'min-keycode 0 'max-keycode 0
     'queue "" 'reply "" 'last-error-code 0 'last-error-seq 0
-    'last-error-bad 0 'wm-delete 0
+    'last-error-bad 0 'wm-delete 0 'max-request 0
+    'format-bpp 0 'format-pad 0
   ]
   'host x11-display-host
   'sock either [host = ""] or [host = "unix"] or
@@ -571,7 +592,7 @@ struct XEvent [
     x11-put req 24 [d -> root-visual] 4
     x11-put req 28 2050 4
     x11-put req 32 [d -> black] 4
-    x11-put req 36 163845 4
+    x11-put req 36 163847 4
     drop x11-send d req
     win
   ] [
@@ -626,6 +647,97 @@ struct XEvent [
   x11-put req 16 w 2
   x11-put req 18 h 2
   x11-send d req
+]
+
+; Bytes of one ZPixmap row of w pixels in the
+; server format from the setup: bits per pixel
+; and scanline pad are server facts, never
+; assumed. 0 when the format is unknown.
+'x11-image-row-bytes :['d XDisplay 'w Number
+  either [[d -> format-bpp] = 0] or
+      [[d -> format-pad] = 0] [
+    0
+  ] [
+    'bits w * [d -> format-bpp]
+    'pad d -> format-pad
+    [bits + pad - 1] / pad * pad / 8
+  ]
+]
+
+; PutImage ZPixmap: data holds h packed rows of
+; x11-image-row-bytes each, sent in row blocks
+; that respect the server maximum-request-length
+; from the setup. False, sending nothing, when
+; the format is unknown, the data is short, or
+; one row alone exceeds the request limit.
+'x11-put-image :['d XDisplay 'win Number 'gc Number
+    'x Number 'y Number 'w Number 'h Number
+    'data String
+  'row x11-image-row-bytes d w
+  'limit either [d -> max-request] > 0 [
+    [d -> max-request] * 4
+  ] [
+    262140
+  ]
+  either [row = 0] or [data # < row * h] or
+      [row + 24 > limit] [
+    false
+  ] [
+    'rows [limit - 24] / row
+    'done 0
+    'ok true
+    while [done < h] and ok [
+      'chunk either rows < h - done [ rows ] [ h - done ]
+      'bytes row * chunk
+      'req x11-zeros 24
+      poke req !addr 72 !<
+      poke [req !addr + 1] 2 !<
+      x11-put req 2 6 + [bytes + 3] / 4 2
+      x11-put req 4 win 4
+      x11-put req 8 gc 4
+      x11-put req 12 w 2
+      x11-put req 14 chunk 2
+      x11-put req 16 x % 65536 2
+      x11-put req 18 y + done % 65536 2
+      poke [req !addr + 20] 0 !<
+      poke [req !addr + 21] [d -> depth] !<
+      'body x11-pad4 x11-sub data done * row bytes
+      ok: x11-send d req . body
+      done: done + chunk
+    ]
+    ok
+  ]
+]
+
+; Ask the server for a new window size; a tiling
+; manager may refuse or override, and the truth
+; arrives as ConfigureNotify either way.
+'x11-resize-window :['d XDisplay 'win Number
+    'w Number 'h Number
+  'req x11-zeros 20
+  poke req !addr 12 !<
+  x11-put req 2 5 2
+  x11-put req 4 win 4
+  x11-put req 8 12 2
+  x11-put req 12 w 4
+  x11-put req 16 h 4
+  x11-send d req
+]
+
+; Window title through WM_NAME / STRING, the
+; property every window manager shows.
+'x11-set-title :['d XDisplay 'win Number 'title String
+  'padded x11-pad4 title
+  'req x11-zeros 24
+  poke req !addr 18 !<
+  poke [req !addr + 1] 0 !<
+  x11-put req 2 6 + padded # / 4 2
+  x11-put req 4 win 4
+  x11-put req 8 39 4
+  x11-put req 12 31 4
+  poke [req !addr + 16] 8 !<
+  x11-put req 20 title # 4
+  x11-send d req . padded
 ]
 
 ; Internal: read one 32-byte packet, waiting up to
@@ -817,9 +929,17 @@ struct XEvent [
           ev -> atom: x11-get pkt 8 4
           ev -> data: x11-get pkt 12 4
         ] [
+        either [ev -> type] = 22 [
+          ev -> window: x11-get pkt 8 4
+          ev -> x: x11-get-signed pkt 16 2
+          ev -> y: x11-get-signed pkt 18 2
+          ev -> width: x11-get pkt 20 2
+          ev -> height: x11-get pkt 22 2
+        ] [
           ev -> window: x11-get pkt 12 4
           ev -> x: x11-get-signed pkt 24 2
           ev -> y: x11-get-signed pkt 26 2
+        ]
         ]
       ]
     ]
