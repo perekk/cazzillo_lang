@@ -2048,12 +2048,20 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     }
     if (token.type === "either" && token.childs.length === 3) {
         // An exact condition selects its branch's
-        // interval instead of joining both.
+        // interval instead of joining both, and so
+        // does a condition the operand intervals prove
+        // (v band 7 proves v < 10): the selected branch
+        // is the only one that can run.
         const condition = zpIntegerConstantBits(token.childs[0]);
         if (condition !== undefined
             && token.childs[0].out === "bool") {
             return zpIntervalOf(
                 token.childs[condition.bits !== 0n ? 1 : 2]);
+        }
+        const proven = token.childs[0].out === "bool"
+            ? zpProvablyBool(token.childs[0]) : undefined;
+        if (proven !== undefined) {
+            return zpIntervalOf(token.childs[proven ? 1 : 2]);
         }
         const then = zpIntervalOf(token.childs[1]);
         const otherwise = zpIntervalOf(token.childs[2]);
@@ -4594,6 +4602,22 @@ export function analyzeZpByteRanges(ast: Token) {
                         const token = zpUnwrapExpr(expr);
                         if (token.type === "either"
                             && token.childs.length === 3) {
+                            // A condition proven by the
+                            // operand intervals selects its
+                            // branch; the proof reads the
+                            // whole-program parameter joins,
+                            // a superset of any substituted
+                            // call argument, so it stays
+                            // sound under env substitution.
+                            const proven =
+                                token.childs[0].out === "bool"
+                                ? zpProvablyBool(token.childs[0])
+                                : undefined;
+                            if (proven !== undefined) {
+                                return argInterval(
+                                    token.childs[proven ? 1 : 2],
+                                    env, visiting);
+                            }
                             const then = argInterval(token.childs[1],
                                 env, visiting);
                             const otherwise =
@@ -16011,10 +16035,18 @@ export function zpIntegerConstantBits(ast: Token):
         const width = widthOf(token.out);
         if (width === undefined) return undefined;
         const condition = zpIntegerConstantBits(token.childs[0]);
-        if (condition !== undefined
+        // A condition proven by the operand intervals
+        // (v band 7 proves v < 10) selects its branch
+        // the same way an exact condition does.
+        const proven = condition === undefined
+            && token.childs[0].out === "bool"
+            ? zpProvablyBool(token.childs[0]) : undefined;
+        if ((condition !== undefined || proven !== undefined)
             && token.childs[0].out === "bool") {
             const selected = zpIntegerConstantBits(
-                token.childs[condition.bits !== 0n ? 1 : 2]);
+                token.childs[condition !== undefined
+                    ? condition.bits !== 0n ? 1 : 2
+                    : proven ? 1 : 2]);
             if (selected === undefined) return undefined;
             let bits = selected.bits;
             if (selected.signed && width > selected.width
