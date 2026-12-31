@@ -608,6 +608,59 @@ struct XEvent [
   ]
 ]
 
+; Create a pixmap of w x h at the root depth on
+; drawable (a window of that depth). The native
+; double buffer stands on this; retro could too.
+; Returns the pixmap id, 0 when not connected.
+'x11-create-pixmap :['d XDisplay
+    'drawable Number 'w Number 'h Number
+  either x11-connected? d [
+    'pix x11-new-id d
+    'req x11-zeros 16
+    poke req !addr 53 !<
+    poke [req !addr + 1] [d -> depth] !<
+    x11-put req 2 4 2
+    x11-put req 4 pix 4
+    x11-put req 8 drawable 4
+    x11-put req 12 w 2
+    x11-put req 14 h 2
+    drop x11-send d req
+    pix
+  ] [
+    0
+  ]
+]
+
+'x11-free-pixmap :['d XDisplay 'pix Number
+  'req x11-zeros 8
+  poke req !addr 54 !<
+  x11-put req 2 2 2
+  x11-put req 4 pix 4
+  x11-send d req
+]
+
+; CopyArea: w x h from src at src-x/src-y to dst
+; at dst-x/dst-y through gc. Same depth both
+; sides, the server's rule, declared.
+'x11-copy-area :['d XDisplay 'src Number
+    'dst Number 'gc Number 'src-x Number
+    'src-y Number 'w Number 'h Number
+    'dst-x Number 'dst-y Number
+  'req x11-zeros 28
+  poke req !addr 62 !<
+  x11-put req 2 7 2
+  x11-put req 4 src 4
+  x11-put req 8 dst 4
+  x11-put req 12 gc 4
+  x11-put req 16 src-x % 65536 2
+  x11-put req 18 src-y % 65536 2
+  x11-put req 20 dst-x % 65536 2
+  x11-put req 22 dst-y % 65536 2
+  x11-put req 24 w 2
+  x11-put req 26 h 2
+  x11-send d req
+]
+
 'x11-map-window :['d XDisplay 'win Number
   'req x11-zeros 8
   poke req !addr 8 !<

@@ -96,6 +96,41 @@ while ty < 382 [
 check "native text ink" ink > 20
 check "native no x error"
   [x11-last-error-code [n -> display]] = 0
+; Double buffering, explicit: drawing lands on
+; the pixmap and the window keeps the old frame
+; until native-present copies it over.
+check "native immediate by default"
+  [native-buffered? n] !
+check "native present unbuffered false"
+  [native-present n] !
+drop native-background n 0x202830
+drop native-clear n
+drop native-sync n
+check "native double buffer on"
+  native-double-buffer n true
+check "native buffered state"
+  native-buffered? n
+drop native-color n 0x0000ff
+drop native-fill-rect n 40 40 200 80
+drop native-sync n
+check "native buffered drawing hidden"
+  [native-read-rgb n 100 80] = 0x202830
+check "native present copies"
+  native-present n
+drop native-sync n
+check "native presented pixel"
+  [native-read-rgb n 100 80] = 0x0000ff
+check "native double buffer off"
+  [native-double-buffer n false] !
+drop native-color n 0x00ff00
+drop native-fill-rect n 40 40 200 80
+drop native-sync n
+check "native immediate again"
+  [native-read-rgb n 100 80] = 0x00ff00
+; Buffered across the resize below: the pixmap
+; is recreated at the new size on
+; ConfigureNotify, content lost, declared.
+drop native-double-buffer n true
 ; Resize: the manager may override, truth is
 ; ConfigureNotify; under Xvfb it lands exact.
 drop native-resize n 800 500
@@ -110,6 +145,25 @@ check "native configure notify" resized = 1
 check "native size current"
   [native-width n] = 800
     and [[native-height n] = 500]
+; Drain expose after resize, then draw buffered
+; at the new size and present.
+'quiet2 0
+'guard3 0
+while [quiet2 = 0] and [guard3 < 50] [
+  'ev3 native-next-event n 300
+  if [ev3 -> type] = 0 [ quiet2: 1 ]
+  inc guard3
+]
+drop native-background n 0x202830
+drop native-clear n
+drop native-color n 0xff0000
+drop native-fill-rect n 700 420 60 40
+drop native-present n
+drop native-sync n
+check "native buffered after resize"
+  [native-read-rgb n 720 440] = 0xff0000
+check "native no x error buffered"
+  [x11-last-error-code [n -> display]] = 0
 drop native-close n
 either fails = 0 [
   print "NATIVE PROBE ALL OK"

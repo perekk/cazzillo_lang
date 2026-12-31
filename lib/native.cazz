@@ -25,7 +25,26 @@
 ; font through PolyText8 with QueryTextExtents
 ; widths: a real interface font story (Xft /
 ; fontconfig shapes) is a later phase, declared.
-; Double buffering (pixmap + copy) likewise.
+;
+; Double buffering (Aldo, 2026-12-31) is an
+; explicit word, never the default: immediate
+; above stays exactly as phase 1. After
+;   drop native-double-buffer n true
+; every drawing word lands on an off-screen
+; pixmap at the window size and nothing shows
+; until native-present copies it over in one
+; CopyArea; native-read-rgb still reads the
+; window, so unpresented drawing is invisible
+; to it too. native-double-buffer n false frees
+; the pixmap and drawing is immediate again.
+; A resize while buffered recreates the pixmap
+; at the new size when ConfigureNotify lands;
+; its content is lost, declared, so the program
+; redraws and presents after a resize, the same
+; contract as Expose. Enabling fills the pixmap
+; with the background colour, so a present
+; before any drawing shows background, never
+; server garbage.
 ;
 ;   'n native-open "titolo" 800 600
 ;   if native-connected? n [
@@ -48,6 +67,8 @@ struct Native [
   'h Number
   'fg Number
   'bg Number
+  'pix Number
+  'buffered Number
 ]
 
 'native-open :['title String 'width Number
@@ -56,7 +77,7 @@ struct Native [
   'n new Native [
     'display d 'win 0 'gc 0 'delete 0
     'w width 'h height
-    'fg 0xffffff 'bg 0
+    'fg 0xffffff 'bg 0 'pix 0 'buffered 0
   ]
   if x11-connected? d [
     n -> win: x11-create-window d width height
@@ -71,7 +92,25 @@ struct Native [
   x11-connected? [n -> display]
 ]
 'native-close :['n Native
+  if [n -> buffered] = 1 [
+    drop x11-free-pixmap [n -> display]
+      [n -> pix]
+    n -> buffered: 0
+    n -> pix: 0
+  ]
   x11-close [n -> display]
+]
+; Internal: where drawing lands, the pixmap
+; while buffered, the window otherwise.
+'native-target :['n Native
+  either [n -> buffered] = 1 [
+    n -> pix
+  ] [
+    n -> win
+  ]
+]
+'native-buffered? :['n Native
+  [n -> buffered] = 1
 ]
 'native-width :['n Native n -> w ]
 'native-height :['n Native n -> h ]
@@ -123,15 +162,66 @@ struct Native [
 'native-clear :['n Native
   drop x11-set-foreground [n -> display]
     [n -> gc] native-pixel n [n -> bg]
-  drop x11-fill-rect [n -> display] [n -> win]
+  drop x11-fill-rect [n -> display]
+    native-target n
     [n -> gc] 0 0 [n -> w] [n -> h]
   drop x11-set-foreground [n -> display]
     [n -> gc] native-pixel n [n -> fg]
   true
 ]
+; Turn double buffering on or off, explicitly.
+; On creates the pixmap at the current window
+; size filled with the background; false when
+; not connected or the pixmap cannot be made,
+; and drawing stays immediate then, declared.
+; Off frees it. Either way returns the state
+; now in force.
+'native-double-buffer :['n Native 'on Bool
+  either on [
+    either [n -> buffered] = 1 [
+      true
+    ] [
+      either x11-connected? [n -> display] [
+        n -> pix: x11-create-pixmap
+          [n -> display] [n -> win]
+          [n -> w] [n -> h]
+        either [n -> pix] = 0 [
+          false
+        ] [
+          n -> buffered: 1
+          drop native-clear n
+          true
+        ]
+      ] [
+        false
+      ]
+    ]
+  ] [
+    if [n -> buffered] = 1 [
+      drop x11-free-pixmap [n -> display]
+        [n -> pix]
+      n -> buffered: 0
+      n -> pix: 0
+    ]
+    false
+  ]
+]
+; Copy the pixmap over the window in one
+; CopyArea. False, sending nothing, when not
+; buffered: there is nothing to present and
+; immediate drawing already showed, declared.
+'native-present :['n Native
+  either [n -> buffered] = 1 [
+    x11-copy-area [n -> display] [n -> pix]
+      [n -> win] [n -> gc] 0 0
+      [n -> w] [n -> h] 0 0
+  ] [
+    false
+  ]
+]
 'native-fill-rect :['n Native 'x Number
     'y Number 'w Number 'h Number
-  x11-fill-rect [n -> display] [n -> win]
+  x11-fill-rect [n -> display] native-target n
     [n -> gc] x y w h
 ]
 ; Internal: one-shape Poly* request, 12-byte
@@ -141,7 +231,7 @@ struct Native [
   'req x11-zeros 20
   poke req !addr opcode !<
   x11-put req 2 5 2
-  x11-put req 4 [n -> win] 4
+  x11-put req 4 native-target n 4
   x11-put req 8 [n -> gc] 4
   x11-put req 12 x % 65536 2
   x11-put req 14 y % 65536 2
@@ -159,7 +249,7 @@ struct Native [
   'req x11-zeros 16
   poke req !addr 64 !<
   x11-put req 2 4 2
-  x11-put req 4 [n -> win] 4
+  x11-put req 4 native-target n 4
   x11-put req 8 [n -> gc] 4
   x11-put req 12 x % 65536 2
   x11-put req 14 y % 65536 2
@@ -171,7 +261,7 @@ struct Native [
   poke req !addr 65 !<
   poke [req !addr + 1] 0 !<
   x11-put req 2 5 2
-  x11-put req 4 [n -> win] 4
+  x11-put req 4 native-target n 4
   x11-put req 8 [n -> gc] 4
   x11-put req 12 x1 % 65536 2
   x11-put req 14 y1 % 65536 2
@@ -186,7 +276,7 @@ struct Native [
   'req x11-zeros 24
   poke req !addr opcode !<
   x11-put req 2 6 2
-  x11-put req 4 [n -> win] 4
+  x11-put req 4 native-target n 4
   x11-put req 8 [n -> gc] 4
   x11-put req 12 [cx - r] % 65536 2
   x11-put req 14 [cy - r] % 65536 2
@@ -255,7 +345,7 @@ struct Native [
     'req x11-zeros 16
     poke req !addr 74 !<
     x11-put req 2 4 + padded # / 4 2
-    x11-put req 4 [n -> win] 4
+    x11-put req 4 native-target n 4
     x11-put req 8 [n -> gc] 4
     x11-put req 12 cx % 65536 2
     x11-put req 14 y % 65536 2
@@ -319,6 +409,16 @@ struct Native [
   if [ev -> type] = 22 [
     n -> w: ev -> width
     n -> h: ev -> height
+    ; Buffered: the pixmap follows the window
+    ; size, content lost, declared in the head.
+    if [n -> buffered] = 1 [
+      drop x11-free-pixmap [n -> display]
+        [n -> pix]
+      n -> pix: x11-create-pixmap
+        [n -> display] [n -> win]
+        [n -> w] [n -> h]
+      if [n -> pix] = 0 [ n -> buffered: 0 ]
+    ]
   ]
   ev
 ]
