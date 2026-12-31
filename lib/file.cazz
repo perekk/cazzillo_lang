@@ -73,10 +73,11 @@ derive File SNumber
   ]
 ]
 
-; Internal: a fresh String of n spaces, the packed
-; byte buffer the kernel reads into and writes from
-; (array Byte elements are wider than a byte on x86,
-; a String's bytes are packed). Built by doubling.
+; Internal: a fresh String of n spaces, a packed
+; byte buffer for kernel structures and paths.
+; (array Byte is packed too since 2026-12-31, so
+; read-bytes/write-bytes use the array itself.)
+; Built by doubling.
 'file-spaces :['n Number
   's ""
   'chunk " "
@@ -138,29 +139,36 @@ derive File SNumber
   file-errno: 0 !sn
   'out array 0 Byte
   if file-open? f [
-    'buf file-spaces n
-    'raw os-read [f !SNumber] !n buf !addr n
+    ; array Byte is packed: the kernel reads straight
+    ; into the array. A short read copies the bytes
+    ; got into an exact-length array.
+    'data array n Byte
+    'raw os-read [f !SNumber] !n data !addr n
     if [file-failed raw] ! [
-      'got raw
-      'data array got Byte
-      'i 0
-      while i < got [
-        change data i peek [buf !addr + i]
-        inc i
+      either raw = n [
+        out: data
+      ] [
+        'exact array raw Byte
+        'i 0
+        while i < raw [
+          poke [exact !addr + i] peek [data !addr + i]
+          inc i
+        ]
+        out: exact
       ]
-      out: data
     ]
   ]
   out
 ]
 
-; Internal: write a packed string fully, looping over
-; partial writes. Returns the byte count written.
-'file-write-packed :['f File 'buf String
+; Internal: write len packed bytes at addr fully,
+; looping over partial writes. Returns the byte
+; count written.
+'file-write-addr :['f File 'addr Number 'len Number
   'off 0
   'bad false
-  while [off < buf #] and [bad !] [
-    'raw os-write [f !SNumber] !n [buf !addr + off] [buf # - off]
+  while [off < len] and [bad !] [
+    'raw os-write [f !SNumber] !n [addr + off] [len - off]
     either file-failed raw [
       bad: true
     ] [
@@ -170,17 +178,17 @@ derive File SNumber
   off
 ]
 
+; Internal: write a packed string fully.
+'file-write-packed :['f File 'buf String
+  file-write-addr f buf !addr buf #
+]
+
 'write-bytes :['f File 'data array Byte
   file-errno: 0 !sn
   'written 0
   if file-open? f [
-    'buf file-spaces data #
-    'i 0
-    while i < data # [
-      poke [buf !addr + i] data at i
-      inc i
-    ]
-    written: file-write-packed f buf
+    ; array Byte is packed: write it in place.
+    written: file-write-addr f data !addr data #
   ]
   written
 ]

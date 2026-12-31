@@ -116,18 +116,21 @@
 //     body '@' is replaced per body. ';' starts a
 //     comment, as everywhere in the generated assembly.
 //
-// Stage 3 representation, declared: every array element
-// and struct field occupies whole qwords -- 8 bytes for
-// a scalar or a struct reference (a struct value is the
-// address of its arena record), 16 for a pair (string,
-// word, array: address then length). That is the
-// simulator's slot layout and the print descriptors'
-// element size, so at/change/foreach/arrow/print all
-// read the same offsets. Byte arrays and rom-arrays are
-// therefore qword-per-element on x86, not packed bytes
-// as on the C64; a rom-array table lives in .rodata and
-// change refuses it by type, as everywhere. Strings
-// themselves are packed bytes. Array, record and string
+// Stage 3 representation, declared: aggregate layout
+// is packed, as on the C64 (Perekk 2026-12-31). A
+// Byte, SByte or Bool array element or struct field
+// occupies one byte, other scalars and struct
+// references (a struct value is the address of its
+// arena record) a qword, a pair (string, word, array:
+// address then length) 16 bytes, with no padding, so
+// a Number field can sit at an odd offset. Variables,
+// parameters and returns keep qword slots: only
+// aggregate memory is packed. Print descriptors read
+// the same storage sizes, so at/change/foreach/arrow/
+// print all agree on offsets. A rom-array table is
+// packed bytes in .rodata and change refuses it by
+// type, as everywhere. Strings themselves are packed
+// bytes. Array, record and string
 // storage comes from the mmap heap: best-fit free list,
 // coalescing, freed at function exit except the returned
 // block, which moves to the caller scope (globals and
@@ -226,7 +229,8 @@ import {
     S, exit, foreachBinderDef, getLongFromLiteral, getReturnTypeOfAWord,
     getWordDefinition, humanReadableType, isArrayLikeType, isMacroSignature, logError,
     isSignedType, nakedDefinitionOf, numberMask, parseLiteralBigInt,
-    printDescriptorFor, printModeOf, promoteNumeric, romArrayBytes,
+    printDescriptorFor, printModeOf, promoteNumeric, representationType,
+    romArrayBytes,
 } from "./ast.ts";
 import type {
     Assembly, Context, FunctionSignature, Target, Token, TokenType,
@@ -2245,6 +2249,28 @@ function printRuntimeAsm(): Assembly {
         "\tcall __cazz_write",
     ];
 
+    // Load the aggregate value at [rcx] into rsi at its
+    // storage width: kinds 0/1/9 (Byte/Bool/SByte) are
+    // packed bytes, everything else a qword (pair
+    // length follows at [rcx + 8], read by the caller).
+    // Leaves eax holding the kind, rdx zeroed.
+    const loadStoredValue = (suffix: string): Assembly => [
+        "\tmovzx eax, BYTE PTR [rdi]\t; element/field kind",
+        "\tcmp eax, 0\t; byte",
+        `\tje .Lpv_load_byte_${suffix}`,
+        "\tcmp eax, 1\t; bool",
+        `\tje .Lpv_load_byte_${suffix}`,
+        "\tcmp eax, 9\t; sbyte",
+        `\tje .Lpv_load_byte_${suffix}`,
+        "\tmov rsi, QWORD PTR [rcx]",
+        `\tjmp .Lpv_load_done_${suffix}`,
+        `.Lpv_load_byte_${suffix}:`,
+        "\tmovzx esi, BYTE PTR [rcx]\t; packed byte",
+        `.Lpv_load_done_${suffix}:`,
+        "\txor edx, edx",
+        "\tmovzx eax, BYTE PTR [rdi]",
+    ];
+
     return [
         "",
         "\t; __cazz_print_uint: rax = unsigned value,",
@@ -2369,9 +2395,7 @@ function printRuntimeAsm(): Assembly {
         ".Lpv_array_v_item:",
         "\tmov rdi, QWORD PTR [rbx + 3]\t; element descriptor",
         "\tmov rcx, QWORD PTR [rsp + 8]",
-        "\tmov rsi, QWORD PTR [rcx]",
-        "\txor edx, edx",
-        "\tmovzx eax, BYTE PTR [rdi]",
+        ...loadStoredValue("array_v"),
         "\tcmp eax, 4",
         "\tje .Lpv_array_v_len",
         "\tcmp eax, 5",
@@ -2403,9 +2427,7 @@ function printRuntimeAsm(): Assembly {
         ".Lpv_array_b_item:",
         "\tmov rdi, QWORD PTR [rbx + 3]",
         "\tmov rcx, QWORD PTR [rsp + 8]",
-        "\tmov rsi, QWORD PTR [rcx]",
-        "\txor edx, edx",
-        "\tmovzx eax, BYTE PTR [rdi]",
+        ...loadStoredValue("array_b"),
         "\tcmp eax, 4",
         "\tje .Lpv_array_b_len",
         "\tcmp eax, 5",
@@ -2465,9 +2487,7 @@ function printRuntimeAsm(): Assembly {
         ".Lpv_struct_c_load:",
         "\tmov rcx, QWORD PTR [rax + 16]\t; field offset",
         "\tadd rcx, r12\t; record address",
-        "\tmov rsi, QWORD PTR [rcx]",
-        "\txor edx, edx",
-        "\tmovzx eax, BYTE PTR [rdi]",
+        ...loadStoredValue("struct_c"),
         "\tcmp eax, 4",
         "\tje .Lpv_struct_c_len",
         "\tcmp eax, 5",
@@ -2543,9 +2563,7 @@ function printRuntimeAsm(): Assembly {
         ".Lpv_struct_v_load:",
         "\tmov rcx, QWORD PTR [rax + 16]",
         "\tadd rcx, r12",
-        "\tmov rsi, QWORD PTR [rcx]",
-        "\txor edx, edx",
-        "\tmovzx eax, BYTE PTR [rdi]",
+        ...loadStoredValue("struct_v"),
         "\tcmp eax, 4",
         "\tje .Lpv_struct_v_len",
         "\tcmp eax, 5",
@@ -2811,8 +2829,8 @@ function progEmitAsm(token: Token): Assembly {
         "\t.ascii \"cazzillo: poke/peek below 64 KiB is not mapped on x86\\n\"",
         "\t.set __cazz_lowaddr_msg_len, . - __cazz_lowaddr_msg",
         ...romTables.flatMap(table => [
-            `${table.label}:\t; rom-array, one qword per element`,
-            ...table.bytes.map(byte => `\t.quad ${byte}`),
+            `${table.label}:\t; rom-array, one packed byte per element`,
+            ...table.bytes.map(byte => `\t.byte ${byte}`),
         ]),
         ...S.printDescriptors.flatMap(d => d.lines),
         "",
@@ -3272,14 +3290,26 @@ function asmEmitter(): X86Emitter {
 // ---------------------------------------------------------------------------
 // Stage 3: arrays, structs, strings, foreach, poke/peek
 //
-// Element and field layout is declared in the header:
-// whole qwords, 8 bytes scalar/struct-reference, 16
-// pair. The helpers below are the one place that knows
-// it, so at/change/foreach/arrow/record/print agree.
+// Element and field layout: packed aggregates, as on
+// the C64 (Perekk 2026-12-31). Byte/SByte/Bool occupy
+// one byte in arrays and struct fields, other scalars
+// and struct references a qword, pairs 16 bytes, no
+// padding: a Number field can sit at an odd offset,
+// which x86 tolerates. Variables, parameters and
+// returns keep qword slots; only aggregate memory is
+// packed. The helpers below are the one place that
+// knows it, so at/change/foreach/arrow/record/print
+// agree (print through storageSizeOfValueType).
 // ---------------------------------------------------------------------------
 
+function isByteStorageType(type: ValueType): boolean {
+    const rep = representationType(type);
+    return rep === "byte" || rep === "sbyte" || rep === "bool";
+}
+
 function elemSize(type: ValueType): number {
-    return isPairType(type) ? 16 : 8;
+    if (isPairType(type)) return 16;
+    return isByteStorageType(type) ? 1 : 8;
 }
 
 // Load the value at [rcx + offset] into rax (pair:
@@ -3287,7 +3317,12 @@ function elemSize(type: ValueType): number {
 // addr emitter reads back for a field/element address.
 function loadFromSlotAsm(type: ValueType, offset = 0): Assembly {
     const at = offset === 0 ? "[rcx]" : `[rcx + ${offset}]`;
-    const lines: Assembly = [`\tmov rax, QWORD PTR ${at}`];
+    // Packed byte storage: movzx restores the register
+    // invariant (raw bits below 256, SByte included;
+    // signed interpretation sign-extends at use).
+    const lines: Assembly = isByteStorageType(type)
+        ? [`\tmovzx eax, BYTE PTR ${at}`]
+        : [`\tmov rax, QWORD PTR ${at}`];
     if (isPairType(type)) {
         lines.push(`\tmov rdx, QWORD PTR [rcx + ${offset + 8}]`);
     }
@@ -3299,7 +3334,9 @@ function loadFromSlotAsm(type: ValueType, offset = 0): Assembly {
 // preserving all three registers.
 function storeToSlotAsm(type: ValueType, offset = 0): Assembly {
     const at = offset === 0 ? "[rcx]" : `[rcx + ${offset}]`;
-    const lines: Assembly = [`\tmov QWORD PTR ${at}, rax`];
+    const lines: Assembly = isByteStorageType(type)
+        ? [`\tmov BYTE PTR ${at}, al`]
+        : [`\tmov QWORD PTR ${at}, rax`];
     if (isPairType(type)) {
         lines.push(`\tmov QWORD PTR [rcx + ${offset + 8}], rdx`);
     }
@@ -3410,7 +3447,9 @@ function arrayBlockEmitter(): X86Emitter {
                     lines.push(
                         "\tpop rax",
                         ...heapEscapeAsm(type),
-                        `\tmov QWORD PTR [rcx + ${i * size}], rax`,
+                        size === 1
+                            ? `\tmov BYTE PTR [rcx + ${i}], al`
+                            : `\tmov QWORD PTR [rcx + ${i * size}], rax`,
                     );
                 }
             }
@@ -3437,7 +3476,12 @@ function arrayEmitter(): X86Emitter {
             const type = (token.out as [string, ValueType])[1];
             const size = elemSize(type);
             spillDepth++;
-            const lines: Assembly = [
+            const lines: Assembly = size === 1 ? [
+                "\tpush rax\t; array length",
+                "\tmov rdi, rax\t; one byte per element",
+                ...allocCallAsm(),
+                "\tpop rdx\t; array length",
+            ] : [
                 "\tpush rax\t; array length",
                 "\tmov rcx, rax",
                 `\tshr rcx, ${64 - Math.log2(size)}\t; byte count must not wrap`,
@@ -3452,9 +3496,9 @@ function arrayEmitter(): X86Emitter {
     };
 }
 
-// rom-array Byte [values]: a read-only qword table in
-// .rodata, read through the ordinary pair. The value
-// block is data and is never compiled.
+// rom-array Byte [values]: a read-only packed byte
+// table in .rodata, read through the ordinary pair.
+// The value block is data and is never compiled.
 function romArrayEmitter(): X86Emitter {
     return {
         childPrelude: () => undefined,
@@ -3563,6 +3607,13 @@ function atEmitter(): X86Emitter {
                 exit();
             }
             const type = childType[1];
+            if (elemSize(type) === 1) {
+                return [
+                    ...baseLines,
+                    "\tlea rcx, [rcx + rax]\t; packed element",
+                    ...loadFromSlotAsm(type),
+                ];
+            }
             if (elemSize(type) === 8) {
                 // Scaled-index addressing folds index*8
                 // into the load; rcx is left at the
@@ -3641,6 +3692,15 @@ function changeEmitter(): X86Emitter {
                 // The index goes in r10, not rcx: slotOperand's
                 // static-link walk for a captured pair uses rcx
                 // and would clobber the index before the store.
+                if (elemSize(type) === 1) {
+                    return [
+                        "\tmov r8, rax\t; value",
+                        "\tpop r10\t; index",
+                        ...lines,
+                        `\tmov rax, ${operand}\t; array base`,
+                        "\tmov BYTE PTR [rax + r10], r8b",
+                    ];
+                }
                 if (elemSize(type) === 8) {
                     return [
                         "\tmov r8, rax\t; value",
@@ -3665,6 +3725,15 @@ function changeEmitter(): X86Emitter {
                 ];
             }
             spillDepth -= 3;
+            if (elemSize(type) === 1) {
+                return [
+                    "\tmov r8, rax\t; value",
+                    "\tpop rcx\t; index",
+                    "\tpop rdx\t; length, checked already",
+                    "\tpop rax\t; array address",
+                    "\tmov BYTE PTR [rax + rcx], r8b",
+                ];
+            }
             if (elemSize(type) === 8) {
                 return [
                     "\tmov r8, rax\t; value",

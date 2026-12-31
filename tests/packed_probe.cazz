@@ -1,0 +1,54 @@
+; Packed aggregate layout probe (linux/freebsd): Byte,
+; SByte and Bool occupy one byte in arrays and struct
+; fields, Long/SLong four, no padding, offsets as on
+; the C64. Strides are observed through !addr so the
+; layout itself is checked, not only the values.
+include "lib/core.cazz"
+'bytes array [200 !< 100 !< 50 !<]
+print bytes
+print [bytes at 1] !addr - [bytes at 0] !addr
+change bytes 1 255 !<
+print bytes at 1
+poke [bytes at 2] !addr 7 !<
+print bytes
+'sbytes array [5 !sb [0 - 5] !sb 127 !sb]
+print sbytes
+foreach sbytes 'i' 'v' [prin v prin ","]
+print ""
+'bools array [true false true]
+print bools
+print [bools at 2] !addr - [bools at 0] !addr
+'sized array 4 Byte
+zero-array sized
+change sized 3 44 !<
+print sized
+'rom rom-array Byte [14 46 72]
+print rom
+print [rom at 1] !addr - [rom at 0] !addr
+struct Mix [
+  'tag Byte 'n Number 'sb SByte 'big Long
+  'ok Bool 'sl SLong 'name String
+]
+'mix new Mix [
+  'tag 3 !< 'n 70000 'sb [0 - 9] !sb 'big 3000000000 !l
+  'ok true 'sl [0 - 70000] !sl 'name "MIX"
+]
+print mix
+print [mix -> n] !addr - [mix -> tag] !addr
+print [mix -> sb] !addr - [mix -> n] !addr
+print [mix -> big] !addr - [mix -> sb] !addr
+print [mix -> ok] !addr - [mix -> big] !addr
+print [mix -> sl] !addr - [mix -> ok] !addr
+mix -> tag: 250 !<
+mix -> sb: 12 !sb
+mix -> big: 5 !l
+print mix
+'longs array [70000 !l 5 !l 3000000000 !l]
+print longs
+print [longs at 1] !addr - [longs at 0] !addr
+change longs 1 4294967295 !l
+print longs at 1
+'slongs array [5 !sl [0 - 70000] !sl]
+print slongs
+print [slongs at 1] !addr - [slongs at 0] !addr
+print "PACKED PROBE ALL OK"

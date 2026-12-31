@@ -2577,8 +2577,13 @@ export function sizeOfValueType(context: Context, t: ValueType, target: Target, 
 // string value the address+length pair.
 export function storageSizeOfValueType(context: Context, t: ValueType, target: Target): number {
     const rep = representationType(t);
-    if (rep instanceof Array && rep[0] === "usertype") {
-        return sizeOfValueType(context, rep, target, true, 1);
+    // Packed aggregates on x86 (Perekk 2026-12-31):
+    // a Byte, SByte or Bool in an array or struct is
+    // one byte, the C64 layout, while its variable
+    // slot stays a qword.
+    if ((target === "linux" || target === "freebsd")
+        && (rep === "byte" || rep === "sbyte" || rep === "bool")) {
+        return 1;
     }
     return sizeOfValueType(context, rep, target, true, 1);
 }
