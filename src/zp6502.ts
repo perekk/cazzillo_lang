@@ -1853,10 +1853,19 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         if (field !== undefined && !S.zpRangeUnknownDefs.has(field.key)) {
             const interval = S.zpScalarInterval.get(field.key);
             if (interval !== undefined && interval.hi >= interval.lo) {
+                // The guard stamp on this read (while
+                // e -> pos < 100) can bound tighter than
+                // the whole-program field join.
+                const hi = Math.min(full.hi, interval.hi,
+                    token.zpRangeHi ?? full.hi);
                 return {
-                    lo: Math.max(full.lo, interval.lo),
-                    hi: Math.min(full.hi, interval.hi),
+                    lo: Math.min(Math.max(full.lo, interval.lo), hi),
+                    hi,
                 };
+            }
+            if (token.zpRangeHi !== undefined) {
+                const hi = Math.min(full.hi, token.zpRangeHi);
+                return { lo: Math.min(full.lo, hi), hi };
             }
         }
         return full;
@@ -2381,24 +2390,34 @@ export function analyzeZpByteRanges(ast: Token) {
     // whether the comparison is strict (i < bound) or not
     // (i <= bound, one more after the step).
     type Guard = { boundExpr: Token, strict: boolean };
-    const guardOf = (cond: Token): { def: VarDefinitionValue, guard: Guard } | undefined => {
+    // The guarded key is a definition token for a scalar
+    // variable or a field declaration token for a struct
+    // field read (while e -> pos < 100): both join into
+    // zpScalarInterval under that key, so one guard shape
+    // serves the induction-step events and the read stamp.
+    const guardOf = (cond: Token): { key: Token, guard: Guard } | undefined => {
         const token = zpUnwrapExpr(cond);
         if (token.childs.length !== 2) return undefined;
-        const wordSide = (side: Token) => {
+        const keySide = (side: Token): Token | undefined => {
             const inner = zpUnwrapExpr(side);
-            return inner.type === "word" && inner.childs.length === 0
-                ? zpValueDef(inner) : undefined;
+            if (inner.type === "word" && inner.childs.length === 0) {
+                return zpValueDef(inner)?.token;
+            }
+            if (inner.type === "arrow") {
+                return zpStructField(inner)?.key;
+            }
+            return undefined;
         };
         if (token.type === "lt" || token.type === "lteq") {
-            const def = wordSide(token.childs[0]);
-            if (def !== undefined) {
-                return { def, guard: { boundExpr: token.childs[1], strict: token.type === "lt" } };
+            const key = keySide(token.childs[0]);
+            if (key !== undefined) {
+                return { key, guard: { boundExpr: token.childs[1], strict: token.type === "lt" } };
             }
         }
         if (token.type === "gt" || token.type === "gteq") {
-            const def = wordSide(token.childs[1]);
-            if (def !== undefined) {
-                return { def, guard: { boundExpr: token.childs[0], strict: token.type === "gt" } };
+            const key = keySide(token.childs[1]);
+            if (key !== undefined) {
+                return { key, guard: { boundExpr: token.childs[0], strict: token.type === "gt" } };
             }
         }
         return undefined;
@@ -2692,10 +2711,36 @@ export function analyzeZpByteRanges(ast: Token) {
             if (field !== undefined && range !== undefined) {
                 fieldKeys.add(field.key);
                 seedInterval(field.key);
-                intervalEvents.push({ enclosing: current,
-                    key: field.key, cap: range.hi, floor: range.lo,
-                    expr: token.childs[2],
-                });
+                // A guarded self-step e -> pos: e -> pos + k
+                // under while e -> pos < bound proves the
+                // field stays at most bound - 1 + k, the
+                // set_arrow form of the scalar self-step.
+                const inner = zpUnwrapExpr(token.childs[2]);
+                const isSelfField = (side: Token) => {
+                    const arrow = zpUnwrapExpr(side);
+                    return arrow.type === "arrow"
+                        && zpStructField(arrow)?.key === field.key;
+                };
+                const step = inner.type === "plus" && inner.childs.length === 2
+                    ? isSelfField(inner.childs[0])
+                        ? zpConstantLiteral(inner.childs[1])
+                        : isSelfField(inner.childs[1])
+                            ? zpConstantLiteral(inner.childs[0]) : undefined
+                    : undefined;
+                const guard = guards.get(field.key)?.[0];
+                if (step !== undefined && guard !== undefined
+                    && zpExprReferencesField(inner, field.key)) {
+                    intervalEvents.push({ enclosing: current,
+                        key: field.key, cap: range.hi, floor: range.lo,
+                        boundExpr: guard.boundExpr,
+                        add: step - (guard.strict ? 1 : 0),
+                    });
+                } else {
+                    intervalEvents.push({ enclosing: current,
+                        key: field.key, cap: range.hi, floor: range.lo,
+                        expr: token.childs[2],
+                    });
+                }
             }
         }
         if (token.type === "new") {
@@ -2737,9 +2782,23 @@ export function analyzeZpByteRanges(ast: Token) {
             if (field !== undefined && range !== undefined) {
                 fieldKeys.add(field.key);
                 seedInterval(field.key);
-                intervalEvents.push({ enclosing: current,
-                    key: field.key, cap: range.hi, floor: range.lo,
-                });
+                const guard = token.type === "inc"
+                    ? guards.get(field.key)?.[0] : undefined;
+                if (guard !== undefined) {
+                    // while e -> pos < bound, inc e -> pos:
+                    // afterwards the field is at most bound,
+                    // the same proof as a guarded scalar inc.
+                    // Unguarded inc/dec still reach the cap.
+                    intervalEvents.push({ enclosing: current,
+                        key: field.key, cap: range.hi, floor: range.lo,
+                        boundExpr: guard.boundExpr,
+                        add: guard.strict ? 0 : 1,
+                    });
+                } else {
+                    intervalEvents.push({ enclosing: current,
+                        key: field.key, cap: range.hi, floor: range.lo,
+                    });
+                }
             }
         }
         if (token.type === "poke" && token.childs.length >= 1) {
@@ -2797,8 +2856,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 scan(token.childs[1], guards, current);
             } else {
                 const inner = new Map(guards);
-                inner.set(found.def.token, [
-                    found.guard, ...(guards.get(found.def.token) ?? []),
+                inner.set(found.key, [
+                    found.guard, ...(guards.get(found.key) ?? []),
                 ]);
                 scan(token.childs[1], inner, current);
             }
@@ -2927,6 +2986,15 @@ export function analyzeZpByteRanges(ast: Token) {
                     ? hi : Math.min(token.zpRangeHi, hi);
             }
         }
+        if (token.type === "arrow") {
+            const field = zpStructField(token);
+            const hi = field === undefined
+                ? undefined : guards.get(field.key);
+            if (hi !== undefined) {
+                token.zpRangeHi = token.zpRangeHi === undefined
+                    ? hi : Math.min(token.zpRangeHi, hi);
+            }
+        }
         const withGuard = (cond: Token): Map<Token, number> => {
             const found = guardOf(cond);
             if (found === undefined) return guards;
@@ -2937,16 +3005,19 @@ export function analyzeZpByteRanges(ast: Token) {
             // proved. Only literal bounds stamp early;
             // variable bounds stamp in the second pass.
             if (literalBoundsOnly
-                && zpConstantLiteral(found.guard.boundExpr) === undefined) {
+                && zpConstantLiteral(found.guard.boundExpr) === undefined
+                && zpUnwrapExpr(found.guard.boundExpr).type !== "literal") {
                 return guards;
             }
             const bound = zpIntervalOf(found.guard.boundExpr);
-            if (bound.hi >= 65535) return guards;
+            // A bound at the full 32-bit cap stamps nothing
+            // narrower than the type range itself.
+            if (bound.hi > 4294967294) return guards;
             const hi = bound.hi - (found.guard.strict ? 1 : 0);
             if (hi < 0) return guards;
             const inner = new Map(guards);
-            const existing = inner.get(found.def.token);
-            inner.set(found.def.token,
+            const existing = inner.get(found.key);
+            inner.set(found.key,
                 existing === undefined ? hi : Math.min(existing, hi));
             return inner;
         };
@@ -2976,6 +3047,25 @@ export function analyzeZpByteRanges(ast: Token) {
                 ? zpValueDef(token.childs[0]) : undefined;
         for (const child of token.childs) stamp(child, guards, literalBoundsOnly);
         if (assigned !== undefined) guards.delete(assigned.token);
+        // A field guard dies at anything that can write the
+        // record through another name: a call (the record
+        // may be aliased into the callee), poke/change/asm,
+        // or a direct set_arrow/inc/dec on a field. Scalar
+        // guards keep their existing invalidation only.
+        const assignedField = token.type === "set_arrow"
+            ? zpStructField(token)
+            : (token.type === "inc" || token.type === "dec")
+                && token.childs.length === 1
+                && zpUnwrapExpr(token.childs[0]).type === "arrow"
+                ? zpStructField(zpUnwrapExpr(token.childs[0]))
+                : undefined;
+        if (assignedField !== undefined) guards.delete(assignedField.key);
+        const isCall = token.type === "word"
+            && getWordDefinition(token.context, token.txt)?.type === "function";
+        if (isCall || token.type === "poke" || token.type === "change"
+            || token.type === "asm") {
+            for (const key of fieldKeys) guards.delete(key);
+        }
     };
     // Stamp before the fixpoint too: parameter intervals
     // join call-site argument intervals, and a guarded
