@@ -636,8 +636,8 @@ export function zpDirectScalar(ast: Token): { address: number, size: number } | 
 // widening cast around a Byte field unwraps; an SByte
 // field is excluded because its register value is
 // sign-extended and a direct operand would zero-extend.
-export function zpDirectField(ast: Token):
-    { pointer: number, offset: number, size: number } | undefined {
+export function zpDirectField(ast: Token, allowSByte = false):
+    { pointer: number, offset: number, size: number, sbyte?: boolean } | undefined {
     let token = zpUnwrapExpr(ast);
     if ((token.type === "cast_number" || token.type === "cast_snumber")
         && token.childs.length === 1) {
@@ -647,11 +647,13 @@ export function zpDirectField(ast: Token):
     const field = zpStructField(token);
     if (field === undefined) return undefined;
     const size = field.type === "number" || field.type === "snumber" ? 2
-        : field.type === "byte" || field.type === "bool" ? 1 : undefined;
+        : field.type === "byte" || field.type === "bool"
+            || (allowSByte && field.type === "sbyte") ? 1 : undefined;
     if (size === undefined || field.offset + size > 256) return undefined;
     const base = zpStructVariable(token.childs[0]);
     if (base === undefined || base.address >= 255) return undefined;
-    return { pointer: base.address, offset: field.offset, size };
+    return { pointer: base.address, offset: field.offset, size,
+        ...(field.type === "sbyte" ? { sbyte: true } : {}) };
 }
 
 // A hot Number pointer plus a literal byte offset,
@@ -3501,6 +3503,132 @@ export function zpDerivedIndex(atToken: Token, array: { address: number, element
     if (parts === undefined) return undefined;
     const pointer = S.zpDerivedCache.get(`${array.address}:${parts.invKey}`);
     return pointer === undefined ? undefined : { pointer, expr: parts.expr };
+}
+
+// Signed byte comparison with an SByte struct field on
+// one side: biasing both bytes by XOR $80 turns the
+// signed order into the unsigned one, so one CMP decides
+// the three-way outcome, no sign-extension into a
+// register pair. The other side must be provably inside
+// -128..127 (a literal in range, an SByte field or slot,
+// a Byte field proven <= 127): a wider value promotes
+// past the byte and a biased byte compare would lie.
+// Pure reads both sides, staging the biased right byte
+// in R<reg+1> when it is not an immediate.
+export type ZpSignedByteComparePlan = {
+    leftLoad: Assembly,
+    rightStage: Assembly,
+    rightRef: string,
+};
+export function zpSignedByteFieldComparePlan(
+    ast: Token, reg: number,
+): ZpSignedByteComparePlan | undefined {
+    if (ast.childs.length !== 2) return undefined;
+    const side = (token: Token):
+        { load: Assembly, literal?: number, sbyteField: boolean } | undefined => {
+        const field = zpDirectField(token, true);
+        if (field !== undefined && field.size === 1) {
+            if (!field.sbyte) {
+                const interval = zpIntervalOf(token);
+                if (interval.hi > 127) return undefined;
+            }
+            return {
+                load: [`LDY #${field.offset}`, `LDA (${field.pointer}),Y`],
+                sbyteField: field.sbyte === true,
+            };
+        }
+        const literal = zpConstantLiteral(token);
+        if (literal !== undefined) {
+            const value = literal >= 32768 ? literal - 65536 : literal;
+            if (value < -128 || value > 127) return undefined;
+            return { load: [`LDA #${value & 255}`], literal: value,
+                sbyteField: false };
+        }
+        const unwrapped = zpUnwrapExpr(token);
+        if (unwrapped.out === "sbyte" && !zpIsXIndex(unwrapped)) {
+            const variable = zpScalarVariable(unwrapped);
+            if (variable !== undefined && variable.size === 1) {
+                return { load: [`LDA ${variable.address}`],
+                    sbyteField: false };
+            }
+        }
+        return undefined;
+    };
+    const left = side(ast.childs[0]);
+    const right = side(ast.childs[1]);
+    if (left === undefined || right === undefined) return undefined;
+    if (!left.sbyteField && !right.sbyteField) return undefined;
+    if (right.literal !== undefined) {
+        return { leftLoad: left.load, rightStage: [],
+            rightRef: `#${(right.literal & 255) ^ 128}` };
+    }
+    return {
+        leftLoad: left.load,
+        rightStage: [...right.load, "EOR #$80", `STA R${reg + 1}`],
+        rightRef: `R${reg + 1}`,
+    };
+}
+
+export function zpSignedByteCompareToBoolAsm(
+    plan: ZpSignedByteComparePlan, type: TokenType, reg: number,
+    needHigh = true, destRef?: string,
+): Assembly {
+    const truth = zpComparisonTruth(type)!;
+    const id = S.zpLabelIndex++;
+    const less = `zp_sbcmp_less_${id}`;
+    const equal = `zp_sbcmp_equal_${id}`;
+    const greater = `zp_sbcmp_greater_${id}`;
+    const done = `zp_sbcmp_done_${id}`;
+    const outcome = (label: string, value: boolean) => [
+        `${label}:`, `LDA #${value ? 1 : 0}`, `JMP ${done}`,
+    ];
+    return [
+        `; zp: signed byte three-way compare against ${plan.rightRef}, select ${type}`,
+        ...plan.rightStage,
+        ...plan.leftLoad,
+        "EOR #$80",
+        `CMP ${plan.rightRef}`,
+        `BCC ${less}`,
+        `BNE ${greater}`,
+        ...outcome(equal, truth.equal),
+        ...outcome(less, truth.less),
+        `${greater}:`,
+        `LDA #${truth.greater ? 1 : 0}`,
+        `${done}:`,
+        `STA ${destRef ?? `R${reg}`}`,
+        ...(needHigh && destRef === undefined
+            ? ["LDA #0", `STA R${reg}+1`] : []),
+    ];
+}
+
+export function zpSignedByteCompareBranchAsm(
+    plan: ZpSignedByteComparePlan, type: TokenType, negate: boolean,
+    body: string, end: string, fallthrough: "body" | "end" = "body",
+): Assembly {
+    const truth = zpComparisonTruth(type)!;
+    const id = S.zpLabelIndex++;
+    const less = `zp_sbbr_less_${id}`;
+    const greater = `zp_sbbr_greater_${id}`;
+    const target = (value: boolean) => (value !== negate) ? body : end;
+    const fallthroughLabel = fallthrough === "body" ? body : end;
+    const lessFallsThrough = target(truth.less) === fallthroughLabel;
+    const outcome = (label: string, value: boolean) => [
+        `${label}:`, `JMP ${target(value)}`,
+    ];
+    return [
+        `; zp: signed byte three-way compare against ${plan.rightRef}, branch on ${negate ? "not " : ""}${type}`,
+        ...plan.rightStage,
+        ...plan.leftLoad,
+        "EOR #$80",
+        `CMP ${plan.rightRef}`,
+        `BCC ${less}`,
+        `BNE ${greater}`,
+        `JMP ${target(truth.equal)}`,
+        ...(lessFallsThrough
+            ? [...outcome(greater, truth.greater), `${less}:`]
+            : [...outcome(less, truth.less), `${greater}:`,
+                `JMP ${target(truth.greater)}`]),
+    ];
 }
 
 // The one primitive: three-way compare of R<reg> against
@@ -11053,6 +11181,11 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 ...(needHigh && boolDest === undefined ? ["LDA #0", `STA R${reg}+1`] : []),
             ];
         }
+        const signedBytePlan = zpSignedByteFieldComparePlan(ast, reg);
+        if (signedBytePlan !== undefined) {
+            return zpSignedByteCompareToBoolAsm(signedBytePlan,
+                ast.type, reg, needHigh, boolDest);
+        }
         if (zpIsWide32Type(ast.childs[0].out) || zpIsWide32Type(ast.childs[1].out)) {
             const signed = zpIsSignedCompare(ast);
             const rightRefs = zpLongDirectRefs(ast.childs[1]);
@@ -18202,6 +18335,11 @@ export function compileZpBoolBranch(condition: Token, body: string, end: string,
                     ...zpLongCompareBranchAsm(condition.type, false, body, end,
                         zpLongRegBytes(reg), zpLongRegBytes(reg + 2), fallthrough, zpIsSignedCompare(condition)),
                 ];
+            }
+            const signedBytePlan = zpSignedByteFieldComparePlan(condition, reg);
+            if (signedBytePlan !== undefined) {
+                return zpSignedByteCompareBranchAsm(signedBytePlan,
+                    condition.type, false, body, end, fallthrough);
             }
             const byteOperands = zpByteCompareOperands(condition.childs[0], condition.childs[1]);
             // A plain variable on the left compares straight
