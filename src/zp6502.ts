@@ -1893,6 +1893,27 @@ export function zpIntervalOf(ast: Token): ZpInterval {
             return { lo: value, hi: value };
         }
     }
+    if (token.out === "2long" || token.out === "s2long") {
+        // The 64-bit mirror: an exact 2Long/S2Long
+        // (either with a proven condition, exact
+        // signed shr/div the transfer widens) is its
+        // exact value when it fits the safe-integer
+        // range double intervals can hold; past it
+        // the interval stays unbounded, never a
+        // finite bound nobody proved. The wide
+        // compare consumers read the interval here,
+        // the exact consumers already read the bits.
+        const constant = zpIntegerConstantBits(token);
+        if (constant !== undefined) {
+            const value = token.out === "s2long"
+                && constant.bits >= (1n << 63n)
+                ? constant.bits - (1n << 64n) : constant.bits;
+            if (value >= -9007199254740991n
+                && value <= 9007199254740991n) {
+                return { lo: Number(value), hi: Number(value) };
+            }
+        }
+    }
     if (token.type === "literal") {
         if (token.out === "2long" || token.out === "s2long") {
             const bits = zpIntegerConstantBits(token)?.bits;
