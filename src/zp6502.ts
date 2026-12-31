@@ -629,6 +629,31 @@ export function zpDirectScalar(ast: Token): { address: number, size: number } | 
     return variable;
 }
 
+// A scalar struct field whose record pointer slot lives
+// in zero page: usable directly as an indirect-indexed
+// operand, LDY #offset then ADC/SBC/AND (slot),Y, with no
+// materialisation of the field into a register first. A
+// widening cast around a Byte field unwraps; an SByte
+// field is excluded because its register value is
+// sign-extended and a direct operand would zero-extend.
+export function zpDirectField(ast: Token):
+    { pointer: number, offset: number, size: number } | undefined {
+    let token = zpUnwrapExpr(ast);
+    if ((token.type === "cast_number" || token.type === "cast_snumber")
+        && token.childs.length === 1) {
+        token = zpUnwrapExpr(token.childs[0]);
+    }
+    if (token.type !== "arrow") return undefined;
+    const field = zpStructField(token);
+    if (field === undefined) return undefined;
+    const size = field.type === "number" || field.type === "snumber" ? 2
+        : field.type === "byte" || field.type === "bool" ? 1 : undefined;
+    if (size === undefined || field.offset + size > 256) return undefined;
+    const base = zpStructVariable(token.childs[0]);
+    if (base === undefined || base.address >= 255) return undefined;
+    return { pointer: base.address, offset: field.offset, size };
+}
+
 // A hot Number pointer plus a literal byte offset,
 // `poke ptr + 8 value` / `peek ptr + 8`: the offset is
 // exactly the 6502 indirect-indexed Y, so the address
@@ -1168,6 +1193,64 @@ export function zpFieldPointerAsm(low: string, high: string, offset: number, siz
         `LDA ${high}`, `ADC #>${offset}`, "STA TOS+1",
         "LDY #0",
     ];
+}
+
+// Load a struct field through a zero-page record pointer
+// directly: LDY #offset / LDA (pointer),Y, with no copy of
+// the pointer into TOS first. The pointer is either a hot
+// struct variable slot the allocator placed in the zp pool
+// or an expression register R<reg> (itself a zp pair). When
+// the destination is the pointer register itself, bytes
+// past the first pair load first and the first pair travels
+// through A/X, so storing the low bytes never destroys the
+// pointer before the high field bytes are read. Caller
+// guarantees offset + destBytes.length fits the
+// indirect-index range; wider offsets keep the TOS fold in
+// zpFieldPointerAsm.
+export function zpFieldLoadAsm(
+    pointer: string, offset: number, destBytes: string[],
+): Assembly {
+    if (destBytes[0] !== pointer || destBytes.length === 1) {
+        return destBytes.flatMap((byte, k) => [
+            ...(k === 0 ? [`LDY #${offset}`] : ["INY"]),
+            `LDA (${pointer}),Y`, `STA ${byte}`,
+        ]);
+    }
+    const asm: Assembly = [];
+    if (destBytes.length > 2) {
+        asm.push(`LDY #${offset + 2}`);
+        for (let k = 2; k < destBytes.length; k++) {
+            if (k > 2) asm.push("INY");
+            asm.push(`LDA (${pointer}),Y`, `STA ${destBytes[k]}`);
+        }
+        asm.push(`LDY #${offset + 1}`);
+    } else {
+        asm.push(`LDY #${offset}`);
+    }
+    if (destBytes.length === 2) {
+        asm.push(`LDA (${pointer}),Y`, "TAX", "INY",
+            `LDA (${pointer}),Y`, `STA ${destBytes[1]}`,
+            "TXA", `STA ${destBytes[0]}`);
+    } else {
+        asm.push(`LDA (${pointer}),Y`, "TAX", "DEY",
+            `LDA (${pointer}),Y`, `STA ${destBytes[0]}`,
+            "TXA", `STA ${destBytes[1]}`);
+    }
+    return asm;
+}
+
+// Store a struct field through a zero-page record pointer
+// directly, the write twin of zpFieldLoadAsm. The source
+// bytes never overlap the pointer (value registers below
+// the base register, or a hot struct slot), so ascending
+// order is safe.
+export function zpFieldStoreAsm(
+    pointer: string, offset: number, srcBytes: string[],
+): Assembly {
+    return srcBytes.flatMap((byte, k) => [
+        ...(k === 0 ? [`LDY #${offset}`] : ["INY"]),
+        `LDA ${byte}`, `STA (${pointer}),Y`,
+    ]);
 }
 
 // Scale the index in R<reg> by the element size, in place. Same
@@ -8885,6 +8968,44 @@ export function compileZpCall(ast: Token, call: ZpFunctionCall, reg: number, nee
     return asm;
 }
 
+// Load the field of an arrow expression into destBytes at
+// R<reg>: straight through the struct variable slot when
+// the allocator placed it in zero page (LDY #offset /
+// LDA (slot),Y, no base load and no TOS copy), else the
+// record address evaluates into R<reg> and the field loads
+// through that zp register pair directly. Only an offset
+// past the indirect-index range folds into TOS as before.
+export function zpArrowFieldLoadAsm(
+    ast: Token, reg: number, destBytes: string[],
+): Assembly {
+    const field = zpStructField(ast)!;
+    const size = destBytes.length;
+    const baseVariable = zpStructVariable(ast.childs[0]);
+    if (baseVariable !== undefined && baseVariable.address < 255
+        && field.offset + size <= 256) {
+        return [
+            `; zp: struct field ${ast.childs[1].txt} at offset ${field.offset} through zp slot ${baseVariable.address} into R${reg}`,
+            ...zpFieldLoadAsm(`${baseVariable.address}`, field.offset, destBytes),
+        ];
+    }
+    if (field.offset + size <= 256) {
+        return [
+            ...compileStructExprToZpRegister(ast.childs[0], reg),
+            `; zp: struct field ${ast.childs[1].txt} at offset ${field.offset} through R${reg} into R${reg}`,
+            ...zpFieldLoadAsm(`R${reg}`, field.offset, destBytes),
+        ];
+    }
+    return [
+        ...compileStructExprToZpRegister(ast.childs[0], reg),
+        `; zp: struct field ${ast.childs[1].txt} at offset ${field.offset} through TOS into R${reg}`,
+        ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, size),
+        ...destBytes.flatMap((byte, k) => [
+            ...(k > 0 ? ["INY"] : []),
+            "LDA (TOS),Y", `STA ${byte}`,
+        ]),
+    ];
+}
+
 // Evaluate a struct expression into R<reg>: the record address
 // from a struct variable slot, a call returning a struct, or a
 // struct-typed field dereferenced through TOS.
@@ -8935,17 +9056,7 @@ export function compileStructExprToZpRegister(ast: Token, reg: number): Assembly
         ];
     }
     if (ast.type === "arrow") {
-        const field = zpStructField(ast)!;
-        return [
-            ...compileStructExprToZpRegister(ast.childs[0], reg),
-            `; zp: struct field ${ast.childs[1].txt} at offset ${field.offset} through TOS into R${reg}`,
-            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, 2),
-            "LDA (TOS),Y",
-            `STA R${reg}`,
-            "INY",
-            "LDA (TOS),Y",
-            `STA R${reg}+1`,
-        ];
+        return zpArrowFieldLoadAsm(ast, reg, [`R${reg}`, `R${reg}+1`]);
     }
     if (ast.type === "at" && ast.childs.length === 2
         && zpStructArrayVariable(ast.childs[0]) === undefined) {
@@ -9165,16 +9276,8 @@ export function compilePairExprToZpRegisters(ast: Token, reg: number): Assembly 
         ];
     }
     if (ast.type === "arrow") {
-        const field = zpStructField(ast)!;
-        return [
-            ...compileStructExprToZpRegister(ast.childs[0], reg),
-            `; zp: pair field ${ast.childs[1].txt} at offset ${field.offset} into R${reg}/R${reg + 1}`,
-            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, 4),
-            "LDA (TOS),Y", `STA R${reg}`,
-            "INY", "LDA (TOS),Y", `STA R${reg}+1`,
-            "INY", "LDA (TOS),Y", `STA R${reg + 1}`,
-            "INY", "LDA (TOS),Y", `STA R${reg + 1}+1`,
-        ];
+        return zpArrowFieldLoadAsm(ast, reg,
+            [`R${reg}`, `R${reg}+1`, `R${reg + 1}`, `R${reg + 1}+1`]);
     }
     if (ast.type === "rom_array") {
         const table = romArrayTableFor(ast);
@@ -10066,16 +10169,7 @@ export function compileLongExpr(ast: Token, reg: number): Assembly {
         ];
     }
     if (ast.type === "arrow") {
-        const field = zpStructField(ast)!;
-        return [
-            ...compileStructExprToZpRegister(ast.childs[0], reg),
-            `; zp: Long field ${ast.childs[1].txt} at offset ${field.offset} into R${reg}/R${reg + 1}`,
-            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, 4),
-            ...bytes.flatMap((byte, k) => [
-                ...(k > 0 ? ["INY"] : []),
-                "LDA (TOS),Y", `STA ${byte}`,
-            ]),
-        ];
+        return zpArrowFieldLoadAsm(ast, reg, bytes);
     }
     if (ast.type === "at" && ast.childs.length === 2) {
         return zpArrayVariable(ast.childs[0]) !== undefined
@@ -10681,19 +10775,13 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
         }
     }
     if (ast.type === "arrow") {
-        const field = zpStructField(ast)!;
         const size = ast.out === "number" || ast.out === "snumber" ? 2 : 1;
         return [
-            ...compileStructExprToZpRegister(ast.childs[0], reg),
-            `; zp: struct field ${ast.childs[1].txt} at offset ${field.offset} through TOS into R${reg}`,
-            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, size),
-            "LDA (TOS),Y",
-            `STA R${reg}`,
-            ...(size === 2
-                ? (needHigh ? ["INY", "LDA (TOS),Y", `STA R${reg}+1`] : [])
-                : needHigh && ast.out === "sbyte"
+            ...zpArrowFieldLoadAsm(ast, reg,
+                size === 2 && needHigh ? [`R${reg}`, `R${reg}+1`] : [`R${reg}`]),
+            ...(size === 1 && needHigh && ast.out === "sbyte"
                 ? [`LDA R${reg}`, "ASL", "LDA #0", "SBC #0", "EOR #$FF", `STA R${reg}+1`]
-                : (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])),
+                : size === 1 && needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
         ];
     }
     if (ast.type === "lenght") {
@@ -12029,6 +12117,28 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                     : (needHigh ? [`LDA #${hi}`, `SBC R${reg}+1`, `STA R${reg}+1`] : [])),
             ];
         }
+        const directField = zpDirectField(ast.childs[1]);
+        if (directField !== undefined) {
+            const done = `zp_sub_field_${S.zpLabelIndex++}`;
+            return [
+                ...compileExprToZpRegister(ast.childs[0], reg,
+                    ast.out === "byte" ? false : needHigh),
+                `; zp subtract struct field at offset ${directField.offset} through zp slot ${directField.pointer} from R${reg} into R${reg}`,
+                `LDY #${directField.offset}`,
+                "SEC",
+                `LDA R${reg}`,
+                `SBC (${directField.pointer}),Y`,
+                `STA R${reg}`,
+                ...(ast.out === "byte"
+                    ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
+                    : directField.size === 1 && needHigh
+                        ? [`BCS ${done}`, `DEC R${reg}+1`, `${done}:`]
+                        : needHigh
+                            ? ["INY", `LDA R${reg}+1`,
+                                `SBC (${directField.pointer}),Y`, `STA R${reg}+1`]
+                            : []),
+            ];
+        }
         const direct = zpDirectScalar(ast.childs[1]);
         if (direct !== undefined && ast.out === "byte") {
             return [
@@ -12264,6 +12374,28 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 ];
             }
         }
+    }
+    const directFieldPlus = zpDirectField(ast.childs[1]);
+    if (directFieldPlus !== undefined) {
+        const done = `zp_add_field_${S.zpLabelIndex++}`;
+        return [
+            ...compileExprToZpRegister(ast.childs[0], reg,
+                ast.out === "byte" ? false : needHigh),
+            `; zp add R${reg} plus struct field at offset ${directFieldPlus.offset} through zp slot ${directFieldPlus.pointer} into R${reg}`,
+            `LDY #${directFieldPlus.offset}`,
+            "CLC",
+            `LDA R${reg}`,
+            `ADC (${directFieldPlus.pointer}),Y`,
+            `STA R${reg}`,
+            ...(ast.out === "byte"
+                ? (needHigh ? ["LDA #0", `STA R${reg}+1`] : [])
+                : directFieldPlus.size === 1 && needHigh
+                    ? [`BCC ${done}`, `INC R${reg}+1`, `${done}:`]
+                    : needHigh
+                        ? ["INY", `LDA R${reg}+1`,
+                            `ADC (${directFieldPlus.pointer}),Y`, `STA R${reg}+1`]
+                        : []),
+        ];
     }
     const directPlus = zpDirectScalar(ast.childs[1]);
     if (directPlus !== undefined && ast.out === "byte") {
@@ -13361,16 +13493,7 @@ export function compile64Expr(ast: Token, reg: number): Assembly {
         return out;
     }
     if (token.type === "arrow" && token.childs.length === 2) {
-        const field = zpStructField(token)!;
-        return [
-            ...compileStructExprToZpRegister(token.childs[0], reg),
-            `; zp: 2Long field ${token.childs[1].txt} at offset ${field.offset} through TOS into R${reg}..R${reg + 3}`,
-            ...zpFieldPointerAsm(`R${reg}`, `R${reg}+1`, field.offset, 8),
-            ...bytes.flatMap((byte, k) => [
-                ...(k > 0 ? ["INY"] : []),
-                "LDA (TOS),Y", `STA ${byte}`,
-            ]),
-        ];
+        return zpArrowFieldLoadAsm(token, reg, bytes);
     }
     if (token.type === "at" && token.childs.length === 2) {
         const load8: Assembly = bytes.flatMap((byte, k) => [
@@ -15263,6 +15386,14 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
                     [0, 1, 2, 3].map(k => `${longVariable.address + k}`)),
             ];
         }
+        const arrowExpr = zpUnwrapExpr(ast.childs[0]);
+        if (arrowExpr.type === "arrow" && zpIsWide32Type(zpStructField(arrowExpr)?.type)) {
+            return [
+                `; zp-registers: assignment to Long ${ast.txt} from a struct field straight into its slot, no 16-bit stack`,
+                ...zpArrowFieldLoadAsm(arrowExpr, 0,
+                    [0, 1, 2, 3].map(k => `${longVariable.address + k}`)),
+            ];
+        }
         const constant = zpLongConstant(ast.childs[0]);
         if (constant !== undefined) {
             const asm: Assembly = [
@@ -15313,6 +15444,14 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
         // where the value stays, as in the classic convention.
         const pairNeeded = zpPairExprRegistersNeeded(ast.childs[0]);
         if (pairNeeded === undefined || pairNeeded > ZP_REGISTER_COUNT) return undefined;
+        const pairArrow = zpUnwrapExpr(ast.childs[0]);
+        if (pairArrow.type === "arrow" && zpIsPairType(zpStructField(pairArrow)?.type)) {
+            return [
+                `; zp-registers: assignment to pair ${ast.txt} from a struct field straight into its slot, no 16-bit stack`,
+                ...zpArrowFieldLoadAsm(pairArrow, 0,
+                    [0, 1, 2, 3].map(k => `${pairVariable.address + k}`)),
+            ];
+        }
         return [
             `; zp-registers: assignment to pair ${ast.txt} from a register expression, no 16-bit stack`,
             ...compilePairExprToZpRegisters(ast.childs[0], 0),
@@ -15335,6 +15474,15 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
         // shared, exactly as in the classic convention.
         const structNeeded = zpStructExprRegistersNeeded(ast.childs[0]);
         if (structNeeded === undefined || structNeeded > ZP_REGISTER_COUNT) return undefined;
+        const structArrow = zpUnwrapExpr(ast.childs[0]);
+        if (structArrow.type === "arrow"
+            && zpIsStructType(zpStructField(structArrow)?.type)) {
+            return [
+                `; zp-registers: assignment to struct ${ast.txt} from a struct field straight into its slot, no 16-bit stack`,
+                ...zpArrowFieldLoadAsm(structArrow, 0,
+                    [`${structVariable.address}`, `${structVariable.address + 1}`]),
+            ];
+        }
         return [
             `; zp-registers: assignment to struct ${ast.txt} from a register expression, no 16-bit stack`,
             ...compileStructExprToZpRegister(ast.childs[0], 0),
@@ -15353,6 +15501,28 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
     if (inlineChain !== undefined) return inlineChain;
     const slotDirect = zpSlotDirectSelfAssign(ast, variable);
     if (slotDirect !== undefined) return slotDirect;
+    const arrowExpr = zpUnwrapExpr(ast.childs[0]);
+    if (arrowExpr.type === "arrow") {
+        const field = zpStructField(arrowExpr);
+        const fieldSize = field?.type === "number" || field?.type === "snumber" ? 2
+            : field?.type === "byte" || field?.type === "sbyte"
+                || field?.type === "bool" ? 1 : undefined;
+        if (fieldSize !== undefined) {
+            const destBytes = variable.size === 2 && fieldSize === 2
+                ? [`${variable.address}`, `${variable.address + 1}`]
+                : [`${variable.address}`];
+            return [
+                `; zp-registers: assignment to ${ast.txt} from a struct field straight into its slot, no 16-bit stack`,
+                ...zpArrowFieldLoadAsm(arrowExpr, 0, destBytes),
+                ...(variable.size === 2 && fieldSize === 1
+                    ? field!.type === "sbyte"
+                        ? [`LDA ${variable.address}`, "ASL", "LDA #0", "SBC #0",
+                            "EOR #$FF", `STA ${variable.address + 1}`]
+                        : ["LDA #0", `STA ${variable.address + 1}`]
+                    : []),
+            ];
+        }
+    }
     const atExpr = zpUnwrapExpr(ast.childs[0]);
     if (atExpr.type === "at" && atExpr.childs.length === 2
         && zpArrayVariable(atExpr.childs[0]) !== undefined) {
@@ -17377,21 +17547,34 @@ export function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
     const size = field.type === "byte" || field.type === "sbyte" || field.type === "bool" ? 1
         : valueWidth === 4 ? 8
         : valueWidth === 2 ? 4 : 2;
-    const baseAsm = baseVariable !== undefined
-        ? zpFieldPointerAsm(`${baseVariable.address}`,
-            `${baseVariable.address + 1}`, field.offset, size)
-        : [...compileStructExprToZpRegister(ast.childs[0], valueWidth),
-            ...zpFieldPointerAsm(`R${valueWidth}`, `R${valueWidth}+1`,
-                field.offset, size)];
     const bytes = size === 1 ? ["R0"]
         : size === 2 ? ["R0", "R0+1"]
         : size === 8 ? zp64RegBytes(0)
         : ["R0", "R0+1", "R1", "R1+1"];
-    const store: Assembly = [];
-    bytes.forEach((byte, i) => {
-        if (i > 0) store.push("INY");
-        store.push(`LDA ${byte}`, "STA (TOS),Y");
-    });
+    // Direct zp indirect store when the offset fits: through
+    // the hot struct slot itself, or through the base
+    // register above the value. An absolute struct slot or
+    // an offset past the indirect range keeps the TOS form.
+    const directPointer = field.offset + size > 256 ? undefined
+        : baseVariable !== undefined
+            ? baseVariable.address < 255 ? `${baseVariable.address}` : undefined
+            : `R${valueWidth}`;
+    const baseAsm = directPointer !== undefined && baseVariable !== undefined
+        ? []
+        : directPointer !== undefined
+            ? compileStructExprToZpRegister(ast.childs[0], valueWidth)
+            : baseVariable !== undefined
+                ? zpFieldPointerAsm(`${baseVariable.address}`,
+                    `${baseVariable.address + 1}`, field.offset, size)
+                : [...compileStructExprToZpRegister(ast.childs[0], valueWidth),
+                    ...zpFieldPointerAsm(`R${valueWidth}`, `R${valueWidth}+1`,
+                        field.offset, size)];
+    const store = directPointer !== undefined
+        ? zpFieldStoreAsm(directPointer, field.offset, bytes)
+        : bytes.flatMap((byte, i) => [
+            ...(i > 0 ? ["INY"] : []),
+            `LDA ${byte}`, "STA (TOS),Y",
+        ]);
     return [
         `; zp-registers: ${ast.childs[0].txt} -> ${ast.childs[1].txt}: from a register expression, no 16-bit stack`,
         ...valueAsm,
@@ -23976,6 +24159,7 @@ export type AllocVar = {
     address: number,
     isGlobal: boolean,
     isParameter: boolean,
+    isStructPointer: boolean,
     shareable: boolean,
     reason: string,
     hotScore: number,
@@ -24300,9 +24484,19 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
             // SNumber is a 2-byte scalar exactly like Number.
             const scalar = def.out === "number" || def.out === "byte" || def.out === "bool"
                 || def.out === "long" || def.out === "snumber";
+            // A struct variable slot is a 2-byte record
+            // address: shareable and zp-eligible exactly
+            // like a Number slot, and worth more in the pool
+            // than a scalar, because a zp record pointer
+            // turns every field access into LDY #offset /
+            // LDA (slot),Y with no base load or TOS copy
+            // (measured: field read 62 -> ~20 cycles net),
+            // while a scalar in zp saves a cycle or two per
+            // access. The candidate score weights it 8x.
+            const structPointer = zpIsStructType(def.out) && size === 2;
             let reason = "";
             if (isGlobal) reason = "global, always live";
-            else if (!scalar) reason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
+            else if (!scalar && !structPointer) reason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
             else if (context.element?.type === "record") reason = "struct field";
             else if (escapedDefs.has(def)) reason = "address escapes (!addr, word block or asm)";
             else if (asmRoots.has(root)) reason = "context contains inline asm";
@@ -24313,7 +24507,7 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
             // global can still own a pool slot. Every other
             // exclusion from the sharing analysis stays excluded.
             let zpReason = "";
-            if (!scalar || size > 4) zpReason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
+            if ((!scalar && !structPointer) || size > 4) zpReason = `${humanReadableType(def.out)} slot holds pointer/heap data`;
             else if (context.element?.type === "record") zpReason = "struct field";
             else if (escapedDefs.has(def)) zpReason = "address escapes (!addr, word block or asm)";
             else if (asmRoots.has(root)) zpReason = "context contains inline asm";
@@ -24329,6 +24523,7 @@ export function analyzeAllocation(ast: Token, target: Target, buildReport = true
                 address: def.address,
                 isGlobal,
                 isParameter: isParameter(def.token),
+                isStructPointer: structPointer,
                 shareable: reason === "",
                 reason,
                 // A parameter is written at every call, so its
@@ -24514,7 +24709,7 @@ export function allocateHotVariables(analysis: AllocAnalysis): void {
     const slotCandidates: Candidate[] = analysis.slots
         .map((slot, i) => ({
             size: slot.size,
-            score: Math.max(...slot.vars.map(v => v.hotScore)),
+            score: Math.max(...slot.vars.map(v => v.hotScore * (v.isStructPointer ? 8 : 1))),
             label: `shared slot ${i}`,
             vars: slot.vars,
             hasParameter: slot.vars.some(v => v.isParameter),
@@ -24528,7 +24723,7 @@ export function allocateHotVariables(analysis: AllocAnalysis): void {
             && v.hotScore >= ZP_HOT_SCORE_THRESHOLD)
         .map(v => ({
             size: v.size,
-            score: v.hotScore,
+            score: v.hotScore * (v.isStructPointer ? 8 : 1),
             label: "global",
             vars: [v],
             hasParameter: false,
