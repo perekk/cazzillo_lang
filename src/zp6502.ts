@@ -2420,6 +2420,20 @@ export function analyzeZpByteRanges(ast: Token) {
     S.zpRangeUnknownDefs = new Set();
     S.zpKnownLengths = new Map();
     S.zpUnknownLengths = new Set();
+    // A step under a branch condition whose guard the
+    // scan could not resolve yet: a compound guard
+    // with an exact or interval-proven side ([x > 10]
+    // or b, b exact false) only proves once the exact
+    // join and the interval fixpoint have run, after
+    // the scan. The enclosing branch conditions ride
+    // on the event and resolve in the fixpoint, where
+    // branchGuards sees those proofs; unresolved, the
+    // step contributes the full range as before.
+    type DeferredGuard = {
+        conds: Array<{ cond: Token, invert: boolean }>,
+        kind: "inc" | "dec" | "plus" | "minus",
+        step?: number,
+    };
     type RangeEvent = {
         map: Map<Token, number>, key: Token,
         expr?: Token, constant?: number, arrayKey?: Token,
@@ -2427,6 +2441,7 @@ export function analyzeZpByteRanges(ast: Token) {
         // guarded self-plus b: b + k under b < bound
         // lands at most at bound - 1 + k.
         add?: number,
+        deferred?: DeferredGuard,
         enclosing?: FunctionSignature,
     };
     const events: RangeEvent[] = [];
@@ -2450,6 +2465,7 @@ export function analyzeZpByteRanges(ast: Token) {
         // sites prove instead of widening on the
         // self-reference the way an assignment does.
         paramArg?: boolean,
+        deferred?: DeferredGuard,
     };
     const scalarRange = (type: ValueType): ZpInterval | undefined =>
         type === "byte" || type === "bool" ? { lo: 0, hi: 255 }
@@ -2795,6 +2811,56 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return found;
     };
+    // Enclosing branch conditions of a step site, from
+    // the scan ancestor path: the child on the path
+    // says which branch the step sits in. A ref_block
+    // boundary resets them, a nested definition runs
+    // at call time outside the enclosing branch.
+    const branchCondsOf = (ancestors: Token[], token: Token):
+        Array<{ cond: Token, invert: boolean }> => {
+        const conds: Array<{ cond: Token, invert: boolean }> = [];
+        for (let i = 0; i < ancestors.length; i++) {
+            const node = ancestors[i];
+            const next = ancestors[i + 1] ?? token;
+            if (node.type === "ref_block") {
+                conds.length = 0;
+            } else if ((node.type === "if" || node.type === "while")
+                && node.childs.length === 2
+                && next === node.childs[1]) {
+                conds.push({ cond: node.childs[0], invert: false });
+            } else if (node.type === "either"
+                && node.childs.length === 3
+                && next === node.childs[1]) {
+                conds.push({ cond: node.childs[0], invert: false });
+            } else if (node.type === "either"
+                && node.childs.length === 3
+                && next === node.childs[2]) {
+                conds.push({ cond: node.childs[0], invert: true });
+            }
+        }
+        return conds;
+    };
+    // Resolve a deferred step guard against the proofs
+    // available now (exact map, interval fixpoint):
+    // innermost branch first, the guard direction the
+    // step kind needs. Undefined while no enclosing
+    // condition proves it.
+    const resolveDeferred = (key: Token,
+        deferred: DeferredGuard): Guard | undefined => {
+        const lower = deferred.kind === "dec"
+            || deferred.kind === "minus";
+        for (let i = deferred.conds.length - 1; i >= 0; i--) {
+            const { cond, invert } = deferred.conds[i];
+            for (const found of branchGuards(cond, invert)) {
+                if (found.key === key && found.lower === lower
+                    && !zpExprReferencesDef(
+                        found.guard.boundExpr, key)) {
+                    return found.guard;
+                }
+            }
+        }
+        return undefined;
+    };
     const scan = (token: Token, guards: Map<Token, Guard[]> = new Map(),
         lowerGuards: Map<Token, Guard[]> = new Map(),
         enclosing: FunctionSignature | undefined = undefined,
@@ -3073,6 +3139,7 @@ export function analyzeZpByteRanges(ast: Token) {
                             && step > 0 && guard !== undefined
                             && !zpExprReferencesDef(
                                 guard.boundExpr, def.token);
+                        const conds = branchCondsOf(ancestors, token);
                         if (plusGuarded) {
                             events.push({
                                 enclosing: current,
@@ -3081,6 +3148,20 @@ export function analyzeZpByteRanges(ast: Token) {
                                 expr: guard.boundExpr,
                                 add: step - (guard.strict ? 1 : 0),
                             });
+                        } else if (step !== undefined && step > 0
+                            && conds.length > 0) {
+                            events.push({ enclosing: current,
+                                map: S.zpByteScalarMax,
+                                key: def.token,
+                                deferred: { conds, kind: "plus",
+                                    step } });
+                        } else if (minusStep !== undefined
+                            && conds.length > 0) {
+                            events.push({ enclosing: current,
+                                map: S.zpByteScalarMax,
+                                key: def.token,
+                                deferred: { conds, kind: "minus",
+                                    step: minusStep } });
                         } else if (!minusNoWrap) {
                             events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, expr: child });
                         }
@@ -3101,6 +3182,20 @@ export function analyzeZpByteRanges(ast: Token) {
                             lowerBoundExpr: lowerGuard.boundExpr,
                             addLo: (lowerGuard.strict ? 1 : 0) - minusStep,
                         });
+                    } else if (step !== undefined
+                        && branchCondsOf(ancestors, token).length > 0) {
+                        intervalEvents.push({ enclosing: current,
+                            key: def.token, cap, floor: range.lo,
+                            deferred: {
+                                conds: branchCondsOf(ancestors, token),
+                                kind: "plus", step } });
+                    } else if (minusStep !== undefined
+                        && branchCondsOf(ancestors, token).length > 0) {
+                        intervalEvents.push({ enclosing: current,
+                            key: def.token, cap, floor: range.lo,
+                            deferred: {
+                                conds: branchCondsOf(ancestors, token),
+                                kind: "minus", step: minusStep } });
                     } else {
                         intervalEvents.push({ enclosing: current,
                             key: def.token, cap, floor: range.lo, expr: child,
@@ -3157,11 +3252,24 @@ export function analyzeZpByteRanges(ast: Token) {
                         });
                     }
                 } else {
-                    // Unguarded repeated inc reaches the cap.
-                    intervalEvents.push({ enclosing: current, key: def.token, cap, floor: range.lo });
+                    // Unguarded repeated inc reaches the
+                    // cap; a branch condition the scan
+                    // could not resolve yet defers.
+                    const conds = branchCondsOf(ancestors, token);
+                    intervalEvents.push({ enclosing: current,
+                        key: def.token, cap, floor: range.lo,
+                        ...(conds.length > 0
+                            ? { deferred: { conds,
+                                kind: "inc" as const } }
+                            : {}) });
                     if (def.internalType === "byte") {
                         seed(S.zpByteScalarMax, def.token);
-                        events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, constant: 255 });
+                        events.push({ enclosing: current,
+                            map: S.zpByteScalarMax, key: def.token,
+                            ...(conds.length > 0
+                                ? { deferred: { conds,
+                                    kind: "inc" as const } }
+                                : { constant: 255 }) });
                     }
                 }
             }
@@ -3192,8 +3300,13 @@ export function analyzeZpByteRanges(ast: Token) {
                         addLo: lowerGuard.strict ? 0 : -1,
                     });
                 } else {
+                    const conds = branchCondsOf(ancestors, token);
                     intervalEvents.push({ enclosing: current,
-                        key: def.token, cap, floor: range.lo });
+                        key: def.token, cap, floor: range.lo,
+                        ...(conds.length > 0
+                            ? { deferred: { conds,
+                                kind: "dec" as const } }
+                            : {}) });
                 }
                 if (def.internalType === "byte") {
                     seed(S.zpByteScalarMax, def.token);
@@ -3209,7 +3322,13 @@ export function analyzeZpByteRanges(ast: Token) {
                         && zpIntervalOf(lowerGuard.boundExpr).lo
                             + (lowerGuard.strict ? 0 : -1) >= 0;
                     if (!noWrap) {
-                        events.push({ enclosing: current, map: S.zpByteScalarMax, key: def.token, constant: 255 });
+                        const conds = branchCondsOf(ancestors, token);
+                        events.push({ enclosing: current,
+                            map: S.zpByteScalarMax, key: def.token,
+                            ...(conds.length > 0 && !guarded
+                                ? { deferred: { conds,
+                                    kind: "dec" as const } }
+                                : { constant: 255 }) });
                     }
                 }
             }
@@ -3298,6 +3417,20 @@ export function analyzeZpByteRanges(ast: Token) {
                         lowerBoundExpr: lowerGuard.boundExpr,
                         addLo: (lowerGuard.strict ? 1 : 0) - minusStep,
                     });
+                } else if (step !== undefined
+                    && branchCondsOf(ancestors, token).length > 0) {
+                    intervalEvents.push({ enclosing: current,
+                        key: field.key, cap: range.hi, floor: range.lo,
+                        deferred: {
+                            conds: branchCondsOf(ancestors, token),
+                            kind: "plus", step } });
+                } else if (minusStep !== undefined
+                    && branchCondsOf(ancestors, token).length > 0) {
+                    intervalEvents.push({ enclosing: current,
+                        key: field.key, cap: range.hi, floor: range.lo,
+                        deferred: {
+                            conds: branchCondsOf(ancestors, token),
+                            kind: "minus", step: minusStep } });
                 } else {
                     intervalEvents.push({ enclosing: current,
                         key: field.key, cap: range.hi, floor: range.lo,
@@ -3377,9 +3510,13 @@ export function analyzeZpByteRanges(ast: Token) {
                         addLo: lowerGuard.strict ? 0 : -1,
                     });
                 } else {
+                    const conds = branchCondsOf(ancestors, token);
                     intervalEvents.push({ enclosing: current,
                         key: field.key, cap: range.hi, floor: range.lo,
-                    });
+                        ...(conds.length > 0
+                            ? { deferred: { conds,
+                                kind: token.type } }
+                            : {}) });
                 }
             }
         }
@@ -4665,14 +4802,45 @@ export function analyzeZpByteRanges(ast: Token) {
     // Least fixpoint: bounds only grow, capped at 255. A
     // self-referential assignment not capped by mod/div would
     // climb one step per round, so it jumps straight to 255.
-    const runFixpoint = () => {
+    const runFixpoint = (finalDeferred = false) => {
     const lastParamArg = new Map<IntervalEvent, ZpInterval>();
     for (let round = 0; round < 300; round++) {
         let changed = false;
         for (const event of events) {
             if (S.zpRangeUnknownDefs.has(event.key)) continue;
             let value: number;
-            if (event.constant !== undefined) value = event.constant;
+            if (event.deferred !== undefined) {
+                // Resolved guard: inc/self-plus bound
+                // the maximum like the scan-time form;
+                // dec/self-minus that cannot wrap
+                // contribute nothing. Unresolved
+                // contributes nothing until the final
+                // pass, so an exact side proven after
+                // the first fixpoint is not poisoned
+                // by an early 255 the monotonic map
+                // could never take back; the final
+                // pass widens what never resolved.
+                const guard = resolveDeferred(
+                    event.key, event.deferred);
+                if (guard === undefined) {
+                    value = finalDeferred ? 255 : 0;
+                } else if (event.deferred.kind === "inc"
+                    || event.deferred.kind === "plus") {
+                    const add = event.deferred.kind === "inc"
+                        ? guard.strict ? 0 : 1
+                        : (event.deferred.step ?? 0)
+                            - (guard.strict ? 1 : 0);
+                    value = Math.min(255,
+                        zpByteMaxOf(guard.boundExpr) + add);
+                } else {
+                    const addLo = event.deferred.kind === "dec"
+                        ? guard.strict ? 0 : -1
+                        : (guard.strict ? 1 : 0)
+                            - (event.deferred.step ?? 0);
+                    value = zpIntervalOf(guard.boundExpr).lo
+                        + addLo >= 0 ? 0 : 255;
+                }
+            } else if (event.constant !== undefined) value = event.constant;
             else if (event.arrayKey !== undefined) {
                 value = S.zpByteArraysPoisoned ? 255
                     : S.zpByteArrayElemMax.get(event.arrayKey) ?? 255;
@@ -4707,6 +4875,40 @@ export function analyzeZpByteRanges(ast: Token) {
             const floor = event.floor ?? 0;
             if (event.constantInterval !== undefined) {
                 interval = event.constantInterval;
+            } else if (event.deferred !== undefined) {
+                // Deferred step guard, resolved against
+                // the proofs available this round: the
+                // same bound contribution as the
+                // scan-time guarded forms. Unresolved
+                // contributes the full range; intervals
+                // recompute each round, so a guard that
+                // resolves after the exact join narrows
+                // on the rerun.
+                const guard = resolveDeferred(
+                    event.key, event.deferred);
+                if (guard === undefined) {
+                    interval = { lo: floor, hi: event.cap };
+                } else if (event.deferred.kind === "inc"
+                    || event.deferred.kind === "plus") {
+                    const add = event.deferred.kind === "inc"
+                        ? guard.strict ? 0 : 1
+                        : (event.deferred.step ?? 0)
+                            - (guard.strict ? 1 : 0);
+                    const bound = zpIntervalOf(guard.boundExpr);
+                    interval = { lo: event.cap + 1,
+                        hi: Math.min(event.cap, bound.hi + add) };
+                } else {
+                    const addLo = event.deferred.kind === "dec"
+                        ? guard.strict ? 0 : -1
+                        : (guard.strict ? 1 : 0)
+                            - (event.deferred.step ?? 0);
+                    const bound = zpIntervalOf(guard.boundExpr);
+                    const lo = bound.lo + addLo;
+                    interval = Number.isFinite(bound.lo)
+                        && lo >= floor
+                        ? { lo, hi: floor - 1 }
+                        : { lo: floor, hi: event.cap };
+                }
             } else if (event.boundExpr !== undefined) {
                 // Guarded inc/self-plus: the write lands
                 // above the previous value and at or below
@@ -5661,6 +5863,15 @@ export function analyzeZpByteRanges(ast: Token) {
     // exact values; both runs only add exact values
     // the joins prove.
     runExactJoin();
+    // Deferred step guards resolve against the exact
+    // map only now; rerun the fixpoint so their bound
+    // contributions land, then the stamp loop, then a
+    // final pass that widens deferred byte steps
+    // whose guard never resolved.
+    const hasDeferred = intervalEvents.some(
+        event => event.deferred !== undefined)
+        || events.some(event => event.deferred !== undefined);
+    if (hasDeferred) runFixpoint();
     for (let round = 0; round < 8; round++) {
         stampTightened = 0;
         stamp(ast, new Map());
@@ -5668,6 +5879,7 @@ export function analyzeZpByteRanges(ast: Token) {
         runFixpoint();
     }
     runExactJoin();
+    if (hasDeferred) runFixpoint(true);
 }
 
 export const ZP_STATIC_MAX_BYTES = 4096;
