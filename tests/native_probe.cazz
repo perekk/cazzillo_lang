@@ -120,6 +120,26 @@ check "native present copies"
 drop native-sync n
 check "native presented pixel"
   [native-read-rgb n 100 80] = 0x0000ff
+; Partial present: only the dirty rectangle
+; crosses over, the window elsewhere keeps
+; the previous frame until a full present.
+drop native-color n 0xff00ff
+drop native-fill-rect n 300 40 100 80
+check "native present rect copies"
+  native-present-rect n 300 40 50 80
+drop native-sync n
+check "native present rect inside"
+  [native-read-rgb n 320 80] = 0xff00ff
+check "native present rect outside kept"
+  [native-read-rgb n 370 80] = 0x202830
+check "native present rect clipped"
+  native-present-rect n 600 350 200 200
+check "native present rect empty false"
+  [native-present-rect n 640 0 10 10] !
+drop native-present n
+drop native-sync n
+check "native full present after rect"
+  [native-read-rgb n 370 80] = 0xff00ff
 check "native double buffer off"
   [native-double-buffer n false] !
 drop native-color n 0x00ff00

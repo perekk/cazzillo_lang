@@ -44,7 +44,11 @@
 ; contract as Expose. Enabling fills the pixmap
 ; with the background colour, so a present
 ; before any drawing shows background, never
-; server garbage.
+; server garbage. native-present-rect copies
+; only a dirty rectangle of the pixmap over,
+; clipped to the window; the rest of the
+; window keeps the previous frame, so a small
+; update need not copy the whole window.
 ;
 ;   'n native-open "titolo" 800 600
 ;   if native-connected? n [
@@ -215,6 +219,34 @@ struct Native [
     x11-copy-area [n -> display] [n -> pix]
       [n -> win] [n -> gc] 0 0
       [n -> w] [n -> h] 0 0
+  ] [
+    false
+  ]
+]
+; Copy only the dirty rectangle x y w h of the
+; pixmap over the window, same coordinates on
+; both sides, clipped to the window size.
+; False, sending nothing, when not buffered or
+; the rectangle is empty after clipping,
+; declared like native-present.
+'native-present-rect :['n Native 'x Number
+    'y Number 'w Number 'h Number
+  either [[n -> buffered] = 1]
+      and [x < [n -> w]]
+      and [y < [n -> h]]
+      and [w > 0] and [h > 0] [
+    'cw either x + w > [n -> w] [
+      [n -> w] - x
+    ] [
+      w
+    ]
+    'ch either y + h > [n -> h] [
+      [n -> h] - y
+    ] [
+      h
+    ]
+    x11-copy-area [n -> display] [n -> pix]
+      [n -> win] [n -> gc] x y cw ch x y
   ] [
     false
   ]
