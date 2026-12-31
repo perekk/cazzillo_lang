@@ -196,6 +196,21 @@ let arrayBlockCount = 0;
 // reads X instead of its slot while the loop body
 // compiles. Null outside such a loop.
 let registerVar: VarDefinitionValue | null = null;
+// Derived cursors inside a counted loop (see
+// compileCountedWhile): peek/poke/at/change sites
+// whose address is affine in the counter compile
+// through a dedicated cursor cell instead of
+// recomputing the 16-bit address every iteration.
+type CursorSite = {
+    cell: string,
+    step: number,
+    kind: "peekpoke" | "array",
+    elemSize: number,
+    elemType: ValueType,
+    remaining: string | null,
+    yOffset: number,
+};
+let cursorSites = new Map<Token, CursorSite>();
 
 function newLabel(prefix: string): string {
     return `${prefix}_${labelIndex++}`;
@@ -1044,6 +1059,237 @@ function countedShape(token: Token): {
         body: statements.slice(0, -1) };
 }
 
+// Derived cursor: an access whose address moves by
+// a fixed step every counted iteration --
+// `poke 28749 - i peek 28748 - i` (the display
+// scroll), `change flags i 1`, `data at i` --
+// keeps a cursor cell initialised once from the
+// counter's starting value and advanced by ADM at
+// the iteration end. The site itself is a direct
+// Y-indirect load/store: no SUB16/ADD16 address
+// arithmetic, no PEEK/POKE/AT/CHANGE runtime call,
+// and when those lose their last caller they leave
+// the image through DCE. The cursor lives in
+// memory, not Y, so runtime calls in the body
+// cannot clobber it; Y is loaded per access.
+//
+// Conservative refusals (plain form instead): a
+// user-function call in the body (the callee could
+// reassign the array variable the cursor snapshots),
+// a non-cursor poke/change/set_arrow (unknown
+// aliasing could write the base slot or the cursor
+// cell), assignment of the array variable. Change
+// bounds keep the plain trap: a remaining count
+// (len - i) is maintained beside the cursor and
+// tested at the store, so an out-of-range index
+// traps at the same iteration, after the same
+// earlier stores, as the plain form. At has no
+// bounds check in the plain form and none here.
+function affineAddress(
+    token: Token, counter: VarDefinitionValue,
+): { base: number, step: number } | null {
+    const t = unwrapGroup(token);
+    const isCounter = (x: Token) => {
+        const u = unwrapGroup(x);
+        return u.type === "word" && u.childs.length === 0
+            && getWordDefinition(u.context, u.txt) === counter;
+    };
+    const literal = (x: Token): number | null => {
+        const u = unwrapGroup(x);
+        if (u.type !== "literal" || u.out === "string"
+            || u.out === "bool") return null;
+        const v = parseLiteralBigInt(u.txt);
+        return v >= 0n && v <= 65535n ? Number(v) : null;
+    };
+    if (t.type === "plus" && t.childs.length === 2) {
+        const [a, b] = t.childs;
+        if (isCounter(a) && literal(b) !== null) {
+            return { base: literal(b)!, step: 1 };
+        }
+        if (isCounter(b) && literal(a) !== null) {
+            return { base: literal(a)!, step: 1 };
+        }
+    }
+    if (t.type === "minus" && t.childs.length === 2) {
+        const [a, b] = t.childs;
+        if (isCounter(b) && literal(a) !== null) {
+            return { base: literal(a)!, step: -1 };
+        }
+    }
+    return null;
+}
+
+function planCursors(
+    body: Token[], counter: VarDefinitionValue,
+): { sites: Map<Token, CursorSite>, init: Assembly,
+    advance: Assembly } | null {
+    const sites = new Map<Token, CursorSite>();
+    const byKey = new Map<string, CursorSite>();
+    const init: Assembly = [];
+    const advance: Assembly = [];
+    const slot = slotLabel(counter);
+    const imm = (b: number) =>
+        `#$${(b & 0xff).toString(16).toUpperCase().padStart(2, "0")}`;
+    // cell = base +/- counter, in memory: no ADD16/
+    // SUB16 runtime dragged in for the one-off init.
+    const initAffine = (cell: string, base: number,
+        step: number) => {
+        if (step > 0) {
+            init.push("REC", `LDA ${imm(base)}`,
+                `ADC ${slot}+1`, `STA ${cell}+1`,
+                `LDA ${imm(base >> 8)}`, `ADC ${slot}`,
+                `STA ${cell}`);
+        } else {
+            init.push("SEC", `LDA ${imm(base)}`,
+                `SBC ${slot}+1`, `STA ${cell}+1`,
+                `LDA ${imm(base >> 8)}`, `SBC ${slot}`,
+                `STA ${cell}`);
+        }
+    };
+    const advanceCell = (cell: string, step: number,
+        offset = 0) => {
+        const done = newLabel("cursor_adv");
+        const hi = offset === 0 ? cell : `${cell}+${offset}`;
+        const lo = `${cell}+${offset + 1}`;
+        if (step > 0) {
+            advance.push(
+                `ADM ${lo},#$${step.toString(16).toUpperCase().padStart(2, "0")}`,
+                `BNC ${done}`, `ADM ${hi},#$01`, `${done}:`);
+        } else {
+            advance.push(
+                `ADM ${lo},#$${(256 + step).toString(16).toUpperCase()}`,
+                `BC ${done}`, `ADM ${hi},#$FF`, `${done}:`);
+        }
+    };
+    let ok = true;
+    const scan = (t: Token) => {
+        if (!ok || t.simBody) return;
+        if (t.type === "word" && t.functionSignature) ok = false;
+        if (t.type === "set_arrow") ok = false;
+        if (t.type === "poke" || t.type === "peek") {
+            const addr = affineAddress(t.childs[0], counter);
+            if (addr === null) {
+                if (t.type === "poke") ok = false;
+            } else {
+                // One cursor per step: sites whose base
+                // differs by a small constant share it
+                // with an INC/DEC Y offset at the site
+                // (scroll dst = src + 1), halving the
+                // init/advance/cell cost.
+                let site: CursorSite | undefined;
+                for (const candidate of byKey.values()) {
+                    if (candidate.kind !== "peekpoke"
+                        || candidate.step !== addr.step) continue;
+                    const offset = addr.base
+                        - (candidate as CursorSite & { base: number }).base;
+                    if (Math.abs(offset) <= 4) {
+                        site = { ...candidate, yOffset: offset };
+                        break;
+                    }
+                }
+                if (site === undefined) {
+                    const fresh = { cell: extraSlot(2),
+                        step: addr.step, kind: "peekpoke" as const,
+                        elemSize: 1, elemType: "byte" as ValueType,
+                        remaining: null, yOffset: 0,
+                        base: addr.base };
+                    byKey.set(`pp:${addr.base}:${addr.step}`, fresh);
+                    initAffine(fresh.cell, addr.base, addr.step);
+                    advanceCell(fresh.cell, addr.step);
+                    site = fresh;
+                }
+                sites.set(t, site);
+            }
+        }
+        if (t.type === "at" || t.type === "change") {
+            const childType = getReturnTypeOfAWord(t.childs[0]);
+            const index = unwrapGroup(t.childs[1]);
+            const isCounterIndex = index.type === "word"
+                && index.childs.length === 0
+                && getWordDefinition(index.context, index.txt)
+                    === counter;
+            const baseWord = unwrapGroup(t.childs[0]);
+            const baseDef = baseWord.type === "word"
+                && baseWord.childs.length === 0
+                ? getWordDefinition(baseWord.context, baseWord.txt)
+                : undefined;
+            const elemType = isArrayLikeType(childType)
+                ? childType[1] : undefined;
+            const size = elemType !== undefined
+                ? elemSize(elemType) : 0;
+            if (isCounterIndex && baseDef?.type === "value"
+                && elemType !== undefined
+                && (size === 1 || size === 2)
+                && !(t.type === "change"
+                    && Array.isArray(childType)
+                    && childType[0] === "romarray")) {
+                const key = `arr:${slotLabel(baseDef as VarDefinitionValue)}`;
+                let site = byKey.get(key);
+                if (site === undefined) {
+                    const base = slotLabel(
+                        baseDef as VarDefinitionValue);
+                    site = { cell: extraSlot(4), step: size,
+                        kind: "array", elemSize: size,
+                        elemType, remaining: null, yOffset: 0 };
+                    byKey.set(key, site);
+                    // cell = addr + counter*size;
+                    // cell+2 = remaining = len - counter.
+                    for (let n = 0; n < size; n++) {
+                        if (n === 0) {
+                            init.push("REC", `LDA ${base}+1`,
+                                `ADC ${slot}+1`,
+                                `STA ${site.cell}+1`,
+                                `LDA ${base}`, `ADC ${slot}`,
+                                `STA ${site.cell}`);
+                        } else {
+                            init.push("REC",
+                                `LDA ${site.cell}+1`,
+                                `ADC ${slot}+1`,
+                                `STA ${site.cell}+1`,
+                                `LDA ${site.cell}`,
+                                `ADC ${slot}`,
+                                `STA ${site.cell}`);
+                        }
+                    }
+                    init.push("SEC", `LDA ${base}+3`,
+                        `SBC ${slot}+1`, `STA ${site.cell}+3`,
+                        `LDA ${base}+2`, `SBC ${slot}`,
+                        `STA ${site.cell}+2`);
+                    advanceCell(site.cell, size);
+                    advanceCell(site.cell, -1, 2);
+                }
+                if (t.type === "change") {
+                    site.remaining = `${site.cell}+2`;
+                }
+                sites.set(t, site);
+            } else if (t.type === "change") {
+                ok = false;
+            }
+        }
+        if (t.type === "set_word") {
+            // Assigning an array variable a cursor
+            // snapshots would diverge; checked after
+            // the scan against the planned bases.
+            const def = getWordDefinition(t.context, t.txt);
+            if (def?.type === "value"
+                && byKey.has(`arr:${slotLabel(def as VarDefinitionValue)}`)) {
+                ok = false;
+            }
+        }
+        for (const child of t.childs) scan(child);
+    };
+    for (const statement of body) scan(statement);
+    if (!ok || sites.size === 0) return null;
+    return { sites, init, advance };
+}
+
+function cursorLoadY(site: CursorSite): Assembly {
+    return [`LDA ${site.cell}`, "STA YH",
+        `LDA ${site.cell}+1`, "STA YL",
+        ...Array.from({ length: Math.abs(site.yOffset) },
+            () => site.yOffset > 0 ? "INC Y" : "DEC Y")];
+}
+
 function compileCountedWhile(token: Token): Assembly | null {
     const shape = countedShape(token);
     if (shape === null) return null;
@@ -1062,14 +1308,18 @@ function compileCountedWhile(token: Token): Assembly | null {
             `BNC ${bodyLabel}`, `BNZ ${end}`,
             "LDA XL", `CPA ${slotLabel(limitDef!)}+1`,
             `BNC ${bodyLabel}`, `JMP ${end}`];
+    const cursors = planCursors(body, def);
     const previous = registerVar;
+    const previousSites = cursorSites;
     registerVar = def;
+    if (cursors !== null) cursorSites = cursors.sites;
     const bodyLines: Assembly = [];
     for (const statement of body) {
         bodyLines.push(...compileNode(statement));
         bodyLines.push(...discardWords(valueWords(statement)));
     }
     registerVar = previous;
+    cursorSites = previousSites;
     // Spill X around every call in the body. Threaded
     // calls carry inline DB/DW data after the SJP; the
     // POP X belongs after that data. User calls sync
@@ -1123,11 +1373,13 @@ function compileCountedWhile(token: Token): Assembly | null {
     }
     unspill();
     return [
+        ...(cursors?.init ?? []),
         `LDA ${slot}`, "STA XH", `LDA ${slot}+1`, "STA XL",
         `${start}:`,
         ...test,
         `${bodyLabel}:`,
         ...spilled,
+        ...(cursors?.advance ?? []),
         "INC X",
         `JMP ${start}`,
         `${end}:`,
@@ -1740,15 +1992,34 @@ function compileNode(token: Token): Assembly {
                 ...runtimeCall("EMIT")];
         case "__prin":
             return compilePrint(token);
-        case "poke":
+        case "poke": {
+            const site = cursorSites.get(token);
+            if (site !== undefined) {
+                return [
+                    ...compileNode(token.childs[1]),
+                    ...popTo("RT_RES"),
+                    ...cursorLoadY(site),
+                    "LDA RT_RES+1", "STA (Y)",
+                ];
+            }
             return [
                 ...compileNode(token.childs[0]),
                 ...compileNode(token.childs[1]),
                 ...runtimeCall("POKE"),
             ];
-        case "peek":
+        }
+        case "peek": {
+            const site = cursorSites.get(token);
+            if (site !== undefined) {
+                return [
+                    ...cursorLoadY(site),
+                    "LDA (Y)", "STA YL", "LDA #$00", "STA YH",
+                    ...PUSH_Y,
+                ];
+            }
             return [...compileNode(token.childs[0]),
                 ...runtimeCall("PEEK")];
+        }
         case "addr": {
             const child = token.childs[0];
             const type = getReturnTypeOfAWord(child);
@@ -1850,6 +2121,30 @@ function compileNode(token: Token): Assembly {
             return [...pushLabel(label), ...pushImm(bytes.length)];
         }
         case "at": {
+            const site = cursorSites.get(token);
+            if (site !== undefined) {
+                if (site.elemSize === 1) {
+                    const neg = newLabel("cursor_sneg");
+                    const done = newLabel("cursor_sdone");
+                    return [
+                        ...cursorLoadY(site),
+                        "LDA (Y)", "STA YL",
+                        ...(site.elemType === "sbyte"
+                            ? ["CPA #$80", `BC ${neg}`,
+                                "LDA #$00", `BRA ${done}`,
+                                `${neg}:`, "LDA #$FF",
+                                `${done}:`]
+                            : ["LDA #$00"]),
+                        "STA YH", ...PUSH_Y,
+                    ];
+                }
+                return [
+                    ...cursorLoadY(site),
+                    "LDA (Y)+", "STA RT_RES",
+                    "LDA (Y)", "STA RT_RES+1",
+                    ...pushFrom("RT_RES"),
+                ];
+            }
             const childType = getReturnTypeOfAWord(token.childs[0]);
             if (childType === "string"
                 || (Array.isArray(childType) && childType[0] === "word")) {
@@ -1900,6 +2195,28 @@ function compileNode(token: Token): Assembly {
             ];
         }
         case "change": {
+            const site = cursorSites.get(token);
+            if (site !== undefined) {
+                const ok = newLabel("cursor_change_ok");
+                return [
+                    ...compileNode(token.childs[2]),
+                    ...popTo("RT_RES"),
+                    // Bounds: remaining = len - i, tested
+                    // as a signed-positive count. Zero or
+                    // negative (i >= len) traps, exactly
+                    // where the plain CHANGE_BYTE would.
+                    `LDA ${site.cell}+2`, "CPA #$80",
+                    `BC ${ok}_trap`,
+                    `ORA ${site.cell}+3`, `BNZ ${ok}`,
+                    `${ok}_trap:`, "HLT",
+                    `${ok}:`,
+                    ...cursorLoadY(site),
+                    ...(site.elemSize === 1
+                        ? ["LDA RT_RES+1", "STA (Y)"]
+                        : ["LDA RT_RES", "STA (Y)+",
+                            "LDA RT_RES+1", "STA (Y)"]),
+                ];
+            }
             const childType = getReturnTypeOfAWord(token.childs[0]);
             if (!isArrayLikeType(childType) || childType[0] === "romarray") {
                 return refuse(token,
@@ -2004,7 +2321,7 @@ function compileNode(token: Token): Assembly {
     }
 }
 
-// Compact foreach: element sizes 1 and 2 inline the
+// Foreach cursor: element sizes 1 and 2 inline the
 // whole state machine at the call site (the state block
 // address is a compile-time label, so direct addressing
 // beats a generic runtime routine), and the cursor>=end
@@ -2012,14 +2329,14 @@ function compileNode(token: Token): Assembly {
 // runtime at all for the common sizes.
 function foreachInitCall(size: number, cursor: string,
     maintainIndex = true): Assembly {
-    if (!compact || (size !== 1 && size !== 2)) {
+    if (size !== 1 && size !== 2) {
         return [
             ...pushImm(size),
             `LD YH,#${cursor}>>8`, `LD YL,#${cursor}&255`, ...PUSH_Y,
             ...runtimeCall("FOREACH_INIT"),
         ];
     }
-    // Compact state: cursor, remaining count, index.
+    // Inline state: cursor, remaining count, index.
     // Counting down replaces the end-pointer arithmetic
     // at init and the 16-bit compare at every test.
     // Stack: addr below len. Pop len, then addr.
@@ -2032,7 +2349,7 @@ function foreachInitCall(size: number, cursor: string,
 }
 function foreachNextCall(size: number, cursor: string,
     maintainIndex = true): Assembly {
-    if (!compact || (size !== 1 && size !== 2)) {
+    if (size !== 1 && size !== 2) {
         return [
             `LD YH,#${cursor}>>8`, `LD YL,#${cursor}&255`, ...PUSH_Y,
             ...pushImm(size), ...runtimeCall("FOREACH_NEXT"),
@@ -2060,7 +2377,7 @@ function foreachNextCall(size: number, cursor: string,
 }
 function foreachTest(cursor: string, done: string,
     size = 2): Assembly {
-    if (!compact || (size !== 1 && size !== 2)) {
+    if (size !== 1 && size !== 2) {
         return [
             `LDA ${cursor}`, "STA YH", `LDA ${cursor}+1`, "STA YL", ...PUSH_Y,
             `LDA ${cursor}+2`, "STA YH", `LDA ${cursor}+3`, "STA YL", ...PUSH_Y,
@@ -2096,13 +2413,13 @@ function compileForeach(token: Token): Assembly {
         && (info.iterableType[0] === "romarray"
             || elemSize(info.elementType) === 1);
     const size = isString || packed ? 1 : elemSize(info.elementType);
-    const inline = compact && (size === 1 || size === 2);
+    const inline = size === 1 || size === 2;
     const indexUsed = !inline || binderUsed(info.indexName,
         token.childs[3]);
     const valueUsed = !inline || binderUsed(info.valueName,
         token.childs[3]);
     // State block: cursor, remaining/end, index. An
-    // unused index binder in compact pays neither the
+    // unused index binder inline pays neither the
     // index bytes nor its maintenance.
     const cursor = extraSlot(inline && !indexUsed ? 4 : 6);
     const start = newLabel("foreach_start");
@@ -2115,7 +2432,7 @@ function compileForeach(token: Token): Assembly {
     ];
     const valueDef = valueUsed
         ? foreachBinderDef(token, info.valueName) : undefined;
-    if (valueDef !== undefined && compact && !isString
+    if (valueDef !== undefined && inline && !isString
         && !isPair(info.elementType)) {
         // Direct element load into the binder slot: no
         // LOADW/PEEK runtime, no stack round trip.
@@ -2156,7 +2473,7 @@ function compileForeach(token: Token): Assembly {
     }
     const indexDef = indexUsed
         ? foreachBinderDef(token, info.indexName) : undefined;
-    if (indexDef !== undefined && compact) {
+    if (indexDef !== undefined && inline) {
         const slot = slotLabel(indexDef);
         lines.push(
             `LDA ${cursor}+4`, `STA ${slot}`,
@@ -2355,6 +2672,14 @@ function shiftWord(label: string, times: number): Assembly {
 function popTo(label: string): Assembly {
     if (compact) return storeSlotAt(label);
     usedRuntime.add("POPTO");
+    const match = label.match(/^(.+)\+(\d+)$/);
+    if (match) {
+        return [`LD YH,#${match[1]}>>8`,
+            `LD YL,#${match[1]}&255`,
+            ...Array.from({ length: Number(match[2]) },
+                () => "INC Y"),
+            "SJP RT_POPTO"];
+    }
     return [`LD YH,#${label}>>8`, `LD YL,#${label}&255`, "SJP RT_POPTO"];
 }
 function pushFrom(label: string): Assembly {

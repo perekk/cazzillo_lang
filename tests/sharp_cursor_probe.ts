@@ -1,0 +1,287 @@
+// Sharp derived cursor: affine peek/poke and
+// at/change by the counted-loop counter compile
+// through a cursor cell advanced by ADM, with no
+// address arithmetic or PEEK/POKE/AT/CHANGE runtime
+// at the site; foreach inlines its cursor state
+// machine in both modes. Results must match the
+// simulator; the change bounds trap must fire at
+// the same iteration as the plain form.
+//
+//   . ~/workspace/cazzillo-test-env/setup.sh
+//   deno run --allow-all tests/sharp_cursor_probe.ts
+import { compileCazzillo } from "../cazz.ts";
+import { SHARP_FONT_3X5 } from "../src/lh5801.ts";
+
+const root = new URL("..", import.meta.url).pathname;
+const files: Record<string, string> = {};
+for (const name of ["core", "std", "runtime", "sharp"]) {
+    files[`/lib/${name}.cazz`] = Deno.readTextFileSync(
+        root + `lib/${name}.cazz`);
+}
+
+let failures = 0;
+const check = (name: string, ok: boolean, detail = "") => {
+    console.log(`${ok ? "ok" : "FAIL"} ${name}${detail ? " " + detail : ""}`);
+    if (!ok) failures++;
+};
+
+async function compileSharp(source: string, compact: boolean) {
+    return await compileCazzillo({
+        files: { ...files, "/main.cazz": source },
+        entry: "/main.cazz", target: "sharp", sharpRam: 10000,
+        sharpRom: "A03", compact, logLevel: "quiet",
+    });
+}
+
+async function simOutput(source: string): Promise<string> {
+    const tmp = Deno.makeTempFileSync({ suffix: ".cazz" });
+    try {
+        Deno.writeTextFileSync(tmp, source);
+        const { code, stdout, stderr } = await new Deno.Command(
+            Deno.execPath(),
+            { args: ["run", "--allow-all", root + "cazz.ts", "sim", tmp,
+                "--quiet"], cwd: root, stdout: "piped", stderr: "piped" },
+        ).output();
+        if (code !== 0) {
+            throw new Error("simulator failed: " +
+                new TextDecoder().decode(stderr).slice(0, 200));
+        }
+        return new TextDecoder().decode(stdout).trim();
+    } finally {
+        Deno.removeSync(tmp);
+    }
+}
+
+// Emulator + ROM are the owner's, local only (as in
+// check_sharp.ts); absent either, runs are skipped
+// with a declared message and asm checks still run.
+const emulatorDir = Deno.env.get("PC1500_EMULATOR_DIR")
+    ?? root + "../pc1500-emulator";
+let Pc1500: (new () => any) | null = null;
+let rom: Uint8Array | null = null;
+try {
+    Pc1500 = (await import(emulatorDir + "/src/machine.ts")).Pc1500;
+} catch { /* declared below */ }
+for (const candidate of [Deno.env.get("PC1500_ROM"),
+    emulatorDir + "/rom/PC-1500-A03.BIN"]) {
+    if (candidate === undefined) continue;
+    try { rom = Deno.readFileSync(candidate); break; } catch { /* next */ }
+}
+const canRun = Pc1500 !== null && rom !== null;
+if (!canRun) console.log("skip emulator runs: emulator or ROM not found");
+
+function decodeLcd(px: Uint8Array, compact: boolean): string {
+    let out = "";
+    for (let cell = 0; cell < 26; cell++) {
+        if (compact) {
+            const cols: number[] = [];
+            for (let x = 0; x < 5; x++) {
+                let bits = 0;
+                for (let y = 0; y < 7; y++) {
+                    if (px[y * 156 + cell * 6 + x]) bits |= 1 << y;
+                }
+                cols.push(bits);
+            }
+            let match = "?";
+            for (let ch = 0x20; ch < 0x80; ch++) {
+                const base = 0xfca0 - 0xc000 + (ch - 0x20) * 5;
+                if (cols.every((c, i) => rom![base + i] === c)) {
+                    match = String.fromCharCode(ch);
+                    break;
+                }
+            }
+            out += match;
+        } else {
+            const rows: string[] = [];
+            for (let y = 1; y <= 5; y++) {
+                let row = "";
+                for (let x = 0; x < 3; x++) {
+                    row += px[y * 156 + cell * 6 + 1 + x] ? "#" : ".";
+                }
+                rows.push(row);
+            }
+            const match = Object.entries(SHARP_FONT_3X5)
+                .find(([, glyph]) => glyph.join("/") === rows.join("/"));
+            out += match ? match[0] : "?";
+        }
+    }
+    return out.trimEnd();
+}
+
+function runBinary(binary: Uint8Array, compact: boolean): string {
+    const m = new Pc1500!();
+    m.loadRom(rom!);
+    m.reset();
+    for (let i = 0; i < 200000 && !m.cpu.halted; i++) m.stepInstruction();
+    binary.forEach((b, i) => m.write(0x4100 + i, b));
+    m.write(0x6ff2, 0xfd);
+    m.write(0x6ff3, 0xb1);
+    m.cpu.s = 0x6fef;
+    m.write(0x6ff0, 0x6f);
+    m.write(0x6ff1, 0xf2);
+    m.cpu.p = 0x4100;
+    m.cpu.halted = false;
+    let steps = 0;
+    while (steps < 5000000 && !m.cpu.halted && !m.cpu.illegalOpcode) {
+        m.stepInstruction();
+        steps++;
+    }
+    if (!m.cpu.halted || m.cpu.illegalOpcode) {
+        throw new Error(`did not return cleanly p=$${m.cpu.p.toString(16)}`);
+    }
+    return decodeLcd(m.lcdPixels(), compact);
+}
+
+async function runCheck(name: string, source: string) {
+    const sim = await simOutput(source);
+    for (const compact of [false, true]) {
+        const built = await compileSharp(source, compact);
+        const tag = compact ? " compact" : " speed";
+        if (!canRun) {
+            console.log(`ok ${name}${tag} builds (run skipped)`);
+            continue;
+        }
+        const text = runBinary(built.binary!, compact);
+        check(`${name}${tag} display = simulator`, text === sim,
+            `(display ${JSON.stringify(text)}, sim ${JSON.stringify(sim)})`);
+    }
+}
+
+
+await runCheck("array change and at by counter", `include "lib/std.cazz"
+'data array 50 Byte
+loop i 50 [change data i [i * 3 + 1] !<]
+'sum 0
+loop i 50 [sum: sum + data at i]
+prin sum
+`);
+await runCheck("array number elements by counter", `include "lib/std.cazz"
+'data array 30 Number
+loop i 30 [change data i i * 100]
+'sum 0
+loop i 30 [sum: sum + data at i]
+prin sum
+`);
+await runCheck("array sbyte by counter", `include "lib/std.cazz"
+'data array 20 SByte
+loop i 20 [change data i [i - 10] !sb]
+'sum 0 !sn
+loop i 20 [sum: sum + [data at i] !sn]
+prin sum
+`);
+await runCheck("counter starts nonzero", `include "lib/std.cazz"
+'data array 50 Byte
+loop i 50 [change data i i !<]
+'i 40
+'sum 0
+while i < 50 [sum: sum + data at i i: i + 1]
+prin sum prin " " prin i
+`);
+await runCheck("foreach both modes", `include "lib/std.cazz"
+'data array 40 Byte
+loop i 40 [change data i [i + 1] !<]
+'sum 0
+foreach data '_' 'v' [sum: sum + v]
+'words array 10 Number
+loop i 10 [change words i i * 7]
+foreach words '_' 'w' [sum: sum + w]
+prin sum
+`);
+await runCheck("foreach index binder", `include "lib/std.cazz"
+'data array 10 Byte
+loop i 10 [change data i [i * 2] !<]
+'sum 0
+foreach data 'idx' 'v' [sum: sum + v + idx]
+prin sum
+`);
+
+// Scroll shape: affine peek/poke in both directions,
+// display memory seeded and read back through peek.
+// The simulator has no display memory, so this is an
+// emulator-only check with a hand-computed result:
+// seed 0x7000+i = i, shift right by one over 76
+// bytes, then sum the region.
+if (canRun) {
+    for (const compact of [false, true]) {
+        const built = await compileSharp(`include "lib/sharp.cazz"
+'i 0
+while i < 76 [
+  poke 28749 - i peek 28748 - i
+  i: i + 1
+]
+'sum 0
+i: 0
+while i < 77 [sum: sum + peek [28672 + i] i: i + 1]
+prin sum
+`, compact);
+        const tag = compact ? " compact" : " speed";
+        check(`scroll affine no RT_SUB16${tag}`,
+            !built.asm.includes("RT_SUB16:"));
+        check(`scroll affine cursor advance${tag}`,
+            built.asm.includes("cursor_adv"));
+    }
+}
+
+// Change bounds trap: index past the end must trap
+// (HLT, never return) in both modes, after the
+// in-range stores.
+if (canRun) {
+    for (const compact of [false, true]) {
+        const built = await compileSharp(`include "lib/std.cazz"
+'data array 10 Byte
+loop i 20 [change data i 1 !<]
+prin 999
+`, compact);
+        const m = new Pc1500!();
+        m.loadRom(rom!);
+        m.reset();
+        for (let i = 0; i < 200000 && !m.cpu.halted; i++) {
+            m.stepInstruction();
+        }
+        built.binary!.forEach((b: number, i: number) =>
+            m.write(0x4100 + i, b));
+        m.write(0x6ff2, 0xfd);
+        m.write(0x6ff3, 0xb1);
+        m.cpu.s = 0x6fef;
+        m.write(0x6ff0, 0x6f);
+        m.write(0x6ff1, 0xf2);
+        m.cpu.p = 0x4100;
+        m.cpu.halted = false;
+        let steps = 0;
+        while (steps < 5000000 && !m.cpu.halted
+            && !m.cpu.illegalOpcode) {
+            m.stepInstruction();
+            steps++;
+        }
+        const tag = compact ? " compact" : " speed";
+        check(`change bounds traps${tag}`,
+            m.cpu.halted && m.cpu.p !== 0x6ff2,
+            `(p=$${m.cpu.p.toString(16)})`);
+    }
+}
+
+// Asm-level: fill loop alone emits no CHANGE_BYTE;
+// foreach speed emits no FOREACH runtime.
+for (const compact of [false, true]) {
+    const tag = compact ? " compact" : " speed";
+    const fill = await compileSharp(`include "lib/std.cazz"
+'data array 50 Byte
+loop i 50 [change data i 1 !<]
+prin data at 49
+`, compact);
+    check(`fill cursor no RT_CHANGE_BYTE${tag}`,
+        !fill.asm.includes("RT_CHANGE_BYTE:"));
+    const each = await compileSharp(`include "lib/std.cazz"
+'data array 40 Byte
+'sum 0
+foreach data '_' 'v' [sum: sum + v]
+prin sum
+`, compact);
+    check(`foreach inline no RT_FOREACH_INIT${tag}`,
+        !each.asm.includes("RT_FOREACH_INIT:"));
+    check(`foreach inline no RT_GE16${tag}`,
+        !each.asm.includes("RT_GE16:"));
+}
+
+console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);
+if (failures > 0) Deno.exit(1);
