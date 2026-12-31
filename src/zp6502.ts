@@ -1808,6 +1808,11 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         : { lo: 0, hi: token.out === "byte" || token.out === "bool" ? 255 : 65535 };
     if (token.out === "bool") return { lo: 0, hi: 1 };
     if (token.type === "literal") {
+        if (token.out === "long" || token.out === "slong") {
+            let wide = getLongFromLiteral(token.txt);
+            if (token.out === "slong" && wide > 2147483647) wide -= 4294967296;
+            return { lo: wide, hi: wide };
+        }
         let value = zpConstantLiteral(token);
         if (value !== undefined && token.out === "snumber" && value > 32767) value -= 65536;
         // zpConstantLiteral sign-extends an SByte literal
@@ -1866,6 +1871,7 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     if (token.type === "peek") return { lo: 0, hi: 255 };
     if ((token.type === "cast_byte" || token.type === "cast_number"
         || token.type === "cast_snumber" || token.type === "cast_sbyte"
+        || token.type === "cast_long" || token.type === "cast_slong"
         || token.type === "cast_bool") && token.childs.length === 1) {
         const inner = zpIntervalOf(token.childs[0]);
         if (token.type === "cast_bool") return { lo: 0, hi: 1 };
@@ -1877,6 +1883,13 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         }
         if (token.type === "cast_snumber") {
             return inner.lo >= -32768 && inner.hi <= 32767 ? inner : full;
+        }
+        if (token.type === "cast_long") {
+            return inner.lo >= 0 && inner.hi <= 4294967295 ? inner : full;
+        }
+        if (token.type === "cast_slong") {
+            return inner.lo >= -2147483648 && inner.hi <= 2147483647
+                ? inner : full;
         }
         return inner.lo >= 0 && inner.hi <= 65535 ? inner : full;
     }
@@ -1912,7 +1925,8 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                 // the unsigned interval transfer would
                 // claim a small quotient for a negative
                 // dividend whose bits are large.
-                if (token.out === "snumber" || token.out === "sbyte") return full;
+                if (token.out === "snumber" || token.out === "sbyte"
+                    || token.out === "slong") return full;
                 if (rightLiteral !== undefined && rightLiteral > 0) {
                     return {
                         lo: Math.floor(left.lo / rightLiteral),
@@ -1923,7 +1937,8 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                     ? { lo: Math.floor(left.lo / right.hi), hi: Math.floor(left.hi / right.lo) }
                     : full;
             case "mod":
-                if (token.out === "snumber" || token.out === "sbyte") return full;
+                if (token.out === "snumber" || token.out === "sbyte"
+                    || token.out === "slong") return full;
                 if (rightLiteral !== undefined && rightLiteral > 0) {
                     return { lo: 0, hi: Math.min(left.hi, rightLiteral - 1) };
                 }
@@ -1949,19 +1964,28 @@ export function zpIntervalOf(ast: Token): ZpInterval {
             case "shr": {
                 // Arithmetic shift: a negative operand
                 // keeps its high bits set.
-                if (token.out === "snumber" || token.out === "sbyte") return full;
+                if (token.out === "snumber" || token.out === "sbyte"
+                    || token.out === "slong") return full;
                 if (rightLiteral === undefined) return full;
-                if (rightLiteral >= 16) return { lo: 0, hi: 0 };
-                return { lo: left.lo >> rightLiteral, hi: left.hi >> rightLiteral };
+                const width = token.out === "long" ? 32 : 16;
+                if (rightLiteral >= width) return { lo: 0, hi: 0 };
+                const divisor = 2 ** rightLiteral;
+                return { lo: Math.floor(left.lo / divisor),
+                    hi: Math.floor(left.hi / divisor) };
             }
             case "shl": {
-                if (rightLiteral === undefined || rightLiteral >= 16) {
-                    return rightLiteral !== undefined && rightLiteral >= 16
+                const width = token.out === "long" || token.out === "slong"
+                    ? 32 : 16;
+                if (rightLiteral === undefined || rightLiteral >= width) {
+                    return rightLiteral !== undefined && rightLiteral >= width
                         ? { lo: 0, hi: 0 } : full;
                 }
-                const hi = left.hi << rightLiteral;
-                return hi <= 65535
-                    ? { lo: left.lo << rightLiteral, hi } : full;
+                // Multiply, never shift: << is a 32-bit
+                // operation and a Long hi would wrap through
+                // negative instead of widening to full.
+                const factor = 2 ** rightLiteral;
+                const lo = left.lo * factor, hi = left.hi * factor;
+                return lo >= full.lo && hi <= full.hi ? { lo, hi } : full;
             }
             case "bnot":
                 return full;
@@ -2222,7 +2246,10 @@ export function analyzeZpByteRanges(ast: Token) {
         type === "byte" || type === "bool" ? { lo: 0, hi: 255 }
         : type === "number" ? { lo: 0, hi: 65535 }
         : type === "snumber" ? { lo: -32768, hi: 32767 }
-        : type === "sbyte" ? { lo: -128, hi: 127 } : undefined;
+        : type === "sbyte" ? { lo: -128, hi: 127 }
+        : type === "long" ? { lo: 0, hi: 4294967295 }
+        : type === "slong" ? { lo: -2147483648, hi: 2147483647 }
+        : undefined;
     // Interprocedural parameter intervals: a parameter's
     // interval is the join of its argument intervals over
     // every call site (fixpoint, so wrappers propagate).
@@ -3001,9 +3028,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 interval = event.constantInterval;
             } else if (event.boundExpr !== undefined) {
                 const bound = zpIntervalOf(event.boundExpr);
-                interval = bound.hi >= 65535
-                    ? { lo: floor, hi: event.cap }
-                    : { lo: floor, hi: Math.min(event.cap, bound.hi + (event.add ?? 0)) };
+                interval = { lo: floor,
+                    hi: Math.min(event.cap, bound.hi + (event.add ?? 0)) };
             } else if (event.lengthKey !== undefined) {
                 const length = S.zpUnknownLengths.has(event.lengthKey)
                     ? undefined : S.zpKnownLengths.get(event.lengthKey);
@@ -3047,7 +3073,9 @@ export function analyzeZpByteRanges(ast: Token) {
     for (const [key, expr] of exactCandidates) {
         if (writeCounts.get(key) !== 1 || S.zpRangeUnknownDefs.has(key)) continue;
         const value = zpConstantLiteral(expr);
-        if (value !== undefined) S.zpExactConstants.set(key, value);
+        if (value !== undefined && value <= 65535) {
+            S.zpExactConstants.set(key, value);
+        }
     }
     stamp(ast, new Map());
 }
