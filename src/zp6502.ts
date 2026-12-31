@@ -4719,6 +4719,72 @@ export function analyzeZpByteRanges(ast: Token) {
         return { signature, exits, innerEnv,
             innerVisiting: [...visiting, { signature, key }] };
     };
+    // A structural upper bound for an at index,
+    // proven without the interval fixpoint: this
+    // machinery runs before the guard stamp and the
+    // scalar fixpoint, where a seeded byte maximum
+    // still reads hi 0 and zpIntervalOf would claim
+    // a bound nobody proved. Exact constants, the
+    // type bound, band/mod against a literal, either
+    // branches and sums of bounded parts prove here;
+    // a bare variable, a guard-stamped read and a
+    // signed index prove nothing at this stage.
+    const zpIndexBoundOf = (expr: Token,
+        depth = 0): number | undefined => {
+        if (depth > 8) return undefined;
+        const token = zpUnwrapExpr(expr);
+        const constant = zpConstantLiteral(token);
+        if (constant !== undefined) {
+            return constant >= 0 ? constant : undefined;
+        }
+        if (token.out === "bool") return 1;
+        if (token.out === "byte") return 255;
+        if (token.out !== "number" && token.out !== "long"
+            && token.out !== "2long") return undefined;
+        if (token.type === "either" && token.childs.length === 3) {
+            const then = zpIndexBoundOf(token.childs[1], depth + 1);
+            const otherwise = zpIndexBoundOf(token.childs[2],
+                depth + 1);
+            return then === undefined || otherwise === undefined
+                ? undefined : Math.max(then, otherwise);
+        }
+        if (token.type.startsWith("cast_")
+            && token.childs.length === 1) {
+            return zpIndexBoundOf(token.childs[0], depth + 1);
+        }
+        if (token.childs.length !== 2) return undefined;
+        const left = zpIndexBoundOf(token.childs[0], depth + 1);
+        const right = zpIndexBoundOf(token.childs[1], depth + 1);
+        if (token.type === "band") {
+            // The result sits below either operand, so
+            // one bounded side bounds it: a literal
+            // mask bounds any index expression.
+            const bounds = [left, right]
+                .filter((bound): bound is number =>
+                    bound !== undefined);
+            return bounds.length === 0 ? undefined
+                : Math.min(...bounds);
+        }
+        if (token.type === "mod") {
+            // Only a literal divisor: mod by zero is
+            // the dividend in this language, so a
+            // divisor that can reach zero bounds
+            // nothing.
+            const divisor = zpConstantLiteral(token.childs[1]);
+            return divisor !== undefined && divisor > 0
+                ? divisor - 1 : undefined;
+        }
+        if (token.type === "plus") {
+            return left === undefined || right === undefined
+                ? undefined : left + right;
+        }
+        if (token.type === "shr") {
+            const shift = zpConstantLiteral(token.childs[1]);
+            return left === undefined || shift === undefined
+                ? undefined : Math.floor(left / 2 ** shift);
+        }
+        return undefined;
+    };
     // Known length of an array expression: literal and
     // tracked definitions, either branches (the shorter
     // bound), and call exits joined the same way, with
@@ -4764,13 +4830,8 @@ export function analyzeZpByteRanges(ast: Token) {
                 : S.zpLengthIntervals.get(key)?.lo;
         }
         if (token.type === "at" && token.childs.length === 2) {
-            const index = zpConstantLiteral(token.childs[1]);
-            const outerLength = knownLengthOfExpr(token.childs[0],
-                env, visiting);
-            if (index === undefined || outerLength === undefined
-                || index < 0 || index >= outerLength) return undefined;
-            const inners = elementExprAt(token.childs[0], index,
-                undefined, env, visiting, 0);
+            const inners = elementExprsAtBounded(token.childs[0],
+                token.childs[1], undefined, env, visiting, 0);
             if (inners === undefined || inners.length === 0) {
                 return undefined;
             }
@@ -4978,10 +5039,9 @@ export function analyzeZpByteRanges(ast: Token) {
                 ? undefined : [...then, ...otherwise];
         }
         if (token.type === "at" && token.childs.length === 2) {
-            const innerIndex = zpConstantLiteral(token.childs[1]);
-            if (innerIndex === undefined) return undefined;
-            const inners = elementExprAt(token.childs[0],
-                innerIndex, enclosing, env, visiting, depth + 1);
+            const inners = elementExprsAtBounded(token.childs[0],
+                token.childs[1], enclosing, env, visiting,
+                depth + 1);
             if (inners === undefined || inners.length === 0) {
                 return undefined;
             }
@@ -5114,6 +5174,27 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
+    // The inner arrays an at can select: one proven
+    // literal index selects precisely, a non-literal
+    // index bounded inside the known length joins
+    // every inner, and an unbounded index reads past
+    // the end and proves nothing.
+    const elementExprsAtBounded = (base: Token, indexExpr: Token,
+        enclosing: FunctionSignature | undefined,
+        env: JoinEnv, visiting: JoinFrame[], depth: number):
+        Array<{ expr: Token, enclosing?: FunctionSignature }>
+        | undefined => {
+        const length = knownLengthOfExpr(base, env, visiting);
+        if (length === undefined) return undefined;
+        const index = zpConstantLiteral(indexExpr);
+        if (index !== undefined && index >= 0 && index < length) {
+            return elementExprAt(base, index, enclosing,
+                env, visiting, depth);
+        }
+        return (zpIndexBoundOf(indexExpr) ?? Infinity) < length
+            ? elementExprsOf(base, enclosing, env, visiting, depth)
+            : undefined;
+    };
     const iterableWritesOf = (expr: Token,
         enclosing: FunctionSignature | undefined,
         env: JoinEnv, visiting: JoinFrame[],
@@ -5141,12 +5222,9 @@ export function analyzeZpByteRanges(ast: Token) {
                 ? undefined : [...then, ...otherwise];
         }
         if (token.type === "at" && token.childs.length === 2) {
-            const index = zpConstantLiteral(token.childs[1]);
-            const length = knownLengthOfExpr(token.childs[0], env);
-            if (index === undefined || length === undefined
-                || index < 0 || index >= length) return undefined;
-            const inners = elementExprAt(token.childs[0], index,
-                enclosing, env, visiting, depth + 1);
+            const inners = elementExprsAtBounded(token.childs[0],
+                token.childs[1], enclosing, env, visiting,
+                depth + 1);
             if (inners === undefined || inners.length === 0) {
                 return undefined;
             }
@@ -5336,15 +5414,15 @@ export function analyzeZpByteRanges(ast: Token) {
             }
             if (token.type === "at"
                 && token.childs.length === 2) {
-                const index = zpConstantLiteral(token.childs[1]);
-                const length = knownLengthOfExpr(
-                    token.childs[0], env, visiting);
-                if (index === undefined || length === undefined
-                    || index < 0 || index >= length) {
-                    return undefined;
-                }
-                const inners = elementExprAt(token.childs[0],
-                    index, undefined, env, visiting, depth + 1);
+                // A non-literal index proven inside the
+                // known length (i band 1 into two rows)
+                // reaches every inner array, so the
+                // write joins all of them; an index
+                // nobody bounds can read past the end
+                // and proves nothing.
+                const inners = elementExprsAtBounded(
+                    token.childs[0], token.childs[1],
+                    undefined, env, visiting, depth + 1);
                 if (inners === undefined
                     || inners.length === 0) return undefined;
                 const keys: ChangeKey[] = [];
