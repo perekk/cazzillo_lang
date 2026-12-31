@@ -1919,8 +1919,12 @@ export function zpIntervalOf(ast: Token): ZpInterval {
                 // bit stay zero in the result.
                 if (left.lo < 0 || right.lo < 0) return full;
                 const widest = Math.max(left.hi, right.hi);
+                // Multiply, never shift: <<= is a 32-bit
+                // operation, so a Long-width widest cycled
+                // hi through negative and zero forever and
+                // the compile never finished.
                 let hi = 1;
-                while (hi <= widest) hi <<= 1;
+                while (hi <= widest) hi *= 2;
                 return { lo: 0, hi: Math.min(hi - 1, full.hi) };
             }
             case "shr": {
