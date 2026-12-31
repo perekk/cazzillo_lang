@@ -214,7 +214,8 @@ async function checkExpected(name: string, source: string, expected: string,
                 check("x11 probe against Xvfb", false,
                     `(CLI compile failed: ${built.stderr})`);
             } else {
-                const env = { ...Deno.env.toObject(), DISPLAY: `:${display}` };
+                const env: Record<string, string> =
+                    { ...Deno.env.toObject(), DISPLAY: `:${display}` };
                 delete env.XAUTHORITY;
                 const ran = await runCommand(
                     root + "tests/x11_probe", [], undefined, { env });
